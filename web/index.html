@@ -360,17 +360,30 @@
               </details>
             </section>
             <p id="pi-check-status" class="benchmark-pi-status secondary" role="status"></p>
-             <section id="benchmark-code-mode" hidden aria-labelledby="benchmark-code-mode-title">
-               <h3 id="benchmark-code-mode-title">Code Mode · сравнение</h3>
-               <p id="benchmark-code-mode-note" class="secondary"></p>
-               <div class="benchmark-table-scroll" role="region" aria-label="Сравнение Code Mode" tabindex="0">
-                 <table aria-labelledby="benchmark-code-mode-title">
-                   <thead><tr><th scope="col">Метрика</th><th scope="col">OFF</th><th scope="col">ON</th></tr></thead>
-                   <tbody id="benchmark-code-mode-results"></tbody>
-                 </table>
-               </div>
-               <p id="benchmark-code-mode-recommendation" class="secondary" role="status"></p>
-             </section>
+            <details id="benchmark-code-mode" class="code-mode-comparison">
+              <summary>
+                <span id="benchmark-code-mode-title">Code Mode · сравнение</span>
+                <span class="code-mode-opt-in"><span class="code-mode-excluded">Пропуск</span><span class="code-mode-included">Включено</span></span>
+              </summary>
+              <div class="code-mode-comparison-body">
+                <p class="secondary code-mode-help">Раскрытый раздел добавляет A/B-тест к следующему полному бенчмарку. Само раскрытие не запускает тест.</p>
+                <p id="benchmark-code-mode-empty" class="secondary code-mode-empty">Сравнение ещё не проводилось.</p>
+                <div id="benchmark-code-mode-data" hidden>
+                  <p id="benchmark-code-mode-note" class="secondary"></p>
+                  <div id="benchmark-code-mode-highlights" class="code-mode-highlights" hidden>
+                    <div class="code-mode-highlight"><span>Токены · ON к OFF</span><strong id="benchmark-code-mode-token-delta">—</strong></div>
+                    <div class="code-mode-highlight"><span>Время · ON к OFF</span><strong id="benchmark-code-mode-time-delta">—</strong></div>
+                  </div>
+                  <div class="benchmark-table-scroll" role="region" aria-label="Сравнение Code Mode" tabindex="0">
+                    <table aria-labelledby="benchmark-code-mode-title">
+                      <thead><tr><th scope="col">Метрика</th><th scope="col">OFF</th><th scope="col">ON</th></tr></thead>
+                      <tbody id="benchmark-code-mode-results"></tbody>
+                    </table>
+                  </div>
+                  <p id="benchmark-code-mode-recommendation" class="secondary code-mode-recommendation" role="status"></p>
+                </div>
+              </div>
+            </details>
           </div>
         </section>
       </div>

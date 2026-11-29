@@ -1,4 +1,4 @@
-import { benchmarkStages, renderBenchmark } from './benchmark-results.js';
+import { benchmarkStages, renderBenchmark, benchmarkProfilePath } from './benchmark-results.js';
 import { createContextSettings } from './context-settings.js';
 import { modelResponseError, postModel, sameModelName } from './model-api.js';
 import { createModelList } from './model-list.js';
@@ -12,6 +12,7 @@ export function createModels(session, { refreshControls, requestMetrics }) {
   const unloadModel = get('unload-model');
   const benchmarkStop = get('benchmark-stop');
   const profileRun = get('benchmark-profile-run');
+  const codeModeComparison = get('benchmark-code-mode');
   const description = get('model-description');
   const descriptionForm = get('model-description-form');
   const editDescription = get('edit-description');
@@ -101,7 +102,11 @@ export function createModels(session, { refreshControls, requestMetrics }) {
   });
 
   unloadModel.addEventListener('click', () => changeModel('unload', '/model/unload'));
-  profileRun.addEventListener('click', () => changeModel('benchmark-profile', '/model/benchmark/profile'));
+  profileRun.addEventListener('click', () => {
+    if (profileRun.disabled) return;
+    // Snapshot opt-in at dispatch; opening/closing results never sends a request.
+    changeModel('benchmark-profile', benchmarkProfilePath(codeModeComparison.open));
+  });
   benchmarkStop.addEventListener('click', async () => {
     if (benchmarkStop.disabled) return;
     const model = displayedModel();
@@ -181,6 +186,7 @@ export function createModels(session, { refreshControls, requestMetrics }) {
   async function readBenchmark(model, modelChanged) {
     const request = ++benchmarkRead;
     if (modelChanged) {
+      codeModeComparison.open = false;
       benchmarkRecord = undefined;
       descriptionEditing = false;
       descriptionEditId++;
@@ -302,9 +308,10 @@ export function createModels(session, { refreshControls, requestMetrics }) {
     settings.render();
     const { loaded, action, benchmarking, pinned } = modelStatus(model, models);
     const checkingPi = model === session.run?.operation_model && session.run?.benchmark_stage === 'checking_pi';
+    const checkingCodeMode = model === session.run?.operation_model && ['code_mode_off', 'code_mode_on'].includes(session.run?.benchmark_stage);
     profileRun.textContent = benchmarking ?
       (session.run?.benchmark_stop_requested ? 'Остановка бенчмарка…' : checkingPi ?
-        'Проверка Pi…' : 'Бенчмарк выполняется…') : 'Полный бенчмарк';
+        'Проверка Pi…' : checkingCodeMode ? benchmarkStages[session.run.benchmark_stage] + '…' : 'Бенчмарк выполняется…') : 'Полный бенчмарк';
     profileRun.title = 'Последовательные холодные замеры. Lyra выгрузит свои незакреплённые профили.';
     get('ollama').textContent = models === null ? 'Ollama недоступна' : 'Ollama';
     pinModel.checked = action === 'pin' || (action !== 'unpin' && pinned);
