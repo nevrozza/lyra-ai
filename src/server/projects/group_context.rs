@@ -73,6 +73,7 @@ pub(in crate::server) struct Snapshot {
     name: String,
     brief: String,
     entries: Vec<Entry>,
+    dependency_scoped: bool,
 }
 
 struct Section {
@@ -158,7 +159,7 @@ impl Snapshot {
             };
             // Small shares may omit an entire result. Never silently cut off its
             // heading or provenance marker to make the budget fit.
-            if !append_excerpt(&mut text, &section, share, &mut shortened) {
+            if (self.dependency_scoped && !section.required) || !append_excerpt(&mut text, &section, share, &mut shortened) {
                 omitted += 1;
                 skipped_ranges.push((section.start_line, section.end_line));
             }
@@ -243,10 +244,10 @@ fn collect(project: &Project, group_id: Option<u64>, memory: Option<&GroupMemory
     let mut entries = Vec::new();
     for session in &project.sessions {
         if Some(session.id) == excluded { continue; }
-        let required = dependencies.contains(&session.id) || session.job.as_ref()
-            .and_then(|job| job.workflow_root()).is_some_and(|id| dependencies.contains(&id));
+        let required = dependencies.contains(&session.id);
         let in_group = group_id.is_some() && session.group.as_ref().map(|group| group.id) == group_id;
         if !in_group && !required { continue; }
+        if excluded.is_some() && session.archived && !required { continue; }
         // A retry chat is a continuation of its queued owner; show the owner result once.
         if session.job.is_none() && project.sessions.iter().any(|owner| owner.job.as_ref()
             .is_some_and(|job| job.chat_session_id == Some(session.id))) && !required {
@@ -267,7 +268,7 @@ fn collect(project: &Project, group_id: Option<u64>, memory: Option<&GroupMemory
         entries.push(Entry { id: session.id, name: session.name.clone(), status, text, truncated, required });
     }
     entries.sort_by_key(|entry| entry.id);
-    Snapshot { name, brief: memory.map(|memory| memory.brief.clone()).unwrap_or_default(), entries }
+    Snapshot { name, brief: memory.map(|memory| memory.brief.clone()).unwrap_or_default(), entries, dependency_scoped:false }
 }
 
 fn document(catalog: &Catalog, key: &GroupKey) -> Result<Document> {
@@ -332,8 +333,35 @@ impl Store {
             project.sessions.iter().find(|owner| owner.job.as_ref()
                 .is_some_and(|job| job.chat_session_id == Some(session_id))).unwrap_or(session)
         };
-        let dependencies = owner.job.as_ref().map(|job| job.prerequisites().iter().copied().collect())
-            .unwrap_or_else(BTreeSet::new);
+        let mut dependencies: BTreeSet<u64> = owner.job.as_ref().map(|job| job.prerequisites().iter().copied().collect())
+            .unwrap_or_default();
+        let own_root = owner.job.as_ref().and_then(|job| job.workflow_root());
+        if let Some(root) = own_root {
+            if root != owner.id { dependencies.insert(root); }
+            dependencies.extend(project.sessions.iter().filter(|entry| entry.id < owner.id &&
+                entry.job.as_ref().is_some_and(|job| job.workflow_root() == Some(root) && job.completed()))
+                .map(|entry| entry.id));
+        }
+        // A dependency on a completed workflow includes its review/fix handoffs,
+        // even when their IDs were allocated after the consumer was queued.
+        loop {
+            let before = dependencies.len();
+            let mut more = BTreeSet::new();
+            for entry in &project.sessions {
+                let Some(job) = &entry.job else { continue };
+                if entry.id == owner.id { continue; }
+                if dependencies.contains(&entry.id) {
+                    more.extend(job.prerequisites().iter().copied());
+                }
+                if job.completed() && job.workflow_root().is_some_and(|root|
+                    Some(root) != own_root && dependencies.contains(&root)) {
+                    more.insert(entry.id);
+                }
+            }
+            dependencies.extend(more);
+            if before == dependencies.len() { break; }
+        }
+        dependencies.remove(&owner.id);
         let group = owner.group.as_ref().or(session.group.as_ref());
         if group.is_none() && dependencies.is_empty() { return Ok(None); }
         let group_id = group.map(|group| group.id);
@@ -342,6 +370,7 @@ impl Store {
             group.map(|group| group.name.clone()).unwrap_or_else(|| "Prerequisite handoffs".into()),
             Some(owner.id), &dependencies);
         if session_id != owner.id { snapshot.entries.retain(|entry| entry.id != session_id); }
+        snapshot.dependency_scoped = owner.job.as_ref().is_some_and(|job| job.pending());
         Ok(Some(snapshot))
     }
 
@@ -415,7 +444,7 @@ mod tests {
     #[test]
     fn excerpt_marks_shortened_sections_and_points_to_exact_source_lines() {
         let snapshot = Snapshot {
-            name: "Feature".into(), brief: "A brief".into(),
+            dependency_scoped:false, name: "Feature".into(), brief: "A brief".into(),
             entries: vec![
                 Entry { id: 1, name: "Design".into(), status: "completed", required: true,
                     text: format!("Contract start\n{}\nContract end", "interface ".repeat(500)), truncated: false },
@@ -442,7 +471,7 @@ mod tests {
     #[test]
     fn excerpt_never_silently_drops_sections_at_small_budgets() {
         let snapshot = Snapshot {
-            name: "я".repeat(120), brief: "я".repeat(4000),
+            dependency_scoped: false, name: "я".repeat(120), brief: "я".repeat(4000),
             entries: (1..=30).map(|id| Entry {
                 id, name: "Design".into(), status: "completed", required: true,
                 text: "Result ".repeat(100), truncated: false,
@@ -458,7 +487,7 @@ mod tests {
     #[test]
     fn excerpt_is_bounded_and_prioritizes_dependencies() {
         let snapshot = Snapshot {
-            name: "Feature".into(), brief: "Goal".into(),
+            dependency_scoped:false, name: "Feature".into(), brief: "Goal".into(),
             entries: vec![
                 Entry { id: 1, name: "Design".into(), status: "completed", required: true,
                     text: "Contract: /items".into(), truncated: false },

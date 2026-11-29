@@ -887,3 +887,7 @@ meter[data-motion-meter]::-moz-meter-bar { background: transparent; }
   .settings-actions button:not(.settings-switch):active:not(:disabled) { transform: none; }
   #project-messages .project-message-time { transition: none; }
 }
+
+.project-task-details { font-size: .8rem; color: var(--muted); margin: 4px 0; }
+.project-task-details summary { cursor: pointer; }
+.project-task-details pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 140px; overflow: auto; margin: 5px 0; font: inherit; }

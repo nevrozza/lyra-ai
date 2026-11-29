@@ -13,6 +13,38 @@ function taskStatus(job) {
   return taskStatuses[job.status] ?? '';
 }
 
+// Use only the current task's recorded decision and execution evidence.
+export function taskDetailLines(job) {
+  if (!job) return [];
+  const lines = [];
+  if (job.model_reason) lines.push('Выбор модели: ' + job.model_reason);
+  const dispatch = job.dispatch;
+  if (dispatch) {
+    lines.push('Порядок: ' + (dispatch.reason === 'resident_model_preference'
+      ? 'приоритет уже загруженной модели' : 'очередь готовых задач'));
+    if (dispatch.context_tokens != null) lines.push('Контекст: ' + dispatch.context_tokens + ' · ' + dispatch.context_source);
+    if (dispatch.context_reason) lines.push(dispatch.context_reason);
+  }
+  const d = job.diagnostics;
+  if (d?.stop_reason) lines.push('Остановка: ' + d.stop_reason);
+  if (d?.truncated) lines.push('Результат неполный');
+  const work = d?.work;
+  if (work) {
+    lines.push('Подтверждение: ' + work.confirmation);
+    lines.push('Подтверждённые операции: ' + work.confirmed_mutations);
+    if (work.context?.last_input != null) lines.push('Вход последнего запроса: ' + work.context.last_input + ' токенов');
+    if (work.context?.observed != null) lines.push('Фактическое окно: ' + work.context.observed);
+    if (work.context?.elapsed_ms != null) lines.push('Время: ' + (work.context.elapsed_ms / 1000).toFixed(1) + ' с');
+  }
+  return lines;
+}
+
+export function recoveryTarget(project, owner, continuation) {
+  if (!project || !owner || project.archived || owner.archived ||
+      !['context_full', 'output_limit', 'interrupted'].includes(owner.job?.status) || !continuation.trim()) return null;
+  return { project_id: project.id, project_session_id: owner.id, fresh_chat: true, prompt: continuation.trim() };
+}
+
 // Sort top-level entries by creation ID, but preserve the numbered order of
 // steps inside each group. A new step does not move its entire group.
 export function compareTreeChats(a, b) {
@@ -138,7 +170,7 @@ export function createProjects({ onSelection = () => {} } = {}) {
   const visibleChats = project => project.sessions
     .filter(chat => project.archived || chat.archived === archiveView)
     .sort(compareTreeChats);
-  const pendingTask = chat => ['queued', 'running', 'context_full', 'output_limit'].includes(chat?.job?.status);
+  const pendingTask = chat => ['queued', 'running', 'context_full', 'output_limit', 'interrupted'].includes(chat?.job?.status);
   const collapsedGroups = new Set();
   const collapsedProjects = new Set();
   const groupMembers = (project, id) => project.sessions.filter(chat => chat.group?.id === id).sort((a, b) => a.id - b.id);
@@ -197,7 +229,8 @@ export function createProjects({ onSelection = () => {} } = {}) {
     const queued = owner?.job?.status === 'queued';
     const contextPaused = owner?.job?.status === 'context_full';
     const outputPaused = owner?.job?.status === 'output_limit';
-    const recoveryPaused = contextPaused || outputPaused;
+    const interrupted = owner?.job?.status === 'interrupted';
+    const recoveryPaused = contextPaused || outputPaused || interrupted;
     const taskPending = pendingTask(owner);
     const active = chat && (sending.has(chat.id) || delegation || taskPending);
     const workingModel = delegation?.[1].model ?? sending.get(chat?.id)?.model;
@@ -213,6 +246,11 @@ export function createProjects({ onSelection = () => {} } = {}) {
     jobStatus.hidden = !status;
     jobStatus.dataset.state = delegation ? 'running' : owner?.job?.status ?? '';
     if (jobStatus.textContent !== status) jobStatus.textContent = status;
+    const detailText = taskDetailLines(owner?.job).join('\n');
+    get('project-task-details').hidden = !detailText;
+    if (get('project-task-detail-text').textContent !== detailText) {
+      get('project-task-detail-text').textContent = detailText;
+    }
     const stopping = delegation && (delegation[1].stopping || stopRequests.has(delegation[0]));
     const contextNotice = delegation?.[1].context_notice ?? run?.chat_context?.[chat?.id] ?? run?.chat_context?.[owner?.id];
     const contextStatus = {
@@ -260,7 +298,7 @@ export function createProjects({ onSelection = () => {} } = {}) {
       : activeTools.some(tool => tool.phase === 'executing') ? 'Выполняем инструменты…'
       : activeTools.length ? 'Ожидаем выполнение…' : 'Модель отвечает…';
     const progressText = stopping ? 'Останавливаем…' : contextNotice === 'compacting'
-      ? 'Сжимаем историю…' : delegation ? toolStatus : contextPaused ? 'Задача ждёт восстановления контекста…' : outputPaused ? 'Задача ждёт продолжения после лимита генерации…' : queued ? (owner.job.external ? 'Ждём результат от оркестратора…' : 'Задача в очереди…') : 'Отправляем…';
+      ? 'Сжимаем историю…' : delegation ? toolStatus : contextPaused ? 'Задача ждёт восстановления контекста…' : outputPaused ? 'Задача ждёт продолжения после лимита генерации…' : interrupted ? 'Задача прервана. Проверь файлы и опиши оставшуюся работу.' : queued ? (owner.job.external ? 'Ждём результат от оркестратора…' : 'Задача в очереди…') : 'Отправляем…';
     const progress = get('project-progress-text');
     if (progress.textContent !== progressText) progress.textContent = progressText;
     get('project-empty').hidden = Boolean(active || history.length || sending.has(chatId));
@@ -296,13 +334,16 @@ export function createProjects({ onSelection = () => {} } = {}) {
     chatModeButton.setAttribute('aria-pressed', String(!working));
     workModeButton.setAttribute('aria-pressed', String(working));
     chatModeButton.disabled = workModeButton.disabled = !ready || composer.hidden || taskPending;
-    prompt.placeholder = working ? 'Задача для Lyra…' : 'Спроси модель…';
+    prompt.placeholder = recoveryPaused ? 'Опиши оставшуюся работу для продолжения…' : working ? 'Задача для Lyra…' : 'Спроси модель…';
     const model = refreshModels();
     modelSelect.disabled = !online || !model;
     if (modelSelect.disabled) closeModelPopover();
     thinking.update(online && run && !composer.hidden ? model : undefined, run);
     sendButton.disabled = !online || saving || !model || !prompt.value.trim() || composer.hidden || Boolean(active);
     sendButton.hidden = Boolean(active);
+    const retryButton = get('retry-project-task');
+    retryButton.hidden = !recoveryPaused || Boolean(delegation) || composer.hidden;
+    retryButton.disabled = !ready || !prompt.value.trim() || Boolean(delegation);
     stopButton.disabled = (!delegation && !queued && !recoveryPaused) || Boolean(stopping) || !online || saving;
     stopButton.textContent = stopping ? 'Останавливаем…' : (queued || recoveryPaused) && !delegation ? 'Отменить задачу' : 'Остановить';
   }
@@ -1294,11 +1335,26 @@ export function createProjects({ onSelection = () => {} } = {}) {
     drafts.set(chatId, prompt.value);
     updateControls();
   };
+  get('retry-project-task').onclick = async () => {
+    if (get('retry-project-task').disabled) return;
+    const chat = selectedChat();
+    const target = recoveryTarget(selectedProject(), taskChat(chat), prompt.value);
+    if (!target || chat?.archived) return;
+    await save('/projects/tasks/retry', target, async result => {
+      drafts.delete(chat.id);
+      if (chatId === chat.id) {
+        prompt.value = '';
+        await refresh({project: target.project_id, chat: result.chat_session_id ?? result.project_session_id});
+      } else {
+        await refresh();
+      }
+    });
+  };
   stopButton.onclick = async () => {
     if (stopButton.disabled) return;
     const chat = taskChat(selectedChat());
     const delegation = chatRun(chatId);
-    if (!delegation && ['queued', 'context_full', 'output_limit'].includes(chat?.job?.status)) {
+    if (!delegation && ['queued', 'context_full', 'output_limit', 'interrupted'].includes(chat?.job?.status)) {
       await save('/projects/tasks/cancel', {
         project_id: selectedProject().id,
         project_session_id: chat.id,

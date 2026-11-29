@@ -16,7 +16,7 @@ Load the current server guide via `get_orchestrator_skill` once per delegated ta
 | Explicit direct execution or bounded discovery/review | `run_pi` in a saved chat, appropriate role |
 | Useful independent orchestrator work can overlap | `enqueue_project_tasks`, then `await_project_tasks` |
 | Inspect saved status/evidence once | `get_project_tasks` |
-| Recover a paused queued task | `retry_project_task`, then `await_project_tasks` |
+| Recover a paused queued task, including in a fresh chat | `retry_project_task` (original task ID, `fresh_chat: true` when a new history is needed), then `await_project_tasks` on the original task ID |
 
 ## Choose the model and workspace
 
@@ -75,6 +75,8 @@ Prefer a single `enqueue_and_wait` with the entire settled graph (including sequ
 
 For every nontrivial implementation, fix and review, check both demonstrated capability and **peak** working context for the actual solo/parallel schedule. Budget system/role/tools, skills, shared context, source reads, reasoning, generated code/tool arguments, checks, and final handoff with headroom. Use the saved manual context or `inspect.auto_context.solo_tokens` / `parallel_tokens` and reasons; usually omit `context_tokens` so Lyra selects at dispatch. No invented 4K fallback. Do not rely on compaction or output exhaustion as normal execution.
 
+Choose models afresh for each new task using current requirements, configured roles, available context/VRAM and existing compatible benchmarks. Do not learn rankings or preferences from previous task outcomes or unrelated chat history during active development. Include a brief factual `model_reason` for each queued model assignment; optimize total verified delivery (including prefill, loading, review and rework), not just raw generation speed. Current project files, declared prerequisites and verified handoffs remain the source of truth.
+
 If fit or capability is doubtful, narrow to a coherent verifiable outcome, reduce unnecessary reads/skills/history, choose another capable model or run solo. Split only when this improves likely time to **verified** delivery, including model load, prefill, handoffs, checks and rework. Do not force a number of steps, files or tokens. One file may need ordered passes; several coupled files may belong in one task. High with a small context is not a reason to assign the whole project. Budget the independent reviewer separately. See [context-fit planning](references/models-and-context.md#context-fit-planning).
 
 ## Honor user cancellation
@@ -87,7 +89,7 @@ Use [benchmark evidence and Code Mode policy](references/models-and-context.md#b
 
 ## Recover context
 
-Read the structured context/work_progress diagnostics and actual saved tool outcomes. For context_full, choose a larger supported window when useful history warrants it, or a fresh compact handoff. For output_limit, continue only remaining work; do not assume a specific token cap or replay successful writes. Use `retry_project_task` with the original queued task ID, then await that ID; direct work uses the saved or newly created chat. A missing finish_task confirmation alone does not require another inference. A normal stop or mutation is not proof of completion; explicit blocked/incomplete results are not successful handoffs. For unresolved file_conflict, inspect current files and recover only remaining work after its prerequisite ends. See [recovery procedure](references/models-and-context.md#recover-an-overflow).
+Read the structured context/work_progress diagnostics and actual saved tool outcomes. For context_full, choose a larger supported window when useful history warrants it, or a fresh compact handoff. For interrupted work after restart, inspect saved tools and current files, then explicitly resume the original task with `fresh_chat: true` or cancel it; dependent work stays waiting. The original task specification is retained. For output_limit, continue only remaining work; do not assume a specific token cap or replay successful writes. For a recoverable queued task (`context_full`, `output_limit`, `interrupted`), use `retry_project_task` on the original task ID as the primary recovery path. If a fresh history is needed, set `fresh_chat: true`; Lyra creates and binds the continuation chat itself while preserving the assignment, dependencies and workflow. Never manually copy/clone the chat, call `create_project_session` for its continuation, or enqueue a replacement task to recover it. Await the original task ID, not the new chat ID. Only direct non-queued work uses a separately created chat when needed. A missing finish_task confirmation alone does not require another inference. A normal stop or mutation is not proof of completion; explicit blocked/incomplete results are not successful handoffs. For unresolved file_conflict, inspect current files and recover only remaining work after its prerequisite ends. See [recovery procedure](references/models-and-context.md#recover-an-overflow).
 
 ### Benchmark several models
 

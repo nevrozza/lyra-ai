@@ -415,6 +415,9 @@ Return one JSON verdict. Use {"status":"pass","summary":"change made or confirme
             name,
             job: Job {
                 model: model.to_owned(),
+                model_reason: Some(match stage { Stage::Review=>"Review model specified by workflow configuration",Stage::Fix|Stage::BatchFix=>"Correction model proposed by reviewer",Stage::Launch=>"Startup verification model configured by orchestrator",Stage::Implementation=>"Configured implementation model" }.into()),
+                dispatch: None,
+                diagnostics: None,
                 parallel: false,
                 role: None,
                 chat_session_id: None,

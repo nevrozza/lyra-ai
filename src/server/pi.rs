@@ -122,6 +122,16 @@ impl WorkProgress {
         // continuation_attempts stays zero: a missing confirmation never resumes generation.
     }
 
+    pub(super) fn compact_diagnostics(&self) -> Value {
+        json!({
+            "confirmation":self.confirmation_status,
+            "handoff_complete":self.handoff_complete,
+            "confirmed_mutations":self.confirmed_mutation_count,
+            "recent_mutations":self.recent_mutations.iter().rev().take(6).map(|mutation|json!({"tool":mutation.tool,"path":&mutation.path[..mutation.path.floor_char_boundary(240)]})).collect::<Vec<_>>(),
+            "context":self.diagnostics.as_ref().map(|d|json!({"window":d.context_window,"observed":d.observed_ollama_context_tokens,"last_input":d.last_input_tokens,"last_output":d.last_output_tokens,"elapsed_ms":d.elapsed_ms,"requests":d.provider_request_count})),
+        })
+    }
+
     pub(super) fn recovery_note(&self) -> String {
         let mut note = format!(
             "\n\nWork evidence: generation stop={}, worker confirmation={}, final handoff={}, successful guarded mutations={}, continuation attempts={}.",
