@@ -171,7 +171,7 @@ impl CodeModeBenchmark {
             "scenario_recommendations": if identity_matches == Some(true) && self.scenario == tasks::SUITE { Some(&self.scenario_recommendations) } else { None },
             "long_context": self.long_context.as_ref().map(|sample| json!({"requested_context":tasks::LONG_CONTEXT,"observed_context":sample.observed_context_tokens,"passed":sample.passed,"checks_passed":sample.checks_passed,"checks_total":sample.checks_total,"first_input_tokens":sample.usage.as_ref().and_then(|u|u.first_input_tokens),"elapsed_ms":sample.elapsed_ms,"failure_kind":sample.failure_kind,"memory":sample.memory})),
             "long_context_skip_reason": self.long_context_skip_reason,
-            "recommendation": if identity_matches == Some(true) && complete { self.recommendation.as_deref() } else { None }})
+            "recommendation": if identity_matches == Some(true) && complete && self.scenario == tasks::SUITE { self.recommendation.as_deref() } else { None }})
     }
 
     pub(crate) fn aggregate(&mut self) {
@@ -1088,6 +1088,35 @@ mod profile_tests {
         result.on.as_mut().unwrap().observed_context_tokens = Some(4096);
         result.on.as_mut().unwrap().passed = false;
         assert_eq!(result.recommend(), None);
+    }
+
+    #[test]
+    fn scenario_recommendation_survives_other_wrong_tasks_but_requires_actual_use_and_consistent_wins() {
+        let sample = |calls, ms, tokens| CodeModeSample {
+            passed:true,elapsed_ms:ms,observed_context_tokens:Some(16384),
+            usage:Some(AgentUsage{input_tokens:Some(tokens),output_tokens:Some(10),code_mode_calls:calls,nested_calls:calls,..Default::default()}),
+            error:None,checks_passed:4,checks_total:4,memory:None,answer_preview:None,answer_format:None,failure_kind:None,
+        };
+        let make_trial = |repeat| AgentTrial {scenario:"file_filter".into(),repeat,seed:tasks::seed(repeat,0),
+            off:Some(sample(0,100,100)),on:Some(sample(1,50,50))};
+        let mut report = CodeModeBenchmark {measured_at_unix:1,scenario:tasks::SUITE.into(),context_tokens:16384,
+            off:None,on:None,stopped_reason:None,recommendation:None,expected_pairs:10,
+            trials:vec![make_trial(1),make_trial(2)],model_digest:None,ollama_version:None,
+            scenario_recommendations:BTreeMap::new(),long_context:None,long_context_skip_reason:None};
+        report.aggregate();
+        assert!(report.recommend().is_none());
+        assert_eq!(report.recommend_scenarios().get("file_filter").map(String::as_str),Some("on"));
+        report.trials[1].on.as_mut().unwrap().usage.as_mut().unwrap().nested_calls=0;
+        assert!(report.recommend_scenarios().is_empty());
+        report.trials[1]=make_trial(2);
+        report.trials[1].on.as_mut().unwrap().elapsed_ms=200;
+        assert!(report.recommend_scenarios().is_empty());
+        report.trials[1]=make_trial(2);
+        report.trials[1].on.as_mut().unwrap().usage.as_mut().unwrap().tool_errors=1;
+        assert!(report.recommend_scenarios().is_empty());
+        report.trials[1]=make_trial(2);
+        report.trials[1].on.as_mut().unwrap().passed=false;
+        assert!(report.recommend_scenarios().is_empty());
     }
 
     #[test]

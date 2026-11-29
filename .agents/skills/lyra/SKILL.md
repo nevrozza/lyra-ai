@@ -92,3 +92,5 @@ Read the structured context/work_progress diagnostics and actual saved tool outc
 ### Benchmark several models
 
 Use `start_benchmark_batch` for an explicitly authorized ordered full benchmark list, `start_code_mode_benchmark` for an agent-only comparison, and `inspect` for saved results and queue state. Do not start expensive benchmarks simply because a task needs a model. See the [benchmark policy](references/models-and-context.md#benchmark-evidence-and-code-mode).
+
+Agent benchmark V3 compares five fixed-seed short scenarios at a standard window capped at 16K, plus a separate 32K long-input retrieval run when Auto permits. Do not compare older V2 timings directly. Inspect per-scenario recommendations and failure diagnostics; no actual Code Mode calls means no Code Mode efficiency evidence.

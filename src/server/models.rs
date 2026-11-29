@@ -87,7 +87,9 @@ async fn check_pi(app: &Arc<App>, model: &str) -> Result<bool, String> {
         mcp::release_idle_profiles(model, tokens, false).await?;
         tokens
     } else {
-        mcp::select_idle_auto(app, model, 1, 1).await?.tokens
+        let choice=mcp::select_idle_auto(app, model, 1, 1).await?;
+        Some(benchmark::tasks::short_context(choice.tokens.ok_or_else(||format!("Pi check: Auto context unavailable: {}", choice.reason))?)
+            .ok_or("Pi check requires at least a 2048-token window")?)
     };
     pi::check(model, tokens).await
 }
@@ -126,6 +128,8 @@ async fn unload_benchmark_runner(model: &str) -> Result<(), String> {
 }
 
 async fn run_code_mode_benchmark(app: &Arc<App>, model: &str) -> Result<(), String> {
+    // Release the selected unpinned runner before reading the available VRAM.
+    unload_benchmark_runner(model).await?;
     // The production Auto setting is a ceiling, not a useful short-task workload.
     // Do not mutate saved manual context/Code Mode settings.
     let choice = mcp::select_idle_auto(app, model, 1, 1).await?;
@@ -149,7 +153,7 @@ async fn run_code_mode_benchmark(app: &Arc<App>, model: &str) -> Result<(), Stri
     // Same explicit context, fresh Pi process and unloaded target before each arm.
     // Never unload pinned or unrelated models in the comparison cleanup.
     let long_supported=ceiling>=benchmark::tasks::LONG_CONTEXT;
-    let total_runs=report.expected_pairs*2+usize::from(long_supported);
+    let total_runs=report.expected_pairs*2+if long_supported {1} else {0};
     let mut completed=0usize;
     'suite: for repeat in 1..=benchmark::tasks::REPEATS {
         for (index,scenario) in benchmark::tasks::SCENARIOS.into_iter().enumerate(){

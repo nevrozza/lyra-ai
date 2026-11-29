@@ -135,6 +135,7 @@ function renderCodeMode(report) {
     ['Вход, токены', s => count(s?.usage?.input_tokens), s => s?.usage?.input_tokens],
     ['Выход, токены', s => count(s?.usage?.output_tokens), s => s?.usage?.output_tokens],
     ['Факт. контекст', s => count(s?.observed_context_tokens)],
+    ...(report.scenario==='agent_suite_v3' ? [['Пиковый вход', s => count(s?.usage?.peak_input_tokens)]] : []),
     ['Генерации LLM', s => count(s?.usage?.generations), s => s?.usage?.generations],
     ['Прямые вызовы', s => count(s?.usage?.direct_calls)],
     ['Вложенные вызовы', s => count(s?.usage?.nested_calls)],
@@ -167,7 +168,10 @@ function renderCodeMode(report) {
   recommendation.textContent = report.stopped_reason ??
     (comparable && report.recommendation ? 'Рекомендация: ' + report.recommendation.toUpperCase() +
       ' · меньше токенов и времени. Синтетические тесты, не гарантия.' :
-      'Нет однозначной рекомендации. Проверь на реальных задачах.');
+      (report.scenario !== 'agent_suite_v3' ? 'Старый набор тестов. Повтори замер V3 для сравнения.' :
+        report.on?.usage?.code_mode_calls === 0 ? 'Code Mode включён, но не использован. Сравнение его эффективности невозможно.' :
+        Object.keys(report.scenario_recommendations??{}).length ? 'Общего победителя нет. Рекомендации по сценариям — в таблице задач.' :
+        'Нет однозначной рекомендации. Проверь на реальных задачах.'));
 }
 
 const scenarioTitles={file_filter:'Файлы',implement:'Реализация',bug_fix:'Исправление бага',refactor:'Рефакторинг',mcp_filter:'MCP'};
@@ -186,6 +190,9 @@ function renderLongContext(report) {
     'RAM Δ '+mem(sample.memory?.ram_peak_delta_bytes),
     failureLabels[sample.failure_kind]??sample.error
   ].filter(Boolean).join(' · ') : report.long_context_skip_reason ?? 'Нет результата';
+  const answer=get('benchmark-long-context-answer');
+  answer.hidden=sample?.answer_preview==null;
+  answer.textContent=sample?.answer_preview || (sample?.answer_preview===''?'(пусто)':'');
 }
 function renderTrials(report){
   const panel=get('benchmark-agent-trials');
