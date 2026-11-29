@@ -98,6 +98,8 @@ async fn handle(
                     | "set_description"
                     | "set_model_code_mode"
                     | "start_code_mode_benchmark"
+                    | "get_benchmark_analysis"
+                    | "save_benchmark_analysis"
                     | "start_benchmark_batch"
                     | "stop_benchmark_batch"
                     | "manage_model"
@@ -373,9 +375,19 @@ fn tools() -> Value {
             "inputSchema":{"type":"object","properties":{},"additionalProperties":false}
         }),
         json!({
+            "name": "get_benchmark_analysis",
+            "description":"Read the user-maintained global benchmark analysis, including its revision and stale flag. Advisory only; verify against measured results.",
+            "inputSchema":{"type":"object","properties":{},"additionalProperties":false}
+        }),
+        json!({
+            "name":"save_benchmark_analysis",
+            "description":"Save a user-authorized global benchmark analysis for the exact current result revision. Does not modify model descriptions or settings.",
+            "inputSchema":{"type":"object","properties":{"markdown":{"type":"string"},"revision":{"type":"string"}},"required":["markdown","revision"],"additionalProperties":false}
+        }),
+        json!({
             "name": "start_code_mode_benchmark",
-            "description": "Start the exclusive versioned agent suite (five fixed-seed scenarios, two repeats per mode) at the saved manual context or the actual Auto Solo window, fixed across every OFF/ON arm, plus a separate native Ollama long-input profile at 25/50/75/90 percent of that working window (measured, bounded calibration). Outcomes are checked programmatically; only temporary fixtures and the built-in read-only MCP server are used. No project files or configured MCP servers are touched. Returns accepted, not completed; inspect the model for stored code_mode_benchmark after the operation finishes. Does not change the setting. May require idle GPU and no pinned models.",
-            "inputSchema":{"type":"object","properties":{"model":{"type":"string"}},"required":["model"],"additionalProperties":false}
+            "description": "Run the exclusive V4 agent suite: five paired scenarios, independent read-only review, and native long-context profile. Optional scenarios reruns only those scenarios against a compatible stored V4 report; other results are retained. No project files are touched. Returns accepted, not completed.",
+            "inputSchema":{"type":"object","properties":{"model":{"type":"string"},"scenarios":{"type":"array","items":{"type":"string","enum":["files","implement","fix","refactor","mcp","review","long_context"]},"minItems":1,"uniqueItems":true}},"required":["model"],"additionalProperties":false}
         }),
         json!({
             "name": "set_model_code_mode",
@@ -580,6 +592,7 @@ struct Inspect {
 #[serde(deny_unknown_fields)]
 struct StartCodeModeBenchmark {
     model: String,
+    scenarios:Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -701,10 +714,19 @@ async fn call(
                 Ok(json!({"status":"stop_requested"}).to_string())
             } else { Err("No active cancellable benchmark batch".into()) }
         }
+        "get_benchmark_analysis" => {
+            let _:NoArguments=arguments(args)?;
+            tokio::task::spawn_blocking(move||app.benchmarks.benchmark_analysis()).await.map_err(|e|e.to_string())?.map(|v|v.to_string()).map_err(|e|e.to_string())
+        }
+        "save_benchmark_analysis" => {
+            let request:super::models::AnalysisRequest=arguments(args)?;
+            let saved=tokio::task::spawn_blocking(move||app.benchmarks.save_benchmark_analysis(request.markdown,request.revision)).await.map_err(|e|e.to_string())?.map_err(|e|e.to_string())?;
+            if saved {Ok(json!({"saved":true}).to_string())}else{Err("Benchmark results changed; refresh analysis revision".into())}
+        }
         "start_code_mode_benchmark" => {
             let request: StartCodeModeBenchmark = arguments(args)?;
             let model = installed_model(&request.model).await?;
-            match super::models::start_code_mode_comparison(app, model.clone(), None).await {
+            match super::models::start_code_mode_comparison(app, model.clone(), None,request.scenarios).await {
                 StatusCode::ACCEPTED => Ok(json!({"model":model,"status":"accepted","result":"inspect benchmark_and_settings.code_mode_benchmark after completion"}).to_string()),
                 StatusCode::CONFLICT => Err("Benchmark requires idle Lyra and no pinned or unrelated loaded models".into()),
                 _ => Err("Could not start Code Mode benchmark".into()),
