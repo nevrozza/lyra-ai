@@ -7,12 +7,12 @@ const context = vm.createContext({});
 const source = readFileSync(new URL('../js/benchmark-results.js', import.meta.url), 'utf8');
 vm.runInContext(source.replace(/^import .*;\s*$/gm, '').replace(/export function /g, 'function ').replace(/export const /g, 'const '), context);
 
-test('comparison disclosure is presentation-only and the full benchmark has one fixed endpoint', () => {
+test('comparison disclosure is presentation-only and the full benchmark sends selected models', () => {
   const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
   const models = readFileSync(new URL('../js/models.js', import.meta.url), 'utf8');
   assert.match(html, /<details id="benchmark-code-mode" class="code-mode-comparison">/);
   assert.doesNotMatch(html, /id="benchmark-code-mode-run"/);
-  assert.match(models, /changeModel\('benchmark-profile', '\/model\/benchmark\/profile'\)/);
+  assert.match(models, /changeModel\('benchmark-profile', '\/model\/benchmark\/batch', \{ models: batchPicker.selected\(\) \}\)/);
   assert.doesNotMatch(models, /include_code_mode|benchmarkProfilePath/);
   assert.doesNotMatch(models, /codeModeComparison\.addEventListener/);
 });
@@ -59,4 +59,15 @@ test('suite shows individual trials and does not highlight stopped results', () 
   assert.equal(nodes.get('benchmark-code-mode-highlights').hidden, true);
   context.renderCodeMode({ context_tokens: 4096, off, on });
   assert.equal(nodes.get('benchmark-agent-trials').hidden, true);
+});
+
+test('batch selection follows current by default, otherwise preserves catalog order and empty choice', () => {
+  const source = readFileSync(new URL('../js/models.js', import.meta.url), 'utf8');
+  const picker = source.match(/export function selectedBenchmarkModels\([^]*?\n\}/)[0].replace('export ', '');
+  vm.runInContext(picker, context);
+  const names = ['a', 'b', 'c'];
+  assert.deepEqual(Array.from(context.selectedBenchmarkModels(names, 'b', null)), ['b']);
+  assert.deepEqual(Array.from(context.selectedBenchmarkModels(names, 'b', new Set(['c', 'a']))), ['a','c']);
+  assert.deepEqual(Array.from(context.selectedBenchmarkModels(names, 'b', new Set())), []);
+  assert.deepEqual(Array.from(context.selectedBenchmarkModels(names, 'b', new Set(['missing','c']))), ['c']);
 });

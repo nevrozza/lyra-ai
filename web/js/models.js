@@ -2,7 +2,7 @@ import { benchmarkStages, renderBenchmark } from './benchmark-results.js';
 import { createContextSettings } from './context-settings.js';
 import { modelResponseError, postModel, sameModelName } from './model-api.js';
 import { createModelList } from './model-list.js';
-import { duration, get, memoryAmount, whole } from './ui.js';
+import { duration, element, get, memoryAmount, whole } from './ui.js';
 
 const farFuture = 100 * 365 * 24 * 60 * 60 * 1000;
 
@@ -13,6 +13,7 @@ export function createModels(session, { refreshControls, requestMetrics }) {
   const benchmarkStop = get('benchmark-stop');
   const profileRun = get('benchmark-profile-run');
   const codeModeComparison = get('benchmark-code-mode');
+  const batchPicker = createBenchmarkPicker(session, () => displayedModel(), refreshControls);
   const description = get('model-description');
   const descriptionForm = get('model-description-form');
   const editDescription = get('edit-description');
@@ -52,16 +53,19 @@ export function createModels(session, { refreshControls, requestMetrics }) {
     pinModel.disabled = blocked || !installed || session.metrics?.models == null;
     unloadModel.disabled = blocked || !installed || !loadedModel(session.metrics?.models, observedModel);
     const benchmarkBlocked = blocked || !installed || session.metrics?.models == null;
-    profileRun.disabled = benchmarkBlocked || Boolean(session.metrics?.models?.some(entry =>
-      (!entry.context_profile && !sameModelName(entry.name, observedModel)) ||
+    const batch = session.run?.benchmark_batch;
+    const selected = batchPicker.render(blocked);
+    profileRun.disabled = benchmarkBlocked || !selected.length || Boolean(session.metrics?.models?.some(entry =>
+      (!entry.context_profile && !selected.some(name => sameModelName(entry.name, name))) ||
       Date.parse(entry.expires_at) - Date.now() > farFuture));
-    const profiling = session.run?.benchmark_profile_running && session.run.operation_model === observedModel;
+    const profiling = session.run?.benchmark_profile_running;
     benchmarkStop.hidden = !profiling;
     benchmarkStop.disabled = session.closed || !session.online || !profiling || stopSubmitting ||
-      session.run?.benchmark_stop_requested || session.run?.benchmark_stage === 'saving';
+      session.run?.benchmark_stop_requested || (!batch?.active && session.run?.benchmark_stage === 'saving');
+    renderBenchmarkBatch(batch, session.run);
     benchmarkStop.textContent = session.run?.benchmark_stop_requested || stopSubmitting ? 'Останавливаем…' : 'Остановить';
     const piCheck = benchmarkRecord?.pi_check;
-    const checkingPi = profiling && session.run?.benchmark_stage === 'checking_pi';
+    const checkingPi = profiling && session.run.operation_model === observedModel && session.run?.benchmark_stage === 'checking_pi';
     const piError = benchmarkRecord?.pi_check_error;
     piCheckStatus.hidden = !benchmarkRecord && !checkingPi;
     piCheckStatus.textContent = checkingPi ? 'Проверяем поддержку Pi…' :
@@ -104,20 +108,21 @@ export function createModels(session, { refreshControls, requestMetrics }) {
   unloadModel.addEventListener('click', () => changeModel('unload', '/model/unload'));
   profileRun.addEventListener('click', () => {
     if (profileRun.disabled) return;
-    // The disclosure is visual only; the backend always includes the comparison.
-    changeModel('benchmark-profile', '/model/benchmark/profile');
+    // Selection only changes the list of models; Code Mode disclosure is visual.
+    changeModel('benchmark-profile', '/model/benchmark/batch', { models: batchPicker.selected() });
   });
   benchmarkStop.addEventListener('click', async () => {
     if (benchmarkStop.disabled) return;
-    const model = displayedModel();
+    const model = session.run?.operation_model;
+    const batch = session.run?.benchmark_batch?.active;
     stopSubmitting = true;
     modelRequestError = '';
     refreshControls();
     try {
-      const response = await postModel('/model/benchmark/stop', session.run?.model, undefined, model);
+      const response = await postModel(batch ? '/model/benchmark/batch/stop' : '/model/benchmark/stop', session.run?.model, undefined, batch ? undefined : model);
       if (!response.ok) throw new Error(modelResponseError(response));
     } catch (error) {
-      if (displayedModel() === model && session.run?.benchmark_profile_running) modelRequestError = error.message;
+      if (session.run?.benchmark_profile_running) modelRequestError = error.message;
     } finally {
       stopSubmitting = false;
       renderModel(session.metrics?.models);
@@ -252,6 +257,7 @@ export function createModels(session, { refreshControls, requestMetrics }) {
       isOperationModel ? session.run?.model_action : undefined;
     const benchmarking = action === 'benchmark-profile' ||
       (isOperationModel && session.run?.benchmark_running);
+    const waiting = session.run?.benchmark_batch?.active && session.run.benchmark_batch.entries.some(entry => entry.model === name && entry.state === 'pending');
     const delegated = name != null &&
       Object.values(session.run?.delegations ?? {}).some(task => task.model === name);
     const aiAction = delegated && !session.closed ? 'request' : session.run?.ai_model_actions?.[name];
@@ -266,6 +272,8 @@ export function createModels(session, { refreshControls, requestMetrics }) {
     } else if (benchmarking) {
       mode = 'running';
       label = 'Бенчмарк';
+    } else if (waiting) {
+      label = 'В очереди';
     } else if (delegated) {
       mode = 'running';
       label = 'Обработка запроса';
@@ -309,10 +317,11 @@ export function createModels(session, { refreshControls, requestMetrics }) {
     const { loaded, action, benchmarking, pinned } = modelStatus(model, models);
     const checkingPi = model === session.run?.operation_model && session.run?.benchmark_stage === 'checking_pi';
     const checkingCodeMode = model === session.run?.operation_model && ['code_mode_off', 'code_mode_on'].includes(session.run?.benchmark_stage);
-    profileRun.textContent = benchmarking ?
+    const activeBatch = session.run?.benchmark_batch?.active;
+    profileRun.textContent = activeBatch ? (session.run.benchmark_stop_requested ? 'Остановка очереди…' : 'Бенчмарк ' + (session.run.benchmark_batch.current + 1) + '/' + session.run.benchmark_batch.entries.length) : benchmarking ?
       (session.run?.benchmark_stop_requested ? 'Остановка бенчмарка…' : checkingPi ?
         'Проверка Pi…' : checkingCodeMode ? benchmarkStages[session.run.benchmark_stage] + (session.run.benchmark_trial ? ' · ' + session.run.benchmark_trial[0] + '/' + session.run.benchmark_trial[1] : '…') : 'Бенчмарк выполняется…') : 'Полный бенчмарк';
-    profileRun.title = 'Последовательные холодные замеры. Lyra выгрузит свои незакреплённые профили.';
+    profileRun.title = 'Последовательные холодные замеры. Незакреплённые выбранные модели и профили Lyra будут выгружены.';
     get('ollama').textContent = models === null ? 'Ollama недоступна' : 'Ollama';
     pinModel.checked = action === 'pin' || (action !== 'unpin' && pinned);
     const modelError = modelRequestError || (model === session.run?.operation_model ? session.run?.model_error : '');
@@ -342,6 +351,84 @@ export function createModels(session, { refreshControls, requestMetrics }) {
     beginMemorySample: settings.beginSample,
     acceptMemorySample: settings.acceptSample,
   };
+}
+
+// Keep selected models separate from the inspected model. Until the user
+// customizes the picker, it follows the inspected model as before.
+export function selectedBenchmarkModels(installed, current, custom) {
+  return installed.filter(name => custom == null ? name === current : custom.has(name));
+}
+
+function createBenchmarkPicker(session, current, refresh) {
+  const choices = get('benchmark-model-choices');
+  const all = get('benchmark-select-all');
+  const only = get('benchmark-select-current');
+  let custom = null;
+  let rows = new Map();
+  const installed = () => session.metrics?.installed_models ?? [];
+  const selected = () => selectedBenchmarkModels(installed(), current(), custom);
+  all.addEventListener('click', () => { custom = new Set(installed()); refresh(); });
+  only.addEventListener('click', () => { custom = null; refresh(); });
+  function render(blocked) {
+    const names = installed();
+    if (session.metrics?.installed_models && custom != null) custom = new Set([...custom].filter(name => names.includes(name)));
+    if (names.length !== rows.size || names.some((name, i) => name !== [...rows.keys()][i])) {
+      rows = new Map(names.map(name => {
+        const label = element('label', '');
+        const input = element('input', '');
+        input.type = 'checkbox';
+        input.addEventListener('change', () => {
+          const next = new Set(selected());
+          if (input.checked) next.add(name); else next.delete(name);
+          custom = next;
+          refresh();
+        });
+        label.append(input, element('span', name));
+        return [name, { label, input }];
+      }));
+      choices.replaceChildren(...[...rows.values()].map(row => row.label));
+    }
+    const namesSelected = selected();
+    for (const [name, { input }] of rows) {
+      input.checked = namesSelected.includes(name);
+      input.disabled = blocked;
+    }
+    all.disabled = blocked || !names.length || namesSelected.length === names.length;
+    only.disabled = blocked || !current() || custom == null;
+    get('benchmark-selection-count').textContent = namesSelected.length + '/' + names.length;
+    return namesSelected;
+  }
+  return { render, selected };
+}
+
+const batchLabels = { pending: 'В очереди', running: 'Выполняется', finished: 'Завершён', failed: 'Ошибка', stopped: 'Остановлен', skipped: 'Пропущен' };
+function renderBenchmarkBatch(batch, run) {
+  const panel = get('benchmark-batch');
+  panel.hidden = !batch;
+  if (!batch) return;
+  const entries = batch.entries ?? [];
+  const finished = entries.filter(entry => !['pending', 'running'].includes(entry.state)).length;
+  const completed = entries.filter(entry => entry.state === 'finished').length;
+  const progress = get('benchmark-batch-progress');
+  progress.textContent = batch.active
+    ? (run.benchmark_stop_requested ? 'Останавливаем очередь · ' : 'Модель ') + (batch.current + 1) + '/' + entries.length +
+      ' · ' + (benchmarkStages[run.benchmark_stage] ?? 'Подготовка') + (run.benchmark_trial ? ' · ' + run.benchmark_trial[0] + '/' + run.benchmark_trial[1] : '')
+    : 'Очередь завершена · ' + completed + '/' + entries.length + ' замеров';
+  const meter = get('benchmark-batch-meter');
+  meter.max = Math.max(1, entries.length);
+  meter.value = finished;
+  get('benchmark-batch-entries').replaceChildren(...entries.map(entry => {
+    const row = element('li', '');
+    row.dataset.state = entry.state;
+    const name = element('span', entry.model);
+    const status = element('span', batchLabels[entry.state] ?? entry.state);
+    row.append(name, status);
+    if (entry.error) {
+      const error = element('small', entry.error);
+      row.append(error);
+    }
+    return row;
+  }));
 }
 
 function createRoleSettings(session) {

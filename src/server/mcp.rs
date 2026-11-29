@@ -98,6 +98,8 @@ async fn handle(
                     | "set_description"
                     | "set_model_code_mode"
                     | "start_code_mode_benchmark"
+                    | "start_benchmark_batch"
+                    | "stop_benchmark_batch"
                     | "manage_model"
                     | "run_pi"
                     | "list_projects"
@@ -358,6 +360,16 @@ fn tools() -> Value {
                 "system": {"type": "boolean"}
             }, "additionalProperties": false},
             "annotations": {"readOnlyHint": true}
+        }),
+        json!({
+            "name": "start_benchmark_batch",
+            "description": "Run the full hardware, Pi and agent benchmark sequentially for the selected installed models, in the supplied order. One exclusive GPU reservation; saves each model independently. Returns accepted, not completed. Inspect benchmark_batch for progress. Unpin all models and unload unrelated raw runners first.",
+            "inputSchema":{"type":"object","properties":{"models":{"type":"array","items":{"type":"string"},"minItems":1,"uniqueItems":true}},"required":["models"],"additionalProperties":false}
+        }),
+        json!({
+            "name": "stop_benchmark_batch",
+            "description": "Request cancellation of the active full benchmark batch after its current safe measurement or save boundary. Pending models will not start; existing results are retained.",
+            "inputSchema":{"type":"object","properties":{},"additionalProperties":false}
         }),
         json!({
             "name": "start_code_mode_benchmark",
@@ -671,6 +683,22 @@ async fn call(
         "inspect" => {
             let request: Inspect = arguments(args)?;
             inspect(app, request).await
+        }
+        "start_benchmark_batch" => {
+            let request: super::models::BatchProfileRequest = arguments(args)?;
+            let models = request.models;
+            match super::models::start_benchmark_batch(app, models.clone(), None).await {
+                StatusCode::ACCEPTED => Ok(json!({"models":models,"status":"accepted","result":"inspect benchmark_batch for progress"}).to_string()),
+                StatusCode::BAD_REQUEST => Err("Select at least one distinct valid model".into()),
+                StatusCode::NOT_FOUND => Err("A selected model is not installed".into()),
+                StatusCode::CONFLICT => Err("Benchmark requires idle Lyra, no pinned models and no unrelated raw runners".into()),
+                _ => Err("Could not start benchmark batch".into()),
+            }
+        }
+        "stop_benchmark_batch" => {
+            if app.task.send_if_modified(crate::run::Snapshot::request_benchmark_batch_stop) {
+                Ok(json!({"status":"stop_requested"}).to_string())
+            } else { Err("No active cancellable benchmark batch".into()) }
         }
         "start_code_mode_benchmark" => {
             let request: StartCodeModeBenchmark = arguments(args)?;
@@ -1328,6 +1356,9 @@ async fn inspect(app: Arc<App>, request: Inspect) -> Result<String, String> {
     }
     let metrics = app.metrics.lock().await.sample().await;
     let mut output = format!("busy={}", app.task.borrow().busy());
+    if let Some(batch) = app.task.borrow().benchmark_batch() {
+        write!(output, "\nbenchmark_batch={}", json!(batch)).expect("writing to String");
+    }
     if request.model.is_none() {
         let store = app.clone();
         let skills = tokio::task::spawn_blocking(move || store.skills.list()).await

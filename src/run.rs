@@ -39,6 +39,7 @@ pub struct Snapshot {
     benchmark_stop_requested: bool,
     benchmark_stage: Option<benchmark::Stage>,
     benchmark_trial: Option<(usize,usize,String)>,
+    benchmark_batch: Option<BenchmarkBatch>,
     benchmark_revision: u64,
     metrics_revision: u64,
     sessions_revision: u64,
@@ -46,6 +47,26 @@ pub struct Snapshot {
     projects_revision: u64,
     skills_revision: u64,
     mcp_servers_revision: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum BenchmarkBatchState {
+    Pending, Running, Finished, Failed, Stopped, Skipped,
+}
+
+#[derive(Debug, Serialize)]
+struct BenchmarkBatchEntry {
+    model: String,
+    state: BenchmarkBatchState,
+    error: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct BenchmarkBatch {
+    active: bool,
+    current: usize,
+    entries: Vec<BenchmarkBatchEntry>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -144,6 +165,7 @@ impl Snapshot {
             benchmark_stop_requested: false,
             benchmark_stage: None,
             benchmark_trial: None,
+            benchmark_batch: None,
             benchmark_revision: 0,
             metrics_revision: 0,
             sessions_revision: 0,
@@ -488,6 +510,7 @@ impl Snapshot {
         self.benchmark_stop_requested = false;
         self.benchmark_stage = Some(benchmark::Stage::Preparing);
         self.benchmark_trial=None;
+        self.benchmark_batch = None;
         self.operation_model = Some(model);
         self.model_error = None;
         true
@@ -497,6 +520,60 @@ impl Snapshot {
         if !self.begin_benchmark(model) { return false; }
         self.benchmark_profile_running = true;
         true
+    }
+
+    pub(crate) fn benchmark_batch(&self) -> Option<&BenchmarkBatch> {
+        self.benchmark_batch.as_ref()
+    }
+
+    pub(crate) fn begin_benchmark_batch(&mut self, models: Vec<String>) -> bool {
+        let Some(first) = models.first().cloned() else { return false; };
+        if models.iter().collect::<BTreeSet<_>>().len() != models.len() ||
+            !self.begin_benchmark_profile(first) { return false; }
+        let entries = models.into_iter().enumerate().map(|(index, model)| BenchmarkBatchEntry {
+            model, state: if index == 0 { BenchmarkBatchState::Running } else { BenchmarkBatchState::Pending },
+            error: None,
+        }).collect();
+        self.benchmark_batch = Some(BenchmarkBatch { active: true, current: 0, entries });
+        true
+    }
+
+    pub(crate) fn request_benchmark_batch_stop(&mut self) -> bool {
+        if self.closed || !self.benchmark_profile_running || self.benchmark_stop_requested ||
+            !self.benchmark_batch.as_ref().is_some_and(|batch| batch.active) {
+            return false;
+        }
+        // Saving is safe: finish saving the current model, but never start the next.
+        self.benchmark_stop_requested = true;
+        true
+    }
+
+    // Keep the exclusive benchmark reservation throughout the entire batch.
+    // A normal model failure can advance; an unsafe cleanup failure cannot.
+    pub(crate) fn advance_benchmark_batch(&mut self, result: Result<(), String>, cleanup_safe: bool) -> bool {
+        let stopped = self.benchmark_stop_requested();
+        let Some(batch) = self.benchmark_batch.as_mut().filter(|b| b.active) else { return false; };
+        let current = &mut batch.entries[batch.current];
+        current.state = if stopped { BenchmarkBatchState::Stopped }
+            else if result.is_ok() { BenchmarkBatchState::Finished } else { BenchmarkBatchState::Failed };
+        current.error = result.err();
+        if current.state == BenchmarkBatchState::Finished { self.ai_model_actions.remove(&current.model); }
+        let next = batch.current + 1;
+        if !stopped && cleanup_safe && next < batch.entries.len() {
+            batch.current = next;
+            batch.entries[next].state = BenchmarkBatchState::Running;
+            self.operation_model = Some(batch.entries[next].model.clone());
+            self.model_error = None;
+            self.benchmark_stage = Some(benchmark::Stage::Preparing);
+            self.benchmark_trial = None;
+            self.metrics_revision += 1;
+            self.model_record_changed();
+            return true;
+        }
+        for entry in &mut batch.entries[next..] { entry.state = BenchmarkBatchState::Skipped; }
+        batch.active = false;
+        self.finish_benchmark(Ok(()));
+        false
     }
 
     pub fn request_benchmark_stop(&mut self, model: &str) -> bool {
@@ -701,6 +778,41 @@ mod benchmark_stop_tests {
         assert!(!snapshot.benchmark_stop_requested());
         assert!(!snapshot.busy());
     }
+    #[test]
+    fn batch_stays_exclusive_advances_after_failure_and_can_cancel_during_save() {
+        let mut snapshot = Snapshot::new(Some("selected".into()));
+        assert!(snapshot.begin_benchmark_batch(vec!["one".into(), "two".into(), "three".into()]));
+        assert_eq!(snapshot.model(), Some("selected"));
+        assert!(snapshot.busy());
+        assert!(!snapshot.begin_benchmark_profile("other".into()));
+        assert!(snapshot.advance_benchmark_batch(Err("model failed".into()), true));
+        assert!(snapshot.busy());
+        assert_eq!(snapshot.operation_model.as_deref(), Some("two"));
+        assert_eq!(snapshot.benchmark_batch.as_ref().unwrap().entries[0].state, BenchmarkBatchState::Failed);
+        snapshot.set_benchmark_stage(benchmark::Stage::Saving);
+        assert!(snapshot.request_benchmark_batch_stop());
+        assert!(!snapshot.advance_benchmark_batch(Ok(()), true));
+        assert!(!snapshot.busy());
+        let batch = snapshot.benchmark_batch().unwrap();
+        assert!(!batch.active);
+        assert_eq!(batch.entries[1].state, BenchmarkBatchState::Stopped);
+        assert_eq!(batch.entries[2].state, BenchmarkBatchState::Skipped);
+        assert!(!snapshot.request_benchmark_batch_stop());
+    }
+
+    #[test]
+    fn batch_rejects_duplicates_and_stops_after_unsafe_cleanup() {
+        let mut snapshot = Snapshot::new(None);
+        assert!(!snapshot.begin_benchmark_batch(vec![]));
+        assert!(!snapshot.begin_benchmark_batch(vec!["one".into(), "one".into()]));
+        assert!(snapshot.begin_benchmark_batch(vec!["one".into(), "two".into()]));
+        assert!(!snapshot.advance_benchmark_batch(Err("cleanup failed".into()), false));
+        assert_eq!(snapshot.benchmark_batch().unwrap().entries[1].state, BenchmarkBatchState::Skipped);
+        assert!(!snapshot.busy());
+        assert!(snapshot.begin_benchmark_profile("one".into()));
+        assert!(snapshot.benchmark_batch().is_none());
+    }
+
     #[test]
     fn full_benchmark_stays_busy_during_pi_and_can_stop() {
         let mut snapshot = Snapshot::new(Some("model".into()));
