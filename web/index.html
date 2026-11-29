@@ -330,6 +330,7 @@
             <p id="benchmark-model" class="benchmark-model-name"></p>
             <div class="model-actions benchmark-actions">
               <button id="benchmark-profile-run" class="unload" type="button" disabled>Полный бенчмарк</button>
+               <button id="benchmark-code-mode-run" class="unload" type="button" disabled>Code Mode A/B</button>
               <button id="benchmark-stop" class="unload" type="button" title="Завершить текущий замер и сохранить результаты" hidden disabled>Остановить</button>
             </div>
             <p id="benchmark-summary" class="secondary" role="status"></p>
@@ -360,6 +361,17 @@
               </details>
             </section>
             <p id="pi-check-status" class="benchmark-pi-status secondary" role="status"></p>
+             <section id="benchmark-code-mode" hidden aria-labelledby="benchmark-code-mode-title">
+               <h3 id="benchmark-code-mode-title">Code Mode · сравнение</h3>
+               <p id="benchmark-code-mode-note" class="secondary"></p>
+               <div class="benchmark-table-scroll" role="region" aria-label="Сравнение Code Mode" tabindex="0">
+                 <table aria-labelledby="benchmark-code-mode-title">
+                   <thead><tr><th scope="col">Метрика</th><th scope="col">OFF</th><th scope="col">ON</th></tr></thead>
+                   <tbody id="benchmark-code-mode-results"></tbody>
+                 </table>
+               </div>
+               <p id="benchmark-code-mode-recommendation" class="secondary" role="status"></p>
+             </section>
           </div>
         </section>
       </div>

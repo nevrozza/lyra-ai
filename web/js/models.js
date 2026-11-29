@@ -12,6 +12,7 @@ export function createModels(session, { refreshControls, requestMetrics }) {
   const unloadModel = get('unload-model');
   const benchmarkStop = get('benchmark-stop');
   const profileRun = get('benchmark-profile-run');
+  const codeModeRun = get('benchmark-code-mode-run');
   const description = get('model-description');
   const descriptionForm = get('model-description-form');
   const editDescription = get('edit-description');
@@ -54,6 +55,7 @@ export function createModels(session, { refreshControls, requestMetrics }) {
     profileRun.disabled = benchmarkBlocked || Boolean(session.metrics?.models?.some(entry =>
       (!entry.context_profile && !sameModelName(entry.name, observedModel)) ||
       Date.parse(entry.expires_at) - Date.now() > farFuture));
+    codeModeRun.disabled = profileRun.disabled;
     const profiling = session.run?.benchmark_profile_running && session.run.operation_model === observedModel;
     benchmarkStop.hidden = !profiling;
     benchmarkStop.disabled = session.closed || !session.online || !profiling || stopSubmitting ||
@@ -102,6 +104,7 @@ export function createModels(session, { refreshControls, requestMetrics }) {
 
   unloadModel.addEventListener('click', () => changeModel('unload', '/model/unload'));
   profileRun.addEventListener('click', () => changeModel('benchmark-profile', '/model/benchmark/profile'));
+  codeModeRun.addEventListener('click', () => changeModel('benchmark-profile', '/model/benchmark/code-mode'));
   benchmarkStop.addEventListener('click', async () => {
     if (benchmarkStop.disabled) return;
     const model = displayedModel();

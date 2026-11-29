@@ -11,7 +11,7 @@ use tokio::{
     process::{ChildStdin, Command},
 };
 
-use crate::{context, ollama, run::ContextNotice};
+use crate::{benchmark::{AgentUsage, CodeModeSample}, context, ollama, run::ContextNotice};
 
 use super::{
     commands, projects,
@@ -224,6 +224,8 @@ pub(super) struct Reply {
     pub(super) context_overflow: bool,
     pub(super) work_progress: Option<WorkProgress>,
     successful_file_tools: [bool; 3],
+    agent_usage: AgentUsage,
+    observed_context_tokens: Option<u64>,
 }
 
 pub(super) async fn check(model: &str, context_tokens: Option<u32>) -> Result<bool, String> {
@@ -271,6 +273,70 @@ pub(super) async fn check(model: &str, context_tokens: Option<u32>) -> Result<bo
     };
     Ok(result.trim_end_matches(['\r', '\n']).replace("\r\n", "\n")
         == format!("id={nonce}\nstatus=passed"))
+}
+
+// A synthetic read/filter task: no configured MCP servers, user project,
+// shell, or writes. Both modes receive exactly the same prompt and fixture.
+pub(super) async fn compare_code_mode(model: &str, tokens: u32, enabled: bool, fixture_id: u64) -> CodeModeSample {
+    let started = Instant::now();
+    let result = tokio::time::timeout(Duration::from_secs(180), async {
+        let directory = TemporaryDirectory::new("codemode-check", nonce()).map_err(|e| e.to_string())?;
+        let workspace = directory.0.join("workspace");
+        tokio::fs::create_dir(&workspace).await.map_err(|e| e.to_string())?;
+        let (prompt, expected, fixtures) = comparison_fixture(fixture_id);
+        for (path, contents) in fixtures {
+            tokio::fs::write(workspace.join(path), contents).await.map_err(|e| e.to_string())?;
+        }
+        let reply = run_inner(&workspace, model, &prompt, &directory.0.join("config"),
+            Some(tokens), None, Some(enabled)).await?;
+        let passed = reply.error.is_none() && !reply.truncated && reply.stop_reason.as_deref() == Some("stop")
+            && reply.text.trim() == expected && reply.agent_usage.direct_calls + reply.agent_usage.nested_calls >= 4;
+        let error = reply.error.or_else(|| (!passed).then(|| "Incorrect or incomplete fixture answer".into()));
+        Ok::<_, String>((passed, reply.agent_usage, reply.observed_context_tokens, error))
+    }).await;
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    match result {
+        Ok(Ok((passed, usage, observed_context_tokens, error))) => CodeModeSample {
+            passed, elapsed_ms, observed_context_tokens, usage: Some(usage), error,
+        },
+        other => CodeModeSample {
+            passed: false, elapsed_ms, observed_context_tokens: None, usage: None,
+            error: Some(match other { Ok(Err(e)) => e, _ => "Agent comparison timed out after 180 seconds".into() }),
+        },
+    }
+}
+
+fn comparison_fixture(id: u64) -> (String, String, Vec<(String, String)>) {
+    let mut files = Vec::new();
+    let mut answers = Vec::new();
+    for index in 1u32..=4 {
+        let path = format!("part-{index}.txt");
+        let code = format!("{:08x}", (id as u32).rotate_left(index * 5) ^ (index * 7919));
+        let mut data = String::new();
+        for line in 1..=36 {
+            if line == index * 7 {
+                data.push_str(&format!("TARGET={code}\n"));
+            } else {
+                data.push_str(&format!("record={index:02}-{line:03} status=normal checksum={:08x}\n",
+                    (line * 31337) ^ (index * 137)));
+            }
+        }
+        files.push((path, data));
+        answers.push(code);
+    }
+    ("Read part-1.txt, part-2.txt, part-3.txt and part-4.txt. In each file find the value of the single TARGET= line. Return only the four values in file order, joined with commas and no spaces or markdown. Use the available tools; do not guess.".into(),
+        answers.join(","), files)
+}
+
+#[test]
+fn comparison_fixture_has_one_target_per_file_in_order() {
+    let (_, expected, files) = comparison_fixture(1234);
+    let actual = files.iter().map(|(_, data)| {
+        let targets: Vec<_> = data.lines().filter_map(|line| line.strip_prefix("TARGET=")).collect();
+        assert_eq!(targets.len(), 1);
+        targets[0]
+    }).collect::<Vec<_>>().join(",");
+    assert_eq!(expected, actual);
 }
 
 fn nonce() -> u128 {
@@ -331,6 +397,13 @@ pub(super) async fn run(
     context_tokens: Option<u32>,
     task: Option<Task<'_>>,
 ) -> Result<Reply, String> {
+    run_inner(workspace, model, prompt, config, context_tokens, task, None).await
+}
+
+async fn run_inner(
+    workspace: &Path, model: &str, prompt: &str, config: &Path,
+    context_tokens: Option<u32>, task: Option<Task<'_>>, benchmark_code_mode: Option<bool>,
+) -> Result<Reply, String> {
     let project = task.as_ref().and_then(|task| task.project);
     let command_owner = project.and_then(|project| project.session_id.map(|chat_id| commands::ChatOwner {
         project_id: project.project.id,
@@ -349,9 +422,9 @@ pub(super) async fn run(
     } else { None };
     let mcp_enabled = mcp_snapshot.is_some();
     // Only saved, local, non-review Work runs use the experimental script tool.
-    let code_mode = task.as_ref().is_some_and(|task| task.code_mode && !task.text_only
+    let code_mode = benchmark_code_mode.unwrap_or_else(|| task.as_ref().is_some_and(|task| task.code_mode && !task.text_only
         && !matches!(task.role, Some(Role::Review)) && task.project.is_some()
-        && task.trace.app().lan_host.is_none());
+        && task.trace.app().lan_host.is_none()));
     let project_run = (project.is_some() || mcp_enabled).then_some(())
         .map(|_| TemporaryDirectory::new("project", nonce()))
         .transpose()
@@ -374,6 +447,7 @@ pub(super) async fn run(
     };
     let config = runtime_config.as_deref().unwrap_or(config);
     if code_mode {
+        tokio::fs::create_dir_all(config).await.map_err(|e| e.to_string())?;
         configure_code_mode(config).await.map_err(|error| format!("Could not configure Pi Code Mode: {error}"))?;
     }
     if let Some(snapshot) = mcp_snapshot {
@@ -496,6 +570,7 @@ pub(super) async fn run(
         task.as_ref(),
         mcp_enabled,
         code_mode,
+        benchmark_code_mode.is_some(),
     )
     .map_err(|error| format!("Could not start Pi: {error}"))?;
     #[cfg(windows)]
@@ -546,6 +621,7 @@ pub(super) async fn run(
     let mut last_input_tokens = None;
     let mut last_output_tokens = None;
     let mut successful_file_tools = [false; 3];
+    let mut agent_usage = AgentUsage::default();
     let mut ready = commands.is_none();
     let mut legacy_rpc = false;
     let mut background = None::<BackgroundCommand>;
@@ -899,6 +975,12 @@ pub(super) async fn run(
                 tool_stream.execution_start(&event);
                 publish_tools(&tool_stream);
                 let name = event["toolName"].as_str().unwrap_or("tool");
+                if event["parentToolCallId"].as_str().is_some() {
+                    agent_usage.nested_calls += 1;
+                } else {
+                    agent_usage.direct_calls += 1;
+                }
+                if name == "codemode" { agent_usage.code_mode_calls += 1; }
                 // A previous report no longer describes the final state after more tools.
                 if work_mode {
                     work_progress.invalidate_confirmation();
@@ -910,6 +992,7 @@ pub(super) async fn run(
                 log(Kind::Tool, name, path, Some("running"));
             }
             Some("tool_execution_end") => {
+                if event["isError"] == true { agent_usage.tool_errors += 1; }
                 let timing = tool_stream.execution_end(&event);
                 publish_tools(&tool_stream);
                 let detail = timing.as_ref().map(|timing| serde_json::to_string(timing).unwrap_or_default()).unwrap_or_default();
@@ -957,6 +1040,7 @@ pub(super) async fn run(
                         .saturating_add(usage["cacheWrite"].as_u64().unwrap_or_default())
                 });
                 last_output_tokens = usage["output"].as_u64();
+                agent_usage.generation(last_input_tokens, last_output_tokens);
                 diagnostic.last_input_tokens = last_input_tokens;
                 diagnostic.last_output_tokens = last_output_tokens;
                 log(Kind::Pi, "Provider generation", &json!({"input_tokens": last_input_tokens,
@@ -1064,13 +1148,14 @@ pub(super) async fn run(
     tool_stream.clear();
     publish_tools(&tool_stream);
     diagnostic.elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    if task.is_some() {
+    if task.is_some() || benchmark_code_mode.is_some() {
         let backend = backend.clone();
         diagnostic.observed_ollama_context_tokens = tokio::task::spawn_blocking(move || {
             ollama::running_models()?.into_iter().find(|entry| ollama::same_model(&entry.name, &backend))?.context_length
         }).await.ok().flatten();
     }
     log(Kind::Pi, "Run diagnostics", &serde_json::to_string(&diagnostic).unwrap_or_default(), None);
+    let observed_context_tokens = diagnostic.observed_ollama_context_tokens;
     work_progress.diagnostics = Some(diagnostic);
     work_progress.finish(generation_stop_reason, handoff_complete);
     Ok(Reply {
@@ -1081,6 +1166,8 @@ pub(super) async fn run(
         truncated,
         error: last_error,
         successful_file_tools,
+        agent_usage,
+        observed_context_tokens,
     })
 }
 
@@ -1258,6 +1345,7 @@ fn spawn_pi(
     task: Option<&Task<'_>>,
     mcp_enabled: bool,
     code_mode: bool,
+    comparison: bool,
 ) -> io::Result<tokio::process::Child> {
     let session = task.and_then(|task| {
         task.project?
@@ -1312,7 +1400,9 @@ fn spawn_pi(
         if text_only {
             command.env("LYRA_PI_TEXT_ONLY", "1").arg("--no-tools");
         } else {
-            let tools = if reviewing {
+            let tools = if comparison {
+                "read"
+            } else if reviewing {
                 "read,grep,find,ls,run_command,load_skill,finish_task,inspect_review_resources,start_background_command,wait_background_command,read_review_diff"
             } else if extension.is_some() {
                 // Pi's --tools is an allowlist for extension tools as well as built-ins.

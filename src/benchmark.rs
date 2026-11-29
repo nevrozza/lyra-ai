@@ -22,6 +22,8 @@ const SEED: u32 = 42;
 pub enum Stage {
     Preparing,
     CheckingPi,
+    CodeModeOff,
+    CodeModeOn,
     LoadingAndPrefill,
     Prefill,
     Generating,
@@ -38,11 +40,83 @@ pub struct Record {
     pub context_tokens: Option<u32>,
     pub(crate) think: Option<ollama::Think>,
     pub code_mode: bool,
+    pub code_mode_benchmark: Option<CodeModeBenchmark>,
     pub latest: Option<Measurement>,
     pub memory_profile: Option<MemoryProfile>,
     last_cold_load: Option<ColdLoad>,
     average_run: Option<TimingAverage>,
     average_launch: Option<TimingAverage>,
+}
+
+// All counts are for the complete agent run, not just its final response.
+// Missing provider usage stays unknown rather than silently becoming zero.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub(crate) struct AgentUsage {
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub generations: u64,
+    pub direct_calls: u64,
+    pub nested_calls: u64,
+    pub code_mode_calls: u64,
+    pub tool_errors: u64,
+}
+
+impl AgentUsage {
+    pub(crate) fn generation(&mut self, input: Option<u64>, output: Option<u64>) {
+        let first = self.generations == 0;
+        let add = |previous: Option<u64>, next: Option<u64>| {
+            if first { next } else {
+                previous.zip(next).map(|(a, b)| a.saturating_add(b))
+            }
+        };
+        self.input_tokens = add(self.input_tokens, input);
+        self.output_tokens = add(self.output_tokens, output);
+        self.generations = self.generations.saturating_add(1);
+    }
+
+    pub(crate) fn total(&self) -> Option<u64> {
+        self.input_tokens.zip(self.output_tokens).map(|(a,b)| a.saturating_add(b))
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct CodeModeSample {
+    pub passed: bool,
+    pub elapsed_ms: u64,
+    pub observed_context_tokens: Option<u64>,
+    pub usage: Option<AgentUsage>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CodeModeBenchmark {
+    pub(crate) measured_at_unix: u64,
+    pub(crate) scenario: String,
+    pub(crate) context_tokens: u32,
+    pub(crate) off: Option<CodeModeSample>,
+    pub(crate) on: Option<CodeModeSample>,
+    pub(crate) stopped_reason: Option<String>,
+    pub(crate) recommendation: Option<String>,
+}
+
+impl CodeModeBenchmark {
+    pub(crate) fn recommend(&self) -> Option<String> {
+        let (off, on) = (self.off.as_ref()?, self.on.as_ref()?);
+        if self.stopped_reason.is_some() || !off.passed || !on.passed ||
+            off.observed_context_tokens != Some(u64::from(self.context_tokens)) ||
+            on.observed_context_tokens != off.observed_context_tokens {
+            return None;
+        }
+        let (a,b) = (off.usage.as_ref()?, on.usage.as_ref()?);
+        if b.code_mode_calls == 0 || b.nested_calls == 0 || a.code_mode_calls != 0 ||
+            b.tool_errors > a.tool_errors { return None; }
+        let (a,b) = (a.total()?, b.total()?);
+        // No automatic settings mutation or strong claims from a single pair.
+        // Recommend only if the same mode wins on both metrics.
+        if b < a && on.elapsed_ms < off.elapsed_ms { Some("on".into()) }
+        else if a < b && off.elapsed_ms < on.elapsed_ms { Some("off".into()) }
+        else { None }
+    }
 }
 
 #[derive(Clone, Copy, Default, Serialize, Deserialize)]
@@ -434,6 +508,13 @@ impl Store {
                     record.pi_check_error = Some(error);
                 }
             }
+            true
+        })
+    }
+
+    pub fn save_code_mode_benchmark(&self, model: String, result: CodeModeBenchmark) -> io::Result<()> {
+        self.update(|records| {
+            records.entry(model).or_default().code_mode_benchmark = Some(result);
             true
         })
     }
@@ -838,6 +919,56 @@ fn retention(resident: Option<&ollama::Model>) -> Option<Value> {
 #[cfg(test)]
 mod profile_tests {
     use super::*;
+
+    #[test]
+    fn agent_usage_is_cumulative_and_missing_data_is_not_zero() {
+        let mut usage = AgentUsage::default();
+        usage.generation(Some(100), Some(20));
+        usage.generation(Some(150), Some(30));
+        assert_eq!(usage.total(), Some(300));
+        assert_eq!(usage.generations, 2);
+        usage.generation(None, Some(10));
+        usage.generation(Some(100), Some(10));
+        assert_eq!(usage.total(), None);
+        assert_eq!(usage.output_tokens, Some(70));
+    }
+
+    #[test]
+    fn comparison_requires_success_actual_code_mode_and_equal_context() {
+        let sample = |calls, time, tokens| CodeModeSample {
+            passed: true, elapsed_ms: time, observed_context_tokens: Some(4096),
+            usage: Some(AgentUsage { input_tokens: Some(tokens), output_tokens: Some(10),
+                code_mode_calls: calls, nested_calls: calls, ..Default::default() }), error: None,
+        };
+        let mut result = CodeModeBenchmark { measured_at_unix: 1, scenario: "test".into(),
+            context_tokens: 4096, off: Some(sample(0, 100, 100)), on: Some(sample(1, 50, 50)),
+            stopped_reason: None, recommendation: None };
+        assert_eq!(result.recommend().as_deref(), Some("on"));
+        result.on.as_mut().unwrap().usage.as_mut().unwrap().code_mode_calls = 0;
+        assert_eq!(result.recommend(), None);
+        result.on.as_mut().unwrap().usage.as_mut().unwrap().code_mode_calls = 1;
+        result.on.as_mut().unwrap().observed_context_tokens = Some(8192);
+        assert_eq!(result.recommend(), None);
+        result.on.as_mut().unwrap().observed_context_tokens = Some(4096);
+        result.on.as_mut().unwrap().passed = false;
+        assert_eq!(result.recommend(), None);
+    }
+
+    #[test]
+    fn old_record_has_no_comparison_and_saving_does_not_toggle_preference() {
+        let old: Record = serde_json::from_value(json!({"code_mode":true})).unwrap();
+        assert!(old.code_mode && old.code_mode_benchmark.is_none());
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(Some(dir.path().join("benchmarks.json")));
+        store.set_code_mode("model".into(), true).unwrap();
+        store.save_code_mode_benchmark("model".into(), CodeModeBenchmark {
+            measured_at_unix: 1, scenario: "test".into(), context_tokens: 4096,
+            off: None, on: None, stopped_reason: Some("stopped".into()), recommendation: None,
+        }).unwrap();
+        let record = store.get("model").unwrap();
+        assert!(record.code_mode);
+        assert!(record.code_mode_benchmark.unwrap().on.is_none());
+    }
 
     #[test]
     fn windows_follow_model_ceiling() {

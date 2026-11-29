@@ -9,6 +9,8 @@ const ramDelta = (point) => point.cold_isolated && point.system_ram?.samples > 0
 export const benchmarkStages = {
   preparing: 'Подготовка',
   checking_pi: 'Проверка Pi',
+  code_mode_off: 'Code Mode: OFF',
+  code_mode_on: 'Code Mode: ON',
   loading_and_prefill: 'Загрузка и промпт',
   prefill: 'Обработка промпта',
   generating: 'Генерация',
@@ -70,4 +72,46 @@ export function renderBenchmark(record, message) {
     return row;
   }));
   markBenchmarkSelection();
+  renderCodeMode(record?.code_mode_benchmark);
+}
+
+function renderCodeMode(report) {
+  const panel = get('benchmark-code-mode');
+  panel.hidden = !report;
+  const body = get('benchmark-code-mode-results');
+  body.replaceChildren();
+  if (!report) return;
+  get('benchmark-code-mode-note').textContent = 'Контекст: ' + whole.format(report.context_tokens) +
+    ' · синтетический тест чтения четырёх файлов · один холодный прогон на режим. Настройка модели не меняется.';
+  const count = n => n == null ? '—' : whole.format(n);
+  const rows = [
+    ['Результат', s => s ? (s.passed ? '✓ Пройден' : '✕ Не пройден') : 'Нет замера'],
+    ['Время', s => elapsed(s?.elapsed_ms)],
+    ['Фактический контекст', s => count(s?.observed_context_tokens)],
+    ['Вход, токены (сумма)', s => count(s?.usage?.input_tokens)],
+    ['Выход, токены (сумма)', s => count(s?.usage?.output_tokens)],
+    ['Всего токенов', s => s?.usage?.input_tokens == null || s?.usage?.output_tokens == null ? '—' : count(s.usage.input_tokens + s.usage.output_tokens)],
+    ['Генерации LLM', s => count(s?.usage?.generations)],
+    ['Прямые вызовы', s => count(s?.usage?.direct_calls)],
+    ['Вложенные вызовы', s => count(s?.usage?.nested_calls)],
+    ['Вызовы Code Mode', s => count(s?.usage?.code_mode_calls)],
+    ['Ошибки инструментов', s => count(s?.usage?.tool_errors)],
+  ];
+  body.replaceChildren(...rows.map(([label, format]) => {
+    const row = element('tr', '');
+    const title = element('th', label);
+    title.scope = 'row';
+    const off = element('td', format(report.off));
+    const on = element('td', format(report.on));
+    if (label === 'Результат') {
+      off.title = report.off?.error ?? '';
+      on.title = report.on?.error ?? '';
+    }
+    row.append(title, off, on);
+    return row;
+  }));
+  get('benchmark-code-mode-recommendation').textContent = report.stopped_reason ??
+    (report.recommendation ? 'Предварительная рекомендация: ' + report.recommendation.toUpperCase() +
+      ' (меньше токенов и времени). Проверь на реальных задачах.' :
+      'Нет однозначной рекомендации: сравнение неполное, нет реального использования Code Mode или метрики расходятся.');
 }
