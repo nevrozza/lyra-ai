@@ -328,10 +328,26 @@
           </header>
           <div class="benchmark-body">
             <p id="benchmark-model" class="benchmark-model-name"></p>
+            <details id="benchmark-model-selection" class="benchmark-model-selection">
+              <summary><span>Модели для замера</span><span id="benchmark-selection-count" class="code-mode-label">1</span></summary>
+              <div class="benchmark-selection-body">
+                <div class="benchmark-selection-actions">
+                  <button id="benchmark-select-all" class="unload" type="button">Все</button>
+                  <button id="benchmark-select-current" class="unload" type="button">Только текущая</button>
+                </div>
+                <div id="benchmark-model-choices" class="benchmark-model-choices" role="group" aria-label="Модели для последовательного бенчмарка"></div>
+                <p class="secondary">Замеры идут по списку, по одной модели. Закреплённые и посторонние раннеры нужно выгрузить.</p>
+              </div>
+            </details>
             <div class="model-actions benchmark-actions">
               <button id="benchmark-profile-run" class="unload" type="button" disabled>Полный бенчмарк</button>
               <button id="benchmark-stop" class="unload" type="button" title="Завершить текущий замер и сохранить результаты" hidden disabled>Остановить</button>
             </div>
+            <section id="benchmark-batch" class="benchmark-batch" hidden aria-label="Очередь бенчмарков">
+              <p id="benchmark-batch-progress" class="secondary" role="status"></p>
+              <progress id="benchmark-batch-meter" max="1" value="0" aria-label="Прогресс моделей"></progress>
+              <ol id="benchmark-batch-entries"></ol>
+            </section>
             <p id="benchmark-summary" class="secondary" role="status"></p>
             <div id="benchmark-results" class="benchmark-metric" hidden>
               <p class="benchmark-metric-label">Среднее время запуска</p>
