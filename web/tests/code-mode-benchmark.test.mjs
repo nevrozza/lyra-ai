@@ -74,7 +74,7 @@ test('batch selection follows current by default, otherwise preserves catalog or
 
 test('v3 long-context result is separate and reports observed input', () => {
   const nodes = new Map();
-  context.get = id => { if (!nodes.has(id)) nodes.set(id, { hidden: false, textContent: '' }); return nodes.get(id); };
+  context.get = id => { if (!nodes.has(id)) nodes.set(id, { hidden: false, textContent: '', replaceChildren() {} }); return nodes.get(id); };
   context.renderLongContext({ scenario: 'agent_suite_v2' });
   assert.equal(nodes.get('benchmark-long-context').hidden, true);
   context.renderLongContext({ scenario:'agent_suite_v3', long_context_skip_reason:'No fit' });
@@ -98,4 +98,18 @@ test('V3 shows the actual solo context source without a fixed cap', () => {
   assert.match(nodes.get('benchmark-code-mode-note').textContent,/212,992.*Auto Solo/);
   context.renderCodeMode({...report,context_tokens:65536,context_source:'manual'});
   assert.match(nodes.get('benchmark-code-mode-note').textContent,/65,536.*Ручной/);
+});
+
+test('long-context profile shows actual fill, failed calibration and four levels independently of A/B',()=>{
+  const nodes=new Map();
+  const element=(tag,text)=>({tag,textContent:text,hidden:false,dataset:{},children:[],append(...items){this.children.push(...items)},replaceChildren(...items){this.children=items}});
+  context.get=id=>{if(!nodes.has(id))nodes.set(id,element('div',''));return nodes.get(id)};
+  context.element=element;context.whole=new Intl.NumberFormat('en-US');context.oneDecimal=new Intl.NumberFormat('en-US');context.memoryAmount=String;
+  const points=[25,50,75,90].map(percent=>({target_percent:percent,actual_percent:percent===90?85:percent,input_tokens:percent*1024,fill_verified:percent!==90,checks_passed:4,checks_total:4,passed:percent!==90,attempts:2}));
+  context.renderLongContext({scenario:'agent_suite_v3',context_tokens:102400,long_context_profile:points});
+  const rows=nodes.get('benchmark-long-context-results').children;
+  assert.equal(rows.length,4);
+  assert.equal(rows[3].children[1].textContent,'85%');
+  assert.equal(rows[3].children[2].dataset.result,'failed');
+  assert.equal(nodes.get('benchmark-long-context-table').hidden,false);
 });

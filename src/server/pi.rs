@@ -288,12 +288,10 @@ pub(super) async fn compare_code_mode(model:&str,tokens:u32,enabled:bool,seed:u6
         let reply=run_inner(&workspace,model,&fixture.prompt,&directory.0.join("config"),Some(tokens),None,Some(enabled),scenario.is_mcp().then_some(seed)).await?;
         let verification=fixture.evaluate(&reply.text);
         let checks_passed=verification.passed;
-        let long=scenario==Scenario::LongContext;
-        let used_tools=long || if scenario.is_mcp(){reply.agent_usage.successful_mcp_calls>0}else{reply.successful_file_tools[0]||reply.agent_usage.nested_calls>0};
+        let used_tools=if scenario.is_mcp(){reply.agent_usage.successful_mcp_calls>0}else{reply.successful_file_tools[0]||reply.agent_usage.nested_calls>0};
         let failure_kind=if reply.error.is_some(){Some("runtime_error")}
             else if reply.truncated || reply.stop_reason.as_deref()!=Some("stop"){Some("incomplete")}
             else if reply.observed_context_tokens != Some(u64::from(tokens)){Some("context_mismatch")}
-            else if long && !reply.agent_usage.first_input_tokens.is_some_and(|n|n>=crate::benchmark::tasks::LONG_MIN_INPUT){Some("unverified_long_input")}
             else if !used_tools{Some("missing_tool_evidence")}
             else {verification.failure};
         let passed=failure_kind.is_none() && checks_passed==checks_total;

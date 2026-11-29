@@ -552,6 +552,7 @@ details[open] > summary .disclosure-chevron { transform: rotate(45deg); }
 .benchmark-answer { margin-top: 4px; text-align: left; white-space: normal; }
 .benchmark-answer pre { max-width: 180px; max-height: 150px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: .7rem; }
 #benchmark-agent-trial-results small { display: block; white-space: normal; color: var(--muted); font-size: .68rem; }
+#benchmark-long-context-results small { display:block; color:var(--muted); white-space:normal; font-size:.68rem; }
 #benchmark-long-context-note { white-space: normal; overflow-wrap: anywhere; font-size: .74rem; line-height: 1.5; }
 .agent-trials summary { color: var(--muted); font-size: .76rem; cursor: pointer; }
 .code-mode-recommendation { padding: 8px; border: 1px solid var(--line); border-radius: 6px; font-size: .74rem; line-height: 1.45; overflow-wrap: anywhere; }

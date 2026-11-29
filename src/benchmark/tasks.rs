@@ -8,8 +8,7 @@ pub(crate) enum Scenario { Files, Implement, Fix, Refactor, Mcp, LongContext }
 pub(crate) const SCENARIOS: [Scenario;5]=[Scenario::Files,Scenario::Implement,Scenario::Fix,Scenario::Refactor,Scenario::Mcp];
 pub(crate) const REPEATS: usize=2;
 pub(crate) const SUITE: &str = "agent_suite_v3";
-pub(crate) const LONG_CONTEXT: u32 = 32768;
-pub(crate) const LONG_MIN_INPUT: u64 = 8192;
+pub(crate) const LONG_FILL_LEVELS: [u32;4] = [25,50,75,90];
 
 // Stable, versioned fixtures shared by every model and mode.
 pub(crate) fn seed(repeat: usize, index: usize) -> u64 {
@@ -61,24 +60,28 @@ impl Fixture {
             Scenario::Files=>("Read part-1.txt through part-4.txt. Find the single TARGET= value in each. Return only a JSON array of four strings in file order.".into(),
                 (1..=4).map(|i|(format!("part-{i}.txt"),page(seed,i))).collect()),
             Scenario::Mcp=>("Call the benchmark MCP get_page tool for pages 1 through 4. Find the single TARGET= value in each response. Return only a JSON array of four strings in page order.".into(),vec![]),
-            Scenario::LongContext => {
-                let mut prompt = String::from("Read the following synthetic log. Find the four TARGET= values and return only a JSON array of four strings in occurrence order. All other records are distractors.\n");
-                for n in 0..640u32 {
-                    if let Some(index) = [8, 216, 432, 631].iter().position(|&position| position == n) {
-                        prompt.push_str(&format!("TARGET={}\n", target(seed, index as u32 + 1)));
-                    } else {
-                        let key = (seed as u32).wrapping_mul(n.wrapping_add(1)).rotate_left(n % 31);
-                        prompt.push_str(&format!("record={n:04} service=inventory status=normal region=west checksum={key:08x} revision={} owner=archive note=verified\n", n.wrapping_mul(7919)));
-                    }
-                }
-                prompt.push_str("Return the four TARGET values in occurrence order as a JSON array of strings. Do not include explanations.");
-                (prompt, vec![])
-            },
+            Scenario::LongContext => return Self::long(seed,640),
             Scenario::Implement=>(format!("Read contract.txt and implement the function. {LANG}"),vec![("contract.txt".into(),format!("Return x+y clamped to the inclusive interval [0,{cap}]. Handle negative values."))]),
             Scenario::Fix=>(format!("Read contract.txt and broken.json. Correct the bug. {LANG}"),vec![("contract.txt".into(),format!("Return x-y clamped to the inclusive interval [0,{cap}].")),("broken.json".into(),json!(["min",cap,["min",0,["sub","x","y"]]]).to_string())]),
             Scenario::Refactor=>(format!("Read original.json and contract.txt. Refactor without changing behavior. No if, lt or le; at most five expression nodes (each operator, literal or variable is a node). {LANG}"),vec![("contract.txt".into(),"Preserve original.json behavior, including equality.".into()),("original.json".into(),json!(["if",["lt","x","y"],["add","x",cap],["add","y",cap]]).to_string())]),
         };
         Self{prompt,files,scenario,seed}
+    }
+    // Four needles near the beginning, thirds and end, even when resized.
+    pub(crate) fn long(seed:u64, rows:u32)->Self {
+        let rows=rows.max(8);
+        let positions=[1, rows/3, rows*2/3, rows-2];
+        let mut prompt=String::from("Read the synthetic log below. Find the four TARGET= values. Return only a JSON array of four strings in occurrence order. All other records are distractors.\n");
+        for n in 0..rows {
+            if let Some(index)=positions.iter().position(|&position|position==n) {
+                prompt.push_str(&format!("TARGET={}\n",target(seed,index as u32+1)));
+            } else {
+                let key=(seed as u32).wrapping_mul(n.wrapping_add(1)).rotate_left(n%31);
+                prompt.push_str(&format!("record={n:04} service=inventory status=normal region=west checksum={key:08x} revision={} owner=archive note=verified\n",n.wrapping_mul(7919)));
+            }
+        }
+        prompt.push_str("Return the four TARGET values in occurrence order as a JSON array of strings. Do not include explanations.");
+        Self{prompt,files:vec![],scenario:Scenario::LongContext,seed}
     }
     pub(crate) fn total(&self)->u32 { if matches!(self.scenario,Scenario::Files|Scenario::Mcp|Scenario::LongContext){4}else{50} }
     #[cfg(test)]
@@ -187,10 +190,17 @@ mod tests {
         assert_eq!(fixture.evaluate(&format!("Here is the answer: {answer}")).failure, Some("invalid_json"));
         assert_eq!(fixture.evaluate("[]").failure, Some("invalid_shape"));
         assert_eq!(fixture.evaluate("[\"a\",\"b\",\"c\",\"d\"]").failure, Some("wrong_values"));
-        let long = Fixture::new(Scenario::LongContext, seed(1, 5));
+        let long = Fixture::long(seed(1, 5),640);
         assert!(long.prompt.len() > 60000);
         assert_eq!(long.prompt.matches("TARGET=").count(), 5); // one instruction and four records
-        assert_eq!(long.evaluate(&json!((1..=4).map(|i| target(seed(1,5), i)).collect::<Vec<_>>()).to_string()).passed, 4);
+        let expected=json!((1..=4).map(|i| target(seed(1,5),i)).collect::<Vec<_>>()).to_string();
+        assert_eq!(long.evaluate(&expected).passed,4);
+        for rows in [8, 64, 6400] {
+            let fixture=Fixture::long(seed(1,5),rows);
+            let needles:Vec<_>=fixture.prompt.lines().filter_map(|l|l.strip_prefix("TARGET=")).collect();
+            assert_eq!(needles.len(),4);
+            assert_eq!(fixture.evaluate(&json!(needles).to_string()).passed,4);
+        }
     }
 
     #[test]

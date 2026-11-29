@@ -176,8 +176,46 @@ function renderCodeMode(report) {
 }
 
 const scenarioTitles={file_filter:'Файлы',implement:'Реализация',bug_fix:'Исправление бага',refactor:'Рефакторинг',mcp_filter:'MCP'};
-const failureLabels={invalid_json:'Формат JSON',answer_too_large:'Ответ слишком длинный',invalid_shape:'Структура ответа',invalid_expression:'Недопустимое выражение',refactor_constraint:'Ограничения рефакторинга',wrong_values:'Неверные значения',wrong_behavior:'Неверная логика',runtime_error:'Ошибка запуска',timeout:'Тайм-аут',incomplete:'Незавершённый ответ',context_mismatch:'Контекст не совпал',missing_tool_evidence:'Нет подтверждения вызова',unverified_long_input:'Длина входа не подтверждена'};
+const failureLabels={invalid_json:'Формат JSON',answer_too_large:'Ответ слишком длинный',invalid_shape:'Структура ответа',invalid_expression:'Недопустимое выражение',refactor_constraint:'Ограничения рефакторинга',wrong_values:'Неверные значения',wrong_behavior:'Неверная логика',runtime_error:'Ошибка запуска',timeout:'Тайм-аут',incomplete:'Незавершённый ответ',context_mismatch:'Контекст не совпал',missing_tool_evidence:'Нет подтверждения вызова',unverified_long_input:'Длина входа не подтверждена',fill_mismatch:'Заполнение вне диапазона',isolation:'Изоляция не подтверждена',insufficient_headroom:'Нет места для ответа'};
 function renderLongContext(report) {
+  const points=report.long_context_profile??[];
+  const table=get('benchmark-long-context-table');
+  const body=get('benchmark-long-context-results');
+  table.hidden=!points.length;
+  if(points.length){
+    body.replaceChildren(...points.map(point=>{
+      const row=element('tr','');
+      const label=element('th',point.target_percent+'%');
+      label.scope='row';
+      const input=element('td',point.actual_percent==null?'—':oneDecimal.format(point.actual_percent)+'%');
+      if(point.input_tokens!=null)input.append(element('small',whole.format(point.input_tokens)+' ток.'));
+      if(!point.fill_verified)input.append(element('small','Не подтверждено'));
+      const result=element('td',point.checks_passed==null?'—':point.checks_passed+'/'+point.checks_total);
+      result.dataset.result=point.passed?'passed':'failed';
+      result.title=point.error??'';
+      if(point.failure_kind)result.append(element('small',failureLabels[point.failure_kind]??point.failure_kind));
+      if(point.answer_preview!=null){
+        const details=element('details','');details.className='benchmark-answer';
+        details.append(element('summary','Ответ'),element('pre',point.answer_preview||'(пусто)'));
+        result.append(details);
+      }
+      const speed=element('td',rate(point.prefill_tokens_per_second)+' / '+rate(point.generation_tokens_per_second));
+      speed.title='Prefill / генерация, токенов/с';
+      speed.append(element('small',elapsed(point.prefill_ms)+' / '+elapsed(point.generation_ms)));
+      const memory=element('td',mem(point.memory?.gpu_peak_delta_bytes)+' / '+mem(point.memory?.ram_peak_delta_bytes));
+      memory.title='VRAM / RAM, пиковый прирост';
+      const time=element('td',elapsed(point.elapsed_ms));
+      time.append(element('small','Попыток: '+point.attempts));
+      row.append(label,input,result,speed,memory,time);
+      return row;
+    }));
+    get('benchmark-long-context').hidden=false;
+    get('benchmark-long-context-note').textContent=['Окно '+whole.format(report.context_tokens)+' токенов · Ollama · '+points.length+'/4 уровней',report.long_context_skip_reason].filter(Boolean).join(' · ');
+    const answer=get('benchmark-long-context-answer');answer.hidden=true;answer.textContent='';
+    return;
+  }
+  body.replaceChildren();
+
   const panel=get('benchmark-long-context');
   panel.hidden=report.scenario!=='agent_suite_v3';
   const sample=report.long_context;

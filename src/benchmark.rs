@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 
 use crate::{context, ollama, telemetry};
 pub(crate) mod tasks;
+pub(crate) mod long_context;
 
 const PROMPT: &str = "Explain how a hash table works to a beginner. Cover hashing, collisions, and resizing. Give a short example and then describe the time complexity.";
 const TOKEN_LIMIT: u32 = 128;
@@ -142,6 +143,8 @@ pub struct CodeModeBenchmark {
     pub(crate) long_context: Option<CodeModeSample>,
     #[serde(default)]
     pub(crate) long_context_skip_reason: Option<String>,
+    #[serde(default)]
+    pub(crate) long_context_profile: Vec<long_context::Point>,
 }
 
 impl CodeModeBenchmark {
@@ -171,8 +174,9 @@ impl CodeModeBenchmark {
             "off": stats(false, self.off.as_ref()), "on": stats(true, self.on.as_ref()),
             "passed_by_scenario_off_on": by_scenario,
             "scenario_recommendations": if identity_matches == Some(true) && self.scenario == tasks::SUITE { Some(&self.scenario_recommendations) } else { None },
-            "long_context": self.long_context.as_ref().map(|sample| json!({"requested_context":tasks::LONG_CONTEXT,"observed_context":sample.observed_context_tokens,"passed":sample.passed,"checks_passed":sample.checks_passed,"checks_total":sample.checks_total,"first_input_tokens":sample.usage.as_ref().and_then(|u|u.first_input_tokens),"elapsed_ms":sample.elapsed_ms,"failure_kind":sample.failure_kind,"memory":sample.memory})),
+            "long_context": self.long_context.as_ref().map(|sample| json!({"requested_context":32768,"observed_context":sample.observed_context_tokens,"passed":sample.passed,"checks_passed":sample.checks_passed,"checks_total":sample.checks_total,"first_input_tokens":sample.usage.as_ref().and_then(|u|u.first_input_tokens),"elapsed_ms":sample.elapsed_ms,"failure_kind":sample.failure_kind,"memory":sample.memory})),
             "long_context_skip_reason": self.long_context_skip_reason,
+            "long_context_profile": self.long_context_profile.iter().map(long_context::Point::scorecard).collect::<Vec<_>>(),
             "recommendation": if identity_matches == Some(true) && complete && self.scenario == tasks::SUITE { self.recommendation.as_deref() } else { None }})
     }
 
@@ -1080,7 +1084,7 @@ mod profile_tests {
         let mut result = CodeModeBenchmark { measured_at_unix: 1, scenario: "test".into(),
             context_tokens: 4096, context_source: None, off: Some(sample(0, 100, 100)), on: Some(sample(1, 50, 50)),
             stopped_reason: None, recommendation: None, expected_pairs:1,
-            trials:vec![AgentTrial{scenario:"test".into(),repeat:1,seed:1,off:Some(sample(0,100,100)),on:Some(sample(1,50,50))}], model_digest:None, ollama_version:None,scenario_recommendations:BTreeMap::new(),long_context:None,long_context_skip_reason:None };
+            trials:vec![AgentTrial{scenario:"test".into(),repeat:1,seed:1,off:Some(sample(0,100,100)),on:Some(sample(1,50,50))}], model_digest:None, ollama_version:None,scenario_recommendations:BTreeMap::new(),long_context:None,long_context_skip_reason:None,long_context_profile:Vec::new() };
         assert_eq!(result.recommend().as_deref(), Some("on"));
         result.on.as_mut().unwrap().usage.as_mut().unwrap().code_mode_calls = 0;
         assert_eq!(result.recommend(), None);
@@ -1104,7 +1108,7 @@ mod profile_tests {
         let mut report = CodeModeBenchmark {measured_at_unix:1,scenario:tasks::SUITE.into(),context_tokens:16384,context_source:Some("auto_solo".into()),
             off:None,on:None,stopped_reason:None,recommendation:None,expected_pairs:10,
             trials:vec![make_trial(1),make_trial(2)],model_digest:None,ollama_version:None,
-            scenario_recommendations:BTreeMap::new(),long_context:None,long_context_skip_reason:None};
+            scenario_recommendations:BTreeMap::new(),long_context:None,long_context_skip_reason:None,long_context_profile:Vec::new()};
         report.aggregate();
         assert!(report.recommend().is_none());
         assert_eq!(report.recommend_scenarios().get("file_filter").map(String::as_str),Some("on"));
@@ -1141,7 +1145,7 @@ mod profile_tests {
         store.save_code_mode_benchmark("model".into(), CodeModeBenchmark {
             measured_at_unix: 1, scenario: "test".into(), context_tokens: 4096, context_source: None,
             off: None, on: None, stopped_reason: Some("stopped".into()), recommendation: None,
-            expected_pairs:10,trials:vec![],model_digest:None,ollama_version:None,scenario_recommendations:BTreeMap::new(),long_context:None,long_context_skip_reason:None,
+            expected_pairs:10,trials:vec![],model_digest:None,ollama_version:None,scenario_recommendations:BTreeMap::new(),long_context:None,long_context_skip_reason:None,long_context_profile:Vec::new(),
         }).unwrap();
         let record = store.get("model").unwrap();
         assert!(record.code_mode);

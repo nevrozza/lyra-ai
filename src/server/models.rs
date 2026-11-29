@@ -139,14 +139,6 @@ async fn run_code_mode_benchmark(app: &Arc<App>, model: &str) -> Result<(), Stri
     };
     let (tokens, context_source) = benchmark::tasks::solo_window(manual, auto_tokens)
         .ok_or_else(|| format!("Agent benchmark: Auto context unavailable: {auto_reason}"))?;
-    // Long-input retrieval is a separate fixed-window diagnostic. A manual
-    // solo window does not establish that 32K fits, nor does it prevent an
-    // independent 32K test if the hardware/Auto estimate supports it.
-    let long_skip = match auto_tokens {
-        Some(window) if window >= benchmark::tasks::LONG_CONTEXT => None,
-        Some(_) => Some("32K context exceeds the current Auto memory ceiling".to_owned()),
-        None => Some(format!("Cannot verify 32K context fit: {auto_reason}")),
-    };
     let source = model.to_owned();
     let (model_digest, ollama_version) = tokio::task::spawn_blocking(move || {
         let digest = ollama::model_catalog_details().and_then(|mut catalog| catalog.remove(&source)).and_then(|(_, digest)| digest);
@@ -160,12 +152,11 @@ async fn run_code_mode_benchmark(app: &Arc<App>, model: &str) -> Result<(), Stri
         off: None, on: None, stopped_reason: None, recommendation: None,
         expected_pairs:benchmark::tasks::SCENARIOS.len()*benchmark::tasks::REPEATS,trials:Vec::new(),
         model_digest,ollama_version,
-        scenario_recommendations:Default::default(),long_context:None,long_context_skip_reason:None,
+        scenario_recommendations:Default::default(),long_context:None,long_context_skip_reason:None,long_context_profile:Vec::new(),
     };
     // Same explicit context, fresh Pi process and unloaded target before each arm.
     // Never unload pinned or unrelated models in the comparison cleanup.
-    let long_supported=long_skip.is_none();
-    let total_runs=report.expected_pairs*2+if long_supported {1} else {0};
+    let total_runs=report.expected_pairs*2+benchmark::tasks::LONG_FILL_LEVELS.len();
     let mut completed=0usize;
     'suite: for repeat in 1..=benchmark::tasks::REPEATS {
         for (index,scenario) in benchmark::tasks::SCENARIOS.into_iter().enumerate(){
@@ -189,25 +180,54 @@ async fn run_code_mode_benchmark(app: &Arc<App>, model: &str) -> Result<(), Stri
             }
         }
     }
-    // Long-context reading is a separate OFF-only workload; it is not part
-    // of the short-task A/B correctness or token/time totals.
-    if report.stopped_reason.is_some() || app.task.borrow().benchmark_stop_requested() {
-        report.long_context_skip_reason=Some("Stopped before long-context test".into());
-    } else if let Some(reason) = long_skip {
-        report.long_context_skip_reason=Some(reason);
-    } else {
-        let ready=unload_benchmark_runner(model).await;
-        let isolated=ready.is_ok() && tokio::task::spawn_blocking(ollama::running_models).await.ok().flatten().is_some_and(|entries|entries.is_empty());
-        if !isolated {
-            report.long_context_skip_reason=Some(ready.err().unwrap_or_else(||"Cannot verify cold isolation".into()));
-        } else if app.task.borrow().benchmark_stop_requested() {
-            report.long_context_skip_reason=Some("Stopped before long-context test".into());
-        } else {
-            app.task.send_modify(|s|s.set_benchmark_trial(benchmark::Stage::LongContext,completed+1,total_runs,"long_context"));
-            let sampler=tokio::task::spawn_blocking(benchmark::GpuSampler::start).await.ok();
-            let mut sample=pi::compare_code_mode(model,benchmark::tasks::LONG_CONTEXT,false,benchmark::tasks::seed(1,5),benchmark::tasks::Scenario::LongContext).await;
-            if let Some(sampler)=sampler{sample.memory=tokio::task::spawn_blocking(move||sampler.finish_agent()).await.ok();}
-            report.long_context=Some(sample);
+    // Same working window as the A/B suite, independent long-input levels.
+    // Calibration is bounded, uses cold runs, and checks stop between attempts.
+    let mut previous=None;
+    'long: for percent in benchmark::tasks::LONG_FILL_LEVELS {
+        let target=u64::from(tokens)*u64::from(percent)/100;
+        let mut rows=benchmark::long_context::initial_rows(target,previous);
+        for attempt in 1..=benchmark::long_context::MAX_ATTEMPTS {
+            if report.stopped_reason.is_some() || app.task.borrow().benchmark_stop_requested(){
+                report.long_context_skip_reason=Some("Stopped before completing long-context profile".into());
+                break 'long;
+            }
+            let ready=unload_benchmark_runner(model).await;
+            let isolated=ready.is_ok() && tokio::task::spawn_blocking(ollama::running_models).await.ok().flatten().is_some_and(|entries|entries.is_empty());
+            if !isolated{
+                report.long_context_skip_reason=Some(ready.err().unwrap_or_else(||"Cannot verify cold isolation".into()));
+                break 'long;
+            }
+            if app.task.borrow().benchmark_stop_requested(){
+                report.long_context_skip_reason=Some("Stopped before completing long-context profile".into());
+                break 'long;
+            }
+            app.task.send_modify(|s|s.set_benchmark_trial(benchmark::Stage::LongContext,completed+1,total_runs,&format!("long_context_{percent}")));
+            let source=model.to_owned();
+            let point=tokio::task::spawn_blocking(move||benchmark::long_context::measure(&source,tokens,percent,rows,attempt)).await;
+            let point=match point {
+                Ok(point)=>point,
+                Err(error)=>{
+                    report.long_context_skip_reason=Some(format!("Long-context worker failed: {error}"));
+                    break 'long;
+                }
+            };
+            if let Some(actual)=point.input_tokens.filter(|&n|n>0){
+                if point.cold_isolated&&point.observed_context==Some(u64::from(tokens)){
+                    previous=Some((rows,actual));
+                }
+            }
+            let next=if point.needs_calibration(){
+                benchmark::long_context::scale_rows(rows,point.input_tokens.unwrap(),target)
+            }else{rows};
+            let retry=attempt<benchmark::long_context::MAX_ATTEMPTS && next!=rows && !app.task.borrow().benchmark_stop_requested();
+            if retry { rows=next; continue; }
+            report.long_context_profile.push(point);
+            completed+=1;
+            if app.task.borrow().benchmark_stop_requested(){
+                report.long_context_skip_reason=Some("Stopped before completing long-context profile".into());
+                break 'long;
+            }
+            break;
         }
     }
     let cleanup = unload_benchmark_runner(model).await;
