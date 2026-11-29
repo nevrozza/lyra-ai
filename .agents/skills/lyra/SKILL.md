@@ -109,6 +109,10 @@ Keep checkpoints meaningful. Intermediate focused checks and review gates are no
 - A `run_pi` response with `stop_reason: cancelled_by_user`, a saved user-stop notice, or a queued task cancelled by the user is an intentional stop, not a failed worker. Stop scheduling that task and its dependent review/fix steps. Do not retry, create a replacement chat, change models, or silently complete the stopped work yourself. Resume only after a new explicit user request. Independent already-running work is not automatically stopped.
 - If a worker cannot find `write` or `edit`, check the chat's Work mode and whether its role is review. Review and Chat intentionally lack write tools. A tool configuration mismatch in Work is a runtime issue, not a reason to bypass file locks or version checks with shell commands.
 
+## Use Code Mode selectively
+
+Inspect `benchmark_and_settings.code_mode` for the exact installed model. The `set_model_code_mode` MCP tool changes the saved preference for subsequent local non-review Work runs. It adds Pi's native codemode tool alongside ordinary tools; Chat and review are unchanged. Use it for repeated reads, filtering large results, and batching authorized MCP calls when the model reliably writes short JavaScript. Keep file mutations, shell commands and finish_task as direct calls. Do not enable blindly for every model; disable if scripts are unreliable or consume more context. A failed script can already have executed MCP calls: inspect actual state before retrying. Do not treat it as a substitute for context-fit planning. Existing authorization and project boundaries remain mandatory.
+
 ## Recover context
 
 Read `structuredContent.context` for a direct Pi run and `result.context` for a queued step. A running step can expose `context_notice`. When the context is nearly full, shorten the next request or plan a clean handoff. When it fills, choose one of these paths before reporting a blocker.

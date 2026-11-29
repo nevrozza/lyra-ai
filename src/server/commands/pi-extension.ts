@@ -7,6 +7,8 @@ export default function (pi) {
     const origin = process.env.LYRA_MESSAGE_ORIGIN;
     const effort = process.env.LYRA_THINKING_EFFORT;
     const mcpEnabled = process.env.LYRA_PI_MCP === "1" && !textOnly && !review;
+    const codeMode = process.env.LYRA_PI_CODE_MODE === "1" && !textOnly && !review && guardedWrite;
+    const directOnly = codeMode ? { exposure: "model-only" } : {};
     const mcpResources = new Set(["list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"]);
     const isMcpTool = (name) => mcpEnabled && (name.startsWith("mcp__") || mcpResources.has(name));
     let reportedMcpTools = "";
@@ -61,6 +63,7 @@ export default function (pi) {
             guardedDescriptions.set(name, description);
             pi.registerTool({
                 name, label: name, description, parameters, executionMode: "sequential",
+                ...(name === "read" ? {} : directOnly),
                 promptSnippet: snippet,
                 promptGuidelines: [
                     "Use the exact path and advertised argument schema. Existing files require a current read; new files can be created directly.",
@@ -91,6 +94,7 @@ export default function (pi) {
         guardedDescriptions.set("finish_task", completionDescription);
         pi.registerTool({
             name: "finish_task", label: "Report task outcome", description: completionDescription,
+            ...directOnly,
             parameters: Type.Object({
                 status: Type.Union([Type.Literal("completed"), Type.Literal("blocked")]),
                 summary: Type.String({ minLength: 1, maxLength: 2000, description: "Actual changes, checks and unresolved requirements." }),
@@ -131,6 +135,7 @@ export default function (pi) {
         const shell = process.platform === "win32" ? "Windows PowerShell" : "/bin/sh";
         pi.registerTool({
             name: "run_command",
+            ...directOnly,
             label: "Run project command",
             description: `Request a non-interactive ${shell} command in the project root for inspection, tests or builds. NEVER modify shared source/configuration files through run_command, including via shell redirection, scripts, generators, formatters, git or subprocesses. Never bypass read/write/edit version checks, file locks or read-only review restrictions, even after a tool error. Avoid conflicting build outputs. If a required mutation is blocked, report it. Lyra may wait for user approval. Returns bounded stdout, stderr, and the exit code. Do not retry denied or stopped commands without asking the user.`,
             promptSnippet: "Run a project check or build through Lyra. Never use shell commands to bypass guarded file changes.",
@@ -177,7 +182,7 @@ export default function (pi) {
         }
     }
     const tools = ["read", "grep", "find", "ls", "run_command", "load_skill", "finish_task"];
-    const expected = textOnly ? [] : review ? [...tools, ...reviewTools] : [...tools, "write", "edit", ...(guardedWrite ? ["mkdir", "copy_skill_resource"] : [])];
+    const expected = textOnly ? [] : review ? [...tools, ...reviewTools] : [...tools, "write", "edit", ...(guardedWrite ? ["mkdir", "copy_skill_resource"] : []), ...(codeMode ? ["codemode"] : [])];
     async function verifyTools() {
         await pi.setActiveTools([...expected, ...pi.getActiveTools().filter(isMcpTool)]);
         const active = pi.getActiveTools();

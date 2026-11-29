@@ -23,6 +23,9 @@ export function createContextSettings(session, {
   const saveContext = get('save-context');
   const contextDetails = get('context-settings-details');
   const summaryValue = get('context-summary-value');
+  const codeMode = get('model-code-mode');
+  const codeModeFeedback = get('code-mode-feedback');
+  let codeModeSaving = false;
   let contextOptions = contextPresets;
   let contextSaving = false;
   let contextEstimateRequest = 0;
@@ -33,6 +36,29 @@ export function createContextSettings(session, {
   let autoReason;
   let waitingForMemorySample = false;
   let memorySampleEpoch = 0;
+
+  codeMode.addEventListener('change', async () => {
+    const model = displayedModel();
+    const record = getRecord();
+    if (!model || !record || codeModeSaving) return;
+    const enabled = codeMode.checked;
+    codeModeSaving = true;
+    codeModeFeedback.textContent = '';
+    refreshControls();
+    try {
+      const response = await postModel('/model/code-mode', session.run?.model, { enabled }, model);
+      if (!response.ok) throw new Error(modelResponseError(response));
+      if (displayedModel() === model && getRecord()) {
+        getRecord().code_mode = enabled;
+        codeModeFeedback.textContent = 'Сохранено';
+      }
+    } catch (error) {
+      if (displayedModel() === model) codeModeFeedback.textContent = error.message;
+    } finally {
+      codeModeSaving = false;
+      refreshControls();
+    }
+  });
 
   contextSize.addEventListener('input', () => {
     get('context-feedback').textContent = '';
@@ -151,14 +177,18 @@ export function createContextSettings(session, {
     render: renderContextChoice,
     readEstimate: readContextEstimate,
     refreshMemoryWarning,
-    get saving() { return contextSaving; },
+    get saving() { return contextSaving || codeModeSaving; },
     updateControls(blocked, installed) {
       const record = getRecord();
+      codeMode.disabled = blocked || !installed || !record;
+      if (!codeModeSaving) codeMode.checked = Boolean(record?.code_mode);
       contextSize.disabled = blocked || !installed || !record;
       saveContext.disabled = contextSize.disabled || contextOptions[contextSize.value] === record?.context_tokens;
     },
     reset() {
       contextDetails.open = false;
+      codeMode.checked = false;
+      codeModeFeedback.textContent = '';
       get('context-feedback').textContent = '';
       setContextChoice(null);
     },
