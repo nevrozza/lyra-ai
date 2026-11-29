@@ -366,6 +366,7 @@ h2 { min-width: 0; font-size: 1rem; font-weight: 650; line-height: 1.35; letter-
 .project-dialog::backdrop { background: #060b09b8; }
 .project-form { display: grid; gap: 9px; padding: 20px; font-size: .85rem; }
 .project-form h3 { margin-bottom: 5px; }
+.project-form .project-dialog-target { margin: -5px 0 3px; font-size: .75rem; overflow-wrap: anywhere; }
 .project-form :is(input[type="text"], select, textarea) { min-width: 0; padding: 8px 9px; border: 1px solid var(--line); border-radius: 7px; background: #141b17; color: inherit; font: inherit; }
 .project-form :is(input, select, textarea):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .project-dialog-actions { justify-content: flex-end; margin-top: 8px; }

@@ -65,13 +65,11 @@
                 <button id="project-mode-chat" type="button" aria-pressed="false" disabled title="Разговор без инструментов">Chat</button>
                 <button id="project-mode-work" type="button" aria-pressed="true" disabled title="Работа с папками проекта и командами">Work</button>
               </div>
-              <button id="new-project-chat" class="unload" type="button" hidden>＋ Новый чат</button>
-              <button id="new-project-task" class="unload" type="button" hidden>＋ Задача</button>
             </div>
           </header>
           <div class="project-reading-wrap">
           <div class="project-reading" id="project-reading">
-            <p id="project-empty" class="project-empty secondary">Выбери проект или создай новый.</p>
+            <p id="project-empty" class="project-empty secondary">Выбери чат или создай новый через меню проекта.</p>
             <ol id="project-messages" aria-label="Сообщения чата" hidden></ol>
             <details id="project-live-thinking" class="project-thinking" hidden>
               <summary><span id="project-live-thinking-label">Размышления модели</span></summary>
@@ -158,6 +156,7 @@
       <dialog closedby="any" id="project-task-dialog" class="project-dialog" aria-labelledby="project-task-title">
         <form id="project-task-form" class="project-form">
           <h3 id="project-task-title">Новая задача</h3>
+          <p id="project-task-target" class="project-dialog-target secondary"></p>
           <label for="project-task-name">Название</label>
           <input id="project-task-name" type="text" maxlength="120" required autofocus>
           <label for="project-task-model">Модель</label>
@@ -225,6 +224,7 @@
       <dialog closedby="any" id="project-chat-dialog" class="project-dialog" aria-labelledby="project-chat-dialog-title">
         <form id="project-chat-form" class="project-form">
           <h3 id="project-chat-dialog-title">Новый чат</h3>
+          <p id="project-chat-target" class="project-dialog-target secondary"></p>
           <label for="project-chat-name">Название чата</label>
           <input id="project-chat-name" type="text" maxlength="120" required autofocus>
           <p id="project-chat-form-message" class="secondary project-feedback" role="status"></p>
