@@ -286,16 +286,30 @@ pub(super) async fn compare_code_mode(model:&str,tokens:u32,enabled:bool,seed:u6
         tokio::fs::create_dir(&workspace).await.map_err(|e|e.to_string())?;
         for (path,contents) in &fixture.files{tokio::fs::write(workspace.join(path),contents).await.map_err(|e|e.to_string())?;}
         let reply=run_inner(&workspace,model,&fixture.prompt,&directory.0.join("config"),Some(tokens),None,Some(enabled),scenario.is_mcp().then_some(seed)).await?;
-        let checks_passed=fixture.verify(&reply.text);
+        let verification=fixture.evaluate(&reply.text);
+        let checks_passed=verification.passed;
         let used_tools=if scenario.is_mcp(){reply.agent_usage.successful_mcp_calls>0}else{reply.successful_file_tools[0]||reply.agent_usage.nested_calls>0};
-        let passed=reply.error.is_none()&&!reply.truncated&&reply.stop_reason.as_deref()==Some("stop")&&checks_passed==checks_total&&used_tools;
-        let error=reply.error.or_else(||(!passed).then(||format!("Checks: {checks_passed}/{checks_total}; tool evidence: {used_tools}")));
-        Ok::<_,String>((passed,checks_passed,reply.agent_usage,reply.observed_context_tokens,error))
+        let failure_kind=if reply.error.is_some(){Some("runtime_error")}
+            else if reply.truncated || reply.stop_reason.as_deref()!=Some("stop"){Some("incomplete")}
+            else if reply.observed_context_tokens != Some(u64::from(tokens)){Some("context_mismatch")}
+            else if !used_tools{Some("missing_tool_evidence")}
+            else {verification.failure};
+        let passed=failure_kind.is_none() && checks_passed==checks_total;
+        let error=reply.error.or_else(||failure_kind.map(|kind|format!("{kind}: {checks_passed}/{checks_total}; tool evidence: {used_tools}")));
+        let answer_preview=Some(reply.text[..reply.text.floor_char_boundary(8192)].to_owned());
+        let answer_format=verification.format.map(|format| match format {
+            crate::benchmark::tasks::AnswerFormat::Json => "json".to_owned(),
+            crate::benchmark::tasks::AnswerFormat::FencedJson => "fenced_json".to_owned(),
+        });
+        Ok::<_,String>((passed,checks_passed,reply.agent_usage,reply.observed_context_tokens,error,answer_preview,answer_format,failure_kind.map(str::to_owned)))
     }).await;
     let elapsed_ms=u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     match result{
-        Ok(Ok((passed,checks_passed,usage,observed_context_tokens,error)))=>CodeModeSample{passed,elapsed_ms,observed_context_tokens,usage:Some(usage),error,checks_passed,checks_total,memory:None},
-        other=>CodeModeSample{passed:false,elapsed_ms,observed_context_tokens:None,usage:None,error:Some(match other{Ok(Err(e))=>e,_=>"Agent comparison timed out after 180 seconds".into()}),checks_passed:0,checks_total,memory:None},
+        Ok(Ok((passed,checks_passed,usage,observed_context_tokens,error,answer_preview,answer_format,failure_kind)))=>CodeModeSample{passed,elapsed_ms,observed_context_tokens,usage:Some(usage),error,checks_passed,checks_total,memory:None,answer_preview,answer_format,failure_kind},
+        other=>{
+            let (error,kind)=match other{Ok(Err(e))=>(e,"runtime_error"),_=>("Agent comparison timed out after 180 seconds".into(),"timeout")};
+            CodeModeSample{passed:false,elapsed_ms,observed_context_tokens:None,usage:None,error:Some(error),checks_passed:0,checks_total,memory:None,answer_preview:None,answer_format:None,failure_kind:Some(kind.into())}
+        },
     }
 }
 

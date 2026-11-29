@@ -373,7 +373,7 @@ fn tools() -> Value {
         }),
         json!({
             "name": "start_code_mode_benchmark",
-            "description": "Start the exclusive versioned agent suite (five scenarios, two repeats per mode) at saved or Auto context. Outcomes are checked programmatically; only temporary fixtures and the built-in read-only MCP server are used. No project files or configured MCP servers are touched. Returns accepted, not completed; inspect the model for stored code_mode_benchmark after the operation finishes. Does not change the setting. May require idle GPU and no pinned models.",
+            "description": "Start the exclusive versioned agent suite (five fixed-seed scenarios, two repeats per mode) at the saved manual context or the actual Auto Solo window, fixed across every OFF/ON arm, plus a separate native Ollama long-input profile at 25/50/75/90 percent of that working window (measured, bounded calibration). Outcomes are checked programmatically; only temporary fixtures and the built-in read-only MCP server are used. No project files or configured MCP servers are touched. Returns accepted, not completed; inspect the model for stored code_mode_benchmark after the operation finishes. Does not change the setting. May require idle GPU and no pinned models.",
             "inputSchema":{"type":"object","properties":{"model":{"type":"string"}},"required":["model"],"additionalProperties":false}
         }),
         json!({

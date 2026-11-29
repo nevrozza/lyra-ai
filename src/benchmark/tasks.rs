@@ -4,13 +4,49 @@ use serde_json::{Value,json};
 use std::io::{self,BufRead,Write};
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub(crate) enum Scenario { Files, Implement, Fix, Refactor, Mcp }
+pub(crate) enum Scenario { Files, Implement, Fix, Refactor, Mcp, LongContext }
 pub(crate) const SCENARIOS: [Scenario;5]=[Scenario::Files,Scenario::Implement,Scenario::Fix,Scenario::Refactor,Scenario::Mcp];
 pub(crate) const REPEATS: usize=2;
+pub(crate) const SUITE: &str = "agent_suite_v3";
+pub(crate) const LONG_FILL_LEVELS: [u32;4] = [25,50,75,90];
+
+// Stable, versioned fixtures shared by every model and mode.
+pub(crate) fn seed(repeat: usize, index: usize) -> u64 {
+    0x4c59_5203u64 + (repeat * 31 + index) as u64
+}
+pub(crate) fn solo_window(manual: Option<u32>, auto: Option<u32>) -> Option<(u32, &'static str)> {
+    match manual {
+        Some(tokens) => Some((tokens, "manual")),
+        None => auto.map(|tokens| (tokens, "auto_solo")),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AnswerFormat { Json, FencedJson }
+
+// Accept only a single JSON value or a single enclosing JSON/plain code fence.
+// Never extract an arbitrary substring from prose or multiple answers.
+fn parse_answer(answer: &str) -> Result<(Value, AnswerFormat), &'static str> {
+    if answer.len() > 8192 { return Err("answer_too_large"); }
+    let answer = answer.trim();
+    if let Ok(value) = serde_json::from_str(answer) { return Ok((value, AnswerFormat::Json)); }
+    let Some((opening, rest)) = answer.split_once('\n') else { return Err("invalid_json"); };
+    if !matches!(opening.trim_end(), "```" | "```json" | "```JSON") { return Err("invalid_json"); }
+    let Some((body, closing)) = rest.rsplit_once('\n') else { return Err("invalid_json"); };
+    if closing.trim() != "```" { return Err("invalid_json"); }
+    serde_json::from_str(body.trim()).map(|v| (v, AnswerFormat::FencedJson)).map_err(|_| "invalid_json")
+}
+
+#[derive(Debug)]
+pub(crate) struct Verification {
+    pub passed: u32,
+    pub format: Option<AnswerFormat>,
+    pub failure: Option<&'static str>,
+}
 
 impl Scenario {
     pub(crate) fn id(self)-> &'static str {
-        match self { Self::Files=>"file_filter",Self::Implement=>"implement",Self::Fix=>"bug_fix",Self::Refactor=>"refactor",Self::Mcp=>"mcp_filter" }
+        match self { Self::Files=>"file_filter",Self::Implement=>"implement",Self::Fix=>"bug_fix",Self::Refactor=>"refactor",Self::Mcp=>"mcp_filter", Self::LongContext=>"long_context" }
     }
     pub(crate) fn is_mcp(self)->bool { self==Self::Mcp }
 }
@@ -24,21 +60,45 @@ impl Fixture {
             Scenario::Files=>("Read part-1.txt through part-4.txt. Find the single TARGET= value in each. Return only a JSON array of four strings in file order.".into(),
                 (1..=4).map(|i|(format!("part-{i}.txt"),page(seed,i))).collect()),
             Scenario::Mcp=>("Call the benchmark MCP get_page tool for pages 1 through 4. Find the single TARGET= value in each response. Return only a JSON array of four strings in page order.".into(),vec![]),
+            Scenario::LongContext => return Self::long(seed,640),
             Scenario::Implement=>(format!("Read contract.txt and implement the function. {LANG}"),vec![("contract.txt".into(),format!("Return x+y clamped to the inclusive interval [0,{cap}]. Handle negative values."))]),
             Scenario::Fix=>(format!("Read contract.txt and broken.json. Correct the bug. {LANG}"),vec![("contract.txt".into(),format!("Return x-y clamped to the inclusive interval [0,{cap}].")),("broken.json".into(),json!(["min",cap,["min",0,["sub","x","y"]]]).to_string())]),
             Scenario::Refactor=>(format!("Read original.json and contract.txt. Refactor without changing behavior. No if, lt or le; at most five expression nodes (each operator, literal or variable is a node). {LANG}"),vec![("contract.txt".into(),"Preserve original.json behavior, including equality.".into()),("original.json".into(),json!(["if",["lt","x","y"],["add","x",cap],["add","y",cap]]).to_string())]),
         };
         Self{prompt,files,scenario,seed}
     }
-    pub(crate) fn total(&self)->u32 { if matches!(self.scenario,Scenario::Files|Scenario::Mcp){4}else{50} }
-    pub(crate) fn verify(&self,answer:&str)->u32 {
-        if answer.len()>8192{return 0;}
-        let Ok(v)=serde_json::from_str::<Value>(answer.trim()) else{return 0;};
-        if matches!(self.scenario,Scenario::Files|Scenario::Mcp){
-            let Some(items)=v.as_array().filter(|a|a.len()==4) else{return 0;};
-            return items.iter().enumerate().filter(|(i,v)| v.as_str()==Some(target(self.seed,*i as u32+1).as_str())).count() as u32;
+    // Four needles near the beginning, thirds and end, even when resized.
+    pub(crate) fn long(seed:u64, rows:u32)->Self {
+        let rows=rows.max(8);
+        let positions=[1, rows/3, rows*2/3, rows-2];
+        let mut prompt=String::from("Read the synthetic log below. Find the four TARGET= values. Return only a JSON array of four strings in occurrence order. All other records are distractors.\n");
+        for n in 0..rows {
+            if let Some(index)=positions.iter().position(|&position|position==n) {
+                prompt.push_str(&format!("TARGET={}\n",target(seed,index as u32+1)));
+            } else {
+                let key=(seed as u32).wrapping_mul(n.wrapping_add(1)).rotate_left(n%31);
+                prompt.push_str(&format!("record={n:04} service=inventory status=normal region=west checksum={key:08x} revision={} owner=archive note=verified\n",n.wrapping_mul(7919)));
+            }
         }
-        if !valid(&v,0) || (self.scenario==Scenario::Refactor && !size(&v,0).is_some_and(|n|n<=5)){return 0;}
+        prompt.push_str("Return the four TARGET values in occurrence order as a JSON array of strings. Do not include explanations.");
+        Self{prompt,files:vec![],scenario:Scenario::LongContext,seed}
+    }
+    pub(crate) fn total(&self)->u32 { if matches!(self.scenario,Scenario::Files|Scenario::Mcp|Scenario::LongContext){4}else{50} }
+    #[cfg(test)]
+    fn verify(&self, answer: &str) -> u32 { self.evaluate(answer).passed }
+    pub(crate) fn evaluate(&self, answer: &str) -> Verification {
+        let (v, format) = match parse_answer(answer) {
+            Ok(parsed) => parsed,
+            Err(reason) => return Verification { passed: 0, format: None, failure: Some(reason) },
+        };
+        let fail = |reason| Verification { passed: 0, format: Some(format), failure: Some(reason) };
+        if matches!(self.scenario,Scenario::Files|Scenario::Mcp|Scenario::LongContext){
+            let Some(items)=v.as_array().filter(|a|a.len()==4 && a.iter().all(Value::is_string)) else{return fail("invalid_shape");};
+            let passed = items.iter().enumerate().filter(|(i,v)| v.as_str()==Some(target(self.seed,*i as u32+1).as_str())).count() as u32;
+            return Verification { passed, format: Some(format), failure: (passed != self.total()).then_some("wrong_values") };
+        }
+        if !valid(&v,0) { return fail("invalid_expression"); }
+        if self.scenario==Scenario::Refactor && !size(&v,0).is_some_and(|n|n<=5) { return fail("refactor_constraint"); }
         let cap=3+(self.seed%13) as i64;
         let values=[-100,-1,0,1,cap,cap+1,100];
         let check=|x:i64,y:i64| eval(&v,x,y,0)==Some(match self.scenario {
@@ -46,7 +106,7 @@ impl Fixture {
         let mut passed=0;
         for x in values { for y in values { if check(x,y){passed+=1;} } }
         if check((self.seed%97) as i64-48,((self.seed/97)%97) as i64-48){passed+=1;}
-        passed
+        Verification { passed, format: Some(format), failure: (passed != self.total()).then_some("wrong_behavior") }
     }
 }
 // Validate even unselected branches; evaluation itself short-circuits.
@@ -113,6 +173,36 @@ fn response(seed:u64,req:&Value)->Option<Value>{
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fixed_fixtures_and_strict_answer_diagnostics() {
+        assert_eq!(solo_window(None, Some(212992)), Some((212992, "auto_solo")));
+        assert_eq!(solo_window(None, Some(10000)), Some((10000, "auto_solo")));
+        assert_eq!(solo_window(Some(65536), Some(212992)), Some((65536, "manual")));
+        assert_eq!(solo_window(Some(8192), None), Some((8192, "manual")));
+        assert_eq!(solo_window(None, None), None);
+        assert_ne!(seed(1, 0), seed(2, 0));
+        let fixture = Fixture::new(Scenario::Files, seed(1, 0));
+        let answer = json!((1..=4).map(|i| target(seed(1, 0), i)).collect::<Vec<_>>()).to_string();
+        assert_eq!(fixture.evaluate(&answer).passed, 4);
+        let fenced = format!("\x60\x60\x60json\r\n{answer}\r\n\x60\x60\x60");
+        assert_eq!(fixture.evaluate(&fenced).format, Some(AnswerFormat::FencedJson));
+        assert_eq!(fixture.evaluate(&fenced).passed, 4);
+        assert_eq!(fixture.evaluate(&format!("Here is the answer: {answer}")).failure, Some("invalid_json"));
+        assert_eq!(fixture.evaluate("[]").failure, Some("invalid_shape"));
+        assert_eq!(fixture.evaluate("[\"a\",\"b\",\"c\",\"d\"]").failure, Some("wrong_values"));
+        let long = Fixture::long(seed(1, 5),640);
+        assert!(long.prompt.len() > 60000);
+        assert_eq!(long.prompt.matches("TARGET=").count(), 5); // one instruction and four records
+        let expected=json!((1..=4).map(|i| target(seed(1,5),i)).collect::<Vec<_>>()).to_string();
+        assert_eq!(long.evaluate(&expected).passed,4);
+        for rows in [8, 64, 6400] {
+            let fixture=Fixture::long(seed(1,5),rows);
+            let needles:Vec<_>=fixture.prompt.lines().filter_map(|l|l.strip_prefix("TARGET=")).collect();
+            assert_eq!(needles.len(),4);
+            assert_eq!(fixture.evaluate(&json!(needles).to_string()).passed,4);
+        }
+    }
+
     #[test]
     fn behavioral_checks_and_refactor_constraint(){
         let seed=5;let cap=8;

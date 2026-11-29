@@ -11,6 +11,7 @@ export const benchmarkStages = {
   checking_pi: 'Проверка Pi',
   code_mode_off: 'Code Mode: OFF',
   code_mode_on: 'Code Mode: ON',
+  long_context: 'Длинный контекст',
   loading_and_prefill: 'Загрузка и промпт',
   prefill: 'Обработка промпта',
   generating: 'Генерация',
@@ -105,11 +106,13 @@ function renderCodeMode(report) {
     dateStyle: 'short', timeStyle: 'short'
   }) : '';
   get('benchmark-code-mode-note').textContent = [
-    'Последний замер: ' + whole.format(report.context_tokens) + ' токенов',
+    (report.scenario === 'agent_suite_v3' ? 'V3 · рабочий контекст: ' : 'Старый замер: ') + whole.format(report.context_tokens) + ' токенов',
+    report.context_source === 'auto_solo' ? 'Auto Solo' : report.context_source === 'manual' ? 'Ручной' : '',
     report.expected_pairs ? `${report.expected_pairs} задач на режим · холодные прогоны` : '4 файла · старый одиночный тест', measured,
   ].filter(Boolean).join(' · ');
   const comparable = comparableCodeMode(report);
   renderTrials(report);
+  renderLongContext(report);
   get('benchmark-code-mode-highlights').hidden = !comparable;
   for (const [id, off, on] of [
     ['token-delta', totalTokens(report.off), totalTokens(report.on)],
@@ -133,6 +136,7 @@ function renderCodeMode(report) {
     ['Вход, токены', s => count(s?.usage?.input_tokens), s => s?.usage?.input_tokens],
     ['Выход, токены', s => count(s?.usage?.output_tokens), s => s?.usage?.output_tokens],
     ['Факт. контекст', s => count(s?.observed_context_tokens)],
+    ...(report.scenario==='agent_suite_v3' ? [['Пиковый вход', s => count(s?.usage?.peak_input_tokens)]] : []),
     ['Генерации LLM', s => count(s?.usage?.generations), s => s?.usage?.generations],
     ['Прямые вызовы', s => count(s?.usage?.direct_calls)],
     ['Вложенные вызовы', s => count(s?.usage?.nested_calls)],
@@ -165,10 +169,70 @@ function renderCodeMode(report) {
   recommendation.textContent = report.stopped_reason ??
     (comparable && report.recommendation ? 'Рекомендация: ' + report.recommendation.toUpperCase() +
       ' · меньше токенов и времени. Синтетические тесты, не гарантия.' :
-      'Нет однозначной рекомендации. Проверь на реальных задачах.');
+      (report.scenario !== 'agent_suite_v3' ? 'Старый набор тестов. Повтори замер V3 для сравнения.' :
+        report.on?.usage?.code_mode_calls === 0 ? 'Code Mode включён, но не использован. Сравнение его эффективности невозможно.' :
+        Object.keys(report.scenario_recommendations??{}).length ? 'Общего победителя нет. Рекомендации по сценариям — в таблице задач.' :
+        'Нет однозначной рекомендации. Проверь на реальных задачах.'));
 }
 
 const scenarioTitles={file_filter:'Файлы',implement:'Реализация',bug_fix:'Исправление бага',refactor:'Рефакторинг',mcp_filter:'MCP'};
+const failureLabels={invalid_json:'Формат JSON',answer_too_large:'Ответ слишком длинный',invalid_shape:'Структура ответа',invalid_expression:'Недопустимое выражение',refactor_constraint:'Ограничения рефакторинга',wrong_values:'Неверные значения',wrong_behavior:'Неверная логика',runtime_error:'Ошибка запуска',timeout:'Тайм-аут',incomplete:'Незавершённый ответ',context_mismatch:'Контекст не совпал',missing_tool_evidence:'Нет подтверждения вызова',unverified_long_input:'Длина входа не подтверждена',fill_mismatch:'Заполнение вне диапазона',isolation:'Изоляция не подтверждена',insufficient_headroom:'Нет места для ответа'};
+function renderLongContext(report) {
+  const points=report.long_context_profile??[];
+  const table=get('benchmark-long-context-table');
+  const body=get('benchmark-long-context-results');
+  table.hidden=!points.length;
+  if(points.length){
+    body.replaceChildren(...points.map(point=>{
+      const row=element('tr','');
+      const label=element('th',point.target_percent+'%');
+      label.scope='row';
+      const input=element('td',point.actual_percent==null?'—':oneDecimal.format(point.actual_percent)+'%');
+      if(point.input_tokens!=null)input.append(element('small',whole.format(point.input_tokens)+' ток.'));
+      if(!point.fill_verified)input.append(element('small','Не подтверждено'));
+      const result=element('td',point.checks_passed==null?'—':point.checks_passed+'/'+point.checks_total);
+      result.dataset.result=point.passed?'passed':'failed';
+      result.title=point.error??'';
+      if(point.failure_kind)result.append(element('small',failureLabels[point.failure_kind]??point.failure_kind));
+      if(point.answer_preview!=null){
+        const details=element('details','');details.className='benchmark-answer';
+        details.append(element('summary','Ответ'),element('pre',point.answer_preview||'(пусто)'));
+        result.append(details);
+      }
+      const speed=element('td',rate(point.prefill_tokens_per_second)+' / '+rate(point.generation_tokens_per_second));
+      speed.title='Prefill / генерация, токенов/с';
+      speed.append(element('small',elapsed(point.prefill_ms)+' / '+elapsed(point.generation_ms)));
+      const memory=element('td',mem(point.memory?.gpu_peak_delta_bytes)+' / '+mem(point.memory?.ram_peak_delta_bytes));
+      memory.title='VRAM / RAM, пиковый прирост';
+      const time=element('td',elapsed(point.elapsed_ms));
+      time.append(element('small','Попыток: '+point.attempts));
+      row.append(label,input,result,speed,memory,time);
+      return row;
+    }));
+    get('benchmark-long-context').hidden=false;
+    get('benchmark-long-context-note').textContent=['Окно '+whole.format(report.context_tokens)+' токенов · Ollama · '+points.length+'/4 уровней',report.long_context_skip_reason].filter(Boolean).join(' · ');
+    const answer=get('benchmark-long-context-answer');answer.hidden=true;answer.textContent='';
+    return;
+  }
+  body.replaceChildren();
+
+  const panel=get('benchmark-long-context');
+  panel.hidden=report.scenario!=='agent_suite_v3';
+  const sample=report.long_context;
+  const note=get('benchmark-long-context-note');
+  note.textContent=sample ? [
+    sample.passed?'Пройден':'Не пройден',
+    whole.format(sample.checks_passed)+'/'+whole.format(sample.checks_total),
+    'вход: '+(sample.usage?.first_input_tokens==null?'неизвестно':whole.format(sample.usage.first_input_tokens))+' токенов',
+    'окно: '+(sample.observed_context_tokens==null?'неизвестно':whole.format(sample.observed_context_tokens)),
+    elapsed(sample.elapsed_ms),'VRAM Δ '+mem(sample.memory?.gpu_peak_delta_bytes),
+    'RAM Δ '+mem(sample.memory?.ram_peak_delta_bytes),
+    failureLabels[sample.failure_kind]??sample.error
+  ].filter(Boolean).join(' · ') : report.long_context_skip_reason ?? 'Нет результата';
+  const answer=get('benchmark-long-context-answer');
+  answer.hidden=sample?.answer_preview==null;
+  answer.textContent=sample?.answer_preview || (sample?.answer_preview===''?'(пусто)':'');
+}
 function renderTrials(report){
   const panel=get('benchmark-agent-trials');
   const body=get('benchmark-agent-trial-results');
@@ -178,9 +242,22 @@ function renderTrials(report){
     const row=element('tr','');
     const title=element('th',(scenarioTitles[trial.scenario]??trial.scenario)+' · '+trial.repeat);
     title.scope='row';
+    const winner=report.scenario_recommendations?.[trial.scenario];
+    if(winner) title.append(element('small','Лучше '+winner.toUpperCase()));
     const cell=sample=>{
       const td=element('td',sample?`${sample.checks_passed}/${sample.checks_total} · ${elapsed(sample.elapsed_ms)}`:'—');
-      if(sample){td.dataset.result=sample.passed?'passed':'failed';td.title=sample.error??'';}
+      if(sample){
+        td.dataset.result=sample.passed?'passed':'failed';
+        td.title=sample.error??'';
+        if(sample.failure_kind) td.append(element('small',failureLabels[sample.failure_kind]??sample.failure_kind));
+        if(sample.answer_format==='fenced_json') td.append(element('small','JSON в блоке'));
+        if(sample.answer_preview!=null) {
+          const details=element('details','');
+          details.className='benchmark-answer';
+          details.append(element('summary','Ответ'),element('pre',sample.answer_preview||'(пусто)'));
+          td.append(details);
+        }
+      }
       return td;
     };
     row.append(title,cell(trial.off),cell(trial.on));
