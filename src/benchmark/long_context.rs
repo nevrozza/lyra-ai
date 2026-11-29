@@ -26,6 +26,7 @@ pub(crate) struct Point {
     pub attempts:usize,
     pub rows:u32,
     pub output_limit:u32,
+    pub timeout_seconds:u64,
     pub checks_passed:Option<u32>,
     pub checks_total:u32,
     pub passed:bool,
@@ -47,7 +48,7 @@ impl Point {
         let target=u64::from(window)*u64::from(percent)/100;
         let reserve=u64::from(window).saturating_sub(target.saturating_add(tolerance(window)));
         Self{target_percent:percent,requested_context:window,target_input_tokens:target,
-            attempts:attempt,rows,output_limit:reserve.min(512) as u32,checks_total:4,..Default::default()}
+            attempts:attempt,rows,output_limit:reserve.min(512) as u32,timeout_seconds:request_timeout(target),checks_total:4,..Default::default()}
     }
 
     pub(crate) fn scorecard(&self)->Value {
@@ -69,6 +70,9 @@ impl Point {
 // A tolerance of two percentage points of the actual requested window.
 // No claim of an exact percentage from text length or estimated token count.
 fn tolerance(window:u32)->u64{(u64::from(window)*2/100).max(1)}
+// Prefill of a genuinely long prompt can take far longer than a short agent request.
+// Bound the wait explicitly; cancellation takes effect at the safe attempt boundary.
+fn request_timeout(target:u64)->u64{(300+target/256).min(900)}
 
 pub(crate) fn initial_rows(target:u64,previous:Option<(u32,u64)>)->u32 {
     match previous.filter(|(rows,tokens)|*rows>0&&*tokens>0) {
@@ -109,7 +113,7 @@ pub(crate) fn measure(model:&str,window:u32,percent:u32,rows:u32,attempt:usize)-
             "options":{"num_ctx":window,"num_predict":point.output_limit,"temperature":0.0,"seed":42}});
         // Native generate is used exclusively for synthetic benchmark metrics.
         // This is not a Pi run and does not measure tool calls or agent throughput.
-        let response=ollama::agent(Duration::from_secs(300))
+        let response=ollama::agent(Duration::from_secs(point.timeout_seconds))
             .post("http://127.0.0.1:11434/api/generate").send_json(request)
             .map_err(|e|format!("Ollama long-context request failed: {e}"))
             .and_then(|r|r.into_json::<Value>().map_err(|e|format!("Invalid Ollama benchmark response: {e}")));
@@ -165,6 +169,8 @@ mod tests{
         let p=Point::new(212992,90,100,1);
         assert_eq!(p.target_input_tokens,191692);
         assert_eq!(p.output_limit,512);
+        assert_eq!(p.timeout_seconds,900);
+        assert_eq!(request_timeout(4096),316);
         assert!(fill_matches(212992,p.target_input_tokens,191692,512));
         assert!(!fill_matches(212992,p.target_input_tokens,150000,512));
         let small=Point::new(2048,90,8,1);
