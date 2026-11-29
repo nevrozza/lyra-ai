@@ -53,6 +53,11 @@ export function shouldSubmitPrompt(event) {
     && !event.ctrlKey && !event.altKey && !event.metaKey;
 }
 
+// Creation scope comes from the menu's owner, never the active conversation.
+export function projectCreationTarget(project, group) {
+  return { project_id: project.id, ...(group ? { group_id: group.id } : {}) };
+}
+
 export function createProjects({ onSelection = () => {} } = {}) {
   const tree = get('project-tree');
   const projectDialog = get('project-dialog');
@@ -266,10 +271,6 @@ export function createProjects({ onSelection = () => {} } = {}) {
     activeAgents.hidden = !agentStatus;
     if (activeAgents.textContent !== agentStatus) activeAgents.textContent = agentStatus;
     get('new-project').disabled = !ready;
-    get('new-project-chat').hidden = !project || project.archived || archiveView;
-    get('new-project-chat').disabled = !ready;
-    get('new-project-task').hidden = !project || project.archived || archiveView;
-    get('new-project-task').disabled = !ready || !(installedModels.length || run?.model);
     for (const button of tree.querySelectorAll('.project-entry-more')) button.disabled = !ready;
     updateContextControls();
     for (const button of tree.querySelectorAll('.group-context-entry')) button.disabled = !ready;
@@ -280,7 +281,7 @@ export function createProjects({ onSelection = () => {} } = {}) {
     get('cancel-project').disabled = saving || picking;
     get('cancel-project-chat').disabled = saving;
     get('cancel-project-task-form').disabled = saving;
-    taskForm.querySelector('[type="submit"]').disabled = !ready;
+    taskForm.querySelector('[type="submit"]').disabled = !ready || !taskModel.value;
     for (const button of folderList.querySelectorAll('button')) button.disabled = !ready;
     projectForm.querySelector('[type="submit"]').disabled = !ready;
     chatForm.querySelector('[type="submit"]').disabled = !ready;
@@ -362,8 +363,12 @@ export function createProjects({ onSelection = () => {} } = {}) {
     closeEntryMenu();
     tree.replaceChildren(...projects.map(project => {
       const item = element('li', '');
-      const heading = treeButton(project.name, project.id, undefined);
-      heading.classList.add('project-tree-heading');
+      const heading = element('button', '');
+      heading.type = 'button';
+      heading.className = 'project-tree-heading';
+      heading.title = project.name;
+      heading.dataset.projectEntry = `${project.id}/`;
+      heading.append(element('span', project.name));
       const icon = stateIcon();
       icon.dataset.projectProgress = project.id;
       icon.dataset.projectId = project.id;
@@ -386,15 +391,8 @@ export function createProjects({ onSelection = () => {} } = {}) {
         chevron.textContent = '▸';
       };
       heading.onclick = () => {
-        // Select a different project first; clicking the current project
-        // toggles its children without closing the conversation.
-        if (project.id !== projectId) {
-          collapsedProjects.delete(project.id);
-          report();
-          select({ project: project.id, chat: undefined });
-          return;
-        }
         if (!chats.length) return;
+        // Disclosure only; the active conversation and its draft stay intact.
         if (collapsedProjects.has(project.id)) collapsedProjects.delete(project.id);
         else collapsedProjects.add(project.id);
         applyProjectCollapsed();
@@ -558,6 +556,10 @@ export function createProjects({ onSelection = () => {} } = {}) {
     } else {
       if (group) add('Общий контекст', () => openGroupContext(project, group));
       if (!project.archived && !archived) {
+        if (!chat && !archiveView) {
+          add('Новый чат', () => openChatForm(undefined, project, group));
+          add('Новая задача', () => openTaskForm(project, group), !(installedModels.length || run?.model));
+        }
         if (group) add('Настройки группы', () => openGroupForm(project, group));
         else if (chat) add('Настройки чата', () => openChatForm(chat, project), busy);
         else add('Настройки проекта', () => openProjectForm(project));
@@ -748,7 +750,7 @@ export function createProjects({ onSelection = () => {} } = {}) {
     }
 
     renderTree(projects);
-    get('project-selection').hidden = !project;
+    get('project-selection').hidden = !chat;
     const breadcrumb = get('project-breadcrumb');
     get('project-header-meta').hidden = !chat;
     breadcrumb.hidden = !chat;
@@ -877,8 +879,10 @@ export function createProjects({ onSelection = () => {} } = {}) {
     const empty = get('project-empty');
     empty.hidden = entries.length > 0 || Boolean(chatRun(chatId));
     empty.textContent = chatId ? 'Начни разговор — напиши сообщение ниже.'
-      : projectId ? archiveView ? 'Выбери чат, чтобы прочитать переписку.' : 'Выбери чат или начни новый.'
-        : archiveView ? 'Здесь появятся архивированные проекты и чаты.' : 'Создай проект, чтобы начать работу.';
+      : archiveView ? 'Выбери чат, чтобы прочитать переписку.'
+        : catalog?.projects.some(project => !project.archived)
+          ? 'Выбери чат или создай новый через меню проекта или группы.'
+          : 'Создай проект, чтобы начать работу.';
     messages.hidden = !entries.length;
     // Snapshot open states before replacing history. Keep the outer and inner
     // disclosures independent even while tool results stream in.
@@ -1160,14 +1164,18 @@ export function createProjects({ onSelection = () => {} } = {}) {
       folders,
     }, async project => {
       projectDialog.close();
+      // Saving project settings must not switch away from an open chat.
       archiveView = false;
-      await refresh({ project: project.id, chat: chatId });
+      if (editing == null) collapsedProjects.delete(project.id);
+      await refresh();
     });
   };
 
   let chatEditor;
-  function openChatForm(chat, project = selectedProject()) {
-    chatEditor = { project, chat };
+  function openChatForm(chat, project, group) {
+    if (!available() || !project || project.archived || archiveView) return;
+    chatEditor = { project, chat, group };
+    get('project-chat-target').textContent = [project.name, (group ?? chat?.group)?.name].filter(Boolean).join(' / ');
     const name = get('project-chat-name');
     name.value = chat?.name ?? '';
     name.readOnly = false;
@@ -1178,28 +1186,31 @@ export function createProjects({ onSelection = () => {} } = {}) {
     report();
   }
 
-  get('new-project-chat').onclick = () => openChatForm();
-  let taskProject;
-  let taskBatch;
-  get('new-project-task').onclick = () => {
-    taskProject = selectedProject();
-    taskBatch = crypto.randomUUID();
-    taskForm.reset();
+  let taskEditor;
+  function openTaskForm(project, group) {
+    if (!available() || project.archived || archiveView) return;
     const models = [...new Set([run?.model, ...installedModels].filter(Boolean))];
-    setOptions(taskModel, models.map(model => [model, model]), refreshModels());
+    if (!models.length) return;
+    taskEditor = { project, group, batch: crypto.randomUUID() };
+    taskForm.reset();
+    get('project-task-target').textContent = [project.name, group?.name].filter(Boolean).join(' / ');
+    const preferred = project.id === projectId ? chatModels.get(chatId) ?? taskChat(selectedChat())?.job?.model : undefined;
+    setOptions(taskModel, models.map(model => [model, model]), models.includes(preferred) ? preferred : models[0]);
     taskDialog.showModal();
     report();
-  };
+    updateControls();
+  }
   get('cancel-project-task-form').onclick = () => taskDialog.close();
   taskDialog.oncancel = event => {
     if (saving) event.preventDefault();
   };
   taskForm.onsubmit = event => {
     event.preventDefault();
-    const project = taskProject;
+    if (!taskEditor || !taskModel.value) return;
+    const { project, group, batch } = taskEditor;
     save('/projects/tasks', {
-      project_id: project.id,
-      batch_id: taskBatch,
+      ...projectCreationTarget(project, group),
+      batch_id: batch,
       tasks: [{
         name: get('project-task-name').value,
         prompt: get('project-task-prompt').value,
@@ -1213,10 +1224,10 @@ export function createProjects({ onSelection = () => {} } = {}) {
   };
   chatForm.onsubmit = event => {
     event.preventDefault();
-    const { project, chat } = chatEditor;
+    if (!chatEditor) return;
+    const { project, chat, group } = chatEditor;
     save(chat ? '/projects/sessions/settings' : '/projects/sessions', {
-      project_id: project.id,
-      ...(chat ? { project_session_id: chat.id } : {}),
+      ...(chat ? { project_id: project.id, project_session_id: chat.id } : projectCreationTarget(project, group)),
       name: get('project-chat-name').value,
     }, async chat => {
       chatDialog.close();
