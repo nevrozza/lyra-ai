@@ -11,6 +11,7 @@ export const benchmarkStages = {
   checking_pi: 'Проверка Pi',
   code_mode_off: 'Code Mode: OFF',
   code_mode_on: 'Code Mode: ON',
+  long_context: 'Длинный контекст',
   loading_and_prefill: 'Загрузка и промпт',
   prefill: 'Обработка промпта',
   generating: 'Генерация',
@@ -105,11 +106,12 @@ function renderCodeMode(report) {
     dateStyle: 'short', timeStyle: 'short'
   }) : '';
   get('benchmark-code-mode-note').textContent = [
-    'Последний замер: ' + whole.format(report.context_tokens) + ' токенов',
+    (report.scenario === 'agent_suite_v3' ? 'V3 · короткие задачи: ' : 'Старый замер: ') + whole.format(report.context_tokens) + ' токенов',
     report.expected_pairs ? `${report.expected_pairs} задач на режим · холодные прогоны` : '4 файла · старый одиночный тест', measured,
   ].filter(Boolean).join(' · ');
   const comparable = comparableCodeMode(report);
   renderTrials(report);
+  renderLongContext(report);
   get('benchmark-code-mode-highlights').hidden = !comparable;
   for (const [id, off, on] of [
     ['token-delta', totalTokens(report.off), totalTokens(report.on)],
@@ -169,6 +171,22 @@ function renderCodeMode(report) {
 }
 
 const scenarioTitles={file_filter:'Файлы',implement:'Реализация',bug_fix:'Исправление бага',refactor:'Рефакторинг',mcp_filter:'MCP'};
+const failureLabels={invalid_json:'Формат JSON',answer_too_large:'Ответ слишком длинный',invalid_shape:'Структура ответа',invalid_expression:'Недопустимое выражение',refactor_constraint:'Ограничения рефакторинга',wrong_values:'Неверные значения',wrong_behavior:'Неверная логика',runtime_error:'Ошибка запуска',timeout:'Тайм-аут',incomplete:'Незавершённый ответ',context_mismatch:'Контекст не совпал',missing_tool_evidence:'Нет подтверждения вызова',unverified_long_input:'Длина входа не подтверждена'};
+function renderLongContext(report) {
+  const panel=get('benchmark-long-context');
+  panel.hidden=report.scenario!=='agent_suite_v3';
+  const sample=report.long_context;
+  const note=get('benchmark-long-context-note');
+  note.textContent=sample ? [
+    sample.passed?'Пройден':'Не пройден',
+    whole.format(sample.checks_passed)+'/'+whole.format(sample.checks_total),
+    'вход: '+(sample.usage?.first_input_tokens==null?'неизвестно':whole.format(sample.usage.first_input_tokens))+' токенов',
+    'окно: '+(sample.observed_context_tokens==null?'неизвестно':whole.format(sample.observed_context_tokens)),
+    elapsed(sample.elapsed_ms),'VRAM Δ '+mem(sample.memory?.gpu_peak_delta_bytes),
+    'RAM Δ '+mem(sample.memory?.ram_peak_delta_bytes),
+    failureLabels[sample.failure_kind]??sample.error
+  ].filter(Boolean).join(' · ') : report.long_context_skip_reason ?? 'Нет результата';
+}
 function renderTrials(report){
   const panel=get('benchmark-agent-trials');
   const body=get('benchmark-agent-trial-results');
@@ -178,9 +196,22 @@ function renderTrials(report){
     const row=element('tr','');
     const title=element('th',(scenarioTitles[trial.scenario]??trial.scenario)+' · '+trial.repeat);
     title.scope='row';
+    const winner=report.scenario_recommendations?.[trial.scenario];
+    if(winner) title.append(element('small','Лучше '+winner.toUpperCase()));
     const cell=sample=>{
       const td=element('td',sample?`${sample.checks_passed}/${sample.checks_total} · ${elapsed(sample.elapsed_ms)}`:'—');
-      if(sample){td.dataset.result=sample.passed?'passed':'failed';td.title=sample.error??'';}
+      if(sample){
+        td.dataset.result=sample.passed?'passed':'failed';
+        td.title=sample.error??'';
+        if(sample.failure_kind) td.append(element('small',failureLabels[sample.failure_kind]??sample.failure_kind));
+        if(sample.answer_format==='fenced_json') td.append(element('small','JSON в блоке'));
+        if(sample.answer_preview!=null) {
+          const details=element('details','');
+          details.className='benchmark-answer';
+          details.append(element('summary','Ответ'),element('pre',sample.answer_preview||'(пусто)'));
+          td.append(details);
+        }
+      }
       return td;
     };
     row.append(title,cell(trial.off),cell(trial.on));

@@ -25,6 +25,7 @@ pub enum Stage {
     CheckingPi,
     CodeModeOff,
     CodeModeOn,
+    LongContext,
     LoadingAndPrefill,
     Prefill,
     Generating,
@@ -56,6 +57,8 @@ pub struct Record {
 pub(crate) struct AgentUsage {
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
+    pub first_input_tokens: Option<u64>,
+    pub peak_input_tokens: Option<u64>,
     pub generations: u64,
     pub direct_calls: u64,
     pub nested_calls: u64,
@@ -72,6 +75,8 @@ impl AgentUsage {
                 previous.zip(next).map(|(a, b)| a.saturating_add(b))
             }
         };
+        if first { self.first_input_tokens = input; }
+        self.peak_input_tokens = if first { input } else { self.peak_input_tokens.zip(input).map(|(a,b)| a.max(b)) };
         self.input_tokens = add(self.input_tokens, input);
         self.output_tokens = add(self.output_tokens, output);
         self.generations = self.generations.saturating_add(1);
@@ -95,6 +100,12 @@ pub(crate) struct CodeModeSample {
     pub checks_total: u32,
     #[serde(default)]
     pub memory: Option<AgentMemory>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_preview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_format: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_kind: Option<String>,
 }
 #[derive(Clone,Debug,Default,Serialize,Deserialize)]
 pub(crate) struct AgentMemory {
@@ -123,6 +134,12 @@ pub struct CodeModeBenchmark {
     pub(crate) model_digest: Option<String>,
     #[serde(default)]
     pub(crate) ollama_version: Option<String>,
+    #[serde(default)]
+    pub(crate) scenario_recommendations: BTreeMap<String,String>,
+    #[serde(default)]
+    pub(crate) long_context: Option<CodeModeSample>,
+    #[serde(default)]
+    pub(crate) long_context_skip_reason: Option<String>,
 }
 
 impl CodeModeBenchmark {
@@ -151,6 +168,9 @@ impl CodeModeBenchmark {
             "identity_matches": identity_matches, "expected_per_mode": self.expected_pairs, "complete": complete,
             "off": stats(false, self.off.as_ref()), "on": stats(true, self.on.as_ref()),
             "passed_by_scenario_off_on": by_scenario,
+            "scenario_recommendations": if identity_matches == Some(true) && self.scenario == tasks::SUITE { Some(&self.scenario_recommendations) } else { None },
+            "long_context": self.long_context.as_ref().map(|sample| json!({"requested_context":tasks::LONG_CONTEXT,"observed_context":sample.observed_context_tokens,"passed":sample.passed,"checks_passed":sample.checks_passed,"checks_total":sample.checks_total,"first_input_tokens":sample.usage.as_ref().and_then(|u|u.first_input_tokens),"elapsed_ms":sample.elapsed_ms,"failure_kind":sample.failure_kind,"memory":sample.memory})),
+            "long_context_skip_reason": self.long_context_skip_reason,
             "recommendation": if identity_matches == Some(true) && complete { self.recommendation.as_deref() } else { None }})
     }
 
@@ -158,24 +178,44 @@ impl CodeModeBenchmark {
         self.off=aggregate_samples(self.trials.iter().filter_map(|t|t.off.as_ref()),self.expected_pairs);
         self.on=aggregate_samples(self.trials.iter().filter_map(|t|t.on.as_ref()),self.expected_pairs);
     }
+    pub(crate) fn recommend_scenarios(&self) -> BTreeMap<String,String> {
+        if self.scenario != tasks::SUITE || self.stopped_reason.is_some() { return BTreeMap::new(); }
+        tasks::SCENARIOS.into_iter().filter_map(|scenario| {
+            let trials: Vec<_> = self.trials.iter().filter(|t| t.scenario == scenario.id()).collect();
+            if trials.len() != tasks::REPEATS || !(1..=tasks::REPEATS).all(|repeat| trials.iter().filter(|t| t.repeat == repeat).count() == 1) { return None; }
+            // Actual nested calls in every ON repeat, not just enabled settings.
+            if !trials.iter().all(|t| t.off.as_ref().zip(t.on.as_ref()).is_some_and(|(a,b)| comparable_pair(a,b,self.context_tokens))) { return None; }
+            let off = aggregate_samples(trials.iter().filter_map(|t| t.off.as_ref()), tasks::REPEATS)?;
+            let on = aggregate_samples(trials.iter().filter_map(|t| t.on.as_ref()), tasks::REPEATS)?;
+            let winner = pair_winner(&off, &on, self.context_tokens)?;
+            // Require the direction to hold on every repeat (small sample).
+            if !trials.iter().all(|t| pair_winner(t.off.as_ref().unwrap(),t.on.as_ref().unwrap(),self.context_tokens).as_deref() == Some(winner.as_str())) { return None; }
+            Some((scenario.id().into(), winner))
+        }).collect()
+    }
+
     pub(crate) fn recommend(&self) -> Option<String> {
         let (off, on) = (self.off.as_ref()?, self.on.as_ref()?);
         if self.expected_pairs==0 || self.trials.len()!=self.expected_pairs { return None; }
-        if self.stopped_reason.is_some() || !off.passed || !on.passed ||
-            off.observed_context_tokens != Some(u64::from(self.context_tokens)) ||
-            on.observed_context_tokens != off.observed_context_tokens {
-            return None;
-        }
-        let (a,b) = (off.usage.as_ref()?, on.usage.as_ref()?);
-        if b.code_mode_calls == 0 || b.nested_calls == 0 || a.code_mode_calls != 0 ||
-            b.tool_errors > a.tool_errors { return None; }
-        let (a,b) = (a.total()?, b.total()?);
-        // Never mutate the model setting automatically.
-        // Recommend only if the same mode wins on both metrics.
-        if b < a && on.elapsed_ms < off.elapsed_ms { Some("on".into()) }
-        else if a < b && off.elapsed_ms < on.elapsed_ms { Some("off".into()) }
-        else { None }
+        if self.stopped_reason.is_some() { return None; }
+        pair_winner(off,on,self.context_tokens)
     }
+}
+
+fn comparable_pair(off: &CodeModeSample, on: &CodeModeSample, context: u32) -> bool {
+    off.passed && on.passed && off.observed_context_tokens == Some(u64::from(context)) &&
+        on.observed_context_tokens == off.observed_context_tokens &&
+        off.usage.as_ref().zip(on.usage.as_ref()).is_some_and(|(a,b)|
+            a.code_mode_calls == 0 && a.nested_calls == 0 && b.code_mode_calls > 0 && b.nested_calls > 0)
+}
+
+fn pair_winner(off: &CodeModeSample, on: &CodeModeSample, context: u32) -> Option<String> {
+    if !comparable_pair(off,on,context) { return None; }
+    let (a,b) = (off.usage.as_ref()?,on.usage.as_ref()?);
+    let (at,bt) = (a.total()?,b.total()?);
+    if bt < at && on.elapsed_ms < off.elapsed_ms && b.tool_errors <= a.tool_errors { Some("on".into()) }
+    else if at < bt && off.elapsed_ms < on.elapsed_ms && a.tool_errors <= b.tool_errors { Some("off".into()) }
+    else { None }
 }
 
 fn aggregate_samples<'a>(iter:impl Iterator<Item=&'a CodeModeSample>,expected:usize)->Option<CodeModeSample>{
@@ -185,6 +225,7 @@ fn aggregate_samples<'a>(iter:impl Iterator<Item=&'a CodeModeSample>,expected:us
     let usage=samples.iter().map(|s|s.usage.as_ref()).collect::<Option<Vec<_>>>().map(|rows|{
         let sum=|field:fn(&AgentUsage)->Option<u64>| rows.iter().try_fold(0u64,|n,r|Some(n.saturating_add(field(r)?)));
         AgentUsage{input_tokens:sum(|r|r.input_tokens),output_tokens:sum(|r|r.output_tokens),
+            first_input_tokens:None,peak_input_tokens:rows.iter().map(|r|r.peak_input_tokens).collect::<Option<Vec<_>>>().and_then(|v|v.into_iter().max()),
             generations:rows.iter().map(|r|r.generations).sum(),direct_calls:rows.iter().map(|r|r.direct_calls).sum(),
             nested_calls:rows.iter().map(|r|r.nested_calls).sum(),code_mode_calls:rows.iter().map(|r|r.code_mode_calls).sum(),
             tool_errors:rows.iter().map(|r|r.tool_errors).sum(),successful_mcp_calls:rows.iter().map(|r|r.successful_mcp_calls).sum()}
@@ -193,7 +234,7 @@ fn aggregate_samples<'a>(iter:impl Iterator<Item=&'a CodeModeSample>,expected:us
     Some(CodeModeSample{passed:samples.len()==expected&&samples.iter().all(|s|s.passed),
         elapsed_ms:samples.iter().map(|s|s.elapsed_ms).sum(),observed_context_tokens:context,usage,
         error:samples.iter().find_map(|s|s.error.clone()),checks_passed:samples.iter().map(|s|s.checks_passed).sum(),
-        checks_total:samples.iter().map(|s|s.checks_total).sum(),memory:Some(AgentMemory{gpu_peak_delta_bytes:peak(|m|m.gpu_peak_delta_bytes),ram_peak_delta_bytes:peak(|m|m.ram_peak_delta_bytes)})})
+        checks_total:samples.iter().map(|s|s.checks_total).sum(),memory:Some(AgentMemory{gpu_peak_delta_bytes:peak(|m|m.gpu_peak_delta_bytes),ram_peak_delta_bytes:peak(|m|m.ram_peak_delta_bytes)}),answer_preview:None,answer_format:None,failure_kind:None})
 }
 
 #[derive(Clone, Copy, Default, Serialize, Deserialize)]
@@ -1022,6 +1063,8 @@ mod profile_tests {
         usage.generation(Some(100), Some(10));
         assert_eq!(usage.total(), None);
         assert_eq!(usage.output_tokens, Some(70));
+        assert_eq!(usage.first_input_tokens, Some(100));
+        assert_eq!(usage.peak_input_tokens, None);
     }
 
     #[test]
@@ -1030,12 +1073,12 @@ mod profile_tests {
             passed: true, elapsed_ms: time, observed_context_tokens: Some(4096),
             usage: Some(AgentUsage { input_tokens: Some(tokens), output_tokens: Some(10),
                 code_mode_calls: calls, nested_calls: calls, ..Default::default() }), error: None,
-            checks_passed:4,checks_total:4,memory:None,
+            checks_passed:4,checks_total:4,memory:None,answer_preview:None,answer_format:None,failure_kind:None,
         };
         let mut result = CodeModeBenchmark { measured_at_unix: 1, scenario: "test".into(),
             context_tokens: 4096, off: Some(sample(0, 100, 100)), on: Some(sample(1, 50, 50)),
             stopped_reason: None, recommendation: None, expected_pairs:1,
-            trials:vec![AgentTrial{scenario:"test".into(),repeat:1,seed:1,off:Some(sample(0,100,100)),on:Some(sample(1,50,50))}], model_digest:None, ollama_version:None };
+            trials:vec![AgentTrial{scenario:"test".into(),repeat:1,seed:1,off:Some(sample(0,100,100)),on:Some(sample(1,50,50))}], model_digest:None, ollama_version:None,scenario_recommendations:BTreeMap::new(),long_context:None,long_context_skip_reason:None };
         assert_eq!(result.recommend().as_deref(), Some("on"));
         result.on.as_mut().unwrap().usage.as_mut().unwrap().code_mode_calls = 0;
         assert_eq!(result.recommend(), None);
@@ -1049,7 +1092,7 @@ mod profile_tests {
 
     #[test]
     fn aggregate_rejects_incomplete_and_unknown_usage() {
-        let one=CodeModeSample{passed:true,elapsed_ms:1,observed_context_tokens:Some(4096),usage:Some(AgentUsage{input_tokens:Some(3),output_tokens:Some(2),..Default::default()}),error:None,checks_passed:4,checks_total:4,memory:None};
+        let one=CodeModeSample{passed:true,elapsed_ms:1,observed_context_tokens:Some(4096),usage:Some(AgentUsage{input_tokens:Some(3),output_tokens:Some(2),..Default::default()}),error:None,checks_passed:4,checks_total:4,memory:None,answer_preview:None,answer_format:None,failure_kind:None};
         let mut two=one.clone();two.usage=None;
         let partial=aggregate_samples([&one,&two].into_iter(),3).unwrap();
         assert!(!partial.passed);assert_eq!(partial.checks_passed,8);assert!(partial.usage.is_none());
@@ -1067,7 +1110,7 @@ mod profile_tests {
         store.save_code_mode_benchmark("model".into(), CodeModeBenchmark {
             measured_at_unix: 1, scenario: "test".into(), context_tokens: 4096,
             off: None, on: None, stopped_reason: Some("stopped".into()), recommendation: None,
-            expected_pairs:10,trials:vec![],model_digest:None,ollama_version:None,
+            expected_pairs:10,trials:vec![],model_digest:None,ollama_version:None,scenario_recommendations:BTreeMap::new(),long_context:None,long_context_skip_reason:None,
         }).unwrap();
         let record = store.get("model").unwrap();
         assert!(record.code_mode);

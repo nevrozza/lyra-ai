@@ -126,14 +126,12 @@ async fn unload_benchmark_runner(model: &str) -> Result<(), String> {
 }
 
 async fn run_code_mode_benchmark(app: &Arc<App>, model: &str) -> Result<(), String> {
-    let record = model_settings(app, model)?;
-    let tokens = match record.context_tokens {
-        Some(tokens) => tokens,
-        None => {
-            let choice = mcp::select_idle_auto(app, model, 1, 1).await?;
-            choice.tokens.ok_or_else(|| format!("Code Mode benchmark: Auto context unavailable: {}", choice.reason))?
-        }
-    };
+    // The production Auto setting is a ceiling, not a useful short-task workload.
+    // Do not mutate saved manual context/Code Mode settings.
+    let choice = mcp::select_idle_auto(app, model, 1, 1).await?;
+    let ceiling = choice.tokens.ok_or_else(|| format!("Agent benchmark: context unavailable: {}", choice.reason))?;
+    let tokens = benchmark::tasks::short_context(ceiling)
+        .ok_or("Agent benchmark requires at least a 2048-token window")?;
     let source = model.to_owned();
     let (model_digest, ollama_version) = tokio::task::spawn_blocking(move || {
         let digest = ollama::model_catalog_details().and_then(|mut catalog| catalog.remove(&source)).and_then(|(_, digest)| digest);
@@ -142,18 +140,20 @@ async fn run_code_mode_benchmark(app: &Arc<App>, model: &str) -> Result<(), Stri
     let mut report = benchmark::CodeModeBenchmark {
         measured_at_unix: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default().as_secs(),
-        scenario: "agent_suite_v2".into(), context_tokens: tokens,
+        scenario: benchmark::tasks::SUITE.into(), context_tokens: tokens,
         off: None, on: None, stopped_reason: None, recommendation: None,
         expected_pairs:benchmark::tasks::SCENARIOS.len()*benchmark::tasks::REPEATS,trials:Vec::new(),
         model_digest,ollama_version,
+        scenario_recommendations:Default::default(),long_context:None,long_context_skip_reason:None,
     };
     // Same explicit context, fresh Pi process and unloaded target before each arm.
     // Never unload pinned or unrelated models in the comparison cleanup.
-    let total_runs=report.expected_pairs*2;
+    let long_supported=ceiling>=benchmark::tasks::LONG_CONTEXT;
+    let total_runs=report.expected_pairs*2+usize::from(long_supported);
     let mut completed=0usize;
     'suite: for repeat in 1..=benchmark::tasks::REPEATS {
         for (index,scenario) in benchmark::tasks::SCENARIOS.into_iter().enumerate(){
-            let seed=report.measured_at_unix.wrapping_mul(97).wrapping_add((repeat*31+index) as u64);
+            let seed=benchmark::tasks::seed(repeat,index);
             report.trials.push(benchmark::AgentTrial{scenario:scenario.id().into(),repeat,seed,off:None,on:None});
             let order=if (repeat+index)%2==0{[true,false]}else{[false,true]};
             for enabled in order{
@@ -173,10 +173,32 @@ async fn run_code_mode_benchmark(app: &Arc<App>, model: &str) -> Result<(), Stri
             }
         }
     }
+    // Long-context reading is a separate OFF-only workload; it is not part
+    // of the short-task A/B correctness or token/time totals.
+    if report.stopped_reason.is_some() || app.task.borrow().benchmark_stop_requested() {
+        report.long_context_skip_reason=Some("Stopped before long-context test".into());
+    } else if !long_supported {
+        report.long_context_skip_reason=Some("32K context exceeds the current Auto memory ceiling".into());
+    } else {
+        let ready=unload_benchmark_runner(model).await;
+        let isolated=ready.is_ok() && tokio::task::spawn_blocking(ollama::running_models).await.ok().flatten().is_some_and(|entries|entries.is_empty());
+        if !isolated {
+            report.long_context_skip_reason=Some(ready.err().unwrap_or_else(||"Cannot verify cold isolation".into()));
+        } else if app.task.borrow().benchmark_stop_requested() {
+            report.long_context_skip_reason=Some("Stopped before long-context test".into());
+        } else {
+            app.task.send_modify(|s|s.set_benchmark_trial(benchmark::Stage::LongContext,completed+1,total_runs,"long_context"));
+            let sampler=tokio::task::spawn_blocking(benchmark::GpuSampler::start).await.ok();
+            let mut sample=pi::compare_code_mode(model,benchmark::tasks::LONG_CONTEXT,false,benchmark::tasks::seed(1,5),benchmark::tasks::Scenario::LongContext).await;
+            if let Some(sampler)=sampler{sample.memory=tokio::task::spawn_blocking(move||sampler.finish_agent()).await.ok();}
+            report.long_context=Some(sample);
+        }
+    }
     let cleanup = unload_benchmark_runner(model).await;
     if let Err(error) = &cleanup { report.stopped_reason = Some(error.clone()); }
     report.aggregate();
     report.recommendation = report.recommend();
+    report.scenario_recommendations = report.recommend_scenarios();
     let store = app.clone();
     let source = model.to_owned();
     tokio::task::spawn_blocking(move || store.benchmarks.save_code_mode_benchmark(source, report))

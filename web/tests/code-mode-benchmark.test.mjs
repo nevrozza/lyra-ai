@@ -71,3 +71,15 @@ test('batch selection follows current by default, otherwise preserves catalog or
   assert.deepEqual(Array.from(context.selectedBenchmarkModels(names, 'b', new Set())), []);
   assert.deepEqual(Array.from(context.selectedBenchmarkModels(names, 'b', new Set(['missing','c']))), ['c']);
 });
+
+test('v3 long-context result is separate and reports observed input', () => {
+  const nodes = new Map();
+  context.get = id => { if (!nodes.has(id)) nodes.set(id, { hidden: false, textContent: '' }); return nodes.get(id); };
+  context.renderLongContext({ scenario: 'agent_suite_v2' });
+  assert.equal(nodes.get('benchmark-long-context').hidden, true);
+  context.renderLongContext({ scenario:'agent_suite_v3', long_context_skip_reason:'No fit' });
+  assert.equal(nodes.get('benchmark-long-context').hidden,false);
+  assert.equal(nodes.get('benchmark-long-context-note').textContent,'No fit');
+  context.renderLongContext({ scenario:'agent_suite_v3', long_context: {passed:true,checks_passed:4,checks_total:4,observed_context_tokens:32768,usage:{first_input_tokens:15000},elapsed_ms:100} });
+  assert.match(nodes.get('benchmark-long-context-note').textContent,/Пройден.*4\/4.*вход:/);
+});

@@ -316,7 +316,7 @@ export function createModels(session, { refreshControls, requestMetrics }) {
     settings.render();
     const { loaded, action, benchmarking, pinned } = modelStatus(model, models);
     const checkingPi = model === session.run?.operation_model && session.run?.benchmark_stage === 'checking_pi';
-    const checkingCodeMode = model === session.run?.operation_model && ['code_mode_off', 'code_mode_on'].includes(session.run?.benchmark_stage);
+    const checkingCodeMode = model === session.run?.operation_model && ['code_mode_off', 'code_mode_on', 'long_context'].includes(session.run?.benchmark_stage);
     const activeBatch = session.run?.benchmark_batch?.active;
     profileRun.textContent = activeBatch ? (session.run.benchmark_stop_requested ? 'Остановка очереди…' : 'Бенчмарк ' + (session.run.benchmark_batch.current + 1) + '/' + session.run.benchmark_batch.entries.length) : benchmarking ?
       (session.run?.benchmark_stop_requested ? 'Остановка бенчмарка…' : checkingPi ?
