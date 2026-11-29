@@ -26,6 +26,9 @@ pub(crate) struct Point {
     pub attempts:usize,
     pub rows:u32,
     pub output_limit:u32,
+    pub thinking:Option<crate::ollama::Think>,
+    pub thinking_chars:Option<usize>,
+    pub stop_reason:Option<String>,
     pub timeout_seconds:u64,
     pub checks_passed:Option<u32>,
     pub checks_total:u32,
@@ -48,7 +51,7 @@ impl Point {
         let target=u64::from(window)*u64::from(percent)/100;
         let reserve=u64::from(window).saturating_sub(target.saturating_add(tolerance(window)));
         Self{target_percent:percent,requested_context:window,target_input_tokens:target,
-            attempts:attempt,rows,output_limit:reserve.min(512) as u32,timeout_seconds:request_timeout(target),checks_total:4,..Default::default()}
+            attempts:attempt,rows,output_limit:reserve as u32,timeout_seconds:request_timeout(target),checks_total:4,..Default::default()}
     }
 
     pub(crate) fn scorecard(&self)->Value {
@@ -96,8 +99,9 @@ fn rate(tokens:Option<u64>,ns:Option<u64>)->Option<f64>{
 
 // Every calibration attempt is independently cold; the caller owns cleanup
 // and stops the remaining queue if the isolation cannot be restored.
-pub(crate) fn measure(model:&str,window:u32,percent:u32,rows:u32,attempt:usize)->Point {
+pub(crate) fn measure(model:&str,window:u32,percent:u32,rows:u32,attempt:usize,thinking:Option<&ollama::Think>)->Point {
     let mut point=Point::new(window,percent,rows,attempt);
+    point.thinking=thinking.cloned();
     if point.output_limit<32 {
         point.fail("insufficient_headroom","The requested window leaves fewer than 32 output tokens");
         return point;
@@ -109,8 +113,9 @@ pub(crate) fn measure(model:&str,window:u32,percent:u32,rows:u32,attempt:usize)-
         let loaded=ollama::running_models().ok_or("Cannot verify cold isolation")?;
         if !loaded.is_empty(){return Err("Cannot verify cold isolation: a runner is already loaded".into());}
         let sampler=GpuSampler::start();
-        let request=json!({"model":backend,"prompt":fixture.prompt,"stream":false,"keep_alive":"30s",
+        let mut request=json!({"model":backend,"prompt":fixture.prompt,"stream":false,"keep_alive":"30s",
             "options":{"num_ctx":window,"num_predict":point.output_limit,"temperature":0.0,"seed":42}});
+        if let Some(think)=thinking { request["think"]=json!(think); }
         // Native generate is used exclusively for synthetic benchmark metrics.
         // This is not a Pi run and does not measure tool calls or agent throughput.
         let response=ollama::agent(Duration::from_secs(point.timeout_seconds))
@@ -139,6 +144,8 @@ pub(crate) fn measure(model:&str,window:u32,percent:u32,rows:u32,attempt:usize)-
             point.prefill_tokens_per_second=rate(point.input_tokens,response["prompt_eval_duration"].as_u64());
         }
         point.generation_tokens_per_second=rate(point.output_tokens,response["eval_duration"].as_u64());
+        point.stop_reason=response["done_reason"].as_str().map(str::to_owned);
+        point.thinking_chars=response["thinking"].as_str().map(|s|s.chars().count());
         let answer=response["response"].as_str().unwrap_or_default();
         point.answer_preview=Some(answer[..answer.floor_char_boundary(8192)].to_owned());
         let verification=fixture.evaluate(answer);
@@ -151,7 +158,8 @@ pub(crate) fn measure(model:&str,window:u32,percent:u32,rows:u32,attempt:usize)-
         if !point.cold_isolated {point.fail("isolation","Cannot verify isolated model");}
         else if point.observed_context!=Some(u64::from(window)){point.fail("context_mismatch","Observed window differs from requested window");}
         else if !point.fill_verified {point.fail("fill_mismatch","Measured input is outside the requested fill band or output reserve");}
-        else if response["done"]!=true||response["done_reason"].as_str()!=Some("stop"){point.fail("incomplete","Generation did not finish normally");}
+        else if point.stop_reason.as_deref()==Some("length"){point.fail("output_limit","Output reserve exhausted, including thinking; retrieval quality not established");}
+        else if response["done"]!=true||point.stop_reason.as_deref()!=Some("stop"){point.fail("incomplete","Generation did not finish normally");}
         else if let Some(reason)=verification.failure{point.fail(reason,format!("Checks: {}/4",verification.passed));}
         else{point.passed=true;}
         Ok(())
@@ -168,10 +176,10 @@ mod tests{
     fn targets_are_relative_and_near_boundary_keeps_output_reserve(){
         let p=Point::new(212992,90,100,1);
         assert_eq!(p.target_input_tokens,191692);
-        assert_eq!(p.output_limit,512);
+        assert_eq!(p.output_limit,17041);
         assert_eq!(p.timeout_seconds,900);
         assert_eq!(request_timeout(4096),316);
-        assert!(fill_matches(212992,p.target_input_tokens,191692,512));
+        assert!(fill_matches(212992,p.target_input_tokens,191692,p.output_limit));
         assert!(!fill_matches(212992,p.target_input_tokens,150000,512));
         let small=Point::new(2048,90,8,1);
         assert!(small.output_limit<512);
