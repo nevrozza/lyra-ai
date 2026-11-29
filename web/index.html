@@ -329,6 +329,16 @@
             <h2 id="benchmark-title">Бенчмарк</h2>
           </header>
           <div class="benchmark-body">
+            <details id="benchmark-analysis" class="code-mode-comparison">
+              <summary>Общий анализ моделей</summary>
+              <p class="secondary" id="benchmark-analysis-status" role="status">Загружаем…</p>
+              <textarea id="benchmark-analysis-text" rows="7" maxlength="65536" style="width:100%;box-sizing:border-box" placeholder="Общий анализ всех моделей (Markdown)" aria-label="Общий анализ моделей"></textarea>
+              <div class="model-actions">
+                <button id="benchmark-analysis-save" class="unload" type="button" disabled>Сохранить анализ</button>
+                <button id="benchmark-analysis-refresh" class="unload" type="button">Актуализировать версию</button>
+                <button id="benchmark-export" class="unload" type="button">Экспорт JSON</button>
+              </div>
+            </details>
             <p id="benchmark-model" class="benchmark-model-name"></p>
             <details id="benchmark-model-selection" class="benchmark-model-selection">
               <summary><span>Модели для замера</span><span id="benchmark-selection-count" class="code-mode-label">1</span></summary>
@@ -388,6 +398,13 @@
                 <p id="benchmark-code-mode-empty" class="secondary code-mode-empty">Сравнение ещё не проводилось.</p>
                 <div id="benchmark-code-mode-data" hidden>
                   <p id="benchmark-code-mode-note" class="secondary"></p>
+                   <div class="model-actions">
+                     <select id="benchmark-scenario" aria-label="Сценарий для повторного замера">
+                       <option value="file_filter">Файлы</option><option value="implement">Реализация</option><option value="bug_fix">Исправление бага</option><option value="refactor">Рефакторинг</option><option value="mcp_filter">MCP</option><option value="review">Ревью</option><option value="long_context">Длинный контекст</option>
+                     </select>
+                     <button id="benchmark-scenario-run" class="unload" type="button" disabled>Повторить сценарий</button>
+                   </div>
+                   <p id="benchmark-review" class="secondary" hidden></p>
                   <div id="benchmark-code-mode-highlights" class="code-mode-highlights" hidden>
                     <div class="code-mode-highlight"><span>Токены · ON к OFF</span><strong id="benchmark-code-mode-token-delta">—</strong></div>
                     <div class="code-mode-highlight"><span>Время · ON к OFF</span><strong id="benchmark-code-mode-time-delta">—</strong></div>

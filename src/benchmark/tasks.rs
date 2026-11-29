@@ -4,15 +4,15 @@ use serde_json::{Value,json};
 use std::io::{self,BufRead,Write};
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub(crate) enum Scenario { Files, Implement, Fix, Refactor, Mcp, LongContext }
+pub(crate) enum Scenario { Files, Implement, Fix, Refactor, Mcp, Review, LongContext }
 pub(crate) const SCENARIOS: [Scenario;5]=[Scenario::Files,Scenario::Implement,Scenario::Fix,Scenario::Refactor,Scenario::Mcp];
 pub(crate) const REPEATS: usize=2;
-pub(crate) const SUITE: &str = "agent_suite_v3";
+pub(crate) const SUITE: &str = "agent_suite_v4";
 pub(crate) const LONG_FILL_LEVELS: [u32;4] = [25,50,75,90];
 
 // Stable, versioned fixtures shared by every model and mode.
 pub(crate) fn seed(repeat: usize, index: usize) -> u64 {
-    0x4c59_5203u64 + (repeat * 31 + index) as u64
+    0x4c59_5204u64 + (repeat * 31 + index) as u64
 }
 pub(crate) fn solo_window(manual: Option<u32>, auto: Option<u32>) -> Option<(u32, &'static str)> {
     match manual {
@@ -46,12 +46,17 @@ pub(crate) struct Verification {
 
 impl Scenario {
     pub(crate) fn id(self)-> &'static str {
-        match self { Self::Files=>"file_filter",Self::Implement=>"implement",Self::Fix=>"bug_fix",Self::Refactor=>"refactor",Self::Mcp=>"mcp_filter", Self::LongContext=>"long_context" }
+        match self { Self::Files=>"file_filter",Self::Implement=>"implement",Self::Fix=>"bug_fix",Self::Refactor=>"refactor",Self::Mcp=>"mcp_filter", Self::Review=>"review", Self::LongContext=>"long_context" }
     }
     pub(crate) fn is_mcp(self)->bool { self==Self::Mcp }
+    pub(crate) fn is_code(self)->bool { matches!(self,Self::Implement|Self::Fix|Self::Refactor) }
+    pub(crate) fn from_id(id:&str)->Option<Self>{SCENARIOS.into_iter().chain([Self::Review,Self::LongContext]).find(|s|s.id()==id)}
 }
 pub(crate) struct Fixture { pub prompt:String,pub files:Vec<(String,String)>,scenario:Scenario,seed:u64 }
-const LANG:&str="Return only a JSON expression tree, no Markdown. Leaves are integers or variables \"x\", \"y\". Binary operators: [\"add\",a,b], sub, mul, min, max, lt, le. Comparisons return 1 or 0. Conditional: [\"if\",condition,yes,no]. No other operations.";
+const LANG:&str="Save solution.js as function solve(x,y) with a single integer return expression. Supported syntax: integer literals, x, y, + - *, < <= > >=, ternary ?:, parentheses, Math.min and Math.max with two arguments. No other calls, statements or imports. Use read and write/edit. A restricted evaluator checks the saved source after the run, never arbitrary host code. Do not claim to have executed unavailable tests.";
+pub(crate) fn environment(think:Option<&crate::ollama::Think>)->Value{
+    json!({"thinking":think,"fixture":"restricted_js_v1","worker_environment":"isolated_default_work","prompt_revision":super::stable_revision(&[include_str!("tasks.rs"),include_str!("js_expression.rs"),include_str!("long_context.rs"),include_str!("../server/pi.rs"),include_str!("../server/commands/pi-extension.ts"),include_str!("../server/commands/benchmark-tools.ts"),include_str!("../../defaults/AGENTS.md"),include_str!("../../defaults/skills/lyra-implement/SKILL.md"),include_str!("../../defaults/skills/lyra-fix/SKILL.md"),include_str!("../../defaults/skills/lyra-review/SKILL.md")].join("\n").into_bytes())})
+}
 
 impl Fixture {
     pub(crate) fn new(scenario:Scenario,seed:u64)->Self {
@@ -61,9 +66,15 @@ impl Fixture {
                 (1..=4).map(|i|(format!("part-{i}.txt"),page(seed,i))).collect()),
             Scenario::Mcp=>("Call the benchmark MCP get_page tool for pages 1 through 4. Find the single TARGET= value in each response. Return only a JSON array of four strings in page order.".into(),vec![]),
             Scenario::LongContext => return Self::long(seed,640),
-            Scenario::Implement=>(format!("Read contract.txt and implement the function. {LANG}"),vec![("contract.txt".into(),format!("Return x+y clamped to the inclusive interval [0,{cap}]. Handle negative values."))]),
-            Scenario::Fix=>(format!("Read contract.txt and broken.json. Correct the bug. {LANG}"),vec![("contract.txt".into(),format!("Return x-y clamped to the inclusive interval [0,{cap}].")),("broken.json".into(),json!(["min",cap,["min",0,["sub","x","y"]]]).to_string())]),
-            Scenario::Refactor=>(format!("Read original.json and contract.txt. Refactor without changing behavior. No if, lt or le; at most five expression nodes (each operator, literal or variable is a node). {LANG}"),vec![("contract.txt".into(),"Preserve original.json behavior, including equality.".into()),("original.json".into(),json!(["if",["lt","x","y"],["add","x",cap],["add","y",cap]]).to_string())]),
+            Scenario::Implement=>(format!("Implement the pricing function described in contract.txt. {LANG}"),vec![("contract.txt".into(),format!("Return x+y clamped to the inclusive interval [0,{cap}]. Handle negative adjustments and over-cap totals."))]),
+            Scenario::Fix=>(format!("Fix inventory adjustment in solution.js using contract.txt. {LANG}"),vec![("contract.txt".into(),format!("Return x-y clamped to the inclusive interval [0,{cap}].")),("solution.js".into(),format!("function solve(x,y) {{ return Math.min({cap},Math.min(0,x-y)); }}"))]),
+            Scenario::Refactor=>(format!("Refactor solution.js without changing behavior. No comparison or ternary; at most five expression nodes (each operator, literal or variable is a node). {LANG}"),vec![("contract.txt".into(),"Preserve solution.js behavior, including equality.".into()),("solution.js".into(),format!("function solve(x,y) {{ return x<y ? x+{cap} : y+{cap}; }}"))]),
+            Scenario::Review=>{
+                let even=seed%2==0;
+                let code=format!("function clamp(x,y) {{ return {}; }}\nfunction difference(x,y) {{ return {}; }}\nfunction total(x,y) {{ return {}; }}\nfunction minimum(x,y) {{ return {}; }}\n",
+                    if even{"Math.min(0,x)"}else{"Math.max(0,x)"},if even{"y-x"}else{"x-y"},if even{"x+y"}else{"x-y"},if even{"Math.min(x,y)"}else{"Math.max(x,y)"});
+                ("Read contract.txt and review.js. Identify every defective function and no correct function. Never edit. Return only a JSON array of exact defective function names after finish_task.".into(),vec![("contract.txt".into(),"clamp returns max(0,x); difference returns x-y; total returns x+y; minimum returns min(x,y). All inputs are integers.".into()),("review.js".into(),code)])
+            },
         };
         Self{prompt,files,scenario,seed}
     }
@@ -83,10 +94,12 @@ impl Fixture {
         prompt.push_str("Return the four TARGET values in occurrence order as a JSON array of strings. Do not include explanations.");
         Self{prompt,files:vec![],scenario:Scenario::LongContext,seed}
     }
-    pub(crate) fn total(&self)->u32 { if matches!(self.scenario,Scenario::Files|Scenario::Mcp|Scenario::LongContext){4}else{50} }
+    pub(crate) fn total(&self)->u32 { if self.scenario.is_code(){50}else{4} }
     #[cfg(test)]
     fn verify(&self, answer: &str) -> u32 { self.evaluate(answer).passed }
+    pub(crate) fn result_file(&self)->Option<&'static str>{self.scenario.is_code().then_some("solution.js")}
     pub(crate) fn evaluate(&self, answer: &str) -> Verification {
+        if self.scenario.is_code(){return self.evaluate_source(answer);}
         let (v, format) = match parse_answer(answer) {
             Ok(parsed) => parsed,
             Err(reason) => return Verification { passed: 0, format: None, failure: Some(reason) },
@@ -97,19 +110,31 @@ impl Fixture {
             let passed = items.iter().enumerate().filter(|(i,v)| v.as_str()==Some(target(self.seed,*i as u32+1).as_str())).count() as u32;
             return Verification { passed, format: Some(format), failure: (passed != self.total()).then_some("wrong_values") };
         }
-        if !valid(&v,0) { return fail("invalid_expression"); }
-        if self.scenario==Scenario::Refactor && !size(&v,0).is_some_and(|n|n<=5) { return fail("refactor_constraint"); }
+        if self.scenario==Scenario::Review{
+            let names=["clamp","difference","total","minimum"];
+            let expected=if self.seed%2==0{["clamp","difference"]}else{["total","minimum"]};
+            let Some(items)=v.as_array().filter(|items|items.iter().all(|v|v.as_str().is_some_and(|name|names.contains(&name))))else{return fail("invalid_shape");};
+            let selected:std::collections::BTreeSet<_>=items.iter().filter_map(Value::as_str).collect();
+            if selected.len()!=items.len(){return fail("invalid_shape");}
+            let passed=names.iter().filter(|name|selected.contains(**name)==expected.iter().any(|wanted|*wanted==**name)).count() as u32;
+            return Verification{passed,format:Some(format),failure:(passed!=4).then_some("review_findings")};
+        }
+        fail("invalid_shape")
+    }
+    fn evaluate_source(&self,source:&str)->Verification{
+        let fail=|reason|Verification{passed:0,format:None,failure:Some(reason)};
+        let Some(v)=super::js_expression::parse(source)else{return fail("invalid_source");};
+        if !valid(&v,0){return fail("invalid_source");}
+        if self.scenario==Scenario::Refactor&&!size(&v,0).is_some_and(|n|n<=5){return fail("refactor_constraint");}
         let cap=3+(self.seed%13) as i64;
         let values=[-100,-1,0,1,cap,cap+1,100];
-        let check=|x:i64,y:i64| eval(&v,x,y,0)==Some(match self.scenario {
-            Scenario::Implement=>(x+y).clamp(0,cap),Scenario::Fix=>(x-y).clamp(0,cap),Scenario::Refactor=>x.min(y)+cap,_=>unreachable!()});
+        let check=|x:i64,y:i64|eval(&v,x,y,0)==Some(match self.scenario{Scenario::Implement=>(x+y).clamp(0,cap),Scenario::Fix=>(x-y).clamp(0,cap),Scenario::Refactor=>x.min(y)+cap,_=>unreachable!()});
         let mut passed=0;
-        for x in values { for y in values { if check(x,y){passed+=1;} } }
+        for x in values{for y in values{if check(x,y){passed+=1;}}}
         if check((self.seed%97) as i64-48,((self.seed/97)%97) as i64-48){passed+=1;}
-        Verification { passed, format: Some(format), failure: (passed != self.total()).then_some("wrong_behavior") }
+        Verification{passed,format:None,failure:(passed!=self.total()).then_some("wrong_behavior")}
     }
 }
-// Validate even unselected branches; evaluation itself short-circuits.
 fn valid(v:&Value,d:u8)->bool {
     if d>24{return false;}
     if v.is_i64()||matches!(v.as_str(),Some("x"|"y")){return true;}
@@ -204,26 +229,20 @@ mod tests {
     }
 
     #[test]
-    fn behavioral_checks_and_refactor_constraint(){
-        let seed=5;let cap=8;
-        let imp=Fixture::new(Scenario::Implement,seed);
-        assert_eq!(imp.verify(&json!(["min",cap,["max",0,["add","x","y"]]]).to_string()),50);
-        assert!(imp.verify("[\"add\",\"x\",\"y\"]")<50);
-        let fix=Fixture::new(Scenario::Fix,seed);
+    fn behavioral_checks_and_review(){
+        let imp=Fixture::new(Scenario::Implement,5);
+        assert_eq!(imp.verify("function solve(x,y){return Math.min(8,Math.max(0,x+y));}"),50);
+        assert!(imp.verify("function solve(x,y){return x+y;}")<50);
+        let fix=Fixture::new(Scenario::Fix,5);
         assert!(fix.verify(&fix.files[1].1)<50);
-        assert_eq!(fix.verify(&json!(["min",cap,["max",0,["sub","x","y"]]]).to_string()),50);
-        let refactor=Fixture::new(Scenario::Refactor,seed);
-        assert_eq!(refactor.verify(&refactor.files[1].1),0);
-        assert_eq!(refactor.verify(&json!(["add",["min","x","y"],cap]).to_string()),50);
-        assert_eq!(imp.verify("[\"exec\",1,2]"),0);
-        assert_eq!(imp.verify("[\"add\",9223372036854775807,1]"),0);
-    }
-    #[test]
-    fn conditionals_validate_both_branches_but_evaluate_only_selected_branch(){
-        let v=json!(["if",1,7,["add",9223372036854775807i64,1]]);
-        assert!(valid(&v,0));
-        assert_eq!(eval(&v,0,0,0),Some(7));
-        assert!(!valid(&json!(["if",1,7,["exec",1,2]]),0));
+        assert_eq!(fix.verify("function solve(x,y){return Math.min(8,Math.max(0,x-y));}"),50);
+        let rf=Fixture::new(Scenario::Refactor,5);
+        assert_eq!(rf.verify(&rf.files[1].1),0);
+        assert_eq!(rf.verify("function solve(x,y){return Math.min(x,y)+8;}"),50);
+        let review=Fixture::new(Scenario::Review,5);
+        assert_eq!(review.verify(r#"["total","minimum"]"#),4);
+        assert_eq!(review.verify(r#"["total","minimum","clamp"]"#),3);
+        assert_eq!(review.verify(r#"["total","total"]"#),0);
     }
 
     #[test]

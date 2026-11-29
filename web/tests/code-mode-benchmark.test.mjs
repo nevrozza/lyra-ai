@@ -113,3 +113,10 @@ test('long-context profile shows actual fill, failed calibration and four levels
   assert.equal(rows[3].children[2].dataset.result,'failed');
   assert.equal(nodes.get('benchmark-long-context-table').hidden,false);
 });
+
+test('V4 includes global analysis, scenario rerun and separate review',()=>{
+  const html=readFileSync(new URL('../index.html',import.meta.url),'utf8');
+  assert.match(html,/id="benchmark-analysis-text"/);
+  assert.match(html,/id="benchmark-scenario-run"/);
+  assert.match(html,/id="benchmark-review"/);
+});

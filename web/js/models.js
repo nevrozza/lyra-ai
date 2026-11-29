@@ -29,6 +29,48 @@ export function createModels(session, { refreshControls, requestMetrics }) {
   let descriptionEditing = false;
   let descriptionEditId = 0;
   let stopSubmitting = false;
+  const analysisText=get('benchmark-analysis-text'),analysisStatus=get('benchmark-analysis-status'),analysisSave=get('benchmark-analysis-save');
+  let analysisRecord, analysisRevision, analysisDirty=false, analysisLoading=false, analysisRequest=0;
+  const scenarioRun=get('benchmark-scenario-run');
+  async function readAnalysis(adoptRevision=false){
+    const ticket=++analysisRequest; analysisLoading=true; refreshControls();
+    try{
+      const response=await fetch('/model/benchmark/analysis');
+      if(!response.ok)throw Error(await modelResponseError(response));
+      const data=await response.json();
+      if(ticket!==analysisRequest)return;
+      analysisRecord=data;
+      if(!analysisDirty){analysisText.value=data.markdown??''; analysisRevision=data.revision??data.current_revision;}
+      if(adoptRevision){analysisRevision=data.current_revision;analysisDirty=true;}
+      analysisStatus.textContent=analysisRevision!==data.current_revision?'Анализ устарел: результаты изменились. Проверь анализ и актуализируй версию.':data.stale&&!analysisDirty?'Анализ устарел':'Анализ относится к текущим результатам.';
+    }catch(error){if(ticket===analysisRequest)analysisStatus.textContent=String(error.message??error);}
+    finally{if(ticket===analysisRequest){analysisLoading=false;refreshControls();}}
+  }
+  analysisText.addEventListener('input',()=>{analysisDirty=true;refreshControls();});
+  get('benchmark-analysis').addEventListener('toggle',()=>{if(get('benchmark-analysis').open)readAnalysis();});
+  get('benchmark-analysis-refresh').addEventListener('click',()=>readAnalysis(true));
+  analysisSave.addEventListener('click',async()=>{
+    if(analysisSave.disabled)return;
+    analysisLoading=true;refreshControls();
+    try{
+      const response=await fetch('/model/benchmark/analysis',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({markdown:analysisText.value,revision:analysisRevision})});
+      if(!response.ok)throw Error(response.status===409?'Результаты изменились. Проверь анализ и актуализируй версию.':await modelResponseError(response));
+      analysisDirty=false;await readAnalysis();
+    }catch(error){analysisStatus.textContent=String(error.message??error);}
+    finally{analysisLoading=false;refreshControls();}
+  });
+  get('benchmark-export').addEventListener('click',async()=>{
+    try{
+      const response=await fetch('/model/benchmark/export');
+      if(!response.ok)throw Error(await modelResponseError(response));
+      const data=await response.json();
+      const url=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:'application/json'}));
+      const link=document.createElement('a');link.href=url;link.download='lyra-benchmarks.json';link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+    }catch(error){analysisStatus.textContent=String(error.message??error);}
+  });
+  scenarioRun.addEventListener('click',()=>{
+    if(!scenarioRun.disabled)changeModel('benchmark-profile','/model/benchmark/scenarios',{scenarios:[get('benchmark-scenario').value]});
+  });
 
   const roleSettings = createRoleSettings(session);
   const list = createModelList({ selectModel, statusFor: modelStatus });
@@ -53,6 +95,11 @@ export function createModels(session, { refreshControls, requestMetrics }) {
     pinModel.disabled = blocked || !installed || session.metrics?.models == null;
     unloadModel.disabled = blocked || !installed || !loadedModel(session.metrics?.models, observedModel);
     const benchmarkBlocked = blocked || !installed || session.metrics?.models == null;
+    scenarioRun.disabled=benchmarkBlocked||benchmarkRecord?.code_mode_benchmark?.scenario!=='agent_suite_v4';
+    analysisSave.disabled=session.closed||!session.online||analysisLoading||!analysisDirty||!analysisRecord||analysisRevision!==analysisRecord.current_revision;
+    analysisText.disabled=analysisLoading||session.closed;
+    get('benchmark-analysis-refresh').disabled=analysisLoading||!session.online;
+    get('benchmark-export').disabled=!session.online;
     const batch = session.run?.benchmark_batch;
     const selected = batchPicker.render(blocked);
     profileRun.disabled = benchmarkBlocked || !selected.length || Boolean(session.metrics?.models?.some(entry =>
@@ -306,6 +353,7 @@ export function createModels(session, { refreshControls, requestMetrics }) {
     const modelChanged = model !== observedModel;
     observedModel = model;
     if (modelChanged || benchmarkUpdated) readBenchmark(model, modelChanged);
+    if (benchmarkUpdated && get('benchmark-analysis').open) readAnalysis();
     if (modelChanged || benchmarkUpdated) settings.readEstimate(model, modelChanged);
     list.render(names, models, observedModel);
     const hasModel = Boolean(names?.includes(model));

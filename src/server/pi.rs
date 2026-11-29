@@ -238,7 +238,7 @@ pub(super) struct Reply {
     observed_context_tokens: Option<u64>,
 }
 
-pub(super) async fn check(model: &str, context_tokens: Option<u32>) -> Result<bool, String> {
+pub(super) async fn check(model: &str, context_tokens: Option<u32>, think:Option<&ollama::Think>) -> Result<bool, String> {
     let nonce = nonce();
     let directory = TemporaryDirectory::new("check", nonce)
         .map_err(|error| format!("Не удалось создать папку проверки Pi: {error}"))?;
@@ -255,13 +255,13 @@ pub(super) async fn check(model: &str, context_tokens: Option<u32>) -> Result<bo
     let config = directory.0.join("config");
     let reply = tokio::time::timeout(
         Duration::from_secs(120),
-        run(
+        run_inner(
             &workspace,
             model,
             "Use the read tool to read input.txt. Use the write tool to copy its contents exactly into result.txt. Then use the edit tool on result.txt to replace status=pending with status=passed. Reply Done when finished.",
             &config,
             context_tokens,
-            None,
+            None,Some(false),None,Some(BenchmarkRun{think,scenario:None}),
         ),
     )
     .await
@@ -286,7 +286,7 @@ pub(super) async fn check(model: &str, context_tokens: Option<u32>) -> Result<bo
 }
 
 // Both arms receive identical fixtures, context and tools except Code Mode.
-pub(super) async fn compare_code_mode(model:&str,tokens:u32,enabled:bool,seed:u64,scenario:Scenario)->CodeModeSample{
+pub(super) async fn compare_code_mode(model:&str,tokens:u32,enabled:bool,seed:u64,scenario:Scenario,think:Option<&ollama::Think>)->CodeModeSample{
     let fixture=Fixture::new(scenario,seed);
     let checks_total=fixture.total();
     let started=Instant::now();
@@ -295,18 +295,25 @@ pub(super) async fn compare_code_mode(model:&str,tokens:u32,enabled:bool,seed:u6
         let workspace=directory.0.join("workspace");
         tokio::fs::create_dir(&workspace).await.map_err(|e|e.to_string())?;
         for (path,contents) in &fixture.files{tokio::fs::write(workspace.join(path),contents).await.map_err(|e|e.to_string())?;}
-        let reply=run_inner(&workspace,model,&fixture.prompt,&directory.0.join("config"),Some(tokens),None,Some(enabled),scenario.is_mcp().then_some(seed)).await?;
-        let verification=fixture.evaluate(&reply.text);
+        let prompt=format!("{}\nCall finish_task directly with your actual outcome before the final answer. The evaluator performs hidden checks after the run; do not claim unavailable runtime checks.",fixture.prompt);
+        let reply=run_inner(&workspace,model,&prompt,&directory.0.join("config"),Some(tokens),None,Some(enabled),scenario.is_mcp().then_some(seed),Some(BenchmarkRun{think,scenario:Some(scenario)})).await?;
+        let source=if let Some(file)=fixture.result_file(){tokio::fs::read_to_string(workspace.join(file)).await.unwrap_or_default()}else{reply.text.clone()};
+        let verification=fixture.evaluate(&source);
         let checks_passed=verification.passed;
         let used_tools=if scenario.is_mcp(){reply.agent_usage.successful_mcp_calls>0}else{reply.successful_file_tools[0]||reply.agent_usage.nested_calls>0};
-        let failure_kind=if reply.error.is_some(){Some("runtime_error")}
+        let confirmed=reply.work_progress.as_ref().is_some_and(|w|w.confirmation_status=="completed");
+        let failure_kind=if reply.context_overflow{Some("context_exhausted")}
+            else if reply.stop_reason.as_deref()==Some("length"){Some("output_limit")}
+            else if reply.error.is_some(){Some("runtime_error")}
             else if reply.truncated || reply.stop_reason.as_deref()!=Some("stop"){Some("incomplete")}
             else if reply.observed_context_tokens != Some(u64::from(tokens)){Some("context_mismatch")}
             else if !used_tools{Some("missing_tool_evidence")}
+            else if !confirmed{Some("missing_confirmation")}
+            else if scenario.is_code() && !(reply.successful_file_tools[1]||reply.successful_file_tools[2]){Some("missing_tool_evidence")}
             else {verification.failure};
         let passed=failure_kind.is_none() && checks_passed==checks_total;
         let error=reply.error.or_else(||failure_kind.map(|kind|format!("{kind}: {checks_passed}/{checks_total}; tool evidence: {used_tools}")));
-        let answer_preview=Some(reply.text[..reply.text.floor_char_boundary(8192)].to_owned());
+        let answer_preview=Some(source[..source.floor_char_boundary(8192)].to_owned());
         let answer_format=verification.format.map(|format| match format {
             crate::benchmark::tasks::AnswerFormat::Json => "json".to_owned(),
             crate::benchmark::tasks::AnswerFormat::FencedJson => "fenced_json".to_owned(),
@@ -381,12 +388,15 @@ pub(super) async fn run(
     context_tokens: Option<u32>,
     task: Option<Task<'_>>,
 ) -> Result<Reply, String> {
-    run_inner(workspace, model, prompt, config, context_tokens, task, None, None).await
+    run_inner(workspace, model, prompt, config, context_tokens, task, None, None, None).await
 }
+
+#[derive(Clone, Copy)]
+struct BenchmarkRun<'a>{think:Option<&'a ollama::Think>,scenario:Option<Scenario>}
 
 async fn run_inner(
     workspace: &Path, model: &str, prompt: &str, config: &Path,
-    context_tokens: Option<u32>, task: Option<Task<'_>>, benchmark_code_mode: Option<bool>, benchmark_mcp_seed: Option<u64>,
+    context_tokens: Option<u32>, task: Option<Task<'_>>, benchmark_code_mode: Option<bool>, benchmark_mcp_seed: Option<u64>, benchmark_run: Option<BenchmarkRun<'_>>,
 ) -> Result<Reply, String> {
     let project = task.as_ref().and_then(|task| task.project);
     let command_owner = project.and_then(|project| project.session_id.map(|chat_id| commands::ChatOwner {
@@ -520,7 +530,7 @@ async fn run_inner(
             .await
             .map_err(|error| format!("Could not prepare Pi session: {error}"))?;
     }
-    let command_directory = commands
+    let command_directory = (commands.is_some()||benchmark_run.is_some()).then_some(())
         .map(|_| TemporaryDirectory::new("commands", nonce()))
         .transpose()
         .map_err(|error| format!("Could not prepare Pi commands: {error}"))?;
@@ -528,7 +538,7 @@ async fn run_inner(
         .as_ref()
         .map(|dir| dir.0.join("commands.ts"));
     if let Some(path) = &extension {
-        tokio::fs::write(path, COMMAND_EXTENSION)
+        tokio::fs::write(path, if benchmark_run.is_some(){include_str!("commands/benchmark-tools.ts")}else{COMMAND_EXTENSION})
             .await
             .map_err(|error| format!("Could not prepare Pi command extension: {error}"))?;
     }
@@ -541,12 +551,18 @@ async fn run_inner(
             Some(path) => tokio::fs::read_to_string(path).await.map_err(|error| error.to_string())?,
             None => String::new(),
         };
+        if let Some(bench)=benchmark_run {
+            instructions.push_str(include_str!("../../defaults/AGENTS.md"));
+            instructions.push_str("\n\nIsolated synthetic benchmark: only advertised fixture tools and supplied files are available, no shell, user projects or user skills. Hidden checks run separately after the task. Do not claim unavailable checks.\n");
+            let role=match bench.scenario {Some(Scenario::Review)=>Role::Review,Some(Scenario::Fix)=>Role::Fix,_=>Role::Implement};
+            if bench.scenario.is_some(){instructions.push_str(role.instructions(true).map_err(|e|e.to_string())?);}
+        }
         instructions.push_str(&super::skills::prompt_catalog(skills)
             .map_err(|error| format!("Could not prepare skill catalog: {error}"))?);
         if code_mode {
             instructions.push_str("\n\n# Code Mode\nUse codemode only when batching supported read-only tool calls or filtering their results saves context/work. Simple calls are direct. Keep all mutations, shell and finish_task direct. Do not use scripts to bypass scope or permissions; inspect actual results before retrying a failed script.\n");
         }
-        instructions.push_str(WORK_HANDOFF_RULE);
+        if benchmark_run.is_none_or(|b|b.scenario.is_some()){instructions.push_str(WORK_HANDOFF_RULE);}
         tokio::fs::write(path, instructions).await.map_err(|error| error.to_string())?;
     }
     let agents_file = catalog_instructions.as_deref().or(agents_file);
@@ -561,6 +577,7 @@ async fn run_inner(
         mcp_enabled,
         code_mode,
         benchmark_code_mode.is_some(),
+        benchmark_run,
     )
     .map_err(|error| format!("Could not start Pi: {error}"))?;
     #[cfg(windows)]
@@ -584,7 +601,7 @@ async fn run_inner(
         Some("running"),
     );
     let mut stdin = child.stdin.take();
-    let input = if commands.is_none() {
+    let input = if commands.is_none() && benchmark_run.is_none() {
         let mut stdin = stdin.take().expect("piped stdin");
         let prompt = prompt.to_owned();
         Some(tokio::spawn(async move {
@@ -612,7 +629,7 @@ async fn run_inner(
     let mut last_output_tokens = None;
     let mut successful_file_tools = [false; 3];
     let mut agent_usage = AgentUsage::default();
-    let mut ready = commands.is_none();
+    let mut ready = commands.is_none() && benchmark_run.is_none();
     let mut legacy_rpc = false;
     let mut background = None::<BackgroundCommand>;
     let mut first_thinking_delta = true;
@@ -671,7 +688,7 @@ async fn run_inner(
                 report_context(task.as_ref(), ContextNotice::Compacted);
             }
             Some("auto_compaction_end") => report_context(task.as_ref(), ContextNotice::NearLimit),
-            Some("extension_ui_request") if commands.is_some() => {
+            Some("extension_ui_request") if commands.is_some() || benchmark_run.is_some() => {
                 let stdin = stdin.as_mut().expect("Pi RPC input");
                 match event["method"].as_str() {
                     Some("notify") if mcp_enabled && event["message"].as_str().is_some_and(|message|
@@ -922,7 +939,7 @@ async fn run_inner(
                 )
                 .await?;
             }
-            Some("extension_error") if commands.is_some() => {
+            Some("extension_error") if commands.is_some() || benchmark_run.is_some() => {
                 return Err(format!(
                     "Pi command extension: {}",
                     event["error"].as_str().unwrap_or("unknown error")
@@ -972,7 +989,7 @@ async fn run_inner(
                 }
                 if name == "codemode" { agent_usage.code_mode_calls += 1; }
                 // A previous report no longer describes the final state after more tools.
-                if work_mode {
+                if work_mode || benchmark_run.is_some() {
                     work_progress.invalidate_confirmation();
                 }
                 if commands.is_some() && name == "run_command" {
@@ -991,6 +1008,9 @@ async fn run_inner(
                     diagnostic.tool_timings.push(timing);
                 }
                 let name = event["toolName"].as_str().unwrap_or("tool");
+                if benchmark_run.is_some() && name=="finish_task" && event["isError"]!=true {
+                    if let Some(details)=event["result"]["details"].as_object(){let _=work_progress.confirm(&serde_json::to_string(details).unwrap_or_default());}
+                }
                 if name.starts_with("mcp__") && event["isError"] != true && event["result"]["isError"] != true { agent_usage.successful_mcp_calls += 1; }
                 if commands.is_some() && name == "run_command" {
                     log(Kind::Pi, "Tool timing", &detail, None);
@@ -1032,6 +1052,8 @@ async fn run_inner(
                 });
                 last_output_tokens = usage["output"].as_u64();
                 agent_usage.generation(last_input_tokens, last_output_tokens);
+                agent_usage.last_stop_reason=reason.map(str::to_owned);
+                agent_usage.thinking_chars=agent_usage.thinking_chars.saturating_add(message["content"].as_array().into_iter().flatten().filter(|block|block["type"]=="thinking").filter_map(|block|block["thinking"].as_str()).map(|s|s.chars().count() as u64).sum::<u64>());
                 diagnostic.last_input_tokens = last_input_tokens;
                 diagnostic.last_output_tokens = last_output_tokens;
                 log(Kind::Pi, "Provider generation", &json!({"input_tokens": last_input_tokens,
@@ -1151,7 +1173,7 @@ async fn run_inner(
     work_progress.finish(generation_stop_reason, handoff_complete);
     Ok(Reply {
         context_overflow,
-        work_progress: work_mode.then_some(work_progress),
+        work_progress: (work_mode||benchmark_run.is_some()).then_some(work_progress),
         text: answer,
         stop_reason,
         truncated,
@@ -1337,6 +1359,7 @@ fn spawn_pi(
     mcp_enabled: bool,
     code_mode: bool,
     comparison: bool,
+    benchmark_run: Option<BenchmarkRun<'_>>,
 ) -> io::Result<tokio::process::Child> {
     let session = task.and_then(|task| {
         task.project?
@@ -1349,7 +1372,7 @@ fn spawn_pi(
         let mut command = Command::new(program);
         command.env("PI_CODING_AGENT_DIR", pi_agent_dir);
         command.env_remove("LYRA_THINKING_EFFORT");
-        if let Some(think) = task.and_then(|task| task.think) {
+        if let Some(think) = task.and_then(|task| task.think).or_else(||benchmark_run.and_then(|b|b.think)) {
             let effort = match think {
                 ollama::Think::Enabled(true) => "medium",
                 ollama::Think::Enabled(false) => "none",
@@ -1373,6 +1396,11 @@ fn spawn_pi(
         command.env_remove("LYRA_PI_GUARDED_WRITE");
         command.env_remove("LYRA_PI_MCP");
         command.env_remove("LYRA_PI_CODE_MODE");
+        command.env_remove("LYRA_PI_BENCHMARK");
+        if let Some(bench)=benchmark_run {
+            let mode=match bench.scenario {None=>"check",Some(Scenario::Review)=>"review",Some(s) if s.is_code()=>"code",_=>"read"};
+            command.env("LYRA_PI_BENCHMARK",mode);
+        }
         if code_mode {
             command.env("LYRA_PI_CODE_MODE", "1").args(["--extension", "builtin:codemode"]);
         }
@@ -1392,7 +1420,7 @@ fn spawn_pi(
             command.env("LYRA_PI_TEXT_ONLY", "1").arg("--no-tools");
         } else {
             let tools = if comparison {
-                "read"
+                match benchmark_run.and_then(|b|b.scenario) { None=>"read,write,edit",Some(s) if s.is_code()=>"read,write,edit,finish_task",_=>"read,finish_task" }
             } else if reviewing {
                 "read,grep,find,ls,run_command,load_skill,finish_task,inspect_review_resources,start_background_command,wait_background_command,read_review_diff"
             } else if extension.is_some() {

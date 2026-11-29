@@ -14,6 +14,13 @@ use serde_json::{Value, json};
 use crate::{context, ollama, telemetry};
 pub(crate) mod tasks;
 pub(crate) mod long_context;
+mod js_expression;
+
+// Stable content revision, not a cryptographic signature.
+pub(crate) fn stable_revision(bytes:&[u8])->String{
+    let hash=bytes.iter().fold(0xcbf29ce484222325u64,|h,b|(h^u64::from(*b)).wrapping_mul(0x100000001b3));
+    format!("{hash:016x}")
+}
 
 const PROMPT: &str = "Explain how a hash table works to a beginner. Cover hashing, collisions, and resizing. Give a short example and then describe the time complexity.";
 const TOKEN_LIMIT: u32 = 128;
@@ -66,6 +73,8 @@ pub(crate) struct AgentUsage {
     pub code_mode_calls: u64,
     pub tool_errors: u64,
     pub successful_mcp_calls: u64,
+    pub thinking_chars: u64,
+    pub last_stop_reason: Option<String>,
 }
 
 impl AgentUsage {
@@ -145,6 +154,10 @@ pub struct CodeModeBenchmark {
     pub(crate) long_context_skip_reason: Option<String>,
     #[serde(default)]
     pub(crate) long_context_profile: Vec<long_context::Point>,
+    #[serde(default)]
+    pub(crate) environment: Option<Value>,
+    #[serde(default)]
+    pub(crate) review_samples: Vec<CodeModeSample>,
 }
 
 impl CodeModeBenchmark {
@@ -170,7 +183,7 @@ impl CodeModeBenchmark {
         let complete = self.expected_pairs > 0 && self.trials.len() == self.expected_pairs &&
             self.stopped_reason.is_none() && self.trials.iter().all(|t| t.off.is_some() && t.on.is_some());
         json!({"suite": self.scenario, "context": self.context_tokens, "context_source": self.context_source, "measured_at_unix": self.measured_at_unix,
-            "identity_matches": identity_matches, "expected_per_mode": self.expected_pairs, "complete": complete,
+            "identity_matches": identity_matches, "environment":self.environment,"review":self.review_samples.iter().map(|s|json!({"passed":s.passed,"checks_passed":s.checks_passed,"checks_total":s.checks_total,"ms":s.elapsed_ms,"failure_kind":s.failure_kind,"usage":s.usage})).collect::<Vec<_>>(), "expected_per_mode": self.expected_pairs, "complete": complete,
             "off": stats(false, self.off.as_ref()), "on": stats(true, self.on.as_ref()),
             "passed_by_scenario_off_on": by_scenario,
             "scenario_recommendations": if identity_matches == Some(true) && self.scenario == tasks::SUITE { Some(&self.scenario_recommendations) } else { None },
@@ -234,7 +247,7 @@ fn aggregate_samples<'a>(iter:impl Iterator<Item=&'a CodeModeSample>,expected:us
             first_input_tokens:None,peak_input_tokens:rows.iter().map(|r|r.peak_input_tokens).collect::<Option<Vec<_>>>().and_then(|v|v.into_iter().max()),
             generations:rows.iter().map(|r|r.generations).sum(),direct_calls:rows.iter().map(|r|r.direct_calls).sum(),
             nested_calls:rows.iter().map(|r|r.nested_calls).sum(),code_mode_calls:rows.iter().map(|r|r.code_mode_calls).sum(),
-            tool_errors:rows.iter().map(|r|r.tool_errors).sum(),successful_mcp_calls:rows.iter().map(|r|r.successful_mcp_calls).sum()}
+            tool_errors:rows.iter().map(|r|r.tool_errors).sum(),successful_mcp_calls:rows.iter().map(|r|r.successful_mcp_calls).sum(),thinking_chars:rows.iter().map(|r|r.thinking_chars).sum(),last_stop_reason:None}
     });
     let peak=|field:fn(&AgentMemory)->Option<u64>|samples.iter().map(|s|field(s.memory.as_ref()?)).collect::<Option<Vec<_>>>().and_then(|v|v.into_iter().max());
     Some(CodeModeSample{passed:samples.len()==expected&&samples.iter().all(|s|s.passed),
@@ -584,6 +597,45 @@ impl Store {
             if report.expected_pairs == 0 { return None; }
             Some((name.clone(), report.scorecard(digests.and_then(|d| d.get(name)), version)))
         }).collect())
+    }
+
+    // A single editable analysis for the entire benchmark catalog. Kept out of
+    // per-model descriptions and never interpreted as executable instructions.
+    pub(crate) fn benchmark_export(&self)->io::Result<Value>{
+        let records=self.read()?;
+        let revision=Self::benchmark_revision(&records)?;
+        Ok(json!({"revision":revision,"models":records}))
+    }
+
+    fn benchmark_revision(records:&Records)->io::Result<String>{
+        let data: BTreeMap<_,_>=records.iter().filter(|(_,r)|r.latest.is_some()||r.memory_profile.is_some()||r.code_mode_benchmark.is_some()||r.pi_check.is_some()||r.pi_check_error.is_some()).map(|(name,r)|
+            (name,json!({"latest":r.latest,"memory_profile":r.memory_profile,"agent":r.code_mode_benchmark,"pi":r.pi_check,"pi_error":r.pi_check_error,"thinking":r.think,"context":r.context_tokens}))).collect();
+        Ok(stable_revision(&serde_json::to_vec(&json!({"data":data,"environment":tasks::environment(None)})).map_err(io::Error::other)?))
+    }
+
+    pub(crate) fn benchmark_analysis(&self)->io::Result<Value>{
+        let revision=Self::benchmark_revision(&self.read()?)?;
+        let saved:Value=match fs::read(self.path.with_extension("analysis.json")){
+            Ok(bytes)=>serde_json::from_slice(&bytes).map_err(io::Error::other)?,
+            Err(e) if e.kind()==io::ErrorKind::NotFound=>json!({"markdown":"","revision":null}),
+            Err(e)=>return Err(e),
+        };
+        Ok(json!({"markdown":saved["markdown"],"revision":saved["revision"],"current_revision":revision,"stale":saved["revision"].as_str().is_some_and(|r|r!=revision)}))
+    }
+
+    pub(crate) fn save_benchmark_analysis(&self,markdown:String,revision:String)->io::Result<bool>{
+        if markdown.len()>65536{return Err(io::Error::new(io::ErrorKind::InvalidInput,"Analysis exceeds 64 KiB"));}
+        if let Some(dir)=self.path.parent().filter(|p|!p.as_os_str().is_empty()){fs::create_dir_all(dir)?;}
+        let lock=fs::OpenOptions::new().create(true).truncate(false).write(true).open(self.path.with_extension("json.lock"))?;
+        lock.lock()?;
+        if revision!=Self::benchmark_revision(&self.read()?)?{return Ok(false);}
+        let target=self.path.with_extension("analysis.json");
+        let temp=self.path.with_extension("analysis.tmp");
+        let mut file=fs::File::create(&temp)?;
+        serde_json::to_writer_pretty(&mut file,&json!({"markdown":markdown,"revision":revision})).map_err(io::Error::other)?;
+        file.sync_all()?;drop(file);
+        fs::rename(temp,target)?;
+        Ok(true)
     }
 
     pub(crate) fn known_models(&self) -> io::Result<Vec<String>> {
@@ -1084,7 +1136,7 @@ mod profile_tests {
         let mut result = CodeModeBenchmark { measured_at_unix: 1, scenario: "test".into(),
             context_tokens: 4096, context_source: None, off: Some(sample(0, 100, 100)), on: Some(sample(1, 50, 50)),
             stopped_reason: None, recommendation: None, expected_pairs:1,
-            trials:vec![AgentTrial{scenario:"test".into(),repeat:1,seed:1,off:Some(sample(0,100,100)),on:Some(sample(1,50,50))}], model_digest:None, ollama_version:None,scenario_recommendations:BTreeMap::new(),long_context:None,long_context_skip_reason:None,long_context_profile:Vec::new() };
+            trials:vec![AgentTrial{scenario:"test".into(),repeat:1,seed:1,off:Some(sample(0,100,100)),on:Some(sample(1,50,50))}], model_digest:None, ollama_version:None,scenario_recommendations:BTreeMap::new(),long_context:None,long_context_skip_reason:None,long_context_profile:Vec::new(),environment:None,review_samples:Vec::new() };
         assert_eq!(result.recommend().as_deref(), Some("on"));
         result.on.as_mut().unwrap().usage.as_mut().unwrap().code_mode_calls = 0;
         assert_eq!(result.recommend(), None);
@@ -1108,7 +1160,7 @@ mod profile_tests {
         let mut report = CodeModeBenchmark {measured_at_unix:1,scenario:tasks::SUITE.into(),context_tokens:16384,context_source:Some("auto_solo".into()),
             off:None,on:None,stopped_reason:None,recommendation:None,expected_pairs:10,
             trials:vec![make_trial(1),make_trial(2)],model_digest:None,ollama_version:None,
-            scenario_recommendations:BTreeMap::new(),long_context:None,long_context_skip_reason:None,long_context_profile:Vec::new()};
+            scenario_recommendations:BTreeMap::new(),long_context:None,long_context_skip_reason:None,long_context_profile:Vec::new(),environment:None,review_samples:Vec::new()};
         report.aggregate();
         assert!(report.recommend().is_none());
         assert_eq!(report.recommend_scenarios().get("file_filter").map(String::as_str),Some("on"));
@@ -1145,11 +1197,28 @@ mod profile_tests {
         store.save_code_mode_benchmark("model".into(), CodeModeBenchmark {
             measured_at_unix: 1, scenario: "test".into(), context_tokens: 4096, context_source: None,
             off: None, on: None, stopped_reason: Some("stopped".into()), recommendation: None,
-            expected_pairs:10,trials:vec![],model_digest:None,ollama_version:None,scenario_recommendations:BTreeMap::new(),long_context:None,long_context_skip_reason:None,long_context_profile:Vec::new(),
+            expected_pairs:10,trials:vec![],model_digest:None,ollama_version:None,scenario_recommendations:BTreeMap::new(),long_context:None,long_context_skip_reason:None,long_context_profile:Vec::new(),environment:None,review_samples:Vec::new(),
         }).unwrap();
         let record = store.get("model").unwrap();
         assert!(record.code_mode);
         assert!(record.code_mode_benchmark.unwrap().on.is_none());
+    }
+
+    #[test]
+    fn shared_analysis_is_revision_bound_and_does_not_change_model_description() {
+        let dir=tempfile::tempdir().unwrap();
+        let store=Store::new(Some(dir.path().join("benchmarks.json")));
+        let revision=store.benchmark_analysis().unwrap()["current_revision"].as_str().unwrap().to_owned();
+        assert!(store.save_benchmark_analysis("Notes".into(),revision.clone()).unwrap());
+        assert_eq!(store.benchmark_analysis().unwrap()["stale"],false);
+        store.save_pi_check("model".into(),Ok(true)).unwrap();
+        let analysis=store.benchmark_analysis().unwrap();
+        assert_eq!(analysis["markdown"],"Notes");
+        assert_eq!(analysis["stale"],true);
+        assert!(!store.save_benchmark_analysis("Old".into(),revision).unwrap());
+        let current=analysis["current_revision"].as_str().unwrap().to_owned();
+        assert!(store.save_benchmark_analysis("Updated".into(),current).unwrap());
+        assert_eq!(store.benchmark_analysis().unwrap()["stale"],false);
     }
 
     #[test]
