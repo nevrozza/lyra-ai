@@ -191,7 +191,7 @@ The server waits asynchronously for queue changes, follows automatic review/fix 
 User command approvals still happen in the dashboard. Manual checkpoints are exceptional: pause only a branch needing an unresolved consequential decision or actionable attention. Do not interrupt a settled dependency graph for routine checks or findings. Read a specific blocked or failed step and its evidence before deciding recovery.
 
 - `queued` or `running` means the task is pending. Respect tool and shell approvals.
-- `context_full`, `output_limit` or `interrupted` means the step can be recovered and dependent work is waiting. After interruption, inspect current files and saved tool outcomes, then explicitly retry the original ID in a fresh chat or cancel it. Use the [context recovery procedure](models-and-context.md#recover-an-overflow).
+- `context_full`, `output_limit` or `interrupted` means the step can be recovered and dependent work is waiting. Use `retry_project_task` on the original queued task ID for recovery; set `fresh_chat: true` to let Lyra create and bind a fresh continuation (mandatory after interruption). Never copy the chat or enqueue a duplicate recovery task. Inspect current files and saved tool outcomes first, then await the original ID, or cancel when appropriate. Use the [context recovery procedure](models-and-context.md#recover-an-overflow).
 - Use `cancel_project_task` for an authorized cancellation of a queued or context-paused task. A running task can be stopped from its dashboard chat.
 - Validate completed results against the goal. Record verification, changed files, and any remaining blockers in the user's language.
 

@@ -46,6 +46,14 @@ For output exhaustion rather than a full context window, read the structured `wo
 
 A useful handoff carries the goal, scope, constraints, the relevant files and changes already made, remaining work, and the acceptance check. Preserve the old transcript. Ask Pi to inspect the current files before repeating edits, since an overflow can happen after a successful write. Use `read_project_session` to recover the few missing facts you need.
 
+**Do not clone a queued chat or recreate its task for recovery.** `retry_project_task` is the primary MCP recovery mechanism for `context_full`, `output_limit`, and `interrupted`. Use `fresh_chat: true` whenever a fresh conversation is needed (required for interruption). Lyra creates the continuation chat and associates it with the existing task; no separate create/copy or enqueue call is needed. For a useful intact transcript, a same-chat retry remains valid under the context rules above. For a non-recoverable status, inspect the blocker rather than manufacturing a new task to bypass it; never retry user cancellation.
+
+Example request (IDs are illustrative):
+
+```json
+{"project_id": 12, "project_session_id": 34, "fresh_chat": true, "prompt": "Inspect the confirmed edits and current files; complete only the remaining acceptance checks and handoff."}
+```
+
 After a queued retry, call `await_project_tasks` with `project_id` and `task_ids: [original_task_id]` (no polling). The original task ID is named `project_session_id` in retry_project_task. Use the returned `chat_session_id` with `read_project_session` to inspect the new transcript. The queue preserves the original model, role, workspace, dependencies, and automatic follow-up.
 
 ## Benchmark evidence and Code Mode
