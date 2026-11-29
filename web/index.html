@@ -93,7 +93,8 @@
               <p class="secondary" role="status">
                 <span class="project-spinner" aria-hidden="true"></span><span id="project-progress-text"></span>
               </p>
-              <button id="stop-project-prompt" class="unload" type="button">Остановить</button>
+              <button id="retry-project-task" class="unload" type="button" hidden>Продолжить в новом чате</button>
+               <button id="stop-project-prompt" class="unload" type="button">Остановить</button>
             </div>
           </div>
             <button id="project-scroll-bottom" class="unload project-scroll-bottom" type="button" aria-label="К последним сообщениям" title="К последним сообщениям" hidden>
@@ -102,7 +103,8 @@
           </div>
           <p id="project-message" class="secondary project-feedback" role="status"></p>
           <p id="project-context-notice" class="project-feedback project-context-notice" role="status" hidden></p>
-          <p id="project-archive-notice" class="secondary project-feedback" hidden></p>
+          <details id="project-task-details" class="project-task-details" hidden><summary>Детали задачи</summary><pre id="project-task-detail-text"></pre></details>
+           <p id="project-archive-notice" class="secondary project-feedback" hidden></p>
           <form id="project-prompt-form" class="project-composer" hidden>
             <label for="project-prompt" class="visually-hidden">Сообщение для Lyra</label>
             <textarea id="project-prompt" rows="1" placeholder="Спроси модель…" aria-label="Сообщение для Lyra" required></textarea>

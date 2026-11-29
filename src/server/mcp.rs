@@ -466,7 +466,7 @@ fn tools() -> Value {
         }),
         json!({
             "name": "cancel_project_task",
-            "description": "Cancel a queued or context-paused task and keep its chat.",
+            "description": "Cancel a queued, interrupted or context/output-paused task and keep its chat.",
             "inputSchema": {"type": "object", "properties": {
                 "project_id": {"type": "integer", "minimum": 1},
                 "project_session_id": {"type": "integer", "minimum": 1}
@@ -1215,6 +1215,7 @@ pub(super) async fn run_queued(
                 Some("context_full") => Status::ContextFull,
                 Some("length") => Status::OutputLimit,
                 Some("file_conflict" | "task_blocked" | "task_incomplete") => Status::Blocked,
+                _ if app.task.borrow().closed() && (reply.is_error || truncated || stop_reason.as_deref() != Some("stop")) => Status::Interrupted,
                 _ if reply.is_error => Status::Failed,
                 _ if truncated || stop_reason.as_deref() != Some("stop") => Status::Blocked,
                 _ => Status::Completed,
@@ -1233,13 +1234,15 @@ pub(super) async fn run_queued(
         Err(text) => (
             if pending == Some(true) {
                 Status::Cancelled
+            } else if app.task.borrow().closed() {
+                Status::Interrupted
             } else {
                 Status::Failed
             },
             JobResult {
                 text: if pending == Some(true) { projects::USER_STOP_TEXT.into() } else { text },
-                stop_reason: (pending == Some(true)).then(|| projects::USER_STOP_REASON.into()),
-                truncated: false,
+                stop_reason: if pending == Some(true) { Some(projects::USER_STOP_REASON.into()) } else if app.task.borrow().closed() { Some("interrupted".into()) } else { None },
+                truncated: pending != Some(true) && app.task.borrow().closed(),
                 context: None,
                 work_progress: None,
             },
