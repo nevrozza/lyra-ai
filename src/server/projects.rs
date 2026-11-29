@@ -251,6 +251,7 @@ pub(super) fn routes() -> Router<Arc<App>> {
         .route("/projects/run/stop", post(super::mcp::stop_project_chat))
         .route("/projects/tasks", post(queue::enqueue_http))
         .route("/projects/tasks/cancel", post(queue::cancel_http))
+        .route("/projects/tasks/retry", post(queue::retry_http))
 }
 
 async fn read_group_context(

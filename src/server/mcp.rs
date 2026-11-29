@@ -228,6 +228,7 @@ fn tools() -> Value {
     let worker_role = json!({"enum": ["implement", "fix", "review"], "description": "Local worker role. Review uses read-only file tools."});
     let mut queue_task = json!({"type": "object", "properties": {
         "name": {"type": "string"}, "prompt": {"type": "string", "description": "Bounded actionable specification: goal, verified code context, concrete implementation/review actions, scope, constraints, dependencies, focused checks and handoff. Size peak working context (tools, skills, reads, reasoning, code and results) to the selected model's effective window with headroom; split or reassign if it cannot fit. Do not pass a broad product request as a worker task."}, "model": {"type": "string", "description": "Installed model with sufficient capability AND effective context for this bounded task. Inspect exact tag; High is not a substitute for context capacity. Optional tool or model label for an external step."},
+        "model_reason": {"type":"string","maxLength":1000,"description":"Optional concise rationale for this assignment based on the current task and current model/context evidence, not past task history."},
         "key": {"type": "string", "description": "Unique key for this task within the batch."},
         "after": {"type": "array", "maxItems": 16, "items": {"anyOf": [{"type": "string"}, {"type": "integer", "minimum": 1}]}, "description": "Earlier task keys in this batch or existing task chat IDs in the same project."},
         "external": {"type": "boolean", "default": false, "description": "Step completed outside Lyra with complete_project_step."},
@@ -274,12 +275,12 @@ fn tools() -> Value {
     });
     let retry_task = json!({
         "name": "retry_project_task",
-        "description": "Resume a task paused on context_full or output_limit while preserving its task ID and dependencies. Inspect saved tool evidence and continue only remaining work; do not retry user cancellation.",
+        "description": "Resume a task paused on context_full, output_limit or interrupted while preserving its task ID and dependencies. Interrupted tasks require fresh_chat=true. Inspect saved tool evidence and continue only remaining work; do not retry user cancellation.",
         "inputSchema": {"type": "object", "properties": {
             "project_id": {"type": "integer", "minimum": 1},
             "project_session_id": {"type": "integer", "minimum": 1, "description": "Original queued task ID."},
             "context_tokens": {"type": "integer", "minimum": 1, "maximum": u32::MAX, "description": "Ollama context for the retry. For context_full, a same-chat retry requires a strictly larger window. For output_limit or a fresh chat, omit to keep the last window."},
-            "fresh_chat": {"type": "boolean", "default": false, "description": "Start a new saved chat with the same task workspace and no previous messages."},
+            "fresh_chat": {"type": "boolean", "default": false, "description": "Start a new saved chat with the same task workspace and no previous messages. Required after server interruption. The original task specification is preserved."},
             "prompt": {"type": "string", "minLength": 1, "maxLength": 32000, "description": "Continuation prompt for the retry."}
         }, "required": ["project_id", "project_session_id", "prompt"], "additionalProperties": false}
     });

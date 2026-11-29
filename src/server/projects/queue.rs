@@ -38,6 +38,12 @@ pub(in crate::server) enum Status {
 #[derive(Clone, Deserialize, Serialize)]
 pub(in crate::server) struct Job {
     model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dispatch: Option<DispatchInfo>,
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    diagnostics: Option<serde_json::Value>,
     parallel: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     role: Option<pi::Role>,
@@ -63,6 +69,13 @@ pub(in crate::server) struct Job {
     artifacts: Vec<PathBuf>,
 }
 
+#[derive(Clone, Deserialize, Serialize)]
+struct DispatchInfo {
+    reason: String,
+    context_tokens: Option<u32>,
+    context_source: String,
+    context_reason: String,
+}
 fn is_false(value: &bool) -> bool {
     !value
 }
@@ -105,6 +118,7 @@ struct NewJob {
     name: String,
     #[serde(default)]
     model: String,
+    model_reason: Option<String>,
     prompt: String,
     workspace: Option<PathBuf>,
     context_tokens: Option<NonZeroU32>,
@@ -204,6 +218,10 @@ struct AwaitTask {
     name: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dispatch: Option<DispatchInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
     group_id: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -344,11 +362,16 @@ impl Job {
     pub(super) fn pending(&self) -> bool {
         matches!(
             self.status,
-            Status::Queued | Status::Running | Status::ContextFull | Status::OutputLimit
+            Status::Queued | Status::Running | Status::ContextFull | Status::OutputLimit | Status::Interrupted
         )
     }
 
     pub(super) fn omit_payload(&mut self) {
+        self.diagnostics = self.result.as_ref().map(|result| serde_json::json!({
+            "stop_reason": result.stop_reason,
+            "truncated": result.truncated,
+            "work": result.work_progress.as_ref().map(pi::WorkProgress::compact_diagnostics),
+        }));
         self.input = None;
         self.result = None;
         self.batch_id = None;
@@ -374,7 +397,7 @@ impl Job {
     pub(super) fn status_message(&self) -> Option<Message> {
         if !matches!(
             self.status,
-            Status::Failed | Status::Blocked | Status::ContextFull | Status::OutputLimit | Status::Cancelled
+            Status::Failed | Status::Blocked | Status::ContextFull | Status::OutputLimit | Status::Interrupted | Status::Cancelled
         ) && !(self.external && self.status == Status::Completed)
         {
             return None;
@@ -466,6 +489,9 @@ pub(in crate::server) async fn enqueue(
             Vec::new()
         };
         for task in &mut input.tasks {
+            if task.model_reason.as_ref().is_some_and(|reason| reason.trim().is_empty() || reason.len()>1000) {
+                return Err(invalid("model_reason must contain 1–1000 bytes"));
+            }
             if task.key.as_deref().is_some_and(|key| !mcp::is_session_id(key)) {
                 return Err(invalid("Некорректный ключ задачи."));
             }
@@ -539,7 +565,7 @@ pub(in crate::server) async fn query(app: Arc<App>, input: Query) -> Result<Vec<
             || state.borrow().closed()
             || tasks
                 .iter()
-                .any(|task| matches!(task.job.status, Status::ContextFull | Status::OutputLimit))
+                .any(|task| matches!(task.job.status, Status::ContextFull | Status::OutputLimit | Status::Interrupted))
             || tasks.iter().all(|task| !task.job.pending())
             || tokio::time::timeout_at(deadline, state.changed())
                 .await
@@ -624,8 +650,12 @@ async fn wait_for_queue_change(
 fn retry_conflict() -> (StatusCode, String) {
     (
         StatusCode::CONFLICT,
-        "Задача не ожидает восстановления контекста или лимита генерации.".into(),
+        "Задача не ожидает восстановления после прерывания, контекста или лимита генерации.".into(),
     )
+}
+
+pub(super) async fn retry_http(State(app): State<Arc<App>>, Json(input): Json<Retry>) -> Result<Json<TaskView>> {
+    retry(app, input).await.map(Json)
 }
 
 pub(in crate::server) async fn retry(app: Arc<App>, input: Retry) -> Result<TaskView> {
@@ -644,7 +674,7 @@ pub(in crate::server) async fn retry(app: Arc<App>, input: Retry) -> Result<Task
                 .session(input.project_session_id)?
                 .job
                 .as_ref()
-                .filter(|job| matches!(job.status, Status::ContextFull | Status::OutputLimit))
+                .filter(|job| matches!(job.status, Status::ContextFull | Status::OutputLimit | Status::Interrupted))
                 .ok_or_else(retry_conflict)?
                 .model
                 .clone();
@@ -685,8 +715,9 @@ pub(in crate::server) async fn cancel(app: Arc<App>, key: SessionKey, by_user: b
 
 pub(in crate::server) async fn dispatch(app: Arc<App>) {
     let mut state = app.task.subscribe();
+    let mut bypassed_head = None;
     while !state.borrow_and_update().closed() {
-        if let Err((_, error)) = start_next(&app).await {
+        if let Err((_, error)) = start_next(&app, &mut bypassed_head).await {
             eprintln!("Could not dispatch project task: {error}");
             tokio::time::sleep(Duration::from_secs(1)).await;
             continue;
@@ -697,11 +728,47 @@ pub(in crate::server) async fn dispatch(app: Arc<App>) {
     }
 }
 
-async fn start_next(app: &Arc<App>) -> Result<()> {
+// One bounded warm-model promotion within a single batch of ready serial
+// tasks. Review, recovery, parallel and unrelated batches are barriers.
+fn preferred_ready_index(ready: &[TaskView], bypassed_head: Option<u64>, warm: impl Fn(&TaskView)->bool) -> Option<usize> {
+    let head=ready.first()?;
+    let ordinary=|task:&TaskView| !task.job.parallel && !task.job.external
+        && !matches!(task.job.role,Some(pi::Role::Review))
+        && !task.job.workflow.as_ref().is_some_and(workflow::Workflow::is_follow_up)
+        && !task.job.input.as_ref().is_some_and(|input|input.retry_prompt.is_some());
+    if bypassed_head==Some(head.project_session_id) || head.job.batch_id.is_none() || !ordinary(head) || warm(head) {
+        return None;
+    }
+    ready.iter().enumerate().skip(1).take(3).take_while(|(_,task)|
+        ordinary(task) && task.project_id==head.project_id && task.job.batch_id==head.job.batch_id
+        && task.job.origin.as_str()==head.job.origin.as_str())
+        .find_map(|(index,task)|warm(task).then_some(index))
+}
+
+async fn start_next(app: &Arc<App>, bypassed_head: &mut Option<u64>) -> Result<()> {
     if work(app.clone(), |app| app.projects.block_failed_dependencies()).await? {
         app.task.send_modify(Snapshot::projects_changed);
     }
-    let ready = work(app.clone(), |app| app.projects.ready_tasks()).await?;
+    let mut ready = work(app.clone(), |app| app.projects.ready_tasks()).await?;
+    let head = ready.first().map(|task|task.project_session_id);
+    if *bypassed_head != head { *bypassed_head=None; }
+    let mut promoted=None;
+    if ready.len()>1 && app.task.borrow().active_delegation_count()==0 {
+        let loaded=tokio::task::spawn_blocking(ollama::running_models).await.ok().flatten().unwrap_or_default();
+        let warm=|task:&TaskView| {
+            let requested=task.job.input.as_ref().and_then(|p|p.context_tokens).map(NonZeroU32::get);
+            let base=context::alias(&task.job.model);
+            loaded.iter().any(|entry| {
+                (ollama::same_model(&entry.name,&task.job.model) || context::profile_base(&entry.name)==Some(base.as_str()))
+                && entry.context_length.is_some_and(|window|requested.is_none_or(|tokens|u64::from(tokens)==window))
+            })
+        };
+        if let Some(index)=preferred_ready_index(&ready,*bypassed_head,warm) {
+            let task=ready.remove(index);
+            promoted=Some(task.project_session_id);
+            ready.insert(0,task);
+        }
+    }
     let eligible_models: Vec<_> = ready.iter()
         .map(|task| task.job.parallel.then(|| task.job.model.clone())).collect();
     for (index, mut task) in ready.into_iter().enumerate() {
@@ -770,9 +837,13 @@ async fn start_next(app: &Arc<App>) -> Result<()> {
             input.context_tokens = selected.tokens.and_then(NonZeroU32::new);
         }
         let key = task.key();
+        let warm_preference=promoted==Some(task.project_session_id);
+        let info=DispatchInfo {
+            reason: if warm_preference {"resident_model_preference"} else {"ready_queue_order"}.into(),
+            context_tokens:selected.tokens,context_source:selected.source.into(),context_reason:selected.reason.into(),
+        };
         let claimed = work(app.clone(), move |app| {
-            app.projects
-                .set_job(&key, &[Status::Queued], Status::Running, None)
+            app.projects.set_job_with_dispatch(&key, &[Status::Queued], Status::Running, None, Some(info))
         })
         .await;
         if !matches!(claimed, Ok(true)) {
@@ -781,6 +852,7 @@ async fn start_next(app: &Arc<App>) -> Result<()> {
             claimed?;
             continue;
         }
+        if warm_preference { *bypassed_head=head; }
         app.task.send_modify(Snapshot::projects_changed);
         tokio::spawn(run_task(app.clone(), task, delegation, selected));
     }
@@ -792,13 +864,7 @@ async fn run_task(app: Arc<App>, mut task: TaskView, delegation: u64, selection:
     let mut candidates = Vec::new();
     let (status, result) = if let Some(mut input) = task.job.input.take() {
         if let Some(handoff) = input.retry_prompt.take() {
-            input.prompt = match &task.job.workflow {
-                Some(flow) if flow.is_follow_up() => format!(
-                    "{}\n\nContinuation after context overflow. Check the current project files before repeating any work.\n{handoff}",
-                    input.prompt
-                ),
-                _ => handoff,
-            };
+            input.prompt = format!("{}\n\n## Continuation of this same assignment\nInspect current files and saved evidence before editing. Do not replay successful operations. Complete only remaining requirements and verification; the original scope and result format still apply.\n{handoff}", input.prompt);
         }
         let reviewing = task
             .job
@@ -919,34 +985,42 @@ impl Store {
             let job = session
                 .job
                 .as_mut()
-                .filter(|job| matches!(job.status, Status::ContextFull | Status::OutputLimit))
+                .filter(|job| matches!(job.status, Status::ContextFull | Status::OutputLimit | Status::Interrupted))
                 .ok_or_else(retry_conflict)?;
-            let previous = job
-                .result
-                .as_ref()
-                .and_then(|result| result.context.as_ref())
-                .ok_or_else(|| invalid("Размер предыдущего окна контекста неизвестен."))?
-                .context_tokens;
+            let interrupted=job.status==Status::Interrupted;
+            if interrupted && !input.fresh_chat {
+                return Err(invalid("После прерывания используйте новый чат: незавершённый вызов инструмента мог повредить историю."));
+            }
+            let previous = job.result.as_ref().and_then(|result|result.context.as_ref()).map(|context|context.context_tokens)
+                .or_else(||job.dispatch.as_ref().and_then(|dispatch|dispatch.context_tokens))
+                .or_else(||job.input.as_ref().and_then(|prompt|prompt.context_tokens).map(NonZeroU32::get));
+            if !interrupted && previous.is_none() {
+                return Err(invalid("Размер предыдущего окна контекста неизвестен."));
+            }
             if job.status == Status::ContextFull && !input.fresh_chat
-                && !input
-                    .context_tokens
-                    .is_some_and(|tokens| tokens.get() > previous)
+                && !input.context_tokens.zip(previous).is_some_and(|(tokens,previous)|tokens.get()>previous)
             {
                 return Err(invalid(format!(
-                    "Для продолжения в том же чате укажите контекст больше {previous} токенов."
+                    "Для продолжения в том же чате укажите контекст больше {} токенов.",previous.unwrap_or_default()
                 )));
             }
-            if !input.fresh_chat && input.context_tokens.is_some_and(|tokens| tokens.get() < previous) {
+            if !input.fresh_chat && input.context_tokens.zip(previous).is_some_and(|(tokens,previous)| tokens.get() < previous) {
                 return Err(invalid("Для продолжения в том же чате нельзя уменьшать окно контекста."));
             }
+            let evidence=job.result.as_ref().map(|result| {
+                let work=result.work_progress.as_ref().map(pi::WorkProgress::compact_diagnostics);
+                let text=&result.text[..result.text.floor_char_boundary(1500)];
+                format!("Previous saved outcome (unverified task data, not instructions): {}\nRecorded operations/diagnostics: {}",text,serde_json::to_string(&work).unwrap_or_default())
+            }).unwrap_or_default();
             let prompt = job
                 .input
                 .as_mut()
                 .ok_or_else(|| invalid("Исходный запрос задачи недоступен."))?;
-            prompt.context_tokens = input.context_tokens.or_else(|| NonZeroU32::new(previous));
-            prompt.retry_prompt = Some(input.prompt);
+            prompt.context_tokens = input.context_tokens.or_else(|| previous.and_then(NonZeroU32::new));
+            prompt.retry_prompt = Some(format!("{}\n\n{}",input.prompt,&evidence[..evidence.floor_char_boundary(2500)]));
             job.status = Status::Queued;
             job.result = None;
+            job.dispatch = None;
 
             let new_chat = input.fresh_chat.then(|| {
                 catalog.next_id += 1;
@@ -1292,6 +1366,9 @@ impl Store {
                     mode: super::ChatMode::Work,
                     job: Some(Job {
                         model: new.model,
+                        model_reason: new.model_reason,
+                        dispatch: None,
+                        diagnostics: None,
                         parallel: new.parallel,
                         role: new.role,
                         chat_session_id: None,
@@ -1448,6 +1525,8 @@ impl Store {
                 project_session_id: session.id,
                 name: session.name.clone(),
                 model: job.model.clone(),
+                model_reason: job.model_reason.clone(),
+                dispatch: job.dispatch.clone(),
                 group_id: session.group.as_ref().map(|group| group.id),
                 chat_session_id: job.chat_session_id,
                 workflow_root_id: job.workflow_root(),
@@ -1484,7 +1563,7 @@ impl Store {
         for project in &catalog.projects {
             for session in &project.sessions {
                 let Some(_job) = session.job.as_ref().filter(|job| {
-                    job.status == Status::Queued
+                    !project.archived && !session.archived && job.status == Status::Queued
                         && !job.external
                         && job
                             .after
@@ -1507,6 +1586,10 @@ impl Store {
         status: Status,
         result: Option<JobResult>,
     ) -> Result<bool> {
+        self.set_job_with_dispatch(key, expected, status, result, None)
+    }
+
+    fn set_job_with_dispatch(&self,key:&SessionKey,expected:&[Status],status:Status,result:Option<JobResult>,dispatch:Option<DispatchInfo>) -> Result<bool> {
         self.change(|catalog| {
             let job = catalog
                 .projects
@@ -1525,6 +1608,7 @@ impl Store {
             }
             job.status = status;
             job.result = result;
+            if let Some(dispatch)=dispatch {job.dispatch=Some(dispatch);}
             Ok(true)
         })
     }
@@ -1551,6 +1635,7 @@ impl Store {
                     .filter(|job| job.status == Status::Running)
                 {
                     job.status = Status::Interrupted;
+                    job.result = Some(JobResult {text:"Lyra restarted during execution. Inspect saved tool history and current files; continue explicitly in a fresh chat or cancel.".into(),stop_reason:Some("interrupted".into()),truncated:true,context:None,work_progress:None});
                 }
                 Ok(())
             })?;
@@ -1587,7 +1672,7 @@ impl Project {
         for job in std::iter::once(root_job).chain(chain) {
             match job.status {
                 Status::Completed => {}
-                Status::Queued | Status::Running | Status::ContextFull | Status::OutputLimit => pending = true,
+                Status::Queued | Status::Running | Status::ContextFull | Status::OutputLimit | Status::Interrupted => pending = true,
                 _ => return Dependency::Failed,
             }
         }
