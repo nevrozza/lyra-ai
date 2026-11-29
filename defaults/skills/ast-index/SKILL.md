@@ -1,20 +1,16 @@
 ---
 name: ast-index
-description: Navigate project source with ast-index. Use for definitions, symbols, references, callers, implementations, and outlines when working in a local codebase.
+description: Structural source exploration with ast-index for symbols, references, callers, implementations and outlines when ordinary file reads or text search are insufficient.
 ---
 
 # Search source with ast-index
 
-Use `run_command` for CLI calls in Lyra Work. Run the commands from the relevant working folder. For another folder selected in the chat, change to its absolute path in the same command. Use `Set-Location -LiteralPath '…' -ErrorAction Stop; ast-index …` in PowerShell or `cd '…' && ast-index …` in sh.
+Use direct read/grep for known files, exact strings or a small local change; do not build an index just to open one known path. For structural discovery use `run_command` in the relevant working folder:
 
-1. Check the index with `ast-index stats`. If ast-index reports that the index is missing, run `ast-index rebuild` in that folder. Use `ast-index update` when the index is stale after source changes.
-2. Choose the query by what you need:
-   - `ast-index symbol "Name" --limit 10` for a definition by name.
-   - `ast-index search "Name" --limit 10` for related symbols or paths when the name is uncertain.
-   - `ast-index usages "Name"`, `ast-index callers "Name"`, or `ast-index implementations "Name"` for relationships.
-   - `ast-index outline "path/to/file"` for a file overview.
-3. Open the relevant source at the returned path and line before editing or drawing conclusions. For multiple working folders, search the relevant indexes separately. A result in one folder covers only its index.
+1. `ast-index stats`; if missing, `ast-index rebuild`; update only if stale after changes. If index creation would write shared source/configuration or a command is denied, use read/grep/find instead.
+2. `ast-index symbol "Name" --limit 10`, `ast-index search "Name" --limit 10`, `ast-index usages "Name"`, `ast-index callers "Name"`, `ast-index implementations "Name"`, or `ast-index outline "path/to/file"` as relevant. Search separate roots separately. For another registered root use a correctly quoted absolute path with PowerShell Set-Location or sh cd.
+3. Read actual relevant source at the result before drawing conclusions or editing. Keep result scope small.
 
-Use the available text search tools for literal text, regexes, and files outside the index. If the executable is missing, the command is denied, or the index misses relevant code, use the available search tools and mention the limitation when it affects the result.
+If ast-index is unavailable, denied, or misses code, fall back to ordinary tools. Do not rerun failed indexing blindly.
 
 [ast-index command reference](https://github.com/defendend/Claude-ast-index-search/blob/main/USER_GUIDE.md)

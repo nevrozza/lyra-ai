@@ -119,7 +119,7 @@ export default function (pi) {
                 limit: Type.Optional(Type.Integer({ minimum: 1 })),
             }),
             promptSnippet: "Load a relevant skill by name from the available catalog.",
-            promptGuidelines: ["When a requested or relevant skill is listed, call load_skill with its name, not a guessed path. Follow any read continuation marker; resolve referenced files relative to the returned package directory."],
+            promptGuidelines: ["Load a requested or relevant listed skill once by name, not a guessed path. Follow relevant continuation ranges; resolve references relative to the returned package directory."],
             executionMode: "sequential",
             async execute(_id, args, signal, _onUpdate, ctx) {
                 const value = await ctx.ui.input("lyra:load-skill", JSON.stringify(args), { signal });
