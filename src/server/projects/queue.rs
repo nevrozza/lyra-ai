@@ -1931,6 +1931,36 @@ mod tests {
     }
 
     #[test]
+    fn queued_handoff_includes_transitive_prerequisites_not_unrelated_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("data"));
+        let project = store.save(super::super::SaveProject {
+            id:None,name:"Project".into(),folders:Some(vec![dir.path().to_path_buf()]),
+        }).unwrap();
+        let tasks=store.enqueue(serde_json::from_value(json!({
+            "project_id":project.id,"group_name":"Feature","group_brief":"Shared goal",
+            "tasks":[
+                {"name":"A","key":"a","external":true,"prompt":"Design"},
+                {"name":"B","key":"b","external":true,"prompt":"Refine","after":["a"]},
+                {"name":"Unrelated","external":true,"prompt":"Other"},
+                {"name":"Consumer","model":"local","prompt":"Implement","after":["b"]}
+            ]
+        })).unwrap(),MessageOrigin::Orchestrator).unwrap();
+        for (i,summary) in ["Original contract","Refined contract","Unrelated result"].iter().enumerate() {
+            store.complete_external(serde_json::from_value(json!({
+                "project_id":project.id,"project_session_id":tasks[i].project_session_id,
+                "succeeded":true,"summary":summary,"artifacts":[]
+            })).unwrap()).unwrap();
+        }
+        let snapshot=store.handoff_for(project.id,tasks[3].project_session_id).unwrap().unwrap();
+        let excerpt=snapshot.excerpt(8192);
+        assert!(excerpt.contains("Original contract"));
+        assert!(excerpt.contains("Refined contract"));
+        assert!(!excerpt.contains("Unrelated result"));
+        assert!(snapshot.markdown().contains("Unrelated result"));
+    }
+
+    #[test]
     fn groups_can_span_batches_and_are_project_scoped() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::new(dir.path().join("data"));
@@ -1954,6 +1984,77 @@ mod tests {
         assert!(store.enqueue(input(json!({"group_id":99999})), MessageOrigin::Lyra).is_err());
         let query = serde_json::from_value(json!({"project_id":project.id,"group_id":id})).unwrap();
         assert_eq!(store.query_tasks(&query).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn interrupted_task_waits_for_explicit_fresh_retry_and_preserves_contract() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("data"));
+        let project = store.save(super::super::SaveProject {
+            id: None, name: "Project".into(), folders: Some(vec![dir.path().to_path_buf()]),
+        }).unwrap();
+        let tasks = store.enqueue(serde_json::from_value(json!({
+            "project_id":project.id,
+            "tasks":[
+                {"name":"Implement","key":"impl","model":"local","prompt":"Original contract","model_reason":"Fits current scope"},
+                {"name":"Consumer","model":"local","prompt":"Consume","after":["impl"]}
+            ]
+        })).unwrap(), MessageOrigin::Orchestrator).unwrap();
+        let key = tasks[0].key();
+        assert!(store.set_job(&key, &[Status::Queued], Status::Running, None).unwrap());
+        store.recover_tasks().unwrap();
+        assert!(!store.block_failed_dependencies().unwrap());
+        assert!(store.ready_tasks().unwrap().is_empty());
+        let retry = |fresh_chat| Retry {
+            project_id:project.id, project_session_id:tasks[0].project_session_id,
+            context_tokens:None, fresh_chat, prompt:"Inspect existing edits and finish".into(),
+        };
+        assert!(store.retry_task(retry(false)).is_err());
+        let retried = store.retry_task(retry(true)).unwrap();
+        assert_eq!(retried.project_session_id, tasks[0].project_session_id);
+        assert!(retried.job.chat_session_id.is_some());
+        let ready = store.ready_tasks().unwrap();
+        assert_eq!(ready.len(), 1);
+        let job = &ready[0].job;
+        let input = job.input.as_ref().unwrap();
+        assert_eq!(input.prompt, "Original contract");
+        assert!(input.retry_prompt.as_ref().unwrap().contains("Inspect existing edits"));
+        assert_eq!(job.model_reason.as_deref(), Some("Fits current scope"));
+        assert!(store.set_job(&key, &[Status::Queued], Status::Running, None).unwrap());
+        store.recover_tasks().unwrap();
+        assert!(store.set_job(&key, &[Status::Interrupted], Status::Cancelled, None).unwrap());
+        assert!(store.retry_task(retry(true)).is_err());
+        assert!(store.block_failed_dependencies().unwrap());
+    }
+
+    #[test]
+    fn warm_dispatch_is_bounded_to_independent_serial_batch_steps() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("data"));
+        let project = store.save(super::super::SaveProject {
+            id: None, name: "Project".into(), folders: Some(vec![dir.path().to_path_buf()]),
+        }).unwrap();
+        store.enqueue(serde_json::from_value(json!({
+            "project_id":project.id, "batch_id":"batch",
+            "tasks":[
+                {"name":"A","model":"cold","prompt":"A"},
+                {"name":"B","model":"warm","prompt":"B"},
+                {"name":"C","model":"warm","prompt":"C"}
+            ]
+        })).unwrap(), MessageOrigin::Orchestrator).unwrap();
+        let mut ready=store.ready_tasks().unwrap();
+        assert_eq!(ready.len(),3);
+        let warm=|task:&TaskView|task.job.model=="warm";
+        assert_eq!(preferred_ready_index(&ready,None,warm),Some(1));
+        assert_eq!(preferred_ready_index(&ready,Some(ready[0].project_session_id),warm),None);
+        ready[1].job.parallel=true;
+        assert_eq!(preferred_ready_index(&ready,None,warm),None);
+        ready[1].job.parallel=false;
+        ready[1].job.role=Some(pi::Role::Review);
+        assert_eq!(preferred_ready_index(&ready,None,warm),None);
+        ready[1].job.role=None;
+        ready[1].job.batch_id=Some("other".into());
+        assert_eq!(preferred_ready_index(&ready,None,warm),None);
     }
 
     #[test]

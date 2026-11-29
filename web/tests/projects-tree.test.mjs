@@ -68,3 +68,28 @@ test('project and group menus own creation; archive view cannot create', () => {
   assert.match(source, /save\('\/projects\/tasks', \{\s*\.\.\.projectCreationTarget\(project, group\)/);
   assert.match(source, /project_session_id: chat\.id \} : projectCreationTarget\(project, group\)/);
 });
+
+test('task diagnostics only display recorded evidence', () => {
+  assert.equal(context.taskDetailLines({}).length, 0);
+  const lines=context.taskDetailLines({
+    model_reason:'Fits scope',
+    dispatch:{reason:'resident_model_preference',context_tokens:8192,context_source:'manual'},
+    diagnostics:{stop_reason:'length',truncated:true,work:{confirmation:'unconfirmed',confirmed_mutations:2,context:{last_input:7000,observed:8192,elapsed_ms:2000}}}
+  }).join('\n');
+  assert.match(lines,/Fits scope/);
+  assert.match(lines,/8192/);
+  assert.match(lines,/length/);
+  assert.match(lines,/7000/);
+  assert.match(lines,/unconfirmed/);
+});
+
+test('recovery targets original task and never retries cancelled or archived work', () => {
+  const project={id:1};
+  const owner={id:2,job:{status:'interrupted',chat_session_id:9}};
+  assert.equal(JSON.stringify(context.recoveryTarget(project,owner,'  finish  ')),JSON.stringify({project_id:1,project_session_id:2,fresh_chat:true,prompt:'finish'}));
+  for(const status of ['cancelled','running','completed','blocked','failed']) {
+    assert.equal(context.recoveryTarget(project,{...owner,job:{status}},'finish'),null);
+  }
+  assert.equal(context.recoveryTarget({...project,archived:true},owner,'finish'),null);
+  assert.equal(context.recoveryTarget(project,owner,'  '),null);
+});
