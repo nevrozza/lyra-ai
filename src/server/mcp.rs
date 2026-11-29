@@ -97,6 +97,7 @@ async fn handle(
                     | "get_orchestrator_skill"
                     | "set_description"
                     | "set_model_code_mode"
+                    | "start_code_mode_benchmark"
                     | "manage_model"
                     | "run_pi"
                     | "list_projects"
@@ -359,6 +360,11 @@ fn tools() -> Value {
             "annotations": {"readOnlyHint": true}
         }),
         json!({
+            "name": "start_code_mode_benchmark",
+            "description": "Start an exclusive synthetic Code Mode OFF/ON comparison for an installed model using its saved or Auto context. No project files or configured MCP servers are touched. Returns accepted, not completed; inspect the model for stored code_mode_benchmark after the operation finishes. Does not change the setting. May require idle GPU and no pinned models.",
+            "inputSchema":{"type":"object","properties":{"model":{"type":"string"}},"required":["model"],"additionalProperties":false}
+        }),
+        json!({
             "name": "set_model_code_mode",
             "description": "Set the saved additive Code Mode preference for one installed model. Applies to subsequent Work runs only; direct tools remain available. Inspect benchmark_and_settings.code_mode first. Chat remains text-only. Do not retry a partially executed script blindly.",
             "inputSchema": {"type":"object","properties":{"model":{"type":"string"},"enabled":{"type":"boolean"}},"required":["model","enabled"],"additionalProperties":false},
@@ -559,6 +565,12 @@ struct Inspect {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct StartCodeModeBenchmark {
+    model: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SetModelCodeMode {
     model: String,
     enabled: bool,
@@ -659,6 +671,15 @@ async fn call(
         "inspect" => {
             let request: Inspect = arguments(args)?;
             inspect(app, request).await
+        }
+        "start_code_mode_benchmark" => {
+            let request: StartCodeModeBenchmark = arguments(args)?;
+            let model = installed_model(&request.model).await?;
+            match super::models::start_code_mode_comparison(app, model.clone(), None).await {
+                StatusCode::ACCEPTED => Ok(json!({"model":model,"status":"accepted","result":"inspect benchmark_and_settings.code_mode_benchmark after completion"}).to_string()),
+                StatusCode::CONFLICT => Err("Benchmark requires idle Lyra and no pinned or unrelated loaded models".into()),
+                _ => Err("Could not start Code Mode benchmark".into()),
+            }
         }
         "set_model_code_mode" => {
             let request: SetModelCodeMode = arguments(args)?;

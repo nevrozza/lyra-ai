@@ -92,11 +92,25 @@ async fn check_pi(app: &Arc<App>, model: &str) -> Result<bool, String> {
 
 async fn run_pi_benchmark(app: &Arc<App>, model: String) -> Result<(), String> {
     let result = check_pi(app, &model).await;
+    let eligible = matches!(&result, Ok(true));
+    let cleanup = unload_benchmark_runner(&model).await;
     let store = app.clone();
     let source = model.clone();
+    tokio::task::spawn_blocking(move || store.benchmarks.save_pi_check(source, result))
+        .await.map_err(|error| error.to_string())?
+        .map_err(|error| format!("Не удалось сохранить результат проверки Pi: {error}"))?;
+    cleanup?;
+    if eligible && !app.task.borrow().benchmark_stop_requested() {
+        run_code_mode_benchmark(app, &model).await?;
+    }
+    Ok(())
+}
+
+async fn unload_benchmark_runner(model: &str) -> Result<(), String> {
+    let source = model.to_owned();
     // The full profile has unloaded its runners. Release only unpinned
     // runners of this model after Pi, including when the check fails.
-    let cleanup = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         let loaded = ollama::running_models().ok_or("Не удалось проверить память Ollama после Pi.")?;
         let base = context::alias(&source);
         let matches = |entry: &ollama::Model| !entry.is_pinned() &&
@@ -106,12 +120,82 @@ async fn run_pi_benchmark(app: &Arc<App>, model: String) -> Result<(), String> {
             ollama::unload_profile(&entry.name)?;
         }
         ollama::wait_unloaded(matches)
-    }).await.map_err(|error| error.to_string()).and_then(|result| result);
-    tokio::task::spawn_blocking(move || store.benchmarks.save_pi_check(model, result))
-        .await
-        .map_err(|error| error.to_string())?
-        .map_err(|error| format!("Не удалось сохранить результат проверки Pi: {error}"))?;
+    }).await.map_err(|error| error.to_string())?
+}
+
+async fn run_code_mode_benchmark(app: &Arc<App>, model: &str) -> Result<(), String> {
+    let record = model_settings(app, model)?;
+    let tokens = match record.context_tokens {
+        Some(tokens) => tokens,
+        None => {
+            let choice = mcp::select_idle_auto(app, model, 1, 1).await?;
+            choice.tokens.ok_or_else(|| format!("Code Mode benchmark: Auto context unavailable: {}", choice.reason))?
+        }
+    };
+    let mut report = benchmark::CodeModeBenchmark {
+        measured_at_unix: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default().as_secs(),
+        scenario: "file_filter_v1".into(), context_tokens: tokens,
+        off: None, on: None, stopped_reason: None, recommendation: None,
+    };
+    // Same explicit context, fresh Pi process and unloaded target before each arm.
+    // Never unload pinned or unrelated models in the comparison cleanup.
+    for enabled in [false, true] {
+        if app.task.borrow().benchmark_stop_requested() {
+            report.stopped_reason = Some("Stopped by user".into());
+            break;
+        }
+        if let Err(error) = unload_benchmark_runner(model).await {
+            report.stopped_reason = Some(error);
+            break;
+        }
+        app.task.send_modify(|s| s.set_benchmark_stage(if enabled {
+            benchmark::Stage::CodeModeOn
+        } else { benchmark::Stage::CodeModeOff }));
+        let sample = pi::compare_code_mode(model, tokens, enabled, report.measured_at_unix).await;
+        if enabled { report.on = Some(sample); } else { report.off = Some(sample); }
+        // Stop at the same boundary as the cold memory profile. Retain the completed arm.
+        if app.task.borrow().benchmark_stop_requested() {
+            report.stopped_reason = Some("Stopped by user".into());
+            break;
+        }
+    }
+    let cleanup = unload_benchmark_runner(model).await;
+    if let Err(error) = &cleanup { report.stopped_reason = Some(error.clone()); }
+    report.recommendation = report.recommend();
+    let store = app.clone();
+    let source = model.to_owned();
+    tokio::task::spawn_blocking(move || store.benchmarks.save_code_mode_benchmark(source, report))
+        .await.map_err(|error| error.to_string())?
+        .map_err(|error| format!("Could not save Code Mode benchmark: {error}"))?;
+    app.task.send_modify(run::Snapshot::model_record_changed);
     cleanup
+}
+
+pub(super) async fn start_code_mode_comparison(
+    app: Arc<App>, model: String, headers: Option<HeaderMap>,
+) -> StatusCode {
+    let admission = app.context_admission.lock().await;
+    let Some(loaded) = tokio::task::spawn_blocking(ollama::running_models).await.ok().flatten() else {
+        return StatusCode::SERVICE_UNAVAILABLE;
+    };
+    // Respect the same exclusive cold-test conditions as the full dashboard profile.
+    let base = context::alias(&model);
+    if loaded.iter().any(|entry| entry.is_pinned() ||
+        (!ollama::same_model(&entry.name, &model) && context::profile_base(&entry.name) != Some(base.as_str()))) {
+        return StatusCode::CONFLICT;
+    }
+    if !app.task.send_if_modified(|snapshot| {
+        headers.as_ref().is_none_or(|h| matches_selection(snapshot, h))
+            && snapshot.begin_benchmark_profile(model.clone())
+    }) { return StatusCode::CONFLICT; }
+    drop(admission);
+    tokio::spawn(async move {
+        let result = run_code_mode_benchmark(&app, &model).await;
+        app.metrics.lock().await.invalidate();
+        app.task.send_modify(|snapshot| snapshot.finish_benchmark(result));
+    });
+    StatusCode::ACCEPTED
 }
 
 async fn describe_model(
@@ -521,3 +605,4 @@ pub(super) async fn clean_context_profiles(app: Arc<App>) {
         .unwrap_or_default();
     }
 }
+

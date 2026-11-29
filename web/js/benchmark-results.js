@@ -9,6 +9,8 @@ const ramDelta = (point) => point.cold_isolated && point.system_ram?.samples > 0
 export const benchmarkStages = {
   preparing: 'Подготовка',
   checking_pi: 'Проверка Pi',
+  code_mode_off: 'Code Mode: OFF',
+  code_mode_on: 'Code Mode: ON',
   loading_and_prefill: 'Загрузка и промпт',
   prefill: 'Обработка промпта',
   generating: 'Генерация',
@@ -70,4 +72,93 @@ export function renderBenchmark(record, message) {
     return row;
   }));
   markBenchmarkSelection();
+  renderCodeMode(record?.code_mode_benchmark);
+}
+
+const totalTokens = sample => {
+  const usage = sample?.usage;
+  return usage?.input_tokens == null || usage?.output_tokens == null ? null : usage.input_tokens + usage.output_tokens;
+};
+
+// Never celebrate lower cost when the answer was wrong, context differed, or
+// Code Mode was not actually exercised.
+export function comparableCodeMode(report) {
+  const { off, on, context_tokens: context } = report ?? {};
+  return Boolean(!report?.stopped_reason && off?.passed && on?.passed && context > 0 &&
+    off.observed_context_tokens === context && on.observed_context_tokens === context &&
+    off.usage?.code_mode_calls === 0 && on.usage?.code_mode_calls > 0 && on.usage?.nested_calls > 0);
+}
+
+export function relativeChange(off, on) {
+  if (!Number.isFinite(off) || !Number.isFinite(on) || off <= 0 || on < 0) return null;
+  return (on - off) / off * 100;
+}
+
+function renderCodeMode(report) {
+  const data = get('benchmark-code-mode-data');
+  const body = get('benchmark-code-mode-results');
+  get('benchmark-code-mode-empty').hidden = Boolean(report);
+  data.hidden = !report;
+  body.replaceChildren();
+  if (!report) return;
+  const measured = report.measured_at_unix ? new Date(report.measured_at_unix * 1000).toLocaleString('ru-RU', {
+    dateStyle: 'short', timeStyle: 'short'
+  }) : '';
+  get('benchmark-code-mode-note').textContent = [
+    'Последний замер: ' + whole.format(report.context_tokens) + ' токенов',
+    '4 файла · 1 холодный прогон на режим', measured,
+  ].filter(Boolean).join(' · ');
+  const comparable = comparableCodeMode(report);
+  get('benchmark-code-mode-highlights').hidden = !comparable;
+  for (const [id, off, on] of [
+    ['token-delta', totalTokens(report.off), totalTokens(report.on)],
+    ['time-delta', report.off?.elapsed_ms, report.on?.elapsed_ms],
+  ]) {
+    const node = get('benchmark-code-mode-' + id);
+    const delta = comparable ? relativeChange(off, on) : null;
+    const rounded = delta == null ? null : Math.round(delta * 10) / 10;
+    node.textContent = rounded == null ? '—' : (rounded > 0 ? '+' : rounded < 0 ? '−' : '') + oneDecimal.format(Math.abs(rounded)) + '%';
+    node.dataset.trend = rounded == null || rounded === 0 ? 'neutral' : rounded < 0 ? 'better' : 'worse';
+  }
+  const count = n => n == null ? '—' : whole.format(n);
+  const rows = [
+    ['Результат', s => s ? (s.passed ? '✓ Пройден' : '✕ Не пройден') : '—'],
+    ['Время', s => elapsed(s?.elapsed_ms), s => s?.elapsed_ms],
+    ['Всего токенов', s => count(totalTokens(s)), totalTokens],
+    ['Вход, токены', s => count(s?.usage?.input_tokens), s => s?.usage?.input_tokens],
+    ['Выход, токены', s => count(s?.usage?.output_tokens), s => s?.usage?.output_tokens],
+    ['Факт. контекст', s => count(s?.observed_context_tokens)],
+    ['Генерации LLM', s => count(s?.usage?.generations), s => s?.usage?.generations],
+    ['Прямые вызовы', s => count(s?.usage?.direct_calls)],
+    ['Вложенные вызовы', s => count(s?.usage?.nested_calls)],
+    ['Вызовы Code Mode', s => count(s?.usage?.code_mode_calls)],
+    ['Ошибки инструментов', s => count(s?.usage?.tool_errors), s => s?.usage?.tool_errors],
+  ];
+  body.replaceChildren(...rows.map(([label, format, metric]) => {
+    const row = element('tr', '');
+    const title = element('th', label);
+    title.scope = 'row';
+    const off = element('td', format(report.off));
+    const on = element('td', format(report.on));
+    if (label === 'Результат') {
+      for (const [cell, sample] of [[off, report.off], [on, report.on]]) {
+        cell.title = sample?.error ?? '';
+        if (sample) cell.dataset.result = sample.passed ? 'passed' : 'failed';
+      }
+    }
+    if (comparable && metric) {
+      const a = metric(report.off), b = metric(report.on);
+      if (Number.isFinite(a) && Number.isFinite(b) && a !== b) {
+        (a < b ? off : on).dataset.best = 'true';
+      }
+    }
+    row.append(title, off, on);
+    return row;
+  }));
+  const recommendation = get('benchmark-code-mode-recommendation');
+  recommendation.dataset.recommended = String(Boolean(comparable && report.recommendation));
+  recommendation.textContent = report.stopped_reason ??
+    (comparable && report.recommendation ? 'Рекомендация: ' + report.recommendation.toUpperCase() +
+      ' · меньше токенов и времени. Один тест, не гарантия.' :
+      'Нет однозначной рекомендации. Проверь на реальных задачах.');
 }
