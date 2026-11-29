@@ -106,9 +106,10 @@ function renderCodeMode(report) {
   }) : '';
   get('benchmark-code-mode-note').textContent = [
     'Последний замер: ' + whole.format(report.context_tokens) + ' токенов',
-    '4 файла · 1 холодный прогон на режим', measured,
+    report.expected_pairs ? `${report.expected_pairs} задач на режим · холодные прогоны` : '4 файла · старый одиночный тест', measured,
   ].filter(Boolean).join(' · ');
   const comparable = comparableCodeMode(report);
+  renderTrials(report);
   get('benchmark-code-mode-highlights').hidden = !comparable;
   for (const [id, off, on] of [
     ['token-delta', totalTokens(report.off), totalTokens(report.on)],
@@ -123,6 +124,7 @@ function renderCodeMode(report) {
   const count = n => n == null ? '—' : whole.format(n);
   const rows = [
     ['Результат', s => s ? (s.passed ? '✓ Пройден' : '✕ Не пройден') : '—'],
+    ...(report.expected_pairs ? [['Проверки', s => s ? count(s.checks_passed) + '/' + count(s.checks_total) : '—'], ['Пик VRAM Δ', s => mem(s?.memory?.gpu_peak_delta_bytes)], ['Пик RAM Δ', s => mem(s?.memory?.ram_peak_delta_bytes)], ['Успешные MCP', s => count(s?.usage?.successful_mcp_calls)]] : []),
     ['Время', s => elapsed(s?.elapsed_ms), s => s?.elapsed_ms],
     ['Всего токенов', s => count(totalTokens(s)), totalTokens],
     ['Вход, токены', s => count(s?.usage?.input_tokens), s => s?.usage?.input_tokens],
@@ -159,6 +161,26 @@ function renderCodeMode(report) {
   recommendation.dataset.recommended = String(Boolean(comparable && report.recommendation));
   recommendation.textContent = report.stopped_reason ??
     (comparable && report.recommendation ? 'Рекомендация: ' + report.recommendation.toUpperCase() +
-      ' · меньше токенов и времени. Один тест, не гарантия.' :
+      ' · меньше токенов и времени. Синтетические тесты, не гарантия.' :
       'Нет однозначной рекомендации. Проверь на реальных задачах.');
+}
+
+const scenarioTitles={file_filter:'Файлы',implement:'Реализация',bug_fix:'Исправление бага',refactor:'Рефакторинг',mcp_filter:'MCP'};
+function renderTrials(report){
+  const panel=get('benchmark-agent-trials');
+  const body=get('benchmark-agent-trial-results');
+  const trials=report?.trials??[];
+  panel.hidden=!trials.length;
+  body.replaceChildren(...trials.map(trial=>{
+    const row=element('tr','');
+    const title=element('th',(scenarioTitles[trial.scenario]??trial.scenario)+' · '+trial.repeat);
+    title.scope='row';
+    const cell=sample=>{
+      const td=element('td',sample?`${sample.checks_passed}/${sample.checks_total} · ${elapsed(sample.elapsed_ms)}`:'—');
+      if(sample){td.dataset.result=sample.passed?'passed':'failed';td.title=sample.error??'';}
+      return td;
+    };
+    row.append(title,cell(trial.off),cell(trial.on));
+    return row;
+  }));
 }

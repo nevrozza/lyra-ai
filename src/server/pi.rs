@@ -11,7 +11,7 @@ use tokio::{
     process::{ChildStdin, Command},
 };
 
-use crate::{benchmark::{AgentUsage, CodeModeSample}, context, ollama, run::ContextNotice};
+use crate::{benchmark::{AgentUsage, CodeModeSample, tasks::{Fixture,Scenario}}, context, ollama, run::ContextNotice};
 
 use super::{
     commands, projects,
@@ -275,68 +275,28 @@ pub(super) async fn check(model: &str, context_tokens: Option<u32>) -> Result<bo
         == format!("id={nonce}\nstatus=passed"))
 }
 
-// A synthetic read/filter task: no configured MCP servers, user project,
-// shell, or writes. Both modes receive exactly the same prompt and fixture.
-pub(super) async fn compare_code_mode(model: &str, tokens: u32, enabled: bool, fixture_id: u64) -> CodeModeSample {
-    let started = Instant::now();
-    let result = tokio::time::timeout(Duration::from_secs(180), async {
-        let directory = TemporaryDirectory::new("codemode-check", nonce()).map_err(|e| e.to_string())?;
-        let workspace = directory.0.join("workspace");
-        tokio::fs::create_dir(&workspace).await.map_err(|e| e.to_string())?;
-        let (prompt, expected, fixtures) = comparison_fixture(fixture_id);
-        for (path, contents) in fixtures {
-            tokio::fs::write(workspace.join(path), contents).await.map_err(|e| e.to_string())?;
-        }
-        let reply = run_inner(&workspace, model, &prompt, &directory.0.join("config"),
-            Some(tokens), None, Some(enabled)).await?;
-        let passed = reply.error.is_none() && !reply.truncated && reply.stop_reason.as_deref() == Some("stop")
-            && reply.text.trim() == expected && reply.agent_usage.direct_calls + reply.agent_usage.nested_calls >= 4;
-        let error = reply.error.or_else(|| (!passed).then(|| "Incorrect or incomplete fixture answer".into()));
-        Ok::<_, String>((passed, reply.agent_usage, reply.observed_context_tokens, error))
+// Both arms receive identical fixtures, context and tools except Code Mode.
+pub(super) async fn compare_code_mode(model:&str,tokens:u32,enabled:bool,seed:u64,scenario:Scenario)->CodeModeSample{
+    let fixture=Fixture::new(scenario,seed);
+    let checks_total=fixture.total();
+    let started=Instant::now();
+    let result=tokio::time::timeout(Duration::from_secs(180),async{
+        let directory=TemporaryDirectory::new("agent-check",nonce()).map_err(|e|e.to_string())?;
+        let workspace=directory.0.join("workspace");
+        tokio::fs::create_dir(&workspace).await.map_err(|e|e.to_string())?;
+        for (path,contents) in &fixture.files{tokio::fs::write(workspace.join(path),contents).await.map_err(|e|e.to_string())?;}
+        let reply=run_inner(&workspace,model,&fixture.prompt,&directory.0.join("config"),Some(tokens),None,Some(enabled),scenario.is_mcp().then_some(seed)).await?;
+        let checks_passed=fixture.verify(&reply.text);
+        let used_tools=if scenario.is_mcp(){reply.agent_usage.successful_mcp_calls>0}else{reply.successful_file_tools[0]||reply.agent_usage.nested_calls>0};
+        let passed=reply.error.is_none()&&!reply.truncated&&reply.stop_reason.as_deref()==Some("stop")&&checks_passed==checks_total&&used_tools;
+        let error=reply.error.or_else(||(!passed).then(||format!("Checks: {checks_passed}/{checks_total}; tool evidence: {used_tools}")));
+        Ok::<_,String>((passed,checks_passed,reply.agent_usage,reply.observed_context_tokens,error))
     }).await;
-    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    match result {
-        Ok(Ok((passed, usage, observed_context_tokens, error))) => CodeModeSample {
-            passed, elapsed_ms, observed_context_tokens, usage: Some(usage), error,
-        },
-        other => CodeModeSample {
-            passed: false, elapsed_ms, observed_context_tokens: None, usage: None,
-            error: Some(match other { Ok(Err(e)) => e, _ => "Agent comparison timed out after 180 seconds".into() }),
-        },
+    let elapsed_ms=u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    match result{
+        Ok(Ok((passed,checks_passed,usage,observed_context_tokens,error)))=>CodeModeSample{passed,elapsed_ms,observed_context_tokens,usage:Some(usage),error,checks_passed,checks_total,memory:None},
+        other=>CodeModeSample{passed:false,elapsed_ms,observed_context_tokens:None,usage:None,error:Some(match other{Ok(Err(e))=>e,_=>"Agent comparison timed out after 180 seconds".into()}),checks_passed:0,checks_total,memory:None},
     }
-}
-
-fn comparison_fixture(id: u64) -> (String, String, Vec<(String, String)>) {
-    let mut files = Vec::new();
-    let mut answers = Vec::new();
-    for index in 1u32..=4 {
-        let path = format!("part-{index}.txt");
-        let code = format!("{:08x}", (id as u32).rotate_left(index * 5) ^ (index * 7919));
-        let mut data = String::new();
-        for line in 1..=36 {
-            if line == index * 7 {
-                data.push_str(&format!("TARGET={code}\n"));
-            } else {
-                data.push_str(&format!("record={index:02}-{line:03} status=normal checksum={:08x}\n",
-                    (line * 31337) ^ (index * 137)));
-            }
-        }
-        files.push((path, data));
-        answers.push(code);
-    }
-    ("Read part-1.txt, part-2.txt, part-3.txt and part-4.txt. In each file find the value of the single TARGET= line. Return only the four values in file order, joined with commas and no spaces or markdown. Use the available tools; do not guess.".into(),
-        answers.join(","), files)
-}
-
-#[test]
-fn comparison_fixture_has_one_target_per_file_in_order() {
-    let (_, expected, files) = comparison_fixture(1234);
-    let actual = files.iter().map(|(_, data)| {
-        let targets: Vec<_> = data.lines().filter_map(|line| line.strip_prefix("TARGET=")).collect();
-        assert_eq!(targets.len(), 1);
-        targets[0]
-    }).collect::<Vec<_>>().join(",");
-    assert_eq!(expected, actual);
 }
 
 fn nonce() -> u128 {
@@ -397,19 +357,22 @@ pub(super) async fn run(
     context_tokens: Option<u32>,
     task: Option<Task<'_>>,
 ) -> Result<Reply, String> {
-    run_inner(workspace, model, prompt, config, context_tokens, task, None).await
+    run_inner(workspace, model, prompt, config, context_tokens, task, None, None).await
 }
 
 async fn run_inner(
     workspace: &Path, model: &str, prompt: &str, config: &Path,
-    context_tokens: Option<u32>, task: Option<Task<'_>>, benchmark_code_mode: Option<bool>,
+    context_tokens: Option<u32>, task: Option<Task<'_>>, benchmark_code_mode: Option<bool>, benchmark_mcp_seed: Option<u64>,
 ) -> Result<Reply, String> {
     let project = task.as_ref().and_then(|task| task.project);
     let command_owner = project.and_then(|project| project.session_id.map(|chat_id| commands::ChatOwner {
         project_id: project.project.id,
         chat_id,
     }));
-    let mcp_snapshot = if let Some(task) = task.as_ref().filter(|task|
+    let mcp_snapshot = if let Some(seed) = benchmark_mcp_seed {
+        let executable=std::env::current_exe().map_err(|e|e.to_string())?;
+        Some(serde_json::to_vec(&json!({"autoEnableCodemode":false,"mcpServers":{"benchmark":{"command":executable,"args":["--benchmark-mcp-seed",seed.to_string()],"exposure":"direct","description":"Synthetic read-only records"}}})).map_err(|e|e.to_string())?)
+    } else if let Some(task) = task.as_ref().filter(|task|
         !task.text_only && !matches!(task.role, Some(Role::Review)) && task.trace.app().lan_host.is_none())
     {
         match task.trace.app().mcp_servers.enabled_snapshot().await {
@@ -1001,6 +964,7 @@ async fn run_inner(
                     diagnostic.tool_timings.push(timing);
                 }
                 let name = event["toolName"].as_str().unwrap_or("tool");
+                if name.starts_with("mcp__") && event["isError"] != true && event["result"]["isError"] != true { agent_usage.successful_mcp_calls += 1; }
                 if commands.is_some() && name == "run_command" {
                     log(Kind::Pi, "Tool timing", &detail, None);
                 }

@@ -135,33 +135,36 @@ async fn run_code_mode_benchmark(app: &Arc<App>, model: &str) -> Result<(), Stri
     let mut report = benchmark::CodeModeBenchmark {
         measured_at_unix: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default().as_secs(),
-        scenario: "file_filter_v1".into(), context_tokens: tokens,
+        scenario: "agent_suite_v2".into(), context_tokens: tokens,
         off: None, on: None, stopped_reason: None, recommendation: None,
+        expected_pairs:benchmark::tasks::SCENARIOS.len()*benchmark::tasks::REPEATS,trials:Vec::new(),
     };
     // Same explicit context, fresh Pi process and unloaded target before each arm.
     // Never unload pinned or unrelated models in the comparison cleanup.
-    for enabled in [false, true] {
-        if app.task.borrow().benchmark_stop_requested() {
-            report.stopped_reason = Some("Stopped by user".into());
-            break;
-        }
-        if let Err(error) = unload_benchmark_runner(model).await {
-            report.stopped_reason = Some(error);
-            break;
-        }
-        app.task.send_modify(|s| s.set_benchmark_stage(if enabled {
-            benchmark::Stage::CodeModeOn
-        } else { benchmark::Stage::CodeModeOff }));
-        let sample = pi::compare_code_mode(model, tokens, enabled, report.measured_at_unix).await;
-        if enabled { report.on = Some(sample); } else { report.off = Some(sample); }
-        // Stop at the same boundary as the cold memory profile. Retain the completed arm.
-        if app.task.borrow().benchmark_stop_requested() {
-            report.stopped_reason = Some("Stopped by user".into());
-            break;
+    let total_runs=report.expected_pairs*2;
+    let mut completed=0usize;
+    'suite: for repeat in 1..=benchmark::tasks::REPEATS {
+        for (index,scenario) in benchmark::tasks::SCENARIOS.into_iter().enumerate(){
+            let seed=report.measured_at_unix.wrapping_mul(97).wrapping_add((repeat*31+index) as u64);
+            report.trials.push(benchmark::AgentTrial{scenario:scenario.id().into(),repeat,seed,off:None,on:None});
+            let order=if (repeat+index)%2==0{[true,false]}else{[false,true]};
+            for enabled in order{
+                if app.task.borrow().benchmark_stop_requested(){report.stopped_reason=Some("Stopped by user".into());break 'suite;}
+                if let Err(error)=unload_benchmark_runner(model).await{report.stopped_reason=Some(error);break 'suite;}
+                app.task.send_modify(|s|s.set_benchmark_trial(if enabled{benchmark::Stage::CodeModeOn}else{benchmark::Stage::CodeModeOff},completed+1,total_runs,scenario.id()));
+                let sampler=tokio::task::spawn_blocking(benchmark::GpuSampler::start).await.ok();
+                let mut sample=pi::compare_code_mode(model,tokens,enabled,seed,scenario).await;
+                if let Some(sampler)=sampler{sample.memory=tokio::task::spawn_blocking(move||sampler.finish_agent()).await.ok();}
+                let trial=report.trials.last_mut().expect("current trial");
+                if enabled{trial.on=Some(sample);}else{trial.off=Some(sample);}
+                completed+=1;
+                if app.task.borrow().benchmark_stop_requested(){report.stopped_reason=Some("Stopped by user".into());break 'suite;}
+            }
         }
     }
     let cleanup = unload_benchmark_runner(model).await;
     if let Err(error) = &cleanup { report.stopped_reason = Some(error.clone()); }
+    report.aggregate();
     report.recommendation = report.recommend();
     let store = app.clone();
     let source = model.to_owned();

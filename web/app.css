@@ -527,6 +527,8 @@ details[open] > summary .disclosure-chevron { transform: rotate(45deg); }
 #benchmark-code-mode td { white-space: nowrap; font-family: var(--mono); font-size: .72rem; }
 #benchmark-code-mode td[data-best="true"], #benchmark-code-mode td[data-result="passed"] { color: var(--accent); }
 #benchmark-code-mode td[data-result="failed"] { color: #eaa49b; }
+.agent-trials { margin: 10px 0; border-top: 1px solid var(--line); padding-top: 8px; }
+.agent-trials summary { color: var(--muted); font-size: .76rem; cursor: pointer; }
 .code-mode-recommendation { padding: 8px; border: 1px solid var(--line); border-radius: 6px; font-size: .74rem; line-height: 1.45; overflow-wrap: anywhere; }
 .code-mode-recommendation[data-recommended="true"] { color: var(--accent); background: #27372a; border-color: #536453; }
 @media (prefers-reduced-motion: reduce) { .code-mode-comparison > summary::before { transition: none; } }
