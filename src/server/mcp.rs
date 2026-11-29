@@ -1313,12 +1313,7 @@ fn begin_delegation(app: &App, model: &str, scope: DelegationScope) -> Result<u6
         id = snapshot.begin_delegation(model, scope);
         id.is_some()
     });
-    id.ok_or_else(|| match scope {
-        DelegationScope::Project { .. } | DelegationScope::Queued { .. } => {
-            "Lyra is busy, stopped, or the project chat is already active".into()
-        }
-        DelegationScope::Standalone => "Lyra is busy or stopped".into(),
-    })
+    id.ok_or_else(|| "Lyra is busy, stopped, or the project chat is already active".into())
 }
 
 fn user_cancelled_output(trace: &Call, context_window: u32) -> ToolOutput {

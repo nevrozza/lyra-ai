@@ -188,8 +188,6 @@ struct TrackedCall {
     id: u64,
     tool: String,
     started: Instant,
-    // The counters belong to this call, even when it shares a session with a retry.
-    token_usage: Option<String>,
 }
 
 impl Call {
@@ -274,30 +272,8 @@ impl Call {
                 id,
                 tool: tool.into(),
                 started: Instant::now(),
-                token_usage: None,
             }),
         }
-    }
-
-    pub(super) fn record_token_usage(
-        &mut self,
-        prompt: Option<u64>,
-        generated: Option<u64>,
-        stop_reason: Option<&str>,
-    ) {
-        let Some(call) = self.tracked.as_mut() else {
-            return;
-        };
-        let count =
-            |count: Option<u64>| count.map_or_else(|| "—".into(), |count| count.to_string());
-        call.token_usage = Some(format!(
-            "Токены · вход {} · генерация {} · остановка {}",
-            count(prompt),
-            count(generated),
-            stop_reason
-                .filter(|reason| !reason.is_empty())
-                .unwrap_or("—"),
-        ));
     }
 
     pub(super) fn event(&self, kind: Kind, title: &str, text: &str, status: Option<&'static str>) {
@@ -307,17 +283,13 @@ impl Call {
     pub(super) fn finish(self, error: Option<&str>) {
         self.update(|call, session| {
             session.summary.active -= 1;
-            let (status, mut detail) = match error {
+            let (status, detail) = match error {
                 None => ("ok", format!("{} мс", call.started.elapsed().as_millis())),
                 Some(error) => {
                     session.summary.errors += 1;
                     ("error", error.to_owned())
                 }
             };
-            if let Some(usage) = &call.token_usage {
-                detail.insert(0, '\n');
-                detail.insert_str(0, usage);
-            }
             if let Some(summary) = session.calls.iter_mut().find(|summary| summary.id == call.id) {
                 summary.status = status;
                 summary.duration_ms = Some(call.started.elapsed().as_millis() as u64);

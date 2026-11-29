@@ -94,8 +94,6 @@ struct Delegation {
     live_tools: Vec<LiveTool>,
     history_revision: u64,
     #[serde(skip)]
-    project: bool,
-    #[serde(skip)]
     exclusive: bool,
     #[serde(skip)]
     writes: Vec<PathBuf>,
@@ -116,7 +114,6 @@ pub enum ContextNotice {
 
 #[derive(Clone, Copy)]
 pub enum DelegationScope {
-    Standalone,
     Project {
         session_id: Option<u64>,
         work: bool,
@@ -205,17 +202,13 @@ impl Snapshot {
         true
     }
 
-    fn delegation_params(&self, model: &str, scope: DelegationScope) -> Option<(bool, Option<u64>, bool, bool, Option<u32>)> {
+    fn delegation_params(&self, model: &str, scope: DelegationScope) -> Option<(Option<u64>, bool, bool, Option<u32>)> {
         if self.closed || self.model_action.is_some() || self.benchmark_running {
             return None;
         }
-        let (project, project_session_id, exclusive, parallel, context_tokens) = match scope {
-            DelegationScope::Standalone if self.delegations.is_empty() => {
-                (false, None, false, false, None)
-            }
-            DelegationScope::Standalone => return None,
+        let (project_session_id, exclusive, parallel, context_tokens) = match scope {
             DelegationScope::Project { session_id, work } => {
-                (true, session_id, work, false, None)
+                (session_id, work, false, None)
             }
             DelegationScope::Queued {
                 session_id,
@@ -240,22 +233,17 @@ impl Snapshot {
                         return None;
                     }
                 }
-                (true, Some(session_id), exclusive, parallel, context_tokens)
+                (Some(session_id), exclusive, parallel, context_tokens)
             }
         };
-        if project
-            && self.delegations.values().any(|active| {
-                exclusive
-                    || active.exclusive
-                    || !active.project
-                    || project_session_id.is_some()
-                        && active.project_session_id == project_session_id
-
-            })
-        {
+        if self.delegations.values().any(|active| {
+            exclusive
+                || active.exclusive
+                || project_session_id.is_some() && active.project_session_id == project_session_id
+        }) {
             return None;
         }
-        Some((project, project_session_id, exclusive, parallel, context_tokens))
+        Some((project_session_id, exclusive, parallel, context_tokens))
     }
 
     pub fn can_begin_delegation(&self, model: &str, scope: DelegationScope) -> bool {
@@ -282,7 +270,7 @@ impl Snapshot {
     }
 
     pub fn begin_delegation(&mut self, model: &str, scope: DelegationScope) -> Option<u64> {
-        let (project, project_session_id, exclusive, parallel, context_tokens) =
+        let (project_session_id, exclusive, parallel, context_tokens) =
             self.delegation_params(model, scope)?;
         self.next_delegation += 1;
         if let Some(session) = project_session_id {
@@ -301,7 +289,6 @@ impl Snapshot {
                 thinking: String::new(),
                 live_tools: Vec::new(),
                 history_revision: 0,
-                project,
                 exclusive,
                 writes: Vec::new(),
                 parallel,
@@ -729,7 +716,10 @@ mod tests {
         assert!(snapshot.begin_delegation("two", chat(10)).is_none());
         assert!(
             snapshot
-                .begin_delegation("two", DelegationScope::Standalone)
+                .begin_delegation("two", DelegationScope::Project {
+                    session_id: Some(11),
+                    work: true,
+                })
                 .is_none()
         );
         let others: Vec<_> = (20..25)
