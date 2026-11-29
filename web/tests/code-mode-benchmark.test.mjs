@@ -7,13 +7,14 @@ const context = vm.createContext({});
 const source = readFileSync(new URL('../js/benchmark-results.js', import.meta.url), 'utf8');
 vm.runInContext(source.replace(/^import .*;\s*$/gm, '').replace(/export function /g, 'function ').replace(/export const /g, 'const '), context);
 
-test('A/B is only requested by an expanded disclosure at dispatch', () => {
-  assert.equal(context.benchmarkProfilePath(false), '/model/benchmark/profile?include_code_mode=false');
-  assert.equal(context.benchmarkProfilePath(), '/model/benchmark/profile?include_code_mode=false');
-  assert.equal(context.benchmarkProfilePath(true), '/model/benchmark/profile?include_code_mode=true');
+test('comparison disclosure is presentation-only and the full benchmark has one fixed endpoint', () => {
   const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
+  const models = readFileSync(new URL('../js/models.js', import.meta.url), 'utf8');
   assert.match(html, /<details id="benchmark-code-mode" class="code-mode-comparison">/);
   assert.doesNotMatch(html, /id="benchmark-code-mode-run"/);
+  assert.match(models, /changeModel\('benchmark-profile', '\/model\/benchmark\/profile'\)/);
+  assert.doesNotMatch(models, /include_code_mode|benchmarkProfilePath/);
+  assert.doesNotMatch(models, /codeModeComparison\.addEventListener/);
 });
 
 test('deltas are only meaningful for successful comparable runs', () => {

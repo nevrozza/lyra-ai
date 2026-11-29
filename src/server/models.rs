@@ -90,7 +90,7 @@ async fn check_pi(app: &Arc<App>, model: &str) -> Result<bool, String> {
     pi::check(model, tokens).await
 }
 
-async fn run_pi_benchmark(app: &Arc<App>, model: String, include_code_mode: bool) -> Result<(), String> {
+async fn run_pi_benchmark(app: &Arc<App>, model: String) -> Result<(), String> {
     let result = check_pi(app, &model).await;
     let eligible = matches!(&result, Ok(true));
     let cleanup = unload_benchmark_runner(&model).await;
@@ -100,7 +100,7 @@ async fn run_pi_benchmark(app: &Arc<App>, model: String, include_code_mode: bool
         .await.map_err(|error| error.to_string())?
         .map_err(|error| format!("Не удалось сохранить результат проверки Pi: {error}"))?;
     cleanup?;
-    if include_code_mode && eligible && !app.task.borrow().benchmark_stop_requested() {
+    if eligible && !app.task.borrow().benchmark_stop_requested() {
         run_code_mode_benchmark(app, &model).await?;
     }
     Ok(())
@@ -417,17 +417,7 @@ async fn set_model_thinking(
     }
 }
 
-#[derive(Default, serde::Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct ProfileOptions {
-    include_code_mode: bool,
-}
-
-async fn start_profile(
-    State(app): State<Arc<App>>,
-    headers: HeaderMap,
-    Query(options): Query<ProfileOptions>,
-) -> StatusCode {
+async fn start_profile(State(app): State<Arc<App>>, headers: HeaderMap) -> StatusCode {
     let model = match control_model(&app, &headers).await {
         Ok(model) => model,
         Err(status) => return status,
@@ -456,7 +446,7 @@ async fn start_profile(
             Ok(()) => {
                 app.task.send_modify(run::Snapshot::model_record_changed);
                 if app.task.send_if_modified(run::Snapshot::begin_benchmark_pi_stage) {
-                    let result = run_pi_benchmark(&app, model, options.include_code_mode).await;
+                    let result = run_pi_benchmark(&app, model).await;
                     app.task.send_modify(run::Snapshot::model_record_changed);
                     result
                 } else {
@@ -616,21 +606,3 @@ pub(super) async fn clean_context_profiles(app: Arc<App>) {
     }
 }
 
-#[cfg(test)]
-mod profile_options_tests {
-    use super::ProfileOptions;
-    use axum::extract::Query;
-    use axum::http::Uri;
-
-    #[test]
-    fn code_mode_is_opt_in_for_dashboard_profile() {
-        for (uri, expected) in [
-            ("/model/benchmark/profile", false),
-            ("/model/benchmark/profile?include_code_mode=false", false),
-            ("/model/benchmark/profile?include_code_mode=true", true),
-        ] {
-            let Query(options) = Query::<ProfileOptions>::try_from_uri(&uri.parse::<Uri>().unwrap()).unwrap();
-            assert_eq!(options.include_code_mode, expected);
-        }
-    }
-}

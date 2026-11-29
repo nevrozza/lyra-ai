@@ -18,10 +18,6 @@ export const benchmarkStages = {
   saving: 'Сохранение',
 };
 
-export function benchmarkProfilePath(includeCodeMode) {
-  return '/model/benchmark/profile?include_code_mode=' + String(includeCodeMode === true);
-}
-
 export function renderBenchmark(record, message) {
   const profile = record?.memory_profile;
   const points = profile?.points ?? [];

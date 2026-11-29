@@ -508,10 +508,7 @@ details[open] > summary .disclosure-chevron { transform: rotate(45deg); }
 .code-mode-comparison > summary::before { content: ""; flex: 0 0 6px; height: 6px; border: solid var(--muted); border-width: 0 1.5px 1.5px 0; transform: rotate(-45deg); transition: transform var(--motion-fast) var(--motion-ease); }
 .code-mode-comparison[open] > summary::before { transform: rotate(45deg); }
 .code-mode-comparison > summary:hover { color: var(--accent); }
-.code-mode-opt-in { margin-left: auto; flex-shrink: 0; padding: 2px 6px; border: 1px solid var(--line); border-radius: 5px; font-size: .67rem; color: var(--muted); font-weight: 500; }
-.code-mode-included, .code-mode-comparison[open] .code-mode-excluded { display: none; }
-.code-mode-comparison[open] .code-mode-included { display: inline; }
-.code-mode-comparison[open] .code-mode-opt-in { color: var(--accent); border-color: #536453; background: #27372a; }
+.code-mode-label { margin-left: auto; flex-shrink: 0; padding: 2px 6px; border: 1px solid var(--line); border-radius: 5px; font-size: .67rem; color: var(--muted); font-weight: 500; }
 .code-mode-comparison-body { padding: 10px; border-top: 1px solid var(--line); }
 .code-mode-help, #benchmark-code-mode-note { font-size: .73rem; line-height: 1.45; }
 .code-mode-empty { margin-top: 10px; padding: 10px; border: 1px dashed var(--line); border-radius: 6px; font-size: .76rem; }

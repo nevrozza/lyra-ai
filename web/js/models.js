@@ -1,4 +1,4 @@
-import { benchmarkStages, renderBenchmark, benchmarkProfilePath } from './benchmark-results.js';
+import { benchmarkStages, renderBenchmark } from './benchmark-results.js';
 import { createContextSettings } from './context-settings.js';
 import { modelResponseError, postModel, sameModelName } from './model-api.js';
 import { createModelList } from './model-list.js';
@@ -104,8 +104,8 @@ export function createModels(session, { refreshControls, requestMetrics }) {
   unloadModel.addEventListener('click', () => changeModel('unload', '/model/unload'));
   profileRun.addEventListener('click', () => {
     if (profileRun.disabled) return;
-    // Snapshot opt-in at dispatch; opening/closing results never sends a request.
-    changeModel('benchmark-profile', benchmarkProfilePath(codeModeComparison.open));
+    // The disclosure is visual only; the backend always includes the comparison.
+    changeModel('benchmark-profile', '/model/benchmark/profile');
   });
   benchmarkStop.addEventListener('click', async () => {
     if (benchmarkStop.disabled) return;
