@@ -106,10 +106,15 @@ function renderCodeMode(report) {
     dateStyle: 'short', timeStyle: 'short'
   }) : '';
   get('benchmark-code-mode-note').textContent = [
-    (report.scenario === 'agent_suite_v3' ? 'V3 · рабочий контекст: ' : 'Старый замер: ') + whole.format(report.context_tokens) + ' токенов',
+    (report.scenario === 'agent_suite_v4' ? 'V4 · рабочий контекст: ' : report.scenario === 'agent_suite_v3' ? 'V3 · старый набор: ' : 'Старый замер: ') + whole.format(report.context_tokens) + ' токенов',
     report.context_source === 'auto_solo' ? 'Auto Solo' : report.context_source === 'manual' ? 'Ручной' : '',
     report.expected_pairs ? `${report.expected_pairs} задач на режим · холодные прогоны` : '4 файла · старый одиночный тест', measured,
   ].filter(Boolean).join(' · ');
+  const review=get('benchmark-review');
+  review.hidden=report.scenario!=='agent_suite_v4';
+  const reviews=report.review_samples??[];
+  review.textContent=`Ревью (без Code Mode): ${reviews.filter(s=>s.passed).length}/${reviews.length||2} · проверки ${reviews.reduce((n,s)=>n+(s.checks_passed??0),0)}/${reviews.reduce((n,s)=>n+(s.checks_total??0),0)} · Thinking: ${JSON.stringify(report.environment?.thinking??"auto")} · версия: ${report.environment?.prompt_revision??"—"}`;
+  review.title=reviews.map(s=>s.failure_kind??"OK").join(" · ");
   const comparable = comparableCodeMode(report);
   renderTrials(report);
   renderLongContext(report);
@@ -136,7 +141,7 @@ function renderCodeMode(report) {
     ['Вход, токены', s => count(s?.usage?.input_tokens), s => s?.usage?.input_tokens],
     ['Выход, токены', s => count(s?.usage?.output_tokens), s => s?.usage?.output_tokens],
     ['Факт. контекст', s => count(s?.observed_context_tokens)],
-    ...(report.scenario==='agent_suite_v3' ? [['Пиковый вход', s => count(s?.usage?.peak_input_tokens)]] : []),
+    ...(['agent_suite_v3','agent_suite_v4'].includes(report.scenario) ? [['Пиковый вход', s => count(s?.usage?.peak_input_tokens)]] : []),
     ['Генерации LLM', s => count(s?.usage?.generations), s => s?.usage?.generations],
     ['Прямые вызовы', s => count(s?.usage?.direct_calls)],
     ['Вложенные вызовы', s => count(s?.usage?.nested_calls)],
@@ -169,14 +174,14 @@ function renderCodeMode(report) {
   recommendation.textContent = report.stopped_reason ??
     (comparable && report.recommendation ? 'Рекомендация: ' + report.recommendation.toUpperCase() +
       ' · меньше токенов и времени. Синтетические тесты, не гарантия.' :
-      (report.scenario !== 'agent_suite_v3' ? 'Старый набор тестов. Повтори замер V3 для сравнения.' :
+      (report.scenario !== 'agent_suite_v4' ? 'Старый набор тестов. Повтори полный замер V4 для сравнения.' :
         report.on?.usage?.code_mode_calls === 0 ? 'Code Mode включён, но не использован. Сравнение его эффективности невозможно.' :
         Object.keys(report.scenario_recommendations??{}).length ? 'Общего победителя нет. Рекомендации по сценариям — в таблице задач.' :
         'Нет однозначной рекомендации. Проверь на реальных задачах.'));
 }
 
 const scenarioTitles={file_filter:'Файлы',implement:'Реализация',bug_fix:'Исправление бага',refactor:'Рефакторинг',mcp_filter:'MCP'};
-const failureLabels={invalid_json:'Формат JSON',answer_too_large:'Ответ слишком длинный',invalid_shape:'Структура ответа',invalid_expression:'Недопустимое выражение',refactor_constraint:'Ограничения рефакторинга',wrong_values:'Неверные значения',wrong_behavior:'Неверная логика',runtime_error:'Ошибка запуска',timeout:'Тайм-аут',incomplete:'Незавершённый ответ',context_mismatch:'Контекст не совпал',missing_tool_evidence:'Нет подтверждения вызова',unverified_long_input:'Длина входа не подтверждена',fill_mismatch:'Заполнение вне диапазона',isolation:'Изоляция не подтверждена',insufficient_headroom:'Нет места для ответа'};
+const failureLabels={output_limit:'Лимит генерации',invalid_source:'Некорректный исходный код',review_findings:'Ошибки ревью',missing_confirmation:'Нет finish_task',invalid_json:'Формат JSON',answer_too_large:'Ответ слишком длинный',invalid_shape:'Структура ответа',invalid_expression:'Недопустимое выражение',refactor_constraint:'Ограничения рефакторинга',wrong_values:'Неверные значения',wrong_behavior:'Неверная логика',runtime_error:'Ошибка запуска',timeout:'Тайм-аут',incomplete:'Незавершённый ответ',context_mismatch:'Контекст не совпал',missing_tool_evidence:'Нет подтверждения вызова',unverified_long_input:'Длина входа не подтверждена',fill_mismatch:'Заполнение вне диапазона',isolation:'Изоляция не подтверждена',insufficient_headroom:'Нет места для ответа'};
 function renderLongContext(report) {
   const points=report.long_context_profile??[];
   const table=get('benchmark-long-context-table');
@@ -217,7 +222,7 @@ function renderLongContext(report) {
   body.replaceChildren();
 
   const panel=get('benchmark-long-context');
-  panel.hidden=report.scenario!=='agent_suite_v3';
+  panel.hidden=!['agent_suite_v3','agent_suite_v4'].includes(report.scenario);
   const sample=report.long_context;
   const note=get('benchmark-long-context-note');
   note.textContent=sample ? [

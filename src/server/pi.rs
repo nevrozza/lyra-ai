@@ -600,7 +600,7 @@ async fn run_inner(
         Some("running"),
     );
     let mut stdin = child.stdin.take();
-    let input = if commands.is_none() {
+    let input = if commands.is_none() && benchmark_run.is_none() {
         let mut stdin = stdin.take().expect("piped stdin");
         let prompt = prompt.to_owned();
         Some(tokio::spawn(async move {
@@ -628,7 +628,7 @@ async fn run_inner(
     let mut last_output_tokens = None;
     let mut successful_file_tools = [false; 3];
     let mut agent_usage = AgentUsage::default();
-    let mut ready = commands.is_none();
+    let mut ready = commands.is_none() && benchmark_run.is_none();
     let mut legacy_rpc = false;
     let mut background = None::<BackgroundCommand>;
     let mut first_thinking_delta = true;
@@ -687,7 +687,7 @@ async fn run_inner(
                 report_context(task.as_ref(), ContextNotice::Compacted);
             }
             Some("auto_compaction_end") => report_context(task.as_ref(), ContextNotice::NearLimit),
-            Some("extension_ui_request") if commands.is_some() => {
+            Some("extension_ui_request") if commands.is_some() || benchmark_run.is_some() => {
                 let stdin = stdin.as_mut().expect("Pi RPC input");
                 match event["method"].as_str() {
                     Some("notify") if mcp_enabled && event["message"].as_str().is_some_and(|message|
@@ -938,7 +938,7 @@ async fn run_inner(
                 )
                 .await?;
             }
-            Some("extension_error") if commands.is_some() => {
+            Some("extension_error") if commands.is_some() || benchmark_run.is_some() => {
                 return Err(format!(
                     "Pi command extension: {}",
                     event["error"].as_str().unwrap_or("unknown error")
@@ -1385,7 +1385,7 @@ fn spawn_pi(
             "--model",
             model,
             "--mode",
-            if extension.is_some() && benchmark_run.is_none() { "rpc" } else { "json" },
+            if extension.is_some() { "rpc" } else { "json" },
             "--no-extensions",
             "--no-skills",
             "--no-context-files",

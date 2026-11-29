@@ -26,7 +26,8 @@ export default function (pi) {
     }
     const readText=target=>{const data=fs.readFileSync(target,"utf8");if(data.length>131072)throw new Error("Fixture size limit");return data;};
     const reply=(text,details={})=>({content:[{type:"text",text}],details});
-    const register=(name,description,parameters,execute,extra={})=>pi.registerTool({name,label:name,description,parameters,executionMode:"sequential",...extra,async execute(_id,args){return execute(args);}});
+    const descriptions=new Map();
+    const register=(name,description,parameters,execute,extra={})=>{descriptions.set(name,description);pi.registerTool({name,label:name,description,parameters,executionMode:"sequential",...extra,async execute(_id,args){return execute(args);}});};
     register("read","Read a fixture file and record its version.",Type.Object({path:Type.String(),offset:Type.Optional(Type.Integer({minimum:1})),limit:Type.Optional(Type.Integer({minimum:1}))}),args=>{
         const target=locate(args.path),data=readText(target);
         const lines=data.split("\n"),offset=(args.offset??1)-1,end=offset+(args.limit??lines.length);
@@ -46,5 +47,13 @@ export default function (pi) {
     }
     if(mode!=="check")register("finish_task","Record the actual completed or blocked outcome before final answer.",Type.Object({status:Type.Union([Type.Literal("completed"),Type.Literal("blocked")]),summary:Type.String({minLength:1,maxLength:2000})}),args=>reply("Outcome recorded",args),direct);
     const expected=["read",...(writable?["write","edit"]:[]),...(mode!=="check"?["finish_task"]:[]),...(process.env.LYRA_PI_CODE_MODE==="1"?["codemode"]:[])];
-    pi.on("session_start",async()=>{await pi.setActiveTools([...expected,...pi.getActiveTools().filter(isMcp)]);});
+    pi.on("session_start",async(_event,ctx)=>{
+        try {
+            await pi.setActiveTools([...expected,...pi.getActiveTools().filter(isMcp)]);
+            const active=pi.getActiveTools(), all=pi.getAllTools();
+            if(expected.some(name=>!active.includes(name))||active.some(name=>!expected.includes(name)&&!isMcp(name))||[...descriptions].some(([name,description])=>!all.some(t=>t.name===name&&t.description===description))) throw new Error("Benchmark tool configuration mismatch");
+            ctx.ui.notify(ctx.mode==="rpc"?"lyra:commands-ready":"lyra:commands-ready-legacy");
+        } catch(error){ctx.ui.notify("lyra:tools-error:"+String(error));ctx.shutdown();}
+    });
+    pi.on("agent_end",(_event,ctx)=>ctx.shutdown());
 }

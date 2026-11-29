@@ -116,7 +116,7 @@ impl Fixture {
             let Some(items)=v.as_array().filter(|items|items.iter().all(|v|v.as_str().is_some_and(|name|names.contains(&name))))else{return fail("invalid_shape");};
             let selected:std::collections::BTreeSet<_>=items.iter().filter_map(Value::as_str).collect();
             if selected.len()!=items.len(){return fail("invalid_shape");}
-            let passed=names.iter().filter(|name|selected.contains(**name)==expected.contains(name)).count() as u32;
+            let passed=names.iter().filter(|name|selected.contains(**name)==expected.iter().any(|wanted|*wanted==**name)).count() as u32;
             return Verification{passed,format:Some(format),failure:(passed!=4).then_some("review_findings")};
         }
         fail("invalid_shape")
