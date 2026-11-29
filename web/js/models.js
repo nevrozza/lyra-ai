@@ -311,7 +311,7 @@ export function createModels(session, { refreshControls, requestMetrics }) {
     const checkingCodeMode = model === session.run?.operation_model && ['code_mode_off', 'code_mode_on'].includes(session.run?.benchmark_stage);
     profileRun.textContent = benchmarking ?
       (session.run?.benchmark_stop_requested ? 'Остановка бенчмарка…' : checkingPi ?
-        'Проверка Pi…' : checkingCodeMode ? benchmarkStages[session.run.benchmark_stage] + '…' : 'Бенчмарк выполняется…') : 'Полный бенчмарк';
+        'Проверка Pi…' : checkingCodeMode ? benchmarkStages[session.run.benchmark_stage] + (session.run.benchmark_trial ? ' · ' + session.run.benchmark_trial[0] + '/' + session.run.benchmark_trial[1] : '…') : 'Бенчмарк выполняется…') : 'Полный бенчмарк';
     profileRun.title = 'Последовательные холодные замеры. Lyra выгрузит свои незакреплённые профили.';
     get('ollama').textContent = models === null ? 'Ollama недоступна' : 'Ollama';
     pinModel.checked = action === 'pin' || (action !== 'unpin' && pinned);

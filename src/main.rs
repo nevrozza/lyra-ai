@@ -31,6 +31,9 @@ struct Options {
     /// Path to the JSON file for model descriptions and benchmark results.
     #[arg(long)]
     benchmark_file: Option<PathBuf>,
+    /// Internal read-only stdio MCP fixture.
+    #[arg(long, hide = true)]
+    benchmark_mcp_seed: Option<u64>,
 }
 
 fn model_name(name: &str) -> Result<String, String> {
@@ -67,6 +70,7 @@ fn data_directory() -> PathBuf {
 
 fn main() -> std::io::Result<()> {
     let options = Options::parse();
+    if let Some(seed)=options.benchmark_mcp_seed { return benchmark::tasks::serve_mcp(seed); }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;

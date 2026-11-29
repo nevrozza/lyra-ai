@@ -38,6 +38,7 @@ pub struct Snapshot {
     benchmark_profile_running: bool,
     benchmark_stop_requested: bool,
     benchmark_stage: Option<benchmark::Stage>,
+    benchmark_trial: Option<(usize,usize,String)>,
     benchmark_revision: u64,
     metrics_revision: u64,
     sessions_revision: u64,
@@ -142,6 +143,7 @@ impl Snapshot {
             benchmark_profile_running: false,
             benchmark_stop_requested: false,
             benchmark_stage: None,
+            benchmark_trial: None,
             benchmark_revision: 0,
             metrics_revision: 0,
             sessions_revision: 0,
@@ -485,6 +487,7 @@ impl Snapshot {
         self.benchmark_profile_running = false;
         self.benchmark_stop_requested = false;
         self.benchmark_stage = Some(benchmark::Stage::Preparing);
+        self.benchmark_trial=None;
         self.operation_model = Some(model);
         self.model_error = None;
         true
@@ -521,11 +524,15 @@ impl Snapshot {
         self.benchmark_stage = Some(stage);
     }
 
+    pub fn set_benchmark_trial(&mut self,stage:benchmark::Stage,current:usize,total:usize,scenario:&str){
+        self.benchmark_stage=Some(stage);self.benchmark_trial=Some((current,total,scenario.into()));
+    }
     pub fn finish_benchmark(&mut self, result: Result<(), String>) {
         self.benchmark_running = false;
         self.benchmark_profile_running = false;
         self.benchmark_stop_requested = false;
         self.benchmark_stage = None;
+        self.benchmark_trial=None;
         self.metrics_revision += 1;
         match result {
             Ok(()) => {

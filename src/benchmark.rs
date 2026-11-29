@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{context, ollama, telemetry};
+pub(crate) mod tasks;
 
 const PROMPT: &str = "Explain how a hash table works to a beginner. Cover hashing, collisions, and resizing. Give a short example and then describe the time complexity.";
 const TOKEN_LIMIT: u32 = 128;
@@ -50,7 +51,8 @@ pub struct Record {
 
 // All counts are for the complete agent run, not just its final response.
 // Missing provider usage stays unknown rather than silently becoming zero.
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub(crate) struct AgentUsage {
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
@@ -59,6 +61,7 @@ pub(crate) struct AgentUsage {
     pub nested_calls: u64,
     pub code_mode_calls: u64,
     pub tool_errors: u64,
+    pub successful_mcp_calls: u64,
 }
 
 impl AgentUsage {
@@ -79,15 +82,30 @@ impl AgentUsage {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct CodeModeSample {
     pub passed: bool,
     pub elapsed_ms: u64,
     pub observed_context_tokens: Option<u64>,
     pub usage: Option<AgentUsage>,
     pub error: Option<String>,
+    #[serde(default)]
+    pub checks_passed: u32,
+    #[serde(default)]
+    pub checks_total: u32,
+    #[serde(default)]
+    pub memory: Option<AgentMemory>,
 }
-
+#[derive(Clone,Debug,Default,Serialize,Deserialize)]
+pub(crate) struct AgentMemory {
+    pub gpu_peak_delta_bytes:Option<u64>,
+    pub ram_peak_delta_bytes:Option<u64>,
+}
+#[derive(Clone,Debug,Serialize,Deserialize)]
+pub(crate) struct AgentTrial {
+    pub scenario:String,pub repeat:usize,pub seed:u64,
+    pub off:Option<CodeModeSample>,pub on:Option<CodeModeSample>,
+}
 #[derive(Debug, Serialize, Deserialize)]
 pub struct CodeModeBenchmark {
     pub(crate) measured_at_unix: u64,
@@ -97,11 +115,52 @@ pub struct CodeModeBenchmark {
     pub(crate) on: Option<CodeModeSample>,
     pub(crate) stopped_reason: Option<String>,
     pub(crate) recommendation: Option<String>,
+    #[serde(default)]
+    pub(crate) expected_pairs: usize,
+    #[serde(default)]
+    pub(crate) trials: Vec<AgentTrial>,
+    #[serde(default)]
+    pub(crate) model_digest: Option<String>,
+    #[serde(default)]
+    pub(crate) ollama_version: Option<String>,
 }
 
 impl CodeModeBenchmark {
+    pub(crate) fn identity_matches(&self, digest: Option<&String>, version: Option<&String>) -> Option<bool> {
+        Some(self.model_digest.as_ref()? == digest? && self.ollama_version.as_ref()? == version?)
+    }
+
+    // Compact catalog view; detailed inspect still returns raw paired trials.
+    fn scorecard(&self, digest: Option<&String>, version: Option<&String>) -> Value {
+        let identity_matches = self.identity_matches(digest, version);
+        let stats = |on: bool, sample: Option<&CodeModeSample>| {
+            let attempts = self.trials.iter().filter_map(|t| if on { t.on.as_ref() } else { t.off.as_ref() }).collect::<Vec<_>>();
+            json!({"passed": attempts.iter().filter(|s| s.passed).count(), "attempted": attempts.len(),
+                "tokens": sample.and_then(|s| s.usage.as_ref()).and_then(AgentUsage::total),
+                "ms": sample.map(|s| s.elapsed_ms),
+                "code_mode_calls": sample.and_then(|s| s.usage.as_ref()).map(|u| u.code_mode_calls)})
+        };
+        let by_scenario: BTreeMap<_,_> = tasks::SCENARIOS.into_iter().map(|scenario| {
+            let rows = self.trials.iter().filter(|t| t.scenario == scenario.id()).collect::<Vec<_>>();
+            let successes = |on: bool| rows.iter().filter_map(|t| if on { t.on.as_ref() } else { t.off.as_ref() }).filter(|s| s.passed).count();
+            (scenario.id(), [successes(false), successes(true)])
+        }).collect();
+        let complete = self.expected_pairs > 0 && self.trials.len() == self.expected_pairs &&
+            self.stopped_reason.is_none() && self.trials.iter().all(|t| t.off.is_some() && t.on.is_some());
+        json!({"suite": self.scenario, "context": self.context_tokens, "measured_at_unix": self.measured_at_unix,
+            "identity_matches": identity_matches, "expected_per_mode": self.expected_pairs, "complete": complete,
+            "off": stats(false, self.off.as_ref()), "on": stats(true, self.on.as_ref()),
+            "passed_by_scenario_off_on": by_scenario,
+            "recommendation": if identity_matches == Some(true) && complete { self.recommendation.as_deref() } else { None }})
+    }
+
+    pub(crate) fn aggregate(&mut self) {
+        self.off=aggregate_samples(self.trials.iter().filter_map(|t|t.off.as_ref()),self.expected_pairs);
+        self.on=aggregate_samples(self.trials.iter().filter_map(|t|t.on.as_ref()),self.expected_pairs);
+    }
     pub(crate) fn recommend(&self) -> Option<String> {
         let (off, on) = (self.off.as_ref()?, self.on.as_ref()?);
+        if self.expected_pairs==0 || self.trials.len()!=self.expected_pairs { return None; }
         if self.stopped_reason.is_some() || !off.passed || !on.passed ||
             off.observed_context_tokens != Some(u64::from(self.context_tokens)) ||
             on.observed_context_tokens != off.observed_context_tokens {
@@ -111,12 +170,30 @@ impl CodeModeBenchmark {
         if b.code_mode_calls == 0 || b.nested_calls == 0 || a.code_mode_calls != 0 ||
             b.tool_errors > a.tool_errors { return None; }
         let (a,b) = (a.total()?, b.total()?);
-        // No automatic settings mutation or strong claims from a single pair.
+        // Never mutate the model setting automatically.
         // Recommend only if the same mode wins on both metrics.
         if b < a && on.elapsed_ms < off.elapsed_ms { Some("on".into()) }
         else if a < b && off.elapsed_ms < on.elapsed_ms { Some("off".into()) }
         else { None }
     }
+}
+
+fn aggregate_samples<'a>(iter:impl Iterator<Item=&'a CodeModeSample>,expected:usize)->Option<CodeModeSample>{
+    let samples:Vec<_>=iter.collect();
+    if samples.is_empty(){return None;}
+    let context=samples[0].observed_context_tokens.filter(|c|samples.iter().all(|s|s.observed_context_tokens==Some(*c)));
+    let usage=samples.iter().map(|s|s.usage.as_ref()).collect::<Option<Vec<_>>>().map(|rows|{
+        let sum=|field:fn(&AgentUsage)->Option<u64>| rows.iter().try_fold(0u64,|n,r|Some(n.saturating_add(field(r)?)));
+        AgentUsage{input_tokens:sum(|r|r.input_tokens),output_tokens:sum(|r|r.output_tokens),
+            generations:rows.iter().map(|r|r.generations).sum(),direct_calls:rows.iter().map(|r|r.direct_calls).sum(),
+            nested_calls:rows.iter().map(|r|r.nested_calls).sum(),code_mode_calls:rows.iter().map(|r|r.code_mode_calls).sum(),
+            tool_errors:rows.iter().map(|r|r.tool_errors).sum(),successful_mcp_calls:rows.iter().map(|r|r.successful_mcp_calls).sum()}
+    });
+    let peak=|field:fn(&AgentMemory)->Option<u64>|samples.iter().map(|s|field(s.memory.as_ref()?)).collect::<Option<Vec<_>>>().and_then(|v|v.into_iter().max());
+    Some(CodeModeSample{passed:samples.len()==expected&&samples.iter().all(|s|s.passed),
+        elapsed_ms:samples.iter().map(|s|s.elapsed_ms).sum(),observed_context_tokens:context,usage,
+        error:samples.iter().find_map(|s|s.error.clone()),checks_passed:samples.iter().map(|s|s.checks_passed).sum(),
+        checks_total:samples.iter().map(|s|s.checks_total).sum(),memory:Some(AgentMemory{gpu_peak_delta_bytes:peak(|m|m.gpu_peak_delta_bytes),ram_peak_delta_bytes:peak(|m|m.ram_peak_delta_bytes)})})
 }
 
 #[derive(Clone, Copy, Default, Serialize, Deserialize)]
@@ -453,6 +530,15 @@ impl Store {
             .collect())
     }
 
+    pub(crate) fn agent_scorecards(&self, names: &[String], digests: Option<&BTreeMap<String,String>>, version: Option<&String>) -> io::Result<BTreeMap<String,Value>> {
+        let records = self.read()?;
+        Ok(names.iter().filter_map(|name| {
+            let report = records.get(name)?.code_mode_benchmark.as_ref()?;
+            if report.expected_pairs == 0 { return None; }
+            Some((name.clone(), report.scorecard(digests.and_then(|d| d.get(name)), version)))
+        }).collect())
+    }
+
     pub(crate) fn known_models(&self) -> io::Result<Vec<String>> {
         Ok(self.read()?.into_keys().collect())
     }
@@ -585,13 +671,13 @@ fn gpu_snapshot() -> Vec<telemetry::Gpu> {
         .map(|runtime| runtime.block_on(telemetry::nvidia())).unwrap_or_default()
 }
 
-struct GpuSampler {
+pub(crate) struct GpuSampler {
     stop: mpsc::Sender<()>,
     thread: Option<thread::JoinHandle<(Vec<GpuMeasurement>, Option<RamMeasurement>)>>,
 }
 
 impl GpuSampler {
-    fn start() -> Self {
+    pub(crate) fn start() -> Self {
         let baseline = gpu_snapshot();
         let ram_baseline = telemetry::system_memory();
         let (stop, receiver) = mpsc::channel();
@@ -635,6 +721,11 @@ impl GpuSampler {
         Self { stop, thread: Some(thread) }
     }
 
+    pub(crate) fn finish_agent(self)->AgentMemory {
+        let (gpu,ram)=self.finish();
+        AgentMemory{gpu_peak_delta_bytes:(!gpu.is_empty()&&gpu.iter().all(|g|g.samples>=2)).then(||gpu.iter().map(|g|g.sampled_peak_bytes.saturating_sub(g.baseline_bytes)).sum()),
+            ram_peak_delta_bytes:ram.filter(|r|r.samples>=2).map(|r|r.sampled_peak_bytes.saturating_sub(r.baseline_bytes))}
+    }
     fn finish(mut self) -> (Vec<GpuMeasurement>, Option<RamMeasurement>) {
         let _ = self.stop.send(());
         self.thread.take().and_then(|thread| thread.join().ok()).unwrap_or_default()
@@ -939,10 +1030,12 @@ mod profile_tests {
             passed: true, elapsed_ms: time, observed_context_tokens: Some(4096),
             usage: Some(AgentUsage { input_tokens: Some(tokens), output_tokens: Some(10),
                 code_mode_calls: calls, nested_calls: calls, ..Default::default() }), error: None,
+            checks_passed:4,checks_total:4,memory:None,
         };
         let mut result = CodeModeBenchmark { measured_at_unix: 1, scenario: "test".into(),
             context_tokens: 4096, off: Some(sample(0, 100, 100)), on: Some(sample(1, 50, 50)),
-            stopped_reason: None, recommendation: None };
+            stopped_reason: None, recommendation: None, expected_pairs:1,
+            trials:vec![AgentTrial{scenario:"test".into(),repeat:1,seed:1,off:Some(sample(0,100,100)),on:Some(sample(1,50,50))}], model_digest:None, ollama_version:None };
         assert_eq!(result.recommend().as_deref(), Some("on"));
         result.on.as_mut().unwrap().usage.as_mut().unwrap().code_mode_calls = 0;
         assert_eq!(result.recommend(), None);
@@ -955,6 +1048,16 @@ mod profile_tests {
     }
 
     #[test]
+    fn aggregate_rejects_incomplete_and_unknown_usage() {
+        let one=CodeModeSample{passed:true,elapsed_ms:1,observed_context_tokens:Some(4096),usage:Some(AgentUsage{input_tokens:Some(3),output_tokens:Some(2),..Default::default()}),error:None,checks_passed:4,checks_total:4,memory:None};
+        let mut two=one.clone();two.usage=None;
+        let partial=aggregate_samples([&one,&two].into_iter(),3).unwrap();
+        assert!(!partial.passed);assert_eq!(partial.checks_passed,8);assert!(partial.usage.is_none());
+        let full=aggregate_samples([&one,&one].into_iter(),2).unwrap();
+        assert!(full.passed);assert_eq!(full.usage.unwrap().total(),Some(10));
+    }
+
+    #[test]
     fn old_record_has_no_comparison_and_saving_does_not_toggle_preference() {
         let old: Record = serde_json::from_value(json!({"code_mode":true})).unwrap();
         assert!(old.code_mode && old.code_mode_benchmark.is_none());
@@ -964,6 +1067,7 @@ mod profile_tests {
         store.save_code_mode_benchmark("model".into(), CodeModeBenchmark {
             measured_at_unix: 1, scenario: "test".into(), context_tokens: 4096,
             off: None, on: None, stopped_reason: Some("stopped".into()), recommendation: None,
+            expected_pairs:10,trials:vec![],model_digest:None,ollama_version:None,
         }).unwrap();
         let record = store.get("model").unwrap();
         assert!(record.code_mode);
