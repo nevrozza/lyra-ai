@@ -302,7 +302,8 @@ pub(super) async fn compare_code_mode(model:&str,tokens:u32,enabled:bool,seed:u6
         let checks_passed=verification.passed;
         let used_tools=if scenario.is_mcp(){reply.agent_usage.successful_mcp_calls>0}else{reply.successful_file_tools[0]||reply.agent_usage.nested_calls>0};
         let confirmed=reply.work_progress.as_ref().is_some_and(|w|w.confirmation_status=="completed");
-        let failure_kind=if reply.stop_reason.as_deref()==Some("length"){Some("output_limit")}
+        let failure_kind=if reply.context_overflow{Some("context_exhausted")}
+            else if reply.stop_reason.as_deref()==Some("length"){Some("output_limit")}
             else if reply.error.is_some(){Some("runtime_error")}
             else if reply.truncated || reply.stop_reason.as_deref()!=Some("stop"){Some("incomplete")}
             else if reply.observed_context_tokens != Some(u64::from(tokens)){Some("context_mismatch")}

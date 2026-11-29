@@ -1205,6 +1205,23 @@ mod profile_tests {
     }
 
     #[test]
+    fn shared_analysis_is_revision_bound_and_does_not_change_model_description() {
+        let dir=tempfile::tempdir().unwrap();
+        let store=Store::new(Some(dir.path().join("benchmarks.json")));
+        let revision=store.benchmark_analysis().unwrap()["current_revision"].as_str().unwrap().to_owned();
+        assert!(store.save_benchmark_analysis("Notes".into(),revision.clone()).unwrap());
+        assert_eq!(store.benchmark_analysis().unwrap()["stale"],false);
+        store.save_pi_check("model".into(),Ok(true)).unwrap();
+        let analysis=store.benchmark_analysis().unwrap();
+        assert_eq!(analysis["markdown"],"Notes");
+        assert_eq!(analysis["stale"],true);
+        assert!(!store.save_benchmark_analysis("Old".into(),revision).unwrap());
+        let current=analysis["current_revision"].as_str().unwrap().to_owned();
+        assert!(store.save_benchmark_analysis("Updated".into(),current).unwrap());
+        assert_eq!(store.benchmark_analysis().unwrap()["stale"],false);
+    }
+
+    #[test]
     fn windows_follow_model_ceiling() {
         assert_eq!(profile_windows(20_000), vec![4096,8192,16384,20_000]);
         assert_eq!(profile_windows(2048), vec![2048]);
