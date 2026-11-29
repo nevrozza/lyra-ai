@@ -131,7 +131,9 @@ async fn run_code_mode_benchmark(app: &Arc<App>, model: &str) -> Result<(), Stri
     unload_benchmark_runner(model).await?;
     // Benchmark the actual solo dispatch configuration, not an artificial cap.
     // Resolve the window once, then use exactly that window in every A/B arm.
-    let manual = model_settings(app, model)?.context_tokens;
+    let settings=model_settings(app,model)?;
+    let manual=settings.context_tokens;
+    let think=settings.think;
     let auto = mcp::select_idle_auto(app, model, 1, 1).await;
     let (auto_tokens, auto_reason) = match auto {
         Ok(choice) => (choice.tokens, choice.reason.to_owned()),
@@ -203,7 +205,8 @@ async fn run_code_mode_benchmark(app: &Arc<App>, model: &str) -> Result<(), Stri
             }
             app.task.send_modify(|s|s.set_benchmark_trial(benchmark::Stage::LongContext,completed+1,total_runs,&format!("long_context_{percent}")));
             let source=model.to_owned();
-            let point=tokio::task::spawn_blocking(move||benchmark::long_context::measure(&source,tokens,percent,rows,attempt)).await;
+            let thinking=think.clone();
+            let point=tokio::task::spawn_blocking(move||benchmark::long_context::measure(&source,tokens,percent,rows,attempt,thinking.as_ref())).await;
             let point=match point {
                 Ok(point)=>point,
                 Err(error)=>{
