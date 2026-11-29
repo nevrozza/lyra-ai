@@ -17,6 +17,9 @@ pub(super) fn routes() -> Router<Arc<App>> {
         .route("/model/unload", post(unload_model))
         .route("/model/select", post(select_model))
         .route("/model/benchmark", get(get_benchmark))
+        .route("/model/benchmark/analysis", get(get_analysis).post(save_analysis))
+        .route("/model/benchmark/export", get(export_benchmarks))
+        .route("/model/benchmark/scenarios", post(start_scenarios))
         .route("/model/benchmark/profile", post(start_profile))
         .route("/model/benchmark/batch", post(start_batch_profile))
         .route("/model/benchmark/batch/stop", post(stop_batch_profile))
@@ -70,6 +73,26 @@ async fn get_benchmark(
 }
 
 #[derive(serde::Deserialize)]
+pub(super) struct AnalysisRequest {pub markdown:String,pub revision:String}
+#[derive(serde::Deserialize)]
+struct ScenarioRequest {scenarios:Vec<String>}
+async fn get_analysis(State(app):State<Arc<App>>)->Result<Json<serde_json::Value>,StatusCode>{
+    tokio::task::spawn_blocking(move||app.benchmarks.benchmark_analysis()).await.ok().and_then(Result::ok).map(Json).ok_or(StatusCode::INTERNAL_SERVER_ERROR)
+}
+async fn export_benchmarks(State(app):State<Arc<App>>)->Result<Json<serde_json::Value>,StatusCode>{
+    tokio::task::spawn_blocking(move||app.benchmarks.benchmark_export()).await.ok().and_then(Result::ok).map(Json).ok_or(StatusCode::INTERNAL_SERVER_ERROR)
+}
+async fn save_analysis(State(app):State<Arc<App>>,Json(request):Json<AnalysisRequest>)->StatusCode{
+    if request.markdown.len()>65536{return StatusCode::BAD_REQUEST;}
+    match tokio::task::spawn_blocking(move||app.benchmarks.save_benchmark_analysis(request.markdown,request.revision)).await {
+        Ok(Ok(true))=>StatusCode::NO_CONTENT,Ok(Ok(false))=>StatusCode::CONFLICT,_=>StatusCode::INTERNAL_SERVER_ERROR
+    }
+}
+async fn start_scenarios(State(app):State<Arc<App>>,headers:HeaderMap,Json(request):Json<ScenarioRequest>)->StatusCode{
+    let model=match control_model(&app,&headers).await {Ok(m)=>m,Err(status)=>return status};
+    start_code_mode_comparison(app,model,Some(headers),Some(request.scenarios)).await
+}
+#[derive(serde::Deserialize)]
 struct DescriptionRequest {
     description: String,
 }
@@ -90,7 +113,8 @@ async fn check_pi(app: &Arc<App>, model: &str) -> Result<bool, String> {
         let choice = mcp::select_idle_auto(app, model, 1, 1).await?;
         Some(choice.tokens.ok_or_else(|| format!("Pi check: Auto context unavailable: {}", choice.reason))?)
     };
-    pi::check(model, tokens).await
+    let settings=model_settings(app,model)?;
+    pi::check(model, tokens, settings.think.as_ref()).await
 }
 
 async fn run_pi_benchmark(app: &Arc<App>, model: String) -> Result<(), String> {
@@ -104,7 +128,7 @@ async fn run_pi_benchmark(app: &Arc<App>, model: String) -> Result<(), String> {
         .map_err(|error| format!("Не удалось сохранить результат проверки Pi: {error}"))?;
     cleanup?;
     if eligible && !app.task.borrow().benchmark_stop_requested() {
-        run_code_mode_benchmark(app, &model).await?;
+        run_code_mode_benchmark(app, &model, None).await?;
     }
     Ok(())
 }
@@ -126,12 +150,12 @@ async fn unload_benchmark_runner(model: &str) -> Result<(), String> {
     }).await.map_err(|error| error.to_string())?
 }
 
-async fn run_code_mode_benchmark(app: &Arc<App>, model: &str) -> Result<(), String> {
+async fn run_code_mode_benchmark(app: &Arc<App>, model: &str, selected: Option<Vec<benchmark::tasks::Scenario>>) -> Result<(), String> {
     // Release the selected unpinned runner before reading the available VRAM.
     unload_benchmark_runner(model).await?;
     // Benchmark the actual solo dispatch configuration, not an artificial cap.
     // Resolve the window once, then use exactly that window in every A/B arm.
-    let settings=model_settings(app,model)?;
+    let mut settings=model_settings(app,model)?;
     let manual=settings.context_tokens;
     let think=settings.think;
     let auto = mcp::select_idle_auto(app, model, 1, 1).await;
@@ -146,7 +170,17 @@ async fn run_code_mode_benchmark(app: &Arc<App>, model: &str) -> Result<(), Stri
         let digest = ollama::model_catalog_details().and_then(|mut catalog| catalog.remove(&source)).and_then(|(_, digest)| digest);
         (digest, ollama::server_version())
     }).await.unwrap_or_default();
-    let mut report = benchmark::CodeModeBenchmark {
+    use benchmark::tasks::{Scenario,SCENARIOS,REPEATS,LONG_FILL_LEVELS};
+    let environment=benchmark::tasks::environment(think.as_ref());
+    let measured_at_unix=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+    let wants=|s:Scenario|selected.as_ref().is_none_or(|v|v.contains(&s));
+    let mut report = if selected.is_some(){
+        let mut old=settings.code_mode_benchmark.take().ok_or("Run the full V4 benchmark first")?;
+        if old.scenario!=benchmark::tasks::SUITE || old.context_tokens!=tokens || old.context_source.as_deref()!=Some(context_source) || old.identity_matches(model_digest.as_ref(),ollama_version.as_ref())!=Some(true) || old.environment.as_ref()!=Some(&environment){return Err("Benchmark configuration changed: run the full V4 benchmark first".into());}
+        old.measured_at_unix=measured_at_unix;
+        old.stopped_reason=None;
+        old
+    }else{benchmark::CodeModeBenchmark {
         measured_at_unix: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default().as_secs(),
         scenario: benchmark::tasks::SUITE.into(), context_tokens: tokens,
@@ -154,16 +188,17 @@ async fn run_code_mode_benchmark(app: &Arc<App>, model: &str) -> Result<(), Stri
         off: None, on: None, stopped_reason: None, recommendation: None,
         expected_pairs:benchmark::tasks::SCENARIOS.len()*benchmark::tasks::REPEATS,trials:Vec::new(),
         model_digest,ollama_version,
-        scenario_recommendations:Default::default(),long_context:None,long_context_skip_reason:None,long_context_profile:Vec::new(),
-    };
+        scenario_recommendations:Default::default(),long_context:None,long_context_skip_reason:None,long_context_profile:Vec::new(),environment:Some(environment),review_samples:Vec::new(),
+    }};
     // Same explicit context, fresh Pi process and unloaded target before each arm.
     // Never unload pinned or unrelated models in the comparison cleanup.
-    let total_runs=report.expected_pairs*2+benchmark::tasks::LONG_FILL_LEVELS.len();
+    let total_runs=SCENARIOS.into_iter().filter(|s|wants(*s)).count()*REPEATS*2 + if wants(Scenario::Review){REPEATS}else{0} + if wants(Scenario::LongContext){LONG_FILL_LEVELS.len()}else{0};
     let mut completed=0usize;
     'suite: for repeat in 1..=benchmark::tasks::REPEATS {
         for (index,scenario) in benchmark::tasks::SCENARIOS.into_iter().enumerate(){
+            if !wants(scenario){continue;}
             let seed=benchmark::tasks::seed(repeat,index);
-            report.trials.push(benchmark::AgentTrial{scenario:scenario.id().into(),repeat,seed,off:None,on:None});
+            let mut trial=benchmark::AgentTrial{scenario:scenario.id().into(),repeat,seed,off:None,on:None};
             let order=if (repeat+index)%2==0{[true,false]}else{[false,true]};
             for enabled in order{
                 if app.task.borrow().benchmark_stop_requested(){report.stopped_reason=Some("Stopped by user".into());break 'suite;}
@@ -173,19 +208,36 @@ async fn run_code_mode_benchmark(app: &Arc<App>, model: &str) -> Result<(), Stri
                 if !isolated{report.stopped_reason=Some("Cannot verify cold isolation: another runner remains loaded or Ollama unavailable".into());break 'suite;}
                 app.task.send_modify(|s|s.set_benchmark_trial(if enabled{benchmark::Stage::CodeModeOn}else{benchmark::Stage::CodeModeOff},completed+1,total_runs,scenario.id()));
                 let sampler=tokio::task::spawn_blocking(benchmark::GpuSampler::start).await.ok();
-                let mut sample=pi::compare_code_mode(model,tokens,enabled,seed,scenario).await;
+                let mut sample=pi::compare_code_mode(model,tokens,enabled,seed,scenario,think.as_ref()).await;
                 if let Some(sampler)=sampler{sample.memory=tokio::task::spawn_blocking(move||sampler.finish_agent()).await.ok();}
-                let trial=report.trials.last_mut().expect("current trial");
                 if enabled{trial.on=Some(sample);}else{trial.off=Some(sample);}
+                if trial.on.is_some()&&trial.off.is_some(){report.trials.retain(|old|old.scenario!=trial.scenario||old.repeat!=repeat);report.trials.push(trial.clone());}
+                else if !report.trials.iter().any(|old|old.scenario==trial.scenario&&old.repeat==repeat){report.trials.push(trial.clone());}
                 completed+=1;
                 if app.task.borrow().benchmark_stop_requested(){report.stopped_reason=Some("Stopped by user".into());break 'suite;}
             }
         }
     }
+    if wants(Scenario::Review){
+        let mut review=Vec::new();
+        for repeat in 1..=REPEATS {
+            if report.stopped_reason.is_some()||app.task.borrow().benchmark_stop_requested(){break;}
+            if let Err(error)=unload_benchmark_runner(model).await{report.stopped_reason=Some(error);break;}
+            if !tokio::task::spawn_blocking(ollama::running_models).await.ok().flatten().is_some_and(|r|r.is_empty()){report.stopped_reason=Some("Cannot verify cold isolation for Review".into());break;}
+            app.task.send_modify(|s|s.set_benchmark_trial(benchmark::Stage::CodeModeOff,completed+1,total_runs,"review"));
+            let sampler=tokio::task::spawn_blocking(benchmark::GpuSampler::start).await.ok();
+            let mut sample=pi::compare_code_mode(model,tokens,false,benchmark::tasks::seed(repeat,6),Scenario::Review,think.as_ref()).await;
+            if let Some(sampler)=sampler{sample.memory=tokio::task::spawn_blocking(move||sampler.finish_agent()).await.ok();}
+            review.push(sample);completed+=1;
+        }
+        if review.len()==REPEATS||report.review_samples.is_empty(){report.review_samples=review;}
+    }
     // Same working window as the A/B suite, independent long-input levels.
     // Calibration is bounded, uses cold runs, and checks stop between attempts.
     let mut previous=None;
+    if wants(Scenario::LongContext){report.long_context_skip_reason=None;}
     'long: for percent in benchmark::tasks::LONG_FILL_LEVELS {
+        if !wants(Scenario::LongContext){break;}
         let target=u64::from(tokens)*u64::from(percent)/100;
         let mut rows=benchmark::long_context::initial_rows(target,previous);
         for attempt in 1..=benchmark::long_context::MAX_ATTEMPTS {
@@ -224,7 +276,9 @@ async fn run_code_mode_benchmark(app: &Arc<App>, model: &str) -> Result<(), Stri
             }else{rows};
             let retry=attempt<benchmark::long_context::MAX_ATTEMPTS && next!=rows && !app.task.borrow().benchmark_stop_requested();
             if retry { rows=next; continue; }
+            report.long_context_profile.retain(|p|p.target_percent!=percent);
             report.long_context_profile.push(point);
+            report.long_context_profile.sort_by_key(|p|p.target_percent);
             completed+=1;
             if app.task.borrow().benchmark_stop_requested(){
                 report.long_context_skip_reason=Some("Stopped before completing long-context profile".into());
@@ -235,6 +289,8 @@ async fn run_code_mode_benchmark(app: &Arc<App>, model: &str) -> Result<(), Stri
     }
     let cleanup = unload_benchmark_runner(model).await;
     if let Err(error) = &cleanup { report.stopped_reason = Some(error.clone()); }
+    if app.task.borrow().benchmark_stop_requested(){report.stopped_reason=Some("Stopped by user".into());}
+    report.trials.sort_by(|a,b|a.repeat.cmp(&b.repeat).then_with(||a.scenario.cmp(&b.scenario)));
     report.aggregate();
     report.recommendation = report.recommend();
     report.scenario_recommendations = report.recommend_scenarios();
@@ -248,8 +304,12 @@ async fn run_code_mode_benchmark(app: &Arc<App>, model: &str) -> Result<(), Stri
 }
 
 pub(super) async fn start_code_mode_comparison(
-    app: Arc<App>, model: String, headers: Option<HeaderMap>,
+    app: Arc<App>, model: String, headers: Option<HeaderMap>, scenarios:Option<Vec<String>>,
 ) -> StatusCode {
+    let selected=match scenarios {None=>None,Some(names)=>{
+        if names.is_empty()||names.len()>7{return StatusCode::BAD_REQUEST;}
+        let mut result=Vec::new();for name in names {let Some(s)=benchmark::tasks::Scenario::from_id(&name) else{return StatusCode::BAD_REQUEST;};if result.contains(&s){return StatusCode::BAD_REQUEST;}result.push(s);}Some(result)
+    }};
     let admission = app.context_admission.lock().await;
     let Some(loaded) = tokio::task::spawn_blocking(ollama::running_models).await.ok().flatten() else {
         return StatusCode::SERVICE_UNAVAILABLE;
@@ -266,7 +326,7 @@ pub(super) async fn start_code_mode_comparison(
     }) { return StatusCode::CONFLICT; }
     drop(admission);
     tokio::spawn(async move {
-        let result = run_code_mode_benchmark(&app, &model).await;
+        let result = run_code_mode_benchmark(&app, &model, selected).await;
         app.metrics.lock().await.invalidate();
         app.task.send_modify(|snapshot| snapshot.finish_benchmark(result));
     });
