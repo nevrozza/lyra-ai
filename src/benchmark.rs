@@ -37,6 +37,7 @@ pub struct Record {
     pi_check_error: Option<String>,
     pub context_tokens: Option<u32>,
     pub(crate) think: Option<ollama::Think>,
+    pub code_mode: bool,
     pub latest: Option<Measurement>,
     pub memory_profile: Option<MemoryProfile>,
     last_cold_load: Option<ColdLoad>,
@@ -394,6 +395,15 @@ impl Store {
             let record = records.entry(model).or_default();
             let changed = record.context_tokens != tokens;
             record.context_tokens = tokens;
+            changed
+        })
+    }
+
+    pub fn set_code_mode(&self, model: String, enabled: bool) -> io::Result<()> {
+        self.update(|records| {
+            let record = records.entry(model).or_default();
+            let changed = record.code_mode != enabled;
+            record.code_mode = enabled;
             changed
         })
     }

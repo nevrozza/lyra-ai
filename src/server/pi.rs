@@ -211,6 +211,7 @@ pub(super) struct Task<'a> {
     pub(super) context_window: Option<u32>,
     pub(super) context_description: &'a str,
     pub(super) think: Option<&'a ollama::Think>,
+    pub(super) code_mode: bool,
     pub(super) role: Option<Role>,
     pub(super) role_skill_enabled: bool,
 }
@@ -347,6 +348,10 @@ pub(super) async fn run(
         }
     } else { None };
     let mcp_enabled = mcp_snapshot.is_some();
+    // Only saved, local, non-review Work runs use the experimental script tool.
+    let code_mode = task.as_ref().is_some_and(|task| task.code_mode && !task.text_only
+        && !matches!(task.role, Some(Role::Review)) && task.project.is_some()
+        && task.trace.app().lan_host.is_none());
     let project_run = (project.is_some() || mcp_enabled).then_some(())
         .map(|_| TemporaryDirectory::new("project", nonce()))
         .transpose()
@@ -368,6 +373,9 @@ pub(super) async fn run(
         None => None,
     };
     let config = runtime_config.as_deref().unwrap_or(config);
+    if code_mode {
+        configure_code_mode(config).await.map_err(|error| format!("Could not configure Pi Code Mode: {error}"))?;
+    }
     if let Some(snapshot) = mcp_snapshot {
         tokio::fs::write(config.join("mcp.json"), snapshot).await
             .map_err(|error| format!("Could not prepare Pi MCP settings: {error}"))?;
@@ -487,6 +495,7 @@ pub(super) async fn run(
         agents_file,
         task.as_ref(),
         mcp_enabled,
+        code_mode,
     )
     .map_err(|error| format!("Could not start Pi: {error}"))?;
     #[cfg(windows)]
@@ -1224,6 +1233,21 @@ async fn configure_chat_compaction(directory: &Path, window: u32) -> io::Result<
     .await
 }
 
+async fn configure_code_mode(directory: &Path) -> io::Result<()> {
+    let path = directory.join("settings.json");
+    let mut settings: Value = match tokio::fs::read(&path).await {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::other)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => json!({}),
+        Err(error) => return Err(error),
+    };
+    let settings = settings.as_object_mut().ok_or_else(|| io::Error::other("Pi settings must be an object"))?;
+    let mode = settings.entry("codemode").or_insert_with(|| json!({})).as_object_mut()
+        .ok_or_else(|| io::Error::other("Pi codemode settings must be an object"))?;
+    // Additive, regardless of user-global Pi preferences. Never hide direct tools.
+    mode.insert("mode".into(), json!("on"));
+    tokio::fs::write(path, serde_json::to_vec(settings).map_err(io::Error::other)?).await
+}
+
 fn spawn_pi(
     workspace: &Path,
     model: &str,
@@ -1233,6 +1257,7 @@ fn spawn_pi(
     agents_file: Option<&Path>,
     task: Option<&Task<'_>>,
     mcp_enabled: bool,
+    code_mode: bool,
 ) -> io::Result<tokio::process::Child> {
     let session = task.and_then(|task| {
         task.project?
@@ -1268,6 +1293,10 @@ fn spawn_pi(
         command.env_remove("LYRA_PI_REVIEW");
         command.env_remove("LYRA_PI_GUARDED_WRITE");
         command.env_remove("LYRA_PI_MCP");
+        command.env_remove("LYRA_PI_CODE_MODE");
+        if code_mode {
+            command.env("LYRA_PI_CODE_MODE", "1").args(["--extension", "builtin:codemode"]);
+        }
         if mcp_enabled {
             command.env("LYRA_PI_MCP", "1")
                 .args(["--no-approve", "--extension", "builtin:mcp"]);
@@ -1293,11 +1322,12 @@ fn spawn_pi(
             } else {
                 "read,grep,find,ls,write,edit"
             };
+            let mut tools = tools.to_owned();
+            if code_mode { tools.push_str(",codemode"); }
             if mcp_enabled {
-                command.arg("--tools").arg(format!("{tools},mcp__*,list_mcp_resources,list_mcp_resource_templates,read_mcp_resource"));
-            } else {
-                command.args(["--tools", tools]);
+                tools.push_str(",mcp__*,list_mcp_resources,list_mcp_resource_templates,read_mcp_resource");
             }
+            command.arg("--tools").arg(tools);
         }
         command.env_remove("LYRA_MESSAGE_REQUEST_ID");
         if let Some((path, task)) = session {

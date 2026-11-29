@@ -21,6 +21,7 @@ pub(super) fn routes() -> Router<Arc<App>> {
         .route("/model/benchmark/stop", post(stop_profile))
         .route("/model/description", post(describe_model))
         .route("/model/context", post(set_model_context))
+        .route("/model/code-mode", post(set_model_code_mode))
         .route("/model/context/estimate", get(context_estimate))
         .route(
             "/model/thinking",
@@ -229,6 +230,35 @@ pub(super) fn model_settings(app: &App, model: &str) -> Result<benchmark::Record
     app.benchmarks
         .get(model)
         .map_err(|error| format!("Не удалось прочитать настройки модели: {error}"))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CodeModeRequest {
+    enabled: bool,
+}
+
+async fn set_model_code_mode(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(request): Json<CodeModeRequest>,
+) -> StatusCode {
+    let model = match control_model(&app, &headers).await {
+        Ok(model) => model,
+        Err(status) => return status,
+    };
+    save_code_mode(app, model, request.enabled).await
+}
+
+pub(super) async fn save_code_mode(app: Arc<App>, model: String, enabled: bool) -> StatusCode {
+    let store = app.clone();
+    match tokio::task::spawn_blocking(move || store.benchmarks.set_code_mode(model, enabled)).await {
+        Ok(Ok(())) => {
+            app.task.send_modify(run::Snapshot::model_record_changed);
+            StatusCode::NO_CONTENT
+        }
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    }
 }
 
 #[derive(serde::Deserialize)]

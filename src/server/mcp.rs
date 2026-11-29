@@ -96,6 +96,7 @@ async fn handle(
                 "inspect"
                     | "get_orchestrator_skill"
                     | "set_description"
+                    | "set_model_code_mode"
                     | "manage_model"
                     | "run_pi"
                     | "list_projects"
@@ -358,6 +359,12 @@ fn tools() -> Value {
             "annotations": {"readOnlyHint": true}
         }),
         json!({
+            "name": "set_model_code_mode",
+            "description": "Set the saved additive Code Mode preference for one installed model. Applies to subsequent Work runs only; direct tools remain available. Inspect benchmark_and_settings.code_mode first. Chat remains text-only. Do not retry a partially executed script blindly.",
+            "inputSchema": {"type":"object","properties":{"model":{"type":"string"},"enabled":{"type":"boolean"}},"required":["model","enabled"],"additionalProperties":false},
+            "annotations":{"idempotentHint":true}
+        }),
+        json!({
             "name": "set_description",
             "description": "Replace the saved description of a model.",
             "inputSchema": {"type": "object", "properties": {
@@ -552,6 +559,13 @@ struct Inspect {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct SetModelCodeMode {
+    model: String,
+    enabled: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SetDescription {
     model: String,
     description: String,
@@ -645,6 +659,15 @@ async fn call(
         "inspect" => {
             let request: Inspect = arguments(args)?;
             inspect(app, request).await
+        }
+        "set_model_code_mode" => {
+            let request: SetModelCodeMode = arguments(args)?;
+            let model = installed_model(&request.model).await?;
+            if app.task.borrow().closed() { return Err("Lyra is stopped".into()); }
+            match super::models::save_code_mode(app, model.clone(), request.enabled).await {
+                StatusCode::NO_CONTENT => Ok(json!({"model":model,"code_mode":request.enabled,"applies_to":"next Work run"}).to_string()),
+                _ => Err("Could not save Code Mode preference".into()),
+            }
         }
         "set_description" => {
             let request: SetDescription = arguments(args)?;
@@ -869,7 +892,7 @@ async fn run_pi(
         return Err("role requires Work mode".into());
     }
     let requested_context = request.context_tokens.map(NonZeroU32::get);
-    let (mut tokens, think) = tokio::task::spawn_blocking(move || {
+    let (mut tokens, think, code_mode) = tokio::task::spawn_blocking(move || {
         let estimate = context::estimate(&source);
         if text_only && estimate.as_ref().and_then(|info| info.capabilities.as_ref())
             .is_some_and(|capabilities| !capabilities.iter().any(|item| item == "completion"))
@@ -897,7 +920,7 @@ async fn run_pi(
             context::validate_window(&source, tokens, estimate.as_ref())?;
         }
         let tokens = requested_context.or(record.context_tokens);
-        Ok((tokens, record.think))
+        Ok((tokens, record.think, record.code_mode))
     })
     .await
     .map_err(|error| error.to_string())??;
@@ -979,6 +1002,7 @@ async fn run_pi(
             context_window: Some(context_window),
             context_description: &context_description,
             think: think.as_ref(),
+            code_mode,
             role: request.role,
             role_skill_enabled,
             request_id: (dashboard || reserved.is_some())
