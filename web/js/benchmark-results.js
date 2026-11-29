@@ -106,7 +106,8 @@ function renderCodeMode(report) {
     dateStyle: 'short', timeStyle: 'short'
   }) : '';
   get('benchmark-code-mode-note').textContent = [
-    (report.scenario === 'agent_suite_v3' ? 'V3 · короткие задачи: ' : 'Старый замер: ') + whole.format(report.context_tokens) + ' токенов',
+    (report.scenario === 'agent_suite_v3' ? 'V3 · рабочий контекст: ' : 'Старый замер: ') + whole.format(report.context_tokens) + ' токенов',
+    report.context_source === 'auto_solo' ? 'Auto Solo' : report.context_source === 'manual' ? 'Ручной' : '',
     report.expected_pairs ? `${report.expected_pairs} задач на режим · холодные прогоны` : '4 файла · старый одиночный тест', measured,
   ].filter(Boolean).join(' · ');
   const comparable = comparableCodeMode(report);

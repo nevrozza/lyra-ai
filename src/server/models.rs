@@ -87,9 +87,8 @@ async fn check_pi(app: &Arc<App>, model: &str) -> Result<bool, String> {
         mcp::release_idle_profiles(model, tokens, false).await?;
         tokens
     } else {
-        let choice=mcp::select_idle_auto(app, model, 1, 1).await?;
-        Some(benchmark::tasks::short_context(choice.tokens.ok_or_else(||format!("Pi check: Auto context unavailable: {}", choice.reason))?)
-            .ok_or("Pi check requires at least a 2048-token window")?)
+        let choice = mcp::select_idle_auto(app, model, 1, 1).await?;
+        Some(choice.tokens.ok_or_else(|| format!("Pi check: Auto context unavailable: {}", choice.reason))?)
     };
     pi::check(model, tokens).await
 }
@@ -130,12 +129,24 @@ async fn unload_benchmark_runner(model: &str) -> Result<(), String> {
 async fn run_code_mode_benchmark(app: &Arc<App>, model: &str) -> Result<(), String> {
     // Release the selected unpinned runner before reading the available VRAM.
     unload_benchmark_runner(model).await?;
-    // The production Auto setting is a ceiling, not a useful short-task workload.
-    // Do not mutate saved manual context/Code Mode settings.
-    let choice = mcp::select_idle_auto(app, model, 1, 1).await?;
-    let ceiling = choice.tokens.ok_or_else(|| format!("Agent benchmark: context unavailable: {}", choice.reason))?;
-    let tokens = benchmark::tasks::short_context(ceiling)
-        .ok_or("Agent benchmark requires at least a 2048-token window")?;
+    // Benchmark the actual solo dispatch configuration, not an artificial cap.
+    // Resolve the window once, then use exactly that window in every A/B arm.
+    let manual = model_settings(app, model)?.context_tokens;
+    let auto = mcp::select_idle_auto(app, model, 1, 1).await;
+    let (auto_tokens, auto_reason) = match auto {
+        Ok(choice) => (choice.tokens, choice.reason.to_owned()),
+        Err(error) => (None, error),
+    };
+    let (tokens, context_source) = benchmark::tasks::solo_window(manual, auto_tokens)
+        .ok_or_else(|| format!("Agent benchmark: Auto context unavailable: {auto_reason}"))?;
+    // Long-input retrieval is a separate fixed-window diagnostic. A manual
+    // solo window does not establish that 32K fits, nor does it prevent an
+    // independent 32K test if the hardware/Auto estimate supports it.
+    let long_skip = match auto_tokens {
+        Some(window) if window >= benchmark::tasks::LONG_CONTEXT => None,
+        Some(_) => Some("32K context exceeds the current Auto memory ceiling".to_owned()),
+        None => Some(format!("Cannot verify 32K context fit: {auto_reason}")),
+    };
     let source = model.to_owned();
     let (model_digest, ollama_version) = tokio::task::spawn_blocking(move || {
         let digest = ollama::model_catalog_details().and_then(|mut catalog| catalog.remove(&source)).and_then(|(_, digest)| digest);
@@ -145,6 +156,7 @@ async fn run_code_mode_benchmark(app: &Arc<App>, model: &str) -> Result<(), Stri
         measured_at_unix: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default().as_secs(),
         scenario: benchmark::tasks::SUITE.into(), context_tokens: tokens,
+        context_source: Some(context_source.into()),
         off: None, on: None, stopped_reason: None, recommendation: None,
         expected_pairs:benchmark::tasks::SCENARIOS.len()*benchmark::tasks::REPEATS,trials:Vec::new(),
         model_digest,ollama_version,
@@ -152,7 +164,7 @@ async fn run_code_mode_benchmark(app: &Arc<App>, model: &str) -> Result<(), Stri
     };
     // Same explicit context, fresh Pi process and unloaded target before each arm.
     // Never unload pinned or unrelated models in the comparison cleanup.
-    let long_supported=ceiling>=benchmark::tasks::LONG_CONTEXT;
+    let long_supported=long_skip.is_none();
     let total_runs=report.expected_pairs*2+if long_supported {1} else {0};
     let mut completed=0usize;
     'suite: for repeat in 1..=benchmark::tasks::REPEATS {
@@ -181,8 +193,8 @@ async fn run_code_mode_benchmark(app: &Arc<App>, model: &str) -> Result<(), Stri
     // of the short-task A/B correctness or token/time totals.
     if report.stopped_reason.is_some() || app.task.borrow().benchmark_stop_requested() {
         report.long_context_skip_reason=Some("Stopped before long-context test".into());
-    } else if !long_supported {
-        report.long_context_skip_reason=Some("32K context exceeds the current Auto memory ceiling".into());
+    } else if let Some(reason) = long_skip {
+        report.long_context_skip_reason=Some(reason);
     } else {
         let ready=unload_benchmark_runner(model).await;
         let isolated=ready.is_ok() && tokio::task::spawn_blocking(ollama::running_models).await.ok().flatten().is_some_and(|entries|entries.is_empty());

@@ -122,6 +122,8 @@ pub struct CodeModeBenchmark {
     pub(crate) measured_at_unix: u64,
     pub(crate) scenario: String,
     pub(crate) context_tokens: u32,
+    #[serde(default)]
+    pub(crate) context_source: Option<String>,
     pub(crate) off: Option<CodeModeSample>,
     pub(crate) on: Option<CodeModeSample>,
     pub(crate) stopped_reason: Option<String>,
@@ -164,7 +166,7 @@ impl CodeModeBenchmark {
         }).collect();
         let complete = self.expected_pairs > 0 && self.trials.len() == self.expected_pairs &&
             self.stopped_reason.is_none() && self.trials.iter().all(|t| t.off.is_some() && t.on.is_some());
-        json!({"suite": self.scenario, "context": self.context_tokens, "measured_at_unix": self.measured_at_unix,
+        json!({"suite": self.scenario, "context": self.context_tokens, "context_source": self.context_source, "measured_at_unix": self.measured_at_unix,
             "identity_matches": identity_matches, "expected_per_mode": self.expected_pairs, "complete": complete,
             "off": stats(false, self.off.as_ref()), "on": stats(true, self.on.as_ref()),
             "passed_by_scenario_off_on": by_scenario,
@@ -1076,7 +1078,7 @@ mod profile_tests {
             checks_passed:4,checks_total:4,memory:None,answer_preview:None,answer_format:None,failure_kind:None,
         };
         let mut result = CodeModeBenchmark { measured_at_unix: 1, scenario: "test".into(),
-            context_tokens: 4096, off: Some(sample(0, 100, 100)), on: Some(sample(1, 50, 50)),
+            context_tokens: 4096, context_source: None, off: Some(sample(0, 100, 100)), on: Some(sample(1, 50, 50)),
             stopped_reason: None, recommendation: None, expected_pairs:1,
             trials:vec![AgentTrial{scenario:"test".into(),repeat:1,seed:1,off:Some(sample(0,100,100)),on:Some(sample(1,50,50))}], model_digest:None, ollama_version:None,scenario_recommendations:BTreeMap::new(),long_context:None,long_context_skip_reason:None };
         assert_eq!(result.recommend().as_deref(), Some("on"));
@@ -1099,7 +1101,7 @@ mod profile_tests {
         };
         let make_trial = |repeat| AgentTrial {scenario:"file_filter".into(),repeat,seed:tasks::seed(repeat,0),
             off:Some(sample(0,100,100)),on:Some(sample(1,50,50))};
-        let mut report = CodeModeBenchmark {measured_at_unix:1,scenario:tasks::SUITE.into(),context_tokens:16384,
+        let mut report = CodeModeBenchmark {measured_at_unix:1,scenario:tasks::SUITE.into(),context_tokens:16384,context_source:Some("auto_solo".into()),
             off:None,on:None,stopped_reason:None,recommendation:None,expected_pairs:10,
             trials:vec![make_trial(1),make_trial(2)],model_digest:None,ollama_version:None,
             scenario_recommendations:BTreeMap::new(),long_context:None,long_context_skip_reason:None};
@@ -1137,7 +1139,7 @@ mod profile_tests {
         let store = Store::new(Some(dir.path().join("benchmarks.json")));
         store.set_code_mode("model".into(), true).unwrap();
         store.save_code_mode_benchmark("model".into(), CodeModeBenchmark {
-            measured_at_unix: 1, scenario: "test".into(), context_tokens: 4096,
+            measured_at_unix: 1, scenario: "test".into(), context_tokens: 4096, context_source: None,
             off: None, on: None, stopped_reason: Some("stopped".into()), recommendation: None,
             expected_pairs:10,trials:vec![],model_digest:None,ollama_version:None,scenario_recommendations:BTreeMap::new(),long_context:None,long_context_skip_reason:None,
         }).unwrap();

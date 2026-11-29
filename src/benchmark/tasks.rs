@@ -15,8 +15,11 @@ pub(crate) const LONG_MIN_INPUT: u64 = 8192;
 pub(crate) fn seed(repeat: usize, index: usize) -> u64 {
     0x4c59_5203u64 + (repeat * 31 + index) as u64
 }
-pub(crate) fn short_context(ceiling: u32) -> Option<u32> {
-    [16384, 8192, 4096, 2048].into_iter().find(|&window| window <= ceiling)
+pub(crate) fn solo_window(manual: Option<u32>, auto: Option<u32>) -> Option<(u32, &'static str)> {
+    match manual {
+        Some(tokens) => Some((tokens, "manual")),
+        None => auto.map(|tokens| (tokens, "auto_solo")),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -169,9 +172,11 @@ mod tests {
     use super::*;
     #[test]
     fn fixed_fixtures_and_strict_answer_diagnostics() {
-        assert_eq!(short_context(212992), Some(16384));
-        assert_eq!(short_context(10000), Some(8192));
-        assert_eq!(short_context(1024), None);
+        assert_eq!(solo_window(None, Some(212992)), Some((212992, "auto_solo")));
+        assert_eq!(solo_window(None, Some(10000)), Some((10000, "auto_solo")));
+        assert_eq!(solo_window(Some(65536), Some(212992)), Some((65536, "manual")));
+        assert_eq!(solo_window(Some(8192), None), Some((8192, "manual")));
+        assert_eq!(solo_window(None, None), None);
         assert_ne!(seed(1, 0), seed(2, 0));
         let fixture = Fixture::new(Scenario::Files, seed(1, 0));
         let answer = json!((1..=4).map(|i| target(seed(1, 0), i)).collect::<Vec<_>>()).to_string();

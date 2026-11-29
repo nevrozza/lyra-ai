@@ -83,3 +83,19 @@ test('v3 long-context result is separate and reports observed input', () => {
   context.renderLongContext({ scenario:'agent_suite_v3', long_context: {passed:true,checks_passed:4,checks_total:4,observed_context_tokens:32768,usage:{first_input_tokens:15000},elapsed_ms:100} });
   assert.match(nodes.get('benchmark-long-context-note').textContent,/Пройден.*4\/4.*вход:/);
 });
+
+test('V3 shows the actual solo context source without a fixed cap', () => {
+  const nodes = new Map();
+  const element = (tag, text) => ({ tag, textContent:text, hidden:false, dataset:{}, children:[],
+    append(...items){this.children.push(...items)}, replaceChildren(...items){this.children=items} });
+  context.get = id => { if(!nodes.has(id))nodes.set(id,element('div',''));return nodes.get(id); };
+  context.element=element;
+  context.whole=new Intl.NumberFormat('en-US');
+  context.oneDecimal=new Intl.NumberFormat('en-US');
+  context.memoryAmount=String;
+  const report={scenario:'agent_suite_v3',context_tokens:212992,context_source:'auto_solo',expected_pairs:10,trials:[]};
+  context.renderCodeMode(report);
+  assert.match(nodes.get('benchmark-code-mode-note').textContent,/212,992.*Auto Solo/);
+  context.renderCodeMode({...report,context_tokens:65536,context_source:'manual'});
+  assert.match(nodes.get('benchmark-code-mode-note').textContent,/65,536.*Ручной/);
+});

@@ -373,7 +373,7 @@ fn tools() -> Value {
         }),
         json!({
             "name": "start_code_mode_benchmark",
-            "description": "Start the exclusive versioned agent suite (five fixed-seed scenarios, two repeats per mode) at a standard window capped at 16K by the Auto memory ceiling, plus a separate 32K long-input test if supported. Outcomes are checked programmatically; only temporary fixtures and the built-in read-only MCP server are used. No project files or configured MCP servers are touched. Returns accepted, not completed; inspect the model for stored code_mode_benchmark after the operation finishes. Does not change the setting. May require idle GPU and no pinned models.",
+            "description": "Start the exclusive versioned agent suite (five fixed-seed scenarios, two repeats per mode) at the saved manual context or the actual Auto Solo window, fixed across every OFF/ON arm, plus a separate 32K long-input test if Auto memory fit permits. Outcomes are checked programmatically; only temporary fixtures and the built-in read-only MCP server are used. No project files or configured MCP servers are touched. Returns accepted, not completed; inspect the model for stored code_mode_benchmark after the operation finishes. Does not change the setting. May require idle GPU and no pinned models.",
             "inputSchema":{"type":"object","properties":{"model":{"type":"string"}},"required":["model"],"additionalProperties":false}
         }),
         json!({
