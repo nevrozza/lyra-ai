@@ -1408,6 +1408,7 @@ async fn inspect(app: Arc<App>, request: Inspect) -> Result<String, String> {
             "\n{}",
             json!({
                 "model": model,
+                "code_mode_benchmark_identity_matches": record.code_mode_benchmark.as_ref().and_then(|report| report.identity_matches(metrics.model_digests.as_ref().and_then(|d| d.get(&model)), metrics.ollama_version.as_ref())),
                 "benchmark_and_settings": record,
                 "loaded": loaded,
                 "memory_estimate": memory,
@@ -1486,7 +1487,11 @@ async fn append_summary(
     }
     let store = app.clone();
     let models = names.to_vec();
-    let summaries = tokio::task::spawn_blocking(move || store.benchmarks.summaries(&models))
+    let digests = metrics.model_digests.clone();
+    let version = metrics.ollama_version.clone();
+    let (summaries, scorecards) = tokio::task::spawn_blocking(move || {
+        Ok::<_, std::io::Error>((store.benchmarks.summaries(&models)?, store.benchmarks.agent_scorecards(&models, digests.as_ref(), version.as_ref())?))
+    })
         .await
         .map_err(|_| "Could not read benchmark data")?
         .map_err(|_| "Could not read benchmark data")?;
@@ -1519,6 +1524,9 @@ async fn append_summary(
             number(speed)
         )
         .expect("writing to String");
+    }
+    if !scorecards.is_empty() {
+        write!(output, "\nagent_benchmark_scorecards={}", json!(scorecards)).expect("writing to String");
     }
     Ok(())
 }

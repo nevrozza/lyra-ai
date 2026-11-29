@@ -35,3 +35,28 @@ test('deltas are only meaningful for successful comparable runs', () => {
   report.on.usage.nested_calls = 0;
   assert.equal(context.comparableCodeMode(report), false);
 });
+
+test('suite shows individual trials and does not highlight stopped results', () => {
+  const nodes = new Map();
+  const element = (tag, text) => ({ tag, textContent: text, hidden: false, dataset: {}, children: [],
+    append(...items) { this.children.push(...items); }, replaceChildren(...items) { this.children = items; } });
+  context.get = id => {
+    if (!nodes.has(id)) nodes.set(id, element('div', ''));
+    return nodes.get(id);
+  };
+  context.element = element;
+  context.whole = new Intl.NumberFormat('ru-RU');
+  context.oneDecimal = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 1 });
+  context.memoryAmount = String;
+  const sample = (time, calls) => ({ passed: true, elapsed_ms: time, checks_passed: 50, checks_total: 50,
+    observed_context_tokens: 4096, usage: { input_tokens: time, output_tokens: 20, code_mode_calls: calls, nested_calls: calls ? 4 : 0 } });
+  const off = sample(100, 0), on = sample(80, 1);
+  const report = { expected_pairs: 1, context_tokens: 4096, off, on, trials: [{ scenario: 'implement', repeat: 1, off, on }] };
+  context.renderCodeMode(report);
+  assert.equal(nodes.get('benchmark-agent-trial-results').children.length, 1);
+  assert.equal(nodes.get('benchmark-code-mode-time-delta').textContent, '−20%');
+  context.renderCodeMode({ ...report, stopped_reason: 'Stopped', on: null });
+  assert.equal(nodes.get('benchmark-code-mode-highlights').hidden, true);
+  context.renderCodeMode({ context_tokens: 4096, off, on });
+  assert.equal(nodes.get('benchmark-agent-trials').hidden, true);
+});

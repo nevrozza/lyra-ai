@@ -119,9 +119,41 @@ pub struct CodeModeBenchmark {
     pub(crate) expected_pairs: usize,
     #[serde(default)]
     pub(crate) trials: Vec<AgentTrial>,
+    #[serde(default)]
+    pub(crate) model_digest: Option<String>,
+    #[serde(default)]
+    pub(crate) ollama_version: Option<String>,
 }
 
 impl CodeModeBenchmark {
+    pub(crate) fn identity_matches(&self, digest: Option<&String>, version: Option<&String>) -> Option<bool> {
+        Some(self.model_digest.as_ref()? == digest? && self.ollama_version.as_ref()? == version?)
+    }
+
+    // Compact catalog view; detailed inspect still returns raw paired trials.
+    fn scorecard(&self, digest: Option<&String>, version: Option<&String>) -> Value {
+        let identity_matches = self.identity_matches(digest, version);
+        let stats = |on: bool, sample: Option<&CodeModeSample>| {
+            let attempts = self.trials.iter().filter_map(|t| if on { t.on.as_ref() } else { t.off.as_ref() }).collect::<Vec<_>>();
+            json!({"passed": attempts.iter().filter(|s| s.passed).count(), "attempted": attempts.len(),
+                "tokens": sample.and_then(|s| s.usage.as_ref()).and_then(AgentUsage::total),
+                "ms": sample.map(|s| s.elapsed_ms),
+                "code_mode_calls": sample.and_then(|s| s.usage.as_ref()).map(|u| u.code_mode_calls)})
+        };
+        let by_scenario: BTreeMap<_,_> = tasks::SCENARIOS.into_iter().map(|scenario| {
+            let rows = self.trials.iter().filter(|t| t.scenario == scenario.id()).collect::<Vec<_>>();
+            let successes = |on: bool| rows.iter().filter_map(|t| if on { t.on.as_ref() } else { t.off.as_ref() }).filter(|s| s.passed).count();
+            (scenario.id(), [successes(false), successes(true)])
+        }).collect();
+        let complete = self.expected_pairs > 0 && self.trials.len() == self.expected_pairs &&
+            self.stopped_reason.is_none() && self.trials.iter().all(|t| t.off.is_some() && t.on.is_some());
+        json!({"suite": self.scenario, "context": self.context_tokens, "measured_at_unix": self.measured_at_unix,
+            "identity_matches": identity_matches, "expected_per_mode": self.expected_pairs, "complete": complete,
+            "off": stats(false, self.off.as_ref()), "on": stats(true, self.on.as_ref()),
+            "passed_by_scenario_off_on": by_scenario,
+            "recommendation": if identity_matches == Some(true) && complete { self.recommendation.as_deref() } else { None }})
+    }
+
     pub(crate) fn aggregate(&mut self) {
         self.off=aggregate_samples(self.trials.iter().filter_map(|t|t.off.as_ref()),self.expected_pairs);
         self.on=aggregate_samples(self.trials.iter().filter_map(|t|t.on.as_ref()),self.expected_pairs);
@@ -496,6 +528,15 @@ impl Store {
                 })
             })
             .collect())
+    }
+
+    pub(crate) fn agent_scorecards(&self, names: &[String], digests: Option<&BTreeMap<String,String>>, version: Option<&String>) -> io::Result<BTreeMap<String,Value>> {
+        let records = self.read()?;
+        Ok(names.iter().filter_map(|name| {
+            let report = records.get(name)?.code_mode_benchmark.as_ref()?;
+            if report.expected_pairs == 0 { return None; }
+            Some((name.clone(), report.scorecard(digests.and_then(|d| d.get(name)), version)))
+        }).collect())
     }
 
     pub(crate) fn known_models(&self) -> io::Result<Vec<String>> {
@@ -994,7 +1035,7 @@ mod profile_tests {
         let mut result = CodeModeBenchmark { measured_at_unix: 1, scenario: "test".into(),
             context_tokens: 4096, off: Some(sample(0, 100, 100)), on: Some(sample(1, 50, 50)),
             stopped_reason: None, recommendation: None, expected_pairs:1,
-            trials:vec![AgentTrial{scenario:"test".into(),repeat:1,seed:1,off:Some(sample(0,100,100)),on:Some(sample(1,50,50))}] };
+            trials:vec![AgentTrial{scenario:"test".into(),repeat:1,seed:1,off:Some(sample(0,100,100)),on:Some(sample(1,50,50))}], model_digest:None, ollama_version:None };
         assert_eq!(result.recommend().as_deref(), Some("on"));
         result.on.as_mut().unwrap().usage.as_mut().unwrap().code_mode_calls = 0;
         assert_eq!(result.recommend(), None);
@@ -1026,7 +1067,7 @@ mod profile_tests {
         store.save_code_mode_benchmark("model".into(), CodeModeBenchmark {
             measured_at_unix: 1, scenario: "test".into(), context_tokens: 4096,
             off: None, on: None, stopped_reason: Some("stopped".into()), recommendation: None,
-            expected_pairs:10,trials:vec![],
+            expected_pairs:10,trials:vec![],model_digest:None,ollama_version:None,
         }).unwrap();
         let record = store.get("model").unwrap();
         assert!(record.code_mode);

@@ -132,12 +132,18 @@ async fn run_code_mode_benchmark(app: &Arc<App>, model: &str) -> Result<(), Stri
             choice.tokens.ok_or_else(|| format!("Code Mode benchmark: Auto context unavailable: {}", choice.reason))?
         }
     };
+    let source = model.to_owned();
+    let (model_digest, ollama_version) = tokio::task::spawn_blocking(move || {
+        let digest = ollama::model_catalog_details().and_then(|mut catalog| catalog.remove(&source)).and_then(|(_, digest)| digest);
+        (digest, ollama::server_version())
+    }).await.unwrap_or_default();
     let mut report = benchmark::CodeModeBenchmark {
         measured_at_unix: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default().as_secs(),
         scenario: "agent_suite_v2".into(), context_tokens: tokens,
         off: None, on: None, stopped_reason: None, recommendation: None,
         expected_pairs:benchmark::tasks::SCENARIOS.len()*benchmark::tasks::REPEATS,trials:Vec::new(),
+        model_digest,ollama_version,
     };
     // Same explicit context, fresh Pi process and unloaded target before each arm.
     // Never unload pinned or unrelated models in the comparison cleanup.
