@@ -696,7 +696,7 @@ async fn call(
             }
         }
         "stop_benchmark_batch" => {
-            if app.task.send_if_modified(run::Snapshot::request_benchmark_batch_stop) {
+            if app.task.send_if_modified(crate::run::Snapshot::request_benchmark_batch_stop) {
                 Ok(json!({"status":"stop_requested"}).to_string())
             } else { Err("No active cancellable benchmark batch".into()) }
         }

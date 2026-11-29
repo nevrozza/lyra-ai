@@ -557,6 +557,7 @@ impl Snapshot {
         current.state = if stopped { BenchmarkBatchState::Stopped }
             else if result.is_ok() { BenchmarkBatchState::Finished } else { BenchmarkBatchState::Failed };
         current.error = result.err();
+        if current.state == BenchmarkBatchState::Finished { self.ai_model_actions.remove(&current.model); }
         let next = batch.current + 1;
         if !stopped && cleanup_safe && next < batch.entries.len() {
             batch.current = next;

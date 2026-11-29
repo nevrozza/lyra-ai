@@ -257,6 +257,7 @@ export function createModels(session, { refreshControls, requestMetrics }) {
       isOperationModel ? session.run?.model_action : undefined;
     const benchmarking = action === 'benchmark-profile' ||
       (isOperationModel && session.run?.benchmark_running);
+    const waiting = session.run?.benchmark_batch?.active && session.run.benchmark_batch.entries.some(entry => entry.model === name && entry.state === 'pending');
     const delegated = name != null &&
       Object.values(session.run?.delegations ?? {}).some(task => task.model === name);
     const aiAction = delegated && !session.closed ? 'request' : session.run?.ai_model_actions?.[name];
@@ -271,6 +272,8 @@ export function createModels(session, { refreshControls, requestMetrics }) {
     } else if (benchmarking) {
       mode = 'running';
       label = 'Бенчмарк';
+    } else if (waiting) {
+      label = 'В очереди';
     } else if (delegated) {
       mode = 'running';
       label = 'Обработка запроса';
@@ -318,7 +321,7 @@ export function createModels(session, { refreshControls, requestMetrics }) {
     profileRun.textContent = activeBatch ? (session.run.benchmark_stop_requested ? 'Остановка очереди…' : 'Бенчмарк ' + (session.run.benchmark_batch.current + 1) + '/' + session.run.benchmark_batch.entries.length) : benchmarking ?
       (session.run?.benchmark_stop_requested ? 'Остановка бенчмарка…' : checkingPi ?
         'Проверка Pi…' : checkingCodeMode ? benchmarkStages[session.run.benchmark_stage] + (session.run.benchmark_trial ? ' · ' + session.run.benchmark_trial[0] + '/' + session.run.benchmark_trial[1] : '…') : 'Бенчмарк выполняется…') : 'Полный бенчмарк';
-    profileRun.title = 'Последовательные холодные замеры. Lyra выгрузит свои незакреплённые профили.';
+    profileRun.title = 'Последовательные холодные замеры. Незакреплённые выбранные модели и профили Lyra будут выгружены.';
     get('ollama').textContent = models === null ? 'Ollama недоступна' : 'Ollama';
     pinModel.checked = action === 'pin' || (action !== 'unpin' && pinned);
     const modelError = modelRequestError || (model === session.run?.operation_model ? session.run?.model_error : '');
@@ -369,7 +372,7 @@ function createBenchmarkPicker(session, current, refresh) {
   function render(blocked) {
     const names = installed();
     if (session.metrics?.installed_models && custom != null) custom = new Set([...custom].filter(name => names.includes(name)));
-    if (names.length !== rows.size || names.some(name => !rows.has(name))) {
+    if (names.length !== rows.size || names.some((name, i) => name !== [...rows.keys()][i])) {
       rows = new Map(names.map(name => {
         const label = element('label', '');
         const input = element('input', '');
