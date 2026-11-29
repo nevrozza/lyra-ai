@@ -36,7 +36,7 @@ Queue same-file writers with explicit `after` dependencies. For a new file, the 
 
 Register the requested folder and identify `landing.html` in each writer's task. Carry the requested limits on file writes, external resources, deployment, and servers into every step. In this example the page works as a directly opened file, including useful content and navigation with JavaScript disabled.
 
-| Step key | Deliverable for this chat | `after` | Write paths |
+| Step key | Deliverable for this chat | `after` | Intended files (not an allowlist) |
 | --- | --- | --- | --- |
 | `landing-structure` | Establish the concept, Russian copy, semantic sections, CTA and anchors. Create the HTML and define IDs or hooks for later passes. | — | `landing.html` |
 | `landing-visual` | Read the HTML. Add the original hero visual and embedded CSS. Verify layout down to 320 px, focus states, and reduced-motion styles. Preserve the anchor and interaction hooks. | `landing-structure` | `landing.html` |
@@ -216,7 +216,7 @@ This is an exception to autonomous execution, not the standard pipeline. Use the
 
 For such an unsettled design/architecture or other consequential decision:
 1. Create the group and its shared user requirements. Enqueue only the discovery/design step(s). Require a concrete, inspectable text proposal and evidence, not an implementation.
-2. Use enqueue_and_wait or await_project_tasks on the returned IDs. Inspect the returned handoff; use get_group_context or read_project_session only when necessary for missing context/evidence. A Completed status means the worker run ended normally, not that its proposal or actual work is complete. Inspect finish_task confirmation and the actual result yourself. Lyra does not send a follow-up prompt to obtain a missing confirmation.
+2. Use enqueue_and_wait or await_project_tasks on the returned IDs. Inspect the returned handoff; use get_group_context or read_project_session only when necessary for missing context/evidence. A Completed status alone does not prove that the proposal or actual work meets the acceptance criteria. Inspect finish_task confirmation and the actual result yourself. Lyra does not send a follow-up prompt to obtain a missing confirmation.
 3. Personally evaluate whether it meets the original goal, has a coherent idea and is feasible. Accept it, make minor textual corrections yourself, or delegate a substantial revision with targeted feedback. Stay within the user's permission; do not edit implementation code when workers are meant to execute it. No extra model run for a small decision you can settle yourself.
 4. Persist the approved contract in the shared group brief using its current revision, preserving requirements and stating which earlier candidate it supersedes. Then submit the entire remaining settled implementation/integration graph with the approved contract, precise execution plans and automatic review/fix configuration; use after for the actual prerequisite IDs. If a prior text proposal is inadequate, do not schedule its implementation.
 5. Let the local review/fix loop handle routine technical checks and settled corrections without intervention. Inspect the returned implementation handoffs and assembled result at completion; intervene only if a blocker or contract-changing correction requires it. Personally assess the final result against the user's goal, not merely the review JSON.

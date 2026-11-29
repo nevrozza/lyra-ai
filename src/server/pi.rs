@@ -18,7 +18,7 @@ use super::{
     sessions::{Call, Kind},
 };
 
-const WORK_HANDOFF_RULE: &str = "\n\n# Work result\nPerform the assigned work with the available tools. Use the project's existing checks when authorized, and choose a verification method that directly tests each property you claim to have verified. File inspection confirms what you observed in the file. Syntax, builds, and runtime behavior each require a check suited to that claim. Report each check you ran and its observed result, and identify any relevant checks that were denied, unavailable, or skipped. Before your final answer, call finish_task with completed or blocked and a concise factual summary of changes, checks actually run and any unmet requirements. Use completed only when you have finished the assigned work. Then return the requested final handoff or exact verdict format. If you perform more tool work, record the updated outcome before ending.\n";
+const WORK_HANDOFF_RULE: &str = "\n\n# Work result\nVerify each material claim using an appropriate actual check; distinguish static inspection from tests/builds/runtime/rendering. Report observed results and necessary checks denied, skipped or unavailable. Before the final answer call finish_task directly with completed or blocked and a factual summary (changes or findings, checks, unmet requirements). Completed means the assigned work is finished, not that a review's implementation verdict is pass. Use blocked for unfinished work or essential missing verification. Return the requested handoff or exact verdict format; if you do more tool work, update finish_task before ending.\n";
 
 fn input_window_exhausted(input: Option<u64>, output: Option<u64>, window: Option<u32>) -> bool {
     input.zip(window).is_some_and(|(input, window)| input.saturating_add(output.unwrap_or(0)) >= u64::from(window))
@@ -519,6 +519,9 @@ async fn run_inner(
         };
         instructions.push_str(&super::skills::prompt_catalog(skills)
             .map_err(|error| format!("Could not prepare skill catalog: {error}"))?);
+        if code_mode {
+            instructions.push_str("\n\n# Code Mode\nUse codemode only when batching supported read-only tool calls or filtering their results saves context/work. Simple calls are direct. Keep all mutations, shell and finish_task direct. Do not use scripts to bypass scope or permissions; inspect actual results before retrying a failed script.\n");
+        }
         instructions.push_str(WORK_HANDOFF_RULE);
         tokio::fs::write(path, instructions).await.map_err(|error| error.to_string())?;
     }
@@ -1206,9 +1209,9 @@ async fn write_project_instructions(
     if task.text_only {
         text.push_str("\nAnswer normally using the conversation and instructions. File and shell tools are unavailable for this turn. Mention that only if needed for the user's request.\n");
     } else if matches!(task.role, Some(Role::Review)) {
-        text.push_str("\nReview is read-only: use read, grep, find and ls for inspection. The write, edit and mkdir tools are intentionally unavailable. Report fixes instead of editing.\n");
+        text.push_str("\nReview is read-only. Inspect using file/diff tools; run only authorized non-source-mutating checks/builds. Never bypass this restriction through commands or scripts. Report findings, not edits.\n");
     } else {
-        text.push_str("\nWork mode: think briefly about decisions and constraints, then act. Do not draft entire files, duplicate code, or serialize proposed tool arguments in thinking or chat. Generate the actual code once, directly in write/edit arguments. Call straightforward read, ls, grep and find immediately when their inputs are known; avoid narrating each call or re-planning settled steps. Preserve necessary reasoning, correctness and verification. Use read before editing existing files, write for new files or fully read replacements, and edit for targeted changes. Write creates missing parent directories automatically (e.g. write path src/ui/View.kt). Use mkdir only to create directories explicitly, including empty directories. Use copy_skill_resource to copy an existing binary or text resource from a selected skill package to a new project file (no overwrite). Lyra dynamically locks changed paths until this run ends and rejects stale versions. On FILE_CHANGED, read the file again and reconcile all changes; on READ_REQUIRED, read the current file; on FILE_LOCKED, continue independent work or report the dependency. Do not wait in a retry loop. NEVER bypass these restrictions using run_command, shell redirection, scripts, generators, formatters, git commands, subprocesses or any other indirect file modification. Shell commands are for inspection, checks and builds that do not modify shared source/configuration files or conflict with other agents' outputs. If a required change cannot be made safely using the guarded tools, report the blocker.\n");
+        text.push_str("\nWork: use exact plain paths. Read existing files before editing; targeted edit is preferred, write creates new files or replaces a fully read current file and creates missing parents. Use mkdir for explicit/empty directories and copy_skill_resource for selected package assets (new files only). Lyra locks changed paths until the run ends and checks read versions. READ_REQUIRED: read; FILE_CHANGED: reread and reconcile; FILE_LOCKED: continue independent work or report the dependency, never spin. Shell is for authorized inspection, tests/builds with nonconflicting outputs, not source/config mutations. NEVER bypass guarded tools, locks, version checks or scope via commands, scripts, generators, formatters, Git, subprocesses or indirect writes. Report a blocker if guarded tools cannot perform a required change.\n");
     }
     if let Some(role) = task.role {
         text.push_str("\n\n");

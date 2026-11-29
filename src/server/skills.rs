@@ -471,7 +471,7 @@ impl Store {
 // The selected manifest paths, not Pi's discovery rules, define this run's catalog.
 pub(super) fn prompt_catalog(paths: &[PathBuf]) -> io::Result<String> {
     use std::fmt::Write;
-    let mut text = String::from("\n\n# Available Lyra skills\nUse load_skill with the exact skill name when it matches the task or the user requests it. Only the names below are available to this run. The tool resolves the actual SKILL.md location; do not guess a path. Its response includes the package directory for any referenced resources. Resolve references relative to that directory. For binary assets such as fonts, use copy_skill_resource in Work to create a file in the project without reading binary content into the model. Never use shell commands to bypass guarded writes. If a requested skill is absent, report that fact. Do not claim a skill was loaded unless the tool succeeded.\n");
+    let mut text = String::from("\n\n# Available Lyra skills\nLoad requested or relevant skills by exact listed name, once per run unless a continuation is needed. Read only relevant references relative to the returned package directory; never guess paths. Use copy_skill_resource for selected assets, not binary reads or shell writes. Report absent requested skills or failed loads accurately. Do not load unrelated skills.\n");
     if paths.is_empty() {
         text.push_str("No additional skills selected.\n");
     }
