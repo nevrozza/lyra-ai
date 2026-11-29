@@ -151,6 +151,9 @@ async fn run_code_mode_benchmark(app: &Arc<App>, model: &str) -> Result<(), Stri
             for enabled in order{
                 if app.task.borrow().benchmark_stop_requested(){report.stopped_reason=Some("Stopped by user".into());break 'suite;}
                 if let Err(error)=unload_benchmark_runner(model).await{report.stopped_reason=Some(error);break 'suite;}
+                // An external runner may appear between trials. Do not call such a sample cold.
+                let isolated=tokio::task::spawn_blocking(ollama::running_models).await.ok().flatten().is_some_and(|entries|entries.is_empty());
+                if !isolated{report.stopped_reason=Some("Cannot verify cold isolation: another runner remains loaded or Ollama unavailable".into());break 'suite;}
                 app.task.send_modify(|s|s.set_benchmark_trial(if enabled{benchmark::Stage::CodeModeOn}else{benchmark::Stage::CodeModeOff},completed+1,total_runs,scenario.id()));
                 let sampler=tokio::task::spawn_blocking(benchmark::GpuSampler::start).await.ok();
                 let mut sample=pi::compare_code_mode(model,tokens,enabled,seed,scenario).await;

@@ -124,8 +124,11 @@ function renderCodeMode(report) {
   const count = n => n == null ? '—' : whole.format(n);
   const rows = [
     ['Результат', s => s ? (s.passed ? '✓ Пройден' : '✕ Не пройден') : '—'],
-    ...(report.expected_pairs ? [['Проверки', s => s ? count(s.checks_passed) + '/' + count(s.checks_total) : '—'], ['Пик VRAM Δ', s => mem(s?.memory?.gpu_peak_delta_bytes)], ['Пик RAM Δ', s => mem(s?.memory?.ram_peak_delta_bytes)], ['Успешные MCP', s => count(s?.usage?.successful_mcp_calls)]] : []),
-    ['Время', s => elapsed(s?.elapsed_ms), s => s?.elapsed_ms],
+    ...(report.expected_pairs ? [['Задачи', (_s, mode) => {
+      const attempts=(report.trials??[]).map(t=>t[mode]).filter(Boolean);
+      return `${attempts.filter(s=>s.passed).length}/${report.expected_pairs}${attempts.length!==report.expected_pairs?' (часть)':''}`;
+    }], ['Проверки', s => s ? count(s.checks_passed) + '/' + count(s.checks_total) : '—'], ['Пик VRAM Δ', s => mem(s?.memory?.gpu_peak_delta_bytes)], ['Пик RAM Δ', s => mem(s?.memory?.ram_peak_delta_bytes)], ['Успешные MCP', s => count(s?.usage?.successful_mcp_calls)]] : []),
+    [report.expected_pairs ? 'Время, сумма' : 'Время', s => elapsed(s?.elapsed_ms), s => s?.elapsed_ms],
     ['Всего токенов', s => count(totalTokens(s)), totalTokens],
     ['Вход, токены', s => count(s?.usage?.input_tokens), s => s?.usage?.input_tokens],
     ['Выход, токены', s => count(s?.usage?.output_tokens), s => s?.usage?.output_tokens],
@@ -140,8 +143,8 @@ function renderCodeMode(report) {
     const row = element('tr', '');
     const title = element('th', label);
     title.scope = 'row';
-    const off = element('td', format(report.off));
-    const on = element('td', format(report.on));
+    const off = element('td', format(report.off, 'off'));
+    const on = element('td', format(report.on, 'on'));
     if (label === 'Результат') {
       for (const [cell, sample] of [[off, report.off], [on, report.on]]) {
         cell.title = sample?.error ?? '';

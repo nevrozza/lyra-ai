@@ -38,7 +38,7 @@ impl Fixture {
             let Some(items)=v.as_array().filter(|a|a.len()==4) else{return 0;};
             return items.iter().enumerate().filter(|(i,v)| v.as_str()==Some(target(self.seed,*i as u32+1).as_str())).count() as u32;
         }
-        if self.scenario==Scenario::Refactor && !size(&v,0).is_some_and(|n|n<=5){return 0;}
+        if !valid(&v,0) || (self.scenario==Scenario::Refactor && !size(&v,0).is_some_and(|n|n<=5)){return 0;}
         let cap=3+(self.seed%13) as i64;
         let values=[-100,-1,0,1,cap,cap+1,100];
         let check=|x:i64,y:i64| eval(&v,x,y,0)==Some(match self.scenario {
@@ -49,14 +49,24 @@ impl Fixture {
         passed
     }
 }
+// Validate even unselected branches; evaluation itself short-circuits.
+fn valid(v:&Value,d:u8)->bool {
+    if d>24{return false;}
+    if v.is_i64()||matches!(v.as_str(),Some("x"|"y")){return true;}
+    let Some(a)=v.as_array() else{return false;};
+    let Some(op)=a.first().and_then(Value::as_str) else{return false;};
+    let arity=match op{"if"=>4,"add"|"sub"|"mul"|"min"|"max"|"lt"|"le"=>3,_=>return false};
+    a.len()==arity && a[1..].iter().all(|v|valid(v,d+1))
+}
 fn eval(v:&Value,x:i64,y:i64,d:u8)->Option<i64>{
     if d>24{return None;}
     if let Some(n)=v.as_i64(){return Some(n);}
     if let Some(n)=v.as_str(){return match n{"x"=>Some(x),"y"=>Some(y),_=>None};}
     let a=v.as_array()?;let op=a.first()?.as_str()?;
-    let l=eval(a.get(1)?,x,y,d+1)?;let r=eval(a.get(2)?,x,y,d+1)?;
-    if op=="if" && a.len()==4 {let o=eval(&a[3],x,y,d+1)?;return Some(if l!=0{r}else{o});}
+    let l=eval(a.get(1)?,x,y,d+1)?;
+    if op=="if" && a.len()==4 {return eval(&a[if l!=0{2}else{3}],x,y,d+1);}
     if a.len()!=3{return None;}
+    let r=eval(&a[2],x,y,d+1)?;
     match op{"add"=>l.checked_add(r),"sub"=>l.checked_sub(r),"mul"=>l.checked_mul(r),"min"=>Some(l.min(r)),"max"=>Some(l.max(r)),"lt"=>Some(i64::from(l<r)),"le"=>Some(i64::from(l<=r)),_=>None}
 }
 fn size(v:&Value,d:u8)->Option<usize>{
@@ -118,6 +128,14 @@ mod tests {
         assert_eq!(imp.verify("[\"exec\",1,2]"),0);
         assert_eq!(imp.verify("[\"add\",9223372036854775807,1]"),0);
     }
+    #[test]
+    fn conditionals_validate_both_branches_but_evaluate_only_selected_branch(){
+        let v=json!(["if",1,7,["add",9223372036854775807i64,1]]);
+        assert!(valid(&v,0));
+        assert_eq!(eval(&v,0,0,0),Some(7));
+        assert!(!valid(&json!(["if",1,7,["exec",1,2]]),0));
+    }
+
     #[test]
     fn mcp_exact_values_and_order(){
         let seed=1234;let fixture=Fixture::new(Scenario::Mcp,seed);
