@@ -18,7 +18,6 @@ pub(super) fn routes() -> Router<Arc<App>> {
         .route("/model/select", post(select_model))
         .route("/model/benchmark", get(get_benchmark))
         .route("/model/benchmark/profile", post(start_profile))
-        .route("/model/benchmark/code-mode", post(start_code_mode_profile))
         .route("/model/benchmark/stop", post(stop_profile))
         .route("/model/description", post(describe_model))
         .route("/model/context", post(set_model_context))
@@ -171,14 +170,6 @@ async fn run_code_mode_benchmark(app: &Arc<App>, model: &str) -> Result<(), Stri
         .map_err(|error| format!("Could not save Code Mode benchmark: {error}"))?;
     app.task.send_modify(run::Snapshot::model_record_changed);
     cleanup
-}
-
-async fn start_code_mode_profile(State(app): State<Arc<App>>, headers: HeaderMap) -> StatusCode {
-    let model = match control_model(&app, &headers).await {
-        Ok(model) => model,
-        Err(status) => return status,
-    };
-    start_code_mode_comparison(app, model, Some(headers)).await
 }
 
 pub(super) async fn start_code_mode_comparison(
