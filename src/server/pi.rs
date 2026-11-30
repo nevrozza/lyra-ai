@@ -428,6 +428,8 @@ async fn run_inner(
             Some(compute.connect().await.map_err(|error| format!("Remote workspace unavailable: {error}"))?)
         }
     } else { None };
+    let native_checks = remote_session.as_ref().is_some_and(|session| session.native_checks);
+    let local_native = task.as_ref().is_some_and(|task| task.trace.app().commands.lock().expect("command state lock").native_sandbox());
     let command_owner = project.and_then(|project| project.session_id.map(|chat_id| commands::ChatOwner {
         project_id: project.project.id,
         chat_id,
@@ -436,7 +438,7 @@ async fn run_inner(
         let executable=std::env::current_exe().map_err(|e|e.to_string())?;
         Some(serde_json::to_vec(&json!({"autoEnableCodemode":false,"mcpServers":{"benchmark":{"command":executable,"args":["--benchmark-mcp-seed",seed.to_string()],"exposure":"direct","description":"Synthetic read-only records"}}})).map_err(|e|e.to_string())?)
     } else if let Some(task) = task.as_ref().filter(|task|
-        !task.text_only && !matches!(task.role, Some(Role::Review)) && task.trace.app().lan_host.is_none() && remote.is_none())
+        !task.text_only && !matches!(task.role, Some(Role::Review)) && task.trace.app().lan_host.is_none() && remote.is_none() && !local_native)
     {
         match task.trace.app().mcp_servers.enabled_snapshot().await {
             Ok(snapshot) => snapshot,
@@ -450,7 +452,7 @@ async fn run_inner(
     // Only saved, local, non-review Work runs use the experimental script tool.
     let code_mode = benchmark_code_mode.unwrap_or_else(|| task.as_ref().is_some_and(|task| task.code_mode && !task.text_only
         && !matches!(task.role, Some(Role::Review)) && task.project.is_some()
-        && task.trace.app().lan_host.is_none() && remote.is_none()));
+        && task.trace.app().lan_host.is_none() && remote.is_none() && !local_native));
     let project_run = (project.is_some() || mcp_enabled).then_some(())
         .map(|_| TemporaryDirectory::new("project", nonce()))
         .transpose()
@@ -522,7 +524,12 @@ async fn run_inner(
     {
         project_instructions = directory.0.join("AGENTS.md");
         if remote.is_some() {
-            let mut instructions = String::from("Compute-only worker. All file tools operate on the pinned remote workspace. Use relative paths; . is the root for ls. Never attempt desktop access, shell commands, MCP tools or Code Mode. No runtime checks can be run by this worker. Report verification limits honestly.\n");
+            let mut instructions = String::from("Compute-only worker. All file tools operate on the pinned remote workspace. Use relative paths; . is the root for ls. Never attempt desktop access, unrestricted shell commands, MCP tools or Code Mode. Report verification limits honestly.\n");
+            if native_checks {
+                instructions.push_str("\nUse run_sandboxed_check for focused native offline checks against the real workspace. The OS sandbox allows reading sources but writing only private temporary space; use guarded file tools for actual changes. HOME/TMPDIR are private; Linux exposes the workspace at /workspace. Toolchains or caches outside permitted roots may be unavailable. Report checks blocked by these restrictions.\n");
+            } else {
+                instructions.push_str("\nNo native checks authorized on this Node; report checks not run.\n");
+            }
             if let Some(session) = remote_session.as_mut() {
                 let value = session.request(json!({"tool":"instructions"})).await
                     .map_err(|error| format!("Could not load remote project instructions: {error}"))?;
@@ -615,6 +622,7 @@ async fn run_inner(
         }
         instructions.push_str(&super::skills::prompt_catalog(skills)
             .map_err(|error| format!("Could not prepare skill catalog: {error}"))?);
+        if local_native { instructions.push_str("\nLocal terminal uses a native read-only sandbox: sources cannot be modified by commands, only private scratch space is writable. Network, home and environment are restricted. MCP and Code Mode are disabled for this worker. Report blocked checks.\n"); }
         append_code_mode_skill(&mut instructions, code_mode);
         if benchmark_run.is_none_or(|b|b.scenario.is_some()){instructions.push_str(WORK_HANDOFF_RULE);}
         tokio::fs::write(path, instructions).await.map_err(|error| error.to_string())?;
@@ -636,6 +644,7 @@ async fn run_inner(
         task.as_ref(),
         mcp_enabled,
         code_mode,
+        native_checks,
         benchmark_code_mode.is_some(),
         benchmark_run,
     )
@@ -833,7 +842,7 @@ async fn run_inner(
                         let result = if event["title"] == "lyra:remote-file" && !text_only {
                             let request: Value = serde_json::from_str(raw).map_err(|error| error.to_string())?;
                             let tool = request["tool"].as_str().unwrap_or_default();
-                            if !super::node::permitted_tool(tool, reviewing) {
+                            if !super::node::permitted_tool(tool, reviewing, native_checks) {
                                 json!({"ok":false,"message":"COMPUTE_ONLY: remote capability denied"})
                             } else {
                                 let session = remote_session.as_mut().ok_or("Remote session unavailable")?;
@@ -843,7 +852,7 @@ async fn run_inner(
                                         result["ok"] = json!(true);
                                         result
                                     }
-                                    Err(error) if !session.usable() => return Err(format!("Remote connection lost; inspect actual files before retrying: {error}")),
+                                    Err(error) if !session.usable() => return Err(format!("Remote connection lost; inspect actual files and any running native checks before retrying: {error}")),
                                     Err(error) => json!({"ok":false,"message":error.to_string()}),
                                 }
                             }
@@ -1464,6 +1473,7 @@ fn spawn_pi(
     task: Option<&Task<'_>>,
     mcp_enabled: bool,
     code_mode: bool,
+    native_checks: bool,
     comparison: bool,
     benchmark_run: Option<BenchmarkRun<'_>>,
 ) -> io::Result<tokio::process::Child> {
@@ -1507,6 +1517,8 @@ fn spawn_pi(
         ]);
         command.env_remove("LYRA_PI_TEXT_ONLY");
         command.env_remove("LYRA_PI_REMOTE_WORKSPACE");
+        command.env_remove("LYRA_PI_NATIVE_CHECKS");
+        if native_checks { command.env("LYRA_PI_NATIVE_CHECKS", "1"); }
         let remote = task.is_some_and(|task| task.trace.app().compute.is_some());
         if remote { command.env("LYRA_PI_REMOTE_WORKSPACE", "1"); }
         command.env_remove("LYRA_PI_REVIEW");
@@ -1551,6 +1563,7 @@ fn spawn_pi(
                 "read,grep,find,ls,write,edit"
             };
             let mut tools = tools.to_owned();
+            if remote && native_checks { tools.push_str(",run_sandboxed_check"); }
             if code_mode { tools.push_str(",codemode"); }
             if mcp_enabled {
                 tools.push_str(",mcp__*,list_mcp_resources,list_mcp_resource_templates,read_mcp_resource");
