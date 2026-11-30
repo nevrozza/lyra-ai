@@ -81,7 +81,7 @@ pub(super) fn routes() -> Router<Arc<App>> {
 
 async fn list(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<Catalog>, HttpError> {
     local_dashboard(&app, &headers)?;
-    catalog_task(app, |_| Ok(())).await
+    catalog_task(app, false, |_| Ok(())).await
 }
 
 #[derive(Deserialize)]
@@ -95,7 +95,7 @@ async fn connect(
     Json(selection): Json<Selection>,
 ) -> Result<Json<Catalog>, HttpError> {
     local_dashboard(&app, &headers)?;
-    catalog_task(app, move |catalog| catalog.connect(&selection.model)).await
+    catalog_task(app, true, move |catalog| catalog.connect(&selection.model)).await
 }
 
 async fn disconnect(
@@ -104,7 +104,7 @@ async fn disconnect(
     Json(selection): Json<Selection>,
 ) -> Result<Json<Catalog>, HttpError> {
     local_dashboard(&app, &headers)?;
-    catalog_task(app, move |catalog| catalog.disconnect(&selection.model)).await
+    catalog_task(app, true, move |catalog| catalog.disconnect(&selection.model)).await
 }
 
 fn local_dashboard(app: &App, headers: &HeaderMap) -> Result<(), HttpError> {
@@ -122,18 +122,37 @@ fn local_dashboard(app: &App, headers: &HeaderMap) -> Result<(), HttpError> {
 
 async fn catalog_task(
     app: Arc<App>,
+    mutation: bool,
     action: impl FnOnce(&ModelFiles) -> Result<(), HttpError> + Send + 'static,
 ) -> Result<Json<Catalog>, HttpError> {
-    tokio::task::spawn_blocking(move || {
-        let models = &app.strata_models;
+    let store = app.clone();
+    let (before, catalog) = tokio::task::spawn_blocking(move || {
+        let models = &store.strata_models;
         let _access = models.state.lock().map_err(storage_error)?;
         let settings = engine::Settings::load(&models.data).map_err(storage_error)?;
         let files = ModelFiles::discover(settings.models_directory()).map_err(storage_error)?;
+        let before = if mutation { Some(files.catalog().map_err(storage_error)?) } else { None };
         action(&files)?;
-        files.catalog().map(Json).map_err(storage_error)
+        let catalog = files.catalog().map_err(storage_error)?;
+        Ok::<_, HttpError>((before, catalog))
     })
     .await
-    .map_err(storage_error)?
+    .map_err(storage_error)??;
+    if let Some(before) = before {
+        // Do not acquire catalog_cache while holding the engine state lock:
+        // metrics refreshes acquire those locks in the opposite order.
+        let names = |catalog: &Catalog| catalog.models.iter()
+            .map(|model| format!("rustingstrata::{}", model.name))
+            .filter(|name| crate::server::providers::ModelRef::parse(name).is_ok())
+            .collect::<Vec<_>>();
+        let old = names(&before);
+        let new = names(&catalog);
+        let labels = catalog.models.iter().filter_map(|model| {
+            Some((format!("rustingstrata::{}", model.name), model.ollama_model.clone()?))
+        }).collect();
+        app.catalog_cache.lock().await.apply_strata_file_change(&old, &new, labels);
+    }
+    Ok(Json(catalog))
 }
 
 fn storage_error(error: impl std::fmt::Display) -> HttpError {

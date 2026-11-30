@@ -65,7 +65,7 @@ export function createModelList({ selectModel, statusFor }) {
     }
     modelList.hidden = installed.length === 0;
     const message = get('model-list-message');
-    message.hidden = live != null ? installed.length > 0 : live === undefined && installed.length > 0;
+    message.hidden = live !== null && installed.length > 0;
     message.dataset.state = live === undefined ? 'loading' : live === null ? 'error' : 'empty';
     get('model-list-message-title').textContent = live === undefined ? 'Загружаем модели' : live === null ? 'Ollama недоступна' : 'Нет локальных моделей';
     get('model-list-message-text').textContent = live === undefined ? 'Ожидаем данные Ollama.' :

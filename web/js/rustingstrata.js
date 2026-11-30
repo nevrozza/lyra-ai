@@ -32,6 +32,7 @@ export function initRustingStrataModels(updateInferenceModels = () => {}, select
   let catalog;
   let visibleModels = [];
   let selectedModel;
+  let renderedLabels;
   let busy = false;
   let refreshPending = false;
   const engine = initEngine(() => request(), updateInferenceModels);
@@ -43,6 +44,7 @@ export function initRustingStrataModels(updateInferenceModels = () => {}, select
     description.className = 'strata-model-description';
     const name = element('button', model.ollama_model ?? importedModelLabel('rustingstrata::' + model.name, labels()) ?? model.name);
     name.type = 'button';
+    name.disabled = busy;
     name.addEventListener('click', () => selectBenchmarkModel(model.name));
     name.className = 'list-model-name';
     if (model.file) name.title = model.file;
@@ -155,7 +157,9 @@ export function initRustingStrataModels(updateInferenceModels = () => {}, select
   showCatalog();
   return {
     setSelection(models, selected) {
-      if (selectedModel === selected && JSON.stringify(visibleModels) === JSON.stringify(models)) return;
+      const labelKey = JSON.stringify(models.map(id => labels()?.[id]));
+      if (selectedModel === selected && JSON.stringify(visibleModels) === JSON.stringify(models) && renderedLabels === labelKey) return;
+      renderedLabels = labelKey;
       visibleModels = models;
       selectedModel = selected;
       renderRows();

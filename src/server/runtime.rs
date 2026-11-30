@@ -117,6 +117,19 @@ impl CatalogCache {
         }
     }
 
+    // A successful explicit import/removal supplies fresh information about those
+    // files even while the engine is stopped. Preserve unrelated engine entries.
+    pub(super) fn apply_strata_file_change(&mut self, before: &[String], after: &[String], labels: BTreeMap<String, String>) {
+        let mut names = self.data.rustingstrata.clone().unwrap_or_else(|| before.to_vec());
+        names.retain(|name| !before.contains(name) || after.contains(name));
+        for name in after.iter().filter(|name| !before.contains(name)) {
+            if !names.contains(name) { names.push(name.clone()); }
+        }
+        names.sort();
+        names.dedup();
+        self.refresh(None, Some(&names), Some(labels));
+    }
+
     fn persist(&self) -> io::Result<()> {
         let dir = self.path.parent().ok_or_else(|| io::Error::other("Missing catalog cache directory"))?;
         fs::create_dir_all(dir)?;
@@ -234,5 +247,20 @@ mod catalog_tests {
         let cache = CatalogCache::load(path);
         assert_eq!(cache.names(providers::Provider::Ollama).unwrap().len(), 0);
         assert_eq!(cache.names(providers::Provider::RustingStrata), Some(strata.as_slice()));
+    }
+
+    #[test]
+    fn explicit_file_changes_preserve_unrelated_engine_models() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model-catalog.json");
+        let mut cache = CatalogCache::load(path.clone());
+        let old = vec!["rustingstrata::local".to_string()];
+        let new = vec!["rustingstrata::imported".to_string()];
+        let engine = vec![old[0].clone(), "rustingstrata::external".into()];
+        cache.refresh(None, Some(&engine), None);
+        cache.apply_strata_file_change(&old, &new, BTreeMap::new());
+        let cache = CatalogCache::load(path);
+        assert_eq!(cache.names(providers::Provider::RustingStrata).unwrap(),
+            ["rustingstrata::external".to_string(), new[0].clone()].as_slice());
     }
 }
