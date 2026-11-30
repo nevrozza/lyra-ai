@@ -371,8 +371,8 @@ temporary filesystem inside the container. No live project, host home,
 Docker socket, host credentials or device mounts are supplied. No network,
 rootless container user, all Linux capabilities dropped, no-new-privileges,
 read-only image filesystem, 2 CPUs, 4 GiB memory, 128 processes, 2 GiB tmpfs,
-120-second execution timeout and bounded logs. Docker's default isolation
-must remain enabled. This requires trusting the local Docker daemon and
+120-second execution timeout and bounded logs. Docker's seccomp isolation and advertised CPU, memory, swap and PID limit
+support are required; engines lacking these capabilities are rejected. This requires trusting the local Docker daemon and
 installed image; containers are not a guarantee against engine/kernel
 vulnerabilities. Prefer a rootless engine on Linux when practical.
 
