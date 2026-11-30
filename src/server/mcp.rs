@@ -708,14 +708,15 @@ async fn call(
                 }
                 super::rustingstrata::start_benchmark_batch(app, models.clone(), false).await
                     .map_err(|(_, error)| error)?;
-                return Ok(json!({"models":models,"status":"accepted","result":"inspect benchmark_batch for progress"}).to_string());
-            }
-            match super::models::start_benchmark_batch(app, models.clone(), None).await {
-                StatusCode::ACCEPTED => Ok(json!({"models":models,"status":"accepted","result":"inspect benchmark_batch for progress"}).to_string()),
-                StatusCode::BAD_REQUEST => Err("Select at least one distinct valid model".into()),
-                StatusCode::NOT_FOUND => Err("A selected model is not installed".into()),
-                StatusCode::CONFLICT => Err("Benchmark requires idle Lyra, no pinned models and no unrelated raw runners".into()),
-                _ => Err("Could not start benchmark batch".into()),
+                Ok(json!({"models":models,"status":"accepted","result":"inspect benchmark_batch for progress"}).to_string())
+            } else {
+                match super::models::start_benchmark_batch(app, models.clone(), None).await {
+                    StatusCode::ACCEPTED => Ok(json!({"models":models,"status":"accepted","result":"inspect benchmark_batch for progress"}).to_string()),
+                    StatusCode::BAD_REQUEST => Err("Select at least one distinct valid model".into()),
+                    StatusCode::NOT_FOUND => Err("A selected model is not installed".into()),
+                    StatusCode::CONFLICT => Err("Benchmark requires idle Lyra, no pinned models and no unrelated raw runners".into()),
+                    _ => Err("Could not start benchmark batch".into()),
+                }
             }
         }
         "stop_benchmark_batch" => {
