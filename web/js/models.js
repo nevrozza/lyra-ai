@@ -190,7 +190,7 @@ export function createModels(session, { refreshControls, requestMetrics }) {
     get('benchmark-export').disabled=!session.online;
     const batch = session.run?.benchmark_batch;
     const selected = batchPicker.render(blocked);
-    profileRun.disabled = benchmarkBlocked || !selected.length || (strata() ? Boolean(resident?.pinned) : Boolean(session.metrics?.models?.some(entry =>
+    profileRun.disabled = benchmarkBlocked || !selected.length || (strata() ? Boolean(resident?.pinned || session.metrics?.models?.length) : Boolean(session.metrics?.models?.some(entry =>
       (!entry.context_profile && !selected.some(name => sameModelName(entry.name, name))) ||
       Date.parse(entry.expires_at) - Date.now() > farFuture)));
     quickRun.disabled = profileRun.disabled;

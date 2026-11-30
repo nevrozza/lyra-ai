@@ -486,6 +486,11 @@ fn completion(
     Ok(response)
 }
 
+fn profile_fill_verified(window: u32, input: u64, output: u64) -> bool {
+    input.saturating_mul(100) >= u64::from(window) * 95
+        && input.saturating_add(output) <= u64::from(window) && output >= 64
+}
+
 fn profile_prompt(provider: &PiProvider, window: u32, task: &str) -> Result<String, String> {
     let root = provider.base_url.strip_suffix("/v1").ok_or("Invalid provider URL")?;
     let count = |content: &str| -> Result<usize, String> {
@@ -494,7 +499,9 @@ fn profile_prompt(provider: &PiProvider, window: u32, task: &str) -> Result<Stri
             .map_err(|error| error.to_string())?.into_json().map_err(|error| error.to_string())?;
         Ok(result["tokens"].as_array().ok_or("Tokenizer did not return token IDs")?.len())
     };
-    let target = (window as usize).saturating_sub(256);
+    // Leave space for template overhead and 128 output tokens, while
+    // still reaching 95% even at the initial 4096-token window.
+    let target = (window as usize).saturating_sub(176);
     let make = |rows: usize| {
         let mut prompt = String::from("The following synthetic records are context for a memory benchmark. Ignore their values.\n");
         use std::fmt::Write;
@@ -506,7 +513,7 @@ fn profile_prompt(provider: &PiProvider, window: u32, task: &str) -> Result<Stri
     for _ in 0..6 {
         let prompt = make(rows);
         let actual = count(&prompt)?;
-        if actual <= target && actual >= target.saturating_sub(32) { return Ok(prompt); }
+        if actual <= target && actual >= target.saturating_sub(16) { return Ok(prompt); }
         if actual == 0 { return Err("Tokenizer returned no tokens".into()); }
         let scaled = rows.saturating_mul(target.saturating_sub(12)) / actual;
         rows = if scaled == rows { if actual > target { rows.saturating_sub(1) } else { rows.saturating_add(1) } } else { scaled };
@@ -533,9 +540,10 @@ fn measure_performance(provider: &PiProvider, model: &str, context_tokens: u32, 
     }
     let input_tokens = count("prompt_tokens").ok_or("RustingStrata did not report input tokens")?;
     let output_tokens = count("completion_tokens").ok_or("RustingStrata did not generate tokens")?;
-    let filled_window = input_tokens >= u64::from(context_tokens) * 95 / 100
-        && input_tokens.saturating_add(output_tokens) <= u64::from(context_tokens)
-        && output_tokens >= 64;
+    let stats = provider.strata_stats()?;
+    let filled_window = profile_fill_verified(context_tokens, input_tokens, output_tokens)
+        && stats.resident() == Some(model) && stats.slots <= 1
+        && matches!(stats.backend.as_str(), "cuda" | "vulkan");
     let (memory, verified_gpu_bytes, resident_gpu_bytes, available_gpu_bytes) =
         sampler.finish_provider(weights.filter(|_| filled_window));
     let sample = ProviderPerformance {
@@ -726,4 +734,17 @@ async fn full_suite(app: &Arc<App>, provider: &PiProvider, model: &str, context_
     report.recommendation = report.recommend();
     report.scenario_recommendations = report.recommend_scenarios();
     report
+}
+
+#[cfg(test)]
+mod auto_profile_tests {
+    use super::*;
+    #[test]
+    fn short_prompts_cannot_establish_lazy_cache_demand() {
+        assert!(profile_fill_verified(4096, 3920, 128));
+        assert!(profile_fill_verified(32768, 32580, 128));
+        assert!(!profile_fill_verified(32768, 256, 128));
+        assert!(!profile_fill_verified(4096, 4000, 128));
+        assert!(!profile_fill_verified(4096, 3920, 16));
+    }
 }

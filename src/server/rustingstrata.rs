@@ -199,6 +199,9 @@ impl Models {
         let Ok(provider) = Provider::RustingStrata.pi(Some(app)) else { return AutoChoice::unavailable("RustingStrata is offline"); };
         let Ok(stats) = provider.strata_stats() else { return AutoChoice::unavailable("RustingStrata residency unavailable"); };
         if stats.loading || stats.busy != 0 { return AutoChoice::unavailable("RustingStrata is busy"); }
+        if stats.resident().is_some() && !matches!(stats.backend.as_str(), "cuda" | "vulkan") {
+            return AutoChoice::unavailable("GPU backend not confirmed; use a manual window");
+        }
         if self.pinned() {
             return if stats.resident().is_some_and(|id| model == format!("rustingstrata::{id}")) {
                 AutoChoice::chosen(stats.ctx, "pinned", "reuse pinned context")

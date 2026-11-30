@@ -89,9 +89,9 @@ function renderProviderBenchmark(record, message, provider) {
   const summary = get('benchmark-summary');
   summary.textContent = message ?? (point || points.length ? '' : 'Полный бенчмарк ещё не выполнен.');
   summary.hidden = !summary.textContent;
-  get('benchmark-results').hidden = !point;
+  get('benchmark-results').hidden = !point && !points.length;
   get('benchmark-launch-label').textContent = 'Время подготовки модели';
-  get('benchmark-launch-time').textContent = point?.reused_model ? 'Прогрета' : elapsed(point?.preparation_ms);
+  get('benchmark-launch-time').textContent = point?.reused_model ? 'Прогрета' : elapsed(point?.preparation_ms ?? points[points.length - 1]?.sample.preparation_ms);
   get('benchmark-count').textContent = point ? 'Всего замеров: 1' : '';
   get('benchmark-profile').hidden = !point && !points.length;
   get('benchmark-profile-diagnostics').hidden = !profile?.stopped_reason;
