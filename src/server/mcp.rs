@@ -35,6 +35,40 @@ pub(super) fn routes() -> Router<Arc<App>> {
     Router::new().route("/mcp", post(handle))
 }
 
+fn compute_tool(name: &str) -> bool {
+    matches!(name, "inspect" | "get_orchestrator_skill" | "list_projects"
+        | "create_project_session" | "set_project_session_settings"
+        | "get_project_session_mode" | "set_project_session_mode"
+        | "read_project_session" | "get_group_context" | "set_group_context"
+        | "run_pi" | "enqueue_project_tasks" | "enqueue_and_wait"
+        | "await_project_tasks" | "get_project_tasks" | "cancel_project_task"
+        | "retry_project_task" | "record_delegation_feedback")
+}
+
+fn validate_compute_call(compute: &super::node::Compute, name: &str, args: &Value) -> Result<(), String> {
+    if !compute_tool(name) {
+        return Err("COMPUTE_ONLY: tool unavailable on the compute server".into());
+    }
+    if matches!(name, "inspect" | "get_orchestrator_skill" | "list_projects") { return Ok(()); }
+    let input = if name == "enqueue_and_wait" { &args["batch"] } else { args };
+    if input["project_id"].as_u64() != Some(compute.project_id) {
+        return Err("COMPUTE_ONLY: use the pinned remote project".into());
+    }
+    if !input["workspace"].is_null() {
+        return Err("COMPUTE_ONLY: omit workspace; the remote root is pinned by the server owner".into());
+    }
+    if matches!(name, "enqueue_project_tasks" | "enqueue_and_wait") {
+        if let Some(tasks) = input["tasks"].as_array() {
+            if tasks.iter().any(|task| !task["workspace"].is_null()
+                || task["external"].as_bool() == Some(true)
+                || task["parallel"].as_bool() == Some(true)) {
+                return Err("COMPUTE_ONLY: use serial Node tasks; external steps and workspace overrides are disabled".into());
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn handle(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
@@ -69,11 +103,21 @@ async fn handle(
                 "protocolVersion": if VERSIONS.contains(&version) { version } else { VERSIONS[0] },
                 "serverInfo": {"name": "lyra", "version": env!("CARGO_PKG_VERSION")},
                 "capabilities": {"tools": {}, "resources": {}},
-                "instructions": orchestrator_skill::INSTRUCTIONS
+                "instructions": if let Some(compute) = &app.compute {
+                    format!("COMPUTE_ONLY: project {} is pinned to a remote Node at {}. Omit workspace; use relative paths. No desktop shell, local filesystem, MCP, Code Mode, external or parallel steps. Terminal is unavailable on both devices in this release; do not claim commands/checks were run. Use file-only independent reviews. {}", compute.project_id, compute.root, orchestrator_skill::INSTRUCTIONS)
+                } else { orchestrator_skill::INSTRUCTIONS.to_owned() }
             })
         }
         "ping" => json!({}),
-        "tools/list" => json!({"tools": tools()}),
+        "tools/list" => {
+            let mut available = tools();
+            if app.compute.is_some() {
+                if let Some(items) = available.as_array_mut() {
+                    items.retain(|tool| tool["name"].as_str().is_some_and(compute_tool));
+                }
+            }
+            json!({"tools": available})
+        },
         "resources/list" => orchestrator_skill::list(),
         "resources/templates/list" => json!({"resourceTemplates": []}),
         "resources/read" => {
@@ -143,6 +187,11 @@ async fn handle(
                 Some(Value::String(value)) if is_session_id(&value) => Some(value),
                 _ => return rpc_error(id, -32602, "Invalid session_id"),
             };
+            if let Some(compute) = &app.compute
+                && let Err(error) = validate_compute_call(compute, name, &args)
+            {
+                return rpc_error(id, -32602, &error);
+            }
             let model = args["model"]
                 .as_str()
                 .filter(|model| ModelRef::parse(model).is_ok());
@@ -769,7 +818,25 @@ async fn call(
         }
         "list_projects" => {
             let _: NoArguments = arguments(args)?;
-            project_result(projects::work(app, |app| app.projects.catalog_summary()).await)
+            project_result(projects::work(app, |app| {
+                let catalog = app.projects.catalog_summary()?;
+                let mut value = serde_json::to_value(catalog)
+                    .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+                if let Some(compute) = &app.compute {
+                    if let Some(projects) = value["projects"].as_array_mut() {
+                        projects.retain(|project| project["id"].as_u64() == Some(compute.project_id));
+                        for project in projects {
+                            project["remote_workspace"] = json!({"device": compute.alias, "root": compute.root, "terminal": false});
+                            if let Some(sessions) = project["sessions"].as_array_mut() {
+                                for session in sessions {
+                                    if let Some(object) = session.as_object_mut() { object.remove("folder"); }
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(value)
+            }).await)
         }
         "save_project" => {
             let input = arguments(args)?;
@@ -929,6 +996,11 @@ async fn run_pi(
         return Err(format!("Model is outside active routing profile: {}", request.model));
     }
     let (project_id, owner_id) = require_saved_chat(request.project_id, request.project_session_id)?;
+    if let Some(compute) = &app.compute {
+        if project_id != compute.project_id || request.workspace.is_some() {
+            return Err("COMPUTE_ONLY: remote project and workspace are pinned".into());
+        }
+    }
     let session_id = Some(owner_id);
     let requested_workspace = request.workspace;
     let chat_session_id = request.chat_session_id.unwrap_or(owner_id);
@@ -937,6 +1009,9 @@ async fn run_pi(
     })
     .await
     .map_err(|(_, error)| error)?;
+    if app.compute.is_some() && !task_project.project.folders.is_empty() {
+        return Err("COMPUTE_ONLY: refusing a project with local folders".into());
+    }
     if reserved.is_none() && task_project.project.has_pending_task(owner_id) {
         return Err("Дождитесь завершения задачи в очереди или отмените её.".into());
     }
@@ -1018,12 +1093,12 @@ async fn run_pi(
     let context_description = format!("{context_window} tokens; {}: {}", selection.source, selection.reason);
     trace.event(Kind::Pi, "Context window", &context_description, None);
     let skill_store = app.clone();
-    let selected = if text_only { Some(Vec::new()) } else { request.skills };
+    let selected = if text_only || app.compute.is_some() { Some(Vec::new()) } else { request.skills };
     let role = request.role;
     let (skills, role_skill_enabled) = match tokio::task::spawn_blocking(move || {
         let skills = skill_store.skills.paths(selected.as_deref())?;
         let role_skill_enabled = match role {
-            Some(role) if !text_only => skill_store.skills.enabled(role.skill_name())?,
+            Some(role) if !text_only && skill_store.compute.is_none() => skill_store.skills.enabled(role.skill_name())?,
             _ => false,
         };
         Ok::<_, String>((skills, role_skill_enabled))
