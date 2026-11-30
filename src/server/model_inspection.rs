@@ -180,25 +180,25 @@ fn exact_model(app: &App, metrics: &telemetry::Metrics, requested: &str, window:
         let worker = engine.pi(Some(app))?;
         let manual = engine.managed_context(app, &model, window)?;
         // A manual selection is not evidence that Auto can admit it.
-        let solo = if let Some(tokens) = manual { AutoChoice::manual(Some(tokens)) }
-            else { app.strata_models.auto_context(app, &model, &metrics.gpus) };
+        let solo = app.strata_models.auto_context(app, &model, &metrics.gpus);
+        let selection = manual.map(|tokens| AutoChoice::manual(Some(tokens))).unwrap_or(solo);
         let parallel = AutoChoice::unavailable("RustingStrata executes one Lyra worker at a time");
         let current = app.strata_models.profile_identity(&worker, &model, &metrics.gpus).ok().map(|(id, _)| id);
         let residency = app.strata_models.residency(&worker).ok().and_then(|v| serde_json::to_value(v).ok());
         let fixed = record.fixed_comparison.as_ref().and_then(|r| fixed_rs_identity(r, current.as_deref()));
         let memory = record.provider_profile.as_ref().filter(|p| Some(p.identity.as_str()) == current.as_deref())
             .and_then(|p| {
-                let point = p.points.iter().find(|p| Some(p.sample.context_tokens) == solo.tokens)?;
+                let point = p.points.iter().find(|p| Some(p.sample.context_tokens) == selection.tokens)?;
                 let (vram, ram) = point.resource_bytes(app.resources.limits().hybrid)?;
-                Some(json!({"source":"measured","context_tokens":solo.tokens,
+                Some(json!({"source":"measured","context_tokens":selection.tokens,
                     "total_bytes_excluding_unknown_kv":vram,"required_ram_bytes":ram,"kv_included":true,
                     "speed_approved":point.comparable_generation_rate().is_some() && p.slowdown(point).is_none()}))
             }).unwrap_or(Value::Null);
         let capability = engine.thinking_capability(app, &worker, &model);
-        (solo, solo, parallel, memory, None,
+        (selection, solo, parallel, memory, None,
             json!({"capability":capability,"effective":capability.effective(record.think.clone())}),
             tool_status(&record, None),
-            routing_cost(&record, fixed, rs_resident_windows(&model, residency.as_ref()), solo.tokens.map(u64::from), workload),
+            routing_cost(&record, fixed, rs_resident_windows(&model, residency.as_ref()), selection.tokens.map(u64::from), workload),
             strata_score_identity(&record, current.as_deref()))
     };
     Ok(json!({
