@@ -902,7 +902,7 @@ async fn installed_model(requested: &str) -> Result<String, String> {
 
 async fn manage_model(app: Arc<App>, request: ManageModel) -> Result<String, String> {
     if ModelRef::parse(&request.model)?.provider == Provider::RustingStrata && matches!(request.action, ollama::ModelAction::Unload) {
-        return Err("Individual model unload is not supported by RustingStrata".into());
+        return Err("RustingStrata unload restarts the entire engine; use the explicit dashboard button".into());
     }
     let model = installed_inference_model(&app, &request.model).await?;
     let admission = app.context_admission.lock().await;

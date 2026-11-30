@@ -94,19 +94,44 @@ impl Models {
             context_tokens: model.as_ref().map(|_| stats.ctx),
             model, pinned, loading: stats.loading, busy: stats.busy,
             slots: stats.slots, device_vram: stats.vram,
-            supports_unload: false,
+            supports_unload: true,
         })
     }
 
     pub(super) fn change_model(&self, app: &App, model: &str, action: ModelAction) -> Result<bool, String> {
-        if matches!(action, ModelAction::Unload) {
-            return Err("RustingStrata does not support unloading an individual model without stopping the engine".into());
-        }
         let target = ModelRef::parse(model)?;
         if target.provider != Provider::RustingStrata { return Err("Wrong provider".into()); }
         let provider = Provider::RustingStrata.pi(Some(app))?;
         let stats = provider.strata_stats()?;
         provider.ensure_strata_idle(&stats)?;
+        if matches!(action, ModelAction::Unload) {
+            if stats.resident() != Some(target.id) {
+                return Err("The selected RustingStrata model is no longer resident".into());
+            }
+            let settings = engine::Settings::load(&self.data).map_err(|error| error.to_string())?;
+            {
+                let mut state = self.state.lock().map_err(|error| error.to_string())?;
+                // Recheck the live engine and selected runner before terminating.
+                // Lyra reservations prevent concurrent Lyra work; direct external clients
+                // are not coordinated with this reservation.
+                let endpoint = state.endpoint().ok_or("RustingStrata is not running")?;
+                if provider.base_url != format!("{endpoint}/v1") {
+                    return Err("RustingStrata endpoint changed before unload".into());
+                }
+                let current = provider.strata_stats()?;
+                if current.resident() != Some(target.id) {
+                    return Err("The selected RustingStrata model is no longer resident".into());
+                }
+                provider.ensure_strata_idle(&current)?;
+                state.restart_empty(&settings, &self.data, || app.task.borrow().closed())?;
+            }
+            let replacement = Provider::RustingStrata.pi(Some(app))?;
+            let actual = replacement.strata_stats()?;
+            if actual.loading || actual.busy != 0 || actual.resident().is_some() {
+                return Err("RustingStrata restarted but did not confirm an empty runner".into());
+            }
+            return Ok(true);
+        }
         if action.uses_context() {
             let tokens = Provider::RustingStrata.managed_context(app, model, None)?.ok_or("Missing context")?;
             self.prepare(&provider, model, tokens)?;
@@ -163,9 +188,6 @@ async fn model_action(State(app): State<Arc<App>>, headers: HeaderMap, Json(requ
     if ModelRef::parse(&request.model).map_err(|error| (StatusCode::BAD_REQUEST, error))?.provider != Provider::RustingStrata {
         return Err((StatusCode::BAD_REQUEST, "Выбери модель RustingStrata.".into()));
     }
-    if matches!(request.action, ModelAction::Unload) {
-        return Err((StatusCode::NOT_IMPLEMENTED, "RustingStrata не поддерживает отдельную выгрузку модели.".into()));
-    }
     let _admission = app.context_admission.lock().await;
     if app.task.borrow().busy() { return Err((StatusCode::CONFLICT, "Lyra занята.".into())); }
     let store = app.clone();
@@ -176,7 +198,13 @@ async fn model_action(State(app): State<Arc<App>>, headers: HeaderMap, Json(requ
     if !app.task.send_if_modified(|state| state.begin_model_action(request.model.clone(), request.action)) {
         return Err((StatusCode::CONFLICT, "Lyra занята.".into()));
     }
-    super::models::execute_model_action(app.clone(), request.model, request.action, None);
+    let operation = super::models::execute_model_action(app.clone(), request.model, request.action, None);
+    drop(_admission);
+    if matches!(request.action, ModelAction::Unload) {
+        // Report restart failures directly to the dashboard, not just in the snapshot.
+        operation.await.map_err(storage_error)?.map_err(|error| (StatusCode::CONFLICT, error))?;
+        return Ok(StatusCode::NO_CONTENT);
+    }
     Ok(StatusCode::ACCEPTED)
 }
 

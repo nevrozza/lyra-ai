@@ -183,7 +183,27 @@ impl State {
         self.pinned = None;
     }
 
-
+    // Invoked only by an explicitly reserved dashboard unload action.
+    pub(super) fn restart_empty(&mut self, settings: &Settings, data: &Path, closed: impl Fn() -> bool) -> Result<(), String> {
+        let run = self.running.as_mut().ok_or("RustingStrata is not running")?;
+        run.child.terminate_and_wait().map_err(|error| error.to_string())?;
+        self.stop();
+        if closed() { return Err("Lyra is shutting down".into()); }
+        if let Err((_, error)) = self.start(settings, data) {
+            self.error = Some(error.clone());
+            return Err(error);
+        }
+        while self.running.is_some() {
+            if closed() {
+                self.stop();
+                return Err("Lyra is shutting down".into());
+            }
+            self.update().map_err(|error| error.to_string())?;
+            if self.endpoint().is_some() { return Ok(()); }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        Err(self.error.clone().unwrap_or_else(|| "RustingStrata failed to restart".into()))
+    }
 }
 
 fn check_executable(path: &Path) -> Result<(), HttpError> {
