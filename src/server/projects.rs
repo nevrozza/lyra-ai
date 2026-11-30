@@ -443,9 +443,13 @@ impl Store {
         }
     }
 
-    pub(super) fn list(&self) -> Result<Catalog> {
+    fn snapshot(&self) -> Result<Arc<Catalog>> {
         let path = self.directory.join("projects.json");
-        self.cache.read(&path, || self.read_disk()).map(|value| (*value).clone()).map_err(storage)
+        self.cache.read(&path, || self.read_disk()).map_err(storage)
+    }
+
+    pub(super) fn list(&self) -> Result<Catalog> {
+        self.snapshot().map(|value| (*value).clone())
     }
 
     fn read_disk(&self) -> io::Result<Catalog> {
