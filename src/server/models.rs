@@ -138,7 +138,13 @@ async fn export_benchmarks(State(app): State<Arc<App>>) -> Result<Json<serde_jso
 }
 
 async fn start_scenarios(State(app):State<Arc<App>>,headers:HeaderMap,Json(request):Json<ScenarioRequest>)->StatusCode{
-    let model=match control_model(&app,&headers).await {Ok(m)=>m,Err(status)=>return status};
+    let model = if let Some(value) = headers.get("x-lyra-target-model") {
+        let Ok(value) = value.to_str() else { return StatusCode::BAD_REQUEST; };
+        if super::providers::ModelRef::parse(value).is_err() { return StatusCode::BAD_REQUEST; }
+        value.to_owned()
+    } else {
+        match control_model(&app, &headers).await { Ok(model) => model, Err(status) => return status }
+    };
     start_code_mode_comparison(app,model,Some(headers),Some(request.scenarios)).await
 }
 #[derive(serde::Deserialize)]
