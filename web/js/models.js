@@ -190,7 +190,7 @@ export function createModels(session, { refreshControls, requestMetrics }) {
     get('benchmark-export').disabled=!session.online;
     const batch = session.run?.benchmark_batch;
     const selected = batchPicker.render(blocked);
-    profileRun.disabled = benchmarkBlocked || !selected.length || (strata() ? Boolean(resident?.pinned) : Boolean(session.metrics?.models?.some(entry =>
+    profileRun.disabled = benchmarkBlocked || !selected.length || (strata() ? Boolean(resident?.pinned || session.metrics?.models?.length) : Boolean(session.metrics?.models?.some(entry =>
       (!entry.context_profile && !selected.some(name => sameModelName(entry.name, name))) ||
       Date.parse(entry.expires_at) - Date.now() > farFuture)));
     quickRun.disabled = profileRun.disabled;
@@ -503,9 +503,9 @@ export function createModels(session, { refreshControls, requestMetrics }) {
     profileRun.textContent = activeBatch ? (session.run.benchmark_stop_requested ? 'Остановка очереди…' : 'Бенчмарк ' + (session.run.benchmark_batch.current + 1) + '/' + session.run.benchmark_batch.entries.length) : benchmarking ?
       (session.run?.benchmark_stop_requested ? 'Остановка бенчмарка…' : checkingPi ?
         'Проверка Pi…' : checkingCodeMode ? benchmarkStages[session.run.benchmark_stage] + (session.run.benchmark_trial ? ' · ' + session.run.benchmark_trial[0] + '/' + session.run.benchmark_trial[1] : '…') : 'Бенчмарк выполняется…') : 'Полный бенчмарк';
-    profileRun.title = strata() ? 'Последовательные замеры на выбранном контексте.' : 'Последовательные холодные замеры. Незакреплённые выбранные модели и профили Lyra будут выгружены.';
-    quickRun.title = strata() ? 'Скорость и проверка Pi' : 'Профиль контекста и проверка Pi';
-    get('benchmark-selection-note').textContent = strata() ? 'Замеры идут по списку, по одной модели. Перед запуском сними закрепление. Холодная изоляция не гарантируется.' : 'Замеры идут по списку, по одной модели. Lyra выгрузит выбранные незакреплённые модели и свои профили. Закреплённые модели и посторонние раннеры нужно выгрузить заранее.';
+    profileRun.title = strata() ? 'Последовательные холодные замеры контекста с перезапуском RustingStrata.' : 'Последовательные холодные замеры. Незакреплённые выбранные модели и профили Lyra будут выгружены.';
+    quickRun.title = strata() ? 'Профиль контекста и проверка Pi' : 'Профиль контекста и проверка Pi';
+    get('benchmark-selection-note').textContent = strata() ? 'Замеры идут по списку, по одной модели. Перед запуском сними закрепление и выгрузи модели Ollama. Для замеров окон контекста RustingStrata перезапускается между холодными замерами.' : 'Замеры идут по списку, по одной модели. Lyra выгрузит выбранные незакреплённые модели и свои профили. Закреплённые модели и посторонние раннеры нужно выгрузить заранее.';
     get('ollama').textContent = models === null ? 'Ollama недоступна' : 'Ollama';
     pinModel.checked = action === 'pin' || (action !== 'unpin' && pinned);
     const modelError = modelRequestError || (model === session.run?.operation_model ? session.run?.model_error : '');

@@ -24,8 +24,8 @@ test('requests are scoped to the selected provider and stale benchmark reads are
   assert.match(models, /\/model\/rustingstrata\/benchmark\/batch/);
   assert.match(models, /isStrataModel\(model\)\s*\? await strataPost\(batch \? 'benchmark\/batch\/stop'/);
 });
-test('unsupported RustingStrata options do not masquerade as working Auto or cold measurement', () => {
-  assert.match(context, /Контекст сервера\. Auto по памяти пока недоступен/);
+test('RustingStrata Auto uses measured context profiles; unsupported scenario remains disabled', () => {
+  assert.match(context, /\/model\/context\/estimate\?model=/);
   assert.match(models, /scenarioRun.disabled=strata\(\)\|\|/);
-  assert.match(read('../js/benchmark-results.js'), /Замер не изолирован; Auto по памяти пока недоступен/);
+  assert.match(read('../js/benchmark-results.js'), /Auto выбирает наибольшее измеренное окно/);
 });

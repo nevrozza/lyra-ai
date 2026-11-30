@@ -51,6 +51,8 @@ pub(super) struct StrataStats {
     pub unloaded: bool,
     pub ctx: u32,
     pub busy: usize,
+    #[serde(default)]
+    pub backend: String,
     pub vram: Option<(u64, u64)>,
     pub slots: usize,
 }
@@ -154,6 +156,16 @@ impl PiProvider {
         Ok(reused)
     }
 
+    pub(super) fn strata_inventory(&self) -> Result<Value, String> {
+        let root = self.base_url.strip_suffix("/v1").ok_or("Invalid provider URL")?;
+        self.request("GET", &format!("{root}/api/models"), Duration::from_secs(10))
+            .call().map_err(|error| error.to_string())?.into_json().map_err(|error| error.to_string())
+    }
+    pub(super) fn strata_props(&self) -> Result<Value, String> {
+        let root = self.base_url.strip_suffix("/v1").ok_or("Invalid provider URL")?;
+        self.request("GET", &format!("{root}/props"), Duration::from_secs(3))
+            .call().map_err(|error| error.to_string())?.into_json().map_err(|error| error.to_string())
+    }
     pub(super) fn observed_context(&self) -> Option<u64> {
         let root = self.base_url.strip_suffix("/v1")?;
         let props: Value = self
@@ -172,18 +184,17 @@ impl Provider {
     pub(super) fn managed_context(self, app: &App, model: &str, requested: Option<u32>) -> Result<Option<u32>, String> {
         if self == Self::Ollama { return Ok(None); }
         let saved = super::models::model_context(app, model)?;
-        let default = app.strata_models.context_tokens()?;
-        Self::select_context(requested, saved, default).map(Some)
+        Self::select_context(requested, saved)
     }
 
-    fn select_context(requested: Option<u32>, saved: Option<u32>, default: u32) -> Result<u32, String> {
-        let window = requested.or(saved).unwrap_or(default);
+    fn select_context(requested: Option<u32>, saved: Option<u32>) -> Result<Option<u32>, String> {
+        let Some(window) = requested.or(saved) else { return Ok(None); };
         // The upstream /api/load options.ctx accepts 256..=1<<20.
         // Hardware-aware selection (including MoE residency) is intentionally not inferred here.
         if !(256..=(1 << 20)).contains(&window) {
             return Err(format!("Invalid RustingStrata context window: {window}"));
         }
-        Ok(window)
+        Ok(Some(window))
     }
 
     pub(super) fn pi(self, app: Option<&App>) -> Result<PiProvider, String> {
@@ -294,11 +305,11 @@ mod tests {
 
     #[test]
     fn provider_context_precedence_and_upstream_limits() {
-        assert_eq!(Provider::select_context(None, None, 8192).unwrap(), 8192);
-        assert_eq!(Provider::select_context(None, Some(32768), 8192).unwrap(), 32768);
-        assert_eq!(Provider::select_context(Some(16384), Some(32768), 8192).unwrap(), 16384);
-        assert_eq!(Provider::select_context(Some(65536), None, 8192).unwrap(), 65536);
-        assert!(Provider::select_context(Some(255), None, 8192).is_err());
-        assert!(Provider::select_context(Some((1 << 20) + 1), None, 8192).is_err());
+        assert_eq!(Provider::select_context(None, None).unwrap(), None);
+        assert_eq!(Provider::select_context(None, Some(32768)).unwrap(), Some(32768));
+        assert_eq!(Provider::select_context(Some(16384), Some(32768)).unwrap(), Some(16384));
+        assert_eq!(Provider::select_context(Some(65536), None).unwrap(), Some(65536));
+        assert!(Provider::select_context(Some(255), None).is_err());
+        assert!(Provider::select_context(Some((1 << 20) + 1), None).is_err());
     }
 }

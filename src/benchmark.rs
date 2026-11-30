@@ -55,12 +55,14 @@ pub struct Record {
     pub memory_profile: Option<MemoryProfile>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) provider_performance: Option<ProviderPerformance>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) provider_profile: Option<ProviderProfile>,
     last_cold_load: Option<ColdLoad>,
     average_run: Option<TimingAverage>,
     average_launch: Option<TimingAverage>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct ProviderPerformance {
     pub measured_at_unix: u64,
     pub context_tokens: u32,
@@ -77,6 +79,43 @@ pub(crate) struct ProviderPerformance {
     pub prefill_tokens_per_second: Option<f64>,
     pub generation_tokens_per_second: Option<f64>,
     pub memory: AgentMemory,
+}
+
+// RustingStrata does not expose per-runner allocation. Keep cold device
+// measurements separate from Ollama's stronger per-runner verification.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct ProviderPoint {
+    pub sample: ProviderPerformance,
+    pub verified_gpu_bytes: Option<u64>,
+    pub resident_gpu_bytes: Option<u64>,
+    pub available_gpu_bytes: Option<u64>,
+}
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct ProviderProfile {
+    pub identity: String,
+    pub points: Vec<ProviderPoint>,
+    pub stopped_reason: Option<String>,
+}
+impl ProviderProfile {
+    pub(crate) fn slowdown(&self, point: &ProviderPoint) -> Option<u8> {
+        let comparable = |p: &ProviderPoint| p.verified_gpu_bytes.and_then(|_| {
+            if p.sample.output_tokens < 64 { return None; }
+            p.sample.generation_tokens_per_second.filter(|rate| rate.is_finite() && *rate > 0.0)
+        });
+        let rate = comparable(point)?;
+        let reference = self.points.iter()
+            .filter(|p| p.sample.context_tokens < point.sample.context_tokens)
+            .filter_map(comparable).reduce(f64::max)?;
+        (rate <= 0.70 * reference).then(|| (100.0 * (1.0 - rate / reference)).round() as u8)
+    }
+    pub(crate) fn fit(&self, budget: u64) -> Option<u32> {
+        self.points.iter().filter(|p| {
+            p.verified_gpu_bytes.is_some_and(|bytes| bytes <= budget)
+                && p.sample.output_tokens >= 64
+                && p.sample.generation_tokens_per_second.is_some_and(|rate| rate.is_finite() && rate > 0.0)
+                && self.slowdown(p).is_none()
+        }).map(|p| p.sample.context_tokens).max()
+    }
 }
 
 // All counts are for the complete agent run, not just its final response.
@@ -614,7 +653,7 @@ impl Store {
     pub(crate) fn model_names(&self) -> io::Result<Vec<String>> {
         Ok(self.read()?.into_iter().filter_map(|(name, record)| {
             (record.memory_profile.is_some() || record.latest.is_some()
-                || record.provider_performance.is_some() || record.code_mode_benchmark.is_some()
+                || record.provider_performance.is_some() || record.provider_profile.is_some() || record.code_mode_benchmark.is_some()
                 || record.pi_check.is_some() || record.pi_check_error.is_some()).then_some(name)
         }).collect())
     }
@@ -655,13 +694,14 @@ impl Store {
     }
 
     fn benchmark_revision(records:&Records)->io::Result<String>{
-        let data: BTreeMap<_,_>=records.iter().filter(|(_,r)|r.latest.is_some()||r.memory_profile.is_some()||r.provider_performance.is_some()||r.code_mode_benchmark.is_some()||r.pi_check.is_some()||r.pi_check_error.is_some()).map(|(name,r)| {
+        let data: BTreeMap<_,_>=records.iter().filter(|(_,r)|r.latest.is_some()||r.memory_profile.is_some()||r.provider_performance.is_some()||r.provider_profile.is_some()||r.code_mode_benchmark.is_some()||r.pi_check.is_some()||r.pi_check_error.is_some()).map(|(name,r)| {
             let mut data = json!({"latest":r.latest,"memory_profile":r.memory_profile,"agent":r.code_mode_benchmark,"pi":r.pi_check,"pi_error":r.pi_check_error,"thinking":r.think,"context":r.context_tokens});
             // Preserve existing Ollama analysis revisions; include provider-specific
             // speed measurements only when actually present.
             if let Some(performance) = &r.provider_performance {
                 data["provider_performance"] = json!(performance);
             }
+            if let Some(profile) = &r.provider_profile { data["provider_profile"] = json!(profile); }
             (name, data)
         }).collect();
         Ok(stable_revision(&serde_json::to_vec(&json!({"data":data,"environment":tasks::environment(None)})).map_err(io::Error::other)?))
@@ -781,6 +821,13 @@ impl Store {
         })
     }
 
+    pub(crate) fn save_provider_profile(&self, model: String, profile: ProviderProfile) -> io::Result<()> {
+        self.update(|records| {
+            records.entry(model).or_default().provider_profile = Some(profile);
+            true
+        })
+    }
+
     pub(crate) fn save_provider_performance(&self, model: String, sample: ProviderPerformance) -> io::Result<()> {
         self.update(|records| {
             records.entry(model).or_default().provider_performance = Some(sample);
@@ -856,7 +903,7 @@ struct Generation {
     eval_duration: u64,
 }
 
-fn gpu_snapshot() -> Vec<telemetry::Gpu> {
+pub(crate) fn gpu_snapshot() -> Vec<telemetry::Gpu> {
     tokio::runtime::Builder::new_current_thread().enable_all().build()
         .map(|runtime| runtime.block_on(telemetry::nvidia())).unwrap_or_default()
 }
@@ -916,6 +963,29 @@ impl GpuSampler {
         AgentMemory{gpu_peak_delta_bytes:(!gpu.is_empty()&&gpu.iter().all(|g|g.samples>=2)).then(||gpu.iter().map(|g|g.sampled_peak_bytes.saturating_sub(g.baseline_bytes)).sum()),
             ram_peak_delta_bytes:ram.filter(|r|r.samples>=2).map(|r|r.sampled_peak_bytes.saturating_sub(r.baseline_bytes))}
     }
+    // Same physical thresholds as Ollama, but without its separate runner
+    // residency signal. Require a cold start and independent final sample.
+    pub(crate) fn finish_provider(self, weights: Option<u64>) -> (AgentMemory, Option<u64>, Option<u64>, Option<u64>) {
+        let (gpu, ram) = self.finish();
+        let memory = AgentMemory {
+            gpu_peak_delta_bytes: (!gpu.is_empty() && gpu.iter().all(|g| g.samples >= 2))
+                .then(|| gpu.iter().map(|g| g.sampled_peak_bytes.saturating_sub(g.baseline_bytes)).sum()),
+            ram_peak_delta_bytes: ram.filter(|r| r.samples >= 2).map(|r| r.sampled_peak_bytes.saturating_sub(r.baseline_bytes)),
+        };
+        let evidence = (|| {
+            let weights = weights.filter(|bytes| *bytes > 0)?;
+            let [g] = gpu.as_slice() else { return None; };
+            if g.samples < 2 { return None; }
+            let peak = g.sampled_peak_bytes.saturating_sub(g.baseline_bytes);
+            let resident = g.final_bytes?.saturating_sub(g.baseline_bytes);
+            if peak < weights.saturating_mul(95) / 100 || resident < weights.saturating_mul(90) / 100 {
+                return None;
+            }
+            Some((peak, resident, g.total_bytes.saturating_sub(g.baseline_bytes)))
+        })();
+        let (peak, resident, available) = evidence.map(|(p,r,a)| (Some(p),Some(r),Some(a))).unwrap_or_default();
+        (memory, peak, resident, available)
+    }
     fn finish(mut self) -> (Vec<GpuMeasurement>, Option<RamMeasurement>) {
         let _ = self.stop.send(());
         self.thread.take().and_then(|thread| thread.join().ok()).unwrap_or_default()
@@ -929,7 +999,7 @@ impl Drop for GpuSampler {
     }
 }
 
-fn profile_windows(maximum: u64) -> Vec<u32> {
+pub(crate) fn profile_windows(maximum: u64) -> Vec<u32> {
     let maximum = maximum.min(u64::from(u32::MAX)) as u32;
     if maximum == 0 { return Vec::new(); }
     let mut windows = Vec::new();
@@ -1433,5 +1503,30 @@ mod profile_tests {
 
         profile.points[3].generated_tokens_per_second = Some(74.0);
         assert_eq!(profile.fit(11 * gib, weights, 262_144), Some(262_144));
+    }
+}
+
+#[cfg(test)]
+mod provider_profile_tests {
+    use super::*;
+    fn point(tokens: u32, bytes: Option<u64>, rate: f64) -> ProviderPoint {
+        ProviderPoint { sample: ProviderPerformance {
+            measured_at_unix: 1, context_tokens: tokens, elapsed_ms: 100,
+            preparation_ms: Some(100), reused_model: Some(false), input_tokens: 32,
+            cached_input_tokens: Some(0), output_tokens: 128, prefill_ms: None,
+            generation_ms: None, prefill_tokens_per_second: None,
+            generation_tokens_per_second: Some(rate),
+            memory: AgentMemory::default(),
+        }, verified_gpu_bytes: bytes, resident_gpu_bytes: bytes, available_gpu_bytes: Some(1000) }
+    }
+    #[test]
+    fn largest_measured_window_excludes_slow_and_unverified_points() {
+        let profile = ProviderProfile { identity: "test".into(), stopped_reason: None,
+            points: vec![point(4096, Some(100), 20.0), point(8192, Some(200), 18.0),
+                point(16384, Some(300), 10.0), point(32768, None, 21.0)] };
+        assert_eq!(profile.fit(1000), Some(8192));
+        assert_eq!(profile.fit(150), Some(4096));
+        assert_eq!(profile.fit(99), None);
+        assert_eq!(profile.slowdown(&profile.points[2]), Some(50));
     }
 }

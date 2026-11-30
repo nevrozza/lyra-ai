@@ -63,6 +63,9 @@ impl Settings {
         Ok(())
     }
 
+    pub(super) fn executable_path(&self) -> Option<PathBuf> {
+        self.executable.clone().or_else(detect_executable)
+    }
     pub(super) fn models_directory(&self) -> PathBuf {
         self.directory.clone().unwrap_or_else(|| {
             std::env::var_os("XDG_DATA_HOME")
