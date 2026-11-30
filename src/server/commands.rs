@@ -219,6 +219,11 @@ pub(super) async fn run(
         );
     }
     let app = trace.app();
+    // Defense in depth: no agent command may reach the desktop shell in
+    // compute-only mode, regardless of tool exposure or saved approval mode.
+    if app.compute.is_some() {
+        return ResultBody::error("denied", "COMPUTE_ONLY: desktop command execution is disabled");
+    }
     let _slot = app.command_slot.lock().await;
     let (preapproved, mut actions) = {
         let mut state = app.commands.lock().expect("command state lock");
