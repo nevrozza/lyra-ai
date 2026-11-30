@@ -174,7 +174,12 @@ pub(super) async fn start_code_mode_comparison(
     }) { return StatusCode::CONFLICT; }
     drop(admission);
     tokio::spawn(async move {
-        let result = super::benchmark_v5::run_agent_only(&app, &model, selected).await;
+        let mut result = super::benchmark_v5::run_agent_only(&app, &model, selected).await;
+        if let Err(error) = &mut result {
+            if let Err(cleanup) = isolate_benchmark(&app, vec![model]).await {
+                error.push_str(&format!("; cleanup: {cleanup}"));
+            }
+        }
         app.metrics.lock().await.invalidate();
         app.task.send_modify(|snapshot| snapshot.finish_benchmark(result));
     });
