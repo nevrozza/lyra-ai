@@ -40,7 +40,7 @@ pub(crate) fn profile_fill_prompt(rows: usize) -> String {
     prompt
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct ProfileFill {
     input_tokens: Option<u64>,
@@ -798,16 +798,16 @@ impl Store {
     }
 
     pub(crate) fn model_names(&self) -> io::Result<Vec<String>> {
-        Ok(self.read()?.into_iter().filter_map(|(name, record)| {
+        Ok(self.snapshot()?.iter().filter_map(|(name, record)| {
             (record.memory_profile.is_some() || record.latest.is_some()
                 || record.provider_performance.is_some() || record.provider_profile.is_some() || record.code_mode_benchmark.is_some()
                 || record.pi_check.is_some() || record.pi_check_error.is_some()
-                || record.fixed_comparison.is_some()).then_some(name)
+                || record.fixed_comparison.is_some()).then(|| name.clone())
         }).collect())
     }
 
     pub fn summaries(&self, names: &[String]) -> io::Result<Vec<(Option<f64>, Option<f64>)>> {
-        let records = self.read()?;
+        let records = self.snapshot()?;
         Ok(names
             .iter()
             .map(|name| {
@@ -825,7 +825,7 @@ impl Store {
     }
 
     pub(crate) fn agent_scorecards(&self, names: &[String], digests: Option<&BTreeMap<String,String>>, version: Option<&String>) -> io::Result<BTreeMap<String,Value>> {
-        let records = self.read()?;
+        let records = self.snapshot()?;
         Ok(names.iter().filter_map(|name| {
             let report = records.get(name)?.code_mode_benchmark.as_ref()?;
             if report.expected_pairs == 0 { return None; }
@@ -836,7 +836,7 @@ impl Store {
     // A single editable analysis for the entire benchmark catalog. Kept out of
     // per-model descriptions and never interpreted as executable instructions.
     pub(crate) fn benchmark_export(&self)->io::Result<Value>{
-        let records=self.read()?;
+        let records=self.snapshot()?;
         let revision=Self::benchmark_revision(&records)?;
         Ok(json!({"revision":revision,"comparison_protocol":"benchmark_v5_fixed_4k","models":records}))
     }
@@ -904,7 +904,8 @@ impl Store {
             lock.lock()?;
             Some(lock)
         } else { None };
-        let records = match other { Some(other) => self.combined_records(other)?, None => self.read()? };
+        let mut records = self.read_disk()?;
+        if let Some(other) = other { records.extend(other.read_disk()?); }
         if revision!=Self::benchmark_revision(&records)?{return Ok(false);}
         let target=self.path.with_extension(extension);
         crate::storage::write_json_pretty(&target, &json!({"markdown":markdown,"revision":revision}))?;
@@ -912,7 +913,7 @@ impl Store {
     }
 
     pub(crate) fn known_models(&self) -> io::Result<Vec<String>> {
-        Ok(self.read()?.into_keys().collect())
+        Ok(self.snapshot()?.keys().cloned().collect())
     }
 
     pub fn describe(&self, model: String, description: String) -> io::Result<()> {
