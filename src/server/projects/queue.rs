@@ -813,7 +813,10 @@ async fn start_next(app: &Arc<App>, bypassed_head: &mut Option<u64>) -> Result<b
     let mut waiting_for_provider = false;
     for (index, mut task) in ready.into_iter().enumerate() {
         let provider = ModelRef::parse(&task.job.model).map_err(invalid)?.provider;
-        let ready = if provider == Provider::Ollama { loaded.is_some() } else { provider.ready(app) };
+        let ready = if provider == Provider::Ollama { loaded.is_some() } else {
+            let store = app.clone();
+            tokio::task::spawn_blocking(move || provider.ready(&store)).await.unwrap_or(false)
+        };
         if !ready {
             waiting_for_provider = true;
             continue;
