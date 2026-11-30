@@ -32,6 +32,15 @@ struct Options {
     /// Path to the JSON file for model descriptions and benchmark results.
     #[arg(long)]
     benchmark_file: Option<PathBuf>,
+    /// Serve scoped workspace tools on stdin/stdout (normally through OpenSSH).
+    #[arg(long, requires = "node_root", conflicts_with_all = ["node_probe", "benchmark_mcp_seed"])]
+    node_stdio: bool,
+    /// Existing absolute workspace directory explicitly authorized for Node mode.
+    #[arg(long, requires = "node_stdio", conflicts_with = "node_probe")]
+    node_root: Option<PathBuf>,
+    /// Verify a configured OpenSSH Node alias and print its capabilities.
+    #[arg(long, conflicts_with_all = ["node_stdio", "node_root", "benchmark_mcp_seed"])]
+    node_probe: Option<String>,
     /// Internal read-only stdio MCP fixture.
     #[arg(long, hide = true)]
     benchmark_mcp_seed: Option<u64>,
@@ -72,10 +81,17 @@ fn data_directory() -> PathBuf {
 fn main() -> std::io::Result<()> {
     let options = Options::parse();
     if let Some(seed)=options.benchmark_mcp_seed { return benchmark::tasks::serve_mcp(seed); }
+    if options.node_stdio {
+        return server::serve_node(options.node_root.as_deref().expect("required Node root"));
+    }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let result = runtime.block_on(server::serve(options));
+    let result = if let Some(alias) = &options.node_probe {
+        runtime.block_on(server::probe_node(alias))
+    } else {
+        runtime.block_on(server::serve(options))
+    };
     runtime.shutdown_timeout(Duration::from_secs(1));
     result
 }
