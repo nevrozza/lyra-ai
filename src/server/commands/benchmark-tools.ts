@@ -6,6 +6,7 @@ import * as path from "node:path";
 export default function (pi) {
     const mode=process.env.LYRA_PI_BENCHMARK;
     const effort=process.env.LYRA_THINKING_EFFORT;
+    if (process.env.LYRA_PI_CODE_MODE === "1") registerCodeModeGuidance(pi);
     const root=fs.realpathSync(process.cwd());
     const allowed=new Set(fs.readdirSync(root).filter(name=>/^(part-[1-4]\.txt|contract\.txt|input\.txt|review\.js|solution\.js)$/.test(name)));
     const writable=mode==="code"?"solution.js":mode==="check"?"result.txt":null;

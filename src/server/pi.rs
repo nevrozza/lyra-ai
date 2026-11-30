@@ -154,6 +154,19 @@ impl WorkProgress {
 }
 
 const COMMAND_EXTENSION: &str = include_str!("commands/pi-extension.ts");
+const CODE_MODE_SKILL: &str = include_str!("../../defaults/skills/lyra-code-mode/SKILL.md");
+const CODE_MODE_GUIDANCE: &str = include_str!("commands/codemode-guidance.ts");
+
+fn append_code_mode_skill(instructions: &mut String, enabled: bool) {
+    if enabled {
+        // This runtime skill is not in the optional user-selected catalog.
+        // Its body is automatically injected for both Work and benchmark ON.
+        let body = CODE_MODE_SKILL.splitn(3, "---").nth(2).unwrap_or(CODE_MODE_SKILL);
+        instructions.push_str("\n\n");
+        instructions.push_str(body.trim());
+        instructions.push('\n');
+    }
+}
 
 mod review_diff;
 mod tool_stream;
@@ -538,7 +551,9 @@ async fn run_inner(
         .as_ref()
         .map(|dir| dir.0.join("commands.ts"));
     if let Some(path) = &extension {
-        tokio::fs::write(path, if benchmark_run.is_some(){include_str!("commands/benchmark-tools.ts")}else{COMMAND_EXTENSION})
+        let source = if benchmark_run.is_some(){include_str!("commands/benchmark-tools.ts")}else{COMMAND_EXTENSION};
+        let source = format!("{source}\n{CODE_MODE_GUIDANCE}");
+        tokio::fs::write(path, source)
             .await
             .map_err(|error| format!("Could not prepare Pi command extension: {error}"))?;
     }
@@ -559,9 +574,7 @@ async fn run_inner(
         }
         instructions.push_str(&super::skills::prompt_catalog(skills)
             .map_err(|error| format!("Could not prepare skill catalog: {error}"))?);
-        if code_mode {
-            instructions.push_str("\n\n# Code Mode\nUse codemode only when batching supported read-only tool calls or filtering their results saves context/work. Simple calls are direct. Keep all mutations, shell and finish_task direct. Do not use scripts to bypass scope or permissions; inspect actual results before retrying a failed script.\n");
-        }
+        append_code_mode_skill(&mut instructions, code_mode);
         if benchmark_run.is_none_or(|b|b.scenario.is_some()){instructions.push_str(WORK_HANDOFF_RULE);}
         tokio::fs::write(path, instructions).await.map_err(|error| error.to_string())?;
     }
@@ -628,7 +641,7 @@ async fn run_inner(
     let mut last_input_tokens = None;
     let mut last_output_tokens = None;
     let mut successful_file_tools = [false; 3];
-    let mut agent_usage = AgentUsage::default();
+    let mut agent_usage = AgentUsage {code_mode_errors:Some(0),nested_tool_errors:Some(0),..Default::default()};
     let mut ready = commands.is_none() && benchmark_run.is_none();
     let mut legacy_rpc = false;
     let mut background = None::<BackgroundCommand>;
@@ -999,7 +1012,11 @@ async fn run_inner(
                 log(Kind::Tool, name, path, Some("running"));
             }
             Some("tool_execution_end") => {
-                if event["isError"] == true { agent_usage.tool_errors += 1; }
+                if event["isError"] == true {
+                    agent_usage.tool_errors += 1;
+                    if event["toolName"]=="codemode" { *agent_usage.code_mode_errors.get_or_insert(0)+=1; }
+                    if event["parentToolCallId"].as_str().is_some() { *agent_usage.nested_tool_errors.get_or_insert(0)+=1; }
+                }
                 let timing = tool_stream.execution_end(&event);
                 publish_tools(&tool_stream);
                 let detail = timing.as_ref().map(|timing| serde_json::to_string(timing).unwrap_or_default()).unwrap_or_default();
@@ -1506,6 +1523,18 @@ fn append_tail(buffer: &mut String, chunk: &str, limit: usize) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn code_mode_skill_only_in_enabled_runs() {
+        let mut prompt=String::from("base");
+        super::append_code_mode_skill(&mut prompt,false);
+        assert_eq!(prompt,"base");
+        super::append_code_mode_skill(&mut prompt,true);
+        assert!(prompt.contains("raw JavaScript"));
+        assert!(prompt.contains("tools.read"));
+        assert!(prompt.contains("structuredContent"));
+        assert!(!prompt.contains("description: Runtime instructions"));
+    }
+
     use super::*;
 
     #[tokio::test]
