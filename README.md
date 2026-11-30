@@ -1,3 +1,5 @@
+# [VIB – VIBECODE IN PROGRESS]
+
 # Lyra
 
 Lyra is a local Pi worker runtime and dashboard for Ollama and RustingStrata. Codex owns planning and final acceptance; by default it submits the full settled dependency graph once, and Lyra autonomously runs queued local tasks, dependencies, guarded file changes, independent review, fixes and repeat review through MCP. Manual checkpoints are for unresolved consequential decisions or actionable blockers, not routine handoffs.
