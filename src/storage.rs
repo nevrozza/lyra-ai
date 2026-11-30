@@ -40,7 +40,7 @@ impl<T> Default for JsonCache<T> {
 impl<T> JsonCache<T> {
     pub(crate) fn read(&self, path: &Path, load: impl FnOnce() -> io::Result<T>) -> io::Result<std::sync::Arc<T>> {
         let stamp = || fs::metadata(path).ok().and_then(|m| Some((m.len(), m.modified().ok()?)));
-        let mut cached = self.cached.lock().map_err(io::Error::other)?;
+        let mut cached = self.cached.lock().map_err(|error| io::Error::other(error.to_string()))?;
         let before = stamp();
         if let (Some(before), Some((old, value))) = (before, cached.as_ref()) {
             if before == *old { return Ok(value.clone()); }
