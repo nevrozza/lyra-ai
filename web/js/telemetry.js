@@ -20,6 +20,19 @@ function meter(node, value) {
   node.style.setProperty('--meter-fill', `${Math.max(0, Math.min(100, value))}%`);
 }
 
+// Attribution is only possible for a single GPU and a plausible Ollama report.
+// Never divide a process-level figure among multiple physical GPUs.
+export function vramSegments(vram, models, gpuCount) {
+  if (!Number.isFinite(vram?.used) || !Number.isFinite(vram?.total) || vram.total <= 0 || vram.used < 0 || vram.used > vram.total) return [];
+  const reported = (models ?? []).reduce((sum, model) => sum + (Number.isFinite(model.size_vram) && model.size_vram > 0 ? model.size_vram : 0), 0);
+  const attributed = gpuCount === 1 && reported > 0 && reported <= vram.used ? reported : 0;
+  return [
+    ...(attributed ? [{ kind: 'ollama', label: 'Ollama (по отчёту)', bytes: attributed }] : []),
+    { kind: 'used', label: attributed ? 'Остальная занятая VRAM' : 'Занято', bytes: vram.used - attributed },
+    { kind: 'free', label: 'Свободно', bytes: vram.total - vram.used },
+  ];
+}
+
 export function createTelemetry(session, { beginSample, onSample }) {
   const ramExpand = get('ram-expand');
   const ramDialog = get('ram-dialog');
@@ -33,6 +46,36 @@ export function createTelemetry(session, { beginSample, onSample }) {
   let ramTimer;
   let readingRam = false;
   let detailedRam;
+  const history = { ram: [], gpu: [] };
+  function recordHistory(id, values, value) {
+    values.push(Number.isFinite(value) ? Math.max(0, Math.min(100, value)) : null);
+    if (values.length > 30) values.shift();
+    const chart = get(id);
+    chart.replaceChildren(...values.map(sample => {
+      const bar = element('span', '');
+      bar.style.setProperty('--history-height', (sample ?? 0) + '%');
+      bar.dataset.missing = String(sample == null);
+      bar.title = sample == null ? 'Нет данных' : whole.format(sample) + '%';
+      return bar;
+    }));
+  }
+
+  function renderVramSegments(card, gpu, models, gpuCount) {
+    const panel = card.querySelector('.vram-segments');
+    const segments = vramSegments(gpu.vram, models, gpuCount);
+    panel.hidden = !segments.length;
+    if (!segments.length) return;
+    const bar = element('div', ''); bar.className = 'vram-segment-bar'; bar.setAttribute('aria-hidden', 'true');
+    const legend = element('div', ''); legend.className = 'vram-segment-legend';
+    for (const segment of segments) {
+      const part = element('span', ''); part.dataset.kind = segment.kind;
+      part.style.flexBasis = (100 * segment.bytes / gpu.vram.total) + '%';
+      bar.append(part);
+      const item = element('span', segment.label + ': ' + memoryAmount(segment.bytes));
+      item.dataset.kind = segment.kind; legend.append(item);
+    }
+    panel.replaceChildren(bar, legend);
+  }
 
   function gpuCard(gpu) {
     const node = element('div', '');
@@ -59,6 +102,9 @@ export function createTelemetry(session, { beginSample, onSample }) {
       row.append(bar);
       node.append(row);
     }
+    const segments = element('div', '');
+    segments.className = 'vram-segments';
+    node.append(segments);
     return node;
   }
 
@@ -99,8 +145,12 @@ export function createTelemetry(session, { beginSample, onSample }) {
         meter(bars[1], memoryPercent(gpu.vram));
       });
     }
+    next.gpus.forEach((gpu, index) => renderVramSegments(gpus.children[index], gpu, next.models, next.gpus.length));
     get('no-gpu').hidden = next.gpus.length > 0;
     get('no-gpu').textContent = 'Данные NVIDIA GPU недоступны.';
+    recordHistory('ram-history', history.ram, memoryPercent(next.ram));
+    const gpuLoads = next.gpus.map(gpu => gpu.load).filter(Number.isFinite);
+    recordHistory('gpu-history', history.gpu, gpuLoads.length ? Math.max(...gpuLoads) : null);
     renderOllamaMemory(next.models);
   }
 

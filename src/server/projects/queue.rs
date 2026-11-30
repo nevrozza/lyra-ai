@@ -386,6 +386,7 @@ impl Job {
         let text = &self.input.as_ref()?.prompt;
         Some(Message {
             tool: None,
+            usage: None,
             timestamp: None,
             role: "user",
             text: text[..text.floor_char_boundary(24_000)].to_owned(),
@@ -406,6 +407,7 @@ impl Job {
         }
         Some(Message {
             tool: None,
+            usage: None,
             timestamp: None,
             role: "notice",
             text: if self.artifacts.is_empty() {

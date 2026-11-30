@@ -1,3 +1,4 @@
+import { copyButton } from './ui.js';
 import { element, get, iconButton, settingsSwitch, trashIcon, reconcileSettingsRows } from './ui.js';
 
 const endpoint = '/settings/mcp-servers';
@@ -66,6 +67,13 @@ export function createMcpServers() {
   let dirty = false;
   let rawSaved = '';
   let listKey;
+  let filter = 'all';
+  const filterControl = get('mcp-filter');
+  for (const button of filterControl.querySelectorAll('button')) button.addEventListener('click', () => {
+    filter = button.dataset.filter;
+    for (const option of filterControl.querySelectorAll('button')) option.setAttribute('aria-pressed', String(option === button));
+    renderList();
+  });
 
   function report(message = '', error = false, target = status) {
     target.textContent = message;
@@ -97,6 +105,7 @@ export function createMcpServers() {
         const endpointText = element('code', address);
         endpointText.title = address;
         info.append(endpointText);
+        if (address) info.append(copyButton(() => address, 'Копировать адрес'));
         const actions = element('div', '');
         actions.className = 'settings-actions';
         const toggle = settingsSwitch(name, server.enabled !== false);
@@ -117,6 +126,13 @@ export function createMcpServers() {
         return row;
       }));
     }
+    let visible = 0;
+    for (const row of list.children) {
+      row.hidden = filter !== 'all' && (row.dataset.enabled === 'true') !== (filter === 'enabled');
+      if (!row.hidden) visible++;
+    }
+    filterControl.hidden = !entries.length;
+    get('mcp-filter-empty').hidden = !entries.length || visible > 0;
     const empty = config != null && entries.length === 0;
     get('mcp-servers-empty').hidden = !empty;
     add.hidden = empty;

@@ -1,3 +1,4 @@
+import { copyButton } from './ui.js';
 import { element } from './ui.js';
 
 // JSON chunks can end inside a string, an escape, or a Unicode escape.
@@ -162,7 +163,7 @@ function appendOutput(body, title, output, clipped = false, error = false) {
   const block = element('div', '');
   block.className = 'tool-output';
   block.dataset.error = String(error);
-  block.append(element('h4', title), element('pre', output || '(пусто)'));
+  block.append(element('h4', title), copyButton(() => output), element('pre', output || '(пусто)'));
   if (clipped) {
     const note = element('p', 'Показана часть результата.');
     note.className = 'tool-code-note';
@@ -174,7 +175,8 @@ function appendOutput(body, title, output, clipped = false, error = false) {
 function appendReplacement(body, replacement, index) {
   const diff = element('div', '');
   diff.className = 'tool-diff';
-  diff.append(element('h4', 'Замена ' + (index + 1)));
+  const lines = text => text ? text.split(/\r?\n/).length : 0;
+  diff.append(element('h4', 'Замена ' + (index + 1) + (replacement.truncated ? '' : ` · +${lines(replacement.after)} −${lines(replacement.before)}`)));
   for (const [side, title, text] of [['before','Было',replacement.before],['after','Стало',replacement.after]]) {
     const part = element('div', '');
     part.className = 'tool-diff-part';
@@ -271,7 +273,7 @@ export function createToolCodeBlock({live = false} = {}) {
   name.className = 'tool-code-filename';
   const language = element('span', '');
   language.className = 'tool-code-language';
-  header.append(name, language);
+  header.append(name, language, copyButton(() => code.textContent, 'Копировать код'));
   const pre = element('pre', '');
   pre.dir = 'ltr';
   const code = element('code', '');
@@ -363,7 +365,7 @@ export function createLiveTools(container, changed) {
       setText(state, tool.phase === 'generating' ? (tool.name === 'write' ? 'Генерация содержимого' : 'Генерация аргументов')
         : tool.phase === 'queued' ? 'Аргументы готовы · ожидает выполнения' : 'Выполнение инструмента');
       const elapsed = tool.generation_ms;
-      setText(count, tool.argument_bytes > 0 ? size(tool.argument_bytes) + (elapsed != null ? ' · ' + format.format(elapsed / 1000) + ' с' : '') : '');
+      setText(count, [tool.argument_bytes > 0 ? size(tool.argument_bytes) : '', elapsed != null ? format.format(elapsed / 1000) + ' с' : ''].filter(Boolean).join(' · '));
       const rate = elapsed >= 250 && tool.argument_bytes > 0 ? size(Math.round(tool.argument_bytes * 1000 / elapsed)) + '/с' : '';
       setText(speed, tool.phase === 'generating' ? rate : '');
       const write = tool.name === 'write';

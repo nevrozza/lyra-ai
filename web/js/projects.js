@@ -1,4 +1,4 @@
-import { element, get, createChatScroll, importedModelLabel } from './ui.js';
+import { copyButton, element, get, createChatScroll, importedModelLabel, oneDecimal, whole } from './ui.js';
 import { createThinkingControl } from './chat-thinking.js';
 import { renderMarkdown } from './markdown.js';
 import { createLiveTools, renderSavedTool } from './tool-preview.js';
@@ -305,22 +305,23 @@ export function createProjects({ onSelection = () => {} } = {}) {
     }
     get('project-progress').hidden = !active;
     const activeTools = delegation?.[1].live_tools ?? [];
-    const toolStatus = activeTools.some(tool => tool.phase === 'generating') ? 'Модель готовит вызов…'
-      : activeTools.some(tool => tool.phase === 'executing') ? 'Выполняем инструменты…'
+    const currentTool = activeTools.find(tool => tool.phase === 'executing') ?? activeTools.at(-1);
+    const toolStatus = currentTool?.phase === 'executing' ? 'Выполняем инструменты…'
+      : currentTool?.phase === 'generating' ? 'Модель готовит вызов…'
       : activeTools.length ? 'Ожидаем выполнение…' : 'Модель отвечает…';
     const progressText = stopping ? 'Останавливаем…' : contextNotice === 'compacting'
       ? 'Сжимаем историю…' : delegation ? toolStatus : contextPaused ? 'Задача ждёт восстановления контекста…' : outputPaused ? 'Задача ждёт продолжения после лимита генерации…' : interrupted ? 'Задача прервана. Проверь файлы и опиши оставшуюся работу.' : queued ? (owner.job.external ? 'Ждём результат от оркестратора…' : 'Задача в очереди…') : 'Отправляем…';
     const progress = get('project-progress-text');
-    if (progress.textContent !== progressText) progress.textContent = progressText;
+    const progressLabel = currentTool && !stopping ? progressText + ' · ' + currentTool.name : progressText;
+    if (progress.textContent !== progressLabel) progress.textContent = progressLabel;
     get('project-empty').hidden = Boolean(active || history.length || sending.has(chatId));
-    const agentStatus = running.length > 2
-      ? `Активные агенты · ${running.length} · ${running.map(agent => agent.model).join(', ')}`
-      : '';
+    const agentStatus = running.length ? `Активные агенты · ${running.length}` : '';
     const activeAgents = get('project-active-agents');
     activeAgents.hidden = !agentStatus;
+    activeAgents.title = running.map(agent => modelLabel(agent.model)).filter(Boolean).join(', ');
     if (activeAgents.textContent !== agentStatus) activeAgents.textContent = agentStatus;
     get('new-project').disabled = !ready;
-    for (const button of tree.querySelectorAll('.project-entry-more')) button.disabled = !ready;
+    for (const button of tree.querySelectorAll('.project-entry-more, .project-entry-add')) button.disabled = !ready;
     updateContextControls();
     for (const button of tree.querySelectorAll('.group-context-entry')) button.disabled = !ready;
     get('cancel-project-group').disabled = saving;
@@ -577,7 +578,19 @@ export function createProjects({ onSelection = () => {} } = {}) {
       openEntryMenu(more, project, chat, group);
     };
     const icon = primary.querySelector('.project-tree-status');
-    row.append(primary, more);
+    row.append(primary);
+    if (!chat && !archiveView && !project.archived) {
+      const add = element('button', '+');
+      add.type = 'button';
+      add.className = 'project-entry-add';
+      add.dataset.projectEntry = primary.dataset.projectEntry + '/add';
+      add.title = 'Новый чат';
+      add.setAttribute('aria-label', 'Новый чат: ' + (group?.name ?? project.name));
+      add.disabled = !available();
+      add.onclick = () => { if (available()) openChatForm(undefined, project, group); };
+      row.append(add);
+    }
+    row.append(more);
     if (icon) row.append(icon);
     return row;
   }
@@ -764,6 +777,7 @@ export function createProjects({ onSelection = () => {} } = {}) {
     const button = element('button', '');
     button.type = 'button';
     button.title = label;
+    button.className = 'project-chat-entry';
     button.dataset.projectEntry = `${id}/${session ?? ''}`;
     button.setAttribute('aria-current', String(id === projectId && session === chatId));
     button.append(element('span', label));
@@ -848,6 +862,7 @@ export function createProjects({ onSelection = () => {} } = {}) {
     const summary = element('summary', message.model ? `Размышления · ${message.model}` : 'Размышления модели');
     const node = detail(key, 'project-thinking', summary);
     node.append(element('p', message.thinking));
+    if (!message.text?.trim()) appendUsage(node, message);
     return node;
   }
 
@@ -875,7 +890,15 @@ export function createProjects({ onSelection = () => {} } = {}) {
     indicator.title = status;
     indicator.setAttribute('aria-label', status);
     indicator.setAttribute('role', 'img');
-    summary.append(label, indicator);
+    summary.append(label);
+    const elapsed = Number.isFinite(tool.finished_at) && Number.isFinite(message.timestamp) ? tool.finished_at - message.timestamp : null;
+    if (elapsed != null && elapsed >= 0) {
+      const timing = element('span', elapsed < 1000 ? elapsed + ' мс' : oneDecimal.format(elapsed / 1000) + ' с');
+      timing.className = 'project-tool-duration';
+      timing.title = 'От записи вызова до результата';
+      summary.append(timing);
+    }
+    summary.append(indicator);
     const node = detail('tool:' + tool.id, 'project-tool', summary);
     node.dataset.status = tool.status;
     // Do not create large argument/result DOM nodes until this action is opened.
@@ -884,6 +907,7 @@ export function createProjects({ onSelection = () => {} } = {}) {
       const body = element('div', '');
       body.className = 'project-tool-body';
       appendMessageTime(body, message);
+      appendUsage(body, message);
       renderSavedTool(body, tool, (summary) => detail('technical:' + tool.id, 'tool-technical', summary));
       node.append(body);
     };
@@ -907,8 +931,8 @@ export function createProjects({ onSelection = () => {} } = {}) {
     summary.append(name);
     const pending = tools.filter(entry => entry.tool.status === 'pending').length;
     const errors = tools.filter(entry => entry.tool.status === 'error').length;
-    if (pending || errors) {
-      const status = element('span', [pending && `В работе: ${pending}`, errors && `Ошибки: ${errors}`].filter(Boolean).join(' · '));
+    if (pending || errors || tools.length) {
+      const status = element('span', [pending && `В работе: ${pending}`, errors && `Ошибки: ${errors}`, !pending && !errors && `${tools.length} инструментов`].filter(Boolean).join(' · '));
       status.className = 'project-activity-status';
       if (errors) status.dataset.error = 'true';
       summary.append(status);
@@ -993,8 +1017,12 @@ export function createProjects({ onSelection = () => {} } = {}) {
       if (message.thinking) {
         item.append(thinkingDetail(message, `message:${message.timestamp ?? 'unknown'}:${index}`));
       }
-      if (message.text) item.append(message.role === 'assistant' || message.role === 'user'
-        ? renderMarkdown(message.text) : element('p', message.text));
+      if (message.text) {
+        item.append(message.role === 'assistant' || message.role === 'user'
+          ? renderMarkdown(message.text) : element('p', message.text));
+        if (message.role === 'assistant') appendUsage(item, message);
+        if (message.role === 'assistant' || message.role === 'user') item.append(copyButton(() => message.text));
+      }
       return item;
     });
     const enteringChat = animateNextHistory && nextItems.length > 0;
@@ -1478,6 +1506,23 @@ export function createProjects({ onSelection = () => {} } = {}) {
       }
     },
   };
+}
+
+export function usageLabel(usage) {
+  if (!usage) return '';
+  return [
+    Number.isFinite(usage.input_tokens) ? 'Вход: ' + whole.format(usage.input_tokens) : '',
+    Number.isFinite(usage.output_tokens) ? 'Выход: ' + whole.format(usage.output_tokens) : '',
+  ].filter(Boolean).join(' · ');
+}
+
+function appendUsage(item, message) {
+  const label = usageLabel(message.usage);
+  if (!label) return;
+  const node = element('small', label + ' ток.');
+  node.className = 'project-message-usage';
+  node.title = 'По отчёту модели за одну генерацию; вход включает кэшированные токены.';
+  item.append(node);
 }
 
 function appendMessageTime(item, message) {

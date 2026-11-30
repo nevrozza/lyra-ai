@@ -237,3 +237,35 @@ export function reconcileSettingsRows(list, rows) {
   }
   list.dataset.rendered = 'true';
 }
+
+
+// Copy exactly the displayed text; fallback supports local HTTP dashboards.
+export function copyButton(readText, label = 'Копировать') {
+  const button = element('button', label);
+  button.type = 'button';
+  button.className = 'terminal-mode copy-action';
+  button.setAttribute('aria-label', label);
+  let timer;
+  button.onclick = async () => {
+    let success = false;
+    try {
+      const value = String(readText() ?? '');
+      if (navigator.clipboard?.writeText) {
+        try { await navigator.clipboard.writeText(value); success = true; } catch {}
+      }
+      if (!success) {
+        const input = document.createElement('textarea');
+        input.value = value;
+        input.style.cssText = 'position:fixed;left:0;top:0;opacity:0;pointer-events:none';
+        const active = document.activeElement;
+        (button.closest('dialog') ?? document.body).append(input);
+        try { input.select(); success = document.execCommand('copy'); }
+        finally { input.remove(); active?.focus({ preventScroll: true }); }
+      }
+    } catch {}
+    button.textContent = success ? 'Скопировано' : 'Не удалось';
+    clearTimeout(timer);
+    timer = setTimeout(() => { button.textContent = label; }, 1500);
+  };
+  return button;
+}

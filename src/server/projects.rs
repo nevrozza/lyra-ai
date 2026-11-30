@@ -183,6 +183,8 @@ struct GroupSettings {
 pub(super) struct Message {
     role: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
+    usage: Option<MessageUsage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     timestamp: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool: Option<ToolTrace>,
@@ -195,6 +197,24 @@ pub(super) struct Message {
     origin: Option<MessageOrigin>,
     #[serde(skip_serializing_if = "Option::is_none")]
     request_id: Option<String>,
+}
+
+#[derive(Clone, Copy, Serialize)]
+struct MessageUsage {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    input_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_tokens: Option<u64>,
+}
+
+fn message_usage(message: &Value) -> Option<MessageUsage> {
+    let usage = &message["usage"];
+    // Use the same total-input definition as the Pi diagnostics.
+    let input_tokens = usage["input"].as_u64().map(|input| input
+        .saturating_add(usage["cacheRead"].as_u64().unwrap_or_default())
+        .saturating_add(usage["cacheWrite"].as_u64().unwrap_or_default()));
+    let output_tokens = usage["output"].as_u64();
+    (input_tokens.is_some() || output_tokens.is_some()).then_some(MessageUsage { input_tokens, output_tokens })
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -1028,6 +1048,7 @@ impl Store {
                 }
                 messages.push_back(Message {
                     tool: None,
+                    usage: None,
                     role: "notice",
                     timestamp: entry_timestamp(&entry),
                     text: "История сжата для модели. Исходная переписка сохранена.".into(),
@@ -1053,6 +1074,7 @@ impl Store {
                 }
                 messages.push_back(Message {
                     tool: None,
+                    usage: None,
                     role: "notice",
                     timestamp: entry_timestamp(&entry),
                     text: format!("Использован скилл: {skill}"),
@@ -1110,7 +1132,9 @@ impl Store {
                         .join("\n")
                 })
                 .filter(|thinking| !thinking.trim().is_empty());
-            if !text.is_empty() || thinking.is_some() {
+            let displayed_message = !text.is_empty() || thinking.is_some();
+            let usage = if dashboard && role == "assistant" { message_usage(message) } else { None };
+            if displayed_message {
                 if messages.len() == 100 {
                     messages.pop_front();
                 }
@@ -1137,6 +1161,7 @@ impl Store {
                 };
                 messages.push_back(Message {
                     tool: None,
+                    usage,
                     role,
                     timestamp: entry_timestamp(&entry),
                     text: text[..text.floor_char_boundary(24_000)].to_owned(),
@@ -1150,7 +1175,12 @@ impl Store {
                 });
             }
             if role == "assistant" {
-                append_tool_calls(&mut messages, content, entry_timestamp(&entry), dashboard);
+                let appended = append_tool_calls(&mut messages, content, entry_timestamp(&entry), dashboard);
+                if !displayed_message && usage.is_some() && appended > 0 {
+                    // A tool-only generation belongs to the first retained call, not every call.
+                    let first = messages.len().saturating_sub(appended);
+                    if let Some(message) = messages.get_mut(first) { message.usage = usage; }
+                }
             }
         }
         if !saw_queued_prompt
@@ -1185,7 +1215,7 @@ fn push_user_stop(messages: &mut VecDeque<Message>, timestamp: u64) {
         }
     }
     messages.push_back(Message {
-        role: "notice", tool: None, timestamp: Some(timestamp),
+        role: "notice", tool: None, usage: None, timestamp: Some(timestamp),
         text: USER_STOP_TEXT.into(), thinking: None, model: None,
         origin: None, request_id: None,
     });
@@ -1336,7 +1366,8 @@ fn tool_target(name: &str, arguments: &Value) -> Option<String> {
     Some(target)
 }
 
-fn append_tool_calls(messages: &mut VecDeque<Message>, content: &Value, timestamp: Option<u64>, dashboard: bool) {
+fn append_tool_calls(messages: &mut VecDeque<Message>, content: &Value, timestamp: Option<u64>, dashboard: bool) -> usize {
+    let mut appended = 0;
     for part in content.as_array().into_iter().flatten() {
         if part["type"] != "toolCall" || (dashboard && part["name"] == "read" && skill_read_name(part).is_some()) {
             continue;
@@ -1349,6 +1380,7 @@ fn append_tool_calls(messages: &mut VecDeque<Message>, content: &Value, timestam
         }
         messages.push_back(Message {
             role: "tool",
+            usage: None,
             timestamp,
             tool: Some(ToolTrace {
                 id: id.to_owned(),
@@ -1369,7 +1401,9 @@ fn append_tool_calls(messages: &mut VecDeque<Message>, content: &Value, timestam
             origin: None,
             request_id: None,
         });
+        appended += 1;
     }
+    appended
 }
 
 fn finish_tool(messages: &mut VecDeque<Message>, message: &Value, timestamp: Option<u64>, dashboard: bool) {
@@ -1889,6 +1923,18 @@ mod tests {
         assert_eq!(messages[0].tool.as_ref().unwrap().status, "ok");
         assert_eq!(messages[1].tool.as_ref().unwrap().status, "cancelled");
         assert_eq!(messages[2].text, USER_STOP_TEXT);
+    }
+
+    #[test]
+    fn dashboard_usage_counts_cached_input_and_preserves_missing_fields() {
+        let message = serde_json::json!({"usage":{"input":10,"cacheRead":30,"cacheWrite":5,"output":12}});
+        let usage = message_usage(&message).unwrap();
+        assert_eq!(usage.input_tokens, Some(45));
+        assert_eq!(usage.output_tokens, Some(12));
+        assert!(message_usage(&serde_json::json!({})).is_none());
+        let partial = message_usage(&serde_json::json!({"usage":{"output":0}})).unwrap();
+        assert_eq!(partial.input_tokens, None);
+        assert_eq!(partial.output_tokens, Some(0));
     }
 
     #[test]

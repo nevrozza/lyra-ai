@@ -107,4 +107,76 @@ export function initLayout() {
   const layout = { dashboardLayout, benchmarkPanel, benchmarkResizer };
   enableColumnResize(get('workspace-resizer'), dashboardLayout, modelWorkspace, '--workspace-width', '%', layout);
   enableColumnResize(benchmarkResizer, modelWorkspace, benchmarkPanel, '--benchmark-width', 'cqw', layout);
+  const panels = [...document.querySelectorAll('[data-collapse]')];
+  function setCollapsed(panel, button, collapsed, persist = true) {
+    panel.dataset.collapsed = String(collapsed);
+    button.setAttribute('aria-expanded', String(!collapsed));
+    button.title = collapsed ? 'Развернуть панель' : 'Свернуть панель';
+    button.setAttribute('aria-label', button.title);
+    button.textContent = collapsed ? '▸' : '▾';
+    if (persist) try { localStorage.setItem('lyra.panel.' + panel.dataset.collapse, String(collapsed)); } catch {}
+  }
+  for (const panel of panels) {
+    const header = panel.querySelector('.panel-header');
+    const body = panel.querySelector('.panel-body');
+    body.id ||= 'panel-body-' + panel.dataset.collapse;
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'terminal-mode panel-collapse';
+    button.setAttribute('aria-controls', body.id);
+    header.append(button);
+    let collapsed = false;
+    try { collapsed = localStorage.getItem('lyra.panel.' + panel.dataset.collapse) === 'true'; } catch {}
+    setCollapsed(panel, button, collapsed, false);
+    button.addEventListener('click', () => setCollapsed(panel, button, panel.dataset.collapsed !== 'true'));
+  }
+  get('layout-reset').addEventListener('click', () => {
+    for (const property of ['--workspace-width', '--benchmark-width']) dashboardLayout.style.removeProperty(property);
+    try {
+      for (const pane of [modelWorkspace, benchmarkPanel]) {
+        for (const suffix of ['width', 'dashboard-width']) localStorage.removeItem(`lyra.layout.${pane.id}.${suffix}`);
+      }
+    } catch {}
+    for (const panel of panels) setCollapsed(panel, panel.querySelector('.panel-collapse'), false);
+    setSidebar(!mobile.matches);
+  });
+  const sidebar = get('project-sidebar');
+  const toggle = get('project-sidebar-toggle');
+  const mobile = matchMedia('(max-width: 720px)');
+  function setSidebar(open) {
+    sidebar.dataset.mobileOpen = String(open);
+    toggle.setAttribute('aria-expanded', String(open));
+  }
+  setSidebar(!mobile.matches);
+  mobile.addEventListener('change', () => setSidebar(!mobile.matches));
+  toggle.addEventListener('click', () => setSidebar(sidebar.dataset.mobileOpen !== 'true'));
+  get('project-sidebar').closest('.project-split').querySelector('.project-main').addEventListener('pointerdown', () => {
+    if (mobile.matches) setSidebar(false);
+  });
+  document.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && mobile.matches && sidebar.dataset.mobileOpen === 'true' && !document.querySelector('dialog[open], :popover-open')) {
+      setSidebar(false);
+      toggle.focus({ preventScroll: true });
+    }
+  });
+  sidebar.addEventListener('click', event => {
+    if (mobile.matches && event.target.closest('button[data-project-entry]:not(.project-entry-more):not(.project-entry-add):not(.project-tree-heading):not(.project-group-heading):not(.group-context-entry)')) {
+      setSidebar(false);
+      toggle.focus({ preventScroll: true });
+    }
+  });
+  const dialog = get('benchmark-details-dialog');
+  const tabs = [...get('benchmark-details-tabs').querySelectorAll('button')];
+  function selectTab(key) {
+    for (const tab of tabs) tab.setAttribute('aria-pressed', String(tab.dataset.benchmarkTab === key));
+    for (const pane of dialog.querySelectorAll('[data-benchmark-pane]')) pane.hidden = pane.dataset.benchmarkPane !== key;
+    if (key === 'code') get('benchmark-code-mode').open = true;
+  }
+  for (const tab of tabs) tab.addEventListener('click', () => selectTab(tab.dataset.benchmarkTab));
+  get('benchmark-details-open').addEventListener('click', () => {
+    selectTab('overview');
+    get('benchmark-details-model').textContent = get('benchmark-model').textContent;
+    dialog.showModal();
+  });
+  get('benchmark-details-close').addEventListener('click', () => dialog.close());
 }

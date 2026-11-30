@@ -176,8 +176,8 @@ export function createModels(session, { refreshControls, requestMetrics }) {
     if(!scenarioRun.disabled)changeModel('benchmark-profile','/model/benchmark/scenarios',{scenarios:[get('benchmark-scenario').value]});
   });
 
-  const roleSettings = createRoleSettings(session);
-  const list = createModelList({ selectModel, statusFor: modelStatus, labelFor });
+  const roleSettings = createRoleSettings(session, () => list.render(catalogNames(), session.metrics?.models, observedModel, liveCatalog(), providerName()));
+  const list = createModelList({ selectModel, statusFor: modelStatus, labelFor, rolesFor: name => roleSettings.rolesFor(name) });
   const settings = createContextSettings(session, {
     displayedModel, getRecord: () => benchmarkRecord, isMemoryChanging, refreshControls, requestMetrics,
   });
@@ -224,6 +224,12 @@ export function createModels(session, { refreshControls, requestMetrics }) {
       (!entry.context_profile && !selected.some(name => sameModelName(entry.name, name))) ||
       Date.parse(entry.expires_at) - Date.now() > farFuture)));
     quickRun.disabled = profileRun.disabled;
+    const benchmarkReason = !session.online ? 'Нет связи с Lyra' : !installed ? 'Модель недоступна' : blocked ? 'Дождись завершения текущей операции' : engineBlocked ? 'Движок занят или недоступен' : !selected.length ? 'Выбери хотя бы одну модель' : profileRun.disabled ? 'Освободи память: выгрузи закреплённые и посторонние модели' : '';
+    profileRun.title = quickRun.title = benchmarkReason || 'Запустить замер выбранных моделей';
+    const reasonNode = get('benchmark-block-reason');
+    reasonNode.hidden = !profileRun.disabled || !benchmarkReason || Boolean(session.run?.benchmark_running);
+    if (reasonNode.textContent !== benchmarkReason) reasonNode.textContent = benchmarkReason;
+    loadModel.title = pinModel.disabled ? (otherPinned ? 'Другая модель закреплена' : benchmarkReason || 'Загрузка недоступна') : loaded ? 'Модель уже загружена' : 'Загрузить модель';
     const profiling = session.run?.benchmark_profile_running;
     // Keep the active stop control available even after switching engine tabs.
     benchmarkStop.hidden = !profiling;
@@ -525,6 +531,7 @@ export function createModels(session, { refreshControls, requestMetrics }) {
     get('selected-model').hidden = !hasModel;
     get('model-name').textContent = labelFor(model) ?? '';
     get('benchmark-model').textContent = labelFor(model) ?? providerName();
+    get('benchmark-details-model').textContent = get('benchmark-model').textContent;
     settings.render();
     const { loaded, action, benchmarking, pinned } = modelStatus(model, models);
     const checkingPi = model === session.run?.operation_model && session.run?.benchmark_stage === 'checking_pi';
@@ -654,7 +661,7 @@ function renderBenchmarkBatch(batch, run, labelFor) {
   }));
 }
 
-function createRoleSettings(session) {
+function createRoleSettings(session, onSaved) {
   const form = get('model-roles-form');
   const fields = [...form.querySelectorAll('select')];
   const button = get('save-model-roles');
@@ -696,6 +703,7 @@ function createRoleSettings(session) {
       if (!response.ok) throw new Error();
       saved = await response.json();
       draft = { ...saved };
+      onSaved();
       feedback.textContent = '';
     } catch {
       feedback.textContent = 'Не удалось загрузить уровни интеллекта моделей.';
@@ -727,6 +735,7 @@ function createRoleSettings(session) {
       if (!response.ok) throw new Error(await response.text());
       saved = await response.json();
       draft = { ...saved };
+      onSaved();
       feedback.textContent = 'Уровни сохранены.';
     } catch (error) {
       feedback.textContent = error.message || 'Не удалось сохранить уровни интеллекта моделей.';
@@ -737,6 +746,9 @@ function createRoleSettings(session) {
   });
 
   return {
+    rolesFor(name) {
+      return ['low', 'medium', 'high'].filter(role => saved?.[role] === name).map(role => role[0].toUpperCase() + role.slice(1));
+    },
     update() {
       const connected = session.online && !session.closed;
       const reconnected = connected && !online;
