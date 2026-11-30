@@ -15,7 +15,7 @@ test('model controls stay below composer; benchmark results keep unique ids', ()
   assert.ok(html.indexOf('id="project-prompt-form"') < html.indexOf('id="project-model-controls"'));
   const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map(match => match[1]);
   assert.equal(new Set(ids).size, ids.length);
-  for (const tab of ['overview', 'context', 'code', 'scenarios', 'runtime']) {
+  for (const tab of ['quick', 'full', 'runtime']) {
     assert.match(html, new RegExp('data-benchmark-tab="' + tab + '"'));
     assert.match(html, new RegExp('data-benchmark-pane="' + tab + '"'));
   }
@@ -53,4 +53,27 @@ test('resource controls and passive statistics are shared across engines', () =>
   const models=read('js/models.js');
   assert.match(models,/fetch\('\/model\/resources'/);
   assert.match(models,/\/model\/runtime-profiles/);
+});
+
+test('benchmark exports stay separate and resource settings live in System',()=>{
+  const system=html.slice(html.indexOf('class="panel system-panel'),html.indexOf('id="model-workspace"'));
+  assert.match(system,/id="resource-settings"/);
+  assert.equal((system.match(/role="switch"/g)??[]).length,3);
+  assert.match(html,/id="benchmark-export-ollama"/);
+  assert.match(html,/id="benchmark-export-rs"/);
+  assert.doesNotMatch(read('js/models.js'),/lyra-benchmarks-both\.json|benchmark\/both\/export/);
+  for(const tab of ['performance','context','pi','code','scenarios','long']){
+    assert.match(html,new RegExp('data-benchmark-subtab="'+tab+'"'));
+    assert.match(html,new RegExp('data-benchmark-subpane="'+tab+'"'));
+  }
+});
+test('benchmark summary separates speed approval from fit and full from quick',()=>{
+  const {benchmarkSummary}=load('js/benchmark-results.js');
+  const p={sample:{context_tokens:8192},speed_probe:{context_tokens:8192,output_tokens:64,generation_tokens_per_second:40},verified_gpu_bytes:null};
+  const s=benchmarkSummary({provider_profile:{points:[p]},pi_check:true,fixed_comparison:{protocol:'benchmark_v5_fixed_4k',status:'complete',measured_at_unix:1},code_mode_benchmark:{measured_at_unix:2,expected_pairs:2,trials:[{off:{passed:true}}]}});
+  assert.equal(s.maxContext,8192);
+  assert.equal(s.quickState,'Замеры сохранены');
+  assert.equal(s.fullState,'Неполный замер');
+  assert.equal(s.fixed.measured_at_unix,1);
+  assert.equal(s.report.measured_at_unix,2);
 });

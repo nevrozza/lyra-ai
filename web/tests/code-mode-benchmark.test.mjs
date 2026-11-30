@@ -144,7 +144,7 @@ test('fixed V5 comparison never substitutes native legacy startup metrics', () =
   assert.match(nodes.get('benchmark-fixed-status').textContent,/несопоставимы/);
   context.renderFixedComparison({fixed_comparison:{protocol:'benchmark_v5_fixed_4k',status:'complete',expected_repeats:3,
     samples:[{},{},{}],summary:{load_ready_ms:{mean:2000,median:1800,min:1000,max:3200,samples:3}}}});
-  assert.equal(nodes.get('benchmark-launch-label').textContent,'Среднее время запуска · V5 / 4K');
-  assert.equal(nodes.get('benchmark-launch-time').textContent,'2 с');
+  assert.ok(!nodes.has('benchmark-launch-label'));
+  assert.ok(!nodes.has('benchmark-launch-time'));
   assert.equal(nodes.get('benchmark-fixed-results').children.length,8);
 });

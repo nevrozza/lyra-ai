@@ -165,14 +165,17 @@ export function createModels(session, { refreshControls, requestMetrics }) {
     } catch (error) { if (ticket === state.ticket) state.status = String(error.message ?? error); }
     finally { if (ticket === state.ticket) { state.loading = false; if (state === analysisState()) { showAnalysis(); refreshControls(); } } }
   });
-  get('benchmark-export').addEventListener('click', async () => {
-    const state = analysisState(), path = analysisPath() + '/export', provider = catalogSelector.value;
+  for (const [id,path,filename] of [
+    ['benchmark-export-ollama','/model/benchmark/export','lyra-benchmarks.json'],
+    ['benchmark-export-rs','/model/rustingstrata/benchmark/export','lyra-benchmarks-rustingstrata.json'],
+  ]) get(id).addEventListener('click', async () => {
+    const state = analysisState();
     try {
       const response = await fetch(path);
       if (!response.ok) throw Error(await response.text());
       const data = await response.json();
       const url = URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:'application/json'}));
-      const link=document.createElement('a');link.href=url;link.download=provider === 'both' ? 'lyra-benchmarks-both.json' : provider === 'ollama' ? 'lyra-benchmarks.json' : 'lyra-benchmarks-rustingstrata.json';link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+      const link=document.createElement('a');link.href=url;link.download=filename;link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
     } catch(error) { state.status=String(error.message??error); if (state === analysisState()) showAnalysis(); }
   });
   scenarioRun.addEventListener('click',()=>{
@@ -221,7 +224,10 @@ export function createModels(session, { refreshControls, requestMetrics }) {
     analysisOpen.disabled=session.closed||!session.online;
     analysisText.disabled=analysis.loading||session.closed;
     get('benchmark-analysis-refresh').disabled=analysis.loading||!session.online;
-    get('benchmark-export').disabled=!session.online;
+    get('benchmark-export-ollama').disabled=!session.online;
+    get('benchmark-export-rs').disabled=!session.online;
+    get('benchmark-export-ollama').hidden=mode()==='rustingstrata';
+    get('benchmark-export-rs').hidden=mode()==='ollama';
     const batch = session.run?.benchmark_batch;
     const selected = batchPicker.render(blocked);
     const unavailable = selected.some(name => !engineLive(engineFor(name))?.includes(name));
@@ -262,6 +268,9 @@ export function createModels(session, { refreshControls, requestMetrics }) {
     piCheckStatus.dataset.state = checkingPi ? 'pending' : piCheck === true ? 'passed' :
       piCheck === false || piError ? 'failed' : 'pending';
     piCheckStatus.title = checkingPi ? '' : piError ?? '';
+    get('benchmark-pi-detail').textContent=piCheckStatus.textContent;
+    get('benchmark-pi-detail').dataset.state=piCheckStatus.dataset.state;
+    get('benchmark-pi-error').textContent=checkingPi?'':piError??'';
     const savedDescription = benchmarkRecord?.description ?? '';
     editDescription.textContent = savedDescription.trim() ? savedDescription : 'Добавить описание…';
     editDescription.dataset.empty = String(!savedDescription.trim());
@@ -581,9 +590,9 @@ export function createModels(session, { refreshControls, requestMetrics }) {
     const activeBatch = session.run?.benchmark_batch?.active;
     profileRun.textContent = activeBatch ? (session.run.benchmark_stop_requested ? 'Остановка очереди…' : 'Бенчмарк ' + (session.run.benchmark_batch.current + 1) + '/' + session.run.benchmark_batch.entries.length) : benchmarking ?
       (session.run?.benchmark_stop_requested ? 'Остановка бенчмарка…' : checkingPi ?
-        'Проверка Pi…' : checkingCodeMode ? benchmarkStages[session.run.benchmark_stage] + (session.run.benchmark_trial ? ' · ' + session.run.benchmark_trial[0] + '/' + session.run.benchmark_trial[1] : '…') : 'Бенчмарк выполняется…') : 'Полный бенчмарк';
+        'Проверка Pi…' : checkingCodeMode ? benchmarkStages[session.run.benchmark_stage] + (session.run.benchmark_trial ? ' · ' + session.run.benchmark_trial[0] + '/' + session.run.benchmark_trial[1] : '…') : 'Бенчмарк выполняется…') : 'Полный';
     profileRun.title = strata() ? 'Последовательные холодные замеры контекста с перезапуском RustingStrata.' : 'Последовательные холодные замеры. Незакреплённые выбранные модели и профили Lyra будут выгружены.';
-    quickRun.title = strata() ? 'Профиль контекста и проверка Pi' : 'Профиль контекста и проверка Pi';
+    quickRun.title = 'Фиксированный тест 4K, профиль контекста и проверка Pi';
     get('benchmark-selection-note').textContent = 'Цифры — порядок запуска. Сними выбор и выбери модель снова, чтобы переместить её в конец. Стрелки меняют порядок без отдельного списка. Оба движка проверяются и очищаются между моделями.';
     get('ollama').textContent = models === null ? 'Ollama недоступна' : 'Ollama';
     pinModel.checked = action === 'pin' || (action !== 'unpin' && pinned);

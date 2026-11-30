@@ -245,7 +245,8 @@
         <header class="panel-header"><h2 id="system-title">Система</h2><span id="sampled" class="metrics-freshness" data-state="waiting" role="status" tabindex="0">Ожидаем данные</span></header>
         <div class="panel-body system">
           <div class="system-host">
-            <div class="metric"><span>CPU</span><output id="cpu-value">—</output></div>
+            <div class="gpu-heading"><strong>CPU / RAM</strong></div>
+            <div class="metric"><span>CPU</span><output id="cpu-value">—</output><meter id="cpu-meter" max="100" aria-label="Загрузка CPU" hidden></meter></div>
             <button id="ram-expand" class="metric ram-trigger" type="button" aria-haspopup="dialog" aria-controls="ram-dialog">
               <span>RAM</span><span class="ram-total"><output id="ram-value">—</output><span class="chevron" aria-hidden="true"></span></span>
               <meter id="ram" aria-label="Загрузка RAM" max="100" hidden></meter>
@@ -255,6 +256,24 @@
           <div class="metric-history-panel" aria-label="История нагрузки за последние замеры"><span class="secondary">История RAM</span><div id="ram-history" class="metric-history" aria-hidden="true"></div><span class="secondary">История GPU (макс.)</span><div id="gpu-history" class="metric-history" aria-hidden="true"></div></div>
           <p id="no-gpu" class="secondary gpu-empty">Ожидаем данные GPU…</p>
           <p id="ollama-memory-warning" class="memory-warning system-memory-warning" role="status" hidden></p>
+          <details id="resource-settings" class="model-roles system-resources">
+              <summary>Управление ресурсами</summary>
+              <form id="resource-settings-form" class="resource-settings-form">
+                <label for="resource-vram" title="Процент от полной физической ёмкости VRAM. Память других процессов учитывается; лимит общий для движков и применяется при выборе Auto, а не аппаратно.">Лимит VRAM <output id="resource-vram-value">90%</output></label>
+                <input id="resource-vram" name="vram_percent" type="range" min="10" max="100" step="1" value="90" disabled>
+                <p id="resource-vram-capacity" class="secondary"></p>
+                <label for="resource-ram" title="Процент от полной физической ёмкости RAM, с учётом занятой памяти и дополнительного резерва ОС. Не является жёстким лимитом выделения памяти движком.">Лимит RAM <output id="resource-ram-value">75%</output></label>
+                <input id="resource-ram" name="ram_percent" type="range" min="10" max="100" step="1" value="75" disabled>
+                <p id="resource-ram-capacity" class="secondary"></p>
+                <div class="resource-toggle-row"><label for="resource-hybrid">Гибридное размещение</label><span class="resource-help" tabindex="0" aria-label="Разрешает Auto выбирать измеренные конфигурации с размещением части весов или кэша в RAM. Скорость должна быть одобрена. Не заставляет движок переносить данные на CPU." data-tooltip="Разрешает Auto выбирать измеренные конфигурации с размещением части весов или кэша в RAM. Скорость должна быть одобрена. Не заставляет движок переносить данные на CPU.">ⓘ</span><label class="pin-switch resource-switch" title="Разрешает Auto выбирать измеренные конфигурации с размещением части весов или кэша в RAM. Скорость должна быть одобрена. Не заставляет движок переносить данные на CPU."><input id="resource-hybrid" class="visually-hidden" type="checkbox" role="switch" aria-label="Гибридное размещение" checked disabled><span class="settings-switch" aria-hidden="true"></span></label></div>
+                <div class="resource-toggle-row"><label for="resource-collect">Пассивное профилирование</label><span class="resource-help" tabindex="0" aria-label="Собирает наблюдения во время реальных задач из существующей телеметрии. Не запускает дополнительные запросы, бенчмарки или фоновый опрос. Отключение не удаляет накопленные данные." data-tooltip="Собирает наблюдения во время реальных задач из существующей телеметрии. Не запускает дополнительные запросы, бенчмарки или фоновый опрос. Отключение не удаляет накопленные данные.">ⓘ</span><label class="pin-switch resource-switch" title="Собирает наблюдения во время реальных задач из существующей телеметрии. Не запускает дополнительные запросы, бенчмарки или фоновый опрос. Отключение не удаляет накопленные данные."><input id="resource-collect" class="visually-hidden" type="checkbox" role="switch" aria-label="Пассивное профилирование" checked disabled><span class="settings-switch" aria-hidden="true"></span></label></div>
+                <div class="resource-toggle-row"><label for="resource-apply">Учитывать статистику в Auto</label><span class="resource-help" tabindex="0" aria-label="Использует достоверные наблюдения для консервативного уточнения потребности в памяти и временного исключения конфигураций с ошибками OOM при похожем бюджете. Не меняет галочку скорости. Работает и с ранее накопленными данными при выключенном сборе." data-tooltip="Использует достоверные наблюдения для консервативного уточнения потребности в памяти и временного исключения конфигураций с ошибками OOM при похожем бюджете. Не меняет галочку скорости. Работает и с ранее накопленными данными при выключенном сборе.">ⓘ</span><label class="pin-switch resource-switch" title="Использует достоверные наблюдения для консервативного уточнения потребности в памяти и временного исключения конфигураций с ошибками OOM при похожем бюджете. Не меняет галочку скорости. Работает и с ранее накопленными данными при выключенном сборе."><input id="resource-apply" class="visually-hidden" type="checkbox" role="switch" aria-label="Учитывать статистику в Auto" checked disabled><span class="settings-switch" aria-hidden="true"></span></label></div>
+                <p class="secondary">Общий бюджет обоих движков, от полной физической ёмкости. Учитывается память других процессов и резерв ОС. Это политика выбора Auto, не аппаратный ограничитель стороннего раннера.</p>
+                <div class="model-actions"><button id="resource-save" class="unload" type="submit" disabled>Применить</button><button id="resource-reload" class="unload" type="button">Обновить</button></div>
+                <div class="model-actions"><button id="resource-export" class="unload" type="button" disabled>Экспорт статистики</button><button id="resource-reset" class="unload" type="button" disabled>Очистить всю статистику</button></div>
+                <p id="resource-feedback" class="secondary" role="status"></p>
+              </form>
+            </details>
         </div>
       </section>
 
@@ -379,24 +398,6 @@
               </section>
               </div>
             </details>
-            <details id="resource-settings" class="model-roles">
-              <summary>Управление ресурсами</summary>
-              <form id="resource-settings-form" class="resource-settings-form">
-                <label for="resource-vram">Лимит VRAM <output id="resource-vram-value">90%</output></label>
-                <input id="resource-vram" name="vram_percent" type="range" min="10" max="100" step="1" value="90" disabled>
-                <p id="resource-vram-capacity" class="secondary"></p>
-                <label for="resource-ram">Лимит RAM <output id="resource-ram-value">75%</output></label>
-                <input id="resource-ram" name="ram_percent" type="range" min="10" max="100" step="1" value="75" disabled>
-                <p id="resource-ram-capacity" class="secondary"></p>
-                <label><input id="resource-hybrid" type="checkbox" checked disabled> Разрешить измеренные гибридные конфигурации</label>
-                <label><input id="resource-collect" type="checkbox" checked disabled> Собирать статистику реальных задач</label>
-                <label><input id="resource-apply" type="checkbox" checked disabled> Использовать накопленные данные в Auto</label>
-                <p class="secondary">Общий бюджет обоих движков, от полной физической ёмкости. Учитывается память других процессов и резерв ОС. Это политика выбора Auto, не аппаратный ограничитель стороннего раннера.</p>
-                <div class="model-actions"><button id="resource-save" class="unload" type="submit" disabled>Применить</button><button id="resource-reload" class="unload" type="button">Обновить</button></div>
-                <div class="model-actions"><button id="resource-export" class="unload" type="button" disabled>Экспорт статистики</button><button id="resource-reset" class="unload" type="button" disabled>Очистить всю статистику</button></div>
-                <p id="resource-feedback" class="secondary" role="status"></p>
-              </form>
-            </details>
             <details id="model-roles" class="model-roles" open>
               <summary>Уровни интеллекта моделей</summary>
               <form id="model-roles-form">
@@ -446,8 +447,8 @@
               </div>
             </details>
             <div class="model-actions benchmark-actions">
-              <button id="benchmark-profile-run" class="unload" type="button" disabled>Полный бенчмарк</button>
-              <button id="benchmark-quick-run" class="unload" type="button" title="Профиль контекста и проверка Pi" disabled>Быстрый бенчмарк</button>
+              <button id="benchmark-profile-run" class="unload" type="button" disabled>Полный</button>
+              <button id="benchmark-quick-run" class="unload" type="button" title="Фиксированный тест 4K, профиль контекста и проверка Pi" disabled>Быстрый</button>
               <button id="benchmark-stop" class="unload" type="button" title="Завершить текущий замер и сохранить результаты" hidden disabled>Остановить</button>
             </div>
             <section id="benchmark-batch" class="benchmark-batch" hidden aria-label="Очередь бенчмарков">
@@ -457,13 +458,17 @@
             </section>
             <p id="benchmark-block-reason" class="secondary benchmark-block-reason" role="status" hidden></p>
             <p id="benchmark-summary" class="secondary" role="status">Нет сохранённых замеров. Запусти Ollama и выбери модель.</p>
-            <div id="benchmark-results" class="benchmark-metric" hidden>
-              <p id="benchmark-launch-label" class="benchmark-metric-label">Среднее время запуска</p>
-              <output id="benchmark-launch-time">—</output>
-              <p id="benchmark-count"></p>
-            </div>
-            <p id="pi-check-status" class="benchmark-pi-status secondary" role="status"></p>
-            <div id="benchmark-overview-inline" class="benchmark-overview-inline" hidden></div>
+            <section class="benchmark-summary-section">
+              <div class="benchmark-section-heading"><h3>Быстрый бенчмарк</h3><span id="benchmark-quick-state" class="secondary"></span></div>
+              <p id="benchmark-quick-date" class="secondary benchmark-summary-date"></p>
+              <div id="benchmark-overview-inline" class="benchmark-overview-inline"></div>
+              <p id="pi-check-status" class="benchmark-pi-status secondary" role="status"></p>
+            </section>
+            <section class="benchmark-summary-section">
+              <div class="benchmark-section-heading"><h3>Полный бенчмарк</h3><span id="benchmark-full-state" class="secondary"></span></div>
+              <p id="benchmark-full-date" class="secondary benchmark-summary-date"></p>
+              <div id="benchmark-full-inline" class="benchmark-overview-inline"></div>
+            </section>
             <button id="benchmark-details-open" class="unload benchmark-details-open" type="button" aria-haspopup="dialog">Подробные результаты</button>
 
           </div>
@@ -582,10 +587,8 @@
     <div class="project-dialog-heading"><h3 id="benchmark-details-title">Результаты бенчмарка</h3><button id="benchmark-details-close" class="unload" type="button" aria-label="Закрыть результаты">Закрыть</button></div>
     <p id="benchmark-details-model" class="secondary"></p>
     <div id="benchmark-details-tabs" class="project-filters benchmark-detail-tabs" role="group" aria-label="Раздел результатов">
-      <button type="button" data-benchmark-tab="overview" aria-pressed="true">Обзор</button>
-      <button type="button" data-benchmark-tab="context" aria-pressed="false">Контекст</button>
-      <button type="button" data-benchmark-tab="code" aria-pressed="false">Code Mode</button>
-      <button type="button" data-benchmark-tab="scenarios" aria-pressed="false">Сценарии</button>
+      <button type="button" data-benchmark-tab="quick" aria-pressed="true">Быстрый</button>
+      <button type="button" data-benchmark-tab="full" aria-pressed="false">Полный</button>
       <button type="button" data-benchmark-tab="runtime" aria-pressed="false">Статистика работы</button>
     </div>
     <div data-benchmark-pane="runtime" hidden>
@@ -603,7 +606,13 @@
       <details><summary>Последние наблюдения</summary><div id="runtime-observations" class="runtime-observations"></div></details>
       <div class="model-actions"><button id="runtime-refresh" class="unload" type="button">Обновить</button><button id="runtime-export" class="unload" type="button">Экспорт модели</button><button id="runtime-reset" class="unload" type="button">Очистить статистику модели</button></div>
     </div>
-    <div data-benchmark-pane="overview">
+    <div data-benchmark-pane="quick">
+      <div class="project-filters benchmark-subtabs" role="group" aria-label="Быстрый бенчмарк">
+        <button type="button" data-benchmark-subtab="performance" aria-pressed="true">Производительность</button>
+        <button type="button" data-benchmark-subtab="context" aria-pressed="false">Контекст</button>
+        <button type="button" data-benchmark-subtab="pi" aria-pressed="false">Pi</button>
+      </div>
+      <div data-benchmark-subpane="performance">
       <section id="benchmark-fixed-comparison" class="benchmark-fixed-comparison" aria-labelledby="benchmark-fixed-title">
         <h3 id="benchmark-fixed-title">Сравнение движков · V5 / 4K</h3>
         <p id="benchmark-fixed-status" class="secondary" role="status"></p>
@@ -611,11 +620,12 @@
           <table><thead><tr><th>Метрика</th><th>Среднее</th><th>Медиана</th><th>Мин. — макс.</th><th>Замеры</th></tr></thead><tbody id="benchmark-fixed-results"></tbody></table>
         </div>
       </section>
-      <h3 class="benchmark-auto-title">Рабочий профиль Auto</h3>
-      <div id="benchmark-overview" class="benchmark-overview-grid"></div>
-      <p class="secondary">Подробные измерения и диагностика — на соседних вкладках.</p>
-    </div>
-    <div data-benchmark-pane="context" hidden><p id="benchmark-context-empty" class="secondary">Нет замеров контекста.</p><div id="benchmark-context-chart" class="benchmark-context-chart"></div>            <section id="benchmark-profile" aria-labelledby="benchmark-profile-title" hidden>
+      <details class="benchmark-legacy-diagnostics"><summary>Нативные замеры движка (не для сравнения)</summary>
+        <div id="benchmark-results" class="benchmark-metric" hidden><p id="benchmark-launch-label" class="benchmark-metric-label"></p><output id="benchmark-launch-time">—</output><p id="benchmark-count"></p></div>
+      </details>
+      </div>
+      <div data-benchmark-subpane="pi" hidden><h3>Совместимость с Pi</h3><p id="benchmark-pi-detail" role="status"></p><p id="benchmark-pi-error" class="secondary"></p><p class="secondary">Проверяется фактическая способность модели использовать инструменты. Не является оценкой качества всех агентных задач.</p></div>
+      <div data-benchmark-subpane="context" hidden><p id="benchmark-context-empty" class="secondary">Нет замеров контекста.</p><div id="benchmark-context-chart" class="benchmark-context-chart"></div>            <section id="benchmark-profile" aria-labelledby="benchmark-profile-title" hidden>
               <h3 id="benchmark-profile-title" class="visually-hidden">Результаты бенчмарка</h3>
               <div class="benchmark-table-scroll" role="region" aria-label="Результаты замеров" tabindex="0">
                 <table aria-labelledby="benchmark-profile-title" aria-describedby="benchmark-profile-note">
@@ -637,7 +647,14 @@
               </details>
             </section>
 </div>
-    <div data-benchmark-pane="code" hidden>            <details id="benchmark-code-mode" class="code-mode-comparison">
+    </div>
+    <div data-benchmark-pane="full" hidden>
+      <div class="project-filters benchmark-subtabs" role="group" aria-label="Полный бенчмарк">
+        <button type="button" data-benchmark-subtab="code" aria-pressed="true">Code Mode</button>
+        <button type="button" data-benchmark-subtab="scenarios" aria-pressed="false">Сценарии</button>
+        <button type="button" data-benchmark-subtab="long" aria-pressed="false">Длинный контекст</button>
+      </div>
+      <div data-benchmark-subpane="code">            <details id="benchmark-code-mode" class="code-mode-comparison">
               <summary>
                 <span id="benchmark-code-mode-title">Code Mode · сравнение</span>
                 <span class="code-mode-label">OFF / ON</span>
@@ -664,7 +681,7 @@
                 </div>
               </div>
             </details></div>
-    <div data-benchmark-pane="scenarios" hidden>
+    <div data-benchmark-subpane="scenarios" hidden>
       <p id="benchmark-scenarios-empty" class="secondary">Нет результатов сценариев.</p>
       <div id="benchmark-scenarios-actions" hidden><div class="model-actions">
                      <select id="benchmark-scenario" aria-label="Сценарий для повторного замера">
@@ -680,6 +697,8 @@
                         <tbody id="benchmark-agent-trial-results"></tbody></table>
                     </div>
                   </details>
+      </div>
+      <div data-benchmark-subpane="long" hidden><p id="benchmark-long-empty" class="secondary">Нет результатов длинного контекста.</p>
       <details id="benchmark-long-context" class="agent-trials" hidden>
                     <summary>Длинный контекст · профиль</summary>
                     <p id="benchmark-long-context-note" class="secondary"></p>
@@ -689,6 +708,7 @@
                     </div>
                     <pre id="benchmark-long-context-answer" class="secondary" style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:150px;overflow:auto" hidden></pre>
                   </details></div>
+    </div>
   </dialog>
   <dialog id="benchmark-analysis-dialog" class="project-dialog agents-dialog" aria-labelledby="benchmark-analysis-title">
     <div class="project-form">
@@ -703,7 +723,8 @@
       <p class="secondary" id="benchmark-analysis-status" role="status"></p>
       <div class="benchmark-analysis-dialog-actions">
         <button id="benchmark-analysis-refresh" class="unload" type="button">Актуализировать версию</button>
-        <button id="benchmark-export" class="unload" type="button">Экспорт JSON</button>
+        <button id="benchmark-export-ollama" class="unload" type="button">Экспорт Ollama JSON</button>
+        <button id="benchmark-export-rs" class="unload" type="button">Экспорт RS JSON</button>
         <span class="analysis-actions-spacer"></span>
         <button id="benchmark-analysis-close" class="unload" type="button">Закрыть</button>
         <button id="benchmark-analysis-save" type="button" disabled>Сохранить</button>

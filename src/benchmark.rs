@@ -811,11 +811,6 @@ impl Store {
         Ok(stable_revision(&serde_json::to_vec(&json!({"data":data,"environment":tasks::environment(None)})).map_err(io::Error::other)?))
     }
 
-    pub(crate) fn combined_export(&self, other: &Self) -> io::Result<Value> {
-        let records = self.combined_records(other)?;
-        Ok(json!({"revision":Self::benchmark_revision(&records)?,"comparison_protocol":"benchmark_v5_fixed_4k","models":records}))
-    }
-
     fn combined_records(&self, other: &Self) -> io::Result<Records> {
         let mut records = self.read()?;
         records.extend(other.read()?);
@@ -1640,7 +1635,13 @@ mod profile_tests {
         assert!(ollama.save_combined_analysis(&rs, "Both".into(), revision.clone()).unwrap());
         assert_eq!(ollama.benchmark_analysis().unwrap()["markdown"], "");
         assert_eq!(rs.benchmark_analysis().unwrap()["markdown"], "");
-        assert_eq!(ollama.combined_export(&rs).unwrap()["models"].as_object().unwrap().len(), 2);
+        let ollama_export=ollama.benchmark_export().unwrap();
+        let rs_export=rs.benchmark_export().unwrap();
+        assert_eq!(ollama_export["models"].as_object().unwrap().len(),1);
+        assert!(ollama_export["models"].get("local").is_some());
+        assert_eq!(rs_export["models"].as_object().unwrap().len(),1);
+        assert!(rs_export["models"].get("rustingstrata::local").is_some());
+        assert_ne!(ollama.path,rs.path);
         rs.save_pi_check("rustingstrata::local".into(), Ok(false)).unwrap();
         assert_eq!(ollama.combined_analysis(&rs).unwrap()["stale"], true);
         assert!(!ollama.save_combined_analysis(&rs, "Old".into(), revision).unwrap());
