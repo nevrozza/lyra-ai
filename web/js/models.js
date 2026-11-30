@@ -968,7 +968,7 @@ function createResourceSettings(session, displayedModel, onChanged) {
   const qualityStatus=get('quality-status'),qualitySummary=get('quality-summary'),qualityCategories=get('quality-categories'),qualityRecent=get('quality-recent');
   const categoryLabels={mechanical:'Механические правки',implementation:'Реализация',bug_fix:'Исправление ошибок',refactor:'Рефакторинг',review:'Ревью',other:'Другое'};
   const complexityLabels={trivial:'Тривиальная',simple:'Простая',moderate:'Средняя',complex:'Сложная',unknown:'Не указана'};
-  const verdictLabels={accepted:'Принято',needs_changes:'Нужны правки',rejected:'Отклонено'};
+  const verdictLabels={accepted:'Принято',needs_changes:'Нужны правки',rejected:'Отклонено',not_comparable:'Не оценивается'};
   const fraction=(n,d)=>d?whole.format(n??0)+' / '+whole.format(d)+' ('+oneDecimal.format(100*(n??0)/d)+'%)':'—';
   function renderQuality(data,model){
     qualitySummary.replaceChildren();qualityCategories.replaceChildren();qualityRecent.replaceChildren();
@@ -982,12 +982,14 @@ function createResourceSettings(session, displayedModel, onChanged) {
       ['Принято после правок',s.accepted_after_changes],
       ['Остались замечания',s.review_changes_unresolved],
       ['Без валидного ревью',s.technical_or_unconfirmed],
+      ['Несопоставимые задачи',s.excluded_from_review_quality],
       ['Доработки завершены',s.correction_completed+' / '+s.correction_steps],
       ['Смена исполнителя',s.changed_executor],
       ['Среднее до принятия',s.accepted_time_samples?duration(s.accepted_time_total_ms/s.accepted_time_samples):'—'],
       ['Оценка оркестратора',fraction(s.orchestrator_accepted,s.orchestrator_rated)],
       ['Оценка пользователя',fraction(s.user_accepted,s.user_rated)],
-      ['Проверки (по отчётам)',s.reported_checks_passed+' пройдено / '+s.reported_checks_failed+' не пройдено']
+      ['Проверки оркестратора (отчёт)',s.orchestrator_checks_passed+' пройдено / '+s.orchestrator_checks_failed+' не пройдено'],
+      ['Проверки пользователя (отчёт)',s.user_checks_passed+' пройдено / '+s.user_checks_failed+' не пройдено']
     ]){
       const node=element('div','');node.className='benchmark-overview-card';
       node.append(element('span',title),element('strong',String(value)));qualitySummary.append(node);
@@ -1000,7 +1002,7 @@ function createResourceSettings(session, displayedModel, onChanged) {
       const p=row.summary,tr=element('tr','');
       tr.append(element('th',(categoryLabels[row.category]??row.category)+' / '+(complexityLabels[row.complexity]??row.complexity)),
         element('td',String(p.tasks)),element('td',fraction(p.first_review_accepted,p.reviewed)),
-        element('td',String(p.accepted_after_changes)),element('td',String(p.review_changes_unresolved)),element('td',String(p.technical_or_unconfirmed)));
+        element('td',String(p.accepted_after_changes)),element('td',String(p.review_changes_unresolved)),element('td',String(p.technical_or_unconfirmed)+(p.excluded_from_review_quality?' · исключено: '+p.excluded_from_review_quality:'')));
       qualityCategories.append(tr);
     }
     for(const row of data.recent??[]){
@@ -1028,6 +1030,7 @@ function createResourceSettings(session, displayedModel, onChanged) {
         for(const [verdict,label] of Object.entries(verdictLabels)){
           const button=element('button',label);button.type='button';button.className='unload';
           button.setAttribute('aria-pressed',String(row.user?.verdict===verdict));
+          if(verdict==='not_comparable')button.title='Исключить из статистики качества, например при изменении требований или недостоверной оценке. История выполнения сохранится.';
           button.addEventListener('click',async()=>{
             const checks=check.value||null,check_evidence=evidence.hidden?null:evidence.value.trim();
             if(['passed','failed'].includes(checks)&&!check_evidence){qualityStatus.textContent='Укажите фактически выполненную проверку и результат.';evidence.focus();return;}

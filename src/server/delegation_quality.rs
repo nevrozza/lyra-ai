@@ -40,7 +40,7 @@ impl Outcome{
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(rename_all="snake_case")]
-pub(super) enum Verdict{Accepted,NeedsChanges,Rejected}
+pub(super) enum Verdict{Accepted,NeedsChanges,Rejected,NotComparable}
 #[derive(Clone,Debug,Serialize,Deserialize)]
 pub(super) struct Event{
     pub project_id:u64,pub root_id:u64,pub step_id:u64,pub model:String,pub stage:Stage,
@@ -105,7 +105,9 @@ struct Summary{
     correction_steps:usize,correction_completed:usize,changed_executor:usize,
     accepted_time_samples:usize,accepted_time_total_ms:u64,
     orchestrator_rated:usize,orchestrator_accepted:usize,user_rated:usize,user_accepted:usize,
+    orchestrator_not_comparable:usize,user_not_comparable:usize,excluded_from_review_quality:usize,
     reported_checks_passed:usize,reported_checks_failed:usize,
+    orchestrator_checks_passed:usize,orchestrator_checks_failed:usize,user_checks_passed:usize,user_checks_failed:usize,
 }
 impl Summary{
     fn add(&mut self,r:&Root){
@@ -113,12 +115,16 @@ impl Summary{
         let outcome=outcome_key(r.root.status);
         *self.root_outcomes.entry(outcome.clone()).or_default()+=1;
         *self.root_attempt_outcomes.entry(outcome).or_default()+=1;
-        for (outcome,count) in &r.earlier_root_outcomes{*self.root_attempt_outcomes.entry(outcome.clone()).or_default()+=count;}
+        for (outcome,count) in &r.earlier_root_outcomes{*self.root_attempt_outcomes.entry(outcome.clone()).or_default()+=*count;}
         self.review_runs_without_verdict+=r.steps.iter().filter(|e|e.stage==Stage::Review&&e.verdict.is_none()).count();
         for step in &r.steps{*self.follow_up_outcomes.entry(outcome_key(step.status)).or_default()+=1;}
         if r.root_had_retry{self.root_retried+=1;}
         if r.root.status==Outcome::Completed{self.completed_process+=1;}
-        if let Some(first)=r.first_review(){
+        // A user exclusion is authoritative. Otherwise an orchestrator
+        // exclusion indicates changed requirements or unusable evidence.
+        let excluded=r.user.as_ref().map(|f|f.verdict).or_else(||r.orchestrator.as_ref().map(|f|f.verdict))==Some(Verdict::NotComparable);
+        if excluded{self.excluded_from_review_quality+=1;}
+        else if let Some(first)=r.first_review(){
             self.reviewed+=1;
             if first==Verdict::Accepted{
                 self.first_review_accepted+=1;
@@ -131,15 +137,24 @@ impl Summary{
         }else{self.technical_or_unconfirmed+=1;}
         self.correction_steps+=r.fixes().count();
         self.correction_completed+=r.fixes().filter(|e|e.status==Outcome::Completed).count();
-        self.changed_executor+=(r.fixes().any(|e|e.model!=r.root.model) as usize);
-        if let Some(ms)=r.accepted_after_ms(){self.accepted_time_samples+=1;self.accepted_time_total_ms=self.accepted_time_total_ms.saturating_add(ms);}
-        if let Some(f)=&r.orchestrator{self.orchestrator_rated+=1;self.orchestrator_accepted+=((f.verdict==Verdict::Accepted) as usize);}
-        if let Some(f)=&r.user{self.user_rated+=1;self.user_accepted+=((f.verdict==Verdict::Accepted) as usize);}
-        // Separate explicit reports; one source never overwrites the other.
-        for f in [&r.orchestrator,&r.user].into_iter().flatten(){
-            self.reported_checks_passed+=(matches!(f.checks,Some(Check::Passed)) as usize);
-            self.reported_checks_failed+=(matches!(f.checks,Some(Check::Failed)) as usize);
+        self.changed_executor+=r.fixes().any(|e|e.model!=r.root.model) as usize;
+        if !excluded {
+            if let Some(ms)=r.accepted_after_ms(){self.accepted_time_samples+=1;self.accepted_time_total_ms=self.accepted_time_total_ms.saturating_add(ms);}
         }
+        if let Some(f)=&r.orchestrator{
+            if f.verdict==Verdict::NotComparable{self.orchestrator_not_comparable+=1;}
+            else{self.orchestrator_rated+=1;self.orchestrator_accepted+=(f.verdict==Verdict::Accepted) as usize;}
+            self.orchestrator_checks_passed+=matches!(f.checks,Some(Check::Passed)) as usize;
+            self.orchestrator_checks_failed+=matches!(f.checks,Some(Check::Failed)) as usize;
+        }
+        if let Some(f)=&r.user{
+            if f.verdict==Verdict::NotComparable{self.user_not_comparable+=1;}
+            else{self.user_rated+=1;self.user_accepted+=(f.verdict==Verdict::Accepted) as usize;}
+            self.user_checks_passed+=matches!(f.checks,Some(Check::Passed)) as usize;
+            self.user_checks_failed+=matches!(f.checks,Some(Check::Failed)) as usize;
+        }
+        self.reported_checks_passed=self.orchestrator_checks_passed+self.user_checks_passed;
+        self.reported_checks_failed=self.orchestrator_checks_failed+self.user_checks_failed;
     }
 }
 pub(super) struct Store{path:PathBuf,rows:Mutex<Vec<Root>>}
@@ -323,5 +338,20 @@ mod tests{
         let feedback=FeedbackInput{project_id:1,root_id:1,verdict:Verdict::Accepted,checks:None,check_evidence:None};
         assert!(store.feedback(feedback,Source::User).is_err());
         assert_eq!(store.export(None,None,false)["models"]["model"]["reviewed"],0);
+    }
+    #[test]
+    fn changed_requirements_exclude_review_not_process_counts_and_user_has_priority(){
+        let dir=tempfile::tempdir().unwrap();let store=Store::load(dir.path().join("quality.json")).unwrap();
+        store.record(event(1,1,"model",Stage::Root,Outcome::Completed,None,100),true).unwrap();
+        store.record(event(1,2,"reviewer",Stage::Review,Outcome::Completed,Some(Verdict::NeedsChanges),200),true).unwrap();
+        let rating=|verdict|FeedbackInput{project_id:1,root_id:1,verdict,checks:None,check_evidence:None};
+        store.feedback(rating(Verdict::NotComparable),Source::Orchestrator).unwrap();
+        let value=store.export(None,None,false);let s=&value["models"]["model"];
+        assert_eq!(s["tasks"],1);assert_eq!(s["reviewed"],0);assert_eq!(s["excluded_from_review_quality"],1);
+        assert_eq!(s["orchestrator_rated"],0);assert_eq!(s["orchestrator_not_comparable"],1);
+        store.feedback(rating(Verdict::NeedsChanges),Source::User).unwrap();
+        let value=store.export(None,None,false);let s=&value["models"]["model"];
+        assert_eq!(s["reviewed"],1);assert_eq!(s["first_review_needs_changes"],1);
+        assert_eq!(s["user_rated"],1);assert_eq!(s["user_accepted"],0);
     }
 }

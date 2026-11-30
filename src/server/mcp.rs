@@ -539,7 +539,7 @@ fn tools() -> Value {
         orchestrator_skill::tool(),
         complete_step,
         json!({"name":"record_delegation_feedback","description":"Record your own explicit acceptance or rejection of an already evaluated queued task output. Use its original root ID, not a review/fix child. Never claim user approval or tests you did not observe. This changes descriptive statistics only.",
-            "inputSchema":{"type":"object","properties":{"project_id":{"type":"integer","minimum":1},"root_id":{"type":"integer","minimum":1},"verdict":{"enum":["accepted","needs_changes","rejected"]},"checks":{"enum":["passed","failed","not_run"]},"check_evidence":{"type":"string","maxLength":500,"description":"Required for passed/failed: actual command or check and observed outcome, without secrets."}},"required":["project_id","root_id","verdict"],"additionalProperties":false}}),
+            "inputSchema":{"type":"object","properties":{"project_id":{"type":"integer","minimum":1},"root_id":{"type":"integer","minimum":1},"verdict":{"enum":["accepted","needs_changes","rejected","not_comparable"],"description":"Use not_comparable for changed requirements or non-attributable evidence; it is not a quality rejection."},"checks":{"enum":["passed","failed","not_run"]},"check_evidence":{"type":"string","maxLength":500,"description":"Required for passed/failed: actual command or check and observed outcome, without secrets."}},"required":["project_id","root_id","verdict"],"additionalProperties":false}}),
         retry_task,
         enqueue_and_wait,
         await_project_tasks,
