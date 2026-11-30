@@ -52,7 +52,7 @@ Set `enabled` to `true` for servers you want Pi to connect to, or remove an entr
 
 The MCP timeout defaults to 60 seconds in Codex. Lyra's new waits default to 3300 seconds (55 minutes), leaving room for the enqueue and response within the recommended 3600-second client timeout. This does not change the timeout of a single local Pi run. If an HTTP proxy or client has a shorter request timeout, configure it accordingly or use an explicit `timeout_seconds` below the effective limit. The tools require a client that permits long-running MCP requests.
 
-See [Codex MCP configuration](https://learn.chatgpt.com/docs/extend/mcp?surface=cli#other-configuration-options). Lyra defaults to loopback; its optional LAN mode is unauthenticated and should only be used on a trusted network.
+See [Codex MCP configuration](https://learn.chatgpt.com/docs/extend/mcp?surface=cli#other-configuration-options). Lyra defaults to loopback. Optional legacy LAN mode exposes only unauthenticated read-only `/metrics` and `/ram` to actual non-loopback peers; the dashboard, project data, MCP and all mutations remain loopback-only. For laptop work use the authenticated compute-only mode below.
 
 ## Automatic context sizing
 
@@ -176,10 +176,7 @@ not a second model server. It serves a versioned JSON-lines workspace protocol
 over stdio. OpenSSH provides encrypted transport and host/user authentication;
 Node does not open a new HTTP port or use the unauthenticated LAN API.
 
-**This is not yet a remote Lyra project.** The server's project picker, Pi runs,
-queue, review tools, terminal approvals and dashboard are still local. The
-connection probe below verifies the Node protocol, not remote model execution.
-Do not register a Mac path as a local Windows project.
+The connection probe below verifies the Node protocol independently of Pi. To use it for actual delegated Work, see the compute-only configuration below. Do not register a Mac path as a local Windows project.
 
 ### Manual connection check
 
@@ -241,10 +238,126 @@ run those writers concurrently against the same project. An interrupted or
 timed-out write may have succeeded: inspect the actual file and reread it
 before any retry; a new session starts with no read versions.
 
-Next integration boundary: represent a workspace as a device plus a native
-path (not a Windows PathBuf for a Mac path); route every Pi file, directory,
-review and approved command operation through the selected workspace backend.
-Store project/device bindings independently of the local project metadata and
-keep a task on its originally reserved workspace. Surface offline state without
-falling back to desktop paths. Then add terminal approval/cancellation, device
-management and orchestration instructions before enabling remote Work mode.
+### Compute-only server: use Codex on the laptop
+
+This opt-in mode runs Pi and the selected local inference engine on the
+desktop, but exposes only remote file tools to the model. The laptop must run
+the updated Node version. One remote project and one serial Node session are
+supported. No terminal (on either device), worker MCP, Code Mode, skill assets,
+direct Git metadata, or external/launch queue steps are available. Review can
+read/list remote files but cannot modify them; report runtime checks as not
+run. The project root and SSH alias are fixed by the desktop owner; a remote
+client cannot register a different folder or host.
+
+Stop the ordinary Lyra server first. Keep desktop SSH Remote Login disabled;
+no inbound connection to the desktop is required. Start Ollama locally
+using its normal executable (not through the laptop). To use RustingStrata,
+first configure its executable, model directory and context in the local
+dashboard, stop that instance, then add the locally authorized
+`--compute-start-rustingstrata` flag to the command below.
+
+On the desktop, generate a random secret in PowerShell, store it privately
+and transfer it to your laptop through a trusted channel:
+
+```powershell
+$bytes = New-Object byte[] 32
+$rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+$rng.GetBytes($bytes)
+$rng.Dispose()
+$token = -join ($bytes | ForEach-Object { $_.ToString("x2") })
+$tokenFile = Join-Path $env:LOCALAPPDATA "LyraAI\compute-token.txt"
+New-Item -ItemType Directory -Force (Split-Path $tokenFile) | Out-Null
+Set-Content -Path $tokenFile -Value $token -NoNewline
+```
+
+Keep the secret out of the repository, prompts and logs. Configure the
+existing lyra-mac Node alias and run --node-probe first. Copy the exact
+canonical remote workspace from the probe, including its native OS syntax.
+
+```powershell
+.\target\debug\lyra-agent.exe --compute-node lyra-mac --compute-root "/Users/your-mac-user/Code/MyProject" --compute-token-file $tokenFile
+```
+
+Use the same Pi installation/configuration prerequisites as the desktop
+launcher. Compute-only binds exclusively to 127.0.0.1:8788. Normal Lyra
+cannot bind this reserved port. A data-directory lock prevents concurrent
+normal/compute instances for the same account/data directory. The dedicated
+compute-projects catalog and immutable alias/root binding prevent an ordinary
+restart from running remote jobs against local files. Back up the dedicated
+catalog before changing its binding; never repurpose its existing tasks.
+
+Create a second OpenSSH alias on the desktop, for example lyra-mac-tunnel,
+with the same verified Mac host/user but without RemoteCommand. Use a
+separate restricted SSH key for forwarding if possible. With Remote Login
+enabled on the Mac and remote forwarding restricted to loopback (the default
+GatewayPorts no), initiate the reverse tunnel FROM the desktop:
+
+```powershell
+ssh -N -o BatchMode=yes -o StrictHostKeyChecking=yes -o ExitOnForwardFailure=yes -o ForwardAgent=no -R 127.0.0.1:8788:127.0.0.1:8788 lyra-mac-tunnel
+```
+
+This requires no inbound SSH server on the desktop and does not provide
+a laptop-to-desktop SSH shell. Keep the tunnel running while using Codex;
+close it when finished. Do not forward the ordinary dashboard port 8787 or
+either inference engine port. Other local processes on the Mac cannot use
+compute MCP without the bearer token.
+
+On the Mac, supply the token to Codex through its environment and configure
+its MCP connection, for example:
+
+```toml
+[mcp_servers.lyra]
+url = "http://127.0.0.1:8788/mcp"
+bearer_token_env_var = "LYRA_COMPUTE_TOKEN"
+tool_timeout_sec = 3600
+```
+
+Set LYRA_COMPUTE_TOKEN in the environment of the Codex process; do not put the
+literal token in config.toml. The server requires Authorization: Bearer
+on every compute request. Reconnect Codex. Call list_projects to obtain the
+automatically created project, then create a Work chat or enqueue a batch.
+Omit workspace. Model-facing paths are relative to the Mac workspace; use
+ls with "." to list its root. The orchestrator's normal skill is adapted by
+compute-only MCP initialize instructions. Actual writes occur on the Mac;
+a lost Node connection fails the task rather than selecting desktop files.
+
+#### Security boundary and remaining work
+
+The current cross-platform workspace isolation is capability-based, not an
+OS-level process sandbox. The Node process uses guarded path resolution,
+read/version checks and serialized file sessions. The compute server rejects
+desktop command execution in the Rust command dispatcher even if an old
+permission setting allows it. Its MCP surface is allowlisted, bearer-gated,
+and has no dashboard/admin routes. The model receives only remote RPC file
+tools, no local file built-ins, no shell, and no local skills/MCP/Code Mode.
+Pi starts in a separate empty temporary directory. Node and server never
+fall back to the desktop workspace on errors. The transport is encrypted
+through SSH; neither machine exposes an unauthenticated new LAN service.
+
+These controls do not make a compromised Pi binary or an arbitrary native
+process safe; Pi still runs under the desktop OS account. Use a dedicated
+unprivileged desktop account where practical. The existing path resolver is
+not a kernel sandbox and cannot eliminate all races with arbitrary local
+writers. The SSH configuration, token file and allowed Node root remain
+owner-controlled. Do not authorize home directories or sensitive folders.
+A separate local Lyra process on the laptop must not write the same project
+concurrently.
+
+Before enabling terminal execution, implement a shared deny-by-default
+execution policy with OS-specific isolation backends (Windows restricted
+process/container, macOS supported sandbox backend, Linux namespaces or
+equivalent), enforce the workspace and read-only review boundary in the
+backend itself, limit environment/network and child processes, and verify
+isolation on each OS. Unsupported or unavailable sandbox must block
+execution, not fall back to a normal shell. No remote command currently
+runs on the compute PC or the laptop via Lyra. Device UI, multiple remote
+projects, remote search/diff, terminal and cross-platform process sandbox
+are subsequent integration work.
+
+Manual checks for this phase: on a scratch Mac project, verify no-token and
+wrong-token requests fail; correct token allows only compute tools. Ask for
+a file create/edit/read, verify the real file on the Mac, and verify traversal,
+absolute paths, Git metadata access and attempted PC commands are refused.
+Review must be read-only. Disconnect the Node mid-task and inspect the
+actual file before retrying. Verify normal server cannot listen on 8788
+and legacy LAN access cannot call MCP or mutate anything.
