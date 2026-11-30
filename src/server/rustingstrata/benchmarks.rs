@@ -337,6 +337,15 @@ async fn run(
         let gpus = benchmark::gpu_snapshot();
         let identity = store.strata_models.profile_identity(&worker, &key, &gpus);
         if let Ok((identity, weights)) = identity {
+            // Quick means a fresh short request and Pi check. Reuse an existing
+            // compatible measured profile when it still has a fitting window.
+            // Full remains the explicit way to remeasure/extend the profile.
+            let budget = gpus.first().and_then(|gpu| gpu.vram.as_ref())
+                .map(|vram| crate::context::gpu_budget(vram.total.saturating_sub(vram.used), 1)).unwrap_or(0);
+            let reuse_profile = quick && store.strata_benchmarks.get(&key).ok()
+                .and_then(|record| record.provider_profile)
+                .is_some_and(|profile| profile.identity == identity && profile.fit(budget).is_some());
+            if !reuse_profile {
             let mut profile = ProviderProfile { identity, points: Vec::new(), stopped_reason: None };
             let mut windows = vec![4096u32].into_iter();
             let mut lower = None::<u32>;
@@ -347,13 +356,22 @@ async fn run(
                     profile.stopped_reason = Some("Прогон остановлен пользователем.".into()); break;
                 }
                 let tokens = match (lower, upper) {
-                    (Some(low), Some(high)) if high.saturating_sub(low) > 2048 => {
+                    (Some(low), Some(high)) if !quick && high.saturating_sub(low) > 2048 => {
                         let mid = (low + (high-low)/2) / 1024 * 1024;
                         if mid <= low || mid >= high { break; } mid
                     }
                     (_, Some(_)) => break,
                     (_, None) => match windows.next() { Some(tokens) => tokens, None => break },
                 };
+                // Don't start a large prompt that previous real prefill rates
+                // indicate is likely to exceed the selected benchmark budget.
+                // This is a time limit, never a claim about VRAM capacity.
+                let prefill_limit = if quick { 180.0 } else { 1500.0 };
+                if profile.estimated_prefill_seconds(tokens).is_some_and(|seconds| seconds > prefill_limit) {
+                    profile.stopped_reason = Some(format!("Окно {tokens} не измерено: ожидаемое время prefill превышает {prefill_limit:.0} с. {}",
+                        if quick { "Для дальнейшего профилирования запусти полный бенчмарк." } else { "Остались только фактически подтверждённые окна." }));
+                    break;
+                }
                 let worker = store.strata_models.empty_for_profile(&store)?;
                 let sampler = GpuSampler::start();
                 let started = Instant::now();
@@ -377,23 +395,31 @@ async fn run(
                             point.verified_gpu_bytes = None;
                             point.resident_gpu_bytes = None;
                         }
-                        let valid = point.verified_gpu_bytes.zip(point.available_gpu_bytes).is_some_and(|(bytes, available)| bytes <= crate::context::gpu_budget(available, 1))
-                            && point.sample.output_tokens >= 64 && point.sample.generation_tokens_per_second.is_some_and(|rate| rate.is_finite() && rate > 0.0)
-                            && profile.slowdown(&point).is_none();
+                        let failure = match point.verified_gpu_bytes.zip(point.available_gpu_bytes) {
+                            Some((bytes, available)) if bytes > crate::context::gpu_budget(available, 1) =>
+                                Some(format!("Окно {tokens}: VRAM {bytes} Б превышает бюджет {} Б", crate::context::gpu_budget(available, 1))),
+                            None => Some(format!("Окно {tokens}: холодный замер VRAM, заполнение контекста или GPU-раннер не подтверждены")),
+                            _ if point.sample.output_tokens < 64 || !point.sample.generation_tokens_per_second.is_some_and(|rate| rate.is_finite() && rate > 0.0) =>
+                                Some(format!("Окно {tokens}: недостаточно токенов для подтверждения генерации")),
+                            _ => None,
+                        };
                         profile.points.push(point);
                         if !same_identity {
                             profile.stopped_reason = Some("Profile identity changed during benchmark".into()); break;
                         }
-                        if valid { lower = Some(tokens); } else {
-                            upper = Some(tokens); profile.stopped_reason = Some(format!("At {tokens} tokens VRAM fit or generation speed was not confirmed"));
-                        }
+                        if let Some(reason) = failure {
+                            upper = Some(tokens); profile.stopped_reason = Some(reason);
+                        } else { lower = Some(tokens); }
                     }
-                    Err(error) => { upper = Some(tokens); profile.stopped_reason = Some(format!("{tokens} tokens: {error}")); }
+                    // A request failure/timeout is not a measured VRAM boundary;
+                    // avoid repeatedly submitting similarly expensive requests.
+                    Err(error) => { profile.stopped_reason = Some(format!("{tokens} tokens: {error}")); break; }
                 }
             }
             profile.points.sort_by_key(|point| point.sample.context_tokens);
             store.strata_benchmarks.save_provider_profile(key.clone(), profile).map_err(|error| error.to_string())?;
             store.task.send_modify(Snapshot::model_record_changed);
+            }
         } else if manual_context.is_none() {
             return Err(identity.err().unwrap_or_else(|| "Cannot establish profile identity".into()));
         }
@@ -424,8 +450,10 @@ async fn run(
     {
         return Ok(());
     }
-    let think = app.strata_benchmarks.get(model).map_err(|error| error.to_string())?.think;
-    let pi = pi::check_on_provider(model, Some(context_tokens), think.as_ref(), Some(provider)).await;
+    let record = app.strata_benchmarks.get(model).map_err(|error| error.to_string())?;
+    let timeout_secs = pi::provider_check_timeout(record.provider_performance.as_ref());
+    let think = record.think;
+    let pi = pi::check_on_provider(model, Some(context_tokens), think.as_ref(), Some(provider), timeout_secs).await;
     let passed = matches!(pi, Ok(true));
     let store = app.clone();
     let key = model.to_owned();

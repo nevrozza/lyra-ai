@@ -245,9 +245,12 @@ impl Models {
                 .and_then(|p| p.resident_gpu_bytes)
         }).unwrap_or(0);
         let available = vram.total.saturating_sub(vram.used).saturating_add(reclaim).min(vram.total);
-        match profile.fit(crate::context::gpu_budget(available, 1)) {
-            Some(tokens) => AutoChoice::chosen(tokens, "measured", "largest cold-measured context fitting VRAM without a large generation slowdown"),
-            None => AutoChoice::unavailable("no measured context fits the VRAM and generation speed limits"),
+        let budget = crate::context::gpu_budget(available, 1);
+        match profile.fit(budget) {
+            Some(tokens) if profile.fast_fit(budget).is_some_and(|fast| fast < tokens) =>
+                AutoChoice::chosen(tokens, "measured", "largest cold-measured context fitting VRAM; generation is slower than at a smaller window"),
+            Some(tokens) => AutoChoice::chosen(tokens, "measured", "largest cold-measured context fitting VRAM"),
+            None => AutoChoice::unavailable("no verified measured context fits the available VRAM"),
         }
     }
 

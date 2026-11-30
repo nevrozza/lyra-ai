@@ -108,13 +108,30 @@ impl ProviderProfile {
             .filter_map(comparable).reduce(f64::max)?;
         (rate <= 0.70 * reference).then(|| (100.0 * (1.0 - rate / reference)).round() as u8)
     }
+    fn point_fits(point: &ProviderPoint, budget: u64) -> bool {
+        point.verified_gpu_bytes.is_some_and(|bytes| bytes <= budget)
+            && point.sample.output_tokens >= 64
+            && point.sample.generation_tokens_per_second.is_some_and(|rate| rate.is_finite() && rate > 0.0)
+    }
+
+    // A verified, slower window is still a usable context. The larger
+    // context may avoid another generation/compaction round in Work.
     pub(crate) fn fit(&self, budget: u64) -> Option<u32> {
-        self.points.iter().filter(|p| {
-            p.verified_gpu_bytes.is_some_and(|bytes| bytes <= budget)
-                && p.sample.output_tokens >= 64
-                && p.sample.generation_tokens_per_second.is_some_and(|rate| rate.is_finite() && rate > 0.0)
-                && self.slowdown(p).is_none()
-        }).map(|p| p.sample.context_tokens).max()
+        self.points.iter().filter(|point| Self::point_fits(point, budget))
+            .map(|point| point.sample.context_tokens).max()
+    }
+
+    pub(crate) fn fast_fit(&self, budget: u64) -> Option<u32> {
+        self.points.iter().filter(|point| Self::point_fits(point, budget) && self.slowdown(point).is_none())
+            .map(|point| point.sample.context_tokens).max()
+    }
+
+    pub(crate) fn estimated_prefill_seconds(&self, tokens: u32) -> Option<f64> {
+        let rate = self.points.iter().filter(|point| point.verified_gpu_bytes.is_some())
+            .filter_map(|point| point.sample.prefill_tokens_per_second)
+            .filter(|rate| rate.is_finite() && *rate > 0.0)
+            .reduce(f64::min)?;
+        Some(f64::from(tokens) / rate)
     }
 }
 
@@ -339,6 +356,15 @@ impl TimingAverage {
 }
 
 impl Record {
+    // Explicit provider refusal is distinct from a timeout or failed task.
+    // Old records keep working without a new persisted schema.
+    pub(crate) fn tools_unsupported(&self) -> bool {
+        self.pi_check_error.as_deref().is_some_and(|error| {
+            let error = error.to_ascii_lowercase();
+            error.contains("tools are not supported") || error.contains("tool calling is not supported")
+        })
+    }
+
     fn average_run(&self) -> Option<TimingAverage> {
         // Earlier files only retained the latest measurement.
         self.average_run.or_else(|| {
@@ -1520,13 +1546,24 @@ mod provider_profile_tests {
         }, verified_gpu_bytes: bytes, resident_gpu_bytes: bytes, available_gpu_bytes: Some(1000) }
     }
     #[test]
-    fn largest_measured_window_excludes_slow_and_unverified_points() {
+    fn largest_measured_window_and_fast_window_are_distinct() {
         let profile = ProviderProfile { identity: "test".into(), stopped_reason: None,
             points: vec![point(4096, Some(100), 20.0), point(8192, Some(200), 18.0),
                 point(16384, Some(300), 10.0), point(32768, None, 21.0)] };
-        assert_eq!(profile.fit(1000), Some(8192));
+        assert_eq!(profile.fit(1000), Some(16384));
+        assert_eq!(profile.fast_fit(1000), Some(8192));
         assert_eq!(profile.fit(150), Some(4096));
         assert_eq!(profile.fit(99), None);
         assert_eq!(profile.slowdown(&profile.points[2]), Some(50));
+        assert_eq!(profile.fast_fit(99), None);
+    }
+
+    #[test]
+    fn native_tool_refusal_is_distinct_from_timeout() {
+        let mut record = Record::default();
+        record.pi_check_error = Some("Pi: 400: tools are not supported for gemma4".into());
+        assert!(record.tools_unsupported());
+        record.pi_check_error = Some("Проверка Pi превысила 120 секунд".into());
+        assert!(!record.tools_unsupported());
     }
 }

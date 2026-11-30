@@ -240,10 +240,14 @@ export function createModels(session, { refreshControls, requestMetrics }) {
     const piCheck = benchmarkRecord?.pi_check;
     const checkingPi = profiling && session.run.operation_model === observedModel && session.run?.benchmark_stage === 'checking_pi';
     const piError = benchmarkRecord?.pi_check_error;
+    const toolsUnsupported = strata() && /tools are not supported|tool calling is not supported/i.test(piError ?? '');
+    const piTimeout = /превысила \d+ секунд/i.test(piError ?? '');
     piCheckStatus.hidden = !benchmarkRecord && !checkingPi;
     piCheckStatus.textContent = checkingPi ? 'Проверяем поддержку Pi…' :
       piCheck === true ? '✓ Поддержка Pi подтверждена' :
+      toolsUnsupported ? '✕ Движок не поддерживает tools для этой модели (Work недоступен)' :
       piCheck === false ? '✕ Поддержка Pi не подтверждена' :
+      piTimeout ? 'Проверка Pi: превышено время ожидания' :
       piError ? '✕ Не удалось проверить Pi' : 'Поддержка Pi не проверена';
     piCheckStatus.dataset.state = checkingPi ? 'pending' : piCheck === true ? 'passed' :
       piCheck === false || piError ? 'failed' : 'pending';
@@ -541,8 +545,8 @@ export function createModels(session, { refreshControls, requestMetrics }) {
       (session.run?.benchmark_stop_requested ? 'Остановка бенчмарка…' : checkingPi ?
         'Проверка Pi…' : checkingCodeMode ? benchmarkStages[session.run.benchmark_stage] + (session.run.benchmark_trial ? ' · ' + session.run.benchmark_trial[0] + '/' + session.run.benchmark_trial[1] : '…') : 'Бенчмарк выполняется…') : 'Полный бенчмарк';
     profileRun.title = strata() ? 'Последовательные холодные замеры контекста с перезапуском RustingStrata.' : 'Последовательные холодные замеры. Незакреплённые выбранные модели и профили Lyra будут выгружены.';
-    quickRun.title = strata() ? 'Профиль контекста и проверка Pi' : 'Профиль контекста и проверка Pi';
-    get('benchmark-selection-note').textContent = strata() ? 'Замеры идут по списку, по одной модели. Перед запуском сними закрепление и выгрузи модели Ollama. Для замеров окон контекста RustingStrata перезапускается между холодными замерами.' : 'Замеры идут по списку, по одной модели. Lyra выгрузит выбранные незакреплённые модели и свои профили. Закреплённые модели и посторонние раннеры нужно выгрузить заранее.';
+    quickRun.title = strata() ? 'Короткий замер и проверка Pi; повторно использует совместимый профиль контекста' : 'Профиль контекста и проверка Pi';
+    get('benchmark-selection-note').textContent = strata() ? 'Замеры идут по списку, по одной модели. Перед запуском сними закрепление и выгрузи модели Ollama. Быстрый замер использует совместимый профиль, если он уже есть; полный измеряет окна заново. Для холодных замеров движок перезапускается.' : 'Замеры идут по списку, по одной модели. Lyra выгрузит выбранные незакреплённые модели и свои профили. Закреплённые модели и посторонние раннеры нужно выгрузить заранее.';
     get('ollama').textContent = models === null ? 'Ollama недоступна' : 'Ollama';
     pinModel.checked = action === 'pin' || (action !== 'unpin' && pinned);
     const modelError = modelRequestError || (model === session.run?.operation_model ? session.run?.model_error : '');

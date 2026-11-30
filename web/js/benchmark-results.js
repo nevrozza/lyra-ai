@@ -107,16 +107,24 @@ function renderProviderBenchmark(record, message, provider) {
     : '';
   if (points.length) {
     get('benchmark-count').textContent = `Всего замеров: ${points.length}`;
-    get('benchmark-profile-note').textContent = 'Auto выбирает наибольшее измеренное окно по VRAM и скорости. Проверяется заполнение не менее 95% окна; VRAM Δ — физический прирост на устройстве, не точный отчёт раннера.';
+    get('benchmark-profile-note').textContent = 'Auto выбирает наибольшее измеренное окно по VRAM. Падение скорости ≥30% отмечается отдельно и не исключает окно. Проверяется заполнение не менее 95% окна; VRAM Δ — физический прирост на устройстве, не точный отчёт раннера.';
     for (const measured of points) {
       const sample = measured.sample;
-      const verified = providerContextVerified(measured, points);
+      const verified = providerContextVerified(measured);
+      const slowdown = providerContextSlowdown(measured, points);
+      const overBudget = measured.verified_gpu_bytes != null && measured.available_gpu_bytes != null &&
+        measured.verified_gpu_bytes > Math.max(0, measured.available_gpu_bytes - 256 * 1024 * 1024);
       const row = element('tr', '');
       if (verified) row.dataset.verifiedContext = String(sample.context_tokens);
       const speed = element('td', '');
       speed.append(element('div', `↑ ${rate(sample.prefill_tokens_per_second)}`), element('div', `↓ ${rate(sample.generation_tokens_per_second)}`));
-      const status = element('td', verified ? '✓' : '✕');
-      status.title = `Прирост RAM: ${mem(sample.memory?.ram_peak_delta_bytes)}. ${verified ? 'Физический замер подтверждён' : 'VRAM или скорость не подтверждены'}.`;
+      const status = element('td', verified ? (slowdown != null ? `✓ ↓${slowdown}%` : '✓') : '✕');
+      status.title = [
+        `Прирост RAM: ${mem(sample.memory?.ram_peak_delta_bytes)}.`,
+        verified ? 'Физический замер подтверждён.' : 'Холодный замер VRAM, заполнение или генерация не подтверждены.',
+        overBudget ? 'Превышен бюджет VRAM на момент прогона.' : '',
+        slowdown != null ? `Генерация медленнее на ${slowdown}% относительно меньшего окна; Auto учитывает память, а не порог скорости.` : '',
+      ].filter(Boolean).join(' ');
       const choice = element('span', 'Выбор Auto'); choice.className = 'benchmark-auto-choice visually-hidden'; choice.hidden = true; status.append(choice);
       row.append(element('th', whole.format(sample.context_tokens)), element('td', mem(measured.verified_gpu_bytes)), speed, element('td', elapsed(sample.preparation_ms)), status);
       body.append(row);
@@ -342,29 +350,40 @@ function renderTrials(report){
 }
 
 
-export function providerContextVerified(measured, points) {
+export function providerContextVerified(measured) {
   const sample = measured.sample;
-  const smaller = points.filter(point => point.verified_gpu_bytes != null && point.sample.context_tokens < sample.context_tokens && point.sample.output_tokens >= 64)
-    .map(point => point.sample.generation_tokens_per_second).filter(speed => Number.isFinite(speed) && speed > 0);
-  const slowed = smaller.length > 0 && sample.generation_tokens_per_second <= 0.7 * Math.max(...smaller);
-  return measured.verified_gpu_bytes != null && sample.output_tokens >= 64 && Number.isFinite(sample.generation_tokens_per_second) && sample.generation_tokens_per_second > 0 && !slowed;
+  return measured.verified_gpu_bytes != null && sample.output_tokens >= 64 && Number.isFinite(sample.generation_tokens_per_second) && sample.generation_tokens_per_second > 0;
+}
+
+export function providerContextSlowdown(measured, points) {
+  if (!providerContextVerified(measured)) return null;
+  const sample = measured.sample;
+  const smaller = points.filter(point => providerContextVerified(point) && point.sample.context_tokens < sample.context_tokens)
+    .map(point => point.sample.generation_tokens_per_second);
+  const reference = Math.max(0, ...smaller);
+  return reference > 0 && sample.generation_tokens_per_second <= 0.7 * reference
+    ? Math.round(100 * (1 - sample.generation_tokens_per_second / reference)) : null;
 }
 
 function renderBenchmarkOverview(record) {
   const providerPoints = record?.provider_profile?.points ?? [];
   const points = record?.memory_profile?.points ?? providerPoints.map(point => ({
     context_tokens: point.sample.context_tokens,
-    profile_gpu_bytes: providerContextVerified(point, providerPoints) ? point.verified_gpu_bytes : null,
+    profile_gpu_bytes: providerContextVerified(point) ? point.verified_gpu_bytes : null,
     generated_tokens_per_second: point.sample.generation_tokens_per_second,
   }));
   const valid = points.filter(point => point.profile_gpu_bytes != null && point.generation_slowdown_percent == null);
   const sample = record?.provider_performance;
   const speed = Math.max(0, ...points.map(point => point.generated_tokens_per_second).filter(Number.isFinite), ...(Number.isFinite(sample?.generation_tokens_per_second) ? [sample.generation_tokens_per_second] : []));
   const maxContext = Math.max(0, ...valid.map(point => point.context_tokens ?? 0));
+  const fastContext = Math.max(0, ...providerPoints.filter(point => providerContextVerified(point)
+    && providerContextSlowdown(point, providerPoints) == null
+    && (point.available_gpu_bytes == null || point.verified_gpu_bytes <= Math.max(0, point.available_gpu_bytes - 256 * 1024 * 1024)))
+    .map(point => point.sample.context_tokens));
   const report = record?.code_mode_benchmark;
   const overview = get('benchmark-overview');
   overview.replaceChildren(...[
-    ['Проверенных окон', valid.length],
+    providerPoints.length ? ['Быстрое окно (замер)', fastContext ? whole.format(fastContext) : '—'] : ['Проверенных окон', valid.length],
     ['Макс. подтверждённое окно', maxContext ? whole.format(maxContext) : '—'],
     ['Пиковая генерация, ток/с', speed ? rate(speed) : '—'],
     ['Code Mode', report ? (comparableCodeMode(report) ? 'Сопоставим' : 'Не подтверждён') : 'Нет замера'],
