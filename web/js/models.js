@@ -3,7 +3,7 @@ import { benchmarkStages, renderBenchmark } from './benchmark-results.js';
 import { createContextSettings } from './context-settings.js';
 import { modelResponseError, postModel, sameModelName } from './model-api.js';
 import { createModelList } from './model-list.js';
-import { duration, element, get, memoryAmount, whole, modelCatalogNames, providerModelLabel, importedModelLabel } from './ui.js';
+import { duration, element, get, memoryAmount, oneDecimal, whole, modelCatalogNames, providerModelLabel, importedModelLabel } from './ui.js';
 
 const farFuture = 100 * 365 * 24 * 60 * 60 * 1000;
 
@@ -978,7 +978,7 @@ function createResourceSettings(session, displayedModel, onChanged) {
     for(const [title,value] of [
       ['Задач в выборке',s.tasks],
       ['Первое локальное ревью',fraction(s.first_review_accepted,s.reviewed)],
-      ['Без повторного запуска исполнителя',fraction(s.accepted_without_root_retry,s.reviewed)],
+      ['Принято сразу, без перезапуска',fraction(s.accepted_without_root_retry,s.reviewed)],
       ['Принято после правок',s.accepted_after_changes],
       ['Остались замечания',s.review_changes_unresolved],
       ['Без валидного ревью',s.technical_or_unconfirmed],
@@ -993,8 +993,9 @@ function createResourceSettings(session, displayedModel, onChanged) {
       node.append(element('span',title),element('strong',String(value)));qualitySummary.append(node);
     }
     const statuses={completed:'Завершено',failed:'Ошибка',oom_reported:'OOM (по сообщению)',cancelled:'Отмена',interrupted:'Прервано',context_full:'Переполнение контекста',output_limit:'Лимит вывода',blocked:'Заблокировано',other:'Другое'};
-    const counts=Object.entries(s.root_outcomes??{}).map(([k,n])=>(statuses[k]??k)+': '+n);
-    if(counts.length)qualityStatus.textContent+=' Статусы исполнителя: '+counts.join(' · ')+'.';
+    const counts=Object.entries(s.root_attempt_outcomes??s.root_outcomes??{}).map(([k,n])=>(statuses[k]??k)+': '+n);
+    if(counts.length)qualityStatus.textContent+=' Попытки исполнителя: '+counts.join(' · ')+'.';
+    if(s.review_runs_without_verdict)qualityStatus.textContent+=' Ревью без валидного вердикта: '+s.review_runs_without_verdict+'.';
     for(const row of data.by_category??[]){
       const p=row.summary,tr=element('tr','');
       tr.append(element('th',(categoryLabels[row.category]??row.category)+' / '+(complexityLabels[row.complexity]??row.complexity)),
@@ -1013,15 +1014,27 @@ function createResourceSettings(session, displayedModel, onChanged) {
         if(feedback?.checks)node.append(element('small',name+' · проверки: '+feedback.checks+(feedback.check_evidence?' · '+feedback.check_evidence:'')));
       }
       if(row.status==='completed'){
+        const checkDetails=element('details','');
+        const check=element('select','');check.setAttribute('aria-label','Результат фактических проверок');
+        const checkLabels={'':'Не указывать',passed:'Пройдены',failed:'Не пройдены',not_run:'Не запускались'};
+        for(const [value,label] of Object.entries(checkLabels)){const option=element('option',label);option.value=value;check.append(option);}
+        check.value=row.user?.checks??'';
+        const evidence=element('input','');evidence.type='text';evidence.maxLength=500;evidence.placeholder='Какая проверка и результат (без секретов)';
+        evidence.value=row.user?.check_evidence??'';
+        const toggleEvidence=()=>{evidence.hidden=!['passed','failed'].includes(check.value);};
+        check.addEventListener('change',toggleEvidence);toggleEvidence();
+        checkDetails.append(element('summary','Указать результаты проверок (необязательно)'),check,evidence);node.append(checkDetails);
         const actions=element('div','');actions.className='model-actions';
         for(const [verdict,label] of Object.entries(verdictLabels)){
           const button=element('button',label);button.type='button';button.className='unload';
           button.setAttribute('aria-pressed',String(row.user?.verdict===verdict));
           button.addEventListener('click',async()=>{
+            const checks=check.value||null,check_evidence=evidence.hidden?null:evidence.value.trim();
+            if(['passed','failed'].includes(checks)&&!check_evidence){qualityStatus.textContent='Укажите фактически выполненную проверку и результат.';evidence.focus();return;}
             if(!window.confirm('Записать вашу оценку результата задачи #'+row.root_id+': '+label+'?'))return;
             for(const b of actions.querySelectorAll('button'))b.disabled=true;
             try{
-              const response=await fetch('/model/delegation-quality/feedback',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({project_id:row.project_id,root_id:row.root_id,verdict})});
+              const response=await fetch('/model/delegation-quality/feedback',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({project_id:row.project_id,root_id:row.root_id,verdict,checks,check_evidence})});
               if(!response.ok)throw Error(await response.text()||'HTTP '+response.status);
               if(model===displayedModel())readRuntime();
             }catch(error){qualityStatus.textContent=error.message;for(const b of actions.querySelectorAll('button'))b.disabled=false;}
@@ -1047,7 +1060,7 @@ function createResourceSettings(session, displayedModel, onChanged) {
     results.replaceChildren();observations.replaceChildren();summary.replaceChildren();
     const runs=data.reduce((n,p)=>n+p.runs,0), success=data.reduce((n,p)=>n+p.successful,0), oom=data.reduce((n,p)=>n+p.oom,0);
     const attributable=data.reduce((n,p)=>n+p.observations.filter(o=>o.runner_gpu_bytes!=null&&o.observed_context_tokens===p.key.context_tokens&&!p.key.concurrent).length,0);
-    for(const [title,value] of [['Задач',runs],['Успех',runs?(100*success/runs).toFixed(1)+'%':'—'],['OOM',oom],['Наблюдений раннера',attributable]]) {
+    for(const [title,value] of [['Задач',runs],['Завершено без ошибки',runs?(100*success/runs).toFixed(1)+'%':'—'],['OOM',oom],['Наблюдений раннера',attributable]]) {
       const node=element('div','');node.className='benchmark-overview-card';
       node.append(element('span',title),element('strong',String(value)));summary.append(node);
     }
@@ -1124,7 +1137,7 @@ function createResourceSettings(session, displayedModel, onChanged) {
     }catch(error){(model?runtimeStatus:feedback).textContent=error.message;}
   }
   async function reset(model) {
-    if(!window.confirm(model?'Очистить накопленные данные этой модели?':'Очистить всю накопленную статистику?'))return;
+    if(!window.confirm(model?'Очистить статистику ресурсов и качества этой модели?':'Очистить всю накопленную статистику ресурсов и качества?'))return;
     try{
       const response=await fetch('/model/runtime-profiles/reset',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model:model??null})});
       if(!response.ok)throw Error(await response.text()||'HTTP '+response.status);

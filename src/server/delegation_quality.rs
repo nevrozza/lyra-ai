@@ -8,6 +8,7 @@ use super::{App,pi::Role,projects::queue::Status,providers::ModelRef};
 
 const MAX_ROOTS:usize=2048;
 const MAX_STEPS:usize=128;
+const MAX_EVENTS:usize=8192;
 pub(super) fn now_ms()->u64{u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis()).unwrap_or(u64::MAX)}
 
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq,PartialOrd,Ord,Serialize,Deserialize)]
@@ -63,9 +64,10 @@ struct Root{
     #[serde(default)] root_attempts:u32,
     #[serde(default)] root_had_retry:bool,
     #[serde(default)] first_started_ms:u64,
+    #[serde(default)] earlier_root_outcomes:BTreeMap<String,usize>,
 }
 impl Root{
-    fn new(event:Event)->Self{Self{first_started_ms:event.started_at_ms,root:event,steps:vec![],orchestrator:None,user:None,root_attempts:1,root_had_retry:false}}
+    fn new(event:Event)->Self{Self{first_started_ms:event.started_at_ms,root:event,steps:vec![],orchestrator:None,user:None,root_attempts:1,root_had_retry:false,earlier_root_outcomes:BTreeMap::new()}}
     fn reviews(&self)->impl Iterator<Item=&Event>{
         self.steps.iter().filter(|e|e.stage==Stage::Review&&e.verdict.is_some())
     }
@@ -77,12 +79,28 @@ impl Root{
         Some(accepted.started_at_ms.saturating_add(accepted.elapsed_ms).saturating_sub(self.first_started_ms))
     }
 }
+fn outcome_key(outcome:Outcome)->String{
+    serde_json::to_value(outcome).ok().and_then(|v|v.as_str().map(str::to_owned)).unwrap_or_else(||"unknown".into())
+}
+fn bound(rows:&mut Vec<Root>){
+    for row in rows.iter_mut(){
+        if row.steps.len()>MAX_STEPS{row.steps.truncate(MAX_STEPS);}
+    }
+    let mut total=rows.iter().map(|r|r.steps.len()+1).sum::<usize>();
+    let mut remove=0;
+    while remove<rows.len()&&(rows.len()-remove>MAX_ROOTS||total>MAX_EVENTS){
+        total=total.saturating_sub(rows[remove].steps.len()+1);
+        remove+=1;
+    }
+    rows.drain(..remove);
+}
 #[derive(Default,Serialize)]
 struct Summary{
     tasks:usize,completed_process:usize,technical_or_unconfirmed:usize,
     reviewed:usize,first_review_accepted:usize,first_review_needs_changes:usize,
     accepted_without_root_retry:usize,root_retried:usize,
     root_outcomes:BTreeMap<String,usize>,
+    root_attempt_outcomes:BTreeMap<String,usize>,review_runs_without_verdict:usize,follow_up_outcomes:BTreeMap<String,usize>,
     accepted_after_changes:usize,review_changes_unresolved:usize,
     correction_steps:usize,correction_completed:usize,changed_executor:usize,
     accepted_time_samples:usize,accepted_time_total_ms:u64,
@@ -92,8 +110,12 @@ struct Summary{
 impl Summary{
     fn add(&mut self,r:&Root){
         self.tasks+=1;
-        let outcome=serde_json::to_value(r.root.status).ok().and_then(|v|v.as_str().map(str::to_owned)).unwrap_or_else(||"unknown".into());
-        *self.root_outcomes.entry(outcome).or_default()+=1;
+        let outcome=outcome_key(r.root.status);
+        *self.root_outcomes.entry(outcome.clone()).or_default()+=1;
+        *self.root_attempt_outcomes.entry(outcome).or_default()+=1;
+        for (outcome,count) in &r.earlier_root_outcomes{*self.root_attempt_outcomes.entry(outcome.clone()).or_default()+=count;}
+        self.review_runs_without_verdict+=r.steps.iter().filter(|e|e.stage==Stage::Review&&e.verdict.is_none()).count();
+        for step in &r.steps{*self.follow_up_outcomes.entry(outcome_key(step.status)).or_default()+=1;}
         if r.root_had_retry{self.root_retried+=1;}
         if r.root.status==Outcome::Completed{self.completed_process+=1;}
         if let Some(first)=r.first_review(){
@@ -109,14 +131,14 @@ impl Summary{
         }else{self.technical_or_unconfirmed+=1;}
         self.correction_steps+=r.fixes().count();
         self.correction_completed+=r.fixes().filter(|e|e.status==Outcome::Completed).count();
-        self.changed_executor+=usize::from(r.fixes().any(|e|e.model!=r.root.model));
+        self.changed_executor+=(r.fixes().any(|e|e.model!=r.root.model) as usize);
         if let Some(ms)=r.accepted_after_ms(){self.accepted_time_samples+=1;self.accepted_time_total_ms=self.accepted_time_total_ms.saturating_add(ms);}
-        if let Some(f)=&r.orchestrator{self.orchestrator_rated+=1;self.orchestrator_accepted+=usize::from(f.verdict==Verdict::Accepted);}
-        if let Some(f)=&r.user{self.user_rated+=1;self.user_accepted+=usize::from(f.verdict==Verdict::Accepted);}
+        if let Some(f)=&r.orchestrator{self.orchestrator_rated+=1;self.orchestrator_accepted+=((f.verdict==Verdict::Accepted) as usize);}
+        if let Some(f)=&r.user{self.user_rated+=1;self.user_accepted+=((f.verdict==Verdict::Accepted) as usize);}
         // Separate explicit reports; one source never overwrites the other.
         for f in [&r.orchestrator,&r.user].into_iter().flatten(){
-            self.reported_checks_passed+=usize::from(matches!(f.checks,Some(Check::Passed)));
-            self.reported_checks_failed+=usize::from(matches!(f.checks,Some(Check::Failed)));
+            self.reported_checks_passed+=(matches!(f.checks,Some(Check::Passed)) as usize);
+            self.reported_checks_failed+=(matches!(f.checks,Some(Check::Failed)) as usize);
         }
     }
 }
@@ -137,31 +159,32 @@ impl Store{
             Err(e) if e.kind()==io::ErrorKind::NotFound=>vec![],
             Err(e)=>return Err(e),
         };
-        if rows.len()>MAX_ROOTS{rows.drain(..rows.len()-MAX_ROOTS);}
+        bound(&mut rows);
         Ok(Self{path,rows:Mutex::new(rows)})
     }
-    pub(super) fn record(&self,event:Event,enabled:bool)->io::Result<()>{
-        if !enabled{return Ok(());}
+    pub(super) fn record(&self,event:Event,enabled:bool)->io::Result<bool>{
+        if !enabled{return Ok(false);}
         let mut rows=self.rows.lock().map_err(|e|io::Error::other(e.to_string()))?;
         let mut next=rows.clone();
         let pos=next.iter().position(|r|r.root.project_id==event.project_id&&r.root.root_id==event.root_id);
         if event.stage==Stage::Root{
             if let Some(i)=pos{
                 let r=&mut next[i];
-                if r.root.started_at_ms==event.started_at_ms{return Ok(());}
+                if r.root.started_at_ms>=event.started_at_ms{return Ok(false);}
+                *r.earlier_root_outcomes.entry(outcome_key(r.root.status)).or_default()+=1;
                 r.root_attempts=r.root_attempts.saturating_add(1);r.root_had_retry=true;
                 r.root=event;
             }else{next.push(Root::new(event));}
         }else if let Some(i)=pos{
             let r=&mut next[i];
             if let Some(step)=r.steps.iter_mut().find(|e|e.step_id==event.step_id){
-                if step.started_at_ms==event.started_at_ms{return Ok(());}
+                if step.started_at_ms>=event.started_at_ms{return Ok(false);}
                 *step=event;
             }else if r.steps.len()<MAX_STEPS{r.steps.push(event);}
-            else{return Ok(());}
-        }else{return Ok(());} // no retroactive or post-reset root recreation
-        if next.len()>MAX_ROOTS{next.remove(0);}
-        save(&self.path,&next)?;*rows=next;Ok(())
+            else{return Ok(false);}
+        }else{return Ok(false);} // no retroactive or post-reset root recreation
+        bound(&mut next);
+        save(&self.path,&next)?;*rows=next;Ok(true)
     }
     pub(super) fn feedback(&self,input:FeedbackInput,source:Source)->io::Result<()>{
         let mut rows=self.rows.lock().map_err(|e|io::Error::other(e.to_string()))?;
@@ -198,7 +221,7 @@ impl Store{
                 "local_startup":r.steps.iter().filter(|e|e.stage==Stage::Launch).last().and_then(|e|e.verdict),
                 "reviewers":r.reviews().map(|e|e.model.as_str()).collect::<BTreeSet<_>>(),"started_at_ms":r.first_started_ms})
         }).collect::<Vec<_>>()}else{vec![]};
-        json!({"models":models,"by_category":by_category,"recent":recent,"retention_roots":MAX_ROOTS,
+        json!({"models":models,"by_category":by_category,"recent":recent,"retention_roots":MAX_ROOTS,"retention_events":MAX_EVENTS,
             "scope":"observed queued tasks since collection began; local reviewer verdicts and explicit feedback are separate; not calibrated success probabilities"})
     }
     pub(super) fn reset(&self,model:Option<&str>)->io::Result<()>{
@@ -219,7 +242,10 @@ async fn read(State(app):State<Arc<App>>,Query(filter):Query<Filter>)->Result<Js
     Ok(Json(app.delegation_quality.export(filter.model.as_deref(),None,true)))
 }
 async fn user_feedback(State(app):State<Arc<App>>,Json(input):Json<FeedbackInput>)->Result<StatusCode,(StatusCode,String)>{
-    app.delegation_quality.feedback(input,Source::User).map_err(|e|(StatusCode::BAD_REQUEST,e.to_string()))?;
+    let store=app.clone();
+    tokio::task::spawn_blocking(move||store.delegation_quality.feedback(input,Source::User))
+        .await.map_err(|e|(StatusCode::INTERNAL_SERVER_ERROR,e.to_string()))?
+        .map_err(|e|(StatusCode::BAD_REQUEST,e.to_string()))?;
     app.task.send_modify(crate::run::Snapshot::model_record_changed);
     Ok(StatusCode::NO_CONTENT)
 }
@@ -230,4 +256,72 @@ async fn reset(State(app):State<Arc<App>>,Json(filter):Json<Filter>)->Result<Sta
     app.delegation_quality.reset(filter.model.as_deref()).map_err(|e|(StatusCode::INTERNAL_SERVER_ERROR,e.to_string()))?;
     app.task.send_modify(crate::run::Snapshot::model_record_changed);
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    fn event(root:u64,step:u64,model:&str,stage:Stage,status:Outcome,verdict:Option<Verdict>,start:u64)->Event{
+        Event{project_id:1,root_id:root,step_id:step,model:model.into(),stage,classification:Classification{category:Category::BugFix,complexity:Complexity::Moderate},
+            status,verdict,context_tokens:Some(4096),started_at_ms:start,elapsed_ms:100}
+    }
+    #[test]
+    fn only_valid_reviews_enter_quality_denominator_and_rework_belongs_to_root(){
+        let dir=tempfile::tempdir().unwrap();
+        let path=dir.path().join("quality.json");
+        let store=Store::load(path.clone()).unwrap();
+        let root=event(1,1,"model",Stage::Root,Outcome::Completed,None,100);
+        assert!(store.record(root.clone(),true).unwrap());
+        assert!(!store.record(root,true).unwrap());
+        store.record(event(1,2,"reviewer",Stage::Review,Outcome::Completed,Some(Verdict::NeedsChanges),300),true).unwrap();
+        store.record(event(1,3,"fixer",Stage::Fix,Outcome::Completed,None,500),true).unwrap();
+        store.record(event(1,4,"reviewer",Stage::Review,Outcome::Completed,Some(Verdict::Accepted),700),true).unwrap();
+        store.record(event(5,5,"model",Stage::Root,Outcome::OomReported,None,900),true).unwrap();
+        store.record(event(6,6,"model",Stage::Root,Outcome::Completed,None,1000),true).unwrap();
+        store.record(event(6,7,"reviewer",Stage::Review,Outcome::Failed,None,1200),true).unwrap();
+        store.record(event(8,8,"model",Stage::Root,Outcome::Completed,None,1300),true).unwrap();
+        store.record(event(8,9,"reviewer",Stage::Review,Outcome::Completed,Some(Verdict::Accepted),1500),true).unwrap();
+        let summary=store.export(Some("model"),None,false);
+        let s=&summary["models"]["model"];
+        assert_eq!(s["tasks"],4);assert_eq!(s["reviewed"],2);
+        assert_eq!(s["first_review_accepted"],1);assert_eq!(s["accepted_after_changes"],1);
+        assert_eq!(s["technical_or_unconfirmed"],2);assert_eq!(s["root_outcomes"]["oom_reported"],1);
+        assert_eq!(s["changed_executor"],1);assert_eq!(s["correction_steps"],1);
+        assert_eq!(s["accepted_time_samples"],2);assert_eq!(s["accepted_time_total_ms"],1000);
+        assert!(summary["models"].get("fixer").is_none());
+        assert_eq!(Store::load(path).unwrap().export(Some("model"),None,false),summary);
+    }
+    #[test]
+    fn retry_feedback_sources_provider_filter_and_reset_are_independent(){
+        let dir=tempfile::tempdir().unwrap();let store=Store::load(dir.path().join("quality.json")).unwrap();
+        let model="rustingstrata::model";
+        store.record(event(1,1,model,Stage::Root,Outcome::ContextFull,None,100),true).unwrap();
+        store.record(event(1,1,model,Stage::Root,Outcome::Completed,None,300),true).unwrap();
+        store.record(event(1,2,"reviewer",Stage::Review,Outcome::Completed,Some(Verdict::Accepted),500),true).unwrap();
+        let input=|verdict,checks,evidence|FeedbackInput{project_id:1,root_id:1,verdict,checks,check_evidence:evidence};
+        assert!(store.feedback(input(Verdict::Accepted,Some(Check::Passed),None),Source::Orchestrator).is_err());
+        store.feedback(input(Verdict::Accepted,Some(Check::Passed),Some("cargo test: exit 0".into())),Source::Orchestrator).unwrap();
+        store.feedback(input(Verdict::NeedsChanges,None,None),Source::User).unwrap();
+        assert!(!store.record(event(3,3,"ollama",Stage::Root,Outcome::Completed,None,700),false).unwrap());
+        store.record(event(4,4,"ollama",Stage::Root,Outcome::Cancelled,None,800),true).unwrap();
+        let export=store.export(None,Some(true),true);let s=&export["models"][model];
+        assert_eq!(s["tasks"],1);assert_eq!(s["root_retried"],1);assert_eq!(s["root_attempt_outcomes"]["context_full"],1);
+        assert_eq!(s["first_review_accepted"],1);assert_eq!(s["accepted_without_root_retry"],0);
+        assert_eq!(s["orchestrator_accepted"],1);assert_eq!(s["user_accepted"],0);assert_eq!(s["user_rated"],1);
+        assert_eq!(s["reported_checks_passed"],1);assert_eq!(export["recent"][0]["root_attempts"],2);
+        assert!(export["models"].get("ollama").is_none());
+        store.reset(Some(model)).unwrap();
+        assert!(!store.record(event(1,5,"reviewer",Stage::Review,Outcome::Completed,Some(Verdict::Accepted),900),true).unwrap());
+        assert!(store.export(Some(model),None,false)["models"].as_object().unwrap().is_empty());
+        assert_eq!(store.export(None,Some(false),false)["models"]["ollama"]["tasks"],1);
+    }
+    #[test]
+    fn malformed_or_technical_review_does_not_convert_process_exit_into_quality(){
+        let dir=tempfile::tempdir().unwrap();let store=Store::load(dir.path().join("quality.json")).unwrap();
+        assert!(!store.record(event(1,2,"reviewer",Stage::Review,Outcome::Completed,Some(Verdict::Accepted),300),true).unwrap());
+        store.record(event(1,1,"model",Stage::Root,Outcome::Cancelled,None,100),true).unwrap();
+        let feedback=FeedbackInput{project_id:1,root_id:1,verdict:Verdict::Accepted,checks:None,check_evidence:None};
+        assert!(store.feedback(feedback,Source::User).is_err());
+        assert_eq!(store.export(None,None,false)["models"]["model"]["reviewed"],0);
+    }
 }

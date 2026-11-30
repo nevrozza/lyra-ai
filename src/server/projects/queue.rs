@@ -993,8 +993,10 @@ async fn run_task(app: Arc<App>, mut task: TaskView, delegation: u64, selection:
         if let Some(mut event)=event {
             event.started_at_ms=quality_started;
             event.elapsed_ms=quality_elapsed;
-            if let Err(error)=app.delegation_quality.record(event,app.resources.limits().collect_runtime){
-                eprintln!("Could not save delegation quality: {error}");
+            match app.delegation_quality.record(event,app.resources.limits().collect_runtime){
+                Ok(true)=>{app.task.send_modify(Snapshot::model_record_changed);}
+                Ok(false)=>{},
+                Err(error)=>eprintln!("Could not save delegation quality: {error}"),
             }
         }
         Ok(())

@@ -77,3 +77,14 @@ test('benchmark summary separates speed approval from fit and full from quick',(
   assert.equal(s.fixed.measured_at_unix,1);
   assert.equal(s.report.measured_at_unix,2);
 });
+
+test('delegation quality belongs to runtime statistics and has distinct sources',()=>{
+  const runtime=html.slice(html.indexOf('data-benchmark-pane="runtime"'),html.indexOf('data-benchmark-pane="quick"'));
+  for(const id of ['delegation-quality-panel','quality-summary','quality-categories','quality-recent'])assert.match(runtime,new RegExp('id="'+id+'"'));
+  const models=read('js/models.js');
+  assert.match(models,/first_review_accepted,s\.reviewed/);
+  assert.match(models,/orchestrator_accepted,s\.orchestrator_rated/);
+  assert.match(models,/user_accepted,s\.user_rated/);
+  assert.match(models,/\/model\/delegation-quality\/feedback/);
+  assert.match(models,/runtime_profiles:profiles,delegation_quality:/);
+});
