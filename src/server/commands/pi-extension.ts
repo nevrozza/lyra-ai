@@ -3,6 +3,7 @@ import { Type } from "@sinclair/typebox";
 export default function (pi) {
     const textOnly = process.env.LYRA_PI_TEXT_ONLY === "1";
     const remote = process.env.LYRA_PI_REMOTE_WORKSPACE === "1";
+    const sandboxChecks = remote && process.env.LYRA_PI_SANDBOX_CHECKS === "1";
     const review = process.env.LYRA_PI_REVIEW === "1" && !textOnly;
     const guardedWrite = process.env.LYRA_PI_GUARDED_WRITE === "1" && !textOnly && !review;
     const origin = process.env.LYRA_MESSAGE_ORIGIN;
@@ -110,6 +111,22 @@ export default function (pi) {
             });
         }
     }
+    if (sandboxChecks && !textOnly) {
+        const name = "run_sandboxed_check";
+        const description = "Run a focused offline Linux shell check inside a disposable snapshot on the remote workspace device. No desktop or native host shell, no live source writes, no network. All generated files disappear. Use only installed toolchains and report omitted files/platform limits.";
+        guardedDescriptions.set(name, description);
+        pi.registerTool({
+            name, label: "Run sandboxed check", description, executionMode: "sequential",
+            parameters: Type.Object({ command: Type.String({ minLength: 1, maxLength: 4000 }) }),
+            async execute(id, args, signal, _onUpdate, ctx) {
+                const value = await ctx.ui.input("lyra:remote-file", JSON.stringify({ ...args, tool: name, tool_call_id: id }), { signal });
+                if (value === undefined) throw new Error("Remote Node did not return a sandbox result");
+                const result = JSON.parse(value);
+                if (!result.ok || result.status !== "exited" || result.exit_code !== 0) throw new Error(value);
+                return { content: [{ type: "text", text: value }], details: result };
+            },
+        });
+    }
     if (!textOnly) {
         const completionDescription = "Record the actual outcome of the assignment: completed or blocked. Call before the final answer.";
         guardedDescriptions.set("finish_task", completionDescription);
@@ -205,7 +222,7 @@ export default function (pi) {
         }
     }
     const tools = ["read", "grep", "find", "ls", "run_command", "load_skill", "finish_task"];
-    const expected = textOnly ? [] : remote ? ["read", "ls", "finish_task", ...(!review ? ["write", "edit", "mkdir"] : [])] : review ? [...tools, ...reviewTools] : [...tools, "write", "edit", ...(guardedWrite ? ["mkdir", "copy_skill_resource"] : []), ...(codeMode ? ["codemode"] : [])];
+    const expected = textOnly ? [] : remote ? ["read", "ls", "finish_task", ...(sandboxChecks ? ["run_sandboxed_check"] : []), ...(!review ? ["write", "edit", "mkdir"] : [])] : review ? [...tools, ...reviewTools] : [...tools, "write", "edit", ...(guardedWrite ? ["mkdir", "copy_skill_resource"] : []), ...(codeMode ? ["codemode"] : [])];
     async function verifyTools() {
         await pi.setActiveTools([...expected, ...pi.getActiveTools().filter(isMcpTool)]);
         const active = pi.getActiveTools();
