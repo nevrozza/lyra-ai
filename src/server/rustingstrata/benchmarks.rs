@@ -61,6 +61,7 @@ async fn export_benchmarks(State(app): State<Arc<App>>) -> Result<Json<Value>, S
     tokio::task::spawn_blocking(move || {
         let mut export=app.strata_benchmarks.benchmark_export()?;
         export["runtime_profiles"]=app.runtime_profiles.export_provider(Some(true));
+        export["delegation_quality"]=app.delegation_quality.export(None,Some(true),false);
         Ok::<_,std::io::Error>(export)
     }).await.ok().and_then(Result::ok).map(Json).ok_or(StatusCode::INTERNAL_SERVER_ERROR)
 }

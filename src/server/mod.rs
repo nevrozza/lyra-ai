@@ -13,6 +13,7 @@ mod providers;
 mod runtime;
 mod resources;
 mod runtime_profiles;
+mod delegation_quality;
 mod rustingstrata;
 mod sessions;
 mod skills;
@@ -42,6 +43,7 @@ struct App {
     context_admission: Mutex<()>,
     resources: resources::Store,
     runtime_profiles: runtime_profiles::Store,
+    delegation_quality: delegation_quality::Store,
     ram: Mutex<ram::Cache>,
     startup_log: Option<PathBuf>,
     pi_agent_dir: Option<PathBuf>,
@@ -87,6 +89,7 @@ pub(super) async fn serve(options: Options) -> std::io::Result<()> {
         context_admission: Mutex::default(),
         resources: resources::Store::load(data.join("resource-settings.json"))?,
         runtime_profiles: runtime_profiles::Store::load(data.join("runtime-profiles.json"))?,
+        delegation_quality: delegation_quality::Store::load(data.join("delegation-quality.json"))?,
         ram: Mutex::default(),
         startup_log: options.startup_log,
         pi_agent_dir: options.pi_agent_dir,
@@ -113,6 +116,7 @@ pub(super) async fn serve(options: Options) -> std::io::Result<()> {
         .merge(runtime::routes())
         .merge(resources::routes())
         .merge(runtime_profiles::routes())
+        .merge(delegation_quality::routes())
         .merge(models::routes())
         .merge(ollama_service::routes())
         .merge(rustingstrata::routes())

@@ -240,6 +240,7 @@ async fn reset(State(app):State<Arc<App>>,Json(filter):Json<Filter>)->Result<Sta
     let _admission=app.context_admission.lock().await;
     if app.task.borrow().busy(){return Err((StatusCode::CONFLICT,"Wait for active work before clearing statistics".into()));}
     app.runtime_profiles.reset(filter.model.as_deref()).map_err(|e|(StatusCode::INTERNAL_SERVER_ERROR,e.to_string()))?;
+    app.delegation_quality.reset(filter.model.as_deref()).map_err(|e|(StatusCode::INTERNAL_SERVER_ERROR,e.to_string()))?;
     app.task.send_modify(crate::run::Snapshot::model_record_changed);
     Ok(StatusCode::NO_CONTENT)
 }
