@@ -427,7 +427,7 @@ async fn long_context_sample(app: &Arc<App>, model: &str, tokens: u32, percent:u
         point.elapsed_ms=started.elapsed().as_millis() as u64;
         point.load_ms=Some(prepared.load_ms);
         point.observed_context=if prepared.engine==Provider::Ollama {
-            verify_ollama(&prepared.backend,tokens).ok().map(|()|u64::from(tokens))
+            prepared.engine.verify_context(&prepared.provider, &prepared.backend, tokens).ok().map(|()|u64::from(tokens))
         }else{prepared.provider.observed_context()};
         point.cold_isolated=point.observed_context==Some(u64::from(tokens));
         point.memory=Some(prepared.sampler.finish_agent());
