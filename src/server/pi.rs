@@ -41,6 +41,8 @@ pub(super) struct WorkProgress {
     #[serde(skip_serializing_if = "Option::is_none")]
     confirmation_summary: Option<String>,
     handoff_complete: bool,
+    // Legacy persisted diagnostic; new runs never auto-continue.
+    #[serde(default)]
     continuation_attempts: u8,
     confirmed_mutation_count: usize,
     recent_mutations: Vec<ConfirmedMutation>,
@@ -119,7 +121,6 @@ impl WorkProgress {
     fn finish(&mut self, reason: Option<String>, handoff_complete: bool) {
         self.generation_stop_reason = reason;
         self.handoff_complete = handoff_complete;
-        // continuation_attempts stays zero: a missing confirmation never resumes generation.
     }
 
     pub(super) fn compact_diagnostics(&self) -> Value {
@@ -134,10 +135,10 @@ impl WorkProgress {
 
     pub(super) fn recovery_note(&self) -> String {
         let mut note = format!(
-            "\n\nWork evidence: generation stop={}, worker confirmation={}, final handoff={}, successful guarded mutations={}, continuation attempts={}.",
+            "\n\nWork evidence: generation stop={}, worker confirmation={}, final handoff={}, successful guarded mutations={}.",
             self.generation_stop_reason.as_deref().unwrap_or("unknown"), self.confirmation_status,
             if self.handoff_complete { "received" } else { "incomplete" },
-            self.confirmed_mutation_count, self.continuation_attempts,
+            self.confirmed_mutation_count,
         );
         if let Some(diagnostics) = &self.diagnostics {
             note.push_str(&format!("\nPi diagnostics: {}", serde_json::to_string(diagnostics).unwrap_or_default()));
@@ -1193,7 +1194,7 @@ async fn run_inner(
         }).await.ok().flatten();
     }
     log(Kind::Pi, "Run diagnostics", &serde_json::to_string(&diagnostic).unwrap_or_default(), None);
-    let observed_context_tokens = if let Some(provider) = benchmark_run.and_then(|run| run.provider) {
+    let observed_context_tokens = if let Some(provider) = benchmark_run.map(|run| run.provider) {
         let provider = provider.clone();
         tokio::task::spawn_blocking(move || provider.observed_context()).await.ok().flatten()
     } else { diagnostic.observed_ollama_context_tokens };
