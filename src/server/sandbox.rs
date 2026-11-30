@@ -89,6 +89,7 @@ fn platform_command(workspace: &Path, scratch: &Path, script: &str) -> io::Resul
     (literal "/dev/urandom")
     (literal "/dev/random"))
 (allow file-write* (subpath (param "SCRATCH")))
+(deny file-link)
 (allow file-write-data (literal "/dev/null"))
 "#;
     let parameter = |key: &str, path: &Path| -> io::Result<String> {
@@ -111,11 +112,10 @@ fn platform_command(workspace: &Path, scratch: &Path, script: &str) -> io::Resul
     // namespace has no access to the host network.
     let mut command = Command::new("/usr/bin/bwrap");
     command.args(["--unshare-all", "--unshare-user", "--disable-userns", "--die-with-parent", "--new-session", "--cap-drop", "ALL",
-        "--tmpfs", "/", "--proc", "/proc", "--dev", "/dev", "--dir", "/etc", "--dir", "/tmp"]);
+        "--proc", "/proc", "--dev", "/dev", "--dir", "/etc", "--dir", "/tmp"]);
     add_seccomp(&mut command)?;
-    for path in ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/usr/local"] {
-        // /usr/local is already covered by /usr.
-        if path != "/usr/local" && Path::new(path).exists() {
+    for path in ["/usr", "/bin", "/sbin", "/lib", "/lib64"] {
+        if Path::new(path).exists() {
             command.args(["--ro-bind", path, path]);
         }
     }
@@ -163,6 +163,13 @@ fn add_seccomp(command: &mut Command) -> io::Result<()> {
     // Reject the x32 ABI and high-bit syscall numbers on supported platforms.
     emit(JSET, 0, 1, 0x40000000);
     emit(RET, 0, 0, KILL);
+    #[cfg(target_arch = "x86_64")]
+    {
+        // Legacy kernels also recognized the x32-specific range without its ABI bit.
+        emit(0x35, 0, 2, 512); // JGE
+        emit(0x35, 1, 0, 548);
+        emit(RET, 0, 0, KILL);
+    }
     for syscall in [libc::SYS_socket, libc::SYS_connect, libc::SYS_io_uring_setup,
         libc::SYS_io_uring_enter, libc::SYS_io_uring_register, libc::SYS_keyctl,
         libc::SYS_add_key, libc::SYS_request_key, libc::SYS_bpf] {
