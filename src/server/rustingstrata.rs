@@ -397,11 +397,9 @@ impl Models {
 pub(super) async fn run_benchmark_model(app: &Arc<App>, model: &str, quick: bool) -> Result<(), String> {
     let store = app.clone();
     let name = model.to_owned();
-    let (provider, tokens) = tokio::task::spawn_blocking(move || {
-        let engine = Provider::RustingStrata;
-        Ok::<_, String>((engine.pi(Some(&store))?, engine.managed_context(&store, &name, None)?))
-    }).await.map_err(|error| error.to_string())??;
-    benchmarks::run(app, &provider, model, quick, tokens).await
+    let tokens = tokio::task::spawn_blocking(move || Provider::RustingStrata.managed_context(&store, &name, None))
+        .await.map_err(|error| error.to_string())??;
+    benchmarks::run(app, model, quick, tokens).await
 }
 
 #[derive(Deserialize)]
