@@ -2247,11 +2247,11 @@ mod tests {
                     "project_id": id,
                     "tasks": [{
                         "name": "Implementation", "model": "local", "prompt": "Implement",
-                        "follow_up": {"review": {"model": "local", "prompt": "Review"}}
+                        "follow_up": {"review": {"model": "reviewer", "prompt": "Review"}}
                     }],
                 }))
                 .unwrap(),
-                MessageOrigin::Lyra,
+                MessageOrigin::Orchestrator,
             )
             .unwrap()
             .try_into()
@@ -2288,11 +2288,12 @@ mod tests {
         };
         finish(&root, "implemented", &[]);
         let review = ready().pop().unwrap();
-        assert_eq!(store.workflow_origin(id, root.project_session_id).unwrap().as_str(), "lyra");
+        assert_eq!(review.job.origin.as_str(), "lyra");
+        assert_eq!(store.workflow_origin(id, root.project_session_id).unwrap().as_str(), "orchestrator");
         let candidate = workflow::test_candidate("local");
         finish(
             &review,
-            r#"local
+            r#"reviewer
 {"status":"fixes","findings":[
     {"location":"a","issue":"first","instructions":"Read a; preserve the public contract; add a missing guard before returning.","check":"check a","model":"local"},
     {"location":"b","issue":"second","check":"check b","model":"local"},
