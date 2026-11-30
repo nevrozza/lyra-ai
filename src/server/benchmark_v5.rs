@@ -2,7 +2,7 @@
 use std::{io::{BufRead, BufReader}, sync::Arc, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
 use serde_json::{Value, json};
 use super::{App, models, pi, providers::{ModelRef, PiProvider, Provider}};
-use crate::{benchmark::{self, AgentTrial, CodeModeBenchmark, CodeModeSample, GpuSampler, Stage, long_context, tasks::{self, Scenario}}, context, ollama};
+use crate::{benchmark::{self, AgentTrial, CodeModeBenchmark, CodeModeSample, GpuSampler, Stage, long_context, tasks::{self, Scenario}}, ollama};
 
 const CONTEXT: u32 = 4096;
 const REPEATS: usize = 3;
@@ -283,7 +283,7 @@ async fn prepare_trial(app: &Arc<App>, model: &str, tokens: u32) -> Result<Prepa
 
 pub(super) async fn check_pi(app: &Arc<App>, model: &str, tokens: u32, think: Option<&ollama::Think>) -> Result<bool, String> {
     let prepared = prepare_trial(app, model, tokens).await?;
-    let result = pi::check_on_provider(model, Some(tokens), think, Some(&prepared.provider)).await;
+    let result = pi::check_on_provider(model, Some(tokens), think, &prepared.provider).await;
     drop(prepared);
     let cleanup = models::isolate_benchmark(app, vec![model.to_owned()]).await;
     cleanup.and(result)
@@ -292,7 +292,7 @@ pub(super) async fn check_pi(app: &Arc<App>, model: &str, tokens: u32, think: Op
 async fn agent_sample(app: &Arc<App>, model: &str, tokens: u32, enabled: bool, seed: u64,
     scenario: Scenario, think: Option<&ollama::Think>) -> Result<CodeModeSample, String> {
     let prepared = prepare_trial(app, model, tokens).await?;
-    let mut sample = pi::compare_on_provider(model,tokens,enabled,seed,scenario,think,Some(&prepared.provider)).await;
+    let mut sample = pi::compare_on_provider(model,tokens,enabled,seed,scenario,think,&prepared.provider).await;
     sample.memory = tokio::task::spawn_blocking(move || prepared.sampler.finish_agent()).await.ok();
     Ok(sample)
 }
