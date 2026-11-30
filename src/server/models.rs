@@ -14,6 +14,7 @@ use super::{App, mcp, pi};
 pub(super) fn routes() -> Router<Arc<App>> {
     Router::new()
         .route("/model/pin", post(pin_model))
+        .route("/model/load", post(load_model))
         .route("/model/unload", post(unload_model))
         .route("/model/select", post(select_model))
         .route("/model/benchmark", get(get_benchmark))
@@ -57,6 +58,10 @@ async fn pin_model(
         ollama::ModelAction::Unpin
     };
     change_model(app, &headers, action).await
+}
+
+async fn load_model(State(app): State<Arc<App>>, headers: HeaderMap) -> StatusCode {
+    change_model(app, &headers, ollama::ModelAction::Load).await
 }
 
 async fn unload_model(State(app): State<Arc<App>>, headers: HeaderMap) -> StatusCode {

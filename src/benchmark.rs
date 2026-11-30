@@ -703,12 +703,18 @@ impl Store {
         })
     }
 
-    pub(crate) fn set_provider_preferences(&self, model: String, description: String, code_mode: bool) -> io::Result<()> {
+    pub(crate) fn set_provider_preferences(&self, model: String, description: Option<String>, code_mode: Option<bool>) -> io::Result<()> {
         self.update(|records| {
             let record = records.entry(model).or_default();
-            let changed = record.description != description || record.code_mode != code_mode;
-            record.description = description;
-            record.code_mode = code_mode;
+            let mut changed = false;
+            if let Some(description) = description {
+                changed |= record.description != description;
+                record.description = description;
+            }
+            if let Some(code_mode) = code_mode {
+                changed |= record.code_mode != code_mode;
+                record.code_mode = code_mode;
+            }
             changed
         })
     }

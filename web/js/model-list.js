@@ -9,17 +9,17 @@ const aiActionLabels = {
   description: 'ИИ изменил описание модели',
 };
 
-export function createModelList({ selectModel, statusFor }) {
+export function createModelList({ selectModel, statusFor, labelFor = name => name }) {
   const modelList = get('model-list');
   let modelRows = new Map();
 
-  function render(names, loaded, selectedModel, live) {
+  function render(names, loaded, selectedModel, live, provider = 'Ollama') {
     const installed = names ?? [];
     if (installed.length !== modelRows.size || installed.some((name) => !modelRows.has(name))) {
       modelRows = new Map(installed.map((name) => {
         const row = element('li', '');
         const button = element('button', '');
-        const modelName = element('span', name);
+        const modelName = element('span', labelFor(name));
         modelName.className = 'list-model-name';
         const identity = element('span', '');
         identity.className = 'list-model-identity';
@@ -43,11 +43,12 @@ export function createModelList({ selectModel, statusFor }) {
         button.append(identity, badge);
         button.addEventListener('click', () => selectModel(name));
         row.append(button);
-        return [name, { row, button, dot, status, pin, detail, robot, robotTitle }];
+        return [name, { row, button, modelName, dot, status, pin, detail, robot, robotTitle }];
       }));
       modelList.replaceChildren(...Array.from(modelRows.values(), ({ row }) => row));
     }
-    for (const [name, { button, dot, status, pin, detail, robot, robotTitle }] of modelRows) {
+    for (const [name, { button, modelName, dot, status, pin, detail, robot, robotTitle }] of modelRows) {
+      modelName.textContent = labelFor(name);
       const selected = name === selectedModel;
       const view = statusFor(name, loaded);
       button.setAttribute('aria-pressed', String(selected));
@@ -67,9 +68,9 @@ export function createModelList({ selectModel, statusFor }) {
     const message = get('model-list-message');
     message.hidden = live !== null && installed.length > 0;
     message.dataset.state = live === undefined ? 'loading' : live === null ? 'error' : 'empty';
-    get('model-list-message-title').textContent = live === undefined ? 'Загружаем модели' : live === null ? 'Ollama недоступна' : 'Нет локальных моделей';
-    get('model-list-message-text').textContent = live === undefined ? 'Ожидаем данные Ollama.' :
-      live === null ? 'Проверь, запущена ли Ollama.' : 'Добавь модель с помощью ollama pull.';
+    get('model-list-message-title').textContent = live === undefined ? 'Загружаем модели' : live === null ? `${provider} недоступна` : 'Нет локальных моделей';
+    get('model-list-message-text').textContent = live === undefined ? `Ожидаем данные ${provider}.` :
+      live === null ? `Проверь, запущена ли ${provider}.` : provider === 'Ollama' ? 'Добавь модель с помощью ollama pull.' : 'Подключи GGUF в настройках движка.';
   }
 
   return {
@@ -77,9 +78,9 @@ export function createModelList({ selectModel, statusFor }) {
     setDisabled(disabled) {
       for (const { button } of modelRows.values()) button.disabled = disabled;
     },
-    refreshCountdown(names, loaded, selectedModel, live) {
+    refreshCountdown(names, loaded, selectedModel, live, provider) {
       if ([...modelRows.values()].some(({ dot, detail }) => dot.dataset.state === 'resident' && !detail.hidden)) {
-        render(names, loaded, selectedModel, live);
+        render(names, loaded, selectedModel, live, provider);
       }
     },
   };

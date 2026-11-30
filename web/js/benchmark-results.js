@@ -19,7 +19,13 @@ export const benchmarkStages = {
   saving: 'Сохранение',
 };
 
-export function renderBenchmark(record, message) {
+export function renderBenchmark(record, message, provider = 'Ollama') {
+  const strata = provider === 'RustingStrata';
+  if (strata) return renderProviderBenchmark(record, message, provider);
+  get('benchmark-launch-label').textContent = 'Среднее время запуска';
+  get('benchmark-vram-heading').textContent = 'VRAM';
+  get('benchmark-vram-heading').title = 'Подтверждённая VRAM для Auto';
+  get('benchmark-launch-heading').title = 'Время холодной загрузки модели';
   const profile = record?.memory_profile;
   const points = profile?.points ?? [];
   const summary = get('benchmark-summary');
@@ -73,7 +79,46 @@ export function renderBenchmark(record, message) {
     return row;
   }));
   markBenchmarkSelection();
-  if (get('model-catalog').value === 'ollama') renderCodeMode(record?.code_mode_benchmark);
+  renderCodeMode(record?.code_mode_benchmark, provider);
+}
+
+function renderProviderBenchmark(record, message, provider) {
+  const point = record?.provider_performance;
+  const summary = get('benchmark-summary');
+  summary.textContent = message ?? (point ? '' : 'Полный бенчмарк ещё не выполнен.');
+  summary.hidden = !summary.textContent;
+  get('benchmark-results').hidden = !point;
+  get('benchmark-launch-label').textContent = 'Время подготовки модели';
+  get('benchmark-launch-time').textContent = point?.reused_model ? 'Прогрета' : elapsed(point?.preparation_ms);
+  get('benchmark-count').textContent = point ? 'Всего замеров: 1' : '';
+  get('benchmark-profile').hidden = !point;
+  get('benchmark-profile-auto').hidden = true;
+  get('benchmark-profile-diagnostics').hidden = true;
+  get('benchmark-vram-heading').textContent = 'VRAM Δ';
+  get('benchmark-vram-heading').title = 'Прирост пиковой VRAM системы, не объём памяти раннера';
+  get('benchmark-launch-heading').title = 'Время подготовки модели, не гарантированно холодный запуск';
+  const body = get('benchmark-profile-results');
+  body.dataset.autoContext = '';
+  body.replaceChildren();
+  get('benchmark-profile-note').textContent = point
+    ? `Прирост RAM: ${mem(point.memory?.ram_peak_delta_bytes)} · Вход / выход: ${whole.format(point.input_tokens)} / ${whole.format(point.output_tokens)} · Кэш: ${point.cached_input_tokens ?? '—'}. Замер не изолирован; Auto по памяти пока недоступен.`
+    : '';
+  if (point) {
+    const row = element('tr', '');
+    const title = element('th', whole.format(point.context_tokens));
+    title.scope = 'row';
+    const speed = element('td', '');
+    speed.append(element('div', `↑ ${rate(point.prefill_tokens_per_second)}`), element('div', `↓ ${rate(point.generation_tokens_per_second)}`));
+    const status = element('td', '—');
+    status.title = 'Замер скорости, не подтверждение пригодности контекста для Auto.';
+    const auto = element('span', '');
+    auto.className = 'benchmark-auto-choice visually-hidden';
+    auto.hidden = true;
+    status.append(auto);
+    row.append(title, element('td', mem(point.memory?.gpu_peak_delta_bytes)), speed, element('td', point.reused_model ? 'Прогрета' : elapsed(point.preparation_ms)), status);
+    body.append(row);
+  }
+  renderCodeMode(record?.code_mode_benchmark, provider);
 }
 
 const totalTokens = sample => {

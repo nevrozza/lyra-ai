@@ -260,16 +260,19 @@
         <section id="models-panel" class="panel models-panel" aria-labelledby="model-title">
           <header class="panel-header">
             <h2 id="model-title">Модели</h2>
-            <select id="model-catalog" aria-label="Каталог моделей">
+            <div id="model-catalog-switch" class="project-filters project-mode" role="group" aria-label="Движок моделей">
+              <button type="button" data-provider="ollama" aria-pressed="true">Ollama</button>
+              <button type="button" data-provider="rustingstrata" aria-pressed="false">RustingStrata</button>
+            </div>
+            <select id="model-catalog" aria-label="Каталог моделей" hidden>
               <option value="ollama">Ollama</option>
               <option value="rustingstrata">RustingStrata</option>
             </select>
           </header>
           <div class="panel-body">
-            <div id="ollama-models">
             <span id="ollama" class="visually-hidden" role="status">Ollama</span>
             <div id="model-list-message" class="empty-state empty-state-compact" data-state="loading"><span class="empty-state-icon"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7l8-4 8 4v10l-8 4-8-4zM4 7l8 4 8-4m-8 4v10"/></svg></span><div class="empty-state-copy"><strong id="model-list-message-title">Загружаем модели</strong><p id="model-list-message-text">Ожидаем данные Ollama.</p></div></div>
-            <ul id="model-list" class="model-list" aria-label="Установленные модели Ollama" hidden></ul>
+            <ul id="model-list" class="model-list" aria-label="Установленные модели" hidden></ul>
             <div id="ollama-start-controls" class="model-service-start" hidden>
               <button id="ollama-start" class="unload" type="button" disabled>Запустить Ollama</button>
               <p id="ollama-start-error" class="secondary model-error" role="alert" hidden></p>
@@ -286,7 +289,7 @@
               </form>
               <dl id="model-details" class="facts" hidden>
                 <div><dt>Контекст</dt><dd id="context">—</dd></div>
-                <div><dt>VRAM раннера по Ollama</dt><dd id="model-vram">—</dd></div>
+                <div><dt id="model-vram-label">VRAM раннера по Ollama</dt><dd id="model-vram">—</dd></div>
               </dl>
               <details id="context-settings-details" class="context-settings-details">
                 <summary>
@@ -308,12 +311,13 @@
               <p id="code-mode-feedback" class="secondary" role="status"></p>
               <div class="model-actions">
                 <label class="pin pin-switch"><input id="pin-model" class="visually-hidden" type="checkbox" role="switch" disabled><span class="settings-switch" aria-hidden="true"></span>Держать в памяти</label>
+                <button id="load-model" class="unload" type="button" disabled>Загрузить</button>
                 <button id="unload-model" class="unload" type="button" disabled>Выгрузить</button>
               </div>
             </div>
             <p id="model-error" class="secondary model-error" role="alert" hidden></p>
-            </div>
-            <div id="strata-models" hidden>
+            <details id="strata-models" class="model-roles" hidden>
+              <summary>Управление движком RustingStrata</summary>
               <div class="strata-engine-controls">
                 <span id="strata-engine-status" class="secondary" role="status">Проверяем RustingStrata…</span>
                 <button id="strata-engine-start" class="unload" type="button" disabled>Запустить</button>
@@ -352,15 +356,8 @@
                 <code id="strata-model-directory" class="secondary"></code>
                 <button id="strata-model-refresh" class="unload" type="button">Обновить</button>
               </div>
-              <ul id="strata-model-list" class="model-list strata-model-list" aria-label="Модели RustingStrata"></ul>
+              <ul id="strata-model-list" class="model-list strata-model-list" aria-label="Подключённые файлы моделей"></ul>
               <p id="strata-model-empty" class="secondary" hidden>Нет моделей в каталоге RustingStrata.</p>
-              <div id="strata-residency-controls" class="model-actions" hidden>
-                <span id="strata-residency-status" class="secondary" role="status"></span>
-                <button id="strata-model-load" class="unload" type="button" disabled>Загрузить</button>
-                <label class="pin pin-switch"><input id="strata-model-pin" class="visually-hidden" type="checkbox" role="switch" disabled><span class="settings-switch" aria-hidden="true"></span>Держать в памяти</label>
-                <button id="strata-model-unload" class="unload" type="button" disabled title="Перезапустит весь движок RustingStrata и выгрузит все его модели из памяти.">Выгрузить</button>
-              </div>
-              <p id="strata-residency-error" class="secondary model-error" role="alert" hidden></p>
               <form id="strata-import" class="strata-import">
                 <label for="strata-ollama-source">Веса из Ollama</label>
                 <select id="strata-ollama-source" required disabled></select>
@@ -369,7 +366,7 @@
               <p id="strata-model-status" class="secondary" role="status"></p>
               <p id="strata-model-error" class="secondary model-error" role="alert" hidden></p>
 
-            </div>
+            </details>
             <details id="model-roles" class="model-roles" open>
               <summary>Уровни интеллекта моделей</summary>
               <form id="model-roles-form">
@@ -399,7 +396,6 @@
             <h2 id="benchmark-title">Бенчмарк</h2>
           </header>
           <div class="benchmark-body">
-            <div id="ollama-benchmarks">
             <details id="benchmark-analysis" class="code-mode-comparison">
               <summary>Общий анализ моделей</summary>
               <p class="secondary" id="benchmark-analysis-status" role="status">Загружаем…</p>
@@ -419,7 +415,7 @@
                   <button id="benchmark-select-current" class="unload" type="button">Только текущая</button>
                 </div>
                 <div id="benchmark-model-choices" class="benchmark-model-choices" role="group" aria-label="Модели для последовательного бенчмарка"></div>
-                <p class="secondary">Замеры идут по списку, по одной модели. Lyra выгрузит выбранные незакреплённые модели и свои профили. Закреплённые модели и посторонние раннеры нужно выгрузить заранее.</p>
+                <p id="benchmark-selection-note" class="secondary">Замеры идут по списку, по одной модели. Lyra выгрузит выбранные незакреплённые модели и свои профили. Закреплённые модели и посторонние раннеры нужно выгрузить заранее.</p>
               </div>
             </details>
             <div class="model-actions benchmark-actions">
@@ -434,7 +430,7 @@
             </section>
             <p id="benchmark-summary" class="secondary" role="status">Нет сохранённых замеров. Запусти Ollama и выбери модель.</p>
             <div id="benchmark-results" class="benchmark-metric" hidden>
-              <p class="benchmark-metric-label">Среднее время запуска</p>
+              <p id="benchmark-launch-label" class="benchmark-metric-label">Среднее время запуска</p>
               <output id="benchmark-launch-time">—</output>
               <p id="benchmark-count"></p>
             </div>
@@ -444,9 +440,9 @@
                 <table aria-labelledby="benchmark-profile-title" aria-describedby="benchmark-profile-note">
                   <thead><tr>
                     <th scope="col">Контекст</th>
-                    <th scope="col" title="Подтверждённая VRAM для Auto">VRAM</th>
+                    <th id="benchmark-vram-heading" scope="col" title="Подтверждённая VRAM для Auto">VRAM</th>
                     <th scope="col" title="Обработка входных токенов / генерация выходных токенов">ток/с</th>
-                    <th scope="col" title="Время холодной загрузки модели">Запуск</th>
+                    <th id="benchmark-launch-heading" scope="col" title="Время холодной загрузки модели">Запуск</th>
                     <th scope="col"><span class="visually-hidden">Результат</span></th>
                   </tr></thead>
                   <tbody id="benchmark-profile-results"></tbody>
@@ -460,49 +456,6 @@
               </details>
             </section>
             <p id="pi-check-status" class="benchmark-pi-status secondary" role="status"></p>
-            </div>
-            <section id="strata-benchmarks" hidden>
-              <p id="strata-benchmark-name" class="benchmark-model-name">RustingStrata</p>
-              <details class="model-roles">
-                <summary>Настройки выбранной модели RustingStrata</summary>
-                <form id="strata-preferences" class="strata-import">
-                  <label for="strata-model-description">Описание модели</label>
-                  <textarea id="strata-model-description" rows="3" maxlength="2000" disabled></textarea>
-                  <label class="pin pin-switch"><input id="strata-model-code-mode" class="visually-hidden" type="checkbox" role="switch" disabled><span class="settings-switch" aria-hidden="true"></span>Code Mode</label>
-                  <p class="secondary">Действует со следующего Work-запуска. Настройки Ollama не меняются.</p>
-                  <button id="strata-preferences-save" class="unload" type="submit" disabled>Сохранить</button>
-                </form>
-                <form id="strata-model-context-form" class="strata-import">
-                  <label for="strata-model-context">Контекст модели</label>
-                  <select id="strata-model-context" disabled>
-                    <option value="">По умолчанию (контекст сервера)</option>
-                    <option value="2048">2K</option>
-                    <option value="4096">4K</option>
-                    <option value="8192">8K</option>
-                    <option value="16384">16K</option>
-                    <option value="32768">32K</option>
-                    <option value="65536">64K</option>
-                    <option value="131072">128K</option>
-                  </select>
-                  <button id="strata-model-context-save" class="unload" type="submit" disabled>Применить</button>
-                  <p class="secondary">Применяется при следующей задаче или бенчмарке. Auto по памяти пока не реализован.</p>
-                </form>
-              </details>
-              <div class="model-actions benchmark-actions">
-                <button id="strata-benchmark-full" class="unload" type="button" disabled>Полный бенчмарк</button>
-                <button id="strata-benchmark-quick" class="unload" type="button" title="Скорость и проверка Pi" disabled>Быстрый бенчмарк</button>
-                <button id="strata-benchmark-stop" class="unload" type="button" hidden disabled>Остановить</button>
-              </div>
-              <p id="strata-benchmark-status" class="secondary" role="status"></p>
-              <progress id="strata-benchmark-progress" aria-label="Прогресс бенчмарка" hidden></progress>
-              <p id="strata-benchmark-error" class="secondary model-error" role="alert" hidden></p>
-              <div class="benchmark-table-scroll" role="region" aria-label="Результаты замеров RustingStrata" tabindex="0">
-                <table>
-                  <thead><tr><th scope="col">Метрика</th><th scope="col">Результат</th></tr></thead>
-                  <tbody id="strata-benchmark-results"></tbody>
-                </table>
-              </div>
-            </section>
             <details id="benchmark-code-mode" class="code-mode-comparison">
               <summary>
                 <span id="benchmark-code-mode-title">Code Mode · сравнение</span>

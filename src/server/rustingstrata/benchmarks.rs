@@ -102,8 +102,8 @@ async fn read(
 #[serde(deny_unknown_fields)]
 struct Preferences {
     model: String,
-    description: String,
-    code_mode: bool,
+    description: Option<String>,
+    code_mode: Option<bool>,
 }
 
 async fn save_preferences(
@@ -113,7 +113,10 @@ async fn save_preferences(
 ) -> Result<StatusCode, HttpError> {
     local_dashboard(&app, &headers)?;
     model_id(&request.model)?;
-    if request.description.chars().count() > 2000 {
+    if request.description.is_none() && request.code_mode.is_none() {
+        return Err((StatusCode::BAD_REQUEST, "Нет изменённых настроек.".into()));
+    }
+    if request.description.as_ref().is_some_and(|description| description.chars().count() > 2000) {
         return Err((StatusCode::BAD_REQUEST, "Описание слишком длинное.".into()));
     }
     let store = app.clone();
