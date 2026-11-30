@@ -20,7 +20,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::{App, mcp::AutoChoice, providers::{ModelRef, PiProvider, Provider, strata_inventory_entry}};
+use super::{App, context_policy::AutoChoice, providers::{ModelRef, PiProvider, Provider, strata_inventory_entry}};
 use crate::ollama::ModelAction;
 
 const LINK_PREFIX: &str = "lyra-ollama--";
