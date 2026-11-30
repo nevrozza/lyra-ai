@@ -38,6 +38,12 @@ struct Options {
     /// Existing absolute workspace directory explicitly authorized for Node mode.
     #[arg(long, requires = "node_stdio", conflicts_with = "node_probe")]
     node_root: Option<PathBuf>,
+    /// Authorize read-only native command checks on this workspace Node.
+    #[arg(long, requires = "node_stdio")]
+    node_native_checks: bool,
+    /// Use native read-only confinement for local terminal commands.
+    #[arg(long, conflicts_with_all = ["node_stdio", "node_probe", "compute_node", "benchmark_mcp_seed"])]
+    native_command_sandbox: bool,
     /// Verify a configured OpenSSH Node alias and print its capabilities.
     #[arg(long, conflicts_with_all = ["node_stdio", "node_root", "benchmark_mcp_seed"])]
     node_probe: Option<String>,
@@ -94,7 +100,7 @@ fn main() -> std::io::Result<()> {
     let options = Options::parse();
     if let Some(seed)=options.benchmark_mcp_seed { return benchmark::tasks::serve_mcp(seed); }
     if options.node_stdio {
-        return server::serve_node(options.node_root.as_deref().expect("required Node root"));
+        return server::serve_node(options.node_root.as_deref().expect("required Node root"), options.node_native_checks);
     }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
