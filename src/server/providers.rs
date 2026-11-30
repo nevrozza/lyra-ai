@@ -182,17 +182,17 @@ impl Provider {
     pub(super) fn managed_context(self, app: &App, model: &str, requested: Option<u32>) -> Result<Option<u32>, String> {
         if self == Self::Ollama { return Ok(None); }
         let saved = super::models::model_context(app, model)?;
-        requested.or(saved).map(|tokens| Self::select_context(Some(tokens), None, tokens)).transpose()
+        Self::select_context(requested, saved)
     }
 
-    fn select_context(requested: Option<u32>, saved: Option<u32>, default: u32) -> Result<u32, String> {
-        let window = requested.or(saved).unwrap_or(default);
+    fn select_context(requested: Option<u32>, saved: Option<u32>) -> Result<Option<u32>, String> {
+        let Some(window) = requested.or(saved) else { return Ok(None); };
         // The upstream /api/load options.ctx accepts 256..=1<<20.
         // Hardware-aware selection (including MoE residency) is intentionally not inferred here.
         if !(256..=(1 << 20)).contains(&window) {
             return Err(format!("Invalid RustingStrata context window: {window}"));
         }
-        Ok(window)
+        Ok(Some(window))
     }
 
     pub(super) fn pi(self, app: Option<&App>) -> Result<PiProvider, String> {
@@ -303,11 +303,11 @@ mod tests {
 
     #[test]
     fn provider_context_precedence_and_upstream_limits() {
-        assert_eq!(Provider::select_context(None, None, 8192).unwrap(), 8192);
-        assert_eq!(Provider::select_context(None, Some(32768), 8192).unwrap(), 32768);
-        assert_eq!(Provider::select_context(Some(16384), Some(32768), 8192).unwrap(), 16384);
-        assert_eq!(Provider::select_context(Some(65536), None, 8192).unwrap(), 65536);
-        assert!(Provider::select_context(Some(255), None, 8192).is_err());
-        assert!(Provider::select_context(Some((1 << 20) + 1), None, 8192).is_err());
+        assert_eq!(Provider::select_context(None, None).unwrap(), None);
+        assert_eq!(Provider::select_context(None, Some(32768)).unwrap(), Some(32768));
+        assert_eq!(Provider::select_context(Some(16384), Some(32768)).unwrap(), Some(16384));
+        assert_eq!(Provider::select_context(Some(65536), None).unwrap(), Some(65536));
+        assert!(Provider::select_context(Some(255), None).is_err());
+        assert!(Provider::select_context(Some((1 << 20) + 1), None).is_err());
     }
 }

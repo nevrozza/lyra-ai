@@ -210,12 +210,20 @@ impl Models {
         if identity != profile.identity { return AutoChoice::unavailable("profile identity changed; rerun benchmark"); }
         let [gpu] = gpus else { return AutoChoice::unavailable("single GPU telemetry required"); };
         let Some(vram) = &gpu.vram else { return AutoChoice::unavailable("GPU memory telemetry unavailable"); };
-        // Only credit memory of a matching measured resident profile. Never
-        // credit another runner or an unknown warm load.
-        let reclaim = if stats.resident().is_some_and(|id| model == format!("rustingstrata::{id}")) {
-            profile.points.iter().find(|p| p.sample.context_tokens == stats.ctx)
-                .and_then(|p| p.resident_gpu_bytes).unwrap_or(0)
-        } else { 0 };
+        // The single runner is released when /api/load replaces it. Credit
+        // only identity-compatible measured bytes, including another model.
+        let reclaim = stats.resident().and_then(|id| {
+            let resident = format!("rustingstrata::{id}");
+            if resident == model {
+                return profile.points.iter().find(|p| p.sample.context_tokens == stats.ctx)
+                    .and_then(|p| p.resident_gpu_bytes);
+            }
+            let saved = app.strata_benchmarks.get(&resident).ok()?.provider_profile?;
+            let (identity, _) = self.profile_identity(&provider, &resident, gpus).ok()?;
+            if saved.identity != identity { return None; }
+            saved.points.iter().find(|p| p.sample.context_tokens == stats.ctx)
+                .and_then(|p| p.resident_gpu_bytes)
+        }).unwrap_or(0);
         let available = vram.total.saturating_sub(vram.used).saturating_add(reclaim).min(vram.total);
         match profile.fit(crate::context::gpu_budget(available, 1)) {
             Some(tokens) => AutoChoice::chosen(tokens, "measured", "largest cold-measured context fitting VRAM without a large generation slowdown"),

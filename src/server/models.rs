@@ -400,7 +400,7 @@ async fn context_estimate(
             let record = store.strata_benchmarks.get(&model).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
             let preview = |point: &benchmark::ProviderPoint| serde_json::json!({
                 "source":"measured", "total_bytes_excluding_unknown_kv":point.verified_gpu_bytes,
-                "kv_included":true
+                "kv_included":false
             });
             let points = record.provider_profile.as_ref().filter(|_| auto.source == "measured")
                 .map(|profile| profile.points.iter().filter(|p| p.verified_gpu_bytes.is_some())

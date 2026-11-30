@@ -127,7 +127,7 @@ export function createContextSettings(session, {
     const note = required == null ? '' :
       `${memory.source === 'measured' ? 'Замер' : 'Оценка'} ≈ ${memoryAmount(required)} VRAM` +
       (budget == null ? '' : ` · бюджет ${memoryAmount(budget)}`) +
-      (memory.kv_included ? '.' : ' · без учёта KV-кэша.');
+      (isStrata(displayedModel()) ? ' · физический прирост при заполненном окне.' : memory.kv_included ? '.' : ' · без учёта KV-кэша.');
     get('context-note').textContent = tokens == null
       ? (auto ? [autoSource === 'pinned' ? 'Закреплённое окно.' : 'Окно уточняется при запуске.', note].filter(Boolean).join(' ')
         : autoReason ? `Авто недоступен: ${autoReason}.` : 'Ожидаем оценку Auto.')

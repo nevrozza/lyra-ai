@@ -1694,9 +1694,6 @@ pub(super) struct AutoChoice {
 }
 
 impl AutoChoice {
-    fn provider(tokens: u32) -> Self {
-        Self::chosen(tokens, "provider", "provider context window")
-    }
     pub(super) fn manual(tokens: Option<u32>) -> Self {
         Self { tokens, source: "manual", reason: "explicit or saved context setting" }
     }

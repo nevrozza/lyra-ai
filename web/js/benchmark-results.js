@@ -94,27 +94,25 @@ function renderProviderBenchmark(record, message, provider) {
   get('benchmark-launch-time').textContent = point?.reused_model ? 'Прогрета' : elapsed(point?.preparation_ms);
   get('benchmark-count').textContent = point ? 'Всего замеров: 1' : '';
   get('benchmark-profile').hidden = !point && !points.length;
-  get('benchmark-profile-auto').hidden = true;
   get('benchmark-profile-diagnostics').hidden = !profile?.stopped_reason;
   get('benchmark-profile-reason').textContent = profile?.stopped_reason ?? '';
   get('benchmark-vram-heading').textContent = 'VRAM Δ';
   get('benchmark-vram-heading').title = 'Прирост пиковой VRAM при холодном запуске, не отчёт самого раннера';
   get('benchmark-launch-heading').title = 'Время подготовки модели, не гарантированно холодный запуск';
   const body = get('benchmark-profile-results');
-  body.dataset.autoContext = '';
   body.replaceChildren();
   get('benchmark-profile-note').textContent = point
     ? `${new Date(point.measured_at_unix * 1000).toLocaleString('ru-RU')} · Прирост RAM: ${mem(point.memory?.ram_peak_delta_bytes)} · Вход / выход: ${whole.format(point.input_tokens)} / ${whole.format(point.output_tokens)} · Кэш: ${point.cached_input_tokens ?? '—'}. Auto использует отдельные холодные замеры; одиночный замер не используется для Auto.`
     : '';
   if (points.length) {
     get('benchmark-count').textContent = `Всего замеров: ${points.length}`;
-    get('benchmark-profile-note').textContent = 'Auto выбирает наибольшее измеренное окно по VRAM и скорости. VRAM Δ — физический прирост на устройстве, не точный отчёт раннера.';
+    get('benchmark-profile-note').textContent = 'Auto выбирает наибольшее измеренное окно по VRAM и скорости. Проверяется заполнение не менее 95% окна; VRAM Δ — физический прирост на устройстве, не точный отчёт раннера.';
     for (const measured of points) {
       const sample = measured.sample;
       const smaller = points.filter(p => p.verified_gpu_bytes != null && p.sample.context_tokens < sample.context_tokens && p.sample.output_tokens >= 64)
         .map(p => p.sample.generation_tokens_per_second).filter(rate => Number.isFinite(rate) && rate > 0);
       const slowed = smaller.length && sample.generation_tokens_per_second <= 0.7 * Math.max(...smaller);
-      const verified = measured.verified_gpu_bytes != null && sample.output_tokens >= 64 && !slowed;
+      const verified = measured.verified_gpu_bytes != null && sample.output_tokens >= 64 && Number.isFinite(sample.generation_tokens_per_second) && sample.generation_tokens_per_second > 0 && !slowed;
       const row = element('tr', '');
       if (verified) row.dataset.verifiedContext = String(sample.context_tokens);
       const speed = element('td', '');

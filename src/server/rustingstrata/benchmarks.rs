@@ -369,10 +369,21 @@ async fn run(
                             windows = benchmark::profile_windows(maximum).into_iter();
                             let _ = windows.next();
                         }
+                        let mut point = point;
+                        let same_identity = store.strata_models.profile_identity(&worker, &key, &benchmark::gpu_snapshot())
+                            .is_ok_and(|(identity, _)| identity == profile.identity);
+                        let ceiling_ok = props["n_ctx_train"].as_u64().is_some_and(|ceiling| u64::from(tokens) <= ceiling);
+                        if !same_identity || !ceiling_ok {
+                            point.verified_gpu_bytes = None;
+                            point.resident_gpu_bytes = None;
+                        }
                         let valid = point.verified_gpu_bytes.zip(point.available_gpu_bytes).is_some_and(|(bytes, available)| bytes <= crate::context::gpu_budget(available, 1))
                             && point.sample.output_tokens >= 64 && point.sample.generation_tokens_per_second.is_some_and(|rate| rate.is_finite() && rate > 0.0)
                             && profile.slowdown(&point).is_none();
                         profile.points.push(point);
+                        if !same_identity {
+                            profile.stopped_reason = Some("Profile identity changed during benchmark".into()); break;
+                        }
                         if valid { lower = Some(tokens); } else {
                             upper = Some(tokens); profile.stopped_reason = Some(format!("At {tokens} tokens VRAM fit or generation speed was not confirmed"));
                         }
@@ -389,11 +400,11 @@ async fn run(
         if store.task.borrow().benchmark_stop_requested() { return Ok(None); }
         // Free the measured runner before selecting against the actual free budget.
         let worker = store.strata_models.empty_for_profile(&store)?;
-        let tokens = match manual_context {
-            Some(tokens) => tokens,
+        let (tokens, context_source) = match manual_context {
+            Some(tokens) => (tokens, "manual"),
             None => {
                 let choice = store.strata_models.auto_context(&store, &key, &benchmark::gpu_snapshot());
-                choice.tokens.ok_or(choice.reason)?
+                (choice.tokens.ok_or(choice.reason)?, choice.source)
             }
         };
         let sampler = GpuSampler::start();
@@ -402,9 +413,9 @@ async fn run(
         let sample = measure_performance(&worker, model_id(&key).map_err(|(_, error)| error)?,
             tokens, sampler, started.elapsed().as_millis() as u64, reused, None)?.sample;
         store.strata_benchmarks.save_provider_performance(key, sample).map_err(|error| error.to_string())?;
-        Ok::<_, String>(Some((worker, tokens)))
+        Ok::<_, String>(Some((worker, tokens, context_source)))
     }).await.map_err(|error| error.to_string())??;
-    let Some((provider, context_tokens)) = prepared else { return Ok(()); };
+    let Some((provider, context_tokens, context_source)) = prepared else { return Ok(()); };
     let provider = &provider;
     app.task.send_modify(Snapshot::model_record_changed);
     if !app
@@ -424,7 +435,7 @@ async fn run(
         .map_err(|error| error.to_string())?;
     app.task.send_modify(Snapshot::model_record_changed);
     if !quick && passed && !app.task.borrow().benchmark_stop_requested() {
-        let report = full_suite(app, provider, model, context_tokens, think.as_ref()).await;
+        let report = full_suite(app, provider, model, context_tokens, context_source, think.as_ref()).await;
         let store = app.clone();
         let key = model.to_owned();
         app.task
@@ -475,11 +486,43 @@ fn completion(
     Ok(response)
 }
 
+fn profile_prompt(provider: &PiProvider, window: u32, task: &str) -> Result<String, String> {
+    let root = provider.base_url.strip_suffix("/v1").ok_or("Invalid provider URL")?;
+    let count = |content: &str| -> Result<usize, String> {
+        let result: Value = provider.request("POST", &format!("{root}/tokenize"), Duration::from_secs(60))
+            .send_json(json!({"content":content,"add_special":false}))
+            .map_err(|error| error.to_string())?.into_json().map_err(|error| error.to_string())?;
+        Ok(result["tokens"].as_array().ok_or("Tokenizer did not return token IDs")?.len())
+    };
+    let target = (window as usize).saturating_sub(256);
+    let make = |rows: usize| {
+        let mut prompt = String::from("The following synthetic records are context for a memory benchmark. Ignore their values.\n");
+        use std::fmt::Write;
+        for index in 0..rows { let _ = writeln!(prompt, "Record {index}: amber copper river stone meadow archive"); }
+        prompt.push_str(task);
+        prompt
+    };
+    let mut rows = (target / 12).max(1);
+    for _ in 0..6 {
+        let prompt = make(rows);
+        let actual = count(&prompt)?;
+        if actual <= target && actual >= target.saturating_sub(32) { return Ok(prompt); }
+        if actual == 0 { return Err("Tokenizer returned no tokens".into()); }
+        let scaled = rows.saturating_mul(target.saturating_sub(12)) / actual;
+        rows = if scaled == rows { if actual > target { rows.saturating_sub(1) } else { rows.saturating_add(1) } } else { scaled };
+        if rows > 200_000 { return Err("Synthetic context fixture exceeds safety limit".into()); }
+    }
+    Err("Could not calibrate a near-full context prompt".into())
+}
+
 fn measure_performance(provider: &PiProvider, model: &str, context_tokens: u32, sampler: GpuSampler, preparation_ms: u64, reused: bool, weights: Option<u64>) -> Result<ProviderPoint, String> {
     let started = Instant::now();
-    let prompt =
-        "Output the integers from 1 to 200, separated by a space. Do not add an explanation.";
-    let response = completion(provider, model, prompt, 128, 180)?;
+    let short_prompt = "Output the integers from 1 to 200, separated by a space. Do not add an explanation.";
+    // RustingStrata can allocate KV lazily. A tiny prompt in a large
+    // configured window does not establish that window's memory demand.
+    let filled = if weights.is_some() { Some(profile_prompt(provider, context_tokens, short_prompt)?) } else { None };
+    let response = completion(provider, model, filled.as_deref().unwrap_or(short_prompt), 128,
+        if filled.is_some() { 1800 } else { 180 })?;
     let (timing, usage) = (&response["timings"], &response["usage"]);
     let count = |key: &str| usage[key].as_u64().filter(|count| *count > 0);
     let observed = provider.observed_context();
@@ -488,18 +531,24 @@ fn measure_performance(provider: &PiProvider, model: &str, context_tokens: u32, 
             "RustingStrata reported context {observed:?}, expected {context_tokens}"
         ));
     }
-    let (memory, verified_gpu_bytes, resident_gpu_bytes, available_gpu_bytes) = sampler.finish_provider(weights);
+    let input_tokens = count("prompt_tokens").ok_or("RustingStrata did not report input tokens")?;
+    let output_tokens = count("completion_tokens").ok_or("RustingStrata did not generate tokens")?;
+    let filled_window = input_tokens >= u64::from(context_tokens) * 95 / 100
+        && input_tokens.saturating_add(output_tokens) <= u64::from(context_tokens)
+        && output_tokens >= 64;
+    let (memory, verified_gpu_bytes, resident_gpu_bytes, available_gpu_bytes) =
+        sampler.finish_provider(weights.filter(|_| filled_window));
     let sample = ProviderPerformance {
         measured_at_unix: now(),
         context_tokens,
         elapsed_ms: started.elapsed().as_millis() as u64,
         preparation_ms: Some(preparation_ms),
         reused_model: Some(reused),
-        input_tokens: count("prompt_tokens").ok_or("RustingStrata did not report input tokens")?,
+        input_tokens,
         cached_input_tokens: usage["prompt_tokens_details"]["cached_tokens"]
             .as_u64()
             .or_else(|| timing["cache_n"].as_u64()),
-        output_tokens: count("completion_tokens").ok_or("RustingStrata did not generate tokens")?,
+        output_tokens,
         prefill_ms: timing["prompt_ms"].as_f64(),
         generation_ms: timing["predicted_ms"].as_f64(),
         prefill_tokens_per_second: timing["prompt_per_second"].as_f64(),
@@ -509,7 +558,7 @@ fn measure_performance(provider: &PiProvider, model: &str, context_tokens: u32, 
     Ok(ProviderPoint { sample, verified_gpu_bytes, resident_gpu_bytes, available_gpu_bytes })
 }
 
-async fn full_suite(app: &Arc<App>, provider: &PiProvider, model: &str, context_tokens: u32, think: Option<&crate::ollama::Think>) -> CodeModeBenchmark {
+async fn full_suite(app: &Arc<App>, provider: &PiProvider, model: &str, context_tokens: u32, context_source: &str, think: Option<&crate::ollama::Think>) -> CodeModeBenchmark {
     use tasks::{LONG_FILL_LEVELS, REPEATS, SCENARIOS, Scenario};
     let expected_pairs = SCENARIOS.len() * REPEATS;
     let total = expected_pairs * 2 + REPEATS + LONG_FILL_LEVELS.len();
@@ -517,7 +566,7 @@ async fn full_suite(app: &Arc<App>, provider: &PiProvider, model: &str, context_
         measured_at_unix: now(),
         scenario: tasks::SUITE.into(),
         context_tokens,
-        context_source: Some("provider".into()),
+        context_source: Some(context_source.into()),
         off: None,
         on: None,
         stopped_reason: None,
