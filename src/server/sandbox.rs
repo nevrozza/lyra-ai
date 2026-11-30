@@ -97,11 +97,11 @@ impl Sandbox {
         }
         let mount = format!("type=bind,source={mount_path},target=/input,readonly");
         let name = stage.path().file_name().and_then(|name| name.to_str())
-            .ok_or_else(|| invalid("Invalid sandbox ID"))?;
+            .ok_or_else(|| invalid("Invalid sandbox ID"))?.to_owned();
         // Fixed arguments only. The untrusted script is a single positional
         // argument consumed inside the container; it is never a Docker option.
         let mut create = self.command(&config);
-        create.args(["create", "--name", name, "--pull=never", "--platform", "linux",
+        create.args(["create", "--name", &name, "--pull=never",
             "--network=none", "--ipc=private", "--read-only",
             "--cap-drop=ALL", "--security-opt=no-new-privileges=true",
             "--user=65534:65534", "--pids-limit=128", "--memory=4g",
@@ -114,7 +114,7 @@ impl Sandbox {
         let created = capture(&mut create, CONTROL_TIMEOUT).await;
         let result = match created {
             Ok(output) if output.success() => {
-                capture(self.command(&config).args(["start", "--attach", name]), COMMAND_TIMEOUT).await
+                capture(self.command(&config).args(["start", "--attach", &name]), COMMAND_TIMEOUT).await
             }
             Ok(output) => Err(io::Error::other(format!("SANDBOX_UNAVAILABLE: {}", output.stderr))),
             Err(error) => Err(error),
@@ -122,7 +122,7 @@ impl Sandbox {
         // Killing the client is not sufficient to stop a Docker container.
         // Remove the known unique container, including any anonymous volumes.
         // Never issue a global prune or remove a caller-selected ID.
-        let cleanup = self.control(&config, &["rm", "--force", "--volumes", name]).await;
+        let cleanup = self.control(&config, &["rm", "--force", "--volumes", &name]).await;
         if !cleanup.as_ref().is_ok_and(Output::success) {
             // Keep the staging directory while daemon state is uncertain.
             // A future operator can clean this exact container and snapshot.
@@ -196,7 +196,7 @@ fn copy_directory(root: &Path, source: &Path, target: &Path, depth: usize, deadl
             let remaining = SNAPSHOT_BYTES.saturating_sub(stats.bytes);
             if metadata.len() > remaining { return Err(invalid("Sandbox snapshot exceeds 128 MiB")); }
             let mut output = fs::OpenOptions::new().write(true).create_new(true).open(&target)?;
-            let copied = io::copy(&mut input.by_ref().take(remaining + 1), &mut output)?;
+            let copied = io::copy(&mut Read::by_ref(&mut input).take(remaining + 1), &mut output)?;
             if copied > remaining { return Err(invalid("Sandbox snapshot exceeds 128 MiB")); }
             output.flush()?;
             #[cfg(unix)]
