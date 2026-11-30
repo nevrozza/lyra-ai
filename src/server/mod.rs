@@ -3,6 +3,7 @@ mod ai_settings;
 mod assets;
 mod benchmark_v5;
 mod commands;
+mod context_policy;
 mod mcp;
 mod mcp_servers;
 mod models;
