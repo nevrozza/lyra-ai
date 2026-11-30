@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, convert::Infallible, fs, io::{self, SeekFrom}, path::PathBuf, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, convert::Infallible, fs, io::{self, SeekFrom}, path::PathBuf, sync::Arc, time::{Duration, Instant}};
 use serde::{Deserialize, Serialize};
 
 use axum::{
@@ -78,6 +78,7 @@ pub(super) struct CatalogCache {
     path: PathBuf,
     data: CatalogData,
     dirty: bool,
+    last_label_refresh: Option<Instant>,
     // User preferences are independent of the disposable discovery cache.
     aliases: BTreeMap<String, String>,
     aliases_read_failed: bool,
@@ -100,7 +101,7 @@ impl CatalogCache {
         };
         let aliases_read_failed = aliases.is_err();
         if let Err(error) = &aliases { eprintln!("Cannot read model aliases: {error}"); }
-        Self { path, data, dirty: false, aliases: aliases.unwrap_or_default(), aliases_read_failed }
+        Self { path, data, dirty: false, last_label_refresh: None, aliases: aliases.unwrap_or_default(), aliases_read_failed }
     }
 
     pub(super) fn names(&self, provider: providers::Provider) -> Option<&[String]> {
@@ -200,15 +201,20 @@ async fn metrics(State(app): State<Arc<App>>) -> Json<DashboardMetrics> {
     }
     let store = app.clone();
     let ollama_unknown = metrics.models.is_none();
-    let (additional, labels, residency, ollama_confirmed_stopped, rustingstrata_confirmed_stopped) =
+    let refresh_labels = cache.last_label_refresh.is_none_or(|at| at.elapsed() >= Duration::from_secs(30));
+    let previous = cache.names(providers::Provider::RustingStrata).map(<[String]>::to_vec);
+    let (additional, labels, labels_checked, residency, ollama_confirmed_stopped, rustingstrata_confirmed_stopped) =
         tokio::task::spawn_blocking(move || {
             let provider = providers::Provider::RustingStrata;
             let additional = provider.catalog(&store).ok();
             let residency = provider.pi(Some(&store)).ok().and_then(|worker| store.strata_models.residency(&worker).ok());
             let ollama_stopped = ollama_unknown && store.ollama_service.confirmed_stopped().unwrap_or(false);
             let strata_stopped = additional.is_none() && residency.is_none() && store.strata_models.confirmed_stopped().unwrap_or(false);
-            (additional, store.strata_models.imported_model_labels().ok(), residency, ollama_stopped, strata_stopped)
+            let labels_checked = refresh_labels || additional.as_ref().is_some_and(|names| Some(names) != previous.as_ref());
+            let labels = if labels_checked { store.strata_models.imported_model_labels().ok() } else { None };
+            (additional, labels, labels_checked, residency, ollama_stopped, strata_stopped)
         }).await.unwrap_or_default();
+    if labels_checked { cache.last_label_refresh = Some(Instant::now()); }
     cache.refresh(metrics.installed_models(), additional.as_deref(), labels);
     inference_models.extend(additional.iter().flatten().cloned());
     Json(DashboardMetrics {
