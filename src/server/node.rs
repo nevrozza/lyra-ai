@@ -36,10 +36,19 @@ pub(super) struct Compute {
     pub(super) alias: String,
     pub(super) root: String,
     pub(super) project_id: u64,
+    pub(super) token: String,
     pub(super) slot: tokio::sync::Mutex<()>,
 }
 
 impl Compute {
+    pub(super) fn authorized(&self, authorization: Option<&str>) -> bool {
+        let Some(token) = authorization.and_then(|value| value.strip_prefix("Bearer ")) else { return false; };
+        let expected = self.token.as_bytes();
+        let actual = token.as_bytes();
+        if expected.len() != actual.len() { return false; }
+        expected.iter().zip(actual).fold(0u8, |diff, (a, b)| diff | (*a ^ *b)) == 0
+    }
+
     pub(super) async fn connect(&self) -> io::Result<Session> {
         let mut session = Session::connect(&self.alias)?;
         let hello = session.request(json!({"tool": "hello"})).await?;
@@ -68,6 +77,9 @@ fn relative_path(request: &Value) -> io::Result<&Path> {
     {
         return Err(invalid("Node paths must be relative to the authorized workspace"));
     }
+    if path.components().any(|part| matches!(part, Component::Normal(name) if name.to_string_lossy().eq_ignore_ascii_case(".git"))) {
+        return Err(invalid("Direct access to Git metadata is disabled on remote Node"));
+    }
     Ok(path)
 }
 
@@ -78,6 +90,10 @@ struct Workspace<'a> {
 
 impl Workspace<'_> {
     fn execute(&mut self, request: &Value) -> io::Result<Value> {
+        // A replaced or redirected root is not the originally authorized directory.
+        if self.root.canonicalize()? != self.root {
+            return Err(invalid("Node workspace root changed"));
+        }
         match request["tool"].as_str() {
             Some("hello") => Ok(json!({
                 "protocol": VERSION,
