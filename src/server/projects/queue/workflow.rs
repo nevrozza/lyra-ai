@@ -69,7 +69,7 @@ impl Config {
 
 #[derive(Serialize)]
 pub(super) struct Candidate {
-    model: String,
+    pub(super) model: String,
     pi_checked: bool,
     memory: serde_json::Value,
 }

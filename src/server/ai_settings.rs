@@ -4,11 +4,11 @@ use std::{
     sync::{Arc, LazyLock},
 };
 
-use axum::{Json, Router, extract::State, http::StatusCode, routing::get};
+use axum::{Json, Router, extract::{Query, State}, http::StatusCode, routing::get};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
-use super::{App, mcp, providers::ModelRef};
+use super::{App, mcp, providers::{ModelRef, Provider}};
 
 #[derive(Deserialize)]
 pub(super) struct AiSettings {
@@ -40,17 +40,107 @@ pub(super) static AI_SETTINGS: LazyLock<AiSettings> = LazyLock::new(|| {
     settings
 });
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum RoutingMode {
+    #[default]
+    Both,
+    Ollama,
+    Rustingstrata,
+}
+
+impl RoutingMode {
+    pub(super) fn allows(self, provider: Provider) -> bool {
+        match self {
+            Self::Both => true,
+            Self::Ollama => provider == Provider::Ollama,
+            Self::Rustingstrata => provider == Provider::RustingStrata,
+        }
+    }
+
+    pub(super) fn allows_model(self, name: &str) -> bool {
+        ModelRef::parse(name).is_ok_and(|model| self.allows(model.provider))
+    }
+
+    pub(super) fn benchmark_analysis(self, app: &App) -> io::Result<serde_json::Value> {
+        match self {
+            Self::Both => app.benchmarks.combined_analysis(&app.strata_benchmarks),
+            Self::Ollama => app.benchmarks.benchmark_analysis(),
+            Self::Rustingstrata => app.strata_benchmarks.benchmark_analysis(),
+        }
+    }
+
+    pub(super) fn save_analysis(self, app: &App, markdown: String, revision: String) -> io::Result<bool> {
+        match self {
+            Self::Both => app.benchmarks.save_combined_analysis(&app.strata_benchmarks, markdown, revision),
+            Self::Ollama => app.benchmarks.save_benchmark_analysis(markdown, revision),
+            Self::Rustingstrata => app.strata_benchmarks.save_benchmark_analysis(markdown, revision),
+        }
+    }
+}
+
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Profiles {
+    mode: RoutingMode,
+    both: ProjectModels,
+    ollama: ProjectModels,
+    rustingstrata: ProjectModels,
+}
+
+impl Profiles {
+    fn migrate(roles: ProjectModels) -> Self {
+        let filtered = |mode: RoutingMode| ProjectModels {
+            low: roles.low.clone().filter(|name| mode.allows_model(name)),
+            medium: roles.medium.clone().filter(|name| mode.allows_model(name)),
+            high: roles.high.clone().filter(|name| mode.allows_model(name)),
+        };
+        Self {
+            mode: RoutingMode::Both,
+            ollama: filtered(RoutingMode::Ollama),
+            rustingstrata: filtered(RoutingMode::Rustingstrata),
+            both: roles,
+        }
+    }
+
+    fn roles(&self, mode: RoutingMode) -> &ProjectModels {
+        match mode {
+            RoutingMode::Both => &self.both,
+            RoutingMode::Ollama => &self.ollama,
+            RoutingMode::Rustingstrata => &self.rustingstrata,
+        }
+    }
+
+    fn roles_mut(&mut self, mode: RoutingMode) -> &mut ProjectModels {
+        match mode {
+            RoutingMode::Both => &mut self.both,
+            RoutingMode::Ollama => &mut self.ollama,
+            RoutingMode::Rustingstrata => &mut self.rustingstrata,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StoredProfiles {
+    Profiles(Profiles),
+    Legacy(ProjectModels),
+}
+
 pub(super) struct ProjectModelStore {
     path: PathBuf,
-    current: Mutex<ProjectModels>,
+    current: Mutex<Profiles>,
 }
 
 impl ProjectModelStore {
     pub(super) fn load(path: PathBuf) -> io::Result<Self> {
         let current = match fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::other)?,
+            Ok(bytes) => match serde_json::from_slice(&bytes).map_err(io::Error::other)? {
+                StoredProfiles::Profiles(profiles) => profiles,
+                StoredProfiles::Legacy(roles) => Profiles::migrate(roles),
+            },
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                AI_SETTINGS.project_models.clone()
+                Profiles::migrate(AI_SETTINGS.project_models.clone())
             }
             Err(error) => return Err(error),
         };
@@ -60,18 +150,42 @@ impl ProjectModelStore {
         })
     }
 
-    pub(super) async fn get(&self) -> ProjectModels {
-        self.current.lock().await.clone()
+    pub(super) async fn mode(&self) -> RoutingMode {
+        self.current.lock().await.mode
     }
 
-    async fn save(&self, requested: ProjectModels, resolve: impl Fn(&str) -> Result<String, (StatusCode, String)> + Send + 'static) -> Result<ProjectModels, (StatusCode, String)> {
+    pub(super) async fn snapshot(&self) -> (RoutingMode, ProjectModels) {
+        let current = self.current.lock().await;
+        (current.mode, current.roles(current.mode).clone())
+    }
+
+    pub(super) async fn get(&self) -> ProjectModels {
+        self.snapshot().await.1
+    }
+
+    async fn get_for(&self, mode: Option<RoutingMode>) -> ProjectModels {
+        let current = self.current.lock().await;
+        current.roles(mode.unwrap_or(current.mode)).clone()
+    }
+
+    async fn set_mode(&self, mode: RoutingMode) -> Result<RoutingMode, (StatusCode, String)> {
         let mut current = self.current.lock().await;
-        if *current == requested {
-            return Ok(current.clone());
+        if current.mode != mode {
+            let mut next = current.clone();
+            next.mode = mode;
+            *current = persist(self.path.clone(), next).await?;
         }
-        let previous = current.clone();
-        let path = self.path.clone();
-        let saved = tokio::task::spawn_blocking(move || {
+        Ok(current.mode)
+    }
+
+    async fn save(&self, mode: Option<RoutingMode>, requested: ProjectModels, resolve: impl Fn(&str) -> Result<String, (StatusCode, String)> + Send + 'static) -> Result<ProjectModels, (StatusCode, String)> {
+        let mut current = self.current.lock().await;
+        let mode = mode.unwrap_or(current.mode);
+        let previous = current.roles(mode).clone();
+        if previous == requested {
+            return Ok(previous);
+        }
+        let validated = tokio::task::spawn_blocking(move || {
             let mut requested = requested;
             let changes = [
                 (&previous.medium, &mut requested.medium),
@@ -79,22 +193,34 @@ impl ProjectModelStore {
                 (&previous.high, &mut requested.high),
             ];
             for (old, new) in changes {
-                if let Some(requested_tag) = new.as_deref().filter(|_| old != new) {
-                    *new = Some(resolve(requested_tag)?);
+                if let Some(name) = new.as_deref() {
+                    if !mode.allows_model(name) {
+                        return Err((StatusCode::BAD_REQUEST, format!("Model is outside routing profile: {name}")));
+                    }
+                    if old != new {
+                        *new = Some(resolve(name)?);
+                    }
                 }
             }
-            let directory = path.parent().expect("model roles parent");
-            fs::create_dir_all(directory).map_err(storage_error)?;
-            let file = tempfile::NamedTempFile::new_in(directory).map_err(storage_error)?;
-            serde_json::to_writer(file.as_file(), &requested).map_err(storage_error)?;
-            file.persist(path).map_err(storage_error)?;
             Ok(requested)
-        })
-        .await
-        .map_err(storage_error)??;
-        *current = saved.clone();
-        Ok(saved)
+        }).await.map_err(storage_error)??;
+        let mut next = current.clone();
+        *next.roles_mut(mode) = validated.clone();
+        *current = persist(self.path.clone(), next).await?;
+        Ok(validated)
     }
+}
+
+async fn persist(path: PathBuf, profiles: Profiles) -> Result<Profiles, (StatusCode, String)> {
+    tokio::task::spawn_blocking(move || {
+        let directory = path.parent().expect("model roles parent");
+        fs::create_dir_all(directory).map_err(storage_error)?;
+        let file = tempfile::NamedTempFile::new_in(directory).map_err(storage_error)?;
+        serde_json::to_writer(file.as_file(), &profiles).map_err(storage_error)?;
+        file.as_file().sync_all().map_err(storage_error)?;
+        file.persist(path).map_err(storage_error)?;
+        Ok(profiles)
+    }).await.map_err(storage_error)?
 }
 
 fn storage_error(error: impl std::fmt::Display) -> (StatusCode, String) {
@@ -105,20 +231,42 @@ fn storage_error(error: impl std::fmt::Display) -> (StatusCode, String) {
 }
 
 pub(super) fn routes() -> Router<Arc<App>> {
-    Router::new().route("/model/intelligence", get(get_roles).post(set_roles))
+    Router::new()
+        .route("/model/intelligence", get(get_roles).post(set_roles))
+        .route("/model/routing", get(get_mode).post(set_mode))
 }
 
-async fn get_roles(State(app): State<Arc<App>>) -> Json<ProjectModels> {
-    Json(app.project_models.get().await)
+#[derive(Deserialize)]
+struct ProfileQuery { mode: Option<RoutingMode> }
+
+#[derive(Deserialize)]
+struct ModeRequest { mode: RoutingMode }
+
+async fn get_mode(State(app): State<Arc<App>>) -> Json<RoutingMode> {
+    Json(app.project_models.mode().await)
+}
+
+async fn set_mode(State(app): State<Arc<App>>, Json(request): Json<ModeRequest>) -> Result<Json<RoutingMode>, (StatusCode, String)> {
+    // Finish the atomic preference update even if the HTTP client disconnects.
+    tokio::spawn(async move { app.project_models.set_mode(request.mode).await })
+        .await.map_err(storage_error)?.map(Json)
+}
+
+async fn get_roles(State(app): State<Arc<App>>, Query(query): Query<ProfileQuery>) -> Json<ProjectModels> {
+    Json(match query.mode {
+        Some(mode) => app.project_models.get_for(Some(mode)).await,
+        None => app.project_models.get().await,
+    })
 }
 
 async fn set_roles(
     State(app): State<Arc<App>>,
+    Query(query): Query<ProfileQuery>,
     Json(roles): Json<ProjectModels>,
 ) -> Result<Json<ProjectModels>, (StatusCode, String)> {
     tokio::spawn(async move {
         let store = app.clone();
-        app.project_models.save(roles, move |name| {
+        app.project_models.save(query.mode, roles, move |name| {
             let provider = ModelRef::parse(name).map_err(|error| (StatusCode::BAD_REQUEST, error))?.provider;
             // Roles are saved preferences, not permission to execute an offline model.
             let installed = match provider.catalog(&store) {
@@ -150,7 +298,7 @@ mod tests {
         let store = ProjectModelStore::load(path.clone()).unwrap();
         assert_eq!(store.get().await.high.as_deref(), Some("reviewer:latest"));
         store
-            .save(ProjectModels {
+            .save(None, ProjectModels {
                 medium: Some("worker:latest".into()),
                 low: None,
                 high: None,
@@ -160,5 +308,26 @@ mod tests {
         let reopened = ProjectModelStore::load(path).unwrap().get().await;
         assert_eq!(reopened.medium.as_deref(), Some("worker:latest"));
         assert!(reopened.high.is_none());
+    }
+
+    #[tokio::test]
+    async fn profiles_migrate_and_persist_independently() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("roles.json");
+        fs::write(&path, r#"{"low":"local:latest","medium":"rustingstrata::qwen","high":null}"#).unwrap();
+        let store = ProjectModelStore::load(path.clone()).unwrap();
+        assert_eq!(store.mode().await, RoutingMode::Both);
+        assert!(store.get_for(Some(RoutingMode::Ollama)).await.medium.is_none());
+        assert!(store.get_for(Some(RoutingMode::Rustingstrata)).await.low.is_none());
+        store.set_mode(RoutingMode::Rustingstrata).await.unwrap();
+        assert!(store.save(None, ProjectModels {
+            low: Some("local:latest".into()), ..Default::default()
+        }, |_| panic!("excluded model must not be resolved")).await.is_err());
+        store.save(None, ProjectModels::default(), |_| unreachable!()).await.unwrap();
+        let reopened = ProjectModelStore::load(path).unwrap();
+        assert_eq!(reopened.mode().await, RoutingMode::Rustingstrata);
+        assert!(reopened.get().await.medium.is_none());
+        assert_eq!(reopened.get_for(Some(RoutingMode::Both)).await.medium.as_deref(), Some("rustingstrata::qwen"));
+        assert_eq!(reopened.get_for(Some(RoutingMode::Ollama)).await.low.as_deref(), Some("local:latest"));
     }
 }

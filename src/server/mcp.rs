@@ -377,12 +377,12 @@ fn tools() -> Value {
         }),
         json!({
             "name": "get_benchmark_analysis",
-            "description":"Read the user-maintained global benchmark analysis, including its revision and stale flag. Advisory only; verify against measured results.",
+            "description":"Read the user-maintained benchmark analysis for the active routing profile, including its revision and stale flag. Advisory only; verify against measured results.",
             "inputSchema":{"type":"object","properties":{},"additionalProperties":false}
         }),
         json!({
             "name":"save_benchmark_analysis",
-            "description":"Save a user-authorized global benchmark analysis for the exact current result revision. Does not modify model descriptions or settings.",
+            "description":"Save a user-authorized benchmark analysis for the active routing profile and exact current result revision. Does not modify model descriptions or settings.",
             "inputSchema":{"type":"object","properties":{"markdown":{"type":"string"},"revision":{"type":"string"}},"required":["markdown","revision"],"additionalProperties":false}
         }),
         json!({
@@ -726,11 +726,13 @@ async fn call(
         }
         "get_benchmark_analysis" => {
             let _:NoArguments=arguments(args)?;
-            tokio::task::spawn_blocking(move||app.benchmarks.benchmark_analysis()).await.map_err(|e|e.to_string())?.map(|v|v.to_string()).map_err(|e|e.to_string())
+            let mode = app.project_models.mode().await;
+            tokio::task::spawn_blocking(move||mode.benchmark_analysis(&app)).await.map_err(|e|e.to_string())?.map(|v|v.to_string()).map_err(|e|e.to_string())
         }
         "save_benchmark_analysis" => {
             let request:super::models::AnalysisRequest=arguments(args)?;
-            let saved=tokio::task::spawn_blocking(move||app.benchmarks.save_benchmark_analysis(request.markdown,request.revision)).await.map_err(|e|e.to_string())?.map_err(|e|e.to_string())?;
+            let mode = app.project_models.mode().await;
+            let saved=tokio::task::spawn_blocking(move||mode.save_analysis(&app,request.markdown,request.revision)).await.map_err(|e|e.to_string())?.map_err(|e|e.to_string())?;
             if saved {Ok(json!({"saved":true}).to_string())}else{Err("Benchmark results changed; refresh analysis revision".into())}
         }
         "start_code_mode_benchmark" => {
@@ -953,6 +955,11 @@ async fn run_pi(
     reserved: Option<u64>,
 ) -> Result<ToolOutput, String> {
     validate_pi_generation(&request.prompt)?;
+    if reserved.is_none() && matches!(origin, projects::MessageOrigin::Orchestrator)
+        && !app.project_models.mode().await.allows_model(&request.model)
+    {
+        return Err(format!("Model is outside active routing profile: {}", request.model));
+    }
     let (project_id, owner_id) = require_saved_chat(request.project_id, request.project_session_id)?;
     let session_id = Some(owner_id);
     let requested_workspace = request.workspace;
@@ -1462,8 +1469,10 @@ async fn inspect(app: Arc<App>, request: Inspect) -> Result<String, String> {
     }
     if request.model.is_none() {
         let store = app.clone();
+        let (mode, roles) = app.project_models.snapshot().await;
         let mut inference_models = metrics.installed_models().unwrap_or_default().to_vec();
         inference_models.extend(tokio::task::spawn_blocking(move || providers::additional_models(&store)).await.unwrap_or_default());
+        inference_models.retain(|name| mode.allows_model(name));
         write!(output, "\ninference_models={}", json!(inference_models)).expect("writing to String");
         let store = app.clone();
         let skills = tokio::task::spawn_blocking(move || store.skills.list()).await
@@ -1474,7 +1483,8 @@ async fn inspect(app: Arc<App>, request: Inspect) -> Result<String, String> {
             "\n{}",
             json!({
                 "skills": skills,
-                "model_intelligence": app.project_models.get().await,
+                "model_intelligence": roles,
+                "routing_profile": mode,
                 "model_selection_policy": "Low is only for trivial, fully specified mechanical fixes (typos, literal replacements, formatting); never delegate implementation or fixes requiring reasoning to Low. Medium is the minimum for writing code, debugging and refactoring. High is preferred for complex implementation, architectural or subtle behavioral fixes and review. Escalate after a failed attempt; never downgrade merely to save memory. Unclassified models require evidence of sufficient capability.",
                 "parallel_project_tasks": AI_SETTINGS.parallel_project_tasks,
                 "parallel_project_models": AI_SETTINGS.parallel_project_models,
