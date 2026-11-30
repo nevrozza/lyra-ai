@@ -178,6 +178,8 @@ struct DashboardMetrics {
     cached_ollama_models: Option<Vec<String>>,
     cached_rustingstrata_models: Option<Vec<String>>,
     rustingstrata_catalog_online: bool,
+    ollama_confirmed_stopped: bool,
+    rustingstrata_confirmed_stopped: bool,
     rustingstrata_residency: Option<super::rustingstrata::Residency>,
 }
 
@@ -197,11 +199,16 @@ async fn metrics(State(app): State<Arc<App>>) -> Json<DashboardMetrics> {
         register_benchmarks(app.clone(), inference_models.clone()).await;
     }
     let store = app.clone();
-    let (additional, labels, residency) = tokio::task::spawn_blocking(move || {
-        let provider = providers::Provider::RustingStrata;
-        (provider.catalog(&store).ok(), store.strata_models.imported_model_labels().ok(),
-            provider.pi(Some(&store)).ok().and_then(|worker| store.strata_models.residency(&worker).ok()))
-    }).await.unwrap_or_default();
+    let ollama_unknown = metrics.models.is_none();
+    let (additional, labels, residency, ollama_confirmed_stopped, rustingstrata_confirmed_stopped) =
+        tokio::task::spawn_blocking(move || {
+            let provider = providers::Provider::RustingStrata;
+            let additional = provider.catalog(&store).ok();
+            let residency = provider.pi(Some(&store)).ok().and_then(|worker| store.strata_models.residency(&worker).ok());
+            let ollama_stopped = ollama_unknown && store.ollama_service.confirmed_stopped().unwrap_or(false);
+            let strata_stopped = additional.is_none() && residency.is_none() && store.strata_models.confirmed_stopped().unwrap_or(false);
+            (additional, store.strata_models.imported_model_labels().ok(), residency, ollama_stopped, strata_stopped)
+        }).await.unwrap_or_default();
     cache.refresh(metrics.installed_models(), additional.as_deref(), labels);
     inference_models.extend(additional.iter().flatten().cloned());
     Json(DashboardMetrics {
@@ -212,6 +219,8 @@ async fn metrics(State(app): State<Arc<App>>) -> Json<DashboardMetrics> {
         cached_ollama_models: cache.data.ollama.clone(),
         cached_rustingstrata_models: cache.data.rustingstrata.clone(),
         rustingstrata_catalog_online: additional.is_some(),
+        ollama_confirmed_stopped,
+        rustingstrata_confirmed_stopped,
         rustingstrata_residency: residency,
     })
 }
