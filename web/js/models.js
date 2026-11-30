@@ -1000,6 +1000,27 @@ function createResourceSettings(session, displayedModel, onChanged) {
       const data=await response.json();
       if(ticket!==runtimeTicket||model!==displayedModel())return;
       runtimeData=data;renderRuntime(data);
+      try {
+        const response=await fetch('/model/context/estimate?model='+encodeURIComponent(model));
+        if(!response.ok)throw Error('HTTP '+response.status);
+        const estimate=await response.json();
+        if(ticket!==runtimeTicket||model!==displayedModel())return;
+        const forecast=get('runtime-forecast');
+        forecast.replaceChildren();
+        const candidates=Object.entries(estimate.memory_by_context??{}).filter(([,p])=>p.source==='measured');
+        if(!candidates.length)forecast.append(element('tr','Нет совместимых измеренных профилей.'));
+        for(const [tokens,p] of candidates.sort((a,b)=>Number(a[0])-Number(b[0]))) {
+          const selected=Number(tokens)===estimate.auto_context_tokens;
+          const decision=selected?'Выбран Auto':p.runtime_rejected?'Недавняя ошибка памяти':p.speed_approved===false?'Скорость не одобрена':
+            p.vram_shortfall_bytes>0?'Не хватает VRAM':p.ram_shortfall_bytes>0?'Не хватает RAM':'Не выбран (контекст, лимиты или профиль)';
+          const row=element('tr','');
+          const label=element('td',decision+(p.runtime_adjusted?' · учтена статистика':''));
+          row.append(element('th',whole.format(Number(tokens))),element('td',mem(p.total_bytes_excluding_unknown_kv)+' / '+mem(p.required_ram_bytes)),label);
+          forecast.append(row);
+        }
+      } catch {
+        if(ticket===runtimeTicket)get('runtime-forecast').replaceChildren(element('tr','Прогноз недоступен.'));
+      }
     }catch(error){if(ticket===runtimeTicket){runtimeData=undefined;runtimeStatus.textContent='Не удалось загрузить статистику. '+error.message;}}
   }
   async function download(model) {
@@ -1035,7 +1056,7 @@ function createResourceSettings(session, displayedModel, onChanged) {
       render();
     },
     refreshVisible(changed){
-      if(changed){runtimeTicket++;runtimeModel=undefined;runtimeData=undefined;results.replaceChildren();summary.replaceChildren();observations.replaceChildren();runtimeStatus.textContent='';}
+      if(changed){runtimeTicket++;runtimeModel=undefined;runtimeData=undefined;results.replaceChildren();summary.replaceChildren();observations.replaceChildren();get('runtime-forecast').replaceChildren();runtimeStatus.textContent='';}
       if(runtimeDialog.open&&runtimeTab.getAttribute('aria-pressed')==='true')readRuntime();
     },
   };

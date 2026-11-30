@@ -595,6 +595,11 @@
       <div class="benchmark-table-scroll" role="region" aria-label="Статистика по конфигурациям" tabindex="0">
         <table class="runtime-table"><thead><tr><th>Конфигурация</th><th>Запуски / успех</th><th>OOM</th><th>Пик раннера VRAM / RAM</th><th>Пик системы VRAM / RAM</th><th>Эфф. ток/с</th></tr></thead><tbody id="runtime-results"></tbody></table>
       </div>
+      <h3>Прогноз Auto по контекстам</h3>
+      <p class="secondary">Оценки на момент открытия, а не новые прогоны модели. Галочка скорости не означает наличие ресурсов для запуска.</p>
+      <div class="benchmark-table-scroll" role="region" aria-label="Прогноз Auto" tabindex="0">
+        <table class="runtime-table"><thead><tr><th>Контекст</th><th>Прогноз VRAM / RAM</th><th>Решение</th></tr></thead><tbody id="runtime-forecast"></tbody></table>
+      </div>
       <details><summary>Последние наблюдения</summary><div id="runtime-observations" class="runtime-observations"></div></details>
       <div class="model-actions"><button id="runtime-refresh" class="unload" type="button">Обновить</button><button id="runtime-export" class="unload" type="button">Экспорт модели</button><button id="runtime-reset" class="unload" type="button">Очистить статистику модели</button></div>
     </div>

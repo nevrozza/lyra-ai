@@ -2061,6 +2061,7 @@ pub(super) fn memory_estimate(
         "resource_limits":limits, "physical_ram_free_bytes":ram,
         "required_ram_bytes":required_ram, "runtime_adjusted":adjusted!=measured_pair && adjusted.is_some(),
         "runtime_rejected":runtime_rejected,
+        "speed_approved":tokens.and_then(|t|measured_profile(metrics,model,record)?.speed_approved_at(t)),
         "best_gpu_vram_available_bytes": vram, "best_gpu_free_bytes": free,
         "gpu_headroom_bytes": context::GPU_HEADROOM_BYTES,
         "vram_shortfall_bytes": vram.zip(required).map(|(available, needed)| needed.saturating_sub(available)),

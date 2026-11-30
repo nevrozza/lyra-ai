@@ -310,6 +310,9 @@ async fn context_estimate(
                     "required_ram_bytes":demand.map(|(_,r)|r), "ram_available_bytes":ram,
                     "best_gpu_vram_available_bytes":gpu, "kv_included":true,
                     "runtime_adjusted":adjusted!=measured&&adjusted.is_some(),"runtime_rejected":rejected,
+                    "speed_approved":record.provider_profile.as_ref().map(|p|point.comparable_generation_rate().is_some()&&p.slowdown(point).is_none()),
+                    "vram_shortfall_bytes":demand.zip(gpu).map(|((v,_),b)|v.saturating_sub(b)),
+                    "ram_shortfall_bytes":demand.zip(ram).map(|((_,r),b)|r.saturating_sub(b)),
                     "resource_limits":limits
                 })
             };
@@ -339,6 +342,7 @@ async fn context_estimate(
     };
     let memory_by_context: std::collections::BTreeMap<_, _> = context::PRESETS.into_iter()
         .chain(record.context_tokens)
+        .chain(record.memory_profile.iter().flat_map(|profile|profile.windows()))
         .map(|tokens| (tokens, preview(u64::from(tokens)))).collect();
     let mut result = serde_json::to_value(&estimate).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     result["auto_context_tokens"] = serde_json::json!(auto.tokens);

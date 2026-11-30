@@ -631,6 +631,13 @@ impl MemoryProfile {
         }).max()
     }
 
+    pub(crate) fn windows(&self)->impl Iterator<Item=u32> + '_ {
+        self.points.iter().filter_map(|p|p.context_tokens)
+    }
+    pub(crate) fn speed_approved_at(&self,tokens:u64)->Option<bool> {
+        let p=self.points.iter().find(|p|p.context_tokens.map(u64::from)==Some(tokens))?;
+        Some(p.comparable_generation_rate().is_some() && self.generation_slowdown(p).is_none())
+    }
     pub(crate) fn resources_at(&self,tokens:u64,weights:u64,hybrid:bool)->Option<(u64,u64)> {
         self.points.iter().find(|p|p.context_tokens.map(u64::from)==Some(tokens))?.resource_bytes(weights,hybrid)
     }
@@ -1281,7 +1288,8 @@ pub fn measure_profile(
                 let verified=measured.is_some();
                 let slowdown = profile.generation_slowdown(&point);
                 profile.points.push(point);
-                if fits && slowdown.is_none() {
+                let speed_valid=profile.points.last().is_some_and(|p|p.comparable_generation_rate().is_some());
+                if fits && speed_valid && slowdown.is_none() {
                     lower = Some(tokens);
                 } else {
                     upper = Some(tokens);
