@@ -1595,6 +1595,8 @@ async fn inspect(app: Arc<App>, request: Inspect) -> Result<String, String> {
             json!({
                 "model": model,
                 "routing_cost":cost,
+                "agent_benchmark_scorecard":record.code_mode_benchmark.as_ref().map(|report|report.scorecard_with_identity(
+                    report.identity_matches(metrics.model_digests.as_ref().and_then(|d|d.get(&model)),metrics.ollama_version.as_ref()))),
                 "code_mode_benchmark_identity_matches": record.code_mode_benchmark.as_ref().and_then(|report| report.identity_matches(metrics.model_digests.as_ref().and_then(|d| d.get(&model)), metrics.ollama_version.as_ref())),
                 "benchmark_and_settings": record,
                 "loaded": loaded,
@@ -1836,6 +1838,7 @@ fn routing_cost(record:&benchmark::Record,identity:Option<bool>,residents:Option
     })();
     json!({"resident_managed_contexts":residents,"requested_context_tokens":context,"exact_resident_context_observed":reuse,
         "fixed_identity_matches":identity,"fixed_context_tokens":fixed.and_then(|r|r["context_tokens"].as_u64()),
+        "saved_context_tokens":record.context_tokens,"saved_code_mode":record.code_mode,"saved_thinking":record.think,"pi_check":record.pi_check,
         "cold_load_median_ms":load,"warm_prefill_tokens_per_second":prefill,"warm_decode_tokens_per_second":decode,
         "fixed_measured_at_unix":fixed.and_then(|r|r["measured_at_unix"].as_u64()),
         "reference_estimate":estimate,
