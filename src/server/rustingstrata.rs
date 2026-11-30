@@ -17,7 +17,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::{App, mcp::AutoChoice, providers::{ModelRef, PiProvider, Provider}};
+use super::{App, mcp::AutoChoice, providers::{ModelRef, PiProvider, Provider, strata_inventory_entry}};
 use crate::ollama::ModelAction;
 
 const LINK_PREFIX: &str = "lyra-ollama--";
@@ -39,6 +39,21 @@ pub(super) struct Residency {
 
 fn pin_allows(pin: Option<&(String, u32)>, model: &str, tokens: u32) -> bool {
     pin.is_none_or(|(name, context)| name == model && *context == tokens)
+}
+
+// Modern inventory IDs are relative to the engine's model directory.
+// Absolute IDs are allowed only if they resolve to the very same file.
+// Bare legacy IDs are already constrained by uniqueness and weight size.
+fn profile_admin_path_matches(admin_id: &str, model: &str, relative: &Path, directory: &Path, canonical: &Path) -> bool {
+    if admin_id == model { return true; }
+    let normalized = admin_id.replace('\\', "/");
+    let path = Path::new(&normalized);
+    if path.is_absolute() {
+        return fs::canonicalize(path).is_ok_and(|actual| actual == canonical);
+    }
+    let expected = relative.to_string_lossy().replace('\\', "/");
+    normalized == expected
+        && fs::canonicalize(directory.join(path)).is_ok_and(|actual| actual == canonical)
 }
 
 pub(super) struct Models {
@@ -179,11 +194,13 @@ impl Models {
         let file = fingerprint(&files.directory.join(&entry.file))?;
         let executable = fingerprint(&settings.executable_path().ok_or("Engine executable unavailable")?)?;
         let inventory = provider.strata_inventory()?;
-        let known: Vec<_> = inventory["models"].as_array().ok_or("Engine catalog unavailable")?
-            .iter().filter(|entry| entry["id"].as_str() == Some(target.id)).collect();
-        let [known] = known.as_slice() else { return Err("Unique engine model identity unavailable".into()); };
+        let known = strata_inventory_entry(&inventory, target.id)?;
+        let admin_id = known["id"].as_str().ok_or("Invalid RustingStrata admin model ID")?;
+        if !profile_admin_path_matches(admin_id, target.id, &entry.file, &files.directory, &file.0) {
+            return Err(format!("Engine model '{admin_id}' does not identify the local GGUF '{}'", entry.file.display()));
+        }
         if known["bytes"].as_u64() != Some(file.1) || file.1 == 0 {
-            return Err("Engine and local weight size disagree".into());
+            return Err(format!("Engine and local weight size disagree for '{admin_id}': engine {}, local {}", known["bytes"], file.1));
         }
         let options = &inventory["options"];
         if options["gpu"].as_bool() != Some(true) { return Err("Engine GPU mode unavailable".into()); }
@@ -865,6 +882,20 @@ mod tests {
 #[cfg(test)]
 mod residency_tests {
     use super::*;
+    #[test]
+    fn profile_admin_id_matches_local_file_not_another_cache_entry() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path();
+        let relative = Path::new("nested/qwen.gguf");
+        fs::create_dir_all(directory.join("nested")).unwrap();
+        fs::write(directory.join(relative), b"GGUFfixture").unwrap();
+        let canonical = fs::canonicalize(directory.join(relative)).unwrap();
+        assert!(profile_admin_path_matches("nested/qwen.gguf", "qwen", relative, directory, &canonical));
+        assert!(profile_admin_path_matches(r"nested\qwen.gguf", "qwen", relative, directory, &canonical));
+        assert!(profile_admin_path_matches("qwen", "qwen", relative, directory, &canonical));
+        assert!(!profile_admin_path_matches("hf/repo/qwen.gguf", "qwen", relative, directory, &canonical));
+        assert!(!profile_admin_path_matches("qwen.gguf", "qwen", relative, directory, &canonical));
+    }
     #[test]
     fn pin_protects_model_and_context() {
         let pin = ("rustingstrata::qwen".to_owned(), 8192);
