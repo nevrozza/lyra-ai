@@ -163,6 +163,16 @@ impl FileVersions {
         self.seen.insert(key, Version { bytes, full });
     }
 
+    /// Remote sessions may read only inside their explicitly authorized root.
+    /// Keep the existing local read semantics unchanged for Pi skills/context.
+    pub(in crate::server) fn read_scoped(&mut self, root: &Path, request: &str) -> io::Result<serde_json::Value> {
+        let input: ReadRequest = serde_json::from_str(request)?;
+        let target = resolve(root, &input.path, false)?;
+        let mut scoped: serde_json::Value = serde_json::from_str(request)?;
+        scoped["path"] = serde_json::to_value(target)?;
+        self.read(root, &scoped.to_string())
+    }
+
     pub(in crate::server) fn read(&mut self, root: &Path, request: &str) -> io::Result<serde_json::Value> {
         use base64::{Engine, engine::general_purpose::STANDARD};
         let input: ReadRequest = serde_json::from_str(request)?;
