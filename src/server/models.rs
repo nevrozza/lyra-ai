@@ -146,70 +146,6 @@ struct DescriptionRequest {
     description: String,
 }
 
-async fn check_pi(app: &Arc<App>, model: &str) -> Result<bool, String> {
-    let store = app.clone();
-    let source = model.to_owned();
-    let tokens = tokio::task::spawn_blocking(move || model_context(&store, &source))
-        .await.map_err(|error| error.to_string())??;
-    let tokens = if tokens.is_some() {
-        context_policy::release_idle_profiles(model, tokens, false).await?;
-        tokens
-    } else {
-        let choice = context_policy::select_idle_auto(app, model, 1, 1).await?;
-        Some(choice.tokens.ok_or_else(|| format!("Pi check: Auto context unavailable: {}", choice.reason))?)
-    };
-    let settings=model_settings(app,model)?;
-    super::benchmark_v5::check_pi(app, model, tokens.ok_or("Missing Pi context")?, settings.think.as_ref()).await
-}
-
-async fn run_pi_benchmark(app: &Arc<App>, model: String, quick: bool) -> Result<(), String> {
-    let result = check_pi(app, &model).await;
-    let eligible = matches!(&result, Ok(true));
-    let cleanup = isolate_benchmark(app, vec![model.clone()]).await;
-    let store = app.clone();
-    let source = model.clone();
-    tokio::task::spawn_blocking(move || store.benchmarks.save_pi_check(source, result))
-        .await.map_err(|error| error.to_string())?
-        .map_err(|error| format!("Не удалось сохранить результат проверки Pi: {error}"))?;
-    cleanup?;
-    if !quick && eligible && !app.task.borrow().benchmark_stop_requested() {
-        run_code_mode_benchmark(app, &model, None).await?;
-    }
-    Ok(())
-}
-
-async fn run_code_mode_benchmark(app: &Arc<App>, model: &str, selected: Option<Vec<benchmark::tasks::Scenario>>) -> Result<(), String> {
-    // Release both engines before resolving the real solo dispatch window.
-    isolate_benchmark(app, vec![model.to_owned()]).await?;
-    // Benchmark the actual solo dispatch configuration, not an artificial cap.
-    // Resolve the window once, then use exactly that window in every A/B arm.
-    let mut settings=model_settings(app,model)?;
-    let manual=settings.context_tokens;
-    let think=settings.think;
-    let auto = context_policy::select_idle_auto(app, model, 1, 1).await;
-    let (auto_tokens, auto_reason) = match auto {
-        Ok(choice) => (choice.tokens, choice.reason.to_owned()),
-        Err(error) => (None, error),
-    };
-    let (tokens, context_source) = benchmark::tasks::solo_window(manual, auto_tokens)
-        .ok_or_else(|| format!("Agent benchmark: Auto context unavailable: {auto_reason}"))?;
-    let source = model.to_owned();
-    let (model_digest, ollama_version) = tokio::task::spawn_blocking(move || {
-        let digest = ollama::model_catalog_details().and_then(|mut catalog| catalog.remove(&source)).and_then(|(_, digest)| digest);
-        (digest, ollama::server_version())
-    }).await.unwrap_or_default();
-    let environment=super::benchmark_v5::agent_environment(think.as_ref());
-    let measured_at_unix=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
-    let report = if selected.is_some(){
-        let mut old=settings.code_mode_benchmark.take().ok_or("Run the full V5 benchmark first")?;
-        if old.scenario!=benchmark::tasks::SUITE || old.context_tokens!=tokens || old.context_source.as_deref()!=Some(context_source) || old.identity_matches(model_digest.as_ref(),ollama_version.as_ref())!=Some(true) || old.environment.as_ref()!=Some(&environment){return Err("Benchmark configuration changed: run the full V5 benchmark first".into());}
-        old.measured_at_unix=measured_at_unix;
-        old.stopped_reason=None;
-        old
-    }else{super::benchmark_v5::new_agent_report(tokens, context_source, think.as_ref(), model_digest, ollama_version)};
-    super::benchmark_v5::run_agent_suite(app, model, tokens, think.as_ref(), selected, report).await
-}
-
 pub(super) async fn start_code_mode_comparison(
     app: Arc<App>, model: String, headers: Option<HeaderMap>, scenarios:Option<Vec<String>>,
 ) -> StatusCode {
@@ -218,22 +154,21 @@ pub(super) async fn start_code_mode_comparison(
         let mut result=Vec::new();for name in names {let Some(s)=benchmark::tasks::Scenario::from_id(&name) else{return StatusCode::BAD_REQUEST;};if result.contains(&s){return StatusCode::BAD_REQUEST;}result.push(s);}Some(result)
     }};
     let admission = app.context_admission.lock().await;
-    let Some(loaded) = tokio::task::spawn_blocking(ollama::running_models).await.ok().flatten() else {
-        return StatusCode::SERVICE_UNAVAILABLE;
-    };
-    // Respect the same exclusive cold-test conditions as the full dashboard profile.
-    let base = context::alias(&model);
-    if loaded.iter().any(|entry| entry.is_pinned() ||
-        (!ollama::same_model(&entry.name, &model) && context::profile_base(&entry.name) != Some(base.as_str()))) {
-        return StatusCode::CONFLICT;
-    }
+    let store = app.clone();
+    let target = model.clone();
+    let valid = tokio::task::spawn_blocking(move || {
+        let engine = super::providers::ModelRef::parse(&target)?.provider;
+        if !engine.catalog(&store)?.contains(&target) { return Err("Model is not installed".into()); }
+        check_benchmark_isolation(&store, &[target])
+    }).await;
+    if !matches!(valid, Ok(Ok(()))) { return StatusCode::CONFLICT; }
     if !app.task.send_if_modified(|snapshot| {
         headers.as_ref().is_none_or(|h| matches_selection(snapshot, h))
             && snapshot.begin_benchmark_profile(model.clone())
     }) { return StatusCode::CONFLICT; }
     drop(admission);
     tokio::spawn(async move {
-        let result = run_code_mode_benchmark(&app, &model, selected).await;
+        let result = super::benchmark_v5::run_agent_only(&app, &model, selected).await;
         app.metrics.lock().await.invalidate();
         app.task.send_modify(|snapshot| snapshot.finish_benchmark(result));
     });
@@ -593,19 +528,11 @@ async fn run_full_profile(app: &Arc<App>, model: String, quick: bool) -> Result<
     })
     .await
     .unwrap_or_else(|error| Err(error.to_string()));
-    match result {
-        Ok(()) => {
-            app.task.send_modify(run::Snapshot::model_record_changed);
-            if app.task.send_if_modified(run::Snapshot::begin_benchmark_pi_stage) {
-                let result = run_pi_benchmark(app, model, quick).await;
-                app.task.send_modify(run::Snapshot::model_record_changed);
-                result
-            } else {
-                Ok(())
-            }
-        }
-        Err(error) => Err(error),
-    }
+    result?;
+    app.task.send_modify(run::Snapshot::model_record_changed);
+    if app.task.borrow().benchmark_stop_requested() { return Ok(()); }
+    let (tokens, source) = super::benchmark_v5::benchmark_context(app, &model).await?;
+    super::benchmark_v5::run_pi_stage(app, &model, quick, tokens, source).await
 }
 
 #[derive(serde::Deserialize)]
@@ -714,9 +641,13 @@ fn check_benchmark_isolation(app: &App, allowed: &[String]) -> Result<(), String
 pub(super) async fn isolate_benchmark(app: &Arc<App>, allowed: Vec<String>) -> Result<(), String> {
     let store = app.clone();
     tokio::task::spawn_blocking(move || {
-        check_benchmark_isolation(&store, &allowed)?;
         let loaded = store.ollama_service.benchmark_runners()?;
-        if !batch_can_release(&loaded, &allowed) { return Err("Ollama runner state changed".into()); }
+        if !batch_can_release(&loaded, &allowed) { return Err("Unpin Ollama models and unload unrelated runners before benchmarking".into()); }
+        if store.strata_models.pinned() { return Err("Unpin RustingStrata before benchmarking".into()); }
+        let resident = store.strata_models.benchmark_resident(&store)?;
+        if resident.as_ref().is_some_and(|name| !allowed.contains(name)) {
+            return Err("Unload unrelated RustingStrata runner before benchmarking".into());
+        }
         for entry in &loaded { ollama::unload_profile(&entry.name)?; }
         if !loaded.is_empty() { ollama::wait_unloaded(|_| true)?; }
         if let Some(resident) = store.strata_models.benchmark_resident(&store)? {
