@@ -1,5 +1,8 @@
 mod engine;
 mod benchmarks;
+mod gguf;
+
+pub(super) use gguf::ThinkingCapability;
 
 use std::{
     collections::BTreeMap,
@@ -59,6 +62,7 @@ fn profile_admin_path_matches(admin_id: &str, model: &str, relative: &Path, dire
 pub(super) struct Models {
     data: PathBuf,
     state: Mutex<engine::State>,
+    capabilities: Mutex<gguf::CapabilityCache>,
 }
 
 impl Models {
@@ -66,6 +70,7 @@ impl Models {
         Self {
             data,
             state: Mutex::default(),
+            capabilities: Mutex::default(),
         }
     }
 
@@ -188,6 +193,32 @@ impl Models {
     // Profiles are valid only for the same local GGUF, engine executable,
     // GPU/driver and stable upstream load options. Unknown external files
     // remain usable with manual windows, not automatic memory admission.
+    // Only inspect a uniquely identified local file matching the live inventory.
+    // External/unresolved files and unreadable metadata are unknown, not unsupported.
+    pub(super) fn thinking_capability(&self, provider: &PiProvider, model: &str) -> ThinkingCapability {
+        let find = || -> Option<PathBuf> {
+            let target = ModelRef::parse(model).ok()?;
+            if target.provider != Provider::RustingStrata { return None; }
+            let directory = engine::Settings::load(&self.data).ok()?.models_directory();
+            let files = ModelFiles { directory: directory.clone(), sources: BTreeMap::new() };
+            let mut models = Vec::new();
+            files.read_models(&directory, 0, &mut models).ok()?;
+            let candidates: Vec<_> = models.iter().filter(|entry| entry.name == target.id).collect();
+            let [entry] = candidates.as_slice() else { return None; };
+            let path = fs::canonicalize(directory.join(&entry.file)).ok()?;
+            let inventory = provider.strata_inventory().ok()?;
+            let known = strata_inventory_entry(&inventory, target.id).ok()?;
+            let admin_id = known["id"].as_str()?;
+            if !profile_admin_path_matches(admin_id, target.id, &entry.file, &directory, &path)
+                || known["bytes"].as_u64() != Some(fs::metadata(&path).ok()?.len()) {
+                return None;
+            }
+            Some(path)
+        };
+        let Some(path) = find() else { return ThinkingCapability::Unknown; };
+        self.capabilities.lock().map(|mut cache| cache.thinking(&path)).unwrap_or_default()
+    }
+
     pub(super) fn comparison_weights(&self, model: &str) -> serde_json::Value {
         let lookup = || -> Option<(Option<String>, u64)> {
             let target = ModelRef::parse(model).ok()?;
