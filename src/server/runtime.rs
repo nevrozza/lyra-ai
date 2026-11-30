@@ -1,4 +1,5 @@
-use std::{convert::Infallible, io::SeekFrom, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, convert::Infallible, fs, io::{self, SeekFrom}, path::PathBuf, sync::Arc, time::Duration};
+use serde::{Deserialize, Serialize};
 
 use axum::{
     Json, Router,
@@ -63,25 +64,103 @@ async fn events(State(app): State<Arc<App>>) -> impl IntoResponse {
     Sse::new(snapshots).keep_alive(KeepAlive::default())
 }
 
+// Display-only cache. Never used for inference admission or model execution.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(default)]
+struct CatalogData {
+    ollama: Option<Vec<String>>,
+    rustingstrata: Option<Vec<String>>,
+    labels: BTreeMap<String, String>,
+}
+
+pub(super) struct CatalogCache {
+    path: PathBuf,
+    data: CatalogData,
+    dirty: bool,
+}
+
+impl CatalogCache {
+    pub(super) fn load(path: PathBuf) -> Self {
+        let data = match fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(data) => data,
+                Err(error) => { eprintln!("Invalid model catalog cache: {error}"); CatalogData::default() }
+            },
+            Err(error) if error.kind() == io::ErrorKind::NotFound => CatalogData::default(),
+            Err(error) => { eprintln!("Cannot read model catalog cache: {error}"); CatalogData::default() }
+        };
+        Self { path, data, dirty: false }
+    }
+
+    pub(super) fn names(&self, provider: providers::Provider) -> Option<&[String]> {
+        match provider {
+            providers::Provider::Ollama => self.data.ollama.as_deref(),
+            providers::Provider::RustingStrata => self.data.rustingstrata.as_deref(),
+        }
+    }
+
+    fn refresh(&mut self, ollama: Option<&[String]>, strata: Option<&[String]>, labels: Option<BTreeMap<String, String>>) {
+        let mut next = self.data.clone();
+        if let Some(names) = ollama { next.ollama = Some(names.to_vec()); }
+        if let Some(names) = strata { next.rustingstrata = Some(names.to_vec()); }
+        // Retain friendly names for historical measurements.
+        if let Some(labels) = labels { next.labels.extend(labels); }
+        if next != self.data {
+            self.data = next;
+            self.dirty = true;
+        }
+        if self.dirty {
+            match self.persist() {
+                Ok(()) => self.dirty = false,
+                Err(error) => eprintln!("Cannot save model catalog cache: {error}"),
+            }
+        }
+    }
+
+    fn persist(&self) -> io::Result<()> {
+        let dir = self.path.parent().ok_or_else(|| io::Error::other("Missing catalog cache directory"))?;
+        fs::create_dir_all(dir)?;
+        let file = tempfile::NamedTempFile::new_in(dir)?;
+        serde_json::to_writer(file.as_file(), &self.data).map_err(io::Error::other)?;
+        file.as_file().sync_all()?;
+        file.persist(&self.path)?;
+        Ok(())
+    }
+}
+
 #[derive(serde::Serialize)]
 struct DashboardMetrics {
     #[serde(flatten)]
     telemetry: telemetry::Metrics,
     inference_models: Vec<String>,
-    inference_model_labels: std::collections::BTreeMap<String, String>,
+    inference_model_labels: BTreeMap<String, String>,
+    cached_ollama_models: Option<Vec<String>>,
+    cached_rustingstrata_models: Option<Vec<String>>,
+    rustingstrata_catalog_online: bool,
 }
 
 async fn metrics(State(app): State<Arc<App>>) -> Json<DashboardMetrics> {
+    // Serialize refreshes so a late older poll cannot replace a newer catalog.
+    let mut cache = app.catalog_cache.lock().await;
     let metrics = app.metrics.lock().await.sample().await;
     let mut inference_models = metrics.installed_models().unwrap_or_default().to_vec();
     if !inference_models.is_empty() {
         register_benchmarks(app.clone(), inference_models.clone()).await;
     }
-    let (additional, inference_model_labels) = tokio::task::spawn_blocking(move || {
-        (providers::additional_models(&app), app.strata_models.imported_model_labels().unwrap_or_default())
+    let store = app.clone();
+    let (additional, labels) = tokio::task::spawn_blocking(move || {
+        (providers::Provider::RustingStrata.catalog(&store).ok(), store.strata_models.imported_model_labels().ok())
     }).await.unwrap_or_default();
-    inference_models.extend(additional);
-    Json(DashboardMetrics { telemetry: metrics, inference_models, inference_model_labels })
+    cache.refresh(metrics.installed_models(), additional.as_deref(), labels);
+    inference_models.extend(additional.iter().flatten().cloned());
+    Json(DashboardMetrics {
+        telemetry: metrics,
+        inference_models,
+        inference_model_labels: cache.data.labels.clone(),
+        cached_ollama_models: cache.data.ollama.clone(),
+        cached_rustingstrata_models: cache.data.rustingstrata.clone(),
+        rustingstrata_catalog_online: additional.is_some(),
+    })
 }
 
 pub(super) async fn register_benchmarks(app: Arc<App>, names: Vec<String>) {
@@ -133,4 +212,27 @@ async fn read_startup_log(path: &std::path::Path) -> std::io::Result<String> {
         "Показаны последние 256 КБ журнала.\n\n{}",
         String::from_utf8_lossy(&bytes[offset..])
     ))
+}
+
+#[cfg(test)]
+mod catalog_tests {
+    use super::*;
+    #[test]
+    fn cache_survives_offline_restart_and_replaces_successful_empty_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model-catalog.json");
+        let ollama = vec!["qwen:latest".to_string()];
+        let strata = vec!["rustingstrata::qwen".to_string()];
+        let mut cache = CatalogCache::load(path.clone());
+        cache.refresh(Some(&ollama), Some(&strata), Some(BTreeMap::from([(strata[0].clone(), "qwen:latest".into())])));
+        let mut cache = CatalogCache::load(path.clone());
+        cache.refresh(None, None, None);
+        assert_eq!(cache.names(providers::Provider::Ollama), Some(ollama.as_slice()));
+        assert_eq!(cache.names(providers::Provider::RustingStrata), Some(strata.as_slice()));
+        assert_eq!(cache.data.labels.get(&strata[0]).map(String::as_str), Some("qwen:latest"));
+        cache.refresh(Some(&[]), None, None);
+        let cache = CatalogCache::load(path);
+        assert_eq!(cache.names(providers::Provider::Ollama).unwrap().len(), 0);
+        assert_eq!(cache.names(providers::Provider::RustingStrata), Some(strata.as_slice()));
+    }
 }
