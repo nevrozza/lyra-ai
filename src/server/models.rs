@@ -9,7 +9,7 @@ use axum::{
 
 use crate::{benchmark, context, model_name, ollama, run};
 
-use super::{App, mcp};
+use super::{App, context_policy};
 
 pub(super) fn routes() -> Router<Arc<App>> {
     Router::new()
@@ -132,10 +132,10 @@ async fn check_pi(app: &Arc<App>, model: &str) -> Result<bool, String> {
     let tokens = tokio::task::spawn_blocking(move || model_context(&store, &source))
         .await.map_err(|error| error.to_string())??;
     let tokens = if tokens.is_some() {
-        mcp::release_idle_profiles(model, tokens, false).await?;
+        context_policy::release_idle_profiles(model, tokens, false).await?;
         tokens
     } else {
-        let choice = mcp::select_idle_auto(app, model, 1, 1).await?;
+        let choice = context_policy::select_idle_auto(app, model, 1, 1).await?;
         Some(choice.tokens.ok_or_else(|| format!("Pi check: Auto context unavailable: {}", choice.reason))?)
     };
     let settings=model_settings(app,model)?;
@@ -166,7 +166,7 @@ async fn run_code_mode_benchmark(app: &Arc<App>, model: &str, selected: Option<V
     let mut settings=model_settings(app,model)?;
     let manual=settings.context_tokens;
     let think=settings.think;
-    let auto = mcp::select_idle_auto(app, model, 1, 1).await;
+    let auto = context_policy::select_idle_auto(app, model, 1, 1).await;
     let (auto_tokens, auto_reason) = match auto {
         Ok(choice) => (choice.tokens, choice.reason.to_owned()),
         Err(error) => (None, error),
@@ -316,13 +316,13 @@ async fn context_estimate(
     let metrics = app.metrics.lock().await.sample().await;
     let record = app.benchmarks.get(&model).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let reclaimable = if app.task.borrow().busy() { 0 } else {
-        mcp::preview_reclaimable(&app, &metrics, &model, &record)
+        context_policy::preview_reclaimable(&app, &metrics, &model, &record)
     };
-    let auto = mcp::auto_context_estimate(&app, &metrics, &model, &record, &estimate, 1, 1, reclaimable);
+    let auto = context_policy::auto_context_estimate(&app, &metrics, &model, &record, &estimate, 1, 1, reclaimable);
     let preview = |tokens| {
         let resident = metrics.models.as_deref().unwrap_or_default().iter()
             .find(|entry| ollama::same_model(&entry.name, &model) && entry.context_length == Some(tokens));
-        mcp::memory_estimate(&app, &metrics, &model, &record, &estimate, resident, Some(tokens), reclaimable)
+        context_policy::memory_estimate(&app, &metrics, &model, &record, &estimate, resident, Some(tokens), reclaimable)
     };
     let memory_by_context: std::collections::BTreeMap<_, _> = context::PRESETS.into_iter()
         .chain(record.context_tokens)
@@ -873,10 +873,10 @@ pub(super) fn execute_model_action(
             let tokens = if action.uses_context() {
                 let record = model_settings(&app, &model)?;
                 if record.context_tokens.is_some() {
-                    mcp::release_idle_profiles(&model, record.context_tokens, false).await?;
+                    context_policy::release_idle_profiles(&model, record.context_tokens, false).await?;
                     record.context_tokens
                 } else {
-                    let selected = mcp::select_idle_auto(&app, &model, 1, 1).await?;
+                    let selected = context_policy::select_idle_auto(&app, &model, 1, 1).await?;
                     if selected.tokens.is_none() { eprintln!("Auto context for {model}: {}. Using Ollama default for load/pin.", selected.reason); }
                     selected.tokens
                 }
