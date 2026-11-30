@@ -188,6 +188,28 @@ impl Models {
     // Profiles are valid only for the same local GGUF, engine executable,
     // GPU/driver and stable upstream load options. Unknown external files
     // remain usable with manual windows, not automatic memory admission.
+    pub(super) fn comparison_weights(&self, model: &str) -> serde_json::Value {
+        let lookup = || -> Option<(Option<String>, u64)> {
+            let target = ModelRef::parse(model).ok()?;
+            let settings = engine::Settings::load(&self.data).ok()?;
+            let directory = settings.models_directory();
+            let files = ModelFiles { directory: directory.clone(), sources: BTreeMap::new() };
+            let mut models = Vec::new();
+            files.read_models(&directory, 0, &mut models).ok()?;
+            let candidates: Vec<_> = models.iter().filter(|entry| entry.name == target.id).collect();
+            let [entry] = candidates.as_slice() else { return None; };
+            let path = fs::canonicalize(directory.join(&entry.file)).ok()?;
+            let bytes = fs::metadata(&path).ok()?.len();
+            let digest = path.file_name().and_then(|name| name.to_str()).and_then(|name| name.strip_prefix("sha256-"))
+                .filter(|value| is_digest(value)).map(str::to_owned);
+            Some((digest, bytes))
+        };
+        match lookup() {
+            Some((digest, bytes)) => serde_json::json!({"blob_sha256":digest,"bytes":bytes,"digest_source":"ollama_blob_filename_if_linked"}),
+            None => serde_json::Value::Null,
+        }
+    }
+
     pub(super) fn profile_identity(&self, provider: &PiProvider, model: &str, gpus: &[crate::telemetry::Gpu]) -> Result<(String, u64), String> {
         let [gpu] = gpus else { return Err("Auto requires one measurable NVIDIA GPU".into()); };
         let vram = gpu.vram.as_ref().ok_or("GPU telemetry unavailable")?;
@@ -300,10 +322,6 @@ impl Models {
             Some((format!("rustingstrata::{}", model.name), model.ollama_model?))
         }).collect())
     }
-}
-
-pub(super) async fn start_benchmark_batch(app: Arc<App>, models: Vec<String>, quick: bool) -> Result<StatusCode, (StatusCode, String)> {
-    super::models::start_ordered_benchmark_batch(app, models, None, quick).await
 }
 
 pub(super) async fn run_benchmark_model(app: &Arc<App>, model: &str, quick: bool) -> Result<(), String> {
@@ -732,6 +750,17 @@ struct Layer {
     #[serde(rename = "mediaType")]
     media_type: String,
     digest: String,
+}
+
+pub(super) fn ollama_comparison_weights(model: &str) -> serde_json::Value {
+    let home = std::env::home_dir().unwrap_or_else(std::env::temp_dir);
+    let root = std::env::var_os("OLLAMA_MODELS").filter(|path| !path.is_empty()).map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".ollama/models"));
+    let Ok(sources) = ollama_sources(&root) else { return serde_json::Value::Null; };
+    let Some(weights) = sources.get(model) else { return serde_json::Value::Null; };
+    let digest = weights.path.file_name().and_then(|name| name.to_str()).and_then(|name| name.strip_prefix("sha256-"))
+        .filter(|value| is_digest(value));
+    serde_json::json!({"blob_sha256":digest,"bytes":weights.size,"digest_source":"ollama_manifest"})
 }
 
 fn ollama_sources(root: &Path) -> io::Result<BTreeMap<String, Weights>> {

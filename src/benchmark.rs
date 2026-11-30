@@ -57,6 +57,9 @@ pub struct Record {
     pub(crate) provider_performance: Option<ProviderPerformance>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) provider_profile: Option<ProviderProfile>,
+    /// Independent fixed-window protocol; legacy Auto data remains separate.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) fixed_comparison: Option<Value>,
     last_cold_load: Option<ColdLoad>,
     average_run: Option<TimingAverage>,
     average_launch: Option<TimingAverage>,
@@ -674,7 +677,8 @@ impl Store {
         Ok(self.read()?.into_iter().filter_map(|(name, record)| {
             (record.memory_profile.is_some() || record.latest.is_some()
                 || record.provider_performance.is_some() || record.provider_profile.is_some() || record.code_mode_benchmark.is_some()
-                || record.pi_check.is_some() || record.pi_check_error.is_some()).then_some(name)
+                || record.pi_check.is_some() || record.pi_check_error.is_some()
+                || record.fixed_comparison.is_some()).then_some(name)
         }).collect())
     }
 
@@ -710,11 +714,11 @@ impl Store {
     pub(crate) fn benchmark_export(&self)->io::Result<Value>{
         let records=self.read()?;
         let revision=Self::benchmark_revision(&records)?;
-        Ok(json!({"revision":revision,"models":records}))
+        Ok(json!({"revision":revision,"comparison_protocol":"benchmark_v5_fixed_4k","models":records}))
     }
 
     fn benchmark_revision(records:&Records)->io::Result<String>{
-        let data: BTreeMap<_,_>=records.iter().filter(|(_,r)|r.latest.is_some()||r.memory_profile.is_some()||r.provider_performance.is_some()||r.provider_profile.is_some()||r.code_mode_benchmark.is_some()||r.pi_check.is_some()||r.pi_check_error.is_some()).map(|(name,r)| {
+        let data: BTreeMap<_,_>=records.iter().filter(|(_,r)|r.latest.is_some()||r.memory_profile.is_some()||r.provider_performance.is_some()||r.provider_profile.is_some()||r.code_mode_benchmark.is_some()||r.pi_check.is_some()||r.pi_check_error.is_some()||r.fixed_comparison.is_some()).map(|(name,r)| {
             let mut data = json!({"latest":r.latest,"memory_profile":r.memory_profile,"agent":r.code_mode_benchmark,"pi":r.pi_check,"pi_error":r.pi_check_error,"thinking":r.think,"context":r.context_tokens});
             // Preserve existing Ollama analysis revisions; include provider-specific
             // speed measurements only when actually present.
@@ -722,6 +726,7 @@ impl Store {
                 data["provider_performance"] = json!(performance);
             }
             if let Some(profile) = &r.provider_profile { data["provider_profile"] = json!(profile); }
+            if let Some(comparison) = &r.fixed_comparison { data["fixed_comparison"] = comparison.clone(); }
             (name, data)
         }).collect();
         Ok(stable_revision(&serde_json::to_vec(&json!({"data":data,"environment":tasks::environment(None)})).map_err(io::Error::other)?))
@@ -729,7 +734,7 @@ impl Store {
 
     pub(crate) fn combined_export(&self, other: &Self) -> io::Result<Value> {
         let records = self.combined_records(other)?;
-        Ok(json!({"revision":Self::benchmark_revision(&records)?,"models":records}))
+        Ok(json!({"revision":Self::benchmark_revision(&records)?,"comparison_protocol":"benchmark_v5_fixed_4k","models":records}))
     }
 
     fn combined_records(&self, other: &Self) -> io::Result<Records> {
@@ -886,6 +891,13 @@ impl Store {
         })
     }
 
+    pub(crate) fn save_fixed_comparison(&self, model: String, comparison: Value) -> io::Result<()> {
+        self.update(|records| {
+            records.entry(model).or_default().fixed_comparison = Some(comparison);
+            true
+        })
+    }
+
     pub(crate) fn save_provider_performance(&self, model: String, sample: ProviderPerformance) -> io::Result<()> {
         self.update(|records| {
             records.entry(model).or_default().provider_performance = Some(sample);
@@ -1014,6 +1026,15 @@ impl GpuSampler {
             (rows, ram)
         });
         Self { stop, thread: Some(thread) }
+    }
+
+    pub(crate) fn finish_comparison(self) -> Value {
+        let (gpu, ram) = self.finish();
+        let peak_gpu = (!gpu.is_empty() && gpu.iter().all(|row| row.samples >= 2))
+            .then(|| gpu.iter().map(|row| row.sampled_peak_bytes.saturating_sub(row.baseline_bytes)).sum::<u64>());
+        let peak_ram = ram.as_ref().filter(|row| row.samples >= 2)
+            .map(|row| row.sampled_peak_bytes.saturating_sub(row.baseline_bytes));
+        json!({"gpu_peak_delta_bytes":peak_gpu,"ram_peak_delta_bytes":peak_ram,"gpu_samples":gpu,"ram_samples":ram})
     }
 
     pub(crate) fn finish_agent(self)->AgentMemory {

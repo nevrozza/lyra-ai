@@ -17,7 +17,7 @@ test('engine selection shares one model editor and one benchmark panel', () => {
 test('requests are scoped to the selected provider and stale benchmark reads are ignored', () => {
   assert.match(models, /const inspectedModels = new Map\(\)/);
   assert.match(models, /const analysisStates = new Map\(\)/);
-  assert.match(models, /const selections = new Map\(\)/);
+  assert.match(models, /lyra\.benchmark-selection\.v5/);
   assert.match(models, /request !== benchmarkRead \|\| displayedModel\(\) !== model/);
   assert.match(models, /strataPost\('preferences', \{ model, description: text \}\)/);
   assert.match(context, /postStrata\('preferences', model, \{ code_mode: enabled \}\)/);

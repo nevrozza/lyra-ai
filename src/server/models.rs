@@ -493,7 +493,7 @@ pub(super) fn model_context(app: &App, model: &str) -> Result<Option<u32>, Strin
     Ok(model_settings(app, model)?.context_tokens)
 }
 
-fn model_store<'a>(app: &'a App, model: &str) -> Result<&'a benchmark::Store, String> {
+pub(super) fn model_store<'a>(app: &'a App, model: &str) -> Result<&'a benchmark::Store, String> {
     use super::providers::{ModelRef, Provider};
     match ModelRef::parse(model)?.provider {
         Provider::Ollama => Ok(&app.benchmarks),
@@ -806,7 +806,7 @@ fn check_benchmark_isolation(app: &App, allowed: &[String]) -> Result<(), String
     Ok(())
 }
 
-async fn isolate_benchmark(app: &Arc<App>, allowed: Vec<String>) -> Result<(), String> {
+pub(super) async fn isolate_benchmark(app: &Arc<App>, allowed: Vec<String>) -> Result<(), String> {
     let store = app.clone();
     tokio::task::spawn_blocking(move || {
         check_benchmark_isolation(&store, &allowed)?;
@@ -838,7 +838,7 @@ async fn run_benchmark_batch(app: Arc<App>, models: Vec<String>, quick: bool) {
         app.task.send_modify(|snapshot| { snapshot.advance_benchmark_batch(initial, false); });
         return;
     }
-    for model in models {
+    for (index, model) in models.iter().cloned().enumerate() {
         if app.task.borrow().benchmark_stop_requested() {
             app.task.send_modify(|snapshot| { snapshot.advance_benchmark_batch(Ok(()), false); });
             break;
@@ -850,10 +850,15 @@ async fn run_benchmark_batch(app: Arc<App>, models: Vec<String>, quick: bool) {
             app.task.send_modify(|snapshot| { snapshot.advance_benchmark_batch(Err(error), false); });
             break;
         }
-        let result = match ModelRef::parse(&model).map(|reference| reference.provider) {
-            Ok(Provider::Ollama) => run_full_profile(&app, model.clone(), quick).await,
-            Ok(Provider::RustingStrata) => super::rustingstrata::run_benchmark_model(&app, &model, quick).await,
+        let comparison = super::benchmark_v5::run(&app, &model, &models, index, quick).await;
+        let result = match comparison {
             Err(error) => Err(error),
+            Ok(()) if app.task.borrow().benchmark_stop_requested() => Ok(()),
+            Ok(()) => match ModelRef::parse(&model).map(|reference| reference.provider) {
+                Ok(Provider::Ollama) => run_full_profile(&app, model.clone(), quick).await,
+                Ok(Provider::RustingStrata) => super::rustingstrata::run_benchmark_model(&app, &model, quick).await,
+                Err(error) => Err(error),
+            },
         };
         let cleanup = isolate_benchmark(&app, vec![model]).await;
         let safe = cleanup.is_ok();
