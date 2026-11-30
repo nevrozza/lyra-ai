@@ -1114,3 +1114,7 @@ meter[data-motion-meter]::-moz-meter-bar { background: transparent; }
 .resource-help:is(:hover,:focus-visible)::after { content:attr(data-tooltip); position:absolute; z-index:20; inset-inline-end:0; top:calc(100% + 6px); width:min(270px,65vw); padding:10px 12px; background:var(--surface-inset); border:1px solid var(--line); border-radius:var(--radius-control); color:var(--text); font-size:.75rem; line-height:1.45; font-weight:400; white-space:normal; box-shadow:0 6px 16px #0005; }
 .resource-switch { cursor:pointer; }
 .benchmark-legacy-diagnostics #benchmark-launch-time { font-size:1.15rem; }
+
+#benchmark-capabilities { margin-bottom:var(--space-3); }
+#benchmark-capabilities h3 { font-size:.9rem; margin:0 0 6px; }
+#benchmark-capability-results small { display:block; font-size:.7rem; color:var(--muted); margin-top:3px; }

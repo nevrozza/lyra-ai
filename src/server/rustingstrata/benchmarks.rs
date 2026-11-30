@@ -390,7 +390,16 @@ pub(super) async fn run(
         .map_err(|error| error.to_string())?;
     app.task.send_modify(Snapshot::model_record_changed);
     if !quick && passed && !app.task.borrow().benchmark_stop_requested() {
-        let report = benchmark_v5::new_agent_report(context_tokens, context_source, think.as_ref(), None, None);
+        let mut report = benchmark_v5::new_agent_report(context_tokens, context_source, think.as_ref(), None, None);
+        // Persist the actual live RS identity with this agent run, not the
+        // identity of an unrelated earlier hardware profile.
+        let store=app.clone();
+        let key=model.to_owned();
+        let identity=tokio::task::spawn_blocking(move||{
+            let provider=Provider::RustingStrata.pi(Some(&store)).ok()?;
+            store.strata_models.profile_identity(&provider,&key,&benchmark::gpu_snapshot()).ok().map(|(id,_)|id)
+        }).await.ok().flatten();
+        if let Some(environment)=report.environment.as_mut(){environment["rustingstrata_identity"]=serde_json::json!(identity);}
         benchmark_v5::run_agent_suite(app, model, context_tokens, think.as_ref(), None, report).await?;
     }
     Ok(())

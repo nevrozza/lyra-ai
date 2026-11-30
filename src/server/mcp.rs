@@ -1641,10 +1641,21 @@ async fn append_summary(
     names.extend(tokio::task::spawn_blocking(move || providers::additional_models(&store)).await.unwrap_or_default());
     names.retain(|name| mode.allows_model(name));
     let store = app.clone();
-    let fixed = tokio::task::spawn_blocking(move || {
+    let snapshot=metrics.clone();
+    let (fixed, rs_scorecards) = tokio::task::spawn_blocking(move || {
         let mut results = serde_json::Map::new();
+        let mut rs_scorecards=serde_json::Map::new();
+        let rs_provider=if names.iter().any(|name|name.starts_with("rustingstrata::")) {Provider::RustingStrata.pi(Some(&store)).ok()}else{None};
         for name in names {
             if let Ok(record) = model_settings(&store, &name) {
+                if name.starts_with("rustingstrata::") {
+                    if let Some(report)=record.code_mode_benchmark.as_ref(){
+                        let current=rs_provider.as_ref().and_then(|provider|store.strata_models.profile_identity(provider,&name,&snapshot.gpus).ok()).map(|(id,_)|id);
+                        let recorded=report.environment.as_ref().and_then(|v|v["rustingstrata_identity"].as_str());
+                        let matches=recorded.zip(current.as_deref()).map(|(a,b)|a==b);
+                        rs_scorecards.insert(name.clone(),report.scorecard_with_identity(matches));
+                    }
+                }
                 let item = match record.fixed_comparison {
                     Some(report) => json!({
                         "protocol": report["protocol"],
@@ -1659,9 +1670,12 @@ async fn append_summary(
                 results.insert(name, item);
             }
         }
-        results
+        (results,rs_scorecards)
     }).await.map_err(|_| "Could not read fixed benchmark data")?;
     write!(output, "\nfixed_benchmark_v5={}", Value::Object(fixed)).expect("writing to String");
+    if !rs_scorecards.is_empty(){
+        write!(output,"\nrustingstrata_agent_benchmark_scorecards={}",Value::Object(rs_scorecards)).expect("writing to String");
+    }
     if !mode.allows(Provider::Ollama) {
         return Ok(());
     }

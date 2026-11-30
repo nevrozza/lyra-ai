@@ -286,9 +286,51 @@ impl CodeModeBenchmark {
         Some(self.model_digest.as_ref()? == digest? && self.ollama_version.as_ref()? == version?)
     }
 
+    // Count executed attempts, not assertions or planned-but-unrun samples.
+    // Passing a fixture is not a calibrated probability of real-world success.
+    fn capability_counts<'a>(&self, samples: impl Iterator<Item=&'a CodeModeSample>, on: bool) -> Value {
+        let samples: Vec<_> = samples.collect();
+        let verified = |sample: &&CodeModeSample| sample.observed_context_tokens == Some(u64::from(self.context_tokens));
+        let exercised = |sample: &&CodeModeSample| sample.usage.as_ref().is_some_and(|u|
+            if on { u.code_mode_calls > 0 && u.nested_calls > 0 } else { u.code_mode_calls == 0 });
+        let mut successful_ms: Vec<_> = samples.iter().copied().filter(verified).filter(exercised)
+            .filter(|s|s.passed).map(|s|s.elapsed_ms).collect();
+        successful_ms.sort_unstable();
+        let median = if successful_ms.is_empty() { None } else {
+            let n = successful_ms.len();
+            Some((successful_ms[(n-1)/2] as f64 + successful_ms[n/2] as f64)/2.0)
+        };
+        json!({"attempted":samples.len(),"passed":samples.iter().filter(|s|s.passed).count(),
+            "context_verified":samples.iter().copied().filter(verified).count(),
+            "mode_exercised":samples.iter().copied().filter(exercised).count(),
+            "verified_passed":successful_ms.len(),"verified_success_median_ms":median})
+    }
+
+    pub(crate) fn capabilities(&self) -> Value {
+        let mut scenarios = serde_json::Map::new();
+        for scenario in tasks::SCENARIOS {
+            let rows = self.trials.iter().filter(|t|t.scenario==scenario.id());
+            scenarios.insert(scenario.id().into(),json!({
+                "off":self.capability_counts(rows.clone().filter_map(|t|t.off.as_ref()),false),
+                "on":self.capability_counts(rows.filter_map(|t|t.on.as_ref()),true)
+            }));
+        }
+        scenarios.insert("review".into(),json!({"off":self.capability_counts(self.review_samples.iter(),false)}));
+        let points=&self.long_context_profile;
+        scenarios.insert("long_context".into(),json!({"attempted_levels":points.len(),
+            "verified_levels":points.iter().filter(|p|p.fill_verified&&p.cold_isolated&&p.observed_context==Some(u64::from(self.context_tokens))).count(),
+            "passed_levels":points.iter().filter(|p|p.passed&&p.fill_verified&&p.cold_isolated&&p.observed_context==Some(u64::from(self.context_tokens))).map(|p|p.target_percent).collect::<Vec<_>>(),
+            "measured_context":self.context_tokens}));
+        json!({"scenarios":scenarios,"scope":"synthetic fixtures; observed counts, not real-task probabilities",
+            "expected_repeats_per_mode":if self.scenario==tasks::SUITE {Some(tasks::REPEATS)}else{None}})
+    }
+
     // Compact catalog view; detailed inspect still returns raw paired trials.
     fn scorecard(&self, digest: Option<&String>, version: Option<&String>) -> Value {
-        let identity_matches = self.identity_matches(digest, version);
+        self.scorecard_with_identity(self.identity_matches(digest, version))
+    }
+
+    pub(crate) fn scorecard_with_identity(&self, identity_matches: Option<bool>) -> Value {
         let stats = |on: bool, sample: Option<&CodeModeSample>| {
             let attempts = self.trials.iter().filter_map(|t| if on { t.on.as_ref() } else { t.off.as_ref() }).collect::<Vec<_>>();
             json!({"passed": attempts.iter().filter(|s| s.passed).count(), "attempted": attempts.len(),
@@ -306,7 +348,7 @@ impl CodeModeBenchmark {
         let complete = self.expected_pairs > 0 && self.trials.len() == self.expected_pairs &&
             self.stopped_reason.is_none() && self.trials.iter().all(|t| t.off.is_some() && t.on.is_some());
         json!({"suite": self.scenario, "context": self.context_tokens, "context_source": self.context_source, "measured_at_unix": self.measured_at_unix,
-            "identity_matches": identity_matches, "environment":self.environment,"review":self.review_samples.iter().map(|s|json!({"passed":s.passed,"checks_passed":s.checks_passed,"checks_total":s.checks_total,"ms":s.elapsed_ms,"failure_kind":s.failure_kind,"usage":s.usage})).collect::<Vec<_>>(), "expected_per_mode": self.expected_pairs, "complete": complete,
+            "identity_matches": identity_matches, "capabilities":self.capabilities(), "environment":self.environment,"review":self.review_samples.iter().map(|s|json!({"passed":s.passed,"checks_passed":s.checks_passed,"checks_total":s.checks_total,"ms":s.elapsed_ms,"failure_kind":s.failure_kind,"usage":s.usage})).collect::<Vec<_>>(), "expected_per_mode": self.expected_pairs, "complete": complete,
             "off": stats(false, self.off.as_ref()), "on": stats(true, self.on.as_ref()),
             "passed_by_scenario_off_on": by_scenario,
             "scenario_recommendations": if identity_matches == Some(true) && self.scenario == tasks::SUITE { Some(&self.scenario_recommendations) } else { None },
