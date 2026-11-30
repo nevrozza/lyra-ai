@@ -7,6 +7,7 @@ use std::{
     io::{self, Read},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 use axum::{
@@ -17,12 +18,31 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::App;
+use super::{App, providers::{ModelRef, PiProvider, Provider, StrataStats}};
+use crate::ollama::ModelAction;
 
 const LINK_PREFIX: &str = "lyra-ollama--";
 const WEIGHTS_LAYER: &str = "application/vnd.ollama.image.model";
 pub(super) const CONTEXT_TOKENS: u32 = 8192;
 type HttpError = (StatusCode, String);
+
+#[derive(Debug, Serialize)]
+pub(super) struct Residency {
+    model: Option<String>,
+    context_tokens: Option<u32>,
+    pinned: bool,
+    loading: bool,
+    busy: usize,
+    slots: usize,
+    device_vram: Option<(u64, u64)>,
+    idle_seconds: Option<u64>,
+}
+
+const KEEP_ALIVE: Duration = Duration::from_secs(300);
+
+fn pin_allows(pin: Option<&(String, u32)>, model: &str, tokens: u32) -> bool {
+    pin.is_none_or(|(name, context)| name == model && *context == tokens)
+}
 
 pub(super) struct Models {
     data: PathBuf,
@@ -45,6 +65,100 @@ impl Models {
 
     pub(super) fn endpoint(&self) -> Option<String> {
         self.state.lock().ok()?.endpoint()
+    }
+
+    // All mutating callers hold a reservation in Lyra's task snapshot or
+    // context_admission. The upstream server is one runner, not a model pool.
+    pub(super) fn prepare(&self, provider: &PiProvider, model: &str, tokens: u32) -> Result<bool, String> {
+        {
+            let mut state = self.state.lock().map_err(|error| error.to_string())?;
+            if !pin_allows(state.pinned.as_ref(), model, tokens) {
+                return Err("Unpin the current RustingStrata model before replacing it or changing its context".into());
+            }
+            state.idle = None;
+        }
+        let reused = provider.prepare_model(model, tokens)?;
+        Ok(reused)
+    }
+
+    pub(super) fn pinned(&self) -> bool {
+        self.state.lock().map(|mut state| {
+            let _ = state.endpoint();
+            state.pinned.is_some()
+        }).unwrap_or(true)
+    }
+
+    pub(super) fn residency(&self, provider: &PiProvider) -> Result<Residency, String> {
+        let stats = provider.strata_stats()?;
+        let state = self.state.lock().map_err(|error| error.to_string())?;
+        let model = stats.resident().map(|id| format!("rustingstrata::{id}"));
+        let pinned = model.as_ref().is_some_and(|name| state.pinned.as_ref()
+            .is_some_and(|(target, tokens)| target == name && *tokens == stats.ctx));
+        Ok(Residency {
+            context_tokens: model.as_ref().map(|_| stats.ctx),
+            model, pinned, loading: stats.loading, busy: stats.busy,
+            slots: stats.slots, device_vram: stats.vram,
+            idle_seconds: state.idle.as_ref().map(|(_, _, _, since)| since.elapsed().as_secs()),
+        })
+    }
+
+    fn unload(&self, provider: &PiProvider, stats: &StrataStats) -> Result<(), String> {
+        provider.ensure_strata_idle(stats)?;
+        let settings = engine::Settings::load(&self.data).map_err(|error| error.to_string())?;
+        let mut state = self.state.lock().map_err(|error| error.to_string())?;
+        state.restart_empty(&settings, &self.data)
+    }
+
+    pub(super) fn change_model(&self, app: &App, model: &str, action: ModelAction) -> Result<bool, String> {
+        let target = ModelRef::parse(model)?;
+        if target.provider != Provider::RustingStrata { return Err("Wrong provider".into()); }
+        let provider = Provider::RustingStrata.pi(Some(app))?;
+        let stats = provider.strata_stats()?;
+        provider.ensure_strata_idle(&stats)?;
+        if action.uses_context() {
+            let tokens = Provider::RustingStrata.managed_context(app, model, None)?.ok_or("Missing context")?;
+            self.prepare(&provider, model, tokens)?;
+            let mut state = self.state.lock().map_err(|error| error.to_string())?;
+            if matches!(action, ModelAction::Pin) { state.pinned = Some((model.to_owned(), tokens)); }
+            state.idle = None;
+            return Ok(true);
+        }
+        // An unload/unpin of a different model must not affect the resident runner.
+        if stats.resident() != Some(target.id) {
+            return Ok(false);
+        }
+        if matches!(action, ModelAction::Unload) {
+            self.unload(&provider, &stats)?;
+        } else {
+            let mut state = self.state.lock().map_err(|error| error.to_string())?;
+            state.pinned = None;
+            state.idle = None;
+        }
+        Ok(true)
+    }
+
+    // Five-minute keep-alive, like Ollama. Polling or viewing the dashboard
+    // does not refresh the timer; actual requests and Lyra work do.
+    pub(super) fn cleanup_idle(&self, app: &App) -> Result<(), String> {
+        if app.task.borrow().busy() {
+            if let Ok(mut state) = self.state.lock() { state.idle = None; }
+            return Ok(());
+        }
+        let Ok(provider) = Provider::RustingStrata.pi(Some(app)) else { return Ok(()); };
+        let stats = provider.strata_stats()?;
+        let expired = {
+            let mut state = self.state.lock().map_err(|error| error.to_string())?;
+            let Some(model) = stats.resident() else { state.idle = None; return Ok(()); };
+            if state.pinned.is_some() || provider.ensure_strata_idle(&stats).is_err() {
+                state.idle = None;
+                return Ok(());
+            }
+            let same = state.idle.as_ref().is_some_and(|(name, ctx, requests, _)| name == model && *ctx == stats.ctx && *requests == stats.requests);
+            if !same { state.idle = Some((model.to_owned(), stats.ctx, stats.requests, Instant::now())); }
+            state.idle.as_ref().is_some_and(|(_, _, _, since)| since.elapsed() >= KEEP_ALIVE)
+        };
+        if expired { self.unload(&provider, &stats)?; }
+        Ok(())
     }
 
     pub(super) fn context_tokens(&self) -> Result<u32, String> {
@@ -629,5 +743,18 @@ mod tests {
         files.disconnect(MODEL).unwrap();
         assert!(fs::symlink_metadata(link).is_err());
         assert!(updated.is_file());
+    }
+}
+
+#[cfg(test)]
+mod residency_tests {
+    use super::*;
+    #[test]
+    fn pin_protects_model_and_context() {
+        let pin = ("rustingstrata::qwen".to_owned(), 8192);
+        assert!(pin_allows(None, "rustingstrata::other", 4096));
+        assert!(pin_allows(Some(&pin), "rustingstrata::qwen", 8192));
+        assert!(!pin_allows(Some(&pin), "rustingstrata::qwen", 16384));
+        assert!(!pin_allows(Some(&pin), "rustingstrata::other", 8192));
     }
 }

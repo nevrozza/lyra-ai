@@ -150,6 +150,7 @@ struct DashboardMetrics {
     cached_ollama_models: Option<Vec<String>>,
     cached_rustingstrata_models: Option<Vec<String>>,
     rustingstrata_catalog_online: bool,
+    rustingstrata_residency: Option<super::rustingstrata::Residency>,
 }
 
 async fn metrics(State(app): State<Arc<App>>) -> Json<DashboardMetrics> {
@@ -161,8 +162,10 @@ async fn metrics(State(app): State<Arc<App>>) -> Json<DashboardMetrics> {
         register_benchmarks(app.clone(), inference_models.clone()).await;
     }
     let store = app.clone();
-    let (additional, labels) = tokio::task::spawn_blocking(move || {
-        (providers::Provider::RustingStrata.catalog(&store).ok(), store.strata_models.imported_model_labels().ok())
+    let (additional, labels, residency) = tokio::task::spawn_blocking(move || {
+        let provider = providers::Provider::RustingStrata;
+        (provider.catalog(&store).ok(), store.strata_models.imported_model_labels().ok(),
+            provider.pi(Some(&store)).ok().and_then(|worker| store.strata_models.residency(&worker).ok()))
     }).await.unwrap_or_default();
     cache.refresh(metrics.installed_models(), additional.as_deref(), labels);
     inference_models.extend(additional.iter().flatten().cloned());
@@ -173,6 +176,7 @@ async fn metrics(State(app): State<Arc<App>>) -> Json<DashboardMetrics> {
         cached_ollama_models: cache.data.ollama.clone(),
         cached_rustingstrata_models: cache.data.rustingstrata.clone(),
         rustingstrata_catalog_online: additional.is_some(),
+        rustingstrata_residency: residency,
     })
 }
 

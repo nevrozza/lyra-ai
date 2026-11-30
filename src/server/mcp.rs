@@ -407,7 +407,7 @@ fn tools() -> Value {
         }),
         json!({
             "name": "manage_model",
-            "description": "Load for 5 minutes, pin indefinitely, unpin for expiry after 5 minutes, or unload one installed Ollama model.",
+            "description": "Load for 5 minutes, pin indefinitely, unpin for expiry after 5 minutes, or unload one installed model. RustingStrata supports one resident model at a time.",
             "inputSchema": {"type": "object", "properties": {
                 "model": {"type": "string", "description": "Model name from Lyra inspect"},
                 "action": {"enum": ["load", "pin", "unpin", "unload"]}
@@ -901,7 +901,7 @@ async fn installed_model(requested: &str) -> Result<String, String> {
 }
 
 async fn manage_model(app: Arc<App>, request: ManageModel) -> Result<String, String> {
-    let model = installed_model(&request.model).await?;
+    let model = installed_inference_model(&app, &request.model).await?;
     let admission = app.context_admission.lock().await;
     if !app
         .task
@@ -976,7 +976,7 @@ async fn run_pi(
     let mode = saved_mode.or(request.mode).unwrap_or_default();
     let store = app.clone();
     let requested = request.model;
-    let (model, engine, provider) = tokio::task::spawn_blocking(move || {
+    let (model, engine, mut provider) = tokio::task::spawn_blocking(move || {
         let engine = ModelRef::parse(&requested)?.provider;
         let model = resolve_model(&engine.catalog(&store)?, &requested)?;
         Ok::<_, String>((model, engine, engine.pi(Some(&store))?))
@@ -1093,15 +1093,22 @@ async fn run_pi(
         }
     };
     if engine == Provider::RustingStrata {
-        let worker = provider.clone();
+        let store = app.clone();
         let target = model.clone();
-        let prepared = tokio::task::spawn_blocking(move || worker.prepare_model(&target, context_window))
-            .await.map_err(|error| error.to_string()).and_then(|result| result);
-        if let Err(error) = prepared {
-            if reserved.is_none() && finish_delegation(&app, delegation, false, false).await {
-                return Ok(user_cancelled_output(trace, context_window));
+        // The endpoint may have changed between catalog lookup and reservation.
+        let prepared = tokio::task::spawn_blocking(move || {
+            let worker = engine.pi(Some(&store))?;
+            store.strata_models.prepare(&worker, &target, context_window)?;
+            Ok::<_, String>(worker)
+        }).await.map_err(|error| error.to_string()).and_then(|result| result);
+        match prepared {
+            Ok(worker) => provider = worker,
+            Err(error) => {
+                if reserved.is_none() && finish_delegation(&app, delegation, false, false).await {
+                    return Ok(user_cancelled_output(trace, context_window));
+                }
+                return Err(error);
             }
-            return Err(error);
         }
     }
     let config = app

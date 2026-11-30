@@ -872,6 +872,11 @@ pub(super) fn execute_model_action(
 ) -> tokio::task::JoinHandle<Result<bool, String>> {
     tokio::spawn(async move {
         let result = async {
+            if super::providers::ModelRef::parse(&model)?.provider == super::providers::Provider::RustingStrata {
+                let store = app.clone();
+                return tokio::task::spawn_blocking(move || store.strata_models.change_model(&store, &model, action))
+                    .await.map_err(|error| error.to_string())?;
+            }
             let tokens = if action.uses_context() {
                 let record = model_settings(&app, &model)?;
                 if record.context_tokens.is_some() {
@@ -902,6 +907,13 @@ pub(super) async fn clean_context_profiles(app: Arc<App>) {
     let mut seen_orphans = BTreeSet::new();
     loop {
         ticker.tick().await;
+        {
+            let _admission = app.context_admission.lock().await;
+            let store = app.clone();
+            if let Ok(Err(error)) = tokio::task::spawn_blocking(move || store.strata_models.cleanup_idle(&store)).await {
+                eprintln!("RustingStrata idle cleanup: {error}");
+            }
+        }
         if app.task.borrow().busy() {
             continue;
         }
