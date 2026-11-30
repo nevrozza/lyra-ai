@@ -82,6 +82,7 @@ export function initRustingStrataModels(updateInferenceModels = () => {}, select
   }
 
   const load = get('strata-model-load');
+  const unload = get('strata-model-unload');
   const pin = get('strata-model-pin');
   const residencyStatus = get('strata-residency-status');
   const residencyError = get('strata-residency-error');
@@ -100,8 +101,10 @@ export function initRustingStrataModels(updateInferenceModels = () => {}, select
     pin.checked = loaded && resident.pinned;
     load.disabled = Boolean(blocked || loaded || resident?.pinned);
     pin.disabled = Boolean(blocked || (resident?.pinned && !loaded));
-    // Never attach a handler or enable the unload control. Stopping the entire
-    // engine is a different operation.
+    unload.disabled = Boolean(blocked || !loaded || !resident?.supports_unload);
+    if (run?.model_action === 'unload' && run.operation_model === selected) {
+      residencyStatus.textContent = 'Перезапуск RustingStrata…';
+    }
   }
 
   async function changeResidency(action) {
@@ -126,6 +129,7 @@ export function initRustingStrataModels(updateInferenceModels = () => {}, select
     }
   }
   load.addEventListener('click', () => { if (!load.disabled) changeResidency('load'); });
+  unload.addEventListener('click', () => { if (!unload.disabled) changeResidency('unload'); });
   pin.addEventListener('change', () => { if (!pin.disabled) changeResidency(pin.checked ? 'pin' : 'unpin'); });
 
   function renderRows() {
@@ -268,7 +272,7 @@ function initEngine(refreshCatalog, updateInferenceModels) {
     render();
     try {
       const next = await fetchJson(`${endpoint}/${action}`, body, action === 'engine' ? 'GET' : 'POST');
-      if (view?.status !== next.status) updateInferenceModels();
+      if (view?.status !== next.status || view?.url !== next.url) updateInferenceModels();
       if (!view || action === 'settings') {
         executable.value = next.settings.executable ?? '';
         directory.value = next.settings.directory ?? '';
