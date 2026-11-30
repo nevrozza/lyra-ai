@@ -23,7 +23,6 @@ export function initRustingStrataModels(updateInferenceModels = () => {}, setLoc
   const selector = get('model-catalog');
   const directory = get('strata-model-directory');
   const list = get('strata-model-list');
-  const empty = get('strata-model-empty');
   const source = get('strata-ollama-source');
   const importButton = get('strata-model-connect');
   const refreshButton = get('strata-model-refresh');
@@ -77,7 +76,6 @@ export function initRustingStrataModels(updateInferenceModels = () => {}, setLoc
     const files = (catalog?.models ?? []).filter(model => model.ollama_model && model.file);
     list.replaceChildren(...files.map(modelRow));
     list.hidden = files.length === 0;
-    empty.hidden = true;
   }
 
   function render() {
@@ -133,6 +131,7 @@ export function initRustingStrataModels(updateInferenceModels = () => {}, setLoc
   function showCatalog() {
     const selected = selector.value === 'rustingstrata';
     get('strata-models').hidden = !selected;
+    get('strata-engine-service').hidden = !selected;
     engine.setVisible(selected);
     if (selected) request();
   }

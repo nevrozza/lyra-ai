@@ -63,7 +63,7 @@ function receiveRun(next) {
   const benchmarkUpdated = session.run?.benchmark_revision !== next.benchmark_revision;
   const metricsUpdated = session.run?.metrics_revision !== next.metrics_revision;
   const delegationChanged = session.run?.delegated_model !== next.delegated_model;
-  models.acceptRun();
+  models.acceptRun(next);
   session.run = next;
   if (metricsUpdated || (wasChanging && !models.isMemoryChanging())) {
     models.refreshMemoryWarning();

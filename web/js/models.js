@@ -59,9 +59,11 @@ export function createModels(session, { refreshControls, requestMetrics }) {
   const cancelDescription = get('cancel-description');
   const saveDescription = get('save-description');
   let modelSubmitting;
+  let actionRequestPending = false;
   let modelRequestError = '';
   const inspectedModels = new Map();
   let observedModel;
+  let observedProvider;
   let benchmarkRecord;
   let benchmarkRead = 0;
   let descriptionSaving = false;
@@ -83,10 +85,11 @@ export function createModels(session, { refreshControls, requestMetrics }) {
   }
   function switchAnalysis() {
     showAnalysis();
-    if (get('benchmark-analysis').open) readAnalysis();
+    if (get('benchmark-analysis').open && !analysisState().loading) readAnalysis();
   }
   async function readAnalysis(adoptRevision = false) {
     const state = analysisState(), path = benchmarkPath() + '/analysis';
+    if (state.loading) return;
     const ticket = ++state.ticket;
     state.loading = true;
     refreshControls();
@@ -123,7 +126,10 @@ export function createModels(session, { refreshControls, requestMetrics }) {
       if (ticket !== state.ticket) return;
       state.dirty = false;
       state.status = 'Анализ сохранён.';
-      if (state === analysisState()) await readAnalysis();
+      if (state === analysisState()) {
+        state.loading = false;
+        await readAnalysis();
+      }
     } catch (error) { if (ticket === state.ticket) state.status = String(error.message ?? error); }
     finally { if (ticket === state.ticket) { state.loading = false; if (state === analysisState()) { showAnalysis(); refreshControls(); } } }
   });
@@ -148,13 +154,13 @@ export function createModels(session, { refreshControls, requestMetrics }) {
   });
 
   function isMemoryChanging() {
-    return Boolean(modelSubmitting || session.run?.model_action || session.run?.benchmark_running ||
+    return Boolean(actionRequestPending || modelSubmitting || session.run?.model_action || session.run?.benchmark_running ||
       session.run?.delegated_model);
   }
 
   function isBlocked() {
     return session.closed || !session.run || !session.online ||
-      modelSubmitting != null || session.run.model_action != null || session.run.benchmark_running ||
+      actionRequestPending || modelSubmitting != null || session.run.model_action != null || session.run.benchmark_running ||
       session.run.delegated_model != null || settings.saving;
   }
 
@@ -254,9 +260,9 @@ export function createModels(session, { refreshControls, requestMetrics }) {
   unloadModel.addEventListener('click', () => { if (!unloadModel.disabled) changeModel('unload', '/model/unload'); });
   catalogSelector.addEventListener('change', () => {
     for (const button of switchButtons) button.setAttribute('aria-pressed', String(button.dataset.provider === catalogSelector.value));
+    modelRequestError = '';
     switchAnalysis();
     renderModel(session.metrics?.models);
-    renderBenchmark(benchmarkRecord, undefined, providerName());
   });
   profileRun.addEventListener('click', () => {
     if (profileRun.disabled) return;
@@ -389,7 +395,8 @@ export function createModels(session, { refreshControls, requestMetrics }) {
 
   async function changeModel(action, path, payload) {
     const model = displayedModel();
-    if (!model) return;
+    if (!model || isBlocked()) return;
+    actionRequestPending = true;
     modelSubmitting = { model, action };
     modelRequestError = '';
     renderModel(session.metrics?.models);
@@ -398,11 +405,16 @@ export function createModels(session, { refreshControls, requestMetrics }) {
         ? await strataPost('action', { model, action })
         : await postModel(path, session.run?.model, payload, model);
       if (!response.ok) throw new Error(await errorFor(response, model));
-      if (isStrataModel(model) && action === 'unload') requestMetrics();
+      if (isStrataModel(model) && action === 'unload') {
+        modelSubmitting = undefined;
+        requestMetrics();
+      }
     } catch (error) {
       modelSubmitting = undefined;
       settings.refreshMemoryWarning();
       if (displayedModel() === model) modelRequestError = error.message;
+    } finally {
+      actionRequestPending = false;
       renderModel(session.metrics?.models);
     }
   }
@@ -472,10 +484,11 @@ export function createModels(session, { refreshControls, requestMetrics }) {
     const names = catalogNames();
 
     const model = displayedModel();
-    const modelChanged = model !== observedModel;
+    const modelChanged = model !== observedModel || observedProvider !== catalogSelector.value;
     observedModel = model;
+    observedProvider = catalogSelector.value;
     if (modelChanged || benchmarkUpdated) readBenchmark(model, modelChanged);
-    if (benchmarkUpdated && get('benchmark-analysis').open) readAnalysis();
+    if (benchmarkUpdated && get('benchmark-analysis').open && !analysisState().loading) readAnalysis();
     if (modelChanged || benchmarkUpdated) settings.readEstimate(model, modelChanged);
     list.render(names, models, observedModel, liveCatalog(), providerName());
     const hasModel = Boolean(names?.includes(model));
@@ -503,6 +516,7 @@ export function createModels(session, { refreshControls, requestMetrics }) {
     if (loaded) {
       get('context').textContent = loaded.context_length != null ? `${whole.format(loaded.context_length)} токенов` : '—';
       get('model-vram').textContent = loaded.size_vram != null ? memoryAmount(loaded.size_vram) : '—';
+      get('model-vram').title = strata() ? 'RustingStrata не сообщает отдельный объём VRAM раннера.' : '';
     }
     refreshControls();
   }
@@ -512,7 +526,10 @@ export function createModels(session, { refreshControls, requestMetrics }) {
     setLocalModels(models) { localModels = models.map(model => 'rustingstrata::' + model.name); renderModel(session.metrics?.models); },
     updateControls: renderControls,
     isMemoryChanging,
-    acceptRun() { modelSubmitting = undefined; },
+    acceptRun(next) {
+      if (!modelSubmitting) return;
+      if (next?.model_action || next?.benchmark_running || next?.metrics_revision !== session.run?.metrics_revision || next?.closed) modelSubmitting = undefined;
+    },
     showClosed() {
       get('context-memory-warning').hidden = true;
       list.render(catalogNames(), session.metrics?.models, observedModel, liveCatalog(), providerName());
@@ -564,7 +581,8 @@ function createBenchmarkPicker(session, current, refresh, liveCatalog, labelFor,
       choices.replaceChildren(...[...rows.values()].map(row => row.label));
     }
     const namesSelected = selected();
-    for (const [name, { input }] of rows) {
+    for (const [name, { input, label }] of rows) {
+      label.lastElementChild.textContent = labelFor(name);
       input.checked = namesSelected.includes(name);
       input.disabled = blocked;
     }

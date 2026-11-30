@@ -101,7 +101,7 @@ function renderProviderBenchmark(record, message, provider) {
   body.dataset.autoContext = '';
   body.replaceChildren();
   get('benchmark-profile-note').textContent = point
-    ? `Прирост RAM: ${mem(point.memory?.ram_peak_delta_bytes)} · Вход / выход: ${whole.format(point.input_tokens)} / ${whole.format(point.output_tokens)} · Кэш: ${point.cached_input_tokens ?? '—'}. Замер не изолирован; Auto по памяти пока недоступен.`
+    ? `${new Date(point.measured_at_unix * 1000).toLocaleString('ru-RU')} · Прирост RAM: ${mem(point.memory?.ram_peak_delta_bytes)} · Вход / выход: ${whole.format(point.input_tokens)} / ${whole.format(point.output_tokens)} · Кэш: ${point.cached_input_tokens ?? '—'}. Замер не изолирован; Auto по памяти пока недоступен.`
     : '';
   if (point) {
     const row = element('tr', '');

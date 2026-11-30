@@ -277,6 +277,15 @@
               <button id="ollama-start" class="unload" type="button" disabled>Запустить Ollama</button>
               <p id="ollama-start-error" class="secondary model-error" role="alert" hidden></p>
             </div>
+            <div id="strata-engine-service" class="model-service-start" hidden>
+              <div class="strata-engine-controls">
+                <span id="strata-engine-status" class="secondary" role="status">Проверяем RustingStrata…</span>
+                <button id="strata-engine-start" class="unload" type="button" disabled>Запустить</button>
+                <button id="strata-engine-stop" class="unload" type="button" hidden>Остановить</button>
+                <a id="strata-engine-open" target="_blank" rel="noopener noreferrer" hidden>Открыть RustingStrata ↗</a>
+              </div>
+              <p id="strata-engine-error" class="secondary model-error" role="alert" hidden></p>
+            </div>
             <div id="selected-model" hidden>
               <strong id="model-name" class="model-name">—</strong>
               <button id="edit-description" class="model-description-text" type="button" title="Нажмите, чтобы редактировать описание" aria-label="Редактировать описание модели" disabled>Добавить описание…</button>
@@ -318,13 +327,6 @@
             <p id="model-error" class="secondary model-error" role="alert" hidden></p>
             <details id="strata-models" class="model-roles" hidden>
               <summary>Управление движком RustingStrata</summary>
-              <div class="strata-engine-controls">
-                <span id="strata-engine-status" class="secondary" role="status">Проверяем RustingStrata…</span>
-                <button id="strata-engine-start" class="unload" type="button" disabled>Запустить</button>
-                <button id="strata-engine-stop" class="unload" type="button" hidden>Остановить</button>
-                <a id="strata-engine-open" target="_blank" rel="noopener noreferrer" hidden>Открыть RustingStrata ↗</a>
-              </div>
-              <p id="strata-engine-error" class="secondary model-error" role="alert" hidden></p>
               <details id="strata-engine-settings" class="model-roles strata-engine-settings">
                 <summary>Настройки RustingStrata</summary>
                 <form id="strata-settings-form" class="strata-import">
@@ -357,7 +359,6 @@
                 <button id="strata-model-refresh" class="unload" type="button">Обновить</button>
               </div>
               <ul id="strata-model-list" class="model-list strata-model-list" aria-label="Подключённые файлы моделей"></ul>
-              <p id="strata-model-empty" class="secondary" hidden>Нет моделей в каталоге RustingStrata.</p>
               <form id="strata-import" class="strata-import">
                 <label for="strata-ollama-source">Веса из Ollama</label>
                 <select id="strata-ollama-source" required disabled></select>

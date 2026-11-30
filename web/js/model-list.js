@@ -15,7 +15,7 @@ export function createModelList({ selectModel, statusFor, labelFor = name => nam
 
   function render(names, loaded, selectedModel, live, provider = 'Ollama') {
     const installed = names ?? [];
-    if (installed.length !== modelRows.size || installed.some((name) => !modelRows.has(name))) {
+    if (installed.length !== modelRows.size || installed.some((name, index) => name !== [...modelRows.keys()][index])) {
       modelRows = new Map(installed.map((name) => {
         const row = element('li', '');
         const button = element('button', '');
