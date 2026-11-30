@@ -65,6 +65,52 @@ impl PiProvider {
             .set("Authorization", &format!("Bearer {key}"))
     }
 
+    // Must be invoked only with an exclusive Lyra delegation or benchmark
+    // reservation. /api/load rejects unknown IDs instead of silently falling
+    // back to the previously loaded model as chat/completions can do.
+    pub(super) fn prepare_model(&self, model: &str, tokens: u32) -> Result<bool, String> {
+        if self.id != "rustingstrata" { return Ok(false); }
+        let model = ModelRef::parse(model)?;
+        if model.provider != Provider::RustingStrata {
+            return Err("Wrong provider for RustingStrata load".into());
+        }
+        let root = self.base_url.strip_suffix("/v1").ok_or("Invalid provider URL")?;
+        let catalog_url = format!("{root}/api/models");
+        let catalog = || -> Result<Value, String> {
+            self.request("GET", &catalog_url, Duration::from_secs(10)).call()
+                .map_err(|error| format!("RustingStrata model inventory unavailable: {error}"))?
+                .into_json().map_err(|error| format!("Invalid RustingStrata inventory: {error}"))
+        };
+        let before = catalog()?;
+        let listed = |value: &Value| -> bool {
+            value["models"].as_array().is_some_and(|models| models.iter().any(|entry| entry["id"].as_str() == Some(model.id)))
+        };
+        if !listed(&before) {
+            return Err(format!("RustingStrata model no longer exists: {}", model.id));
+        }
+        let matches = |value: &Value| -> bool {
+            value["options"]["ctx"].as_u64() == Some(u64::from(tokens))
+                && value["models"].as_array().is_some_and(|models| models.iter().any(|entry|
+                    entry["id"].as_str() == Some(model.id) && entry["loaded"].as_bool() == Some(true)))
+        };
+        let reused = matches(&before);
+        if !reused {
+            self.request("POST", &format!("{root}/api/load"), Duration::from_secs(600))
+                .send_json(json!({"model": model.id, "options": {"ctx": tokens}}))
+                .map_err(|error| format!("Could not load RustingStrata model/context: {error}"))?;
+        }
+        // Verify both model and requested context, including reuse.
+        let after = catalog()?;
+        let props: Value = self.request("GET", &format!("{root}/props"), Duration::from_secs(10))
+            .call().map_err(|error| format!("RustingStrata properties unavailable: {error}"))?
+            .into_json().map_err(|error| format!("Invalid RustingStrata properties: {error}"))?;
+        if !matches(&after) || props["model_alias"].as_str() != Some(model.id)
+            || props["default_generation_settings"]["n_ctx"].as_u64() != Some(u64::from(tokens)) {
+            return Err(format!("RustingStrata did not confirm model {} at {tokens} tokens", model.id));
+        }
+        Ok(reused)
+    }
+
     pub(super) fn observed_context(&self) -> Option<u64> {
         let root = self.base_url.strip_suffix("/v1")?;
         let props: Value = self
@@ -80,20 +126,19 @@ impl PiProvider {
 impl Provider {
     pub(super) const ALL: [Self; 2] = [Self::Ollama, Self::RustingStrata];
 
-    pub(super) fn managed_context(self, app: &App, requested: Option<u32>) -> Result<Option<u32>, String> {
-        let ceiling = match self {
-            Self::Ollama => return Ok(None),
-            Self::RustingStrata => app.strata_models.context_tokens()?,
-        };
-        Self::bounded_context(ceiling, requested).map(Some)
+    pub(super) fn managed_context(self, app: &App, model: &str, requested: Option<u32>) -> Result<Option<u32>, String> {
+        if self == Self::Ollama { return Ok(None); }
+        let saved = super::models::model_context(app, model)?;
+        let default = app.strata_models.context_tokens()?;
+        Self::select_context(requested, saved, default).map(Some)
     }
 
-    fn bounded_context(ceiling: u32, requested: Option<u32>) -> Result<u32, String> {
-        let window = requested.unwrap_or(ceiling);
-        if window > ceiling {
-            return Err(format!(
-                "Context window {window} exceeds the provider's configured limit of {ceiling} tokens"
-            ));
+    fn select_context(requested: Option<u32>, saved: Option<u32>, default: u32) -> Result<u32, String> {
+        let window = requested.or(saved).unwrap_or(default);
+        // The upstream /api/load options.ctx accepts 256..=1<<20.
+        // Hardware-aware selection (including MoE residency) is intentionally not inferred here.
+        if !(256..=(1 << 20)).contains(&window) {
+            return Err(format!("Invalid RustingStrata context window: {window}"));
         }
         Ok(window)
     }
@@ -205,10 +250,12 @@ mod tests {
     }
 
     #[test]
-    fn provider_context_matches_server_limit_and_accepts_smaller_windows() {
-        assert_eq!(Provider::bounded_context(8192, None).unwrap(), 8192);
-        assert_eq!(Provider::bounded_context(32768, None).unwrap(), 32768);
-        assert_eq!(Provider::bounded_context(32768, Some(16384)).unwrap(), 16384);
-        assert!(Provider::bounded_context(8192, Some(16384)).is_err());
+    fn provider_context_precedence_and_upstream_limits() {
+        assert_eq!(Provider::select_context(None, None, 8192).unwrap(), 8192);
+        assert_eq!(Provider::select_context(None, Some(32768), 8192).unwrap(), 32768);
+        assert_eq!(Provider::select_context(Some(16384), Some(32768), 8192).unwrap(), 16384);
+        assert_eq!(Provider::select_context(Some(65536), None, 8192).unwrap(), 65536);
+        assert!(Provider::select_context(Some(255), None, 8192).is_err());
+        assert!(Provider::select_context(Some((1 << 20) + 1), None, 8192).is_err());
     }
 }

@@ -1412,13 +1412,20 @@ fn spawn_pi(
         command.env("PI_CODING_AGENT_DIR", pi_agent_dir);
         command.env("LYRA_PI_TOKEN_LIMIT", provider.token_limit);
         command.env_remove("LYRA_THINKING_EFFORT");
+        command.env_remove("LYRA_STRATA_THINKING");
         if let Some(think) = task.and_then(|task| task.think).or_else(||benchmark_run.and_then(|b|b.think)) {
             let effort = match think {
                 ollama::Think::Enabled(true) => "medium",
                 ollama::Think::Enabled(false) => "none",
                 ollama::Think::Level(level) => level,
             };
-            command.env("LYRA_THINKING_EFFORT", effort);
+            if provider.id == "rustingstrata" {
+                if let ollama::Think::Enabled(enabled) = think {
+                    command.env("LYRA_STRATA_THINKING", if *enabled { "1" } else { "0" });
+                }
+            } else {
+                command.env("LYRA_THINKING_EFFORT", effort);
+            }
         }
         command.args([
             "--provider",

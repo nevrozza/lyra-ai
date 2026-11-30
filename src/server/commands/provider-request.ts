@@ -11,5 +11,12 @@ function prepareProviderRequest(payload) {
         request.reasoning_effort = effort;
         if (request.reasoning) request.reasoning = { ...request.reasoning, effort };
     }
+    const strataThinking = process.env.LYRA_STRATA_THINKING;
+    if (strataThinking === "0" || strataThinking === "1") {
+        // Upstream reasoning_effort takes precedence over enable_thinking.
+        delete request.reasoning_effort;
+        delete request.reasoning;
+        request.chat_template_kwargs = { ...request.chat_template_kwargs, enable_thinking: strataThinking === "1" };
+    }
     return request;
 }

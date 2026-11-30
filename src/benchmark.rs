@@ -65,6 +65,10 @@ pub(crate) struct ProviderPerformance {
     pub measured_at_unix: u64,
     pub context_tokens: u32,
     pub elapsed_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preparation_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reused_model: Option<bool>,
     pub input_tokens: u64,
     pub cached_input_tokens: Option<u64>,
     pub output_tokens: u64,
@@ -651,8 +655,15 @@ impl Store {
     }
 
     fn benchmark_revision(records:&Records)->io::Result<String>{
-        let data: BTreeMap<_,_>=records.iter().filter(|(_,r)|r.latest.is_some()||r.memory_profile.is_some()||r.code_mode_benchmark.is_some()||r.pi_check.is_some()||r.pi_check_error.is_some()).map(|(name,r)|
-            (name,json!({"latest":r.latest,"memory_profile":r.memory_profile,"agent":r.code_mode_benchmark,"pi":r.pi_check,"pi_error":r.pi_check_error,"thinking":r.think,"context":r.context_tokens}))).collect();
+        let data: BTreeMap<_,_>=records.iter().filter(|(_,r)|r.latest.is_some()||r.memory_profile.is_some()||r.provider_performance.is_some()||r.code_mode_benchmark.is_some()||r.pi_check.is_some()||r.pi_check_error.is_some()).map(|(name,r)| {
+            let mut data = json!({"latest":r.latest,"memory_profile":r.memory_profile,"agent":r.code_mode_benchmark,"pi":r.pi_check,"pi_error":r.pi_check_error,"thinking":r.think,"context":r.context_tokens});
+            // Preserve existing Ollama analysis revisions; include provider-specific
+            // speed measurements only when actually present.
+            if let Some(performance) = &r.provider_performance {
+                data["provider_performance"] = json!(performance);
+            }
+            (name, data)
+        }).collect();
         Ok(stable_revision(&serde_json::to_vec(&json!({"data":data,"environment":tasks::environment(None)})).map_err(io::Error::other)?))
     }
 

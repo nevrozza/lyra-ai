@@ -8,10 +8,10 @@ export function postModel(path, selected, payload, target) {
   return fetch(path, options);
 }
 
-export function modelResponseError(response) {
+export function modelResponseError(response, provider = 'Ollama') {
   if (response.status === 409) return 'Модель изменилась или выполняется другая операция.';
   if (response.status === 404) return 'Модель больше не установлена.';
-  if (response.status === 503) return 'Ollama недоступна.';
+  if (response.status === 503) return `${provider} недоступна.`;
   return `Запрос завершился ошибкой (${response.status}).`;
 }
 

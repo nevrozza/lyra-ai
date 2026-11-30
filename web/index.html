@@ -465,6 +465,21 @@
                   <p class="secondary">Действует со следующего Work-запуска. Настройки Ollama не меняются.</p>
                   <button id="strata-preferences-save" class="unload" type="submit" disabled>Сохранить</button>
                 </form>
+                <form id="strata-model-context-form" class="strata-import">
+                  <label for="strata-model-context">Контекст модели</label>
+                  <select id="strata-model-context" disabled>
+                    <option value="">По умолчанию (контекст сервера)</option>
+                    <option value="2048">2K</option>
+                    <option value="4096">4K</option>
+                    <option value="8192">8K</option>
+                    <option value="16384">16K</option>
+                    <option value="32768">32K</option>
+                    <option value="65536">64K</option>
+                    <option value="131072">128K</option>
+                  </select>
+                  <button id="strata-model-context-save" class="unload" type="submit" disabled>Применить</button>
+                  <p class="secondary">Применяется при следующей задаче или бенчмарке. Auto по памяти пока не реализован.</p>
+                </form>
               </details>
               <div class="model-actions benchmark-actions">
                 <button id="strata-benchmark-full" class="unload" type="button" disabled>Полный бенчмарк</button>
