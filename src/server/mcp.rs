@@ -1806,21 +1806,19 @@ pub(super) fn auto_context_estimate(
     let Some(available) = gpu_available(metrics, reclaimable, limits) else {
         return AutoChoice::unavailable("GPU memory telemetry unavailable");
     };
+    let Some(ram)=metrics.ram.as_ref().map(|ram|limits.ram_budget(ram.total,ram.used)/model_slots.max(1) as u64) else {
+        return AutoChoice::unavailable("RAM telemetry unavailable");
+    };
     let daemon_slots = context::daemon_slots();
     if let Some(profile) = measured_profile(metrics, model, record)
         && slots <= daemon_slots
     {
-        if let Some(tokens) = profile.fit(context::gpu_budget(available, model_slots), weights, maximum) {
-            return AutoChoice::chosen(tokens, "measured", "largest verified profile fitting VRAM without a large measured generation slowdown");
+        if let Some(tokens) = profile.fit_resources(context::gpu_budget(available, model_slots),ram,weights,maximum,limits.hybrid,|_,v,r|(v,r)) {
+            return AutoChoice::chosen(tokens, "measured", "largest speed-approved measured context fitting both RAM and VRAM budgets");
         }
-        // A valid profile may establish that a larger context spills to CPU.
-        // Do not extrapolate beyond or override its actual observations.
-        return AutoChoice::unavailable(if profile.has_verified_points(weights) {
-            "no verified measured context fits within the VRAM and generation speed limits"
-        } else {
-            "full benchmark has no trustworthy GPU-fit measurements; rerun it on an idle GPU or choose a manual window"
-        });
+        return AutoChoice::unavailable("no speed-approved measured context fits both resource budgets; check RAM, VRAM and hybrid policy");
     }
+    if ram < 512 << 20 {return AutoChoice::unavailable("insufficient RAM headroom for an unmeasured runner");}
     let Some(per_token) = estimate.auto_kv_bytes_per_token.or(estimate.bytes_per_token_f16) else {
         return AutoChoice::unavailable("no compatible measured profile and KV-cache metadata unknown");
     };

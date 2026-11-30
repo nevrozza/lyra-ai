@@ -541,7 +541,7 @@ async fn run_full_profile(app: &Arc<App>, model: String, quick: bool) -> Result<
                 return Err("RustingStrata runner appeared during Ollama profiling".into());
             }
             Ok(())
-        })?;
+        }, store.resources.limits())?;
         store.task.send_modify(|snapshot| snapshot.set_benchmark_stage(benchmark::Stage::Saving));
         store.benchmarks.save_profile(source, profile)
             .map_err(|error| format!("Не удалось сохранить профиль: {error}"))

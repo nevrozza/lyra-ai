@@ -242,7 +242,7 @@ impl Models {
         let options = &inventory["options"];
         if options["gpu"].as_bool() != Some(true) { return Err("Engine GPU mode unavailable".into()); }
         let value = serde_json::json!({
-            "schema": 2, "profile_protocol": "near_full_v5", "model": model, "file": file, "executable": executable,
+            "schema": 3, "profile_protocol": "hybrid_v1", "model": model, "file": file, "executable": executable,
             "gpu": [&gpu.uuid, &gpu.driver_version], "vram": vram.total,
             "kv": options["kv"], "cache_ram": options["cache_ram"], "vram_margin": options["vram_margin"],
         });
@@ -285,9 +285,13 @@ impl Models {
                 .and_then(|p| p.resident_gpu_bytes)
         }).unwrap_or(0);
         let available = app.resources.limits().vram_available(vram.total, vram.used, reclaim);
-        match profile.fit(crate::context::gpu_budget(available, 1)) {
-            Some(tokens) => AutoChoice::chosen(tokens, "measured", "largest cold-measured context fitting VRAM without a large generation slowdown"),
-            None => AutoChoice::unavailable("no measured context fits the VRAM and generation speed limits"),
+        let limits=app.resources.limits();
+        let Some(ram)=crate::telemetry::system_memory().map(|ram|limits.ram_budget(ram.total,ram.used)) else {
+            return AutoChoice::unavailable("RAM telemetry unavailable");
+        };
+        match profile.fit_resources(crate::context::gpu_budget(available,1),ram,limits.hybrid,|_,v,r|(v,r)) {
+            Some(tokens) => AutoChoice::chosen(tokens, "measured", "largest speed-approved measured context fitting RAM and VRAM"),
+            None => AutoChoice::unavailable("no speed-approved measured context fits RAM and VRAM budgets"),
         }
     }
 
