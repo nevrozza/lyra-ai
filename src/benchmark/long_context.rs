@@ -1,5 +1,5 @@
 //! Synthetic long-prompt diagnostics, not a project/agent inference path.
-//! Use Ollama's native timing counters; calibrate with observed input tokens.
+//! Use provider timing counters and calibrate with observed input tokens.
 use super::{tasks, AgentMemory, GpuSampler};
 use crate::{context, ollama};
 use serde::{Deserialize, Serialize};
@@ -67,6 +67,50 @@ impl Point {
 
     fn fail(&mut self,kind:&str,error:impl Into<String>){
         self.failure_kind=Some(kind.into());self.error=Some(error.into());
+    }
+
+    pub(crate) fn apply_openai_result(&mut self, fixture: &tasks::Fixture, result: Result<Value, String>) {
+        let response = match result {
+            Ok(response) => response,
+            Err(error) => { self.fail("runtime_error", error); return; }
+        };
+        let usage = &response["usage"];
+        let timings = &response["timings"];
+        let choice = &response["choices"][0];
+        self.input_tokens = usage["prompt_tokens"].as_u64();
+        self.cached_input_tokens = usage["prompt_tokens_details"]["cached_tokens"].as_u64()
+            .or_else(|| timings["cache_n"].as_u64());
+        self.output_tokens = usage["completion_tokens"].as_u64();
+        self.actual_percent = self.input_tokens.map(|n| n as f64 * 100.0 / f64::from(self.requested_context));
+        self.prefill_ms = timings["prompt_ms"].as_f64();
+        self.generation_ms = timings["predicted_ms"].as_f64();
+        self.prefill_tokens_per_second = timings["prompt_per_second"].as_f64();
+        self.generation_tokens_per_second = timings["predicted_per_second"].as_f64();
+        self.stop_reason = choice["finish_reason"].as_str().map(str::to_owned);
+        self.thinking_chars = choice["message"]["reasoning_content"].as_str().map(|text| text.chars().count());
+        let answer = choice["message"]["content"].as_str().unwrap_or_default();
+        self.answer_preview = Some(answer[..answer.floor_char_boundary(8192)].to_owned());
+        let verification = fixture.evaluate(answer);
+        self.checks_passed = Some(verification.passed);
+        self.answer_format = verification.format.map(|format| match format {
+            tasks::AnswerFormat::Json => "json".into(),
+            tasks::AnswerFormat::FencedJson => "fenced_json".into(),
+        });
+        self.fill_verified = self.observed_context == Some(u64::from(self.requested_context))
+            && self.input_tokens.is_some_and(|count| fill_matches(self.requested_context, self.target_input_tokens, count, self.output_limit));
+        if self.observed_context != Some(u64::from(self.requested_context)) {
+            self.fail("context_mismatch", "Observed window differs from requested window");
+        } else if !self.fill_verified {
+            self.fail("fill_mismatch", "Measured input is outside the requested fill band or output reserve");
+        } else if self.stop_reason.as_deref() == Some("length") {
+            self.fail("output_limit", "Output reserve exhausted; retrieval quality not established");
+        } else if self.stop_reason.as_deref() != Some("stop") {
+            self.fail("incomplete", "Generation did not finish normally");
+        } else if let Some(reason) = verification.failure {
+            self.fail(reason, format!("Checks: {}/4", verification.passed));
+        } else {
+            self.passed = true;
+        }
     }
 }
 
@@ -199,5 +243,28 @@ mod tests{
         let point:Point=serde_json::from_value(json!({"target_percent":25})).unwrap();
         assert!(point.input_tokens.is_none()&&!point.fill_verified&&!point.passed);
         assert!(point.scorecard().get("answer_preview").is_none());
+    }
+
+    #[test]
+    fn compatible_retrieval_verifies_context_and_reports_cache_without_claiming_cold_start() {
+        let fixture = tasks::Fixture::long(tasks::seed(1, 5), 60);
+        let values: Vec<_> = fixture.prompt.lines().filter_map(|line| line.strip_prefix("TARGET=")).collect();
+        let response = json!({
+            "usage": {"prompt_tokens": 2048, "completion_tokens": 29},
+            "timings": {"cache_n": 12, "predicted_per_second": 61.5},
+            "choices": [{"finish_reason": "stop", "message": {"content": json!(values).to_string()}}]
+        });
+        let mut point = Point::new(8192, 25, 60, 1);
+        point.observed_context = Some(8192);
+        point.apply_openai_result(&fixture, Ok(response.clone()));
+        assert!(point.fill_verified && point.passed && !point.cold_isolated);
+        assert_eq!(point.cached_input_tokens, Some(12));
+        assert_eq!(point.generation_tokens_per_second, Some(61.5));
+
+        let mut mismatched = Point::new(8192, 25, 60, 1);
+        mismatched.observed_context = Some(4096);
+        mismatched.apply_openai_result(&fixture, Ok(response));
+        assert_eq!(mismatched.failure_kind.as_deref(), Some("context_mismatch"));
+        assert!(!mismatched.fill_verified);
     }
 }

@@ -1,0 +1,435 @@
+use std::{
+    sync::Arc,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use axum::{
+    Json, Router,
+    extract::{Query, State},
+    http::{HeaderMap, StatusCode},
+    routing::{get, post},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::{App, CONTEXT_TOKENS, HttpError, local_dashboard, storage_error};
+use crate::{
+    benchmark::{
+        self, AgentTrial, CodeModeBenchmark, GpuSampler, ProviderPerformance, Stage, long_context,
+        tasks,
+    },
+    run::Snapshot,
+    server::{
+        pi,
+        providers::{ModelRef, PiProvider, Provider},
+    },
+};
+
+#[derive(Deserialize)]
+struct Selection {
+    model: String,
+}
+
+#[derive(Deserialize)]
+struct Request {
+    model: String,
+    #[serde(default)]
+    quick: bool,
+}
+
+pub(super) fn routes() -> Router<Arc<App>> {
+    Router::new()
+        .route("/model/rustingstrata/benchmark", get(read).post(start))
+        .route(
+            "/model/rustingstrata/benchmark/models",
+            get(measured_models),
+        )
+        .route("/model/rustingstrata/benchmark/stop", post(stop))
+}
+
+fn model_id(model: &str) -> Result<&str, HttpError> {
+    match ModelRef::parse(model) {
+        Ok(model) if model.provider == Provider::RustingStrata => Ok(model.id),
+        _ => Err((
+            StatusCode::BAD_REQUEST,
+            "Выбери модель RustingStrata.".into(),
+        )),
+    }
+}
+
+async fn read(
+    State(app): State<Arc<App>>,
+    Query(selection): Query<Selection>,
+) -> Result<Json<benchmark::Record>, HttpError> {
+    model_id(&selection.model)?;
+    tokio::task::spawn_blocking(move || app.strata_benchmarks.get(&selection.model))
+        .await
+        .map_err(storage_error)?
+        .map(Json)
+        .map_err(storage_error)
+}
+
+async fn measured_models(State(app): State<Arc<App>>) -> Result<Json<Vec<String>>, HttpError> {
+    tokio::task::spawn_blocking(move || app.strata_benchmarks.model_names())
+        .await
+        .map_err(storage_error)?
+        .map(Json)
+        .map_err(storage_error)
+}
+
+async fn start(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(request): Json<Request>,
+) -> Result<StatusCode, HttpError> {
+    local_dashboard(&app, &headers)?;
+    model_id(&request.model)?;
+    let admission = app.context_admission.lock().await;
+    if app.task.borrow().busy() {
+        return Err((StatusCode::CONFLICT, "Lyra занята.".into()));
+    }
+    let store = app.clone();
+    let model = request.model.clone();
+    let provider = tokio::task::spawn_blocking(move || {
+        let engine = Provider::RustingStrata;
+        let models = engine
+            .catalog(&store)
+            .map_err(|error| (StatusCode::SERVICE_UNAVAILABLE, error))?;
+        if !models.contains(&model) {
+            return Err((
+                StatusCode::NOT_FOUND,
+                "Модель отсутствует в каталоге RustingStrata.".into(),
+            ));
+        }
+        engine
+            .pi(Some(&store))
+            .map_err(|error| (StatusCode::SERVICE_UNAVAILABLE, error))
+    })
+    .await
+    .map_err(storage_error)??;
+    if !app
+        .task
+        .send_if_modified(|state| state.begin_benchmark_profile(request.model.clone()))
+    {
+        return Err((StatusCode::CONFLICT, "Lyra занята.".into()));
+    }
+    drop(admission);
+    tokio::spawn(async move {
+        let result = run(&app, &provider, &request.model, request.quick).await;
+        app.metrics.lock().await.invalidate();
+        app.task.send_modify(|state| state.finish_benchmark(result));
+    });
+    Ok(StatusCode::ACCEPTED)
+}
+
+async fn stop(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(selection): Json<Selection>,
+) -> Result<StatusCode, HttpError> {
+    local_dashboard(&app, &headers)?;
+    model_id(&selection.model)?;
+    if app
+        .task
+        .send_if_modified(|state| state.request_benchmark_stop(&selection.model))
+    {
+        return Ok(StatusCode::ACCEPTED);
+    }
+    Err((
+        StatusCode::CONFLICT,
+        "Нет активного замера для этой модели.".into(),
+    ))
+}
+
+async fn run(
+    app: &Arc<App>,
+    provider: &PiProvider,
+    model: &str,
+    quick: bool,
+) -> Result<(), String> {
+    if app.task.borrow().benchmark_stop_requested() {
+        return Ok(());
+    }
+    app.task
+        .send_modify(|state| state.set_benchmark_stage(Stage::LoadingAndPrefill));
+    let id = model_id(model).map_err(|(_, error)| error)?.to_owned();
+    let worker = provider.clone();
+    let store = app.clone();
+    let key = model.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let performance = measure_performance(&worker, &id)?;
+        store
+            .strata_benchmarks
+            .save_provider_performance(key, performance)
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    app.task.send_modify(Snapshot::model_record_changed);
+    if !app
+        .task
+        .send_if_modified(Snapshot::begin_benchmark_pi_stage)
+    {
+        return Ok(());
+    }
+    let pi = pi::check_on_provider(model, Some(CONTEXT_TOKENS), None, Some(provider)).await;
+    let passed = matches!(pi, Ok(true));
+    let store = app.clone();
+    let key = model.to_owned();
+    tokio::task::spawn_blocking(move || store.strata_benchmarks.save_pi_check(key, pi))
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())?;
+    app.task.send_modify(Snapshot::model_record_changed);
+    if !quick && passed && !app.task.borrow().benchmark_stop_requested() {
+        let report = full_suite(app, provider, model).await;
+        let store = app.clone();
+        let key = model.to_owned();
+        app.task
+            .send_modify(|state| state.set_benchmark_stage(Stage::Saving));
+        tokio::task::spawn_blocking(move || {
+            store
+                .strata_benchmarks
+                .save_code_mode_benchmark(key, report)
+        })
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn completion(
+    provider: &PiProvider,
+    model: &str,
+    text: &str,
+    limit: u32,
+    timeout: u64,
+) -> Result<Value, String> {
+    let request = provider.request(
+        "POST",
+        &format!("{}/chat/completions", provider.base_url),
+        Duration::from_secs(timeout),
+    );
+    let response: Value = request
+        .send_json(json!({
+            "model": model, "stream": false, "max_tokens": limit, "temperature": 0.0,
+            "chat_template_kwargs": { "enable_thinking": false },
+            "messages": [{ "role": "user", "content": text }]
+        }))
+        .map_err(|error| format!("RustingStrata benchmark request failed: {error}"))?
+        .into_json()
+        .map_err(|error| format!("Invalid RustingStrata benchmark response: {error}"))?;
+    if response["model"].as_str() != Some(model) {
+        return Err("RustingStrata returned a different model for the benchmark".into());
+    }
+    Ok(response)
+}
+
+fn measure_performance(provider: &PiProvider, model: &str) -> Result<ProviderPerformance, String> {
+    let started = Instant::now();
+    let sampler = GpuSampler::start();
+    let prompt =
+        "Output the integers from 1 to 200, separated by a space. Do not add an explanation.";
+    let response = completion(provider, model, prompt, 128, 180)?;
+    let (timing, usage) = (&response["timings"], &response["usage"]);
+    let count = |key: &str| usage[key].as_u64().filter(|count| *count > 0);
+    let observed = provider.observed_context();
+    if observed != Some(u64::from(CONTEXT_TOKENS)) {
+        return Err(format!(
+            "RustingStrata reported context {observed:?}, expected {CONTEXT_TOKENS}"
+        ));
+    }
+    Ok(ProviderPerformance {
+        measured_at_unix: now(),
+        context_tokens: CONTEXT_TOKENS,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        input_tokens: count("prompt_tokens").ok_or("RustingStrata did not report input tokens")?,
+        cached_input_tokens: usage["prompt_tokens_details"]["cached_tokens"]
+            .as_u64()
+            .or_else(|| timing["cache_n"].as_u64()),
+        output_tokens: count("completion_tokens").ok_or("RustingStrata did not generate tokens")?,
+        prefill_ms: timing["prompt_ms"].as_f64(),
+        generation_ms: timing["predicted_ms"].as_f64(),
+        prefill_tokens_per_second: timing["prompt_per_second"].as_f64(),
+        generation_tokens_per_second: timing["predicted_per_second"].as_f64(),
+        memory: sampler.finish_agent(),
+    })
+}
+
+async fn full_suite(app: &Arc<App>, provider: &PiProvider, model: &str) -> CodeModeBenchmark {
+    use tasks::{LONG_FILL_LEVELS, REPEATS, SCENARIOS, Scenario};
+    let expected_pairs = SCENARIOS.len() * REPEATS;
+    let total = expected_pairs * 2 + REPEATS + LONG_FILL_LEVELS.len();
+    let mut report = CodeModeBenchmark {
+        measured_at_unix: now(),
+        scenario: tasks::SUITE.into(),
+        context_tokens: CONTEXT_TOKENS,
+        context_source: Some("provider".into()),
+        off: None,
+        on: None,
+        stopped_reason: None,
+        recommendation: None,
+        expected_pairs,
+        trials: Vec::new(),
+        model_digest: None,
+        ollama_version: None,
+        scenario_recommendations: Default::default(),
+        long_context: None,
+        long_context_skip_reason: None,
+        long_context_profile: Vec::new(),
+        review_samples: Vec::new(),
+        environment: Some(
+            json!({ "provider": provider.id, "cold_isolation": false, "fixtures": tasks::environment(None) }),
+        ),
+    };
+    let mut completed = 0;
+    'suite: for repeat in 1..=REPEATS {
+        for (index, scenario) in SCENARIOS.into_iter().enumerate() {
+            let seed = tasks::seed(repeat, index);
+            let mut trial = AgentTrial {
+                scenario: scenario.id().into(),
+                repeat,
+                seed,
+                off: None,
+                on: None,
+            };
+            let order = if (repeat + index) % 2 == 0 {
+                [true, false]
+            } else {
+                [false, true]
+            };
+            for enabled in order {
+                if app.task.borrow().benchmark_stop_requested() {
+                    if trial.on.is_some() || trial.off.is_some() {
+                        report.trials.push(trial);
+                    }
+                    break 'suite;
+                }
+                let stage = if enabled {
+                    Stage::CodeModeOn
+                } else {
+                    Stage::CodeModeOff
+                };
+                app.task.send_modify(|state| {
+                    state.set_benchmark_trial(stage, completed + 1, total, scenario.id())
+                });
+                let sample = pi::compare_on_provider(
+                    model,
+                    CONTEXT_TOKENS,
+                    enabled,
+                    seed,
+                    scenario,
+                    None,
+                    Some(provider),
+                )
+                .await;
+                if enabled {
+                    trial.on = Some(sample);
+                } else {
+                    trial.off = Some(sample);
+                }
+                completed += 1;
+            }
+            report.trials.push(trial);
+        }
+    }
+    for repeat in 1..=REPEATS {
+        if app.task.borrow().benchmark_stop_requested() {
+            break;
+        }
+        app.task.send_modify(|state| {
+            state.set_benchmark_trial(Stage::CodeModeOff, completed + 1, total, "review")
+        });
+        report.review_samples.push(
+            pi::compare_on_provider(
+                model,
+                CONTEXT_TOKENS,
+                false,
+                tasks::seed(repeat, 6),
+                Scenario::Review,
+                None,
+                Some(provider),
+            )
+            .await,
+        );
+        completed += 1;
+    }
+    let mut previous = None;
+    for percent in LONG_FILL_LEVELS {
+        if app.task.borrow().benchmark_stop_requested() {
+            break;
+        }
+        app.task.send_modify(|state| {
+            state.set_benchmark_trial(
+                Stage::LongContext,
+                completed + 1,
+                total,
+                &format!("long_context_{percent}"),
+            )
+        });
+        let target = u64::from(CONTEXT_TOKENS) * u64::from(percent) / 100;
+        let mut rows = long_context::initial_rows(target, previous);
+        for attempt in 1..=long_context::MAX_ATTEMPTS {
+            let worker = provider.clone();
+            let model = model_id(model)
+                .expect("validated benchmark model")
+                .to_owned();
+            let point = tokio::task::spawn_blocking(move || {
+                let mut point = long_context::Point::new(CONTEXT_TOKENS, percent, rows, attempt);
+                let fixture = tasks::Fixture::long(tasks::seed(1, 5), rows);
+                let started = Instant::now();
+                let result = completion(
+                    &worker,
+                    &model,
+                    &fixture.prompt,
+                    point.output_limit,
+                    point.timeout_seconds,
+                );
+                point.elapsed_ms = started.elapsed().as_millis() as u64;
+                point.observed_context = worker.observed_context();
+                point.apply_openai_result(&fixture, result);
+                point
+            })
+            .await;
+            let point = match point {
+                Ok(point) => point,
+                Err(error) => {
+                    report.long_context_skip_reason = Some(error.to_string());
+                    break;
+                }
+            };
+            if let Some(input) = point.input_tokens.filter(|count| *count > 0)
+                && point.observed_context == Some(u64::from(CONTEXT_TOKENS))
+            {
+                previous = Some((rows, input));
+                let next = long_context::scale_rows(rows, input, target);
+                if !point.fill_verified
+                    && next != rows
+                    && attempt < long_context::MAX_ATTEMPTS
+                    && !app.task.borrow().benchmark_stop_requested()
+                {
+                    rows = next;
+                    continue;
+                }
+            }
+            report.long_context_profile.push(point);
+            completed += 1;
+            break;
+        }
+    }
+    if app.task.borrow().benchmark_stop_requested() {
+        report.stopped_reason = Some("Stopped by user".into());
+    }
+    report.aggregate();
+    report.recommendation = report.recommend();
+    report.scenario_recommendations = report.recommend_scenarios();
+    report
+}

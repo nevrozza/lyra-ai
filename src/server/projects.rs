@@ -19,7 +19,7 @@ use crate::{benchmark, context, run::CHAT_THINKING_LIMIT};
 
 use super::App;
 
-mod folder_picker;
+pub(super) mod folder_picker;
 pub(super) mod group_context;
 pub(super) mod queue;
 pub(super) mod write_scope;

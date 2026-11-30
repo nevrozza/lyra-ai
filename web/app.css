@@ -439,6 +439,22 @@ details[open] > summary .disclosure-chevron { transform: rotate(45deg); }
 .session-call-event pre { margin: 3px 0 6px; padding: 6px 8px; background: #111613; border-radius: 5px; color: var(--muted); font: .73rem/1.45 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 180px; overflow: auto; }
 .model-name { display: block; font: 600 .96rem/1.4 var(--mono); color: var(--accent); overflow-wrap: anywhere; }
 .model-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 5px; }
+.model-service-start { margin-top: 10px; }
+.strata-catalog-header, .strata-model-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+.strata-catalog-header { margin-bottom: 12px; }
+.strata-catalog-header code, .strata-model-row span, .strata-model-row small { overflow-wrap: anywhere; }
+.strata-model-row { padding: 7px 9px; border: 1px solid var(--line); border-radius: 6px; }
+.strata-model-description { display: grid; gap: 3px; flex: 1 1 12rem; min-width: 0; }
+.strata-model-controls { display: flex; flex-wrap: wrap; gap: 5px; }
+.strata-model-list .strata-model-controls button { width: auto; }
+.strata-import { display: grid; gap: 7px; margin-top: 12px; }
+.strata-import button { justify-self: start; }
+#strata-benchmark-progress { width: 100%; height: 6px; margin: 7px 0; accent-color: var(--accent); }
+.strata-engine-controls, .strata-path-input { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.strata-engine-controls > span { flex: 1 1 auto; }
+.strata-engine-settings { margin-bottom: 14px; }
+.strata-import input { width: 100%; min-width: 0; color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 7px 9px; }
+.strata-path-input input { width: auto; flex: 1 1 10rem; }
 .model-list button { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; padding: 7px 9px; color: inherit; background: transparent; border: 1px solid var(--line); text-align: left; white-space: normal; }
 .model-list button:hover:not(:disabled), .model-list button[aria-pressed="true"] { background: #27372a; border-color: #536453; }
 .list-model-identity { display: flex; align-items: center; gap: 6px; min-width: 0; }

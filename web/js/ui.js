@@ -1,4 +1,10 @@
 export const get = (id) => document.getElementById(id);
+export function importedModelLabel(model, labels) {
+  const legacy = 'rustingstrata::lyra-ollama--';
+  return labels?.[model] ?? (model?.startsWith(legacy)
+    ? model.slice(legacy.length).replaceAll('+', '/').replaceAll('~', ':')
+    : undefined);
+}
 export const oneDecimal = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 1 });
 export const whole = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 0 });
 

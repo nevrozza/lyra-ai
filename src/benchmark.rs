@@ -53,9 +53,26 @@ pub struct Record {
     pub code_mode_benchmark: Option<CodeModeBenchmark>,
     pub latest: Option<Measurement>,
     pub memory_profile: Option<MemoryProfile>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) provider_performance: Option<ProviderPerformance>,
     last_cold_load: Option<ColdLoad>,
     average_run: Option<TimingAverage>,
     average_launch: Option<TimingAverage>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct ProviderPerformance {
+    pub measured_at_unix: u64,
+    pub context_tokens: u32,
+    pub elapsed_ms: u64,
+    pub input_tokens: u64,
+    pub cached_input_tokens: Option<u64>,
+    pub output_tokens: u64,
+    pub prefill_ms: Option<f64>,
+    pub generation_ms: Option<f64>,
+    pub prefill_tokens_per_second: Option<f64>,
+    pub generation_tokens_per_second: Option<f64>,
+    pub memory: AgentMemory,
 }
 
 // All counts are for the complete agent run, not just its final response.
@@ -552,6 +569,18 @@ impl Store {
         }
     }
 
+    pub(crate) fn for_rustingstrata(ollama_path: Option<&std::path::Path>) -> Self {
+        let path = match ollama_path {
+            Some(path) => {
+                let mut name = path.file_stem().unwrap_or_default().to_os_string();
+                name.push("-rustingstrata.json");
+                path.with_file_name(name)
+            }
+            None => default_path().with_file_name("model-benchmarks-rustingstrata.json"),
+        };
+        Self::new(Some(path))
+    }
+
     pub fn register(&self, names: &[String]) -> io::Result<()> {
         let mut registered = self.registered.lock().expect("benchmark registry lock");
         if names.iter().all(|name| registered.contains(name)) {
@@ -576,6 +605,14 @@ impl Store {
             profile.annotate_generation_slowdowns();
         }
         Ok(record)
+    }
+
+    pub(crate) fn model_names(&self) -> io::Result<Vec<String>> {
+        Ok(self.read()?.into_iter().filter_map(|(name, record)| {
+            (record.memory_profile.is_some() || record.latest.is_some()
+                || record.provider_performance.is_some() || record.code_mode_benchmark.is_some()
+                || record.pi_check.is_some() || record.pi_check_error.is_some()).then_some(name)
+        }).collect())
     }
 
     pub fn summaries(&self, names: &[String]) -> io::Result<Vec<(Option<f64>, Option<f64>)>> {
@@ -717,6 +754,13 @@ impl Store {
         })
     }
 
+    pub(crate) fn save_provider_performance(&self, model: String, sample: ProviderPerformance) -> io::Result<()> {
+        self.update(|records| {
+            records.entry(model).or_default().provider_performance = Some(sample);
+            true
+        })
+    }
+
     fn read(&self) -> io::Result<Records> {
         match fs::read(&self.path) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::other),
@@ -757,6 +801,20 @@ impl Store {
 
 fn default_path() -> PathBuf {
     crate::data_directory().join("model-benchmarks.json")
+}
+
+#[cfg(test)]
+#[test]
+fn provider_benchmark_files_are_independent() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("custom.json");
+    let ollama = Store::new(Some(path.clone()));
+    let strata = Store::for_rustingstrata(Some(&path));
+    ollama.save_pi_check("same-model".into(), Ok(true)).unwrap();
+    strata.save_pi_check("same-model".into(), Ok(false)).unwrap();
+    assert_eq!(ollama.get("same-model").unwrap().pi_check, Some(true));
+    assert_eq!(strata.get("same-model").unwrap().pi_check, Some(false));
+    assert!(temp.path().join("custom-rustingstrata.json").is_file());
 }
 
 #[derive(Deserialize)]

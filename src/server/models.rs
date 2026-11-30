@@ -17,11 +17,13 @@ pub(super) fn routes() -> Router<Arc<App>> {
         .route("/model/unload", post(unload_model))
         .route("/model/select", post(select_model))
         .route("/model/benchmark", get(get_benchmark))
+        .route("/model/benchmark/models", get(benchmark_models))
         .route("/model/benchmark/analysis", get(get_analysis).post(save_analysis))
         .route("/model/benchmark/export", get(export_benchmarks))
         .route("/model/benchmark/scenarios", post(start_scenarios))
         .route("/model/benchmark/profile", post(start_profile))
         .route("/model/benchmark/batch", post(start_batch_profile))
+        .route("/model/benchmark/batch/quick", post(start_quick_batch))
         .route("/model/benchmark/batch/stop", post(stop_batch_profile))
         .route("/model/benchmark/stop", post(stop_profile))
         .route("/model/description", post(describe_model))
@@ -32,6 +34,11 @@ pub(super) fn routes() -> Router<Arc<App>> {
             "/model/thinking",
             get(model_thinking).post(set_model_thinking),
         )
+}
+
+async fn benchmark_models(State(app): State<Arc<App>>) -> Result<Json<Vec<String>>, StatusCode> {
+    tokio::task::spawn_blocking(move || app.benchmarks.model_names())
+        .await.ok().and_then(Result::ok).map(Json).ok_or(StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 #[derive(serde::Deserialize)]
@@ -117,7 +124,7 @@ async fn check_pi(app: &Arc<App>, model: &str) -> Result<bool, String> {
     pi::check(model, tokens, settings.think.as_ref()).await
 }
 
-async fn run_pi_benchmark(app: &Arc<App>, model: String) -> Result<(), String> {
+async fn run_pi_benchmark(app: &Arc<App>, model: String, quick: bool) -> Result<(), String> {
     let result = check_pi(app, &model).await;
     let eligible = matches!(&result, Ok(true));
     let cleanup = unload_benchmark_runner(&model).await;
@@ -127,7 +134,7 @@ async fn run_pi_benchmark(app: &Arc<App>, model: String) -> Result<(), String> {
         .await.map_err(|error| error.to_string())?
         .map_err(|error| format!("Не удалось сохранить результат проверки Pi: {error}"))?;
     cleanup?;
-    if eligible && !app.task.borrow().benchmark_stop_requested() {
+    if !quick && eligible && !app.task.borrow().benchmark_stop_requested() {
         run_code_mode_benchmark(app, &model, None).await?;
     }
     Ok(())
@@ -565,14 +572,14 @@ async fn start_profile(State(app): State<Arc<App>>, headers: HeaderMap) -> Statu
     }
     drop(admission);
     tokio::spawn(async move {
-        let result = run_full_profile(&app, model).await;
+        let result = run_full_profile(&app, model, false).await;
         app.metrics.lock().await.invalidate();
         app.task.send_modify(|snapshot| snapshot.finish_benchmark(result));
     });
     StatusCode::ACCEPTED
 }
 
-async fn run_full_profile(app: &Arc<App>, model: String) -> Result<(), String> {
+async fn run_full_profile(app: &Arc<App>, model: String, quick: bool) -> Result<(), String> {
     let store = app.clone();
     let source = model.clone();
     let result = tokio::task::spawn_blocking(move || {
@@ -589,7 +596,7 @@ async fn run_full_profile(app: &Arc<App>, model: String) -> Result<(), String> {
         Ok(()) => {
             app.task.send_modify(run::Snapshot::model_record_changed);
             if app.task.send_if_modified(run::Snapshot::begin_benchmark_pi_stage) {
-                let result = run_pi_benchmark(app, model).await;
+                let result = run_pi_benchmark(app, model, quick).await;
                 app.task.send_modify(run::Snapshot::model_record_changed);
                 result
             } else {
@@ -612,6 +619,12 @@ async fn start_batch_profile(
     start_benchmark_batch(app, request.models, Some(headers)).await
 }
 
+async fn start_quick_batch(
+    State(app): State<Arc<App>>, headers: HeaderMap, Json(request): Json<BatchProfileRequest>,
+) -> StatusCode {
+    start_batch(app, request.models, Some(headers), true).await
+}
+
 // Validate the entire selection before reserving the GPU. Only selected raw
 // runners and Lyra-owned idle context profiles may be released; never pinned
 // or unrelated raw runners.
@@ -622,6 +635,12 @@ fn batch_can_release(loaded: &[ollama::Model], models: &[String]) -> bool {
 
 pub(super) async fn start_benchmark_batch(
     app: Arc<App>, models: Vec<String>, headers: Option<HeaderMap>,
+) -> StatusCode {
+    start_batch(app, models, headers, false).await
+}
+
+async fn start_batch(
+    app: Arc<App>, models: Vec<String>, headers: Option<HeaderMap>, quick: bool,
 ) -> StatusCode {
     if models.is_empty() || models.iter().any(|name| model_name(name).is_err()) ||
         models.iter().collect::<BTreeSet<_>>().len() != models.len() {
@@ -642,7 +661,7 @@ pub(super) async fn start_benchmark_batch(
             snapshot.begin_benchmark_batch(models.clone())
     }) { return StatusCode::CONFLICT; }
     drop(admission);
-    tokio::spawn(run_benchmark_batch(app, models));
+    tokio::spawn(run_benchmark_batch(app, models, quick));
     StatusCode::ACCEPTED
 }
 
@@ -657,7 +676,7 @@ async fn release_batch_runners(models: Vec<String>) -> Result<(), String> {
     }).await.map_err(|e| e.to_string())?
 }
 
-async fn run_benchmark_batch(app: Arc<App>, models: Vec<String>) {
+async fn run_benchmark_batch(app: Arc<App>, models: Vec<String>, quick: bool) {
     // No re-admission between models: the snapshot stays busy until the batch ends.
     let initial = if app.task.borrow().benchmark_stop_requested() {
         Ok(())
@@ -674,7 +693,7 @@ async fn run_benchmark_batch(app: Arc<App>, models: Vec<String>) {
             app.task.send_modify(|snapshot| { snapshot.advance_benchmark_batch(Ok(()), false); });
             break;
         }
-        let result = run_full_profile(&app, model.clone()).await;
+        let result = run_full_profile(&app, model.clone(), quick).await;
         // Even failed models must release their own unpinned runner before advancing.
         let cleanup = unload_benchmark_runner(&model).await;
         let isolated = cleanup.is_ok() && tokio::task::spawn_blocking(ollama::running_models)

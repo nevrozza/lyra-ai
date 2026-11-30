@@ -578,6 +578,10 @@ impl Snapshot {
         self.benchmark_stop_requested || self.closed
     }
 
+    pub(crate) fn benchmark_model(&self) -> Option<&str> {
+        self.benchmark_running.then_some(self.operation_model.as_deref()).flatten()
+    }
+
     pub fn begin_benchmark_pi_stage(&mut self) -> bool {
         if !self.benchmark_profile_running || self.benchmark_stop_requested() { return false; }
         self.benchmark_stage = Some(benchmark::Stage::CheckingPi);

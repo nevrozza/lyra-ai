@@ -1,5 +1,4 @@
 using System;
-using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -18,13 +17,11 @@ namespace LyraTray
 {
     public sealed class Session : ApplicationContext
     {
-        private const string OllamaUrl = "http://127.0.0.1:11434";
         private const int OllamaPort = 11434;
-        private const string SharedOllamaWarning = "Ollama is already running in the background. Lyra is using it, and Ollama will stay running when Lyra exits.";
         private const string AgentBinary = "lyra-agent";
         private static readonly Regex ValidModel = new Regex(@"\A[A-Za-z0-9][A-Za-z0-9._:/-]*\z");
 
-        private readonly string root, ollamaExecutable, requestedModel, logs, piDirectory, dashboard;
+        private readonly string root, requestedModel, logs, piDirectory, dashboard;
         private readonly int port;
         private readonly string lanSettings;
         private readonly string lanIp;
@@ -41,7 +38,7 @@ namespace LyraTray
         private ContextMenuStrip menu;
         private ToolStripItem updateItem, quitItem;
         private Exception startupError;
-        private ProcessJob.Child build, ollama, lyra;
+        private ProcessJob.Child build, lyra;
         private Task<string> probe;
         private Stage stage = Stage.Building;
         private long deadline;
@@ -49,12 +46,13 @@ namespace LyraTray
         private bool quitting;
         private bool openingDashboard;
         private bool dashboardOpened;
+        private bool startingOllama;
         private long lastDashboardLaunch;
         private string waitingFor;
 
-        private enum Stage { Building, WaitingForPorts, WaitingForOllama, StartingLyra, Ready }
+        private enum Stage { Building, WaitingForPort, StartingLyra, Ready }
 
-        public static void Run(string root, string cargo, string ollama, string model, int port, string startupDirectory, string target, string revision)
+        public static void Run(string root, string cargo, string model, int port, string startupDirectory, string target, string revision)
         {
             if (port == OllamaPort) throw new ArgumentException("The dashboard and Ollama need different ports.");
             using (var singleInstance = new Mutex(false, @"Local\LyraAI.Tray"))
@@ -70,7 +68,7 @@ namespace LyraTray
                 {
                     Application.EnableVisualStyles();
                     File.WriteAllText(Path.Combine(startupDirectory, "worker-started"), "");
-                    using (var session = new Session(root, cargo, ollama, model, port, startupDirectory, target, revision))
+                    using (var session = new Session(root, cargo, model, port, startupDirectory, target, revision))
                     {
                         Application.Run(session);
                         if (session.startupError != null) throw new InvalidOperationException(session.startupError.Message, session.startupError);
@@ -80,14 +78,13 @@ namespace LyraTray
             }
         }
 
-        private Session(string root, string cargo, string ollama, string model, int port, string startupDirectory, string target, string revision)
+        private Session(string root, string cargo, string model, int port, string startupDirectory, string target, string revision)
         {
             this.root = root;
             this.port = port;
             this.startupDirectory = startupDirectory;
             this.target = target;
             this.revision = revision;
-            ollamaExecutable = ollama;
             requestedModel = model;
             dashboard = "http://127.0.0.1:" + port + "/";
             var local = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LyraAI");
@@ -120,6 +117,7 @@ namespace LyraTray
         private void ShowTray()
         {
             menu = new ContextMenuStrip();
+            menu.Items.Add("Start Ollama", null, async delegate { await StartOllamaAsync(); });
             var lanMenu = new ToolStripMenuItem("LAN access (restart required)");
             lanMenu.DropDownItems.Add("Disabled", null, delegate { SaveLanIp(""); });
             foreach (var address in NetworkInterface.GetAllNetworkInterfaces()
@@ -248,10 +246,10 @@ namespace LyraTray
                     build = null;
                     if (exitCode != 0) throw new InvalidOperationException("Cargo build failed (exit code " + exitCode + "). See " + Log("build"));
                     Console.WriteLine("Build finished.");
-                    BeginProbe(Stage.WaitingForPorts);
+                    BeginProbe(Stage.WaitingForPort);
                 }
 
-                if (stage == Stage.WaitingForPorts)
+                if (stage == Stage.WaitingForPort)
                 {
                     var listeners = IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners();
                     if (listeners.Any(endpoint => endpoint.Port == port))
@@ -264,28 +262,8 @@ namespace LyraTray
                         return;
                     }
                     waitingFor = null;
-                    if (listeners.Any(endpoint => endpoint.Port == OllamaPort))
-                    {
-                        Console.WriteLine("Checking for Ollama at " + OllamaUrl + "...");
-                    }
-                    else
-                    {
-                        if (string.IsNullOrEmpty(ollamaExecutable))
-                            throw new InvalidOperationException("Cannot find ollama.exe. Install Ollama and reopen Windows Terminal or sign in again to refresh PATH.");
-                        Console.WriteLine("Starting Ollama at " + OllamaUrl + "...");
-                        ollama = StartWithEnvironment(ollamaExecutable, "serve", "ollama", "OLLAMA_HOST", "127.0.0.1:11434");
-                        FollowLog("ollama");
-                    }
-                    BeginProbe(Stage.WaitingForOllama);
-                }
-
-                if (ollama != null) CheckAlive(ollama, "Ollama", Log("ollama"));
-                if (stage == Stage.WaitingForOllama)
-                {
-                    if (!OllamaIsReady()) return;
-                    if (ollama == null) Console.WriteLine("WARNING: " + SharedOllamaWarning);
                     string model = PreferredModel();
-                    Console.WriteLine("Ollama is ready. Starting Lyra...");
+                    Console.WriteLine("Starting Lyra...");
                     string executable = Path.Combine(target, "release", AgentBinary + ".exe");
                     string modelArgument = string.IsNullOrEmpty(model) ? "" : " --model \"" + model + "\"";
                     lyra = job.Start(executable, "--port " + port + modelArgument +
@@ -304,7 +282,6 @@ namespace LyraTray
                     PrintLogs(drain: true);
                     StopFollowingLogs();
                     ShowTray();
-                    if (ollama == null) icon.ShowBalloonTip(6000, "Lyra AI", SharedOllamaWarning, ToolTipIcon.Warning);
                     dashboardActivation = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\LyraAI.Activate");
                     Console.WriteLine("Ready: " + dashboard);
                     File.WriteAllText(Path.Combine(startupDirectory, "ready"), "");
@@ -322,20 +299,29 @@ namespace LyraTray
             }
         }
 
-        private bool OllamaIsReady()
+        private async Task StartOllamaAsync()
         {
-            string response = ReadWhenReady(OllamaUrl + "/api/tags");
-            if (response == null) return false;
-            if (ollama != null) return true;
-
+            if (quitting || stopped || startingOllama) return;
+            startingOllama = true;
             try
             {
-                var catalog = json.DeserializeObject(response) as Dictionary<string, object>;
-                object models;
-                return catalog != null && catalog.TryGetValue("models", out models) && models is IList;
+                using (var client = new HttpClient(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(60) })
+                using (var request = new HttpRequestMessage(HttpMethod.Post, dashboard + "model/ollama/start"))
+                {
+                    request.Headers.TryAddWithoutValidation("Origin", dashboard.TrimEnd('/'));
+                    using (var response = await client.SendAsync(request))
+                    {
+                        if (!response.IsSuccessStatusCode)
+                            throw new InvalidOperationException(await response.Content.ReadAsStringAsync());
+                        if (!stopped) icon.ShowBalloonTip(3500, "Ollama", "Ollama is ready.", ToolTipIcon.Info);
+                    }
+                }
             }
-            catch (ArgumentException) { return false; }
-            catch (InvalidOperationException) { return false; }
+            catch (Exception error)
+            {
+                if (!stopped) icon.ShowBalloonTip(6000, "Ollama", error.Message, ToolTipIcon.Error);
+            }
+            finally { startingOllama = false; }
         }
 
         private string PreferredModel()
@@ -358,14 +344,6 @@ namespace LyraTray
                 }
             }
             return !string.IsNullOrEmpty(desired) && ValidModel.IsMatch(desired) ? desired : null;
-        }
-
-        private ProcessJob.Child StartWithEnvironment(string executable, string arguments, string log, string name, string value)
-        {
-            string original = Environment.GetEnvironmentVariable(name);
-            Environment.SetEnvironmentVariable(name, value);
-            try { return job.Start(executable, arguments, root, Log(log)); }
-            finally { Environment.SetEnvironmentVariable(name, original); }
         }
 
         private string Log(string name) { return Path.Combine(logs, name + ".log"); }
@@ -520,7 +498,6 @@ namespace LyraTray
             if (dashboardActivation != null) dashboardActivation.Dispose();
             if (build != null) build.Dispose();
             if (lyra != null) lyra.Dispose();
-            if (ollama != null) ollama.Dispose();
             http.Dispose();
             if (icon != null) { icon.Visible = false; icon.Dispose(); }
             if (trayImage != null) trayImage.Dispose();

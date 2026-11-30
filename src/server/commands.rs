@@ -440,6 +440,7 @@ mod tests {
             benchmarks: crate::benchmark::Store::new(Some(
                 workspace.path().join("benchmarks.json"),
             )),
+            strata_benchmarks: crate::benchmark::Store::for_rustingstrata(Some(&workspace.path().join("benchmarks.json"))),
             sessions: Default::default(),
             commands: std::sync::Mutex::new(State::new(mode_path.clone())),
             skills: super::super::skills::Store::new(workspace.path().join("skills")),
@@ -452,6 +453,8 @@ mod tests {
             projects: super::super::projects::Store::new(workspace.path().join("projects")),
             folder_picker: Default::default(),
             command_slot: Default::default(),
+            strata_models: super::super::rustingstrata::Models::new(workspace.path().to_path_buf()),
+            ollama_service: super::super::ollama_service::Service::new(workspace.path().to_path_buf()),
         });
         let trace = Call::start(app.clone(), "run_pi", None, "", None);
         let shell = "printf approved";

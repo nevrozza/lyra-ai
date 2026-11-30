@@ -14,7 +14,7 @@ use tokio::{
 use crate::{benchmark::{AgentUsage, CodeModeSample, tasks::{Fixture,Scenario}}, context, ollama, run::ContextNotice};
 
 use super::{
-    commands, projects,
+    commands, projects, providers::{ModelRef, PiProvider, Provider},
     sessions::{Call, Kind},
 };
 
@@ -230,6 +230,7 @@ pub(super) struct Task<'a> {
     pub(super) request_id: Option<&'a str>,
     pub(super) text_only: bool,
     pub(super) model: &'a str,
+    pub(super) provider: &'a PiProvider,
     pub(super) delegation: u64,
     pub(super) context_window: Option<u32>,
     pub(super) context_description: &'a str,
@@ -252,6 +253,10 @@ pub(super) struct Reply {
 }
 
 pub(super) async fn check(model: &str, context_tokens: Option<u32>, think:Option<&ollama::Think>) -> Result<bool, String> {
+    check_on_provider(model, context_tokens, think, None).await
+}
+
+pub(super) async fn check_on_provider(model: &str, context_tokens: Option<u32>, think: Option<&ollama::Think>, provider: Option<&PiProvider>) -> Result<bool, String> {
     let nonce = nonce();
     let directory = TemporaryDirectory::new("check", nonce)
         .map_err(|error| format!("Не удалось создать папку проверки Pi: {error}"))?;
@@ -274,7 +279,7 @@ pub(super) async fn check(model: &str, context_tokens: Option<u32>, think:Option
             "Use the read tool to read input.txt. Use the write tool to copy its contents exactly into result.txt. Then use the edit tool on result.txt to replace status=pending with status=passed. Reply Done when finished.",
             &config,
             context_tokens,
-            None,Some(false),None,Some(BenchmarkRun{think,scenario:None}),
+            None,Some(false),None,Some(BenchmarkRun{think,scenario:None,provider}),
         ),
     )
     .await
@@ -300,6 +305,10 @@ pub(super) async fn check(model: &str, context_tokens: Option<u32>, think:Option
 
 // Both arms receive identical fixtures, context and tools except Code Mode.
 pub(super) async fn compare_code_mode(model:&str,tokens:u32,enabled:bool,seed:u64,scenario:Scenario,think:Option<&ollama::Think>)->CodeModeSample{
+    compare_on_provider(model, tokens, enabled, seed, scenario, think, None).await
+}
+
+pub(super) async fn compare_on_provider(model:&str,tokens:u32,enabled:bool,seed:u64,scenario:Scenario,think:Option<&ollama::Think>,provider:Option<&PiProvider>)->CodeModeSample{
     let fixture=Fixture::new(scenario,seed);
     let checks_total=fixture.total();
     let started=Instant::now();
@@ -309,7 +318,7 @@ pub(super) async fn compare_code_mode(model:&str,tokens:u32,enabled:bool,seed:u6
         tokio::fs::create_dir(&workspace).await.map_err(|e|e.to_string())?;
         for (path,contents) in &fixture.files{tokio::fs::write(workspace.join(path),contents).await.map_err(|e|e.to_string())?;}
         let prompt=format!("{}\nCall finish_task directly with your actual outcome before the final answer. The evaluator performs hidden checks after the run; do not claim unavailable runtime checks.",fixture.prompt);
-        let reply=run_inner(&workspace,model,&prompt,&directory.0.join("config"),Some(tokens),None,Some(enabled),scenario.is_mcp().then_some(seed),Some(BenchmarkRun{think,scenario:Some(scenario)})).await?;
+        let reply=run_inner(&workspace,model,&prompt,&directory.0.join("config"),Some(tokens),None,Some(enabled),scenario.is_mcp().then_some(seed),Some(BenchmarkRun{think,scenario:Some(scenario),provider})).await?;
         let source=if let Some(file)=fixture.result_file(){tokio::fs::read_to_string(workspace.join(file)).await.unwrap_or_default()}else{reply.text.clone()};
         let verification=fixture.evaluate(&source);
         let checks_passed=verification.passed;
@@ -405,7 +414,7 @@ pub(super) async fn run(
 }
 
 #[derive(Clone, Copy)]
-struct BenchmarkRun<'a>{think:Option<&'a ollama::Think>,scenario:Option<Scenario>}
+struct BenchmarkRun<'a>{think:Option<&'a ollama::Think>,scenario:Option<Scenario>,provider:Option<&'a PiProvider>}
 
 async fn run_inner(
     workspace: &Path, model: &str, prompt: &str, config: &Path,
@@ -464,16 +473,22 @@ async fn run_inner(
         tokio::fs::write(config.join("mcp.json"), snapshot).await
             .map_err(|error| format!("Could not prepare Pi MCP settings: {error}"))?;
     }
-    let source = model.to_owned();
-    let backend =
+    let model_ref = ModelRef::parse(model)?;
+    let fallback = Provider::Ollama.pi(None)?;
+    let provider = task.as_ref().map(|task| task.provider).or_else(|| benchmark_run.and_then(|run| run.provider)).unwrap_or(&fallback);
+    let backend = if model_ref.provider == Provider::Ollama {
+        let source = model_ref.id.to_owned();
         tokio::task::spawn_blocking(move || context::backend_model(&source, context_tokens))
             .await
-            .map_err(|error| error.to_string())??;
+            .map_err(|error| error.to_string())??
+    } else {
+        model_ref.id.to_owned()
+    };
     let context_window = task
         .as_ref()
         .and_then(|task| task.context_window)
         .or(context_tokens);
-    configure_pi(config, &backend, model, context_window)
+    configure_pi(config, provider, &backend, model, context_window)
         .await
         .map_err(|error| format!("Could not configure Pi: {error}"))?;
     if let Some(window) = task.as_ref().and_then(|task| {
@@ -552,7 +567,8 @@ async fn run_inner(
         .map(|dir| dir.0.join("commands.ts"));
     if let Some(path) = &extension {
         let source = if benchmark_run.is_some(){include_str!("commands/benchmark-tools.ts")}else{COMMAND_EXTENSION};
-        let source = format!("{source}\n{CODE_MODE_GUIDANCE}");
+        let provider_request = include_str!("commands/provider-request.ts");
+        let source = format!("{source}\n{provider_request}\n{CODE_MODE_GUIDANCE}");
         tokio::fs::write(path, source)
             .await
             .map_err(|error| format!("Could not prepare Pi command extension: {error}"))?;
@@ -582,6 +598,7 @@ async fn run_inner(
     let child = spawn_pi(
         workspace,
         &backend,
+        provider,
         config,
         extension.as_deref(),
         skills,
@@ -1178,14 +1195,17 @@ async fn run_inner(
     tool_stream.clear();
     publish_tools(&tool_stream);
     diagnostic.elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    if task.is_some() || benchmark_code_mode.is_some() {
+    if model_ref.provider == Provider::Ollama && (task.is_some() || benchmark_code_mode.is_some()) {
         let backend = backend.clone();
         diagnostic.observed_ollama_context_tokens = tokio::task::spawn_blocking(move || {
             ollama::running_models()?.into_iter().find(|entry| ollama::same_model(&entry.name, &backend))?.context_length
         }).await.ok().flatten();
     }
     log(Kind::Pi, "Run diagnostics", &serde_json::to_string(&diagnostic).unwrap_or_default(), None);
-    let observed_context_tokens = diagnostic.observed_ollama_context_tokens;
+    let observed_context_tokens = if let Some(provider) = benchmark_run.and_then(|run| run.provider) {
+        let provider = provider.clone();
+        tokio::task::spawn_blocking(move || provider.observed_context()).await.ok().flatten()
+    } else { diagnostic.observed_ollama_context_tokens };
     work_progress.diagnostics = Some(diagnostic);
     work_progress.finish(generation_stop_reason, handoff_complete);
     Ok(Reply {
@@ -1298,6 +1318,7 @@ async fn rpc_send(stdin: &mut ChildStdin, value: Value) -> Result<(), String> {
 
 async fn configure_pi(
     directory: &Path,
+    provider: &PiProvider,
     model: &str,
     name: &str,
     context_tokens: Option<u32>,
@@ -1307,16 +1328,16 @@ async fn configure_pi(
         entry["name"] = serde_json::json!(name);
         entry["contextWindow"] = serde_json::json!(tokens);
     }
-    let config = serde_json::json!({
-        "providers": {
-            "ollama": {
-                "baseUrl": "http://127.0.0.1:11434/v1",
-                "api": "openai-completions",
-                "apiKey": "ollama",
-                "models": [entry]
-            }
-        }
+    let mut spec = json!({
+        "baseUrl": provider.base_url,
+        "api": "openai-completions",
+        "apiKey": provider.api_key,
+        "models": [entry]
     });
+    if let Some(compatibility) = &provider.compatibility {
+        spec["compat"] = compatibility.clone();
+    }
+    let config = json!({ "providers": { (provider.id): spec } });
     tokio::fs::create_dir_all(directory).await?;
     tokio::fs::write(directory.join("models.json"), config.to_string()).await
 }
@@ -1368,6 +1389,7 @@ async fn configure_code_mode(directory: &Path) -> io::Result<()> {
 fn spawn_pi(
     workspace: &Path,
     model: &str,
+    provider: &PiProvider,
     pi_agent_dir: &Path,
     extension: Option<&Path>,
     skills: &[PathBuf],
@@ -1388,6 +1410,7 @@ fn spawn_pi(
     let spawn = |program: &str| {
         let mut command = Command::new(program);
         command.env("PI_CODING_AGENT_DIR", pi_agent_dir);
+        command.env("LYRA_PI_TOKEN_LIMIT", provider.token_limit);
         command.env_remove("LYRA_THINKING_EFFORT");
         if let Some(think) = task.and_then(|task| task.think).or_else(||benchmark_run.and_then(|b|b.think)) {
             let effort = match think {
@@ -1399,7 +1422,7 @@ fn spawn_pi(
         }
         command.args([
             "--provider",
-            "ollama",
+            provider.id,
             "--model",
             model,
             "--mode",
@@ -1540,7 +1563,7 @@ mod tests {
     #[tokio::test]
     async fn pi_model_configuration_has_no_output_cap() {
         let directory = tempfile::tempdir().unwrap();
-        configure_pi(directory.path(), "worker", "worker", Some(8192)).await.unwrap();
+        configure_pi(directory.path(), &Provider::Ollama.pi(None).unwrap(), "worker", "worker", Some(8192)).await.unwrap();
         let bytes = std::fs::read(directory.path().join("models.json")).unwrap();
         let config: Value = serde_json::from_slice(&bytes).unwrap();
         let model = &config["providers"]["ollama"]["models"][0];

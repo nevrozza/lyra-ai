@@ -50,8 +50,7 @@ impl Config {
         .into_iter()
         .flatten()
         {
-            let name = crate::model_name(model).map_err(invalid)?;
-            *model = mcp::resolve_model(installed, &name).map_err(invalid)?;
+            *model = mcp::resolve_model(installed, model).map_err(invalid)?;
         }
         if self.review.prompt.trim().is_empty() || self.review.prompt.len() > REVIEW_SCOPE_LIMIT {
             return Err(invalid("Укажите ТЗ проверки до 32000 байт."));
@@ -89,7 +88,7 @@ pub(super) fn candidates(
     reviewer: &str,
     metrics: &crate::telemetry::Metrics,
 ) -> Vec<Candidate> {
-    metrics
+    let mut candidates: Vec<_> = metrics
         .installed_models()
         .unwrap_or_default()
         .iter()
@@ -124,7 +123,17 @@ pub(super) fn candidates(
                 }),
             })
         })
-        .collect()
+        .collect();
+    if let Ok(model) = crate::server::providers::ModelRef::parse(reviewer)
+        && let Ok(Some(context_tokens)) = model.provider.managed_context(None)
+    {
+        candidates.push(Candidate {
+            model: reviewer.into(),
+            pi_checked: false,
+            memory: serde_json::json!({ "context_tokens": context_tokens }),
+        });
+    }
+    candidates
 }
 
 pub(super) fn add_candidates(

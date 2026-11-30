@@ -1,4 +1,4 @@
-import { element, get, createChatScroll } from './ui.js';
+import { element, get, createChatScroll, importedModelLabel } from './ui.js';
 import { createThinkingControl } from './chat-thinking.js';
 import { renderMarkdown } from './markdown.js';
 import { createLiveTools, renderSavedTool } from './tool-preview.js';
@@ -90,7 +90,18 @@ export function projectCreationTarget(project, group) {
   return { project_id: project.id, ...(group ? { group_id: group.id } : {}) };
 }
 
+function formatModelLabel(model, labels) {
+  const imported = importedModelLabel(model, labels);
+  if (imported) return imported;
+  if (!model?.includes('::')) return model ?? '';
+  const separator = model.indexOf('::');
+  const provider = model.slice(0, separator);
+  return `${model.slice(separator + 2)} · ${provider === 'rustingstrata' ? 'RustingStrata' : provider}`;
+}
+
 export function createProjects({ onSelection = () => {} } = {}) {
+  let modelLabels;
+  const modelLabel = model => formatModelLabel(model, modelLabels);
   const tree = get('project-tree');
   const projectDialog = get('project-dialog');
   const chatDialog = get('project-chat-dialog');
@@ -239,7 +250,7 @@ export function createProjects({ onSelection = () => {} } = {}) {
     const workingName = get('project-working-model-name');
     workingModelNode.hidden = !displayedModel;
     workingModelNode.dataset.active = String(Boolean(workingModel));
-    if (workingName.textContent !== (displayedModel ?? '')) workingName.textContent = displayedModel ?? '';
+    if (workingName.textContent !== modelLabel(displayedModel)) workingName.textContent = modelLabel(displayedModel);
     workingModelNode.title = displayedModel ?? '';
     const jobStatus = get('project-job-status');
     const status = delegation ? 'В работе' : owner?.job ? taskStatus(owner.job) : '';
@@ -339,7 +350,8 @@ export function createProjects({ onSelection = () => {} } = {}) {
     modelSelect.disabled = !online || !model;
     if (modelSelect.disabled) closeModelPopover();
     thinking.update(online && run && !composer.hidden ? model : undefined, run);
-    sendButton.disabled = !online || saving || !model || !prompt.value.trim() || composer.hidden || Boolean(active);
+    const providerOffline = model?.includes('::') && !installedModels.includes(model);
+    sendButton.disabled = !online || saving || !model || providerOffline || !prompt.value.trim() || composer.hidden || Boolean(active);
     sendButton.hidden = Boolean(active);
     const retryButton = get('retry-project-task');
     retryButton.hidden = !recoveryPaused || Boolean(delegation) || composer.hidden;
@@ -354,14 +366,16 @@ export function createProjects({ onSelection = () => {} } = {}) {
       ? installedModels[0] : dashboardModel;
     const models = [...new Set([defaultModel, ...installedModels].filter(Boolean))];
     const preferred = chatModels.get(chatId) ?? taskChat(selectedChat())?.job?.model;
-    const selected = models.includes(preferred) ? preferred : models[0];
+    const unavailable = preferred?.includes('::') && !models.includes(preferred);
+    const selected = models.includes(preferred) || unavailable ? preferred : models[0];
     if (chatId != null && selected) chatModels.set(chatId, selected);
-    const key = JSON.stringify([models, selected]);
+    const key = JSON.stringify([models.map(model => [model, modelLabel(model)]), selected, unavailable]);
     if (key !== modelOptionsKey) {
       modelOptionsKey = key;
-      get('project-chat-model-name').textContent = selected ?? 'Нет доступных моделей';
-      modelSelect.title = selected ?? 'Нет доступных моделей';
-      modelSelect.setAttribute('aria-label', selected ? `Модель: ${selected}` : 'Нет доступных моделей');
+      const label = selected ? modelLabel(selected) + (unavailable ? ' · недоступна' : '') : 'Нет доступных моделей';
+      get('project-chat-model-name').textContent = label;
+      modelSelect.title = label;
+      modelSelect.setAttribute('aria-label', selected ? `Модель: ${label}` : label);
       modelOptions.replaceChildren(...models.map(model => {
         const choice = element('button', '');
         choice.type = 'button';
@@ -369,7 +383,7 @@ export function createProjects({ onSelection = () => {} } = {}) {
         const check = element('span', '✓');
         check.className = 'terminal-check';
         check.setAttribute('aria-hidden', 'true');
-        choice.append(element('span', model), check);
+        choice.append(element('span', modelLabel(model)), check);
         choice.onclick = () => {
           if (modelSelect.disabled || composer.hidden) return;
           chatModels.set(chatId, model);
@@ -973,7 +987,7 @@ export function createProjects({ onSelection = () => {} } = {}) {
         : `message:${message.role}:${message.timestamp ?? 'unknown'}:${index}`;
       item.dataset.historyContent = JSON.stringify(message);
       appendMessageTime(item, message);
-      const label = message.role === 'assistant' ? (message.model || 'Lyra')
+      const label = message.role === 'assistant' ? (modelLabel(message.model) || 'Lyra')
         : { orchestrator: 'Оркестратор', lyra: 'Lyra · Следующий шаг' }[message.origin] ?? '';
       if (label) item.append(element('strong', label));
       if (message.thinking) {
@@ -1236,7 +1250,7 @@ export function createProjects({ onSelection = () => {} } = {}) {
     taskForm.reset();
     get('project-task-target').textContent = [project.name, group?.name].filter(Boolean).join(' / ');
     const preferred = project.id === projectId ? chatModels.get(chatId) ?? taskChat(selectedChat())?.job?.model : undefined;
-    setOptions(taskModel, models.map(model => [model, model]), models.includes(preferred) ? preferred : models[0]);
+    setOptions(taskModel, models.map(model => [model, modelLabel(model)]), models.includes(preferred) ? preferred : models[0]);
     taskDialog.showModal();
     report();
     updateControls();
@@ -1445,11 +1459,12 @@ export function createProjects({ onSelection = () => {} } = {}) {
       await select(preferred);
       return projectId === preferred.project && chatId === preferred.chat;
     },
-    update(connected, state, models) {
+    update(connected, state, models, labels) {
       const previous = chatRun(chatId);
       online = connected;
       run = state;
       installedModels = models ?? [];
+      modelLabels = labels;
       updateControls();
       const current = chatRun(chatId);
       if (Boolean(previous) !== Boolean(current) || (current && current[0] !== previous?.[0])) {

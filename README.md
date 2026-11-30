@@ -1,10 +1,20 @@
 # Lyra
 
-Lyra is a local Ollama/Pi worker runtime and dashboard. Codex owns planning and final acceptance; by default it submits the full settled dependency graph once, and Lyra autonomously runs queued local tasks, dependencies, guarded file changes, independent review, fixes and repeat review through MCP. Manual checkpoints are for unresolved consequential decisions or actionable blockers, not routine handoffs.
+Lyra is a local Pi worker runtime and dashboard for Ollama and RustingStrata. Codex owns planning and final acceptance; by default it submits the full settled dependency graph once, and Lyra autonomously runs queued local tasks, dependencies, guarded file changes, independent review, fixes and repeat review through MCP. Manual checkpoints are for unresolved consequential decisions or actionable blockers, not routine handoffs.
 
 ## Connect Codex
 
 Start Lyra (on Windows, the repository includes `Start-Lyra.cmd` / `Start-Lyra.ps1`). The default dashboard and MCP server listen on local port 8787. Use the address of your actual Lyra instance if you changed the port.
+
+Ollama can be started from **Модели → Ollama** or through **Start Ollama** in the Windows tray menu. Both start the same local `ollama serve` on `127.0.0.1:11434`. Lyra discovers an already-running Ollama server and only shuts down its own process.
+
+In the local dashboard, select **RustingStrata** in **Модели**. **Запустить** starts its GPU server on an available local port and shows a link to its chat page. Lyra looks for the binary in PATH and Downloads, or you can set its full path. In **Настройки RustingStrata**, choose the model folder while the server is stopped. The setting also controls where the dashboard reads GGUFs and creates links. Existing files stay in their current folders.
+
+Lyra reads `OLLAMA_MODELS` (default `~/.ollama/models`) even when Ollama is offline. **Подключить из Ollama** creates a symbolic link in the selected folder, and **Отключить** removes that link. On Windows, creating symbolic links may require Developer Mode. RustingStrata determines which linked GGUFs it can run.
+
+Once RustingStrata is running, choose one of its models in a Lyra chat or when creating a queued task. MCP `inspect` reports callable IDs such as `rustingstrata::qwen3.5-4b`. Legacy unqualified IDs still select Ollama. Queued tasks retain their original ID and wait when their engine is offline. RustingStrata runs with an 8192-token server context and one Lyra run at a time. Ollama continues to support its own VRAM-aware Auto, load/pin controls and benchmarks.
+
+**Быстрый бенчмарк** runs the Ollama context profile and Pi check for the selected models. In **Модели → RustingStrata → Бенчмарки RustingStrata**, it records prompt and generation speed at the server's configured context and checks Pi. The full RustingStrata benchmark also runs the Code Mode comparison, review and long-context retrieval once the Pi check passes. These samples may use a resident model or cached input. A quick run leaves earlier extended results available. Ollama results use `model-benchmarks.json`, and RustingStrata results use `model-benchmarks-rustingstrata.json`. A custom `--benchmark-file` puts the RustingStrata file beside it with `-rustingstrata.json` appended to the original stem.
 
 Open the existing Codex configuration, `~/.codex/config.toml` (on Windows, `%USERPROFILE%\.codex\config.toml`, unless `CODEX_HOME` is configured). Add or update the existing Lyra entry, without duplicating its table:
 

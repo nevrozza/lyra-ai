@@ -5,19 +5,13 @@ import * as path from "node:path";
 // This extension is used ONLY for synthetic benchmarks. No shell or user data.
 export default function (pi) {
     const mode=process.env.LYRA_PI_BENCHMARK;
-    const effort=process.env.LYRA_THINKING_EFFORT;
     if (process.env.LYRA_PI_CODE_MODE === "1") registerCodeModeGuidance(pi);
     const root=fs.realpathSync(process.cwd());
     const allowed=new Set(fs.readdirSync(root).filter(name=>/^(part-[1-4]\.txt|contract\.txt|input\.txt|review\.js|solution\.js)$/.test(name)));
     const writable=mode==="code"?"solution.js":mode==="check"?"result.txt":null;
     const versions=new Map();
     const isMcp=name=>process.env.LYRA_PI_MCP==="1"&&(name.startsWith("mcp__")||["list_mcp_resources","list_mcp_resource_templates","read_mcp_resource"].includes(name));
-    pi.on("before_provider_request",({payload})=>{
-        const request={...payload,max_tokens:-1};
-        delete request.max_completion_tokens;
-        if(effort){request.reasoning_effort=effort;if(request.reasoning)request.reasoning={...request.reasoning,effort};}
-        return request;
-    });
+    pi.on("before_provider_request", ({ payload }) => prepareProviderRequest(payload));
     function locate(input,write=false){
         const name=path.basename(input),target=path.join(root,name);
         if((input!==name&&path.resolve(input)!==target)||(write?name!==writable:!allowed.has(name)&&name!==writable))throw new Error("Path outside fixture scope");

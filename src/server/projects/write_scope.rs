@@ -256,7 +256,7 @@ fn target_path(roots: &[PathBuf], root: &Path, path: &Path, directory: bool) -> 
 }
 
 #[cfg(test)]
-fn mutate(
+pub(super) fn mutate(
     root: &Path,
     roots: &[PathBuf],
     versions: &mut FileVersions,

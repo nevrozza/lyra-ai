@@ -24,6 +24,7 @@ use super::{
     models::{execute_model_action, model_settings, save_description},
     pi,
     projects::{self, ChatMode},
+    providers::{self, ModelRef, Provider},
     sessions::{Call, Kind},
 };
 
@@ -143,7 +144,7 @@ async fn handle(
             };
             let model = args["model"]
                 .as_str()
-                .filter(|model| model.len() <= 120 && model_name(model).is_ok());
+                .filter(|model| ModelRef::parse(model).is_ok());
             let mut detail = model.unwrap_or_default().to_owned();
             if name == "manage_model"
                 && let Some(action @ ("load" | "unload" | "pin" | "unpin")) =
@@ -514,7 +515,7 @@ fn tools() -> Value {
         }),
         json!({
             "name": "run_pi",
-            "description": "Run an installed Ollama model in an existing saved project chat (Chat or Work mode). Both project_id and project_session_id are required. Create a project/chat first if necessary; queued tasks create their chats automatically.",
+            "description": "Run an available model in an existing saved project chat (Chat or Work mode). Use the model ID from inspect, including its provider prefix when present. Both project_id and project_session_id are required. Create a project/chat first if necessary; queued tasks create their chats automatically.",
             "inputSchema": {"type": "object", "properties": {
                 "model": {"type": "string"},
                 "workspace": {"type": "string", "description": "Optional registered project folder. Omit for the default project workspace, including the internal workspace of a folderless project. Queued steps retain their reserved execution root."},
@@ -524,7 +525,7 @@ fn tools() -> Value {
                 "prompt": {"type": "string", "minLength": 1, "description": "Task prompt."},
                 "allow_commands": {"type": "boolean", "deprecated": true, "description": "Accepted for older clients. Lyra's global command mode controls approval."},
                 "skills": {"type": "array", "items": {"type": "string"}, "description": "Limit this run to enabled Lyra skill names. Omit for enabled non-role skills, or pass [] to run without optional skills. Disabled or removed names are rejected."},
-                "context_tokens": {"type": "integer", "minimum": 1, "maximum": u32::MAX, "description": "Optional manual context window for this run. Omit for the saved setting or VRAM-aware Auto. Uses a separate model profile without changing the saved default."},
+                "context_tokens": {"type": "integer", "minimum": 1, "maximum": u32::MAX, "description": "Optional context window for this run. Omit for the model or provider default."},
                 "role": worker_role
             }, "required": ["model", "prompt", "project_id", "project_session_id"], "additionalProperties": false},
             "annotations": {"destructiveHint": false}
@@ -859,13 +860,14 @@ fn arguments<T: serde::de::DeserializeOwned>(args: Value) -> Result<T, String> {
 }
 
 pub(super) fn resolve_model(installed: &[String], name: &str) -> Result<String, String> {
+    let requested = ModelRef::parse(name)?;
     installed
         .iter()
         .find(|model| model.as_str() == name)
         .or_else(|| {
             installed
                 .iter()
-                .find(|model| ollama::same_model(model, name))
+                .find(|model| requested.provider == Provider::Ollama && !model.contains("::") && ollama::same_model(model, name))
         })
         .cloned()
         .ok_or_else(|| format!("Model is not installed: {name}"))
@@ -955,7 +957,13 @@ async fn run_pi(
         ));
     }
     let mode = saved_mode.or(request.mode).unwrap_or_default();
-    let model = installed_model(&request.model).await?;
+    let store = app.clone();
+    let requested = request.model;
+    let (model, engine, provider) = tokio::task::spawn_blocking(move || {
+        let engine = ModelRef::parse(&requested)?.provider;
+        let model = resolve_model(&engine.catalog(&store)?, &requested)?;
+        Ok::<_, String>((model, engine, engine.pi(Some(&store))?))
+    }).await.map_err(|error| error.to_string())??;
     let dashboard = matches!(origin, projects::MessageOrigin::Dashboard);
     let store = app.clone();
     let source = model.clone();
@@ -964,7 +972,10 @@ async fn run_pi(
         return Err("role requires Work mode".into());
     }
     let requested_context = request.context_tokens.map(NonZeroU32::get);
-    let (mut tokens, think, code_mode) = tokio::task::spawn_blocking(move || {
+    let managed_context = engine.managed_context(requested_context)?;
+    let (mut tokens, think, code_mode) = if managed_context.is_some() {
+        (managed_context, None, false)
+    } else { tokio::task::spawn_blocking(move || {
         let estimate = context::estimate(&source);
         if text_only && estimate.as_ref().and_then(|info| info.capabilities.as_ref())
             .is_some_and(|capabilities| !capabilities.iter().any(|item| item == "completion"))
@@ -995,12 +1006,14 @@ async fn run_pi(
         Ok((tokens, record.think, record.code_mode))
     })
     .await
-    .map_err(|error| error.to_string())??;
+    .map_err(|error| error.to_string())?? };
     let scope = DelegationScope::Project {
         session_id,
         work: !text_only,
     };
-    let mut selection = request.context_selection.unwrap_or_else(|| AutoChoice::manual(tokens));
+    let mut selection = request.context_selection.unwrap_or_else(|| {
+        managed_context.map_or_else(|| AutoChoice::manual(tokens), AutoChoice::provider)
+    });
     let delegation = match reserved {
         Some(id) => {
             if tokens.is_none() {
@@ -1010,7 +1023,7 @@ async fn run_pi(
         }
         None => {
             let _admission = app.context_admission.lock().await;
-            if !app.task.borrow().can_begin_delegation(&model, scope) {
+            if !engine.permits(&app.task.borrow()) || !app.task.borrow().can_begin_delegation(&model, scope) {
                 return Err("Lyra is busy, stopped, or the project chat is already active".into());
             }
             if tokens.is_none() {
@@ -1021,7 +1034,7 @@ async fn run_pi(
                 if tokens.is_none() {
                     return Err(format!("Auto context unavailable: {}. Run full benchmark or set context_tokens explicitly.", selected.reason));
                 }
-            } else if app.task.borrow().active_delegation_count() == 0 {
+            } else if engine == Provider::Ollama && app.task.borrow().active_delegation_count() == 0 {
                 release_idle_profiles(&model, tokens, false).await?;
             }
             let id = begin_delegation(&app, &model, scope)?;
@@ -1070,6 +1083,7 @@ async fn run_pi(
             origin,
             text_only,
             model: &model,
+            provider: &provider,
             delegation,
             context_window: Some(context_window),
             context_description: &context_description,
@@ -1375,12 +1389,32 @@ async fn inspect(app: Arc<App>, request: Inspect) -> Result<String, String> {
     if request.context_tokens.is_some() && request.model.is_none() {
         return Err("context_tokens requires model".into());
     }
+    if let Some(requested) = request.model.as_ref()
+        && let model = ModelRef::parse(requested)?
+        && model.provider != Provider::Ollama
+    {
+        let engine = model.provider;
+        let model = requested.clone();
+        let store = app.clone();
+        let (model, benchmark) = tokio::task::spawn_blocking(move || {
+            let model = resolve_model(&engine.catalog(&store)?, &model)?;
+            let benchmark = store.strata_benchmarks.get(&model).map_err(|error| error.to_string())?;
+            Ok::<_, String>((model, benchmark))
+        }).await.map_err(|error| error.to_string())??;
+        let context_window = engine.managed_context(request.context_tokens.map(NonZeroU32::get))?;
+        return Ok(json!({ "model": model, "context_tokens": context_window, "context_source": "provider",
+            "benchmark_and_settings": benchmark, "busy": app.task.borrow().busy() }).to_string());
+    }
     let metrics = app.metrics.lock().await.sample().await;
     let mut output = format!("busy={}", app.task.borrow().busy());
     if let Some(batch) = app.task.borrow().benchmark_batch() {
         write!(output, "\nbenchmark_batch={}", json!(batch)).expect("writing to String");
     }
     if request.model.is_none() {
+        let store = app.clone();
+        let mut inference_models = metrics.installed_models().unwrap_or_default().to_vec();
+        inference_models.extend(tokio::task::spawn_blocking(move || providers::additional_models(&store)).await.unwrap_or_default());
+        write!(output, "\ninference_models={}", json!(inference_models)).expect("writing to String");
         let store = app.clone();
         let skills = tokio::task::spawn_blocking(move || store.skills.list()).await
             .map_err(|_| "Could not read skills")?
@@ -1614,6 +1648,9 @@ pub(super) struct AutoChoice {
 }
 
 impl AutoChoice {
+    fn provider(tokens: u32) -> Self {
+        Self::chosen(tokens, "provider", "provider context window")
+    }
     pub(super) fn manual(tokens: Option<u32>) -> Self {
         Self { tokens, source: "manual", reason: "explicit or saved context setting" }
     }
@@ -1821,6 +1858,9 @@ pub(super) async fn plan_auto_context(
 pub(super) async fn plan_queued_context(
     app: &App, model: &str, requested: Option<u32>, slots: usize, models: usize,
 ) -> Result<Option<AutoChoice>, String> {
+    if let Some(tokens) = ModelRef::parse(model)?.provider.managed_context(requested)? {
+        return Ok(Some(AutoChoice::provider(tokens)));
+    }
     let manual = match requested {
         Some(_) => requested,
         None => model_settings(app, model)?.context_tokens,

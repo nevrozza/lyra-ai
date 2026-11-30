@@ -14,7 +14,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use crate::{ram, run, telemetry};
 
-use super::{App, assets};
+use super::{App, assets, providers};
 
 pub(super) fn routes() -> Router<Arc<App>> {
     Router::new()
@@ -27,6 +27,8 @@ pub(super) fn routes() -> Router<Arc<App>> {
 
 async fn notify_shutdown(State(app): State<Arc<App>>) -> StatusCode {
     app.task.send_modify(run::Snapshot::close);
+    app.strata_models.shutdown();
+    app.ollama_service.shutdown();
     StatusCode::NO_CONTENT
 }
 
@@ -61,12 +63,25 @@ async fn events(State(app): State<Arc<App>>) -> impl IntoResponse {
     Sse::new(snapshots).keep_alive(KeepAlive::default())
 }
 
-async fn metrics(State(app): State<Arc<App>>) -> Json<telemetry::Metrics> {
+#[derive(serde::Serialize)]
+struct DashboardMetrics {
+    #[serde(flatten)]
+    telemetry: telemetry::Metrics,
+    inference_models: Vec<String>,
+    inference_model_labels: std::collections::BTreeMap<String, String>,
+}
+
+async fn metrics(State(app): State<Arc<App>>) -> Json<DashboardMetrics> {
     let metrics = app.metrics.lock().await.sample().await;
-    if let Some(names) = metrics.installed_models() {
-        register_benchmarks(app.clone(), names.to_vec()).await;
+    let mut inference_models = metrics.installed_models().unwrap_or_default().to_vec();
+    if !inference_models.is_empty() {
+        register_benchmarks(app.clone(), inference_models.clone()).await;
     }
-    Json(metrics)
+    let (additional, inference_model_labels) = tokio::task::spawn_blocking(move || {
+        (providers::additional_models(&app), app.strata_models.imported_model_labels().unwrap_or_default())
+    }).await.unwrap_or_default();
+    inference_models.extend(additional);
+    Json(DashboardMetrics { telemetry: metrics, inference_models, inference_model_labels })
 }
 
 pub(super) async fn register_benchmarks(app: Arc<App>, names: Vec<String>) {

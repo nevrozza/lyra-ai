@@ -1,4 +1,4 @@
-use std::io;
+use std::{io, process::ExitStatus};
 use tokio::process::{Child, Command};
 
 #[cfg(unix)]
@@ -120,5 +120,27 @@ mod platform {
     }
 }
 
-pub(super) use platform::{SHELL, shell, start};
 pub(in crate::server) use platform::Tree;
+pub(super) use platform::{SHELL, shell, start};
+
+pub(in crate::server) struct ManagedChild {
+    child: Child,
+    _tree: Tree,
+}
+
+impl ManagedChild {
+    pub(in crate::server) fn spawn(command: &mut Command) -> io::Result<Self> {
+        command.kill_on_drop(true);
+        #[cfg(windows)]
+        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+        #[cfg(unix)]
+        command.process_group(0);
+        let child = command.spawn()?;
+        let tree = Tree::attach(&child)?;
+        Ok(Self { child, _tree: tree })
+    }
+
+    pub(in crate::server) fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        self.child.try_wait()
+    }
+}

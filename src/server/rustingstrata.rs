@@ -1,0 +1,601 @@
+mod engine;
+mod benchmarks;
+
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{self, Read},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+
+use axum::{
+    Json, Router,
+    extract::State,
+    http::{HeaderMap, StatusCode, header},
+    routing::{get, post},
+};
+use serde::{Deserialize, Serialize};
+
+use super::App;
+
+const LINK_PREFIX: &str = "lyra-ollama--";
+const WEIGHTS_LAYER: &str = "application/vnd.ollama.image.model";
+pub(super) const CONTEXT_TOKENS: u32 = 8192;
+type HttpError = (StatusCode, String);
+
+pub(super) struct Models {
+    data: PathBuf,
+    state: Mutex<engine::State>,
+}
+
+impl Models {
+    pub(super) fn new(data: PathBuf) -> Self {
+        Self {
+            data,
+            state: Mutex::default(),
+        }
+    }
+
+    pub(super) fn shutdown(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.stop();
+        }
+    }
+
+    pub(super) fn endpoint(&self) -> Option<String> {
+        self.state.lock().ok()?.endpoint()
+    }
+
+    pub(super) fn imported_model_labels(&self) -> io::Result<BTreeMap<String, String>> {
+        let _access = self.state.lock().map_err(|error| io::Error::other(error.to_string()))?;
+        let files = ModelFiles {
+            directory: engine::Settings::load(&self.data)?.models_directory(),
+            sources: BTreeMap::new(),
+        };
+        let mut models = Vec::new();
+        files.read_models(&files.directory, 0, &mut models)?;
+        Ok(models.into_iter().filter_map(|model| {
+            Some((format!("rustingstrata::{}", model.name), model.ollama_model?))
+        }).collect())
+    }
+}
+
+pub(super) fn routes() -> Router<Arc<App>> {
+    Router::new()
+        .route("/model/rustingstrata", get(list))
+        .route("/model/rustingstrata/connect", post(connect))
+        .route("/model/rustingstrata/disconnect", post(disconnect))
+        .merge(engine::routes())
+        .merge(benchmarks::routes())
+}
+
+async fn list(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<Catalog>, HttpError> {
+    local_dashboard(&app, &headers)?;
+    catalog_task(app, |_| Ok(())).await
+}
+
+#[derive(Deserialize)]
+struct Selection {
+    model: String,
+}
+
+async fn connect(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(selection): Json<Selection>,
+) -> Result<Json<Catalog>, HttpError> {
+    local_dashboard(&app, &headers)?;
+    catalog_task(app, move |catalog| catalog.connect(&selection.model)).await
+}
+
+async fn disconnect(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(selection): Json<Selection>,
+) -> Result<Json<Catalog>, HttpError> {
+    local_dashboard(&app, &headers)?;
+    catalog_task(app, move |catalog| catalog.disconnect(&selection.model)).await
+}
+
+fn local_dashboard(app: &App, headers: &HeaderMap) -> Result<(), HttpError> {
+    if headers
+        .get(header::HOST)
+        .is_some_and(|host| host == app.host.as_str())
+    {
+        return Ok(());
+    }
+    Err((
+        StatusCode::FORBIDDEN,
+        "Управление файлами моделей доступно в локальной панели Lyra.".into(),
+    ))
+}
+
+async fn catalog_task(
+    app: Arc<App>,
+    action: impl FnOnce(&ModelFiles) -> Result<(), HttpError> + Send + 'static,
+) -> Result<Json<Catalog>, HttpError> {
+    tokio::task::spawn_blocking(move || {
+        let models = &app.strata_models;
+        let _access = models.state.lock().map_err(storage_error)?;
+        let settings = engine::Settings::load(&models.data).map_err(storage_error)?;
+        let files = ModelFiles::discover(settings.models_directory()).map_err(storage_error)?;
+        action(&files)?;
+        files.catalog().map(Json).map_err(storage_error)
+    })
+    .await
+    .map_err(storage_error)?
+}
+
+fn storage_error(error: impl std::fmt::Display) -> HttpError {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        format!("Ошибка каталога моделей: {error}"),
+    )
+}
+
+#[derive(Serialize)]
+struct Catalog {
+    directory: PathBuf,
+    models: Vec<Model>,
+    available: Vec<Source>,
+}
+
+#[derive(Serialize)]
+struct Model {
+    name: String,
+    file: PathBuf,
+    ollama_model: Option<String>,
+    size_bytes: Option<u64>,
+    status: LinkStatus,
+    can_reconnect: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum LinkStatus {
+    Ready,
+    Missing,
+    Changed,
+    SourceMissing,
+}
+
+#[derive(Serialize)]
+struct Source {
+    name: String,
+    size_bytes: u64,
+}
+
+struct ModelFiles {
+    directory: PathBuf,
+    sources: BTreeMap<String, Weights>,
+}
+
+impl ModelFiles {
+    fn discover(directory: PathBuf) -> io::Result<Self> {
+        let home = std::env::home_dir().unwrap_or_else(std::env::temp_dir);
+        let ollama = std::env::var_os("OLLAMA_MODELS")
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".ollama/models"));
+        Ok(Self {
+            directory,
+            sources: ollama_sources(&std::path::absolute(ollama)?)?,
+        })
+    }
+
+    fn catalog(&self) -> io::Result<Catalog> {
+        let mut models = Vec::new();
+        self.read_models(&self.directory, 0, &mut models)?;
+        models.sort_by_cached_key(|model| (model.name.to_lowercase(), model.file.clone()));
+        let available = self
+            .sources
+            .iter()
+            .filter(|(name, _)| {
+                !models
+                    .iter()
+                    .any(|model| model.ollama_model.as_ref() == Some(name))
+            })
+            .map(|(name, weights)| Source {
+                name: name.clone(),
+                size_bytes: weights.size,
+            })
+            .collect();
+        Ok(Catalog {
+            directory: self.directory.clone(),
+            models,
+            available,
+        })
+    }
+
+    fn read_models(
+        &self,
+        directory: &Path,
+        depth: usize,
+        models: &mut Vec<Model>,
+    ) -> io::Result<()> {
+        for entry in entries(directory)? {
+            let path = entry.path();
+            let kind = entry.file_type()?;
+            if kind.is_dir() && !kind.is_symlink() && depth < 8 {
+                self.read_models(&path, depth + 1, models)?;
+            }
+            let Some(filename) = entry.file_name().into_string().ok() else {
+                continue;
+            };
+            let Some((name, extension)) = filename.rsplit_once('.') else {
+                continue;
+            };
+            if !extension.eq_ignore_ascii_case("gguf") {
+                continue;
+            }
+            let size_bytes = path
+                .metadata()
+                .ok()
+                .filter(|meta| meta.is_file())
+                .map(|meta| meta.len());
+            let file = path
+                .strip_prefix(&self.directory)
+                .unwrap_or(&path)
+                .to_owned();
+            let source = match depth {
+                0 => source_name(&filename),
+                1 => directory.file_name().and_then(|part| part.to_str())
+                    .and_then(|folder| source_name(&format!("{folder}.gguf")))
+                    .filter(|model| friendly_filename(model) == filename),
+                _ => None,
+            };
+            if let Some(source) = source
+                && let Some(target) = managed_target(&path)
+            {
+                let current = self.sources.get(&source);
+                let status = match current {
+                    Some(weights) if target != weights.path => LinkStatus::Changed,
+                    _ if size_bytes.is_none() => LinkStatus::Missing,
+                    None => LinkStatus::SourceMissing,
+                    _ => LinkStatus::Ready,
+                };
+                models.push(Model {
+                    name: name.into(),
+                    file,
+                    ollama_model: Some(source),
+                    size_bytes,
+                    can_reconnect: current.is_some() && !matches!(status, LinkStatus::Ready),
+                    status,
+                });
+            } else if size_bytes.is_some() {
+                models.push(Model {
+                    name: name.into(),
+                    file,
+                    ollama_model: None,
+                    size_bytes,
+                    status: LinkStatus::Ready,
+                    can_reconnect: false,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn connect(&self, model: &str) -> Result<(), HttpError> {
+        let weights = self.sources.get(model).ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                "В хранилище Ollama нет доступного GGUF для этой модели.".into(),
+            )
+        })?;
+        let link = self.link_path(model)?;
+        let parent = link.parent().expect("model link parent");
+        fs::create_dir_all(parent).map_err(storage_error)?;
+        match fs::symlink_metadata(&link) {
+            Ok(_) => {
+                let old_target = managed_target(&link).ok_or_else(|| {
+                    (
+                        StatusCode::CONFLICT,
+                        "Это имя уже занято файлом в RustingStrata.".into(),
+                    )
+                })?;
+                if old_target == weights.path {
+                    return Ok(());
+                }
+                let staging = tempfile::tempdir_in(&self.directory).map_err(storage_error)?;
+                let replacement = staging.path().join("link");
+                create_file_link(&weights.path, &replacement).map_err(link_error)?;
+                fs::rename(replacement, link).map_err(storage_error)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let mut models = Vec::new();
+                self.read_models(&self.directory, 0, &mut models).map_err(storage_error)?;
+                if models.iter().any(|model| link.file_stem().and_then(|part| part.to_str())
+                    .is_some_and(|name| name.eq_ignore_ascii_case(&model.name)))
+                {
+                    return Err((StatusCode::CONFLICT, "В RustingStrata уже есть модель с таким именем.".into()));
+                }
+                create_file_link(&weights.path, &link).map_err(link_error)
+            }
+            Err(error) => Err(storage_error(error)),
+        }
+    }
+
+    fn disconnect(&self, model: &str) -> Result<(), HttpError> {
+        let link = self.link_path(model)?;
+        match fs::symlink_metadata(&link) {
+            Ok(_) if managed_target(&link).is_some() => {
+                fs::remove_file(link).map_err(storage_error)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Ok(_) => Err((
+                StatusCode::CONFLICT,
+                "Lyra может удалить только созданную ею ссылку.".into(),
+            )),
+            Err(error) => Err(storage_error(error)),
+        }
+    }
+
+    fn link_path(&self, model: &str) -> Result<PathBuf, HttpError> {
+        if model.len() > 225 || crate::model_name(model).is_err() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "Недопустимое имя модели Ollama.".into(),
+            ));
+        }
+        let legacy = self.directory.join(link_name(model));
+        match fs::symlink_metadata(&legacy) {
+            Ok(_) => return Ok(legacy),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(storage_error(error)),
+        }
+        let folder = legacy.with_extension("");
+        match fs::symlink_metadata(&folder) {
+            Ok(meta) if !meta.is_dir() || meta.file_type().is_symlink() => {
+                return Err((StatusCode::CONFLICT, "Имя папки импорта уже занято.".into()));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(storage_error(error)),
+        }
+        Ok(folder.join(friendly_filename(model)))
+    }
+}
+
+fn friendly_filename(model: &str) -> String {
+    format!("{}.gguf", model.replace(['/', ':'], "-"))
+}
+
+fn link_name(model: &str) -> String {
+    format!(
+        "{LINK_PREFIX}{}.gguf",
+        model.replace('/', "+").replace(':', "~")
+    )
+}
+
+fn source_name(filename: &str) -> Option<String> {
+    let name = filename
+        .strip_prefix(LINK_PREFIX)?
+        .strip_suffix(".gguf")?
+        .replace('+', "/")
+        .replace('~', ":");
+    crate::model_name(&name).ok()?;
+    (link_name(&name) == filename).then_some(name)
+}
+
+fn managed_target(link: &Path) -> Option<PathBuf> {
+    let target = fs::read_link(link).ok()?;
+    let digest = target.file_name()?.to_str()?.strip_prefix("sha256-")?;
+    (target.is_absolute() && is_digest(digest) && target.parent()?.file_name()? == "blobs")
+        .then_some(target)
+}
+
+#[cfg(windows)]
+fn create_file_link(target: &Path, link: &Path) -> io::Result<()> {
+    std::os::windows::fs::symlink_file(target, link)
+}
+
+#[cfg(unix)]
+fn create_file_link(target: &Path, link: &Path) -> io::Result<()> {
+    std::os::unix::fs::symlink(target, link)
+}
+
+fn link_error(error: io::Error) -> HttpError {
+    if cfg!(windows)
+        && (error.raw_os_error() == Some(1314) || error.kind() == io::ErrorKind::PermissionDenied)
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            format!(
+                "Windows не разрешила создать символическую ссылку. Проверь режим разработчика Windows и права на папку моделей. ({error})"
+            ),
+        );
+    }
+    storage_error(error)
+}
+
+struct Weights {
+    path: PathBuf,
+    size: u64,
+}
+
+#[derive(Deserialize)]
+struct Manifest {
+    layers: Vec<Layer>,
+}
+
+#[derive(Deserialize)]
+struct Layer {
+    #[serde(rename = "mediaType")]
+    media_type: String,
+    digest: String,
+}
+
+fn ollama_sources(root: &Path) -> io::Result<BTreeMap<String, Weights>> {
+    let mut sources = BTreeMap::new();
+    let manifests = root.join("manifests");
+    collect_sources(root, &manifests, &manifests, 0, &mut sources)?;
+    Ok(sources)
+}
+
+fn collect_sources(
+    root: &Path,
+    manifests: &Path,
+    directory: &Path,
+    depth: usize,
+    sources: &mut BTreeMap<String, Weights>,
+) -> io::Result<()> {
+    for entry in entries(directory)? {
+        let path = entry.path();
+        let kind = entry.file_type()?;
+        if depth < 3 && kind.is_dir() && !kind.is_symlink() {
+            collect_sources(root, manifests, &path, depth + 1, sources)?;
+        } else if depth == 3
+            && kind.is_file()
+            && let Some(name) = ollama_name(&path, manifests)
+            && let Some(weights) = read_weights(root, &path)
+        {
+            sources.insert(name, weights);
+        }
+    }
+    Ok(())
+}
+
+fn ollama_name(path: &Path, manifests: &Path) -> Option<String> {
+    let relative = path.strip_prefix(manifests).ok()?;
+    let mut names = relative.iter().map(|part| part.to_str());
+    let (registry, namespace, model, tag) = (
+        names.next()??,
+        names.next()??,
+        names.next()??,
+        names.next()??,
+    );
+    let name = if registry == "registry.ollama.ai" && namespace == "library" {
+        format!("{model}:{tag}")
+    } else if registry == "registry.ollama.ai" {
+        format!("{namespace}/{model}:{tag}")
+    } else {
+        format!("{registry}/{namespace}/{model}:{tag}")
+    };
+    (name.len() <= 225 && !crate::context::is_alias(&name)).then_some(())?;
+    crate::model_name(&name).ok()
+}
+
+fn read_weights(root: &Path, path: &Path) -> Option<Weights> {
+    let file = fs::File::open(path).ok()?;
+    let manifest: Manifest = serde_json::from_reader(file.take(1024 * 1024)).ok()?;
+    let mut layers = manifest
+        .layers
+        .iter()
+        .filter(|layer| layer.media_type == WEIGHTS_LAYER);
+    let digest = layers.next()?.digest.strip_prefix("sha256:")?;
+    if layers.next().is_some() || !is_digest(digest) {
+        return None;
+    }
+    let path = root.join("blobs").join(format!("sha256-{digest}"));
+    let mut file = fs::File::open(&path).ok()?;
+    let mut magic = [0; 4];
+    file.read_exact(&mut magic).ok()?;
+    (magic == *b"GGUF").then_some(())?;
+    Some(Weights {
+        path,
+        size: file.metadata().ok()?.len(),
+    })
+}
+
+fn is_digest(digest: &str) -> bool {
+    digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn entries(directory: &Path) -> io::Result<Vec<fs::DirEntry>> {
+    match fs::read_dir(directory) {
+        Ok(entries) => entries.collect(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MODEL: &str = "qwen3.5:4b-q4_K_M";
+
+    fn fixture(root: &Path, hex: &str) -> PathBuf {
+        let tag = root.join("manifests/registry.ollama.ai/library/qwen3.5/4b-q4_K_M");
+        fs::create_dir_all(tag.parent().unwrap()).unwrap();
+        let path = root.join("blobs").join(format!("sha256-{hex}"));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"GGUFfixture").unwrap();
+        fs::write(
+            tag,
+            serde_json::json!({ "layers": [
+            {"mediaType": "application/vnd.ollama.image.projector", "digest": "sha256:unused"},
+            {"mediaType": WEIGHTS_LAYER, "digest": format!("sha256:{hex}")}
+        ] })
+            .to_string(),
+        )
+        .unwrap();
+        path
+    }
+
+    #[test]
+    fn finds_ollama_weights_offline_and_preserves_native_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let ollama = temp.path().join("ollama");
+        let blob = fixture(&ollama, &"a".repeat(64));
+        let directory = temp.path().join("models");
+        fs::create_dir(&directory).unwrap();
+        let native = directory.join(link_name(MODEL));
+        fs::write(&native, b"GGUFnative").unwrap();
+        let files = ModelFiles {
+            directory,
+            sources: ollama_sources(&ollama).unwrap(),
+        };
+        let catalog = files.catalog().unwrap();
+        assert_eq!(catalog.available[0].name, MODEL);
+        assert!(catalog.models[0].ollama_model.is_none());
+        assert_eq!(files.connect(MODEL).unwrap_err().0, StatusCode::CONFLICT);
+        assert_eq!(files.disconnect(MODEL).unwrap_err().0, StatusCode::CONFLICT);
+        assert_eq!(fs::read(native).unwrap(), b"GGUFnative");
+        assert_eq!(fs::read(blob).unwrap(), b"GGUFfixture");
+    }
+
+    #[test]
+    fn reconnects_to_new_weights_and_disconnects_only_the_link() {
+        let temp = tempfile::tempdir().unwrap();
+        let ollama = temp.path().join("ollama");
+        let original = fixture(&ollama, &"a".repeat(64));
+        let mut files = ModelFiles {
+            directory: temp.path().join("models"),
+            sources: ollama_sources(&ollama).unwrap(),
+        };
+        match files.connect(MODEL) {
+            #[cfg(windows)]
+            Err((StatusCode::FORBIDDEN, reason)) => {
+                eprintln!("Skipping symlink lifecycle: {reason}");
+                return;
+            }
+            result => result.unwrap(),
+        }
+        let link = files.link_path(MODEL).unwrap();
+        assert_eq!(fs::read_link(&link).unwrap(), original);
+        assert!(matches!(
+            files.catalog().unwrap().models[0].status,
+            LinkStatus::Ready
+        ));
+        assert!(files.catalog().unwrap().available.is_empty());
+        files.connect(MODEL).unwrap();
+
+        let updated = fixture(&ollama, &"b".repeat(64));
+        files.sources = ollama_sources(&ollama).unwrap();
+        assert!(matches!(
+            files.catalog().unwrap().models[0].status,
+            LinkStatus::Changed
+        ));
+        files.connect(MODEL).unwrap();
+        assert_eq!(fs::read_link(&link).unwrap(), updated);
+        assert!(original.is_file());
+
+        files.disconnect(MODEL).unwrap();
+        files.disconnect(MODEL).unwrap();
+        assert!(fs::symlink_metadata(link).is_err());
+        assert!(updated.is_file());
+    }
+}

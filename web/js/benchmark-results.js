@@ -73,7 +73,7 @@ export function renderBenchmark(record, message) {
     return row;
   }));
   markBenchmarkSelection();
-  renderCodeMode(record?.code_mode_benchmark);
+  if (get('model-catalog').value === 'ollama') renderCodeMode(record?.code_mode_benchmark);
 }
 
 const totalTokens = sample => {
@@ -95,7 +95,7 @@ export function relativeChange(off, on) {
   return (on - off) / off * 100;
 }
 
-function renderCodeMode(report) {
+export function renderCodeMode(report, provider = 'Ollama') {
   const data = get('benchmark-code-mode-data');
   const body = get('benchmark-code-mode-results');
   get('benchmark-code-mode-empty').hidden = Boolean(report);
@@ -108,7 +108,7 @@ function renderCodeMode(report) {
   get('benchmark-code-mode-note').textContent = [
     (report.scenario === 'agent_suite_v4' ? 'V4 · рабочий контекст: ' : report.scenario === 'agent_suite_v3' ? 'V3 · старый набор: ' : 'Старый замер: ') + whole.format(report.context_tokens) + ' токенов',
     report.context_source === 'auto_solo' ? 'Auto Solo' : report.context_source === 'manual' ? 'Ручной' : '',
-    report.expected_pairs ? `${report.expected_pairs} задач на режим · холодные прогоны` : '4 файла · старый одиночный тест', measured,
+    report.expected_pairs ? `${report.expected_pairs} задач на режим · ${provider === 'Ollama' ? 'холодные прогоны' : 'прогоны с возможным кэшированием'}` : '4 файла · старый одиночный тест', measured,
   ].filter(Boolean).join(' · ');
   const review=get('benchmark-review');
   review.hidden=report.scenario!=='agent_suite_v4';
@@ -117,7 +117,7 @@ function renderCodeMode(report) {
   review.title=reviews.map(s=>s.failure_kind??"OK").join(" · ");
   const comparable = comparableCodeMode(report);
   renderTrials(report);
-  renderLongContext(report);
+  renderLongContext(report, provider);
   get('benchmark-code-mode-highlights').hidden = !comparable;
   for (const [id, off, on] of [
     ['token-delta', totalTokens(report.off), totalTokens(report.on)],
@@ -184,7 +184,7 @@ function renderCodeMode(report) {
 
 const scenarioTitles={file_filter:'Файлы',implement:'Реализация',bug_fix:'Исправление бага',refactor:'Рефакторинг',mcp_filter:'MCP'};
 const failureLabels={context_exhausted:'Исчерпан контекст',output_limit:'Лимит генерации',invalid_source:'Некорректный исходный код',review_findings:'Ошибки ревью',missing_confirmation:'Нет finish_task',invalid_json:'Формат JSON',answer_too_large:'Ответ слишком длинный',invalid_shape:'Структура ответа',invalid_expression:'Недопустимое выражение',refactor_constraint:'Ограничения рефакторинга',wrong_values:'Неверные значения',wrong_behavior:'Неверная логика',runtime_error:'Ошибка запуска',timeout:'Тайм-аут',incomplete:'Незавершённый ответ',context_mismatch:'Контекст не совпал',missing_tool_evidence:'Нет подтверждения вызова',unverified_long_input:'Длина входа не подтверждена',fill_mismatch:'Заполнение вне диапазона',isolation:'Изоляция не подтверждена',insufficient_headroom:'Нет места для ответа'};
-function renderLongContext(report) {
+function renderLongContext(report, provider) {
   const points=report.long_context_profile??[];
   const table=get('benchmark-long-context-table');
   const body=get('benchmark-long-context-results');
@@ -217,7 +217,7 @@ function renderLongContext(report) {
       return row;
     }));
     get('benchmark-long-context').hidden=false;
-    get('benchmark-long-context-note').textContent=['Окно '+whole.format(report.context_tokens)+' токенов · Ollama · '+points.length+'/4 уровней',report.long_context_skip_reason].filter(Boolean).join(' · ');
+    get('benchmark-long-context-note').textContent=['Окно '+whole.format(report.context_tokens)+' токенов · '+provider+' · '+points.length+'/4 уровней',report.long_context_skip_reason].filter(Boolean).join(' · ');
     const answer=get('benchmark-long-context-answer');answer.hidden=true;answer.textContent='';
     return;
   }

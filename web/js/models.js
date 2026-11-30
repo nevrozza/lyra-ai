@@ -7,11 +7,36 @@ import { duration, element, get, memoryAmount, whole } from './ui.js';
 const farFuture = 100 * 365 * 24 * 60 * 60 * 1000;
 
 export function createModels(session, { refreshControls, requestMetrics }) {
+  const catalogSelector = get('model-catalog');
+  const history = get('ollama-benchmark-model');
+  let savedModels;
+  const ollamaStart = get('ollama-start');
+  const ollamaStartControls = get('ollama-start-controls');
+  const ollamaStartError = get('ollama-start-error');
+  let startingOllama = false;
+  ollamaStart.addEventListener('click', async () => {
+    if (ollamaStart.disabled) return;
+    startingOllama = true;
+    ollamaStartError.hidden = true;
+    refreshControls();
+    try {
+      const response = await fetch('/model/ollama/start', { method: 'POST' });
+      if (!response.ok) throw new Error((await response.text()) || `Ошибка HTTP ${response.status}`);
+    } catch (failure) {
+      ollamaStartError.textContent = failure.message;
+      ollamaStartError.hidden = false;
+    } finally {
+      startingOllama = false;
+      requestMetrics();
+      refreshControls();
+    }
+  });
   const pinModel = get('pin-model');
   const piCheckStatus = get('pi-check-status');
   const unloadModel = get('unload-model');
   const benchmarkStop = get('benchmark-stop');
   const profileRun = get('benchmark-profile-run');
+  const quickRun = get('benchmark-quick-run');
   const codeModeComparison = get('benchmark-code-mode');
   const batchPicker = createBenchmarkPicker(session, () => displayedModel(), refreshControls);
   const description = get('model-description');
@@ -90,6 +115,11 @@ export function createModels(session, { refreshControls, requestMetrics }) {
   }
 
   function renderControls() {
+    const ollamaOnline = Array.isArray(session.metrics?.installed_models);
+    ollamaStartControls.hidden = window.location.hostname !== '127.0.0.1' || ollamaOnline || session.closed;
+    ollamaStart.disabled = startingOllama || !session.online;
+    ollamaStart.textContent = startingOllama ? 'Ollama запускается…' : 'Запустить Ollama';
+    if (ollamaOnline) ollamaStartError.hidden = true;
     const blocked = isBlocked();
     const installed = session.metrics?.installed_models?.includes(observedModel);
     pinModel.disabled = blocked || !installed || session.metrics?.models == null;
@@ -105,6 +135,7 @@ export function createModels(session, { refreshControls, requestMetrics }) {
     profileRun.disabled = benchmarkBlocked || !selected.length || Boolean(session.metrics?.models?.some(entry =>
       (!entry.context_profile && !selected.some(name => sameModelName(entry.name, name))) ||
       Date.parse(entry.expires_at) - Date.now() > farFuture));
+    quickRun.disabled = profileRun.disabled;
     const profiling = session.run?.benchmark_profile_running;
     benchmarkStop.hidden = !profiling;
     benchmarkStop.disabled = session.closed || !session.online || !profiling || stopSubmitting ||
@@ -143,6 +174,7 @@ export function createModels(session, { refreshControls, requestMetrics }) {
 
   function displayedModel() {
     const installed = session.metrics?.installed_models;
+    if (!installed?.length && history.value) return history.value;
     if (installed?.includes(inspectedModel)) return inspectedModel;
     return installed?.includes(session.run?.model) ? session.run.model : installed?.[0];
   }
@@ -153,10 +185,32 @@ export function createModels(session, { refreshControls, requestMetrics }) {
   });
 
   unloadModel.addEventListener('click', () => changeModel('unload', '/model/unload'));
+  catalogSelector.addEventListener('change', () => {
+    renderBenchmark(benchmarkRecord);
+    renderModel(session.metrics?.models);
+  });
+  history.addEventListener('change', () => renderModel(session.metrics?.models));
+
+  async function readSavedModels() {
+    savedModels = [];
+    try {
+      const response = await fetch('/model/benchmark/models');
+      if (!response.ok) throw new Error();
+      savedModels = await response.json();
+      history.replaceChildren(...savedModels.map(name => new Option(name, name)));
+      renderModel(session.metrics?.models);
+    } catch {
+      savedModels = undefined;
+    }
+  }
   profileRun.addEventListener('click', () => {
     if (profileRun.disabled) return;
     // Selection only changes the list of models; Code Mode disclosure is visual.
     changeModel('benchmark-profile', '/model/benchmark/batch', { models: batchPicker.selected() });
+  });
+  quickRun.addEventListener('click', () => {
+    if (quickRun.disabled) return;
+    changeModel('benchmark-profile', '/model/benchmark/batch/quick', { models: batchPicker.selected() });
   });
   benchmarkStop.addEventListener('click', async () => {
     if (benchmarkStop.disabled) return;
@@ -244,7 +298,7 @@ export function createModels(session, { refreshControls, requestMetrics }) {
       descriptionEditId++;
       description.value = '';
       settings.reset();
-      renderBenchmark(benchmarkRecord, 'Загружаем результаты…');
+      renderBenchmark(benchmarkRecord, model ? 'Загружаем результаты…' : 'Нет сохранённых замеров. Запусти Ollama и выбери модель.');
       refreshControls();
     }
     if (!model) return;
@@ -349,6 +403,12 @@ export function createModels(session, { refreshControls, requestMetrics }) {
 
   function renderModel(models, benchmarkUpdated = false) {
     const names = session.metrics?.installed_models;
+    const ollamaTab = catalogSelector.value === 'ollama';
+    get('ollama-benchmarks').hidden = !ollamaTab;
+    get('strata-benchmarks').hidden = ollamaTab;
+    get('benchmark-scenario').parentElement.hidden = !ollamaTab;
+    get('ollama-benchmark-history').hidden = Boolean(names?.length) || !savedModels?.length;
+    if (ollamaTab && !names?.length && savedModels === undefined && session.online) readSavedModels();
     const model = displayedModel();
     const modelChanged = model !== observedModel;
     observedModel = model;
@@ -358,9 +418,8 @@ export function createModels(session, { refreshControls, requestMetrics }) {
     list.render(names, models, observedModel);
     const hasModel = Boolean(names?.includes(model));
     get('selected-model').hidden = !hasModel;
-    get('benchmark-panel').hidden = !hasModel;
     get('model-name').textContent = model ?? '';
-    get('benchmark-model').textContent = model ?? '';
+    get('benchmark-model').textContent = model ?? 'Ollama';
     settings.render();
     const { loaded, action, benchmarking, pinned } = modelStatus(model, models);
     const checkingPi = model === session.run?.operation_model && session.run?.benchmark_stage === 'checking_pi';

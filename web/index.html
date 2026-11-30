@@ -258,10 +258,22 @@
       <div id="model-workspace" class="model-workspace">
         <div id="workspace-resizer" class="column-resizer" role="separator" aria-orientation="vertical" aria-labelledby="model-title" aria-controls="model-workspace" title="Потяните, чтобы изменить ширину" tabindex="0"></div>
         <section id="models-panel" class="panel models-panel" aria-labelledby="model-title">
-          <header class="panel-header"><h2 id="model-title">Модели</h2><span id="ollama" class="service">Ollama</span></header>
+          <header class="panel-header">
+            <h2 id="model-title">Модели</h2>
+            <select id="model-catalog" aria-label="Каталог моделей">
+              <option value="ollama">Ollama</option>
+              <option value="rustingstrata">RustingStrata</option>
+            </select>
+          </header>
           <div class="panel-body">
+            <div id="ollama-models">
+            <span id="ollama" class="visually-hidden" role="status">Ollama</span>
             <ul id="model-list" class="model-list" aria-label="Установленные модели Ollama" hidden></ul>
             <div id="model-list-message" class="empty-state empty-state-compact" data-state="loading"><span class="empty-state-icon"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7l8-4 8 4v10l-8 4-8-4zM4 7l8 4 8-4m-8 4v10"/></svg></span><div class="empty-state-copy"><strong id="model-list-message-title">Загружаем модели</strong><p id="model-list-message-text">Ожидаем данные Ollama.</p></div></div>
+            <div id="ollama-start-controls" class="model-service-start" hidden>
+              <button id="ollama-start" class="unload" type="button" disabled>Запустить Ollama</button>
+              <p id="ollama-start-error" class="secondary model-error" role="alert" hidden></p>
+            </div>
             <div id="selected-model" hidden>
               <strong id="model-name" class="model-name">—</strong>
               <button id="edit-description" class="model-description-text" type="button" title="Нажмите, чтобы редактировать описание" aria-label="Редактировать описание модели" disabled>Добавить описание…</button>
@@ -321,14 +333,55 @@
               </form>
             </details>
             <p id="model-error" class="secondary model-error" role="alert" hidden></p>
+            </div>
+            <div id="strata-models" hidden>
+              <div class="strata-engine-controls">
+                <span id="strata-engine-status" class="secondary" role="status">Проверяем RustingStrata…</span>
+                <button id="strata-engine-start" class="unload" type="button" disabled>Запустить</button>
+                <button id="strata-engine-stop" class="unload" type="button" hidden>Остановить</button>
+                <a id="strata-engine-open" target="_blank" rel="noopener noreferrer" hidden>Открыть RustingStrata ↗</a>
+              </div>
+              <p id="strata-engine-error" class="secondary model-error" role="alert" hidden></p>
+              <details id="strata-engine-settings" class="model-roles strata-engine-settings">
+                <summary>Настройки RustingStrata</summary>
+                <form id="strata-settings-form" class="strata-import">
+                  <label for="strata-executable">Исполняемый файл</label>
+                  <div class="strata-path-input">
+                    <input id="strata-executable" type="text" spellcheck="false" autocomplete="off">
+                    <button id="strata-pick-executable" class="unload" type="button" aria-label="Выбрать исполняемый файл RustingStrata">Выбрать…</button>
+                  </div>
+                  <label for="strata-directory-setting">Папка моделей</label>
+                  <div class="strata-path-input">
+                    <input id="strata-directory-setting" type="text" spellcheck="false" autocomplete="off">
+                    <button id="strata-pick-directory" class="unload" type="button" aria-label="Выбрать папку моделей RustingStrata">Выбрать…</button>
+                  </div>
+                  <button id="strata-settings-save" class="unload" type="submit" disabled>Сохранить</button>
+                </form>
+              </details>
+              <div class="strata-catalog-header">
+                <code id="strata-model-directory" class="secondary"></code>
+                <button id="strata-model-refresh" class="unload" type="button">Обновить</button>
+              </div>
+              <ul id="strata-model-list" class="model-list strata-model-list" aria-label="Модели RustingStrata"></ul>
+              <p id="strata-model-empty" class="secondary" hidden>Нет моделей в каталоге RustingStrata.</p>
+              <form id="strata-import" class="strata-import">
+                <label for="strata-ollama-source">Веса из Ollama</label>
+                <select id="strata-ollama-source" required disabled></select>
+                <button id="strata-model-connect" class="unload" type="submit" disabled>Подключить из Ollama</button>
+              </form>
+              <p id="strata-model-status" class="secondary" role="status"></p>
+              <p id="strata-model-error" class="secondary model-error" role="alert" hidden></p>
+
+            </div>
           </div>
         </section>
-        <section id="benchmark-panel" class="panel model-benchmark" aria-labelledby="benchmark-title" hidden>
+        <section id="benchmark-panel" class="panel model-benchmark" aria-labelledby="benchmark-title">
           <div id="benchmark-resizer" class="column-resizer" role="separator" aria-orientation="vertical" aria-labelledby="benchmark-title" aria-controls="benchmark-panel" title="Потяните, чтобы изменить ширину" tabindex="0"></div>
           <header class="benchmark-heading">
             <h2 id="benchmark-title">Бенчмарк</h2>
           </header>
           <div class="benchmark-body">
+            <div id="ollama-benchmarks">
             <details id="benchmark-analysis" class="code-mode-comparison">
               <summary>Общий анализ моделей</summary>
               <p class="secondary" id="benchmark-analysis-status" role="status">Загружаем…</p>
@@ -340,6 +393,7 @@
               </div>
             </details>
             <p id="benchmark-model" class="benchmark-model-name"></p>
+            <label id="ollama-benchmark-history" hidden>Сохранённые замеры <select id="ollama-benchmark-model" aria-label="Сохранённые замеры Ollama"></select></label>
             <details id="benchmark-model-selection" class="benchmark-model-selection">
               <summary><span>Модели для замера</span><span id="benchmark-selection-count" class="code-mode-label">1</span></summary>
               <div class="benchmark-selection-body">
@@ -353,6 +407,7 @@
             </details>
             <div class="model-actions benchmark-actions">
               <button id="benchmark-profile-run" class="unload" type="button" disabled>Полный бенчмарк</button>
+              <button id="benchmark-quick-run" class="unload" type="button" title="Профиль контекста и проверка Pi" disabled>Быстрый бенчмарк</button>
               <button id="benchmark-stop" class="unload" type="button" title="Завершить текущий замер и сохранить результаты" hidden disabled>Остановить</button>
             </div>
             <section id="benchmark-batch" class="benchmark-batch" hidden aria-label="Очередь бенчмарков">
@@ -360,7 +415,7 @@
               <progress id="benchmark-batch-meter" max="1" value="0" aria-label="Прогресс моделей"></progress>
               <ol id="benchmark-batch-entries"></ol>
             </section>
-            <p id="benchmark-summary" class="secondary" role="status"></p>
+            <p id="benchmark-summary" class="secondary" role="status">Нет сохранённых замеров. Запусти Ollama и выбери модель.</p>
             <div id="benchmark-results" class="benchmark-metric" hidden>
               <p class="benchmark-metric-label">Среднее время запуска</p>
               <output id="benchmark-launch-time">—</output>
@@ -388,6 +443,30 @@
               </details>
             </section>
             <p id="pi-check-status" class="benchmark-pi-status secondary" role="status"></p>
+            </div>
+            <section id="strata-benchmarks" hidden>
+              <p id="strata-benchmark-name" class="benchmark-model-name">RustingStrata</p>
+              <details class="benchmark-model-selection" open>
+                <summary>Модель для замера</summary>
+                <div class="benchmark-selection-body">
+                  <select id="strata-benchmark-model" aria-label="Модель для замера RustingStrata" disabled></select>
+                </div>
+              </details>
+              <div class="model-actions benchmark-actions">
+                <button id="strata-benchmark-full" class="unload" type="button" disabled>Полный бенчмарк</button>
+                <button id="strata-benchmark-quick" class="unload" type="button" title="Скорость и проверка Pi" disabled>Быстрый бенчмарк</button>
+                <button id="strata-benchmark-stop" class="unload" type="button" hidden disabled>Остановить</button>
+              </div>
+              <p id="strata-benchmark-status" class="secondary" role="status"></p>
+              <progress id="strata-benchmark-progress" aria-label="Прогресс бенчмарка" hidden></progress>
+              <p id="strata-benchmark-error" class="secondary model-error" role="alert" hidden></p>
+              <div class="benchmark-table-scroll" role="region" aria-label="Результаты замеров RustingStrata" tabindex="0">
+                <table>
+                  <thead><tr><th scope="col">Метрика</th><th scope="col">Результат</th></tr></thead>
+                  <tbody id="strata-benchmark-results"></tbody>
+                </table>
+              </div>
+            </section>
             <details id="benchmark-code-mode" class="code-mode-comparison">
               <summary>
                 <span id="benchmark-code-mode-title">Code Mode · сравнение</span>

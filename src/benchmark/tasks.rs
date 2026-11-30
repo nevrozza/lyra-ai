@@ -55,7 +55,27 @@ impl Scenario {
 pub(crate) struct Fixture { pub prompt:String,pub files:Vec<(String,String)>,scenario:Scenario,seed:u64 }
 const LANG:&str="Save solution.js as function solve(x,y) with a single integer return expression. Supported syntax: integer literals, x, y, + - *, < <= > >=, ternary ?:, parentheses, Math.min and Math.max with two arguments. No other calls, statements or imports. Use read and write/edit. A restricted evaluator checks the saved source after the run, never arbitrary host code. Do not claim to have executed unavailable tests.";
 pub(crate) fn environment(think:Option<&crate::ollama::Think>)->Value{
-    json!({"thinking":think,"fixture":"restricted_js_v1","worker_environment":"isolated_default_work","prompt_revision":super::stable_revision(&[include_str!("tasks.rs"),include_str!("js_expression.rs"),include_str!("long_context.rs"),include_str!("../server/pi.rs"),include_str!("../server/commands/pi-extension.ts"),include_str!("../server/commands/benchmark-tools.ts"),include_str!("../server/commands/codemode-guidance.ts"),include_str!("../../defaults/skills/lyra-code-mode/SKILL.md"),include_str!("../../defaults/AGENTS.md"),include_str!("../../defaults/skills/lyra-implement/SKILL.md"),include_str!("../../defaults/skills/lyra-fix/SKILL.md"),include_str!("../../defaults/skills/lyra-review/SKILL.md")].join("\n").into_bytes())})
+    let sources = [
+        include_str!("tasks.rs"),
+        include_str!("js_expression.rs"),
+        include_str!("long_context.rs"),
+        include_str!("../server/pi.rs"),
+        include_str!("../server/commands/pi-extension.ts"),
+        include_str!("../server/commands/benchmark-tools.ts"),
+        include_str!("../server/commands/provider-request.ts"),
+        include_str!("../server/commands/codemode-guidance.ts"),
+        include_str!("../../defaults/skills/lyra-code-mode/SKILL.md"),
+        include_str!("../../defaults/AGENTS.md"),
+        include_str!("../../defaults/skills/lyra-implement/SKILL.md"),
+        include_str!("../../defaults/skills/lyra-fix/SKILL.md"),
+        include_str!("../../defaults/skills/lyra-review/SKILL.md"),
+    ];
+    json!({
+        "thinking": think,
+        "fixture": "restricted_js_v1",
+        "worker_environment": "isolated_default_work",
+        "prompt_revision": super::stable_revision(&sources.join("\n").into_bytes()),
+    })
 }
 
 impl Fixture {

@@ -16,7 +16,7 @@ use super::{
 use crate::{
     context, ollama,
     run::{ContextNotice, DelegationScope, Snapshot},
-    server::{ai_settings::AI_SETTINGS, mcp, pi},
+    server::{ai_settings::AI_SETTINGS, mcp, pi, providers::{ModelRef, Provider}},
 };
 
 mod workflow;
@@ -485,8 +485,11 @@ pub(in crate::server) async fn enqueue(
             return Err((StatusCode::SERVICE_UNAVAILABLE, "Lyra остановлена.".into()));
         }
         let installed = if input.tasks.iter().any(|task| !task.external) {
-            ollama::installed_models()
-                .ok_or((StatusCode::SERVICE_UNAVAILABLE, "Ollama недоступна.".into()))?
+            let catalog = Provider::ALL.into_iter().filter_map(|provider| provider.catalog(&app).ok()).collect::<Vec<_>>();
+            if catalog.is_empty() {
+                return Err((StatusCode::SERVICE_UNAVAILABLE, "Нет доступного движка моделей.".into()));
+            }
+            catalog.into_iter().flatten().collect()
         } else {
             Vec::new()
         };
@@ -519,8 +522,9 @@ pub(in crate::server) async fn enqueue(
             {
                 return Err(invalid("Отдельный шаг проверки выполняется без follow_up."));
             }
-            let model = crate::model_name(&task.model).map_err(invalid)?;
-            task.model = mcp::resolve_model(&installed, &model).map_err(invalid)?;
+            let model = ModelRef::parse(&task.model).map_err(invalid)?;
+            model.provider.managed_context(task.context_tokens.map(NonZeroU32::get)).map_err(invalid)?;
+            task.model = mcp::resolve_model(&installed, &task.model).map_err(invalid)?;
             mcp::validate_pi_generation(&task.prompt).map_err(invalid)?;
             app.skills.paths(task.skills.as_deref()).map_err(invalid)?;
             if task.follow_up.is_none()
@@ -719,12 +723,23 @@ pub(in crate::server) async fn dispatch(app: Arc<App>) {
     let mut state = app.task.subscribe();
     let mut bypassed_head = None;
     while !state.borrow_and_update().closed() {
-        if let Err((_, error)) = start_next(&app, &mut bypassed_head).await {
-            eprintln!("Could not dispatch project task: {error}");
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            continue;
-        }
-        if state.changed().await.is_err() {
+        let waiting_for_provider = match start_next(&app, &mut bypassed_head).await {
+            Ok(waiting) => waiting,
+            Err((_, error)) => {
+                eprintln!("Could not dispatch project task: {error}");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+        };
+        let changed = if waiting_for_provider {
+            tokio::select! {
+                changed = state.changed() => changed,
+                () = tokio::time::sleep(Duration::from_secs(2)) => Ok(()),
+            }
+        } else {
+            state.changed().await
+        };
+        if changed.is_err() {
             break;
         }
     }
@@ -747,19 +762,30 @@ fn preferred_ready_index(ready: &[TaskView], bypassed_head: Option<u64>, warm: i
         .find_map(|(index,task)|warm(task).then_some(index))
 }
 
-async fn start_next(app: &Arc<App>, bypassed_head: &mut Option<u64>) -> Result<()> {
+// Returns true when a queued task should be retried after its provider starts.
+async fn start_next(app: &Arc<App>, bypassed_head: &mut Option<u64>) -> Result<bool> {
     if work(app.clone(), |app| app.projects.block_failed_dependencies()).await? {
         app.task.send_modify(Snapshot::projects_changed);
     }
     let mut ready = work(app.clone(), |app| app.projects.ready_tasks()).await?;
     let head = ready.first().map(|task|task.project_session_id);
     if *bypassed_head != head { *bypassed_head=None; }
+    if ready.is_empty() {
+        return Ok(false);
+    }
+    let has_ollama = ready.iter().any(|task| ModelRef::parse(&task.job.model).is_ok_and(|model| model.provider == Provider::Ollama));
+    let loaded = if has_ollama {
+        tokio::task::spawn_blocking(ollama::running_models).await.ok().flatten()
+    } else { None };
     let mut promoted=None;
-    if ready.len()>1 && app.task.borrow().active_delegation_count()==0 {
-        let loaded=tokio::task::spawn_blocking(ollama::running_models).await.ok().flatten().unwrap_or_default();
+    if let Some(loaded) = &loaded
+        && ready.len()>1 && app.task.borrow().active_delegation_count()==0
+    {
         let warm=|task:&TaskView| {
             let requested=task.job.input.as_ref().and_then(|p|p.context_tokens).map(NonZeroU32::get);
-            let base=context::alias(&task.job.model);
+            let Ok(model) = ModelRef::parse(&task.job.model) else { return false; };
+            if model.provider != Provider::Ollama { return false; }
+            let base=context::alias(model.id);
             loaded.iter().any(|entry| {
                 (ollama::same_model(&entry.name,&task.job.model) || context::profile_base(&entry.name)==Some(base.as_str()))
                 && entry.context_length.is_some_and(|window|requested.is_none_or(|tokens|u64::from(tokens)==window))
@@ -772,9 +798,17 @@ async fn start_next(app: &Arc<App>, bypassed_head: &mut Option<u64>) -> Result<(
         }
     }
     let eligible_models: Vec<_> = ready.iter()
-        .map(|task| task.job.parallel.then(|| task.job.model.clone())).collect();
+        .map(|task| (task.job.parallel && ModelRef::parse(&task.job.model).is_ok_and(|model| model.provider == Provider::Ollama))
+            .then(|| task.job.model.clone())).collect();
+    let mut waiting_for_provider = false;
     for (index, mut task) in ready.into_iter().enumerate() {
-        let parallel = task.job.parallel;
+        let provider = ModelRef::parse(&task.job.model).map_err(invalid)?.provider;
+        let ready = if provider == Provider::Ollama { loaded.is_some() } else { provider.ready(app) };
+        if !ready {
+            waiting_for_provider = true;
+            continue;
+        }
+        let parallel = task.job.parallel && provider == Provider::Ollama;
         let _admission = app.context_admission.lock().await;
         let requested = task.job.input.as_ref()
             .and_then(|input| input.context_tokens).map(NonZeroU32::get);
@@ -788,7 +822,7 @@ async fn start_next(app: &Arc<App>, bypassed_head: &mut Option<u64>) -> Result<(
         let can_attempt = {
             let state = app.task.borrow();
             let hint = requested.or_else(|| state.active_context_for_model(&task.job.model).flatten());
-            state.can_begin_delegation(&task.job.model, scope(hint))
+            provider.permits(&state) && state.can_begin_delegation(&task.job.model, scope(hint))
         };
         if !can_attempt {
             if !parallel { break; }
@@ -858,7 +892,7 @@ async fn start_next(app: &Arc<App>, bypassed_head: &mut Option<u64>) -> Result<(
         app.task.send_modify(Snapshot::projects_changed);
         tokio::spawn(run_task(app.clone(), task, delegation, selected));
     }
-    Ok(())
+    Ok(waiting_for_provider)
 }
 
 async fn run_task(app: Arc<App>, mut task: TaskView, delegation: u64, selection: mcp::AutoChoice) {

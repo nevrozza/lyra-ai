@@ -1,0 +1,350 @@
+use std::{
+    fs, io,
+    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use axum::{
+    Json, Router,
+    extract::State as ExtractState,
+    http::{HeaderMap, StatusCode},
+    routing::{get, post},
+};
+use serde::{Deserialize, Serialize};
+use tokio::process::Command;
+
+use super::{App, HttpError, local_dashboard, storage_error};
+use crate::server::commands::process_tree::ManagedChild;
+
+#[derive(Default, Deserialize, Serialize)]
+pub(super) struct Settings {
+    executable: Option<PathBuf>,
+    directory: Option<PathBuf>,
+}
+
+impl Settings {
+    pub(super) fn load(data: &Path) -> io::Result<Self> {
+        match fs::File::open(data.join("rustingstrata.json")) {
+            Ok(file) => Ok(serde_json::from_reader(file)?),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn save(&self, data: &Path) -> Result<(), HttpError> {
+        if let Some(path) = &self.executable {
+            check_executable(path)?;
+        }
+        if let Some(path) = &self.directory
+            && (!path.is_absolute() || !path.is_dir())
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "Укажи абсолютный путь к существующей папке моделей.".into(),
+            ));
+        }
+        fs::create_dir_all(data).map_err(storage_error)?;
+        let file = tempfile::NamedTempFile::new_in(data).map_err(storage_error)?;
+        serde_json::to_writer(file.as_file(), self).map_err(storage_error)?;
+        file.persist(data.join("rustingstrata.json"))
+            .map_err(storage_error)?;
+        Ok(())
+    }
+
+    pub(super) fn models_directory(&self) -> PathBuf {
+        self.directory.clone().unwrap_or_else(|| {
+            std::env::var_os("XDG_DATA_HOME")
+                .or_else(|| std::env::var_os("LOCALAPPDATA"))
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    std::env::home_dir()
+                        .unwrap_or_else(std::env::temp_dir)
+                        .join(".local/share")
+                })
+                .join("rusting_strata/models")
+        })
+    }
+}
+
+#[derive(Default)]
+pub(super) struct State {
+    running: Option<Running>,
+    error: Option<String>,
+}
+
+struct Running {
+    child: ManagedChild,
+    address: SocketAddr,
+    started: Instant,
+    ready: bool,
+}
+
+impl State {
+    pub(super) fn endpoint(&mut self) -> Option<String> {
+        self.update().ok()?;
+        self.running
+            .as_ref()
+            .filter(|run| run.ready)
+            .map(|run| format!("http://{}", run.address))
+    }
+
+    fn update(&mut self) -> io::Result<()> {
+        let Some(running) = &mut self.running else {
+            return Ok(());
+        };
+        if let Some(exit) = running.child.try_wait()? {
+            self.running = None;
+            self.error = Some(format!("RustingStrata завершилась ({exit})."));
+        } else if !running.ready {
+            running.ready =
+                TcpStream::connect_timeout(&running.address, Duration::from_millis(120)).is_ok();
+            if !running.ready && running.started.elapsed() >= Duration::from_secs(30) {
+                self.stop();
+                self.error = Some("RustingStrata не открыла порт за 30 секунд.".into());
+            }
+        }
+        Ok(())
+    }
+
+    fn start(&mut self, settings: &Settings, data: &Path) -> Result<(), HttpError> {
+        if self.running.is_some() {
+            return Ok(());
+        }
+        let executable = settings
+            .executable
+            .clone()
+            .or_else(detect_executable)
+            .ok_or_else(|| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "Укажи путь к rustingstrata.exe в настройках.".into(),
+                )
+            })?;
+        check_executable(&executable)?;
+        let directory = settings.models_directory();
+        fs::create_dir_all(&directory).map_err(storage_error)?;
+        fs::create_dir_all(data).map_err(storage_error)?;
+        let log = fs::File::create(data.join("rustingstrata.log")).map_err(storage_error)?;
+        let stderr = log.try_clone().map_err(storage_error)?;
+        let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(storage_error)?;
+        let address = socket.local_addr().map_err(storage_error)?;
+        let mut command = Command::new(executable);
+        command
+            .args([
+                "serve",
+                "--gpu",
+                "--ctx",
+                &super::CONTEXT_TOKENS.to_string(),
+                "--addr",
+                &address.to_string(),
+                "--models-dir",
+            ])
+            .arg(directory)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log))
+            .stderr(Stdio::from(stderr));
+        drop(socket);
+        let child = ManagedChild::spawn(&mut command).map_err(|error| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Не удалось запустить RustingStrata. {error}"),
+            )
+        })?;
+        self.running = Some(Running {
+            child,
+            address,
+            started: Instant::now(),
+            ready: false,
+        });
+        self.error = None;
+        Ok(())
+    }
+
+    pub(super) fn stop(&mut self) {
+        self.running = None;
+        self.error = None;
+    }
+}
+
+fn check_executable(path: &Path) -> Result<(), HttpError> {
+    let valid_extension = !cfg!(windows)
+        || path
+            .extension()
+            .and_then(|value| value.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"));
+    if valid_extension && path.is_absolute() && path.is_file() {
+        return Ok(());
+    }
+    Err((
+        StatusCode::BAD_REQUEST,
+        "Укажи абсолютный путь к исполняемому файлу RustingStrata.".into(),
+    ))
+}
+
+fn detect_executable() -> Option<PathBuf> {
+    let names: &[&str] = if cfg!(windows) {
+        &["rustingstrata.exe", "rustingstrata-windows-x86_64.exe"]
+    } else {
+        &["rustingstrata", "rustingstrata-linux-x86_64"]
+    };
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let downloads = std::env::home_dir().map(|home| home.join("Downloads"));
+    std::env::split_paths(&path)
+        .chain(downloads)
+        .filter(|directory| directory.is_absolute())
+        .flat_map(|directory| names.iter().map(move |name| directory.join(name)))
+        .find(|candidate| candidate.is_file())
+}
+
+#[derive(Serialize)]
+struct View {
+    settings: Settings,
+    detected_executable: Option<PathBuf>,
+    directory: PathBuf,
+    status: &'static str,
+    url: Option<String>,
+    error: Option<String>,
+    log: PathBuf,
+}
+
+pub(super) fn routes() -> Router<Arc<App>> {
+    Router::new()
+        .route("/model/rustingstrata/engine", get(status))
+        .route(
+            "/model/rustingstrata/pick-executable",
+            post(pick_executable),
+        )
+        .route("/model/rustingstrata/settings", post(save))
+        .route("/model/rustingstrata/start", post(start))
+        .route("/model/rustingstrata/stop", post(stop))
+}
+
+async fn pick_executable(
+    ExtractState(app): ExtractState<Arc<App>>,
+    headers: HeaderMap,
+) -> Result<Json<Option<PathBuf>>, HttpError> {
+    local_dashboard(&app, &headers)?;
+    let path = crate::server::projects::folder_picker::pick_executable(&app).await?;
+    if let Some(path) = &path {
+        check_executable(path)?;
+    }
+    Ok(Json(path))
+}
+
+async fn status(
+    ExtractState(app): ExtractState<Arc<App>>,
+    headers: HeaderMap,
+) -> Result<Json<View>, HttpError> {
+    request(app, headers, |_, _, _| Ok(())).await
+}
+
+async fn save(
+    ExtractState(app): ExtractState<Arc<App>>,
+    headers: HeaderMap,
+    Json(next): Json<Settings>,
+) -> Result<Json<View>, HttpError> {
+    request(app, headers, move |state, settings, data| {
+        if state.running.is_some() {
+            return Err((
+                StatusCode::CONFLICT,
+                "Останови RustingStrata, чтобы изменить настройки.".into(),
+            ));
+        }
+        next.save(data)?;
+        *settings = next;
+        state.error = None;
+        Ok(())
+    })
+    .await
+}
+
+async fn start(
+    ExtractState(app): ExtractState<Arc<App>>,
+    headers: HeaderMap,
+) -> Result<Json<View>, HttpError> {
+    let task = app.task.clone();
+    request(app, headers, move |state, settings, data| {
+        if task.borrow().closed() {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Lyra завершает работу.".into(),
+            ));
+        }
+        state.start(settings, data)
+    })
+    .await
+}
+
+async fn stop(
+    ExtractState(app): ExtractState<Arc<App>>,
+    headers: HeaderMap,
+) -> Result<Json<View>, HttpError> {
+    local_dashboard(&app, &headers)?;
+    let admission = app.context_admission.lock().await;
+    let using_engine = {
+        let state = app.task.borrow();
+        let active = state.active_context_profiles();
+        active
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .chain(state.benchmark_model())
+            .any(|name| {
+                crate::server::providers::ModelRef::parse(name).is_ok_and(|model| {
+                    model.provider == crate::server::providers::Provider::RustingStrata
+                })
+            })
+    };
+    if using_engine {
+        return Err((
+            StatusCode::CONFLICT,
+            "Сначала останови или дождись активной задачи RustingStrata.".into(),
+        ));
+    }
+    let result = request(app.clone(), headers, |state, _, _| {
+        state.stop();
+        Ok(())
+    })
+    .await;
+    drop(admission);
+    result
+}
+
+async fn request(
+    app: Arc<App>,
+    headers: HeaderMap,
+    action: impl FnOnce(&mut State, &mut Settings, &Path) -> Result<(), HttpError> + Send + 'static,
+) -> Result<Json<View>, HttpError> {
+    local_dashboard(&app, &headers)?;
+    tokio::task::spawn_blocking(move || {
+        let models = &app.strata_models;
+        let mut state = models.state.lock().map_err(storage_error)?;
+        let mut settings = Settings::load(&models.data).map_err(storage_error)?;
+        state.update().map_err(storage_error)?;
+        action(&mut state, &mut settings, &models.data)?;
+        let (status, url) = match &state.running {
+            Some(running) if running.ready => {
+                ("running", Some(format!("http://{}/", running.address)))
+            }
+            Some(_) => ("starting", None),
+            None => ("stopped", None),
+        };
+        Ok(Json(View {
+            directory: settings.models_directory(),
+            detected_executable: settings
+                .executable
+                .is_none()
+                .then(detect_executable)
+                .flatten(),
+            settings,
+            status,
+            url,
+            error: state.error.clone(),
+            log: models.data.join("rustingstrata.log"),
+        }))
+    })
+    .await
+    .map_err(storage_error)?
+}

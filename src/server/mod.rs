@@ -5,9 +5,12 @@ mod commands;
 mod mcp;
 mod mcp_servers;
 mod models;
+mod ollama_service;
 mod pi;
 mod projects;
+mod providers;
 mod runtime;
+mod rustingstrata;
 mod sessions;
 mod skills;
 
@@ -37,6 +40,7 @@ struct App {
     startup_log: Option<PathBuf>,
     pi_agent_dir: Option<PathBuf>,
     benchmarks: benchmark::Store,
+    strata_benchmarks: benchmark::Store,
     sessions: std::sync::Mutex<sessions::History>,
     commands: std::sync::Mutex<commands::State>,
     skills: skills::Store,
@@ -46,6 +50,8 @@ struct App {
     projects: projects::Store,
     folder_picker: Mutex<()>,
     command_slot: Mutex<()>,
+    strata_models: rustingstrata::Models,
+    ollama_service: ollama_service::Service,
 }
 
 pub(super) async fn serve(options: Options) -> std::io::Result<()> {
@@ -64,33 +70,18 @@ pub(super) async fn serve(options: Options) -> std::io::Result<()> {
     let agents_file = data.join("AGENTS.md");
     agents::install_default(&agents_file)?;
     skills.install_defaults()?;
-    let catalog = tokio::task::spawn_blocking(ollama::installed_models)
-        .await
-        .ok()
-        .flatten();
-    let model = match catalog.as_ref() {
-        Some(names) => names
-            .iter()
-            .find(|name| {
-                options.model.as_deref().is_some_and(|preferred| {
-                    name.eq_ignore_ascii_case(preferred)
-                        || name.eq_ignore_ascii_case(&format!("{preferred}:latest"))
-                })
-            })
-            .or_else(|| names.first())
-            .cloned(),
-        None => options.model,
-    };
+    let preferred_model = options.model;
     let app = Arc::new(App {
         origin: format!("http://{host}"),
         host,
         lan_host,
-        task: watch::channel(run::Snapshot::new(model)).0,
+        task: watch::channel(run::Snapshot::new(preferred_model.clone())).0,
         metrics: Mutex::default(),
         context_admission: Mutex::default(),
         ram: Mutex::default(),
         startup_log: options.startup_log,
         pi_agent_dir: options.pi_agent_dir,
+        strata_benchmarks: benchmark::Store::for_rustingstrata(options.benchmark_file.as_deref()),
         benchmarks: benchmark::Store::new(options.benchmark_file),
         sessions: std::sync::Mutex::default(),
         commands: std::sync::Mutex::new(commands::State::new(
@@ -103,16 +94,17 @@ pub(super) async fn serve(options: Options) -> std::io::Result<()> {
         projects: projects::Store::new(data.join("projects")),
         folder_picker: Mutex::default(),
         command_slot: Mutex::default(),
+        strata_models: rustingstrata::Models::new(data.clone()),
+        ollama_service: ollama_service::Service::new(data),
     });
-    if let Some(names) = catalog {
-        runtime::register_benchmarks(app.clone(), names).await;
-    }
     if let Err((_, error)) = app.projects.recover_tasks() {
         eprintln!("Could not recover project tasks: {error}");
     }
     let router = assets::routes()
         .merge(runtime::routes())
         .merge(models::routes())
+        .merge(ollama_service::routes())
+        .merge(rustingstrata::routes())
         .merge(ai_settings::routes())
         .merge(mcp::routes())
         .merge(mcp_servers::routes())
@@ -129,14 +121,41 @@ pub(super) async fn serve(options: Options) -> std::io::Result<()> {
         println!("WARNING: unauthenticated LAN access enabled: http://{host}/");
     }
     let dispatch = tokio::spawn(projects::queue::dispatch(app.clone()));
-    let cleanup = tokio::spawn(models::clean_context_profiles(app));
+    let model_discovery = tokio::spawn(discover_startup_models(app.clone(), preferred_model));
+    let cleanup = tokio::spawn(models::clean_context_profiles(app.clone()));
     let result = tokio::select! {
         result = axum::serve(listener, router) => result,
         result = tokio::signal::ctrl_c() => result,
     };
     cleanup.abort();
     dispatch.abort();
+    model_discovery.abort();
+    app.task.send_modify(run::Snapshot::close);
+    app.strata_models.shutdown();
+    app.ollama_service.shutdown();
     result
+}
+
+async fn discover_startup_models(app: Arc<App>, preferred: Option<String>) {
+    let Ok(Some(names)) = tokio::task::spawn_blocking(ollama::installed_models).await else {
+        return;
+    };
+    apply_ollama_catalog(app, preferred, names).await;
+}
+
+async fn apply_ollama_catalog(app: Arc<App>, preferred: Option<String>, names: Vec<String>) {
+    let preferred_tag = preferred.as_ref().map(|name| format!("{name}:latest"));
+    let model = names.iter().find(|name| {
+        preferred.iter().chain(&preferred_tag).any(|candidate| name.eq_ignore_ascii_case(candidate))
+    }).or_else(|| names.first());
+    if let Some(model) = model {
+        app.task.send_if_modified(|snapshot| {
+            snapshot.model() == preferred.as_deref()
+                && snapshot.model() != Some(model.as_str())
+                && snapshot.select_model(model.clone())
+        });
+    }
+    runtime::register_benchmarks(app, names).await;
 }
 
 async fn local_only(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
