@@ -998,7 +998,6 @@ function createResourceSettings(session, displayedModel, onChanged) {
   const runtimeRefresh=get('runtime-refresh'), runtimeExport=get('runtime-export'), runtimeReset=get('runtime-reset');
   const runtimeStatus=get('runtime-status'), results=get('runtime-results'), summary=get('runtime-summary'), observations=get('runtime-observations');
   let saved, loading=false, saving=false, blocked=true, online=false, runtimeTicket=0;
-  let runtimeModel, runtimeData;
   const draft=()=>({vram_percent:Number(vram.value),ram_percent:Number(ram.value),hybrid:hybrid.checked,
     collect_runtime:collect.checked,apply_runtime:apply.checked});
   const mem=value=>Number.isFinite(value)?memoryAmount(value):'—';
@@ -1185,8 +1184,7 @@ function createResourceSettings(session, displayedModel, onChanged) {
   }
   async function readRuntime() {
     const model=displayedModel(), ticket=++runtimeTicket;
-    runtimeModel=model;
-    if(!model){runtimeData=[];renderRuntime([]);renderQuality({},model);return;}
+    if(!model){renderRuntime([]);renderQuality({},model);return;}
     void readQuality(model,ticket);
     runtimeStatus.textContent='Загружаем статистику…';
     get('runtime-forecast').replaceChildren();
@@ -1195,7 +1193,7 @@ function createResourceSettings(session, displayedModel, onChanged) {
       if(!response.ok)throw Error('HTTP '+response.status);
       const data=await response.json();
       if(ticket!==runtimeTicket||model!==displayedModel())return;
-      runtimeData=data;renderRuntime(data);
+      renderRuntime(data);
       try {
         const response=await fetch('/model/context/estimate?model='+encodeURIComponent(model));
         if(!response.ok)throw Error('HTTP '+response.status);
@@ -1217,7 +1215,7 @@ function createResourceSettings(session, displayedModel, onChanged) {
       } catch {
         if(ticket===runtimeTicket)get('runtime-forecast').replaceChildren(runtimeForecastMessage('Прогноз недоступен.'));
       }
-    }catch(error){if(ticket===runtimeTicket){runtimeData=undefined;runtimeStatus.textContent='Не удалось загрузить статистику. '+error.message;}}
+    }catch(error){if(ticket===runtimeTicket){runtimeStatus.textContent='Не удалось загрузить статистику. '+error.message;}}
   }
   async function download(model) {
     try{
@@ -1255,7 +1253,7 @@ function createResourceSettings(session, displayedModel, onChanged) {
       render();
     },
     refreshVisible(changed){
-      if(changed){runtimeTicket++;runtimeModel=undefined;runtimeData=undefined;results.replaceChildren();summary.replaceChildren();observations.replaceChildren();get('runtime-forecast').replaceChildren();qualitySummary.replaceChildren();qualityCategories.replaceChildren();qualityRecent.replaceChildren();qualityStatus.textContent='';runtimeStatus.textContent='';}
+      if(changed){runtimeTicket++;results.replaceChildren();summary.replaceChildren();observations.replaceChildren();get('runtime-forecast').replaceChildren();qualitySummary.replaceChildren();qualityCategories.replaceChildren();qualityRecent.replaceChildren();qualityStatus.textContent='';runtimeStatus.textContent='';}
       if(runtimeDialog.open&&runtimeTab.getAttribute('aria-pressed')==='true')readRuntime();
     },
   };
