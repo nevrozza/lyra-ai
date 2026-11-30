@@ -311,7 +311,21 @@
               <p id="strata-engine-error" class="secondary model-error" role="alert" hidden></p>
             </div>
             <div id="selected-model" hidden>
-              <strong id="model-name" class="model-name">—</strong>
+              <div class="model-name-row">
+                <strong id="model-name" class="model-name">—</strong>
+                <button id="edit-model-alias" class="unload" type="button" title="Изменить отображаемое имя" disabled>Имя</button>
+              </div>
+              <form id="model-alias-form" hidden>
+                <label for="model-alias">Отображаемое имя</label>
+                <input id="model-alias" type="text" maxlength="80" placeholder="Например, Inkling 2 Mini IQ3">
+                <small id="model-alias-original" class="secondary"></small>
+                <div class="description-actions">
+                  <button id="save-model-alias" class="unload" type="submit">Сохранить</button>
+                  <button id="reset-model-alias" class="unload" type="button">Сбросить</button>
+                  <button id="cancel-model-alias" class="unload" type="button">Отмена</button>
+                </div>
+              </form>
+              <p id="model-alias-error" class="secondary model-error" role="alert" hidden></p>
               <button id="edit-description" class="model-description-text" type="button" title="Нажмите, чтобы редактировать описание" aria-label="Редактировать описание модели" disabled>Добавить описание…</button>
               <form id="model-description-form" hidden>
                 <textarea id="model-description" rows="3" maxlength="2000" aria-label="Описание модели" placeholder="Добавить описание…" disabled></textarea>
