@@ -72,6 +72,7 @@ pub(super) struct Candidate {
     pub(super) model: String,
     pi_checked: bool,
     memory: serde_json::Value,
+    routing_cost: serde_json::Value,
 }
 
 #[cfg(test)]
@@ -80,6 +81,7 @@ pub(super) fn test_candidate(model: &str) -> Candidate {
         model: model.into(),
         pi_checked: true,
         memory: serde_json::Value::Null,
+        routing_cost:serde_json::Value::Null,
     }
 }
 
@@ -113,6 +115,7 @@ pub(super) fn candidates(
             Some(Candidate {
                 model: model.clone(),
                 pi_checked: pi_check == Some(true),
+                routing_cost:mcp::ollama_routing_cost(&record,metrics,model,memory["context_tokens"].as_u64(),None),
                 memory: serde_json::json!({
                     "weights_bytes": memory["weights_bytes"],
                     "context_tokens": memory["context_tokens"],
@@ -134,9 +137,11 @@ pub(super) fn candidates(
             if record.tools_unsupported() || record.pi_check == Some(false) || (record.pi_check.is_none() && model != reviewer) {
                 continue;
             }
+            let routing_cost=mcp::rs_routing_cost(app,&record,metrics,&model,context.map(u64::from));
             candidates.push(Candidate {
                 model,
                 pi_checked: record.pi_check == Some(true),
+                routing_cost,
                 memory: serde_json::json!({ "context_tokens": context, "estimated_required_bytes": null }),
             });
         }
@@ -164,7 +169,7 @@ pub(super) fn add_candidates(
     });
     let _ = write!(
         prompt,
-        "\n\nLyra can run up to {} independent fixes with up to {} distinct models at once. Reuse one model for independent fixes when equally suitable.\nLocal hardware snapshot before starting this review (bytes, null means unknown): {system}\nUse inspect_review_resources for current headroom before deciding to overlap a build with diff review. Treat unknown estimates conservatively. Lyra may unload this reviewer before loading a different successor.\nInstalled models eligible for a fix (weights are estimates):\n{models}",
+        "\n\nLyra can run up to {} independent fixes with up to {} distinct models at once. Reuse one model for independent fixes when equally suitable. Use routing_cost as evidence of actual resident context and fixed cold-load cost; do not treat 4K reference rates as Pi task timings. When the evidence is absent, do not invent a switching cost. Correctness, configured role and available memory come first.\nLocal hardware snapshot before starting this review (bytes, null means unknown): {system}\nUse inspect_review_resources for current headroom before deciding to overlap a build with diff review. Treat unknown estimates conservatively. Lyra may unload this reviewer before loading a different successor.\nInstalled models eligible for a fix (weights are estimates):\n{models}",
         AI_SETTINGS.parallel_project_tasks, AI_SETTINGS.parallel_project_models,
     );
 }

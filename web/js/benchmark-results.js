@@ -226,6 +226,7 @@ export function renderCodeMode(report, provider = 'Ollama') {
   get('benchmark-long-empty').hidden=Boolean(report);
   get('benchmark-scenarios-empty').hidden = Boolean(report);
   get('benchmark-scenarios-actions').hidden = report?.scenario !== 'agent_suite_v4';
+  renderCapabilities(report);
   if (!report) return;
   const measured = report.measured_at_unix ? new Date(report.measured_at_unix * 1000).toLocaleString('ru-RU', {
     dateStyle: 'short', timeStyle: 'short'
@@ -367,6 +368,42 @@ function renderLongContext(report, provider) {
   const answer=get('benchmark-long-context-answer');
   answer.hidden=sample?.answer_preview==null;
   answer.textContent=sample?.answer_preview || (sample?.answer_preview===''?'(пусто)':'');
+}
+export function capabilityRows(report) {
+  if(!report)return [];
+  const count=(samples,on)=>{
+    const verified=samples.filter(s=>s.observed_context_tokens===report.context_tokens&&s.usage&&
+      (on?s.usage.code_mode_calls>0&&s.usage.nested_calls>0:s.usage.code_mode_calls===0));
+    return {attempted:samples.length,passed:samples.filter(s=>s.passed).length,
+      verified:verified.length,verifiedPassed:verified.filter(s=>s.passed).length};
+  };
+  const ids=['file_filter','implement','bug_fix','refactor','mcp_filter'];
+  const rows=ids.map(id=>{
+    const trials=(report.trials??[]).filter(t=>t.scenario===id);
+    return {id,off:count(trials.map(t=>t.off).filter(Boolean),false),on:count(trials.map(t=>t.on).filter(Boolean),true)};
+  });
+  rows.push({id:'review',off:count(report.review_samples??[],false),on:null});
+  return rows;
+}
+function renderCapabilities(report) {
+  const panel=get('benchmark-capabilities');
+  const body=get('benchmark-capability-results');
+  const rows=capabilityRows(report);
+  panel.hidden=!rows.some(r=>r.off.attempted||r.on?.attempted);
+  body.replaceChildren(...rows.map(r=>{
+    const tr=element('tr','');
+    const cell=(data)=>{
+      const td=element('td',data?.attempted?data.passed+'/'+data.attempted:'—');
+      if(data?.attempted){
+        td.append(element('small','Подтверждено: '+data.verifiedPassed+'/'+data.verified+' · окно и режим'));
+        td.title='Успешные / фактически выполненные попытки; подтверждение требует совпавшего окна и использования нужного режима.';
+      }
+      return td;
+    };
+    tr.append(element('th',scenarioTitles[r.id]??r.id),cell(r.off),cell(r.on));return tr;
+  }));
+  get('benchmark-capability-note').textContent=report?
+    (report.environment?.benchmark_protocol==='agent_v5_fresh_preloaded'?'V5':'Старый протокол')+' · '+whole.format(report.context_tokens)+' токенов. Это результаты синтетических задач, не вероятность успеха в проекте. '+(report.stopped_reason?'Частичный замер. ':'')+'Ревью выполняется только без Code Mode. Длинный контекст — на отдельной вкладке. Актуальность модели и движка проверяется в MCP.':'';
 }
 function renderTrials(report){
   const panel=get('benchmark-agent-trials');

@@ -361,6 +361,8 @@ fn tools() -> Value {
             "inputSchema": {"type": "object", "properties": {
                 "model": {"type": "string"},
                 "context_tokens": {"type": "integer", "minimum": 1, "maximum": u32::MAX, "description": "Estimate memory for this context size. Requires model."},
+                "expected_input_tokens": {"type":"integer","minimum":1,"maximum":u32::MAX,"description":"Optional total estimated uncached prompt tokens for one request; requires model and expected_output_tokens."},
+                "expected_output_tokens": {"type":"integer","minimum":1,"maximum":u32::MAX,"description":"Optional expected generated tokens for one request; requires model and expected_input_tokens."},
                 "system": {"type": "boolean"}
             }, "additionalProperties": false},
             "annotations": {"readOnlyHint": true}
@@ -585,6 +587,8 @@ pub(super) fn is_session_id(value: &str) -> bool {
 struct Inspect {
     model: Option<String>,
     context_tokens: Option<NonZeroU32>,
+    expected_input_tokens: Option<NonZeroU32>,
+    expected_output_tokens: Option<NonZeroU32>,
     #[serde(default)]
     system: bool,
 }
@@ -1450,6 +1454,12 @@ async fn finish_delegation(app: &App, id: u64, succeeded: bool, context_changed:
 }
 
 async fn inspect(app: Arc<App>, request: Inspect) -> Result<String, String> {
+    let workload=request.expected_input_tokens.zip(request.expected_output_tokens)
+        .map(|(input,output)|(input.get(),output.get()));
+    if request.expected_input_tokens.is_some()!=request.expected_output_tokens.is_some()
+        || (workload.is_some()&&request.model.is_none()) {
+        return Err("Both expected token counts and model are required for a routing estimate".into());
+    }
     if request.context_tokens.is_some() && request.model.is_none() {
         return Err("context_tokens requires model".into());
     }
@@ -1471,8 +1481,25 @@ async fn inspect(app: Arc<App>, request: Inspect) -> Result<String, String> {
         };
         let context_window = selection.tokens;
         let context_source = selection.source;
+        let metrics=app.metrics.lock().await.sample().await;
+        let store=app.clone();
+        let name=model.clone();
+        let (current,residency)=tokio::task::spawn_blocking(move||{
+            let provider=Provider::RustingStrata.pi(Some(&store)).ok();
+            let current=provider.as_ref().and_then(|p|store.strata_models.profile_identity(p,&name,&metrics.gpus).ok()).map(|(id,_)|id);
+            let residency=provider.as_ref().and_then(|p|store.strata_models.residency(p).ok())
+                .and_then(|v|serde_json::to_value(v).ok());
+            (current,residency)
+        }).await.map_err(|e|e.to_string())?;
+        let residents=rs_resident_windows(&model,residency.as_ref());
+        let identity=benchmark.fixed_comparison.as_ref().and_then(|r|fixed_rs_identity(r,current.as_deref()));
+        let scorecard=benchmark.code_mode_benchmark.as_ref().map(|report|{
+            let recorded=report.environment.as_ref().and_then(|v|v["rustingstrata_identity"].as_str());
+            report.scorecard_with_identity(recorded.zip(current.as_deref()).map(|(a,b)|a==b))
+        });
+        let cost=routing_cost(&benchmark,identity,residents,context_window.map(u64::from),workload);
         return Ok(json!({ "model": model, "context_tokens": context_window, "context_source": context_source, "context_reason": selection.reason,
-            "benchmark_and_settings": benchmark, "busy": app.task.borrow().busy() }).to_string());
+            "benchmark_and_settings": benchmark, "agent_benchmark_scorecard":scorecard,"routing_cost":cost,"busy": app.task.borrow().busy() }).to_string());
     }
     let metrics = app.metrics.lock().await.sample().await;
     let mut output = format!("busy={}", app.task.borrow().busy());
@@ -1561,11 +1588,15 @@ async fn inspect(app: Arc<App>, request: Inspect) -> Result<String, String> {
         } else {
             None
         };
+        let cost=ollama_routing_cost(&record,&metrics,&model,requested_tokens.or(record.context_tokens.map(u64::from)).or(solo.tokens.map(u64::from)),workload);
         write!(
             output,
             "\n{}",
             json!({
                 "model": model,
+                "routing_cost":cost,
+                "agent_benchmark_scorecard":record.code_mode_benchmark.as_ref().map(|report|report.scorecard_with_identity(
+                    report.identity_matches(metrics.model_digests.as_ref().and_then(|d|d.get(&model)),metrics.ollama_version.as_ref()))),
                 "code_mode_benchmark_identity_matches": record.code_mode_benchmark.as_ref().and_then(|report| report.identity_matches(metrics.model_digests.as_ref().and_then(|d| d.get(&model)), metrics.ollama_version.as_ref())),
                 "benchmark_and_settings": record,
                 "loaded": loaded,
@@ -1641,10 +1672,29 @@ async fn append_summary(
     names.extend(tokio::task::spawn_blocking(move || providers::additional_models(&store)).await.unwrap_or_default());
     names.retain(|name| mode.allows_model(name));
     let store = app.clone();
-    let fixed = tokio::task::spawn_blocking(move || {
+    let snapshot=metrics.clone();
+    let (fixed, rs_scorecards,costs) = tokio::task::spawn_blocking(move || {
         let mut results = serde_json::Map::new();
+        let mut rs_scorecards=serde_json::Map::new();
+        let mut costs=serde_json::Map::new();
+        let rs_provider=if names.iter().any(|name|name.starts_with("rustingstrata::")) {Provider::RustingStrata.pi(Some(&store)).ok()}else{None};
+        let rs_residency=rs_provider.as_ref().and_then(|p|store.strata_models.residency(p).ok()).and_then(|v|serde_json::to_value(v).ok());
         for name in names {
             if let Ok(record) = model_settings(&store, &name) {
+                if name.starts_with("rustingstrata::") {
+                    let current=if record.fixed_comparison.is_some()||record.code_mode_benchmark.is_some(){
+                        rs_provider.as_ref().and_then(|provider|store.strata_models.profile_identity(provider,&name,&snapshot.gpus).ok()).map(|(id,_)|id)
+                    }else{None};
+                    let identity=record.fixed_comparison.as_ref().and_then(|r|fixed_rs_identity(r,current.as_deref()));
+                    costs.insert(name.clone(),routing_cost(&record,identity,rs_resident_windows(&name,rs_residency.as_ref()),record.context_tokens.map(u64::from),None));
+                    if let Some(report)=record.code_mode_benchmark.as_ref(){
+                        let recorded=report.environment.as_ref().and_then(|v|v["rustingstrata_identity"].as_str());
+                        let matches=recorded.zip(current.as_deref()).map(|(a,b)|a==b);
+                        rs_scorecards.insert(name.clone(),report.scorecard_with_identity(matches));
+                    }
+                } else {
+                    costs.insert(name.clone(),ollama_routing_cost(&record,&snapshot,&name,record.context_tokens.map(u64::from),None));
+                }
                 let item = match record.fixed_comparison {
                     Some(report) => json!({
                         "protocol": report["protocol"],
@@ -1659,9 +1709,13 @@ async fn append_summary(
                 results.insert(name, item);
             }
         }
-        results
+        (results,rs_scorecards,costs)
     }).await.map_err(|_| "Could not read fixed benchmark data")?;
+    write!(output,"\nrouting_cost_evidence={}",Value::Object(costs)).expect("writing to String");
     write!(output, "\nfixed_benchmark_v5={}", Value::Object(fixed)).expect("writing to String");
+    if !rs_scorecards.is_empty(){
+        write!(output,"\nrustingstrata_agent_benchmark_scorecards={}",Value::Object(rs_scorecards)).expect("writing to String");
+    }
     if !mode.allows(Provider::Ollama) {
         return Ok(());
     }
@@ -1717,6 +1771,78 @@ async fn append_summary(
         write!(output, "\nagent_benchmark_scorecards={}", json!(scorecards)).expect("writing to String");
     }
     Ok(())
+}
+
+// Resident snapshots are evidence, not a reservation: the queue may evict
+// runners or choose another context before the task actually starts.
+fn rs_resident_windows(model:&str,residency:Option<&Value>)->Option<Vec<u64>> {
+    let r=residency?;
+    if r["loading"].as_bool()? || r["busy"].as_u64()?!=0 {return None;}
+    if r["model"].as_str()==Some(model) {
+        Some(vec![r["context_tokens"].as_u64()?])
+    } else if r.get("model").is_some_and(|v|v.is_null()||v.is_string()) {Some(Vec::new())}
+    else {None}
+}
+
+fn fixed_rs_identity(report:&Value,current:Option<&str>)->Option<bool>{
+    let recorded=report["samples"][0]["identity"]["profile_identity"][0].as_str()?;
+    Some(recorded==current?)
+}
+
+pub(super) fn ollama_routing_cost(record:&benchmark::Record,metrics:&telemetry::Metrics,model:&str,context:Option<u64>,workload:Option<(u32,u32)>)->Value{
+    let identity=record.fixed_comparison.as_ref().and_then(|r|{
+        let recorded=&r["samples"][0]["identity"];
+        Some(recorded["catalog_identity"][1].as_str()?==metrics.model_digests.as_ref()?.get(model)?.as_str()
+            && recorded["version"].as_str()?==metrics.ollama_version.as_deref()?)
+    });
+    let residents=metrics.models.as_ref().and_then(|models|models.iter()
+        .filter(|entry|entry.context_profile&&ollama::same_model(&entry.name,model))
+        .map(|entry|entry.context_length).collect::<Option<Vec<_>>>());
+
+    routing_cost(record,identity,residents,context,workload)
+}
+
+pub(super) fn rs_routing_cost(app:&App,record:&benchmark::Record,metrics:&telemetry::Metrics,model:&str,context:Option<u64>)->Value{
+    let provider=Provider::RustingStrata.pi(Some(app)).ok();
+    let residency=provider.as_ref().and_then(|p|app.strata_models.residency(p).ok()).and_then(|v|serde_json::to_value(v).ok());
+    let current=record.fixed_comparison.as_ref().and_then(|_|provider.as_ref())
+        .and_then(|p|app.strata_models.profile_identity(p,model,&metrics.gpus).ok()).map(|(id,_)|id);
+    let identity=record.fixed_comparison.as_ref().and_then(|r|fixed_rs_identity(r,current.as_deref()));
+    routing_cost(record,identity,rs_resident_windows(model,residency.as_ref()),context,None)
+}
+
+// A 4K native rate is not a prediction for a 128K Pi task. Only compute
+// a single-request reference when the requested window matches and all
+// inputs are known; never rank different task classes with invented sizes.
+fn routing_cost(record:&benchmark::Record,identity:Option<bool>,residents:Option<Vec<u64>>,context:Option<u64>,workload:Option<(u32,u32)>)->Value{
+    let fixed=record.fixed_comparison.as_ref().filter(|r|r["protocol"]=="benchmark_v5_fixed_4k"&&r["status"]=="complete");
+    let summary=fixed.map(|r|&r["summary"]);
+    let metric=|key:&str|summary.and_then(|s|{
+        let value=&s[key];
+        (value["samples"].as_u64()? >= 3).then_some(value["median"].as_f64()?).filter(|v|v.is_finite()&&*v>=0.0)
+    });
+    let load=metric("load_ready_ms");
+    let prefill=metric("warm_native_prefill_tokens_per_second").filter(|v|*v>0.0);
+    let decode=metric("warm_observed_decode_tokens_per_second").filter(|v|*v>0.0);
+    let reuse=context.zip(residents.as_ref()).map(|(ctx,windows)|windows.contains(&ctx));
+    let estimate=(||{
+        if identity!=Some(true)||context!=Some(4096)||fixed.and_then(|r|r["context_tokens"].as_u64())!=Some(4096){return None;}
+        let (input,output)=workload?;
+        if u64::from(input)+u64::from(output)>4096{return None;}
+        let prefill_ms=f64::from(input)*1000.0/prefill?;
+        let decode_ms=f64::from(output)*1000.0/decode?;
+        let load_ms=load?;
+        Some(json!({"warm_reference_ms":prefill_ms+decode_ms,"cold_reference_ms":load_ms+prefill_ms+decode_ms,
+            "selected_reference_ms":reuse.map(|reuse|prefill_ms+decode_ms+if reuse{0.0}else{load_ms}),
+            "input_tokens":input,"output_tokens":output}))
+    })();
+    json!({"resident_managed_contexts":residents,"requested_context_tokens":context,"exact_resident_context_observed":reuse,
+        "fixed_identity_matches":identity,"fixed_context_tokens":fixed.and_then(|r|r["context_tokens"].as_u64()),
+        "saved_context_tokens":record.context_tokens,"saved_code_mode":record.code_mode,"saved_thinking":record.think,"pi_check":record.pi_check,
+        "cold_load_median_ms":load,"warm_prefill_tokens_per_second":prefill,"warm_decode_tokens_per_second":decode,
+        "fixed_measured_at_unix":fixed.and_then(|r|r["measured_at_unix"].as_u64()),
+        "reference_estimate":estimate,
+        "scope":"4K single-request reference only; excludes Pi/tool/review/rework, queue wait and RS process restart; no reservation or guarantee. Check current context/memory and role first."})
 }
 
 fn number(value: Option<f64>) -> String {
@@ -2079,6 +2205,26 @@ fn room(memory: &telemetry::Memory, releasable: Option<u64>) -> u64 {
 #[cfg(test)]
 mod saved_chat_policy_tests {
     use super::*;
+
+    #[test]
+    fn routing_reference_requires_verified_fixed_context_and_known_usage() {
+        let record:benchmark::Record=serde_json::from_value(json!({"fixed_comparison":{
+            "protocol":"benchmark_v5_fixed_4k","status":"complete","context_tokens":4096,
+            "summary":{"load_ready_ms":{"median":1000,"samples":3},
+            "warm_native_prefill_tokens_per_second":{"median":100,"samples":3},
+            "warm_observed_decode_tokens_per_second":{"median":50,"samples":3}}
+        }})).unwrap();
+        let warm=routing_cost(&record,Some(true),Some(vec![4096]),Some(4096),Some((100,50)));
+        assert_eq!(warm["reference_estimate"]["selected_reference_ms"],2000.0);
+        let cold=routing_cost(&record,Some(true),Some(vec![8192]),Some(4096),Some((100,50)));
+        assert_eq!(cold["reference_estimate"]["selected_reference_ms"],3000.0);
+        let unknown=routing_cost(&record,Some(true),None,Some(4096),Some((100,50)));
+        assert!(unknown["reference_estimate"]["selected_reference_ms"].is_null());
+        for (identity,context,workload) in [(None,4096,Some((100,50))),(Some(false),4096,Some((100,50))),
+            (Some(true),8192,Some((100,50))),(Some(true),4096,None),(Some(true),4096,Some((4096,1)))] {
+            assert!(routing_cost(&record,identity,Some(vec![4096]),Some(context),workload)["reference_estimate"].is_null());
+        }
+    }
 
     #[test]
     fn direct_inference_requires_both_saved_ids() {
