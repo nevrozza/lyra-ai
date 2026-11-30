@@ -230,6 +230,10 @@ impl PiProvider {
 impl Provider {
     pub(super) const ALL: [Self; 2] = [Self::Ollama, Self::RustingStrata];
 
+    pub(super) fn id(self) -> &'static str {
+        match self { Self::Ollama => "ollama", Self::RustingStrata => "rustingstrata" }
+    }
+
     pub(super) fn store(self, app: &App) -> &benchmark::Store {
         match self {
             Self::Ollama => &app.benchmarks,
@@ -358,7 +362,7 @@ impl Provider {
     pub(super) fn pi(self, app: Option<&App>) -> Result<PiProvider, String> {
         match self {
             Self::Ollama => Ok(PiProvider {
-                id: "ollama",
+                id: self.id(),
                 base_url: "http://127.0.0.1:11434/v1".into(),
                 api_key: "ollama",
                 token_limit: "minus-one",
@@ -369,7 +373,7 @@ impl Provider {
                     .and_then(|app| app.strata_models.endpoint())
                     .ok_or("RustingStrata is not running. Start it in Lyra's Models panel.")?;
                 Ok(PiProvider {
-                    id: "rustingstrata",
+                    id: self.id(),
                     base_url: format!("{url}/v1"),
                     api_key: if std::env::var_os("STRATA_API_KEY")
                         .is_some_and(|key| !key.is_empty())
