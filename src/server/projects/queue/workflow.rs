@@ -189,7 +189,8 @@ pub(super) fn add_candidates(
 enum Stage {
     Implementation,
     Review,
-    Fix,
+    #[serde(rename = "fix")]
+    LegacyFix,
     BatchFix,
     Launch,
 }
@@ -201,8 +202,9 @@ pub(super) struct Workflow {
     fixes: usize,
     #[serde(default = "first_round")]
     round: u8,
-    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
-    pending_fixes: VecDeque<Finding>,
+    // Only old persisted sequential workflows use this queue.
+    #[serde(default, rename = "pending_fixes", skip_serializing_if = "VecDeque::is_empty")]
+    legacy_pending_fixes: VecDeque<Finding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     config: Option<Config>,
 }
@@ -247,7 +249,7 @@ impl Workflow {
             stage: Stage::Implementation,
             fixes: 0,
             round: first_round(),
-            pending_fixes: VecDeque::new(),
+            legacy_pending_fixes: VecDeque::new(),
             config: Some(config),
         }
     }
@@ -276,7 +278,7 @@ impl Workflow {
         match self.stage {
             Stage::Implementation=>quality::Stage::Root,
             Stage::Review=>quality::Stage::Review,
-            Stage::Fix|Stage::BatchFix=>quality::Stage::Fix,
+            Stage::LegacyFix|Stage::BatchFix=>quality::Stage::Fix,
             Stage::Launch=>quality::Stage::Launch,
         }
     }
@@ -295,7 +297,7 @@ impl Workflow {
     pub(super) fn role(&self, requested: Role) -> Option<Role> {
         match self.stage {
             Stage::Implementation => Some(requested),
-            Stage::Fix | Stage::BatchFix => Some(Role::Fix),
+            Stage::LegacyFix | Stage::BatchFix => Some(Role::Fix),
             Stage::Review => Some(Role::Review),
             Stage::Launch => None,
         }
@@ -303,7 +305,7 @@ impl Workflow {
 
     pub(super) fn omit_config(&mut self) {
         self.config = None;
-        self.pending_fixes.clear();
+        self.legacy_pending_fixes.clear();
     }
 
     pub(super) fn advance(
@@ -321,8 +323,8 @@ impl Workflow {
         let mut follow_up = self.clone();
         let next = match self.stage {
             Stage::Implementation => follow_up.review_step(&config.review),
-            Stage::Fix => {
-                if let Some(fix) = follow_up.next_fix() {
+            Stage::LegacyFix => {
+                if let Some(fix) = follow_up.next_legacy_fix() {
                     return Ok(vec![fix]);
                 }
                 follow_up.round += 1;
@@ -447,9 +449,9 @@ impl Workflow {
         )
     }
 
-    fn next_fix(&mut self) -> Option<NextStep> {
-        let finding = self.pending_fixes.pop_front()?;
-        Some(self.fix_step(&finding, Stage::Fix))
+    fn next_legacy_fix(&mut self) -> Option<NextStep> {
+        let finding = self.legacy_pending_fixes.pop_front()?;
+        Some(self.fix_step(&finding, Stage::LegacyFix))
     }
 
     fn fix_step(&mut self, finding: &Finding, stage: Stage) -> NextStep {
@@ -478,7 +480,7 @@ Return one JSON verdict. Use {"status":"pass","summary":"change made or confirme
             name,
             job: Job {
                 model: model.to_owned(),
-                model_reason: Some(match stage { Stage::Review=>"Review model specified by workflow configuration",Stage::Fix|Stage::BatchFix=>"Correction model proposed by reviewer",Stage::Launch=>"Startup verification model configured by orchestrator",Stage::Implementation=>"Configured implementation model" }.into()),
+                model_reason: Some(match stage { Stage::Review=>"Review model specified by workflow configuration",Stage::LegacyFix|Stage::BatchFix=>"Correction model proposed by reviewer",Stage::Launch=>"Startup verification model configured by orchestrator",Stage::Implementation=>"Configured implementation model" }.into()),
                 quality:None,
                 dispatch: None,
                 diagnostics: None,
