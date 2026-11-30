@@ -873,26 +873,14 @@ fn arguments<T: serde::de::DeserializeOwned>(args: Value) -> Result<T, String> {
     serde_json::from_value(args).map_err(|error| format!("Invalid arguments: {error}"))
 }
 
-pub(super) fn resolve_model(installed: &[String], name: &str) -> Result<String, String> {
-    let requested = ModelRef::parse(name)?;
-    installed
-        .iter()
-        .find(|model| model.as_str() == name)
-        .or_else(|| {
-            installed
-                .iter()
-                .find(|model| requested.provider == Provider::Ollama && !model.contains("::") && ollama::same_model(model, name))
-        })
-        .cloned()
-        .ok_or_else(|| format!("Model is not installed: {name}"))
-}
+pub(super) use super::providers::resolve_model;
 
 async fn installed_inference_model(app: &Arc<App>, requested: &str) -> Result<String, String> {
     let store = app.clone();
     let requested = requested.to_owned();
     tokio::task::spawn_blocking(move || {
         let engine = ModelRef::parse(&requested)?.provider;
-        resolve_model(&engine.catalog(&store)?, &requested)
+        engine.resolve(&store, &requested)
     }).await.map_err(|error| error.to_string())?
 }
 
@@ -988,69 +976,21 @@ async fn run_pi(
         ));
     }
     let mode = saved_mode.or(request.mode).unwrap_or_default();
-    let store = app.clone();
-    let requested = request.model;
-    let (model, engine, mut provider, thinking_capability) = tokio::task::spawn_blocking(move || {
-        let engine = ModelRef::parse(&requested)?.provider;
-        let model = resolve_model(&engine.catalog(&store)?, &requested)?;
-        let provider = engine.pi(Some(&store))?;
-        let capability = if engine == Provider::RustingStrata {
-            store.strata_models.thinking_capability(&provider, &model)
-        } else {
-            super::rustingstrata::ThinkingCapability::Unknown
-        };
-        Ok::<_, String>((model, engine, provider, capability))
-    }).await.map_err(|error| error.to_string())??;
     let dashboard = matches!(origin, projects::MessageOrigin::Dashboard);
-    let store = app.clone();
-    let source = model.clone();
     let text_only = mode == ChatMode::Chat;
     if text_only && request.role.is_some() {
         return Err("role requires Work mode".into());
     }
     let requested_context = request.context_tokens.map(NonZeroU32::get);
-    let managed_context = engine.managed_context(&app, &model, requested_context)?;
-    let (mut tokens, think, code_mode) = if engine == Provider::RustingStrata {
-        let record = model_settings(&app, &model)?;
-        if !text_only && record.tools_unsupported() {
-            return Err(format!("{model}: RustingStrata rejected native tools. Select another model or rerun the Pi check after updating the engine. Chat remains available."));
-        }
-        if !text_only && record.pi_check == Some(false) {
-            return Err(format!("{model} failed Lyra's Pi check. Repeat the check or select another model."));
-        }
-        (managed_context, thinking_capability.effective(record.think), record.code_mode)
-    } else { tokio::task::spawn_blocking(move || {
-        let estimate = context::estimate(&source);
-        if text_only && estimate.as_ref().and_then(|info| info.capabilities.as_ref())
-            .is_some_and(|capabilities| !capabilities.iter().any(|item| item == "completion"))
-        {
-            return Err(format!("Модель {source} не поддерживает текстовые ответы."));
-        }
-        let unsupported = estimate.as_ref().and_then(|info| info.supports_agent_tools()) == Some(false);
-        if unsupported && !text_only {
-            return Err(if dashboard {
-                format!("Модель {source} не поддерживает инструменты Pi для режима Work. Выберите другую модель или переключитесь на Chat.")
-            } else {
-                format!("{source} lacks Ollama text generation or tool calling support required for agentic Pi tasks. Inspect another model.")
-            });
-        }
-        let record = model_settings(&store, &source)?;
-        let failed = record.pi_check == Some(false);
-        if failed && !text_only {
-            return Err(if dashboard {
-                format!("Модель {source} не прошла проверку Pi для режима Work. Выберите другую модель, повторите проверку или переключитесь на Chat.")
-            } else {
-                format!("{source} failed Lyra's Pi benchmark. Choose another model or rerun the Pi benchmark in Lyra.")
-            });
-        }
-        if let Some(tokens) = requested_context {
-            context::validate_window(&source, tokens, estimate.as_ref())?;
-        }
-        let tokens = requested_context.or(record.context_tokens);
-        Ok((tokens, record.think, record.code_mode))
-    })
-    .await
-    .map_err(|error| error.to_string())?? };
+    let store = app.clone();
+    let requested = request.model;
+    let (model, engine, (mut tokens, think, code_mode)) = tokio::task::spawn_blocking(move || {
+        let engine = ModelRef::parse(&requested)?.provider;
+        let model = engine.resolve(&store, &requested)?;
+        let worker = engine.pi(Some(&store))?;
+        let settings = engine.dispatch_settings(&store, &worker, &model, requested_context, text_only, dashboard)?;
+        Ok::<_, String>((model, engine, settings))
+    }).await.map_err(|error| error.to_string())??;
     let scope = DelegationScope::Project {
         session_id,
         work: !text_only,
@@ -1124,26 +1064,20 @@ async fn run_pi(
             });
         }
     };
-    if engine == Provider::RustingStrata {
-        let store = app.clone();
-        let target = model.clone();
-        // The endpoint may have changed between catalog lookup and reservation.
-        let prepared = tokio::task::spawn_blocking(move || {
-            let worker = engine.pi(Some(&store))?;
-            store.strata_models.prepare(&worker, &target, context_window)?;
-            Ok::<_, String>(worker)
-        }).await.map_err(|error| error.to_string()).and_then(|result| result);
-        match prepared {
-            Ok(worker) => provider = worker,
-            Err(error) => {
-                app.runtime_profiles.outcome(delegation,Some(&error),None,None);
-                if reserved.is_none() && finish_delegation(&app, delegation, false, false).await {
-                    return Ok(user_cancelled_output(trace, context_window));
-                }
-                return Err(error);
+    let store = app.clone();
+    let target = model.clone();
+    let prepared = tokio::task::spawn_blocking(move || engine.prepare_worker(&store, &target, context_window))
+        .await.map_err(|error| error.to_string()).and_then(|result| result);
+    let provider = match prepared {
+        Ok(worker) => worker,
+        Err(error) => {
+            app.runtime_profiles.outcome(delegation, Some(&error), None, None);
+            if reserved.is_none() && finish_delegation(&app, delegation, false, false).await {
+                return Ok(user_cancelled_output(trace, context_window));
             }
+            return Err(error);
         }
-    }
+    };
     let config = app
         .pi_agent_dir
         .clone()
@@ -1489,7 +1423,7 @@ async fn inspect(app: Arc<App>, request: Inspect) -> Result<String, String> {
         let model = requested.clone();
         let store = app.clone();
         let (model, benchmark) = tokio::task::spawn_blocking(move || {
-            let model = resolve_model(&engine.catalog(&store)?, &model)?;
+            let model = engine.resolve(&store, &model)?;
             let benchmark = store.strata_benchmarks.get(&model).map_err(|error| error.to_string())?;
             Ok::<_, String>((model, benchmark))
         }).await.map_err(|error| error.to_string())??;
