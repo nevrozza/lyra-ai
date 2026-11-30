@@ -657,7 +657,7 @@ async fn run_inner(
     log(
         Kind::Pi,
         "Pi",
-        &workspace.display().to_string(),
+        &remote.map(|compute| compute.root.clone()).unwrap_or_else(|| workspace.display().to_string()),
         Some("running"),
     );
     let mut stdin = child.stdin.take();
