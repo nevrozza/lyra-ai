@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
+import vm from 'node:vm';
 const read = path => readFileSync(new URL(path, import.meta.url), 'utf8');
 const html = read('../index.html');
 const models = read('../js/models.js');
@@ -41,4 +42,31 @@ test('routing profile controls three catalog modes without replacing the selecte
   assert.match(models, /\/model\/benchmark\/both/);
   assert.match(models, /\/model\/routing/);
   assert.match(read('../js/model-list.js'), /model-list-section/);
+});
+
+test('chat model choices are grouped by provider without merging matching model names', () => {
+  const projects = read('../js/projects.js');
+  const source = projects.match(/export function groupChatModels\(models\) \{[\s\S]*?\n\}/)?.[0];
+  assert.ok(source);
+  const group = vm.runInNewContext('(' + source.replace('export ', '') + ')');
+  const plain = value => JSON.parse(JSON.stringify(value));
+  assert.deepEqual(plain(group(['rustingstrata::qwen', 'qwen', 'gemma', 'rustingstrata::gemma'])), [
+    { title: 'Ollama', models: ['qwen', 'gemma'] },
+    { title: 'RustingStrata', models: ['rustingstrata::qwen', 'rustingstrata::gemma'] },
+  ]);
+  assert.deepEqual(plain(group(['rustingstrata::qwen'])), [
+    { title: 'RustingStrata', models: ['rustingstrata::qwen'] },
+  ]);
+  assert.deepEqual(plain(group(['qwen'])), [{ title: 'Ollama', models: ['qwen'] }]);
+  assert.deepEqual(plain(group([])), []);
+  assert.match(projects, /groupChatModels\(models\)\.map\(section =>/);
+  assert.match(projects, /chatModels\.set\(chatId, model\)/);
+});
+
+test('model list no longer shows robot badge but preserves action information', () => {
+  const list = read('../js/model-list.js');
+  assert.doesNotMatch(html, /model-ai-icon/);
+  assert.doesNotMatch(list, /model-ai-icon|robotTitle/);
+  assert.doesNotMatch(read('../app.css'), /\.list-model-ai\s*\{/);
+  assert.match(list, /button\.title = \[labelFor\(name\), roleLabel, view\.label, view\.detail, aiLabel\]/);
 });
