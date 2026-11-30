@@ -851,7 +851,7 @@ impl Store {
     pub(crate) fn benchmark_export(&self)->io::Result<Value>{
         let records=self.snapshot()?;
         let revision=Self::benchmark_revision(&records)?;
-        Ok(json!({"revision":revision,"comparison_protocol":"benchmark_v5_fixed_4k","models":records}))
+        Ok(json!({"revision":revision,"comparison_protocol":"benchmark_v5_fixed_4k","models":&*records}))
     }
 
     fn benchmark_revision(records:&Records)->io::Result<String>{
