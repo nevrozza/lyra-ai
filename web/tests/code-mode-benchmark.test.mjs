@@ -148,3 +148,11 @@ test('fixed V5 comparison never substitutes native legacy startup metrics', () =
   assert.ok(!nodes.has('benchmark-launch-time'));
   assert.equal(nodes.get('benchmark-fixed-results').children.length,8);
 });
+
+test('capability counts distinguish attempts from verified mode use',()=>{
+  const sample=(passed,mode,ctx=4096)=>({passed,observed_context_tokens:ctx,usage:{code_mode_calls:mode?1:0,nested_calls:mode?1:0}});
+  const rows=context.capabilityRows({context_tokens:4096,trials:[{scenario:'implement',off:sample(true,false),on:sample(true,false)},{scenario:'implement',off:sample(false,false),on:sample(true,true,8192)}]});
+  const row=rows.find(r=>r.id==='implement');
+  assert.equal(row.off.attempted,2);assert.equal(row.off.verifiedPassed,1);assert.equal(row.on.passed,2);assert.equal(row.on.verifiedPassed,0);
+  assert.equal(rows.find(r=>r.id==='bug_fix').off.attempted,0);
+});

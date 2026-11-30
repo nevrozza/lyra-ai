@@ -152,3 +152,12 @@ RustingStrata Auto now uses its own multi-window cold context profile (quick/ful
 The context profiling prompt is calibrated with `/tokenize`, and a point is eligible only when observed input fills at least 95% of the configured window, at least 64 output tokens are generated, and the reported training context allows that window. This is needed for lazy KV allocation. Verified cold points, including compatible resident allocation, are the only memory evidence used. Actual speed and memory measurements require a running supported engine/GPU.
 
 RustingStrata Auto uses the same short speed fixture, 30% slowdown threshold, GPU budget and window search as Ollama. RustingStrata also fills at least 95% of the window in a separate request to verify lazy KV memory. The short probe is saved as `speed_probe`, the full-window sample retains its actual timing and physical peak. Legacy profiles remain readable but require remeasurement before Auto can use them. Both providers use a 300-second Pi compatibility timeout. Explicit tool refusals are reported separately; Gemma4 in the current RustingStrata special runner rejects native tools, so use Ollama for agent tasks until upstream support exists.
+
+## Development roadmap
+
+Planned, not yet implemented as new features:
+- Adaptive execution pipelines: choose decomposition and review depth based on task, capacity and cost; avoid mandatory fixed pipelines.
+- Durable task checkpoints and recovery: verified progress, files, remaining checks and resumable handoffs; build on existing interrupted-task recovery.
+- Optional isolated Git worktree mode for parallel/risky tasks; retain direct mode and non-Git projects.
+
+Task-specific machine-verifiable completion contracts are deferred for now. Real-world delegation quality feedback requires a separate design (explicit acceptance, comparable task categories and attribution; process exit alone is not quality evidence).
