@@ -1,6 +1,6 @@
 use std::{
     fs,
-    net::{Ipv4Addr, TcpListener},
+    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     path::PathBuf,
     process::Stdio,
     sync::{Arc, Mutex},
@@ -38,6 +38,32 @@ impl Service {
         if let Ok(mut child) = self.child.lock() {
             *child = None;
         }
+    }
+
+    // An unavailable HTTP API is not evidence that the runner is empty.
+    // Only a refused connection and no live Lyra-managed process establish
+    // that the configured local endpoint is stopped. Other failures remain
+    // errors, including a starting process or a listening but unhealthy API.
+    pub(super) fn benchmark_runners(&self) -> Result<Vec<ollama::Model>, String> {
+        let mut child = self.child.lock().map_err(|error| error.to_string())?;
+        if let Some(models) = ollama::running_models() { return Ok(models); }
+        let managed_running = match child.as_mut() {
+            Some(process) => process.try_wait().map_err(|error| error.to_string())?.is_none(),
+            None => false,
+        };
+        let connection = TcpStream::connect_timeout(
+            &SocketAddr::from((Ipv4Addr::LOCALHOST, PORT)), Duration::from_millis(800),
+        );
+        if endpoint_stopped(managed_running, connection.err().map(|error| error.kind())) {
+            Ok(Vec::new())
+        } else {
+            Err("Cannot verify Ollama runner state: local endpoint is starting, listening without a valid API response, or unreachable for an unknown reason".into())
+        }
+    }
+
+    pub(super) fn require_benchmark_empty(&self) -> Result<(), String> {
+        if self.benchmark_runners()?.is_empty() { Ok(()) }
+        else { Err("Unload Ollama runners before RustingStrata profiling".into()) }
     }
 
     fn launch(&self, app: &App) -> Result<Option<Vec<String>>, HttpError> {
@@ -105,6 +131,10 @@ impl Service {
     }
 }
 
+fn endpoint_stopped(managed_running: bool, error: Option<std::io::ErrorKind>) -> bool {
+    !managed_running && error == Some(std::io::ErrorKind::ConnectionRefused)
+}
+
 fn executable() -> Option<PathBuf> {
     let name = if cfg!(windows) {
         "ollama.exe"
@@ -149,6 +179,11 @@ async fn start(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Status
             "Запуск Ollama доступен в локальной панели Lyra.".into(),
         ));
     }
+    // Serialize starting a managed provider with benchmark admission.
+    let admission = app.context_admission.lock().await;
+    if app.task.borrow().benchmark_model().is_some() {
+        return Err((StatusCode::CONFLICT, "Cannot start Ollama during a benchmark".into()));
+    }
     let preferred = app.task.borrow().model().map(str::to_owned);
     let models = tokio::time::timeout(Duration::from_secs(55), async {
         let store = app.clone();
@@ -176,7 +211,23 @@ async fn start(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Status
             ),
         )
     })??;
+    drop(admission);
     app.metrics.lock().await.invalidate();
     super::apply_ollama_catalog(app, preferred, models).await;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::ErrorKind;
+
+    #[test]
+    fn only_a_refused_endpoint_without_a_live_child_is_stopped() {
+        assert!(endpoint_stopped(false, Some(ErrorKind::ConnectionRefused)));
+        assert!(!endpoint_stopped(true, Some(ErrorKind::ConnectionRefused)));
+        assert!(!endpoint_stopped(false, Some(ErrorKind::TimedOut)));
+        assert!(!endpoint_stopped(false, Some(ErrorKind::PermissionDenied)));
+        assert!(!endpoint_stopped(false, None));
+    }
 }

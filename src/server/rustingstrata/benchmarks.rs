@@ -262,9 +262,7 @@ pub(super) async fn run(
     let store = app.clone();
     let key = model.to_owned();
     let prepared = tokio::task::spawn_blocking(move || {
-        if !crate::ollama::running_models().is_some_and(|models| models.is_empty()) {
-            return Err("Unload Ollama runners before cold RustingStrata profiling".into());
-        }
+        store.ollama_service.require_benchmark_empty()?;
         let worker = store.strata_models.empty_for_profile(&store)?;
         let gpus = benchmark::gpu_snapshot();
         let identity = store.strata_models.profile_identity(&worker, &key, &gpus);
@@ -286,8 +284,8 @@ pub(super) async fn run(
                     (_, Some(_)) => break,
                     (_, None) => match windows.next() { Some(tokens) => tokens, None => break },
                 };
-                if !crate::ollama::running_models().is_some_and(|entries|entries.is_empty()) {
-                    profile.stopped_reason = Some("Ollama is no longer isolated".into()); break;
+                if let Err(error) = store.ollama_service.require_benchmark_empty() {
+                    profile.stopped_reason = Some(error); break;
                 }
                 if store.strata_models.benchmark_resident(&store)?.is_some_and(|resident|resident!=key) {
                     profile.stopped_reason = Some("Unrelated RustingStrata model appeared during profiling".into()); break;
@@ -303,8 +301,8 @@ pub(super) async fn run(
                         tokens, sampler, started.elapsed().as_millis() as u64, reused, (!reused).then_some(weights)));
                 match point {
                     Ok(point) => {
-                        if !crate::ollama::running_models().is_some_and(|entries|entries.is_empty()) {
-                            profile.stopped_reason = Some("Ollama runner appeared during RustingStrata profiling".into()); break;
+                        if let Err(error) = store.ollama_service.require_benchmark_empty() {
+                            profile.stopped_reason = Some(error); break;
                         }
                         let props = worker.strata_props()?;
                         if !initialized {
@@ -352,8 +350,8 @@ pub(super) async fn run(
         }
         if store.task.borrow().benchmark_stop_requested() { return Ok(None); }
         // Free the measured runner before selecting against the actual free budget.
-        if !crate::ollama::running_models().is_some_and(|entries|entries.is_empty())
-            || store.strata_models.benchmark_resident(&store)?.is_some_and(|resident|resident!=key) {
+        store.ollama_service.require_benchmark_empty()?;
+        if store.strata_models.benchmark_resident(&store)?.is_some_and(|resident|resident!=key) {
             return Err("Cannot verify isolation before final RustingStrata probe".into());
         }
         let worker = store.strata_models.empty_for_profile(&store)?;
@@ -361,7 +359,16 @@ pub(super) async fn run(
             Some(tokens) => (tokens, "manual"),
             None => {
                 let choice = store.strata_models.auto_context(&store, &key, &benchmark::gpu_snapshot());
-                (choice.tokens.ok_or(choice.reason)?, choice.source)
+                let tokens = choice.tokens.ok_or_else(|| {
+                    let detail = store.strata_benchmarks.get(&key).ok()
+                        .and_then(|record| record.provider_profile)
+                        .and_then(|profile| profile.stopped_reason);
+                    match detail {
+                        Some(detail) => format!("Auto context unavailable: {}; context profiling stopped: {detail}", choice.reason),
+                        None => format!("Auto context unavailable: {}", choice.reason),
+                    }
+                })?;
+                (tokens, choice.source)
             }
         };
         let sampler = GpuSampler::start();
@@ -490,7 +497,7 @@ fn measure_performance(provider: &PiProvider, model: &str, context_tokens: u32, 
         ));
     }
     let input_tokens = count("prompt_tokens").ok_or("RustingStrata did not report input tokens")?;
-    let output_tokens = count("completion_tokens").ok_or("RustingStrata did not generate tokens")?;
+    let output_tokens = measured_output_tokens(&response)?;
     let stats = provider.strata_stats()?;
     let filled_window = profile_fill_verified(context_tokens, input_tokens, output_tokens)
         && stats.resident() == Some(model) && stats.slots <= 1
@@ -502,6 +509,15 @@ fn measure_performance(provider: &PiProvider, model: &str, context_tokens: u32, 
     Ok(ProviderPoint { sample, speed_probe: filled.is_some().then_some(probe), verified_gpu_bytes, resident_gpu_bytes, available_gpu_bytes, full_gpu_verified })
 }
 
+fn measured_output_tokens(response: &Value) -> Result<u64, String> {
+    let finish = response["choices"][0]["finish_reason"].as_str().unwrap_or("unknown");
+    match response["usage"]["completion_tokens"].as_u64() {
+        Some(n) if n > 0 => Ok(n),
+        Some(_) => Err(format!("RustingStrata generated zero tokens (finish_reason={finish})")),
+        None => Err(format!("RustingStrata did not report completion_tokens (finish_reason={finish})")),
+    }
+}
+
 fn performance_sample(provider: &PiProvider, response: &Value, context_tokens: u32, elapsed_ms: u64,
     preparation_ms: u64, reused: bool, memory: benchmark::AgentMemory) -> Result<ProviderPerformance, String> {
     let (timing, usage) = (&response["timings"], &response["usage"]);
@@ -509,6 +525,7 @@ fn performance_sample(provider: &PiProvider, response: &Value, context_tokens: u
         return Err(format!("RustingStrata changed context during benchmark: expected {context_tokens}"));
     }
     let count = |key: &str| usage[key].as_u64().filter(|count| *count > 0);
+    let output_tokens = measured_output_tokens(response)?;
     Ok(ProviderPerformance {
         measured_at_unix: now(),
         context_tokens,
@@ -517,7 +534,7 @@ fn performance_sample(provider: &PiProvider, response: &Value, context_tokens: u
         reused_model: Some(reused),
         input_tokens: count("prompt_tokens").ok_or("RustingStrata did not report input tokens")?,
         cached_input_tokens: usage["prompt_tokens_details"]["cached_tokens"].as_u64().or_else(|| timing["cache_n"].as_u64()),
-        output_tokens: count("completion_tokens").ok_or("RustingStrata did not generate tokens")?,
+        output_tokens,
         prefill_ms: timing["prompt_ms"].as_f64(),
         generation_ms: timing["predicted_ms"].as_f64(),
         prefill_tokens_per_second: timing["prompt_per_second"].as_f64(),
@@ -530,6 +547,12 @@ fn performance_sample(provider: &PiProvider, response: &Value, context_tokens: u
 #[cfg(test)]
 mod auto_profile_tests {
     use super::*;
+    #[test]
+    fn zero_generation_is_distinct_from_missing_usage() {
+        assert!(measured_output_tokens(&json!({"usage":{"completion_tokens":0},"choices":[{"finish_reason":"stop"}]})).unwrap_err().contains("zero tokens"));
+        assert!(measured_output_tokens(&json!({"choices":[{"finish_reason":"length"}]})).unwrap_err().contains("did not report completion_tokens"));
+        assert_eq!(measured_output_tokens(&json!({"usage":{"completion_tokens":128}})).unwrap(),128);
+    }
     #[test]
     fn short_prompts_cannot_establish_lazy_cache_demand() {
         assert!(profile_fill_verified(4096, 3920, 128));
