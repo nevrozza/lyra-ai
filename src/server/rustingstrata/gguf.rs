@@ -38,7 +38,7 @@ fn classify(template: &str) -> ThinkingCapability {
         "reasoning_effort", "<|channel|>", "<|analysis|>", "<|thinking|>",
         "<|think|>", "<|start_of_thinking|>", "<start_of_thought>",
         "preserve_thinking", "thinking_mode"]
-        .iter().any(|marker| template.contains(marker)) {
+        .iter().any(|marker| template.contains(*marker)) {
         return Reasoning;
     }
     // Only classify a recognizable plain ChatML generation header. Arbitrary
