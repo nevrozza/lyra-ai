@@ -1,14 +1,14 @@
 export const get = (id) => document.getElementById(id);
 export function importedModelLabel(model, labels) {
   const legacy = 'rustingstrata::lyra-ollama--';
-  return labels?.[model] ?? (model?.startsWith(legacy)
+  return (labels && Object.hasOwn(labels, model) ? labels[model] : undefined) ?? (model?.startsWith(legacy)
     ? model.slice(legacy.length).replaceAll('+', '/').replaceAll('~', ':')
     : undefined);
 }
 export function providerModelLabel(model, labels) {
   const prefix = 'rustingstrata::';
   const strata = model.startsWith(prefix);
-  const name = strata ? (importedModelLabel(model, labels) ?? model.slice(prefix.length)) : model;
+  const name = importedModelLabel(model, labels) ?? (strata ? model.slice(prefix.length) : model);
   return `${name} (${strata ? 'RustingStrata' : 'Ollama'})`;
 }
 // An empty live catalog is a successful response, not a cache miss.
