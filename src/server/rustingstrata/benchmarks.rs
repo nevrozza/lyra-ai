@@ -1,5 +1,4 @@
 use std::{
-    collections::BTreeSet,
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -16,12 +15,11 @@ use serde_json::{Value, json};
 use super::{App, HttpError, local_dashboard, storage_error};
 use crate::{
     benchmark::{
-        self, AgentTrial, CodeModeBenchmark, GpuSampler, ProviderPerformance, ProviderPoint, ProviderProfile, Stage, long_context,
-        tasks,
+        self, GpuSampler, ProviderPerformance, ProviderPoint, ProviderProfile, Stage,
     },
     run::Snapshot,
     server::{
-        pi,
+        benchmark_v5,
         providers::{ModelRef, PiProvider, Provider},
     },
 };
@@ -196,43 +194,8 @@ async fn start_batch(
 }
 
 pub(super) async fn start_batch_for_models(app: Arc<App>, models: Vec<String>, quick: bool) -> Result<StatusCode, HttpError> {
-    let request = BatchRequest { models, quick };
-    if request.models.is_empty() || request.models.iter().collect::<BTreeSet<_>>().len() != request.models.len() {
-        return Err((StatusCode::BAD_REQUEST, "Выбери разные модели RustingStrata.".into()));
-    }
-    for model in &request.models { model_id(model)?; }
-    let admission = app.context_admission.lock().await;
-    if app.task.borrow().busy() || app.strata_models.pinned() { return Err((StatusCode::CONFLICT, "Lyra занята или модель RustingStrata закреплена.".into())); }
-    let store = app.clone();
-    let names = request.models.clone();
-    let (provider, windows) = tokio::task::spawn_blocking(move || {
-        let engine = Provider::RustingStrata;
-        let installed = engine.catalog(&store).map_err(|error| (StatusCode::SERVICE_UNAVAILABLE, error))?;
-        if names.iter().any(|model| !installed.contains(model)) {
-            return Err((StatusCode::NOT_FOUND, "Не все модели установлены.".into()));
-        }
-        let windows = names.iter().map(|model| engine.managed_context(&store, model, None))
-            .collect::<Result<Vec<_>, _>>().map_err(|error| (StatusCode::BAD_REQUEST, error))?;
-        let provider = engine.pi(Some(&store)).map_err(|error| (StatusCode::SERVICE_UNAVAILABLE, error))?;
-        Ok::<_, HttpError>((provider, windows))
-    }).await.map_err(storage_error)??;
-    if !app.task.send_if_modified(|snapshot| snapshot.begin_benchmark_batch(request.models.clone())) {
-        return Err((StatusCode::CONFLICT, "Lyra занята.".into()));
-    }
-    drop(admission);
-    tokio::spawn(async move {
-        for (model, tokens) in request.models.into_iter().zip(windows) {
-            let result = run(&app, &provider, &model, request.quick, tokens).await;
-            // The next model is admitted only after the previous run has returned.
-            // On any failure, stop the batch instead of assuming runner state is safe.
-            let safe = result.is_ok();
-            app.metrics.lock().await.invalidate();
-            let mut next = false;
-            app.task.send_modify(|state| { next = state.advance_benchmark_batch(result, safe); });
-            if !next { break; }
-        }
-    });
-    Ok(StatusCode::ACCEPTED)
+    for model in &models { model_id(model)?; }
+    crate::server::models::start_ordered_benchmark_batch(app, models, None, quick).await
 }
 
 async fn stop_batch(
@@ -258,42 +221,7 @@ async fn start(
 ) -> Result<StatusCode, HttpError> {
     local_dashboard(&app, &headers)?;
     model_id(&request.model)?;
-    let admission = app.context_admission.lock().await;
-    if app.task.borrow().busy() || app.strata_models.pinned() {
-        return Err((StatusCode::CONFLICT, "Lyra занята или модель RustingStrata закреплена.".into()));
-    }
-    let store = app.clone();
-    let model = request.model.clone();
-    let (provider, context_tokens) = tokio::task::spawn_blocking(move || {
-        let engine = Provider::RustingStrata;
-        let models = engine
-            .catalog(&store)
-            .map_err(|error| (StatusCode::SERVICE_UNAVAILABLE, error))?;
-        if !models.contains(&model) {
-            return Err((
-                StatusCode::NOT_FOUND,
-                "Модель отсутствует в каталоге RustingStrata.".into(),
-            ));
-        }
-        let provider = engine.pi(Some(&store)).map_err(|error| (StatusCode::SERVICE_UNAVAILABLE, error))?;
-        let context_tokens = engine.managed_context(&store, &model, None).map_err(|error| (StatusCode::BAD_REQUEST, error))?;
-        Ok::<_, HttpError>((provider, context_tokens))
-    })
-    .await
-    .map_err(storage_error)??;
-    if !app
-        .task
-        .send_if_modified(|state| state.begin_benchmark_profile(request.model.clone()))
-    {
-        return Err((StatusCode::CONFLICT, "Lyra занята.".into()));
-    }
-    drop(admission);
-    tokio::spawn(async move {
-        let result = run(&app, &provider, &request.model, request.quick, context_tokens).await;
-        app.metrics.lock().await.invalidate();
-        app.task.send_modify(|state| state.finish_benchmark(result));
-    });
-    Ok(StatusCode::ACCEPTED)
+    crate::server::models::start_ordered_benchmark_batch(app, vec![request.model], None, request.quick).await
 }
 
 async fn stop(
@@ -315,7 +243,7 @@ async fn stop(
     ))
 }
 
-async fn run(
+pub(super) async fn run(
     app: &Arc<App>,
     _provider: &PiProvider,
     model: &str,
@@ -330,14 +258,14 @@ async fn run(
     let store = app.clone();
     let key = model.to_owned();
     let prepared = tokio::task::spawn_blocking(move || {
-        if crate::ollama::running_models().is_some_and(|models| !models.is_empty()) {
+        if !crate::ollama::running_models().is_some_and(|models| models.is_empty()) {
             return Err("Unload Ollama runners before cold RustingStrata profiling".into());
         }
         let worker = store.strata_models.empty_for_profile(&store)?;
         let gpus = benchmark::gpu_snapshot();
         let identity = store.strata_models.profile_identity(&worker, &key, &gpus);
         if let Ok((identity, weights)) = identity {
-            let mut profile = ProviderProfile { identity, points: Vec::new(), stopped_reason: None };
+            let mut profile = ProviderProfile { identity, protocol: Some("near_full_v5".into()), points: Vec::new(), stopped_reason: None };
             let mut windows = vec![4096u32].into_iter();
             let mut lower = None::<u32>;
             let mut upper = None::<u32>;
@@ -354,6 +282,12 @@ async fn run(
                     (_, Some(_)) => break,
                     (_, None) => match windows.next() { Some(tokens) => tokens, None => break },
                 };
+                if !crate::ollama::running_models().is_some_and(|entries|entries.is_empty()) {
+                    profile.stopped_reason = Some("Ollama is no longer isolated".into()); break;
+                }
+                if store.strata_models.benchmark_resident(&store)?.is_some_and(|resident|resident!=key) {
+                    profile.stopped_reason = Some("Unrelated RustingStrata model appeared during profiling".into()); break;
+                }
                 let worker = store.strata_models.empty_for_profile(&store)?;
                 let sampler = GpuSampler::start();
                 let started = Instant::now();
@@ -362,6 +296,9 @@ async fn run(
                         tokens, sampler, started.elapsed().as_millis() as u64, reused, (!reused).then_some(weights)));
                 match point {
                     Ok(point) => {
+                        if !crate::ollama::running_models().is_some_and(|entries|entries.is_empty()) {
+                            profile.stopped_reason = Some("Ollama runner appeared during RustingStrata profiling".into()); break;
+                        }
                         let props = worker.strata_props()?;
                         if !initialized {
                             initialized = true;
@@ -407,6 +344,10 @@ async fn run(
         }
         if store.task.borrow().benchmark_stop_requested() { return Ok(None); }
         // Free the measured runner before selecting against the actual free budget.
+        if !crate::ollama::running_models().is_some_and(|entries|entries.is_empty())
+            || store.strata_models.benchmark_resident(&store)?.is_some_and(|resident|resident!=key) {
+            return Err("Cannot verify isolation before final RustingStrata probe".into());
+        }
         let worker = store.strata_models.empty_for_profile(&store)?;
         let (tokens, context_source) = match manual_context {
             Some(tokens) => (tokens, "manual"),
@@ -421,10 +362,9 @@ async fn run(
         let sample = measure_performance(&worker, model_id(&key).map_err(|(_, error)| error)?,
             tokens, sampler, started.elapsed().as_millis() as u64, reused, None)?.sample;
         store.strata_benchmarks.save_provider_performance(key, sample).map_err(|error| error.to_string())?;
-        Ok::<_, String>(Some((worker, tokens, context_source)))
+        Ok::<_, String>(Some((tokens, context_source)))
     }).await.map_err(|error| error.to_string())??;
-    let Some((provider, context_tokens, context_source)) = prepared else { return Ok(()); };
-    let provider = &provider;
+    let Some((context_tokens, context_source)) = prepared else { return Ok(()); };
     app.task.send_modify(Snapshot::model_record_changed);
     if !app
         .task
@@ -433,7 +373,7 @@ async fn run(
         return Ok(());
     }
     let think = app.strata_benchmarks.get(model).map_err(|error| error.to_string())?.think;
-    let pi = pi::check_on_provider(model, Some(context_tokens), think.as_ref(), Some(provider)).await;
+    let pi = benchmark_v5::check_pi(app, model, context_tokens, think.as_ref()).await;
     let passed = matches!(pi, Ok(true));
     let store = app.clone();
     let key = model.to_owned();
@@ -443,19 +383,8 @@ async fn run(
         .map_err(|error| error.to_string())?;
     app.task.send_modify(Snapshot::model_record_changed);
     if !quick && passed && !app.task.borrow().benchmark_stop_requested() {
-        let report = full_suite(app, provider, model, context_tokens, context_source, think.as_ref()).await;
-        let store = app.clone();
-        let key = model.to_owned();
-        app.task
-            .send_modify(|state| state.set_benchmark_stage(Stage::Saving));
-        tokio::task::spawn_blocking(move || {
-            store
-                .strata_benchmarks
-                .save_code_mode_benchmark(key, report)
-        })
-        .await
-        .map_err(|error| error.to_string())?
-        .map_err(|error| error.to_string())?;
+        let report = benchmark_v5::new_agent_report(context_tokens, context_source, think.as_ref(), None, None);
+        benchmark_v5::run_agent_suite(app, model, context_tokens, think.as_ref(), None, report).await?;
     }
     Ok(())
 }
@@ -494,12 +423,9 @@ fn completion(
     Ok(response)
 }
 
-fn profile_fill_verified(window: u32, input: u64, output: u64) -> bool {
-    input.saturating_mul(100) >= u64::from(window) * 95
-        && input.saturating_add(output) <= u64::from(window) && output >= 64
-}
+use benchmark::profile_fill_verified;
 
-fn profile_prompt(provider: &PiProvider, window: u32, task: &str) -> Result<String, String> {
+fn profile_prompt(provider: &PiProvider, window: u32) -> Result<String, String> {
     let root = provider.base_url.strip_suffix("/v1").ok_or("Invalid provider URL")?;
     let count = |content: &str| -> Result<usize, String> {
         let result: Value = provider.request("POST", &format!("{root}/tokenize"), Duration::from_secs(60))
@@ -510,13 +436,7 @@ fn profile_prompt(provider: &PiProvider, window: u32, task: &str) -> Result<Stri
     // Leave space for template overhead and 128 output tokens, while
     // still reaching 95% even at the initial 4096-token window.
     let target = (window as usize).saturating_sub(176);
-    let make = |rows: usize| {
-        let mut prompt = String::from("The following synthetic records are context for a memory benchmark. Ignore their values.\n");
-        use std::fmt::Write;
-        for index in 0..rows { let _ = writeln!(prompt, "Record {index}: amber copper river stone meadow archive"); }
-        prompt.push_str(task);
-        prompt
-    };
+    let make = benchmark::profile_fill_prompt;
     let mut rows = (target / 12).max(1);
     for _ in 0..6 {
         let prompt = make(rows);
@@ -537,7 +457,7 @@ fn measure_performance(provider: &PiProvider, model: &str, context_tokens: u32, 
     // The short probe matches Ollama's workload; the separate filled prompt
     // establishes physical memory demand on this lazy-cache engine.
     let filled = if weights.is_some() {
-        Some(profile_prompt(provider, context_tokens, "Output the integers from 1 to 200, separated by a space. Do not add an explanation.")?)
+        Some(profile_prompt(provider, context_tokens)?)
     } else { None };
     let fill_started = Instant::now();
     let response = match &filled {
@@ -589,175 +509,6 @@ fn performance_sample(provider: &PiProvider, response: &Value, context_tokens: u
     })
 }
 
-async fn full_suite(app: &Arc<App>, provider: &PiProvider, model: &str, context_tokens: u32, context_source: &str, think: Option<&crate::ollama::Think>) -> CodeModeBenchmark {
-    use tasks::{LONG_FILL_LEVELS, REPEATS, SCENARIOS, Scenario};
-    let expected_pairs = SCENARIOS.len() * REPEATS;
-    let total = expected_pairs * 2 + REPEATS + LONG_FILL_LEVELS.len();
-    let mut report = CodeModeBenchmark {
-        measured_at_unix: now(),
-        scenario: tasks::SUITE.into(),
-        context_tokens,
-        context_source: Some(context_source.into()),
-        off: None,
-        on: None,
-        stopped_reason: None,
-        recommendation: None,
-        expected_pairs,
-        trials: Vec::new(),
-        model_digest: None,
-        ollama_version: None,
-        scenario_recommendations: Default::default(),
-        long_context: None,
-        long_context_skip_reason: None,
-        long_context_profile: Vec::new(),
-        review_samples: Vec::new(),
-        environment: Some(
-            json!({ "provider": provider.id, "cold_isolation": false, "thinking": think, "fixtures": tasks::environment(None) }),
-        ),
-    };
-    let mut completed = 0;
-    'suite: for repeat in 1..=REPEATS {
-        for (index, scenario) in SCENARIOS.into_iter().enumerate() {
-            let seed = tasks::seed(repeat, index);
-            let mut trial = AgentTrial {
-                scenario: scenario.id().into(),
-                repeat,
-                seed,
-                off: None,
-                on: None,
-            };
-            let order = if (repeat + index) % 2 == 0 {
-                [true, false]
-            } else {
-                [false, true]
-            };
-            for enabled in order {
-                if app.task.borrow().benchmark_stop_requested() {
-                    if trial.on.is_some() || trial.off.is_some() {
-                        report.trials.push(trial);
-                    }
-                    break 'suite;
-                }
-                let stage = if enabled {
-                    Stage::CodeModeOn
-                } else {
-                    Stage::CodeModeOff
-                };
-                app.task.send_modify(|state| {
-                    state.set_benchmark_trial(stage, completed + 1, total, scenario.id())
-                });
-                let sample = pi::compare_on_provider(
-                    model,
-                    context_tokens,
-                    enabled,
-                    seed,
-                    scenario,
-                    think,
-                    Some(provider),
-                )
-                .await;
-                if enabled {
-                    trial.on = Some(sample);
-                } else {
-                    trial.off = Some(sample);
-                }
-                completed += 1;
-            }
-            report.trials.push(trial);
-        }
-    }
-    for repeat in 1..=REPEATS {
-        if app.task.borrow().benchmark_stop_requested() {
-            break;
-        }
-        app.task.send_modify(|state| {
-            state.set_benchmark_trial(Stage::CodeModeOff, completed + 1, total, "review")
-        });
-        report.review_samples.push(
-            pi::compare_on_provider(
-                model,
-                context_tokens,
-                false,
-                tasks::seed(repeat, 6),
-                Scenario::Review,
-                think,
-                Some(provider),
-            )
-            .await,
-        );
-        completed += 1;
-    }
-    let mut previous = None;
-    for percent in LONG_FILL_LEVELS {
-        if app.task.borrow().benchmark_stop_requested() {
-            break;
-        }
-        app.task.send_modify(|state| {
-            state.set_benchmark_trial(
-                Stage::LongContext,
-                completed + 1,
-                total,
-                &format!("long_context_{percent}"),
-            )
-        });
-        let target = u64::from(context_tokens) * u64::from(percent) / 100;
-        let mut rows = long_context::initial_rows(target, previous);
-        for attempt in 1..=long_context::MAX_ATTEMPTS {
-            let worker = provider.clone();
-            let model = model_id(model)
-                .expect("validated benchmark model")
-                .to_owned();
-            let point = tokio::task::spawn_blocking(move || {
-                let mut point = long_context::Point::new(context_tokens, percent, rows, attempt);
-                let fixture = tasks::Fixture::long(tasks::seed(1, 5), rows);
-                let started = Instant::now();
-                let result = completion(
-                    &worker,
-                    &model,
-                    &fixture.prompt,
-                    point.output_limit,
-                    point.timeout_seconds,
-                );
-                point.elapsed_ms = started.elapsed().as_millis() as u64;
-                point.observed_context = worker.observed_context();
-                point.apply_openai_result(&fixture, result);
-                point
-            })
-            .await;
-            let point = match point {
-                Ok(point) => point,
-                Err(error) => {
-                    report.long_context_skip_reason = Some(error.to_string());
-                    break;
-                }
-            };
-            if let Some(input) = point.input_tokens.filter(|count| *count > 0)
-                && point.observed_context == Some(u64::from(context_tokens))
-            {
-                previous = Some((rows, input));
-                let next = long_context::scale_rows(rows, input, target);
-                if !point.fill_verified
-                    && next != rows
-                    && attempt < long_context::MAX_ATTEMPTS
-                    && !app.task.borrow().benchmark_stop_requested()
-                {
-                    rows = next;
-                    continue;
-                }
-            }
-            report.long_context_profile.push(point);
-            completed += 1;
-            break;
-        }
-    }
-    if app.task.borrow().benchmark_stop_requested() {
-        report.stopped_reason = Some("Stopped by user".into());
-    }
-    report.aggregate();
-    report.recommendation = report.recommend();
-    report.scenario_recommendations = report.recommend_scenarios();
-    report
-}
 
 #[cfg(test)]
 mod auto_profile_tests {

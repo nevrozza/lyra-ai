@@ -12,7 +12,7 @@ test('comparison disclosure is presentation-only and the full benchmark sends se
   const models = readFileSync(new URL('../js/models.js', import.meta.url), 'utf8');
   assert.match(html, /<details id="benchmark-code-mode" class="code-mode-comparison">/);
   assert.doesNotMatch(html, /id="benchmark-code-mode-run"/);
-  assert.match(models, /changeModel\('benchmark-profile', '\/model\/benchmark\/batch', \{ models: batchPicker.selected\(\) \}\)/);
+  assert.match(models, /changeModel\('benchmark-profile', '\/model\/benchmark\/ordered', \{ models: batchPicker.selected\(\), quick: false \}\)/);
   assert.doesNotMatch(models, /include_code_mode|benchmarkProfilePath/);
   assert.doesNotMatch(models, /codeModeComparison\.addEventListener/);
 });
@@ -61,13 +61,13 @@ test('suite shows individual trials and does not highlight stopped results', () 
   assert.equal(nodes.get('benchmark-agent-trials').hidden, true);
 });
 
-test('batch selection follows current by default, otherwise preserves catalog order and empty choice', () => {
+test('batch selection follows current by default, otherwise preserves user selection order and empty choice', () => {
   const source = readFileSync(new URL('../js/models.js', import.meta.url), 'utf8');
   const picker = source.match(/export function selectedBenchmarkModels\([^]*?\n\}/)[0].replace('export ', '');
   vm.runInContext(picker, context);
   const names = ['a', 'b', 'c'];
   assert.deepEqual(Array.from(context.selectedBenchmarkModels(names, 'b', null)), ['b']);
-  assert.deepEqual(Array.from(context.selectedBenchmarkModels(names, 'b', new Set(['c', 'a']))), ['a','c']);
+  assert.deepEqual(Array.from(context.selectedBenchmarkModels(names, 'b', new Set(['c', 'a']))), ['c','a']);
   assert.deepEqual(Array.from(context.selectedBenchmarkModels(names, 'b', new Set())), []);
   assert.deepEqual(Array.from(context.selectedBenchmarkModels(names, 'b', new Set(['missing','c']))), ['c']);
 });
@@ -119,4 +119,32 @@ test('V4 includes global analysis, scenario rerun and separate review',()=>{
   assert.match(html,/id="benchmark-analysis-text"/);
   assert.match(html,/id="benchmark-scenario-run"/);
   assert.match(html,/id="benchmark-review"/);
+});
+
+test('mixed engine selection and inline moves preserve explicit order', () => {
+  const source = readFileSync(new URL('../js/models.js', import.meta.url), 'utf8');
+  const move = source.match(/export function moveBenchmarkModel\([^]*?\n\}/)[0].replace('export ', '');
+  vm.runInContext(move, context);
+  const names = ['local:a', 'local:b', 'rustingstrata::a'];
+  const order = ['local:a', 'rustingstrata::a', 'local:b'];
+  assert.deepEqual(Array.from(context.selectedBenchmarkModels(names, 'local:a', order)), order);
+  assert.deepEqual(Array.from(context.moveBenchmarkModel(order, 'local:b', -1)), ['local:a','local:b','rustingstrata::a']);
+  assert.deepEqual(Array.from(context.moveBenchmarkModel(order, 'local:a', -1)), order);
+  assert.match(source, /benchmark-choice-number/);
+  assert.match(source, /localStorage.setItem\(storageKey/);
+});
+
+test('fixed V5 comparison never substitutes native legacy startup metrics', () => {
+  const nodes = new Map();
+  context.get = id => { if (!nodes.has(id)) nodes.set(id, { textContent:'', hidden:false, children:[], replaceChildren(...items){this.children=items;}, append(...items){this.children.push(...items);} }); return nodes.get(id); };
+  context.element = (tag,text) => ({tag,textContent:text,children:[],append(...items){this.children.push(...items);}});
+  context.oneDecimal = new Intl.NumberFormat('en-US');
+  context.memoryAmount = String;
+  context.renderFixedComparison({memory_profile:{points:[]}});
+  assert.match(nodes.get('benchmark-fixed-status').textContent,/несопоставимы/);
+  context.renderFixedComparison({fixed_comparison:{protocol:'benchmark_v5_fixed_4k',status:'complete',expected_repeats:3,
+    samples:[{},{},{}],summary:{load_ready_ms:{mean:2000,median:1800,min:1000,max:3200,samples:3}}}});
+  assert.equal(nodes.get('benchmark-launch-label').textContent,'Среднее время запуска · V5 / 4K');
+  assert.equal(nodes.get('benchmark-launch-time').textContent,'2 с');
+  assert.equal(nodes.get('benchmark-fixed-results').children.length,8);
 });

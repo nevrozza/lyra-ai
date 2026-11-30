@@ -9,7 +9,7 @@ use axum::{
 
 use crate::{benchmark, context, model_name, ollama, run};
 
-use super::{App, mcp, pi};
+use super::{App, mcp};
 
 pub(super) fn routes() -> Router<Arc<App>> {
     Router::new()
@@ -26,6 +26,8 @@ pub(super) fn routes() -> Router<Arc<App>> {
         .route("/model/benchmark/scenarios", post(start_scenarios))
         .route("/model/benchmark/profile", post(start_profile))
         .route("/model/benchmark/batch", post(start_batch_profile))
+        .route("/model/benchmark/ordered", post(start_ordered_http))
+        .route("/model/benchmark/ordered/stop", post(stop_batch_profile))
         .route("/model/benchmark/batch/quick", post(start_quick_batch))
         .route("/model/benchmark/batch/stop", post(stop_batch_profile))
         .route("/model/benchmark/stop", post(stop_profile))
@@ -126,12 +128,8 @@ struct DescriptionRequest {
 async fn check_pi(app: &Arc<App>, model: &str) -> Result<bool, String> {
     let store = app.clone();
     let source = model.to_owned();
-    let (tokens, advertised) = tokio::task::spawn_blocking(move || {
-        let tokens = model_context(&store, &source)?;
-        let advertised = context::estimate(&source).and_then(|details| details.supports_agent_tools());
-        Ok::<_, String>((tokens, advertised))
-    }).await.map_err(|error| error.to_string())??;
-    if advertised == Some(false) { return Ok(false); }
+    let tokens = tokio::task::spawn_blocking(move || model_context(&store, &source))
+        .await.map_err(|error| error.to_string())??;
     let tokens = if tokens.is_some() {
         mcp::release_idle_profiles(model, tokens, false).await?;
         tokens
@@ -140,13 +138,13 @@ async fn check_pi(app: &Arc<App>, model: &str) -> Result<bool, String> {
         Some(choice.tokens.ok_or_else(|| format!("Pi check: Auto context unavailable: {}", choice.reason))?)
     };
     let settings=model_settings(app,model)?;
-    pi::check(model, tokens, settings.think.as_ref()).await
+    super::benchmark_v5::check_pi(app, model, tokens.ok_or("Missing Pi context")?, settings.think.as_ref()).await
 }
 
 async fn run_pi_benchmark(app: &Arc<App>, model: String, quick: bool) -> Result<(), String> {
     let result = check_pi(app, &model).await;
     let eligible = matches!(&result, Ok(true));
-    let cleanup = unload_benchmark_runner(&model).await;
+    let cleanup = isolate_benchmark(app, vec![model.clone()]).await;
     let store = app.clone();
     let source = model.clone();
     tokio::task::spawn_blocking(move || store.benchmarks.save_pi_check(source, result))
@@ -159,26 +157,9 @@ async fn run_pi_benchmark(app: &Arc<App>, model: String, quick: bool) -> Result<
     Ok(())
 }
 
-async fn unload_benchmark_runner(model: &str) -> Result<(), String> {
-    let source = model.to_owned();
-    // The full profile has unloaded its runners. Release only unpinned
-    // runners of this model after Pi, including when the check fails.
-    tokio::task::spawn_blocking(move || {
-        let loaded = ollama::running_models().ok_or("Не удалось проверить память Ollama после Pi.")?;
-        let base = context::alias(&source);
-        let matches = |entry: &ollama::Model| !entry.is_pinned() &&
-            (ollama::same_model(&entry.name, &source) ||
-                context::profile_base(&entry.name) == Some(base.as_str()));
-        for entry in loaded.iter().filter(|entry| matches(entry)) {
-            ollama::unload_profile(&entry.name)?;
-        }
-        ollama::wait_unloaded(matches)
-    }).await.map_err(|error| error.to_string())?
-}
-
 async fn run_code_mode_benchmark(app: &Arc<App>, model: &str, selected: Option<Vec<benchmark::tasks::Scenario>>) -> Result<(), String> {
-    // Release the selected unpinned runner before reading the available VRAM.
-    unload_benchmark_runner(model).await?;
+    // Release both engines before resolving the real solo dispatch window.
+    isolate_benchmark(app, vec![model.to_owned()]).await?;
     // Benchmark the actual solo dispatch configuration, not an artificial cap.
     // Resolve the window once, then use exactly that window in every A/B arm.
     let mut settings=model_settings(app,model)?;
@@ -196,13 +177,11 @@ async fn run_code_mode_benchmark(app: &Arc<App>, model: &str, selected: Option<V
         let digest = ollama::model_catalog_details().and_then(|mut catalog| catalog.remove(&source)).and_then(|(_, digest)| digest);
         (digest, ollama::server_version())
     }).await.unwrap_or_default();
-    use benchmark::tasks::{Scenario,SCENARIOS,REPEATS,LONG_FILL_LEVELS};
-    let environment=benchmark::tasks::environment(think.as_ref());
+    let environment=super::benchmark_v5::agent_environment(think.as_ref());
     let measured_at_unix=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
-    let wants=|s:Scenario|selected.as_ref().is_none_or(|v|v.contains(&s));
-    let mut report = if selected.is_some(){
-        let mut old=settings.code_mode_benchmark.take().ok_or("Run the full V4 benchmark first")?;
-        if old.scenario!=benchmark::tasks::SUITE || old.context_tokens!=tokens || old.context_source.as_deref()!=Some(context_source) || old.identity_matches(model_digest.as_ref(),ollama_version.as_ref())!=Some(true) || old.environment.as_ref()!=Some(&environment){return Err("Benchmark configuration changed: run the full V4 benchmark first".into());}
+    let report = if selected.is_some(){
+        let mut old=settings.code_mode_benchmark.take().ok_or("Run the full V5 benchmark first")?;
+        if old.scenario!=benchmark::tasks::SUITE || old.context_tokens!=tokens || old.context_source.as_deref()!=Some(context_source) || old.identity_matches(model_digest.as_ref(),ollama_version.as_ref())!=Some(true) || old.environment.as_ref()!=Some(&environment){return Err("Benchmark configuration changed: run the full V5 benchmark first".into());}
         old.measured_at_unix=measured_at_unix;
         old.stopped_reason=None;
         old
@@ -216,117 +195,7 @@ async fn run_code_mode_benchmark(app: &Arc<App>, model: &str, selected: Option<V
         model_digest,ollama_version,
         scenario_recommendations:Default::default(),long_context:None,long_context_skip_reason:None,long_context_profile:Vec::new(),environment:Some(environment),review_samples:Vec::new(),
     }};
-    // Same explicit context, fresh Pi process and unloaded target before each arm.
-    // Never unload pinned or unrelated models in the comparison cleanup.
-    let total_runs=SCENARIOS.into_iter().filter(|s|wants(*s)).count()*REPEATS*2 + if wants(Scenario::Review){REPEATS}else{0} + if wants(Scenario::LongContext){LONG_FILL_LEVELS.len()}else{0};
-    let mut completed=0usize;
-    'suite: for repeat in 1..=benchmark::tasks::REPEATS {
-        for (index,scenario) in benchmark::tasks::SCENARIOS.into_iter().enumerate(){
-            if !wants(scenario){continue;}
-            let seed=benchmark::tasks::seed(repeat,index);
-            let mut trial=benchmark::AgentTrial{scenario:scenario.id().into(),repeat,seed,off:None,on:None};
-            let order=if (repeat+index)%2==0{[true,false]}else{[false,true]};
-            for enabled in order{
-                if app.task.borrow().benchmark_stop_requested(){report.stopped_reason=Some("Stopped by user".into());break 'suite;}
-                if let Err(error)=unload_benchmark_runner(model).await{report.stopped_reason=Some(error);break 'suite;}
-                // An external runner may appear between trials. Do not call such a sample cold.
-                let isolated=tokio::task::spawn_blocking(ollama::running_models).await.ok().flatten().is_some_and(|entries|entries.is_empty());
-                if !isolated{report.stopped_reason=Some("Cannot verify cold isolation: another runner remains loaded or Ollama unavailable".into());break 'suite;}
-                app.task.send_modify(|s|s.set_benchmark_trial(if enabled{benchmark::Stage::CodeModeOn}else{benchmark::Stage::CodeModeOff},completed+1,total_runs,scenario.id()));
-                let sampler=tokio::task::spawn_blocking(benchmark::GpuSampler::start).await.ok();
-                let mut sample=pi::compare_code_mode(model,tokens,enabled,seed,scenario,think.as_ref()).await;
-                if let Some(sampler)=sampler{sample.memory=tokio::task::spawn_blocking(move||sampler.finish_agent()).await.ok();}
-                if enabled{trial.on=Some(sample);}else{trial.off=Some(sample);}
-                if trial.on.is_some()&&trial.off.is_some(){report.trials.retain(|old|old.scenario!=trial.scenario||old.repeat!=repeat);report.trials.push(trial.clone());}
-                else if !report.trials.iter().any(|old|old.scenario==trial.scenario&&old.repeat==repeat){report.trials.push(trial.clone());}
-                completed+=1;
-                if app.task.borrow().benchmark_stop_requested(){report.stopped_reason=Some("Stopped by user".into());break 'suite;}
-            }
-        }
-    }
-    if wants(Scenario::Review){
-        let mut review=Vec::new();
-        for repeat in 1..=REPEATS {
-            if report.stopped_reason.is_some()||app.task.borrow().benchmark_stop_requested(){break;}
-            if let Err(error)=unload_benchmark_runner(model).await{report.stopped_reason=Some(error);break;}
-            if !tokio::task::spawn_blocking(ollama::running_models).await.ok().flatten().is_some_and(|r|r.is_empty()){report.stopped_reason=Some("Cannot verify cold isolation for Review".into());break;}
-            app.task.send_modify(|s|s.set_benchmark_trial(benchmark::Stage::CodeModeOff,completed+1,total_runs,"review"));
-            let sampler=tokio::task::spawn_blocking(benchmark::GpuSampler::start).await.ok();
-            let mut sample=pi::compare_code_mode(model,tokens,false,benchmark::tasks::seed(repeat,6),Scenario::Review,think.as_ref()).await;
-            if let Some(sampler)=sampler{sample.memory=tokio::task::spawn_blocking(move||sampler.finish_agent()).await.ok();}
-            review.push(sample);completed+=1;
-        }
-        if review.len()==REPEATS||report.review_samples.is_empty(){report.review_samples=review;}
-    }
-    // Same working window as the A/B suite, independent long-input levels.
-    // Calibration is bounded, uses cold runs, and checks stop between attempts.
-    let mut previous=None;
-    if wants(Scenario::LongContext){report.long_context_skip_reason=None;}
-    'long: for percent in benchmark::tasks::LONG_FILL_LEVELS {
-        if !wants(Scenario::LongContext){break;}
-        let target=u64::from(tokens)*u64::from(percent)/100;
-        let mut rows=benchmark::long_context::initial_rows(target,previous);
-        for attempt in 1..=benchmark::long_context::MAX_ATTEMPTS {
-            if report.stopped_reason.is_some() || app.task.borrow().benchmark_stop_requested(){
-                report.long_context_skip_reason=Some("Stopped before completing long-context profile".into());
-                break 'long;
-            }
-            let ready=unload_benchmark_runner(model).await;
-            let isolated=ready.is_ok() && tokio::task::spawn_blocking(ollama::running_models).await.ok().flatten().is_some_and(|entries|entries.is_empty());
-            if !isolated{
-                report.long_context_skip_reason=Some(ready.err().unwrap_or_else(||"Cannot verify cold isolation".into()));
-                break 'long;
-            }
-            if app.task.borrow().benchmark_stop_requested(){
-                report.long_context_skip_reason=Some("Stopped before completing long-context profile".into());
-                break 'long;
-            }
-            app.task.send_modify(|s|s.set_benchmark_trial(benchmark::Stage::LongContext,completed+1,total_runs,&format!("long_context_{percent}")));
-            let source=model.to_owned();
-            let thinking=think.clone();
-            let point=tokio::task::spawn_blocking(move||benchmark::long_context::measure(&source,tokens,percent,rows,attempt,thinking.as_ref())).await;
-            let point=match point {
-                Ok(point)=>point,
-                Err(error)=>{
-                    report.long_context_skip_reason=Some(format!("Long-context worker failed: {error}"));
-                    break 'long;
-                }
-            };
-            if let Some(actual)=point.input_tokens.filter(|&n|n>0){
-                if point.cold_isolated&&point.observed_context==Some(u64::from(tokens)){
-                    previous=Some((rows,actual));
-                }
-            }
-            let next=if point.needs_calibration(){
-                benchmark::long_context::scale_rows(rows,point.input_tokens.unwrap(),target)
-            }else{rows};
-            let retry=attempt<benchmark::long_context::MAX_ATTEMPTS && next!=rows && !app.task.borrow().benchmark_stop_requested();
-            if retry { rows=next; continue; }
-            report.long_context_profile.retain(|p|p.target_percent!=percent);
-            report.long_context_profile.push(point);
-            report.long_context_profile.sort_by_key(|p|p.target_percent);
-            completed+=1;
-            if app.task.borrow().benchmark_stop_requested(){
-                report.long_context_skip_reason=Some("Stopped before completing long-context profile".into());
-                break 'long;
-            }
-            break;
-        }
-    }
-    let cleanup = unload_benchmark_runner(model).await;
-    if let Err(error) = &cleanup { report.stopped_reason = Some(error.clone()); }
-    if app.task.borrow().benchmark_stop_requested(){report.stopped_reason=Some("Stopped by user".into());}
-    report.trials.sort_by(|a,b|a.repeat.cmp(&b.repeat).then_with(||a.scenario.cmp(&b.scenario)));
-    report.aggregate();
-    report.recommendation = report.recommend();
-    report.scenario_recommendations = report.recommend_scenarios();
-    let store = app.clone();
-    let source = model.to_owned();
-    tokio::task::spawn_blocking(move || store.benchmarks.save_code_mode_benchmark(source, report))
-        .await.map_err(|error| error.to_string())?
-        .map_err(|error| format!("Could not save Code Mode benchmark: {error}"))?;
-    app.task.send_modify(run::Snapshot::model_record_changed);
-    cleanup
+    super::benchmark_v5::run_agent_suite(app, model, tokens, think.as_ref(), selected, report).await
 }
 
 pub(super) async fn start_code_mode_comparison(
@@ -491,7 +360,7 @@ pub(super) fn model_context(app: &App, model: &str) -> Result<Option<u32>, Strin
     Ok(model_settings(app, model)?.context_tokens)
 }
 
-fn model_store<'a>(app: &'a App, model: &str) -> Result<&'a benchmark::Store, String> {
+pub(super) fn model_store<'a>(app: &'a App, model: &str) -> Result<&'a benchmark::Store, String> {
     use super::providers::{ModelRef, Provider};
     match ModelRef::parse(model)?.provider {
         Provider::Ollama => Ok(&app.benchmarks),
@@ -658,19 +527,7 @@ async fn start_profile(State(app): State<Arc<App>>, headers: HeaderMap) -> Statu
         Ok(model) => model,
         Err(status) => return status,
     };
-    let admission = app.context_admission.lock().await;
-    if !app.task.send_if_modified(|snapshot| {
-        matches_selection(snapshot, &headers) && snapshot.begin_benchmark_profile(model.clone())
-    }) {
-        return StatusCode::CONFLICT;
-    }
-    drop(admission);
-    tokio::spawn(async move {
-        let result = run_full_profile(&app, model, false).await;
-        app.metrics.lock().await.invalidate();
-        app.task.send_modify(|snapshot| snapshot.finish_benchmark(result));
-    });
-    StatusCode::ACCEPTED
+    start_batch(app, vec![model], Some(headers), false).await
 }
 
 async fn run_full_profile(app: &Arc<App>, model: String, quick: bool) -> Result<(), String> {
@@ -679,7 +536,12 @@ async fn run_full_profile(app: &Arc<App>, model: String, quick: bool) -> Result<
     let result = tokio::task::spawn_blocking(move || {
         let profile = benchmark::measure_profile(&source, |stage| {
             store.task.send_modify(|snapshot| snapshot.set_benchmark_stage(stage));
-        }, || store.task.borrow().benchmark_stop_requested())?;
+        }, || store.task.borrow().benchmark_stop_requested(), || {
+            if store.strata_models.benchmark_resident(&store)?.is_some() {
+                return Err("RustingStrata runner appeared during Ollama profiling".into());
+            }
+            Ok(())
+        })?;
         store.task.send_modify(|snapshot| snapshot.set_benchmark_stage(benchmark::Stage::Saving));
         store.benchmarks.save_profile(source, profile)
             .map_err(|error| format!("Не удалось сохранить профиль: {error}"))
@@ -736,68 +598,134 @@ pub(super) async fn start_benchmark_batch(
 async fn start_batch(
     app: Arc<App>, models: Vec<String>, headers: Option<HeaderMap>, quick: bool,
 ) -> StatusCode {
-    if models.is_empty() || models.iter().any(|name| model_name(name).is_err()) ||
+    start_ordered_benchmark_batch(app, models, headers, quick).await.unwrap_or_else(|(status, _)| status)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OrderedBenchmarkRequest {
+    models: Vec<String>,
+    #[serde(default)]
+    quick: bool,
+}
+
+async fn start_ordered_http(
+    State(app): State<Arc<App>>, headers: HeaderMap, Json(request): Json<OrderedBenchmarkRequest>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    start_ordered_benchmark_batch(app, request.models, Some(headers), request.quick).await
+}
+
+pub(super) async fn start_ordered_benchmark_batch(
+    app: Arc<App>, models: Vec<String>, headers: Option<HeaderMap>, quick: bool,
+) -> Result<StatusCode, (StatusCode, String)> {
+    use super::providers::{ModelRef, Provider};
+    if models.is_empty() || models.iter().any(|name| ModelRef::parse(name).is_err()) ||
         models.iter().collect::<BTreeSet<_>>().len() != models.len() {
-        return StatusCode::BAD_REQUEST;
+        return Err((StatusCode::BAD_REQUEST, "Select distinct valid benchmark models".into()));
     }
     let admission = app.context_admission.lock().await;
-    if app.task.borrow().busy() { return StatusCode::CONFLICT; }
-    let Some(installed) = tokio::task::spawn_blocking(ollama::installed_models).await.ok().flatten() else {
-        return StatusCode::SERVICE_UNAVAILABLE;
-    };
-    if models.iter().any(|name| !installed.contains(name)) { return StatusCode::NOT_FOUND; }
-    let Some(loaded) = tokio::task::spawn_blocking(ollama::running_models).await.ok().flatten() else {
-        return StatusCode::SERVICE_UNAVAILABLE;
-    };
-    if !batch_can_release(&loaded, &models) { return StatusCode::CONFLICT; }
+    if app.task.borrow().busy() { return Err((StatusCode::CONFLICT, "Lyra is busy".into())); }
+    let store = app.clone();
+    let names = models.clone();
+    tokio::task::spawn_blocking(move || {
+        // Validate every selected model before starting any work.
+        for provider in Provider::ALL {
+            let selected: Vec<_> = names.iter().filter(|name| ModelRef::parse(name).is_ok_and(|model| model.provider == provider)).collect();
+            if selected.is_empty() { continue; }
+            let installed = provider.catalog(&store).map_err(|error| (StatusCode::SERVICE_UNAVAILABLE, error))?;
+            for name in selected {
+                if !installed.contains(name) {
+                    return Err((StatusCode::NOT_FOUND, format!("Model is not installed: {name}")));
+                }
+                provider.managed_context(&store, name, None).map_err(|error| (StatusCode::BAD_REQUEST, error))?;
+            }
+        }
+        // Never confuse a failed residency query with a clean GPU.
+        check_benchmark_isolation(&store, &names).map_err(|error| (StatusCode::CONFLICT, error))
+    }).await.map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))??;
     if !app.task.send_if_modified(|snapshot| {
         headers.as_ref().is_none_or(|h| matches_selection(snapshot, h)) &&
             snapshot.begin_benchmark_batch(models.clone())
-    }) { return StatusCode::CONFLICT; }
+    }) { return Err((StatusCode::CONFLICT, "Lyra or model selection changed".into())); }
     drop(admission);
     tokio::spawn(run_benchmark_batch(app, models, quick));
-    StatusCode::ACCEPTED
+    Ok(StatusCode::ACCEPTED)
 }
 
-async fn release_batch_runners(models: Vec<String>) -> Result<(), String> {
+fn check_benchmark_isolation(app: &App, allowed: &[String]) -> Result<(), String> {
+    let loaded = ollama::running_models().ok_or("Cannot verify Ollama runner state. Start Ollama before benchmarking.")?;
+    if !batch_can_release(&loaded, allowed) {
+        return Err("Unpin Ollama models and unload unrelated runners before benchmarking".into());
+    }
+    if app.strata_models.pinned() { return Err("Unpin RustingStrata before benchmarking".into()); }
+    if let Some(resident) = app.strata_models.benchmark_resident(app)?
+        && !allowed.contains(&resident)
+    {
+        return Err(format!("Unload unrelated RustingStrata runner {resident} before benchmarking"));
+    }
+    Ok(())
+}
+
+pub(super) async fn isolate_benchmark(app: &Arc<App>, allowed: Vec<String>) -> Result<(), String> {
+    let store = app.clone();
     tokio::task::spawn_blocking(move || {
-        let loaded = ollama::running_models().ok_or("Ollama unavailable before batch")?;
-        if !batch_can_release(&loaded, &models) {
-            return Err("Unpin models and unload unrelated runners before benchmarking".into());
-        }
+        check_benchmark_isolation(&store, &allowed)?;
+        let loaded = ollama::running_models().ok_or("Cannot verify Ollama runners")?;
+        if !batch_can_release(&loaded, &allowed) { return Err("Ollama runner state changed".into()); }
         for entry in &loaded { ollama::unload_profile(&entry.name)?; }
-        ollama::wait_unloaded(|_| true)
-    }).await.map_err(|e| e.to_string())?
+        ollama::wait_unloaded(|_| true)?;
+        if let Some(resident) = store.strata_models.benchmark_resident(&store)? {
+            if !allowed.contains(&resident) { return Err("RustingStrata runner state changed".into()); }
+            store.strata_models.empty_for_profile(&store)?;
+        }
+        if !ollama::running_models().is_some_and(|entries| entries.is_empty())
+            || store.strata_models.benchmark_resident(&store)?.is_some()
+        {
+            return Err("Cannot verify cold isolation of both engines".into());
+        }
+        Ok(())
+    }).await.map_err(|error| error.to_string())?
 }
 
 async fn run_benchmark_batch(app: Arc<App>, models: Vec<String>, quick: bool) {
-    // No re-admission between models: the snapshot stays busy until the batch ends.
-    let initial = if app.task.borrow().benchmark_stop_requested() {
-        Ok(())
-    } else {
-        release_batch_runners(models.clone()).await
-    };
+    use super::providers::{ModelRef, Provider};
+    // One exclusive reservation and one ordered loop, including repeated
+    // provider transitions. Cleanup failure is fatal, model failure is not.
+    let initial = if app.task.borrow().benchmark_stop_requested() { Ok(()) }
+        else { isolate_benchmark(&app, models.clone()).await };
     if initial.is_err() || app.task.borrow().benchmark_stop_requested() {
         app.metrics.lock().await.invalidate();
         app.task.send_modify(|snapshot| { snapshot.advance_benchmark_batch(initial, false); });
         return;
     }
-    for model in models {
+    for (index, model) in models.iter().cloned().enumerate() {
         if app.task.borrow().benchmark_stop_requested() {
             app.task.send_modify(|snapshot| { snapshot.advance_benchmark_batch(Ok(()), false); });
             break;
         }
-        let result = run_full_profile(&app, model.clone(), quick).await;
-        // Even failed models must release their own unpinned runner before advancing.
-        let cleanup = unload_benchmark_runner(&model).await;
-        let isolated = cleanup.is_ok() && tokio::task::spawn_blocking(ollama::running_models)
-            .await.ok().flatten().is_some_and(|entries| entries.is_empty());
-        let result = if isolated { result } else {
-            Err(cleanup.err().unwrap_or_else(|| "Cannot verify cold isolation before the next model".into()))
+        // Recheck both engines before every entry; no unrelated runner is
+        // implicitly evicted after admission.
+        let ready = isolate_benchmark(&app, Vec::new()).await;
+        if let Err(error) = ready {
+            app.task.send_modify(|snapshot| { snapshot.advance_benchmark_batch(Err(error), false); });
+            break;
+        }
+        let comparison = super::benchmark_v5::run(&app, &model, &models, index, quick).await;
+        let result = match comparison {
+            Err(error) => Err(error),
+            Ok(()) if app.task.borrow().benchmark_stop_requested() => Ok(()),
+            Ok(()) => match ModelRef::parse(&model).map(|reference| reference.provider) {
+                Ok(Provider::Ollama) => run_full_profile(&app, model.clone(), quick).await,
+                Ok(Provider::RustingStrata) => super::rustingstrata::run_benchmark_model(&app, &model, quick).await,
+                Err(error) => Err(error),
+            },
         };
+        let cleanup = isolate_benchmark(&app, vec![model]).await;
+        let safe = cleanup.is_ok();
+        let result = cleanup.and(result);
         app.metrics.lock().await.invalidate();
         let mut more = false;
-        app.task.send_modify(|snapshot| { more = snapshot.advance_benchmark_batch(result, isolated); });
+        app.task.send_modify(|snapshot| { more = snapshot.advance_benchmark_batch(result, safe); });
         if !more { break; }
     }
 }

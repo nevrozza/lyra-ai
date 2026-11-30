@@ -60,6 +60,7 @@ pub(crate) fn environment(think:Option<&crate::ollama::Think>)->Value{
         include_str!("js_expression.rs"),
         include_str!("long_context.rs"),
         include_str!("../server/pi.rs"),
+        include_str!("../server/benchmark_v5.rs"),
         include_str!("../server/commands/pi-extension.ts"),
         include_str!("../server/commands/benchmark-tools.ts"),
         include_str!("../server/commands/provider-request.ts"),

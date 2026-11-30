@@ -367,7 +367,7 @@ fn tools() -> Value {
         }),
         json!({
             "name": "start_benchmark_batch",
-            "description": "Run the full hardware, Pi and agent benchmark sequentially for the selected installed models, in the supplied order. One exclusive GPU reservation; saves each model independently. Returns accepted, not completed. Inspect benchmark_batch for progress. Unpin all models and unload unrelated raw runners first.",
+            "description": "Run the full hardware, Pi and agent benchmark sequentially for the selected installed models from either engine, in the exact supplied order. One exclusive GPU reservation; saves each model independently. Returns accepted, not completed. Inspect benchmark_batch for progress. Unpin all models and unload unrelated raw runners first.",
             "inputSchema":{"type":"object","properties":{"models":{"type":"array","items":{"type":"string"},"minItems":1,"uniqueItems":true}},"required":["models"],"additionalProperties":false}
         }),
         json!({
@@ -702,22 +702,9 @@ async fn call(
         "start_benchmark_batch" => {
             let request: super::models::BatchProfileRequest = arguments(args)?;
             let models = request.models;
-            if models.iter().any(|name| name.starts_with("rustingstrata::")) {
-                if !models.iter().all(|name| ModelRef::parse(name).is_ok_and(|model| model.provider == Provider::RustingStrata)) {
-                    return Err("Choose models from a single provider per benchmark batch".into());
-                }
-                super::rustingstrata::start_benchmark_batch(app, models.clone(), false).await
-                    .map_err(|(_, error)| error)?;
-                Ok(json!({"models":models,"status":"accepted","result":"inspect benchmark_batch for progress"}).to_string())
-            } else {
-                match super::models::start_benchmark_batch(app, models.clone(), None).await {
-                    StatusCode::ACCEPTED => Ok(json!({"models":models,"status":"accepted","result":"inspect benchmark_batch for progress"}).to_string()),
-                    StatusCode::BAD_REQUEST => Err("Select at least one distinct valid model".into()),
-                    StatusCode::NOT_FOUND => Err("A selected model is not installed".into()),
-                    StatusCode::CONFLICT => Err("Benchmark requires idle Lyra, no pinned models and no unrelated raw runners".into()),
-                    _ => Err("Could not start benchmark batch".into()),
-                }
-            }
+            super::models::start_ordered_benchmark_batch(app, models.clone(), None, false).await
+                .map_err(|(_, error)| error)?;
+            Ok(json!({"models":models,"status":"accepted","result":"inspect benchmark_batch for progress"}).to_string())
         }
         "stop_benchmark_batch" => {
             if app.task.send_if_modified(crate::run::Snapshot::request_benchmark_batch_stop) {
@@ -1623,6 +1610,36 @@ async fn append_summary(
         )
         .expect("writing to String");
     }
+    let mode = app.project_models.mode().await;
+    let store = app.clone();
+    let mut names = metrics.installed_models().unwrap_or_default().to_vec();
+    names.extend(tokio::task::spawn_blocking(move || providers::additional_models(&store)).await.unwrap_or_default());
+    names.retain(|name| mode.allows_model(name));
+    let store = app.clone();
+    let fixed = tokio::task::spawn_blocking(move || {
+        let mut results = serde_json::Map::new();
+        for name in names {
+            if let Ok(record) = model_settings(&store, &name) {
+                let item = match record.fixed_comparison {
+                    Some(report) => json!({
+                        "protocol": report["protocol"],
+                        "status": report["status"],
+                        "context_tokens": report["context_tokens"],
+                        "summary": report["summary"],
+                        "expected_repeats": report["expected_repeats"],
+                        "weights_identity": report["samples"][0]["identity"],
+                    }),
+                    None => json!({"status": "legacy_or_missing"}),
+                };
+                results.insert(name, item);
+            }
+        }
+        results
+    }).await.map_err(|_| "Could not read fixed benchmark data")?;
+    write!(output, "\nfixed_benchmark_v5={}", Value::Object(fixed)).expect("writing to String");
+    if !mode.allows(Provider::Ollama) {
+        return Ok(());
+    }
     let Some(names) = metrics.installed_models() else {
         output.push_str("\nOllama unavailable");
         return Ok(());
@@ -1641,7 +1658,7 @@ async fn append_summary(
         .await
         .map_err(|_| "Could not read benchmark data")?
         .map_err(|_| "Could not read benchmark data")?;
-    output.push_str("\nmodel | weights GiB | loaded | cold ms avg | last tok/s");
+    output.push_str("\nOllama native/legacy metrics (not cross-engine comparisons):\nmodel | weights GiB | loaded | cold ms avg | last tok/s");
     for (model, (launch, speed)) in names.iter().zip(summaries) {
         let weights = metrics
             .model_sizes

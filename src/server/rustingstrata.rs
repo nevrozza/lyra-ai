@@ -92,6 +92,21 @@ impl Models {
         Ok(reused)
     }
 
+    // Only the managed RS process is used by Lyra. A starting or
+    // unresponsive process is not proof of an empty GPU.
+    pub(super) fn benchmark_resident(&self, app: &App) -> Result<Option<String>, String> {
+        if self.state.lock().map_err(|error| error.to_string())?.confirmed_stopped()? {
+            return Ok(None);
+        }
+        let provider = Provider::RustingStrata.pi(Some(app))?;
+        let stats = provider.strata_stats()?;
+        provider.ensure_strata_idle(&stats)?;
+        if stats.unloaded {
+            return Err("RustingStrata needs an empty restart before benchmarking".into());
+        }
+        Ok(stats.resident().map(|name| format!("rustingstrata::{name}")))
+    }
+
     pub(super) fn pinned(&self) -> bool {
         self.state.lock().map(|mut state| {
             let _ = state.endpoint();
@@ -173,6 +188,28 @@ impl Models {
     // Profiles are valid only for the same local GGUF, engine executable,
     // GPU/driver and stable upstream load options. Unknown external files
     // remain usable with manual windows, not automatic memory admission.
+    pub(super) fn comparison_weights(&self, model: &str) -> serde_json::Value {
+        let lookup = || -> Option<(Option<String>, u64)> {
+            let target = ModelRef::parse(model).ok()?;
+            let settings = engine::Settings::load(&self.data).ok()?;
+            let directory = settings.models_directory();
+            let files = ModelFiles { directory: directory.clone(), sources: BTreeMap::new() };
+            let mut models = Vec::new();
+            files.read_models(&directory, 0, &mut models).ok()?;
+            let candidates: Vec<_> = models.iter().filter(|entry| entry.name == target.id).collect();
+            let [entry] = candidates.as_slice() else { return None; };
+            let path = fs::canonicalize(directory.join(&entry.file)).ok()?;
+            let bytes = fs::metadata(&path).ok()?.len();
+            let digest = path.file_name().and_then(|name| name.to_str()).and_then(|name| name.strip_prefix("sha256-"))
+                .filter(|value| is_digest(value)).map(str::to_owned);
+            Some((digest, bytes))
+        };
+        match lookup() {
+            Some((digest, bytes)) => serde_json::json!({"blob_sha256":digest,"bytes":bytes,"digest_source":"ollama_blob_filename_if_linked"}),
+            None => serde_json::Value::Null,
+        }
+    }
+
     pub(super) fn profile_identity(&self, provider: &PiProvider, model: &str, gpus: &[crate::telemetry::Gpu]) -> Result<(String, u64), String> {
         let [gpu] = gpus else { return Err("Auto requires one measurable NVIDIA GPU".into()); };
         let vram = gpu.vram.as_ref().ok_or("GPU telemetry unavailable")?;
@@ -205,7 +242,7 @@ impl Models {
         let options = &inventory["options"];
         if options["gpu"].as_bool() != Some(true) { return Err("Engine GPU mode unavailable".into()); }
         let value = serde_json::json!({
-            "schema": 1, "model": model, "file": file, "executable": executable,
+            "schema": 2, "profile_protocol": "near_full_v5", "model": model, "file": file, "executable": executable,
             "gpu": [&gpu.uuid, &gpu.driver_version], "vram": vram.total,
             "kv": options["kv"], "cache_ram": options["cache_ram"], "vram_margin": options["vram_margin"],
         });
@@ -287,8 +324,14 @@ impl Models {
     }
 }
 
-pub(super) async fn start_benchmark_batch(app: Arc<App>, models: Vec<String>, quick: bool) -> Result<StatusCode, (StatusCode, String)> {
-    benchmarks::start_batch_for_models(app, models, quick).await
+pub(super) async fn run_benchmark_model(app: &Arc<App>, model: &str, quick: bool) -> Result<(), String> {
+    let store = app.clone();
+    let name = model.to_owned();
+    let (provider, tokens) = tokio::task::spawn_blocking(move || {
+        let engine = Provider::RustingStrata;
+        Ok::<_, String>((engine.pi(Some(&store))?, engine.managed_context(&store, &name, None)?))
+    }).await.map_err(|error| error.to_string())??;
+    benchmarks::run(app, &provider, model, quick, tokens).await
 }
 
 #[derive(Deserialize)]
@@ -707,6 +750,17 @@ struct Layer {
     #[serde(rename = "mediaType")]
     media_type: String,
     digest: String,
+}
+
+pub(super) fn ollama_comparison_weights(model: &str) -> serde_json::Value {
+    let home = std::env::home_dir().unwrap_or_else(std::env::temp_dir);
+    let root = std::env::var_os("OLLAMA_MODELS").filter(|path| !path.is_empty()).map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".ollama/models"));
+    let Ok(sources) = ollama_sources(&root) else { return serde_json::Value::Null; };
+    let Some(weights) = sources.get(model) else { return serde_json::Value::Null; };
+    let digest = weights.path.file_name().and_then(|name| name.to_str()).and_then(|name| name.strip_prefix("sha256-"))
+        .filter(|value| is_digest(value));
+    serde_json::json!({"blob_sha256":digest,"bytes":weights.size,"digest_source":"ollama_manifest"})
 }
 
 fn ollama_sources(root: &Path) -> io::Result<BTreeMap<String, Weights>> {

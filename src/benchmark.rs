@@ -25,6 +25,30 @@ pub(crate) fn stable_revision(bytes:&[u8])->String{
 pub(crate) const PROMPT: &str = "Explain how a hash table works to a beginner. Cover hashing, collisions, and resizing. Give a short example and then describe the time complexity.";
 pub(crate) const TOKEN_LIMIT: u32 = 128;
 pub(crate) const SEED: u32 = 42;
+pub(crate) const PROFILE_TASK: &str = "Output the integers from 1 to 200, separated by a space. Do not add an explanation.";
+
+pub(crate) fn profile_fill_verified(window: u32, input: u64, output: u64) -> bool {
+    input.saturating_mul(100) >= u64::from(window) * 95
+        && input.saturating_add(output) <= u64::from(window) && output >= 64
+}
+
+pub(crate) fn profile_fill_prompt(rows: usize) -> String {
+    let mut prompt = String::from("The following synthetic records are context for a memory benchmark. Ignore their values.\n");
+    use std::fmt::Write as _;
+    for index in 0..rows { let _ = writeln!(prompt, "Record {index}: amber copper river stone meadow archive"); }
+    prompt.push_str(PROFILE_TASK);
+    prompt
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct ProfileFill {
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    attempts: usize,
+    verified: bool,
+    error: Option<String>,
+}
 
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -57,6 +81,9 @@ pub struct Record {
     pub(crate) provider_performance: Option<ProviderPerformance>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) provider_profile: Option<ProviderProfile>,
+    /// Independent fixed-window protocol; legacy Auto data remains separate.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) fixed_comparison: Option<Value>,
     last_cold_load: Option<ColdLoad>,
     average_run: Option<TimingAverage>,
     average_launch: Option<TimingAverage>,
@@ -97,6 +124,8 @@ pub(crate) struct ProviderPoint {
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct ProviderProfile {
     pub identity: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<String>,
     pub points: Vec<ProviderPoint>,
     pub stopped_reason: Option<String>,
 }
@@ -203,7 +232,7 @@ pub(crate) struct AgentTrial {
     pub scenario:String,pub repeat:usize,pub seed:u64,
     pub off:Option<CodeModeSample>,pub on:Option<CodeModeSample>,
 }
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CodeModeBenchmark {
     pub(crate) measured_at_unix: u64,
     pub(crate) scenario: String,
@@ -412,6 +441,8 @@ pub struct Measurement {
     cold_isolated: bool,
     #[serde(default)]
     profile_gpu_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    profile_fill: Option<ProfileFill>,
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     generation_slowdown_percent: Option<u8>,
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
@@ -477,9 +508,11 @@ pub struct MemoryProfile {
 }
 
 fn environment() -> BTreeMap<String, String> {
-    ["OLLAMA_NUM_PARALLEL", "OLLAMA_KV_CACHE_TYPE", "OLLAMA_FLASH_ATTENTION",
+    let mut result: BTreeMap<_, _> = ["OLLAMA_NUM_PARALLEL", "OLLAMA_KV_CACHE_TYPE", "OLLAMA_FLASH_ATTENTION",
      "OLLAMA_GPU_OVERHEAD", "OLLAMA_CONTEXT_LENGTH", "CUDA_VISIBLE_DEVICES"]
-        .into_iter().map(|key| (key.to_owned(), std::env::var(key).unwrap_or_default())).collect()
+        .into_iter().map(|key| (key.to_owned(), std::env::var(key).unwrap_or_default())).collect();
+    result.insert("LYRA_PROFILE_PROTOCOL".into(), "near_full_v5".into());
+    result
 }
 
 fn identity(digest: String, version: String, gpus: &[telemetry::Gpu]) -> Option<ProfileIdentity> {
@@ -579,6 +612,9 @@ impl Measurement {
         if self.measured_context_tokens.is_none() || self.context_tokens.map(u64::from) != self.measured_context_tokens {
             return Err("Фактический контекст не совпадает с запрошенным или неизвестен.");
         }
+        if self.profile_fill.as_ref().is_some_and(|fill| !fill.verified) {
+            return Err("Не подтверждено заполнение не менее 95% контекста.");
+        }
         if weights == 0 { return Err("Размер весов модели неизвестен."); }
         let total = self.ollama_total_bytes.ok_or("Ollama не сообщила общий объём памяти runner.")?;
         let vram = self.model_vram_bytes.ok_or("Ollama не сообщила объём VRAM runner.")?;
@@ -674,7 +710,8 @@ impl Store {
         Ok(self.read()?.into_iter().filter_map(|(name, record)| {
             (record.memory_profile.is_some() || record.latest.is_some()
                 || record.provider_performance.is_some() || record.provider_profile.is_some() || record.code_mode_benchmark.is_some()
-                || record.pi_check.is_some() || record.pi_check_error.is_some()).then_some(name)
+                || record.pi_check.is_some() || record.pi_check_error.is_some()
+                || record.fixed_comparison.is_some()).then_some(name)
         }).collect())
     }
 
@@ -710,11 +747,11 @@ impl Store {
     pub(crate) fn benchmark_export(&self)->io::Result<Value>{
         let records=self.read()?;
         let revision=Self::benchmark_revision(&records)?;
-        Ok(json!({"revision":revision,"models":records}))
+        Ok(json!({"revision":revision,"comparison_protocol":"benchmark_v5_fixed_4k","models":records}))
     }
 
     fn benchmark_revision(records:&Records)->io::Result<String>{
-        let data: BTreeMap<_,_>=records.iter().filter(|(_,r)|r.latest.is_some()||r.memory_profile.is_some()||r.provider_performance.is_some()||r.provider_profile.is_some()||r.code_mode_benchmark.is_some()||r.pi_check.is_some()||r.pi_check_error.is_some()).map(|(name,r)| {
+        let data: BTreeMap<_,_>=records.iter().filter(|(_,r)|r.latest.is_some()||r.memory_profile.is_some()||r.provider_performance.is_some()||r.provider_profile.is_some()||r.code_mode_benchmark.is_some()||r.pi_check.is_some()||r.pi_check_error.is_some()||r.fixed_comparison.is_some()).map(|(name,r)| {
             let mut data = json!({"latest":r.latest,"memory_profile":r.memory_profile,"agent":r.code_mode_benchmark,"pi":r.pi_check,"pi_error":r.pi_check_error,"thinking":r.think,"context":r.context_tokens});
             // Preserve existing Ollama analysis revisions; include provider-specific
             // speed measurements only when actually present.
@@ -722,6 +759,7 @@ impl Store {
                 data["provider_performance"] = json!(performance);
             }
             if let Some(profile) = &r.provider_profile { data["provider_profile"] = json!(profile); }
+            if let Some(comparison) = &r.fixed_comparison { data["fixed_comparison"] = comparison.clone(); }
             (name, data)
         }).collect();
         Ok(stable_revision(&serde_json::to_vec(&json!({"data":data,"environment":tasks::environment(None)})).map_err(io::Error::other)?))
@@ -729,7 +767,7 @@ impl Store {
 
     pub(crate) fn combined_export(&self, other: &Self) -> io::Result<Value> {
         let records = self.combined_records(other)?;
-        Ok(json!({"revision":Self::benchmark_revision(&records)?,"models":records}))
+        Ok(json!({"revision":Self::benchmark_revision(&records)?,"comparison_protocol":"benchmark_v5_fixed_4k","models":records}))
     }
 
     fn combined_records(&self, other: &Self) -> io::Result<Records> {
@@ -886,6 +924,13 @@ impl Store {
         })
     }
 
+    pub(crate) fn save_fixed_comparison(&self, model: String, comparison: Value) -> io::Result<()> {
+        self.update(|records| {
+            records.entry(model).or_default().fixed_comparison = Some(comparison);
+            true
+        })
+    }
+
     pub(crate) fn save_provider_performance(&self, model: String, sample: ProviderPerformance) -> io::Result<()> {
         self.update(|records| {
             records.entry(model).or_default().provider_performance = Some(sample);
@@ -1016,6 +1061,15 @@ impl GpuSampler {
         Self { stop, thread: Some(thread) }
     }
 
+    pub(crate) fn finish_comparison(self) -> Value {
+        let (gpu, ram) = self.finish();
+        let peak_gpu = (!gpu.is_empty() && gpu.iter().all(|row| row.samples >= 2))
+            .then(|| gpu.iter().map(|row| row.sampled_peak_bytes.saturating_sub(row.baseline_bytes)).sum::<u64>());
+        let peak_ram = ram.as_ref().filter(|row| row.samples >= 2)
+            .map(|row| row.sampled_peak_bytes.saturating_sub(row.baseline_bytes));
+        json!({"gpu_peak_delta_bytes":peak_gpu,"ram_peak_delta_bytes":peak_ram,"gpu_samples":gpu,"ram_samples":ram})
+    }
+
     pub(crate) fn finish_agent(self)->AgentMemory {
         let (gpu,ram)=self.finish();
         AgentMemory{gpu_peak_delta_bytes:(!gpu.is_empty()&&gpu.iter().all(|g|g.samples>=2)).then(||gpu.iter().map(|g|g.sampled_peak_bytes.saturating_sub(g.baseline_bytes)).sum()),
@@ -1076,6 +1130,7 @@ pub fn measure_profile(
     model: &str,
     mut on_stage: impl FnMut(Stage),
     should_stop: impl Fn() -> bool,
+    check_other_engine: impl Fn() -> Result<(), String>,
 ) -> Result<MemoryProfile, String> {
     if should_stop() { return Err(USER_STOPPED.into()); }
     let estimate = context::estimate(model).ok_or("Model metadata unavailable")?;
@@ -1117,6 +1172,10 @@ pub fn measure_profile(
             (_, Some(_)) => break,
             (_, None) => match windows.next() { Some(tokens) => tokens, None => break },
         };
+        if let Err(error) = check_other_engine() {
+            profile.stopped_reason = Some(error);
+            break;
+        }
         match ollama::running_models() {
             Some(before) if before.is_empty() => {}
             _ => {
@@ -1128,8 +1187,12 @@ pub fn measure_profile(
             profile.stopped_reason = Some(USER_STOPPED.into());
             break;
         }
-        match measure(model, Some(tokens), &mut on_stage) {
+        match measure(model, Some(tokens), &mut on_stage, &should_stop) {
             Ok(mut point) => {
+                if let Err(error) = check_other_engine() {
+                    profile.stopped_reason = Some(error);
+                    break;
+                }
                 point.profile_gpu_bytes = point.verified_gpu_bytes(weights);
                 let available = point.gpu_memory.first()
                     .map(|gpu| gpu.total_bytes.saturating_sub(gpu.baseline_bytes));
@@ -1168,6 +1231,7 @@ fn measure(
     model: &str,
     context_tokens: Option<u32>,
     mut on_stage: impl FnMut(Stage),
+    should_stop: impl Fn() -> bool,
 ) -> Result<Measurement, String> {
     let backend = context::backend_model(model, context_tokens)?;
     let loaded = ollama::running_models().ok_or("Не удалось проверить память Ollama.")?;
@@ -1181,8 +1245,9 @@ fn measure(
     });
     let mut request = json!({
         "model": backend,
-        "prompt": PROMPT,
+        "messages": [{"role":"user","content":PROMPT}],
         "stream": true,
+        "think": false,
         "options": { "num_predict": TOKEN_LIMIT, "seed": SEED, "temperature": 0.0 }
     });
     if let Some(tokens) = context_tokens {
@@ -1190,6 +1255,9 @@ fn measure(
     }
     if let Some(keep_alive) = retention(resident) {
         request["keep_alive"] = keep_alive;
+    }
+    if context_tokens.is_some() && resident.is_none() {
+        request["keep_alive"] = json!("5m");
     }
     on_stage(if was_loaded {
         Stage::Prefill
@@ -1200,7 +1268,7 @@ fn measure(
     let sampler = GpuSampler::start();
     let generation = (|| {
         let response = ollama::agent(Duration::from_secs(300))
-        .post("http://127.0.0.1:11434/api/generate")
+        .post("http://127.0.0.1:11434/api/chat")
         .send_json(request)
         .map_err(|error| match error {
             ureq::Error::Status(status, response) => {
@@ -1216,6 +1284,12 @@ fn measure(
 
         read_generation(BufReader::new(response.into_reader()), &mut on_stage)
     })();
+    // Keep the short-probe speed distinct from the filled-window memory.
+    // The same sampler spans both requests so lazy caches are accounted for.
+    let profile_fill = context_tokens.filter(|_| generation.is_ok() && !was_loaded).map(|window| {
+        on_stage(Stage::Prefill);
+        measure_profile_fill(&backend, window, &should_stop)
+    });
     on_stage(Stage::MeasuringMemory);
     let measured_models = ollama::running_models();
     let cold_isolated = loaded.is_empty() && measured_models.as_ref().is_some_and(|models|
@@ -1263,6 +1337,7 @@ fn measure(
         gpu_memory,
         cold_isolated,
         profile_gpu_bytes: None,
+        profile_fill,
         generation_slowdown_percent: None,
         profile_failure_reason: None,
         token_memory_bytes_f16: bytes_per_token
@@ -1284,6 +1359,55 @@ fn measure(
         seed: SEED,
         temperature: 0.0,
     })
+}
+
+fn measure_profile_fill(backend: &str, window: u32, should_stop: impl Fn() -> bool) -> ProfileFill {
+    let mut evidence = ProfileFill::default();
+    let target = (window as usize).saturating_sub(176);
+    let mut rows = (target / 12).max(1);
+    // Ollama has no equivalent public tokenizer endpoint here. Calibrate from
+    // actually reported prompt tokens; never infer a verified fill from text size.
+    for attempt in 1..=6 {
+        if should_stop() { evidence.error = Some(USER_STOPPED.into()); break; }
+        if rows > 200_000 { evidence.error = Some("Synthetic fixture exceeds safety limit".into()); break; }
+        evidence.attempts = attempt;
+        let response = ollama::agent(Duration::from_secs(1800))
+            .post("http://127.0.0.1:11434/api/chat")
+            .send_json(json!({"model":backend,"stream":false,"think":false,"keep_alive":"5m",
+                "messages":[{"role":"user","content":profile_fill_prompt(rows)}],
+                "options":{"num_ctx":window,"num_predict":TOKEN_LIMIT,"seed":SEED,"temperature":0.0}}))
+            .map_err(|error| error.to_string())
+            .and_then(|response| response.into_json::<Value>().map_err(|error| error.to_string()));
+        let response = match response {
+            Ok(value) => value,
+            Err(error) => { evidence.error = Some(error); break; }
+        };
+        evidence.input_tokens = response["prompt_eval_count"].as_u64();
+        evidence.output_tokens = response["eval_count"].as_u64();
+        if response["done"] != true {
+            evidence.error = Some("Incomplete filled-context generation".into()); break;
+        }
+        if let Some((input,output)) = evidence.input_tokens.zip(evidence.output_tokens) {
+            if profile_fill_verified(window,input,output) {
+                evidence.verified = true;
+                evidence.error = None;
+                break;
+            }
+        }
+        let Some(actual) = evidence.input_tokens.filter(|count| *count > 0) else {
+            evidence.error = Some("Missing filled-context usage".into()); break;
+        };
+        let scaled = rows.saturating_mul(target.saturating_sub(12)) / actual as usize;
+        let next = if scaled == rows {
+            if actual as usize > target { rows.saturating_sub(1).max(1) } else { rows.saturating_add(1) }
+        } else { scaled.max(1) };
+        if next == rows { break; }
+        rows = next;
+    }
+    if !evidence.verified && evidence.error.is_none() {
+        evidence.error = Some("Could not verify at least 95% filled context with output reserve".into());
+    }
+    evidence
 }
 
 fn read_generation(
@@ -1308,7 +1432,8 @@ fn read_generation(
         if !started_generating
             && ["response", "thinking"]
                 .iter()
-                .any(|field| chunk[*field].as_str().is_some_and(|text| !text.is_empty()))
+                .any(|field| chunk[*field].as_str().is_some_and(|text| !text.is_empty())
+                    || chunk["message"][if *field == "response" { "content" } else { *field }].as_str().is_some_and(|text| !text.is_empty()))
         {
             started_generating = true;
             on_stage(Stage::Generating);
@@ -1479,6 +1604,16 @@ mod profile_tests {
     }
 
     #[test]
+    fn v5_rejects_unverified_near_full_window() {
+        let gib = 1u64 << 30;
+        let mut measured = point(4096, 9*gib, 8*gib, 8*gib);
+        measured.profile_fill = Some(ProfileFill { input_tokens: Some(200), output_tokens: Some(128), ..Default::default() });
+        assert!(measured.verified_gpu_bytes(8*gib).is_none());
+        assert!(profile_fill_verified(4096, 3920, 128));
+        assert!(!profile_fill_verified(4096, 200, 128));
+    }
+
+    #[test]
     fn profile_average_uses_only_cold_points_of_this_run() {
         let gib = 1u64 << 30;
         let mut first = point(4096, 9*gib, gib, gib);
@@ -1598,7 +1733,7 @@ mod provider_profile_tests {
     }
     #[test]
     fn largest_measured_window_excludes_slow_and_unverified_points() {
-        let profile = ProviderProfile { identity: "test".into(), stopped_reason: None,
+        let profile = ProviderProfile { identity: "test".into(), protocol: None, stopped_reason: None,
             points: vec![point(4096, Some(100), 20.0), point(8192, Some(200), 18.0),
                 point(16384, Some(300), 10.0), point(32768, None, 21.0)] };
         assert_eq!(profile.fit(1000), Some(8192));
@@ -1610,7 +1745,7 @@ mod provider_profile_tests {
     fn loaded_window_speed_is_not_used_as_short_probe() {
         let mut measured = point(8192, Some(200), 5.0);
         measured.speed_probe.as_mut().unwrap().generation_tokens_per_second = Some(49.0);
-        let profile = ProviderProfile { identity: "test".into(), stopped_reason: None,
+        let profile = ProviderProfile { identity: "test".into(), protocol: None, stopped_reason: None,
             points: vec![point(4096, Some(100), 50.0), measured] };
         assert_eq!(profile.fit(1000), Some(8192));
         let mut legacy = point(16384, Some(300), 50.0);

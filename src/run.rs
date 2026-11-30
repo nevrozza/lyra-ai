@@ -808,6 +808,21 @@ mod benchmark_stop_tests {
     }
 
     #[test]
+    fn mixed_benchmark_preserves_interleaved_provider_order() {
+        let mut snapshot = Snapshot::new(None);
+        let names = vec!["local:a".into(), "rustingstrata::a".into(), "local:b".into()];
+        assert!(snapshot.begin_benchmark_batch(names.clone()));
+        assert_eq!(snapshot.benchmark_model(), Some("local:a"));
+        assert!(snapshot.advance_benchmark_batch(Ok(()), true));
+        assert_eq!(snapshot.benchmark_model(), Some("rustingstrata::a"));
+        assert!(snapshot.advance_benchmark_batch(Err("Pi failed".into()), true));
+        assert_eq!(snapshot.benchmark_model(), Some("local:b"));
+        assert!(!snapshot.advance_benchmark_batch(Ok(()), true));
+        let batch = snapshot.benchmark_batch().unwrap();
+        assert_eq!(batch.entries.iter().map(|entry| entry.model.clone()).collect::<Vec<_>>(), names);
+    }
+
+    #[test]
     fn full_benchmark_stays_busy_during_pi_and_can_stop() {
         let mut snapshot = Snapshot::new(Some("model".into()));
         assert!(snapshot.begin_benchmark_profile("model".into()));
