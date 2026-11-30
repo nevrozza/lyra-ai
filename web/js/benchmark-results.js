@@ -34,7 +34,7 @@ export function renderBenchmark(record, message, provider = 'Ollama') {
   const profile = record?.memory_profile;
   const points = profile?.points ?? [];
   const summary = get('benchmark-summary');
-  summary.textContent = message ?? (profile ? '' : 'Полный бенчмарк ещё не выполнен.');
+  summary.textContent = message ?? '';
   summary.hidden = !summary.textContent;
   get('benchmark-results').hidden = !profile;
   get('benchmark-launch-time').textContent = elapsed(record?.average_launch?.mean_ms);
@@ -98,7 +98,7 @@ function renderProviderBenchmark(record, message, provider) {
   const profile = record?.provider_profile;
   const points = profile?.points ?? [];
   const summary = get('benchmark-summary');
-  summary.textContent = message ?? (point || points.length ? '' : 'Полный бенчмарк ещё не выполнен.');
+  summary.textContent = message ?? '';
   summary.hidden = !summary.textContent;
   get('benchmark-results').hidden = !point && !points.length;
   get('benchmark-launch-label').textContent = 'Нативное время подготовки · старый формат';
@@ -192,10 +192,8 @@ export function renderFixedComparison(record) {
       element('td',data ? format(data.min) + ' — ' + format(data.max) : '—'),element('td',String(data?.samples ?? 0)));
     body.append(row);
   }
-  get('benchmark-results').hidden = false;
-  get('benchmark-launch-label').textContent = 'Среднее время запуска · V5 / 4K';
-  get('benchmark-launch-time').textContent = elapsed(summary.load_ready_ms?.mean);
-  get('benchmark-count').textContent = `${state} · ${done}/${total} замеров`;
+  // Native measurements remain in diagnostics; V5 values appear only
+  // in the fixed comparison and its explicitly labeled quick summary.
 }
 
 const totalTokens = sample => {
@@ -225,6 +223,7 @@ export function renderCodeMode(report, provider = 'Ollama') {
   body.replaceChildren();
   get('benchmark-agent-trials').hidden = !report;
   get('benchmark-long-context').hidden = !report;
+  get('benchmark-long-empty').hidden=Boolean(report);
   get('benchmark-scenarios-empty').hidden = Boolean(report);
   get('benchmark-scenarios-actions').hidden = report?.scenario !== 'agent_suite_v4';
   if (!report) return;
@@ -245,7 +244,8 @@ export function renderCodeMode(report, provider = 'Ollama') {
   const comparable = comparableCodeMode(report);
   renderTrials(report);
   renderLongContext(report, provider);
-  get('benchmark-scenarios-empty').hidden = !get('benchmark-agent-trials').hidden || !get('benchmark-long-context').hidden;
+  get('benchmark-long-empty').hidden=!get('benchmark-long-context').hidden;
+  get('benchmark-scenarios-empty').hidden = !get('benchmark-agent-trials').hidden || Boolean(report.review_samples?.length);
   get('benchmark-code-mode-highlights').hidden = !comparable;
   for (const [id, off, on] of [
     ['token-delta', totalTokens(report.off), totalTokens(report.on)],
@@ -418,38 +418,60 @@ export function providerContextVerified(measured, points) {
   return comparableProviderRate(measured) != null && providerContextSlowdown(measured, points) == null;
 }
 
+export function benchmarkSummary(record) {
+  const providerPoints=record?.provider_profile?.points??[];
+  const points=record?.memory_profile?.points??providerPoints.map(point=>({
+    context_tokens:point.sample.context_tokens,
+    generated_tokens_per_second:point.speed_probe?.generation_tokens_per_second,
+    approved:providerContextVerified(point,providerPoints)
+  }));
+  const approved=points.filter(p=>p.approved??(p.cold_isolated&&!p.was_loaded&&p.measured_context_tokens===p.context_tokens&&p.generated_tokens>=64&&Number.isFinite(p.generated_tokens_per_second)&&p.generated_tokens_per_second>0&&p.generation_slowdown_percent==null));
+  const maxContext=Math.max(0,...approved.map(p=>p.context_tokens??0));
+  const fixed=record?.fixed_comparison?.protocol==='benchmark_v5_fixed_4k'?record.fixed_comparison:null;
+  const report=record?.code_mode_benchmark;
+  const attempts=(report?.trials??[]).flatMap(t=>[t.off,t.on]).filter(Boolean);
+  const passed=attempts.filter(s=>s.passed).length;
+  const reviews=report?.review_samples??[];
+  const long=report?.long_context_profile??[];
+  const longPassed=long.filter(p=>p.passed&&p.fill_verified);
+  const latestLong=longPassed.length?Math.max(...longPassed.map(p=>p.target_percent)):null;
+  const fixedComplete=fixed?.status==='complete';
+  const piKnown=record?.pi_check!=null||Boolean(record?.pi_check_error);
+  const quickState=!fixed&&!points.length&&!piKnown?'Нет замера':fixed?.status==='running'?'Выполняется':
+    fixedComplete&&points.length&&piKnown?'Замеры сохранены':'Неполные / старые данные';
+  const expected=report?.expected_pairs?2*report.expected_pairs:null;
+  const fullState=!report?'Нет замера':report.stopped_reason?'Неполный замер':expected!=null&&attempts.length!==expected?'Неполный замер':'Замеры сохранены';
+  return {points,maxContext,fixed,report,passed,attempts:attempts.length,expected,reviews:reviews.length,reviewPassed:reviews.filter(s=>s.passed).length,
+    latestLong,quickState,fullState,recommendation:comparableCodeMode(report)&&report.recommendation?report.recommendation.toUpperCase():null};
+}
 function renderBenchmarkOverview(record) {
-  const providerPoints = record?.provider_profile?.points ?? [];
-  const points = record?.memory_profile?.points ?? providerPoints.map(point => ({
-    context_tokens: point.sample.context_tokens,
-    profile_gpu_bytes: providerContextVerified(point, providerPoints) ? point.verified_gpu_bytes : null,
-    generated_tokens_per_second: point.speed_probe?.generation_tokens_per_second,
-  }));
-  const valid = points.filter(point => point.profile_gpu_bytes != null && point.generation_slowdown_percent == null);
-  const sample = record?.provider_performance;
-  const speed = Math.max(0, ...points.map(point => point.generated_tokens_per_second).filter(Number.isFinite), ...(Number.isFinite(sample?.generation_tokens_per_second) ? [sample.generation_tokens_per_second] : []));
-  const maxContext = Math.max(0, ...valid.map(point => point.context_tokens ?? 0));
-  const report = record?.code_mode_benchmark;
-  const overview = get('benchmark-overview');
-  overview.replaceChildren(...[
-    ['Проверенных окон', valid.length],
-    ['Макс. подтверждённое окно', maxContext ? whole.format(maxContext) : '—'],
-    ['Auto · пиковая нативная генерация, ток/с', speed ? rate(speed) : '—'],
-    ['Code Mode', report ? (comparableCodeMode(report) ? 'Сопоставим' : 'Не подтверждён') : 'Нет замера'],
-  ].map(([title, value]) => {
-    const card = element('div', ''); card.className = 'benchmark-overview-card';
-    card.append(element('span', title), element('strong', value)); return card;
-  }));
-  const inline = get('benchmark-overview-inline');
-  inline.hidden = !record || (!points.length && !sample && !report);
-  inline.replaceChildren(...[
-    ['Контекст (проверен)', maxContext ? whole.format(maxContext) : '—'],
-    [record?.fixed_comparison?.status === 'complete' ? 'V5 · генерация 4K, ток/с' : 'Auto · генерация, ток/с',
-      record?.fixed_comparison?.status === 'complete' ? rate(record.fixed_comparison.summary?.warm_observed_decode_tokens_per_second?.median) : speed ? rate(speed) : '—'],
-  ].map(([title, value]) => {
-    const card = element('div', ''); card.className = 'benchmark-inline-fact';
-    card.append(element('span', title), element('strong', value)); return card;
-  }));
+  const s=benchmarkSummary(record);
+  const points=s.points;
+  const speed=Math.max(0,...points.map(p=>p.generated_tokens_per_second).filter(Number.isFinite));
+  const date=value=>value?new Date(value*1000).toLocaleString('ru-RU',{dateStyle:'short',timeStyle:'short'}):'';
+  const fixed=s.fixed?.status==='complete'?s.fixed.summary:null;
+  get('benchmark-quick-state').textContent=s.quickState;
+  get('benchmark-quick-date').textContent=s.fixed?.measured_at_unix?'4K: '+date(s.fixed.measured_at_unix):'';
+  get('benchmark-full-state').textContent=s.fullState;
+  get('benchmark-full-date').textContent=s.report?.measured_at_unix?date(s.report.measured_at_unix):'';
+  const renderFacts=(id,items)=>{
+    const node=get(id);
+    node.replaceChildren(...items.map(([title,value])=>{
+      const card=element('div','');card.className='benchmark-inline-fact';
+      card.append(element('span',title),element('strong',value));return card;
+    }));
+  };
+  renderFacts('benchmark-overview-inline',[
+    ['Генерация · 4K',fixed?.warm_observed_decode_tokens_per_second?.median!=null?rate(fixed.warm_observed_decode_tokens_per_second.median)+' т/с':'—'],
+    ['Холодный запуск · 4K',elapsed(fixed?.load_ready_ms?.mean)],
+    ['Макс. одобренное окно',s.maxContext?whole.format(s.maxContext):'—'],
+  ]);
+  renderFacts('benchmark-full-inline',[
+    ['Задачи',s.attempts?s.passed+'/'+(s.expected??s.attempts):'—'],
+    ['Code Mode',s.recommendation??(s.report?'Нет рекомендации':'—')],
+    ['Ревью',s.reviews?s.reviewPassed+'/'+s.reviews:'—'],
+    ['Длинный контекст',s.latestLong==null?'—':s.latestLong+'%'],
+  ]);
   const chart = get('benchmark-context-chart');
   chart.replaceChildren(...points.map(point => {
     const row = element('div', ''); row.className = 'benchmark-chart-row';
@@ -461,5 +483,5 @@ function renderBenchmarkOverview(record) {
     return row;
   }));
   chart.hidden = !points.length;
-  get('benchmark-context-empty').hidden = Boolean(points.length || sample);
+  get('benchmark-context-empty').hidden = Boolean(points.length || record?.provider_performance);
 }

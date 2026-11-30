@@ -1099,3 +1099,13 @@ meter[data-motion-meter]::-moz-meter-bar { background: transparent; }
 .resource-toggle-row .pin-switch { display:inline-flex; align-items:center; }
 @container hardware (max-width:480px) { .system {grid-template-columns:minmax(0,1fr);} }
 @media (max-width:650px) { .system {grid-template-columns:minmax(0,1fr);} }
+
+.benchmark-summary-section { border-top:1px solid var(--line); padding-top:var(--space-3); margin-top:var(--space-3); }
+.benchmark-section-heading { display:flex; align-items:baseline; gap:8px; justify-content:space-between; }
+.benchmark-section-heading h3 { font-size:.86rem; margin:0; }
+.benchmark-section-heading .secondary { font-size:.7rem; text-align:right; }
+.benchmark-summary-date { margin:4px 0 0; font-size:.7rem; }
+.benchmark-summary-date:empty { display:none; }
+.benchmark-subtabs { margin:0 0 var(--space-3); flex-wrap:wrap; }
+.benchmark-subtabs button { flex:1 1 auto; font-size:.75rem; }
+.benchmark-legacy-diagnostics { margin-top:var(--space-3); }

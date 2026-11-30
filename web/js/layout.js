@@ -170,11 +170,22 @@ export function initLayout() {
   function selectTab(key) {
     for (const tab of tabs) tab.setAttribute('aria-pressed', String(tab.dataset.benchmarkTab === key));
     for (const pane of dialog.querySelectorAll('[data-benchmark-pane]')) pane.hidden = pane.dataset.benchmarkPane !== key;
-    if (key === 'code') get('benchmark-code-mode').open = true;
+  }
+  function selectSubtab(group, key) {
+    for (const tab of group.querySelectorAll('[data-benchmark-subtab]')) tab.setAttribute('aria-pressed',String(tab.dataset.benchmarkSubtab===key));
+    for (const pane of group.querySelectorAll('[data-benchmark-subpane]')) pane.hidden=pane.dataset.benchmarkSubpane!==key;
+    if(key==='code')get('benchmark-code-mode').open=true;
+    if(key==='long')get('benchmark-long-context').open=true;
+    if(key==='scenarios')get('benchmark-agent-trials').open=true;
   }
   for (const tab of tabs) tab.addEventListener('click', () => selectTab(tab.dataset.benchmarkTab));
+  for (const group of dialog.querySelectorAll('[data-benchmark-pane]')) {
+    for (const tab of group.querySelectorAll('[data-benchmark-subtab]')) tab.addEventListener('click',()=>selectSubtab(group,tab.dataset.benchmarkSubtab));
+    const first=group.querySelector('[data-benchmark-subtab]');
+    if(first)selectSubtab(group,first.dataset.benchmarkSubtab);
+  }
   get('benchmark-details-open').addEventListener('click', () => {
-    selectTab('overview');
+    selectTab('quick');
     get('benchmark-details-model').textContent = get('benchmark-model').textContent;
     dialog.showModal();
   });

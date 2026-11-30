@@ -268,6 +268,9 @@ export function createModels(session, { refreshControls, requestMetrics }) {
     piCheckStatus.dataset.state = checkingPi ? 'pending' : piCheck === true ? 'passed' :
       piCheck === false || piError ? 'failed' : 'pending';
     piCheckStatus.title = checkingPi ? '' : piError ?? '';
+    get('benchmark-pi-detail').textContent=piCheckStatus.textContent;
+    get('benchmark-pi-detail').dataset.state=piCheckStatus.dataset.state;
+    get('benchmark-pi-error').textContent=checkingPi?'':piError??'';
     const savedDescription = benchmarkRecord?.description ?? '';
     editDescription.textContent = savedDescription.trim() ? savedDescription : 'Добавить описание…';
     editDescription.dataset.empty = String(!savedDescription.trim());
@@ -587,9 +590,9 @@ export function createModels(session, { refreshControls, requestMetrics }) {
     const activeBatch = session.run?.benchmark_batch?.active;
     profileRun.textContent = activeBatch ? (session.run.benchmark_stop_requested ? 'Остановка очереди…' : 'Бенчмарк ' + (session.run.benchmark_batch.current + 1) + '/' + session.run.benchmark_batch.entries.length) : benchmarking ?
       (session.run?.benchmark_stop_requested ? 'Остановка бенчмарка…' : checkingPi ?
-        'Проверка Pi…' : checkingCodeMode ? benchmarkStages[session.run.benchmark_stage] + (session.run.benchmark_trial ? ' · ' + session.run.benchmark_trial[0] + '/' + session.run.benchmark_trial[1] : '…') : 'Бенчмарк выполняется…') : 'Полный бенчмарк';
+        'Проверка Pi…' : checkingCodeMode ? benchmarkStages[session.run.benchmark_stage] + (session.run.benchmark_trial ? ' · ' + session.run.benchmark_trial[0] + '/' + session.run.benchmark_trial[1] : '…') : 'Бенчмарк выполняется…') : 'Полный';
     profileRun.title = strata() ? 'Последовательные холодные замеры контекста с перезапуском RustingStrata.' : 'Последовательные холодные замеры. Незакреплённые выбранные модели и профили Lyra будут выгружены.';
-    quickRun.title = strata() ? 'Профиль контекста и проверка Pi' : 'Профиль контекста и проверка Pi';
+    quickRun.title = 'Фиксированный тест 4K, профиль контекста и проверка Pi';
     get('benchmark-selection-note').textContent = 'Цифры — порядок запуска. Сними выбор и выбери модель снова, чтобы переместить её в конец. Стрелки меняют порядок без отдельного списка. Оба движка проверяются и очищаются между моделями.';
     get('ollama').textContent = models === null ? 'Ollama недоступна' : 'Ollama';
     pinModel.checked = action === 'pin' || (action !== 'unpin' && pinned);
