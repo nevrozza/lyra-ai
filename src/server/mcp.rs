@@ -972,7 +972,7 @@ async fn run_pi(
         return Err("role requires Work mode".into());
     }
     let requested_context = request.context_tokens.map(NonZeroU32::get);
-    let managed_context = engine.managed_context(requested_context)?;
+    let managed_context = engine.managed_context(&app, requested_context)?;
     let (mut tokens, think, code_mode) = if managed_context.is_some() {
         (managed_context, None, false)
     } else { tokio::task::spawn_blocking(move || {
@@ -1401,7 +1401,7 @@ async fn inspect(app: Arc<App>, request: Inspect) -> Result<String, String> {
             let benchmark = store.strata_benchmarks.get(&model).map_err(|error| error.to_string())?;
             Ok::<_, String>((model, benchmark))
         }).await.map_err(|error| error.to_string())??;
-        let context_window = engine.managed_context(request.context_tokens.map(NonZeroU32::get))?;
+        let context_window = engine.managed_context(&app, request.context_tokens.map(NonZeroU32::get))?;
         return Ok(json!({ "model": model, "context_tokens": context_window, "context_source": "provider",
             "benchmark_and_settings": benchmark, "busy": app.task.borrow().busy() }).to_string());
     }
@@ -1858,7 +1858,7 @@ pub(super) async fn plan_auto_context(
 pub(super) async fn plan_queued_context(
     app: &App, model: &str, requested: Option<u32>, slots: usize, models: usize,
 ) -> Result<Option<AutoChoice>, String> {
-    if let Some(tokens) = ModelRef::parse(model)?.provider.managed_context(requested)? {
+    if let Some(tokens) = ModelRef::parse(model)?.provider.managed_context(app, requested)? {
         return Ok(Some(AutoChoice::provider(tokens)));
     }
     let manual = match requested {

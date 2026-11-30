@@ -355,6 +355,17 @@
                     <input id="strata-directory-setting" type="text" spellcheck="false" autocomplete="off">
                     <button id="strata-pick-directory" class="unload" type="button" aria-label="Выбрать папку моделей RustingStrata">Выбрать…</button>
                   </div>
+                  <label for="strata-context-tokens">Контекст сервера</label>
+                  <select id="strata-context-tokens">
+                    <option value="2048">2K</option>
+                    <option value="4096">4K</option>
+                    <option value="8192" selected>8K</option>
+                    <option value="16384">16K</option>
+                    <option value="32768">32K</option>
+                    <option value="65536">64K</option>
+                    <option value="131072">128K</option>
+                  </select>
+                  <p class="secondary">Меняется после остановки сервера. Выбирай размер с учётом модели и свободной памяти; Auto для RustingStrata пока недоступен.</p>
                   <button id="strata-settings-save" class="unload" type="submit" disabled>Сохранить</button>
                 </form>
               </details>

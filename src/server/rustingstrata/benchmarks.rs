@@ -12,7 +12,7 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{App, CONTEXT_TOKENS, HttpError, local_dashboard, storage_error};
+use super::{App, HttpError, local_dashboard, storage_error};
 use crate::{
     benchmark::{
         self, AgentTrial, CodeModeBenchmark, GpuSampler, ProviderPerformance, Stage, long_context,
@@ -90,7 +90,7 @@ async fn start(
     }
     let store = app.clone();
     let model = request.model.clone();
-    let provider = tokio::task::spawn_blocking(move || {
+    let (provider, context_tokens) = tokio::task::spawn_blocking(move || {
         let engine = Provider::RustingStrata;
         let models = engine
             .catalog(&store)
@@ -101,9 +101,9 @@ async fn start(
                 "Модель отсутствует в каталоге RustingStrata.".into(),
             ));
         }
-        engine
-            .pi(Some(&store))
-            .map_err(|error| (StatusCode::SERVICE_UNAVAILABLE, error))
+        let provider = engine.pi(Some(&store)).map_err(|error| (StatusCode::SERVICE_UNAVAILABLE, error))?;
+        let context_tokens = store.strata_models.context_tokens().map_err(|error| (StatusCode::BAD_REQUEST, error))?;
+        Ok::<_, HttpError>((provider, context_tokens))
     })
     .await
     .map_err(storage_error)??;
@@ -115,7 +115,7 @@ async fn start(
     }
     drop(admission);
     tokio::spawn(async move {
-        let result = run(&app, &provider, &request.model, request.quick).await;
+        let result = run(&app, &provider, &request.model, request.quick, context_tokens).await;
         app.metrics.lock().await.invalidate();
         app.task.send_modify(|state| state.finish_benchmark(result));
     });
@@ -146,6 +146,7 @@ async fn run(
     provider: &PiProvider,
     model: &str,
     quick: bool,
+    context_tokens: u32,
 ) -> Result<(), String> {
     if app.task.borrow().benchmark_stop_requested() {
         return Ok(());
@@ -157,7 +158,7 @@ async fn run(
     let store = app.clone();
     let key = model.to_owned();
     tokio::task::spawn_blocking(move || {
-        let performance = measure_performance(&worker, &id)?;
+        let performance = measure_performance(&worker, &id, context_tokens)?;
         store
             .strata_benchmarks
             .save_provider_performance(key, performance)
@@ -172,7 +173,7 @@ async fn run(
     {
         return Ok(());
     }
-    let pi = pi::check_on_provider(model, Some(CONTEXT_TOKENS), None, Some(provider)).await;
+    let pi = pi::check_on_provider(model, Some(context_tokens), None, Some(provider)).await;
     let passed = matches!(pi, Ok(true));
     let store = app.clone();
     let key = model.to_owned();
@@ -182,7 +183,7 @@ async fn run(
         .map_err(|error| error.to_string())?;
     app.task.send_modify(Snapshot::model_record_changed);
     if !quick && passed && !app.task.borrow().benchmark_stop_requested() {
-        let report = full_suite(app, provider, model).await;
+        let report = full_suite(app, provider, model, context_tokens).await;
         let store = app.clone();
         let key = model.to_owned();
         app.task
@@ -233,7 +234,7 @@ fn completion(
     Ok(response)
 }
 
-fn measure_performance(provider: &PiProvider, model: &str) -> Result<ProviderPerformance, String> {
+fn measure_performance(provider: &PiProvider, model: &str, context_tokens: u32) -> Result<ProviderPerformance, String> {
     let started = Instant::now();
     let sampler = GpuSampler::start();
     let prompt =
@@ -242,14 +243,14 @@ fn measure_performance(provider: &PiProvider, model: &str) -> Result<ProviderPer
     let (timing, usage) = (&response["timings"], &response["usage"]);
     let count = |key: &str| usage[key].as_u64().filter(|count| *count > 0);
     let observed = provider.observed_context();
-    if observed != Some(u64::from(CONTEXT_TOKENS)) {
+    if observed != Some(u64::from(context_tokens)) {
         return Err(format!(
-            "RustingStrata reported context {observed:?}, expected {CONTEXT_TOKENS}"
+            "RustingStrata reported context {observed:?}, expected {context_tokens}"
         ));
     }
     Ok(ProviderPerformance {
         measured_at_unix: now(),
-        context_tokens: CONTEXT_TOKENS,
+        context_tokens,
         elapsed_ms: started.elapsed().as_millis() as u64,
         input_tokens: count("prompt_tokens").ok_or("RustingStrata did not report input tokens")?,
         cached_input_tokens: usage["prompt_tokens_details"]["cached_tokens"]
@@ -264,14 +265,14 @@ fn measure_performance(provider: &PiProvider, model: &str) -> Result<ProviderPer
     })
 }
 
-async fn full_suite(app: &Arc<App>, provider: &PiProvider, model: &str) -> CodeModeBenchmark {
+async fn full_suite(app: &Arc<App>, provider: &PiProvider, model: &str, context_tokens: u32) -> CodeModeBenchmark {
     use tasks::{LONG_FILL_LEVELS, REPEATS, SCENARIOS, Scenario};
     let expected_pairs = SCENARIOS.len() * REPEATS;
     let total = expected_pairs * 2 + REPEATS + LONG_FILL_LEVELS.len();
     let mut report = CodeModeBenchmark {
         measured_at_unix: now(),
         scenario: tasks::SUITE.into(),
-        context_tokens: CONTEXT_TOKENS,
+        context_tokens,
         context_source: Some("provider".into()),
         off: None,
         on: None,
@@ -323,7 +324,7 @@ async fn full_suite(app: &Arc<App>, provider: &PiProvider, model: &str) -> CodeM
                 });
                 let sample = pi::compare_on_provider(
                     model,
-                    CONTEXT_TOKENS,
+                    context_tokens,
                     enabled,
                     seed,
                     scenario,
@@ -351,7 +352,7 @@ async fn full_suite(app: &Arc<App>, provider: &PiProvider, model: &str) -> CodeM
         report.review_samples.push(
             pi::compare_on_provider(
                 model,
-                CONTEXT_TOKENS,
+                context_tokens,
                 false,
                 tasks::seed(repeat, 6),
                 Scenario::Review,
@@ -375,7 +376,7 @@ async fn full_suite(app: &Arc<App>, provider: &PiProvider, model: &str) -> CodeM
                 &format!("long_context_{percent}"),
             )
         });
-        let target = u64::from(CONTEXT_TOKENS) * u64::from(percent) / 100;
+        let target = u64::from(context_tokens) * u64::from(percent) / 100;
         let mut rows = long_context::initial_rows(target, previous);
         for attempt in 1..=long_context::MAX_ATTEMPTS {
             let worker = provider.clone();
@@ -383,7 +384,7 @@ async fn full_suite(app: &Arc<App>, provider: &PiProvider, model: &str) -> CodeM
                 .expect("validated benchmark model")
                 .to_owned();
             let point = tokio::task::spawn_blocking(move || {
-                let mut point = long_context::Point::new(CONTEXT_TOKENS, percent, rows, attempt);
+                let mut point = long_context::Point::new(context_tokens, percent, rows, attempt);
                 let fixture = tasks::Fixture::long(tasks::seed(1, 5), rows);
                 let started = Instant::now();
                 let result = completion(
@@ -407,7 +408,7 @@ async fn full_suite(app: &Arc<App>, provider: &PiProvider, model: &str) -> CodeM
                 }
             };
             if let Some(input) = point.input_tokens.filter(|count| *count > 0)
-                && point.observed_context == Some(u64::from(CONTEXT_TOKENS))
+                && point.observed_context == Some(u64::from(context_tokens))
             {
                 previous = Some((rows, input));
                 let next = long_context::scale_rows(rows, input, target);

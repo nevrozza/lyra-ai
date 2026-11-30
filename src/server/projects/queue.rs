@@ -523,7 +523,7 @@ pub(in crate::server) async fn enqueue(
                 return Err(invalid("Отдельный шаг проверки выполняется без follow_up."));
             }
             let model = ModelRef::parse(&task.model).map_err(invalid)?;
-            model.provider.managed_context(task.context_tokens.map(NonZeroU32::get)).map_err(invalid)?;
+            model.provider.managed_context(app, task.context_tokens.map(NonZeroU32::get)).map_err(invalid)?;
             task.model = mcp::resolve_model(&installed, &task.model).map_err(invalid)?;
             mcp::validate_pi_generation(&task.prompt).map_err(invalid)?;
             app.skills.paths(task.skills.as_deref()).map_err(invalid)?;

@@ -125,7 +125,7 @@ pub(super) fn candidates(
         })
         .collect();
     if let Ok(model) = crate::server::providers::ModelRef::parse(reviewer)
-        && let Ok(Some(context_tokens)) = model.provider.managed_context(None)
+        && let Ok(Some(context_tokens)) = model.provider.managed_context(app, None)
     {
         candidates.push(Candidate {
             model: reviewer.into(),
