@@ -42,11 +42,17 @@ struct Options {
     #[arg(long, conflicts_with_all = ["node_stdio", "node_root", "benchmark_mcp_seed"])]
     node_probe: Option<String>,
     /// Compute-only server: use this preconfigured OpenSSH Node alias for all project work.
-    #[arg(long, requires = "compute_root", conflicts_with_all = ["lan_ip", "node_stdio", "node_probe", "benchmark_mcp_seed"])]
+    #[arg(long, requires_all = ["compute_root", "compute_token_file"], conflicts_with_all = ["lan_ip", "node_stdio", "node_probe", "benchmark_mcp_seed"])]
     compute_node: Option<String>,
     /// Exact canonical workspace string reported by --node-probe (remote OS syntax).
     #[arg(long, requires = "compute_node")]
     compute_root: Option<String>,
+    /// Local file containing a random bearer token (at least 32 ASCII characters).
+    #[arg(long, requires = "compute_node")]
+    compute_token_file: Option<PathBuf>,
+    /// Start the locally configured RustingStrata engine on the compute PC.
+    #[arg(long, requires = "compute_node")]
+    compute_start_rustingstrata: bool,
     /// Internal read-only stdio MCP fixture.
     #[arg(long, hide = true)]
     benchmark_mcp_seed: Option<u64>,
