@@ -3,6 +3,7 @@ import { Type } from "@sinclair/typebox";
 export default function (pi) {
     const textOnly = process.env.LYRA_PI_TEXT_ONLY === "1";
     const remote = process.env.LYRA_PI_REMOTE_WORKSPACE === "1";
+    const nativeChecks = remote && process.env.LYRA_PI_NATIVE_CHECKS === "1";
     const review = process.env.LYRA_PI_REVIEW === "1" && !textOnly;
     const guardedWrite = process.env.LYRA_PI_GUARDED_WRITE === "1" && !textOnly && !review;
     const origin = process.env.LYRA_MESSAGE_ORIGIN;
@@ -110,6 +111,22 @@ export default function (pi) {
             });
         }
     }
+    if (nativeChecks && !textOnly) {
+        const name = "run_sandboxed_check";
+        const description = "Run a native offline shell check on the remote device in its OS sandbox. Read the actual workspace, write only private scratch (TMPDIR), no network or native unsandboxed fallback. Source changes require guarded file tools.";
+        guardedDescriptions.set(name, description);
+        pi.registerTool({
+            name, label: "Run native sandboxed check", description, executionMode: "sequential",
+            parameters: Type.Object({ command: Type.String({ minLength: 1, maxLength: 4000 }) }),
+            async execute(id, args, signal, _onUpdate, ctx) {
+                const value = await ctx.ui.input("lyra:remote-file", JSON.stringify({ ...args, tool: name, tool_call_id: id }), { signal });
+                if (value === undefined) throw new Error("Remote Node did not return a check result");
+                const result = JSON.parse(value);
+                if (!result.ok || result.status !== "exited" || result.exit_code !== 0) throw new Error(value);
+                return { content: [{ type: "text", text: value }], details: result };
+            },
+        });
+    }
     if (!textOnly) {
         const completionDescription = "Record the actual outcome of the assignment: completed or blocked. Call before the final answer.";
         guardedDescriptions.set("finish_task", completionDescription);
@@ -205,7 +222,7 @@ export default function (pi) {
         }
     }
     const tools = ["read", "grep", "find", "ls", "run_command", "load_skill", "finish_task"];
-    const expected = textOnly ? [] : remote ? ["read", "ls", "finish_task", ...(!review ? ["write", "edit", "mkdir"] : [])] : review ? [...tools, ...reviewTools] : [...tools, "write", "edit", ...(guardedWrite ? ["mkdir", "copy_skill_resource"] : []), ...(codeMode ? ["codemode"] : [])];
+    const expected = textOnly ? [] : remote ? ["read", "ls", "finish_task", ...(nativeChecks ? ["run_sandboxed_check"] : []), ...(!review ? ["write", "edit", "mkdir"] : [])] : review ? [...tools, ...reviewTools] : [...tools, "write", "edit", ...(guardedWrite ? ["mkdir", "copy_skill_resource"] : []), ...(codeMode ? ["codemode"] : [])];
     async function verifyTools() {
         await pi.setActiveTools([...expected, ...pi.getActiveTools().filter(isMcpTool)]);
         const active = pi.getActiveTools();
