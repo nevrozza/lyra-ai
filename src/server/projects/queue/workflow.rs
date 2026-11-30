@@ -9,7 +9,7 @@ use super::{
     App, Job, JobResult, MessageOrigin, Prompt, Result, Status, invalid, mcp,
 };
 use crate::{
-    server::{ai_settings::AI_SETTINGS, pi::Role, providers::resolve_model},
+    server::{ai_settings::AI_SETTINGS, context_policy, pi::Role, providers::resolve_model},
 };
 
 const MAX_REVIEWS: u8 = 3;
@@ -112,7 +112,7 @@ pub(super) fn candidates(
                 .models
                 .as_ref()
                 .and_then(|models| models.iter().find(|entry| entry.name == *model));
-            let memory = mcp::memory_estimate(app, metrics, model, &record, &estimate, resident, None, 0);
+            let memory = context_policy::memory_estimate(app, metrics, model, &record, &estimate, resident, None, 0);
             Some(Candidate {
                 model: model.clone(),
                 pi_checked: pi_check == Some(true),
