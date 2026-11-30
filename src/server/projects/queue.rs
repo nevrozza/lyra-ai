@@ -20,6 +20,7 @@ use crate::{
 };
 
 mod workflow;
+use crate::server::delegation_quality as quality;
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -40,6 +41,8 @@ pub(in crate::server) struct Job {
     model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     model_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    quality: Option<quality::Classification>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dispatch: Option<DispatchInfo>,
     #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
@@ -119,6 +122,7 @@ struct NewJob {
     #[serde(default)]
     model: String,
     model_reason: Option<String>,
+    quality: Option<quality::Classification>,
     prompt: String,
     workspace: Option<PathBuf>,
     context_tokens: Option<NonZeroU32>,
@@ -903,6 +907,8 @@ async fn start_next(app: &Arc<App>, bypassed_head: &mut Option<u64>) -> Result<b
 
 async fn run_task(app: Arc<App>, mut task: TaskView, delegation: u64, selection: mcp::AutoChoice) {
     let key = task.key();
+    let quality_started=quality::now_ms();
+    let quality_timer=std::time::Instant::now();
     let mut candidates = Vec::new();
     let (status, result) = if let Some(mut input) = task.job.input.take() {
         if let Some(handoff) = input.retry_prompt.take() {
@@ -981,8 +987,17 @@ async fn run_task(app: Arc<App>, mut task: TaskView, delegation: u64, selection:
             "У задачи отсутствует сохранённый запрос.".into(),
         )
     };
+    let quality_elapsed=u64::try_from(quality_timer.elapsed().as_millis()).unwrap_or(u64::MAX);
     if let Err((_, error)) = work(app.clone(), move |app| {
-        app.projects.complete_job(&key, status, result, &candidates)
+        let event=app.projects.complete_job(&key, status, result, &candidates)?;
+        if let Some(mut event)=event {
+            event.started_at_ms=quality_started;
+            event.elapsed_ms=quality_elapsed;
+            if let Err(error)=app.delegation_quality.record(event,app.resources.limits().collect_runtime){
+                eprintln!("Could not save delegation quality: {error}");
+            }
+        }
+        Ok(())
     })
     .await
     {
@@ -1274,7 +1289,7 @@ impl Store {
         mut status: Status,
         mut result: JobResult,
         candidates: &[workflow::Candidate],
-    ) -> Result<()> {
+    ) -> Result<Option<quality::Event>> {
         self.change(|catalog| {
             let project = catalog
                 .projects
@@ -1288,8 +1303,12 @@ impl Store {
                 .ok_or_else(|| missing("Task"))?;
             let job = session.job.as_mut().ok_or_else(|| missing("Task"))?;
             if job.status != Status::Running {
-                return Ok(());
+                return Ok(None);
             }
+            let stage=job.workflow.as_ref().map_or(quality::Stage::Root,workflow::Workflow::quality_stage);
+            let root_id=job.workflow_root().unwrap_or(session.id);
+            let verdict=(status==Status::Completed).then(||job.workflow.as_ref().and_then(|flow|flow.quality_verdict(&result))).flatten();
+            let raw_status=status;
             let next = if status == Status::Completed
                 && let Some(workflow) = &job.workflow
             {
@@ -1304,6 +1323,13 @@ impl Store {
             } else {
                 Vec::new()
             };
+            let event=(!job.external).then(||quality::Event{
+                project_id:key.project_id,root_id,step_id:session.id,model:job.model.clone(),
+                stage,classification:job.quality.unwrap_or_else(||quality::Classification::for_role(job.role)),
+                status:quality::Outcome::from_status(raw_status),
+                verdict,context_tokens:job.dispatch.as_ref().and_then(|d|d.context_tokens),
+                started_at_ms:0,elapsed_ms:0,
+            });
             job.status = status;
             job.result = Some(result);
             let folder = session.folder.clone();
@@ -1323,7 +1349,7 @@ impl Store {
                     job: Some(step.job),
                 });
             }
-            Ok(())
+            Ok(event)
         })
     }
 
@@ -1414,6 +1440,7 @@ impl Store {
                     job: Some(Job {
                         model: new.model,
                         model_reason: new.model_reason,
+                        quality:new.quality,
                         dispatch: None,
                         diagnostics: None,
                         parallel: new.parallel,

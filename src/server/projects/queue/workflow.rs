@@ -3,6 +3,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
+use crate::server::delegation_quality as quality;
 
 use super::{
     App, Job, JobResult, MessageOrigin, Prompt, Result, Status, invalid, mcp,
@@ -254,6 +255,26 @@ impl Workflow {
         self.stage == Stage::Review
     }
 
+    pub(super) fn quality_stage(&self) -> quality::Stage {
+        match self.stage {
+            Stage::Implementation=>quality::Stage::Root,
+            Stage::Review=>quality::Stage::Review,
+            Stage::Fix|Stage::BatchFix=>quality::Stage::Fix,
+            Stage::Launch=>quality::Stage::Launch,
+        }
+    }
+
+    pub(super) fn quality_verdict(&self,result:&JobResult)->Option<quality::Verdict>{
+        if result.truncated || !matches!(self.stage,Stage::Review|Stage::Launch){return None;}
+        match read_result(&result.text).ok()? {
+            Review::Pass{summary} if short(&summary,360)=>Some(quality::Verdict::Accepted),
+            Review::Fixes{findings} if self.stage==Stage::Review&&!findings.is_empty()&&findings.len()<=16
+                && findings.iter().all(|f|short(&f.location,160)&&short(&f.issue,360)&&short(&f.check,240))=>Some(quality::Verdict::NeedsChanges),
+            // Blocked or malformed review is not an evaluation of the implementation.
+            _=>None,
+        }
+    }
+
     pub(super) fn role(&self, requested: Role) -> Option<Role> {
         match self.stage {
             Stage::Implementation => Some(requested),
@@ -438,6 +459,7 @@ Return one JSON verdict. Use {"status":"pass","summary":"change made or confirme
             job: Job {
                 model: model.to_owned(),
                 model_reason: Some(match stage { Stage::Review=>"Review model specified by workflow configuration",Stage::Fix|Stage::BatchFix=>"Correction model proposed by reviewer",Stage::Launch=>"Startup verification model configured by orchestrator",Stage::Implementation=>"Configured implementation model" }.into()),
+                quality:None,
                 dispatch: None,
                 diagnostics: None,
                 parallel: false,

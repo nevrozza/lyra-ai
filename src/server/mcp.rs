@@ -237,6 +237,7 @@ fn tools() -> Value {
         "external": {"type": "boolean", "default": false, "description": "Step completed outside Lyra with complete_project_step."},
         "parallel": {"type": "boolean", "default": false, "description": "Allow independent steps to overlap; Lyra locks files on mutation and checks read versions. Declare dependencies via after."},
         "role": worker_role,
+        "quality":{"type":"object","description":"Optional task classification for descriptive quality statistics, not a routing instruction.","properties":{"category":{"enum":["mechanical","implementation","bug_fix","refactor","review","other"]},"complexity":{"enum":["trivial","simple","moderate","complex","unknown"]}},"additionalProperties":false},
         "workspace": {"type": "string", "description": "Optional registered project folder to use as the step execution root. Defaults to the first project folder or the project's internal workspace."},
         "skills": {"type": "array", "items": {"type": "string"}, "description": "Optional enabled skill names. Omit for enabled non-role skills; disabled or removed names are rejected."},
         "context_tokens": {"type": "integer", "minimum": 1, "maximum": u32::MAX, "description": "Optional manual context window for this task only. Omit to use saved model setting or VRAM-aware Auto at dispatch. Leave parallel false for a solo agent to use the available VRAM."},
