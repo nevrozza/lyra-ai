@@ -252,7 +252,7 @@
             </button>
           </div>
           <div id="gpus" class="gpus"></div>
-          <div class="metric-history-panel" aria-label="История нагрузки за последние замеры"><span class="secondary">История RAM</span><div id="ram-history" class="metric-history" aria-hidden="true"></div><span class="secondary">История GPU</span><div id="gpu-history" class="metric-history" aria-hidden="true"></div></div>
+          <div class="metric-history-panel" aria-label="История нагрузки за последние замеры"><span class="secondary">История RAM</span><div id="ram-history" class="metric-history" aria-hidden="true"></div><span class="secondary">История GPU (макс.)</span><div id="gpu-history" class="metric-history" aria-hidden="true"></div></div>
           <p id="no-gpu" class="secondary gpu-empty">Ожидаем данные GPU…</p>
           <p id="ollama-memory-warning" class="memory-warning system-memory-warning" role="status" hidden></p>
         </div>
@@ -435,6 +435,7 @@
               <progress id="benchmark-batch-meter" max="1" value="0" aria-label="Прогресс моделей"></progress>
               <ol id="benchmark-batch-entries"></ol>
             </section>
+            <p id="benchmark-block-reason" class="secondary benchmark-block-reason" role="status" hidden></p>
             <p id="benchmark-summary" class="secondary" role="status">Нет сохранённых замеров. Запусти Ollama и выбери модель.</p>
             <div id="benchmark-results" class="benchmark-metric" hidden>
               <p id="benchmark-launch-label" class="benchmark-metric-label">Среднее время запуска</p>
@@ -621,13 +622,16 @@
                 </div>
               </div>
             </details></div>
-    <div data-benchmark-pane="scenarios" hidden><p id="benchmark-scenarios-empty" class="secondary">Нет результатов сценариев.</p>                  <details id="benchmark-agent-trials" class="agent-trials" hidden>
+    <div data-benchmark-pane="scenarios" hidden>
+      <p id="benchmark-scenarios-empty" class="secondary">Нет результатов сценариев.</p>
+      <details id="benchmark-agent-trials" class="agent-trials" hidden>
                     <summary>Результаты по задачам</summary>
                     <div class="benchmark-table-scroll" role="region" aria-label="Результаты отдельных задач" tabindex="0">
                       <table><thead><tr><th scope="col">Задача</th><th scope="col">OFF</th><th scope="col">ON</th></tr></thead>
                         <tbody id="benchmark-agent-trial-results"></tbody></table>
                     </div>
-                  </details>                  <details id="benchmark-long-context" class="agent-trials" hidden>
+                  </details>
+      <details id="benchmark-long-context" class="agent-trials" hidden>
                     <summary>Длинный контекст · профиль</summary>
                     <p id="benchmark-long-context-note" class="secondary"></p>
                     <div id="benchmark-long-context-table" class="benchmark-table-scroll" role="region" aria-label="Заполнение контекста" tabindex="0" hidden>

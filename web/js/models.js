@@ -226,6 +226,9 @@ export function createModels(session, { refreshControls, requestMetrics }) {
     quickRun.disabled = profileRun.disabled;
     const benchmarkReason = !session.online ? 'Нет связи с Lyra' : !installed ? 'Модель недоступна' : blocked ? 'Дождись завершения текущей операции' : engineBlocked ? 'Движок занят или недоступен' : !selected.length ? 'Выбери хотя бы одну модель' : profileRun.disabled ? 'Освободи память: выгрузи закреплённые и посторонние модели' : '';
     profileRun.title = quickRun.title = benchmarkReason || 'Запустить замер выбранных моделей';
+    const reasonNode = get('benchmark-block-reason');
+    reasonNode.hidden = !profileRun.disabled || !benchmarkReason || Boolean(session.run?.benchmark_running);
+    if (reasonNode.textContent !== benchmarkReason) reasonNode.textContent = benchmarkReason;
     loadModel.title = pinModel.disabled ? (otherPinned ? 'Другая модель закреплена' : benchmarkReason || 'Загрузка недоступна') : loaded ? 'Модель уже загружена' : 'Загрузить модель';
     const profiling = session.run?.benchmark_profile_running;
     // Keep the active stop control available even after switching engine tabs.
@@ -528,6 +531,7 @@ export function createModels(session, { refreshControls, requestMetrics }) {
     get('selected-model').hidden = !hasModel;
     get('model-name').textContent = labelFor(model) ?? '';
     get('benchmark-model').textContent = labelFor(model) ?? providerName();
+    get('benchmark-details-model').textContent = get('benchmark-model').textContent;
     settings.render();
     const { loaded, action, benchmarking, pinned } = modelStatus(model, models);
     const checkingPi = model === session.run?.operation_model && session.run?.benchmark_stage === 'checking_pi';

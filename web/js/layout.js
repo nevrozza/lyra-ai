@@ -138,6 +138,7 @@ export function initLayout() {
       }
     } catch {}
     for (const panel of panels) setCollapsed(panel, panel.querySelector('.panel-collapse'), false);
+    setSidebar(!mobile.matches);
   });
   const sidebar = get('project-sidebar');
   const toggle = get('project-sidebar-toggle');

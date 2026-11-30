@@ -54,9 +54,9 @@ export function createModelList({ selectModel, statusFor, labelFor = name => nam
       const roleLabel = rolesFor(name).join(' · ');
       if (roles.textContent !== roleLabel) roles.textContent = roleLabel;
       roles.hidden = !roleLabel;
-      button.title = [labelFor(name), roleLabel, statusFor(name, loaded).detail].filter(Boolean).join(' · ');
       const selected = name === selectedModel;
       const view = statusFor(name, loaded);
+      button.title = [labelFor(name), roleLabel, view.label, view.detail].filter(Boolean).join(' · ');
       button.setAttribute('aria-pressed', String(selected));
       dot.dataset.state = view.mode;
       if (status.textContent !== view.label) status.textContent = view.label;

@@ -1014,3 +1014,17 @@ meter[data-motion-meter]::-moz-meter-bar { background: transparent; }
   .benchmark-details-dialog { max-height: 82dvh; }
   .layout-reset { font-size: .67rem; }
 }
+
+/* Detail dialogs use their own interior spacing; keep tab navigation visible. */
+.benchmark-details-dialog { padding: var(--space-4); box-sizing: border-box; }
+.benchmark-details-dialog .project-dialog-heading { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); }
+.benchmark-block-reason { padding: var(--space-2); background: var(--surface-inset); border-radius: var(--radius-control); line-height: 1.4; }
+.vram-segments { grid-column: 1 / -1; min-width: 0; display: grid; gap: 6px; }
+.vram-segment-bar { display: flex; height: 7px; overflow: hidden; border-radius: 4px; background: var(--surface-inset); }
+.vram-segment-bar span { flex-shrink: 0; }
+.vram-segment-bar [data-kind="ollama"], .vram-segment-legend [data-kind="ollama"]::before { background: var(--accent); }
+.vram-segment-bar [data-kind="used"], .vram-segment-legend [data-kind="used"]::before { background: #899a76; }
+.vram-segment-bar [data-kind="free"], .vram-segment-legend [data-kind="free"]::before { background: #35463b; }
+.vram-segment-legend { display: flex; flex-wrap: wrap; gap: 3px 10px; font-size: .67rem; color: var(--muted); }
+.vram-segment-legend span::before { content: ''; display: inline-block; width: 6px; height: 6px; margin-right: 5px; border-radius: 2px; }
+#project-messages > li[data-role="user"] > .copy-action { justify-self: end; }

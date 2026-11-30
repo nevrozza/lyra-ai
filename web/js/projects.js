@@ -307,8 +307,8 @@ export function createProjects({ onSelection = () => {} } = {}) {
     get('project-progress').hidden = !active;
     const activeTools = delegation?.[1].live_tools ?? [];
     const currentTool = activeTools.find(tool => tool.phase === 'executing') ?? activeTools.at(-1);
-    const toolStatus = activeTools.some(tool => tool.phase === 'generating') ? 'Модель готовит вызов…'
-      : activeTools.some(tool => tool.phase === 'executing') ? 'Выполняем инструменты…'
+    const toolStatus = currentTool?.phase === 'executing' ? 'Выполняем инструменты…'
+      : currentTool?.phase === 'generating' ? 'Модель готовит вызов…'
       : activeTools.length ? 'Ожидаем выполнение…' : 'Модель отвечает…';
     const progressText = stopping ? 'Останавливаем…' : contextNotice === 'compacting'
       ? 'Сжимаем историю…' : delegation ? toolStatus : contextPaused ? 'Задача ждёт восстановления контекста…' : outputPaused ? 'Задача ждёт продолжения после лимита генерации…' : interrupted ? 'Задача прервана. Проверь файлы и опиши оставшуюся работу.' : queued ? (owner.job.external ? 'Ждём результат от оркестратора…' : 'Задача в очереди…') : 'Отправляем…';
