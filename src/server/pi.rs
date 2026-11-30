@@ -428,6 +428,7 @@ async fn run_inner(
             Some(compute.connect().await.map_err(|error| format!("Remote workspace unavailable: {error}"))?)
         }
     } else { None };
+    let sandbox_checks = remote_session.as_ref().is_some_and(|session| session.sandbox_checks);
     let command_owner = project.and_then(|project| project.session_id.map(|chat_id| commands::ChatOwner {
         project_id: project.project.id,
         chat_id,
@@ -522,7 +523,12 @@ async fn run_inner(
     {
         project_instructions = directory.0.join("AGENTS.md");
         if remote.is_some() {
-            let mut instructions = String::from("Compute-only worker. All file tools operate on the pinned remote workspace. Use relative paths; . is the root for ls. Never attempt desktop access, shell commands, MCP tools or Code Mode. No runtime checks can be run by this worker. Report verification limits honestly.\n");
+            let mut instructions = String::from("Compute-only worker. All file tools operate on the pinned remote workspace. Use relative paths; . is the root for ls. Never attempt desktop access, native shell commands, MCP tools or Code Mode. Report verification limits honestly.\n");
+            if sandbox_checks {
+                instructions.push_str("\nUse run_sandboxed_check for focused offline Linux checks on a disposable snapshot of remote files. Changes and build outputs from commands are discarded; use guarded file tools for actual changes. The owner-configured image determines available tools. Snapshot exclusions and platform limitations apply; never claim a native macOS/Windows or full-workspace check from a snapshot.\n");
+            } else {
+                instructions.push_str("\nNo sandbox checks available on this Node; report checks not run.\n");
+            }
             if let Some(session) = remote_session.as_mut() {
                 let value = session.request(json!({"tool":"instructions"})).await
                     .map_err(|error| format!("Could not load remote project instructions: {error}"))?;
@@ -636,6 +642,7 @@ async fn run_inner(
         task.as_ref(),
         mcp_enabled,
         code_mode,
+        sandbox_checks,
         benchmark_code_mode.is_some(),
         benchmark_run,
     )
@@ -833,7 +840,7 @@ async fn run_inner(
                         let result = if event["title"] == "lyra:remote-file" && !text_only {
                             let request: Value = serde_json::from_str(raw).map_err(|error| error.to_string())?;
                             let tool = request["tool"].as_str().unwrap_or_default();
-                            if !super::node::permitted_tool(tool, reviewing) {
+                            if !super::node::permitted_tool(tool, reviewing, sandbox_checks) {
                                 json!({"ok":false,"message":"COMPUTE_ONLY: remote capability denied"})
                             } else {
                                 let session = remote_session.as_mut().ok_or("Remote session unavailable")?;
@@ -843,7 +850,8 @@ async fn run_inner(
                                         result["ok"] = json!(true);
                                         result
                                     }
-                                    Err(error) if !session.usable() => return Err(format!("Remote connection lost; inspect actual files before retrying: {error}")),
+                                    Err(error) if !session.usable() => return Err(format!("Remote connection lost; inspect actual files and any running sandbox before retrying: {error}")),
+                                    Err(error) if error.to_string().contains("SANDBOX_CLEANUP_UNCONFIRMED") => return Err(error.to_string()),
                                     Err(error) => json!({"ok":false,"message":error.to_string()}),
                                 }
                             }
@@ -1464,6 +1472,7 @@ fn spawn_pi(
     task: Option<&Task<'_>>,
     mcp_enabled: bool,
     code_mode: bool,
+    sandbox_checks: bool,
     comparison: bool,
     benchmark_run: Option<BenchmarkRun<'_>>,
 ) -> io::Result<tokio::process::Child> {
@@ -1507,6 +1516,8 @@ fn spawn_pi(
         ]);
         command.env_remove("LYRA_PI_TEXT_ONLY");
         command.env_remove("LYRA_PI_REMOTE_WORKSPACE");
+        command.env_remove("LYRA_PI_SANDBOX_CHECKS");
+        if sandbox_checks { command.env("LYRA_PI_SANDBOX_CHECKS", "1"); }
         let remote = task.is_some_and(|task| task.trace.app().compute.is_some());
         if remote { command.env("LYRA_PI_REMOTE_WORKSPACE", "1"); }
         command.env_remove("LYRA_PI_REVIEW");
@@ -1551,6 +1562,7 @@ fn spawn_pi(
                 "read,grep,find,ls,write,edit"
             };
             let mut tools = tools.to_owned();
+            if remote && sandbox_checks { tools.push_str(",run_sandboxed_check"); }
             if code_mode { tools.push_str(",codemode"); }
             if mcp_enabled {
                 tools.push_str(",mcp__*,list_mcp_resources,list_mcp_resource_templates,read_mcp_resource");
