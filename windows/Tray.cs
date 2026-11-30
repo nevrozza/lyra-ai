@@ -46,7 +46,6 @@ namespace LyraTray
         private bool quitting;
         private bool openingDashboard;
         private bool dashboardOpened;
-        private bool startingOllama;
         private long lastDashboardLaunch;
         private string waitingFor;
 
@@ -117,7 +116,6 @@ namespace LyraTray
         private void ShowTray()
         {
             menu = new ContextMenuStrip();
-            menu.Items.Add("Start Ollama", null, async delegate { await StartOllamaAsync(); });
             var lanMenu = new ToolStripMenuItem("LAN access (restart required)");
             lanMenu.DropDownItems.Add("Disabled", null, delegate { SaveLanIp(""); });
             foreach (var address in NetworkInterface.GetAllNetworkInterfaces()
@@ -297,31 +295,6 @@ namespace LyraTray
                 ExitThread();
                 if (startupError == null) MessageBox.Show(error.Message, "Lyra AI", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
-        }
-
-        private async Task StartOllamaAsync()
-        {
-            if (quitting || stopped || startingOllama) return;
-            startingOllama = true;
-            try
-            {
-                using (var client = new HttpClient(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(60) })
-                using (var request = new HttpRequestMessage(HttpMethod.Post, dashboard + "model/ollama/start"))
-                {
-                    request.Headers.TryAddWithoutValidation("Origin", dashboard.TrimEnd('/'));
-                    using (var response = await client.SendAsync(request))
-                    {
-                        if (!response.IsSuccessStatusCode)
-                            throw new InvalidOperationException(await response.Content.ReadAsStringAsync());
-                        if (!stopped) icon.ShowBalloonTip(3500, "Ollama", "Ollama is ready.", ToolTipIcon.Info);
-                    }
-                }
-            }
-            catch (Exception error)
-            {
-                if (!stopped) icon.ShowBalloonTip(6000, "Ollama", error.Message, ToolTipIcon.Error);
-            }
-            finally { startingOllama = false; }
         }
 
         private string PreferredModel()
