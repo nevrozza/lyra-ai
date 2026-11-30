@@ -174,13 +174,6 @@ impl ProviderProfile {
         }).max()
     }
 
-    pub(crate) fn fit(&self, budget: u64) -> Option<u32> {
-        self.points.iter().filter(|p| {
-            p.verified_gpu_bytes.is_some_and(|bytes| bytes <= budget)
-                && p.comparable_generation_rate().is_some()
-                && self.slowdown(p).is_none()
-        }).map(|p| p.sample.context_tokens).max()
-    }
 }
 
 // All counts are for the complete agent run, not just its final response.
@@ -585,6 +578,7 @@ impl MemoryProfile {
         stable_revision(&serde_json::to_vec(&self.identity).unwrap_or_default())
     }
 
+    // Select only measured, speed-approved windows with verified RAM and VRAM demand.
     pub(crate) fn fit_resources(&self, gpu:u64, ram:u64, weights:u64, maximum:u64, hybrid:bool,
         adjust:impl Fn(u32,u64,u64)->(u64,u64)) -> Option<u32> {
         self.points.iter().filter_map(|p| {
@@ -595,10 +589,6 @@ impl MemoryProfile {
             let (v,r)=adjust(tokens,v,r);
             (v<=gpu && r<=ram).then_some(tokens)
         }).max()
-    }
-
-    pub(crate) fn has_verified_points(&self, weights: u64) -> bool {
-        self.points.iter().any(|point| point.verified_gpu_bytes(weights).is_some())
     }
 
     fn generation_slowdown(&self, point: &Measurement) -> Option<u8> {
@@ -620,17 +610,6 @@ impl MemoryProfile {
         }
     }
 
-    // Only use measured windows; no extrapolation beyond a real successful
-    // run and no partial CPU offload advertised as a GPU fit.
-    pub(crate) fn fit(&self, budget: u64, weights: u64, maximum: u64) -> Option<u32> {
-        self.points.iter().filter_map(|point| {
-            let tokens = point.context_tokens?;
-            if u64::from(tokens) > maximum { return None; }
-            let bytes = point.verified_gpu_bytes(weights)?;
-            (bytes <= budget && self.generation_slowdown(point).is_none()).then_some(tokens)
-        }).max()
-    }
-
     pub(crate) fn windows(&self)->impl Iterator<Item=u32> + '_ {
         self.points.iter().filter_map(|p|p.context_tokens)
     }
@@ -640,11 +619,6 @@ impl MemoryProfile {
     }
     pub(crate) fn resources_at(&self,tokens:u64,weights:u64,hybrid:bool)->Option<(u64,u64)> {
         self.points.iter().find(|p|p.context_tokens.map(u64::from)==Some(tokens))?.resource_bytes(weights,hybrid)
-    }
-
-    pub(crate) fn gpu_bytes(&self, tokens: u64, weights: u64) -> Option<u64> {
-        self.points.iter().find(|point| point.context_tokens.map(u64::from) == Some(tokens))?
-            .verified_gpu_bytes(weights)
     }
 
     pub(crate) fn resident_gpu_bytes(&self, tokens: u64, weights: u64) -> Option<u64> {
@@ -1685,6 +1659,10 @@ mod profile_tests {
             "measured_at":"test","was_loaded":false,"cold_isolated":true,
             "context_tokens":tokens,"measured_context_tokens":tokens,
             "ollama_total_bytes":reported_total,"model_vram_bytes":reported_gpu,
+            "profile_fill":{"input_tokens":tokens-176,"output_tokens":128,"attempts":1,"verified":true},
+            "system_ram":{"total_bytes":16*gib,"baseline_bytes":4*gib,
+                "sampled_peak_bytes":5*gib,"final_bytes":5*gib,"samples":3},
+            "generated_tokens_per_second":50.0,
             "gpu_memory":[{"uuid":"gpu","name":"GPU","total_bytes":12*gib,"baseline_bytes":gib,
                 "sampled_peak_bytes":peak+gib,"final_bytes":peak+gib,"samples":3}],
             "load_ms":1000,"total_ms":2000,"prompt_ms":200,"generation_ms":800,"prompt_tokens":20,
@@ -1763,13 +1741,19 @@ mod profile_tests {
                 point(16384,11*gib,12*gib,7*gib)],
             stopped_reason:None,
         };
-        assert_eq!(profile.fit(10*gib,8*gib,65536),Some(8192));
-        assert_eq!(profile.fit(12*gib,8*gib,4096),Some(4096));
-        assert_eq!(profile.fit(8*gib,8*gib,65536),Some(4096));
-        assert_eq!(profile.fit(8*gib - 1,8*gib,65536),None);
+        let fit = |gpu,ram,maximum,hybrid| profile.fit_resources(gpu,ram,8*gib,maximum,hybrid,|_,v,r|(v,r));
+        assert_eq!(fit(10*gib,gib,65536,false),Some(8192));
+        assert_eq!(fit(12*gib,gib,4096,false),Some(4096));
+        assert_eq!(fit(8*gib,gib,65536,false),Some(4096));
+        assert_eq!(fit(8*gib-1,gib,65536,false),None);
+        assert_eq!(fit(12*gib,gib-1,65536,true),None);
+        // The hybrid window needs five GiB of RAM, independently of its GPU budget.
+        assert_eq!(fit(12*gib,5*gib,65536,true),Some(16384));
+        assert_eq!(fit(12*gib,5*gib-1,65536,true),Some(8192));
+        assert_eq!(fit(12*gib,5*gib,65536,false),Some(8192));
         // A measured peak already includes compute; a second 10% reserve
         // would make this usable window look too large.
-        assert_eq!(profile.fit(context::gpu_budget(9*gib + (256 << 20), 1),8*gib,65536),Some(8192));
+        assert_eq!(fit(context::gpu_budget(9*gib+(256<<20),1),gib,65536,false),Some(8192));
     }
 
     #[test]
@@ -1796,13 +1780,13 @@ mod profile_tests {
             ],
             stopped_reason: None,
         };
-        assert_eq!(profile.fit(11 * gib, weights, 262_144), Some(131_072));
+        assert_eq!(profile.fit_resources(11*gib,gib,weights,262_144,false,|_,v,r|(v,r)),Some(131_072));
         profile.annotate_generation_slowdowns();
         assert_eq!(profile.points[2].generation_slowdown_percent, None);
         assert_eq!(profile.points[3].generation_slowdown_percent, Some(59));
 
         profile.points[3].generated_tokens_per_second = Some(74.0);
-        assert_eq!(profile.fit(11 * gib, weights, 262_144), Some(262_144));
+        assert_eq!(profile.fit_resources(11*gib,gib,weights,262_144,false,|_,v,r|(v,r)),Some(262_144));
     }
 }
 
@@ -1812,22 +1796,25 @@ mod provider_profile_tests {
     fn point(tokens: u32, bytes: Option<u64>, rate: f64) -> ProviderPoint {
         let sample = ProviderPerformance {
             measured_at_unix: 1, context_tokens: tokens, elapsed_ms: 100,
-            preparation_ms: Some(100), reused_model: Some(false), input_tokens: 32,
+            preparation_ms: Some(100), reused_model: Some(false), input_tokens: u64::from(tokens-176),
             cached_input_tokens: Some(0), output_tokens: 128, prefill_ms: None,
             generation_ms: None, prefill_tokens_per_second: None,
             generation_tokens_per_second: Some(rate),
-            memory: AgentMemory::default(),
+            memory: AgentMemory { gpu_peak_delta_bytes: bytes, ram_peak_delta_bytes: Some(100) },
         };
-        ProviderPoint { speed_probe: Some(sample.clone()), sample, verified_gpu_bytes: bytes, resident_gpu_bytes: bytes, available_gpu_bytes: Some(1000), full_gpu_verified:Some(true) }
+        let mut probe=sample.clone();
+        probe.input_tokens=32;
+        ProviderPoint { speed_probe: Some(probe), sample, verified_gpu_bytes: bytes, resident_gpu_bytes: bytes, available_gpu_bytes: Some(1000), full_gpu_verified:Some(true) }
     }
     #[test]
     fn largest_measured_window_excludes_slow_and_unverified_points() {
         let profile = ProviderProfile { identity: "test".into(), protocol: None, stopped_reason: None,
             points: vec![point(4096, Some(100), 20.0), point(8192, Some(200), 18.0),
                 point(16384, Some(300), 10.0), point(32768, None, 21.0)] };
-        assert_eq!(profile.fit(1000), Some(8192));
-        assert_eq!(profile.fit(150), Some(4096));
-        assert_eq!(profile.fit(99), None);
+        assert_eq!(profile.fit_resources(1000,100,true,|_,v,r|(v,r)),Some(8192));
+        assert_eq!(profile.fit_resources(150,100,true,|_,v,r|(v,r)),Some(4096));
+        assert_eq!(profile.fit_resources(99,100,true,|_,v,r|(v,r)),None);
+        assert_eq!(profile.fit_resources(1000,99,true,|_,v,r|(v,r)),None);
         assert_eq!(profile.slowdown(&profile.points[2]), Some(50));
     }
     #[test]
@@ -1851,7 +1838,7 @@ mod provider_profile_tests {
         measured.speed_probe.as_mut().unwrap().generation_tokens_per_second = Some(49.0);
         let profile = ProviderProfile { identity: "test".into(), protocol: None, stopped_reason: None,
             points: vec![point(4096, Some(100), 50.0), measured] };
-        assert_eq!(profile.fit(1000), Some(8192));
+        assert_eq!(profile.fit_resources(1000,100,true,|_,v,r|(v,r)),Some(8192));
         let mut legacy = point(16384, Some(300), 50.0);
         legacy.speed_probe = None;
         assert!(legacy.comparable_generation_rate().is_none());
