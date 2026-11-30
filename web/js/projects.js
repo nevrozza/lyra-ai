@@ -99,6 +99,13 @@ function formatModelLabel(model, labels) {
   return `${model.slice(separator + 2)} · ${provider === 'rustingstrata' ? 'RustingStrata' : provider}`;
 }
 
+export function groupChatModels(models) {
+  return [
+    { title: 'Ollama', models: models.filter(model => !model.startsWith('rustingstrata::')) },
+    { title: 'RustingStrata', models: models.filter(model => model.startsWith('rustingstrata::')) },
+  ].filter(section => section.models.length);
+}
+
 export function createProjects({ onSelection = () => {} } = {}) {
   let modelLabels;
   const modelLabel = model => formatModelLabel(model, modelLabels);
@@ -377,14 +384,17 @@ export function createProjects({ onSelection = () => {} } = {}) {
       get('project-chat-model-name').textContent = label;
       modelSelect.title = label;
       modelSelect.setAttribute('aria-label', selected ? `Модель: ${label}` : label);
-      modelOptions.replaceChildren(...models.map(model => {
+      const createChoice = model => {
         const choice = element('button', '');
         choice.type = 'button';
         choice.setAttribute('aria-pressed', String(model === selected));
         const check = element('span', '✓');
         check.className = 'terminal-check';
         check.setAttribute('aria-hidden', 'true');
-        choice.append(element('span', modelLabel(model)), check);
+        const choiceLabel = model.startsWith('rustingstrata::')
+          ? (importedModelLabel(model, modelLabels) ?? model.slice('rustingstrata::'.length))
+          : modelLabel(model);
+        choice.append(element('span', choiceLabel), check);
         choice.onclick = () => {
           if (modelSelect.disabled || composer.hidden) return;
           chatModels.set(chatId, model);
@@ -393,6 +403,16 @@ export function createProjects({ onSelection = () => {} } = {}) {
           modelSelect.focus({ preventScroll: true });
         };
         return choice;
+      };
+      modelOptions.replaceChildren(...groupChatModels(models).map(section => {
+        const group = element('div', '');
+        group.className = 'chat-model-section';
+        group.setAttribute('role', 'group');
+        group.setAttribute('aria-label', section.title);
+        const heading = element('div', section.title);
+        heading.className = 'chat-model-section-title';
+        group.append(heading, ...section.models.map(createChoice));
+        return group;
       }));
       positionModelPopover();
     }
