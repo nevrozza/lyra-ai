@@ -2,14 +2,12 @@ import { benchmarkStages, renderBenchmark } from './benchmark-results.js';
 import { createContextSettings } from './context-settings.js';
 import { modelResponseError, postModel, sameModelName } from './model-api.js';
 import { createModelList } from './model-list.js';
-import { duration, element, get, memoryAmount, whole } from './ui.js';
+import { duration, element, get, memoryAmount, whole, modelCatalogNames, providerModelLabel } from './ui.js';
 
 const farFuture = 100 * 365 * 24 * 60 * 60 * 1000;
 
 export function createModels(session, { refreshControls, requestMetrics }) {
   const catalogSelector = get('model-catalog');
-  const history = get('ollama-benchmark-model');
-  let savedModels;
   const ollamaStart = get('ollama-start');
   const ollamaStartControls = get('ollama-start-controls');
   const ollamaStartError = get('ollama-start-error');
@@ -136,7 +134,7 @@ export function createModels(session, { refreshControls, requestMetrics }) {
       (!entry.context_profile && !selected.some(name => sameModelName(entry.name, name))) ||
       Date.parse(entry.expires_at) - Date.now() > farFuture));
     quickRun.disabled = profileRun.disabled;
-    const profiling = session.run?.benchmark_profile_running;
+    const profiling = session.run?.benchmark_profile_running && !session.run?.operation_model?.startsWith('rustingstrata::');
     benchmarkStop.hidden = !profiling;
     benchmarkStop.disabled = session.closed || !session.online || !profiling || stopSubmitting ||
       session.run?.benchmark_stop_requested || (!batch?.active && session.run?.benchmark_stage === 'saving');
@@ -172,11 +170,15 @@ export function createModels(session, { refreshControls, requestMetrics }) {
     roleSettings.update();
   }
 
+  function catalogNames() {
+    const metrics = session.metrics;
+    return modelCatalogNames(metrics?.installed_models, metrics?.cached_ollama_models);
+  }
+
   function displayedModel() {
-    const installed = session.metrics?.installed_models;
-    if (!installed?.length && history.value) return history.value;
-    if (installed?.includes(inspectedModel)) return inspectedModel;
-    return installed?.includes(session.run?.model) ? session.run.model : installed?.[0];
+    const names = catalogNames() ?? [];
+    if (names.includes(inspectedModel)) return inspectedModel;
+    return names.includes(session.run?.model) ? session.run.model : names[0];
   }
 
   pinModel.addEventListener('change', () => {
@@ -186,23 +188,9 @@ export function createModels(session, { refreshControls, requestMetrics }) {
 
   unloadModel.addEventListener('click', () => changeModel('unload', '/model/unload'));
   catalogSelector.addEventListener('change', () => {
-    renderBenchmark(benchmarkRecord);
+    if (catalogSelector.value === 'ollama') renderBenchmark(benchmarkRecord);
     renderModel(session.metrics?.models);
   });
-  history.addEventListener('change', () => renderModel(session.metrics?.models));
-
-  async function readSavedModels() {
-    savedModels = [];
-    try {
-      const response = await fetch('/model/benchmark/models');
-      if (!response.ok) throw new Error();
-      savedModels = await response.json();
-      history.replaceChildren(...savedModels.map(name => new Option(name, name)));
-      renderModel(session.metrics?.models);
-    } catch {
-      savedModels = undefined;
-    }
-  }
   profileRun.addEventListener('click', () => {
     if (profileRun.disabled) return;
     // Selection only changes the list of models; Code Mode disclosure is visual.
@@ -298,7 +286,7 @@ export function createModels(session, { refreshControls, requestMetrics }) {
       descriptionEditId++;
       description.value = '';
       settings.reset();
-      renderBenchmark(benchmarkRecord, model ? 'Загружаем результаты…' : 'Нет сохранённых замеров. Запусти Ollama и выбери модель.');
+      if (catalogSelector.value === 'ollama') renderBenchmark(benchmarkRecord, model ? 'Загружаем результаты…' : 'Выбери модель в разделе «Модели».');
       refreshControls();
     }
     if (!model) return;
@@ -311,11 +299,11 @@ export function createModels(session, { refreshControls, requestMetrics }) {
       settings.syncTokens(benchmarkRecord?.context_tokens, record.context_tokens);
       benchmarkRecord = record;
       settings.render();
-      renderBenchmark(benchmarkRecord);
+      if (catalogSelector.value === 'ollama') renderBenchmark(benchmarkRecord);
       refreshControls();
     } catch {
       if (request === benchmarkRead) {
-        renderBenchmark(benchmarkRecord, 'Не удалось прочитать результаты.');
+        if (catalogSelector.value === 'ollama') renderBenchmark(benchmarkRecord, 'Не удалось прочитать результаты.');
         refreshControls();
       }
     }
@@ -402,20 +390,19 @@ export function createModels(session, { refreshControls, requestMetrics }) {
   }
 
   function renderModel(models, benchmarkUpdated = false) {
-    const names = session.metrics?.installed_models;
+    const names = catalogNames();
     const ollamaTab = catalogSelector.value === 'ollama';
     get('ollama-benchmarks').hidden = !ollamaTab;
     get('strata-benchmarks').hidden = ollamaTab;
     get('benchmark-scenario').parentElement.hidden = !ollamaTab;
-    get('ollama-benchmark-history').hidden = Boolean(names?.length) || !savedModels?.length;
-    if (ollamaTab && !names?.length && savedModels === undefined && session.online) readSavedModels();
+
     const model = displayedModel();
     const modelChanged = model !== observedModel;
     observedModel = model;
     if (modelChanged || benchmarkUpdated) readBenchmark(model, modelChanged);
     if (benchmarkUpdated && get('benchmark-analysis').open) readAnalysis();
     if (modelChanged || benchmarkUpdated) settings.readEstimate(model, modelChanged);
-    list.render(names, models, observedModel);
+    list.render(names, models, observedModel, session.metrics?.installed_models);
     const hasModel = Boolean(names?.includes(model));
     get('selected-model').hidden = !hasModel;
     get('model-name').textContent = model ?? '';
@@ -449,10 +436,10 @@ export function createModels(session, { refreshControls, requestMetrics }) {
     acceptRun() { modelSubmitting = undefined; },
     showClosed() {
       get('context-memory-warning').hidden = true;
-      list.render(session.metrics?.installed_models, session.metrics?.models, observedModel);
+      list.render(catalogNames(), session.metrics?.models, observedModel, session.metrics?.installed_models);
     },
     tick() {
-      list.refreshCountdown(session.metrics?.installed_models, session.metrics?.models, observedModel);
+      list.refreshCountdown(catalogNames(), session.metrics?.models, observedModel, session.metrics?.installed_models);
     },
     refreshMemoryWarning: settings.refreshMemoryWarning,
     beginMemorySample: settings.beginSample,
@@ -550,14 +537,19 @@ function createRoleSettings(session) {
   let optionsKey;
 
   function render() {
-    const installed = session.metrics?.inference_models ?? session.metrics?.installed_models ?? [];
-    const key = JSON.stringify([installed, draft]);
+    const metrics = session.metrics;
+    const live = metrics?.inference_models ?? [];
+    const ollama = modelCatalogNames(metrics?.installed_models, metrics?.cached_ollama_models) ?? [];
+    const strata = modelCatalogNames(metrics?.rustingstrata_catalog_online ? live.filter(name => name.startsWith('rustingstrata::')) : null, metrics?.cached_rustingstrata_models) ?? [];
+    const installed = [...new Set([...ollama, ...strata, ...live])];
+    const label = name => providerModelLabel(name, metrics?.inference_model_labels);
+    const key = JSON.stringify([installed.map(name => [name, label(name)]), draft]);
     if (key !== optionsKey) {
       optionsKey = key;
       for (const field of fields) {
         const value = draft?.[field.name];
-        const options = [new Option('Авто', ''), ...installed.map(name => new Option(name, name))];
-        if (value && !installed.includes(value)) options.push(new Option(value, value));
+        const options = [new Option('Авто', ''), ...installed.map(name => new Option(label(name), name))];
+        if (value && !installed.includes(value)) options.push(new Option(label(value), value));
         field.replaceChildren(...options);
         field.value = value ?? '';
       }

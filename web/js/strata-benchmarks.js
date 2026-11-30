@@ -6,7 +6,6 @@ const prefix = 'rustingstrata::';
 export function createStrataBenchmarks(session) {
   const progress = get('strata-benchmark-progress');
   const tab = get('model-catalog');
-  const selector = get('strata-benchmark-model');
   const quick = get('strata-benchmark-quick');
   const full = get('strata-benchmark-full');
   const stop = get('strata-benchmark-stop');
@@ -19,13 +18,17 @@ export function createStrataBenchmarks(session) {
   let preferences;
   let savingPreferences = false;
   const dirty = () => preferences && (description.value !== preferences.description || codeMode.checked !== preferences.code_mode);
-  let savedModels = [];
-  let listing = false;
   let pending = false;
-  let choices;
   let resultKey;
   let readId = 0;
   let inspectedModel;
+  let localModels = [];
+  let onSelection = () => {};
+  function names() {
+    const metrics = session.metrics;
+    const live = (metrics?.inference_models ?? []).filter(model => model.startsWith(prefix));
+    return metrics?.rustingstrata_catalog_online ? live : (metrics?.cached_rustingstrata_models ?? localModels);
+  }
 
   function visible() {
     return tab.value === 'rustingstrata';
@@ -44,19 +47,6 @@ export function createStrataBenchmarks(session) {
     } : undefined);
     if (!response.ok) throw new Error((await response.text()) || `Ошибка HTTP ${response.status}`);
     if (!body) return response.json();
-  }
-
-  async function loadModels() {
-    if (!visible() || listing) return;
-    listing = true;
-    try {
-      savedModels = await request(endpoint + '/models');
-      update();
-    } catch (failure) {
-      showError(failure.message);
-    } finally {
-      listing = false;
-    }
   }
 
   function renderResults(record) {
@@ -94,12 +84,10 @@ export function createStrataBenchmarks(session) {
       renderResults();
       return;
     }
+    renderResults();
     try {
       const record = await request(`${endpoint}?model=${encodeURIComponent(model)}`);
       if (id === readId && visible()) {
-        if ((record.provider_performance || record.code_mode_benchmark) && !savedModels.includes(model)) {
-          savedModels.push(model);
-        }
         if (!dirty() || preferences?.model !== model) {
           preferences = { model, description: record.description ?? '', code_mode: Boolean(record.code_mode) };
           description.value = preferences.description;
@@ -114,7 +102,7 @@ export function createStrataBenchmarks(session) {
   }
 
   function renderPreferences() {
-    const model = selector.value;
+    const model = inspectedModel;
     const available = (session.metrics?.inference_models ?? []).includes(model);
     description.disabled = codeMode.disabled = savingPreferences || !available || !session.online ||
       session.closed || preferences?.model !== model;
@@ -127,24 +115,14 @@ export function createStrataBenchmarks(session) {
     const available = (session.metrics?.inference_models ?? []).filter(model => model.startsWith(prefix));
     const operation = run?.operation_model;
     const active = run?.benchmark_profile_running && operation?.startsWith(prefix);
-    const models = [...new Set([...available, ...savedModels, ...(inspectedModel ? [inspectedModel] : []), ...(active ? [operation] : [])])];
+    const models = names();
     const label = model => importedModelLabel(model, session.metrics?.inference_model_labels) ?? model.slice(prefix.length);
-    const key = JSON.stringify(models.map(model => [model, label(model)]));
-    if (key !== choices) {
-      const previous = selector.value;
-      selector.replaceChildren(...(models.length
-        ? models.map(model => new Option(label(model), model))
-        : [new Option('Нет моделей RustingStrata', '')]));
-      if (models.includes(previous)) selector.value = previous;
-      choices = key;
-    }
-    if (active) selector.value = operation;
-    else if (inspectedModel) selector.value = inspectedModel;
-    const model = selector.value;
+    if (!models.includes(inspectedModel)) inspectedModel = models[0];
+    const model = inspectedModel;
     const unavailable = !available.includes(model);
-    selector.disabled = pending || savingPreferences || active || !models.length;
+    onSelection(models, model);
     renderPreferences();
-    quick.disabled = full.disabled = pending || unavailable || !session.online || session.closed ||
+    quick.disabled = full.disabled = pending || savingPreferences || unavailable || !session.online || session.closed ||
       Boolean(run?.benchmark_running || run?.delegated_model || run?.model_action);
     stop.hidden = !active;
     stop.disabled = pending || !active || !session.online || session.closed ||
@@ -160,7 +138,7 @@ export function createStrataBenchmarks(session) {
     }
     status.textContent = active
       ? run.benchmark_stop_requested ? 'Остановка после текущего замера…'
-        : [benchmarkStages[run.benchmark_stage], trial && `${trial[0]}/${trial[1]}`].filter(Boolean).join(' · ')
+        : [operation !== model ? label(operation) : null, benchmarkStages[run.benchmark_stage], trial && `${trial[0]}/${trial[1]}`].filter(Boolean).join(' · ')
       : model && unavailable ? 'Запусти RustingStrata, чтобы выполнить новый замер.' : '';
     const failure = !active && operation === model ? run?.model_error : null;
     if (failure) showError(failure);
@@ -191,14 +169,14 @@ export function createStrataBenchmarks(session) {
   get('strata-preferences').addEventListener('submit', async event => {
     event.preventDefault();
     if (savePreferences.disabled) return;
-    const model = selector.value;
+    const model = inspectedModel;
     const next = { model, description: description.value, code_mode: codeMode.checked };
     savingPreferences = true;
     showError();
     update();
     try {
       await request('/model/rustingstrata/preferences', next);
-      if (selector.value === model) preferences = next;
+      if (inspectedModel === model) preferences = next;
       resultKey = undefined;
     } catch (failure) {
       showError(failure.message);
@@ -207,21 +185,26 @@ export function createStrataBenchmarks(session) {
       update();
     }
   });
-  quick.addEventListener('click', () => submit(endpoint, { model: selector.value, quick: true }));
-  full.addEventListener('click', () => submit(endpoint, { model: selector.value, quick: false }));
-  stop.addEventListener('click', () => submit(endpoint + '/stop', { model: selector.value }));
-  selector.addEventListener('change', () => { inspectedModel = selector.value; showError(); update(); });
+  quick.addEventListener('click', () => submit(endpoint, { model: inspectedModel, quick: true }));
+  full.addEventListener('click', () => submit(endpoint, { model: inspectedModel, quick: false }));
+  stop.addEventListener('click', () => submit(endpoint + '/stop', { model: session.run?.operation_model }));
   tab.addEventListener('change', () => {
     ++readId;
     resultKey = undefined;
     if (!visible()) return;
     renderResults();
-    loadModels();
     update();
   });
-  if (visible()) loadModels();
   return {
     update,
+    setLocalModels(models) {
+      localModels = models.map(model => prefix + model.name);
+      update();
+    },
+    onSelection(callback) {
+      onSelection = callback;
+      update();
+    },
     selectModel(name) {
       inspectedModel = prefix + name;
       showError();

@@ -1,4 +1,4 @@
-import { element, get, memoryAmount } from './ui.js';
+import { element, get, memoryAmount, importedModelLabel } from './ui.js';
 
 const endpoint = '/model/rustingstrata';
 const linkStatuses = {
@@ -19,7 +19,7 @@ async function fetchJson(url, body, method = 'GET') {
   return response.json();
 }
 
-export function initRustingStrataModels(updateInferenceModels = () => {}, selectBenchmarkModel = () => {}) {
+export function initRustingStrataModels(updateInferenceModels = () => {}, selectBenchmarkModel = () => {}, setLocalModels = () => {}, labels = () => ({})) {
   const selector = get('model-catalog');
   const directory = get('strata-model-directory');
   const list = get('strata-model-list');
@@ -30,6 +30,9 @@ export function initRustingStrataModels(updateInferenceModels = () => {}, select
   const status = get('strata-model-status');
   const error = get('strata-model-error');
   let catalog;
+  let visibleModels = [];
+  let selectedModel;
+  let renderedLabels;
   let busy = false;
   let refreshPending = false;
   const engine = initEngine(() => request(), updateInferenceModels);
@@ -39,11 +42,13 @@ export function initRustingStrataModels(updateInferenceModels = () => {}, select
     row.className = 'strata-model-row';
     const description = element('div', '');
     description.className = 'strata-model-description';
-    const name = element('button', model.ollama_model ?? model.name);
+    const name = element('button', model.ollama_model ?? importedModelLabel('rustingstrata::' + model.name, labels()) ?? model.name);
     name.type = 'button';
+    name.disabled = busy;
     name.addEventListener('click', () => selectBenchmarkModel(model.name));
     name.className = 'list-model-name';
-    name.title = model.file;
+    if (model.file) name.title = model.file;
+    name.setAttribute('aria-pressed', String(selectedModel === 'rustingstrata::' + model.name));
     description.append(name);
     const details = [
       model.ollama_model && 'Веса из Ollama',
@@ -56,7 +61,7 @@ export function initRustingStrataModels(updateInferenceModels = () => {}, select
       description.append(note);
     }
     row.append(description);
-    if (model.ollama_model) {
+    if (model.ollama_model && model.file) {
       const controls = element('div', '');
       controls.className = 'strata-model-controls';
       if (model.can_reconnect) controls.append(modelAction('Переподключить', 'connect', model.ollama_model));
@@ -75,11 +80,16 @@ export function initRustingStrataModels(updateInferenceModels = () => {}, select
     return button;
   }
 
+  function renderRows() {
+    const local = new Map((catalog?.models ?? []).map(model => ['rustingstrata::' + model.name, model]));
+    list.replaceChildren(...visibleModels.map(id => modelRow(local.get(id) ?? {name: id.slice('rustingstrata::'.length)})));
+    empty.hidden = visibleModels.length > 0 || !catalog;
+  }
+
   function render() {
     const selected = source.value;
     directory.textContent = catalog?.directory ?? '';
-    list.replaceChildren(...(catalog?.models ?? []).map(modelRow));
-    empty.hidden = !catalog || catalog.models.length > 0;
+    renderRows();
     const available = catalog?.available ?? [];
     const hint = available.length ? 'Выбрать модель Ollama' : 'Нет доступных GGUF-моделей Ollama';
     source.replaceChildren(
@@ -108,6 +118,7 @@ export function initRustingStrataModels(updateInferenceModels = () => {}, select
       catalog = action
         ? await fetchJson(`${endpoint}/${action}`, { model }, 'POST')
         : await fetchJson(endpoint);
+      setLocalModels(catalog.models);
       if (action) updateInferenceModels();
       status.textContent = action === 'connect' ? `Подключено: ${model}` :
         action === 'disconnect' ? `Отключено: ${model}` : '';
@@ -144,6 +155,16 @@ export function initRustingStrataModels(updateInferenceModels = () => {}, select
     if (source.value) request('connect', source.value);
   });
   showCatalog();
+  return {
+    setSelection(models, selected) {
+      const labelKey = JSON.stringify(models.map(id => labels()?.[id]));
+      if (selectedModel === selected && JSON.stringify(visibleModels) === JSON.stringify(models) && renderedLabels === labelKey) return;
+      renderedLabels = labelKey;
+      visibleModels = models;
+      selectedModel = selected;
+      renderRows();
+    },
+  };
 }
 
 function initEngine(refreshCatalog, updateInferenceModels) {
