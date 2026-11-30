@@ -59,6 +59,66 @@ fn profile_admin_path_matches(admin_id: &str, model: &str, relative: &Path, dire
         && fs::canonicalize(directory.join(path)).is_ok_and(|actual| actual == canonical)
 }
 
+// Keep the fingerprint serialization identical to existing profile schema 3.
+type Fingerprint = (PathBuf, u64, u128);
+
+fn file_fingerprint(path: &Path) -> Result<Fingerprint, String> {
+    let path = fs::canonicalize(path).map_err(|error| error.to_string())?;
+    let meta = fs::metadata(&path).map_err(|error| error.to_string())?;
+    let stamp = meta.modified().map_err(|error| error.to_string())?
+        .duration_since(std::time::UNIX_EPOCH).map_err(|error| error.to_string())?.as_nanos();
+    Ok((path, meta.len(), stamp))
+}
+
+struct LocalGguf {
+    relative: PathBuf,
+    path: PathBuf,
+    bytes: u64,
+}
+
+fn local_gguf(model: &str, directory: &Path, models: &[Model]) -> Result<LocalGguf, String> {
+    let target = ModelRef::parse(model)?;
+    if target.provider != Provider::RustingStrata { return Err("Wrong provider for local GGUF".into()); }
+    let mut candidates = models.iter().filter(|entry| entry.name == target.id);
+    let entry = candidates.next().ok_or("Unique local GGUF identity unavailable")?;
+    if candidates.next().is_some() { return Err("Unique local GGUF identity unavailable".into()); }
+    let path = fs::canonicalize(directory.join(&entry.file)).map_err(|error| error.to_string())?;
+    let bytes = fs::metadata(&path).map_err(|error| error.to_string())?.len();
+    Ok(LocalGguf { relative: entry.file.clone(), path, bytes })
+}
+
+fn verify_gguf(inventory: &serde_json::Value, model: &str, directory: &Path, file: &LocalGguf) -> Result<(), String> {
+    let target = ModelRef::parse(model)?;
+    let known = strata_inventory_entry(inventory, target.id)?;
+    let admin_id = known["id"].as_str().ok_or("Invalid RustingStrata admin model ID")?;
+    if !profile_admin_path_matches(admin_id, target.id, &file.relative, directory, &file.path) {
+        return Err(format!("Engine model '{admin_id}' does not identify the local GGUF '{}'", file.relative.display()));
+    }
+    if known["bytes"].as_u64() != Some(file.bytes) || file.bytes == 0 {
+        return Err(format!("Engine and local weight size disagree for '{admin_id}': engine {}, local {}", known["bytes"], file.bytes));
+    }
+    Ok(())
+}
+
+fn profile_identity_for(model: &str, gpus: &[crate::telemetry::Gpu], directory: &Path, models: &[Model],
+    inventory: &serde_json::Value, executable: &Fingerprint) -> Result<(String, u64), String> {
+    let [gpu] = gpus else { return Err("Auto requires one measurable NVIDIA GPU".into()); };
+    let vram = gpu.vram.as_ref().ok_or("GPU telemetry unavailable")?;
+    if gpu.uuid.is_empty() || gpu.driver_version.is_empty() { return Err("GPU identity unavailable".into()); }
+    let local = local_gguf(model, directory, models)?;
+    verify_gguf(inventory, model, directory, &local)?;
+    let file = file_fingerprint(&local.path)?;
+    if file.0 != local.path || file.1 != local.bytes { return Err("GGUF changed during inspection".into()); }
+    let options = &inventory["options"];
+    if options["gpu"].as_bool() != Some(true) { return Err("Engine GPU mode unavailable".into()); }
+    let value = serde_json::json!({
+        "schema": 3, "profile_protocol": "hybrid_v1", "model": model, "file": file, "executable": executable,
+        "gpu": [&gpu.uuid, &gpu.driver_version], "vram": vram.total,
+        "kv": options["kv"], "cache_ram": options["cache_ram"], "vram_margin": options["vram_margin"],
+    });
+    Ok((crate::benchmark::stable_revision(&serde_json::to_vec(&value).map_err(|error| error.to_string())?), file.1))
+}
+
 pub(super) struct Models {
     data: PathBuf,
     state: Mutex<engine::State>,
@@ -195,89 +255,61 @@ impl Models {
     // remain usable with manual windows, not automatic memory admission.
     // Only inspect a uniquely identified local file matching the live inventory.
     // External/unresolved files and unreadable metadata are unknown, not unsupported.
+    // One resolver for all local GGUF metadata. Keep it scoped to the current
+    // operation: file links and engine options may change outside Lyra.
+    fn local_catalog(&self) -> Result<(engine::Settings, PathBuf, Vec<Model>), String> {
+        let settings = engine::Settings::load(&self.data).map_err(|error| error.to_string())?;
+        let directory = settings.models_directory();
+        let files = ModelFiles { directory: directory.clone(), sources: BTreeMap::new() };
+        let mut models = Vec::new();
+        files.read_models(&directory, 0, &mut models).map_err(|error| error.to_string())?;
+        Ok((settings, directory, models))
+    }
+
     pub(super) fn thinking_capability(&self, provider: &PiProvider, model: &str) -> ThinkingCapability {
-        let find = || -> Option<PathBuf> {
-            let target = ModelRef::parse(model).ok()?;
-            if target.provider != Provider::RustingStrata { return None; }
-            let directory = engine::Settings::load(&self.data).ok()?.models_directory();
-            let files = ModelFiles { directory: directory.clone(), sources: BTreeMap::new() };
-            let mut models = Vec::new();
-            files.read_models(&directory, 0, &mut models).ok()?;
-            let candidates: Vec<_> = models.iter().filter(|entry| entry.name == target.id).collect();
-            let [entry] = candidates.as_slice() else { return None; };
-            let path = fs::canonicalize(directory.join(&entry.file)).ok()?;
-            let inventory = provider.strata_inventory().ok()?;
-            let known = strata_inventory_entry(&inventory, target.id).ok()?;
-            let admin_id = known["id"].as_str()?;
-            if !profile_admin_path_matches(admin_id, target.id, &entry.file, &directory, &path)
-                || known["bytes"].as_u64() != Some(fs::metadata(&path).ok()?.len()) {
-                return None;
-            }
-            Some(path)
+        let find = || -> Result<PathBuf, String> {
+            let (_, directory, models) = self.local_catalog()?;
+            let file = local_gguf(model, &directory, &models)?;
+            let inventory = provider.strata_inventory()?;
+            verify_gguf(&inventory, model, &directory, &file)?;
+            Ok(file.path)
         };
-        let Some(path) = find() else { return ThinkingCapability::Unknown; };
+        let Ok(path) = find() else { return ThinkingCapability::Unknown; };
         self.capabilities.lock().map(|mut cache| cache.thinking(&path)).unwrap_or_default()
     }
 
     pub(super) fn comparison_weights(&self, model: &str) -> serde_json::Value {
-        let lookup = || -> Option<(Option<String>, u64)> {
-            let target = ModelRef::parse(model).ok()?;
-            let settings = engine::Settings::load(&self.data).ok()?;
-            let directory = settings.models_directory();
-            let files = ModelFiles { directory: directory.clone(), sources: BTreeMap::new() };
-            let mut models = Vec::new();
-            files.read_models(&directory, 0, &mut models).ok()?;
-            let candidates: Vec<_> = models.iter().filter(|entry| entry.name == target.id).collect();
-            let [entry] = candidates.as_slice() else { return None; };
-            let path = fs::canonicalize(directory.join(&entry.file)).ok()?;
-            let bytes = fs::metadata(&path).ok()?.len();
-            let digest = path.file_name().and_then(|name| name.to_str()).and_then(|name| name.strip_prefix("sha256-"))
+        let lookup = || -> Result<_, String> {
+            let (_, directory, models) = self.local_catalog()?;
+            let file = local_gguf(model, &directory, &models)?;
+            let digest = file.path.file_name().and_then(|name| name.to_str()).and_then(|name| name.strip_prefix("sha256-"))
                 .filter(|value| is_digest(value)).map(str::to_owned);
-            Some((digest, bytes))
+            Ok((digest, file.bytes))
         };
         match lookup() {
-            Some((digest, bytes)) => serde_json::json!({"blob_sha256":digest,"bytes":bytes,"digest_source":"ollama_blob_filename_if_linked"}),
-            None => serde_json::Value::Null,
+            Ok((digest, bytes)) => serde_json::json!({"blob_sha256":digest,"bytes":bytes,"digest_source":"ollama_blob_filename_if_linked"}),
+            Err(_) => serde_json::Value::Null,
         }
     }
 
     pub(super) fn profile_identity(&self, provider: &PiProvider, model: &str, gpus: &[crate::telemetry::Gpu]) -> Result<(String, u64), String> {
-        let [gpu] = gpus else { return Err("Auto requires one measurable NVIDIA GPU".into()); };
-        let vram = gpu.vram.as_ref().ok_or("GPU telemetry unavailable")?;
-        if gpu.uuid.is_empty() || gpu.driver_version.is_empty() { return Err("GPU identity unavailable".into()); }
-        let target = ModelRef::parse(model)?;
-        let settings = engine::Settings::load(&self.data).map_err(|error| error.to_string())?;
-        let files = ModelFiles { directory: settings.models_directory(), sources: BTreeMap::new() };
-        let mut models = Vec::new();
-        files.read_models(&files.directory, 0, &mut models).map_err(|error| error.to_string())?;
-        let candidates: Vec<_> = models.iter().filter(|entry| entry.name == target.id).collect();
-        let [entry] = candidates.as_slice() else { return Err("Unique local GGUF identity unavailable".into()); };
-        let fingerprint = |path: &Path| -> Result<(PathBuf, u64, u128), String> {
-            let path = fs::canonicalize(path).map_err(|error| error.to_string())?;
-            let meta = fs::metadata(&path).map_err(|error| error.to_string())?;
-            let stamp = meta.modified().map_err(|error| error.to_string())?
-                .duration_since(std::time::UNIX_EPOCH).map_err(|error| error.to_string())?.as_nanos();
-            Ok((path, meta.len(), stamp))
-        };
-        let file = fingerprint(&files.directory.join(&entry.file))?;
-        let executable = fingerprint(&settings.executable_path().ok_or("Engine executable unavailable")?)?;
+        let (settings, directory, models) = self.local_catalog()?;
         let inventory = provider.strata_inventory()?;
-        let known = strata_inventory_entry(&inventory, target.id)?;
-        let admin_id = known["id"].as_str().ok_or("Invalid RustingStrata admin model ID")?;
-        if !profile_admin_path_matches(admin_id, target.id, &entry.file, &files.directory, &file.0) {
-            return Err(format!("Engine model '{admin_id}' does not identify the local GGUF '{}'", entry.file.display()));
-        }
-        if known["bytes"].as_u64() != Some(file.1) || file.1 == 0 {
-            return Err(format!("Engine and local weight size disagree for '{admin_id}': engine {}, local {}", known["bytes"], file.1));
-        }
-        let options = &inventory["options"];
-        if options["gpu"].as_bool() != Some(true) { return Err("Engine GPU mode unavailable".into()); }
-        let value = serde_json::json!({
-            "schema": 3, "profile_protocol": "hybrid_v1", "model": model, "file": file, "executable": executable,
-            "gpu": [&gpu.uuid, &gpu.driver_version], "vram": vram.total,
-            "kv": options["kv"], "cache_ram": options["cache_ram"], "vram_margin": options["vram_margin"],
-        });
-        Ok((crate::benchmark::stable_revision(&serde_json::to_vec(&value).map_err(|error| error.to_string())?), file.1))
+        let executable = file_fingerprint(&settings.executable_path().ok_or("Engine executable unavailable")?)?;
+        profile_identity_for(model, gpus, &directory, &models, &inventory, &executable)
+    }
+
+    // Global inspect compares many models. Discover the directory, executable
+    // and live inventory once, not once per candidate. Dispatch still rechecks.
+    pub(super) fn profile_identities(&self, provider: &PiProvider, names: &[String], gpus: &[crate::telemetry::Gpu]) -> BTreeMap<String, String> {
+        let read = || -> Result<BTreeMap<String, String>, String> {
+            let (settings, directory, models) = self.local_catalog()?;
+            let inventory = provider.strata_inventory()?;
+            let executable = file_fingerprint(&settings.executable_path().ok_or("Engine executable unavailable")?)?;
+            Ok(names.iter().filter_map(|name| profile_identity_for(name, gpus, &directory, &models, &inventory, &executable)
+                .ok().map(|(identity, _)| (name.clone(), identity))).collect())
+        };
+        read().unwrap_or_default()
     }
 
     pub(super) fn auto_context(&self, app: &App, model: &str, gpus: &[crate::telemetry::Gpu]) -> AutoChoice {
