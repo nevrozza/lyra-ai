@@ -304,7 +304,7 @@ pub(super) async fn benchmark_context(app: &Arc<App>, model: &str) -> Result<(u3
             if engine == Provider::RustingStrata {
                 record.provider_profile.and_then(|profile| profile.stopped_reason)
             } else {
-                record.memory_profile.and_then(|profile| profile.stopped_reason)
+                record.memory_profile.as_ref().and_then(|profile| profile.stopped_reason()).map(str::to_owned)
             }
         });
         match detail {
