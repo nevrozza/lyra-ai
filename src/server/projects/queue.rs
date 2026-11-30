@@ -16,7 +16,7 @@ use super::{
 use crate::{
     context, ollama,
     run::{ContextNotice, DelegationScope, Snapshot},
-    server::{ai_settings::AI_SETTINGS, mcp, pi, providers::{ModelRef, Provider}},
+    server::{ai_settings::AI_SETTINGS, mcp, pi, providers::{ModelRef, Provider, resolve_model}},
 };
 
 mod workflow;
@@ -533,7 +533,7 @@ pub(in crate::server) async fn enqueue(
             {
                 return Err(invalid("Отдельный шаг проверки выполняется без follow_up."));
             }
-            task.model = mcp::resolve_model(&installed, &task.model).map_err(invalid)?;
+            task.model = resolve_model(&installed, &task.model).map_err(invalid)?;
             ModelRef::parse(&task.model).map_err(invalid)?.provider.managed_context(app, &task.model, task.context_tokens.map(NonZeroU32::get)).map_err(invalid)?;
             mcp::validate_pi_generation(&task.prompt).map_err(invalid)?;
             app.skills.paths(task.skills.as_deref()).map_err(invalid)?;
