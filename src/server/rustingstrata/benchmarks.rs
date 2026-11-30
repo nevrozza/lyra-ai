@@ -387,7 +387,11 @@ pub(super) async fn run(
     {
         return Ok(());
     }
-    let think = app.strata_benchmarks.get(model).map_err(|error| error.to_string())?.think;
+    let think = if crate::server::providers::strata_nonthinking_model(model) {
+        Some(crate::ollama::Think::Enabled(false))
+    } else {
+        app.strata_benchmarks.get(model).map_err(|error| error.to_string())?.think
+    };
     let pi = benchmark_v5::check_pi(app, model, context_tokens, think.as_ref()).await;
     let passed = matches!(pi, Ok(true));
     let store = app.clone();
