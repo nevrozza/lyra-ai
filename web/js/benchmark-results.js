@@ -22,8 +22,12 @@ export const benchmarkStages = {
 export function renderBenchmark(record, message, provider = 'Ollama') {
   renderBenchmarkOverview(record);
   const strata = provider === 'RustingStrata';
-  if (strata) return renderProviderBenchmark(record, message, provider);
-  get('benchmark-launch-label').textContent = 'Среднее время запуска';
+  if (strata) {
+    renderProviderBenchmark(record, message, provider);
+    renderFixedComparison(record);
+    return;
+  }
+  get('benchmark-launch-label').textContent = 'Нативное время загрузки · старый формат';
   get('benchmark-vram-heading').textContent = 'VRAM';
   get('benchmark-vram-heading').title = 'Подтверждённая VRAM для Auto';
   get('benchmark-launch-heading').title = 'Время холодной загрузки модели';
@@ -36,7 +40,9 @@ export function renderBenchmark(record, message, provider = 'Ollama') {
   get('benchmark-launch-time').textContent = elapsed(record?.average_launch?.mean_ms);
   get('benchmark-count').textContent = `Всего замеров: ${whole.format(points.length)}`;
   get('benchmark-profile').hidden = !profile;
-  get('benchmark-profile-note').textContent = 'Auto выбирает контекст по VRAM и скорости генерации.';
+  get('benchmark-profile-note').textContent = points.some(point => point.profile_fill) ?
+    'Auto: короткий тест скорости и физическая память при заполнении не менее 95% окна. Нативное время загрузки в таблице не используется для сравнения движков.' :
+    'Старый профиль Auto: память измерялась на коротком запросе. Повтори бенчмарк V5.';
   get('benchmark-profile-diagnostics').hidden = !profile?.stopped_reason;
   get('benchmark-profile-reason').textContent = profile?.stopped_reason ?? '';
   get('benchmark-profile-results').replaceChildren(...points.map(point => {
@@ -70,7 +76,9 @@ export function renderBenchmark(record, message, provider = 'Ollama') {
     marker.setAttribute('role', 'img');
     marker.setAttribute('aria-label', reason);
     marker.title = reason;
-    status.title = `${reason} Прирост VRAM: ${mem(coldDelta(point))}. Прирост RAM: ${mem(ramDelta(point))}. По Ollama: ${mem(point.model_vram_bytes)} VRAM / ${mem(point.model_ram_bytes)} RAM.`;
+    const fill = point.profile_fill;
+    status.title = `${reason} Прирост VRAM: ${mem(coldDelta(point))}. Прирост RAM: ${mem(ramDelta(point))}. По Ollama: ${mem(point.model_vram_bytes)} VRAM / ${mem(point.model_ram_bytes)} RAM.` +
+      (fill ? ` Заполнение: ${fill.input_tokens ?? '—'}/${point.context_tokens}, вывод: ${fill.output_tokens ?? '—'}. ${fill.error ?? ''}` : ' Старый профиль без проверки заполнения.');
     status.append(marker);
     const choice = element('span', 'Выбор Auto');
     choice.className = 'benchmark-auto-choice visually-hidden';
@@ -81,6 +89,7 @@ export function renderBenchmark(record, message, provider = 'Ollama') {
   }));
   markBenchmarkSelection();
   renderCodeMode(record?.code_mode_benchmark, provider);
+  renderFixedComparison(record);
 }
 
 function renderProviderBenchmark(record, message, provider) {
@@ -91,7 +100,7 @@ function renderProviderBenchmark(record, message, provider) {
   summary.textContent = message ?? (point || points.length ? '' : 'Полный бенчмарк ещё не выполнен.');
   summary.hidden = !summary.textContent;
   get('benchmark-results').hidden = !point && !points.length;
-  get('benchmark-launch-label').textContent = 'Время подготовки модели';
+  get('benchmark-launch-label').textContent = 'Нативное время подготовки · старый формат';
   get('benchmark-launch-time').textContent = point?.reused_model ? 'Прогрета' : elapsed(point?.preparation_ms ?? points[points.length - 1]?.sample.preparation_ms);
   get('benchmark-count').textContent = point ? 'Всего замеров: 1' : '';
   get('benchmark-profile').hidden = !point && !points.length;
@@ -107,7 +116,8 @@ function renderProviderBenchmark(record, message, provider) {
     : '';
   if (points.length) {
     get('benchmark-count').textContent = `Всего замеров: ${points.length}`;
-    get('benchmark-profile-note').textContent = 'Auto выбирает наибольшее измеренное окно по VRAM и скорости короткого запроса, как в Ollama. Память проверяется отдельно при заполнении не менее 95% окна. VRAM Δ — физический прирост на устройстве.';
+    get('benchmark-profile-note').textContent = 'Auto выбирает наибольшее измеренное окно по VRAM и скорости короткого запроса. Память проверяется отдельно при заполнении не менее 95% окна. VRAM Δ — физический прирост на устройстве.' +
+      (profile?.protocol === 'near_full_v5' ? ' Нативное время подготовки в таблице не используется для сравнения движков.' : ' Старый профиль: повтори V5.');
     for (const measured of points) {
       const sample = measured.sample;
       const verified = providerContextVerified(measured, points);
@@ -143,6 +153,48 @@ function renderProviderBenchmark(record, message, provider) {
   renderCodeMode(record?.code_mode_benchmark, provider);
 }
 
+// Never combine per-engine native startup counters with V5 wall-clock data.
+export function renderFixedComparison(record) {
+  const report = record?.fixed_comparison;
+  const status = get('benchmark-fixed-status');
+  const body = get('benchmark-fixed-results');
+  body.replaceChildren();
+  if (report?.protocol !== 'benchmark_v5_fixed_4k') {
+    status.textContent = record?.memory_profile || record?.provider_profile || record?.provider_performance ?
+      'Есть старые результаты. Они сохранены, но несопоставимы по времени и методике; запусти V5.' :
+      'Фиксированный замер ещё не выполнен.';
+    return;
+  }
+  const done = report.samples?.length ?? 0;
+  const total = report.expected_repeats ?? 3;
+  const state = {complete:'Готово',running:'Выполняется',stopped:'Остановлено',partial:'Неполный замер'}[report.status] ?? 'Неизвестный статус';
+  status.textContent = `${state} · ${done}/${total} холодных повторов · модель выгружена между повторами. Кэш ОС не сбрасывается. TTFT Cold = загрузка + первый токен первого запроса.` +
+    (report.error ? ' Ошибка: ' + report.error : '') +
+    (report.samples?.some(sample => sample.cold?.reasoning_seen || sample.warm?.reasoning_seen) ? ' Обнаружен thinking вопреки настройке: скорость такого прогона не считается сопоставимой.' : '');
+  const summary = report.summary ?? {};
+  const metrics = [
+    ['load_ready_ms','Загрузка до готовности',elapsed],
+    ['cold_pipeline_ttft_ms','TTFT Cold',elapsed],
+    ['warm_ttft_ms','TTFT Warm',elapsed],
+    ['warm_observed_decode_tokens_per_second','Генерация по потоку, ток/с',rate],
+    ['warm_native_prefill_tokens_per_second','Prefill без кэша, ток/с (нативный)',rate],
+    ['resident_gpu_delta_bytes','VRAM после загрузки',mem],
+    ['gpu_peak_delta_bytes','Пиковая VRAM Δ',mem],
+    ['ram_peak_delta_bytes','Пиковая RAM Δ',mem],
+  ];
+  for (const [key,label,format] of metrics) {
+    const data = summary[key];
+    const row = element('tr','');
+    row.append(element('th',label),element('td',format(data?.mean)),element('td',format(data?.median)),
+      element('td',data ? format(data.min) + ' — ' + format(data.max) : '—'),element('td',String(data?.samples ?? 0)));
+    body.append(row);
+  }
+  get('benchmark-results').hidden = false;
+  get('benchmark-launch-label').textContent = 'Среднее время запуска · V5 / 4K';
+  get('benchmark-launch-time').textContent = elapsed(summary.load_ready_ms?.mean);
+  get('benchmark-count').textContent = `${state} · ${done}/${total} замеров`;
+}
+
 const totalTokens = sample => {
   const usage = sample?.usage;
   return usage?.input_tokens == null || usage?.output_tokens == null ? null : usage.input_tokens + usage.output_tokens;
@@ -176,10 +228,11 @@ export function renderCodeMode(report, provider = 'Ollama') {
   const measured = report.measured_at_unix ? new Date(report.measured_at_unix * 1000).toLocaleString('ru-RU', {
     dateStyle: 'short', timeStyle: 'short'
   }) : '';
+  const v5 = report.environment?.benchmark_protocol === 'agent_v5_fresh_preloaded';
   get('benchmark-code-mode-note').textContent = [
-    (report.scenario === 'agent_suite_v4' ? 'V4 · рабочий контекст: ' : report.scenario === 'agent_suite_v3' ? 'V3 · старый набор: ' : 'Старый замер: ') + whole.format(report.context_tokens) + ' токенов',
+    (v5 ? 'V5 · рабочий контекст: ' : report.scenario === 'agent_suite_v4' ? 'V4 · старая методика, не сравнивать движки: ' : report.scenario === 'agent_suite_v3' ? 'V3 · старый набор: ' : 'Старый замер: ') + whole.format(report.context_tokens) + ' токенов',
     report.context_source === 'auto_solo' ? 'Auto Solo' : report.context_source === 'manual' ? 'Ручной' : '',
-    report.expected_pairs ? `${report.expected_pairs} задач на режим · ${provider === 'Ollama' ? 'холодные прогоны' : 'прогоны с возможным кэшированием'}` : '4 файла · старый одиночный тест', measured,
+    report.expected_pairs ? `${report.expected_pairs} задач на режим · ${v5 ? 'свежая модель перед каждым прогоном, время без загрузки' : provider === 'Ollama' ? 'холодные прогоны' : 'прогоны с возможным кэшированием'}` : '4 файла · старый одиночный тест', measured,
   ].filter(Boolean).join(' · ');
   const review=get('benchmark-review');
   review.hidden=report.scenario!=='agent_suite_v4';
@@ -378,7 +431,7 @@ function renderBenchmarkOverview(record) {
   overview.replaceChildren(...[
     ['Проверенных окон', valid.length],
     ['Макс. подтверждённое окно', maxContext ? whole.format(maxContext) : '—'],
-    ['Пиковая генерация, ток/с', speed ? rate(speed) : '—'],
+    ['Auto · пиковая нативная генерация, ток/с', speed ? rate(speed) : '—'],
     ['Code Mode', report ? (comparableCodeMode(report) ? 'Сопоставим' : 'Не подтверждён') : 'Нет замера'],
   ].map(([title, value]) => {
     const card = element('div', ''); card.className = 'benchmark-overview-card';
@@ -388,7 +441,8 @@ function renderBenchmarkOverview(record) {
   inline.hidden = !record || (!points.length && !sample && !report);
   inline.replaceChildren(...[
     ['Контекст (проверен)', maxContext ? whole.format(maxContext) : '—'],
-    ['Генерация, ток/с', speed ? rate(speed) : '—'],
+    [record?.fixed_comparison?.status === 'complete' ? 'V5 · генерация 4K, ток/с' : 'Auto · генерация, ток/с',
+      record?.fixed_comparison?.status === 'complete' ? rate(record.fixed_comparison.summary?.warm_observed_decode_tokens_per_second?.median) : speed ? rate(speed) : '—'],
   ].map(([title, value]) => {
     const card = element('div', ''); card.className = 'benchmark-inline-fact';
     card.append(element('span', title), element('strong', value)); return card;

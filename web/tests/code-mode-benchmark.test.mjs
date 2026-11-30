@@ -133,3 +133,18 @@ test('mixed engine selection and inline moves preserve explicit order', () => {
   assert.match(source, /benchmark-choice-number/);
   assert.match(source, /localStorage.setItem\(storageKey/);
 });
+
+test('fixed V5 comparison never substitutes native legacy startup metrics', () => {
+  const nodes = new Map();
+  context.get = id => { if (!nodes.has(id)) nodes.set(id, { textContent:'', hidden:false, children:[], replaceChildren(...items){this.children=items;} }); return nodes.get(id); };
+  context.element = (tag,text) => ({tag,textContent:text,children:[],append(...items){this.children.push(...items);}});
+  context.oneDecimal = new Intl.NumberFormat('en-US');
+  context.memoryAmount = String;
+  context.renderFixedComparison({memory_profile:{points:[]}});
+  assert.match(nodes.get('benchmark-fixed-status').textContent,/несопоставимы/);
+  context.renderFixedComparison({fixed_comparison:{protocol:'benchmark_v5_fixed_4k',status:'complete',expected_repeats:3,
+    samples:[{},{},{}],summary:{load_ready_ms:{mean:2000,median:1800,min:1000,max:3200,samples:3}}}});
+  assert.equal(nodes.get('benchmark-launch-label').textContent,'Среднее время запуска · V5 / 4K');
+  assert.equal(nodes.get('benchmark-launch-time').textContent,'2 с');
+  assert.equal(nodes.get('benchmark-fixed-results').children.length,8);
+});

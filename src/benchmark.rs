@@ -124,6 +124,8 @@ pub(crate) struct ProviderPoint {
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct ProviderProfile {
     pub identity: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<String>,
     pub points: Vec<ProviderPoint>,
     pub stopped_reason: Option<String>,
 }
@@ -1128,6 +1130,7 @@ pub fn measure_profile(
     model: &str,
     mut on_stage: impl FnMut(Stage),
     should_stop: impl Fn() -> bool,
+    check_other_engine: impl Fn() -> Result<(), String>,
 ) -> Result<MemoryProfile, String> {
     if should_stop() { return Err(USER_STOPPED.into()); }
     let estimate = context::estimate(model).ok_or("Model metadata unavailable")?;
@@ -1169,6 +1172,10 @@ pub fn measure_profile(
             (_, Some(_)) => break,
             (_, None) => match windows.next() { Some(tokens) => tokens, None => break },
         };
+        if let Err(error) = check_other_engine() {
+            profile.stopped_reason = Some(error);
+            break;
+        }
         match ollama::running_models() {
             Some(before) if before.is_empty() => {}
             _ => {
@@ -1182,6 +1189,10 @@ pub fn measure_profile(
         }
         match measure(model, Some(tokens), &mut on_stage, &should_stop) {
             Ok(mut point) => {
+                if let Err(error) = check_other_engine() {
+                    profile.stopped_reason = Some(error);
+                    break;
+                }
                 point.profile_gpu_bytes = point.verified_gpu_bytes(weights);
                 let available = point.gpu_memory.first()
                     .map(|gpu| gpu.total_bytes.saturating_sub(gpu.baseline_bytes));
@@ -1722,7 +1733,7 @@ mod provider_profile_tests {
     }
     #[test]
     fn largest_measured_window_excludes_slow_and_unverified_points() {
-        let profile = ProviderProfile { identity: "test".into(), stopped_reason: None,
+        let profile = ProviderProfile { identity: "test".into(), protocol: None, stopped_reason: None,
             points: vec![point(4096, Some(100), 20.0), point(8192, Some(200), 18.0),
                 point(16384, Some(300), 10.0), point(32768, None, 21.0)] };
         assert_eq!(profile.fit(1000), Some(8192));
@@ -1734,7 +1745,7 @@ mod provider_profile_tests {
     fn loaded_window_speed_is_not_used_as_short_probe() {
         let mut measured = point(8192, Some(200), 5.0);
         measured.speed_probe.as_mut().unwrap().generation_tokens_per_second = Some(49.0);
-        let profile = ProviderProfile { identity: "test".into(), stopped_reason: None,
+        let profile = ProviderProfile { identity: "test".into(), protocol: None, stopped_reason: None,
             points: vec![point(4096, Some(100), 50.0), measured] };
         assert_eq!(profile.fit(1000), Some(8192));
         let mut legacy = point(16384, Some(300), 50.0);

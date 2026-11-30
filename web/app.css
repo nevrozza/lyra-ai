@@ -1063,3 +1063,8 @@ meter[data-motion-meter]::-moz-meter-bar { background: transparent; }
   .project-main:has(.project-composer:not([hidden])) .project-reading { height: auto; min-height: 0; max-height: none; }
   .project-main .project-permissions { margin-bottom: max(10px, env(safe-area-inset-bottom)); }
 }
+
+.benchmark-fixed-comparison { margin: 0 0 18px; }
+.benchmark-fixed-comparison h3, .benchmark-auto-title { font-size: .9rem; margin: 0 0 8px; }
+.benchmark-fixed-comparison .secondary { margin: 0 0 10px; }
+.benchmark-fixed-comparison table { width: 100%; }

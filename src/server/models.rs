@@ -9,7 +9,7 @@ use axum::{
 
 use crate::{benchmark, context, model_name, ollama, run};
 
-use super::{App, mcp, pi};
+use super::{App, mcp};
 
 pub(super) fn routes() -> Router<Arc<App>> {
     Router::new()
@@ -527,19 +527,7 @@ async fn start_profile(State(app): State<Arc<App>>, headers: HeaderMap) -> Statu
         Ok(model) => model,
         Err(status) => return status,
     };
-    let admission = app.context_admission.lock().await;
-    if !app.task.send_if_modified(|snapshot| {
-        matches_selection(snapshot, &headers) && snapshot.begin_benchmark_profile(model.clone())
-    }) {
-        return StatusCode::CONFLICT;
-    }
-    drop(admission);
-    tokio::spawn(async move {
-        let result = run_full_profile(&app, model, false).await;
-        app.metrics.lock().await.invalidate();
-        app.task.send_modify(|snapshot| snapshot.finish_benchmark(result));
-    });
-    StatusCode::ACCEPTED
+    start_batch(app, vec![model], Some(headers), false).await
 }
 
 async fn run_full_profile(app: &Arc<App>, model: String, quick: bool) -> Result<(), String> {
@@ -548,7 +536,12 @@ async fn run_full_profile(app: &Arc<App>, model: String, quick: bool) -> Result<
     let result = tokio::task::spawn_blocking(move || {
         let profile = benchmark::measure_profile(&source, |stage| {
             store.task.send_modify(|snapshot| snapshot.set_benchmark_stage(stage));
-        }, || store.task.borrow().benchmark_stop_requested())?;
+        }, || store.task.borrow().benchmark_stop_requested(), || {
+            if store.strata_models.benchmark_resident(&store)?.is_some() {
+                return Err("RustingStrata runner appeared during Ollama profiling".into());
+            }
+            Ok(())
+        })?;
         store.task.send_modify(|snapshot| snapshot.set_benchmark_stage(benchmark::Stage::Saving));
         store.benchmarks.save_profile(source, profile)
             .map_err(|error| format!("Не удалось сохранить профиль: {error}"))

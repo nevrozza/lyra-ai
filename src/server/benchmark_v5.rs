@@ -35,9 +35,16 @@ pub(super) async fn run(app: &Arc<App>, model: &str, order: &[String], index: us
             .await.map_err(|error| error.to_string()).and_then(|result| result);
         match sample {
             Ok(value) => {
-                report["samples"].as_array_mut().expect("samples").push(value);
-                let summary = summarize(report["samples"].as_array().expect("samples"));
-                report["summary"] = summary;
+                let same_identity = report["samples"].as_array().expect("samples").first()
+                    .is_none_or(|first| first["identity"] == value["identity"]);
+                if same_identity {
+                    report["samples"].as_array_mut().expect("samples").push(value);
+                    let summary = summarize(report["samples"].as_array().expect("samples"));
+                    report["summary"] = summary;
+                } else {
+                    report["status"] = json!("partial");
+                    report["error"] = json!("Model or engine identity changed during fixed comparison");
+                }
             }
             Err(error) => { report["error"] = json!(error); report["status"] = json!("partial"); }
         }
@@ -209,6 +216,9 @@ fn generate(provider: &PiProvider, engine: Provider, backend: &str, warm: bool) 
         if data.is_empty() { continue; }
         if data == "[DONE]" { stream.done = true; break; }
         let value: Value = serde_json::from_str(data).map_err(|error| format!("Invalid benchmark stream: {error}"))?;
+        if value["model"].as_str().is_some_and(|name| if engine == Provider::Ollama { !ollama::same_model(name, backend) } else { name != backend }) {
+            return Err("Benchmark stream returned a different model".into());
+        }
         stream.observe(&value, engine, elapsed(started))?;
         if engine == Provider::Ollama && stream.done { break; }
     }
@@ -423,7 +433,11 @@ pub(super) async fn run_agent_suite(app: &Arc<App>, model: &str, tokens: u32, th
     report.scenario_recommendations=report.recommend_scenarios();
     app.task.send_modify(|s|s.set_benchmark_stage(Stage::Saving));
     checkpoint(app,model,&report,false)?;
-    cleanup
+    cleanup?;
+    if let Some(error)=report.stopped_reason.filter(|_|!app.task.borrow().benchmark_stop_requested()) {
+        return Err(error);
+    }
+    Ok(())
 }
 
 async fn long_context_sample(app: &Arc<App>, model: &str, tokens: u32, percent:u32, rows:u32, attempt:usize)

@@ -221,42 +221,7 @@ async fn start(
 ) -> Result<StatusCode, HttpError> {
     local_dashboard(&app, &headers)?;
     model_id(&request.model)?;
-    let admission = app.context_admission.lock().await;
-    if app.task.borrow().busy() || app.strata_models.pinned() {
-        return Err((StatusCode::CONFLICT, "Lyra занята или модель RustingStrata закреплена.".into()));
-    }
-    let store = app.clone();
-    let model = request.model.clone();
-    let (provider, context_tokens) = tokio::task::spawn_blocking(move || {
-        let engine = Provider::RustingStrata;
-        let models = engine
-            .catalog(&store)
-            .map_err(|error| (StatusCode::SERVICE_UNAVAILABLE, error))?;
-        if !models.contains(&model) {
-            return Err((
-                StatusCode::NOT_FOUND,
-                "Модель отсутствует в каталоге RustingStrata.".into(),
-            ));
-        }
-        let provider = engine.pi(Some(&store)).map_err(|error| (StatusCode::SERVICE_UNAVAILABLE, error))?;
-        let context_tokens = engine.managed_context(&store, &model, None).map_err(|error| (StatusCode::BAD_REQUEST, error))?;
-        Ok::<_, HttpError>((provider, context_tokens))
-    })
-    .await
-    .map_err(storage_error)??;
-    if !app
-        .task
-        .send_if_modified(|state| state.begin_benchmark_profile(request.model.clone()))
-    {
-        return Err((StatusCode::CONFLICT, "Lyra занята.".into()));
-    }
-    drop(admission);
-    tokio::spawn(async move {
-        let result = run(&app, &provider, &request.model, request.quick, context_tokens).await;
-        app.metrics.lock().await.invalidate();
-        app.task.send_modify(|state| state.finish_benchmark(result));
-    });
-    Ok(StatusCode::ACCEPTED)
+    crate::server::models::start_ordered_benchmark_batch(app, vec![request.model], None, request.quick).await
 }
 
 async fn stop(
@@ -293,14 +258,14 @@ pub(super) async fn run(
     let store = app.clone();
     let key = model.to_owned();
     let prepared = tokio::task::spawn_blocking(move || {
-        if crate::ollama::running_models().is_some_and(|models| !models.is_empty()) {
+        if !crate::ollama::running_models().is_some_and(|models| models.is_empty()) {
             return Err("Unload Ollama runners before cold RustingStrata profiling".into());
         }
         let worker = store.strata_models.empty_for_profile(&store)?;
         let gpus = benchmark::gpu_snapshot();
         let identity = store.strata_models.profile_identity(&worker, &key, &gpus);
         if let Ok((identity, weights)) = identity {
-            let mut profile = ProviderProfile { identity, points: Vec::new(), stopped_reason: None };
+            let mut profile = ProviderProfile { identity, protocol: Some("near_full_v5".into()), points: Vec::new(), stopped_reason: None };
             let mut windows = vec![4096u32].into_iter();
             let mut lower = None::<u32>;
             let mut upper = None::<u32>;
@@ -317,6 +282,12 @@ pub(super) async fn run(
                     (_, Some(_)) => break,
                     (_, None) => match windows.next() { Some(tokens) => tokens, None => break },
                 };
+                if !crate::ollama::running_models().is_some_and(|entries|entries.is_empty()) {
+                    profile.stopped_reason = Some("Ollama is no longer isolated".into()); break;
+                }
+                if store.strata_models.benchmark_resident(&store)?.is_some_and(|resident|resident!=key) {
+                    profile.stopped_reason = Some("Unrelated RustingStrata model appeared during profiling".into()); break;
+                }
                 let worker = store.strata_models.empty_for_profile(&store)?;
                 let sampler = GpuSampler::start();
                 let started = Instant::now();
@@ -325,6 +296,9 @@ pub(super) async fn run(
                         tokens, sampler, started.elapsed().as_millis() as u64, reused, (!reused).then_some(weights)));
                 match point {
                     Ok(point) => {
+                        if !crate::ollama::running_models().is_some_and(|entries|entries.is_empty()) {
+                            profile.stopped_reason = Some("Ollama runner appeared during RustingStrata profiling".into()); break;
+                        }
                         let props = worker.strata_props()?;
                         if !initialized {
                             initialized = true;
@@ -370,6 +344,10 @@ pub(super) async fn run(
         }
         if store.task.borrow().benchmark_stop_requested() { return Ok(None); }
         // Free the measured runner before selecting against the actual free budget.
+        if !crate::ollama::running_models().is_some_and(|entries|entries.is_empty())
+            || store.strata_models.benchmark_resident(&store)?.is_some_and(|resident|resident!=key) {
+            return Err("Cannot verify isolation before final RustingStrata probe".into());
+        }
         let worker = store.strata_models.empty_for_profile(&store)?;
         let (tokens, context_source) = match manual_context {
             Some(tokens) => (tokens, "manual"),

@@ -569,7 +569,18 @@
       <button type="button" data-benchmark-tab="code" aria-pressed="false">Code Mode</button>
       <button type="button" data-benchmark-tab="scenarios" aria-pressed="false">Сценарии</button>
     </div>
-    <div data-benchmark-pane="overview"><div id="benchmark-overview" class="benchmark-overview-grid"></div><p class="secondary">Подробные измерения и диагностика — на соседних вкладках.</p></div>
+    <div data-benchmark-pane="overview">
+      <section id="benchmark-fixed-comparison" class="benchmark-fixed-comparison" aria-labelledby="benchmark-fixed-title">
+        <h3 id="benchmark-fixed-title">Сравнение движков · V5 / 4K</h3>
+        <p id="benchmark-fixed-status" class="secondary" role="status"></p>
+        <div class="benchmark-table-scroll" role="region" aria-label="Сопоставимые метрики" tabindex="0">
+          <table><thead><tr><th>Метрика</th><th>Среднее</th><th>Медиана</th><th>Мин. — макс.</th><th>Замеры</th></tr></thead><tbody id="benchmark-fixed-results"></tbody></table>
+        </div>
+      </section>
+      <h3 class="benchmark-auto-title">Рабочий профиль Auto</h3>
+      <div id="benchmark-overview" class="benchmark-overview-grid"></div>
+      <p class="secondary">Подробные измерения и диагностика — на соседних вкладках.</p>
+    </div>
     <div data-benchmark-pane="context" hidden><p id="benchmark-context-empty" class="secondary">Нет замеров контекста.</p><div id="benchmark-context-chart" class="benchmark-context-chart"></div>            <section id="benchmark-profile" aria-labelledby="benchmark-profile-title" hidden>
               <h3 id="benchmark-profile-title" class="visually-hidden">Результаты бенчмарка</h3>
               <div class="benchmark-table-scroll" role="region" aria-label="Результаты замеров" tabindex="0">
