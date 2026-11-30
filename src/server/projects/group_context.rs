@@ -10,7 +10,7 @@ use super::{Catalog, ChatGroup, Project, Result, Store, invalid, missing};
 const BRIEF_LIMIT: usize = 8_000;
 const RESULT_LIMIT: usize = 8_000;
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 pub(super) struct GroupMemory {
     #[serde(default)]
     brief: String,
@@ -26,7 +26,7 @@ impl GroupMemory {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct DirectResult {
     text: String,
     truncated: bool,
