@@ -131,7 +131,7 @@ pub(super) fn candidates(
             let context = manual.or_else(|| app.strata_models.auto_context(app, &model, &metrics.gpus).tokens);
             if context.is_none() { continue; }
             let Ok(record) = app.strata_benchmarks.get(&model) else { continue; };
-            if record.pi_check == Some(false) || (record.pi_check.is_none() && model != reviewer) {
+            if record.tools_unsupported() || record.pi_check == Some(false) || (record.pi_check.is_none() && model != reviewer) {
                 continue;
             }
             candidates.push(Candidate {

@@ -377,15 +377,23 @@ async fn run(
                             point.verified_gpu_bytes = None;
                             point.resident_gpu_bytes = None;
                         }
-                        let valid = point.verified_gpu_bytes.zip(point.available_gpu_bytes).is_some_and(|(bytes, available)| bytes <= crate::context::gpu_budget(available, 1))
-                            && point.sample.output_tokens >= 64 && point.sample.generation_tokens_per_second.is_some_and(|rate| rate.is_finite() && rate > 0.0)
-                            && profile.slowdown(&point).is_none();
+                        let fits = point.verified_gpu_bytes.zip(point.available_gpu_bytes).is_some_and(|(bytes, available)| bytes <= crate::context::gpu_budget(available, 1));
+                        let slowdown = profile.slowdown(&point);
+                        let verified = point.comparable_generation_rate().is_some();
+                        let reason = if let Some(percent) = slowdown {
+                            format!("At {tokens} tokens short-probe generation slowed by {percent}% compared with a smaller verified window")
+                        } else if verified && !fits {
+                            format!("At {tokens} tokens the measured peak exceeded the Auto VRAM budget")
+                        } else {
+                            format!("At {tokens} tokens full-context GPU measurement or comparable short-probe generation could not be verified")
+                        };
+                        let valid = fits && verified && slowdown.is_none();
                         profile.points.push(point);
                         if !same_identity {
                             profile.stopped_reason = Some("Profile identity changed during benchmark".into()); break;
                         }
                         if valid { lower = Some(tokens); } else {
-                            upper = Some(tokens); profile.stopped_reason = Some(format!("At {tokens} tokens VRAM fit or generation speed was not confirmed"));
+                            upper = Some(tokens); profile.stopped_reason = Some(reason);
                         }
                     }
                     Err(error) => { upper = Some(tokens); profile.stopped_reason = Some(format!("{tokens} tokens: {error}")); }
@@ -473,7 +481,7 @@ fn completion(
     );
     let response: Value = request
         .send_json(json!({
-            "model": model, "stream": false, "max_tokens": limit, "temperature": 0.0,
+            "model": model, "stream": false, "max_tokens": limit, "temperature": 0.0, "seed": benchmark::SEED,
             "chat_template_kwargs": { "enable_thinking": false },
             "messages": [{ "role": "user", "content": text }]
         }))
@@ -524,13 +532,19 @@ fn profile_prompt(provider: &PiProvider, window: u32, task: &str) -> Result<Stri
 
 fn measure_performance(provider: &PiProvider, model: &str, context_tokens: u32, sampler: GpuSampler, preparation_ms: u64, reused: bool, weights: Option<u64>) -> Result<ProviderPoint, String> {
     let started = Instant::now();
-    let short_prompt = "Output the integers from 1 to 200, separated by a space. Do not add an explanation.";
-    // RustingStrata can allocate KV lazily. A tiny prompt in a large
-    // configured window does not establish that window's memory demand.
-    let filled = if weights.is_some() { Some(profile_prompt(provider, context_tokens, short_prompt)?) } else { None };
-    let response = completion(provider, model, filled.as_deref().unwrap_or(short_prompt), 128,
-        if filled.is_some() { 1800 } else { 180 })?;
-    let (timing, usage) = (&response["timings"], &response["usage"]);
+    let probe_response = completion(provider, model, benchmark::PROMPT, benchmark::TOKEN_LIMIT, 300)?;
+    let probe = performance_sample(provider, &probe_response, context_tokens, started.elapsed().as_millis() as u64, preparation_ms, reused, Default::default())?;
+    // The short probe matches Ollama's workload; the separate filled prompt
+    // establishes physical memory demand on this lazy-cache engine.
+    let filled = if weights.is_some() {
+        Some(profile_prompt(provider, context_tokens, "Output the integers from 1 to 200, separated by a space. Do not add an explanation.")?)
+    } else { None };
+    let fill_started = Instant::now();
+    let response = match &filled {
+        Some(prompt) => completion(provider, model, prompt, benchmark::TOKEN_LIMIT, 1800)?,
+        None => probe_response,
+    };
+    let usage = &response["usage"];
     let count = |key: &str| usage[key].as_u64().filter(|count| *count > 0);
     let observed = provider.observed_context();
     if observed != Some(u64::from(context_tokens)) {
@@ -546,24 +560,33 @@ fn measure_performance(provider: &PiProvider, model: &str, context_tokens: u32, 
         && matches!(stats.backend.as_str(), "cuda" | "vulkan");
     let (memory, verified_gpu_bytes, resident_gpu_bytes, available_gpu_bytes) =
         sampler.finish_provider(weights.filter(|_| filled_window));
-    let sample = ProviderPerformance {
+    let elapsed_ms = if filled.is_some() { fill_started.elapsed().as_millis() as u64 } else { probe.elapsed_ms };
+    let sample = performance_sample(provider, &response, context_tokens, elapsed_ms, preparation_ms, reused, memory)?;
+    Ok(ProviderPoint { sample, speed_probe: filled.is_some().then_some(probe), verified_gpu_bytes, resident_gpu_bytes, available_gpu_bytes })
+}
+
+fn performance_sample(provider: &PiProvider, response: &Value, context_tokens: u32, elapsed_ms: u64,
+    preparation_ms: u64, reused: bool, memory: benchmark::AgentMemory) -> Result<ProviderPerformance, String> {
+    let (timing, usage) = (&response["timings"], &response["usage"]);
+    if provider.observed_context() != Some(u64::from(context_tokens)) {
+        return Err(format!("RustingStrata changed context during benchmark: expected {context_tokens}"));
+    }
+    let count = |key: &str| usage[key].as_u64().filter(|count| *count > 0);
+    Ok(ProviderPerformance {
         measured_at_unix: now(),
         context_tokens,
-        elapsed_ms: started.elapsed().as_millis() as u64,
+        elapsed_ms,
         preparation_ms: Some(preparation_ms),
         reused_model: Some(reused),
-        input_tokens,
-        cached_input_tokens: usage["prompt_tokens_details"]["cached_tokens"]
-            .as_u64()
-            .or_else(|| timing["cache_n"].as_u64()),
-        output_tokens,
+        input_tokens: count("prompt_tokens").ok_or("RustingStrata did not report input tokens")?,
+        cached_input_tokens: usage["prompt_tokens_details"]["cached_tokens"].as_u64().or_else(|| timing["cache_n"].as_u64()),
+        output_tokens: count("completion_tokens").ok_or("RustingStrata did not generate tokens")?,
         prefill_ms: timing["prompt_ms"].as_f64(),
         generation_ms: timing["predicted_ms"].as_f64(),
         prefill_tokens_per_second: timing["prompt_per_second"].as_f64(),
         generation_tokens_per_second: timing["predicted_per_second"].as_f64(),
         memory,
-    };
-    Ok(ProviderPoint { sample, verified_gpu_bytes, resident_gpu_bytes, available_gpu_bytes })
+    })
 }
 
 async fn full_suite(app: &Arc<App>, provider: &PiProvider, model: &str, context_tokens: u32, context_source: &str, think: Option<&crate::ollama::Think>) -> CodeModeBenchmark {

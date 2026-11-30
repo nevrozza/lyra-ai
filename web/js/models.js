@@ -240,10 +240,14 @@ export function createModels(session, { refreshControls, requestMetrics }) {
     const piCheck = benchmarkRecord?.pi_check;
     const checkingPi = profiling && session.run.operation_model === observedModel && session.run?.benchmark_stage === 'checking_pi';
     const piError = benchmarkRecord?.pi_check_error;
+    const toolsUnsupported = /tools are not supported|tool calling is not supported/i.test(piError ?? '');
+    const piTimeout = /превысила \d+ секунд/i.test(piError ?? '');
     piCheckStatus.hidden = !benchmarkRecord && !checkingPi;
     piCheckStatus.textContent = checkingPi ? 'Проверяем поддержку Pi…' :
       piCheck === true ? '✓ Поддержка Pi подтверждена' :
+      toolsUnsupported ? '✕ Движок не поддерживает tools для этой модели' :
       piCheck === false ? '✕ Поддержка Pi не подтверждена' :
+      piTimeout ? 'Проверка Pi: превышено время ожидания' :
       piError ? '✕ Не удалось проверить Pi' : 'Поддержка Pi не проверена';
     piCheckStatus.dataset.state = checkingPi ? 'pending' : piCheck === true ? 'passed' :
       piCheck === false || piError ? 'failed' : 'pending';

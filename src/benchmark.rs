@@ -22,9 +22,9 @@ pub(crate) fn stable_revision(bytes:&[u8])->String{
     format!("{hash:016x}")
 }
 
-const PROMPT: &str = "Explain how a hash table works to a beginner. Cover hashing, collisions, and resizing. Give a short example and then describe the time complexity.";
-const TOKEN_LIMIT: u32 = 128;
-const SEED: u32 = 42;
+pub(crate) const PROMPT: &str = "Explain how a hash table works to a beginner. Cover hashing, collisions, and resizing. Give a short example and then describe the time complexity.";
+pub(crate) const TOKEN_LIMIT: u32 = 128;
+pub(crate) const SEED: u32 = 42;
 
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -85,7 +85,11 @@ pub(crate) struct ProviderPerformance {
 // measurements separate from Ollama's stronger per-runner verification.
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct ProviderPoint {
+    // Near-full window measures lazily allocated cache; short probe supplies
+    // the same low-occupancy speed comparison used by Ollama.
     pub sample: ProviderPerformance,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed_probe: Option<ProviderPerformance>,
     pub verified_gpu_bytes: Option<u64>,
     pub resident_gpu_bytes: Option<u64>,
     pub available_gpu_bytes: Option<u64>,
@@ -96,23 +100,32 @@ pub(crate) struct ProviderProfile {
     pub points: Vec<ProviderPoint>,
     pub stopped_reason: Option<String>,
 }
+fn generation_slowdown_percent(rate: f64, reference: f64) -> Option<u8> {
+    (rate <= 0.70 * reference).then(|| (100.0 * (1.0 - rate / reference)).round() as u8)
+}
+
+impl ProviderPoint {
+    pub(crate) fn comparable_generation_rate(&self) -> Option<f64> {
+        self.verified_gpu_bytes?;
+        let probe = self.speed_probe.as_ref()?;
+        if probe.context_tokens != self.sample.context_tokens || probe.output_tokens < 64 { return None; }
+        probe.generation_tokens_per_second.filter(|rate| rate.is_finite() && *rate > 0.0)
+    }
+}
+
 impl ProviderProfile {
     pub(crate) fn slowdown(&self, point: &ProviderPoint) -> Option<u8> {
-        let comparable = |p: &ProviderPoint| p.verified_gpu_bytes.and_then(|_| {
-            if p.sample.output_tokens < 64 { return None; }
-            p.sample.generation_tokens_per_second.filter(|rate| rate.is_finite() && *rate > 0.0)
-        });
+        let comparable = ProviderPoint::comparable_generation_rate;
         let rate = comparable(point)?;
         let reference = self.points.iter()
             .filter(|p| p.sample.context_tokens < point.sample.context_tokens)
             .filter_map(comparable).reduce(f64::max)?;
-        (rate <= 0.70 * reference).then(|| (100.0 * (1.0 - rate / reference)).round() as u8)
+        generation_slowdown_percent(rate, reference)
     }
     pub(crate) fn fit(&self, budget: u64) -> Option<u32> {
         self.points.iter().filter(|p| {
             p.verified_gpu_bytes.is_some_and(|bytes| bytes <= budget)
-                && p.sample.output_tokens >= 64
-                && p.sample.generation_tokens_per_second.is_some_and(|rate| rate.is_finite() && rate > 0.0)
+                && p.comparable_generation_rate().is_some()
                 && self.slowdown(p).is_none()
         }).map(|p| p.sample.context_tokens).max()
     }
@@ -339,6 +352,13 @@ impl TimingAverage {
 }
 
 impl Record {
+    pub(crate) fn tools_unsupported(&self) -> bool {
+        self.pi_check_error.as_deref().is_some_and(|error| {
+            let error = error.to_ascii_lowercase();
+            error.contains("tools are not supported") || error.contains("tool calling is not supported")
+        })
+    }
+
     fn average_run(&self) -> Option<TimingAverage> {
         // Earlier files only retained the latest measurement.
         self.average_run.or_else(|| {
@@ -508,7 +528,7 @@ impl MemoryProfile {
             .filter_map(Measurement::comparable_generation_rate)
             .reduce(f64::max)?;
         // A large drop is a performance warning, not proof of RAM offload.
-        (rate <= 0.70 * reference).then(|| (100.0 * (1.0 - rate / reference)).round() as u8)
+        generation_slowdown_percent(rate, reference)
     }
 
     fn annotate_generation_slowdowns(&mut self) {
@@ -1510,14 +1530,15 @@ mod profile_tests {
 mod provider_profile_tests {
     use super::*;
     fn point(tokens: u32, bytes: Option<u64>, rate: f64) -> ProviderPoint {
-        ProviderPoint { sample: ProviderPerformance {
+        let sample = ProviderPerformance {
             measured_at_unix: 1, context_tokens: tokens, elapsed_ms: 100,
             preparation_ms: Some(100), reused_model: Some(false), input_tokens: 32,
             cached_input_tokens: Some(0), output_tokens: 128, prefill_ms: None,
             generation_ms: None, prefill_tokens_per_second: None,
             generation_tokens_per_second: Some(rate),
             memory: AgentMemory::default(),
-        }, verified_gpu_bytes: bytes, resident_gpu_bytes: bytes, available_gpu_bytes: Some(1000) }
+        };
+        ProviderPoint { speed_probe: Some(sample.clone()), sample, verified_gpu_bytes: bytes, resident_gpu_bytes: bytes, available_gpu_bytes: Some(1000) }
     }
     #[test]
     fn largest_measured_window_excludes_slow_and_unverified_points() {
@@ -1528,5 +1549,16 @@ mod provider_profile_tests {
         assert_eq!(profile.fit(150), Some(4096));
         assert_eq!(profile.fit(99), None);
         assert_eq!(profile.slowdown(&profile.points[2]), Some(50));
+    }
+    #[test]
+    fn loaded_window_speed_is_not_used_as_short_probe() {
+        let mut measured = point(8192, Some(200), 5.0);
+        measured.speed_probe.as_mut().unwrap().generation_tokens_per_second = Some(49.0);
+        let profile = ProviderProfile { identity: "test".into(), stopped_reason: None,
+            points: vec![point(4096, Some(100), 50.0), measured] };
+        assert_eq!(profile.fit(1000), Some(8192));
+        let mut legacy = point(16384, Some(300), 50.0);
+        legacy.speed_probe = None;
+        assert!(legacy.comparable_generation_rate().is_none());
     }
 }

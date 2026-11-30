@@ -226,6 +226,9 @@ impl Models {
         }
         let Ok(record) = app.strata_benchmarks.get(model) else { return AutoChoice::unavailable("benchmark unavailable"); };
         let Some(profile) = record.provider_profile else { return AutoChoice::unavailable("run the quick or full benchmark to measure context windows"); };
+        if !profile.points.iter().any(|point| point.comparable_generation_rate().is_some()) {
+            return AutoChoice::unavailable("rerun the benchmark: the old profile has no comparable short speed probes");
+        }
         let Ok((identity, _)) = self.profile_identity(&provider, model, gpus) else { return AutoChoice::unavailable("model or GPU identity unavailable"); };
         if identity != profile.identity { return AutoChoice::unavailable("profile identity changed; rerun benchmark"); }
         let [gpu] = gpus else { return AutoChoice::unavailable("single GPU telemetry required"); };

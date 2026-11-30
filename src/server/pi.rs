@@ -272,7 +272,7 @@ pub(super) async fn check_on_provider(model: &str, context_tokens: Option<u32>, 
     .map_err(|error| format!("Не удалось создать тестовый файл Pi: {error}"))?;
     let config = directory.0.join("config");
     let reply = tokio::time::timeout(
-        Duration::from_secs(120),
+        Duration::from_secs(300),
         run_inner(
             &workspace,
             model,
@@ -283,7 +283,7 @@ pub(super) async fn check_on_provider(model: &str, context_tokens: Option<u32>, 
         ),
     )
     .await
-    .map_err(|_| "Проверка Pi превысила 120 секунд".to_owned())??;
+    .map_err(|_| "Проверка Pi превысила 300 секунд".to_owned())??;
     if matches!(reply.stop_reason.as_deref(), Some("error" | "aborted")) {
         return Err(reply.error.unwrap_or_else(|| "Pi прервал проверку".into()));
     }
