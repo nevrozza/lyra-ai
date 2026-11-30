@@ -32,6 +32,43 @@ struct Request {
     request: Value,
 }
 
+pub(super) struct Compute {
+    pub(super) alias: String,
+    pub(super) root: String,
+    pub(super) project_id: u64,
+    pub(super) token: String,
+    pub(super) slot: tokio::sync::Mutex<()>,
+}
+
+impl Compute {
+    pub(super) fn authorized(&self, authorization: Option<&str>) -> bool {
+        let Some(token) = authorization.and_then(|value| value.strip_prefix("Bearer ")) else { return false; };
+        let expected = self.token.as_bytes();
+        let actual = token.as_bytes();
+        if expected.len() != actual.len() { return false; }
+        expected.iter().zip(actual).fold(0u8, |diff, (a, b)| diff | (*a ^ *b)) == 0
+    }
+
+    pub(super) async fn connect(&self) -> io::Result<Session> {
+        let mut session = Session::connect(&self.alias)?;
+        let hello = session.request(json!({"tool": "hello"})).await?;
+        if hello["protocol"].as_u64() != Some(VERSION)
+            || hello["workspace"].as_str() != Some(self.root.as_str())
+            || hello["terminal"].as_bool() != Some(false)
+            || !["read", "write", "edit", "mkdir", "ls", "instructions", "status"].iter().all(|tool|
+                hello["capabilities"].as_array().is_some_and(|caps| caps.iter().any(|cap| cap.as_str() == Some(*tool))))
+        {
+            return Err(invalid("Node workspace or capability mismatch; refusing to run"));
+        }
+        Ok(session)
+    }
+}
+
+/// Deny-by-default capability policy. No shell is exposed in this release.
+pub(super) fn permitted_tool(tool: &str, review: bool) -> bool {
+    matches!(tool, "read" | "ls") || (!review && matches!(tool, "write" | "edit" | "mkdir"))
+}
+
 fn relative_path(request: &Value) -> io::Result<&Path> {
     let path = request["path"].as_str().ok_or_else(|| invalid("Expected a relative path"))?;
     let path = Path::new(path);
@@ -39,6 +76,9 @@ fn relative_path(request: &Value) -> io::Result<&Path> {
         || path.components().any(|part| !matches!(part, Component::Normal(_)))
     {
         return Err(invalid("Node paths must be relative to the authorized workspace"));
+    }
+    if path.components().any(|part| matches!(part, Component::Normal(name) if name.to_string_lossy().eq_ignore_ascii_case(".git"))) {
+        return Err(invalid("Direct access to Git metadata is disabled on remote Node"));
     }
     Ok(path)
 }
@@ -50,19 +90,52 @@ struct Workspace<'a> {
 
 impl Workspace<'_> {
     fn execute(&mut self, request: &Value) -> io::Result<Value> {
+        // A replaced or redirected root is not the originally authorized directory.
+        if self.root.canonicalize()?.as_path() != self.root {
+            return Err(invalid("Node workspace root changed"));
+        }
         match request["tool"].as_str() {
             Some("hello") => Ok(json!({
                 "protocol": VERSION,
                 "os": std::env::consts::OS,
                 "arch": std::env::consts::ARCH,
                 "workspace": self.root.to_string_lossy(),
-                "capabilities": ["read", "write", "edit", "mkdir", "status"],
+                "capabilities": ["read", "write", "edit", "mkdir", "ls", "instructions", "status"],
                 "concurrency": 1,
                 "terminal": false,
             })),
             Some("status") => Ok(json!({
                 "unresolved_conflicts": self.versions.unresolved_conflicts(),
             })),
+            Some("ls") => {
+                let target = if request["path"].as_str() == Some(".") {
+                    self.root.to_path_buf()
+                } else {
+                    super::projects::write_scope::resolve(self.root, relative_path(request)?, true)?
+                };
+                let mut entries = Vec::new();
+                let mut truncated = false;
+                for entry in fs::read_dir(target)? {
+                    let entry = entry?;
+                    if entries.len() == 1000 { truncated = true; break; }
+                    let kind = entry.file_type()?;
+                    entries.push(json!({"name": entry.file_name().to_string_lossy(),
+                        "type": if kind.is_symlink() { "symlink" } else if kind.is_dir() { "directory" } else if kind.is_file() { "file" } else { "other" }}));
+                }
+                Ok(json!({"entries": entries, "truncated": truncated}))
+            }
+            Some("instructions") => {
+                let target = super::projects::write_scope::resolve(self.root, Path::new("AGENTS.md"), false)?;
+                let file = match fs::File::open(target) {
+                    Ok(file) => file,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(json!({"text": ""})),
+                    Err(error) => return Err(error),
+                };
+                let mut text = String::new();
+                file.take(48 * 1024 + 1).read_to_string(&mut text)?;
+                if text.len() > 48 * 1024 { return Err(invalid("Remote AGENTS.md exceeds the instruction limit")); }
+                Ok(json!({"text": text}))
+            }
             Some("read") => {
                 relative_path(request)?;
                 self.versions.read_scoped(self.root, &request.to_string())
@@ -149,7 +222,7 @@ pub(in crate::server) fn serve(root: &Path) -> io::Result<()> {
 
 // Keep the transport separate from workspace operations. Future Pi integration
 // can use a session without changing the protocol or starting SSH for every tool.
-struct Session {
+pub(super) struct Session {
     child: tokio::process::Child,
     input: tokio::process::ChildStdin,
     output: BufReader<tokio::process::ChildStdout>,
@@ -158,7 +231,7 @@ struct Session {
 }
 
 impl Session {
-    fn connect(alias: &str) -> io::Result<Self> {
+    pub(super) fn connect(alias: &str) -> io::Result<Self> {
         if !alias.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
             || !alias.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
         {
@@ -177,7 +250,7 @@ impl Session {
         Ok(Self { child, input, output: BufReader::new(output), next_id: 1, usable: true })
     }
 
-    async fn request(&mut self, request: Value) -> io::Result<Value> {
+    pub(super) async fn request(&mut self, request: Value) -> io::Result<Value> {
         if !self.usable { return Err(invalid("Node connection is no longer usable")); }
         let id = self.next_id;
         self.next_id = id.checked_add(1).ok_or_else(|| invalid("Node request ID exhausted"))?;
@@ -214,7 +287,9 @@ impl Session {
         }
     }
 
-    async fn close(mut self) -> io::Result<()> {
+    pub(super) fn usable(&self) -> bool { self.usable }
+
+    pub(super) async fn close(mut self) -> io::Result<()> {
         self.input.shutdown().await?;
         drop(self.input);
         let status = tokio::time::timeout(Duration::from_secs(5), self.child.wait())

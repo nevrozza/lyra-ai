@@ -2,6 +2,7 @@ import { Type } from "@sinclair/typebox";
 
 export default function (pi) {
     const textOnly = process.env.LYRA_PI_TEXT_ONLY === "1";
+    const remote = process.env.LYRA_PI_REMOTE_WORKSPACE === "1";
     const review = process.env.LYRA_PI_REVIEW === "1" && !textOnly;
     const guardedWrite = process.env.LYRA_PI_GUARDED_WRITE === "1" && !textOnly && !review;
     const origin = process.env.LYRA_MESSAGE_ORIGIN;
@@ -33,7 +34,7 @@ export default function (pi) {
     let earlierMessages = [];
     let promptTimestamp;
     const guardedDescriptions = new Map();
-    if (guardedWrite) {
+    if (guardedWrite && !remote) {
         const path = Type.String({ description: "Exact file path, relative to the primary working folder or absolute" });
         const definitions = [
             ["read", "Read a file and record its version. Optional 1-based offset and line limit.", Type.Object({
@@ -81,6 +82,34 @@ export default function (pi) {
             });
         }
     }
+    if (remote && !textOnly) {
+        const path = Type.String({ description: "Relative path within the remote workspace; no absolute paths or parent traversal" });
+        const definitions = [
+            ["read", "Read a remote file, recording its version.", Type.Object({ path, offset: Type.Optional(Type.Integer({ minimum: 1 })), limit: Type.Optional(Type.Integer({ minimum: 1 })) })],
+            ["ls", "List a remote directory. Use . for the workspace root.", Type.Object({ path })],
+            ...(!review ? [
+                ["write", "Create a remote file or replace a fully read file.", Type.Object({ path, content: Type.String() })],
+                ["edit", "Replace exact unique text in a remote file read this run.", Type.Object({ path, edits: Type.Array(Type.Object({ oldText: Type.String(), newText: Type.String() }), { minItems: 1 }) })],
+                ["mkdir", "Create a remote directory inside the workspace.", Type.Object({ path })],
+            ] : []),
+        ];
+        for (const [name, description, parameters] of definitions) {
+            guardedDescriptions.set(name, description);
+            pi.registerTool({
+                name, label: name, description, parameters, executionMode: "sequential",
+                async execute(id, args, signal, _onUpdate, ctx) {
+                    const value = await ctx.ui.input("lyra:remote-file", JSON.stringify({ ...args, tool: name, tool_call_id: id }), { signal });
+                    if (value === undefined) throw new Error("Remote Node did not return a result");
+                    const result = JSON.parse(value);
+                    if (!result.ok) throw new Error(result.message);
+                    const content = result.image
+                        ? [{ type: "image", data: result.image, mimeType: result.mime }]
+                        : [{ type: "text", text: name === "read" ? result.text : name === "ls" ? JSON.stringify(result.entries) + (result.truncated ? "\n[Listing truncated]" : "") : "Updated " + args.path }];
+                    return { content, details: {} };
+                },
+            });
+        }
+    }
     if (!textOnly) {
         const completionDescription = "Record the actual outcome of the assignment: completed or blocked. Call before the final answer.";
         guardedDescriptions.set("finish_task", completionDescription);
@@ -101,6 +130,7 @@ export default function (pi) {
                 return { content: [{ type: "text", text: "Outcome recorded." }], details: result };
             },
         });
+        if (!remote) {
         const description = "Load the instructions of an available Lyra skill by exact name, without guessing its file path. Returns SKILL.md text and the real package directory for referenced resources.";
         guardedDescriptions.set("load_skill", description);
         pi.registerTool({
@@ -141,9 +171,10 @@ export default function (pi) {
                 return { content: [{ type: "text", text: result }], details };
             },
         });
+        }
     }
     const reviewTools = [];
-    if (review) {
+    if (review && !remote) {
         for (const [name, title, description, parameters, argument] of [
             ["inspect_review_resources", "lyra:review-resources",
                 "Get a current CPU, system RAM, GPU VRAM, and Ollama residency sample. Use it to decide whether to overlap a build with diff review.",
@@ -174,7 +205,7 @@ export default function (pi) {
         }
     }
     const tools = ["read", "grep", "find", "ls", "run_command", "load_skill", "finish_task"];
-    const expected = textOnly ? [] : review ? [...tools, ...reviewTools] : [...tools, "write", "edit", ...(guardedWrite ? ["mkdir", "copy_skill_resource"] : []), ...(codeMode ? ["codemode"] : [])];
+    const expected = textOnly ? [] : remote ? ["read", "ls", "finish_task", ...(!review ? ["write", "edit", "mkdir"] : [])] : review ? [...tools, ...reviewTools] : [...tools, "write", "edit", ...(guardedWrite ? ["mkdir", "copy_skill_resource"] : []), ...(codeMode ? ["codemode"] : [])];
     async function verifyTools() {
         await pi.setActiveTools([...expected, ...pi.getActiveTools().filter(isMcpTool)]);
         const active = pi.getActiveTools();

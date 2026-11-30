@@ -20,10 +20,10 @@ struct Options {
     /// Pi configuration directory managed by the Lyra launcher.
     #[arg(long)]
     pi_agent_dir: Option<PathBuf>,
-    /// Local dashboard port.
-    #[arg(long, default_value_t = 8787)]
-    port: u16,
-    /// Additional LAN IPv4 address to accept (no authentication; trusted networks only).
+    /// Local dashboard port (default 8787); compute-only reserves port 8788.
+    #[arg(long)]
+    port: Option<u16>,
+    /// Additional LAN IPv4 address for read-only telemetry (trusted networks only).
     #[arg(long)]
     lan_ip: Option<std::net::Ipv4Addr>,
     /// Startup log supplied by the Windows launcher.
@@ -41,6 +41,18 @@ struct Options {
     /// Verify a configured OpenSSH Node alias and print its capabilities.
     #[arg(long, conflicts_with_all = ["node_stdio", "node_root", "benchmark_mcp_seed"])]
     node_probe: Option<String>,
+    /// Compute-only server: use this preconfigured OpenSSH Node alias for all project work.
+    #[arg(long, requires_all = ["compute_root", "compute_token_file"], conflicts_with_all = ["lan_ip", "node_stdio", "node_probe", "benchmark_mcp_seed"])]
+    compute_node: Option<String>,
+    /// Exact canonical workspace string reported by --node-probe (remote OS syntax).
+    #[arg(long, requires = "compute_node")]
+    compute_root: Option<String>,
+    /// Local file containing a random bearer token (at least 32 ASCII characters).
+    #[arg(long, requires = "compute_node")]
+    compute_token_file: Option<PathBuf>,
+    /// Start the locally configured RustingStrata engine on the compute PC.
+    #[arg(long, requires = "compute_node")]
+    compute_start_rustingstrata: bool,
     /// Internal read-only stdio MCP fixture.
     #[arg(long, hide = true)]
     benchmark_mcp_seed: Option<u64>,

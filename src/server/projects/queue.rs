@@ -821,8 +821,11 @@ async fn start_next(app: &Arc<App>, bypassed_head: &mut Option<u64>) -> Result<b
             waiting_for_provider = true;
             continue;
         }
-        let parallel = task.job.parallel && provider == Provider::Ollama;
+        let parallel = app.compute.is_none() && task.job.parallel && provider == Provider::Ollama;
         let _admission = app.context_admission.lock().await;
+        if app.compute.is_some() && app.task.borrow().active_delegation_count() != 0 {
+            break;
+        }
         let requested = task.job.input.as_ref()
             .and_then(|input| input.context_tokens).map(NonZeroU32::get);
         let scope = |context_tokens| DelegationScope::Queued {

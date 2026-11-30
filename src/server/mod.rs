@@ -39,6 +39,7 @@ use crate::{Options, benchmark, ollama, ram, run, telemetry};
 struct App {
     host: String,
     lan_host: Option<String>,
+    compute: Option<node::Compute>,
     origin: String,
     task: watch::Sender<run::Snapshot>,
     metrics: Mutex<telemetry::Cache>,
@@ -78,13 +79,68 @@ pub(super) async fn serve(options: Options) -> std::io::Result<()> {
     if options.lan_ip.is_some_and(|ip| !ip.is_private()) {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "LAN IP must be a private IPv4 address"));
     }
+    let compute_requested = options.compute_node.is_some();
+    let port = options.port.unwrap_or(if compute_requested { 8788 } else { 8787 });
+    if (compute_requested && port != 8788) || (!compute_requested && port == 8788) {
+        return Err(std::io::Error::other("Port 8788 is reserved for compute-only mode"));
+    }
     let listener = TcpListener::bind((
         if options.lan_ip.is_some() { Ipv4Addr::UNSPECIFIED } else { Ipv4Addr::LOCALHOST },
-        options.port,
+        port,
     )).await?;
     let lan_host = options.lan_ip.map(|ip| format!("{ip}:{}", listener.local_addr().expect("bound listener").port()));
     let host = format!("127.0.0.1:{}", listener.local_addr()?.port());
     let data = std::path::absolute(crate::data_directory())?;
+    std::fs::create_dir_all(&data)?;
+    // Normal and compute servers share model state. Prevent concurrent
+    // instances and accidental exposure of a second, unrestricted listener.
+    let server_lock = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+        .open(data.join("server.lock"))?;
+    server_lock.try_lock().map_err(|error| std::io::Error::other(format!("Another Lyra server is active: {error}")))?;
+    let _server_lock = server_lock;
+    // Persist the binding separately from normal local projects. A restart
+    // without compute mode cannot run remote jobs against desktop files.
+    let mut compute_lock = None;
+    let (project_store, compute) = if let (Some(alias), Some(root), Some(token_file)) = (options.compute_node, options.compute_root, options.compute_token_file) {
+        use std::{fs, io::{self, Write}};
+        let token = fs::read_to_string(token_file)?.trim().to_owned();
+        if !(32..=256).contains(&token.len()) || !token.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte)) {
+            return Err(io::Error::other("Compute-only requires a strong random bearer token (32-256 URL-safe ASCII characters)"));
+        }
+        let directory = data.join("compute-projects");
+        fs::create_dir_all(&directory)?;
+        let lock = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+            .open(directory.join("server.lock"))?;
+        lock.try_lock().map_err(|error| io::Error::other(format!("Compute-only server already active: {error}")))?;
+        compute_lock = Some(lock);
+        let binding = serde_json::json!({"alias": alias, "root": root});
+        let path = directory.join("binding.json");
+        match fs::read(&path) {
+            Ok(bytes) => {
+                let saved: serde_json::Value = serde_json::from_slice(&bytes)?;
+                if saved != binding {
+                    return Err(io::Error::other("Compute workspace binding changed; refusing to reuse saved tasks"));
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if directory.join("projects.json").exists() {
+                    return Err(io::Error::other("Compute catalog exists without its binding"));
+                }
+                let mut file = tempfile::NamedTempFile::new_in(&directory)?;
+                file.write_all(&serde_json::to_vec(&binding)?)?;
+                file.persist_noclobber(&path).map_err(|error| error.error)?;
+            }
+            Err(error) => return Err(error),
+        }
+        let store = projects::Store::new(directory);
+        let project_id = store.ensure_compute_project().map_err(|(_, message)| io::Error::other(message))?;
+        let compute = node::Compute { alias, root, project_id, token, slot: Mutex::default() };
+        (store, Some(compute))
+    } else {
+        (projects::Store::new(data.join("projects")), None)
+    };
+    // Keep the OS lock alive for the entire server lifetime.
+    let _compute_lock = compute_lock;
     let skills = skills::Store::new(data.join("skills"));
     let agents_file = data.join("AGENTS.md");
     agents::install_default(&agents_file)?;
@@ -94,6 +150,7 @@ pub(super) async fn serve(options: Options) -> std::io::Result<()> {
         origin: format!("http://{host}"),
         host,
         lan_host,
+        compute,
         task: watch::channel(run::Snapshot::new(preferred_model.clone())).0,
         metrics: Mutex::default(),
         catalog_cache: Mutex::new(runtime::CatalogCache::load(data.join("model-catalog.json"))),
@@ -114,12 +171,17 @@ pub(super) async fn serve(options: Options) -> std::io::Result<()> {
         project_models: ai_settings::ProjectModelStore::load(data.join("project-models.json"))?,
         mcp_servers: mcp_servers::Store::new(data.join("mcp-servers.json")),
         agents_file,
-        projects: projects::Store::new(data.join("projects")),
+        projects: project_store,
         folder_picker: Mutex::default(),
         command_slot: Mutex::default(),
         strata_models: rustingstrata::Models::new(data.clone()),
         ollama_service: ollama_service::Service::new(data),
     });
+    if options.compute_start_rustingstrata {
+        let store = app.clone();
+        tokio::task::spawn_blocking(move || store.strata_models.start_configured())
+            .await.map_err(std::io::Error::other)??;
+    }
     if let Err((_, error)) = app.projects.recover_tasks() {
         eprintln!("Could not recover project tasks: {error}");
     }
@@ -142,15 +204,19 @@ pub(super) async fn serve(options: Options) -> std::io::Result<()> {
         .layer(middleware::from_fn_with_state(app.clone(), local_only))
         .with_state(app.clone());
 
-    println!("Dashboard: {}", app.origin);
+    if app.compute.is_some() {
+        println!("Compute-only MCP: {}/mcp (loopback only; dashboard disabled)", app.origin);
+    } else {
+        println!("Dashboard: {}", app.origin);
+    }
     if let Some(host) = &app.lan_host {
-        println!("WARNING: unauthenticated LAN access enabled: http://{host}/");
+        println!("LAN read-only telemetry (unauthenticated): http://{host}/metrics");
     }
     let dispatch = tokio::spawn(projects::queue::dispatch(app.clone()));
     let model_discovery = tokio::spawn(discover_startup_models(app.clone(), preferred_model));
     let cleanup = tokio::spawn(models::clean_context_profiles(app.clone()));
     let result = tokio::select! {
-        result = axum::serve(listener, router) => result,
+        result = axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()) => result,
         result = tokio::signal::ctrl_c() => result,
     };
     cleanup.abort();
@@ -185,6 +251,27 @@ async fn apply_ollama_catalog(app: Arc<App>, preferred: Option<String>, names: V
 }
 
 async fn local_only(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
+    // Never use Host/Origin as proof of the caller's location. Legacy LAN
+    // access is telemetry-only; no remote mutations, project data, or MCP.
+    if app.lan_host.is_some() {
+        let local_peer = request.extensions().get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+            .is_some_and(|peer| peer.0.ip().is_loopback());
+        if !local_peer && (request.method() != axum::http::Method::GET
+            || !matches!(request.uri().path(), "/metrics" | "/ram")) {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+    }
+    // This is a separate capability surface even for loopback callers:
+    // an SSH tunnel must never expose desktop admin or command routes.
+    if let Some(compute) = &app.compute {
+        if request.uri().path() != "/mcp" {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        let authorization = request.headers().get(header::AUTHORIZATION).and_then(|value| value.to_str().ok());
+        if !compute.authorized(authorization) {
+            return (StatusCode::UNAUTHORIZED, [(header::WWW_AUTHENTICATE, "Bearer")]).into_response();
+        }
+    }
     let host = request.headers().get(header::HOST).and_then(|value| value.to_str().ok());
     let valid_host = host.is_some_and(|host| host == app.host || app.lan_host.as_deref() == Some(host));
     let expected_origin = host.map(|host| format!("http://{host}"));
