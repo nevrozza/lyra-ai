@@ -917,7 +917,7 @@ async fn run_task(app: Arc<App>, mut task: TaskView, delegation: u64, selection:
         if let Some(flow) = task.job.workflow.as_ref().filter(|flow| flow.is_review()) {
             let slots = flow.remaining_fix_slots();
             if slots == 0 {
-                input.prompt.push_str("\n\nNo automatic fix slots remain. Complete the full review; return pass only when verified, otherwise blocked with the concrete unresolved defects and evidence. Do not select fix models.");
+                input.prompt.push_str("\n\nNo automatic fix slots remain. Complete the full review. For confirmed defects return the full fixes verdict with an empty model field in each finding (report only, no fixes will run); use blocked only when essential verification is unavailable. Return pass only when verified.");
             } else {
                 let metrics = context_policy::fresh_metrics(&app).await;
                 let reviewer = task.job.model.clone();
@@ -934,7 +934,7 @@ async fn run_task(app: Arc<App>, mut task: TaskView, delegation: u64, selection:
                 .await
                 .unwrap_or_default();
                 if candidates.is_empty() {
-                    input.prompt.push_str("\n\nNo eligible automatic fix model is available. Complete the review; report verified pass or blocked with the concrete defects and evidence. Do not invent a model tag.");
+                    input.prompt.push_str("\n\nNo eligible automatic fix model is available. Complete the full review. For confirmed defects return the full fixes verdict with an empty model field in each finding (report only); use blocked only when essential verification is unavailable. Return pass only when verified. Do not invent a model tag.");
                 } else {
                     use std::fmt::Write;
                     let _ = write!(input.prompt, "\n\nAt most {slots} coherent correction assignments may be scheduled in this round.");
