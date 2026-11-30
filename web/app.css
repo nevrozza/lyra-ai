@@ -330,6 +330,9 @@ h2 { min-width: 0; font-size: 1rem; font-weight: 650; line-height: 1.35; letter-
 .project-model-button:disabled { background: transparent; color: var(--muted); opacity: .65; }
 .terminal-popover.chat-model-popover { max-width: min(420px, calc(100vw - 16px)); }
 #chat-model-options button > span:first-child { min-width: 0; overflow-wrap: anywhere; }
+.chat-model-section { display: grid; gap: 2px; min-width: 0; }
+.chat-model-section + .chat-model-section { border-top: 1px solid var(--line); margin-top: 4px; padding-top: 4px; }
+.chat-model-section-title { padding: 5px 8px 2px; color: var(--muted); font-size: .72rem; font-weight: 600; }
 .command-pending-link { color: #f0cd91; border-color: #725d38; }
 .command-chat-host { width: min(100%, 740px); margin: 0 auto; min-width: 0; }
 .command-external-host { padding: 0 20px 14px; border-bottom: 1px solid var(--line); }
@@ -461,7 +464,6 @@ details[open] > summary .disclosure-chevron { transform: rotate(45deg); }
 .model-list button { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; padding: 7px 9px; color: inherit; background: transparent; border: 1px solid var(--line); text-align: left; white-space: normal; }
 .model-list button:hover:not(:disabled), .model-list button[aria-pressed="true"] { background: #27372a; border-color: #536453; }
 .list-model-identity { display: flex; align-items: center; gap: 6px; min-width: 0; }
-.list-model-ai { width: 15px; height: 15px; flex: 0 0 15px; color: var(--accent); }
 .list-model-name { min-width: 0; font: .8rem/1.4 var(--mono); overflow-wrap: anywhere; }
 .list-model-status { display: grid; gap: 2px; min-width: 0; color: var(--muted); font-size: .73rem; font-weight: 500; text-align: right; }
 .list-model-state { display: flex; align-items: center; justify-content: flex-end; gap: 5px; }
