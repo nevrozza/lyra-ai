@@ -167,3 +167,84 @@ Task-specific machine-verifiable completion contracts are deferred for now.
 The optional passive collection setting now also records queued worker outcomes and existing local workflow reviews in a separate bounded `delegation-quality.json` store (up to 2048 root tasks, 128 follow-up steps per root and 8192 total retained events). No additional agent calls, polling, or benchmark updates. Classify tasks with optional `quality.category` and `quality.complexity` when enqueueing; without metadata the category falls back to the worker role and complexity is unknown. First valid review and eventual local acceptance are distinct from process completion. Corrections are attributed to the original assignment and actual fix executors. Technical failures, blocked/malformed reviews and unreviewed work do not count as rejected quality. Local review is not independent proof of correctness.
 
 The model's Runtime statistics tab shows category/complexity counts, explicit source-specific feedback, correction steps and time-to-local-acceptance. The orchestrator can record its own evaluated verdict with `record_delegation_feedback`; user feedback is recorded from the dashboard. Reported checks require short evidence and are not independently validated by this feature. Mark changed requirements or non-attributable evidence as `not_comparable`; that excludes the task from local review quality aggregates (user feedback takes precedence over the orchestrator), while retaining process and correction history. Each source's explicit feedback denominator excludes its own non-comparable ratings. Export and reset use existing statistics controls; per-engine benchmark exports include only their own descriptive aggregates. No auto-ranking or role changes. Collection starts prospectively; old projects are not replayed. Statistics persistence follows successful queue persistence and is best-effort, so a crash between writes may omit an observation. Direct unqueued chats are not included.
+
+## Remote workspace Node (foundation / experimental)
+
+This is the first implementation step for working on a laptop while the desktop
+runs the models. Node is an explicit CLI mode of the same executable for now,
+not a second model server. It serves a versioned JSON-lines workspace protocol
+over stdio. OpenSSH provides encrypted transport and host/user authentication;
+Node does not open a new HTTP port or use the unauthenticated LAN API.
+
+**This is not yet a remote Lyra project.** The server's project picker, Pi runs,
+queue, review tools, terminal approvals and dashboard are still local. The
+connection probe below verifies the Node protocol, not remote model execution.
+Do not register a Mac path as a local Windows project.
+
+### Manual connection check
+
+Build the current branch on each machine with the current Rust toolchain.
+On macOS enable Remote Login for the intended account and authorize the
+desktop's SSH public key. Verify the Mac's host-key fingerprint independently
+before adding it to the desktop's known_hosts. On the desktop configure a
+dedicated OpenSSH Host alias in ~/.ssh/config (on Windows under the user
+profile), for example:
+
+```sshconfig
+Host lyra-mac
+    HostName 192.168.1.25
+    User your-mac-user
+    IdentityFile ~/.ssh/lyra_node
+    IdentitiesOnly yes
+    RequestTTY no
+    RemoteCommand /Users/your-mac-user/Code/lyra-ai/target/debug/lyra-agent --node-stdio --node-root /Users/your-mac-user/Code/MyProject
+```
+
+Use the actual binary and existing project directory; quote paths with spaces
+for the remote shell. The SSH configuration is explicit user authorization of
+the target account and workspace. For a dedicated key, consider an OpenSSH
+forced command for the same Node invocation and restrict forwarding/PTY;
+an ordinary unrestricted SSH key still grants that account's normal SSH access.
+Do not expose Remote Login to the public internet.
+
+On the desktop:
+
+```powershell
+.\target\debug\lyra-agent.exe --node-probe lyra-mac
+```
+
+The probe prints protocol, remote OS, architecture, canonical workspace and
+capabilities. It does not start Pi, Ollama or RustingStrata. It fails on unknown
+host keys, noninteractive authentication errors, invalid protocol replies or
+timeouts. You can also use a temporary scratch project and manually run
+`ssh -T lyra-mac` (with the alias targeting that scratch project).
+Send one JSON object per line, with increasing IDs:
+
+```json
+{"version":1,"id":1,"request":{"tool":"hello"}}
+{"version":1,"id":2,"request":{"tool":"write","path":"node-smoke.txt","content":"hello\n"}}
+{"version":1,"id":3,"request":{"tool":"read","path":"node-smoke.txt"}}
+{"version":1,"id":4,"request":{"tool":"edit","path":"node-smoke.txt","edits":[{"oldText":"hello","newText":"hello from Node"}]}}
+{"version":1,"id":5,"request":{"tool":"status"}}
+```
+
+Each response carries the same ID and version, an ok flag, and result or error.
+Close stdin to end the session. Use only a scratch workspace for this check:
+the write and edit really change files on the Mac. An existing file must be
+read before it can be overwritten. Editing uses the same byte-version checks,
+unique replacement semantics and size limits as local guarded files. Paths
+must be relative to the granted root; traversal and symlink/junction paths
+are refused by the existing guarded resolver. This is not an OS sandbox.
+One Node session per user/data directory is allowed at a time; it does not
+coordinate with a separate local Lyra process or arbitrary editors. Do not
+run those writers concurrently against the same project. An interrupted or
+timed-out write may have succeeded: inspect the actual file and reread it
+before any retry; a new session starts with no read versions.
+
+Next integration boundary: represent a workspace as a device plus a native
+path (not a Windows PathBuf for a Mac path); route every Pi file, directory,
+review and approved command operation through the selected workspace backend.
+Store project/device bindings independently of the local project metadata and
+keep a task on its originally reserved workspace. Surface offline state without
+falling back to desktop paths. Then add terminal approval/cancellation, device
+management and orchestration instructions before enabling remote Work mode.
