@@ -5,6 +5,7 @@ mod benchmark_v5;
 mod commands;
 mod context_policy;
 mod mcp;
+mod model_inspection;
 mod mcp_servers;
 mod models;
 mod ollama_service;
