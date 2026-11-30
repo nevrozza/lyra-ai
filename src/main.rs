@@ -4,6 +4,7 @@ mod ollama;
 mod ram;
 mod run;
 mod server;
+mod storage;
 mod telemetry;
 
 use std::{path::PathBuf, time::Duration};
