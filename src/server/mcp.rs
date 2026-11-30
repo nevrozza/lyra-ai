@@ -990,10 +990,16 @@ async fn run_pi(
     let mode = saved_mode.or(request.mode).unwrap_or_default();
     let store = app.clone();
     let requested = request.model;
-    let (model, engine, mut provider) = tokio::task::spawn_blocking(move || {
+    let (model, engine, mut provider, thinking_capability) = tokio::task::spawn_blocking(move || {
         let engine = ModelRef::parse(&requested)?.provider;
         let model = resolve_model(&engine.catalog(&store)?, &requested)?;
-        Ok::<_, String>((model, engine, engine.pi(Some(&store))?))
+        let provider = engine.pi(Some(&store))?;
+        let capability = if engine == Provider::RustingStrata {
+            store.strata_models.thinking_capability(&provider, &model)
+        } else {
+            super::rustingstrata::ThinkingCapability::Unknown
+        };
+        Ok::<_, String>((model, engine, provider, capability))
     }).await.map_err(|error| error.to_string())??;
     let dashboard = matches!(origin, projects::MessageOrigin::Dashboard);
     let store = app.clone();
@@ -1012,7 +1018,7 @@ async fn run_pi(
         if !text_only && record.pi_check == Some(false) {
             return Err(format!("{model} failed Lyra's Pi check. Repeat the check or select another model."));
         }
-        (managed_context, record.think, record.code_mode)
+        (managed_context, thinking_capability.effective(record.think), record.code_mode)
     } else { tokio::task::spawn_blocking(move || {
         let estimate = context::estimate(&source);
         if text_only && estimate.as_ref().and_then(|info| info.capabilities.as_ref())
