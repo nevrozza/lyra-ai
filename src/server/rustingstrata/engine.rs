@@ -96,6 +96,11 @@ struct Running {
 }
 
 impl State {
+    pub(super) fn confirmed_stopped(&mut self) -> Result<bool, String> {
+        self.update().map_err(|error| error.to_string())?;
+        Ok(self.running.is_none())
+    }
+
     pub(super) fn endpoint(&mut self) -> Option<String> {
         self.update().ok()?;
         self.running

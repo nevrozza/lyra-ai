@@ -1,5 +1,4 @@
 use std::{
-    collections::BTreeSet,
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -196,43 +195,8 @@ async fn start_batch(
 }
 
 pub(super) async fn start_batch_for_models(app: Arc<App>, models: Vec<String>, quick: bool) -> Result<StatusCode, HttpError> {
-    let request = BatchRequest { models, quick };
-    if request.models.is_empty() || request.models.iter().collect::<BTreeSet<_>>().len() != request.models.len() {
-        return Err((StatusCode::BAD_REQUEST, "Выбери разные модели RustingStrata.".into()));
-    }
-    for model in &request.models { model_id(model)?; }
-    let admission = app.context_admission.lock().await;
-    if app.task.borrow().busy() || app.strata_models.pinned() { return Err((StatusCode::CONFLICT, "Lyra занята или модель RustingStrata закреплена.".into())); }
-    let store = app.clone();
-    let names = request.models.clone();
-    let (provider, windows) = tokio::task::spawn_blocking(move || {
-        let engine = Provider::RustingStrata;
-        let installed = engine.catalog(&store).map_err(|error| (StatusCode::SERVICE_UNAVAILABLE, error))?;
-        if names.iter().any(|model| !installed.contains(model)) {
-            return Err((StatusCode::NOT_FOUND, "Не все модели установлены.".into()));
-        }
-        let windows = names.iter().map(|model| engine.managed_context(&store, model, None))
-            .collect::<Result<Vec<_>, _>>().map_err(|error| (StatusCode::BAD_REQUEST, error))?;
-        let provider = engine.pi(Some(&store)).map_err(|error| (StatusCode::SERVICE_UNAVAILABLE, error))?;
-        Ok::<_, HttpError>((provider, windows))
-    }).await.map_err(storage_error)??;
-    if !app.task.send_if_modified(|snapshot| snapshot.begin_benchmark_batch(request.models.clone())) {
-        return Err((StatusCode::CONFLICT, "Lyra занята.".into()));
-    }
-    drop(admission);
-    tokio::spawn(async move {
-        for (model, tokens) in request.models.into_iter().zip(windows) {
-            let result = run(&app, &provider, &model, request.quick, tokens).await;
-            // The next model is admitted only after the previous run has returned.
-            // On any failure, stop the batch instead of assuming runner state is safe.
-            let safe = result.is_ok();
-            app.metrics.lock().await.invalidate();
-            let mut next = false;
-            app.task.send_modify(|state| { next = state.advance_benchmark_batch(result, safe); });
-            if !next { break; }
-        }
-    });
-    Ok(StatusCode::ACCEPTED)
+    for model in &models { model_id(model)?; }
+    crate::server::models::start_ordered_benchmark_batch(app, models, None, quick).await
 }
 
 async fn stop_batch(
@@ -315,7 +279,7 @@ async fn stop(
     ))
 }
 
-async fn run(
+pub(super) async fn run(
     app: &Arc<App>,
     _provider: &PiProvider,
     model: &str,

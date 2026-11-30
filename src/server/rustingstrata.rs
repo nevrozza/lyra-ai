@@ -92,6 +92,21 @@ impl Models {
         Ok(reused)
     }
 
+    // Only the managed RS process is used by Lyra. A starting or
+    // unresponsive process is not proof of an empty GPU.
+    pub(super) fn benchmark_resident(&self, app: &App) -> Result<Option<String>, String> {
+        if self.state.lock().map_err(|error| error.to_string())?.confirmed_stopped()? {
+            return Ok(None);
+        }
+        let provider = Provider::RustingStrata.pi(Some(app))?;
+        let stats = provider.strata_stats()?;
+        provider.ensure_strata_idle(&stats)?;
+        if stats.unloaded {
+            return Err("RustingStrata needs an empty restart before benchmarking".into());
+        }
+        Ok(stats.resident().map(|name| format!("rustingstrata::{name}")))
+    }
+
     pub(super) fn pinned(&self) -> bool {
         self.state.lock().map(|mut state| {
             let _ = state.endpoint();
@@ -288,7 +303,17 @@ impl Models {
 }
 
 pub(super) async fn start_benchmark_batch(app: Arc<App>, models: Vec<String>, quick: bool) -> Result<StatusCode, (StatusCode, String)> {
-    benchmarks::start_batch_for_models(app, models, quick).await
+    super::models::start_ordered_benchmark_batch(app, models, None, quick).await
+}
+
+pub(super) async fn run_benchmark_model(app: &Arc<App>, model: &str, quick: bool) -> Result<(), String> {
+    let store = app.clone();
+    let name = model.to_owned();
+    let (provider, tokens) = tokio::task::spawn_blocking(move || {
+        let engine = Provider::RustingStrata;
+        Ok::<_, String>((engine.pi(Some(&store))?, engine.managed_context(&store, &name, None)?))
+    }).await.map_err(|error| error.to_string())??;
+    benchmarks::run(app, &provider, model, quick, tokens).await
 }
 
 #[derive(Deserialize)]
