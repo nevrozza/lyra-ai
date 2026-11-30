@@ -243,10 +243,11 @@ before any retry; a new session starts with no read versions.
 This opt-in mode runs Pi and the selected local inference engine on the
 desktop, but exposes only remote file tools to the model. The laptop must run
 the updated Node version. One remote project and one serial Node session are
-supported. No terminal (on either device), worker MCP, Code Mode, skill assets,
-direct Git metadata, or external/launch queue steps are available. Review can
-read/list remote files but cannot modify them; report runtime checks as not
-run. The project root and SSH alias are fixed by the desktop owner; a remote
+supported. No desktop terminal, unrestricted Node shell, worker MCP, Code Mode,
+skill assets, direct guarded Git metadata access, or external/launch queue steps
+are available. An optional native sandbox can execute read-only checks on the
+workspace device. Review can read/list files and use enabled checks but cannot
+modify live sources; report unavailable checks as not run. The project root and SSH alias are fixed by the desktop owner; a remote
 client cannot register a different folder or host.
 
 Stop the ordinary Lyra server first. Keep desktop SSH Remote Login disabled;
@@ -321,15 +322,101 @@ ls with "." to list its root. The orchestrator's normal skill is adapted by
 compute-only MCP initialize instructions. Actual writes occur on the Mac;
 a lost Node connection fails the task rather than selecting desktop files.
 
+#### Native command sandbox (experimental)
+
+No Docker, VM, image, copied project or model runtime on the laptop is
+required. Lyra uses a shared native command policy in both Node and local
+terminal execution. The initial implementation is deliberately read-only
+for commands, even during Work: guarded file tools remain responsible for
+actual source changes and version/locking checks.
+
+| Workspace OS | Command backend |
+| --- | --- |
+| macOS | Apple Seatbelt via /usr/bin/sandbox-exec |
+| Linux (x86-64 / arm64) | /usr/bin/bwrap with private namespaces and seccomp |
+| Windows | Not implemented; native checks denied |
+
+Linux requires an installed, non-setuid Bubblewrap with working unprivileged
+user namespaces, seccomp and --disable-userns support. Both native backends
+require a non-root account. macOS uses the system sandbox executable.
+Unavailable launchers, unsupported platforms and setup failures do not
+fall back to an ordinary shell. The policy is inspired by the native
+sandbox architecture of OpenAI Codex (see
+https://github.com/openai/codex/tree/main/codex-rs/sandboxing and
+https://openai.com/index/inside-the-codex-sandbox/); this implementation
+does not embed Codex or require its API.
+
+**Remote use:** append --node-native-checks to the Node invocation in the
+desktop's SSH alias / laptop's owner-controlled forced command. For example:
+
+```sh
+/absolute/path/to/lyra-agent --node-stdio --node-root /absolute/path/to/project --node-native-checks
+```
+
+Omit the flag for the existing file-only mode. This is the workspace owner's
+explicit opt-in for read-only checks, not permission to execute commands on
+the compute server. The Node probe reports sandbox_backend; detection is
+not proof that sandbox setup succeeds. The model sees run_sandboxed_check
+only when the verified Node advertises the capability. No per-command
+approval UI or immediate remote stop protocol yet. The local terminal's
+approval setting is not transferred to another device.
+
+**Local use:** launch the ordinary Lyra server with --native-command-sandbox
+to route its existing run_command/background command dispatcher through the
+same native backend, retaining its usual local ask/allow approval settings.
+Local agent MCP and Code Mode are disabled in this opt-in mode to avoid
+an alternate command path. Existing launches without this flag retain
+their legacy behavior, not native isolation. On unsupported platforms,
+explicitly enabling the flag refuses startup.
+
+The actual project is read in place. macOS keeps its native path; Linux
+exposes the original files read-only at /workspace inside the mount
+namespace, not a copied tree. Only private scratch (HOME and TMPDIR) and
+Linux's ephemeral sandbox filesystem are writable; no persistent build
+outputs yet. A clean environment and fixed system/toolchain read roots
+are used; user-home credentials and arbitrary PATH entries are not passed.
+Seatbelt denies operations by default, allows native process execution and
+selected read roots, limits signals to sandbox peers, denies network and
+hardlinks. Linux isolates user/PID/network/IPC/mount namespaces, drops
+capabilities, disables nested user namespaces and filters socket/connect,
+io_uring, keyring and BPF syscalls using seccomp. Unsupported syscall ABIs
+are rejected. This is a conservative initial policy, not the full Codex
+compatibility policy.
+
+Commands may read Git metadata or other files inside the authorized
+workspace; the guarded file API's direct .git restriction is unchanged.
+Do not authorize a home directory, secrets folder or workspace containing
+untrusted host mounts. Standard system/toolchain roots are readable.
+Some installed tools (including Xcode, Gradle and user-installed language
+toolchains) need more filesystem, IPC, cache or network permissions and
+may fail. No unrestricted retry. Results are bounded by the existing
+terminal output limit and 300-second timeout. The local process-group
+supervisor is reused; macOS detached descendants are not guaranteed to
+terminate, and a disconnected remote caller is not proof of cancellation.
+A remote command can continue until its deadline; verify on the Node before
+retrying. CPU/memory/disk quotas and complete descendant supervision remain
+separate work.
+
+Manual verification on a scratch project before enabling this in normal
+use: read a known file; write under TMPDIR; attempt a project-file write,
+a write outside the workspace, a hardlink into scratch, an external
+network connection and a child process performing those operations.
+Verify the actual files and denial outcomes on the workspace host.
+Check missing backend behavior, exit code/output propagation and
+cancellation. On the compute PC, continue to verify that run_command,
+local MCP, Code Mode and admin routes cannot be reached even with native
+checks enabled on the Node.
+
 #### Security boundary and remaining work
 
-The current cross-platform workspace isolation is capability-based, not an
-OS-level process sandbox. The Node process uses guarded path resolution,
+Remote file operations remain capability-based. Optional native command
+checks add OS confinement on the workspace device. Pi itself on the
+compute PC is not yet isolated by an OS process sandbox. The Node process uses guarded path resolution,
 read/version checks and serialized file sessions. The compute server rejects
 desktop command execution in the Rust command dispatcher even if an old
 permission setting allows it. Its MCP surface is allowlisted, bearer-gated,
-and has no dashboard/admin routes. The model receives only remote RPC file
-tools, no local file built-ins, no shell, and no local skills/MCP/Code Mode.
+and has no dashboard/admin routes. The model receives only remote RPC file tools and optional native read-only
+checks, no local file built-ins, no desktop shell, and no local skills/MCP/Code Mode.
 Pi starts in a separate empty temporary directory. Node and server never
 fall back to the desktop workspace on errors. The transport is encrypted
 through SSH; neither machine exposes an unauthenticated new LAN service.
@@ -343,16 +430,15 @@ owner-controlled. Do not authorize home directories or sensitive folders.
 A separate local Lyra process on the laptop must not write the same project
 concurrently.
 
-Before enabling terminal execution, implement a shared deny-by-default
-execution policy with OS-specific isolation backends (Windows restricted
-process/container, macOS supported sandbox backend, Linux namespaces or
-equivalent), enforce the workspace and read-only review boundary in the
-backend itself, limit environment/network and child processes, and verify
-isolation on each OS. Unsupported or unavailable sandbox must block
-execution, not fall back to a normal shell. No remote command currently
-runs on the compute PC or the laptop via Lyra. Device UI, multiple remote
-projects, remote search/diff, terminal and cross-platform process sandbox
-are subsequent integration work.
+Next native sandbox steps: implement and validate the Windows restricted
+process backend, owner-authorized writable roots/workspace-write policy
+with protected metadata and coordination with file locks, granular network
+and toolchain/cache permissions, Node-side approvals and cancellation,
+and OS confinement of the compute worker itself. No agent command executes
+on the compute PC in compute-only mode, regardless of the Node's policy.
+Device UI, multiple remote projects, and remote search/diff remain future
+work. Native check isolation and compatibility must be validated on real
+hosts; do not treat this experimental policy as a hardened security product.
 
 Manual checks for this phase: on a scratch Mac project, verify no-token and
 wrong-token requests fail; correct token allows only compute tools. Ask for
