@@ -38,6 +38,15 @@ struct Options {
     /// Existing absolute workspace directory explicitly authorized for Node mode.
     #[arg(long, requires = "node_stdio", conflicts_with = "node_probe")]
     node_root: Option<PathBuf>,
+    /// Enable disposable sandbox checks on this Node using the trusted local Docker CLI.
+    #[arg(long, requires_all = ["node_stdio", "node_sandbox_endpoint", "node_sandbox_image"])]
+    node_sandbox_docker: Option<PathBuf>,
+    /// Local Docker unix socket or Windows named pipe.
+    #[arg(long, requires = "node_sandbox_docker")]
+    node_sandbox_endpoint: Option<String>,
+    /// Preinstalled trusted Linux image ID (sha256:...).
+    #[arg(long, requires = "node_sandbox_docker")]
+    node_sandbox_image: Option<String>,
     /// Verify a configured OpenSSH Node alias and print its capabilities.
     #[arg(long, conflicts_with_all = ["node_stdio", "node_root", "benchmark_mcp_seed"])]
     node_probe: Option<String>,
@@ -94,7 +103,9 @@ fn main() -> std::io::Result<()> {
     let options = Options::parse();
     if let Some(seed)=options.benchmark_mcp_seed { return benchmark::tasks::serve_mcp(seed); }
     if options.node_stdio {
-        return server::serve_node(options.node_root.as_deref().expect("required Node root"));
+        return server::serve_node(options.node_root.as_deref().expect("required Node root"),
+            options.node_sandbox_docker.zip(options.node_sandbox_endpoint).zip(options.node_sandbox_image)
+                .map(|((docker, endpoint), image)| (docker, endpoint, image)));
     }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
