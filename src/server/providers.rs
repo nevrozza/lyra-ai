@@ -51,7 +51,6 @@ pub(super) struct StrataStats {
     pub unloaded: bool,
     pub ctx: u32,
     pub busy: usize,
-    pub requests: u64,
     pub vram: Option<(u64, u64)>,
     pub slots: usize,
 }

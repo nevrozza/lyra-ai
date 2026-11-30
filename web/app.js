@@ -33,17 +33,19 @@ const telemetry = createTelemetry(session, {
   onSample(sample) {
     models.acceptMemorySample(sample);
     models.render(session.metrics.models);
+    strataModels.update();
     projects.update(session.online && !session.closed, session.run, session.metrics.inference_models ?? session.metrics.installed_models, session.metrics.inference_model_labels);
   },
 });
 const strataBenchmarks = createStrataBenchmarks(session);
 const strataModels = initRustingStrataModels(() => telemetry.scheduleMetrics(0), strataBenchmarks.selectModel,
-  strataBenchmarks.setLocalModels, () => session.metrics?.inference_model_labels);
+  strataBenchmarks.setLocalModels, () => session.metrics?.inference_model_labels, session);
 strataBenchmarks.onSelection(strataModels.setSelection);
 
 function updateControls() {
   models.updateControls();
   strataBenchmarks.update();
+  strataModels.update();
   telemetry.updateControls();
   commands.setOnline(session.online && !session.closed);
   skills.setOnline(session.online && !session.closed, Boolean(session.run?.delegated_model || session.run?.model_action || session.run?.benchmark_running));

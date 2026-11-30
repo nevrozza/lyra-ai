@@ -83,8 +83,6 @@ pub(super) struct State {
     running: Option<Running>,
     error: Option<String>,
     pub(super) pinned: Option<(String, u32)>,
-    // Track observed inactivity, not time since initial model load.
-    pub(super) idle: Option<(String, u32, u64, Instant)>,
 }
 
 struct Running {
@@ -110,7 +108,6 @@ impl State {
         if let Some(exit) = running.child.try_wait()? {
             self.running = None;
             self.pinned = None;
-            self.idle = None;
             self.error = Some(format!("RustingStrata завершилась ({exit})."));
         } else if !running.ready {
             running.ready =
@@ -123,7 +120,7 @@ impl State {
         Ok(())
     }
 
-    pub(super) fn start(&mut self, settings: &Settings, data: &Path) -> Result<(), HttpError> {
+    fn start(&mut self, settings: &Settings, data: &Path) -> Result<(), HttpError> {
         if self.running.is_some() {
             return Ok(());
         }
@@ -184,22 +181,9 @@ impl State {
         self.running = None;
         self.error = None;
         self.pinned = None;
-        self.idle = None;
     }
 
-    pub(super) fn restart_empty(&mut self, settings: &Settings, data: &Path) -> Result<(), String> {
-        if let Some(run) = &mut self.running {
-            run.child.terminate_and_wait().map_err(|error| error.to_string())?;
-        }
-        self.stop();
-        self.start(settings, data).map_err(|(_, error)| error)?;
-        while self.running.is_some() {
-            if self.endpoint().is_some() { return Ok(()); }
-            std::thread::sleep(Duration::from_millis(100));
-            self.update().map_err(|error| error.to_string())?;
-        }
-        Err(self.error.clone().unwrap_or_else(|| "RustingStrata failed to restart".into()))
-    }
+
 }
 
 fn check_executable(path: &Path) -> Result<(), HttpError> {

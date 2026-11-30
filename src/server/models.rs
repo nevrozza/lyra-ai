@@ -907,13 +907,6 @@ pub(super) async fn clean_context_profiles(app: Arc<App>) {
     let mut seen_orphans = BTreeSet::new();
     loop {
         ticker.tick().await;
-        {
-            let _admission = app.context_admission.lock().await;
-            let store = app.clone();
-            if let Ok(Err(error)) = tokio::task::spawn_blocking(move || store.strata_models.cleanup_idle(&store)).await {
-                eprintln!("RustingStrata idle cleanup: {error}");
-            }
-        }
         if app.task.borrow().busy() {
             continue;
         }

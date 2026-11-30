@@ -407,7 +407,7 @@ fn tools() -> Value {
         }),
         json!({
             "name": "manage_model",
-            "description": "Load for 5 minutes, pin indefinitely, unpin for expiry after 5 minutes, or unload one installed model. RustingStrata supports one resident model at a time.",
+            "description": "Ollama: load for 5 minutes, pin, unpin or unload. RustingStrata: load, pin or unpin its single resident runner; explicit unload is unsupported, and an unpinned runner remains until replaced or the engine is stopped.",
             "inputSchema": {"type": "object", "properties": {
                 "model": {"type": "string", "description": "Model name from Lyra inspect"},
                 "action": {"enum": ["load", "pin", "unpin", "unload"]}
@@ -901,6 +901,9 @@ async fn installed_model(requested: &str) -> Result<String, String> {
 }
 
 async fn manage_model(app: Arc<App>, request: ManageModel) -> Result<String, String> {
+    if ModelRef::parse(&request.model)?.provider == Provider::RustingStrata && matches!(request.action, ollama::ModelAction::Unload) {
+        return Err("Individual model unload is not supported by RustingStrata".into());
+    }
     let model = installed_inference_model(&app, &request.model).await?;
     let admission = app.context_admission.lock().await;
     if !app

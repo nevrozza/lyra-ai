@@ -144,18 +144,4 @@ impl ManagedChild {
         self.child.try_wait()
     }
 
-    // Called from blocking workers only. Do not start another GPU process
-    // until the previous child is confirmed exited.
-    pub(in crate::server) fn terminate_and_wait(&mut self) -> io::Result<()> {
-        if self.child.try_wait()?.is_some() { return Ok(()); }
-        self.child.start_kill()?;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-        loop {
-            if self.child.try_wait()?.is_some() { return Ok(()); }
-            if std::time::Instant::now() >= deadline {
-                return Err(io::Error::new(io::ErrorKind::TimedOut, "Engine did not exit"));
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-    }
 }
