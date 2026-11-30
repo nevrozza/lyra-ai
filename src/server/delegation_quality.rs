@@ -1,6 +1,6 @@
 //! Descriptive outcome evidence from already-executed queue steps. No extra
 //! inference, prompt inspection, timers or benchmark mutation.
-use std::{collections::{BTreeMap,BTreeSet},fs,io,path::{Path,PathBuf},sync::{Arc,Mutex},time::{SystemTime,UNIX_EPOCH}};
+use std::{collections::{BTreeMap,BTreeSet},fs,io,path::PathBuf,sync::{Arc,Mutex},time::{SystemTime,UNIX_EPOCH}};
 use axum::{Json,Router,extract::{Query,State},http::StatusCode,routing::{get,post}};
 use serde::{Deserialize,Serialize};
 use serde_json::{Value,json};
@@ -158,15 +158,6 @@ impl Summary{
     }
 }
 pub(super) struct Store{path:PathBuf,rows:Mutex<Vec<Root>>}
-fn save(path:&Path,rows:&[Root])->io::Result<()>{
-    let parent=path.parent().ok_or_else(||io::Error::other("Missing quality parent"))?;
-    fs::create_dir_all(parent)?;
-    let file=tempfile::NamedTempFile::new_in(parent)?;
-    serde_json::to_writer(file.as_file(),rows).map_err(io::Error::other)?;
-    file.as_file().sync_all()?;
-    file.persist(path).map_err(io::Error::other)?;
-    Ok(())
-}
 impl Store{
     pub(super) fn load(path:PathBuf)->io::Result<Self>{
         let mut rows:Vec<Root>=match fs::read(&path){
@@ -199,7 +190,7 @@ impl Store{
             else{return Ok(false);}
         }else{return Ok(false);} // no retroactive or post-reset root recreation
         bound(&mut next);
-        save(&self.path,&next)?;*rows=next;Ok(true)
+        crate::storage::write_json(&self.path,&next)?;*rows=next;Ok(true)
     }
     pub(super) fn feedback(&self,input:FeedbackInput,source:Source)->io::Result<()>{
         let mut rows=self.rows.lock().map_err(|e|io::Error::other(e.to_string()))?;
@@ -214,7 +205,7 @@ impl Store{
         }
         let f=Some(Feedback{verdict:input.verdict,at_ms:now_ms(),checks:input.checks,check_evidence:evidence});
         match source{Source::Orchestrator=>root.orchestrator=f,Source::User=>root.user=f}
-        save(&self.path,&next)?;*rows=next;Ok(())
+        crate::storage::write_json(&self.path,&next)?;*rows=next;Ok(())
     }
     pub(super) fn export(&self,model:Option<&str>,strata:Option<bool>,details:bool)->Value{
         let Ok(rows)=self.rows.lock()else{return json!({"models":{},"recent":[]});};
@@ -242,7 +233,7 @@ impl Store{
     pub(super) fn reset(&self,model:Option<&str>)->io::Result<()>{
         let mut rows=self.rows.lock().map_err(|e|io::Error::other(e.to_string()))?;
         let next=rows.iter().filter(|r|model.is_some_and(|m|m!=r.root.model)).cloned().collect::<Vec<_>>();
-        save(&self.path,&next)?;*rows=next;Ok(())
+        crate::storage::write_json(&self.path,&next)?;*rows=next;Ok(())
     }
 }
 #[derive(Deserialize)]

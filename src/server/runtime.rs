@@ -158,24 +158,13 @@ impl CatalogCache {
         }
         if next == self.aliases { return Ok(()); }
         let path = self.path.with_file_name("model-aliases.json");
-        let dir = path.parent().ok_or_else(|| io::Error::other("Missing alias directory"))?;
-        fs::create_dir_all(dir)?;
-        let file = tempfile::NamedTempFile::new_in(dir)?;
-        serde_json::to_writer_pretty(file.as_file(), &next).map_err(io::Error::other)?;
-        file.as_file().sync_all()?;
-        file.persist(path)?;
+        crate::storage::write_json_pretty(&path, &next)?;
         self.aliases = next;
         Ok(())
     }
 
     fn persist(&self) -> io::Result<()> {
-        let dir = self.path.parent().ok_or_else(|| io::Error::other("Missing catalog cache directory"))?;
-        fs::create_dir_all(dir)?;
-        let file = tempfile::NamedTempFile::new_in(dir)?;
-        serde_json::to_writer(file.as_file(), &self.data).map_err(io::Error::other)?;
-        file.as_file().sync_all()?;
-        file.persist(&self.path)?;
-        Ok(())
+        crate::storage::write_json(&self.path, &self.data)
     }
 }
 

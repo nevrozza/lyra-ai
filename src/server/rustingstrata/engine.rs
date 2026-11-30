@@ -55,12 +55,7 @@ impl Settings {
                 "Укажи абсолютный путь к существующей папке моделей.".into(),
             ));
         }
-        fs::create_dir_all(data).map_err(storage_error)?;
-        let file = tempfile::NamedTempFile::new_in(data).map_err(storage_error)?;
-        serde_json::to_writer(file.as_file(), self).map_err(storage_error)?;
-        file.persist(data.join("rustingstrata.json"))
-            .map_err(storage_error)?;
-        Ok(())
+        crate::storage::write_json(&data.join("rustingstrata.json"), self).map_err(storage_error)
     }
 
     pub(super) fn executable_path(&self) -> Option<PathBuf> {

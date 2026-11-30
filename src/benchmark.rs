@@ -905,10 +905,7 @@ impl Store {
         let records = match other { Some(other) => self.combined_records(other)?, None => self.read()? };
         if revision!=Self::benchmark_revision(&records)?{return Ok(false);}
         let target=self.path.with_extension(extension);
-        let mut file = tempfile::NamedTempFile::new_in(target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| std::path::Path::new(".")))?;
-        serde_json::to_writer_pretty(file.as_file_mut(),&json!({"markdown":markdown,"revision":revision})).map_err(io::Error::other)?;
-        file.as_file().sync_all()?;
-        file.persist(target).map_err(io::Error::other)?;
+        crate::storage::write_json_pretty(&target, &json!({"markdown":markdown,"revision":revision}))?;
         Ok(true)
     }
 

@@ -213,12 +213,7 @@ impl ProjectModelStore {
 
 async fn persist(path: PathBuf, profiles: Profiles) -> Result<Profiles, (StatusCode, String)> {
     tokio::task::spawn_blocking(move || {
-        let directory = path.parent().expect("model roles parent");
-        fs::create_dir_all(directory).map_err(storage_error)?;
-        let file = tempfile::NamedTempFile::new_in(directory).map_err(storage_error)?;
-        serde_json::to_writer(file.as_file(), &profiles).map_err(storage_error)?;
-        file.as_file().sync_all().map_err(storage_error)?;
-        file.persist(path).map_err(storage_error)?;
+        crate::storage::write_json(&path, &profiles).map_err(storage_error)?;
         Ok(profiles)
     }).await.map_err(storage_error)?
 }

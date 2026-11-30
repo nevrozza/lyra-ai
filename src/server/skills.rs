@@ -328,11 +328,7 @@ impl Store {
     }
 
     fn save_state(&self, state: &SkillState) -> io::Result<()> {
-        let mut file = tempfile::NamedTempFile::new_in(&self.directory)?;
-        serde_json::to_writer(&mut file, state).map_err(io::Error::other)?;
-        file.as_file().sync_all()?;
-        file.persist(self.directory.join(".skill-state.json"))?;
-        Ok(())
+        crate::storage::write_json(&self.directory.join(".skill-state.json"), state)
     }
 
     fn installed_skill(&self, name: &str) -> Result<(PathBuf, Skill), HttpError> {
