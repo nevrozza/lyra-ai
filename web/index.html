@@ -257,7 +257,7 @@
           <p id="no-gpu" class="secondary gpu-empty">Ожидаем данные GPU…</p>
           <p id="ollama-memory-warning" class="memory-warning system-memory-warning" role="status" hidden></p>
           <details id="resource-settings" class="model-roles system-resources">
-              <summary>Управление ресурсами</summary>
+              <summary class="compact-settings-summary"><span>Управление ресурсами</span><span id="resource-settings-summary" class="compact-settings-value">—</span></summary>
               <form id="resource-settings-form" class="resource-settings-form">
                 <label for="resource-vram" title="Процент от полной физической ёмкости VRAM. Память других процессов учитывается; лимит общий для движков и применяется при выборе Auto, а не аппаратно.">Лимит VRAM <output id="resource-vram-value">90%</output></label>
                 <input id="resource-vram" name="vram_percent" type="range" min="10" max="100" step="1" value="90" disabled>
@@ -270,7 +270,7 @@
                 <div class="resource-toggle-row"><label for="resource-apply">Учитывать статистику в Auto</label><span class="resource-help" tabindex="0" aria-label="Использует достоверные наблюдения для консервативного уточнения потребности в памяти и временного исключения конфигураций с ошибками OOM при похожем бюджете. Не меняет галочку скорости. Работает и с ранее накопленными данными при выключенном сборе." data-tooltip="Использует достоверные наблюдения для консервативного уточнения потребности в памяти и временного исключения конфигураций с ошибками OOM при похожем бюджете. Не меняет галочку скорости. Работает и с ранее накопленными данными при выключенном сборе.">ⓘ</span><label class="pin-switch resource-switch" title="Использует достоверные наблюдения для консервативного уточнения потребности в памяти и временного исключения конфигураций с ошибками OOM при похожем бюджете. Не меняет галочку скорости. Работает и с ранее накопленными данными при выключенном сборе."><input id="resource-apply" class="visually-hidden" type="checkbox" role="switch" aria-label="Учитывать статистику в Auto" checked disabled><span class="settings-switch" aria-hidden="true"></span></label></div>
                 <p class="secondary">Общий бюджет обоих движков, от полной физической ёмкости. Учитывается память других процессов и резерв ОС. Это политика выбора Auto, не аппаратный ограничитель стороннего раннера.</p>
                 <div class="model-actions"><button id="resource-save" class="unload" type="submit" disabled>Применить</button><button id="resource-reload" class="unload" type="button">Обновить</button></div>
-                <div class="model-actions"><button id="resource-export" class="unload" type="button" disabled>Экспорт статистики</button><button id="resource-reset" class="unload" type="button" disabled>Очистить всю статистику</button></div>
+                <details class="settings-secondary-actions"><summary>Статистика всех моделей</summary><div class="model-actions"><button id="resource-export" class="unload" type="button" disabled>Экспорт статистики</button><button id="resource-reset" class="unload" type="button" disabled>Очистить всю статистику</button></div></details>
                 <p id="resource-feedback" class="secondary" role="status"></p>
               </form>
             </details>
@@ -355,7 +355,7 @@
               <p id="context-memory-warning" class="memory-warning" role="status" hidden></p>
               <div class="model-code-mode-setting">
               <label class="pin pin-switch"><input id="model-code-mode" class="visually-hidden" type="checkbox" role="switch" aria-describedby="code-mode-note code-mode-feedback" disabled><span class="settings-switch" aria-hidden="true"></span>Code Mode</label>
-              <p id="code-mode-note" class="secondary">Дополнительный инструмент для группировки и фильтрации вызовов в локальном Work. Обычные инструменты остаются доступны. Со следующего запуска.</p>
+              <details class="model-setting-help"><summary>Как работает Code Mode</summary><p id="code-mode-note" class="secondary">Дополнительный инструмент для группировки и фильтрации вызовов в локальном Work. Обычные инструменты остаются доступны. Со следующего запуска.</p></details>
               <p id="code-mode-feedback" class="secondary" role="status"></p>
               </div>
               <div class="model-actions">
@@ -412,8 +412,8 @@
               </section>
               </div>
             </details>
-            <details id="model-roles" class="model-roles" open>
-              <summary>Уровни интеллекта моделей</summary>
+            <details id="model-roles" class="model-roles">
+              <summary class="compact-settings-summary"><span>Уровни интеллекта моделей</span><span id="model-roles-summary" class="compact-settings-value">—</span></summary>
               <form id="model-roles-form">
                 <div class="model-role-row">
                   <label for="role-low"><strong>Low</strong><small id="role-low-hint">Простые правки</small></label>
@@ -471,7 +471,7 @@
               <ol id="benchmark-batch-entries"></ol>
             </section>
             <p id="benchmark-block-reason" class="secondary benchmark-block-reason" role="status" hidden></p>
-            <p id="benchmark-summary" class="secondary" role="status">Нет сохранённых замеров. Запусти Ollama и выбери модель.</p>
+            <p id="benchmark-summary" class="secondary" role="status">Нет сохранённых замеров. Выбери модель для бенчмарка.</p>
             <section class="benchmark-summary-section">
               <div class="benchmark-section-heading"><h3>Быстрый бенчмарк</h3><span id="benchmark-quick-state" class="secondary"></span></div>
               <p id="benchmark-quick-date" class="secondary benchmark-summary-date"></p>
@@ -609,24 +609,24 @@
       <p class="secondary">Только реальные задачи, без дополнительного запуска моделей. Пики всей системы — диагностика, а не память конкретной модели. Эффективная скорость включает работу агента, инструменты и ожидание.</p>
       <div id="runtime-summary" class="benchmark-overview-grid"></div>
       <p id="runtime-status" class="secondary" role="status"></p>
-      <div class="benchmark-table-scroll" role="region" aria-label="Статистика по конфигурациям" tabindex="0">
+      <details class="runtime-disclosure"><summary>Статистика по конфигурациям</summary><div class="benchmark-table-scroll" role="region" aria-label="Статистика по конфигурациям" tabindex="0">
         <table class="runtime-table"><thead><tr><th>Конфигурация</th><th>Запуски / успех</th><th>OOM</th><th>Пик раннера VRAM / RAM</th><th>Пик системы VRAM / RAM</th><th>Эфф. ток/с</th></tr></thead><tbody id="runtime-results"></tbody></table>
-      </div>
+      </div></details>
       <section id="delegation-quality-panel" class="delegation-quality-panel">
         <h3>Качество делегирования</h3>
         <p class="secondary">Оценки существующих ревью, оркестратора и пользователя раздельны. Завершение процесса не равно принятому результату. Сбор включается настройкой пассивного профилирования.</p>
         <p id="quality-status" class="secondary" role="status"></p>
         <div id="quality-summary" class="benchmark-overview-grid"></div>
-        <div class="benchmark-table-scroll" role="region" aria-label="Качество по категориям задач" tabindex="0">
+        <details class="runtime-disclosure"><summary>Качество по категориям задач</summary><div class="benchmark-table-scroll" role="region" aria-label="Качество по категориям задач" tabindex="0">
           <table class="runtime-table"><thead><tr><th>Тип / сложность</th><th>Задач</th><th>Принято на первом ревью</th><th>После правок</th><th>Остались замечания</th><th>Нет оценки ревью</th></tr></thead><tbody id="quality-categories"></tbody></table>
-        </div>
+        </div></details>
         <details><summary>Последние задачи и оценки</summary><div id="quality-recent" class="runtime-observations"></div></details>
       </section>
-      <h3>Прогноз Auto по контекстам</h3>
+      <details class="runtime-disclosure"><summary>Прогноз Auto по контекстам</summary>
       <p class="secondary">Оценки на момент открытия, а не новые прогоны модели. Галочка скорости не означает наличие ресурсов для запуска.</p>
       <div class="benchmark-table-scroll" role="region" aria-label="Прогноз Auto" tabindex="0">
         <table class="runtime-table"><thead><tr><th>Контекст</th><th>Прогноз VRAM / RAM</th><th>Решение</th></tr></thead><tbody id="runtime-forecast"></tbody></table>
-      </div>
+      </div></details>
       <details><summary>Последние наблюдения</summary><div id="runtime-observations" class="runtime-observations"></div></details>
       <div class="model-actions"><button id="runtime-refresh" class="unload" type="button">Обновить</button><button id="runtime-export" class="unload" type="button">Экспорт модели</button><button id="runtime-reset" class="unload" type="button">Очистить статистику модели</button></div>
     </div>
