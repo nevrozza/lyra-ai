@@ -280,8 +280,8 @@ export function createModels(session, { refreshControls, requestMetrics }) {
     unloadModel.disabled = Boolean(blocked || !installed || engineBlocked || !loaded || (strata() && !resident?.supports_unload));
     unloadModel.title = strata() ? 'Перезапустит весь движок RustingStrata и выгрузит все его модели из памяти.' : '';
     const benchmarkBlocked = blocked || !installed || engineBlocked;
-    scenarioRun.disabled=strata()||benchmarkBlocked||benchmarkRecord?.code_mode_benchmark?.scenario!=='agent_suite_v4';
-    scenarioRun.title = strata() ? 'Повтор отдельного сценария пока недоступен для RustingStrata.' : '';
+    scenarioRun.disabled=benchmarkBlocked||benchmarkRecord?.code_mode_benchmark?.scenario!=='agent_suite_v4';
+    scenarioRun.title = 'Повтор выбранного сценария при совместимой конфигурации модели';
     const analysis = analysisState();
     analysisSave.disabled=session.closed||!session.online||analysis.loading||!analysis.dirty||!analysis.record||analysis.revision!==analysis.record.current_revision;
     analysisOpen.disabled=session.closed||!session.online;
@@ -294,11 +294,11 @@ export function createModels(session, { refreshControls, requestMetrics }) {
     const batch = session.run?.benchmark_batch;
     const selected = batchPicker.render(blocked);
     const unavailable = selected.some(name => !engineLive(engineFor(name))?.includes(name));
-    const unsafeOllama = session.metrics?.models == null || session.metrics.models.some(entry =>
+    const unsafeOllama = session.metrics?.models == null ? !session.metrics?.ollama_confirmed_stopped : session.metrics.models.some(entry =>
       (!entry.context_profile && !selected.some(name => !isStrataModel(name) && sameModelName(entry.name, name))) ||
       Date.parse(entry.expires_at) - Date.now() > farFuture);
-    const unsafeStrata = Boolean(resident?.pinned || resident?.loading || resident?.busy ||
-      (resident?.model && !selected.includes(resident.model)));
+    const unsafeStrata = !resident ? !session.metrics?.rustingstrata_confirmed_stopped : Boolean(resident.pinned || resident.loading || resident.busy ||
+      (resident.model && !selected.includes(resident.model)));
     const benchmarkReason = !session.online ? 'Нет связи с Lyra' : blocked ? 'Дождись завершения текущей операции' :
       !selected.length ? 'Выбери хотя бы одну модель' : unavailable ? 'Одна из выбранных моделей недоступна' :
       unsafeOllama || unsafeStrata ? 'Проверь оба движка: выгрузи закреплённые и посторонние модели' : '';
