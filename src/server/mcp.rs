@@ -1588,7 +1588,7 @@ async fn inspect(app: Arc<App>, request: Inspect) -> Result<String, String> {
         } else {
             None
         };
-        let cost=ollama_routing_cost(&record,metrics,&model,requested_tokens.or(record.context_tokens.map(u64::from)).or(solo.tokens.map(u64::from)),workload);
+        let cost=ollama_routing_cost(&record,&metrics,&model,requested_tokens.or(record.context_tokens.map(u64::from)).or(solo.tokens.map(u64::from)),workload);
         write!(
             output,
             "\n{}",
@@ -1778,7 +1778,8 @@ fn rs_resident_windows(model:&str,residency:Option<&Value>)->Option<Vec<u64>> {
     if r["loading"].as_bool()? || r["busy"].as_u64()?!=0 {return None;}
     if r["model"].as_str()==Some(model) {
         Some(vec![r["context_tokens"].as_u64()?])
-    } else {Some(Vec::new())}
+    } else if r.get("model").is_some_and(|v|v.is_null()||v.is_string()) {Some(Vec::new())}
+    else {None}
 }
 
 fn fixed_rs_identity(report:&Value,current:Option<&str>)->Option<bool>{
@@ -1792,10 +1793,20 @@ pub(super) fn ollama_routing_cost(record:&benchmark::Record,metrics:&telemetry::
         Some(recorded["catalog_identity"][1].as_str()?==metrics.model_digests.as_ref()?.get(model)?.as_str()
             && recorded["version"].as_str()?==metrics.ollama_version.as_deref()?)
     });
-    let residents=metrics.models.as_ref().map(|models|models.iter()
+    let residents=metrics.models.as_ref().and_then(|models|models.iter()
         .filter(|entry|entry.context_profile&&ollama::same_model(&entry.name,model))
-        .filter_map(|entry|entry.context_length).collect());
+        .map(|entry|entry.context_length).collect::<Option<Vec<_>>>());
+
     routing_cost(record,identity,residents,context,workload)
+}
+
+pub(super) fn rs_routing_cost(app:&App,record:&benchmark::Record,metrics:&telemetry::Metrics,model:&str,context:Option<u64>)->Value{
+    let provider=Provider::RustingStrata.pi(Some(app)).ok();
+    let residency=provider.as_ref().and_then(|p|app.strata_models.residency(p).ok()).and_then(|v|serde_json::to_value(v).ok());
+    let current=record.fixed_comparison.as_ref().and_then(|_|provider.as_ref())
+        .and_then(|p|app.strata_models.profile_identity(p,model,&metrics.gpus).ok()).map(|(id,_)|id);
+    let identity=record.fixed_comparison.as_ref().and_then(|r|fixed_rs_identity(r,current.as_deref()));
+    routing_cost(record,identity,rs_resident_windows(model,residency.as_ref()),context,None)
 }
 
 // A 4K native rate is not a prediction for a 128K Pi task. Only compute
@@ -1813,7 +1824,7 @@ fn routing_cost(record:&benchmark::Record,identity:Option<bool>,residents:Option
     let decode=metric("warm_observed_decode_tokens_per_second").filter(|v|*v>0.0);
     let reuse=context.zip(residents.as_ref()).map(|(ctx,windows)|windows.contains(&ctx));
     let estimate=(||{
-        if identity!=Some(true)||context!=Some(4096){return None;}
+        if identity!=Some(true)||context!=Some(4096)||fixed.and_then(|r|r["context_tokens"].as_u64())!=Some(4096){return None;}
         let (input,output)=workload?;
         if u64::from(input)+u64::from(output)>4096{return None;}
         let prefill_ms=f64::from(input)*1000.0/prefill?;
@@ -2191,6 +2202,26 @@ fn room(memory: &telemetry::Memory, releasable: Option<u64>) -> u64 {
 #[cfg(test)]
 mod saved_chat_policy_tests {
     use super::*;
+
+    #[test]
+    fn routing_reference_requires_verified_fixed_context_and_known_usage() {
+        let record:benchmark::Record=serde_json::from_value(json!({"fixed_comparison":{
+            "protocol":"benchmark_v5_fixed_4k","status":"complete","context_tokens":4096,
+            "summary":{"load_ready_ms":{"median":1000,"samples":3},
+            "warm_native_prefill_tokens_per_second":{"median":100,"samples":3},
+            "warm_observed_decode_tokens_per_second":{"median":50,"samples":3}}
+        }})).unwrap();
+        let warm=routing_cost(&record,Some(true),Some(vec![4096]),Some(4096),Some((100,50)));
+        assert_eq!(warm["reference_estimate"]["selected_reference_ms"],2000.0);
+        let cold=routing_cost(&record,Some(true),Some(vec![8192]),Some(4096),Some((100,50)));
+        assert_eq!(cold["reference_estimate"]["selected_reference_ms"],3000.0);
+        let unknown=routing_cost(&record,Some(true),None,Some(4096),Some((100,50)));
+        assert!(unknown["reference_estimate"]["selected_reference_ms"].is_null());
+        for (identity,context,workload) in [(None,4096,Some((100,50))),(Some(false),4096,Some((100,50))),
+            (Some(true),8192,Some((100,50))),(Some(true),4096,None),(Some(true),4096,Some((4096,1)))] {
+            assert!(routing_cost(&record,identity,Some(vec![4096]),Some(context),workload)["reference_estimate"].is_null());
+        }
+    }
 
     #[test]
     fn direct_inference_requires_both_saved_ids() {

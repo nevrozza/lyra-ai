@@ -348,7 +348,10 @@ impl CodeModeBenchmark {
         let complete = self.expected_pairs > 0 && self.trials.len() == self.expected_pairs &&
             self.stopped_reason.is_none() && self.trials.iter().all(|t| t.off.is_some() && t.on.is_some());
         json!({"suite": self.scenario, "context": self.context_tokens, "context_source": self.context_source, "measured_at_unix": self.measured_at_unix,
-            "identity_matches": identity_matches, "capabilities":self.capabilities(), "environment":self.environment,"review":self.review_samples.iter().map(|s|json!({"passed":s.passed,"checks_passed":s.checks_passed,"checks_total":s.checks_total,"ms":s.elapsed_ms,"failure_kind":s.failure_kind,"usage":s.usage})).collect::<Vec<_>>(), "expected_per_mode": self.expected_pairs, "complete": complete,
+            "identity_matches": identity_matches, "capabilities":self.capabilities(),
+            "prompt_revision_matches":self.environment.as_ref().and_then(|env|env["prompt_revision"].as_str()).map(|revision|
+                tasks::environment(None)["prompt_revision"].as_str()==Some(revision)),
+            "environment":self.environment,"review":self.review_samples.iter().map(|s|json!({"passed":s.passed,"checks_passed":s.checks_passed,"checks_total":s.checks_total,"ms":s.elapsed_ms,"failure_kind":s.failure_kind,"usage":s.usage})).collect::<Vec<_>>(), "expected_per_mode": self.expected_pairs, "complete": complete,
             "off": stats(false, self.off.as_ref()), "on": stats(true, self.on.as_ref()),
             "passed_by_scenario_off_on": by_scenario,
             "scenario_recommendations": if identity_matches == Some(true) && self.scenario == tasks::SUITE { Some(&self.scenario_recommendations) } else { None },
@@ -1629,6 +1632,26 @@ mod profile_tests {
         assert!(!partial.passed);assert_eq!(partial.checks_passed,8);assert!(partial.usage.is_none());
         let full=aggregate_samples([&one,&one].into_iter(),2).unwrap();
         assert!(full.passed);assert_eq!(full.usage.unwrap().total(),Some(10));
+    }
+
+    #[test]
+    fn capabilities_distinguish_successful_fixture_from_verified_mode() {
+        let sample=|passed,mode,context|json!({"passed":passed,"elapsed_ms":100,"observed_context_tokens":context,
+            "usage":{"code_mode_calls":mode,"nested_calls":mode},"error":null});
+        let report:CodeModeBenchmark=serde_json::from_value(json!({
+            "scenario":"agent_suite_v4","measured_at_unix":1,"context_tokens":4096,
+            "off":null,"on":null,"stopped_reason":"partial","recommendation":null,
+            "trials":[{"scenario":"implement","repeat":1,"seed":1,"off":sample(true,0,4096),"on":sample(true,0,4096)},
+                {"scenario":"implement","repeat":2,"seed":2,"off":sample(false,0,4096),"on":sample(true,1,8192)}]
+        })).unwrap();
+        let capabilities=report.capabilities();
+        let row=&capabilities["scenarios"]["implement"];
+        assert_eq!(row["off"]["attempted"],2);
+        assert_eq!(row["off"]["verified_passed"],1);
+        assert_eq!(row["on"]["passed"],2);
+        assert_eq!(row["on"]["verified_passed"],0);
+        assert!(row["on"]["verified_success_median_ms"].is_null());
+        assert_eq!(capabilities["scenarios"]["bug_fix"]["off"]["attempted"],0);
     }
 
     #[test]

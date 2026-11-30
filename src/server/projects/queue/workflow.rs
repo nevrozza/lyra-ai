@@ -137,10 +137,11 @@ pub(super) fn candidates(
             if record.tools_unsupported() || record.pi_check == Some(false) || (record.pi_check.is_none() && model != reviewer) {
                 continue;
             }
+            let routing_cost=mcp::rs_routing_cost(app,&record,metrics,&model,context.map(u64::from));
             candidates.push(Candidate {
                 model,
                 pi_checked: record.pi_check == Some(true),
-                routing_cost:serde_json::Value::Null,
+                routing_cost,
                 memory: serde_json::json!({ "context_tokens": context, "estimated_required_bytes": null }),
             });
         }
