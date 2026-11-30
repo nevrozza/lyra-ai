@@ -9,7 +9,7 @@ const aiActionLabels = {
   description: 'ИИ изменил описание модели',
 };
 
-export function createModelList({ selectModel, statusFor, labelFor = name => name }) {
+export function createModelList({ selectModel, statusFor, labelFor = name => name, rolesFor = () => [] }) {
   const modelList = get('model-list');
   let modelRows = new Map();
 
@@ -39,16 +39,22 @@ export function createModelList({ selectModel, statusFor, labelFor = name => nam
         button.type = 'button';
         statusLine.append(dot, status, pin);
         badge.append(statusLine, detail);
-        identity.append(modelName, robot);
+        const roles = element('span', '');
+        roles.className = 'list-model-roles';
+        identity.append(modelName, robot, roles);
         button.append(identity, badge);
         button.addEventListener('click', () => selectModel(name));
         row.append(button);
-        return [name, { row, button, modelName, dot, status, pin, detail, robot, robotTitle }];
+        return [name, { row, button, modelName, dot, status, pin, detail, robot, robotTitle, roles }];
       }));
       modelList.replaceChildren(...Array.from(modelRows.values(), ({ row }) => row));
     }
-    for (const [name, { button, modelName, dot, status, pin, detail, robot, robotTitle }] of modelRows) {
+    for (const [name, { button, modelName, dot, status, pin, detail, robot, robotTitle, roles }] of modelRows) {
       modelName.textContent = labelFor(name);
+      const roleLabel = rolesFor(name).join(' · ');
+      if (roles.textContent !== roleLabel) roles.textContent = roleLabel;
+      roles.hidden = !roleLabel;
+      button.title = [labelFor(name), roleLabel, statusFor(name, loaded).detail].filter(Boolean).join(' · ');
       const selected = name === selectedModel;
       const view = statusFor(name, loaded);
       button.setAttribute('aria-pressed', String(selected));

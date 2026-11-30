@@ -1,3 +1,4 @@
+import { copyButton } from './ui.js';
 import { element, get, createChatScroll, importedModelLabel } from './ui.js';
 import { createThinkingControl } from './chat-thinking.js';
 import { renderMarkdown } from './markdown.js';
@@ -305,13 +306,15 @@ export function createProjects({ onSelection = () => {} } = {}) {
     }
     get('project-progress').hidden = !active;
     const activeTools = delegation?.[1].live_tools ?? [];
+    const currentTool = activeTools.find(tool => tool.phase === 'executing') ?? activeTools.at(-1);
     const toolStatus = activeTools.some(tool => tool.phase === 'generating') ? 'Модель готовит вызов…'
       : activeTools.some(tool => tool.phase === 'executing') ? 'Выполняем инструменты…'
       : activeTools.length ? 'Ожидаем выполнение…' : 'Модель отвечает…';
     const progressText = stopping ? 'Останавливаем…' : contextNotice === 'compacting'
       ? 'Сжимаем историю…' : delegation ? toolStatus : contextPaused ? 'Задача ждёт восстановления контекста…' : outputPaused ? 'Задача ждёт продолжения после лимита генерации…' : interrupted ? 'Задача прервана. Проверь файлы и опиши оставшуюся работу.' : queued ? (owner.job.external ? 'Ждём результат от оркестратора…' : 'Задача в очереди…') : 'Отправляем…';
     const progress = get('project-progress-text');
-    if (progress.textContent !== progressText) progress.textContent = progressText;
+    const progressLabel = currentTool && !stopping ? progressText + ' · ' + currentTool.name : progressText;
+    if (progress.textContent !== progressLabel) progress.textContent = progressLabel;
     get('project-empty').hidden = Boolean(active || history.length || sending.has(chatId));
     const agentStatus = running.length > 2
       ? `Активные агенты · ${running.length} · ${running.map(agent => agent.model).join(', ')}`
@@ -320,7 +323,7 @@ export function createProjects({ onSelection = () => {} } = {}) {
     activeAgents.hidden = !agentStatus;
     if (activeAgents.textContent !== agentStatus) activeAgents.textContent = agentStatus;
     get('new-project').disabled = !ready;
-    for (const button of tree.querySelectorAll('.project-entry-more')) button.disabled = !ready;
+    for (const button of tree.querySelectorAll('.project-entry-more, .project-entry-add')) button.disabled = !ready;
     updateContextControls();
     for (const button of tree.querySelectorAll('.group-context-entry')) button.disabled = !ready;
     get('cancel-project-group').disabled = saving;
@@ -577,7 +580,19 @@ export function createProjects({ onSelection = () => {} } = {}) {
       openEntryMenu(more, project, chat, group);
     };
     const icon = primary.querySelector('.project-tree-status');
-    row.append(primary, more);
+    row.append(primary);
+    if (!chat && !archiveView && !project.archived) {
+      const add = element('button', '+');
+      add.type = 'button';
+      add.className = 'project-entry-add';
+      add.dataset.projectEntry = primary.dataset.projectEntry + '/add';
+      add.title = 'Новый чат';
+      add.setAttribute('aria-label', 'Новый чат: ' + (group?.name ?? project.name));
+      add.disabled = !available();
+      add.onclick = () => { if (available()) openChatForm(undefined, project, group); };
+      row.append(add);
+    }
+    row.append(more);
     if (icon) row.append(icon);
     return row;
   }
@@ -907,8 +922,8 @@ export function createProjects({ onSelection = () => {} } = {}) {
     summary.append(name);
     const pending = tools.filter(entry => entry.tool.status === 'pending').length;
     const errors = tools.filter(entry => entry.tool.status === 'error').length;
-    if (pending || errors) {
-      const status = element('span', [pending && `В работе: ${pending}`, errors && `Ошибки: ${errors}`].filter(Boolean).join(' · '));
+    if (pending || errors || tools.length) {
+      const status = element('span', [pending && `В работе: ${pending}`, errors && `Ошибки: ${errors}`, !pending && !errors && `${tools.length} инструментов`].filter(Boolean).join(' · '));
       status.className = 'project-activity-status';
       if (errors) status.dataset.error = 'true';
       summary.append(status);
@@ -993,8 +1008,11 @@ export function createProjects({ onSelection = () => {} } = {}) {
       if (message.thinking) {
         item.append(thinkingDetail(message, `message:${message.timestamp ?? 'unknown'}:${index}`));
       }
-      if (message.text) item.append(message.role === 'assistant' || message.role === 'user'
-        ? renderMarkdown(message.text) : element('p', message.text));
+      if (message.text) {
+        item.append(message.role === 'assistant' || message.role === 'user'
+          ? renderMarkdown(message.text) : element('p', message.text));
+        if (message.role === 'assistant' || message.role === 'user') item.append(copyButton(() => message.text));
+      }
       return item;
     });
     const enteringChat = animateNextHistory && nextItems.length > 0;

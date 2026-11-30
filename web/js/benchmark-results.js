@@ -20,6 +20,7 @@ export const benchmarkStages = {
 };
 
 export function renderBenchmark(record, message, provider = 'Ollama') {
+  renderBenchmarkOverview(record);
   const strata = provider === 'RustingStrata';
   if (strata) return renderProviderBenchmark(record, message, provider);
   get('benchmark-launch-label').textContent = 'Среднее время запуска';
@@ -167,6 +168,9 @@ export function renderCodeMode(report, provider = 'Ollama') {
   get('benchmark-code-mode-empty').hidden = Boolean(report);
   data.hidden = !report;
   body.replaceChildren();
+  get('benchmark-agent-trials').hidden = !report;
+  get('benchmark-long-context').hidden = !report;
+  get('benchmark-scenarios-empty').hidden = Boolean(report);
   if (!report) return;
   const measured = report.measured_at_unix ? new Date(report.measured_at_unix * 1000).toLocaleString('ru-RU', {
     dateStyle: 'short', timeStyle: 'short'
@@ -184,6 +188,7 @@ export function renderCodeMode(report, provider = 'Ollama') {
   const comparable = comparableCodeMode(report);
   renderTrials(report);
   renderLongContext(report, provider);
+  get('benchmark-scenarios-empty').hidden = !get('benchmark-agent-trials').hidden || !get('benchmark-long-context').hidden;
   get('benchmark-code-mode-highlights').hidden = !comparable;
   for (const [id, off, on] of [
     ['token-delta', totalTokens(report.off), totalTokens(report.on)],
@@ -336,4 +341,40 @@ function renderTrials(report){
     row.append(title,cell(trial.off),cell(trial.on));
     return row;
   }));
+}
+
+
+function renderBenchmarkOverview(record) {
+  const points = record?.memory_profile?.points ?? record?.provider_profile?.points?.map(point => ({
+    context_tokens: point.sample.context_tokens,
+    profile_gpu_bytes: point.verified_gpu_bytes,
+    generated_tokens_per_second: point.sample.generation_tokens_per_second,
+  })) ?? [];
+  const valid = points.filter(point => point.profile_gpu_bytes != null && point.generation_slowdown_percent == null);
+  const sample = record?.provider_performance;
+  const speed = Math.max(0, ...points.map(point => point.generated_tokens_per_second ?? 0), sample?.generation_tokens_per_second ?? 0);
+  const maxContext = Math.max(0, ...valid.map(point => point.context_tokens ?? 0));
+  const report = record?.code_mode_benchmark;
+  const overview = get('benchmark-overview');
+  overview.replaceChildren(...[
+    ['Проверенных окон', valid.length],
+    ['Макс. подтверждённое окно', maxContext ? whole.format(maxContext) : '—'],
+    ['Пиковая генерация, ток/с', speed ? rate(speed) : '—'],
+    ['Code Mode', report ? (comparableCodeMode(report) ? 'Сопоставим' : 'Не подтверждён') : 'Нет замера'],
+  ].map(([title, value]) => {
+    const card = element('div', ''); card.className = 'benchmark-overview-card';
+    card.append(element('span', title), element('strong', value)); return card;
+  }));
+  const chart = get('benchmark-context-chart');
+  chart.replaceChildren(...points.map(point => {
+    const row = element('div', ''); row.className = 'benchmark-chart-row';
+    const label = element('span', point.context_tokens == null ? 'Авто' : whole.format(point.context_tokens));
+    const bar = element('meter', ''); bar.max = Math.max(1, speed);
+    bar.value = Math.max(0, point.generated_tokens_per_second ?? 0);
+    bar.setAttribute('aria-label', label.textContent + ' · генерация, ток/с');
+    row.append(label, bar, element('span', rate(point.generated_tokens_per_second)));
+    return row;
+  }));
+  chart.hidden = !points.length;
+  get('benchmark-context-empty').hidden = Boolean(points.length || sample);
 }

@@ -16,6 +16,7 @@
     <header class="topbar">
       <h1 class="identity">Lyra<svg class="identity-star" viewBox="32 11 23 23" aria-hidden="true"><path d="M43.5 11C44.8 18.9 47 21.2 54.4 22.5C47 23.8 44.8 26.1 43.5 34C42.2 26.1 40 23.8 32.6 22.5C40 21.2 42.2 18.9 43.5 11Z" fill="currentColor"/></svg></h1>
       <div class="topbar-status">
+        <button id="layout-reset" class="terminal-mode layout-reset" type="button" title="Сбросить ширину и состояние панелей">Сбросить раскладку</button>
         <div id="connection" class="connection" data-state="waiting"><span></span>Подключение</div>
         <a class="startup-link" href="/startup-log">Журнал запуска</a>
       </div>
@@ -24,12 +25,13 @@
     <section class="panel project-workspace" aria-labelledby="projects-title">
       <header class="panel-header project-workspace-header">
         <h2 id="projects-title">Проекты</h2>
+        <button id="project-sidebar-toggle" class="unload mobile-project-toggle" type="button" aria-controls="project-sidebar" aria-expanded="true">Чаты и проекты</button>
         <p id="project-active-agents" class="secondary" role="status" hidden></p>
         <button id="command-pending-link" class="unload command-pending-link" type="button" hidden>Запрос команды</button>
       </header>
       <div id="command-external-host" class="command-external-host" hidden></div>
       <div class="project-split">
-        <aside class="project-sidebar" aria-label="Проекты и чаты">
+        <aside id="project-sidebar" class="project-sidebar" aria-label="Проекты и чаты">
           <button id="new-project" class="unload project-new" type="button" disabled>＋ Новый проект</button>
           <div class="project-filters" aria-label="Список проектов">
             <button id="show-active-projects" type="button" aria-pressed="true">Рабочие</button>
@@ -239,7 +241,7 @@
     </section>
 
     <div id="dashboard-layout" class="layout">
-      <section class="panel system-panel" aria-labelledby="system-title">
+      <section class="panel system-panel collapsible-panel" data-collapse="system" aria-labelledby="system-title">
         <header class="panel-header"><h2 id="system-title">Система</h2><span id="sampled" class="metrics-freshness" data-state="waiting" role="status" tabindex="0">Ожидаем данные</span></header>
         <div class="panel-body system">
           <div class="system-host">
@@ -250,6 +252,7 @@
             </button>
           </div>
           <div id="gpus" class="gpus"></div>
+          <div class="metric-history-panel" aria-label="История нагрузки за последние замеры"><span class="secondary">История RAM</span><div id="ram-history" class="metric-history" aria-hidden="true"></div><span class="secondary">История GPU</span><div id="gpu-history" class="metric-history" aria-hidden="true"></div></div>
           <p id="no-gpu" class="secondary gpu-empty">Ожидаем данные GPU…</p>
           <p id="ollama-memory-warning" class="memory-warning system-memory-warning" role="status" hidden></p>
         </div>
@@ -438,81 +441,15 @@
               <output id="benchmark-launch-time">—</output>
               <p id="benchmark-count"></p>
             </div>
-            <section id="benchmark-profile" aria-labelledby="benchmark-profile-title" hidden>
-              <h3 id="benchmark-profile-title" class="visually-hidden">Результаты бенчмарка</h3>
-              <div class="benchmark-table-scroll" role="region" aria-label="Результаты замеров" tabindex="0">
-                <table aria-labelledby="benchmark-profile-title" aria-describedby="benchmark-profile-note">
-                  <thead><tr>
-                    <th scope="col">Контекст</th>
-                    <th id="benchmark-vram-heading" scope="col" title="Подтверждённая VRAM для Auto">VRAM</th>
-                    <th scope="col" title="Обработка входных токенов / генерация выходных токенов">ток/с</th>
-                    <th id="benchmark-launch-heading" scope="col" title="Время холодной загрузки модели">Запуск</th>
-                    <th scope="col"><span class="visually-hidden">Результат</span></th>
-                  </tr></thead>
-                  <tbody id="benchmark-profile-results"></tbody>
-                </table>
-              </div>
-              <p id="benchmark-profile-note" class="secondary"></p>
-              <p id="benchmark-profile-auto" class="secondary" hidden></p>
-              <details id="benchmark-profile-diagnostics" hidden>
-                <summary>Диагностика прогона</summary>
-                <p id="benchmark-profile-reason" class="secondary"></p>
-              </details>
-            </section>
             <p id="pi-check-status" class="benchmark-pi-status secondary" role="status"></p>
-            <details id="benchmark-code-mode" class="code-mode-comparison">
-              <summary>
-                <span id="benchmark-code-mode-title">Code Mode · сравнение</span>
-                <span class="code-mode-label">OFF / ON</span>
-              </summary>
-              <div class="code-mode-comparison-body">
-                <p class="secondary code-mode-help">Сравнение входит в полный бенчмарк. Раскрытие и сворачивание влияют только на отображение результатов.</p>
-                <p id="benchmark-code-mode-empty" class="secondary code-mode-empty">Сравнение ещё не проводилось.</p>
-                <div id="benchmark-code-mode-data" hidden>
-                  <p id="benchmark-code-mode-note" class="secondary"></p>
-                   <div class="model-actions">
-                     <select id="benchmark-scenario" aria-label="Сценарий для повторного замера">
-                       <option value="file_filter">Файлы</option><option value="implement">Реализация</option><option value="bug_fix">Исправление бага</option><option value="refactor">Рефакторинг</option><option value="mcp_filter">MCP</option><option value="review">Ревью</option><option value="long_context">Длинный контекст</option>
-                     </select>
-                     <button id="benchmark-scenario-run" class="unload" type="button" disabled>Повторить сценарий</button>
-                   </div>
-                   <p id="benchmark-review" class="secondary" hidden></p>
-                  <div id="benchmark-code-mode-highlights" class="code-mode-highlights" hidden>
-                    <div class="code-mode-highlight"><span>Токены · ON к OFF</span><strong id="benchmark-code-mode-token-delta">—</strong></div>
-                    <div class="code-mode-highlight"><span>Время · ON к OFF</span><strong id="benchmark-code-mode-time-delta">—</strong></div>
-                  </div>
-                  <div class="benchmark-table-scroll" role="region" aria-label="Сравнение Code Mode" tabindex="0">
-                    <table aria-labelledby="benchmark-code-mode-title">
-                      <thead><tr><th scope="col">Метрика</th><th scope="col">OFF</th><th scope="col">ON</th></tr></thead>
-                      <tbody id="benchmark-code-mode-results"></tbody>
-                    </table>
-                  </div>
-                  <details id="benchmark-agent-trials" class="agent-trials" hidden>
-                    <summary>Результаты по задачам</summary>
-                    <div class="benchmark-table-scroll" role="region" aria-label="Результаты отдельных задач" tabindex="0">
-                      <table><thead><tr><th scope="col">Задача</th><th scope="col">OFF</th><th scope="col">ON</th></tr></thead>
-                        <tbody id="benchmark-agent-trial-results"></tbody></table>
-                    </div>
-                  </details>
-                  <details id="benchmark-long-context" class="agent-trials" hidden>
-                    <summary>Длинный контекст · профиль</summary>
-                    <p id="benchmark-long-context-note" class="secondary"></p>
-                    <div id="benchmark-long-context-table" class="benchmark-table-scroll" role="region" aria-label="Заполнение контекста" tabindex="0" hidden>
-                      <table><thead><tr><th>Цель</th><th>Факт</th><th>Проверки</th><th>Вход / выход, т/с</th><th>VRAM / RAM</th><th>Время</th></tr></thead>
-                      <tbody id="benchmark-long-context-results"></tbody></table>
-                    </div>
-                    <pre id="benchmark-long-context-answer" class="secondary" style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:150px;overflow:auto" hidden></pre>
-                  </details>
-                  <p id="benchmark-code-mode-recommendation" class="secondary code-mode-recommendation" role="status"></p>
-                </div>
-              </div>
-            </details>
+            <button id="benchmark-details-open" class="unload benchmark-details-open" type="button" aria-haspopup="dialog">Подробные результаты</button>
+
           </div>
         </section>
       </div>
 
       <div class="activity">
-        <section class="panel" aria-labelledby="sessions-title">
+        <section class="panel collapsible-panel" data-collapse="sessions-title" aria-labelledby="sessions-title">
           <header class="panel-header"><h2 id="sessions-title">MCP-вызовы оркестратора</h2></header>
           <div class="panel-body sessions-body">
             <details id="session-recent" class="session-recent">
@@ -532,7 +469,7 @@
             </div>
           </div>
         </section>
-        <section class="panel" aria-labelledby="mcp-servers-title">
+        <section class="panel collapsible-panel" data-collapse="mcp-servers-title" aria-labelledby="mcp-servers-title">
           <header class="panel-header mcp-servers-header">
             <h2 id="mcp-servers-title">Серверы MCP</h2>
             <button id="mcp-servers-add" class="unload settings-add" type="button" disabled><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg> Добавить</button>
@@ -541,6 +478,8 @@
             <div id="mcp-servers-count" class="settings-summary" hidden>
               <span id="mcp-servers-count-text"></span><span id="mcp-servers-enabled-dot" class="settings-summary-dot" aria-hidden="true"></span>
             </div>
+            <div id="mcp-filter" class="project-filters mcp-filter" role="group" aria-label="Фильтр MCP-серверов" hidden><button type="button" data-filter="all" aria-pressed="true">Все</button><button type="button" data-filter="enabled" aria-pressed="false">Включены</button><button type="button" data-filter="disabled" aria-pressed="false">Выключены</button></div>
+            <p id="mcp-filter-empty" class="secondary" hidden>Нет серверов с таким статусом.</p>
             <ul id="mcp-servers-list" aria-label="Настроенные MCP-серверы"></ul>
             <div id="mcp-servers-empty" class="empty-state mcp-empty" hidden>
               <span class="empty-state-icon"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 3v5m6-5v5M7 8h10v3a5 5 0 0 1-10 0zM12 16v5"/></svg></span>
@@ -556,7 +495,7 @@
           </div>
         </section>
 
-        <section class="panel" aria-labelledby="skills-title">
+        <section class="panel collapsible-panel" data-collapse="skills-title" aria-labelledby="skills-title">
           <header class="panel-header mcp-servers-header">
             <h2 id="skills-title">Скиллы</h2>
             <button id="add-skill" class="unload settings-add" type="button" disabled><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg> Добавить</button>
@@ -615,6 +554,88 @@
         <button id="install-skill" type="submit" disabled>Добавить</button>
       </div>
     </form>
+  </dialog>
+
+  <dialog id="benchmark-details-dialog" class="project-dialog benchmark-details-dialog" closedby="any" aria-labelledby="benchmark-details-title">
+    <div class="project-dialog-heading"><h3 id="benchmark-details-title">Результаты бенчмарка</h3><button id="benchmark-details-close" class="unload" type="button" aria-label="Закрыть результаты">Закрыть</button></div>
+    <p id="benchmark-details-model" class="secondary"></p>
+    <div id="benchmark-details-tabs" class="project-filters benchmark-detail-tabs" role="group" aria-label="Раздел результатов">
+      <button type="button" data-benchmark-tab="overview" aria-pressed="true">Обзор</button>
+      <button type="button" data-benchmark-tab="context" aria-pressed="false">Контекст</button>
+      <button type="button" data-benchmark-tab="code" aria-pressed="false">Code Mode</button>
+      <button type="button" data-benchmark-tab="scenarios" aria-pressed="false">Сценарии</button>
+    </div>
+    <div data-benchmark-pane="overview"><div id="benchmark-overview" class="benchmark-overview-grid"></div><p class="secondary">Подробные измерения и диагностика — на соседних вкладках.</p></div>
+    <div data-benchmark-pane="context" hidden><p id="benchmark-context-empty" class="secondary">Нет замеров контекста.</p><div id="benchmark-context-chart" class="benchmark-context-chart"></div>            <section id="benchmark-profile" aria-labelledby="benchmark-profile-title" hidden>
+              <h3 id="benchmark-profile-title" class="visually-hidden">Результаты бенчмарка</h3>
+              <div class="benchmark-table-scroll" role="region" aria-label="Результаты замеров" tabindex="0">
+                <table aria-labelledby="benchmark-profile-title" aria-describedby="benchmark-profile-note">
+                  <thead><tr>
+                    <th scope="col">Контекст</th>
+                    <th id="benchmark-vram-heading" scope="col" title="Подтверждённая VRAM для Auto">VRAM</th>
+                    <th scope="col" title="Обработка входных токенов / генерация выходных токенов">ток/с</th>
+                    <th id="benchmark-launch-heading" scope="col" title="Время холодной загрузки модели">Запуск</th>
+                    <th scope="col"><span class="visually-hidden">Результат</span></th>
+                  </tr></thead>
+                  <tbody id="benchmark-profile-results"></tbody>
+                </table>
+              </div>
+              <p id="benchmark-profile-note" class="secondary"></p>
+              <p id="benchmark-profile-auto" class="secondary" hidden></p>
+              <details id="benchmark-profile-diagnostics" hidden>
+                <summary>Диагностика прогона</summary>
+                <p id="benchmark-profile-reason" class="secondary"></p>
+              </details>
+            </section>
+</div>
+    <div data-benchmark-pane="code" hidden>            <details id="benchmark-code-mode" class="code-mode-comparison">
+              <summary>
+                <span id="benchmark-code-mode-title">Code Mode · сравнение</span>
+                <span class="code-mode-label">OFF / ON</span>
+              </summary>
+              <div class="code-mode-comparison-body">
+                <p class="secondary code-mode-help">Сравнение входит в полный бенчмарк. Раскрытие и сворачивание влияют только на отображение результатов.</p>
+                <p id="benchmark-code-mode-empty" class="secondary code-mode-empty">Сравнение ещё не проводилось.</p>
+                <div id="benchmark-code-mode-data" hidden>
+                  <p id="benchmark-code-mode-note" class="secondary"></p>
+                   <div class="model-actions">
+                     <select id="benchmark-scenario" aria-label="Сценарий для повторного замера">
+                       <option value="file_filter">Файлы</option><option value="implement">Реализация</option><option value="bug_fix">Исправление бага</option><option value="refactor">Рефакторинг</option><option value="mcp_filter">MCP</option><option value="review">Ревью</option><option value="long_context">Длинный контекст</option>
+                     </select>
+                     <button id="benchmark-scenario-run" class="unload" type="button" disabled>Повторить сценарий</button>
+                   </div>
+                   <p id="benchmark-review" class="secondary" hidden></p>
+                  <div id="benchmark-code-mode-highlights" class="code-mode-highlights" hidden>
+                    <div class="code-mode-highlight"><span>Токены · ON к OFF</span><strong id="benchmark-code-mode-token-delta">—</strong></div>
+                    <div class="code-mode-highlight"><span>Время · ON к OFF</span><strong id="benchmark-code-mode-time-delta">—</strong></div>
+                  </div>
+                  <div class="benchmark-table-scroll" role="region" aria-label="Сравнение Code Mode" tabindex="0">
+                    <table aria-labelledby="benchmark-code-mode-title">
+                      <thead><tr><th scope="col">Метрика</th><th scope="col">OFF</th><th scope="col">ON</th></tr></thead>
+                      <tbody id="benchmark-code-mode-results"></tbody>
+                    </table>
+                  </div>
+
+
+                  <p id="benchmark-code-mode-recommendation" class="secondary code-mode-recommendation" role="status"></p>
+                </div>
+              </div>
+            </details></div>
+    <div data-benchmark-pane="scenarios" hidden><p id="benchmark-scenarios-empty" class="secondary">Нет результатов сценариев.</p>                  <details id="benchmark-agent-trials" class="agent-trials" hidden>
+                    <summary>Результаты по задачам</summary>
+                    <div class="benchmark-table-scroll" role="region" aria-label="Результаты отдельных задач" tabindex="0">
+                      <table><thead><tr><th scope="col">Задача</th><th scope="col">OFF</th><th scope="col">ON</th></tr></thead>
+                        <tbody id="benchmark-agent-trial-results"></tbody></table>
+                    </div>
+                  </details>                  <details id="benchmark-long-context" class="agent-trials" hidden>
+                    <summary>Длинный контекст · профиль</summary>
+                    <p id="benchmark-long-context-note" class="secondary"></p>
+                    <div id="benchmark-long-context-table" class="benchmark-table-scroll" role="region" aria-label="Заполнение контекста" tabindex="0" hidden>
+                      <table><thead><tr><th>Цель</th><th>Факт</th><th>Проверки</th><th>Вход / выход, т/с</th><th>VRAM / RAM</th><th>Время</th></tr></thead>
+                      <tbody id="benchmark-long-context-results"></tbody></table>
+                    </div>
+                    <pre id="benchmark-long-context-answer" class="secondary" style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:150px;overflow:auto" hidden></pre>
+                  </details></div>
   </dialog>
   <dialog id="benchmark-analysis-dialog" class="project-dialog agents-dialog" aria-labelledby="benchmark-analysis-title">
     <div class="project-form">

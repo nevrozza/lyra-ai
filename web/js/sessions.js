@@ -1,4 +1,4 @@
-import { duration, element, get } from './ui.js';
+import { copyButton, duration, element, get } from './ui.js';
 
 const clock = new Intl.DateTimeFormat('ru-RU', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
 const fullClock = new Intl.DateTimeFormat('ru-RU', { dateStyle: 'medium', timeStyle: 'medium' });
@@ -112,7 +112,7 @@ export function createSessions() {
           node.dataset.event = event.id;
           node.dataset.status = event.status ?? '';
           node.open = open.has(String(event.id));
-          node.append(element('summary', label), element('pre', event.text));
+          node.append(element('summary', label), copyButton(() => event.text), element('pre', event.text));
           body.append(node);
         } else body.append(element('p', label));
       }
