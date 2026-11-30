@@ -15,6 +15,10 @@ export function createStrataBenchmarks(session) {
   const description = get('strata-model-description');
   const codeMode = get('strata-model-code-mode');
   const savePreferences = get('strata-preferences-save');
+  const context = get('strata-model-context');
+  const saveContext = get('strata-model-context-save');
+  let contextRecord;
+  let contextSaving = false;
   let preferences;
   let savingPreferences = false;
   const dirty = () => preferences && (description.value !== preferences.description || codeMode.checked !== preferences.code_mode);
@@ -76,6 +80,8 @@ export function createStrataBenchmarks(session) {
     const id = ++readId;
     if (preferences?.model !== model) {
       preferences = undefined;
+      contextRecord = undefined;
+      context.value = '';
       description.value = '';
       codeMode.checked = false;
       description.disabled = codeMode.disabled = savePreferences.disabled = true;
@@ -93,6 +99,10 @@ export function createStrataBenchmarks(session) {
           description.value = preferences.description;
           codeMode.checked = preferences.code_mode;
         }
+        if (contextRecord?.model !== model || context.value === String(contextRecord.tokens ?? '')) {
+          context.value = String(record.context_tokens ?? '');
+        }
+        contextRecord = { model, tokens: record.context_tokens ?? null };
         renderResults(record);
         renderPreferences();
       }
@@ -107,6 +117,9 @@ export function createStrataBenchmarks(session) {
     description.disabled = codeMode.disabled = savingPreferences || !available || !session.online ||
       session.closed || preferences?.model !== model;
     savePreferences.disabled = description.disabled || !dirty();
+    context.disabled = contextSaving || !session.online || session.closed || contextRecord?.model !== model ||
+      !model || Boolean(session.run?.benchmark_running || session.run?.delegated_model || session.run?.model_action);
+    saveContext.disabled = context.disabled || context.value === String(contextRecord?.tokens ?? '');
   }
 
   function update() {
@@ -122,7 +135,7 @@ export function createStrataBenchmarks(session) {
     const unavailable = !available.includes(model);
     onSelection(models, model);
     renderPreferences();
-    quick.disabled = full.disabled = pending || savingPreferences || unavailable || !session.online || session.closed ||
+    quick.disabled = full.disabled = pending || savingPreferences || contextSaving || unavailable || !session.online || session.closed ||
       Boolean(run?.benchmark_running || run?.delegated_model || run?.model_action);
     stop.hidden = !active;
     stop.disabled = pending || !active || !session.online || session.closed ||
@@ -164,6 +177,26 @@ export function createStrataBenchmarks(session) {
     }
   }
 
+  context.addEventListener('change', renderPreferences);
+  get('strata-model-context-form').addEventListener('submit', async event => {
+    event.preventDefault();
+    if (saveContext.disabled) return;
+    const model = inspectedModel;
+    const tokens = context.value ? Number(context.value) : null;
+    contextSaving = true;
+    showError();
+    update();
+    try {
+      await request('/model/rustingstrata/context', { model, context_tokens: tokens });
+      if (inspectedModel === model) contextRecord = { model, tokens };
+      resultKey = undefined;
+    } catch (failure) {
+      showError(failure.message);
+    } finally {
+      contextSaving = false;
+      update();
+    }
+  });
   description.addEventListener('input', renderPreferences);
   codeMode.addEventListener('change', renderPreferences);
   get('strata-preferences').addEventListener('submit', async event => {

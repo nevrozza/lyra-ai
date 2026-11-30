@@ -46,6 +46,7 @@ pub(super) fn routes() -> Router<Arc<App>> {
         )
         .route("/model/rustingstrata/benchmark/stop", post(stop))
         .route("/model/rustingstrata/preferences", post(save_preferences))
+        .route("/model/rustingstrata/context", post(save_context))
 }
 
 fn model_id(model: &str) -> Result<&str, HttpError> {
@@ -102,6 +103,43 @@ async fn save_preferences(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContextSetting {
+    model: String,
+    context_tokens: Option<u32>,
+}
+
+async fn save_context(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(request): Json<ContextSetting>,
+) -> Result<StatusCode, HttpError> {
+    local_dashboard(&app, &headers)?;
+    model_id(&request.model)?;
+    if request.context_tokens.is_some_and(|tokens| !crate::context::PRESETS.contains(&tokens)) {
+        return Err((StatusCode::BAD_REQUEST, "Выбери поддерживаемый размер контекста.".into()));
+    }
+    let _admission = app.context_admission.lock().await;
+    if app.task.borrow().busy() {
+        return Err((StatusCode::CONFLICT, "Lyra занята.".into()));
+    }
+    let store = app.clone();
+    tokio::task::spawn_blocking(move || {
+        let known = match Provider::RustingStrata.catalog(&store) {
+            Ok(names) => names,
+            Err(error) => store.catalog_cache.blocking_lock().names(Provider::RustingStrata)
+                .map(|names| names.to_vec()).ok_or((StatusCode::SERVICE_UNAVAILABLE, error))?,
+        };
+        if !known.contains(&request.model) {
+            return Err((StatusCode::NOT_FOUND, "Модель отсутствует в каталоге RustingStrata.".into()));
+        }
+        store.strata_benchmarks.set_context(request.model, request.context_tokens).map_err(storage_error)
+    }).await.map_err(storage_error)??;
+    app.task.send_modify(Snapshot::model_record_changed);
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn measured_models(State(app): State<Arc<App>>) -> Result<Json<Vec<String>>, HttpError> {
     tokio::task::spawn_blocking(move || app.strata_benchmarks.model_names())
         .await
@@ -135,7 +173,7 @@ async fn start(
             ));
         }
         let provider = engine.pi(Some(&store)).map_err(|error| (StatusCode::SERVICE_UNAVAILABLE, error))?;
-        let context_tokens = store.strata_models.context_tokens().map_err(|error| (StatusCode::BAD_REQUEST, error))?;
+        let context_tokens = engine.managed_context(&store, &model, None).map_err(|error| (StatusCode::BAD_REQUEST, error))?.expect("RustingStrata context");
         Ok::<_, HttpError>((provider, context_tokens))
     })
     .await
@@ -186,6 +224,11 @@ async fn run(
     }
     app.task
         .send_modify(|state| state.set_benchmark_stage(Stage::LoadingAndPrefill));
+    let worker = provider.clone();
+    let target = model.to_owned();
+    tokio::task::spawn_blocking(move || worker.prepare_model(&target, context_tokens))
+        .await.map_err(|error| error.to_string())??;
+    if app.task.borrow().benchmark_stop_requested() { return Ok(()); }
     let id = model_id(model).map_err(|(_, error)| error)?.to_owned();
     let worker = provider.clone();
     let store = app.clone();

@@ -981,7 +981,7 @@ async fn run_pi(
         return Err("role requires Work mode".into());
     }
     let requested_context = request.context_tokens.map(NonZeroU32::get);
-    let managed_context = engine.managed_context(&app, requested_context)?;
+    let managed_context = engine.managed_context(&app, &model, requested_context)?;
     let (mut tokens, think, code_mode) = if managed_context.is_some() {
         let record = model_settings(&app, &model)?;
         if !text_only && record.pi_check == Some(false) {
@@ -1025,7 +1025,9 @@ async fn run_pi(
         work: !text_only,
     };
     let mut selection = request.context_selection.unwrap_or_else(|| {
-        managed_context.map_or_else(|| AutoChoice::manual(tokens), AutoChoice::provider)
+        if managed_context.is_some() && requested_context.is_none() && model_settings(&app, &model).ok().and_then(|record| record.context_tokens).is_none() {
+            AutoChoice::provider(tokens.expect("provider default"))
+        } else { AutoChoice::manual(tokens) }
     });
     let delegation = match reserved {
         Some(id) => {
@@ -1082,6 +1084,18 @@ async fn run_pi(
             });
         }
     };
+    if engine == Provider::RustingStrata {
+        let worker = provider.clone();
+        let target = model.clone();
+        let prepared = tokio::task::spawn_blocking(move || worker.prepare_model(&target, context_window))
+            .await.map_err(|error| error.to_string()).and_then(|result| result);
+        if let Err(error) = prepared {
+            if reserved.is_none() && finish_delegation(&app, delegation, false, false).await {
+                return Ok(user_cancelled_output(trace, context_window));
+            }
+            return Err(error);
+        }
+    }
     let config = app
         .pi_agent_dir
         .clone()
@@ -1414,7 +1428,7 @@ async fn inspect(app: Arc<App>, request: Inspect) -> Result<String, String> {
             let benchmark = store.strata_benchmarks.get(&model).map_err(|error| error.to_string())?;
             Ok::<_, String>((model, benchmark))
         }).await.map_err(|error| error.to_string())??;
-        let context_window = engine.managed_context(&app, request.context_tokens.map(NonZeroU32::get))?;
+        let context_window = engine.managed_context(&app, &model, request.context_tokens.map(NonZeroU32::get))?;
         return Ok(json!({ "model": model, "context_tokens": context_window, "context_source": "provider",
             "benchmark_and_settings": benchmark, "busy": app.task.borrow().busy() }).to_string());
     }
@@ -1871,8 +1885,9 @@ pub(super) async fn plan_auto_context(
 pub(super) async fn plan_queued_context(
     app: &App, model: &str, requested: Option<u32>, slots: usize, models: usize,
 ) -> Result<Option<AutoChoice>, String> {
-    if let Some(tokens) = ModelRef::parse(model)?.provider.managed_context(app, requested)? {
-        return Ok(Some(AutoChoice::provider(tokens)));
+    if let Some(tokens) = ModelRef::parse(model)?.provider.managed_context(app, model, requested)? {
+        let manual = requested.is_some() || model_settings(app, model)?.context_tokens.is_some();
+        return Ok(Some(if manual { AutoChoice::manual(Some(tokens)) } else { AutoChoice::provider(tokens) }));
     }
     let manual = match requested {
         Some(_) => requested,

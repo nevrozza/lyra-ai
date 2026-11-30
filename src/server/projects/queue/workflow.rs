@@ -125,10 +125,9 @@ pub(super) fn candidates(
         })
         .collect();
     use crate::server::providers::Provider;
-    if let Ok(context) = Provider::RustingStrata.managed_context(app, None)
-        && let Ok(models) = Provider::RustingStrata.catalog(app)
-    {
+    if let Ok(models) = Provider::RustingStrata.catalog(app) {
         for model in models {
+            let Ok(context) = Provider::RustingStrata.managed_context(app, &model, None) else { continue; };
             let Ok(record) = app.strata_benchmarks.get(&model) else { continue; };
             if record.pi_check == Some(false) || (record.pi_check.is_none() && model != reviewer) {
                 continue;
