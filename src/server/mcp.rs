@@ -24,7 +24,7 @@ use super::{
     models::{execute_model_action, model_settings, save_description},
     pi,
     projects::{self, ChatMode},
-    providers::{self, ModelRef, Provider},
+    providers::{self, ModelRef, Provider, resolve_model},
     sessions::{Call, Kind},
 };
 
@@ -872,8 +872,6 @@ fn project_result(value: Result<impl Serialize, (StatusCode, String)>) -> Result
 fn arguments<T: serde::de::DeserializeOwned>(args: Value) -> Result<T, String> {
     serde_json::from_value(args).map_err(|error| format!("Invalid arguments: {error}"))
 }
-
-pub(super) use super::providers::resolve_model;
 
 async fn installed_inference_model(app: &Arc<App>, requested: &str) -> Result<String, String> {
     let store = app.clone();
