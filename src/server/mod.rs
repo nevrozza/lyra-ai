@@ -9,6 +9,7 @@ mod model_inspection;
 mod mcp_servers;
 mod models;
 mod node;
+mod sandbox;
 mod ollama_service;
 mod pi;
 mod projects;
@@ -66,8 +67,9 @@ struct App {
     ollama_service: ollama_service::Service,
 }
 
-pub(super) fn serve_node(root: &std::path::Path) -> std::io::Result<()> {
-    node::serve(root)
+pub(super) fn serve_node(root: &std::path::Path, sandbox: Option<(PathBuf, String, String)>) -> std::io::Result<()> {
+    let sandbox = sandbox.map(|(docker, endpoint, image)| sandbox::Sandbox::new(docker, endpoint, image)).transpose()?;
+    node::serve(root, sandbox)
 }
 
 pub(super) async fn probe_node(alias: &str) -> std::io::Result<()> {
