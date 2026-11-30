@@ -165,13 +165,12 @@ impl ProviderProfile {
     }
     pub(crate) fn fit_resources(&self, gpu: u64, ram: u64, hybrid: bool,
         adjust: impl Fn(u32, u64, u64) -> (u64, u64)) -> Option<u32> {
-        self.points.iter().filter_map(|p| {
+        fit_measured_windows(self.points.iter().filter_map(|p| {
             let (v, r) = p.resource_bytes(hybrid)?;
             p.comparable_generation_rate()?;
             if self.slowdown(p).is_some() { return None; }
-            let (v, r) = adjust(p.sample.context_tokens, v, r);
-            (v <= gpu && r <= ram).then_some(p.sample.context_tokens)
-        }).max()
+            Some((p.sample.context_tokens, v, r))
+        }), gpu, ram, adjust)
     }
 
 }
@@ -626,14 +625,13 @@ impl MemoryProfile {
     // Select only measured, speed-approved windows with verified RAM and VRAM demand.
     pub(crate) fn fit_resources(&self, gpu:u64, ram:u64, weights:u64, maximum:u64, hybrid:bool,
         adjust:impl Fn(u32,u64,u64)->(u64,u64)) -> Option<u32> {
-        self.points.iter().filter_map(|p| {
-            let tokens=p.context_tokens?;
-            if u64::from(tokens)>maximum || self.generation_slowdown(p).is_some() {return None;}
+        fit_measured_windows(self.points.iter().filter_map(|p| {
+            let tokens = p.context_tokens?;
+            if u64::from(tokens) > maximum || self.generation_slowdown(p).is_some() { return None; }
             p.comparable_generation_rate()?;
-            let (v,r)=p.resource_bytes(weights,hybrid)?;
-            let (v,r)=adjust(tokens,v,r);
-            (v<=gpu && r<=ram).then_some(tokens)
-        }).max()
+            let (v, r) = p.resource_bytes(weights, hybrid)?;
+            Some((tokens, v, r))
+        }), gpu, ram, adjust)
     }
 
     fn generation_slowdown(&self, point: &Measurement) -> Option<u8> {
@@ -1210,6 +1208,55 @@ pub(crate) fn profile_windows(maximum: u64) -> Vec<u32> {
     windows
 }
 
+// Only provider-verified, speed-approved samples reach this policy. Never
+// extrapolate a window or allow a runtime-rejected demand to become eligible.
+fn fit_measured_windows(
+    points: impl Iterator<Item = (u32, u64, u64)>,
+    gpu: u64, ram: u64,
+    adjust: impl Fn(u32, u64, u64) -> (u64, u64),
+) -> Option<u32> {
+    points.filter_map(|(tokens, v, r)| {
+        let (v, r) = adjust(tokens, v, r);
+        (v != u64::MAX && r != u64::MAX && v <= gpu && r <= ram).then_some(tokens)
+    }).max()
+}
+
+// Shared ascending search with refinement after the first failed window.
+// Providers remain responsible for confirming the ceiling, memory and speed.
+pub(crate) struct ProfileSearch {
+    windows: std::vec::IntoIter<u32>,
+    lower: Option<u32>,
+    upper: Option<u32>,
+}
+
+impl ProfileSearch {
+    pub(crate) fn new(maximum: u64) -> Self {
+        Self { windows: profile_windows(maximum).into_iter(), lower: None, upper: None }
+    }
+
+    pub(crate) fn set_remaining_ceiling(&mut self, maximum: u64, attempted: u32) {
+        self.windows = profile_windows(maximum).into_iter();
+        while self.windows.as_slice().first().is_some_and(|&tokens| tokens <= attempted) {
+            self.windows.next();
+        }
+    }
+
+    pub(crate) fn next(&mut self) -> Option<u32> {
+        match (self.lower, self.upper) {
+            (Some(low), Some(high)) if high.saturating_sub(low) > 2048 => {
+                let mid = (low + (high - low) / 2) / 1024 * 1024;
+                (mid > low && mid < high).then_some(mid)
+            }
+            (_, Some(_)) => None,
+            (_, None) => self.windows.next(),
+        }
+    }
+
+    pub(crate) fn record(&mut self, tokens: u32, valid: bool) {
+        if valid { self.lower = Some(tokens); } else { self.upper = Some(tokens); }
+    }
+}
+
 const USER_STOPPED: &str = "Прогон остановлен пользователем.";
 
 pub(crate) fn profile_resource_budget(limits:context::ResourceLimits)->Option<(u64,u64)> {
@@ -1249,24 +1296,14 @@ pub fn measure_profile(
         ollama::change_model(model, ollama::ModelAction::Unload, None)?;
     }
     let mut profile = MemoryProfile { identity, points: Vec::new(), stopped_reason: None };
-    let mut lower = None::<u32>;
-    let mut upper = None::<u32>;
-    let mut windows = profile_windows(maximum).into_iter();
+    let mut search = ProfileSearch::new(maximum);
     // Refine the first window that exceeds the Auto budget or slows down sharply.
     loop {
         if should_stop() {
             profile.stopped_reason = Some(USER_STOPPED.into());
             break;
         }
-        let tokens = match (lower, upper) {
-            (Some(low), Some(high)) if high.saturating_sub(low) > 2048 => {
-                let mid = (low + (high - low) / 2) / 1024 * 1024;
-                if mid <= low || mid >= high { break; }
-                mid
-            }
-            (_, Some(_)) => break,
-            (_, None) => match windows.next() { Some(tokens) => tokens, None => break },
-        };
+        let Some(tokens) = search.next() else { break; };
         if let Err(error) = check_other_engine() {
             profile.stopped_reason = Some(error);
             break;
@@ -1303,10 +1340,9 @@ pub fn measure_profile(
                 let slowdown = profile.generation_slowdown(&point);
                 profile.points.push(point);
                 let speed_valid=profile.points.last().is_some_and(|p|p.comparable_generation_rate().is_some());
-                if fits && speed_valid && slowdown.is_none() {
-                    lower = Some(tokens);
-                } else {
-                    upper = Some(tokens);
+                let valid = fits && speed_valid && slowdown.is_none();
+                search.record(tokens, valid);
+                if !valid {
                     profile.stopped_reason = Some(if let Some(percent) = slowdown {
                         format!("At {tokens} tokens generation slowed by {percent}% compared with a smaller verified window")
                     } else if verified {
@@ -1317,7 +1353,7 @@ pub fn measure_profile(
                 }
             }
             Err(error) => {
-                upper = Some(tokens);
+                search.record(tokens, false);
                 profile.stopped_reason = Some(format!("{tokens} tokens: {error}"));
             }
         }
@@ -1899,11 +1935,46 @@ mod provider_profile_tests {
         assert_eq!(profile.fit_resources(500,300,true,|_,v,r|(v+1,r)),None);
     }
     #[test]
+    fn shared_profile_search_refines_without_retesting_or_extrapolating() {
+        let mut search = ProfileSearch::new(32768);
+        assert_eq!(search.next(), Some(4096));
+        search.record(4096, true);
+        assert_eq!(search.next(), Some(8192));
+        search.record(8192, false);
+        assert_eq!(search.next(), Some(6144));
+        search.record(6144, true);
+        assert_eq!(search.next(), None);
+
+        let mut search = ProfileSearch::new(4096);
+        assert_eq!(search.next(), Some(4096));
+        search.set_remaining_ceiling(10000, 4096);
+        search.record(4096, true);
+        assert_eq!(search.next(), Some(8192));
+        search.record(8192, true);
+        assert_eq!(search.next(), Some(10000));
+        search.record(10000, true);
+        assert_eq!(search.next(), None);
+
+        let mut search = ProfileSearch::new(65536);
+        assert_eq!(search.next(), Some(4096));
+        search.record(4096, false);
+        assert_eq!(search.next(), None);
+    }
+
+    #[test]
+    fn shared_fit_respects_both_budgets_and_runtime_rejection() {
+        let points = [(4096, 10, 5), (8192, 20, 6), (16384, 15, 11)];
+        assert_eq!(fit_measured_windows(points.into_iter(), 20, 10, |_,v,r|(v,r)), Some(8192));
+        assert_eq!(fit_measured_windows(points.into_iter(), 20, 10, |t,v,r| if t == 8192 {(u64::MAX,r)} else {(v,r)}), Some(4096));
+        assert_eq!(fit_measured_windows(points.into_iter(), u64::MAX, u64::MAX, |_,_,_| (u64::MAX, 0)), None);
+    }
+
+    #[test]
     fn loaded_window_speed_is_not_used_as_short_probe() {
         let mut measured = point(8192, Some(200), 5.0);
         measured.speed_probe.as_mut().unwrap().generation_tokens_per_second = Some(49.0);
         let profile = ProviderProfile { identity: "test".into(), protocol: None, stopped_reason: None,
-            points: vec![point(4096, Some(100), 50.0), measured] };
+            points: vec![point(4096, Some(100), 50.0), measured], stopped_reason: None };
         assert_eq!(profile.fit_resources(1000,100,true,|_,v,r|(v,r)),Some(8192));
         let mut legacy = point(16384, Some(300), 50.0);
         legacy.speed_probe = None;

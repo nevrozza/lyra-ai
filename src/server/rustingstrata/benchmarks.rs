@@ -268,22 +268,13 @@ pub(super) async fn run(
         let identity = store.strata_models.profile_identity(&worker, &key, &gpus);
         if let Ok((identity, weights)) = identity {
             let mut profile = ProviderProfile { identity, protocol: Some("hybrid_v1".into()), points: Vec::new(), stopped_reason: None };
-            let mut windows = vec![4096u32].into_iter();
-            let mut lower = None::<u32>;
-            let mut upper = None::<u32>;
+            let mut search = benchmark::ProfileSearch::new(4096);
             let mut initialized = false;
             loop {
                 if store.task.borrow().benchmark_stop_requested() {
                     profile.stopped_reason = Some("Прогон остановлен пользователем.".into()); break;
                 }
-                let tokens = match (lower, upper) {
-                    (Some(low), Some(high)) if high.saturating_sub(low) > 2048 => {
-                        let mid = (low + (high-low)/2) / 1024 * 1024;
-                        if mid <= low || mid >= high { break; } mid
-                    }
-                    (_, Some(_)) => break,
-                    (_, None) => match windows.next() { Some(tokens) => tokens, None => break },
-                };
+                let Some(tokens) = search.next() else { break; };
                 if let Err(error) = store.ollama_service.require_benchmark_empty() {
                     profile.stopped_reason = Some(error); break;
                 }
@@ -308,8 +299,7 @@ pub(super) async fn run(
                         if !initialized {
                             initialized = true;
                             let maximum = props["n_ctx_train"].as_u64().filter(|value| *value >= 4096).unwrap_or(4096).min(1 << 20);
-                            windows = benchmark::profile_windows(maximum).into_iter();
-                            let _ = windows.next();
+                            search.set_remaining_ceiling(maximum, tokens);
                         }
                         let mut point = point;
                         let same_identity = store.strata_models.profile_identity(&worker, &key, &benchmark::gpu_snapshot())
@@ -335,11 +325,10 @@ pub(super) async fn run(
                         if !same_identity {
                             profile.stopped_reason = Some("Profile identity changed during benchmark".into()); break;
                         }
-                        if valid { lower = Some(tokens); } else {
-                            upper = Some(tokens); profile.stopped_reason = Some(reason);
-                        }
+                        search.record(tokens, valid);
+                        if !valid { profile.stopped_reason = Some(reason); }
                     }
-                    Err(error) => { upper = Some(tokens); profile.stopped_reason = Some(format!("{tokens} tokens: {error}")); }
+                    Err(error) => { search.record(tokens, false); profile.stopped_reason = Some(format!("{tokens} tokens: {error}")); }
                 }
             }
             profile.points.sort_by_key(|point| point.sample.context_tokens);
