@@ -28,6 +28,16 @@ impl AutoChoice {
     }
 }
 
+// Keep runtime corrections identical in admission and dashboard forecasts.
+pub(super) fn adjust_measured(
+    app: &App, model: &str, identity: &str, record: &benchmark::Record,
+    limits: context::ResourceLimits, tokens: u32, budget: (u64, u64), demand: (u64, u64),
+) -> (u64, u64) {
+    if !limits.apply_runtime { return demand; }
+    app.runtime_profiles.adjust(model, identity, tokens, record.think.as_ref(),
+        record.code_mode, budget.0, budget.1, demand.0, demand.1)
+}
+
 fn profiled_resident_bytes(
     metrics: &telemetry::Metrics, entry: &ollama::Model, record: &benchmark::Record,
 ) -> Option<u64> {
@@ -106,9 +116,7 @@ pub(super) fn auto_context_estimate(
         let gpu=context::gpu_budget(available,model_slots);
         let identity=profile.runtime_identity();
         if let Some(tokens) = profile.fit_resources(gpu,ram,weights,maximum,limits.hybrid,|tokens,v,r|{
-            if limits.apply_runtime {
-                app.runtime_profiles.adjust(model,&identity,tokens,record.think.as_ref(),record.code_mode,gpu,ram,v,r)
-            }else{(v,r)}
+            adjust_measured(app, model, &identity, record, limits, tokens, (gpu, ram), (v, r))
         }) {
             return AutoChoice::chosen(tokens, "measured", "largest speed-approved measured context fitting both RAM and VRAM budgets");
         }
@@ -304,11 +312,9 @@ pub(super) fn memory_estimate(
     let ram_reserve = context::RAM_HEADROOM_BYTES;
     let ram_budget=metrics.ram.as_ref().map(|ram|limits.ram_budget(ram.total,ram.used));
     let adjusted=measured_pair.map(|(v,r)|{
-        if limits.apply_runtime {
-            if let Some((profile,tokens))=measured_profile(metrics,model,record).zip(tokens.and_then(|t|u32::try_from(t).ok())){
-                return app.runtime_profiles.adjust(model,&profile.runtime_identity(),tokens,record.think.as_ref(),record.code_mode,
-                    vram.unwrap_or(0),ram_budget.unwrap_or(0),v,r);
-            }
+        if let Some((profile, tokens)) = measured_profile(metrics, model, record).zip(tokens.and_then(|t| u32::try_from(t).ok())) {
+            return adjust_measured(app, model, &profile.runtime_identity(), record, limits, tokens,
+                (vram.unwrap_or(0), ram_budget.unwrap_or(0)), (v, r));
         }
         (v,r)
     });
