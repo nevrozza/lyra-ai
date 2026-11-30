@@ -91,7 +91,7 @@ struct Workspace<'a> {
 impl Workspace<'_> {
     fn execute(&mut self, request: &Value) -> io::Result<Value> {
         // A replaced or redirected root is not the originally authorized directory.
-        if self.root.canonicalize()? != self.root {
+        if self.root.canonicalize()?.as_path() != self.root {
             return Err(invalid("Node workspace root changed"));
         }
         match request["tool"].as_str() {
