@@ -25,6 +25,13 @@ test('identical model names keep their provider identities in the intelligence s
   }), 'qwen:9b (RustingStrata)');
 });
 
+test('display aliases apply to both providers without changing model ids', () => {
+  const aliases = { 'qwen:9b': 'Qwen fast', 'rustingstrata::qwen-9b': 'Qwen RS' };
+  assert.equal(providerModelLabel('qwen:9b', aliases), 'Qwen fast (Ollama)');
+  assert.equal(providerModelLabel('rustingstrata::qwen-9b', aliases), 'Qwen RS (RustingStrata)');
+  assert.equal(providerModelLabel('constructor', {}), 'constructor (Ollama)');
+});
+
 test('saved benchmark selectors are removed; batch selection remains', () => {
   const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
   assert.doesNotMatch(html, /id="(?:ollama-benchmark-model|strata-benchmark-model|ollama-benchmark-history)"/);

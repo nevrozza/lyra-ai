@@ -22,6 +22,7 @@ pub(super) fn routes() -> Router<Arc<App>> {
         .route("/events", get(events))
         .route("/startup-log/text", get(startup_log))
         .route("/metrics", get(metrics))
+        .route("/model/display-name", post(set_display_name))
         .route("/ram", get(ram_usage))
         .route("/shutdown", post(notify_shutdown))
 }
@@ -77,6 +78,9 @@ pub(super) struct CatalogCache {
     path: PathBuf,
     data: CatalogData,
     dirty: bool,
+    // User preferences are independent of the disposable discovery cache.
+    aliases: BTreeMap<String, String>,
+    aliases_read_failed: bool,
 }
 
 impl CatalogCache {
@@ -89,7 +93,14 @@ impl CatalogCache {
             Err(error) if error.kind() == io::ErrorKind::NotFound => CatalogData::default(),
             Err(error) => { eprintln!("Cannot read model catalog cache: {error}"); CatalogData::default() }
         };
-        Self { path, data, dirty: false }
+        let aliases = match fs::read(path.with_file_name("model-aliases.json")) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::other),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+            Err(error) => Err(error),
+        };
+        let aliases_read_failed = aliases.is_err();
+        if let Err(error) = &aliases { eprintln!("Cannot read model aliases: {error}"); }
+        Self { path, data, dirty: false, aliases: aliases.unwrap_or_default(), aliases_read_failed }
     }
 
     pub(super) fn names(&self, provider: providers::Provider) -> Option<&[String]> {
@@ -130,6 +141,33 @@ impl CatalogCache {
         self.refresh(None, Some(&names), Some(labels));
     }
 
+    fn display_labels(&self) -> BTreeMap<String, String> {
+        let mut labels = self.data.labels.clone();
+        labels.extend(self.aliases.clone());
+        labels
+    }
+
+    fn set_alias(&mut self, model: String, alias: Option<String>) -> io::Result<()> {
+        if self.aliases_read_failed {
+            return Err(io::Error::other("Model aliases could not be loaded; refusing to overwrite"));
+        }
+        let mut next = self.aliases.clone();
+        match alias {
+            Some(alias) => { next.insert(model, alias); }
+            None => { next.remove(&model); }
+        }
+        if next == self.aliases { return Ok(()); }
+        let path = self.path.with_file_name("model-aliases.json");
+        let dir = path.parent().ok_or_else(|| io::Error::other("Missing alias directory"))?;
+        fs::create_dir_all(dir)?;
+        let file = tempfile::NamedTempFile::new_in(dir)?;
+        serde_json::to_writer_pretty(file.as_file(), &next).map_err(io::Error::other)?;
+        file.as_file().sync_all()?;
+        file.persist(path)?;
+        self.aliases = next;
+        Ok(())
+    }
+
     fn persist(&self) -> io::Result<()> {
         let dir = self.path.parent().ok_or_else(|| io::Error::other("Missing catalog cache directory"))?;
         fs::create_dir_all(dir)?;
@@ -147,6 +185,7 @@ struct DashboardMetrics {
     telemetry: telemetry::Metrics,
     inference_models: Vec<String>,
     inference_model_labels: BTreeMap<String, String>,
+    model_aliases: BTreeMap<String, String>,
     cached_ollama_models: Option<Vec<String>>,
     cached_rustingstrata_models: Option<Vec<String>>,
     rustingstrata_catalog_online: bool,
@@ -179,12 +218,56 @@ async fn metrics(State(app): State<Arc<App>>) -> Json<DashboardMetrics> {
     Json(DashboardMetrics {
         telemetry: metrics,
         inference_models,
-        inference_model_labels: cache.data.labels.clone(),
+        inference_model_labels: cache.display_labels(),
+        model_aliases: cache.aliases.clone(),
         cached_ollama_models: cache.data.ollama.clone(),
         cached_rustingstrata_models: cache.data.rustingstrata.clone(),
         rustingstrata_catalog_online: additional.is_some(),
         rustingstrata_residency: residency,
     })
+}
+
+#[derive(Deserialize)]
+struct DisplayNameRequest {
+    model: String,
+    display_name: String,
+}
+
+fn normalize_alias(value: &str) -> Result<Option<String>, StatusCode> {
+    let value = value.trim();
+    if value.chars().count() > 80 || value.chars().any(char::is_control) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    Ok((!value.is_empty()).then(|| value.to_owned()))
+}
+
+async fn set_display_name(State(app): State<Arc<App>>, Json(request): Json<DisplayNameRequest>) -> StatusCode {
+    let alias = match normalize_alias(&request.display_name) {
+        Ok(alias) => alias,
+        Err(status) => return status,
+    };
+    let provider = match providers::ModelRef::parse(&request.model) {
+        Ok(model) => model.provider,
+        Err(_) => return StatusCode::BAD_REQUEST,
+    };
+    if app.task.borrow().closed() { return StatusCode::CONFLICT; }
+    // A display-only preference may be edited even with the engine stopped,
+    // but only for a model known to the latest successfully discovered catalog.
+    let mut cache = app.catalog_cache.lock().await;
+    if !cache.names(provider).is_some_and(|names| names.contains(&request.model)) {
+        return StatusCode::NOT_FOUND;
+    }
+    match cache.set_alias(request.model, alias) {
+        Ok(()) => {
+            drop(cache);
+            app.task.send_modify(run::Snapshot::model_record_changed);
+            StatusCode::NO_CONTENT
+        }
+        Err(error) => {
+            eprintln!("Cannot save model alias: {error}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+    }
 }
 
 pub(super) async fn register_benchmarks(app: Arc<App>, names: Vec<String>) {
@@ -258,6 +341,36 @@ mod catalog_tests {
         let cache = CatalogCache::load(path);
         assert_eq!(cache.names(providers::Provider::Ollama).unwrap().len(), 0);
         assert_eq!(cache.names(providers::Provider::RustingStrata), Some(strata.as_slice()));
+    }
+
+    #[test]
+    fn aliases_override_imported_labels_and_survive_refresh_and_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model-catalog.json");
+        let model = "rustingstrata::long-name".to_owned();
+        let ollama = "long-name:latest".to_owned();
+        let mut cache = CatalogCache::load(path.clone());
+        cache.refresh(Some(std::slice::from_ref(&ollama)), Some(std::slice::from_ref(&model)),
+            Some(BTreeMap::from([(model.clone(), "Imported".into())])));
+        cache.set_alias(model.clone(), Some("RS short".into())).unwrap();
+        cache.set_alias(ollama.clone(), Some("Ollama short".into())).unwrap();
+        cache.refresh(None, None, Some(BTreeMap::from([(model.clone(), "New imported".into())])));
+        let mut cache = CatalogCache::load(path.clone());
+        assert_eq!(cache.display_labels()[&model], "RS short");
+        assert_eq!(cache.display_labels()[&ollama], "Ollama short");
+        assert_eq!(cache.names(providers::Provider::Ollama).unwrap(), std::slice::from_ref(&ollama));
+        cache.set_alias(model.clone(), None).unwrap();
+        let cache = CatalogCache::load(path);
+        assert_eq!(cache.display_labels()[&model], "New imported");
+        assert_eq!(cache.display_labels()[&ollama], "Ollama short");
+    }
+
+    #[test]
+    fn alias_validation_and_reset() {
+        assert_eq!(normalize_alias("  Inkling IQ3  ").unwrap(), Some("Inkling IQ3".into()));
+        assert_eq!(normalize_alias("   ").unwrap(), None);
+        assert!(normalize_alias(&"a".repeat(81)).is_err());
+        assert!(normalize_alias("a\nb").is_err());
     }
 
     #[test]
