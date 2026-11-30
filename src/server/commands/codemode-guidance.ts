@@ -8,10 +8,10 @@ function codeModeFailureHint(event) {
     let tip = "Use direct read-only tools for the remaining work; preserve any successful results.";
     if (/SyntaxError|unexpected token|parse error|invalid JavaScript|markdown fence/i.test(error)) {
         tip = "Send raw JavaScript, without a JSON wrapper or markdown fence. Await tool calls.";
+    } else if (/split is not a function|\.split|\.match|\.includes|not iterable/i.test(error) && !/tools\./i.test(error)) {
+        tip = "Read returns text or an image; MCP may return an object. Check the type and use structuredContent or text content blocks.";
     } else if (/not a function|unknown tool|not available|not callable|invalid argument|validation/i.test(error)) {
         tip = "Use the exact callable name from ALL_TOOLS or searchTools; inspect its arguments with describeTool(name). Do not guess names or schemas.";
-    } else if (/split is not a function|\.split|\.match|\.includes|not iterable/i.test(error)) {
-        tip = "Read returns text or an image; MCP may return an object. Check the type and use structuredContent or text content blocks.";
     } else if (/ReferenceError|not defined/i.test(error)) {
         tip = "Use only documented globals such as tools, text, ALL_TOOLS, searchTools and describeTool. No Node, fs, fetch or timers.";
     }

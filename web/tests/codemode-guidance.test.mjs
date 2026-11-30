@@ -11,7 +11,7 @@ test('hints target actual failed scripts and preserve original error',()=>{
     assert.equal(context.codeModeFailureHint({...failure('SyntaxError'),isError:false}),undefined);
     assert.match(context.codeModeFailureHint(failure('SyntaxError: unexpected token')), /raw JavaScript/);
     assert.match(context.codeModeFailureHint(failure('unknown tool')), /describeTool/);
-    assert.match(context.codeModeFailureHint(failure('data.split is not a function')), /describeTool|structuredContent/);
+    assert.match(context.codeModeFailureHint(failure('data.split is not a function')), /structuredContent/);
 });
 test('hook preserves evidence and stops recommending more retries',()=>{
     let handler;
