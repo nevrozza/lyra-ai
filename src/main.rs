@@ -41,6 +41,12 @@ struct Options {
     /// Verify a configured OpenSSH Node alias and print its capabilities.
     #[arg(long, conflicts_with_all = ["node_stdio", "node_root", "benchmark_mcp_seed"])]
     node_probe: Option<String>,
+    /// Compute-only server: use this preconfigured OpenSSH Node alias for all project work.
+    #[arg(long, requires = "compute_root", conflicts_with_all = ["lan_ip", "node_stdio", "node_probe", "benchmark_mcp_seed"])]
+    compute_node: Option<String>,
+    /// Exact canonical workspace string reported by --node-probe (remote OS syntax).
+    #[arg(long, requires = "compute_node")]
+    compute_root: Option<String>,
     /// Internal read-only stdio MCP fixture.
     #[arg(long, hide = true)]
     benchmark_mcp_seed: Option<u64>,
