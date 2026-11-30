@@ -136,7 +136,7 @@ test('mixed engine selection and inline moves preserve explicit order', () => {
 
 test('fixed V5 comparison never substitutes native legacy startup metrics', () => {
   const nodes = new Map();
-  context.get = id => { if (!nodes.has(id)) nodes.set(id, { textContent:'', hidden:false, children:[], replaceChildren(...items){this.children=items;} }); return nodes.get(id); };
+  context.get = id => { if (!nodes.has(id)) nodes.set(id, { textContent:'', hidden:false, children:[], replaceChildren(...items){this.children=items;}, append(...items){this.children.push(...items);} }); return nodes.get(id); };
   context.element = (tag,text) => ({tag,textContent:text,children:[],append(...items){this.children.push(...items);}});
   context.oneDecimal = new Intl.NumberFormat('en-US');
   context.memoryAmount = String;

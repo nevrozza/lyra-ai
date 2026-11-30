@@ -1610,6 +1610,36 @@ async fn append_summary(
         )
         .expect("writing to String");
     }
+    let mode = app.project_models.mode().await;
+    let store = app.clone();
+    let mut names = metrics.installed_models().unwrap_or_default().to_vec();
+    names.extend(tokio::task::spawn_blocking(move || providers::additional_models(&store)).await.unwrap_or_default());
+    names.retain(|name| mode.allows_model(name));
+    let store = app.clone();
+    let fixed = tokio::task::spawn_blocking(move || {
+        let mut results = serde_json::Map::new();
+        for name in names {
+            if let Ok(record) = model_settings(&store, &name) {
+                let item = match record.fixed_comparison {
+                    Some(report) => json!({
+                        "protocol": report["protocol"],
+                        "status": report["status"],
+                        "context_tokens": report["context_tokens"],
+                        "summary": report["summary"],
+                        "expected_repeats": report["expected_repeats"],
+                        "weights_identity": report["samples"][0]["identity"],
+                    }),
+                    None => json!({"status": "legacy_or_missing"}),
+                };
+                results.insert(name, item);
+            }
+        }
+        results
+    }).await.map_err(|_| "Could not read fixed benchmark data")?;
+    write!(output, "\nfixed_benchmark_v5={}", Value::Object(fixed)).expect("writing to String");
+    if !mode.allows(Provider::Ollama) {
+        return Ok(());
+    }
     let Some(names) = metrics.installed_models() else {
         output.push_str("\nOllama unavailable");
         return Ok(());
@@ -1628,7 +1658,7 @@ async fn append_summary(
         .await
         .map_err(|_| "Could not read benchmark data")?
         .map_err(|_| "Could not read benchmark data")?;
-    output.push_str("\nmodel | weights GiB | loaded | cold ms avg | last tok/s");
+    output.push_str("\nOllama native/legacy metrics (not cross-engine comparisons):\nmodel | weights GiB | loaded | cold ms avg | last tok/s");
     for (model, (launch, speed)) in names.iter().zip(summaries) {
         let weights = metrics
             .model_sizes
