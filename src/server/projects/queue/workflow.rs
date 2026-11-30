@@ -86,6 +86,10 @@ pub(super) fn test_candidate(model: &str) -> Candidate {
     }
 }
 
+fn eligible_fix_model(model: &str, reviewer: &str, mode: RoutingMode, independent: bool) -> bool {
+    mode.allows_model(model) && (!independent || model != reviewer)
+}
+
 pub(super) fn candidates(
     app: &App,
     reviewer: &str,
@@ -93,7 +97,7 @@ pub(super) fn candidates(
     mode: RoutingMode,
     independent: bool,
 ) -> Vec<Candidate> {
-    let eligible = |model: &str| mode.allows_model(model) && (!independent || model != reviewer);
+    let eligible = |model: &str| eligible_fix_model(model, reviewer, mode, independent);
     let mut candidates: Vec<_> = metrics
         .installed_models()
         .unwrap_or_default()
@@ -565,6 +569,15 @@ mod brief_tests {
         assert!(prompt.contains("Final acceptance: preserve the original API."));
         assert!(prompt.contains("\"instructions\""));
         assert!(prompt.contains("2000 UTF-8 bytes"));
+    }
+
+    #[test]
+    fn independent_fixes_respect_routing_mode_and_exclude_reviewer() {
+        assert!(!eligible_fix_model("local", "local", RoutingMode::Both, true));
+        assert!(eligible_fix_model("local", "local", RoutingMode::Both, false));
+        assert!(!eligible_fix_model("other", "local", RoutingMode::Rustingstrata, true));
+        assert!(eligible_fix_model("rustingstrata::other", "local", RoutingMode::Rustingstrata, true));
+        assert!(!eligible_fix_model("rustingstrata::other", "local", RoutingMode::Ollama, true));
     }
 
     #[test]
