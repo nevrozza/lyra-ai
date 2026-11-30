@@ -71,6 +71,9 @@ pub(crate) struct AgentUsage {
     pub direct_calls: u64,
     pub nested_calls: u64,
     pub code_mode_calls: u64,
+    // None for old reports, not a misleading zero.
+    pub code_mode_errors: Option<u64>,
+    pub nested_tool_errors: Option<u64>,
     pub tool_errors: u64,
     pub successful_mcp_calls: u64,
     pub thinking_chars: u64,
@@ -173,7 +176,9 @@ impl CodeModeBenchmark {
             json!({"passed": attempts.iter().filter(|s| s.passed).count(), "attempted": attempts.len(),
                 "tokens": sample.and_then(|s| s.usage.as_ref()).and_then(AgentUsage::total),
                 "ms": sample.map(|s| s.elapsed_ms),
-                "code_mode_calls": sample.and_then(|s| s.usage.as_ref()).map(|u| u.code_mode_calls)})
+                "code_mode_calls": sample.and_then(|s| s.usage.as_ref()).map(|u| u.code_mode_calls),
+                "code_mode_errors":sample.and_then(|s|s.usage.as_ref()).and_then(|u|u.code_mode_errors),
+                "nested_tool_errors":sample.and_then(|s|s.usage.as_ref()).and_then(|u|u.nested_tool_errors)})
         };
         let by_scenario: BTreeMap<_,_> = tasks::SCENARIOS.into_iter().map(|scenario| {
             let rows = self.trials.iter().filter(|t| t.scenario == scenario.id()).collect::<Vec<_>>();
@@ -247,6 +252,7 @@ fn aggregate_samples<'a>(iter:impl Iterator<Item=&'a CodeModeSample>,expected:us
             first_input_tokens:None,peak_input_tokens:rows.iter().map(|r|r.peak_input_tokens).collect::<Option<Vec<_>>>().and_then(|v|v.into_iter().max()),
             generations:rows.iter().map(|r|r.generations).sum(),direct_calls:rows.iter().map(|r|r.direct_calls).sum(),
             nested_calls:rows.iter().map(|r|r.nested_calls).sum(),code_mode_calls:rows.iter().map(|r|r.code_mode_calls).sum(),
+            code_mode_errors:sum(|r|r.code_mode_errors),nested_tool_errors:sum(|r|r.nested_tool_errors),
             tool_errors:rows.iter().map(|r|r.tool_errors).sum(),successful_mcp_calls:rows.iter().map(|r|r.successful_mcp_calls).sum(),thinking_chars:rows.iter().map(|r|r.thinking_chars).sum(),last_stop_reason:None}
     });
     let peak=|field:fn(&AgentMemory)->Option<u64>|samples.iter().map(|s|field(s.memory.as_ref()?)).collect::<Option<Vec<_>>>().and_then(|v|v.into_iter().max());

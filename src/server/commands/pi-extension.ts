@@ -9,6 +9,7 @@ export default function (pi) {
     const mcpEnabled = process.env.LYRA_PI_MCP === "1" && !textOnly && !review;
     const codeMode = process.env.LYRA_PI_CODE_MODE === "1" && !textOnly && !review && guardedWrite;
     const directOnly = codeMode ? { exposure: "model-only" } : {};
+    if (codeMode) registerCodeModeGuidance(pi);
     const mcpResources = new Set(["list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"]);
     const isMcpTool = (name) => mcpEnabled && (name.startsWith("mcp__") || mcpResources.has(name));
     let reportedMcpTools = "";

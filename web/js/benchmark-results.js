@@ -146,6 +146,8 @@ function renderCodeMode(report) {
     ['Прямые вызовы', s => count(s?.usage?.direct_calls)],
     ['Вложенные вызовы', s => count(s?.usage?.nested_calls)],
     ['Вызовы Code Mode', s => count(s?.usage?.code_mode_calls)],
+    ['Ошибки Code Mode', s => count(s?.usage?.code_mode_errors)],
+    ['Ошибки вложенных вызовов', s => count(s?.usage?.nested_tool_errors)],
     ['Ошибки инструментов', s => count(s?.usage?.tool_errors), s => s?.usage?.tool_errors],
   ];
   body.replaceChildren(...rows.map(([label, format, metric]) => {
