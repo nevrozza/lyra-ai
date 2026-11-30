@@ -199,7 +199,7 @@ pub(super) async fn start_batch_for_models(app: Arc<App>, models: Vec<String>, q
     }
     for model in &request.models { model_id(model)?; }
     let admission = app.context_admission.lock().await;
-    if app.task.borrow().busy() { return Err((StatusCode::CONFLICT, "Lyra занята.".into())); }
+    if app.task.borrow().busy() || app.strata_models.pinned() { return Err((StatusCode::CONFLICT, "Lyra занята или модель RustingStrata закреплена.".into())); }
     let store = app.clone();
     let names = request.models.clone();
     let (provider, windows) = tokio::task::spawn_blocking(move || {
@@ -257,8 +257,8 @@ async fn start(
     local_dashboard(&app, &headers)?;
     model_id(&request.model)?;
     let admission = app.context_admission.lock().await;
-    if app.task.borrow().busy() {
-        return Err((StatusCode::CONFLICT, "Lyra занята.".into()));
+    if app.task.borrow().busy() || app.strata_models.pinned() {
+        return Err((StatusCode::CONFLICT, "Lyra занята или модель RustingStrata закреплена.".into()));
     }
     let store = app.clone();
     let model = request.model.clone();
@@ -332,7 +332,7 @@ async fn run(
     tokio::task::spawn_blocking(move || {
         let sampler = GpuSampler::start();
         let prepare_started = Instant::now();
-        let reused = worker.prepare_model(&key, context_tokens)?;
+        let reused = store.strata_models.prepare(&worker, &key, context_tokens)?;
         let preparation_ms = prepare_started.elapsed().as_millis() as u64;
         if store.task.borrow().benchmark_stop_requested() { return Ok(()); }
         let performance = measure_performance(&worker, &id, context_tokens, sampler, preparation_ms, reused)?;

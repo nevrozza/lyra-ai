@@ -17,12 +17,29 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::App;
+use super::{App, providers::{ModelRef, PiProvider, Provider}};
+use crate::ollama::ModelAction;
 
 const LINK_PREFIX: &str = "lyra-ollama--";
 const WEIGHTS_LAYER: &str = "application/vnd.ollama.image.model";
 pub(super) const CONTEXT_TOKENS: u32 = 8192;
 type HttpError = (StatusCode, String);
+
+#[derive(Debug, Serialize)]
+pub(super) struct Residency {
+    model: Option<String>,
+    context_tokens: Option<u32>,
+    pinned: bool,
+    loading: bool,
+    busy: usize,
+    slots: usize,
+    device_vram: Option<(u64, u64)>,
+    supports_unload: bool,
+}
+
+fn pin_allows(pin: Option<&(String, u32)>, model: &str, tokens: u32) -> bool {
+    pin.is_none_or(|(name, context)| name == model && *context == tokens)
+}
 
 pub(super) struct Models {
     data: PathBuf,
@@ -45,6 +62,66 @@ impl Models {
 
     pub(super) fn endpoint(&self) -> Option<String> {
         self.state.lock().ok()?.endpoint()
+    }
+
+    // All mutating callers hold a reservation in Lyra's task snapshot or
+    // context_admission. The upstream server is one runner, not a model pool.
+    pub(super) fn prepare(&self, provider: &PiProvider, model: &str, tokens: u32) -> Result<bool, String> {
+        {
+            let state = self.state.lock().map_err(|error| error.to_string())?;
+            if !pin_allows(state.pinned.as_ref(), model, tokens) {
+                return Err("Unpin the current RustingStrata model before replacing it or changing its context".into());
+            }
+        }
+        let reused = provider.prepare_model(model, tokens)?;
+        Ok(reused)
+    }
+
+    pub(super) fn pinned(&self) -> bool {
+        self.state.lock().map(|mut state| {
+            let _ = state.endpoint();
+            state.pinned.is_some()
+        }).unwrap_or(true)
+    }
+
+    pub(super) fn residency(&self, provider: &PiProvider) -> Result<Residency, String> {
+        let stats = provider.strata_stats()?;
+        let state = self.state.lock().map_err(|error| error.to_string())?;
+        let model = stats.resident().map(|id| format!("rustingstrata::{id}"));
+        let pinned = model.as_ref().is_some_and(|name| state.pinned.as_ref()
+            .is_some_and(|(target, tokens)| target == name && *tokens == stats.ctx));
+        Ok(Residency {
+            context_tokens: model.as_ref().map(|_| stats.ctx),
+            model, pinned, loading: stats.loading, busy: stats.busy,
+            slots: stats.slots, device_vram: stats.vram,
+            supports_unload: false,
+        })
+    }
+
+    pub(super) fn change_model(&self, app: &App, model: &str, action: ModelAction) -> Result<bool, String> {
+        if matches!(action, ModelAction::Unload) {
+            return Err("RustingStrata does not support unloading an individual model without stopping the engine".into());
+        }
+        let target = ModelRef::parse(model)?;
+        if target.provider != Provider::RustingStrata { return Err("Wrong provider".into()); }
+        let provider = Provider::RustingStrata.pi(Some(app))?;
+        let stats = provider.strata_stats()?;
+        provider.ensure_strata_idle(&stats)?;
+        if action.uses_context() {
+            let tokens = Provider::RustingStrata.managed_context(app, model, None)?.ok_or("Missing context")?;
+            self.prepare(&provider, model, tokens)?;
+            let mut state = self.state.lock().map_err(|error| error.to_string())?;
+            if matches!(action, ModelAction::Pin) { state.pinned = Some((model.to_owned(), tokens)); }
+            return Ok(true);
+        }
+        // Unpin only the requested model, even if an external client has
+        // changed the resident model. Unpinning never stops the engine.
+        let mut state = self.state.lock().map_err(|error| error.to_string())?;
+        if state.pinned.as_ref().is_some_and(|(name, _)| name == model) {
+            state.pinned = None;
+            return Ok(true);
+        }
+        Ok(stats.resident() == Some(target.id))
     }
 
     pub(super) fn context_tokens(&self) -> Result<u32, String> {
@@ -74,9 +151,39 @@ pub(super) async fn start_benchmark_batch(app: Arc<App>, models: Vec<String>, qu
     benchmarks::start_batch_for_models(app, models, quick).await
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ActionRequest {
+    model: String,
+    action: ModelAction,
+}
+
+async fn model_action(State(app): State<Arc<App>>, headers: HeaderMap, Json(request): Json<ActionRequest>) -> Result<StatusCode, HttpError> {
+    local_dashboard(&app, &headers)?;
+    if ModelRef::parse(&request.model).map_err(|error| (StatusCode::BAD_REQUEST, error))?.provider != Provider::RustingStrata {
+        return Err((StatusCode::BAD_REQUEST, "Выбери модель RustingStrata.".into()));
+    }
+    if matches!(request.action, ModelAction::Unload) {
+        return Err((StatusCode::NOT_IMPLEMENTED, "RustingStrata не поддерживает отдельную выгрузку модели.".into()));
+    }
+    let _admission = app.context_admission.lock().await;
+    if app.task.borrow().busy() { return Err((StatusCode::CONFLICT, "Lyra занята.".into())); }
+    let store = app.clone();
+    let name = request.model.clone();
+    let installed = tokio::task::spawn_blocking(move || Provider::RustingStrata.catalog(&store).map(|names| names.contains(&name)))
+        .await.map_err(storage_error)?.map_err(|error| (StatusCode::SERVICE_UNAVAILABLE, error))?;
+    if !installed { return Err((StatusCode::NOT_FOUND, "Модель отсутствует в каталоге.".into())); }
+    if !app.task.send_if_modified(|state| state.begin_model_action(request.model.clone(), request.action)) {
+        return Err((StatusCode::CONFLICT, "Lyra занята.".into()));
+    }
+    super::models::execute_model_action(app.clone(), request.model, request.action, None);
+    Ok(StatusCode::ACCEPTED)
+}
+
 pub(super) fn routes() -> Router<Arc<App>> {
     Router::new()
         .route("/model/rustingstrata", get(list))
+        .route("/model/rustingstrata/action", post(model_action))
         .route("/model/rustingstrata/connect", post(connect))
         .route("/model/rustingstrata/disconnect", post(disconnect))
         .merge(engine::routes())
@@ -629,5 +736,18 @@ mod tests {
         files.disconnect(MODEL).unwrap();
         assert!(fs::symlink_metadata(link).is_err());
         assert!(updated.is_file());
+    }
+}
+
+#[cfg(test)]
+mod residency_tests {
+    use super::*;
+    #[test]
+    fn pin_protects_model_and_context() {
+        let pin = ("rustingstrata::qwen".to_owned(), 8192);
+        assert!(pin_allows(None, "rustingstrata::other", 4096));
+        assert!(pin_allows(Some(&pin), "rustingstrata::qwen", 8192));
+        assert!(!pin_allows(Some(&pin), "rustingstrata::qwen", 16384));
+        assert!(!pin_allows(Some(&pin), "rustingstrata::other", 8192));
     }
 }

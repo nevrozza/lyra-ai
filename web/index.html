@@ -354,6 +354,13 @@
               </div>
               <ul id="strata-model-list" class="model-list strata-model-list" aria-label="Модели RustingStrata"></ul>
               <p id="strata-model-empty" class="secondary" hidden>Нет моделей в каталоге RustingStrata.</p>
+              <div id="strata-residency-controls" class="model-actions" hidden>
+                <span id="strata-residency-status" class="secondary" role="status"></span>
+                <button id="strata-model-load" class="unload" type="button" disabled>Загрузить</button>
+                <label class="pin pin-switch"><input id="strata-model-pin" class="visually-hidden" type="checkbox" role="switch" disabled><span class="settings-switch" aria-hidden="true"></span>Держать в памяти</label>
+                <button id="strata-model-unload" class="unload" type="button" disabled title="RustingStrata не поддерживает отдельную выгрузку модели">Выгрузить</button>
+              </div>
+              <p id="strata-residency-error" class="secondary model-error" role="alert" hidden></p>
               <form id="strata-import" class="strata-import">
                 <label for="strata-ollama-source">Веса из Ollama</label>
                 <select id="strata-ollama-source" required disabled></select>

@@ -143,4 +143,5 @@ impl ManagedChild {
     pub(in crate::server) fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
         self.child.try_wait()
     }
+
 }

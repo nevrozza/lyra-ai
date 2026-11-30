@@ -44,6 +44,23 @@ impl<'a> ModelRef<'a> {
     }
 }
 
+#[derive(Clone, Debug, Deserialize)]
+pub(super) struct StrataStats {
+    pub model: Option<String>,
+    pub loading: bool,
+    pub unloaded: bool,
+    pub ctx: u32,
+    pub busy: usize,
+    pub vram: Option<(u64, u64)>,
+    pub slots: usize,
+}
+
+impl StrataStats {
+    pub(super) fn resident(&self) -> Option<&str> {
+        if self.loading || self.unloaded { None } else { self.model.as_deref() }
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct PiProvider {
     pub id: &'static str,
@@ -65,7 +82,27 @@ impl PiProvider {
             .set("Authorization", &format!("Bearer {key}"))
     }
 
-    // Must be invoked only with an exclusive Lyra delegation or benchmark
+    pub(super) fn strata_stats(&self) -> Result<StrataStats, String> {
+        let root = self.base_url.strip_suffix("/v1").ok_or("Invalid provider URL")?;
+        self.request("GET", &format!("{root}/api/stats"), Duration::from_secs(3))
+            .call().map_err(|error| format!("RustingStrata stats unavailable: {error}"))?
+            .into_json().map_err(|error| format!("Invalid RustingStrata stats: {error}"))
+    }
+
+    pub(super) fn ensure_strata_idle(&self, stats: &StrataStats) -> Result<(), String> {
+        if stats.loading || stats.busy != 0 { return Err("RustingStrata is loading or generating".into()); }
+        if stats.resident().is_some() || stats.unloaded {
+            let root = self.base_url.strip_suffix("/v1").ok_or("Invalid provider URL")?;
+            let health: Value = self.request("GET", &format!("{root}/health"), Duration::from_secs(3))
+                .call().map_err(|error| error.to_string())?.into_json().map_err(|error| error.to_string())?;
+            if health["waiting"].as_u64() != Some(0) {
+                return Err("RustingStrata has pending requests".into());
+            }
+        }
+        Ok(())
+    }
+
+    // Must be invoked only with an exclusive Lyra delegation, model action or benchmark
     // reservation. /api/load rejects unknown IDs instead of silently falling
     // back to the previously loaded model as chat/completions can do.
     pub(super) fn prepare_model(&self, model: &str, tokens: u32) -> Result<bool, String> {
@@ -81,6 +118,8 @@ impl PiProvider {
                 .map_err(|error| format!("RustingStrata model inventory unavailable: {error}"))?
                 .into_json().map_err(|error| format!("Invalid RustingStrata inventory: {error}"))
         };
+        let stats = self.strata_stats()?;
+        self.ensure_strata_idle(&stats)?;
         let before = catalog()?;
         let listed = |value: &Value| -> bool {
             value["models"].as_array().is_some_and(|models| models.iter().any(|entry| entry["id"].as_str() == Some(model.id)))
@@ -93,7 +132,7 @@ impl PiProvider {
                 && value["models"].as_array().is_some_and(|models| models.iter().any(|entry|
                     entry["id"].as_str() == Some(model.id) && entry["loaded"].as_bool() == Some(true)))
         };
-        let reused = matches(&before);
+        let reused = matches(&before) && stats.resident() == Some(model.id) && stats.ctx == tokens;
         if !reused {
             self.request("POST", &format!("{root}/api/load"), Duration::from_secs(600))
                 .send_json(json!({"model": model.id, "options": {"ctx": tokens}}))
@@ -107,6 +146,10 @@ impl PiProvider {
         if !matches(&after) || props["model_alias"].as_str() != Some(model.id)
             || props["default_generation_settings"]["n_ctx"].as_u64() != Some(u64::from(tokens)) {
             return Err(format!("RustingStrata did not confirm model {} at {tokens} tokens", model.id));
+        }
+        let stats = self.strata_stats()?;
+        if stats.resident() != Some(model.id) || stats.ctx != tokens {
+            return Err("RustingStrata did not confirm a resident runner".into());
         }
         Ok(reused)
     }

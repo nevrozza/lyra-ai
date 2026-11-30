@@ -19,7 +19,7 @@ async function fetchJson(url, body, method = 'GET') {
   return response.json();
 }
 
-export function initRustingStrataModels(updateInferenceModels = () => {}, selectBenchmarkModel = () => {}, setLocalModels = () => {}, labels = () => ({})) {
+export function initRustingStrataModels(updateInferenceModels = () => {}, selectBenchmarkModel = () => {}, setLocalModels = () => {}, labels = () => ({}), session = {}) {
   const selector = get('model-catalog');
   const directory = get('strata-model-directory');
   const list = get('strata-model-list');
@@ -35,6 +35,7 @@ export function initRustingStrataModels(updateInferenceModels = () => {}, select
   let renderedLabels;
   let busy = false;
   let refreshPending = false;
+  let actionPending = false;
   const engine = initEngine(() => request(), updateInferenceModels);
 
   function modelRow(model) {
@@ -80,10 +81,58 @@ export function initRustingStrataModels(updateInferenceModels = () => {}, select
     return button;
   }
 
+  const load = get('strata-model-load');
+  const pin = get('strata-model-pin');
+  const residencyStatus = get('strata-residency-status');
+  const residencyError = get('strata-residency-error');
+
+  function renderResidency() {
+    const resident = session.metrics?.rustingstrata_residency;
+    const run = session.run;
+    const selected = selectedModel;
+    get('strata-residency-controls').hidden = !selected;
+    const loaded = Boolean(selected && resident?.model === selected);
+    const blocked = actionPending || busy || !session.online || session.closed || !run ||
+      !resident || resident.loading || resident.busy > 0 || run.model_action || run.benchmark_running ||
+      run.delegated_model || !(session.metrics?.inference_models ?? []).includes(selected);
+    residencyStatus.textContent = loaded ? `В памяти · ${resident.context_tokens} токенов` : 'Не загружена';
+    if (!resident) residencyStatus.textContent = 'Нет данных';
+    pin.checked = loaded && resident.pinned;
+    load.disabled = Boolean(blocked || loaded || resident?.pinned);
+    pin.disabled = Boolean(blocked || (resident?.pinned && !loaded));
+    // Never attach a handler or enable the unload control. Stopping the entire
+    // engine is a different operation.
+  }
+
+  async function changeResidency(action) {
+    const model = selectedModel;
+    if (!model || actionPending) return;
+    actionPending = true;
+    residencyError.hidden = true;
+    renderResidency();
+    try {
+      const response = await fetch(endpoint + '/action', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model, action }),
+      });
+      if (!response.ok) throw new Error((await response.text()) || `Ошибка HTTP ${response.status}`);
+      updateInferenceModels();
+    } catch (failure) {
+      residencyError.textContent = failure.message;
+      residencyError.hidden = false;
+    } finally {
+      actionPending = false;
+      renderResidency();
+    }
+  }
+  load.addEventListener('click', () => { if (!load.disabled) changeResidency('load'); });
+  pin.addEventListener('change', () => { if (!pin.disabled) changeResidency(pin.checked ? 'pin' : 'unpin'); });
+
   function renderRows() {
     const local = new Map((catalog?.models ?? []).map(model => ['rustingstrata::' + model.name, model]));
     list.replaceChildren(...visibleModels.map(id => modelRow(local.get(id) ?? {name: id.slice('rustingstrata::'.length)})));
     empty.hidden = visibleModels.length > 0 || !catalog;
+    renderResidency();
   }
 
   function render() {
@@ -156,6 +205,7 @@ export function initRustingStrataModels(updateInferenceModels = () => {}, select
   });
   showCatalog();
   return {
+    update: renderResidency,
     setSelection(models, selected) {
       const labelKey = JSON.stringify(models.map(id => labels()?.[id]));
       if (selectedModel === selected && JSON.stringify(visibleModels) === JSON.stringify(models) && renderedLabels === labelKey) return;

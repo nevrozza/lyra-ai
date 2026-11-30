@@ -872,6 +872,11 @@ pub(super) fn execute_model_action(
 ) -> tokio::task::JoinHandle<Result<bool, String>> {
     tokio::spawn(async move {
         let result = async {
+            if super::providers::ModelRef::parse(&model)?.provider == super::providers::Provider::RustingStrata {
+                let store = app.clone();
+                return tokio::task::spawn_blocking(move || store.strata_models.change_model(&store, &model, action))
+                    .await.map_err(|error| error.to_string())?;
+            }
             let tokens = if action.uses_context() {
                 let record = model_settings(&app, &model)?;
                 if record.context_tokens.is_some() {

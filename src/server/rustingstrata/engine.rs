@@ -82,6 +82,7 @@ impl Settings {
 pub(super) struct State {
     running: Option<Running>,
     error: Option<String>,
+    pub(super) pinned: Option<(String, u32)>,
 }
 
 struct Running {
@@ -106,6 +107,7 @@ impl State {
         };
         if let Some(exit) = running.child.try_wait()? {
             self.running = None;
+            self.pinned = None;
             self.error = Some(format!("RustingStrata завершилась ({exit})."));
         } else if !running.ready {
             running.ready =
@@ -178,7 +180,10 @@ impl State {
     pub(super) fn stop(&mut self) {
         self.running = None;
         self.error = None;
+        self.pinned = None;
     }
+
+
 }
 
 fn check_executable(path: &Path) -> Result<(), HttpError> {
@@ -298,6 +303,7 @@ async fn stop(
     let admission = app.context_admission.lock().await;
     let using_engine = {
         let state = app.task.borrow();
+        if state.busy() { return Err((StatusCode::CONFLICT, "Сначала дождись активной операции Lyra.".into())); }
         let active = state.active_context_profiles();
         active
             .iter()
