@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
-    benchmark, model_name, ollama,
+    benchmark, ollama,
     run::{AiAction, ContextNotice, DelegationScope},
 };
 
@@ -25,7 +25,7 @@ use super::{
     models::{execute_model_action, model_settings, save_description},
     pi,
     projects::{self, ChatMode},
-    providers::{ModelRef, Provider, resolve_model},
+    providers::{ModelRef, Provider},
     sessions::{Call, Kind},
 };
 
@@ -722,9 +722,9 @@ async fn call(
         }
         "start_code_mode_benchmark" => {
             let request: StartCodeModeBenchmark = arguments(args)?;
-            let model = installed_model(&request.model).await?;
+            let model = installed_inference_model(&app, &request.model).await?;
             match super::models::start_code_mode_comparison(app, model.clone(), None,request.scenarios).await {
-                StatusCode::ACCEPTED => Ok(json!({"model":model,"status":"accepted","result":"inspect benchmark_and_settings.code_mode_benchmark after completion"}).to_string()),
+                StatusCode::ACCEPTED => Ok(json!({"model":model,"status":"accepted","result":"inspect with details=true after completion"}).to_string()),
                 StatusCode::CONFLICT => Err("Benchmark requires idle Lyra and no pinned or unrelated loaded models".into()),
                 _ => Err("Could not start Code Mode benchmark".into()),
             }
@@ -870,16 +870,6 @@ async fn installed_inference_model(app: &Arc<App>, requested: &str) -> Result<St
         let engine = ModelRef::parse(&requested)?.provider;
         engine.resolve(&store, &requested)
     }).await.map_err(|error| error.to_string())?
-}
-
-async fn installed_model(requested: &str) -> Result<String, String> {
-    let name = model_name(requested)?;
-    let installed = tokio::task::spawn_blocking(ollama::installed_models)
-        .await
-        .ok()
-        .flatten()
-        .ok_or("Ollama unavailable")?;
-    resolve_model(&installed, &name)
 }
 
 async fn manage_model(app: Arc<App>, request: ManageModel) -> Result<String, String> {
