@@ -471,13 +471,7 @@ impl Store {
     }
 
     fn persist_catalog(&self, catalog: &Catalog) -> Result<()> {
-        fs::create_dir_all(&self.directory).map_err(storage)?;
-        let file = tempfile::NamedTempFile::new_in(&self.directory).map_err(storage)?;
-        serde_json::to_writer(file.as_file(), catalog).map_err(storage)?;
-        file.as_file().sync_all().map_err(storage)?;
-        file.persist(self.directory.join("projects.json"))
-            .map_err(storage)?;
-        Ok(())
+        crate::storage::write_json(&self.directory.join("projects.json"), catalog).map_err(storage)
     }
 
     // Hold the same catalog lock as save/enqueue across scope validation,
