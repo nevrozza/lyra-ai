@@ -61,8 +61,9 @@ fn validate_compute_call(compute: &super::node::Compute, name: &str, args: &Valu
         if let Some(tasks) = input["tasks"].as_array() {
             if tasks.iter().any(|task| !task["workspace"].is_null()
                 || task["external"].as_bool() == Some(true)
-                || task["parallel"].as_bool() == Some(true)) {
-                return Err("COMPUTE_ONLY: use serial Node tasks; external steps and workspace overrides are disabled".into());
+                || task["parallel"].as_bool() == Some(true)
+                || !task["follow_up"]["launch"].is_null()) {
+                return Err("COMPUTE_ONLY: use serial Node tasks; external/launch steps and workspace overrides are disabled".into());
             }
         }
     }
@@ -1057,6 +1058,9 @@ async fn run_pi(
         }
         None => {
             let _admission = app.context_admission.lock().await;
+            if app.compute.is_some() && app.task.borrow().active_delegation_count() != 0 {
+                return Err("Remote workspace is busy; wait for its current task".into());
+            }
             if !engine.permits(&app.task.borrow()) || !app.task.borrow().can_begin_delegation(&model, scope) {
                 return Err("Lyra is busy, stopped, or the project chat is already active".into());
             }
