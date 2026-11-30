@@ -1,0 +1,235 @@
+//! Workspace-side tools over a versioned, bounded JSON-lines stdio channel.
+//! OpenSSH supplies authentication and encryption. There is deliberately no
+//! listening socket, shell execution, or unrestricted filesystem RPC here.
+use std::{
+    fs::{self, OpenOptions},
+    io::{self, BufRead, Read, Write},
+    path::{Component, Path},
+    process::Stdio,
+    time::Duration,
+};
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+use super::projects::write_scope::{FileVersions, mutate_with_skills};
+
+const VERSION: u64 = 1;
+// Even a 4 MiB text file with maximal JSON escaping fits in this envelope.
+const MAX_FRAME: usize = 32 * 1024 * 1024;
+const RPC_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message.into())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Request {
+    version: u64,
+    id: u64,
+    request: Value,
+}
+
+fn relative_path(request: &Value) -> io::Result<&Path> {
+    let path = request["path"].as_str().ok_or_else(|| invalid("Expected a relative path"))?;
+    let path = Path::new(path);
+    if path.as_os_str().is_empty()
+        || path.components().any(|part| !matches!(part, Component::Normal(_)))
+    {
+        return Err(invalid("Node paths must be relative to the authorized workspace"));
+    }
+    Ok(path)
+}
+
+struct Workspace<'a> {
+    root: &'a Path,
+    versions: FileVersions,
+}
+
+impl Workspace<'_> {
+    fn execute(&mut self, request: &Value) -> io::Result<Value> {
+        match request["tool"].as_str() {
+            Some("hello") => Ok(json!({
+                "protocol": VERSION,
+                "os": std::env::consts::OS,
+                "arch": std::env::consts::ARCH,
+                "workspace": self.root.to_string_lossy(),
+                "capabilities": ["read", "write", "edit", "mkdir", "status"],
+                "concurrency": 1,
+                "terminal": false,
+            })),
+            Some("status") => Ok(json!({
+                "unresolved_conflicts": self.versions.unresolved_conflicts(),
+            })),
+            Some("read") => {
+                relative_path(request)?;
+                self.versions.read_scoped(self.root, &request.to_string())
+            }
+            Some("write" | "edit" | "mkdir") => {
+                relative_path(request)?;
+                // This entire workspace session holds the process-wide node lock.
+                // No other cooperating Node can run concurrently in this account.
+                // External editors are still detected by the existing byte checks.
+                mutate_with_skills(
+                    self.root, &[], &[], &mut self.versions, &request.to_string(),
+                    |_| Ok(true), |_| {},
+                )?;
+                Ok(json!({}))
+            }
+            _ => Err(invalid("Unsupported Node tool; shell and skill copying are not exposed")),
+        }
+    }
+}
+
+fn read_frame(reader: &mut impl BufRead, frame: &mut Vec<u8>) -> io::Result<bool> {
+    frame.clear();
+    let count = Read::take(reader, (MAX_FRAME + 1) as u64).read_until(b'\n', frame)?;
+    if count == 0 { return Ok(false); }
+    if count > MAX_FRAME || frame.last() != Some(&b'\n') {
+        return Err(invalid("Incomplete or oversized Node frame"));
+    }
+    Ok(true)
+}
+
+fn write_frame(writer: &mut impl Write, reply: &Value) -> io::Result<()> {
+    let mut frame = serde_json::to_vec(reply)?;
+    frame.push(b'\n');
+    if frame.len() > MAX_FRAME { return Err(invalid("Oversized Node response")); }
+    writer.write_all(&frame)?;
+    writer.flush()
+}
+
+pub(in crate::server) fn serve(root: &Path) -> io::Result<()> {
+    if !root.is_absolute() { return Err(invalid("Node root must be an absolute directory")); }
+    let root = root.canonicalize()?;
+    if !root.is_dir() { return Err(invalid("Node root must be an existing directory")); }
+
+    // One session per OS account/data directory for this initial protocol.
+    // OS locks are released on disconnect/process exit, not by deleting the file.
+    let directory = crate::data_directory();
+    fs::create_dir_all(&directory)?;
+    let directory = directory.canonicalize()?;
+    let root_key = crate::run::path_key(&root);
+    let data_key = crate::run::path_key(&directory);
+    if root_key.starts_with(&data_key) || data_key.starts_with(&root_key) {
+        return Err(invalid("Node workspace must not overlap Lyra's private data directory"));
+    }
+    let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false)
+        .open(directory.join("node-session.lock"))?;
+    lock.try_lock().map_err(|error| io::Error::other(format!("Node session unavailable: {error}")))?;
+
+    let mut workspace = Workspace { root: &root, versions: FileVersions::default() };
+    let mut reader = io::stdin().lock();
+    let mut writer = io::stdout().lock();
+    let mut frame = Vec::new();
+    let mut last_id = None;
+    while read_frame(&mut reader, &mut frame)? {
+        let reply = match serde_json::from_slice::<Request>(&frame) {
+            Ok(request) if request.version != VERSION => {
+                json!({"version": VERSION, "id": request.id, "ok": false, "error": "Unsupported protocol version"})
+            }
+            Ok(request) if last_id.is_some_and(|last| request.id <= last) => {
+                json!({"version": VERSION, "id": request.id, "ok": false, "error": "Request IDs must increase; never replay a mutation"})
+            }
+            Ok(request) => {
+                last_id = Some(request.id);
+                match workspace.execute(&request.request) {
+                    Ok(result) => json!({"version": VERSION, "id": request.id, "ok": true, "result": result}),
+                    Err(error) => json!({"version": VERSION, "id": request.id, "ok": false, "error": error.to_string()}),
+                }
+            }
+            Err(_) => json!({"version": VERSION, "id": null, "ok": false, "error": "Invalid Node request"}),
+        };
+        write_frame(&mut writer, &reply)?;
+    }
+    Ok(())
+}
+
+// Keep the transport separate from workspace operations. Future Pi integration
+// can use a session without changing the protocol or starting SSH for every tool.
+struct Session {
+    child: tokio::process::Child,
+    input: tokio::process::ChildStdin,
+    output: BufReader<tokio::process::ChildStdout>,
+    next_id: u64,
+    usable: bool,
+}
+
+impl Session {
+    fn connect(alias: &str) -> io::Result<Self> {
+        if !alias.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+            || !alias.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+        {
+            return Err(invalid("Use a named OpenSSH Host alias"));
+        }
+        // The user configures HostName, User, IdentityFile and RemoteCommand in
+        // their local SSH configuration. Never disable host-key verification.
+        let mut child = tokio::process::Command::new("ssh")
+            .args(["-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+                "-o", "ConnectTimeout=10", "-o", "ForwardAgent=no", "-o", "ClearAllForwardings=yes",
+                "--", alias])
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit())
+            .kill_on_drop(true).spawn()?;
+        let input = child.stdin.take().ok_or_else(|| invalid("Missing SSH input"))?;
+        let output = child.stdout.take().ok_or_else(|| invalid("Missing SSH output"))?;
+        Ok(Self { child, input, output: BufReader::new(output), next_id: 1, usable: true })
+    }
+
+    async fn request(&mut self, request: Value) -> io::Result<Value> {
+        if !self.usable { return Err(invalid("Node connection is no longer usable")); }
+        let id = self.next_id;
+        self.next_id = id.checked_add(1).ok_or_else(|| invalid("Node request ID exhausted"))?;
+        let mut frame = serde_json::to_vec(&json!({"version": VERSION, "id": id, "request": request}))?;
+        frame.push(b'\n');
+        if frame.len() > MAX_FRAME { return Err(invalid("Oversized Node request")); }
+        // A lost response does not imply the mutation failed. Poison the
+        // session on any uncertain transport outcome and never resend blindly.
+        self.usable = false;
+        let reply = tokio::time::timeout(RPC_TIMEOUT, async {
+            self.input.write_all(&frame).await?;
+            self.input.flush().await?;
+            let mut response = Vec::new();
+            let count = (&mut self.output).take((MAX_FRAME + 1) as u64)
+                .read_until(b'\n', &mut response).await?;
+            if count == 0 || count > MAX_FRAME || response.last() != Some(&b'\n') {
+                return Err(invalid("Lost or invalid Node response; inspect actual workspace before retrying"));
+            }
+            let reply: Value = serde_json::from_slice(&response)?;
+            if reply["version"].as_u64() != Some(VERSION)
+                || reply["id"].as_u64() != Some(id)
+                || reply["ok"].as_bool().is_none()
+            {
+                return Err(invalid("Node protocol or request ID mismatch"));
+            }
+            Ok::<Value, io::Error>(reply)
+        }).await.map_err(|_| io::Error::new(io::ErrorKind::TimedOut,
+            "Node response timed out; inspect actual workspace before retrying"))??;
+        self.usable = true;
+        if reply["ok"] == true {
+            Ok(reply["result"].clone())
+        } else {
+            Err(io::Error::other(reply["error"].as_str().unwrap_or("Node operation failed")))
+        }
+    }
+
+    async fn close(mut self) -> io::Result<()> {
+        self.input.shutdown().await?;
+        drop(self.input);
+        let status = tokio::time::timeout(Duration::from_secs(5), self.child.wait())
+            .await.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SSH did not exit after EOF"))??;
+        if status.success() { Ok(()) } else { Err(io::Error::other(format!("SSH exited with {status}"))) }
+    }
+}
+
+pub(in crate::server) async fn probe(alias: &str) -> io::Result<()> {
+    let mut session = Session::connect(alias)?;
+    let hello = session.request(json!({"tool": "hello"})).await?;
+    if hello["protocol"].as_u64() != Some(VERSION) {
+        return Err(invalid("Unsupported Node hello response"));
+    }
+    session.close().await?;
+    println!("{}", serde_json::to_string_pretty(&hello)?);
+    Ok(())
+}

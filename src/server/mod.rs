@@ -8,6 +8,7 @@ mod mcp;
 mod model_inspection;
 mod mcp_servers;
 mod models;
+mod node;
 mod ollama_service;
 mod pi;
 mod projects;
@@ -62,6 +63,14 @@ struct App {
     command_slot: Mutex<()>,
     strata_models: rustingstrata::Models,
     ollama_service: ollama_service::Service,
+}
+
+pub(super) fn serve_node(root: &std::path::Path) -> std::io::Result<()> {
+    node::serve(root)
+}
+
+pub(super) async fn probe_node(alias: &str) -> std::io::Result<()> {
+    node::probe(alias).await
 }
 
 pub(super) async fn serve(options: Options) -> std::io::Result<()> {
