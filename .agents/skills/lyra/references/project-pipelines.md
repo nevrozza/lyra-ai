@@ -6,7 +6,7 @@ Prefer one coherent worker that can implement and verify the outcome; split only
 
 ## Delegated delivery and exact file paths
 
-Resolve named chats and registered folders with list_projects, verify mode and relevant saved results. Work in the authorized workspace, specify intended files as plain paths in prompts (not an allowlist). For new destinations use the folderless bootstrap in the main guide; never deploy, relocate or overwrite unexpected files without permission. Worker uses guarded writes; checks can use permitted shell commands but never bypass locks or role/scope restrictions. Verify actual directory, exact paths, expected contents and observable outcomes. If missing/misnamed/failed, prescribe a focused correction and repeat required review. Report checks actually run and blockers.
+Resolve named chats and registered folders with list_projects, verify mode and relevant saved results. Work in the authorized workspace, specify intended files as plain paths in prompts (not an allowlist). For new destinations use the folderless bootstrap in the main guide; never deploy, relocate or overwrite unexpected files without permission. Worker uses guarded writes; checks can use permitted shell commands but never bypass locks or role/scope restrictions. Verify actual directory, exact paths, expected contents and observable outcomes using the smallest sufficient evidence. For low-risk, objectively checked work, accept credible check results and targeted artifact evidence; for consequential changes, inspect critical paths/diffs or outputs independently. Use local review evidence rather than repeating an entire review by default. Expand inspection when evidence is missing, inconsistent, untrustworthy or insufficient for the risk. If missing/misnamed/failed, prescribe a focused correction and repeat required review. Report checks actually run and blockers.
 
 ## Split work on a single file
 
@@ -18,7 +18,9 @@ If one worker fits, give it the approved semantic structure, visual tokens/layou
 
 ## Planning and checkpoints
 
-Ground observable requirements, relevant facts and risk. Settle interfaces yourself, prefer vertical slices over arbitrary layers and check consequential uncertainty with bounded discovery. Budget each worker and reviewer using [context-fit planning](models-and-context.md#context-fit-planning). Submit the largest settled graph. Ordinary dependencies and checks do not require manual approvals; unresolved consequential decisions are exceptional.
+Before dispatch, decide the delegation and acceptance strategy in proportion to the task. Ground observable requirements, relevant facts and risk. Delegate focused discovery when cheaper than inspecting the repository yourself: ask for verified paths/symbols, findings, uncertainties and a concise recommendation rather than raw file dumps. Settle consequential interfaces yourself, prefer vertical slices over arbitrary layers and budget each worker and reviewer using [context-fit planning](models-and-context.md#context-fit-planning).
+
+Choose a manual checkpoint only when its result could materially change the plan or when the user explicitly requires approval. Examples: an unresolved visual direction or architecture, a diagnosis that changes the repair strategy, or an irreversible/high-impact decision. A known bug, settled feature or ordinary refactor normally needs no intermediate orchestrator approval. Submit the largest settled graph; use queue dependencies for routine handoffs, integration, checks and review/fix cycles. Do not wait between settled stages just to read their outputs.
 
 ## Plan and submit
 
@@ -117,7 +119,7 @@ Workers report decisions, paths, checks and blockers; orchestrator reads handoff
 
 ## Orchestrator-led checkpoints
 
-This is an exception to autonomous execution, not the standard pipeline. Use the existing queue, group context and brief revision APIs; `after` waits for attached automatic review/fix cycles but does not constitute approval of an unresolved design. Pause only the dependent branch when a consequential decision genuinely cannot be settled up front. Keep unrelated settled work queued.
+This is an exception to autonomous execution, not the standard pipeline. Use the existing queue, group context and brief revision APIs; `after` waits for attached automatic review/fix cycles but does not constitute approval of an unresolved design. Plan the decision boundary before dispatch when foreseeable, and pause only the dependent branch when a consequential decision genuinely cannot be settled up front or an unexpected contract-changing blocker arises. Keep unrelated settled work queued. Read only the evidence needed to make that decision, then release the remaining settled graph; do not make a checkpoint a second full implementation or review.
 
 For such an unsettled design/architecture or other consequential decision:
 1. Create the group and its shared user requirements. Enqueue only the discovery/design step(s). Require a concrete, inspectable text proposal and evidence, not an implementation.
