@@ -99,6 +99,6 @@ test('advanced dashboard controls stay accessible without occupying the default 
   for (const id of ['runtime-results', 'quality-categories', 'runtime-forecast']) {
     assert.match(html, new RegExp('<details class="runtime-disclosure">(?:(?!</details>)[\\s\\S])*id="' + id + '"'));
   }
-  assert.equal((html.match(/<details\\b/g) ?? []).length, (html.match(/<\\/details>/g) ?? []).length);
-  assert.match(read('app.css'), /\\.benchmark-overview-inline:empty \\{ display: none; \\}/);
+  assert.equal((html.match(/<details\b/g) ?? []).length, (html.match(/<\/details>/g) ?? []).length);
+  assert.match(read('app.css'), /\.benchmark-overview-inline:empty \{ display: none; \}/);
 });
