@@ -439,6 +439,9 @@ details[open] > summary .disclosure-chevron { transform: rotate(45deg); }
 .session-call-event pre { margin: 3px 0 6px; padding: 6px 8px; background: #111613; border-radius: 5px; color: var(--muted); font: .73rem/1.45 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 180px; overflow: auto; }
 .model-name { display: block; font: 600 .96rem/1.4 var(--mono); color: var(--accent); overflow-wrap: anywhere; }
 .model-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 5px; }
+.model-list-section { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px; justify-content: space-between; font-size: .78rem; font-weight: 600; margin: 8px 0 2px; }
+.model-list-section:first-child { margin-top: 0; }
+.model-list-section .secondary { font-weight: 400; }
 .model-service-start { margin-top: 10px; }
 .strata-catalog-header, .strata-model-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
 .strata-catalog-header { margin-bottom: 12px; }
@@ -911,7 +914,7 @@ meter[data-motion-meter]::-moz-meter-bar { background: transparent; }
 /* Engine selector uses the same segmented control as the Chat/Work switch. */
 /* The engine selector can take a second header row in narrow split panels. */
 #models-panel > .panel-header { flex-wrap: wrap; gap: 8px 12px; }
-#model-catalog-switch { display: grid; grid-template-columns: minmax(max-content, 1fr) minmax(max-content, 1fr); flex: 0 1 auto; max-width: 100%; gap: 3px; }
+#model-catalog-switch { display: grid; grid-template-columns: repeat(3, minmax(max-content, 1fr)); flex: 0 1 auto; max-width: 100%; gap: 3px; }
 #model-catalog-switch button { font-size: .75rem; padding: 6px 9px; min-width: max-content; white-space: nowrap; }
 #model-list-message:not([hidden]) + #model-list:not([hidden]) { margin-top: 10px; }
 .model-code-mode-setting { display: grid; gap: 6px; margin-top: 14px; }
@@ -949,7 +952,7 @@ meter[data-motion-meter]::-moz-meter-bar { background: transparent; }
   .benchmark-analysis-card .agents-card-identity > .empty-state-icon { display: none; }
 }
 @media (max-width: 420px) {
-  #model-catalog-switch { grid-template-columns: repeat(2, minmax(0, 1fr)); width: 100%; }
+  #model-catalog-switch { grid-template-columns: repeat(3, minmax(0, 1fr)); width: 100%; }
   #model-catalog-switch button { min-width: 0; white-space: normal; overflow-wrap: anywhere; }
 }
 

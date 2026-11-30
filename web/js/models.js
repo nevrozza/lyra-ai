@@ -9,21 +9,20 @@ const farFuture = 100 * 365 * 24 * 60 * 60 * 1000;
 
 export function createModels(session, { refreshControls, requestMetrics }) {
   const catalogSelector = get('model-catalog');
-  const strata = () => catalogSelector.value === 'rustingstrata';
+  const mode = () => catalogSelector.value;
+  const engineFor = name => isStrataModel(name) ? 'rustingstrata' : 'ollama';
+  const strata = () => engineFor(displayedModel()) === 'rustingstrata' || (!displayedModel() && mode() === 'rustingstrata');
   const providerName = () => strata() ? 'RustingStrata' : 'Ollama';
   const isStrataModel = name => name?.startsWith('rustingstrata::');
   const labelFor = name => isStrataModel(name) ? (importedModelLabel(name, session.metrics?.inference_model_labels) ?? name.slice('rustingstrata::'.length)) : name;
   const benchmarkPath = () => strata() ? '/model/rustingstrata/benchmark' : '/model/benchmark';
+  const analysisPath = () => mode() === 'both' ? '/model/benchmark/both' : mode() === 'rustingstrata' ? '/model/rustingstrata/benchmark' : '/model/benchmark';
+  const profileLabel = () => mode() === 'both' ? 'Ollama + RS' : mode() === 'rustingstrata' ? 'RustingStrata' : 'Ollama';
   const strataPost = (path, payload) => postModel('/model/rustingstrata/' + path, session.run?.model, payload);
   const errorFor = async (response, model) => isStrataModel(model)
     ? (await response.text() || modelResponseError(response, 'RustingStrata')) : modelResponseError(response);
   let localModels;
   const switchButtons = [...get('model-catalog-switch').querySelectorAll('button')];
-  for (const button of switchButtons) button.addEventListener('click', () => {
-    if (catalogSelector.value === button.dataset.provider) return;
-    catalogSelector.value = button.dataset.provider;
-    catalogSelector.dispatchEvent(new Event('change'));
-  });
   const ollamaStart = get('ollama-start');
   const ollamaStartControls = get('ollama-start-controls');
   const ollamaStartError = get('ollama-start-error');
@@ -53,7 +52,7 @@ export function createModels(session, { refreshControls, requestMetrics }) {
   const profileRun = get('benchmark-profile-run');
   const quickRun = get('benchmark-quick-run');
   const codeModeComparison = get('benchmark-code-mode');
-  const batchPicker = createBenchmarkPicker(session, () => displayedModel(), refreshControls, liveCatalog, labelFor, () => catalogSelector.value);
+  const batchPicker = createBenchmarkPicker(session, () => displayedModel(), refreshControls, liveCatalog, labelFor, () => strata() ? 'rustingstrata' : 'ollama');
   const description = get('model-description');
   const descriptionForm = get('model-description-form');
   const editDescription = get('edit-description');
@@ -99,7 +98,7 @@ export function createModels(session, { refreshControls, requestMetrics }) {
     const state = analysisState();
     if (analysisText.value !== state.text) analysisText.value = state.text;
     analysisStatus.textContent = state.status;
-    get('benchmark-analysis-provider').textContent = providerName();
+    get('benchmark-analysis-provider').textContent = profileLabel();
     if (previewingAnalysis && analysisDialog.open) switchAnalysisTab(true);
   }
   function switchAnalysis() {
@@ -107,7 +106,7 @@ export function createModels(session, { refreshControls, requestMetrics }) {
     if (analysisDialog.open && !analysisState().loading) readAnalysis();
   }
   async function readAnalysis(adoptRevision = false) {
-    const state = analysisState(), path = benchmarkPath() + '/analysis';
+    const state = analysisState(), path = analysisPath() + '/analysis';
     if (state.loading) return;
     const ticket = ++state.ticket;
     state.loading = true;
@@ -146,7 +145,7 @@ export function createModels(session, { refreshControls, requestMetrics }) {
   get('benchmark-analysis-refresh').addEventListener('click', () => readAnalysis(true));
   analysisSave.addEventListener('click', async () => {
     if (analysisSave.disabled) return;
-    const state = analysisState(), path = benchmarkPath() + '/analysis';
+    const state = analysisState(), path = analysisPath() + '/analysis';
     const ticket = ++state.ticket;
     state.loading = true; refreshControls();
     try {
@@ -163,20 +162,20 @@ export function createModels(session, { refreshControls, requestMetrics }) {
     finally { if (ticket === state.ticket) { state.loading = false; if (state === analysisState()) { showAnalysis(); refreshControls(); } } }
   });
   get('benchmark-export').addEventListener('click', async () => {
-    const state = analysisState(), path = benchmarkPath() + '/export', provider = catalogSelector.value;
+    const state = analysisState(), path = analysisPath() + '/export', provider = catalogSelector.value;
     try {
       const response = await fetch(path);
       if (!response.ok) throw Error(await response.text());
       const data = await response.json();
       const url = URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:'application/json'}));
-      const link=document.createElement('a');link.href=url;link.download=provider === 'ollama' ? 'lyra-benchmarks.json' : 'lyra-benchmarks-rustingstrata.json';link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+      const link=document.createElement('a');link.href=url;link.download=provider === 'both' ? 'lyra-benchmarks-both.json' : provider === 'ollama' ? 'lyra-benchmarks.json' : 'lyra-benchmarks-rustingstrata.json';link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
     } catch(error) { state.status=String(error.message??error); if (state === analysisState()) showAnalysis(); }
   });
   scenarioRun.addEventListener('click',()=>{
     if(!scenarioRun.disabled)changeModel('benchmark-profile','/model/benchmark/scenarios',{scenarios:[get('benchmark-scenario').value]});
   });
 
-  const roleSettings = createRoleSettings(session, () => list.render(catalogNames(), session.metrics?.models, observedModel, liveCatalog(), providerName()));
+  const roleSettings = createRoleSettings(session, () => renderList(session.metrics?.models), catalogSelector, switchButtons);
   const list = createModelList({ selectModel, statusFor: modelStatus, labelFor, rolesFor: name => roleSettings.rolesFor(name) });
   const settings = createContextSettings(session, {
     displayedModel, getRecord: () => benchmarkRecord, isMemoryChanging, refreshControls, requestMetrics,
@@ -195,7 +194,7 @@ export function createModels(session, { refreshControls, requestMetrics }) {
 
   function renderControls() {
     const ollamaOnline = Array.isArray(session.metrics?.installed_models);
-    ollamaStartControls.hidden = strata() || window.location.hostname !== '127.0.0.1' || ollamaOnline || session.closed;
+    ollamaStartControls.hidden = mode() === 'rustingstrata' || window.location.hostname !== '127.0.0.1' || ollamaOnline || session.closed;
     ollamaStart.disabled = startingOllama || !session.online;
     ollamaStart.textContent = startingOllama ? 'Ollama запускается…' : 'Запустить Ollama';
     if (ollamaOnline) ollamaStartError.hidden = true;
@@ -271,17 +270,45 @@ export function createModels(session, { refreshControls, requestMetrics }) {
     roleSettings.update();
   }
 
-  function liveCatalog() {
+  function engineLive(engine) {
     const metrics = session.metrics;
-    if (!strata()) return metrics?.installed_models;
+    if (engine === 'ollama') return metrics?.installed_models;
     if (!metrics) return undefined;
     return metrics.rustingstrata_catalog_online
       ? (metrics.inference_models ?? []).filter(isStrataModel) : null;
   }
 
-  function catalogNames() {
+  function engineNames(engine) {
     const metrics = session.metrics;
-    return modelCatalogNames(liveCatalog(), strata() ? (metrics?.cached_rustingstrata_models ?? localModels) : metrics?.cached_ollama_models);
+    return modelCatalogNames(engineLive(engine), engine === 'rustingstrata' ? (metrics?.cached_rustingstrata_models ?? localModels) : metrics?.cached_ollama_models);
+  }
+
+  function liveCatalog() {
+    return engineLive(strata() ? 'rustingstrata' : 'ollama');
+  }
+
+  function catalogNames() {
+    if (mode() !== 'both') return engineNames(mode());
+    return [...(engineNames('ollama') ?? []), ...(engineNames('rustingstrata') ?? [])];
+  }
+
+  function listLive() {
+    if (mode() !== 'both') return engineLive(mode());
+    const live = [engineLive('ollama'), engineLive('rustingstrata')];
+    if (live.some(Array.isArray)) return live.flatMap(names => names ?? []);
+    return live.some(names => names === undefined) ? undefined : null;
+  }
+
+  function listSections() {
+    return mode() === 'both' ? ['ollama', 'rustingstrata'].map(engine => ({
+      title: engine === 'ollama' ? 'Ollama' : 'RustingStrata',
+      names: engineNames(engine) ?? [],
+      live: engineLive(engine),
+    })) : undefined;
+  }
+
+  function renderList(models) {
+    list.render(catalogNames(), models, observedModel, listLive(), profileLabel(), listSections());
   }
 
   function displayedModel() {
@@ -530,7 +557,7 @@ export function createModels(session, { refreshControls, requestMetrics }) {
     if (modelChanged || benchmarkUpdated) readBenchmark(model, modelChanged);
     if (benchmarkUpdated && analysisDialog.open && !analysisState().loading) readAnalysis();
     if (modelChanged || benchmarkUpdated) settings.readEstimate(model, modelChanged);
-    list.render(names, models, observedModel, liveCatalog(), providerName());
+    renderList(models);
     const hasModel = Boolean(names?.includes(model));
     get('selected-model').hidden = !hasModel;
     get('model-name').textContent = labelFor(model) ?? '';
@@ -573,10 +600,10 @@ export function createModels(session, { refreshControls, requestMetrics }) {
     },
     showClosed() {
       get('context-memory-warning').hidden = true;
-      list.render(catalogNames(), session.metrics?.models, observedModel, liveCatalog(), providerName());
+      renderList(session.metrics?.models);
     },
     tick() {
-      list.refreshCountdown(catalogNames(), session.metrics?.models, observedModel, liveCatalog(), providerName());
+      list.refreshCountdown(catalogNames(), session.metrics?.models, observedModel, listLive(), profileLabel(), listSections());
     },
     refreshMemoryWarning: settings.refreshMemoryWarning,
     beginMemorySample: settings.beginSample,
@@ -665,7 +692,7 @@ function renderBenchmarkBatch(batch, run, labelFor) {
   }));
 }
 
-function createRoleSettings(session, onSaved) {
+function createRoleSettings(session, onSaved, catalogSelector, switchButtons) {
   const form = get('model-roles-form');
   const fields = [...form.querySelectorAll('select')];
   const button = get('save-model-roles');
@@ -675,13 +702,27 @@ function createRoleSettings(session, onSaved) {
   let busy = false;
   let online = false;
   let optionsKey;
+  let modeLoaded = false;
+  const mode = () => catalogSelector.value;
+  const rolesPath = () => '/model/intelligence?mode=' + encodeURIComponent(mode());
+  function applyMode(value) {
+    if (value !== mode()) {
+      saved = undefined;
+      draft = undefined;
+      optionsKey = undefined;
+      catalogSelector.value = value;
+      catalogSelector.dispatchEvent(new Event('change'));
+    }
+    for (const button of switchButtons) button.setAttribute('aria-pressed', String(button.dataset.provider === value));
+  }
 
   function render() {
     const metrics = session.metrics;
     const live = metrics?.inference_models ?? [];
     const ollama = modelCatalogNames(metrics?.installed_models, metrics?.cached_ollama_models) ?? [];
     const strata = modelCatalogNames(metrics?.rustingstrata_catalog_online ? live.filter(name => name.startsWith('rustingstrata::')) : null, metrics?.cached_rustingstrata_models) ?? [];
-    const installed = [...new Set([...ollama, ...strata, ...live])];
+    const installed = [...new Set([...ollama, ...strata, ...live])].filter(name =>
+      mode() === 'both' || name.startsWith('rustingstrata::') === (mode() === 'rustingstrata'));
     const label = name => providerModelLabel(name, metrics?.inference_model_labels);
     const key = JSON.stringify([installed.map(name => [name, label(name)]), draft]);
     if (key !== optionsKey) {
@@ -694,6 +735,7 @@ function createRoleSettings(session, onSaved) {
         field.value = value ?? '';
       }
     }
+    for (const button of switchButtons) button.disabled = !online || busy || !modeLoaded;
     for (const field of fields) field.disabled = !online || busy || !draft;
     button.disabled = !online || busy || !draft || fields.every(field => draft[field.name] === saved[field.name]);
   }
@@ -703,7 +745,11 @@ function createRoleSettings(session, onSaved) {
     busy = true;
     render();
     try {
-      const response = await fetch('/model/intelligence');
+      const profile = await fetch('/model/routing');
+      if (!profile.ok) throw new Error('Не удалось загрузить профиль маршрутизации.');
+      applyMode(await profile.json());
+      modeLoaded = true;
+      const response = await fetch(rolesPath());
       if (!response.ok) throw new Error();
       saved = await response.json();
       draft = { ...saved };
@@ -715,6 +761,33 @@ function createRoleSettings(session, onSaved) {
       busy = false;
       render();
     }
+  }
+
+  for (const switchButton of switchButtons) {
+    switchButton.addEventListener('click', async () => {
+      if (switchButton.disabled || switchButton.dataset.provider === mode()) return;
+      busy = true;
+      render();
+      try {
+        const response = await fetch('/model/routing', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ mode: switchButton.dataset.provider }),
+        });
+        if (!response.ok) throw new Error(await response.text());
+        applyMode(await response.json());
+        const roles = await fetch(rolesPath());
+        if (!roles.ok) throw new Error('Не удалось загрузить уровни выбранного профиля.');
+        saved = await roles.json();
+        draft = { ...saved };
+        onSaved();
+        feedback.textContent = '';
+      } catch (error) {
+        feedback.textContent = error.message || 'Не удалось переключить профиль.';
+      } finally {
+        busy = false;
+        render();
+      }
+    });
   }
 
   for (const field of fields) {
@@ -731,7 +804,7 @@ function createRoleSettings(session, onSaved) {
     busy = true;
     render();
     try {
-      const response = await fetch('/model/intelligence', {
+      const response = await fetch(rolesPath(), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(draft),

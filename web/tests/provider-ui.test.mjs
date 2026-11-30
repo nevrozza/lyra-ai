@@ -29,3 +29,16 @@ test('RustingStrata Auto uses measured context profiles; unsupported scenario re
   assert.match(models, /scenarioRun.disabled=strata\(\)\|\|/);
   assert.match(read('../js/benchmark-results.js'), /Auto выбирает наибольшее измеренное окно/);
 });
+
+test('routing profile controls three catalog modes without replacing the selected-model panel', () => {
+  for (const mode of ['both', 'ollama', 'rustingstrata']) {
+    assert.match(html, new RegExp('data-provider="' + mode + '"'));
+    assert.match(html, new RegExp('option value="' + mode + '"'));
+  }
+  assert.match(models, /function listSections\(\)/);
+  assert.match(models, /function selectModel\(model\)[\s\S]*?inspectedModels\.set\(catalogSelector\.value, model\)/);
+  assert.match(models, /\/model\/intelligence\?mode=/);
+  assert.match(models, /\/model\/benchmark\/both/);
+  assert.match(models, /\/model\/routing/);
+  assert.match(read('../js/model-list.js'), /model-list-section/);
+});
