@@ -965,6 +965,84 @@ function createResourceSettings(session, displayedModel, onChanged) {
     }catch(error){feedback.textContent=error.message;}
     finally{saving=false;render();}
   });
+  const qualityStatus=get('quality-status'),qualitySummary=get('quality-summary'),qualityCategories=get('quality-categories'),qualityRecent=get('quality-recent');
+  const categoryLabels={mechanical:'Механические правки',implementation:'Реализация',bug_fix:'Исправление ошибок',refactor:'Рефакторинг',review:'Ревью',other:'Другое'};
+  const complexityLabels={trivial:'Тривиальная',simple:'Простая',moderate:'Средняя',complex:'Сложная',unknown:'Не указана'};
+  const verdictLabels={accepted:'Принято',needs_changes:'Нужны правки',rejected:'Отклонено'};
+  const fraction=(n,d)=>d?whole.format(n??0)+' / '+whole.format(d)+' ('+oneDecimal.format(100*(n??0)/d)+'%)':'—';
+  function renderQuality(data,model){
+    qualitySummary.replaceChildren();qualityCategories.replaceChildren();qualityRecent.replaceChildren();
+    const s=data.models?.[model];
+    qualityStatus.textContent=s?'Наблюдения по сохранённому тегу модели; сложность задаётся при делегировании. Время — от начала задачи до принятия локальным ревью, включая ожидание и доработки.':'Пока нет записанных задач.';
+    if(!s)return;
+    for(const [title,value] of [
+      ['Задач в выборке',s.tasks],
+      ['Первое локальное ревью',fraction(s.first_review_accepted,s.reviewed)],
+      ['Без повторного запуска исполнителя',fraction(s.accepted_without_root_retry,s.reviewed)],
+      ['Принято после правок',s.accepted_after_changes],
+      ['Остались замечания',s.review_changes_unresolved],
+      ['Без валидного ревью',s.technical_or_unconfirmed],
+      ['Доработки завершены',s.correction_completed+' / '+s.correction_steps],
+      ['Смена исполнителя',s.changed_executor],
+      ['Среднее до принятия',s.accepted_time_samples?duration(s.accepted_time_total_ms/s.accepted_time_samples):'—'],
+      ['Оценка оркестратора',fraction(s.orchestrator_accepted,s.orchestrator_rated)],
+      ['Оценка пользователя',fraction(s.user_accepted,s.user_rated)],
+      ['Проверки (по отчётам)',s.reported_checks_passed+' пройдено / '+s.reported_checks_failed+' не пройдено']
+    ]){
+      const node=element('div','');node.className='benchmark-overview-card';
+      node.append(element('span',title),element('strong',String(value)));qualitySummary.append(node);
+    }
+    const statuses={completed:'Завершено',failed:'Ошибка',oom_reported:'OOM (по сообщению)',cancelled:'Отмена',interrupted:'Прервано',context_full:'Переполнение контекста',output_limit:'Лимит вывода',blocked:'Заблокировано',other:'Другое'};
+    const counts=Object.entries(s.root_outcomes??{}).map(([k,n])=>(statuses[k]??k)+': '+n);
+    if(counts.length)qualityStatus.textContent+=' Статусы исполнителя: '+counts.join(' · ')+'.';
+    for(const row of data.by_category??[]){
+      const p=row.summary,tr=element('tr','');
+      tr.append(element('th',(categoryLabels[row.category]??row.category)+' / '+(complexityLabels[row.complexity]??row.complexity)),
+        element('td',String(p.tasks)),element('td',fraction(p.first_review_accepted,p.reviewed)),
+        element('td',String(p.accepted_after_changes)),element('td',String(p.review_changes_unresolved)),element('td',String(p.technical_or_unconfirmed)));
+      qualityCategories.append(tr);
+    }
+    for(const row of data.recent??[]){
+      const node=element('div','');node.className='runtime-observation';
+      node.append(element('strong','Проект #'+row.project_id+' · задача #'+row.root_id+' · '+(categoryLabels[row.classification?.category]??'Другое')),
+        element('small',(statuses[row.status]??row.status)+' · '+new Date(row.started_at_ms).toLocaleString('ru-RU')+' · попыток: '+row.root_attempts),
+        element('small','Первое / последнее ревью: '+(verdictLabels[row.first_review]??'—')+' / '+(verdictLabels[row.latest_review]??'—')+' · фиксов: '+row.correction_steps),
+        element('small','Ревьюеры: '+(row.reviewers?.join(', ')||'—')+' · исполнители правок: '+(row.fix_models?.join(', ')||'—')),
+        element('small','Оркестратор: '+(verdictLabels[row.orchestrator?.verdict]??'—')+' · пользователь: '+(verdictLabels[row.user?.verdict]??'—')));
+      for(const [name,feedback] of [['Оркестратор',row.orchestrator],['Пользователь',row.user]]){
+        if(feedback?.checks)node.append(element('small',name+' · проверки: '+feedback.checks+(feedback.check_evidence?' · '+feedback.check_evidence:'')));
+      }
+      if(row.status==='completed'){
+        const actions=element('div','');actions.className='model-actions';
+        for(const [verdict,label] of Object.entries(verdictLabels)){
+          const button=element('button',label);button.type='button';button.className='unload';
+          button.setAttribute('aria-pressed',String(row.user?.verdict===verdict));
+          button.addEventListener('click',async()=>{
+            if(!window.confirm('Записать вашу оценку результата задачи #'+row.root_id+': '+label+'?'))return;
+            for(const b of actions.querySelectorAll('button'))b.disabled=true;
+            try{
+              const response=await fetch('/model/delegation-quality/feedback',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({project_id:row.project_id,root_id:row.root_id,verdict})});
+              if(!response.ok)throw Error(await response.text()||'HTTP '+response.status);
+              if(model===displayedModel())readRuntime();
+            }catch(error){qualityStatus.textContent=error.message;for(const b of actions.querySelectorAll('button'))b.disabled=false;}
+          });
+          actions.append(button);
+        }
+        node.append(actions);
+      }
+      qualityRecent.append(node);
+    }
+  }
+  async function readQuality(model,ticket){
+    qualityStatus.textContent='Загружаем оценки…';
+    qualitySummary.replaceChildren();qualityCategories.replaceChildren();qualityRecent.replaceChildren();
+    try{
+      const response=await fetch('/model/delegation-quality?model='+encodeURIComponent(model));
+      if(!response.ok)throw Error('HTTP '+response.status);
+      const data=await response.json();
+      if(ticket===runtimeTicket&&model===displayedModel())renderQuality(data,model);
+    }catch(error){if(ticket===runtimeTicket)qualityStatus.textContent='Не удалось загрузить оценки: '+error.message;}
+  }
   function renderRuntime(data) {
     results.replaceChildren();observations.replaceChildren();summary.replaceChildren();
     const runs=data.reduce((n,p)=>n+p.runs,0), success=data.reduce((n,p)=>n+p.successful,0), oom=data.reduce((n,p)=>n+p.oom,0);
@@ -1001,7 +1079,8 @@ function createResourceSettings(session, displayedModel, onChanged) {
   async function readRuntime() {
     const model=displayedModel(), ticket=++runtimeTicket;
     runtimeModel=model;
-    if(!model){runtimeData=[];renderRuntime([]);return;}
+    if(!model){runtimeData=[];renderRuntime([]);renderQuality({},model);return;}
+    void readQuality(model,ticket);
     runtimeStatus.textContent='Загружаем статистику…';
     try{
       const response=await fetch('/model/runtime-profiles?model='+encodeURIComponent(model));
@@ -1036,7 +1115,10 @@ function createResourceSettings(session, displayedModel, onChanged) {
     try{
       const response=await fetch('/model/runtime-profiles'+(model?'?model='+encodeURIComponent(model):''));
       if(!response.ok)throw Error('HTTP '+response.status);
-      const blob=new Blob([JSON.stringify(await response.json(),null,2)],{type:'application/json'});
+      const profiles=await response.json();
+      const qualityResponse=await fetch('/model/delegation-quality'+(model?'?model='+encodeURIComponent(model):''));
+      if(!qualityResponse.ok)throw Error('HTTP '+qualityResponse.status);
+      const blob=new Blob([JSON.stringify({runtime_profiles:profiles,delegation_quality:await qualityResponse.json()},null,2)],{type:'application/json'});
       const url=URL.createObjectURL(blob), link=document.createElement('a');
       link.href=url;link.download=model?'lyra-runtime-model.json':'lyra-runtime-profiles.json';link.click();URL.revokeObjectURL(url);
     }catch(error){(model?runtimeStatus:feedback).textContent=error.message;}
@@ -1065,7 +1147,7 @@ function createResourceSettings(session, displayedModel, onChanged) {
       render();
     },
     refreshVisible(changed){
-      if(changed){runtimeTicket++;runtimeModel=undefined;runtimeData=undefined;results.replaceChildren();summary.replaceChildren();observations.replaceChildren();get('runtime-forecast').replaceChildren();runtimeStatus.textContent='';}
+      if(changed){runtimeTicket++;runtimeModel=undefined;runtimeData=undefined;results.replaceChildren();summary.replaceChildren();observations.replaceChildren();get('runtime-forecast').replaceChildren();qualitySummary.replaceChildren();qualityCategories.replaceChildren();qualityRecent.replaceChildren();qualityStatus.textContent='';runtimeStatus.textContent='';}
       if(runtimeDialog.open&&runtimeTab.getAttribute('aria-pressed')==='true')readRuntime();
     },
   };

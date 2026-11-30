@@ -29,9 +29,10 @@ impl Classification{
 pub(super) enum Stage{Root,Review,Fix,Launch}
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(rename_all="snake_case")]
-pub(super) enum Outcome{Completed,Failed,Cancelled,Interrupted,ContextFull,OutputLimit,Blocked,Other}
+pub(super) enum Outcome{Completed,Failed,OomReported,Cancelled,Interrupted,ContextFull,OutputLimit,Blocked,Other}
 impl Outcome{
-    pub(super) fn from_status(status:Status)->Self{match status{
+    pub(super) fn from_status(status:Status,error:&str)->Self{match status{
+        Status::Failed if ["out of memory","failed to allocate memory","cuda_error_out_of_memory","not enough memory"].iter().any(|needle|error.to_ascii_lowercase().contains(*needle))=>Self::OomReported,
         Status::Completed=>Self::Completed,Status::Failed=>Self::Failed,Status::Cancelled=>Self::Cancelled,
         Status::Interrupted=>Self::Interrupted,Status::ContextFull=>Self::ContextFull,Status::OutputLimit=>Self::OutputLimit,
         Status::Blocked=>Self::Blocked,_=>Self::Other}}
@@ -52,10 +53,10 @@ pub(super) enum Source{Orchestrator,User}
 #[serde(rename_all="snake_case")]
 enum Check{Passed,Failed,NotRun}
 #[derive(Clone,Debug,Serialize,Deserialize)]
-struct Feedback{verdict:Verdict,at_ms:u64,checks:Option<Check>}
+struct Feedback{verdict:Verdict,at_ms:u64,checks:Option<Check>,#[serde(default,skip_serializing_if="Option::is_none")] check_evidence:Option<String>}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct FeedbackInput{project_id:u64,root_id:u64,verdict:Verdict,checks:Option<Check>}
+pub(super) struct FeedbackInput{project_id:u64,root_id:u64,verdict:Verdict,checks:Option<Check>,check_evidence:Option<String>}
 #[derive(Clone,Debug,Serialize,Deserialize)]
 struct Root{
     root:Event,steps:Vec<Event>,orchestrator:Option<Feedback>,user:Option<Feedback>,
@@ -80,6 +81,8 @@ impl Root{
 struct Summary{
     tasks:usize,completed_process:usize,technical_or_unconfirmed:usize,
     reviewed:usize,first_review_accepted:usize,first_review_needs_changes:usize,
+    accepted_without_root_retry:usize,root_retried:usize,
+    root_outcomes:BTreeMap<String,usize>,
     accepted_after_changes:usize,review_changes_unresolved:usize,
     correction_steps:usize,correction_completed:usize,changed_executor:usize,
     accepted_time_samples:usize,accepted_time_total_ms:u64,
@@ -89,10 +92,16 @@ struct Summary{
 impl Summary{
     fn add(&mut self,r:&Root){
         self.tasks+=1;
+        let outcome=serde_json::to_value(r.root.status).ok().and_then(|v|v.as_str().map(str::to_owned)).unwrap_or_else(||"unknown".into());
+        *self.root_outcomes.entry(outcome).or_default()+=1;
+        if r.root_had_retry{self.root_retried+=1;}
         if r.root.status==Outcome::Completed{self.completed_process+=1;}
         if let Some(first)=r.first_review(){
             self.reviewed+=1;
-            if first==Verdict::Accepted{self.first_review_accepted+=1;}
+            if first==Verdict::Accepted{
+                self.first_review_accepted+=1;
+                if !r.root_had_retry{self.accepted_without_root_retry+=1;}
+            }
             if first==Verdict::NeedsChanges{
                 self.first_review_needs_changes+=1;
                 if r.latest_review()==Some(Verdict::Accepted){self.accepted_after_changes+=1;}else{self.review_changes_unresolved+=1;}
@@ -160,7 +169,12 @@ impl Store{
         let root=next.iter_mut().find(|r|r.root.project_id==input.project_id&&r.root.root_id==input.root_id)
             .ok_or_else(||io::Error::new(io::ErrorKind::NotFound,"No recorded delegation root"))?;
         if root.root.status!=Outcome::Completed{return Err(io::Error::new(io::ErrorKind::InvalidInput,"Only a completed worker output may be evaluated"));}
-        let f=Some(Feedback{verdict:input.verdict,at_ms:now_ms(),checks:input.checks});
+        let evidence=input.check_evidence.map(|s|s.trim().to_owned());
+        if evidence.as_ref().is_some_and(|s|s.len()>500)
+            || (matches!(input.checks,Some(Check::Passed|Check::Failed))&&evidence.as_ref().is_none_or(|s|s.is_empty())){
+            return Err(io::Error::new(io::ErrorKind::InvalidInput,"Reported checks require actual short evidence (up to 500 bytes)"));
+        }
+        let f=Some(Feedback{verdict:input.verdict,at_ms:now_ms(),checks:input.checks,check_evidence:evidence});
         match source{Source::Orchestrator=>root.orchestrator=f,Source::User=>root.user=f}
         save(&self.path,&next)?;*rows=next;Ok(())
     }
@@ -187,7 +201,7 @@ impl Store{
         json!({"models":models,"by_category":by_category,"recent":recent,"retention_roots":MAX_ROOTS,
             "scope":"observed queued tasks since collection began; local reviewer verdicts and explicit feedback are separate; not calibrated success probabilities"})
     }
-    fn reset(&self,model:Option<&str>)->io::Result<()>{
+    pub(super) fn reset(&self,model:Option<&str>)->io::Result<()>{
         let mut rows=self.rows.lock().map_err(|e|io::Error::other(e.to_string()))?;
         let next=rows.iter().filter(|r|model.is_some_and(|m|m!=r.root.model)).cloned().collect::<Vec<_>>();
         save(&self.path,&next)?;*rows=next;Ok(())

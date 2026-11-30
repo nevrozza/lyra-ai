@@ -122,6 +122,7 @@ async fn handle(
                     | "cancel_project_task"
                     | "retry_project_task"
                     | "complete_project_step"
+                    | "record_delegation_feedback"
                     | "list_mcp_servers"
                     | "save_mcp_server"
                     | "set_mcp_server_enabled"
@@ -537,6 +538,8 @@ fn tools() -> Value {
     tools.as_array_mut().expect("tool definitions").extend([
         orchestrator_skill::tool(),
         complete_step,
+        json!({"name":"record_delegation_feedback","description":"Record your own explicit acceptance or rejection of an already evaluated queued task output. Use its original root ID, not a review/fix child. Never claim user approval or tests you did not observe. This changes descriptive statistics only.",
+            "inputSchema":{"type":"object","properties":{"project_id":{"type":"integer","minimum":1},"root_id":{"type":"integer","minimum":1},"verdict":{"enum":["accepted","needs_changes","rejected"]},"checks":{"enum":["passed","failed","not_run"]},"check_evidence":{"type":"string","maxLength":500,"description":"Required for passed/failed: actual command or check and observed outcome, without secrets."}},"required":["project_id","root_id","verdict"],"additionalProperties":false}}),
         retry_task,
         enqueue_and_wait,
         await_project_tasks,
@@ -832,6 +835,14 @@ async fn call(
         "await_project_tasks" => project_result(projects::queue::await_tasks(app, arguments(args)?).await),
         "retry_project_task" => project_result(projects::queue::retry(app, arguments(args)?).await),
         "get_project_tasks" => project_result(projects::queue::query(app, arguments(args)?).await),
+        "record_delegation_feedback" => {
+            let input:super::delegation_quality::FeedbackInput=arguments(args)?;
+            let store=app.clone();
+            tokio::task::spawn_blocking(move||store.delegation_quality.feedback(input,super::delegation_quality::Source::Orchestrator))
+                .await.map_err(|e|e.to_string())?.map_err(|e|e.to_string())?;
+            app.task.send_modify(crate::run::Snapshot::model_record_changed);
+            Ok("Orchestrator feedback saved".into())
+        }
         "complete_project_step" => {
             project_result(projects::queue::complete_external(app, arguments(args)?).await)
         }
@@ -1500,7 +1511,8 @@ async fn inspect(app: Arc<App>, request: Inspect) -> Result<String, String> {
         });
         let cost=routing_cost(&benchmark,identity,residents,context_window.map(u64::from),workload);
         return Ok(json!({ "model": model, "context_tokens": context_window, "context_source": context_source, "context_reason": selection.reason,
-            "benchmark_and_settings": benchmark, "agent_benchmark_scorecard":scorecard,"routing_cost":cost,"busy": app.task.borrow().busy() }).to_string());
+            "benchmark_and_settings": benchmark, "agent_benchmark_scorecard":scorecard,"routing_cost":cost,
+            "delegation_quality":app.delegation_quality.export(Some(&model),None,false),"busy": app.task.borrow().busy() }).to_string());
     }
     let metrics = app.metrics.lock().await.sample().await;
     let mut output = format!("busy={}", app.task.borrow().busy());
@@ -1514,6 +1526,10 @@ async fn inspect(app: Arc<App>, request: Inspect) -> Result<String, String> {
         inference_models.extend(tokio::task::spawn_blocking(move || providers::additional_models(&store)).await.unwrap_or_default());
         inference_models.retain(|name| mode.allows_model(name));
         write!(output, "\ninference_models={}", json!(inference_models)).expect("writing to String");
+        let mut quality=app.delegation_quality.export(None,None,false);
+        if let Some(models)=quality["models"].as_object_mut(){models.retain(|name,_|inference_models.contains(name));}
+        if let Some(rows)=quality["by_category"].as_array_mut(){rows.retain(|row|row["model"].as_str().is_some_and(|name|inference_models.iter().any(|model|model==name)));}
+        write!(output,"\ndelegation_quality={quality}").expect("writing to String");
         let store = app.clone();
         let skills = tokio::task::spawn_blocking(move || store.skills.list()).await
             .map_err(|_| "Could not read skills")?
@@ -1596,6 +1612,7 @@ async fn inspect(app: Arc<App>, request: Inspect) -> Result<String, String> {
             json!({
                 "model": model,
                 "routing_cost":cost,
+                "delegation_quality":app.delegation_quality.export(Some(&model),None,false),
                 "agent_benchmark_scorecard":record.code_mode_benchmark.as_ref().map(|report|report.scorecard_with_identity(
                     report.identity_matches(metrics.model_digests.as_ref().and_then(|d|d.get(&model)),metrics.ollama_version.as_ref()))),
                 "code_mode_benchmark_identity_matches": record.code_mode_benchmark.as_ref().and_then(|report| report.identity_matches(metrics.model_digests.as_ref().and_then(|d| d.get(&model)), metrics.ollama_version.as_ref())),

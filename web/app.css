@@ -1118,3 +1118,8 @@ meter[data-motion-meter]::-moz-meter-bar { background: transparent; }
 #benchmark-capabilities { margin-bottom:var(--space-3); }
 #benchmark-capabilities h3 { font-size:.9rem; margin:0 0 6px; }
 #benchmark-capability-results small { display:block; font-size:.7rem; color:var(--muted); margin-top:3px; }
+
+.delegation-quality-panel { margin:var(--space-3) 0; padding-top:var(--space-3); border-top:1px solid var(--line); }
+.delegation-quality-panel h3 { margin:0 0 6px; }
+.delegation-quality-panel .model-actions { flex-wrap:wrap; }
+.delegation-quality-panel button[aria-pressed=true] { border-color:var(--accent); color:var(--accent); }

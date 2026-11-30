@@ -598,6 +598,16 @@
       <div class="benchmark-table-scroll" role="region" aria-label="Статистика по конфигурациям" tabindex="0">
         <table class="runtime-table"><thead><tr><th>Конфигурация</th><th>Запуски / успех</th><th>OOM</th><th>Пик раннера VRAM / RAM</th><th>Пик системы VRAM / RAM</th><th>Эфф. ток/с</th></tr></thead><tbody id="runtime-results"></tbody></table>
       </div>
+      <section id="delegation-quality-panel" class="delegation-quality-panel">
+        <h3>Качество делегирования</h3>
+        <p class="secondary">Оценки существующих ревью, оркестратора и пользователя раздельны. Завершение процесса не равно принятому результату. Сбор включается настройкой пассивного профилирования.</p>
+        <p id="quality-status" class="secondary" role="status"></p>
+        <div id="quality-summary" class="benchmark-overview-grid"></div>
+        <div class="benchmark-table-scroll" role="region" aria-label="Качество по категориям задач" tabindex="0">
+          <table class="runtime-table"><thead><tr><th>Тип / сложность</th><th>Задач</th><th>Принято на первом ревью</th><th>После правок</th><th>Остались замечания</th><th>Нет оценки ревью</th></tr></thead><tbody id="quality-categories"></tbody></table>
+        </div>
+        <details><summary>Последние задачи и оценки</summary><div id="quality-recent" class="runtime-observations"></div></details>
+      </section>
       <h3>Прогноз Auto по контекстам</h3>
       <p class="secondary">Оценки на момент открытия, а не новые прогоны модели. Галочка скорости не означает наличие ресурсов для запуска.</p>
       <div class="benchmark-table-scroll" role="region" aria-label="Прогноз Auto" tabindex="0">

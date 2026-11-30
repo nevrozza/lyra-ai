@@ -1326,7 +1326,7 @@ impl Store {
             let event=(!job.external).then(||quality::Event{
                 project_id:key.project_id,root_id,step_id:session.id,model:job.model.clone(),
                 stage,classification:job.quality.unwrap_or_else(||quality::Classification::for_role(job.role)),
-                status:quality::Outcome::from_status(raw_status),
+                status:quality::Outcome::from_status(raw_status,&result.text),
                 verdict,context_tokens:job.dispatch.as_ref().and_then(|d|d.context_tokens),
                 started_at_ms:0,elapsed_ms:0,
             });
