@@ -253,21 +253,10 @@ pub(super) struct Reply {
 }
 
 pub(super) async fn check(model: &str, context_tokens: Option<u32>, think:Option<&ollama::Think>) -> Result<bool, String> {
-    check_on_provider(model, context_tokens, think, None, 120).await
+    check_on_provider(model, context_tokens, think, None).await
 }
 
-// Three file-tool turns and a final answer: allow bounded extra time
-// for providers with slow measured prompt processing or generation.
-// The short throughput sample is a heuristic, not a deadline guarantee.
-pub(super) fn provider_check_timeout(sample: Option<&crate::benchmark::ProviderPerformance>) -> u64 {
-    let Some(sample) = sample else { return 300; };
-    let usable = |rate: Option<f64>| rate.filter(|rate| rate.is_finite() && *rate > 0.0);
-    let Some(prefill) = usable(sample.prefill_tokens_per_second) else { return 300; };
-    let Some(generation) = usable(sample.generation_tokens_per_second) else { return 300; };
-    (60.0 + 8192.0 / prefill + 2048.0 / generation).ceil().clamp(300.0, 600.0) as u64
-}
-
-pub(super) async fn check_on_provider(model: &str, context_tokens: Option<u32>, think: Option<&ollama::Think>, provider: Option<&PiProvider>, timeout_secs: u64) -> Result<bool, String> {
+pub(super) async fn check_on_provider(model: &str, context_tokens: Option<u32>, think: Option<&ollama::Think>, provider: Option<&PiProvider>) -> Result<bool, String> {
     let nonce = nonce();
     let directory = TemporaryDirectory::new("check", nonce)
         .map_err(|error| format!("Не удалось создать папку проверки Pi: {error}"))?;
@@ -283,7 +272,7 @@ pub(super) async fn check_on_provider(model: &str, context_tokens: Option<u32>, 
     .map_err(|error| format!("Не удалось создать тестовый файл Pi: {error}"))?;
     let config = directory.0.join("config");
     let reply = tokio::time::timeout(
-        Duration::from_secs(timeout_secs),
+        Duration::from_secs(300),
         run_inner(
             &workspace,
             model,
@@ -294,7 +283,7 @@ pub(super) async fn check_on_provider(model: &str, context_tokens: Option<u32>, 
         ),
     )
     .await
-    .map_err(|_| format!("Проверка Pi превысила {timeout_secs} секунд"))??;
+    .map_err(|_| "Проверка Pi превысила 300 секунд".to_owned())??;
     if matches!(reply.stop_reason.as_deref(), Some("error" | "aborted")) {
         return Err(reply.error.unwrap_or_else(|| "Pi прервал проверку".into()));
     }

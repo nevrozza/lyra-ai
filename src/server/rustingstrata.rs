@@ -226,6 +226,9 @@ impl Models {
         }
         let Ok(record) = app.strata_benchmarks.get(model) else { return AutoChoice::unavailable("benchmark unavailable"); };
         let Some(profile) = record.provider_profile else { return AutoChoice::unavailable("run the quick or full benchmark to measure context windows"); };
+        if !profile.points.iter().any(|point| point.comparable_generation_rate().is_some()) {
+            return AutoChoice::unavailable("rerun the benchmark: the old profile has no comparable short speed probes");
+        }
         let Ok((identity, _)) = self.profile_identity(&provider, model, gpus) else { return AutoChoice::unavailable("model or GPU identity unavailable"); };
         if identity != profile.identity { return AutoChoice::unavailable("profile identity changed; rerun benchmark"); }
         let [gpu] = gpus else { return AutoChoice::unavailable("single GPU telemetry required"); };
@@ -245,12 +248,9 @@ impl Models {
                 .and_then(|p| p.resident_gpu_bytes)
         }).unwrap_or(0);
         let available = vram.total.saturating_sub(vram.used).saturating_add(reclaim).min(vram.total);
-        let budget = crate::context::gpu_budget(available, 1);
-        match profile.fit(budget) {
-            Some(tokens) if profile.fast_fit(budget).is_some_and(|fast| fast < tokens) =>
-                AutoChoice::chosen(tokens, "measured", "largest cold-measured context fitting VRAM; generation is slower than at a smaller window"),
-            Some(tokens) => AutoChoice::chosen(tokens, "measured", "largest cold-measured context fitting VRAM"),
-            None => AutoChoice::unavailable("no verified measured context fits the available VRAM"),
+        match profile.fit(crate::context::gpu_budget(available, 1)) {
+            Some(tokens) => AutoChoice::chosen(tokens, "measured", "largest cold-measured context fitting VRAM without a large generation slowdown"),
+            None => AutoChoice::unavailable("no measured context fits the VRAM and generation speed limits"),
         }
     }
 

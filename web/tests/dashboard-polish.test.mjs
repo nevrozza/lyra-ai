@@ -22,17 +22,17 @@ test('model controls stay below composer; benchmark results keep unique ids', ()
   assert.doesNotMatch(html, /requestFullscreen|type="search"/);
 });
 
-test('provider overview distinguishes slower verified context from unverified context', () => {
-  const { providerContextVerified, providerContextSlowdown } = load('js/benchmark-results.js');
+test('provider overview does not count a slowed or short context as confirmed', () => {
+  const { providerContextVerified } = load('js/benchmark-results.js');
   const point = (context_tokens, generation_tokens_per_second, output_tokens = 64) => ({
-    verified_gpu_bytes: 100, sample: { context_tokens, generation_tokens_per_second, output_tokens }
+    verified_gpu_bytes: 100, sample: { context_tokens, generation_tokens_per_second: 2, output_tokens },
+    speed_probe: { context_tokens, generation_tokens_per_second, output_tokens }
   });
   const points = [point(4096, 50), point(8192, 25), point(16384, 50, 10)];
   assert.equal(providerContextVerified(points[0], points), true);
-  assert.equal(providerContextVerified(points[1], points), true);
-  assert.equal(providerContextSlowdown(points[1], points), 50);
-  assert.equal(providerContextSlowdown(points[0], points), null);
+  assert.equal(providerContextVerified(points[1], points), false);
   assert.equal(providerContextVerified(points[2], points), false);
+  assert.equal(providerContextVerified({...points[0], speed_probe: null}, points), false);
 });
 
 test('VRAM breakdown does not attribute Ollama usage across multiple GPUs or inconsistent samples', () => {

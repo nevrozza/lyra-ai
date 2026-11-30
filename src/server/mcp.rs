@@ -997,7 +997,7 @@ async fn run_pi(
     let (mut tokens, think, code_mode) = if engine == Provider::RustingStrata {
         let record = model_settings(&app, &model)?;
         if !text_only && record.tools_unsupported() {
-            return Err(format!("{model}: RustingStrata rejected native tool calls. Choose a tool-capable engine/model for Work, or rerun the Pi check after updating the engine. Chat remains available."));
+            return Err(format!("{model}: RustingStrata rejected native tools. Select another model or rerun the Pi check after updating the engine. Chat remains available."));
         }
         if !text_only && record.pi_check == Some(false) {
             return Err(format!("{model} failed Lyra's Pi check. Repeat the check or select another model."));
