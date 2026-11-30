@@ -156,7 +156,7 @@ function initEngine(refreshCatalog, updateInferenceModels) {
   const stop = get('strata-engine-stop');
   const open = get('strata-engine-open');
   const error = get('strata-engine-error');
-  const settings = get('strata-engine-settings');
+  const settings = get('strata-models');
   const executable = get('strata-executable');
   const directory = get('strata-directory-setting');
   const contextTokens = get('strata-context-tokens');
@@ -178,10 +178,11 @@ function initEngine(refreshCatalog, updateInferenceModels) {
     const draft = values();
     const changed = view &&
       (draft.executable !== view.settings.executable || draft.directory !== view.settings.directory || draft.context_tokens !== (view.settings.context_tokens ?? 8192));
-    status.textContent = view?.status === 'running' ? 'RustingStrata запущена' :
-      view?.status === 'starting' ? 'RustingStrata запускается…' :
-        view ? (configured ? 'RustingStrata остановлена' : 'Укажи путь к RustingStrata') :
-          pending ? 'Проверяем RustingStrata…' : 'Статус RustingStrata недоступен';
+    status.dataset.state = view?.status ?? 'unknown';
+    status.textContent = view?.status === 'running' ? 'Движок запущен' :
+      view?.status === 'starting' ? 'Движок запускается…' :
+        view ? (configured ? 'Движок остановлен' : 'Укажи путь к движку') :
+          pending ? 'Проверяем движок…' : 'Статус недоступен';
     start.hidden = Boolean(active);
     start.disabled = pending || !configured || changed;
     stop.hidden = !active;

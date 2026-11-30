@@ -112,7 +112,7 @@ h2 { min-width: 0; font-size: 1rem; font-weight: 650; line-height: 1.35; letter-
 .agents-dialog { width: min(780px, calc(100% - 26px)); }
 .agents-tabs { display: flex; gap: 5px; }
 .agents-tabs button[aria-pressed="true"] { background: #27372a; border-color: #70886d; color: var(--accent); }
-#agents-content { width: 100%; min-height: 180px; max-height: 55dvh; resize: vertical; font: .82rem/1.5 var(--mono); }
+:is(#agents-content, #benchmark-analysis-text) { width: 100%; min-height: 180px; max-height: 55dvh; resize: vertical; font: .82rem/1.5 var(--mono); }
 .agents-preview { min-height: 180px; max-height: 55dvh; overflow: auto; padding: 9px 12px; border: 1px solid var(--line); border-radius: 7px; background: #141b17; overflow-wrap: anywhere; }
 .agents-preview .project-markdown { font-size: .83rem; line-height: 1.55; }
 .project-workspace { margin-top: 16px; background: #171e1a; }
@@ -909,5 +909,46 @@ meter[data-motion-meter]::-moz-meter-bar { background: transparent; }
 .project-task-details pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 140px; overflow: auto; margin: 5px 0; font: inherit; }
 
 /* Engine selector uses the same segmented control as the Chat/Work switch. */
-#model-catalog-switch { min-width: 0; }
-#model-catalog-switch button { font-size: .75rem; white-space: nowrap; }
+/* The engine selector can take a second header row in narrow split panels. */
+#models-panel > .panel-header { flex-wrap: wrap; gap: 8px 12px; }
+#model-catalog-switch { display: grid; grid-template-columns: minmax(max-content, 1fr) minmax(max-content, 1fr); flex: 0 1 auto; max-width: 100%; gap: 3px; }
+#model-catalog-switch button { font-size: .75rem; padding: 6px 9px; min-width: max-content; white-space: nowrap; }
+#model-list-message:not([hidden]) + #model-list:not([hidden]) { margin-top: 10px; }
+.model-code-mode-setting { display: grid; gap: 6px; margin-top: 14px; }
+.model-code-mode-setting .pin { min-height: 24px; justify-self: start; }
+#code-mode-note { font-size: .76rem; line-height: 1.45; }
+#code-mode-feedback:empty, #strata-model-status:empty { display: none; }
+.benchmark-analysis-card { margin: 0 0 16px; }
+.benchmark-analysis-card .settings-info strong { overflow-wrap: anywhere; }
+.benchmark-analysis-card .agents-card-identity > .empty-state-icon { flex: 0 0 34px; }
+.benchmark-analysis-dialog-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 5px; }
+.analysis-actions-spacer { flex: 1 1 0; }
+#benchmark-analysis-status { overflow-wrap: anywhere; }
+#strata-engine-service { padding: 9px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface-inset); }
+.strata-engine-controls { gap: 7px; }
+#strata-engine-status { flex: 1 0 100%; display: flex; align-items: center; gap: 6px; font-size: .77rem; }
+#strata-engine-status::before { content: ""; width: 7px; height: 7px; flex: 0 0 7px; border-radius: 50%; background: var(--muted); }
+#strata-engine-status[data-state="running"]::before { background: var(--accent); }
+#strata-engine-status[data-state="starting"]::before { background: #e0bf83; }
+.strata-open-link { display: inline-flex; align-items: center; gap: 5px; border-radius: 7px; text-decoration: none; white-space: nowrap; }
+.strata-open-link:hover { background: var(--surface-hover); color: var(--accent); }
+.strata-open-link:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.strata-management > summary svg { flex: 0 0 15px; color: var(--muted); }
+.strata-management-body { display: grid; gap: 14px; padding: 12px; border-top: 1px solid var(--line); }
+.strata-management-body h3 { font-size: .8rem; font-weight: 600; margin: 0 0 8px; }
+.strata-management .strata-engine-settings { margin: 0; }
+.strata-management .strata-import { margin-top: 8px; }
+.strata-management select { width: 100%; min-width: 0; padding: 7px 8px; border: 1px solid var(--line); border-radius: 6px; background: #141b17; color: inherit; font: .78rem var(--mono); }
+.strata-management .strata-files { border-top: 1px solid var(--line); padding-top: 12px; min-width: 0; }
+.strata-management .strata-catalog-header { margin-bottom: 8px; }
+.strata-management .strata-catalog-header code { min-width: 0; font-size: .72rem; }
+.strata-management .strata-path-input > button { flex: 0 0 auto; }
+@container benchmark (max-width: 270px) {
+  .benchmark-analysis-card { grid-template-columns: minmax(0, 1fr); }
+  .benchmark-analysis-card > button { justify-self: start; }
+  .benchmark-analysis-card .agents-card-identity > .empty-state-icon { display: none; }
+}
+@media (max-width: 420px) {
+  #model-catalog-switch { grid-template-columns: repeat(2, minmax(0, 1fr)); width: 100%; }
+  #model-catalog-switch button { min-width: 0; white-space: normal; overflow-wrap: anywhere; }
+}

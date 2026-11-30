@@ -282,7 +282,7 @@
                 <span id="strata-engine-status" class="secondary" role="status">Проверяем RustingStrata…</span>
                 <button id="strata-engine-start" class="unload" type="button" disabled>Запустить</button>
                 <button id="strata-engine-stop" class="unload" type="button" hidden>Остановить</button>
-                <a id="strata-engine-open" target="_blank" rel="noopener noreferrer" hidden>Открыть RustingStrata ↗</a>
+                <a id="strata-engine-open" class="unload strata-open-link" target="_blank" rel="noopener noreferrer" title="Открыть веб-интерфейс RustingStrata в новой вкладке" hidden><span>Веб-интерфейс</span><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 5h6v6m0-6-9 9M19 13v5a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h5"/></svg></a>
               </div>
               <p id="strata-engine-error" class="secondary model-error" role="alert" hidden></p>
             </div>
@@ -315,9 +315,11 @@
                 </form>
               </details>
               <p id="context-memory-warning" class="memory-warning" role="status" hidden></p>
+              <div class="model-code-mode-setting">
               <label class="pin pin-switch"><input id="model-code-mode" class="visually-hidden" type="checkbox" role="switch" aria-describedby="code-mode-note code-mode-feedback" disabled><span class="settings-switch" aria-hidden="true"></span>Code Mode</label>
               <p id="code-mode-note" class="secondary">Дополнительный инструмент для группировки и фильтрации вызовов в локальном Work. Обычные инструменты остаются доступны. Со следующего запуска.</p>
               <p id="code-mode-feedback" class="secondary" role="status"></p>
+              </div>
               <div class="model-actions">
                 <label class="pin pin-switch"><input id="pin-model" class="visually-hidden" type="checkbox" role="switch" disabled><span class="settings-switch" aria-hidden="true"></span>Держать в памяти</label>
                 <button id="load-model" class="unload" type="button" disabled>Загрузить</button>
@@ -325,10 +327,11 @@
               </div>
             </div>
             <p id="model-error" class="secondary model-error" role="alert" hidden></p>
-            <details id="strata-models" class="model-roles" hidden>
-              <summary>Управление движком RustingStrata</summary>
-              <details id="strata-engine-settings" class="model-roles strata-engine-settings">
-                <summary>Настройки RustingStrata</summary>
+            <details id="strata-models" class="code-mode-comparison strata-management" hidden>
+              <summary><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 2v3m0 14v3M2 12h3m14 0h3M5 5l2 2m10 10 2 2M5 19l2-2M17 7l2-2"/><circle cx="12" cy="12" r="7"/></svg><span>Настройки движка</span></summary>
+              <div class="strata-management-body">
+              <section id="strata-engine-settings" class="strata-engine-settings" aria-labelledby="strata-engine-settings-title">
+                <h3 id="strata-engine-settings-title">Запуск и контекст</h3>
                 <form id="strata-settings-form" class="strata-import">
                   <label for="strata-executable">Исполняемый файл</label>
                   <div class="strata-path-input">
@@ -353,7 +356,9 @@
                   <p class="secondary">Стартовый контекст сервера. Контекст каждой модели задаётся отдельно в разделе «Модели», Auto использует результаты бенчмарка.</p>
                   <button id="strata-settings-save" class="unload" type="submit" disabled>Сохранить</button>
                 </form>
-              </details>
+              </section>
+              <section class="strata-files" aria-labelledby="strata-files-title">
+              <h3 id="strata-files-title">Файлы моделей</h3>
               <div class="strata-catalog-header">
                 <code id="strata-model-directory" class="secondary"></code>
                 <button id="strata-model-refresh" class="unload" type="button">Обновить</button>
@@ -366,7 +371,8 @@
               </form>
               <p id="strata-model-status" class="secondary" role="status"></p>
               <p id="strata-model-error" class="secondary model-error" role="alert" hidden></p>
-
+              </section>
+              </div>
             </details>
             <details id="model-roles" class="model-roles" open>
               <summary>Уровни интеллекта моделей</summary>
@@ -397,16 +403,13 @@
             <h2 id="benchmark-title">Бенчмарк</h2>
           </header>
           <div class="benchmark-body">
-            <details id="benchmark-analysis" class="code-mode-comparison">
-              <summary>Общий анализ моделей</summary>
-              <p class="secondary" id="benchmark-analysis-status" role="status">Загружаем…</p>
-              <textarea id="benchmark-analysis-text" rows="7" maxlength="65536" style="width:100%;box-sizing:border-box" placeholder="Общий анализ всех моделей (Markdown)" aria-label="Общий анализ моделей"></textarea>
-              <div class="model-actions">
-                <button id="benchmark-analysis-save" class="unload" type="button" disabled>Сохранить анализ</button>
-                <button id="benchmark-analysis-refresh" class="unload" type="button">Актуализировать версию</button>
-                <button id="benchmark-export" class="unload" type="button">Экспорт JSON</button>
+            <div id="benchmark-analysis" class="agents-card settings-row benchmark-analysis-card">
+              <div class="agents-card-identity">
+                <span class="empty-state-icon"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8zM14 2v6h6M8 13h8m-8 4h8"/></svg></span>
+                <div class="settings-info"><strong>Общий анализ моделей</strong><p>Сводка результатов бенчмарков</p></div>
               </div>
-            </details>
+              <button id="benchmark-analysis-open" class="unload" type="button" disabled>Открыть</button>
+            </div>
             <p id="benchmark-model" class="benchmark-model-name"></p>
             <details id="benchmark-model-selection" class="benchmark-model-selection">
               <summary><span>Модели для замера</span><span id="benchmark-selection-count" class="code-mode-label">1</span></summary>
@@ -612,6 +615,26 @@
         <button id="install-skill" type="submit" disabled>Добавить</button>
       </div>
     </form>
+  </dialog>
+  <dialog id="benchmark-analysis-dialog" class="project-dialog agents-dialog" aria-labelledby="benchmark-analysis-title">
+    <div class="project-form">
+      <h3 id="benchmark-analysis-title">Общий анализ моделей</h3>
+      <p id="benchmark-analysis-provider" class="secondary project-dialog-target"></p>
+      <div class="agents-tabs" role="group" aria-label="Режим редактора">
+        <button id="benchmark-analysis-edit-tab" class="unload" type="button" aria-pressed="true">Редактор</button>
+        <button id="benchmark-analysis-preview-tab" class="unload" type="button" aria-pressed="false">Предпросмотр</button>
+      </div>
+      <textarea id="benchmark-analysis-text" rows="18" maxlength="65536" placeholder="Общий анализ всех моделей (Markdown)" aria-label="Общий анализ моделей" spellcheck="false"></textarea>
+      <div id="benchmark-analysis-preview" class="agents-preview" hidden></div>
+      <p class="secondary" id="benchmark-analysis-status" role="status"></p>
+      <div class="benchmark-analysis-dialog-actions">
+        <button id="benchmark-analysis-refresh" class="unload" type="button">Актуализировать версию</button>
+        <button id="benchmark-export" class="unload" type="button">Экспорт JSON</button>
+        <span class="analysis-actions-spacer"></span>
+        <button id="benchmark-analysis-close" class="unload" type="button">Закрыть</button>
+        <button id="benchmark-analysis-save" type="button" disabled>Сохранить</button>
+      </div>
+    </div>
   </dialog>
   <dialog closedby="any" id="agents-dialog" class="project-dialog agents-dialog" aria-labelledby="agents-title">
     <form id="agents-form" class="project-form">

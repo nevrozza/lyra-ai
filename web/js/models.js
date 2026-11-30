@@ -1,3 +1,4 @@
+import { renderMarkdown } from './markdown.js';
 import { benchmarkStages, renderBenchmark } from './benchmark-results.js';
 import { createContextSettings } from './context-settings.js';
 import { modelResponseError, postModel, sameModelName } from './model-api.js';
@@ -71,6 +72,13 @@ export function createModels(session, { refreshControls, requestMetrics }) {
   let descriptionEditId = 0;
   let stopSubmitting = false;
   const analysisText=get('benchmark-analysis-text'),analysisStatus=get('benchmark-analysis-status'),analysisSave=get('benchmark-analysis-save');
+  const analysisDialog = get('benchmark-analysis-dialog');
+  const analysisOpen = get('benchmark-analysis-open');
+  const analysisClose = get('benchmark-analysis-close');
+  const analysisPreview = get('benchmark-analysis-preview');
+  const analysisEditTab = get('benchmark-analysis-edit-tab');
+  const analysisPreviewTab = get('benchmark-analysis-preview-tab');
+  let previewingAnalysis = false;
   const analysisStates = new Map();
   const analysisState = () => {
     const key = catalogSelector.value;
@@ -78,14 +86,25 @@ export function createModels(session, { refreshControls, requestMetrics }) {
     return analysisStates.get(key);
   };
   const scenarioRun=get('benchmark-scenario-run');
+  function switchAnalysisTab(preview) {
+    previewingAnalysis = preview;
+    analysisText.hidden = preview;
+    analysisPreview.hidden = !preview;
+    analysisEditTab.setAttribute('aria-pressed', String(!preview));
+    analysisPreviewTab.setAttribute('aria-pressed', String(preview));
+    if (preview) analysisPreview.replaceChildren(renderMarkdown(analysisText.value || 'Анализ пока отсутствует.'));
+    else analysisPreview.replaceChildren();
+  }
   function showAnalysis() {
     const state = analysisState();
     if (analysisText.value !== state.text) analysisText.value = state.text;
     analysisStatus.textContent = state.status;
+    get('benchmark-analysis-provider').textContent = providerName();
+    if (previewingAnalysis && analysisDialog.open) switchAnalysisTab(true);
   }
   function switchAnalysis() {
     showAnalysis();
-    if (get('benchmark-analysis').open && !analysisState().loading) readAnalysis();
+    if (analysisDialog.open && !analysisState().loading) readAnalysis();
   }
   async function readAnalysis(adoptRevision = false) {
     const state = analysisState(), path = benchmarkPath() + '/analysis';
@@ -113,7 +132,17 @@ export function createModels(session, { refreshControls, requestMetrics }) {
   analysisText.addEventListener('input', () => {
     const state = analysisState(); state.dirty = true; state.text = analysisText.value; refreshControls();
   });
-  get('benchmark-analysis').addEventListener('toggle', () => { if (get('benchmark-analysis').open) readAnalysis(); });
+  analysisOpen.addEventListener('click', () => {
+    if (analysisOpen.disabled) return;
+    switchAnalysisTab(false);
+    showAnalysis();
+    analysisDialog.showModal();
+    readAnalysis();
+  });
+  analysisClose.addEventListener('click', () => analysisDialog.close());
+  analysisEditTab.addEventListener('click', () => switchAnalysisTab(false));
+  analysisPreviewTab.addEventListener('click', () => switchAnalysisTab(true));
+  analysisDialog.addEventListener('close', () => switchAnalysisTab(false));
   get('benchmark-analysis-refresh').addEventListener('click', () => readAnalysis(true));
   analysisSave.addEventListener('click', async () => {
     if (analysisSave.disabled) return;
@@ -185,6 +214,7 @@ export function createModels(session, { refreshControls, requestMetrics }) {
     scenarioRun.title = strata() ? 'Повтор отдельного сценария пока недоступен для RustingStrata.' : '';
     const analysis = analysisState();
     analysisSave.disabled=session.closed||!session.online||analysis.loading||!analysis.dirty||!analysis.record||analysis.revision!==analysis.record.current_revision;
+    analysisOpen.disabled=session.closed||!session.online;
     analysisText.disabled=analysis.loading||session.closed;
     get('benchmark-analysis-refresh').disabled=analysis.loading||!session.online;
     get('benchmark-export').disabled=!session.online;
@@ -488,7 +518,7 @@ export function createModels(session, { refreshControls, requestMetrics }) {
     observedModel = model;
     observedProvider = catalogSelector.value;
     if (modelChanged || benchmarkUpdated) readBenchmark(model, modelChanged);
-    if (benchmarkUpdated && get('benchmark-analysis').open && !analysisState().loading) readAnalysis();
+    if (benchmarkUpdated && analysisDialog.open && !analysisState().loading) readAnalysis();
     if (modelChanged || benchmarkUpdated) settings.readEstimate(model, modelChanged);
     list.render(names, models, observedModel, liveCatalog(), providerName());
     const hasModel = Boolean(names?.includes(model));
