@@ -65,6 +65,10 @@ pub(crate) struct ProviderPerformance {
     pub measured_at_unix: u64,
     pub context_tokens: u32,
     pub elapsed_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preparation_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reused_model: Option<bool>,
     pub input_tokens: u64,
     pub cached_input_tokens: Option<u64>,
     pub output_tokens: u64,

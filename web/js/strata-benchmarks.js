@@ -59,11 +59,13 @@ export function createStrataBenchmarks(session) {
     const rows = speed ? [
       ['Дата замера', new Date(speed.measured_at_unix * 1000).toLocaleString('ru-RU')],
       ['Контекст', whole.format(speed.context_tokens)],
+      ['Подготовка модели', speed.preparation_ms == null ? '—' : `${oneDecimal.format(speed.preparation_ms / 1000)} с${speed.reused_model ? ' · уже загружена' : ''}`],
       ['Токены на входе / выходе', `${whole.format(speed.input_tokens)} / ${whole.format(speed.output_tokens)}`],
       ['Префилл', rate(speed.prefill_tokens_per_second)],
       ['Генерация', rate(speed.generation_tokens_per_second)],
       ['Токены из кэша', speed.cached_input_tokens == null ? '—' : whole.format(speed.cached_input_tokens)],
       ['Прирост пиковой VRAM системы', speed.memory?.gpu_peak_delta_bytes == null ? '—' : memoryAmount(speed.memory.gpu_peak_delta_bytes)],
+      ['Прирост пиковой RAM системы', speed.memory?.ram_peak_delta_bytes == null ? '—' : memoryAmount(speed.memory.ram_peak_delta_bytes)],
       ['Проверка Pi', record.pi_check === true ? 'Пройдена' : record.pi_check === false ? 'Не пройдена' : (record.pi_check_error || 'Нет результата')],
     ] : [['Замеров пока нет', '—']];
     results.replaceChildren(...rows.map(([label, value]) => {

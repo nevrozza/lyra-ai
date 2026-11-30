@@ -141,7 +141,7 @@ export function createThinkingControl() {
       const response = await postModel('/model/thinking', dashboardModel, { think }, editingModel);
       if (!response.ok) {
         throw new Error(response.status === 400 ? 'Модель больше не поддерживает этот уровень.' :
-          modelResponseError(response));
+          modelResponseError(response, editingModel.startsWith('rustingstrata::') ? 'RustingStrata' : 'Ollama'));
       }
       if (editingModel === model) {
         if (settings) {

@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeSet,
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -49,6 +50,8 @@ pub(super) fn routes() -> Router<Arc<App>> {
         .route("/model/rustingstrata/context", post(save_context))
         .route("/model/rustingstrata/benchmark/analysis", get(get_analysis).post(save_analysis))
         .route("/model/rustingstrata/benchmark/export", get(export_benchmarks))
+        .route("/model/rustingstrata/benchmark/batch", post(start_batch))
+        .route("/model/rustingstrata/benchmark/batch/stop", post(stop_batch))
 }
 
 async fn get_analysis(State(app): State<Arc<App>>) -> Result<Json<Value>, StatusCode> {
@@ -172,6 +175,75 @@ async fn measured_models(State(app): State<Arc<App>>) -> Result<Json<Vec<String>
         .map_err(storage_error)
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BatchRequest {
+    models: Vec<String>,
+    #[serde(default)]
+    quick: bool,
+}
+
+async fn start_batch(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(request): Json<BatchRequest>,
+) -> Result<StatusCode, HttpError> {
+    local_dashboard(&app, &headers)?;
+    if request.models.is_empty() || request.models.iter().collect::<BTreeSet<_>>().len() != request.models.len() {
+        return Err((StatusCode::BAD_REQUEST, "Выбери разные модели RustingStrata.".into()));
+    }
+    for model in &request.models { model_id(model)?; }
+    let admission = app.context_admission.lock().await;
+    if app.task.borrow().busy() { return Err((StatusCode::CONFLICT, "Lyra занята.".into())); }
+    let store = app.clone();
+    let names = request.models.clone();
+    let (provider, windows) = tokio::task::spawn_blocking(move || {
+        let engine = Provider::RustingStrata;
+        let installed = engine.catalog(&store).map_err(|error| (StatusCode::SERVICE_UNAVAILABLE, error))?;
+        if names.iter().any(|model| !installed.contains(model)) {
+            return Err((StatusCode::NOT_FOUND, "Не все модели установлены.".into()));
+        }
+        let windows = names.iter().map(|model| engine.managed_context(&store, model, None)
+            .and_then(|tokens| tokens.ok_or("RustingStrata context missing".into())))
+            .collect::<Result<Vec<_>, _>>().map_err(|error| (StatusCode::BAD_REQUEST, error))?;
+        let provider = engine.pi(Some(&store)).map_err(|error| (StatusCode::SERVICE_UNAVAILABLE, error))?;
+        Ok::<_, HttpError>((provider, windows))
+    }).await.map_err(storage_error)??;
+    if !app.task.send_if_modified(|snapshot| snapshot.begin_benchmark_batch(request.models.clone())) {
+        return Err((StatusCode::CONFLICT, "Lyra занята.".into()));
+    }
+    drop(admission);
+    tokio::spawn(async move {
+        for (model, tokens) in request.models.into_iter().zip(windows) {
+            let result = run(&app, &provider, &model, request.quick, tokens).await;
+            // The next model is admitted only after the previous run has returned.
+            // On any failure, stop the batch instead of assuming runner state is safe.
+            let safe = result.is_ok();
+            app.metrics.lock().await.invalidate();
+            let mut next = false;
+            app.task.send_modify(|state| { next = state.advance_benchmark_batch(result, safe); });
+            if !next { break; }
+        }
+    });
+    Ok(StatusCode::ACCEPTED)
+}
+
+async fn stop_batch(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+) -> Result<StatusCode, HttpError> {
+    local_dashboard(&app, &headers)?;
+    if app.task.send_if_modified(|state| {
+        state.benchmark_model().is_some_and(|model| ModelRef::parse(model)
+            .is_ok_and(|model| model.provider == Provider::RustingStrata))
+            && state.request_benchmark_batch_stop()
+    }) {
+        Ok(StatusCode::ACCEPTED)
+    } else {
+        Err((StatusCode::CONFLICT, "Нет активной очереди RustingStrata.".into()))
+    }
+}
+
 async fn start(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
@@ -248,17 +320,17 @@ async fn run(
     }
     app.task
         .send_modify(|state| state.set_benchmark_stage(Stage::LoadingAndPrefill));
-    let worker = provider.clone();
-    let target = model.to_owned();
-    tokio::task::spawn_blocking(move || worker.prepare_model(&target, context_tokens))
-        .await.map_err(|error| error.to_string())??;
-    if app.task.borrow().benchmark_stop_requested() { return Ok(()); }
     let id = model_id(model).map_err(|(_, error)| error)?.to_owned();
     let worker = provider.clone();
     let store = app.clone();
     let key = model.to_owned();
     tokio::task::spawn_blocking(move || {
-        let performance = measure_performance(&worker, &id, context_tokens)?;
+        let sampler = GpuSampler::start();
+        let prepare_started = Instant::now();
+        let reused = worker.prepare_model(&key, context_tokens)?;
+        let preparation_ms = prepare_started.elapsed().as_millis() as u64;
+        if store.task.borrow().benchmark_stop_requested() { return Ok(()); }
+        let performance = measure_performance(&worker, &id, context_tokens, sampler, preparation_ms, reused)?;
         store
             .strata_benchmarks
             .save_provider_performance(key, performance)
@@ -335,9 +407,8 @@ fn completion(
     Ok(response)
 }
 
-fn measure_performance(provider: &PiProvider, model: &str, context_tokens: u32) -> Result<ProviderPerformance, String> {
+fn measure_performance(provider: &PiProvider, model: &str, context_tokens: u32, sampler: GpuSampler, preparation_ms: u64, reused: bool) -> Result<ProviderPerformance, String> {
     let started = Instant::now();
-    let sampler = GpuSampler::start();
     let prompt =
         "Output the integers from 1 to 200, separated by a space. Do not add an explanation.";
     let response = completion(provider, model, prompt, 128, 180)?;
@@ -353,6 +424,8 @@ fn measure_performance(provider: &PiProvider, model: &str, context_tokens: u32) 
         measured_at_unix: now(),
         context_tokens,
         elapsed_ms: started.elapsed().as_millis() as u64,
+        preparation_ms: Some(preparation_ms),
+        reused_model: Some(reused),
         input_tokens: count("prompt_tokens").ok_or("RustingStrata did not report input tokens")?,
         cached_input_tokens: usage["prompt_tokens_details"]["cached_tokens"]
             .as_u64()

@@ -68,8 +68,8 @@ impl PiProvider {
     // Must be invoked only with an exclusive Lyra delegation or benchmark
     // reservation. /api/load rejects unknown IDs instead of silently falling
     // back to the previously loaded model as chat/completions can do.
-    pub(super) fn prepare_model(&self, model: &str, tokens: u32) -> Result<(), String> {
-        if self.id != "rustingstrata" { return Ok(()); }
+    pub(super) fn prepare_model(&self, model: &str, tokens: u32) -> Result<bool, String> {
+        if self.id != "rustingstrata" { return Ok(false); }
         let model = ModelRef::parse(model)?;
         if model.provider != Provider::RustingStrata {
             return Err("Wrong provider for RustingStrata load".into());
@@ -93,7 +93,8 @@ impl PiProvider {
                 && value["models"].as_array().is_some_and(|models| models.iter().any(|entry|
                     entry["id"].as_str() == Some(model.id) && entry["loaded"].as_bool() == Some(true)))
         };
-        if !matches(&before) {
+        let reused = matches(&before);
+        if !reused {
             self.request("POST", &format!("{root}/api/load"), Duration::from_secs(600))
                 .send_json(json!({"model": model.id, "options": {"ctx": tokens}}))
                 .map_err(|error| format!("Could not load RustingStrata model/context: {error}"))?;
@@ -103,7 +104,7 @@ impl PiProvider {
         if !matches(&after) || self.observed_context() != Some(u64::from(tokens)) {
             return Err(format!("RustingStrata did not confirm model {} at {tokens} tokens", model.id));
         }
-        Ok(())
+        Ok(reused)
     }
 
     pub(super) fn observed_context(&self) -> Option<u64> {
