@@ -30,9 +30,10 @@ type Result<T> = std::result::Result<T, HttpError>;
 pub(super) struct Store {
     directory: PathBuf,
     lock: Mutex<()>,
+    cache: crate::storage::JsonCache<Catalog>,
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 pub(super) struct Catalog {
     next_id: u64,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
@@ -438,20 +439,26 @@ impl Store {
         Self {
             directory,
             lock: Mutex::new(()),
+            cache: Default::default(),
         }
     }
 
     pub(super) fn list(&self) -> Result<Catalog> {
+        let path = self.directory.join("projects.json");
+        self.cache.read(&path, || self.read_disk()).map(|value| (*value).clone()).map_err(storage)
+    }
+
+    fn read_disk(&self) -> io::Result<Catalog> {
         match fs::read(self.directory.join("projects.json")) {
             Ok(bytes) => {
-                let mut catalog: Catalog = serde_json::from_slice(&bytes).map_err(storage)?;
+                let mut catalog: Catalog = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
                 for project in &mut catalog.projects {
                     project.restore_legacy_groups();
                 }
                 Ok(catalog)
             },
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Catalog::default()),
-            Err(error) => Err(storage(error)),
+            Err(error) => Err(error),
         }
     }
 
@@ -464,14 +471,16 @@ impl Store {
 
     fn change<T>(&self, update: impl FnOnce(&mut Catalog) -> Result<T>) -> Result<T> {
         let _guard = self.lock.lock().expect("project store lock");
-        let mut catalog = self.list()?;
+        let mut catalog = self.read_disk().map_err(storage)?;
         let result = update(&mut catalog)?;
         self.persist_catalog(&catalog)?;
         Ok(result)
     }
 
     fn persist_catalog(&self, catalog: &Catalog) -> Result<()> {
-        crate::storage::write_json(&self.directory.join("projects.json"), catalog).map_err(storage)
+        crate::storage::write_json(&self.directory.join("projects.json"), catalog).map_err(storage)?;
+        self.cache.invalidate();
+        Ok(())
     }
 
     // Hold the same catalog lock as save/enqueue across scope validation,
@@ -488,7 +497,7 @@ impl Store {
     ) -> io::Result<Option<PathBuf>> {
         let _guard = self.lock.lock().expect("project store lock");
         let as_io = |(_, message): HttpError| io::Error::other(message);
-        let mut catalog = self.list().map_err(as_io)?;
+        let mut catalog = self.read_disk()?;
         let index = catalog.projects.iter().position(|project| project.id == task.project.id)
             .ok_or_else(|| io::Error::other("Project not found"))?;
         let project = &catalog.projects[index];
