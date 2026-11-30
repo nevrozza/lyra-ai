@@ -44,6 +44,25 @@ impl<'a> ModelRef<'a> {
     }
 }
 
+// /v1/models uses a file stem, whereas the admin inventory uses
+// relative filenames (including .gguf), cache paths or absolute paths.
+// Resolve exactly one entry; never rely on upstream's first-match fallback.
+pub(super) fn strata_inventory_entry<'a>(inventory: &'a Value, model: &str) -> Result<&'a Value, String> {
+    let entries = inventory["models"].as_array().ok_or("RustingStrata admin model inventory unavailable")?;
+    let mut matches = entries.iter().filter(|entry| {
+        let Some(id) = entry["id"].as_str() else { return false; };
+        if id == model { return true; } // legacy admin API
+        let filename = id.rsplit(['/', '\\']).next().unwrap_or(id);
+        filename.strip_suffix(".gguf").is_some_and(|stem| stem == model)
+    });
+    let entry = matches.next().ok_or_else(|| format!(
+        "RustingStrata model '{model}' is absent from the admin inventory ({} entries)", entries.len()))?;
+    if matches.next().is_some() {
+        return Err(format!("RustingStrata model '{model}' matches multiple GGUF files; rename or remove duplicate filenames before loading"));
+    }
+    Ok(entry)
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub(super) struct StrataStats {
     pub model: Option<String>,
@@ -123,21 +142,17 @@ impl PiProvider {
         let stats = self.strata_stats()?;
         self.ensure_strata_idle(&stats)?;
         let before = catalog()?;
-        let listed = |value: &Value| -> bool {
-            value["models"].as_array().is_some_and(|models| models.iter().any(|entry| entry["id"].as_str() == Some(model.id)))
-        };
-        if !listed(&before) {
-            return Err(format!("RustingStrata model no longer exists: {}", model.id));
-        }
+        let entry = strata_inventory_entry(&before, model.id)?;
+        let admin_id = entry["id"].as_str().ok_or("Invalid RustingStrata admin model ID")?;
         let matches = |value: &Value| -> bool {
             value["options"]["ctx"].as_u64() == Some(u64::from(tokens))
-                && value["models"].as_array().is_some_and(|models| models.iter().any(|entry|
-                    entry["id"].as_str() == Some(model.id) && entry["loaded"].as_bool() == Some(true)))
+                && strata_inventory_entry(value, model.id).is_ok_and(|entry|
+                    entry["id"].as_str() == Some(admin_id) && entry["loaded"].as_bool() == Some(true))
         };
         let reused = matches(&before) && stats.resident() == Some(model.id) && stats.ctx == tokens;
         if !reused {
             self.request("POST", &format!("{root}/api/load"), Duration::from_secs(600))
-                .send_json(json!({"model": model.id, "options": {"ctx": tokens}}))
+                .send_json(json!({"model": admin_id, "options": {"ctx": tokens}}))
                 .map_err(|error| format!("Could not load RustingStrata model/context: {error}"))?;
         }
         // Verify both model and requested context, including reuse.
@@ -301,6 +316,24 @@ mod tests {
         assert_eq!(compatible.id, "lyra-ollama--user+qwen~4b");
         assert!(ModelRef::parse("unknown::qwen").is_err());
         assert!(ModelRef::parse("rustingstrata::qwen&command").is_err());
+    }
+
+    #[test]
+    fn strata_admin_inventory_resolves_transport_stem_without_ambiguity() {
+        let inventory = json!({"models": [
+            {"id":"nested/lyra-qwen.gguf","bytes":42,"loaded":false},
+            {"id":"other.gguf","bytes":17}
+        ]});
+        assert_eq!(strata_inventory_entry(&inventory, "lyra-qwen").unwrap()["id"], "nested/lyra-qwen.gguf");
+        assert!(strata_inventory_entry(&inventory, "qwen").is_err());
+        let windows = json!({"models":[{"id":r"nested\qwen.gguf"}]});
+        assert!(strata_inventory_entry(&windows, "qwen").is_ok());
+        let legacy = json!({"models":[{"id":"qwen"}]});
+        assert!(strata_inventory_entry(&legacy, "qwen").is_ok());
+        let duplicate = json!({"models":[{"id":"qwen.gguf"},{"id":"hf/repo/qwen.gguf"}]});
+        assert!(strata_inventory_entry(&duplicate, "qwen").is_err());
+        let mixed = json!({"models":[{"id":"qwen"},{"id":"other/qwen.gguf"}]});
+        assert!(strata_inventory_entry(&mixed, "qwen").is_err());
     }
 
     #[test]
