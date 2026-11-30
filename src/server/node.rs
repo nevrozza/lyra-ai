@@ -60,7 +60,7 @@ impl Compute {
         {
             return Err(invalid("Node workspace or capability mismatch; refusing to run"));
         }
-        session.native_checks = matches!(hello["sandbox_backend"].as_str(), Some("seatbelt" | "bubblewrap"))
+        session.native_checks = matches!(hello["sandbox_backend"].as_str(), Some("seatbelt" | "bubblewrap-seccomp"))
             && hello["capabilities"].as_array().is_some_and(|caps| caps.iter().any(|cap| cap == "run_sandboxed_check"));
         Ok(session)
     }
