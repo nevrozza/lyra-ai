@@ -9,7 +9,7 @@ use super::{
     App, Job, JobResult, MessageOrigin, Prompt, Result, Status, invalid, mcp,
 };
 use crate::{
-    server::{ai_settings::AI_SETTINGS, context_policy, pi::Role, providers::resolve_model},
+    server::{ai_settings::{AI_SETTINGS, RoutingMode}, context_policy, pi::Role, providers::{Provider, resolve_model}},
 };
 
 const MAX_REVIEWS: u8 = 3;
@@ -90,11 +90,15 @@ pub(super) fn candidates(
     app: &App,
     reviewer: &str,
     metrics: &crate::telemetry::Metrics,
+    mode: RoutingMode,
+    independent: bool,
 ) -> Vec<Candidate> {
+    let eligible = |model: &str| mode.allows_model(model) && (!independent || model != reviewer);
     let mut candidates: Vec<_> = metrics
         .installed_models()
         .unwrap_or_default()
         .iter()
+        .filter(|model| eligible(model))
         .filter_map(|model| {
             let record = app.benchmarks.get(model).ok()?;
             let pi_check = record.pi_check;
@@ -128,16 +132,17 @@ pub(super) fn candidates(
             })
         })
         .collect();
-    use crate::server::providers::Provider;
-    if let Ok(models) = Provider::RustingStrata.catalog(app) {
-        for model in models {
-            let Ok(manual) = Provider::RustingStrata.managed_context(app, &model, None) else { continue; };
-            let context = manual.or_else(|| app.strata_models.auto_context(app, &model, &metrics.gpus).tokens);
-            if context.is_none() { continue; }
+    if mode.allows(Provider::RustingStrata)
+        && let Ok(models) = Provider::RustingStrata.catalog(app)
+    {
+        for model in models.into_iter().filter(|model| eligible(model)) {
             let Ok(record) = app.strata_benchmarks.get(&model) else { continue; };
             if record.tools_unsupported() || record.pi_check == Some(false) || (record.pi_check.is_none() && model != reviewer) {
                 continue;
             }
+            let Ok(manual) = Provider::RustingStrata.managed_context(app, &model, None) else { continue; };
+            let context = manual.or_else(|| app.strata_models.auto_context(app, &model, &metrics.gpus).tokens);
+            if context.is_none() { continue; }
             let routing_cost=mcp::rs_routing_cost(app,&record,metrics,&model,context.map(u64::from));
             candidates.push(Candidate {
                 model,
@@ -160,7 +165,7 @@ pub(super) fn add_candidates(
     use std::fmt::Write;
     let models = serde_json::to_string(candidates).expect("serialize model shortlist");
     let levels = serde_json::to_string(intelligence).expect("serialize intelligence levels");
-    let _ = write!(prompt, "\nConfigured model intelligence (low/medium/high): {levels}. Low is only for trivial, fully specified mechanical fixes (typos, literal replacements, formatting); never delegate implementation or fixes requiring reasoning to Low. Medium is the minimum for writing code, debugging and refactoring. High is preferred for complex implementation, architectural or subtle behavioral fixes and review. Escalate after a failed attempt; never downgrade merely to save memory. Unclassified models require evidence of sufficient capability.\n");
+    let _ = write!(prompt, "\nConfigured model intelligence (low/medium/high): {levels}.\n");
     let system = serde_json::json!({
         "cpu_percent": metrics.cpu_percent,
         "ram": metrics.ram,
@@ -253,6 +258,14 @@ impl Workflow {
 
     pub(super) fn is_review(&self) -> bool {
         self.stage == Stage::Review
+    }
+
+    // A final or budget-exhausted review still has to verify the result, but
+    // cannot schedule another fix. Avoid inspecting every installed model.
+    pub(super) fn remaining_fix_slots(&self) -> usize {
+        if self.stage != Stage::Review || self.round >= MAX_REVIEWS { return 0; }
+        self.config.as_ref().map_or(0, |config|
+            config.max_fixes.map_or(16, |limit| limit.saturating_sub(self.fixes)).min(16))
     }
 
     pub(super) fn quality_stage(&self) -> quality::Stage {
@@ -435,7 +448,7 @@ impl Workflow {
     fn fix_step(&mut self, finding: &Finding, stage: Stage) -> NextStep {
         self.fixes += 1;
         let mut prompt = format!(
-            "Apply exactly one local fix. Verify the evidence against current files and relevant predecessor handoffs before editing. Read the affected code, immediate callers and tests. Preserve other behavior, interfaces and concurrent contributions. Do not bypass guarded file tools.\n\n## Goal and evidence\nLocation: {}\nProblem: {}\n\n## Technical assignment\n{}\n\n## Acceptance and verification\n{}\nRun the focused check if available; report its actual outcome, changed paths and any blockers. If the proposed fix no longer applies, verify whether the issue is already resolved; do not invent a new defect or broaden the task.",
+            "Apply the coherent correction described below, including all related issues explicitly in scope. Verify the evidence against current files and relevant predecessor handoffs before editing. Read the affected code, immediate callers and tests. Preserve other behavior, interfaces and concurrent contributions. Do not bypass guarded file tools.\n\n## Goal and evidence\nLocation: {}\nProblem: {}\n\n## Technical assignment\n{}\n\n## Acceptance and verification\n{}\nRun the focused check if available; report its actual outcome, changed paths and any blockers. If the proposed fix no longer applies, verify whether the issue is already resolved; do not invent a new defect or broaden the task.",
             finding.location, finding.issue,
             finding.instructions.as_deref().unwrap_or("Legacy finding without a separate correction plan: inspect the specified location and use the issue and acceptance check to make the smallest verified correction. Report missing decisions rather than guessing."),
             finding.check,
@@ -510,14 +523,14 @@ fn read_result(text: &str) -> std::result::Result<Review, String> {
 
 fn review_prompt(scope: &str, round: u8) -> String {
     format!(
-        r#"Full local review {round} of {MAX_REVIEWS}. Use post-code-review if available. Start from the current full diff for the task, every round. In Git, include staged and unstaged changes against HEAD and new untracked files belonging to the task. List changed paths first, then inspect each relevant file or diff hunk in bounded chunks to fit the context. Verify the whole change against the scope below, including after fixes. Run the project's standard build command for the affected project when a build applies, and run the relevant checks. Treat a confirmed build regression as a blocking finding and continue reviewing the full diff. If the build is required and cannot run, use blocked. Leave code edits to separate fix tasks. Collect all distinct, confirmed blocking findings before replying. Split each finding into one small change with a focused check and order fixes by dependencies.
+        r#"Full local review {round} of {MAX_REVIEWS}. Use post-code-review if available. Start from the current full diff for the task, every round. In Git, include staged and unstaged changes against HEAD and new untracked files belonging to the task. List changed paths first, then inspect each relevant file or diff hunk in bounded chunks to fit the context. Verify the whole change against the scope below, including after fixes. Run the project's standard build command for the affected project when a build applies, and run the relevant checks. Treat a confirmed build regression as a blocking finding and continue reviewing the full diff. If the build is required and cannot run, use blocked. Leave code edits to separate fix tasks. Collect all distinct, confirmed blocking findings before replying. Group tightly coupled defects into one coherent correction assignment when the selected worker can implement and verify them within its context. Split only for real dependencies, capacity or independent ownership, not one chat per symptom. Each assignment must specify every defect and its acceptance checks. Order genuinely separate fixes by dependencies.
 
 Return only one JSON object as the final answer:
 {{"status":"pass","summary":"checks passed, at most 360 characters"}}
 {{"status":"fixes","findings":[{{"location":"file and line or symbol, at most 160 characters","issue":"observed defect and evidence, at most 360 characters","instructions":"concrete correction steps, relevant code pointers, constraints and edge cases; at most {FIX_INSTRUCTIONS_LIMIT} UTF-8 bytes","check":"focused acceptance check and expected result, at most 240 characters","model":"exact installed model tag","after":[]}}]}}
 {{"status":"blocked","reason":"why the check cannot be completed, at most 360 characters"}}
 Each instructions field is the actual fix worker's assignment: verified paths/symbols, correction sequence, invariants, edge cases and preserved behavior. Distinguish evidence from hypotheses; do not invent APIs/checks. Low needs exact before/after, Medium concrete steps and contracts, High bounded requirements. Keep JSON within 32000 UTF-8 bytes; omit raw source/logs and unrelated improvements.
-Use after for findings touching the same file or requiring earlier results, referring to earlier findings by one-based position. Independent fixes can run in parallel using dynamic file locks and version checks; review runs after all fixes succeed. Never bypass file tools via run_command. Report a blocked verdict if an essential file is locked.
+Use after for separate assignments touching the same file or requiring earlier results, referring to earlier assignments by one-based position. Independent fixes can run in parallel using dynamic file locks and version checks; review runs after all fixes succeed. Never bypass file tools via run_command. Report a blocked verdict if an essential file is locked.
 Use pass only after covering the full task diff and confirming essential acceptance criteria. A source inspection is not runtime or visual verification; include actual checks and limitations in summary/reason. For each fix, choose from the provided list and honor any model restrictions in the review scope. Low is only for trivial, fully specified mechanical fixes (typos, literal replacements, formatting); never delegate implementation or fixes requiring reasoning to Low. Medium is the minimum for writing code, debugging and refactoring. High is preferred for complex implementation, architectural or subtle behavioral fixes and review. Escalate after a failed attempt; never downgrade merely to save memory. Unclassified models require evidence of sufficient capability. Prefer a model with a passed Pi check when available. Use blocked if you cannot cover the full change or complete a necessary check. Keep the whole report compact, without source excerpts.
 
 Review scope and acceptance criteria:
@@ -549,6 +562,23 @@ mod brief_tests {
         assert!(prompt.contains("Final acceptance: preserve the original API."));
         assert!(prompt.contains("\"instructions\""));
         assert!(prompt.contains("2000 UTF-8 bytes"));
+    }
+
+    #[test]
+    fn final_review_does_not_need_fix_candidates() {
+        let config = Config::for_dashboard("local".into(), "Review");
+        let mut flow = Workflow::new(1, config);
+        assert_eq!(flow.remaining_fix_slots(), 0);
+        flow.stage = Stage::Review;
+        assert_eq!(flow.remaining_fix_slots(), 16);
+        flow.config.as_mut().unwrap().max_fixes = Some(2);
+        flow.fixes = 1;
+        assert_eq!(flow.remaining_fix_slots(), 1);
+        flow.fixes = 2;
+        assert_eq!(flow.remaining_fix_slots(), 0);
+        flow.fixes = 0;
+        flow.round = MAX_REVIEWS;
+        assert_eq!(flow.remaining_fix_slots(), 0);
     }
 
     #[test]
