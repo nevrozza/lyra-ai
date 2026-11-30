@@ -610,6 +610,10 @@ fn identity(digest: String, version: String, gpus: &[telemetry::Gpu]) -> Option<
 }
 
 impl MemoryProfile {
+    pub(crate) fn stopped_reason(&self) -> Option<&str> {
+        self.stopped_reason.as_deref()
+    }
+
     fn average_launch(&self) -> Option<TimingAverage> {
         let average = self.points.iter()
             .filter(|point| !point.was_loaded && point.load_ms.is_finite() && point.load_ms >= 0.0)

@@ -21,7 +21,6 @@ use super::{
     App,
     context_policy::{AutoChoice, plan_queued_context, release_idle_profiles},
     model_inspection::{Inspect, inspect},
-    ai_settings::AI_SETTINGS,
     models::{execute_model_action, model_settings, save_description},
     pi,
     projects::{self, ChatMode},
