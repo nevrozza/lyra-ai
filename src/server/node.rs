@@ -110,6 +110,12 @@ pub(in crate::server) fn serve(root: &Path) -> io::Result<()> {
     // OS locks are released on disconnect/process exit, not by deleting the file.
     let directory = crate::data_directory();
     fs::create_dir_all(&directory)?;
+    let directory = directory.canonicalize()?;
+    let root_key = crate::run::path_key(&root);
+    let data_key = crate::run::path_key(&directory);
+    if root_key.starts_with(&data_key) || data_key.starts_with(&root_key) {
+        return Err(invalid("Node workspace must not overlap Lyra's private data directory"));
+    }
     let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false)
         .open(directory.join("node-session.lock"))?;
     lock.try_lock().map_err(|error| io::Error::other(format!("Node session unavailable: {error}")))?;
