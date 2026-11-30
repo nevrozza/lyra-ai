@@ -72,13 +72,27 @@ impl Sandbox {
     }
 
     async fn run_inner(&self, root: &Path, script: &str) -> io::Result<Value> {
-        let base = crate::data_directory().join("sandbox-snapshots");
+        let base = std::path::absolute(crate::data_directory().join("sandbox-snapshots"))?;
         fs::create_dir_all(&base)?;
+        // A killed Node or unreachable daemon can leave a running container.
+        // Do not start another check until the owner verifies/removes the old
+        // container and its private staging directory. Never prune globally.
+        for entry in fs::read_dir(&base)? {
+            let entry = entry?;
+            if entry.file_name().to_string_lossy().starts_with("lyra-check-") {
+                return Err(io::Error::other(format!("SANDBOX_CLEANUP_UNCONFIRMED: inspect previous container and staging {}", entry.path().display())));
+            }
+        }
         let stage = tempfile::Builder::new().prefix("lyra-check-").tempdir_in(&base)?;
         let config = stage.path().join("docker-config");
         let snapshot = stage.path().join("snapshot");
         fs::create_dir(&config)?;
         fs::create_dir(&snapshot)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&snapshot, fs::Permissions::from_mode(0o755))?;
+        }
         let info = self.control(&config, &["info", "--format", "{{.OSType}}"]).await?;
         if !info.success() || info.stdout.trim() != "linux" {
             return Err(invalid("SANDBOX_UNAVAILABLE: a working local Linux-container engine is required"));
@@ -106,15 +120,15 @@ impl Sandbox {
             "--cap-drop=ALL", "--security-opt=no-new-privileges=true",
             "--user=65534:65534", "--pids-limit=128", "--memory=4g",
             "--memory-swap=4g", "--cpus=2", "--ulimit", "nofile=1024:1024",
-            "--no-healthcheck", "--log-driver=none",
-            "--tmpfs", "/tmp:rw,nosuid,nodev,size=2g,mode=1777",
+            "--no-healthcheck", "--log-driver=none", "--restart=no", "--label", "org.lyra.sandbox=workspace-check",
+            "--tmpfs", "/tmp:rw,exec,nosuid,nodev,size=2g,mode=1777",
             "--mount", &mount, "--env", "HOME=/tmp/home", "--env", "TMPDIR=/tmp",
             "--workdir", "/tmp", "--entrypoint", "/bin/sh", &self.image,
             "-c", "set -eu; mkdir -p /tmp/home /tmp/work; cp -R /input/. /tmp/work/; chmod -R u+rwX /tmp/work; cd /tmp/work; exec /bin/sh -c \"$1\"", "lyra-check", script]);
         let created = capture(&mut create, CONTROL_TIMEOUT).await;
         let result = match created {
             Ok(output) if output.success() => {
-                capture(self.command(&config).args(["start", "--attach", &name]), COMMAND_TIMEOUT).await
+                self.start_check(&config, &name).await
             }
             Ok(output) => Err(io::Error::other(format!("SANDBOX_UNAVAILABLE: {}", output.stderr))),
             Err(error) => Err(error),
@@ -143,6 +157,27 @@ impl Sandbox {
             "excluded_directories": stats.excluded,
             "network": false,
         }))
+    }
+
+    async fn start_check(&self, config: &Path, name: &str) -> io::Result<Output> {
+        let mut output = capture(self.command(config).args(["start", "--attach", name]), COMMAND_TIMEOUT).await?;
+        if output.timed_out { return Ok(output); }
+        // Confirm the container actually ran and exited. A Docker client
+        // exit code alone is not proof of the check's outcome.
+        let state = self.control(config, &["container", "inspect", "--format", "{{json .State}}", name]).await?;
+        if !state.success() { return Err(invalid("Sandbox container state could not be verified")); }
+        let state: Value = serde_json::from_str(state.stdout.trim())?;
+        if state["Status"] != "exited" || state["Running"] != false
+            || state["Error"].as_str().is_none_or(|error| !error.is_empty()) {
+            return Err(invalid("Sandbox command did not reach a verified exited state"));
+        }
+        let exit = state["ExitCode"].as_i64().and_then(|code| i32::try_from(code).ok())
+            .ok_or_else(|| invalid("Sandbox exit code unavailable"))?;
+        if output.exit_code != Some(0) && output.exit_code != Some(exit) {
+            return Err(invalid("Sandbox client and container exit codes disagree"));
+        }
+        output.exit_code = Some(exit);
+        Ok(output)
     }
 }
 
