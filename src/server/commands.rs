@@ -35,6 +35,7 @@ pub(super) struct State {
     active: Option<Active>,
     mode: Mode,
     mode_path: PathBuf,
+    native_sandbox: bool,
 }
 
 impl State {
@@ -48,8 +49,16 @@ impl State {
             active: None,
             mode,
             mode_path,
+            native_sandbox: false,
         }
     }
+
+    pub(super) fn with_native_sandbox(mut self, enabled: bool) -> Self {
+        self.native_sandbox = enabled;
+        self
+    }
+
+    pub(super) fn native_sandbox(&self) -> bool { self.native_sandbox }
 
     fn set_mode(&mut self, mode: Mode) -> io::Result<()> {
         if self.mode == mode {
@@ -225,7 +234,7 @@ pub(super) async fn run(
         return ResultBody::error("denied", "COMPUTE_ONLY: desktop command execution is disabled");
     }
     let _slot = app.command_slot.lock().await;
-    let (preapproved, mut actions) = {
+    let (preapproved, mut actions, native_sandbox) = {
         let mut state = app.commands.lock().expect("command state lock");
         if state.active.is_some() {
             return ResultBody::error("busy", "Another command is active");
@@ -239,13 +248,13 @@ pub(super) async fn run(
                 owner,
                 workspace: workspace.display().to_string(),
                 command: command.to_owned(),
-                shell: process_tree::SHELL,
+                shell: if state.native_sandbox { "Native sandbox /bin/sh" } else { process_tree::SHELL },
                 running: preapproved,
                 stopping: false,
             },
             actions,
         });
-        (preapproved, receiver)
+        (preapproved, receiver, state.native_sandbox)
     };
     let mut request = Request {
         trace,
@@ -285,8 +294,12 @@ pub(super) async fn run(
                 Some("running"),
             );
         }
-        execute(workspace, command, &mut actions)
-            .await
+        let outcome = if native_sandbox {
+            execute_native(workspace, command, &mut actions).await
+        } else {
+            execute(workspace, command, &mut actions).await
+        };
+        outcome
             .unwrap_or_else(|error| {
                 ResultBody::error("error", format!("Could not execute command: {error}"))
             })
@@ -337,9 +350,53 @@ async fn execute(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    supervise(command, Some(script), actions).await
+}
+
+async fn execute_native(
+    workspace: &Path,
+    script: &str,
+    actions: &mut watch::Receiver<Option<Action>>,
+) -> io::Result<ResultBody> {
+    let prepared = super::sandbox::prepare(workspace, script)?;
+    // The prepared scratch directory remains alive while the child runs.
+    let mut prepared = prepared;
+    supervise_prepared(&mut prepared.command, None, actions).await
+}
+
+pub(super) fn run_native_check(workspace: &Path, script: &str) -> io::Result<serde_json::Value> {
+    let backend = super::sandbox::backend()?;
+    // Node serves stdio synchronously. A bounded command uses the same
+    // supervisor as the normal terminal, on the workspace device.
+    let (stop, mut actions) = watch::channel(None);
+    let result = tokio::runtime::Builder::new_current_thread().enable_all().build()?
+        .block_on(execute_native(workspace, script, &mut actions))?;
+    drop(stop);
+    let mut result = serde_json::to_value(result)?;
+    result["backend"] = serde_json::json!(backend);
+    result["policy"] = serde_json::json!("read-only");
+    result["network"] = serde_json::json!(false);
+    Ok(result)
+}
+
+async fn supervise(
+    mut command: tokio::process::Command,
+    legacy_script: Option<&str>,
+    actions: &mut watch::Receiver<Option<Action>>,
+) -> io::Result<ResultBody> {
+    supervise_prepared(&mut command, legacy_script, actions).await
+}
+
+async fn supervise_prepared(
+    command: &mut tokio::process::Command,
+    legacy_script: Option<&str>,
+    actions: &mut watch::Receiver<Option<Action>>,
+) -> io::Result<ResultBody> {
     let mut child = command.spawn()?;
     let tree = process_tree::Tree::attach(&child)?;
-    process_tree::start(&mut child, script).await?;
+    if let Some(script) = legacy_script {
+        process_tree::start(&mut child, script).await?;
+    }
     let mut stdout = child.stdout.take().expect("piped stdout");
     let mut stderr = child.stderr.take().expect("piped stderr");
     let mut out = Tail::default();
