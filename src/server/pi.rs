@@ -476,14 +476,18 @@ async fn run_inner(
     let model_ref = ModelRef::parse(model)?;
     let fallback = Provider::Ollama.pi(None)?;
     let provider = task.as_ref().map(|task| task.provider).or_else(|| benchmark_run.and_then(|run| run.provider)).unwrap_or(&fallback);
-    let backend = if model_ref.provider == Provider::Ollama {
-        let source = model_ref.id.to_owned();
-        tokio::task::spawn_blocking(move || context::backend_model(&source, context_tokens))
-            .await
-            .map_err(|error| error.to_string())??
-    } else {
-        model_ref.id.to_owned()
+    // Never send a model ID to a different engine, even if a caller omitted
+    // the provider configuration. The fallback is Ollama-only.
+    let expected = match model_ref.provider {
+        Provider::Ollama => "ollama",
+        Provider::RustingStrata => "rustingstrata",
     };
+    if provider.id != expected {
+        return Err(format!("Missing or mismatched Pi provider for {model}"));
+    }
+    let source = model.to_owned();
+    let backend = tokio::task::spawn_blocking(move || ModelRef::parse(&source)?.backend_id(context_tokens))
+        .await.map_err(|error| error.to_string())??;
     let context_window = task
         .as_ref()
         .and_then(|task| task.context_window)
