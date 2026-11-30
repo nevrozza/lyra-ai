@@ -134,6 +134,13 @@ impl Models {
         }
     }
 
+    // Only the desktop owner's explicit startup flag may use this in compute mode.
+    pub(super) fn start_configured(&self) -> io::Result<()> {
+        let settings = engine::Settings::load(&self.data)?;
+        let mut state = self.state.lock().map_err(|error| io::Error::other(error.to_string()))?;
+        state.start(&settings, &self.data).map_err(|(_, message)| io::Error::other(message))
+    }
+
     pub(super) fn shutdown(&self) {
         if let Ok(mut state) = self.state.lock() {
             state.stop();
