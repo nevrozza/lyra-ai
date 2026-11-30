@@ -293,7 +293,7 @@ impl Models {
             } else { AutoChoice::unavailable("unpin the current RustingStrata model") };
         }
         let Ok(record) = app.strata_benchmarks.get(model) else { return AutoChoice::unavailable("benchmark unavailable"); };
-        let Some(profile) = record.provider_profile else { return AutoChoice::unavailable("run the quick or full benchmark to measure context windows"); };
+        let Some(profile) = record.provider_profile.as_ref() else { return AutoChoice::unavailable("run the quick or full benchmark to measure context windows"); };
         if !profile.points.iter().any(|point| point.comparable_generation_rate().is_some()) {
             return AutoChoice::unavailable("No comparable short speed probes recorded; inspect the context profile stop reason");
         }
@@ -322,9 +322,7 @@ impl Models {
         };
         let gpu=crate::context::gpu_budget(available,1);
         match profile.fit_resources(gpu,ram,limits.hybrid,|tokens,v,r|{
-            if limits.apply_runtime {
-                app.runtime_profiles.adjust(model,&identity,tokens,record.think.as_ref(),record.code_mode,gpu,ram,v,r)
-            }else{(v,r)}
+            super::context_policy::adjust_measured(app, model, &identity, &record, limits, tokens, (gpu, ram), (v, r))
         }) {
             Some(tokens) => AutoChoice::chosen(tokens, "measured", "largest speed-approved measured context fitting RAM and VRAM"),
             None => AutoChoice::unavailable("no speed-approved measured context fits RAM and VRAM budgets"),
