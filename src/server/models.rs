@@ -9,7 +9,7 @@ use axum::{
 
 use crate::{benchmark, context, model_name, ollama, run};
 
-use super::{App, context_policy};
+use super::{App, ai_settings::RoutingMode, context_policy, providers::Provider};
 
 pub(super) fn routes() -> Router<Arc<App>> {
     Router::new()
@@ -91,32 +91,52 @@ async fn get_benchmark(
 pub(super) struct AnalysisRequest {pub markdown:String,pub revision:String}
 #[derive(serde::Deserialize)]
 struct ScenarioRequest {scenarios:Vec<String>}
-async fn get_analysis(State(app):State<Arc<App>>)->Result<Json<serde_json::Value>,StatusCode>{
-    tokio::task::spawn_blocking(move||app.benchmarks.benchmark_analysis()).await.ok().and_then(Result::ok).map(Json).ok_or(StatusCode::INTERNAL_SERVER_ERROR)
+// Keep the public routes stable, but use one implementation for each
+// operation. Combined analysis never creates a combined benchmark export.
+pub(super) async fn read_analysis(app: Arc<App>, mode: RoutingMode) -> Result<Json<serde_json::Value>, StatusCode> {
+    tokio::task::spawn_blocking(move || mode.benchmark_analysis(&app))
+        .await.ok().and_then(Result::ok).map(Json).ok_or(StatusCode::INTERNAL_SERVER_ERROR)
 }
-async fn export_benchmarks(State(app):State<Arc<App>>)->Result<Json<serde_json::Value>,StatusCode>{
-    tokio::task::spawn_blocking(move||{
-        let mut export=app.benchmarks.benchmark_export()?;
-        export["runtime_profiles"]=app.runtime_profiles.export_provider(Some(false));
-        export["delegation_quality"]=app.delegation_quality.export(None,Some(false),false);
-        Ok::<_,std::io::Error>(export)
+
+pub(super) async fn write_analysis(app: Arc<App>, mode: RoutingMode, request: AnalysisRequest) -> StatusCode {
+    if request.markdown.len() > 65536 { return StatusCode::BAD_REQUEST; }
+    match tokio::task::spawn_blocking(move || mode.save_analysis(&app, request.markdown, request.revision)).await {
+        Ok(Ok(true)) => StatusCode::NO_CONTENT,
+        Ok(Ok(false)) => StatusCode::CONFLICT,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+pub(super) async fn export_provider(app: Arc<App>, provider: Provider) -> Result<Json<serde_json::Value>, StatusCode> {
+    tokio::task::spawn_blocking(move || {
+        let mut export = provider.store(&app).benchmark_export()?;
+        let strata = Some(provider == Provider::RustingStrata);
+        export["runtime_profiles"] = app.runtime_profiles.export_provider(strata);
+        export["delegation_quality"] = app.delegation_quality.export(None, strata, false);
+        Ok::<_, std::io::Error>(export)
     }).await.ok().and_then(Result::ok).map(Json).ok_or(StatusCode::INTERNAL_SERVER_ERROR)
 }
-async fn save_analysis(State(app):State<Arc<App>>,Json(request):Json<AnalysisRequest>)->StatusCode{
-    if request.markdown.len()>65536{return StatusCode::BAD_REQUEST;}
-    match tokio::task::spawn_blocking(move||app.benchmarks.save_benchmark_analysis(request.markdown,request.revision)).await {
-        Ok(Ok(true))=>StatusCode::NO_CONTENT,Ok(Ok(false))=>StatusCode::CONFLICT,_=>StatusCode::INTERNAL_SERVER_ERROR
-    }
+
+async fn get_analysis(State(app): State<Arc<App>>) -> Result<Json<serde_json::Value>, StatusCode> {
+    read_analysis(app, RoutingMode::Ollama).await
 }
-async fn get_both_analysis(State(app):State<Arc<App>>)->Result<Json<serde_json::Value>,StatusCode>{
-    tokio::task::spawn_blocking(move||app.benchmarks.combined_analysis(&app.strata_benchmarks)).await.ok().and_then(Result::ok).map(Json).ok_or(StatusCode::INTERNAL_SERVER_ERROR)
+
+async fn save_analysis(State(app): State<Arc<App>>, Json(request): Json<AnalysisRequest>) -> StatusCode {
+    write_analysis(app, RoutingMode::Ollama, request).await
 }
-async fn save_both_analysis(State(app):State<Arc<App>>,Json(request):Json<AnalysisRequest>)->StatusCode{
-    if request.markdown.len()>65536{return StatusCode::BAD_REQUEST;}
-    match tokio::task::spawn_blocking(move||app.benchmarks.save_combined_analysis(&app.strata_benchmarks,request.markdown,request.revision)).await {
-        Ok(Ok(true))=>StatusCode::NO_CONTENT,Ok(Ok(false))=>StatusCode::CONFLICT,_=>StatusCode::INTERNAL_SERVER_ERROR
-    }
+
+async fn get_both_analysis(State(app): State<Arc<App>>) -> Result<Json<serde_json::Value>, StatusCode> {
+    read_analysis(app, RoutingMode::Both).await
 }
+
+async fn save_both_analysis(State(app): State<Arc<App>>, Json(request): Json<AnalysisRequest>) -> StatusCode {
+    write_analysis(app, RoutingMode::Both, request).await
+}
+
+async fn export_benchmarks(State(app): State<Arc<App>>) -> Result<Json<serde_json::Value>, StatusCode> {
+    export_provider(app, Provider::Ollama).await
+}
+
 async fn start_scenarios(State(app):State<Arc<App>>,headers:HeaderMap,Json(request):Json<ScenarioRequest>)->StatusCode{
     let model=match control_model(&app,&headers).await {Ok(m)=>m,Err(status)=>return status};
     start_code_mode_comparison(app,model,Some(headers),Some(request.scenarios)).await
