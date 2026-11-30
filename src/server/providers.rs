@@ -44,12 +44,6 @@ impl<'a> ModelRef<'a> {
     }
 }
 
-// Qwen3-Coder-30B-A3B-Instruct has no thinking mode (model card).
-// Match the model family, including imported GGUF aliases, not quantization.
-pub(super) fn strata_nonthinking_model(model: &str) -> bool {
-    model.to_ascii_lowercase().contains("qwen3-coder-30b-a3b-instruct")
-}
-
 // /v1/models uses a file stem, whereas the admin inventory uses
 // relative filenames (including .gguf), cache paths or absolute paths.
 // Resolve exactly one entry; never rely on upstream's first-match fallback.
@@ -328,14 +322,6 @@ pub(super) fn additional_models(app: &App) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn qwen_coder_instruct_is_nonthinking() {
-        assert!(strata_nonthinking_model("rustingstrata::hf.co-unsloth-Qwen3-Coder-30B-A3B-Instruct-GGUF-UD-Q2_K_XL"));
-        assert!(strata_nonthinking_model("Qwen3-Coder-30B-A3B-Instruct-Q4_K_M"));
-        assert!(!strata_nonthinking_model("Qwen3.6-35B-A3B"));
-        assert!(!strata_nonthinking_model("Qwen3-30B-A3B"));
-    }
 
     #[test]
     fn model_ids_preserve_provider_and_transport_name() {
