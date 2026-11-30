@@ -281,12 +281,106 @@ async fn prepare_trial(app: &Arc<App>, model: &str, tokens: u32) -> Result<Prepa
     }).await.map_err(|error|error.to_string())?
 }
 
-pub(super) async fn check_pi(app: &Arc<App>, model: &str, tokens: u32, think: Option<&ollama::Think>) -> Result<bool, String> {
-    let prepared = prepare_trial(app, model, tokens).await?;
-    let result = pi::check_on_provider(model, Some(tokens), think, &prepared.provider).await;
-    drop(prepared);
+// The adaptive hardware probe is provider-specific. All subsequent Pi
+// checks and agent scenarios share one selected window and one report path.
+pub(super) async fn benchmark_context(app: &Arc<App>, model: &str) -> Result<(u32, &'static str), String> {
+    models::isolate_benchmark(app, vec![model.to_owned()]).await?;
+    let engine = ModelRef::parse(model)?.provider;
+    let record = engine.store(app).get(model).map_err(|error| error.to_string())?;
+    if let Some(tokens) = record.context_tokens { return Ok((tokens, "manual")); }
+    let metrics = super::context_policy::fresh_metrics(app).await;
+    let store = app.clone();
+    let name = model.to_owned();
+    let choice = tokio::task::spawn_blocking(move || {
+        if engine == Provider::Ollama {
+            let estimate = crate::context::estimate_auto(&name).unwrap_or_default();
+            super::context_policy::auto_context_estimate(&store, &metrics, &name, &record, &estimate, 1, 1, 0)
+        } else {
+            store.strata_models.auto_context(&store, &name, &metrics.gpus)
+        }
+    }).await.map_err(|error| error.to_string())?;
+    let tokens = choice.tokens.ok_or_else(|| format!("Auto context unavailable: {}", choice.reason))?;
+    Ok((tokens, if engine == Provider::Ollama { "auto_solo" } else { choice.source }))
+}
+
+async fn effective_think(app: &Arc<App>, model: &str) -> Result<Option<ollama::Think>, String> {
+    let store = app.clone();
+    let name = model.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let engine = ModelRef::parse(&name)?.provider;
+        let record = engine.store(&store).get(&name).map_err(|error| error.to_string())?;
+        let provider = engine.pi(Some(&store))?;
+        Ok(engine.thinking_capability(&store, &provider, &name).effective(record.think))
+    }).await.map_err(|error| error.to_string())?
+}
+
+pub(super) async fn run_pi_stage(app: &Arc<App>, model: &str, quick: bool, tokens: u32, context_source: &str) -> Result<(), String> {
+    if !app.task.send_if_modified(crate::run::Snapshot::begin_benchmark_pi_stage) { return Ok(()); }
+    let think = effective_think(app, model).await?;
+    let result = match prepare_trial(app, model, tokens).await {
+        Ok(prepared) => pi::check_on_provider(model, Some(tokens), think.as_ref(), &prepared.provider).await,
+        Err(error) => Err(error),
+    };
+    let passed = matches!(&result, Ok(true));
+    // Cleanup is required even if preparation failed. Do not turn a cleanup
+    // error into a fake successful compatibility result or start another arm.
     let cleanup = models::isolate_benchmark(app, vec![model.to_owned()]).await;
-    cleanup.and(result)
+    let store = app.clone();
+    let name = model.to_owned();
+    tokio::task::spawn_blocking(move || {
+        models::model_store(&store, &name)?.save_pi_check(name, result).map_err(|error| error.to_string())
+    }).await.map_err(|error| error.to_string())??;
+    app.task.send_modify(crate::run::Snapshot::model_record_changed);
+    cleanup?;
+    if !quick && passed && !app.task.borrow().benchmark_stop_requested() {
+        run_agent_report(app, model, tokens, context_source, think.as_ref(), None).await?;
+    }
+    Ok(())
+}
+
+pub(super) async fn run_agent_only(app: &Arc<App>, model: &str, selected: Option<Vec<Scenario>>) -> Result<(), String> {
+    let (tokens, source) = benchmark_context(app, model).await?;
+    if app.task.borrow().benchmark_stop_requested() { return Ok(()); }
+    let think = effective_think(app, model).await?;
+    run_agent_report(app, model, tokens, source, think.as_ref(), selected).await
+}
+
+async fn run_agent_report(app: &Arc<App>, model: &str, tokens: u32, source: &str, think: Option<&ollama::Think>,
+    selected: Option<Vec<Scenario>>) -> Result<(), String> {
+    let engine = ModelRef::parse(model)?.provider;
+    let store = app.clone();
+    let name = model.to_owned();
+    let (digest, version, rs_identity) = tokio::task::spawn_blocking(move || {
+        if engine == Provider::Ollama {
+            let digest = ollama::model_catalog_details().and_then(|mut entries| entries.remove(&name)).and_then(|(_, digest)| digest);
+            (digest, ollama::server_version(), None)
+        } else {
+            let identity = engine.pi(Some(&store)).ok().and_then(|p|
+                store.strata_models.profile_identity(&p, &name, &benchmark::gpu_snapshot()).ok().map(|(id,_)|id));
+            (None, None, identity)
+        }
+    }).await.map_err(|error| error.to_string())?;
+    let mut report = new_agent_report(tokens, source, think, digest, version);
+    if engine == Provider::RustingStrata {
+        if let Some(environment) = report.environment.as_mut() { environment["rustingstrata_identity"] = json!(rs_identity); }
+    }
+    if selected.is_some() {
+        let record = engine.store(app).get(model).map_err(|error| error.to_string())?;
+        let mut old = record.code_mode_benchmark.ok_or("Run the full V5 benchmark first")?;
+        let identity_matches = if engine == Provider::Ollama {
+            old.identity_matches(report.model_digest.as_ref(), report.ollama_version.as_ref()) == Some(true)
+        } else {
+            rs_identity.as_deref().is_some_and(|id| old.environment.as_ref().and_then(|v| v["rustingstrata_identity"].as_str()) == Some(id))
+        };
+        if !identity_matches || old.scenario != tasks::SUITE || old.context_tokens != tokens
+            || old.context_source != report.context_source || old.environment != report.environment {
+            return Err("Benchmark configuration changed: run the full V5 benchmark first".into());
+        }
+        old.measured_at_unix = report.measured_at_unix;
+        old.stopped_reason = None;
+        report = old;
+    }
+    run_agent_suite(app, model, tokens, think, selected, report).await
 }
 
 async fn agent_sample(app: &Arc<App>, model: &str, tokens: u32, enabled: bool, seed: u64,
