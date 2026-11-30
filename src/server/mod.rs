@@ -9,6 +9,7 @@ mod model_inspection;
 mod mcp_servers;
 mod models;
 mod node;
+mod sandbox;
 mod ollama_service;
 mod pi;
 mod projects;
@@ -66,8 +67,8 @@ struct App {
     ollama_service: ollama_service::Service,
 }
 
-pub(super) fn serve_node(root: &std::path::Path) -> std::io::Result<()> {
-    node::serve(root)
+pub(super) fn serve_node(root: &std::path::Path, native_checks: bool) -> std::io::Result<()> {
+    node::serve(root, native_checks)
 }
 
 pub(super) async fn probe_node(alias: &str) -> std::io::Result<()> {
@@ -75,6 +76,7 @@ pub(super) async fn probe_node(alias: &str) -> std::io::Result<()> {
 }
 
 pub(super) async fn serve(options: Options) -> std::io::Result<()> {
+    if options.native_command_sandbox { sandbox::backend()?; }
     std::sync::LazyLock::force(&ai_settings::AI_SETTINGS);
     if options.lan_ip.is_some_and(|ip| !ip.is_private()) {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "LAN IP must be a private IPv4 address"));
@@ -166,7 +168,7 @@ pub(super) async fn serve(options: Options) -> std::io::Result<()> {
         sessions: std::sync::Mutex::default(),
         commands: std::sync::Mutex::new(commands::State::new(
             crate::data_directory().join("command-mode.json"),
-        )),
+        ).with_native_sandbox(options.native_command_sandbox)),
         skills,
         project_models: ai_settings::ProjectModelStore::load(data.join("project-models.json"))?,
         mcp_servers: mcp_servers::Store::new(data.join("mcp-servers.json")),

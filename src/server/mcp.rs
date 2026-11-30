@@ -105,7 +105,7 @@ async fn handle(
                 "serverInfo": {"name": "lyra", "version": env!("CARGO_PKG_VERSION")},
                 "capabilities": {"tools": {}, "resources": {}},
                 "instructions": if let Some(compute) = &app.compute {
-                    format!("COMPUTE_ONLY: project {} is pinned to a remote Node at {}. Omit workspace; use relative paths. No desktop shell, local filesystem, MCP, Code Mode, external or parallel steps. Terminal is unavailable on both devices in this release; do not claim commands/checks were run. Use file-only independent reviews. {}", compute.project_id, compute.root, orchestrator_skill::INSTRUCTIONS)
+                    format!("COMPUTE_ONLY: project {} is pinned to a remote Node at {}. Omit workspace; use relative paths. No desktop shell, local filesystem, MCP, Code Mode, external or parallel steps. No desktop terminal or unrestricted Node shell. Owner-enabled run_sandboxed_check may run native offline read-only checks on the workspace device. Report actual checks and restrictions; use independent read-only review. {}", compute.project_id, compute.root, orchestrator_skill::INSTRUCTIONS)
                 } else { orchestrator_skill::INSTRUCTIONS.to_owned() }
             })
         }
