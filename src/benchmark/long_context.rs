@@ -1,16 +1,16 @@
 //! Synthetic long-prompt diagnostics, not a project/agent inference path.
 //! Use provider timing counters and calibrate with observed input tokens.
-use super::{tasks, AgentMemory, GpuSampler};
-use crate::{context, ollama};
+use super::{tasks, AgentMemory};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value,json};
-use std::time::{Duration,Instant};
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
 
 pub(crate) const MAX_ATTEMPTS: usize=3;
 // Bound synthetic fixture allocation (not the configured model context).
 const MAX_ROWS:u32=100_000;
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct Point {
     pub target_percent:u32,
@@ -135,84 +135,6 @@ fn fill_matches(window:u32,target:u64,input:u64,output_limit:u32)->bool{
     input.abs_diff(target)<=tolerance(window)
         && input.saturating_add(u64::from(output_limit))<=u64::from(window)
 }
-fn ms(value:Option<u64>)->Option<f64>{value.map(|n|n as f64/1_000_000.0)}
-fn rate(tokens:Option<u64>,ns:Option<u64>)->Option<f64>{
-    let (tokens,ns)=(tokens?,ns?);
-    (tokens>0&&ns>0).then(||tokens as f64*1_000_000_000.0/ns as f64)
-}
-
-// Every calibration attempt is independently cold; the caller owns cleanup
-// and stops the remaining queue if the isolation cannot be restored.
-pub(crate) fn measure(model:&str,window:u32,percent:u32,rows:u32,attempt:usize,thinking:Option<&ollama::Think>)->Point {
-    let mut point=Point::new(window,percent,rows,attempt);
-    point.thinking=thinking.cloned();
-    if point.output_limit<32 {
-        point.fail("insufficient_headroom","The requested window leaves fewer than 32 output tokens");
-        return point;
-    }
-    let fixture=tasks::Fixture::long(tasks::seed(1,5),rows);
-    let started=Instant::now();
-    let result=(||->Result<(),String>{
-        let backend=context::backend_model(model,Some(window))?;
-        let loaded=ollama::running_models().ok_or("Cannot verify cold isolation")?;
-        if !loaded.is_empty(){return Err("Cannot verify cold isolation: a runner is already loaded".into());}
-        let sampler=GpuSampler::start();
-        let mut request=json!({"model":backend,"prompt":fixture.prompt,"stream":false,"keep_alive":"30s",
-            "options":{"num_ctx":window,"num_predict":point.output_limit,"temperature":0.0,"seed":42}});
-        if let Some(think)=thinking { request["think"]=json!(think); }
-        // Native generate is used exclusively for synthetic benchmark metrics.
-        // This is not a Pi run and does not measure tool calls or agent throughput.
-        let response=ollama::agent(Duration::from_secs(point.timeout_seconds))
-            .post("http://127.0.0.1:11434/api/generate").send_json(request)
-            .map_err(|e|format!("Ollama long-context request failed: {e}"))
-            .and_then(|r|r.into_json::<Value>().map_err(|e|format!("Invalid Ollama benchmark response: {e}")));
-        let loaded=ollama::running_models();
-        point.cold_isolated=loaded.as_ref().is_some_and(|entries|entries.len()==1&&ollama::same_model(&entries[0].name,&backend));
-        point.observed_context=loaded.and_then(|entries|entries.into_iter().find(|entry|ollama::same_model(&entry.name,&backend))).and_then(|entry|entry.context_length);
-        point.memory=Some(sampler.finish_agent());
-        let response=response?;
-        if let Some(error)=response["error"].as_str(){return Err(error.to_owned());}
-        point.input_tokens=response["prompt_eval_count"].as_u64();
-        point.cached_input_tokens=response["prompt_eval_cached_count"].as_u64();
-        point.output_tokens=response["eval_count"].as_u64();
-        point.actual_percent=point.input_tokens.map(|n|n as f64*100.0/f64::from(window));
-        point.load_ms=ms(response["load_duration"].as_u64());
-        point.prefill_ms=ms(response["prompt_eval_duration"].as_u64());
-        point.generation_ms=ms(response["eval_duration"].as_u64());
-        // Cached count is optional; do not claim an exact uncached rate when unknown.
-        point.prefill_tokens_per_second=rate(point.input_tokens.zip(point.cached_input_tokens).map(|(n,c)|n.saturating_sub(c)),response["prompt_eval_duration"].as_u64());
-        // The cold, isolated request has no earlier prompt to reuse. If the
-        // server omits the cache counter, keep the explicitly reported input
-        // count rate separate from a claimed uncached count.
-        if point.cached_input_tokens.is_none()&&point.cold_isolated {
-            point.prefill_tokens_per_second=rate(point.input_tokens,response["prompt_eval_duration"].as_u64());
-        }
-        point.generation_tokens_per_second=rate(point.output_tokens,response["eval_duration"].as_u64());
-        point.stop_reason=response["done_reason"].as_str().map(str::to_owned);
-        point.thinking_chars=response["thinking"].as_str().map(|s|s.chars().count());
-        let answer=response["response"].as_str().unwrap_or_default();
-        point.answer_preview=Some(answer[..answer.floor_char_boundary(8192)].to_owned());
-        let verification=fixture.evaluate(answer);
-        point.checks_passed=Some(verification.passed);
-        point.answer_format=verification.format.map(|format|match format {
-            tasks::AnswerFormat::Json=>"json".into(),tasks::AnswerFormat::FencedJson=>"fenced_json".into()
-        });
-        point.fill_verified=point.cold_isolated&&point.observed_context==Some(u64::from(window))
-            &&point.input_tokens.is_some_and(|n|fill_matches(window,point.target_input_tokens,n,point.output_limit));
-        if !point.cold_isolated {point.fail("isolation","Cannot verify isolated model");}
-        else if point.observed_context!=Some(u64::from(window)){point.fail("context_mismatch","Observed window differs from requested window");}
-        else if !point.fill_verified {point.fail("fill_mismatch","Measured input is outside the requested fill band or output reserve");}
-        else if point.stop_reason.as_deref()==Some("length"){point.fail("output_limit","Output reserve exhausted, including thinking; retrieval quality not established");}
-        else if response["done"]!=true||point.stop_reason.as_deref()!=Some("stop"){point.fail("incomplete","Generation did not finish normally");}
-        else if let Some(reason)=verification.failure{point.fail(reason,format!("Checks: {}/4",verification.passed));}
-        else{point.passed=true;}
-        Ok(())
-    })();
-    point.elapsed_ms=u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    if let Err(error)=result{point.fail("runtime_error",error);}
-    point
-}
-
 #[cfg(test)]
 mod tests{
     use super::*;

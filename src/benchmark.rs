@@ -230,7 +230,7 @@ pub(crate) struct AgentTrial {
     pub scenario:String,pub repeat:usize,pub seed:u64,
     pub off:Option<CodeModeSample>,pub on:Option<CodeModeSample>,
 }
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CodeModeBenchmark {
     pub(crate) measured_at_unix: u64,
     pub(crate) scenario: String,

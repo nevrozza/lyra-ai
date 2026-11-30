@@ -1,8 +1,8 @@
 //! Fixed-context cross-engine measurement, independent of adaptive Auto.
 use std::{io::{BufRead, BufReader}, sync::Arc, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
 use serde_json::{Value, json};
-use super::{App, models, providers::{ModelRef, PiProvider, Provider}};
-use crate::{benchmark::{self, GpuSampler, Stage}, context, ollama};
+use super::{App, models, pi, providers::{ModelRef, PiProvider, Provider}};
+use crate::{benchmark::{self, AgentTrial, CodeModeBenchmark, CodeModeSample, GpuSampler, Stage, long_context, tasks::{self, Scenario}}, context, ollama};
 
 const CONTEXT: u32 = 4096;
 const REPEATS: usize = 3;
@@ -91,7 +91,7 @@ fn measure(app: &App, model: &str, engine: Provider, repeat: usize) -> Result<Va
             return Err("Ollama is not empty before fixed comparison".into());
         }
         ollama::change_model(&backend, ollama::ModelAction::Load, None)?;
-        verify_ollama(&backend)?;
+        verify_ollama(&backend, CONTEXT)?;
     } else if app.strata_models.prepare(&provider, model, CONTEXT)? {
         return Err("RustingStrata unexpectedly reused a runner".into());
     }
@@ -100,7 +100,7 @@ fn measure(app: &App, model: &str, engine: Provider, repeat: usize) -> Result<Va
     let resident_gpu = physical_delta(&baseline, &loaded);
     let cold = generate(&provider, engine, &backend, false)?;
     let warm = generate(&provider, engine, &backend, true)?;
-    if engine == Provider::Ollama { verify_ollama(&backend)?; }
+    if engine == Provider::Ollama { verify_ollama(&backend, CONTEXT)?; }
     else if provider.observed_context() != Some(u64::from(CONTEXT)) {
         return Err("RustingStrata did not retain the fixed context".into());
     }
@@ -111,11 +111,11 @@ fn measure(app: &App, model: &str, engine: Provider, repeat: usize) -> Result<Va
         "resident_gpu_delta_bytes":resident_gpu,"memory":memory,"gpu_baseline":baseline,"gpu_after_load":loaded}))
 }
 
-fn verify_ollama(backend: &str) -> Result<(), String> {
+fn verify_ollama(backend: &str, tokens: u32) -> Result<(), String> {
     let loaded = ollama::running_models().ok_or("Cannot verify Ollama runner")?;
     if loaded.len() != 1 || !ollama::same_model(&loaded[0].name, backend)
-        || loaded[0].context_length != Some(u64::from(CONTEXT)) {
-        return Err("Ollama did not confirm the requested model and fixed 4096 context".into());
+        || loaded[0].context_length != Some(u64::from(tokens)) {
+        return Err(format!("Ollama did not confirm model and {tokens} context"));
     }
     Ok(())
 }
@@ -232,6 +232,252 @@ fn summarize(samples: &[Value]) -> Value {
         "warm_native_prefill_tokens_per_second":warm_metric("native_prefill_tokens_per_second"),
         "gpu_peak_delta_bytes":stats(samples.iter().filter_map(|sample|sample["memory"]["gpu_peak_delta_bytes"].as_f64()).collect()),
         "ram_peak_delta_bytes":stats(samples.iter().filter_map(|sample|sample["memory"]["ram_peak_delta_bytes"].as_f64()).collect())})
+}
+
+pub(super) fn agent_environment(think: Option<&ollama::Think>) -> Value {
+    let mut environment = tasks::environment(think);
+    environment["benchmark_protocol"] = json!("agent_v5_fresh_preloaded");
+    environment["cold_isolation"] = json!(true);
+    environment["load_in_elapsed"] = json!(false);
+    environment["long_context_thinking"] = json!(false);
+    environment
+}
+
+pub(super) fn new_agent_report(tokens: u32, context_source: &str, think: Option<&ollama::Think>,
+    model_digest: Option<String>, ollama_version: Option<String>) -> CodeModeBenchmark {
+    CodeModeBenchmark {
+        measured_at_unix: SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),
+        scenario: tasks::SUITE.into(), context_tokens: tokens, context_source: Some(context_source.into()),
+        off: None, on: None, stopped_reason: None, recommendation: None,
+        expected_pairs: tasks::SCENARIOS.len()*tasks::REPEATS, trials: Vec::new(),
+        model_digest, ollama_version, scenario_recommendations: Default::default(), long_context: None,
+        long_context_skip_reason: None, long_context_profile: Vec::new(),
+        environment: Some(agent_environment(think)), review_samples: Vec::new(),
+    }
+}
+
+struct Prepared {
+    provider: PiProvider,
+    engine: Provider,
+    backend: String,
+    sampler: GpuSampler,
+    load_ms: f64,
+}
+
+// Every arm gets an empty engine, a verified resident model with the same
+// requested context, and a fresh Pi process. Model load is measured separately;
+// the task's elapsed_ms excludes it on both engines.
+async fn prepare_trial(app: &Arc<App>, model: &str, tokens: u32) -> Result<Prepared, String> {
+    models::isolate_benchmark(app, vec![model.to_owned()]).await?;
+    if app.task.borrow().benchmark_stop_requested() { return Err("Stopped by user".into()); }
+    let store = app.clone();
+    let name = model.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let reference = ModelRef::parse(&name)?;
+        let engine = reference.provider;
+        let provider = engine.pi(Some(&store))?;
+        let backend = if engine == Provider::Ollama { context::backend_model(&name, Some(tokens))? }
+            else { reference.id.to_owned() };
+        let sampler = GpuSampler::start();
+        let started = Instant::now();
+        if engine == Provider::Ollama {
+            if !ollama::running_models().is_some_and(|entries|entries.is_empty()) {
+                return Err("Ollama no longer empty before agent trial".into());
+            }
+            ollama::change_model(&backend, ollama::ModelAction::Load, None)?;
+            verify_ollama(&backend, tokens)?;
+        } else if store.strata_models.prepare(&provider, &name, tokens)? {
+            return Err("RustingStrata unexpectedly reused runner before agent trial".into());
+        }
+        Ok(Prepared {provider, engine, backend, sampler, load_ms:elapsed(started)})
+    }).await.map_err(|error|error.to_string())?
+}
+
+pub(super) async fn check_pi(app: &Arc<App>, model: &str, tokens: u32, think: Option<&ollama::Think>) -> Result<bool, String> {
+    let prepared = prepare_trial(app, model, tokens).await?;
+    let result = if prepared.engine == Provider::Ollama {
+        pi::check(model, Some(tokens), think).await
+    } else {
+        pi::check_on_provider(model, Some(tokens), think, Some(&prepared.provider)).await
+    };
+    drop(prepared);
+    let cleanup = models::isolate_benchmark(app, vec![model.to_owned()]).await;
+    cleanup.and(result)
+}
+
+async fn agent_sample(app: &Arc<App>, model: &str, tokens: u32, enabled: bool, seed: u64,
+    scenario: Scenario, think: Option<&ollama::Think>) -> Result<CodeModeSample, String> {
+    let prepared = prepare_trial(app, model, tokens).await?;
+    let mut sample = if prepared.engine == Provider::Ollama {
+        pi::compare_code_mode(model,tokens,enabled,seed,scenario,think).await
+    } else {
+        pi::compare_on_provider(model,tokens,enabled,seed,scenario,think,Some(&prepared.provider)).await
+    };
+    sample.memory = tokio::task::spawn_blocking(move || prepared.sampler.finish_agent()).await.ok();
+    Ok(sample)
+}
+
+fn checkpoint(app: &App, model: &str, report: &CodeModeBenchmark, running: bool) -> Result<(), String> {
+    let mut saved = report.clone();
+    if running && saved.stopped_reason.is_none() {
+        saved.stopped_reason = Some("Benchmark in progress; results may be incomplete".into());
+        saved.recommendation = None;
+        saved.scenario_recommendations.clear();
+    }
+    saved.aggregate();
+    models::model_store(app, model)?.save_code_mode_benchmark(model.into(), saved)
+        .map_err(|error| error.to_string())?;
+    app.task.send_modify(crate::run::Snapshot::model_record_changed);
+    Ok(())
+}
+
+pub(super) async fn run_agent_suite(app: &Arc<App>, model: &str, tokens: u32, think: Option<&ollama::Think>,
+    selected: Option<Vec<Scenario>>, mut report: CodeModeBenchmark) -> Result<(), String> {
+    use tasks::{SCENARIOS, REPEATS, LONG_FILL_LEVELS};
+    let wants = |scenario: Scenario| selected.as_ref().is_none_or(|items|items.contains(&scenario));
+    let total = SCENARIOS.into_iter().filter(|s|wants(*s)).count()*REPEATS*2
+        + if wants(Scenario::Review){REPEATS}else{0}
+        + if wants(Scenario::LongContext){LONG_FILL_LEVELS.len()}else{0};
+    let mut completed = 0;
+    checkpoint(app, model, &report, true)?;
+    'suite: for repeat in 1..=REPEATS {
+        for (index, scenario) in SCENARIOS.into_iter().enumerate() {
+            if !wants(scenario) { continue; }
+            let seed = tasks::seed(repeat,index);
+            let mut trial = AgentTrial { scenario:scenario.id().into(),repeat,seed,off:None,on:None };
+            let order = if (repeat+index)%2==0 {[true,false]} else {[false,true]};
+            for enabled in order {
+                if app.task.borrow().benchmark_stop_requested() {
+                    report.stopped_reason=Some("Stopped by user".into()); break 'suite;
+                }
+                app.task.send_modify(|s|s.set_benchmark_trial(if enabled {Stage::CodeModeOn} else {Stage::CodeModeOff},completed+1,total,scenario.id()));
+                let sample = match agent_sample(app,model,tokens,enabled,seed,scenario,think).await {
+                    Ok(sample) => sample,
+                    Err(error) => { report.stopped_reason=Some(error); break 'suite; }
+                };
+                if enabled {trial.on=Some(sample);} else {trial.off=Some(sample);}
+                // Replace a previous pair only when both new arms finished.
+                if trial.on.is_some() && trial.off.is_some() {
+                    report.trials.retain(|old|old.scenario!=trial.scenario || old.repeat!=repeat);
+                    report.trials.push(trial.clone());
+                } else if !report.trials.iter().any(|old|old.scenario==trial.scenario&&old.repeat==repeat) {
+                    report.trials.push(trial.clone());
+                }
+                checkpoint(app,model,&report,true)?;
+                completed+=1;
+            }
+        }
+    }
+    if wants(Scenario::Review) {
+        let mut reviews = Vec::new();
+        for repeat in 1..=REPEATS {
+            if report.stopped_reason.is_some()||app.task.borrow().benchmark_stop_requested(){break;}
+            app.task.send_modify(|s|s.set_benchmark_trial(Stage::CodeModeOff,completed+1,total,"review"));
+            match agent_sample(app,model,tokens,false,tasks::seed(repeat,6),Scenario::Review,think).await {
+                Ok(sample) => reviews.push(sample),
+                Err(error) => { report.stopped_reason=Some(error); break; }
+            }
+            completed+=1;
+            if report.review_samples.len()!=REPEATS || reviews.len()==REPEATS {
+                report.review_samples=reviews.clone();
+                checkpoint(app,model,&report,true)?;
+            }
+        }
+    }
+    let mut previous = None;
+    if wants(Scenario::LongContext) { report.long_context_skip_reason=None; }
+    'long: for percent in LONG_FILL_LEVELS {
+        if !wants(Scenario::LongContext){break;}
+        let target=u64::from(tokens)*u64::from(percent)/100;
+        let mut rows=long_context::initial_rows(target,previous);
+        for attempt in 1..=long_context::MAX_ATTEMPTS {
+            if report.stopped_reason.is_some()||app.task.borrow().benchmark_stop_requested(){
+                report.long_context_skip_reason=Some("Stopped before completing long-context profile".into());break 'long;
+            }
+            app.task.send_modify(|s|s.set_benchmark_trial(Stage::LongContext,completed+1,total,&format!("long_context_{percent}")));
+            let point = match long_context_sample(app,model,tokens,percent,rows,attempt).await {
+                Ok(point) => point,
+                Err(error) => { report.long_context_skip_reason=Some(error); break 'long; }
+            };
+            if let Some(actual)=point.input_tokens.filter(|&n|n>0) {
+                if point.cold_isolated&&point.observed_context==Some(u64::from(tokens)){previous=Some((rows,actual));}
+            }
+            let next=if point.needs_calibration(){
+                long_context::scale_rows(rows,point.input_tokens.unwrap(),target)
+            }else{rows};
+            if attempt<long_context::MAX_ATTEMPTS&&next!=rows&&!app.task.borrow().benchmark_stop_requested(){rows=next;continue;}
+            report.long_context_profile.retain(|p|p.target_percent!=percent);
+            report.long_context_profile.push(point);
+            report.long_context_profile.sort_by_key(|p|p.target_percent);
+            completed+=1;
+            checkpoint(app,model,&report,true)?;
+            break;
+        }
+    }
+    let cleanup=models::isolate_benchmark(app,vec![model.to_owned()]).await;
+    if let Err(error)=&cleanup {report.stopped_reason=Some(error.clone());}
+    if app.task.borrow().benchmark_stop_requested(){report.stopped_reason=Some("Stopped by user".into());}
+    report.trials.sort_by(|a,b|a.repeat.cmp(&b.repeat).then_with(||a.scenario.cmp(&b.scenario)));
+    report.aggregate();
+    report.recommendation=report.recommend();
+    report.scenario_recommendations=report.recommend_scenarios();
+    app.task.send_modify(|s|s.set_benchmark_stage(Stage::Saving));
+    checkpoint(app,model,&report,false)?;
+    cleanup
+}
+
+async fn long_context_sample(app: &Arc<App>, model: &str, tokens: u32, percent:u32, rows:u32, attempt:usize)
+    -> Result<long_context::Point,String> {
+    let mut point=long_context::Point::new(tokens,percent,rows,attempt);
+    point.thinking=Some(ollama::Think::Enabled(false));
+    if point.output_limit<32 {
+        point.failure_kind=Some("insufficient_headroom".into());
+        point.error=Some("The window leaves fewer than 32 output tokens".into());
+        return Ok(point);
+    }
+    let prepared=prepare_trial(app,model,tokens).await?;
+    tokio::task::spawn_blocking(move||{
+        let fixture=tasks::Fixture::long(tasks::seed(1,5),rows);
+        let started=Instant::now();
+        let response=long_response(&prepared,&fixture.prompt,tokens,point.output_limit,point.timeout_seconds);
+        point.elapsed_ms=started.elapsed().as_millis() as u64;
+        point.load_ms=Some(prepared.load_ms);
+        point.observed_context=if prepared.engine==Provider::Ollama {
+            verify_ollama(&prepared.backend,tokens).ok().map(|()|u64::from(tokens))
+        }else{prepared.provider.observed_context()};
+        point.cold_isolated=point.observed_context==Some(u64::from(tokens));
+        point.memory=Some(prepared.sampler.finish_agent());
+        point.apply_openai_result(&fixture,response);
+        point.prefill_tokens_per_second=point.input_tokens.zip(point.cached_input_tokens).zip(point.prefill_ms)
+            .and_then(|((input,cached),ms)|(input>cached&&ms>0.0).then(||(input-cached) as f64*1000.0/ms));
+        point
+    }).await.map_err(|error|error.to_string())
+}
+
+fn long_response(prepared:&Prepared,prompt:&str,tokens:u32,limit:u32,timeout:u64)->Result<Value,String>{
+    let messages=json!([{"role":"user","content":prompt}]);
+    if prepared.engine==Provider::RustingStrata {
+        let response:Value=prepared.provider.request("POST",&format!("{}/chat/completions",prepared.provider.base_url),Duration::from_secs(timeout))
+            .send_json(json!({"model":prepared.backend,"messages":messages,"stream":false,"max_tokens":limit,
+                "temperature":0.0,"seed":benchmark::SEED,"chat_template_kwargs":{"enable_thinking":false},"cache_prompt":false}))
+            .map_err(|e|e.to_string())?.into_json().map_err(|e|e.to_string())?;
+        if response["model"].as_str()!=Some(prepared.backend.as_str()){return Err("RustingStrata returned a different model".into());}
+        return Ok(response);
+    }
+    let response:Value=ollama::agent(Duration::from_secs(timeout)).post("http://127.0.0.1:11434/api/chat")
+        .send_json(json!({"model":prepared.backend,"messages":messages,"stream":false,"think":false,"keep_alive":"5m",
+            "options":{"num_ctx":tokens,"num_predict":limit,"temperature":0.0,"seed":benchmark::SEED}}))
+        .map_err(|e|e.to_string())?.into_json().map_err(|e|e.to_string())?;
+    if response["done"]!=true{return Err("Incomplete Ollama long-context response".into());}
+    let ms=|key:&str|response[key].as_f64().map(|value|value/1e6);
+    let generation=ms("eval_duration");
+    let output=response["eval_count"].as_u64();
+    let rate=output.zip(generation).and_then(|(count,ms)|(count>0&&ms>0.0).then(||count as f64*1000.0/ms));
+    Ok(json!({
+        "usage":{"prompt_tokens":response["prompt_eval_count"],"completion_tokens":output,"prompt_tokens_details":{"cached_tokens":response["prompt_eval_cached_count"]}},
+        "timings":{"prompt_ms":ms("prompt_eval_duration"),"predicted_ms":generation,"predicted_per_second":rate},
+        "choices":[{"finish_reason":response["done_reason"],"message":{"content":response["message"]["content"],"reasoning_content":response["message"]["thinking"]}}]
+    }))
 }
 
 #[cfg(test)]
