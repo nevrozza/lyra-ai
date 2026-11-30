@@ -363,7 +363,7 @@ pub(super) async fn save_description(
     }
     let store = app.clone();
     let saved_model = model.clone();
-    match tokio::task::spawn_blocking(move || store.benchmarks.describe(saved_model, description))
+    match tokio::task::spawn_blocking(move || model_store(&store, &saved_model).map_err(std::io::Error::other)?.describe(saved_model, description))
         .await
     {
         Ok(Ok(())) => {
@@ -452,8 +452,16 @@ pub(super) fn model_context(app: &App, model: &str) -> Result<Option<u32>, Strin
     Ok(model_settings(app, model)?.context_tokens)
 }
 
+fn model_store<'a>(app: &'a App, model: &str) -> Result<&'a benchmark::Store, String> {
+    use super::providers::{ModelRef, Provider};
+    match ModelRef::parse(model)?.provider {
+        Provider::Ollama => Ok(&app.benchmarks),
+        Provider::RustingStrata => Ok(&app.strata_benchmarks),
+    }
+}
+
 pub(super) fn model_settings(app: &App, model: &str) -> Result<benchmark::Record, String> {
-    app.benchmarks
+    model_store(app, model)?
         .get(model)
         .map_err(|error| format!("Не удалось прочитать настройки модели: {error}"))
 }
@@ -478,7 +486,7 @@ async fn set_model_code_mode(
 
 pub(super) async fn save_code_mode(app: Arc<App>, model: String, enabled: bool) -> StatusCode {
     let store = app.clone();
-    match tokio::task::spawn_blocking(move || store.benchmarks.set_code_mode(model, enabled)).await {
+    match tokio::task::spawn_blocking(move || model_store(&store, &model).map_err(std::io::Error::other)?.set_code_mode(model, enabled)).await {
         Ok(Ok(())) => {
             app.task.send_modify(run::Snapshot::model_record_changed);
             StatusCode::NO_CONTENT

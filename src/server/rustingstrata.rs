@@ -47,6 +47,15 @@ impl Models {
         self.state.lock().ok()?.endpoint()
     }
 
+    pub(super) fn context_tokens(&self) -> Result<u32, String> {
+        let settings = engine::Settings::load(&self.data).map_err(|error| error.to_string())?;
+        let tokens = settings.context_tokens();
+        if !crate::context::PRESETS.contains(&tokens) {
+            return Err("Invalid RustingStrata context setting".into());
+        }
+        Ok(tokens)
+    }
+
     pub(super) fn imported_model_labels(&self) -> io::Result<BTreeMap<String, String>> {
         let _access = self.state.lock().map_err(|error| io::Error::other(error.to_string()))?;
         let files = ModelFiles {

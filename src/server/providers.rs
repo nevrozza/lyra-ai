@@ -3,7 +3,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{App, rustingstrata};
+use super::App;
 use crate::{ollama, run::Snapshot};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -80,18 +80,22 @@ impl PiProvider {
 impl Provider {
     pub(super) const ALL: [Self; 2] = [Self::Ollama, Self::RustingStrata];
 
-    pub(super) fn managed_context(self, requested: Option<u32>) -> Result<Option<u32>, String> {
+    pub(super) fn managed_context(self, app: &App, requested: Option<u32>) -> Result<Option<u32>, String> {
         let ceiling = match self {
             Self::Ollama => return Ok(None),
-            Self::RustingStrata => rustingstrata::CONTEXT_TOKENS,
+            Self::RustingStrata => app.strata_models.context_tokens()?,
         };
+        Self::bounded_context(ceiling, requested).map(Some)
+    }
+
+    fn bounded_context(ceiling: u32, requested: Option<u32>) -> Result<u32, String> {
         let window = requested.unwrap_or(ceiling);
         if window > ceiling {
             return Err(format!(
                 "Context window {window} exceeds the provider's configured limit of {ceiling} tokens"
             ));
         }
-        Ok(Some(window))
+        Ok(window)
     }
 
     pub(super) fn pi(self, app: Option<&App>) -> Result<PiProvider, String> {
@@ -202,17 +206,9 @@ mod tests {
 
     #[test]
     fn provider_context_matches_server_limit_and_accepts_smaller_windows() {
-        let provider = Provider::RustingStrata;
-        assert_eq!(
-            provider.managed_context(None).unwrap(),
-            Some(rustingstrata::CONTEXT_TOKENS)
-        );
-        assert_eq!(provider.managed_context(Some(1024)).unwrap(), Some(1024));
-        assert!(
-            provider
-                .managed_context(Some(rustingstrata::CONTEXT_TOKENS + 1))
-                .is_err()
-        );
-        assert_eq!(Provider::Ollama.managed_context(Some(1024)).unwrap(), None);
+        assert_eq!(Provider::bounded_context(8192, None).unwrap(), 8192);
+        assert_eq!(Provider::bounded_context(32768, None).unwrap(), 32768);
+        assert_eq!(Provider::bounded_context(32768, Some(16384)).unwrap(), 16384);
+        assert!(Provider::bounded_context(8192, Some(16384)).is_err());
     }
 }

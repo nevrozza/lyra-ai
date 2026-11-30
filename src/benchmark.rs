@@ -692,6 +692,16 @@ impl Store {
         })
     }
 
+    pub(crate) fn set_provider_preferences(&self, model: String, description: String, code_mode: bool) -> io::Result<()> {
+        self.update(|records| {
+            let record = records.entry(model).or_default();
+            let changed = record.description != description || record.code_mode != code_mode;
+            record.description = description;
+            record.code_mode = code_mode;
+            changed
+        })
+    }
+
     pub fn set_context(&self, model: String, tokens: Option<u32>) -> io::Result<()> {
         self.update(|records| {
             let record = records.entry(model).or_default();

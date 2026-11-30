@@ -155,6 +155,7 @@ function initEngine(refreshCatalog, updateInferenceModels) {
   const settings = get('strata-engine-settings');
   const executable = get('strata-executable');
   const directory = get('strata-directory-setting');
+  const contextTokens = get('strata-context-tokens');
   const pickDirectory = get('strata-pick-directory');
   const pickExecutable = get('strata-pick-executable');
   const save = get('strata-settings-save');
@@ -164,7 +165,7 @@ function initEngine(refreshCatalog, updateInferenceModels) {
   let timer;
 
   function values() {
-    return { executable: executable.value.trim() || null, directory: directory.value.trim() || null };
+    return { executable: executable.value.trim() || null, directory: directory.value.trim() || null, context_tokens: Number(contextTokens.value) };
   }
 
   function render() {
@@ -172,7 +173,7 @@ function initEngine(refreshCatalog, updateInferenceModels) {
     const configured = view?.settings.executable || view?.detected_executable;
     const draft = values();
     const changed = view &&
-      (draft.executable !== view.settings.executable || draft.directory !== view.settings.directory);
+      (draft.executable !== view.settings.executable || draft.directory !== view.settings.directory || draft.context_tokens !== (view.settings.context_tokens ?? 8192));
     status.textContent = view?.status === 'running' ? 'RustingStrata запущена' :
       view?.status === 'starting' ? 'RustingStrata запускается…' :
         view ? (configured ? 'RustingStrata остановлена' : 'Укажи путь к RustingStrata') :
@@ -184,7 +185,7 @@ function initEngine(refreshCatalog, updateInferenceModels) {
     open.hidden = !view?.url;
     if (view?.url) open.href = view.url;
     else open.removeAttribute('href');
-    executable.disabled = directory.disabled = pickDirectory.disabled = pickExecutable.disabled = pending || !view || active;
+    executable.disabled = directory.disabled = contextTokens.disabled = pickDirectory.disabled = pickExecutable.disabled = pending || !view || active;
     save.disabled = pending || !changed || active;
   }
 
@@ -200,6 +201,7 @@ function initEngine(refreshCatalog, updateInferenceModels) {
       if (!view || action === 'settings') {
         executable.value = next.settings.executable ?? '';
         directory.value = next.settings.directory ?? '';
+        contextTokens.value = String(next.settings.context_tokens ?? 8192);
       }
       if (!view && !next.settings.executable && !next.detected_executable) settings.open = true;
       view = next;
@@ -224,6 +226,7 @@ function initEngine(refreshCatalog, updateInferenceModels) {
   stop.addEventListener('click', () => request('stop'));
   executable.addEventListener('input', render);
   directory.addEventListener('input', render);
+  contextTokens.addEventListener('change', render);
   get('strata-settings-form').addEventListener('submit', event => {
     event.preventDefault();
     if (!save.disabled) request('settings', values());

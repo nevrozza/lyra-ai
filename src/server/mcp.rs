@@ -735,7 +735,7 @@ async fn call(
         }
         "set_model_code_mode" => {
             let request: SetModelCodeMode = arguments(args)?;
-            let model = installed_model(&request.model).await?;
+            let model = installed_inference_model(&app, &request.model).await?;
             if app.task.borrow().closed() { return Err("Lyra is stopped".into()); }
             match super::models::save_code_mode(app, model.clone(), request.enabled).await {
                 StatusCode::NO_CONTENT => Ok(json!({"model":model,"code_mode":request.enabled,"applies_to":"next Work run"}).to_string()),
@@ -744,7 +744,7 @@ async fn call(
         }
         "set_description" => {
             let request: SetDescription = arguments(args)?;
-            let model = installed_model(&request.model).await?;
+            let model = installed_inference_model(&app, &request.model).await?;
             if app.task.borrow().closed() {
                 return Err("Lyra is stopped".into());
             }
@@ -873,6 +873,15 @@ pub(super) fn resolve_model(installed: &[String], name: &str) -> Result<String, 
         .ok_or_else(|| format!("Model is not installed: {name}"))
 }
 
+async fn installed_inference_model(app: &Arc<App>, requested: &str) -> Result<String, String> {
+    let store = app.clone();
+    let requested = requested.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let engine = ModelRef::parse(&requested)?.provider;
+        resolve_model(&engine.catalog(&store)?, &requested)
+    }).await.map_err(|error| error.to_string())?
+}
+
 async fn installed_model(requested: &str) -> Result<String, String> {
     let name = model_name(requested)?;
     let installed = tokio::task::spawn_blocking(ollama::installed_models)
@@ -972,9 +981,13 @@ async fn run_pi(
         return Err("role requires Work mode".into());
     }
     let requested_context = request.context_tokens.map(NonZeroU32::get);
-    let managed_context = engine.managed_context(requested_context)?;
+    let managed_context = engine.managed_context(&app, requested_context)?;
     let (mut tokens, think, code_mode) = if managed_context.is_some() {
-        (managed_context, None, false)
+        let record = model_settings(&app, &model)?;
+        if !text_only && record.pi_check == Some(false) {
+            return Err(format!("{model} failed Lyra's Pi check. Repeat the check or select another model."));
+        }
+        (managed_context, None, record.code_mode)
     } else { tokio::task::spawn_blocking(move || {
         let estimate = context::estimate(&source);
         if text_only && estimate.as_ref().and_then(|info| info.capabilities.as_ref())
@@ -1401,7 +1414,7 @@ async fn inspect(app: Arc<App>, request: Inspect) -> Result<String, String> {
             let benchmark = store.strata_benchmarks.get(&model).map_err(|error| error.to_string())?;
             Ok::<_, String>((model, benchmark))
         }).await.map_err(|error| error.to_string())??;
-        let context_window = engine.managed_context(request.context_tokens.map(NonZeroU32::get))?;
+        let context_window = engine.managed_context(&app, request.context_tokens.map(NonZeroU32::get))?;
         return Ok(json!({ "model": model, "context_tokens": context_window, "context_source": "provider",
             "benchmark_and_settings": benchmark, "busy": app.task.borrow().busy() }).to_string());
     }
@@ -1858,7 +1871,7 @@ pub(super) async fn plan_auto_context(
 pub(super) async fn plan_queued_context(
     app: &App, model: &str, requested: Option<u32>, slots: usize, models: usize,
 ) -> Result<Option<AutoChoice>, String> {
-    if let Some(tokens) = ModelRef::parse(model)?.provider.managed_context(requested)? {
+    if let Some(tokens) = ModelRef::parse(model)?.provider.managed_context(app, requested)? {
         return Ok(Some(AutoChoice::provider(tokens)));
     }
     let manual = match requested {

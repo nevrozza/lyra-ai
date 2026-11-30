@@ -23,6 +23,8 @@ use crate::server::commands::process_tree::ManagedChild;
 pub(super) struct Settings {
     executable: Option<PathBuf>,
     directory: Option<PathBuf>,
+    #[serde(default)]
+    context_tokens: Option<u32>,
 }
 
 impl Settings {
@@ -34,7 +36,14 @@ impl Settings {
         }
     }
 
+    pub(super) fn context_tokens(&self) -> u32 {
+        self.context_tokens.unwrap_or(super::CONTEXT_TOKENS)
+    }
+
     fn save(&self, data: &Path) -> Result<(), HttpError> {
+        if !crate::context::PRESETS.contains(&self.context_tokens()) {
+            return Err((StatusCode::BAD_REQUEST, "Выбери поддерживаемый размер контекста.".into()));
+        }
         if let Some(path) = &self.executable {
             check_executable(path)?;
         }
@@ -113,6 +122,9 @@ impl State {
         if self.running.is_some() {
             return Ok(());
         }
+        if !crate::context::PRESETS.contains(&settings.context_tokens()) {
+            return Err((StatusCode::BAD_REQUEST, "Некорректный размер контекста RustingStrata.".into()));
+        }
         let executable = settings
             .executable
             .clone()
@@ -137,7 +149,7 @@ impl State {
                 "serve",
                 "--gpu",
                 "--ctx",
-                &super::CONTEXT_TOKENS.to_string(),
+                &settings.context_tokens().to_string(),
                 "--addr",
                 &address.to_string(),
                 "--models-dir",
