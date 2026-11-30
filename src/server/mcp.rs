@@ -221,11 +221,11 @@ fn tools() -> Value {
     });
     let follow_up = json!({
         "type": "object",
-        "description": "Automatic independent review, fixes, repeat review, and optional startup verification. Attach to the real final implementation/integration step by default so routine corrections need no orchestrator round trip.",
+        "description": "Automatic independent review, fixes, repeat review, and optional startup verification. Attach to the real final implementation/integration step for substantial/risky changes or requested review so routine corrections need no orchestrator round trip. A fully specified mechanical edit with objective verification can be a single task.",
         "properties": {
             "review": stage,
             "launch": stage,
-            "max_fixes": {"type": "integer", "minimum": 0, "maximum": 8, "description": "Optional total fix limit across review rounds."}
+            "max_fixes": {"type": "integer", "minimum": 0, "maximum": 8, "description": "Optional total coherent correction assignment limit across review rounds."}
         },
         "required": ["review"],
         "additionalProperties": false
