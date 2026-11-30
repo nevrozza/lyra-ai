@@ -8,7 +8,7 @@ use axum::{Json, Router, extract::{Query, State}, http::StatusCode, routing::get
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
-use super::{App, mcp, providers::{ModelRef, Provider}};
+use super::{App, providers::{ModelRef, Provider, resolve_model}};
 
 #[derive(Deserialize)]
 pub(super) struct AiSettings {
@@ -274,7 +274,7 @@ async fn set_roles(
                 Err(error) => store.catalog_cache.blocking_lock().names(provider)
                     .map(|names| names.to_vec()).ok_or((StatusCode::SERVICE_UNAVAILABLE, error))?,
             };
-            mcp::resolve_model(&installed, name).map_err(|error| (StatusCode::BAD_REQUEST, error))
+            resolve_model(&installed, name).map_err(|error| (StatusCode::BAD_REQUEST, error))
         }).await
     })
         .await
