@@ -114,10 +114,27 @@ impl PiProvider {
         if stats.loading || stats.busy != 0 { return Err("RustingStrata is loading or generating".into()); }
         if stats.resident().is_some() || stats.unloaded {
             let root = self.base_url.strip_suffix("/v1").ok_or("Invalid provider URL")?;
-            let health: Value = self.request("GET", &format!("{root}/health"), Duration::from_secs(3))
-                .call().map_err(|error| error.to_string())?.into_json().map_err(|error| error.to_string())?;
-            if health["waiting"].as_u64() != Some(0) {
-                return Err("RustingStrata has pending requests".into());
+            // The final response can arrive before the upstream queue releases
+            // its slot. Give that transient state time to settle, without
+            // cancelling requests or treating unknown health as idle.
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let health: Value = self.request("GET", &format!("{root}/health"), Duration::from_secs(3))
+                    .call().map_err(|error| format!("RustingStrata health unavailable: {error}"))?
+                    .into_json().map_err(|error| format!("Invalid RustingStrata health: {error}"))?;
+                let waiting = health["waiting"].as_u64()
+                    .ok_or("RustingStrata health did not report the pending request count")?;
+                let current = self.strata_stats()?;
+                if current.model != stats.model || current.ctx != stats.ctx || current.unloaded != stats.unloaded {
+                    return Err("RustingStrata runner changed while checking idle state".into());
+                }
+                if waiting == 0 && !current.loading && current.busy == 0 {
+                    break;
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err(format!("RustingStrata is not idle after waiting: {waiting} pending, {} busy, loading={}", current.busy, current.loading));
+                }
+                std::thread::sleep(Duration::from_millis(250));
             }
         }
         Ok(())

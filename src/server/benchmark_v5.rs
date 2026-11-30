@@ -51,7 +51,8 @@ pub(super) async fn run(app: &Arc<App>, model: &str, order: &[String], index: us
         save(app, model, &report)?;
         if let Err(error) = models::isolate_benchmark(app, vec![model.to_owned()]).await {
             report["status"] = json!("partial");
-            report["error"] = json!(format!("Cannot verify cleanup: {error}"));
+            let original = report["error"].as_str().map(|message| format!("{message}; ")).unwrap_or_default();
+            report["error"] = json!(format!("{original}Cannot verify cleanup: {error}"));
             save(app, model, &report)?;
             return Err(error);
         }
@@ -143,11 +144,13 @@ struct Stream {
     first: Option<f64>, first_visible: Option<f64>, last: Option<f64>,
     reasoning_seen: bool, done: bool, input_tokens: Option<u64>,
     output_tokens: Option<u64>, cached_tokens: Option<u64>, native: Value,
+    finish_reason: Option<String>,
 }
 impl Stream {
     fn observe(&mut self, data: &Value, engine: Provider, at: f64) -> Result<(), String> {
         if !data["error"].is_null() { return Err(format!("Benchmark stream: {}", data["error"])); }
         let (visible, thinking) = if engine == Provider::Ollama {
+            if let Some(reason) = data["done_reason"].as_str() { self.finish_reason = Some(reason.to_owned()); }
             if data["done"] == true {
                 self.done = true;
                 self.input_tokens = data["prompt_eval_count"].as_u64();
@@ -157,6 +160,7 @@ impl Stream {
             }
             (&data["message"]["content"], &data["message"]["thinking"])
         } else {
+            if let Some(reason) = data["choices"][0]["finish_reason"].as_str() { self.finish_reason = Some(reason.to_owned()); }
             let usage = &data["usage"];
             if let Some(count) = usage["prompt_tokens"].as_u64() { self.input_tokens = Some(count); }
             if let Some(count) = usage["completion_tokens"].as_u64() { self.output_tokens = Some(count); }
@@ -178,7 +182,11 @@ impl Stream {
     }
 
     fn result(self, elapsed_ms: f64, engine: Provider) -> Result<Value, String> {
-        if !self.done || self.first.is_none() { return Err("Incomplete stream or no generated token".into()); }
+        if !self.done || self.first.is_none() {
+            return Err(format!("{}: terminal marker={}, finish_reason={}, output_tokens={:?}",
+                if self.done { "No generated token" } else { "Incomplete stream" }, self.done,
+                self.finish_reason.as_deref().unwrap_or("unknown"), self.output_tokens));
+        }
         let decode_rate = self.output_tokens.zip(self.first.zip(self.last)).and_then(|(count,(first,last))|
             (count > 1 && last > first && !self.reasoning_seen).then(|| (count-1) as f64 * 1000.0 / (last-first)));
         let (prefill_ms, decode_ms) = if engine == Provider::Ollama {
@@ -189,7 +197,7 @@ impl Stream {
         let native_decode_rate = self.output_tokens.zip(decode_ms).and_then(|(count,ms)|
             (count > 0 && ms > 0.0).then(|| count as f64*1000.0/ms));
         Ok(json!({"ttft_ms":self.first,"first_visible_ms":self.first_visible,"elapsed_ms":elapsed_ms,
-            "input_tokens":self.input_tokens,"cached_tokens":self.cached_tokens,"output_tokens":self.output_tokens,
+            "input_tokens":self.input_tokens,"cached_tokens":self.cached_tokens,"output_tokens":self.output_tokens,"finish_reason":self.finish_reason,
             "observed_decode_tokens_per_second":decode_rate,"native_prefill_tokens_per_second":prefill_rate,
             "native_decode_tokens_per_second":native_decode_rate,"reasoning_seen":self.reasoning_seen,"native_timings":self.native}))
     }
@@ -505,6 +513,16 @@ mod tests {
         assert_eq!(value["median"],200.0);
         assert_eq!(value["min"],100.0);
         assert_eq!(value["max"],300.0);
+    }
+    #[test]
+    fn empty_stream_preserves_terminal_diagnostics() {
+        let mut rs = Stream::default();
+        rs.observe(&json!({"choices":[{"finish_reason":"stop","delta":{}}],"usage":{"completion_tokens":0}}),Provider::RustingStrata,5.0).unwrap();
+        rs.done = true;
+        let error = rs.result(6.0,Provider::RustingStrata).unwrap_err();
+        assert!(error.contains("No generated token"));
+        assert!(error.contains("finish_reason=stop"));
+        assert!(error.contains("output_tokens=Some(0)"));
     }
     #[test]
     fn streams_preserve_unknown_usage_and_observe_first_content() {
