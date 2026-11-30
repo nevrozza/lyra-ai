@@ -243,10 +243,11 @@ before any retry; a new session starts with no read versions.
 This opt-in mode runs Pi and the selected local inference engine on the
 desktop, but exposes only remote file tools to the model. The laptop must run
 the updated Node version. One remote project and one serial Node session are
-supported. No terminal (on either device), worker MCP, Code Mode, skill assets,
-direct Git metadata, or external/launch queue steps are available. Review can
-read/list remote files but cannot modify them; report runtime checks as not
-run. The project root and SSH alias are fixed by the desktop owner; a remote
+supported. No native terminal (on either device), worker MCP, Code Mode, skill assets,
+direct Git metadata, or external/launch queue steps are available. An optional
+Node-owned sandbox can run offline Linux checks on disposable snapshots. Review
+can read/list remote files and run enabled snapshot checks but cannot modify
+live files; report unavailable checks as not run. The project root and SSH alias are fixed by the desktop owner; a remote
 client cannot register a different folder or host.
 
 Stop the ordinary Lyra server first. Keep desktop SSH Remote Login disabled;
@@ -321,15 +322,93 @@ ls with "." to list its root. The orchestrator's normal skill is adapted by
 compute-only MCP initialize instructions. Actual writes occur on the Mac;
 a lost Node connection fails the task rather than selecting desktop files.
 
+#### Optional cross-platform sandbox checks
+
+The same Docker Linux-container backend is available to Node on Windows,
+macOS and Linux, provided a working local Linux-container engine exists.
+Install Docker Engine (Linux) or Docker Desktop with Linux containers
+(Windows/macOS) on the **workspace device**, not on the compute PC.
+This backend is deliberately not a native Windows/macOS build environment.
+
+The Node owner must choose a trusted, already installed image with /bin/sh,
+cp, chmod and the required offline toolchain/dependencies. For a scratch
+smoke check, an Alpine image is sufficient; download it manually before
+enabling the sandbox. Get its immutable image ID:
+
+```sh
+docker image inspect alpine:3 --format '{{.Id}}'
+```
+
+Choose the local Docker CLI's absolute executable path and daemon endpoint
+from the actual local configuration (for example
+unix:///var/run/docker.sock on Linux, unix:///Users/your-mac-user/.docker/run/docker.sock
+on macOS, or npipe:////./pipe/dockerDesktopLinuxEngine on Windows).
+Only local Unix sockets and the recognized Windows named pipes are accepted;
+do not use a socket forwarded to another machine. The image ID must start
+with sha256: and contain 64 hex digits. Images with declared volumes are
+refused. No image pulls, builds or Docker options are exposed to agents.
+
+On the workspace device, add these arguments to the Node invocation in the
+desktop's dedicated SSH alias or the laptop's forced command:
+
+```text
+--node-sandbox-docker /absolute/path/to/docker
+--node-sandbox-endpoint unix:///Users/your-mac-user/.docker/run/docker.sock
+--node-sandbox-image sha256:<actual-image-id>
+```
+
+These three flags must be provided together on one command line. The Node
+owner is explicitly authorizing all disposable checks with this fixed
+policy; there is no per-command approval UI yet. Omit the flags for the
+previous file-only behavior. Probe the alias again; sandbox_checks=true
+indicates configuration, not proof that the daemon/image is operational.
+The server negotiates this capability on every Work run and advertises
+run_sandboxed_check only when enabled.
+
+Every check copies the current project into a private staging directory on
+the Node, mounts only that snapshot read-only, and copies it into a writable
+temporary filesystem inside the container. No live project, host home,
+Docker socket, host credentials or device mounts are supplied. No network,
+rootless container user, all Linux capabilities dropped, no-new-privileges,
+read-only image filesystem, 2 CPUs, 4 GiB memory, 128 processes, 2 GiB tmpfs,
+120-second execution timeout and bounded logs. Docker's default isolation
+must remain enabled. This requires trusting the local Docker daemon and
+installed image; containers are not a guarantee against engine/kernel
+vulnerabilities. Prefer a rootless engine on Linux when practical.
+
+The snapshot excludes .git, .gradle, node_modules and target entries at any
+depth, rejects symlinks/special files, and is limited to 128 MiB / 20,000
+entries / 64 levels. It is not an atomic filesystem snapshot against
+external editors. All command-generated changes and outputs on disk are
+discarded. Agents must apply source changes using the usual guarded tools.
+The check result identifies the backend, snapshot size, exclusions, actual
+container exit code and bounded stdout/stderr. Native Xcode/SwiftUI/Windows
+checks, network-dependent dependency installation, persistent build caches
+and large projects are not supported by this initial policy.
+
+On a scratch project, try a read-only check, a check that writes a marker
+inside /tmp/work, a nonzero exit, and a long-running check. Verify the marker
+never appears in the actual project, no host files or network are reachable,
+and the specific container is removed after completion/timeout. Stop the
+daemon and verify the check fails without running a native shell. A dropped
+SSH connection is not proof of cancellation: the Node normally cleans up
+after its deadline; if the Node is killed or the daemon is unreachable, a
+container and private staging directory may remain. Subsequent checks refuse
+to start while a lyra-check-* staging directory is present. The Node owner
+must verify and remove that exact container (label org.lyra.sandbox=workspace-check)
+and its corresponding staging directory under Lyra's sandbox-snapshots
+directory. Never globally prune Docker as a recovery step.
+
 #### Security boundary and remaining work
 
-The current cross-platform workspace isolation is capability-based, not an
-OS-level process sandbox. The Node process uses guarded path resolution,
+The remote file tool boundary is capability-based. Optional command checks
+add Docker process isolation on the workspace device; the compute-side Pi
+process itself is not yet isolated by an OS sandbox. The Node process uses guarded path resolution,
 read/version checks and serialized file sessions. The compute server rejects
 desktop command execution in the Rust command dispatcher even if an old
 permission setting allows it. Its MCP surface is allowlisted, bearer-gated,
-and has no dashboard/admin routes. The model receives only remote RPC file
-tools, no local file built-ins, no shell, and no local skills/MCP/Code Mode.
+and has no dashboard/admin routes. The model receives only remote RPC file tools and optional disposable checks,
+no local file built-ins, no native shell, and no local skills/MCP/Code Mode.
 Pi starts in a separate empty temporary directory. Node and server never
 fall back to the desktop workspace on errors. The transport is encrypted
 through SSH; neither machine exposes an unauthenticated new LAN service.
@@ -343,16 +422,12 @@ owner-controlled. Do not authorize home directories or sensitive folders.
 A separate local Lyra process on the laptop must not write the same project
 concurrently.
 
-Before enabling terminal execution, implement a shared deny-by-default
-execution policy with OS-specific isolation backends (Windows restricted
-process/container, macOS supported sandbox backend, Linux namespaces or
-equivalent), enforce the workspace and read-only review boundary in the
-backend itself, limit environment/network and child processes, and verify
-isolation on each OS. Unsupported or unavailable sandbox must block
-execution, not fall back to a normal shell. No remote command currently
-runs on the compute PC or the laptop via Lyra. Device UI, multiple remote
-projects, remote search/diff, terminal and cross-platform process sandbox
-are subsequent integration work.
+Native terminal execution remains disabled. The next steps are native OS
+isolation backends, per-command approval/cancellation, sandbox resource
+configuration, device UI, multiple remote projects, and remote search/diff.
+Unsupported or unavailable sandbox must block execution, not fall back to
+an ordinary shell. No agent command is executed on the compute PC via
+compute-only mode. The normal local dashboard mode is unchanged.
 
 Manual checks for this phase: on a scratch Mac project, verify no-token and
 wrong-token requests fail; correct token allows only compute tools. Ask for
