@@ -391,8 +391,8 @@ pub(super) async fn run(
     let key = model.to_owned();
     let think = tokio::task::spawn_blocking(move || {
         let provider = Provider::RustingStrata.pi(Some(&store))?;
-        let capability = store.strata_models.thinking_capability(&provider, &key);
-        let saved = store.strata_benchmarks.get(&key).map_err(|error| error.to_string())?.think;
+        let capability = Provider::RustingStrata.thinking_capability(&store, &provider, &key);
+        let saved = Provider::RustingStrata.store(&store).get(&key).map_err(|error| error.to_string())?.think;
         Ok::<_, String>(capability.effective(saved))
     }).await.map_err(|error| error.to_string())??;
     let pi = benchmark_v5::check_pi(app, model, context_tokens, think.as_ref()).await;

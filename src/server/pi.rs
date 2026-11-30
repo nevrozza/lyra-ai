@@ -11,7 +11,7 @@ use tokio::{
     process::{ChildStdin, Command},
 };
 
-use crate::{benchmark::{AgentUsage, CodeModeSample, tasks::{Fixture,Scenario}}, context, ollama, run::ContextNotice};
+use crate::{benchmark::{AgentUsage, CodeModeSample, tasks::{Fixture,Scenario}}, ollama, run::ContextNotice};
 
 use super::{
     commands, projects, providers::{ModelRef, PiProvider, Provider},
@@ -252,11 +252,7 @@ pub(super) struct Reply {
     pub(super) observed_context_tokens: Option<u64>,
 }
 
-pub(super) async fn check(model: &str, context_tokens: Option<u32>, think:Option<&ollama::Think>) -> Result<bool, String> {
-    check_on_provider(model, context_tokens, think, None).await
-}
-
-pub(super) async fn check_on_provider(model: &str, context_tokens: Option<u32>, think: Option<&ollama::Think>, provider: Option<&PiProvider>) -> Result<bool, String> {
+pub(super) async fn check_on_provider(model: &str, context_tokens: Option<u32>, think: Option<&ollama::Think>, provider: &PiProvider) -> Result<bool, String> {
     let nonce = nonce();
     let directory = TemporaryDirectory::new("check", nonce)
         .map_err(|error| format!("Не удалось создать папку проверки Pi: {error}"))?;
@@ -304,11 +300,7 @@ pub(super) async fn check_on_provider(model: &str, context_tokens: Option<u32>, 
 }
 
 // Both arms receive identical fixtures, context and tools except Code Mode.
-pub(super) async fn compare_code_mode(model:&str,tokens:u32,enabled:bool,seed:u64,scenario:Scenario,think:Option<&ollama::Think>)->CodeModeSample{
-    compare_on_provider(model, tokens, enabled, seed, scenario, think, None).await
-}
-
-pub(super) async fn compare_on_provider(model:&str,tokens:u32,enabled:bool,seed:u64,scenario:Scenario,think:Option<&ollama::Think>,provider:Option<&PiProvider>)->CodeModeSample{
+pub(super) async fn compare_on_provider(model:&str,tokens:u32,enabled:bool,seed:u64,scenario:Scenario,think:Option<&ollama::Think>,provider:&PiProvider)->CodeModeSample{
     let fixture=Fixture::new(scenario,seed);
     let checks_total=fixture.total();
     let started=Instant::now();
@@ -414,7 +406,7 @@ pub(super) async fn run(
 }
 
 #[derive(Clone, Copy)]
-struct BenchmarkRun<'a>{think:Option<&'a ollama::Think>,scenario:Option<Scenario>,provider:Option<&'a PiProvider>}
+struct BenchmarkRun<'a>{think:Option<&'a ollama::Think>,scenario:Option<Scenario>,provider:&'a PiProvider}
 
 async fn run_inner(
     workspace: &Path, model: &str, prompt: &str, config: &Path,
@@ -474,16 +466,15 @@ async fn run_inner(
             .map_err(|error| format!("Could not prepare Pi MCP settings: {error}"))?;
     }
     let model_ref = ModelRef::parse(model)?;
-    let fallback = Provider::Ollama.pi(None)?;
-    let provider = task.as_ref().map(|task| task.provider).or_else(|| benchmark_run.and_then(|run| run.provider)).unwrap_or(&fallback);
-    let backend = if model_ref.provider == Provider::Ollama {
-        let source = model_ref.id.to_owned();
-        tokio::task::spawn_blocking(move || context::backend_model(&source, context_tokens))
-            .await
-            .map_err(|error| error.to_string())??
-    } else {
-        model_ref.id.to_owned()
-    };
+    let provider = task.as_ref().map(|task| task.provider)
+        .or_else(|| benchmark_run.map(|run| run.provider))
+        .ok_or("Missing Pi provider configuration")?;
+    if provider.id != model_ref.provider.id() {
+        return Err(format!("Mismatched Pi provider for {model}"));
+    }
+    let source = model.to_owned();
+    let backend = tokio::task::spawn_blocking(move || ModelRef::parse(&source)?.backend_id(context_tokens))
+        .await.map_err(|error| error.to_string())??;
     let context_window = task
         .as_ref()
         .and_then(|task| task.context_window)

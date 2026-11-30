@@ -9,7 +9,7 @@ use super::{
     App, Job, JobResult, MessageOrigin, Prompt, Result, Status, invalid, mcp,
 };
 use crate::{
-    server::{ai_settings::AI_SETTINGS, pi::Role},
+    server::{ai_settings::AI_SETTINGS, pi::Role, providers::resolve_model},
 };
 
 const MAX_REVIEWS: u8 = 3;
@@ -51,7 +51,7 @@ impl Config {
         .into_iter()
         .flatten()
         {
-            *model = mcp::resolve_model(installed, model).map_err(invalid)?;
+            *model = resolve_model(installed, model).map_err(invalid)?;
         }
         if self.review.prompt.trim().is_empty() || self.review.prompt.len() > REVIEW_SCOPE_LIMIT {
             return Err(invalid("Укажите ТЗ проверки до 32000 байт."));

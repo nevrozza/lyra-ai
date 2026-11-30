@@ -52,6 +52,8 @@ Do not make routine work pass through a design approval gate. Do not invent an i
 
 ## Write actionable technical specifications
 
+Local workers are the orchestrator's hands, not substitute project planners. The orchestrator owns the design, sequencing, cross-component decisions and acceptance criteria. Give each worker a detailed, executable technical assignment based on the actual project and the model's capacity; do not delegate unresolved product-level planning by passing the user's request verbatim. Keep a coherent assignment whole when the worker can execute and verify it reliably. Allow bounded implementation decisions within the agreed contract rather than micromanaging individual tool calls.
+
 Every delegated step needs the applicable parts below, in proportion to complexity:
 
 - **Outcome:** one observable deliverable, original acceptance criteria relevant to it, and what stays unchanged.

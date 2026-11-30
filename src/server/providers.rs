@@ -4,7 +4,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::App;
-use crate::{ollama, run::Snapshot};
+use crate::{benchmark, context, ollama, run::Snapshot};
+use super::rustingstrata::ThinkingCapability;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Provider {
@@ -42,6 +43,22 @@ impl<'a> ModelRef<'a> {
             id: value,
         })
     }
+    // The logical model ID stays the settings/benchmark key. Only the
+    // transport identifier can change (Ollama context aliases).
+    pub(super) fn backend_id(self, tokens: Option<u32>) -> Result<String, String> {
+        match self.provider {
+            Provider::Ollama => context::backend_model(self.id, tokens),
+            Provider::RustingStrata => Ok(self.id.to_owned()),
+        }
+    }
+}
+
+pub(super) fn resolve_model(installed: &[String], name: &str) -> Result<String, String> {
+    let requested = ModelRef::parse(name)?;
+    installed.iter().find(|model| model.as_str() == name)
+        .or_else(|| installed.iter().find(|model| requested.provider == Provider::Ollama
+            && !model.contains("::") && ollama::same_model(model, name)))
+        .cloned().ok_or_else(|| format!("Model is not installed: {name}"))
 }
 
 // /v1/models uses a file stem, whereas the admin inventory uses
@@ -213,6 +230,119 @@ impl PiProvider {
 impl Provider {
     pub(super) const ALL: [Self; 2] = [Self::Ollama, Self::RustingStrata];
 
+    pub(super) fn id(self) -> &'static str {
+        match self { Self::Ollama => "ollama", Self::RustingStrata => "rustingstrata" }
+    }
+
+    pub(super) fn store(self, app: &App) -> &benchmark::Store {
+        match self {
+            Self::Ollama => &app.benchmarks,
+            Self::RustingStrata => &app.strata_benchmarks,
+        }
+    }
+
+    pub(super) fn resolve(self, app: &App, requested: &str) -> Result<String, String> {
+        resolve_model(&self.catalog(app)?, requested)
+    }
+
+    pub(super) fn thinking_capability(self, app: &App, worker: &PiProvider, model: &str) -> ThinkingCapability {
+        match self {
+            Self::Ollama => ThinkingCapability::Unknown,
+            Self::RustingStrata => app.strata_models.thinking_capability(worker, model),
+        }
+    }
+
+    // Shared dispatch validation: policy stays provider-specific, but saved
+    // preferences are read once and the caller receives one execution contract.
+    pub(super) fn dispatch_settings(
+        self, app: &App, worker: &PiProvider, model: &str, requested: Option<u32>,
+        text_only: bool, dashboard: bool,
+    ) -> Result<(Option<u32>, Option<ollama::Think>, bool), String> {
+        let capability = self.thinking_capability(app, worker, model);
+        let estimate = if self == Self::Ollama { context::estimate(model) } else { None };
+        if self == Self::Ollama {
+            if text_only && estimate.as_ref().and_then(|info| info.capabilities.as_ref())
+                .is_some_and(|capabilities| !capabilities.iter().any(|item| item == "completion")) {
+                return Err(format!("Модель {model} не поддерживает текстовые ответы."));
+            }
+            if !text_only && estimate.as_ref().and_then(|info| info.supports_agent_tools()) == Some(false) {
+                return Err(if dashboard {
+                    format!("Модель {model} не поддерживает инструменты Pi для режима Work. Выберите другую модель или переключитесь на Chat.")
+                } else {
+                    format!("{model} lacks Ollama text generation or tool calling support required for agentic Pi tasks. Inspect another model.")
+                });
+            }
+        }
+        let record = super::models::model_settings(app, model)?;
+        let tokens = if self == Self::RustingStrata {
+            Self::select_context(requested, record.context_tokens)?
+        } else {
+            requested.or(record.context_tokens)
+        };
+        if !text_only {
+            if self == Self::RustingStrata && record.tools_unsupported() {
+                return Err(format!("{model}: RustingStrata rejected native tools. Select another model or rerun the Pi check after updating the engine. Chat remains available."));
+            }
+            if record.pi_check == Some(false) {
+                return Err(match self {
+                    Self::RustingStrata => format!("{model} failed Lyra's Pi check. Repeat the check or select another model."),
+                    Self::Ollama if dashboard => format!("Модель {model} не прошла проверку Pi для режима Work. Выберите другую модель, повторите проверку или переключитесь на Chat."),
+                    Self::Ollama => format!("{model} failed Lyra's Pi benchmark. Choose another model or rerun the Pi benchmark in Lyra."),
+                });
+            }
+        }
+        if self == Self::Ollama {
+            if let Some(tokens) = requested { context::validate_window(model, tokens, estimate.as_ref())?; }
+        }
+        Ok((tokens, capability.effective(record.think), record.code_mode))
+    }
+
+    // Re-resolve the endpoint only after the caller has reserved execution.
+    // Ollama is loaded on demand through its context alias in Pi.
+    pub(super) fn prepare_worker(self, app: &App, model: &str, tokens: u32) -> Result<PiProvider, String> {
+        let worker = self.pi(Some(app))?;
+        if self == Self::RustingStrata {
+            app.strata_models.prepare(&worker, model, tokens)?;
+        }
+        Ok(worker)
+    }
+
+    pub(super) fn load_cold(self, app: &App, worker: &PiProvider, model: &str, backend: &str, tokens: u32) -> Result<(), String> {
+        match self {
+            Self::Ollama => {
+                if !ollama::running_models().is_some_and(|entries| entries.is_empty()) {
+                    return Err("Ollama is not empty before benchmark load".into());
+                }
+                ollama::change_model(backend, ollama::ModelAction::Load, None)?;
+                self.verify_context(worker, backend, tokens)
+            }
+            Self::RustingStrata => {
+                if app.strata_models.prepare(worker, model, tokens)? {
+                    return Err("RustingStrata unexpectedly reused a runner before benchmark load".into());
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub(super) fn verify_context(self, worker: &PiProvider, backend: &str, tokens: u32) -> Result<(), String> {
+        match self {
+            Self::Ollama => {
+                let loaded = ollama::running_models().ok_or("Cannot verify Ollama runner")?;
+                if loaded.len() != 1 || !ollama::same_model(&loaded[0].name, backend)
+                    || loaded[0].context_length != Some(u64::from(tokens)) {
+                    return Err(format!("Ollama did not confirm model and {tokens} context"));
+                }
+            }
+            Self::RustingStrata => {
+                if worker.observed_context() != Some(u64::from(tokens)) {
+                    return Err("RustingStrata did not retain the fixed context".into());
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn managed_context(self, app: &App, model: &str, requested: Option<u32>) -> Result<Option<u32>, String> {
         if self == Self::Ollama { return Ok(None); }
         let saved = super::models::model_context(app, model)?;
@@ -232,7 +362,7 @@ impl Provider {
     pub(super) fn pi(self, app: Option<&App>) -> Result<PiProvider, String> {
         match self {
             Self::Ollama => Ok(PiProvider {
-                id: "ollama",
+                id: self.id(),
                 base_url: "http://127.0.0.1:11434/v1".into(),
                 api_key: "ollama",
                 token_limit: "minus-one",
@@ -243,7 +373,7 @@ impl Provider {
                     .and_then(|app| app.strata_models.endpoint())
                     .ok_or("RustingStrata is not running. Start it in Lyra's Models panel.")?;
                 Ok(PiProvider {
-                    id: "rustingstrata",
+                    id: self.id(),
                     base_url: format!("{url}/v1"),
                     api_key: if std::env::var_os("STRATA_API_KEY")
                         .is_some_and(|key| !key.is_empty())
@@ -333,6 +463,16 @@ mod tests {
         assert_eq!(compatible.id, "lyra-ollama--user+qwen~4b");
         assert!(ModelRef::parse("unknown::qwen").is_err());
         assert!(ModelRef::parse("rustingstrata::qwen&command").is_err());
+    }
+
+    #[test]
+    fn catalog_resolution_never_confuses_provider_ids() {
+        let installed = vec!["qwen:latest".to_owned(), "rustingstrata::qwen".to_owned()];
+        assert_eq!(resolve_model(&installed, "qwen").unwrap(), "qwen:latest");
+        assert_eq!(resolve_model(&installed, "rustingstrata::qwen").unwrap(), "rustingstrata::qwen");
+        assert!(resolve_model(&installed[1..], "qwen").is_err());
+        assert!(resolve_model(&installed[..1], "rustingstrata::qwen").is_err());
+        assert_eq!(ModelRef::parse("rustingstrata::qwen").unwrap().backend_id(Some(8192)).unwrap(), "qwen");
     }
 
     #[test]

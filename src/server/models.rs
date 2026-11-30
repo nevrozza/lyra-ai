@@ -377,11 +377,7 @@ pub(super) fn model_context(app: &App, model: &str) -> Result<Option<u32>, Strin
 }
 
 pub(super) fn model_store<'a>(app: &'a App, model: &str) -> Result<&'a benchmark::Store, String> {
-    use super::providers::{ModelRef, Provider};
-    match ModelRef::parse(model)?.provider {
-        Provider::Ollama => Ok(&app.benchmarks),
-        Provider::RustingStrata => Ok(&app.strata_benchmarks),
-    }
+    Ok(super::providers::ModelRef::parse(model)?.provider.store(app))
 }
 
 pub(super) fn model_settings(app: &App, model: &str) -> Result<benchmark::Record, String> {
@@ -446,8 +442,8 @@ async fn model_thinking(
             if !known.contains(&request.model) { return Err(StatusCode::NOT_FOUND); }
             use super::rustingstrata::ThinkingCapability;
             let provider = engine.pi(Some(&app)).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-            let capability = app.strata_models.thinking_capability(&provider, &request.model);
-            let saved = app.strata_benchmarks.get(&request.model).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?.think;
+            let capability = engine.thinking_capability(&app, &provider, &request.model);
+            let saved = engine.store(&app).get(&request.model).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?.think;
             let think = capability.effective(saved);
             let non_thinking = capability == ThinkingCapability::NonThinking;
             // Upstream accepts enable_thinking. Whether a model can truly omit
@@ -510,10 +506,10 @@ async fn set_model_thinking(
             if !known.contains(&model) { return Err(StatusCode::NOT_FOUND); }
             let provider = Provider::RustingStrata.pi(Some(&store)).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
             if request.think.as_ref().is_some_and(|value| matches!(value, ollama::Think::Enabled(true)))
-                && store.strata_models.thinking_capability(&provider, &model) == super::rustingstrata::ThinkingCapability::NonThinking {
+                && Provider::RustingStrata.thinking_capability(&store, &provider, &model) == super::rustingstrata::ThinkingCapability::NonThinking {
                 return Err(StatusCode::BAD_REQUEST);
             }
-            store.strata_benchmarks.set_thinking(model, request.think).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+            Provider::RustingStrata.store(&store).set_thinking(model, request.think).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
         }).await;
         return match result {
             Ok(Ok(())) => {
