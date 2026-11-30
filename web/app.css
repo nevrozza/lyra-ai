@@ -1068,3 +1068,16 @@ meter[data-motion-meter]::-moz-meter-bar { background: transparent; }
 .benchmark-fixed-comparison h3, .benchmark-auto-title { font-size: .9rem; margin: 0 0 8px; }
 .benchmark-fixed-comparison .secondary { margin: 0 0 10px; }
 .benchmark-fixed-comparison table { width: 100%; }
+
+.resource-settings-form { display:grid; gap:8px; margin-top:12px; font-size:.8rem; }
+.resource-settings-form > label:has(output) { display:flex; align-items:center; justify-content:space-between; gap:8px; }
+.resource-settings-form > label:has(input[type=checkbox]) { display:flex; align-items:flex-start; gap:8px; }
+.resource-settings-form > p { margin:0; overflow-wrap:anywhere; }
+.resource-settings-form input[type=range] { width:100%; accent-color:var(--accent); }
+.benchmark-detail-tabs { flex-wrap:wrap; }
+.runtime-table { width:100%; border-collapse:collapse; font-size:.75rem; font-variant-numeric:tabular-nums; }
+.runtime-table :is(td,th) { padding:8px; border-bottom:1px solid var(--line); text-align:left; vertical-align:top; }
+.runtime-table th small { display:block; font-weight:normal; color:var(--muted); margin-top:4px; }
+.runtime-observations { display:grid; gap:8px; margin:8px 0; }
+.runtime-observation { display:grid; gap:3px; border:1px solid var(--line); border-radius:6px; padding:8px; font-size:.75rem; }
+.runtime-observation small { color:var(--muted); }

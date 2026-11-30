@@ -58,8 +58,11 @@ async fn get_analysis(State(app): State<Arc<App>>) -> Result<Json<Value>, Status
 }
 
 async fn export_benchmarks(State(app): State<Arc<App>>) -> Result<Json<Value>, StatusCode> {
-    tokio::task::spawn_blocking(move || app.strata_benchmarks.benchmark_export())
-        .await.ok().and_then(Result::ok).map(Json).ok_or(StatusCode::INTERNAL_SERVER_ERROR)
+    tokio::task::spawn_blocking(move || {
+        let mut export=app.strata_benchmarks.benchmark_export()?;
+        export["runtime_profiles"]=app.runtime_profiles.export_provider(Some(true));
+        Ok::<_,std::io::Error>(export)
+    }).await.ok().and_then(Result::ok).map(Json).ok_or(StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 async fn save_analysis(
@@ -265,7 +268,7 @@ pub(super) async fn run(
         let gpus = benchmark::gpu_snapshot();
         let identity = store.strata_models.profile_identity(&worker, &key, &gpus);
         if let Ok((identity, weights)) = identity {
-            let mut profile = ProviderProfile { identity, protocol: Some("near_full_v5".into()), points: Vec::new(), stopped_reason: None };
+            let mut profile = ProviderProfile { identity, protocol: Some("hybrid_v1".into()), points: Vec::new(), stopped_reason: None };
             let mut windows = vec![4096u32].into_iter();
             let mut lower = None::<u32>;
             let mut upper = None::<u32>;
@@ -289,6 +292,9 @@ pub(super) async fn run(
                     profile.stopped_reason = Some("Unrelated RustingStrata model appeared during profiling".into()); break;
                 }
                 let worker = store.strata_models.empty_for_profile(&store)?;
+                let limits=store.resources.limits();
+                let Some((gpu,ram))=benchmark::profile_resource_budget(limits) else {profile.stopped_reason=Some("Memory telemetry unavailable".into());break;};
+                if weights>gpu.saturating_add(if limits.hybrid{ram}else{0}) {profile.stopped_reason=Some("Model weights exceed combined resource budget".into());break;}
                 let sampler = GpuSampler::start();
                 let started = Instant::now();
                 let point = store.strata_models.prepare(&worker, &key, tokens)
@@ -313,14 +319,15 @@ pub(super) async fn run(
                         if !same_identity || !ceiling_ok {
                             point.verified_gpu_bytes = None;
                             point.resident_gpu_bytes = None;
+                            point.speed_probe = None;
                         }
-                        let fits = point.verified_gpu_bytes.zip(point.available_gpu_bytes).is_some_and(|(bytes, available)| bytes <= crate::context::gpu_budget(available, 1));
+                        let fits=point.resource_bytes(limits.hybrid).is_some_and(|(v,r)|v<=gpu && r<=ram);
                         let slowdown = profile.slowdown(&point);
                         let verified = point.comparable_generation_rate().is_some();
                         let reason = if let Some(percent) = slowdown {
                             format!("At {tokens} tokens short-probe generation slowed by {percent}% compared with a smaller verified window")
                         } else if verified && !fits {
-                            format!("At {tokens} tokens the measured peak exceeded the Auto VRAM budget")
+                            format!("At {tokens} tokens the measured RAM/VRAM peak exceeded the budget or hybrid policy")
                         } else {
                             format!("At {tokens} tokens full-context GPU measurement or comparable short-probe generation could not be verified")
                         };
@@ -478,11 +485,11 @@ fn measure_performance(provider: &PiProvider, model: &str, context_tokens: u32, 
     let filled_window = profile_fill_verified(context_tokens, input_tokens, output_tokens)
         && stats.resident() == Some(model) && stats.slots <= 1
         && matches!(stats.backend.as_str(), "cuda" | "vulkan");
-    let (memory, verified_gpu_bytes, resident_gpu_bytes, available_gpu_bytes) =
+    let (memory, verified_gpu_bytes, resident_gpu_bytes, available_gpu_bytes, full_gpu_verified) =
         sampler.finish_provider(weights.filter(|_| filled_window));
     let elapsed_ms = if filled.is_some() { fill_started.elapsed().as_millis() as u64 } else { probe.elapsed_ms };
     let sample = performance_sample(provider, &response, context_tokens, elapsed_ms, preparation_ms, reused, memory)?;
-    Ok(ProviderPoint { sample, speed_probe: filled.is_some().then_some(probe), verified_gpu_bytes, resident_gpu_bytes, available_gpu_bytes })
+    Ok(ProviderPoint { sample, speed_probe: filled.is_some().then_some(probe), verified_gpu_bytes, resident_gpu_bytes, available_gpu_bytes, full_gpu_verified })
 }
 
 fn performance_sample(provider: &PiProvider, response: &Value, context_tokens: u32, elapsed_ms: u64,

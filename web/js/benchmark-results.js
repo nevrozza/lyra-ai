@@ -28,7 +28,7 @@ export function renderBenchmark(record, message, provider = 'Ollama') {
     return;
   }
   get('benchmark-launch-label').textContent = 'Нативное время загрузки · старый формат';
-  get('benchmark-vram-heading').textContent = 'VRAM';
+  get('benchmark-vram-heading').textContent = 'VRAM / RAM';
   get('benchmark-vram-heading').title = 'Подтверждённая VRAM для Auto';
   get('benchmark-launch-heading').title = 'Время холодной загрузки модели';
   const profile = record?.memory_profile;
@@ -41,13 +41,13 @@ export function renderBenchmark(record, message, provider = 'Ollama') {
   get('benchmark-count').textContent = `Всего замеров: ${whole.format(points.length)}`;
   get('benchmark-profile').hidden = !profile;
   get('benchmark-profile-note').textContent = points.some(point => point.profile_fill) ?
-    'Auto: короткий тест скорости и физическая память при заполнении не менее 95% окна. Нативное время загрузки в таблице не используется для сравнения движков.' :
+    'Галочка — только скорость. RAM и VRAM проверяются отдельно при заполнении не менее 95% окна. Нативное время загрузки не сравнивается между движками.' :
     'Старый профиль Auto: память измерялась на коротком запросе. Повтори бенчмарк V5.';
   get('benchmark-profile-diagnostics').hidden = !profile?.stopped_reason;
   get('benchmark-profile-reason').textContent = profile?.stopped_reason ?? '';
   get('benchmark-profile-results').replaceChildren(...points.map(point => {
     const row = document.createElement('tr');
-    const verified = point.profile_gpu_bytes != null;
+    const verified = point.cold_isolated && !point.was_loaded && point.measured_context_tokens === point.context_tokens && point.generated_tokens >= 64 && Number.isFinite(point.generated_tokens_per_second) && point.generated_tokens_per_second > 0;
     const slowdown = point.generation_slowdown_percent;
     if (verified && slowdown == null) row.dataset.verifiedContext = String(point.context_tokens);
     const title = element('th', point.context_tokens == null ? 'Авто' : whole.format(point.context_tokens));
@@ -57,6 +57,7 @@ export function renderBenchmark(record, message, provider = 'Ollama') {
         `Факт: ${whole.format(point.measured_context_tokens)}`));
     }
     const memory = element('td', mem(point.profile_gpu_bytes));
+    memory.append(element('small', 'RAM: '+mem(point.profile_ram_bytes)));
     const speed = element('td', '');
     const input = element('div', `↑ ${rate(point.prompt_tokens_per_second)}`);
     input.title = 'Ввод: обработка промпта, ток/с (без кэшированных токенов)';
@@ -67,9 +68,9 @@ export function renderBenchmark(record, message, provider = 'Ollama') {
     const status = element('td', '');
     const failure = point.profile_failure_reason ??
       (slowdown != null ? `Скорость генерации снизилась на ${slowdown}%.` :
-        !verified ? 'Не удалось подтвердить размещение модели на GPU.' : null);
+        !verified ? 'Недостаточно данных о скорости.' : null);
     const marker = element('span', failure ? '✕' : '✓');
-    const reason = failure ?? 'Замер подтверждён.';
+    const reason = failure ?? 'Скорость одобрена; наличие памяти проверяется при запуске.';
     marker.className = 'benchmark-status-icon';
     marker.dataset.passed = String(!failure);
     marker.tabIndex = 0;
@@ -106,7 +107,7 @@ function renderProviderBenchmark(record, message, provider) {
   get('benchmark-profile').hidden = !point && !points.length;
   get('benchmark-profile-diagnostics').hidden = !profile?.stopped_reason;
   get('benchmark-profile-reason').textContent = profile?.stopped_reason ?? '';
-  get('benchmark-vram-heading').textContent = 'VRAM Δ';
+  get('benchmark-vram-heading').textContent = 'VRAM / RAM Δ';
   get('benchmark-vram-heading').title = 'Прирост пиковой VRAM при холодном запуске, не отчёт самого раннера';
   get('benchmark-launch-heading').title = 'Время подготовки модели, не гарантированно холодный запуск';
   const body = get('benchmark-profile-results');
@@ -116,8 +117,8 @@ function renderProviderBenchmark(record, message, provider) {
     : '';
   if (points.length) {
     get('benchmark-count').textContent = `Всего замеров: ${points.length}`;
-    get('benchmark-profile-note').textContent = 'Auto выбирает наибольшее измеренное окно по VRAM и скорости короткого запроса. Память проверяется отдельно при заполнении не менее 95% окна. VRAM Δ — физический прирост на устройстве.' +
-      (profile?.protocol === 'near_full_v5' ? ' Нативное время подготовки в таблице не используется для сравнения движков.' : ' Старый профиль: повтори V5.');
+    get('benchmark-profile-note').textContent = 'Галочка зависит от скорости короткого запроса. Auto отдельно проверяет RAM и VRAM. Память проверяется отдельно при заполнении не менее 95% окна. VRAM Δ — физический прирост на устройстве.' +
+      (profile?.protocol === 'hybrid_v1' ? ' Нативное время подготовки в таблице не используется для сравнения движков.' : ' Старый профиль: повтори V5.');
     for (const measured of points) {
       const sample = measured.sample;
       const verified = providerContextVerified(measured, points);
@@ -129,9 +130,11 @@ function renderProviderBenchmark(record, message, provider) {
       speed.title = `Заполненное окно: ↑ ${rate(sample.prefill_tokens_per_second)}, ↓ ${rate(sample.generation_tokens_per_second)}`;
       const status = element('td', verified ? '✓' : '✕');
       const slowdown = providerContextSlowdown(measured, points);
-      status.title = `Прирост RAM: ${mem(sample.memory?.ram_peak_delta_bytes)}. ${!probe ? 'Старый замер: требуется короткий тест скорости.' : slowdown != null ? 'Скорость короткого теста снизилась на ' + slowdown + '%.' : verified ? 'Физический замер подтверждён' : 'VRAM или короткая генерация не подтверждены'}.`;
+      status.title = `Прирост RAM: ${mem(sample.memory?.ram_peak_delta_bytes)}. ${!probe ? 'Старый замер: требуется короткий тест скорости.' : slowdown != null ? 'Скорость короткого теста снизилась на ' + slowdown + '%.' : verified ? 'Скорость одобрена; память проверяется отдельно' : 'Короткая генерация не подтверждена'}.`;
       const choice = element('span', 'Выбор Auto'); choice.className = 'benchmark-auto-choice visually-hidden'; choice.hidden = true; status.append(choice);
-      row.append(element('th', whole.format(sample.context_tokens)), element('td', mem(measured.verified_gpu_bytes)), speed, element('td', elapsed(sample.preparation_ms)), status);
+      const memory=element('td',mem(measured.verified_gpu_bytes));
+      memory.append(element('small','RAM: '+mem(sample.memory?.ram_peak_delta_bytes)));
+      row.append(element('th', whole.format(sample.context_tokens)), memory, speed, element('td', elapsed(sample.preparation_ms)), status);
       body.append(row);
     }
     markBenchmarkSelection();
@@ -400,7 +403,7 @@ function renderTrials(report){
 
 function comparableProviderRate(point) {
   const probe = point.speed_probe;
-  return point.verified_gpu_bytes != null && probe?.context_tokens === point.sample.context_tokens && probe.output_tokens >= 64 &&
+  return probe?.context_tokens === point.sample.context_tokens && probe.output_tokens >= 64 &&
     Number.isFinite(probe.generation_tokens_per_second) && probe.generation_tokens_per_second > 0 ? probe.generation_tokens_per_second : null;
 }
 export function providerContextSlowdown(measured, points) {

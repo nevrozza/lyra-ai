@@ -156,7 +156,14 @@ struct DashboardMetrics {
 async fn metrics(State(app): State<Arc<App>>) -> Json<DashboardMetrics> {
     // Serialize refreshes so a late older poll cannot replace a newer catalog.
     let mut cache = app.catalog_cache.lock().await;
-    let metrics = app.metrics.lock().await.sample().await;
+    let metrics = {
+        let mut cache=app.metrics.lock().await;
+        let metrics=cache.sample().await;
+        if let Some((at,sample))=cache.peek() {
+            app.runtime_profiles.observe(at,sample,app.task.borrow().active_delegation_count()>1);
+        }
+        metrics
+    };
     let mut inference_models = metrics.installed_models().unwrap_or_default().to_vec();
     if !inference_models.is_empty() {
         register_benchmarks(app.clone(), inference_models.clone()).await;

@@ -15,7 +15,7 @@ test('model controls stay below composer; benchmark results keep unique ids', ()
   assert.ok(html.indexOf('id="project-prompt-form"') < html.indexOf('id="project-model-controls"'));
   const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map(match => match[1]);
   assert.equal(new Set(ids).size, ids.length);
-  for (const tab of ['overview', 'context', 'code', 'scenarios']) {
+  for (const tab of ['overview', 'context', 'code', 'scenarios', 'runtime']) {
     assert.match(html, new RegExp('data-benchmark-tab="' + tab + '"'));
     assert.match(html, new RegExp('data-benchmark-pane="' + tab + '"'));
   }
@@ -33,6 +33,7 @@ test('provider overview does not count a slowed or short context as confirmed', 
   assert.equal(providerContextVerified(points[1], points), false);
   assert.equal(providerContextVerified(points[2], points), false);
   assert.equal(providerContextVerified({...points[0], speed_probe: null}, points), false);
+  assert.equal(providerContextVerified({...points[0], verified_gpu_bytes:null}, points), true);
 });
 
 test('VRAM breakdown does not attribute Ollama usage across multiple GPUs or inconsistent samples', () => {
@@ -43,4 +44,13 @@ test('VRAM breakdown does not attribute Ollama usage across multiple GPUs or inc
   assert.equal(JSON.stringify(vramSegments(memory, model, 2).map(s => [s.kind, s.bytes])), JSON.stringify([['used',80],['free',20]]));
   assert.equal(vramSegments(memory, [{ size_vram: 90 }], 1).length, 2);
   assert.equal(vramSegments(null, model, 1).length, 0);
+});
+
+test('resource controls and passive statistics are shared across engines', () => {
+  for (const id of ['resource-vram','resource-ram','resource-hybrid','resource-collect','resource-apply','runtime-results','runtime-forecast','runtime-reset']) {
+    assert.match(html,new RegExp('id="'+id+'"'));
+  }
+  const models=read('js/models.js');
+  assert.match(models,/fetch\('\/model\/resources'/);
+  assert.match(models,/\/model\/runtime-profiles/);
 });

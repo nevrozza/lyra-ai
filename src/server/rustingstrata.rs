@@ -242,7 +242,7 @@ impl Models {
         let options = &inventory["options"];
         if options["gpu"].as_bool() != Some(true) { return Err("Engine GPU mode unavailable".into()); }
         let value = serde_json::json!({
-            "schema": 2, "profile_protocol": "near_full_v5", "model": model, "file": file, "executable": executable,
+            "schema": 3, "profile_protocol": "hybrid_v1", "model": model, "file": file, "executable": executable,
             "gpu": [&gpu.uuid, &gpu.driver_version], "vram": vram.total,
             "kv": options["kv"], "cache_ram": options["cache_ram"], "vram_margin": options["vram_margin"],
         });
@@ -284,10 +284,19 @@ impl Models {
             saved.points.iter().find(|p| p.sample.context_tokens == stats.ctx)
                 .and_then(|p| p.resident_gpu_bytes)
         }).unwrap_or(0);
-        let available = vram.total.saturating_sub(vram.used).saturating_add(reclaim).min(vram.total);
-        match profile.fit(crate::context::gpu_budget(available, 1)) {
-            Some(tokens) => AutoChoice::chosen(tokens, "measured", "largest cold-measured context fitting VRAM without a large generation slowdown"),
-            None => AutoChoice::unavailable("no measured context fits the VRAM and generation speed limits"),
+        let available = app.resources.limits().vram_available(vram.total, vram.used, reclaim);
+        let limits=app.resources.limits();
+        let Some(ram)=crate::telemetry::system_memory().map(|ram|limits.ram_budget(ram.total,ram.used)) else {
+            return AutoChoice::unavailable("RAM telemetry unavailable");
+        };
+        let gpu=crate::context::gpu_budget(available,1);
+        match profile.fit_resources(gpu,ram,limits.hybrid,|tokens,v,r|{
+            if limits.apply_runtime {
+                app.runtime_profiles.adjust(model,&identity,tokens,record.think.as_ref(),record.code_mode,gpu,ram,v,r)
+            }else{(v,r)}
+        }) {
+            Some(tokens) => AutoChoice::chosen(tokens, "measured", "largest speed-approved measured context fitting RAM and VRAM"),
+            None => AutoChoice::unavailable("no speed-approved measured context fits RAM and VRAM budgets"),
         }
     }
 

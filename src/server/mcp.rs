@@ -1063,6 +1063,19 @@ async fn run_pi(
         }
     };
     let context_window = tokens.expect("Pi context selected before delegation");
+    if app.resources.limits().collect_runtime {
+        // Use the last ordinary telemetry sample only; never poll for profiling.
+        let record = model_settings(&app,&model).ok();
+        let cache=app.metrics.lock().await;
+        let baseline=cache.peek().filter(|(at,_)|at.elapsed()<std::time::Duration::from_secs(8));
+        let identity=if engine==Provider::Ollama {
+            baseline.and_then(|(_,metrics)|benchmark::current_runtime_identity(metrics,&model))
+        }else if selection.source=="measured" {
+            record.as_ref().and_then(|r|r.provider_profile.as_ref()).map(|p|p.identity.clone())
+        }else{None};
+        app.runtime_profiles.begin(delegation,&model,context_window,identity,think.as_ref(),code_mode,
+            app.task.borrow().active_delegation_count()>1,baseline.map(|(_,metrics)|metrics),app.resources.limits());
+    }
     let context_description = format!("{context_window} tokens; {}: {}", selection.source, selection.reason);
     trace.event(Kind::Pi, "Context window", &context_description, None);
     let skill_store = app.clone();
@@ -1101,6 +1114,7 @@ async fn run_pi(
         match prepared {
             Ok(worker) => provider = worker,
             Err(error) => {
+                app.runtime_profiles.outcome(delegation,Some(&error),None,None);
                 if reserved.is_none() && finish_delegation(&app, delegation, false, false).await {
                     return Ok(user_cancelled_output(trace, context_window));
                 }
@@ -1158,6 +1172,8 @@ async fn run_pi(
         Ok(reply) => reply.error.as_deref(),
         Err(error) => Some(error.as_str()),
     };
+    app.runtime_profiles.outcome(delegation,error,result.as_ref().ok().map(|reply|&reply.agent_usage),
+        result.as_ref().ok().and_then(|reply|reply.observed_context_tokens));
     if let Some(error) = error {
         trace.event(Kind::Pi, "Pi", error, Some("error"));
     }
@@ -1412,7 +1428,13 @@ fn user_cancelled_output(trace: &Call, context_window: u32) -> ToolOutput {
 }
 
 async fn finish_delegation(app: &App, id: u64, succeeded: bool, context_changed: bool) -> bool {
-    app.metrics.lock().await.invalidate();
+    {
+        let mut cache=app.metrics.lock().await;
+        if let Some((at,metrics))=cache.peek() {
+            app.runtime_profiles.observe(at,metrics,app.task.borrow().active_delegation_count()>1);
+        }
+        cache.invalidate();
+    }
     let mut stopped = false;
     app.task.send_modify(|snapshot| {
         stopped = snapshot.delegation_stopping(id);
@@ -1421,6 +1443,9 @@ async fn finish_delegation(app: &App, id: u64, succeeded: bool, context_changed:
             snapshot.model_record_changed();
         }
     });
+    if app.runtime_profiles.finish(id,succeeded&&!stopped,stopped) {
+        app.task.send_modify(crate::run::Snapshot::model_record_changed);
+    }
     stopped
 }
 
@@ -1518,10 +1543,10 @@ async fn inspect(app: Arc<App>, request: Inspect) -> Result<String, String> {
         });
         let idle = !app.task.borrow().busy();
         let reclaimable = if idle { preview_reclaimable(&app, &metrics, &model, &record) } else { 0 };
-        let solo = auto_context_estimate(&metrics, &model, &record, &estimate, 1, 1, reclaimable);
-        let parallel = auto_context_estimate(&metrics, &model, &record, &estimate, AI_SETTINGS.parallel_project_tasks, AI_SETTINGS.parallel_project_models, reclaimable);
+        let solo = auto_context_estimate(&app, &metrics, &model, &record, &estimate, 1, 1, reclaimable);
+        let parallel = auto_context_estimate(&app, &metrics, &model, &record, &estimate, AI_SETTINGS.parallel_project_tasks, AI_SETTINGS.parallel_project_models, reclaimable);
         let memory = memory_estimate(
-            &metrics,
+            &app, &metrics,
             &model,
             &record,
             &estimate,
@@ -1771,19 +1796,19 @@ fn measured_profile<'a>(
     record.memory_profile.as_ref().filter(|profile| profile.matches(metrics, model))
 }
 
-fn gpu_available(metrics: &telemetry::Metrics, reclaimable: u64) -> Option<u64> {
+fn gpu_available(metrics: &telemetry::Metrics, reclaimable: u64, limits: context::ResourceLimits) -> Option<u64> {
     let mut gpus = metrics.gpus.iter().filter_map(|gpu| gpu.vram.as_ref());
     let first = gpus.next()?;
     // Per-runner bytes are aggregate; never credit them to one of several GPUs.
     Some(match gpus.next() {
-        None => room(first, Some(reclaimable)),
+        None => limits.vram_available(first.total, first.used, reclaimable),
         Some(second) => [first, second].into_iter().chain(gpus)
-            .map(|gpu| room(gpu, None)).max().unwrap_or(0),
+            .map(|gpu| limits.vram_available(gpu.total, gpu.used, 0)).max().unwrap_or(0),
     })
 }
 
 pub(super) fn auto_context_estimate(
-    metrics: &telemetry::Metrics, model: &str, record: &benchmark::Record,
+    app: &App, metrics: &telemetry::Metrics, model: &str, record: &benchmark::Record,
     estimate: &context::Estimate, slots: usize, model_slots: usize, reclaimable: u64,
 ) -> AutoChoice {
     let Some(maximum) = estimate.max_context_tokens else {
@@ -1802,24 +1827,29 @@ pub(super) fn auto_context_estimate(
     let Some(weights) = model_weights(metrics, model) else {
         return AutoChoice::unavailable("model weights unavailable in catalog");
     };
-    let Some(available) = gpu_available(metrics, reclaimable) else {
+    let limits = app.resources.limits();
+    let Some(available) = gpu_available(metrics, reclaimable, limits) else {
         return AutoChoice::unavailable("GPU memory telemetry unavailable");
+    };
+    let Some(ram)=metrics.ram.as_ref().map(|ram|limits.ram_budget(ram.total,ram.used)/model_slots.max(1) as u64) else {
+        return AutoChoice::unavailable("RAM telemetry unavailable");
     };
     let daemon_slots = context::daemon_slots();
     if let Some(profile) = measured_profile(metrics, model, record)
         && slots <= daemon_slots
     {
-        if let Some(tokens) = profile.fit(context::gpu_budget(available, model_slots), weights, maximum) {
-            return AutoChoice::chosen(tokens, "measured", "largest verified profile fitting VRAM without a large measured generation slowdown");
+        let gpu=context::gpu_budget(available,model_slots);
+        let identity=profile.runtime_identity();
+        if let Some(tokens) = profile.fit_resources(gpu,ram,weights,maximum,limits.hybrid,|tokens,v,r|{
+            if limits.apply_runtime {
+                app.runtime_profiles.adjust(model,&identity,tokens,record.think.as_ref(),record.code_mode,gpu,ram,v,r)
+            }else{(v,r)}
+        }) {
+            return AutoChoice::chosen(tokens, "measured", "largest speed-approved measured context fitting both RAM and VRAM budgets");
         }
-        // A valid profile may establish that a larger context spills to CPU.
-        // Do not extrapolate beyond or override its actual observations.
-        return AutoChoice::unavailable(if profile.has_verified_points(weights) {
-            "no verified measured context fits within the VRAM and generation speed limits"
-        } else {
-            "full benchmark has no trustworthy GPU-fit measurements; rerun it on an idle GPU or choose a manual window"
-        });
+        return AutoChoice::unavailable("no speed-approved measured context fits both resource budgets; check RAM, VRAM and hybrid policy");
     }
+    if ram < 512 << 20 {return AutoChoice::unavailable("insufficient RAM headroom for an unmeasured runner");}
     let Some(per_token) = estimate.auto_kv_bytes_per_token.or(estimate.bytes_per_token_f16) else {
         return AutoChoice::unavailable("no compatible measured profile and KV-cache metadata unknown");
     };
@@ -1836,7 +1866,11 @@ pub(super) fn auto_context_estimate(
 pub(super) async fn fresh_metrics(app: &App) -> telemetry::Metrics {
     let mut cache = app.metrics.lock().await;
     cache.invalidate();
-    cache.sample().await
+    let metrics=cache.sample().await;
+    if let Some((at,sample))=cache.peek() {
+        app.runtime_profiles.observe(at,sample,app.task.borrow().active_delegation_count()>1);
+    }
+    metrics
 }
 
 // Call only while holding admission with no active delegations, or while
@@ -1867,7 +1901,7 @@ pub(super) async fn select_idle_auto(
         .await.ok().flatten().unwrap_or_default();
 
     let reclaimed = preview_reclaimable(app, &metrics, model, &record);
-    let preview = auto_context_estimate(&metrics, model, &record, &estimate, slots, model_slots, reclaimed);
+    let preview = auto_context_estimate(&app, &metrics, model, &record, &estimate, slots, model_slots, reclaimed);
     let keep = preview.tokens.filter(|&tokens| {
         preview.source == "pinned" || metrics.models.as_deref().unwrap_or_default().iter().any(|entry|
                 entry.context_profile && ollama::same_model(&entry.name, model)
@@ -1877,11 +1911,11 @@ pub(super) async fn select_idle_auto(
         metrics = fresh_metrics(app).await;
     }
     let reusable = keep.map_or(0, |_| preview_reclaimable(app, &metrics, model, &record));
-    let actual = auto_context_estimate(&metrics, model, &record, &estimate, slots, model_slots, reusable);
+    let actual = auto_context_estimate(&app, &metrics, model, &record, &estimate, slots, model_slots, reusable);
     if keep.is_some() && keep != actual.tokens {
         release_idle_profiles(model, None, false).await?;
         metrics = fresh_metrics(app).await;
-        return Ok(auto_context_estimate(&metrics, model, &record, &estimate, slots, model_slots, 0));
+        return Ok(auto_context_estimate(&app, &metrics, model, &record, &estimate, slots, model_slots, 0));
     }
     Ok(actual)
 }
@@ -1924,7 +1958,7 @@ pub(super) async fn plan_auto_context(
     let store = app.benchmarks.get(model).unwrap_or_default();
     let estimate = tokio::task::spawn_blocking(move || context::estimate_auto(&source))
         .await.ok().flatten().unwrap_or_default();
-    let selected = auto_context_estimate(&metrics, model, &store, &estimate, slots,
+    let selected = auto_context_estimate(&app, &metrics, model, &store, &estimate, slots,
         model_slots.saturating_sub(occupied).max(1), 0);
     Ok(selected.tokens.map(|_| selected))
 }
@@ -1954,7 +1988,7 @@ pub(super) async fn plan_queued_context(
 }
 
 pub(super) fn memory_estimate(
-    metrics: &telemetry::Metrics,
+    app: &App, metrics: &telemetry::Metrics,
     model: &str,
     record: &benchmark::Record,
     estimate: &context::Estimate,
@@ -1984,8 +2018,10 @@ pub(super) fn memory_estimate(
     let cache = estimate.auto_kv_bytes_per_token.or(estimate.bytes_per_token_f16).zip(tokens)
         .map(|(bytes, tokens)| bytes.saturating_mul(tokens)
             .saturating_add(estimate.auto_fixed_cache_bytes.unwrap_or(0)));
-    let measured = tokens.zip(weights).and_then(|(tokens, weights)|
-        measured_profile(metrics, model, record)?.gpu_bytes(tokens, weights));
+    let limits = app.resources.limits();
+    let measured_pair = tokens.zip(weights).and_then(|(tokens, weights)|
+        measured_profile(metrics, model, record)?.resources_at(tokens,weights,limits.hybrid));
+    let measured = measured_pair.map(|(v,_)|v);
     let estimated = weights.map(|weights| context::estimated_runner_bytes(
         weights, cache.unwrap_or(0), context::daemon_slots()));
     let compute = if measured.is_some() { None } else { estimated.map(|(_, compute)| compute) };
@@ -1998,21 +2034,39 @@ pub(super) fn memory_estimate(
         && entry.context_length == tokens && tokens.is_some())
         .and_then(|entry| profiled_resident_bytes(metrics, entry, record).or(entry.size_vram))
         .unwrap_or(0);
-    let free = gpu_available(metrics, reclaimable.saturating_add(exact_pinned));
+    let free = gpu_available(metrics, reclaimable.saturating_add(exact_pinned), limits);
     let vram = free.map(|bytes| context::gpu_budget(bytes, 1));
-    let ram_reserve = 1 << 30;
-    let fallback_ram = required.map(|bytes| bytes.saturating_sub(vram.unwrap_or(0)));
+    let ram_reserve = context::RAM_HEADROOM_BYTES;
+    let ram_budget=metrics.ram.as_ref().map(|ram|limits.ram_budget(ram.total,ram.used));
+    let adjusted=measured_pair.map(|(v,r)|{
+        if limits.apply_runtime {
+            if let Some((profile,tokens))=measured_profile(metrics,model,record).zip(tokens.and_then(|t|u32::try_from(t).ok())){
+                return app.runtime_profiles.adjust(model,&profile.runtime_identity(),tokens,record.think.as_ref(),record.code_mode,
+                    vram.unwrap_or(0),ram_budget.unwrap_or(0),v,r);
+            }
+        }
+        (v,r)
+    });
+    let runtime_rejected=adjusted.is_some_and(|(v,r)|v==u64::MAX||r==u64::MAX);
+    let adjusted=adjusted.filter(|(v,r)|*v!=u64::MAX&&*r!=u64::MAX);
+    let required=adjusted.map(|(v,_)|v).or(required);
+    let required_ram=adjusted.map(|(_,r)|r);
+    let fallback_ram = required_ram.or_else(||required.map(|bytes| bytes.saturating_sub(vram.unwrap_or(0))));
     json!({
         "context_tokens": tokens, "kv_fp16_bytes_per_token": estimate.bytes_per_token_f16,
         "weights_bytes": weights, "kv_fp16_bytes": kv, "compute_buffer_bytes": compute,
         "total_bytes_excluding_unknown_kv": required, "kv_included": measured.is_some() || cache.is_some(),
         "source": if measured.is_some() { "measured" } else { "estimated" },
-        "ram_available_bytes": ram, "ram_reserve_bytes": ram_reserve,
+        "ram_available_bytes": metrics.ram.as_ref().map(|ram| limits.ram_budget(ram.total,ram.used)), "ram_reserve_bytes": ram_reserve,
+        "resource_limits":limits, "physical_ram_free_bytes":ram,
+        "required_ram_bytes":required_ram, "runtime_adjusted":adjusted!=measured_pair && adjusted.is_some(),
+        "runtime_rejected":runtime_rejected,
+        "speed_approved":tokens.and_then(|t|measured_profile(metrics,model,record)?.speed_approved_at(t)),
         "best_gpu_vram_available_bytes": vram, "best_gpu_free_bytes": free,
         "gpu_headroom_bytes": context::GPU_HEADROOM_BYTES,
         "vram_shortfall_bytes": vram.zip(required).map(|(available, needed)| needed.saturating_sub(available)),
         "fallback_ram_bytes": fallback_ram,
-        "ram_shortfall_bytes": ram.zip(fallback_ram).map(|(ram, needed)| needed.saturating_add(ram_reserve).saturating_sub(ram))
+        "ram_shortfall_bytes": ram_budget.zip(fallback_ram).map(|(ram, needed)| needed.saturating_sub(ram))
     })
 }
 

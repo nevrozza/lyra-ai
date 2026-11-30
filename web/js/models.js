@@ -22,6 +22,10 @@ export function createModels(session, { refreshControls, requestMetrics }) {
   const errorFor = async (response, model) => isStrataModel(model)
     ? (await response.text() || modelResponseError(response, 'RustingStrata')) : modelResponseError(response);
   let localModels;
+  const resources = createResourceSettings(session, () => displayedModel(), () => {
+    settings.readEstimate(displayedModel(), false);
+    requestMetrics();
+  });
   const switchButtons = [...get('model-catalog-switch').querySelectorAll('button')];
   const ollamaStart = get('ollama-start');
   const ollamaStartControls = get('ollama-start-controls');
@@ -199,6 +203,7 @@ export function createModels(session, { refreshControls, requestMetrics }) {
     ollamaStart.textContent = startingOllama ? 'Ollama запускается…' : 'Запустить Ollama';
     if (ollamaOnline) ollamaStartError.hidden = true;
     const blocked = isBlocked();
+    resources.update(blocked);
     const installed = liveCatalog()?.includes(observedModel);
     const resident = session.metrics?.rustingstrata_residency;
     const loaded = loadedModel(session.metrics?.models, observedModel);
@@ -557,7 +562,10 @@ export function createModels(session, { refreshControls, requestMetrics }) {
     const modelChanged = model !== observedModel || observedProvider !== catalogSelector.value;
     observedModel = model;
     observedProvider = catalogSelector.value;
-    if (modelChanged || benchmarkUpdated) readBenchmark(model, modelChanged);
+    if (modelChanged || benchmarkUpdated) {
+      readBenchmark(model, modelChanged);
+      resources.refreshVisible(modelChanged);
+    }
     if (benchmarkUpdated && analysisDialog.open && !analysisState().loading) readAnalysis();
     if (modelChanged || benchmarkUpdated) settings.readEstimate(model, modelChanged);
     renderList(models);
@@ -884,6 +892,172 @@ function createRoleSettings(session, onSaved, catalogSelector, switchButtons) {
       online = connected;
       if (reconnected) refresh();
       else render();
+    },
+  };
+}
+
+function createResourceSettings(session, displayedModel, onChanged) {
+  const panel=get('resource-settings'), form=get('resource-settings-form'), feedback=get('resource-feedback');
+  const vram=get('resource-vram'), ram=get('resource-ram'), hybrid=get('resource-hybrid');
+  const collect=get('resource-collect'), apply=get('resource-apply'), fields=[vram,ram,hybrid,collect,apply];
+  const save=get('resource-save'), reload=get('resource-reload'), exportAll=get('resource-export'), resetAll=get('resource-reset');
+  const runtimeDialog=get('benchmark-details-dialog'), runtimeTab=document.querySelector('[data-benchmark-tab="runtime"]');
+  const runtimeRefresh=get('runtime-refresh'), runtimeExport=get('runtime-export'), runtimeReset=get('runtime-reset');
+  const runtimeStatus=get('runtime-status'), results=get('runtime-results'), summary=get('runtime-summary'), observations=get('runtime-observations');
+  let saved, loading=false, saving=false, blocked=true, online=false, runtimeTicket=0;
+  let runtimeModel, runtimeData;
+  const draft=()=>({vram_percent:Number(vram.value),ram_percent:Number(ram.value),hybrid:hybrid.checked,
+    collect_runtime:collect.checked,apply_runtime:apply.checked});
+  const mem=value=>Number.isFinite(value)?memoryAmount(value):'—';
+  const maximum=(values)=>values.filter(Number.isFinite).reduce((max,value)=>max==null?value:Math.max(max,value),null);
+  function render() {
+    const values=draft();
+    get('resource-vram-value').textContent=values.vram_percent+'%';
+    get('resource-ram-value').textContent=values.ram_percent+'%';
+    const gpus=session.metrics?.gpus??[];
+    get('resource-vram-capacity').textContent=gpus.filter(g=>g.vram?.total).map(g=>g.name+': '+mem(Math.floor(g.vram.total*values.vram_percent/100))+' из '+mem(g.vram.total)).join(' · ');
+    const memory=session.metrics?.ram;
+    get('resource-ram-capacity').textContent=memory?.total?'До '+mem(Math.floor(memory.total*values.ram_percent/100))+' из '+mem(memory.total)+' (до резерва ОС)':'';
+    const disabled=!online||blocked||loading||saving||!saved;
+    for(const field of fields)field.disabled=disabled;
+    save.disabled=disabled||JSON.stringify(values)===JSON.stringify(saved);
+    reload.disabled=!online||loading||saving;
+    exportAll.disabled=!online;
+    resetAll.disabled=!online||blocked||saving;
+    runtimeRefresh.disabled=!online||!displayedModel();
+    runtimeExport.disabled=!online||!displayedModel();
+    runtimeReset.disabled=!online||blocked||!displayedModel();
+  }
+  function applySaved(data) {
+    saved=data;
+    vram.value=String(data.vram_percent);ram.value=String(data.ram_percent);
+    hybrid.checked=data.hybrid;collect.checked=data.collect_runtime;apply.checked=data.apply_runtime;
+  }
+  async function load() {
+    if(loading||saving||!online)return;
+    loading=true;render();
+    try {
+      const response=await fetch('/model/resources');
+      if(!response.ok)throw Error('HTTP '+response.status);
+      applySaved(await response.json());feedback.textContent='';
+    }catch(error){feedback.textContent='Не удалось загрузить настройки. '+error.message;}
+    finally{loading=false;render();}
+  }
+  for(const field of fields)field.addEventListener('input',render);
+  panel.addEventListener('toggle',()=>{if(panel.open&&!saved)load();});
+  reload.addEventListener('click',load);
+  form.addEventListener('submit',async event=>{
+    event.preventDefault();if(save.disabled)return;
+    saving=true;render();
+    try{
+      const response=await fetch('/model/resources',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(draft())});
+      if(!response.ok)throw Error(await response.text()||'HTTP '+response.status);
+      applySaved(await response.json());feedback.textContent='Настройки сохранены.';onChanged();
+    }catch(error){feedback.textContent=error.message;}
+    finally{saving=false;render();}
+  });
+  function renderRuntime(data) {
+    results.replaceChildren();observations.replaceChildren();summary.replaceChildren();
+    const runs=data.reduce((n,p)=>n+p.runs,0), success=data.reduce((n,p)=>n+p.successful,0), oom=data.reduce((n,p)=>n+p.oom,0);
+    const attributable=data.reduce((n,p)=>n+p.observations.filter(o=>o.runner_gpu_bytes!=null&&o.observed_context_tokens===p.key.context_tokens&&!p.key.concurrent).length,0);
+    for(const [title,value] of [['Задач',runs],['Успех',runs?(100*success/runs).toFixed(1)+'%':'—'],['OOM',oom],['Наблюдений раннера',attributable]]) {
+      const node=element('div','');node.className='benchmark-overview-card';
+      node.append(element('span',title),element('strong',String(value)));summary.append(node);
+    }
+    const sorted=[...data].sort((a,b)=>a.key.context_tokens-b.key.context_tokens||b.last_seen-a.last_seen);
+    for(const p of sorted) {
+      const k=p.key, recent=p.observations??[];
+      const measured=recent.filter(o=>Number.isFinite(o.effective_output_tokens_per_second));
+      const rate=measured.length?(measured.reduce((n,o)=>n+o.effective_output_tokens_per_second,0)/measured.length).toFixed(1):'—';
+      const tr=element('tr','');
+      const config=element('th',whole.format(k.context_tokens));config.scope='row';
+      config.append(element('small',(k.concurrent?'Параллельно':'Одиночный')+' · '+(k.code_mode?'Code ON':'Code OFF')+' · thinking '+(k.thinking??'auto')+' · '+(k.identity?.slice(0,8)??'identity неизвестна')));
+      tr.append(config,element('td',p.runs+' / '+p.successful),element('td',String(p.oom)),
+        element('td',mem(maximum(recent.map(o=>o.runner_gpu_bytes)))+' / '+mem(maximum(recent.map(o=>o.runner_ram_bytes)))),
+        element('td',mem(maximum(recent.map(o=>o.system_gpu_peak_bytes)))+' / '+mem(maximum(recent.map(o=>o.system_ram_peak_bytes)))),
+        element('td',rate));
+      results.append(tr);
+    }
+    const recent=data.flatMap(p=>(p.observations??[]).map(o=>({o,k:p.key}))).sort((a,b)=>b.o.at-a.o.at).slice(0,20);
+    const statusLabels={completed:'Завершено',failed:'Ошибка',cancelled:'Остановлено',oom_reported:'Ошибка памяти (по ответу движка)'};
+    for(const {o,k} of recent){
+      const node=element('div','');node.className='runtime-observation';
+      node.append(element('strong',statusLabels[o.status]??o.status),element('span',whole.format(k.context_tokens)+' · '+new Date(o.at*1000).toLocaleString('ru-RU')),
+        element('small','Время: '+duration(o.elapsed_ms)+' · сэмплов: '+o.samples+' · вход пик: '+(o.peak_input_tokens??'—')+' · выход: '+(o.output_tokens??'—')),
+        element('small','Бюджет на старте VRAM / RAM: '+mem(o.start_gpu_budget)+' / '+mem(o.start_ram_budget)));
+      observations.append(node);
+    }
+    runtimeStatus.textContent=data.length?'Сохранено до 20 наблюдений на конфигурацию. Неизвестные значения не подменяются нулями.':'Пока нет завершённых задач для этой модели.';
+  }
+  async function readRuntime() {
+    const model=displayedModel(), ticket=++runtimeTicket;
+    runtimeModel=model;
+    if(!model){runtimeData=[];renderRuntime([]);return;}
+    runtimeStatus.textContent='Загружаем статистику…';
+    try{
+      const response=await fetch('/model/runtime-profiles?model='+encodeURIComponent(model));
+      if(!response.ok)throw Error('HTTP '+response.status);
+      const data=await response.json();
+      if(ticket!==runtimeTicket||model!==displayedModel())return;
+      runtimeData=data;renderRuntime(data);
+      try {
+        const response=await fetch('/model/context/estimate?model='+encodeURIComponent(model));
+        if(!response.ok)throw Error('HTTP '+response.status);
+        const estimate=await response.json();
+        if(ticket!==runtimeTicket||model!==displayedModel())return;
+        const forecast=get('runtime-forecast');
+        forecast.replaceChildren();
+        const candidates=Object.entries(estimate.memory_by_context??{}).filter(([,p])=>p.source==='measured');
+        if(!candidates.length)forecast.append(element('tr','Нет совместимых измеренных профилей.'));
+        for(const [tokens,p] of candidates.sort((a,b)=>Number(a[0])-Number(b[0]))) {
+          const selected=Number(tokens)===estimate.auto_context_tokens;
+          const decision=selected?'Выбран Auto':p.runtime_rejected?'Недавняя ошибка памяти':p.speed_approved===false?'Скорость не одобрена':
+            p.vram_shortfall_bytes>0?'Не хватает VRAM':p.ram_shortfall_bytes>0?'Не хватает RAM':'Не выбран (контекст, лимиты или профиль)';
+          const row=element('tr','');
+          const label=element('td',decision+(p.runtime_adjusted?' · учтена статистика':''));
+          row.append(element('th',whole.format(Number(tokens))),element('td',mem(p.total_bytes_excluding_unknown_kv)+' / '+mem(p.required_ram_bytes)),label);
+          forecast.append(row);
+        }
+      } catch {
+        if(ticket===runtimeTicket)get('runtime-forecast').replaceChildren(element('tr','Прогноз недоступен.'));
+      }
+    }catch(error){if(ticket===runtimeTicket){runtimeData=undefined;runtimeStatus.textContent='Не удалось загрузить статистику. '+error.message;}}
+  }
+  async function download(model) {
+    try{
+      const response=await fetch('/model/runtime-profiles'+(model?'?model='+encodeURIComponent(model):''));
+      if(!response.ok)throw Error('HTTP '+response.status);
+      const blob=new Blob([JSON.stringify(await response.json(),null,2)],{type:'application/json'});
+      const url=URL.createObjectURL(blob), link=document.createElement('a');
+      link.href=url;link.download=model?'lyra-runtime-model.json':'lyra-runtime-profiles.json';link.click();URL.revokeObjectURL(url);
+    }catch(error){(model?runtimeStatus:feedback).textContent=error.message;}
+  }
+  async function reset(model) {
+    if(!window.confirm(model?'Очистить накопленные данные этой модели?':'Очистить всю накопленную статистику?'))return;
+    try{
+      const response=await fetch('/model/runtime-profiles/reset',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model:model??null})});
+      if(!response.ok)throw Error(await response.text()||'HTTP '+response.status);
+      feedback.textContent='Статистика очищена.';onChanged();
+      if(runtimeDialog.open)readRuntime();
+    }catch(error){(model?runtimeStatus:feedback).textContent=error.message;}
+  }
+  exportAll.addEventListener('click',()=>download(null));
+  resetAll.addEventListener('click',()=>reset(null));
+  runtimeRefresh.addEventListener('click',readRuntime);
+  runtimeExport.addEventListener('click',()=>download(displayedModel()));
+  runtimeReset.addEventListener('click',()=>reset(displayedModel()));
+  runtimeTab.addEventListener('click',readRuntime);
+  get('benchmark-details-open').addEventListener('click',()=>{if(runtimeTab.getAttribute('aria-pressed')==='true')readRuntime();});
+  return {
+    update(isBlocked){
+      blocked=isBlocked;
+      const next=session.online&&!session.closed;
+      if(next&&!online){online=next;load();}else online=next;
+      render();
+    },
+    refreshVisible(changed){
+      if(changed){runtimeTicket++;runtimeModel=undefined;runtimeData=undefined;results.replaceChildren();summary.replaceChildren();observations.replaceChildren();get('runtime-forecast').replaceChildren();runtimeStatus.textContent='';}
+      if(runtimeDialog.open&&runtimeTab.getAttribute('aria-pressed')==='true')readRuntime();
     },
   };
 }

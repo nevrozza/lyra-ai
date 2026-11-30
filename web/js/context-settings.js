@@ -116,8 +116,9 @@ export function createContextSettings(session, {
     summaryValue.dataset.unavailable = String(unavailable);
     summaryValue.title = unavailable ? autoReason : '';
     const profileAuto = get('benchmark-profile-auto');
-    profileAuto.hidden = configuredAutoContext == null;
-    profileAuto.textContent = profileAuto.hidden ? '' : `Auto сейчас: ${whole.format(configuredAutoContext)} токенов.`;
+    profileAuto.hidden = configuredAutoContext == null && !autoReason;
+    profileAuto.textContent = configuredAutoContext == null ? (autoReason || '') :
+      `Auto сейчас: ${whole.format(configuredAutoContext)} токенов. ${autoReason ?? ''}`;
     get('benchmark-profile-results').dataset.autoContext = autoSource === 'measured' && configuredAutoContext != null
       ? String(configuredAutoContext) : '';
     markBenchmarkSelection();
@@ -127,9 +128,12 @@ export function createContextSettings(session, {
     const note = required == null ? '' :
       `${memory.source === 'measured' ? 'Замер' : 'Оценка'} ≈ ${memoryAmount(required)} VRAM` +
       (budget == null ? '' : ` · бюджет ${memoryAmount(budget)}`) +
+      (memory?.required_ram_bytes == null ? '' : ` · RAM ${memoryAmount(memory.required_ram_bytes)}` +
+        (memory.ram_available_bytes == null ? '' : ` / ${memoryAmount(memory.ram_available_bytes)}`)) +
+      (memory?.runtime_adjusted ? ' · уточнено статистикой задач' : '') +
       (isStrata(displayedModel()) ? ' · физический прирост при заполненном окне.' : memory.kv_included ? '.' : ' · без учёта KV-кэша.');
     get('context-note').textContent = tokens == null
-      ? (auto ? [autoSource === 'pinned' ? 'Закреплённое окно.' : 'Окно уточняется при запуске.', note].filter(Boolean).join(' ')
+      ? (auto ? [autoSource === 'pinned' ? 'Закреплённое окно.' : 'Окно уточняется при запуске.', note, autoReason].filter(Boolean).join(' ')
         : autoReason ? `Авто недоступен: ${autoReason}.` : 'Ожидаем оценку Auto.')
       : note || 'Размер применяется при следующей загрузке.';
     renderContextMemoryWarning(memory);

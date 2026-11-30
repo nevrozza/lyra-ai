@@ -61,6 +61,9 @@ struct System {
 }
 
 impl Cache {
+    pub(crate) fn peek(&self) -> Option<(Instant,&Metrics)> {
+        self.snapshot.as_ref().map(|(at,metrics)|(*at,metrics))
+    }
     pub fn invalidate(&mut self) {
         self.snapshot = None;
     }

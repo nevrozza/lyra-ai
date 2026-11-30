@@ -120,6 +120,8 @@ pub(crate) struct ProviderPoint {
     pub verified_gpu_bytes: Option<u64>,
     pub resident_gpu_bytes: Option<u64>,
     pub available_gpu_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_gpu_verified: Option<bool>,
 }
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct ProviderProfile {
@@ -134,8 +136,18 @@ fn generation_slowdown_percent(rate: f64, reference: f64) -> Option<u8> {
 }
 
 impl ProviderPoint {
+    pub(crate) fn resource_bytes(&self, hybrid: bool) -> Option<(u64,u64)> {
+        let v = self.verified_gpu_bytes?;
+        let r = self.sample.memory.ram_peak_delta_bytes?;
+        if !profile_fill_verified(self.sample.context_tokens,self.sample.input_tokens,self.sample.output_tokens) {
+            return None;
+        }
+        // RS does not expose a reliable per-runner layer map. With hybrid
+        // disabled, require the legacy full-GPU evidence recorded by the sampler.
+        if !hybrid && self.full_gpu_verified != Some(true) { return None; }
+        Some((v,r))
+    }
     pub(crate) fn comparable_generation_rate(&self) -> Option<f64> {
-        self.verified_gpu_bytes?;
         let probe = self.speed_probe.as_ref()?;
         if probe.context_tokens != self.sample.context_tokens || probe.output_tokens < 64 { return None; }
         probe.generation_tokens_per_second.filter(|rate| rate.is_finite() && *rate > 0.0)
@@ -151,6 +163,17 @@ impl ProviderProfile {
             .filter_map(comparable).reduce(f64::max)?;
         generation_slowdown_percent(rate, reference)
     }
+    pub(crate) fn fit_resources(&self, gpu: u64, ram: u64, hybrid: bool,
+        adjust: impl Fn(u32, u64, u64) -> (u64, u64)) -> Option<u32> {
+        self.points.iter().filter_map(|p| {
+            let (v, r) = p.resource_bytes(hybrid)?;
+            p.comparable_generation_rate()?;
+            if self.slowdown(p).is_some() { return None; }
+            let (v, r) = adjust(p.sample.context_tokens, v, r);
+            (v <= gpu && r <= ram).then_some(p.sample.context_tokens)
+        }).max()
+    }
+
     pub(crate) fn fit(&self, budget: u64) -> Option<u32> {
         self.points.iter().filter(|p| {
             p.verified_gpu_bytes.is_some_and(|bytes| bytes <= budget)
@@ -442,6 +465,8 @@ pub struct Measurement {
     #[serde(default)]
     profile_gpu_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    profile_ram_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     profile_fill: Option<ProfileFill>,
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     generation_slowdown_percent: Option<u8>,
@@ -511,8 +536,15 @@ fn environment() -> BTreeMap<String, String> {
     let mut result: BTreeMap<_, _> = ["OLLAMA_NUM_PARALLEL", "OLLAMA_KV_CACHE_TYPE", "OLLAMA_FLASH_ATTENTION",
      "OLLAMA_GPU_OVERHEAD", "OLLAMA_CONTEXT_LENGTH", "CUDA_VISIBLE_DEVICES"]
         .into_iter().map(|key| (key.to_owned(), std::env::var(key).unwrap_or_default())).collect();
-    result.insert("LYRA_PROFILE_PROTOCOL".into(), "near_full_v5".into());
+    result.insert("LYRA_PROFILE_PROTOCOL".into(), "hybrid_v1".into());
     result
+}
+
+pub(crate) fn current_runtime_identity(metrics:&telemetry::Metrics, model:&str)->Option<String> {
+    let digest=metrics.model_digests.as_ref()?.get(model)?.clone();
+    let version=metrics.ollama_version.clone()?;
+    let identity=identity(digest,version,&metrics.gpus)?;
+    serde_json::to_vec(&identity).ok().map(|bytes|stable_revision(&bytes))
 }
 
 fn identity(digest: String, version: String, gpus: &[telemetry::Gpu]) -> Option<ProfileIdentity> {
@@ -549,6 +581,22 @@ impl MemoryProfile {
         current.as_ref() == Some(&self.identity)
     }
 
+    pub(crate) fn runtime_identity(&self) -> String {
+        stable_revision(&serde_json::to_vec(&self.identity).unwrap_or_default())
+    }
+
+    pub(crate) fn fit_resources(&self, gpu:u64, ram:u64, weights:u64, maximum:u64, hybrid:bool,
+        adjust:impl Fn(u32,u64,u64)->(u64,u64)) -> Option<u32> {
+        self.points.iter().filter_map(|p| {
+            let tokens=p.context_tokens?;
+            if u64::from(tokens)>maximum || self.generation_slowdown(p).is_some() {return None;}
+            p.comparable_generation_rate()?;
+            let (v,r)=p.resource_bytes(weights,hybrid)?;
+            let (v,r)=adjust(tokens,v,r);
+            (v<=gpu && r<=ram).then_some(tokens)
+        }).max()
+    }
+
     pub(crate) fn has_verified_points(&self, weights: u64) -> bool {
         self.points.iter().any(|point| point.verified_gpu_bytes(weights).is_some())
     }
@@ -583,6 +631,17 @@ impl MemoryProfile {
         }).max()
     }
 
+    pub(crate) fn windows(&self)->impl Iterator<Item=u32> + '_ {
+        self.points.iter().filter_map(|p|p.context_tokens)
+    }
+    pub(crate) fn speed_approved_at(&self,tokens:u64)->Option<bool> {
+        let p=self.points.iter().find(|p|p.context_tokens.map(u64::from)==Some(tokens))?;
+        Some(p.comparable_generation_rate().is_some() && self.generation_slowdown(p).is_none())
+    }
+    pub(crate) fn resources_at(&self,tokens:u64,weights:u64,hybrid:bool)->Option<(u64,u64)> {
+        self.points.iter().find(|p|p.context_tokens.map(u64::from)==Some(tokens))?.resource_bytes(weights,hybrid)
+    }
+
     pub(crate) fn gpu_bytes(&self, tokens: u64, weights: u64) -> Option<u64> {
         self.points.iter().find(|point| point.context_tokens.map(u64::from) == Some(tokens))?
             .verified_gpu_bytes(weights)
@@ -598,9 +657,28 @@ impl MemoryProfile {
 
 impl Measurement {
     fn comparable_generation_rate(&self) -> Option<f64> {
-        self.profile_gpu_bytes?;
-        if self.generated_tokens < 64 { return None; }
+        if !self.cold_isolated || self.was_loaded || self.context_tokens.map(u64::from)!=self.measured_context_tokens
+            || self.measured_context_tokens.is_none() || self.generated_tokens < 64 { return None; }
         self.generated_tokens_per_second.filter(|rate| rate.is_finite() && *rate > 0.0)
+    }
+
+    fn resource_bytes(&self, weights:u64, hybrid:bool) -> Option<(u64,u64)> {
+        if !self.cold_isolated || self.was_loaded || weights==0
+            || !self.profile_fill.as_ref().is_some_and(|fill|fill.verified)
+            || self.context_tokens.map(u64::from)!=self.measured_context_tokens {return None;}
+        let total=self.ollama_total_bytes.filter(|bytes|*bytes>0)?;
+        let vram=self.model_vram_bytes.filter(|bytes|*bytes<=total)?;
+        if !hybrid && self.verified_gpu_bytes(weights).is_none() {return None;}
+        let [gpu]=self.gpu_memory.as_slice() else {return None;};
+        let ram=self.system_ram.as_ref()?;
+        if gpu.samples<2 || ram.samples<2 {return None;}
+        let peak=gpu.sampled_peak_bytes.saturating_sub(gpu.baseline_bytes);
+        let resident=gpu.final_bytes?.saturating_sub(gpu.baseline_bytes);
+        if vram>0 && resident<vram.saturating_mul(9)/10 {return None;}
+        let ram_peak=ram.sampled_peak_bytes.saturating_sub(ram.baseline_bytes);
+        let host=ram_peak.max(total.saturating_sub(vram));
+        if peak.max(vram).saturating_add(host)<weights.saturating_mul(95)/100 {return None;}
+        Some((peak.max(vram),host))
     }
 
     fn verified_gpu_bytes(&self, weights: u64) -> Option<u64> {
@@ -636,14 +714,8 @@ impl Measurement {
         if let Some(percent) = self.generation_slowdown_percent {
             return Some(format!("Скорость генерации снизилась на {percent}% относительно меньшего контекста."));
         }
-        if self.profile_gpu_bytes.is_none() {
-            return Some(self.verify_gpu(self.model_weight_bytes.unwrap_or_default()).err()
-                .unwrap_or("Замер VRAM не подтверждён.").into());
-        }
-        if let (Some(bytes), Some(gpu)) = (self.profile_gpu_bytes, self.gpu_memory.first()) {
-            if bytes > context::gpu_budget(gpu.total_bytes.saturating_sub(gpu.baseline_bytes), 1) {
-                return Some("Пиковая VRAM превысила доступный бюджет Auto на момент замера.".into());
-            }
+        if self.comparable_generation_rate().is_none() {
+            return Some("Скорость или фактический контекст не подтверждены.".into());
         }
         None
     }
@@ -1077,7 +1149,7 @@ impl GpuSampler {
     }
     // Same physical thresholds as Ollama, but without its separate runner
     // residency signal. Require a cold start and independent final sample.
-    pub(crate) fn finish_provider(self, weights: Option<u64>) -> (AgentMemory, Option<u64>, Option<u64>, Option<u64>) {
+    pub(crate) fn finish_provider(self, weights: Option<u64>) -> (AgentMemory, Option<u64>, Option<u64>, Option<u64>, Option<bool>) {
         let (gpu, ram) = self.finish();
         let memory = AgentMemory {
             gpu_peak_delta_bytes: (!gpu.is_empty() && gpu.iter().all(|g| g.samples >= 2))
@@ -1090,13 +1162,13 @@ impl GpuSampler {
             if g.samples < 2 { return None; }
             let peak = g.sampled_peak_bytes.saturating_sub(g.baseline_bytes);
             let resident = g.final_bytes?.saturating_sub(g.baseline_bytes);
-            if peak < weights.saturating_mul(95) / 100 || resident < weights.saturating_mul(90) / 100 {
-                return None;
-            }
-            Some((peak, resident, g.total_bytes.saturating_sub(g.baseline_bytes)))
+            let ram_peak = memory.ram_peak_delta_bytes?;
+            let full_gpu = peak >= weights.saturating_mul(95)/100 && resident >= weights.saturating_mul(90)/100;
+            if peak.saturating_add(ram_peak) < weights.saturating_mul(95)/100 || peak == 0 {return None;}
+            Some((peak, resident, g.total_bytes.saturating_sub(g.baseline_bytes), full_gpu))
         })();
-        let (peak, resident, available) = evidence.map(|(p,r,a)| (Some(p),Some(r),Some(a))).unwrap_or_default();
-        (memory, peak, resident, available)
+        let (peak, resident, available, full_gpu) = evidence.map(|(p,r,a,f)| (Some(p),Some(r),Some(a),Some(f))).unwrap_or_default();
+        (memory, peak, resident, available, full_gpu)
     }
     fn finish(mut self) -> (Vec<GpuMeasurement>, Option<RamMeasurement>) {
         let _ = self.stop.send(());
@@ -1126,11 +1198,20 @@ pub(crate) fn profile_windows(maximum: u64) -> Vec<u32> {
 
 const USER_STOPPED: &str = "Прогон остановлен пользователем.";
 
+pub(crate) fn profile_resource_budget(limits:context::ResourceLimits)->Option<(u64,u64)> {
+    let gpus=gpu_snapshot();
+    let [gpu]=gpus.as_slice() else {return None;};
+    let v=gpu.vram.as_ref()?;
+    let r=telemetry::system_memory()?;
+    Some((context::gpu_budget(limits.vram_available(v.total,v.used,0),1),limits.ram_budget(r.total,r.used)))
+}
+
 pub fn measure_profile(
     model: &str,
     mut on_stage: impl FnMut(Stage),
     should_stop: impl Fn() -> bool,
     check_other_engine: impl Fn() -> Result<(), String>,
+    limits: context::ResourceLimits,
 ) -> Result<MemoryProfile, String> {
     if should_stop() { return Err(USER_STOPPED.into()); }
     let estimate = context::estimate(model).ok_or("Model metadata unavailable")?;
@@ -1187,30 +1268,37 @@ pub fn measure_profile(
             profile.stopped_reason = Some(USER_STOPPED.into());
             break;
         }
+        // Preflight against the current physical headroom. Backend placement
+        // is automatic, so this is not a hard in-flight allocation limiter.
+        let budget=profile_resource_budget(limits);
+        let Some((gpu,ram))=budget else {profile.stopped_reason=Some("Memory telemetry unavailable".into());break;};
+        if weights>gpu.saturating_add(if limits.hybrid {ram}else{0}) {
+            profile.stopped_reason=Some("Model weights exceed combined resource budget".into());break;
+        }
         match measure(model, Some(tokens), &mut on_stage, &should_stop) {
             Ok(mut point) => {
                 if let Err(error) = check_other_engine() {
                     profile.stopped_reason = Some(error);
                     break;
                 }
-                point.profile_gpu_bytes = point.verified_gpu_bytes(weights);
-                let available = point.gpu_memory.first()
-                    .map(|gpu| gpu.total_bytes.saturating_sub(gpu.baseline_bytes));
-                let fits = point.profile_gpu_bytes.zip(available)
-                    .is_some_and(|(bytes, available)| bytes <= context::gpu_budget(available, 1));
-                let verified = point.profile_gpu_bytes.is_some();
+                let measured=point.resource_bytes(weights,true);
+                point.profile_gpu_bytes=measured.map(|(v,_)|v);
+                point.profile_ram_bytes=measured.map(|(_,r)|r);
+                let fits=point.resource_bytes(weights,limits.hybrid).is_some_and(|(v,r)|v<=gpu && r<=ram);
+                let verified=measured.is_some();
                 let slowdown = profile.generation_slowdown(&point);
                 profile.points.push(point);
-                if fits && slowdown.is_none() {
+                let speed_valid=profile.points.last().is_some_and(|p|p.comparable_generation_rate().is_some());
+                if fits && speed_valid && slowdown.is_none() {
                     lower = Some(tokens);
                 } else {
                     upper = Some(tokens);
                     profile.stopped_reason = Some(if let Some(percent) = slowdown {
                         format!("At {tokens} tokens generation slowed by {percent}% compared with a smaller verified window")
                     } else if verified {
-                        format!("At {tokens} tokens the measured peak exceeded the Auto VRAM budget")
+                        format!("At {tokens} tokens the measured RAM/VRAM peak exceeded the resource budget or hybrid policy")
                     } else {
-                        format!("At {tokens} tokens full GPU residency or physical sampling could not be verified")
+                        format!("At {tokens} tokens full-window RAM/VRAM evidence could not be verified")
                     });
                 }
             }
@@ -1337,6 +1425,7 @@ fn measure(
         gpu_memory,
         cold_isolated,
         profile_gpu_bytes: None,
+        profile_ram_bytes: None,
         profile_fill,
         generation_slowdown_percent: None,
         profile_failure_reason: None,
@@ -1729,7 +1818,7 @@ mod provider_profile_tests {
             generation_tokens_per_second: Some(rate),
             memory: AgentMemory::default(),
         };
-        ProviderPoint { speed_probe: Some(sample.clone()), sample, verified_gpu_bytes: bytes, resident_gpu_bytes: bytes, available_gpu_bytes: Some(1000) }
+        ProviderPoint { speed_probe: Some(sample.clone()), sample, verified_gpu_bytes: bytes, resident_gpu_bytes: bytes, available_gpu_bytes: Some(1000), full_gpu_verified:Some(true) }
     }
     #[test]
     fn largest_measured_window_excludes_slow_and_unverified_points() {
@@ -1740,6 +1829,21 @@ mod provider_profile_tests {
         assert_eq!(profile.fit(150), Some(4096));
         assert_eq!(profile.fit(99), None);
         assert_eq!(profile.slowdown(&profile.points[2]), Some(50));
+    }
+    #[test]
+    fn speed_approval_is_independent_of_resource_fit() {
+        let mut p=point(4096,Some(500),50.0);
+        p.sample.input_tokens=3920;
+        p.sample.memory.ram_peak_delta_bytes=Some(300);
+        p.full_gpu_verified=Some(false);
+        let profile=ProviderProfile{identity:"x".into(),protocol:Some("hybrid_v1".into()),points:vec![p],stopped_reason:None};
+        let p=&profile.points[0];
+        assert_eq!(p.comparable_generation_rate(),Some(50.0));
+        assert_eq!(profile.slowdown(p),None);
+        assert_eq!(profile.fit_resources(500,300,true,|_,v,r|(v,r)),Some(4096));
+        assert_eq!(profile.fit_resources(500,299,true,|_,v,r|(v,r)),None);
+        assert_eq!(profile.fit_resources(500,300,false,|_,v,r|(v,r)),None);
+        assert_eq!(profile.fit_resources(500,300,true,|_,v,r|(v+1,r)),None);
     }
     #[test]
     fn loaded_window_speed_is_not_used_as_short_probe() {

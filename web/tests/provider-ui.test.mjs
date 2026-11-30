@@ -27,7 +27,7 @@ test('requests are scoped to the selected provider and stale benchmark reads are
 test('RustingStrata Auto uses measured context profiles; unsupported scenario remains disabled', () => {
   assert.match(context, /\/model\/context\/estimate\?model=/);
   assert.match(models, /scenarioRun.disabled=strata\(\)\|\|/);
-  assert.match(read('../js/benchmark-results.js'), /Auto выбирает наибольшее измеренное окно/);
+  assert.match(read('../js/benchmark-results.js'), /Auto отдельно проверяет RAM и VRAM/);
 });
 
 test('routing profile controls three catalog modes without replacing the selected-model panel', () => {
