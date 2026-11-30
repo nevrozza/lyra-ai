@@ -101,7 +101,11 @@ impl PiProvider {
         }
         // Verify both model and requested context, including reuse.
         let after = catalog()?;
-        if !matches(&after) || self.observed_context() != Some(u64::from(tokens)) {
+        let props: Value = self.request("GET", &format!("{root}/props"), Duration::from_secs(10))
+            .call().map_err(|error| format!("RustingStrata properties unavailable: {error}"))?
+            .into_json().map_err(|error| format!("Invalid RustingStrata properties: {error}"))?;
+        if !matches(&after) || props["model_alias"].as_str() != Some(model.id)
+            || props["default_generation_settings"]["n_ctx"].as_u64() != Some(u64::from(tokens)) {
             return Err(format!("RustingStrata did not confirm model {} at {tokens} tokens", model.id));
         }
         Ok(reused)

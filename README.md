@@ -138,3 +138,5 @@ RustingStrata models can now have their own persisted context. An explicit task 
 RustingStrata also exposes the existing chat Thinking selector (On/Off, as a request to the model's template rather than a guarantee that every architecture emits no reasoning). Its Pi checks and agent comparisons use the saved setting. Separate benchmark export and editable analysis endpoints are available at `/model/rustingstrata/benchmark/export` and `/model/rustingstrata/benchmark/analysis`; the shared dashboard presentation is deferred to the UI PR.
 
 Sequential multi-model benchmarks are supported through `/model/rustingstrata/benchmark/batch` (`models`, `quick`) and `/model/rustingstrata/benchmark/batch/stop`. A failed runner stops the remaining batch. The speed measurement starts system RAM/VRAM sampling before model preparation and records preparation time and reuse separately. This is not an isolated per-process memory profile; no Auto admission estimate uses it yet.
+
+The existing MCP `start_benchmark_batch` also accepts a batch consisting entirely of RustingStrata model IDs. Mixed-provider batches are rejected explicitly.

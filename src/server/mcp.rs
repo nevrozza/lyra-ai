@@ -702,6 +702,14 @@ async fn call(
         "start_benchmark_batch" => {
             let request: super::models::BatchProfileRequest = arguments(args)?;
             let models = request.models;
+            if models.iter().any(|name| name.starts_with("rustingstrata::")) {
+                if !models.iter().all(|name| ModelRef::parse(name).is_ok_and(|model| model.provider == Provider::RustingStrata)) {
+                    return Err("Choose models from a single provider per benchmark batch".into());
+                }
+                super::rustingstrata::start_benchmark_batch(app, models.clone(), false).await
+                    .map_err(|(_, error)| error)?;
+                return Ok(json!({"models":models,"status":"accepted","result":"inspect benchmark_batch for progress"}).to_string());
+            }
             match super::models::start_benchmark_batch(app, models.clone(), None).await {
                 StatusCode::ACCEPTED => Ok(json!({"models":models,"status":"accepted","result":"inspect benchmark_batch for progress"}).to_string()),
                 StatusCode::BAD_REQUEST => Err("Select at least one distinct valid model".into()),
@@ -1429,7 +1437,8 @@ async fn inspect(app: Arc<App>, request: Inspect) -> Result<String, String> {
             Ok::<_, String>((model, benchmark))
         }).await.map_err(|error| error.to_string())??;
         let context_window = engine.managed_context(&app, &model, request.context_tokens.map(NonZeroU32::get))?;
-        return Ok(json!({ "model": model, "context_tokens": context_window, "context_source": "provider",
+        let context_source = if request.context_tokens.is_some() || benchmark.context_tokens.is_some() { "manual" } else { "provider" };
+        return Ok(json!({ "model": model, "context_tokens": context_window, "context_source": context_source,
             "benchmark_and_settings": benchmark, "busy": app.task.borrow().busy() }).to_string());
     }
     let metrics = app.metrics.lock().await.sample().await;

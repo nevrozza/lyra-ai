@@ -189,6 +189,11 @@ async fn start_batch(
     Json(request): Json<BatchRequest>,
 ) -> Result<StatusCode, HttpError> {
     local_dashboard(&app, &headers)?;
+    start_batch_for_models(app, request.models, request.quick).await
+}
+
+pub(super) async fn start_batch_for_models(app: Arc<App>, models: Vec<String>, quick: bool) -> Result<StatusCode, HttpError> {
+    let request = BatchRequest { models, quick };
     if request.models.is_empty() || request.models.iter().collect::<BTreeSet<_>>().len() != request.models.len() {
         return Err((StatusCode::BAD_REQUEST, "Выбери разные модели RustingStrata.".into()));
     }

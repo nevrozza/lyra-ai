@@ -70,6 +70,10 @@ impl Models {
     }
 }
 
+pub(super) async fn start_benchmark_batch(app: Arc<App>, models: Vec<String>, quick: bool) -> Result<StatusCode, (StatusCode, String)> {
+    benchmarks::start_batch_for_models(app, models, quick).await
+}
+
 pub(super) fn routes() -> Router<Arc<App>> {
     Router::new()
         .route("/model/rustingstrata", get(list))
