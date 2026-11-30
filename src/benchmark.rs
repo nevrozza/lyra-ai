@@ -65,7 +65,7 @@ pub enum Stage {
     Saving,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Record {
     description: String,
@@ -110,7 +110,7 @@ pub(crate) struct ProviderPerformance {
 
 // RustingStrata does not expose per-runner allocation. Keep cold device
 // measurements separate from Ollama's stronger per-runner verification.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct ProviderPoint {
     // Near-full window measures lazily allocated cache; short probe supplies
     // the same low-occupancy speed comparison used by Ollama.
@@ -123,7 +123,7 @@ pub(crate) struct ProviderPoint {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub full_gpu_verified: Option<bool>,
 }
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct ProviderProfile {
     pub identity: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -469,7 +469,7 @@ impl Record {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct ColdLoad {
     measured_at: String,
     load_ms: f64,
@@ -477,7 +477,7 @@ struct ColdLoad {
     context_tokens: Option<u32>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Measurement {
     measured_at: String,
     was_loaded: bool,
@@ -562,7 +562,7 @@ struct ProfileIdentity {
     environment: BTreeMap<String, String>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct MemoryProfile {
     identity: ProfileIdentity,
     points: Vec<Measurement>,
@@ -747,6 +747,7 @@ type Records = BTreeMap<String, Record>;
 pub struct Store {
     path: PathBuf,
     registered: Mutex<BTreeSet<String>>,
+    cache: crate::storage::JsonCache<Records>,
 }
 
 impl Store {
@@ -754,6 +755,7 @@ impl Store {
         Self {
             path: path.unwrap_or_else(default_path),
             registered: Mutex::default(),
+            cache: Default::default(),
         }
     }
 
@@ -786,7 +788,7 @@ impl Store {
     }
 
     pub fn get(&self, model: &str) -> io::Result<Record> {
-        let mut record = self.read()?.remove(model).unwrap_or_default();
+        let mut record = self.snapshot()?.get(model).cloned().unwrap_or_default();
         record.average_run = record.average_run();
         record.average_launch = record.average_launch();
         if let Some(profile) = &mut record.memory_profile {
@@ -1019,7 +1021,13 @@ impl Store {
         })
     }
 
-    fn read(&self) -> io::Result<Records> {
+    fn snapshot(&self) -> io::Result<std::sync::Arc<Records>> {
+        self.cache.read(&self.path, || self.read_disk())
+    }
+
+    fn read(&self) -> io::Result<Records> { Ok((*self.snapshot()?).clone()) }
+
+    fn read_disk(&self) -> io::Result<Records> {
         match fs::read(&self.path) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::other),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Records::new()),
@@ -1043,7 +1051,7 @@ impl Store {
             .open(self.path.with_extension("json.lock"))?;
         lock.lock()?;
 
-        let mut records = self.read()?;
+        let mut records = self.read_disk()?;
         if edit(&mut records) {
             let temp = self.path.with_extension("json.tmp");
             let mut file = fs::File::create(&temp)?;
@@ -1052,6 +1060,7 @@ impl Store {
             file.sync_all()?;
             drop(file);
             fs::rename(temp, &self.path)?;
+            self.cache.invalidate();
         }
         Ok(())
     }
