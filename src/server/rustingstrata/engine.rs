@@ -122,6 +122,9 @@ impl State {
         if self.running.is_some() {
             return Ok(());
         }
+        if !crate::context::PRESETS.contains(&settings.context_tokens()) {
+            return Err((StatusCode::BAD_REQUEST, "Некорректный размер контекста RustingStrata.".into()));
+        }
         let executable = settings
             .executable
             .clone()

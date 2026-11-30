@@ -8,8 +8,7 @@ use axum::{Json, Router, extract::State, http::StatusCode, routing::get};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
-use super::{App, mcp};
-use crate::{model_name, ollama};
+use super::{App, mcp, providers::ModelRef};
 
 #[derive(Deserialize)]
 pub(super) struct AiSettings {
@@ -65,7 +64,7 @@ impl ProjectModelStore {
         self.current.lock().await.clone()
     }
 
-    async fn save(&self, requested: ProjectModels) -> Result<ProjectModels, (StatusCode, String)> {
+    async fn save(&self, requested: ProjectModels, resolve: impl Fn(&str) -> Result<String, (StatusCode, String)> + Send + 'static) -> Result<ProjectModels, (StatusCode, String)> {
         let mut current = self.current.lock().await;
         if *current == requested {
             return Ok(current.clone());
@@ -79,21 +78,9 @@ impl ProjectModelStore {
                 (&previous.low, &mut requested.low),
                 (&previous.high, &mut requested.high),
             ];
-            let mut installed = None;
             for (old, new) in changes {
                 if let Some(requested_tag) = new.as_deref().filter(|_| old != new) {
-                    let name = model_name(requested_tag)
-                        .map_err(|error| (StatusCode::BAD_REQUEST, error))?;
-                    if installed.is_none() {
-                        installed = Some(ollama::installed_models().ok_or((
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            "Ollama недоступна.".into(),
-                        ))?);
-                    }
-                    *new = Some(
-                        mcp::resolve_model(installed.as_deref().unwrap_or_default(), &name)
-                            .map_err(|error| (StatusCode::BAD_REQUEST, error))?,
-                    );
+                    *new = Some(resolve(requested_tag)?);
                 }
             }
             let directory = path.parent().expect("model roles parent");
@@ -129,7 +116,14 @@ async fn set_roles(
     State(app): State<Arc<App>>,
     Json(roles): Json<ProjectModels>,
 ) -> Result<Json<ProjectModels>, (StatusCode, String)> {
-    tokio::spawn(async move { app.project_models.save(roles).await })
+    tokio::spawn(async move {
+        let store = app.clone();
+        app.project_models.save(roles, move |name| {
+            let provider = ModelRef::parse(name).map_err(|error| (StatusCode::BAD_REQUEST, error))?.provider;
+            let installed = provider.catalog(&store).map_err(|error| (StatusCode::SERVICE_UNAVAILABLE, error))?;
+            mcp::resolve_model(&installed, name).map_err(|error| (StatusCode::BAD_REQUEST, error))
+        }).await
+    })
         .await
         .map_err(storage_error)?
         .map(Json)
@@ -155,7 +149,7 @@ mod tests {
                 medium: Some("worker:latest".into()),
                 low: None,
                 high: None,
-            })
+            }, |_| panic!("unchanged roles do not require a catalog lookup"))
             .await
             .unwrap();
         let reopened = ProjectModelStore::load(path).unwrap().get().await;

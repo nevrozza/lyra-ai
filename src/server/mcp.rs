@@ -735,7 +735,7 @@ async fn call(
         }
         "set_model_code_mode" => {
             let request: SetModelCodeMode = arguments(args)?;
-            let model = installed_model(&request.model).await?;
+            let model = installed_inference_model(&app, &request.model).await?;
             if app.task.borrow().closed() { return Err("Lyra is stopped".into()); }
             match super::models::save_code_mode(app, model.clone(), request.enabled).await {
                 StatusCode::NO_CONTENT => Ok(json!({"model":model,"code_mode":request.enabled,"applies_to":"next Work run"}).to_string()),
@@ -744,7 +744,7 @@ async fn call(
         }
         "set_description" => {
             let request: SetDescription = arguments(args)?;
-            let model = installed_model(&request.model).await?;
+            let model = installed_inference_model(&app, &request.model).await?;
             if app.task.borrow().closed() {
                 return Err("Lyra is stopped".into());
             }
@@ -873,6 +873,15 @@ pub(super) fn resolve_model(installed: &[String], name: &str) -> Result<String, 
         .ok_or_else(|| format!("Model is not installed: {name}"))
 }
 
+async fn installed_inference_model(app: &Arc<App>, requested: &str) -> Result<String, String> {
+    let store = app.clone();
+    let requested = requested.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let engine = ModelRef::parse(&requested)?.provider;
+        resolve_model(&engine.catalog(&store)?, &requested)
+    }).await.map_err(|error| error.to_string())?
+}
+
 async fn installed_model(requested: &str) -> Result<String, String> {
     let name = model_name(requested)?;
     let installed = tokio::task::spawn_blocking(ollama::installed_models)
@@ -974,7 +983,11 @@ async fn run_pi(
     let requested_context = request.context_tokens.map(NonZeroU32::get);
     let managed_context = engine.managed_context(&app, requested_context)?;
     let (mut tokens, think, code_mode) = if managed_context.is_some() {
-        (managed_context, None, false)
+        let record = model_settings(&app, &model)?;
+        if !text_only && record.pi_check == Some(false) {
+            return Err(format!("{model} failed Lyra's Pi check. Repeat the check or select another model."));
+        }
+        (managed_context, None, record.code_mode)
     } else { tokio::task::spawn_blocking(move || {
         let estimate = context::estimate(&source);
         if text_only && estimate.as_ref().and_then(|info| info.capabilities.as_ref())

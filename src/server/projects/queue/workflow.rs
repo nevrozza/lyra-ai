@@ -124,14 +124,21 @@ pub(super) fn candidates(
             })
         })
         .collect();
-    if let Ok(model) = crate::server::providers::ModelRef::parse(reviewer)
-        && let Ok(Some(context_tokens)) = model.provider.managed_context(app, None)
+    use crate::server::providers::Provider;
+    if let Ok(context) = Provider::RustingStrata.managed_context(app, None)
+        && let Ok(models) = Provider::RustingStrata.catalog(app)
     {
-        candidates.push(Candidate {
-            model: reviewer.into(),
-            pi_checked: false,
-            memory: serde_json::json!({ "context_tokens": context_tokens }),
-        });
+        for model in models {
+            let Ok(record) = app.strata_benchmarks.get(&model) else { continue; };
+            if record.pi_check == Some(false) || (record.pi_check.is_none() && model != reviewer) {
+                continue;
+            }
+            candidates.push(Candidate {
+                model,
+                pi_checked: record.pi_check == Some(true),
+                memory: serde_json::json!({ "context_tokens": context, "estimated_required_bytes": null }),
+            });
+        }
     }
     candidates
 }

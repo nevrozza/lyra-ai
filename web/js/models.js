@@ -550,7 +550,7 @@ function createRoleSettings(session) {
   let optionsKey;
 
   function render() {
-    const installed = session.metrics?.installed_models ?? [];
+    const installed = session.metrics?.inference_models ?? session.metrics?.installed_models ?? [];
     const key = JSON.stringify([installed, draft]);
     if (key !== optionsKey) {
       optionsKey = key;

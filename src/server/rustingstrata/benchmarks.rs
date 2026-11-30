@@ -45,6 +45,7 @@ pub(super) fn routes() -> Router<Arc<App>> {
             get(measured_models),
         )
         .route("/model/rustingstrata/benchmark/stop", post(stop))
+        .route("/model/rustingstrata/preferences", post(save_preferences))
 }
 
 fn model_id(model: &str) -> Result<&str, HttpError> {
@@ -67,6 +68,38 @@ async fn read(
         .map_err(storage_error)?
         .map(Json)
         .map_err(storage_error)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Preferences {
+    model: String,
+    description: String,
+    code_mode: bool,
+}
+
+async fn save_preferences(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(request): Json<Preferences>,
+) -> Result<StatusCode, HttpError> {
+    local_dashboard(&app, &headers)?;
+    model_id(&request.model)?;
+    if request.description.chars().count() > 2000 {
+        return Err((StatusCode::BAD_REQUEST, "Описание слишком длинное.".into()));
+    }
+    let store = app.clone();
+    tokio::task::spawn_blocking(move || {
+        let models = Provider::RustingStrata.catalog(&store)
+            .map_err(|error| (StatusCode::SERVICE_UNAVAILABLE, error))?;
+        if !models.contains(&request.model) {
+            return Err((StatusCode::NOT_FOUND, "Модель отсутствует в каталоге RustingStrata.".into()));
+        }
+        store.strata_benchmarks.set_provider_preferences(request.model, request.description, request.code_mode)
+            .map_err(storage_error)
+    }).await.map_err(storage_error)??;
+    app.task.send_modify(Snapshot::model_record_changed);
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn measured_models(State(app): State<Arc<App>>) -> Result<Json<Vec<String>>, HttpError> {

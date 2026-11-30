@@ -311,27 +311,6 @@
                 <button id="unload-model" class="unload" type="button" disabled>Выгрузить</button>
               </div>
             </div>
-            <details id="model-roles" class="model-roles" open>
-              <summary>Уровни интеллекта моделей</summary>
-              <form id="model-roles-form">
-                <div class="model-role-row">
-                  <label for="role-low"><strong>Low</strong><small id="role-low-hint">Простые правки</small></label>
-                  <select id="role-low" name="low" aria-describedby="role-low-hint" disabled></select>
-                </div>
-                <div class="model-role-row">
-                  <label for="role-medium"><strong>Medium</strong><small id="role-medium-hint">Написание кода</small></label>
-                  <select id="role-medium" name="medium" aria-describedby="role-medium-hint" disabled></select>
-                </div>
-                <div class="model-role-row">
-                  <label for="role-high"><strong>High</strong><small id="role-high-hint">Сложный код и ревью</small></label>
-                  <select id="role-high" name="high" aria-describedby="role-high-hint" disabled></select>
-                </div>
-                <div class="model-role-actions">
-                  <button id="save-model-roles" class="unload" type="submit" disabled>Применить</button>
-                  <p id="model-roles-feedback" class="secondary" role="status"></p>
-                </div>
-              </form>
-            </details>
             <p id="model-error" class="secondary model-error" role="alert" hidden></p>
             </div>
             <div id="strata-models" hidden>
@@ -384,6 +363,27 @@
               <p id="strata-model-error" class="secondary model-error" role="alert" hidden></p>
 
             </div>
+            <details id="model-roles" class="model-roles" open>
+              <summary>Уровни интеллекта моделей</summary>
+              <form id="model-roles-form">
+                <div class="model-role-row">
+                  <label for="role-low"><strong>Low</strong><small id="role-low-hint">Простые правки</small></label>
+                  <select id="role-low" name="low" aria-describedby="role-low-hint" disabled></select>
+                </div>
+                <div class="model-role-row">
+                  <label for="role-medium"><strong>Medium</strong><small id="role-medium-hint">Написание кода</small></label>
+                  <select id="role-medium" name="medium" aria-describedby="role-medium-hint" disabled></select>
+                </div>
+                <div class="model-role-row">
+                  <label for="role-high"><strong>High</strong><small id="role-high-hint">Сложный код и ревью</small></label>
+                  <select id="role-high" name="high" aria-describedby="role-high-hint" disabled></select>
+                </div>
+                <div class="model-role-actions">
+                  <button id="save-model-roles" class="unload" type="submit" disabled>Применить</button>
+                  <p id="model-roles-feedback" class="secondary" role="status"></p>
+                </div>
+              </form>
+            </details>
           </div>
         </section>
         <section id="benchmark-panel" class="panel model-benchmark" aria-labelledby="benchmark-title">
@@ -462,6 +462,16 @@
                 <div class="benchmark-selection-body">
                   <select id="strata-benchmark-model" aria-label="Модель для замера RustingStrata" disabled></select>
                 </div>
+              </details>
+              <details class="model-roles">
+                <summary>Настройки выбранной модели RustingStrata</summary>
+                <form id="strata-preferences" class="strata-import">
+                  <label for="strata-model-description">Описание модели</label>
+                  <textarea id="strata-model-description" rows="3" maxlength="2000" disabled></textarea>
+                  <label class="pin pin-switch"><input id="strata-model-code-mode" class="visually-hidden" type="checkbox" role="switch" disabled><span class="settings-switch" aria-hidden="true"></span>Code Mode</label>
+                  <p class="secondary">Действует со следующего Work-запуска. Настройки Ollama не меняются.</p>
+                  <button id="strata-preferences-save" class="unload" type="submit" disabled>Сохранить</button>
+                </form>
               </details>
               <div class="model-actions benchmark-actions">
                 <button id="strata-benchmark-full" class="unload" type="button" disabled>Полный бенчмарк</button>
