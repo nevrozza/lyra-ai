@@ -813,7 +813,10 @@ async fn start_next(app: &Arc<App>, bypassed_head: &mut Option<u64>) -> Result<b
     let mut waiting_for_provider = false;
     for (index, mut task) in ready.into_iter().enumerate() {
         let provider = ModelRef::parse(&task.job.model).map_err(invalid)?.provider;
-        let ready = if provider == Provider::Ollama { loaded.is_some() } else { provider.ready(app) };
+        let ready = if provider == Provider::Ollama { loaded.is_some() } else {
+            let store = app.clone();
+            tokio::task::spawn_blocking(move || provider.ready(&store)).await.unwrap_or(false)
+        };
         if !ready {
             waiting_for_provider = true;
             continue;
@@ -1207,7 +1210,7 @@ impl Store {
     // Automatic children retain the Lyra UI origin. Their routing policy
     // comes from the actual workflow root, including old persisted jobs.
     fn workflow_origin(&self, project_id: u64, root_id: u64) -> Result<MessageOrigin> {
-        let catalog = self.list()?;
+        let catalog = self.snapshot()?;
         let project = catalog.projects.iter().find(|project| project.id == project_id)
             .ok_or_else(|| missing("Project"))?;
         let job = project.session(root_id)?.job.as_ref().ok_or_else(|| missing("Workflow root"))?;
@@ -1215,7 +1218,7 @@ impl Store {
     }
 
     fn dependency_artifacts(&self, project_id: u64, after: &[u64]) -> Result<Vec<PathBuf>> {
-        let catalog = self.list()?;
+        let catalog = self.snapshot()?;
         let project = catalog
             .projects
             .iter()
@@ -1266,7 +1269,7 @@ impl Store {
                 .collect::<HashMap<_, _>>()
         };
         if !self
-            .list()?
+            .snapshot()?
             .projects
             .iter()
             .any(|project| !blocked(project).is_empty())
@@ -1488,7 +1491,7 @@ impl Store {
     }
 
     fn query_tasks(&self, query: &Query) -> Result<Vec<TaskView>> {
-        let catalog = self.list()?;
+        let catalog = self.snapshot()?;
         let project = catalog
             .projects
             .iter()
@@ -1533,7 +1536,7 @@ impl Store {
     }
 
     fn await_snapshot(&self, input: &AwaitTasks) -> Result<AwaitSnapshot> {
-        let catalog = self.list()?;
+        let catalog = self.snapshot()?;
         let project = catalog.projects.iter().find(|project| project.id == input.project_id)
             .ok_or_else(|| missing("Project"))?;
         if let Some(group_id) = input.group_id
@@ -1646,7 +1649,7 @@ impl Store {
     }
 
     fn ready_tasks(&self) -> Result<Vec<TaskView>> {
-        let catalog = self.list()?;
+        let catalog = self.snapshot()?;
         let mut tasks = Vec::new();
         for project in &catalog.projects {
             for session in &project.sessions {

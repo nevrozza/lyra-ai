@@ -27,6 +27,35 @@ fn replace_json(path: &Path, value: &(impl Serialize + ?Sized), pretty: bool) ->
     Ok(())
 }
 
+// Read-only snapshots of an atomically replaced JSON file. Never use a cached
+// snapshot as the base of a cross-process read/modify/write transaction.
+pub(crate) struct JsonCache<T> {
+    cached: std::sync::Mutex<Option<((u64, std::time::SystemTime), std::sync::Arc<T>)>>,
+}
+
+impl<T> Default for JsonCache<T> {
+    fn default() -> Self { Self { cached: std::sync::Mutex::new(None) } }
+}
+
+impl<T> JsonCache<T> {
+    pub(crate) fn read(&self, path: &Path, load: impl FnOnce() -> io::Result<T>) -> io::Result<std::sync::Arc<T>> {
+        let stamp = || fs::metadata(path).ok().and_then(|m| Some((m.len(), m.modified().ok()?)));
+        let mut cached = self.cached.lock().map_err(|error| io::Error::other(error.to_string()))?;
+        let before = stamp();
+        if let (Some(before), Some((old, value))) = (before, cached.as_ref()) {
+            if before == *old { return Ok(value.clone()); }
+        }
+        let value = std::sync::Arc::new(load()?);
+        // A concurrent replacement must not associate old bytes with a new stamp.
+        *cached = before.filter(|old| Some(*old) == stamp()).map(|old| (old, value.clone()));
+        Ok(value)
+    }
+
+    pub(crate) fn invalidate(&self) {
+        if let Ok(mut cached) = self.cached.lock() { *cached = None; }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

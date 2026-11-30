@@ -280,8 +280,8 @@ export function createModels(session, { refreshControls, requestMetrics }) {
     unloadModel.disabled = Boolean(blocked || !installed || engineBlocked || !loaded || (strata() && !resident?.supports_unload));
     unloadModel.title = strata() ? 'Перезапустит весь движок RustingStrata и выгрузит все его модели из памяти.' : '';
     const benchmarkBlocked = blocked || !installed || engineBlocked;
-    scenarioRun.disabled=strata()||benchmarkBlocked||benchmarkRecord?.code_mode_benchmark?.scenario!=='agent_suite_v4';
-    scenarioRun.title = strata() ? 'Повтор отдельного сценария пока недоступен для RustingStrata.' : '';
+    scenarioRun.disabled=benchmarkBlocked||benchmarkRecord?.code_mode_benchmark?.scenario!=='agent_suite_v4';
+    scenarioRun.title = 'Повтор выбранного сценария при совместимой конфигурации модели';
     const analysis = analysisState();
     analysisSave.disabled=session.closed||!session.online||analysis.loading||!analysis.dirty||!analysis.record||analysis.revision!==analysis.record.current_revision;
     analysisOpen.disabled=session.closed||!session.online;
@@ -294,11 +294,11 @@ export function createModels(session, { refreshControls, requestMetrics }) {
     const batch = session.run?.benchmark_batch;
     const selected = batchPicker.render(blocked);
     const unavailable = selected.some(name => !engineLive(engineFor(name))?.includes(name));
-    const unsafeOllama = session.metrics?.models == null || session.metrics.models.some(entry =>
+    const unsafeOllama = session.metrics?.models == null ? !session.metrics?.ollama_confirmed_stopped : session.metrics.models.some(entry =>
       (!entry.context_profile && !selected.some(name => !isStrataModel(name) && sameModelName(entry.name, name))) ||
       Date.parse(entry.expires_at) - Date.now() > farFuture);
-    const unsafeStrata = Boolean(resident?.pinned || resident?.loading || resident?.busy ||
-      (resident?.model && !selected.includes(resident.model)));
+    const unsafeStrata = !resident ? !session.metrics?.rustingstrata_confirmed_stopped : Boolean(resident.pinned || resident.loading || resident.busy ||
+      (resident.model && !selected.includes(resident.model)));
     const benchmarkReason = !session.online ? 'Нет связи с Lyra' : blocked ? 'Дождись завершения текущей операции' :
       !selected.length ? 'Выбери хотя бы одну модель' : unavailable ? 'Одна из выбранных моделей недоступна' :
       unsafeOllama || unsafeStrata ? 'Проверь оба движка: выгрузи закреплённые и посторонние модели' : '';
@@ -998,7 +998,6 @@ function createResourceSettings(session, displayedModel, onChanged) {
   const runtimeRefresh=get('runtime-refresh'), runtimeExport=get('runtime-export'), runtimeReset=get('runtime-reset');
   const runtimeStatus=get('runtime-status'), results=get('runtime-results'), summary=get('runtime-summary'), observations=get('runtime-observations');
   let saved, loading=false, saving=false, blocked=true, online=false, runtimeTicket=0;
-  let runtimeModel, runtimeData;
   const draft=()=>({vram_percent:Number(vram.value),ram_percent:Number(ram.value),hybrid:hybrid.checked,
     collect_runtime:collect.checked,apply_runtime:apply.checked});
   const mem=value=>Number.isFinite(value)?memoryAmount(value):'—';
@@ -1185,8 +1184,7 @@ function createResourceSettings(session, displayedModel, onChanged) {
   }
   async function readRuntime() {
     const model=displayedModel(), ticket=++runtimeTicket;
-    runtimeModel=model;
-    if(!model){runtimeData=[];renderRuntime([]);renderQuality({},model);return;}
+    if(!model){renderRuntime([]);renderQuality({},model);return;}
     void readQuality(model,ticket);
     runtimeStatus.textContent='Загружаем статистику…';
     get('runtime-forecast').replaceChildren();
@@ -1195,7 +1193,7 @@ function createResourceSettings(session, displayedModel, onChanged) {
       if(!response.ok)throw Error('HTTP '+response.status);
       const data=await response.json();
       if(ticket!==runtimeTicket||model!==displayedModel())return;
-      runtimeData=data;renderRuntime(data);
+      renderRuntime(data);
       try {
         const response=await fetch('/model/context/estimate?model='+encodeURIComponent(model));
         if(!response.ok)throw Error('HTTP '+response.status);
@@ -1217,7 +1215,7 @@ function createResourceSettings(session, displayedModel, onChanged) {
       } catch {
         if(ticket===runtimeTicket)get('runtime-forecast').replaceChildren(runtimeForecastMessage('Прогноз недоступен.'));
       }
-    }catch(error){if(ticket===runtimeTicket){runtimeData=undefined;runtimeStatus.textContent='Не удалось загрузить статистику. '+error.message;}}
+    }catch(error){if(ticket===runtimeTicket){runtimeStatus.textContent='Не удалось загрузить статистику. '+error.message;}}
   }
   async function download(model) {
     try{
@@ -1255,7 +1253,7 @@ function createResourceSettings(session, displayedModel, onChanged) {
       render();
     },
     refreshVisible(changed){
-      if(changed){runtimeTicket++;runtimeModel=undefined;runtimeData=undefined;results.replaceChildren();summary.replaceChildren();observations.replaceChildren();get('runtime-forecast').replaceChildren();qualitySummary.replaceChildren();qualityCategories.replaceChildren();qualityRecent.replaceChildren();qualityStatus.textContent='';runtimeStatus.textContent='';}
+      if(changed){runtimeTicket++;results.replaceChildren();summary.replaceChildren();observations.replaceChildren();get('runtime-forecast').replaceChildren();qualitySummary.replaceChildren();qualityCategories.replaceChildren();qualityRecent.replaceChildren();qualityStatus.textContent='';runtimeStatus.textContent='';}
       if(runtimeDialog.open&&runtimeTab.getAttribute('aria-pressed')==='true')readRuntime();
     },
   };

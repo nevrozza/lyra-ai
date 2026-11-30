@@ -40,7 +40,7 @@ pub(crate) fn profile_fill_prompt(rows: usize) -> String {
     prompt
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct ProfileFill {
     input_tokens: Option<u64>,
@@ -65,7 +65,7 @@ pub enum Stage {
     Saving,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Record {
     description: String,
@@ -110,7 +110,7 @@ pub(crate) struct ProviderPerformance {
 
 // RustingStrata does not expose per-runner allocation. Keep cold device
 // measurements separate from Ollama's stronger per-runner verification.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct ProviderPoint {
     // Near-full window measures lazily allocated cache; short probe supplies
     // the same low-occupancy speed comparison used by Ollama.
@@ -123,7 +123,7 @@ pub(crate) struct ProviderPoint {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub full_gpu_verified: Option<bool>,
 }
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct ProviderProfile {
     pub identity: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -441,6 +441,19 @@ impl TimingAverage {
 }
 
 impl Record {
+    pub(crate) fn routing_settings(&self) -> Value {
+        json!({
+            "description": self.description, "context_tokens": self.context_tokens,
+            "think": self.think, "code_mode": self.code_mode,
+            "pi_check": self.pi_check, "pi_check_error": self.pi_check_error,
+            "context_profile": if let Some(profile) = &self.provider_profile {
+                json!({"points":profile.points.len(),"stopped_reason":profile.stopped_reason})
+            } else if let Some(profile) = &self.memory_profile {
+                json!({"points":profile.points.len(),"stopped_reason":profile.stopped_reason})
+            } else { Value::Null },
+        })
+    }
+
     pub(crate) fn tools_unsupported(&self) -> bool {
         self.pi_check_error.as_deref().is_some_and(|error| {
             let error = error.to_ascii_lowercase();
@@ -469,7 +482,7 @@ impl Record {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct ColdLoad {
     measured_at: String,
     load_ms: f64,
@@ -477,7 +490,7 @@ struct ColdLoad {
     context_tokens: Option<u32>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Measurement {
     measured_at: String,
     was_loaded: bool,
@@ -562,7 +575,7 @@ struct ProfileIdentity {
     environment: BTreeMap<String, String>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct MemoryProfile {
     identity: ProfileIdentity,
     points: Vec<Measurement>,
@@ -747,6 +760,7 @@ type Records = BTreeMap<String, Record>;
 pub struct Store {
     path: PathBuf,
     registered: Mutex<BTreeSet<String>>,
+    cache: crate::storage::JsonCache<Records>,
 }
 
 impl Store {
@@ -754,6 +768,7 @@ impl Store {
         Self {
             path: path.unwrap_or_else(default_path),
             registered: Mutex::default(),
+            cache: Default::default(),
         }
     }
 
@@ -786,7 +801,7 @@ impl Store {
     }
 
     pub fn get(&self, model: &str) -> io::Result<Record> {
-        let mut record = self.read()?.remove(model).unwrap_or_default();
+        let mut record = self.snapshot()?.get(model).cloned().unwrap_or_default();
         record.average_run = record.average_run();
         record.average_launch = record.average_launch();
         if let Some(profile) = &mut record.memory_profile {
@@ -796,16 +811,16 @@ impl Store {
     }
 
     pub(crate) fn model_names(&self) -> io::Result<Vec<String>> {
-        Ok(self.read()?.into_iter().filter_map(|(name, record)| {
+        Ok(self.snapshot()?.iter().filter_map(|(name, record)| {
             (record.memory_profile.is_some() || record.latest.is_some()
                 || record.provider_performance.is_some() || record.provider_profile.is_some() || record.code_mode_benchmark.is_some()
                 || record.pi_check.is_some() || record.pi_check_error.is_some()
-                || record.fixed_comparison.is_some()).then_some(name)
+                || record.fixed_comparison.is_some()).then(|| name.clone())
         }).collect())
     }
 
     pub fn summaries(&self, names: &[String]) -> io::Result<Vec<(Option<f64>, Option<f64>)>> {
-        let records = self.read()?;
+        let records = self.snapshot()?;
         Ok(names
             .iter()
             .map(|name| {
@@ -823,7 +838,7 @@ impl Store {
     }
 
     pub(crate) fn agent_scorecards(&self, names: &[String], digests: Option<&BTreeMap<String,String>>, version: Option<&String>) -> io::Result<BTreeMap<String,Value>> {
-        let records = self.read()?;
+        let records = self.snapshot()?;
         Ok(names.iter().filter_map(|name| {
             let report = records.get(name)?.code_mode_benchmark.as_ref()?;
             if report.expected_pairs == 0 { return None; }
@@ -834,9 +849,9 @@ impl Store {
     // A single editable analysis for the entire benchmark catalog. Kept out of
     // per-model descriptions and never interpreted as executable instructions.
     pub(crate) fn benchmark_export(&self)->io::Result<Value>{
-        let records=self.read()?;
+        let records=self.snapshot()?;
         let revision=Self::benchmark_revision(&records)?;
-        Ok(json!({"revision":revision,"comparison_protocol":"benchmark_v5_fixed_4k","models":records}))
+        Ok(json!({"revision":revision,"comparison_protocol":"benchmark_v5_fixed_4k","models":&*records}))
     }
 
     fn benchmark_revision(records:&Records)->io::Result<String>{
@@ -902,7 +917,8 @@ impl Store {
             lock.lock()?;
             Some(lock)
         } else { None };
-        let records = match other { Some(other) => self.combined_records(other)?, None => self.read()? };
+        let mut records = self.read_disk()?;
+        if let Some(other) = other { records.extend(other.read_disk()?); }
         if revision!=Self::benchmark_revision(&records)?{return Ok(false);}
         let target=self.path.with_extension(extension);
         crate::storage::write_json_pretty(&target, &json!({"markdown":markdown,"revision":revision}))?;
@@ -910,7 +926,7 @@ impl Store {
     }
 
     pub(crate) fn known_models(&self) -> io::Result<Vec<String>> {
-        Ok(self.read()?.into_keys().collect())
+        Ok(self.snapshot()?.keys().cloned().collect())
     }
 
     pub fn describe(&self, model: String, description: String) -> io::Result<()> {
@@ -1019,7 +1035,13 @@ impl Store {
         })
     }
 
-    fn read(&self) -> io::Result<Records> {
+    fn snapshot(&self) -> io::Result<std::sync::Arc<Records>> {
+        self.cache.read(&self.path, || self.read_disk())
+    }
+
+    fn read(&self) -> io::Result<Records> { Ok((*self.snapshot()?).clone()) }
+
+    fn read_disk(&self) -> io::Result<Records> {
         match fs::read(&self.path) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::other),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Records::new()),
@@ -1043,7 +1065,7 @@ impl Store {
             .open(self.path.with_extension("json.lock"))?;
         lock.lock()?;
 
-        let mut records = self.read()?;
+        let mut records = self.read_disk()?;
         if edit(&mut records) {
             let temp = self.path.with_extension("json.tmp");
             let mut file = fs::File::create(&temp)?;
@@ -1052,6 +1074,7 @@ impl Store {
             file.sync_all()?;
             drop(file);
             fs::rename(temp, &self.path)?;
+            self.cache.invalidate();
         }
         Ok(())
     }

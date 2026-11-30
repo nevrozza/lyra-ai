@@ -1,6 +1,6 @@
 //! Context admission, memory forecasts and runner reuse. Shared by dashboard,
 //! model operations and project queue; independent of MCP transport.
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::Arc};
 use serde_json::{Value, json};
 use crate::{benchmark, context, ollama, telemetry};
 use super::{App, models::model_settings, providers::{ModelRef, Provider}};
@@ -237,7 +237,7 @@ pub(super) async fn plan_auto_context(
 }
 
 pub(super) async fn plan_queued_context(
-    app: &App, model: &str, requested: Option<u32>, slots: usize, models: usize,
+    app: &Arc<App>, model: &str, requested: Option<u32>, slots: usize, models: usize,
 ) -> Result<Option<AutoChoice>, String> {
     let provider = ModelRef::parse(model)?.provider;
     if provider == Provider::RustingStrata {
@@ -245,8 +245,10 @@ pub(super) async fn plan_queued_context(
             return Ok(Some(AutoChoice::manual(Some(tokens))));
         }
         let metrics = fresh_metrics(app).await;
-        // Synchronous provider inventory reads do not need a Tokio runtime.
-        return Ok(Some(app.strata_models.auto_context(app, model, &metrics.gpus)));
+        let store = app.clone();
+        let model = model.to_owned();
+        return tokio::task::spawn_blocking(move || Some(store.strata_models.auto_context(&store, &model, &metrics.gpus)))
+            .await.map_err(|error| error.to_string());
     }
     let manual = match requested {
         Some(_) => requested,
