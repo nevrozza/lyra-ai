@@ -6,10 +6,10 @@ use serde::{Deserialize, Serialize};
 use crate::server::delegation_quality as quality;
 
 use super::{
-    App, Job, JobResult, MessageOrigin, Prompt, Result, Status, invalid, mcp,
+    App, Job, JobResult, MessageOrigin, Prompt, Result, Status, invalid,
 };
 use crate::{
-    server::{ai_settings::{AI_SETTINGS, RoutingMode}, context_policy, pi::Role, providers::{Provider, resolve_model}},
+    server::{ai_settings::{AI_SETTINGS, RoutingMode}, context_policy, model_inspection, pi::Role, providers::{Provider, resolve_model}},
 };
 
 const MAX_REVIEWS: u8 = 3;
@@ -124,7 +124,7 @@ pub(super) fn candidates(
             Some(Candidate {
                 model: model.clone(),
                 pi_checked: pi_check == Some(true),
-                routing_cost:mcp::ollama_routing_cost(&record,metrics,model,memory["context_tokens"].as_u64(),None),
+                routing_cost:model_inspection::ollama_routing_cost(&record,metrics,model,memory["context_tokens"].as_u64(),None),
                 memory: serde_json::json!({
                     "weights_bytes": memory["weights_bytes"],
                     "context_tokens": memory["context_tokens"],
@@ -147,7 +147,7 @@ pub(super) fn candidates(
             let Ok(manual) = Provider::RustingStrata.managed_context(app, &model, None) else { continue; };
             let context = manual.or_else(|| app.strata_models.auto_context(app, &model, &metrics.gpus).tokens);
             if context.is_none() { continue; }
-            let routing_cost=mcp::rs_routing_cost(app,&record,metrics,&model,context.map(u64::from));
+            let routing_cost=model_inspection::rs_routing_cost(app,&record,metrics,&model,context.map(u64::from));
             candidates.push(Candidate {
                 model,
                 pi_checked: record.pi_check == Some(true),
