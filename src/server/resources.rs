@@ -28,12 +28,7 @@ impl Store {
     fn set(&self, limits: ResourceLimits) -> io::Result<()> {
         if !limits.valid() { return Err(io::Error::new(io::ErrorKind::InvalidInput,"Resource percentages must be between 10 and 100")); }
         let mut current = self.limits.lock().map_err(|error|io::Error::other(error.to_string()))?;
-        let directory = self.path.parent().ok_or_else(||io::Error::other("Missing settings parent"))?;
-        fs::create_dir_all(directory)?;
-        let file = tempfile::NamedTempFile::new_in(directory)?;
-        serde_json::to_writer_pretty(file.as_file(), &limits).map_err(io::Error::other)?;
-        file.as_file().sync_all()?;
-        file.persist(&self.path).map_err(io::Error::other)?;
+        crate::storage::write_json_pretty(&self.path, &limits)?;
         *current=limits;
         Ok(())
     }
