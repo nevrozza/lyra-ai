@@ -13,7 +13,7 @@ function currentChoice(settings) {
   }
 }
 
-export function createThinkingControl() {
+export function createThinkingControl(modelLabel = model => model ?? '') {
   const button = get('chat-thinking');
   const buttonLabel = get('chat-thinking-label');
   const popover = get('chat-thinking-popover');
@@ -63,7 +63,7 @@ export function createThinkingControl() {
     button.title = buttonLabel.textContent;
     button.setAttribute('aria-label', buttonLabel.textContent);
     button.dataset.active = String(selected != null && selected !== false && selected !== 'off');
-    get('chat-thinking-name').textContent = model ?? '';
+    get('chat-thinking-name').textContent = modelLabel(model);
     const capabilityNote = settings?.capability === 'unknown'
       ? 'Поддержка Thinking не определена по метаданным модели.'
       : settings?.capability === 'reasoning'
@@ -171,7 +171,10 @@ export function createThinkingControl() {
   return {
     update(next, run) {
       dashboardModel = run?.model;
-      if (next === model && revision === run?.benchmark_revision) return;
+      if (next === model && revision === run?.benchmark_revision) {
+        get('chat-thinking-name').textContent = modelLabel(model);
+        return;
+      }
       if (next !== model) {
         close();
         settings = undefined;
