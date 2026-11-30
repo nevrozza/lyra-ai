@@ -142,7 +142,7 @@ export function createProjects({ onSelection = () => {} } = {}) {
   const modelPopover = get('chat-model-popover');
   const modelOptions = get('chat-model-options');
   let sizedPromptValue;
-  const thinking = createThinkingControl();
+  const thinking = createThinkingControl(modelLabel);
   const drafts = new Map();
   const chatModels = new Map();
   const chatMode = () => selectedChat()?.mode ?? 'work';
@@ -879,7 +879,7 @@ export function createProjects({ onSelection = () => {} } = {}) {
   }
 
   function thinkingDetail(message, key) {
-    const summary = element('summary', message.model ? `Размышления · ${message.model}` : 'Размышления модели');
+    const summary = element('summary', message.model ? `Размышления · ${modelLabel(message.model)}` : 'Размышления модели');
     const node = detail(key, 'project-thinking', summary);
     node.append(element('p', message.thinking));
     if (!message.text?.trim()) appendUsage(node, message);
@@ -944,7 +944,7 @@ export function createProjects({ onSelection = () => {} } = {}) {
     const count = entries.length;
     const key = 'activity:' + tools[0].tool.id;
     item.dataset.historyKey = key;
-    item.dataset.historyContent = JSON.stringify(entries);
+    item.dataset.historyContent = JSON.stringify([entries, entries.map(message => modelLabel(message.model))]);
     const summary = element('summary', '');
     const name = element('span', `Действия · ${count}`);
     name.className = 'project-activity-label';
@@ -1021,7 +1021,7 @@ export function createProjects({ onSelection = () => {} } = {}) {
       if (message.role === 'assistant' && !message.text?.trim() && message.thinking) {
         item.dataset.role = 'thinking';
         item.dataset.historyKey = `thinking:${message.timestamp ?? 'unknown'}:${index}`;
-        item.dataset.historyContent = JSON.stringify(message);
+        item.dataset.historyContent = JSON.stringify([message, modelLabel(message.model)]);
         item.append(thinkingDetail(message, item.dataset.historyKey));
         return item;
       }
@@ -1029,7 +1029,7 @@ export function createProjects({ onSelection = () => {} } = {}) {
       item.dataset.origin = message.origin ?? '';
       item.dataset.historyKey = message.request_id ? 'request:' + message.request_id
         : `message:${message.role}:${message.timestamp ?? 'unknown'}:${index}`;
-      item.dataset.historyContent = JSON.stringify(message);
+      item.dataset.historyContent = JSON.stringify([message, modelLabel(message.model)]);
       appendMessageTime(item, message);
       const label = message.role === 'assistant' ? (modelLabel(message.model) || 'Lyra')
         : { orchestrator: 'Оркестратор', lyra: 'Lyra · Следующий шаг' }[message.origin] ?? '';
@@ -1086,7 +1086,7 @@ export function createProjects({ onSelection = () => {} } = {}) {
   function renderLiveThinking(delegation) {
     const [id, task] = delegation ?? [];
     const text = task?.thinking ?? '';
-    const label = task?.model ? `Размышления · ${task.model}` : 'Размышления модели';
+    const label = task?.model ? `Размышления · ${modelLabel(task.model)}` : 'Размышления модели';
     const summary = get('project-live-thinking-label');
     if (summary.textContent !== label) summary.textContent = label;
     if (thinkingDelegation !== id) {
@@ -1512,10 +1512,11 @@ export function createProjects({ onSelection = () => {} } = {}) {
       online = connected;
       run = state;
       installedModels = models ?? [];
+      const labelsChanged = JSON.stringify(modelLabels) !== JSON.stringify(labels);
       modelLabels = labels;
       updateControls();
       const current = chatRun(chatId);
-      if (Boolean(previous) !== Boolean(current) || (current && current[0] !== previous?.[0])) {
+      if (labelsChanged || Boolean(previous) !== Boolean(current) || (current && current[0] !== previous?.[0])) {
         renderHistory();
       }
       if ((previous && !current && connected) || (current && (
