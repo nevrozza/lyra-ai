@@ -25,9 +25,9 @@ test('requests are scoped to the selected provider and stale benchmark reads are
   assert.match(models, /\/model\/benchmark\/ordered/);
   assert.match(models, /batch \? await postModel\('\/model\/benchmark\/ordered\/stop'/);
 });
-test('RustingStrata Auto uses measured context profiles; unsupported scenario remains disabled', () => {
+test('RustingStrata Auto uses measured context profiles; scenario reruns share the same eligibility', () => {
   assert.match(context, /\/model\/context\/estimate\?model=/);
-  assert.match(models, /scenarioRun.disabled=strata\(\)\|\|/);
+  assert.match(models, /scenarioRun.disabled=benchmarkBlocked\|\|/);
   assert.match(read('../js/benchmark-results.js'), /Auto отдельно проверяет RAM и VRAM/);
 });
 
