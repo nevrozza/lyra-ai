@@ -303,11 +303,11 @@ async fn context_estimate(
     let reclaimable = if app.task.borrow().busy() { 0 } else {
         mcp::preview_reclaimable(&app, &metrics, &model, &record)
     };
-    let auto = mcp::auto_context_estimate(&metrics, &model, &record, &estimate, 1, 1, reclaimable);
+    let auto = mcp::auto_context_estimate(&app, &metrics, &model, &record, &estimate, 1, 1, reclaimable);
     let preview = |tokens| {
         let resident = metrics.models.as_deref().unwrap_or_default().iter()
             .find(|entry| ollama::same_model(&entry.name, &model) && entry.context_length == Some(tokens));
-        mcp::memory_estimate(&metrics, &model, &record, &estimate, resident, Some(tokens), reclaimable)
+        mcp::memory_estimate(&app, &metrics, &model, &record, &estimate, resident, Some(tokens), reclaimable)
     };
     let memory_by_context: std::collections::BTreeMap<_, _> = context::PRESETS.into_iter()
         .chain(record.context_tokens)

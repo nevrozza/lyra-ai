@@ -11,6 +11,7 @@ mod pi;
 mod projects;
 mod providers;
 mod runtime;
+mod resources;
 mod rustingstrata;
 mod sessions;
 mod skills;
@@ -38,6 +39,7 @@ struct App {
     metrics: Mutex<telemetry::Cache>,
     catalog_cache: Mutex<runtime::CatalogCache>,
     context_admission: Mutex<()>,
+    resources: resources::Store,
     ram: Mutex<ram::Cache>,
     startup_log: Option<PathBuf>,
     pi_agent_dir: Option<PathBuf>,
@@ -81,6 +83,7 @@ pub(super) async fn serve(options: Options) -> std::io::Result<()> {
         metrics: Mutex::default(),
         catalog_cache: Mutex::new(runtime::CatalogCache::load(data.join("model-catalog.json"))),
         context_admission: Mutex::default(),
+        resources: resources::Store::load(data.join("resource-settings.json"))?,
         ram: Mutex::default(),
         startup_log: options.startup_log,
         pi_agent_dir: options.pi_agent_dir,
@@ -105,6 +108,7 @@ pub(super) async fn serve(options: Options) -> std::io::Result<()> {
     }
     let router = assets::routes()
         .merge(runtime::routes())
+        .merge(resources::routes())
         .merge(models::routes())
         .merge(ollama_service::routes())
         .merge(rustingstrata::routes())

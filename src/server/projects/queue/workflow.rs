@@ -109,7 +109,7 @@ pub(super) fn candidates(
                 .models
                 .as_ref()
                 .and_then(|models| models.iter().find(|entry| entry.name == *model));
-            let memory = mcp::memory_estimate(metrics, model, &record, &estimate, resident, None, 0);
+            let memory = mcp::memory_estimate(app, metrics, model, &record, &estimate, resident, None, 0);
             Some(Candidate {
                 model: model.clone(),
                 pi_checked: pi_check == Some(true),

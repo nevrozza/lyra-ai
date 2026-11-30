@@ -350,6 +350,63 @@ fn auto_cache_estimate(info: &Value) -> Option<(u64, u64)> {
 // Headroom for the display/driver and short-lived peaks between samples.
 // A measured peak already includes the runner's compute buffers.
 pub(crate) const GPU_HEADROOM_BYTES: u64 = 256 << 20;
+pub(crate) const RAM_HEADROOM_BYTES: u64 = 2 << 30;
+
+/// Limits are percentages of installed memory, not percentages of the
+/// currently free pool. Counting other processes toward the ceiling is
+/// conservative; only a verified releasable runner is credited back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct ResourceLimits {
+    pub vram_percent: u8,
+    pub ram_percent: u8,
+    pub hybrid: bool,
+    pub collect_runtime: bool,
+    pub apply_runtime: bool,
+}
+
+impl Default for ResourceLimits {
+    fn default() -> Self {
+        Self { vram_percent: 90, ram_percent: 75, hybrid: true, collect_runtime: true, apply_runtime: true }
+    }
+}
+
+impl ResourceLimits {
+    pub(crate) fn valid(self) -> bool {
+        (10..=100).contains(&self.vram_percent) && (10..=100).contains(&self.ram_percent)
+    }
+
+    pub(crate) fn vram_available(self, total: u64, used: u64, reclaim: u64) -> u64 {
+        limited_available(total, used, reclaim, self.vram_percent, 0)
+    }
+
+    pub(crate) fn ram_budget(self, total: u64, used: u64) -> u64 {
+        limited_available(total, used, 0, self.ram_percent, RAM_HEADROOM_BYTES)
+    }
+}
+
+fn limited_available(total: u64, used: u64, reclaim: u64, percent: u8, reserve: u64) -> u64 {
+    let ceiling = ((u128::from(total) * u128::from(percent.min(100))) / 100) as u64;
+    let used = used.min(total).saturating_sub(reclaim.min(used));
+    ceiling.min(total.saturating_sub(reserve)).saturating_sub(used)
+}
+
+#[cfg(test)]
+mod resource_budget_tests {
+    use super::*;
+    #[test]
+    fn percentages_are_of_total_and_other_usage_counts() {
+        let limits = ResourceLimits::default();
+        let gib = 1u64 << 30;
+        assert_eq!(limits.vram_available(10*gib, 3*gib, 0), 6*gib);
+        assert_eq!(limits.vram_available(10*gib, 3*gib, gib), 7*gib);
+        assert_eq!(limits.ram_budget(16*gib, 6*gib), 6*gib);
+        assert_eq!(limits.ram_budget(16*gib, 13*gib), 0);
+        let full = ResourceLimits { ram_percent:100, ..limits };
+        assert_eq!(full.ram_budget(16*gib, 0), 14*gib);
+        assert_eq!(limits.vram_available(10*gib, 3*gib, 99*gib), 9*gib);
+    }
+}
 
 pub(crate) fn gpu_budget(available: u64, model_slots: usize) -> u64 {
     available.saturating_sub(GPU_HEADROOM_BYTES) / model_slots.max(1) as u64

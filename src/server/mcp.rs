@@ -1518,10 +1518,10 @@ async fn inspect(app: Arc<App>, request: Inspect) -> Result<String, String> {
         });
         let idle = !app.task.borrow().busy();
         let reclaimable = if idle { preview_reclaimable(&app, &metrics, &model, &record) } else { 0 };
-        let solo = auto_context_estimate(&metrics, &model, &record, &estimate, 1, 1, reclaimable);
-        let parallel = auto_context_estimate(&metrics, &model, &record, &estimate, AI_SETTINGS.parallel_project_tasks, AI_SETTINGS.parallel_project_models, reclaimable);
+        let solo = auto_context_estimate(&app, &metrics, &model, &record, &estimate, 1, 1, reclaimable);
+        let parallel = auto_context_estimate(&app, &metrics, &model, &record, &estimate, AI_SETTINGS.parallel_project_tasks, AI_SETTINGS.parallel_project_models, reclaimable);
         let memory = memory_estimate(
-            &metrics,
+            &app, &metrics,
             &model,
             &record,
             &estimate,
@@ -1771,19 +1771,19 @@ fn measured_profile<'a>(
     record.memory_profile.as_ref().filter(|profile| profile.matches(metrics, model))
 }
 
-fn gpu_available(metrics: &telemetry::Metrics, reclaimable: u64) -> Option<u64> {
+fn gpu_available(metrics: &telemetry::Metrics, reclaimable: u64, limits: context::ResourceLimits) -> Option<u64> {
     let mut gpus = metrics.gpus.iter().filter_map(|gpu| gpu.vram.as_ref());
     let first = gpus.next()?;
     // Per-runner bytes are aggregate; never credit them to one of several GPUs.
     Some(match gpus.next() {
-        None => room(first, Some(reclaimable)),
+        None => limits.vram_available(first.total, first.used, reclaimable),
         Some(second) => [first, second].into_iter().chain(gpus)
-            .map(|gpu| room(gpu, None)).max().unwrap_or(0),
+            .map(|gpu| limits.vram_available(gpu.total, gpu.used, 0)).max().unwrap_or(0),
     })
 }
 
 pub(super) fn auto_context_estimate(
-    metrics: &telemetry::Metrics, model: &str, record: &benchmark::Record,
+    app: &App, metrics: &telemetry::Metrics, model: &str, record: &benchmark::Record,
     estimate: &context::Estimate, slots: usize, model_slots: usize, reclaimable: u64,
 ) -> AutoChoice {
     let Some(maximum) = estimate.max_context_tokens else {
@@ -1802,7 +1802,8 @@ pub(super) fn auto_context_estimate(
     let Some(weights) = model_weights(metrics, model) else {
         return AutoChoice::unavailable("model weights unavailable in catalog");
     };
-    let Some(available) = gpu_available(metrics, reclaimable) else {
+    let limits = app.resources.limits();
+    let Some(available) = gpu_available(metrics, reclaimable, limits) else {
         return AutoChoice::unavailable("GPU memory telemetry unavailable");
     };
     let daemon_slots = context::daemon_slots();
@@ -1867,7 +1868,7 @@ pub(super) async fn select_idle_auto(
         .await.ok().flatten().unwrap_or_default();
 
     let reclaimed = preview_reclaimable(app, &metrics, model, &record);
-    let preview = auto_context_estimate(&metrics, model, &record, &estimate, slots, model_slots, reclaimed);
+    let preview = auto_context_estimate(&app, &metrics, model, &record, &estimate, slots, model_slots, reclaimed);
     let keep = preview.tokens.filter(|&tokens| {
         preview.source == "pinned" || metrics.models.as_deref().unwrap_or_default().iter().any(|entry|
                 entry.context_profile && ollama::same_model(&entry.name, model)
@@ -1877,11 +1878,11 @@ pub(super) async fn select_idle_auto(
         metrics = fresh_metrics(app).await;
     }
     let reusable = keep.map_or(0, |_| preview_reclaimable(app, &metrics, model, &record));
-    let actual = auto_context_estimate(&metrics, model, &record, &estimate, slots, model_slots, reusable);
+    let actual = auto_context_estimate(&app, &metrics, model, &record, &estimate, slots, model_slots, reusable);
     if keep.is_some() && keep != actual.tokens {
         release_idle_profiles(model, None, false).await?;
         metrics = fresh_metrics(app).await;
-        return Ok(auto_context_estimate(&metrics, model, &record, &estimate, slots, model_slots, 0));
+        return Ok(auto_context_estimate(&app, &metrics, model, &record, &estimate, slots, model_slots, 0));
     }
     Ok(actual)
 }
@@ -1924,7 +1925,7 @@ pub(super) async fn plan_auto_context(
     let store = app.benchmarks.get(model).unwrap_or_default();
     let estimate = tokio::task::spawn_blocking(move || context::estimate_auto(&source))
         .await.ok().flatten().unwrap_or_default();
-    let selected = auto_context_estimate(&metrics, model, &store, &estimate, slots,
+    let selected = auto_context_estimate(&app, &metrics, model, &store, &estimate, slots,
         model_slots.saturating_sub(occupied).max(1), 0);
     Ok(selected.tokens.map(|_| selected))
 }
@@ -1954,7 +1955,7 @@ pub(super) async fn plan_queued_context(
 }
 
 pub(super) fn memory_estimate(
-    metrics: &telemetry::Metrics,
+    app: &App, metrics: &telemetry::Metrics,
     model: &str,
     record: &benchmark::Record,
     estimate: &context::Estimate,
@@ -1998,16 +1999,18 @@ pub(super) fn memory_estimate(
         && entry.context_length == tokens && tokens.is_some())
         .and_then(|entry| profiled_resident_bytes(metrics, entry, record).or(entry.size_vram))
         .unwrap_or(0);
-    let free = gpu_available(metrics, reclaimable.saturating_add(exact_pinned));
+    let limits = app.resources.limits();
+    let free = gpu_available(metrics, reclaimable.saturating_add(exact_pinned), limits);
     let vram = free.map(|bytes| context::gpu_budget(bytes, 1));
-    let ram_reserve = 1 << 30;
+    let ram_reserve = context::RAM_HEADROOM_BYTES;
     let fallback_ram = required.map(|bytes| bytes.saturating_sub(vram.unwrap_or(0)));
     json!({
         "context_tokens": tokens, "kv_fp16_bytes_per_token": estimate.bytes_per_token_f16,
         "weights_bytes": weights, "kv_fp16_bytes": kv, "compute_buffer_bytes": compute,
         "total_bytes_excluding_unknown_kv": required, "kv_included": measured.is_some() || cache.is_some(),
         "source": if measured.is_some() { "measured" } else { "estimated" },
-        "ram_available_bytes": ram, "ram_reserve_bytes": ram_reserve,
+        "ram_available_bytes": metrics.ram.as_ref().map(|ram| limits.ram_budget(ram.total,ram.used)), "ram_reserve_bytes": ram_reserve,
+        "resource_limits":limits, "physical_ram_free_bytes":ram,
         "best_gpu_vram_available_bytes": vram, "best_gpu_free_bytes": free,
         "gpu_headroom_bytes": context::GPU_HEADROOM_BYTES,
         "vram_shortfall_bytes": vram.zip(required).map(|(available, needed)| needed.saturating_sub(available)),
