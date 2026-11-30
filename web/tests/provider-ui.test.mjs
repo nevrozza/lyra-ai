@@ -21,8 +21,8 @@ test('requests are scoped to the selected provider and stale benchmark reads are
   assert.match(models, /request !== benchmarkRead \|\| displayedModel\(\) !== model/);
   assert.match(models, /strataPost\('preferences', \{ model, description: text \}\)/);
   assert.match(context, /postStrata\('preferences', model, \{ code_mode: enabled \}\)/);
-  assert.match(models, /\/model\/rustingstrata\/benchmark\/batch/);
-  assert.match(models, /isStrataModel\(model\)\s*\? await strataPost\(batch \? 'benchmark\/batch\/stop'/);
+  assert.match(models, /\/model\/benchmark\/ordered/);
+  assert.match(models, /batch \? await postModel\('\/model\/benchmark\/ordered\/stop'/);
 });
 test('RustingStrata Auto uses measured context profiles; unsupported scenario remains disabled', () => {
   assert.match(context, /\/model\/context\/estimate\?model=/);

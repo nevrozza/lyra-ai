@@ -557,6 +557,11 @@ details[open] > summary .disclosure-chevron { transform: rotate(45deg); }
 .benchmark-model-choices { display: grid; gap: 5px; margin: 9px 0; max-height: 190px; overflow-y: auto; }
 .benchmark-model-choices label { display: flex; align-items: center; gap: 8px; padding: 6px; border-radius: 5px; background: var(--panel); font: .75rem var(--mono); overflow-wrap: anywhere; }
 .benchmark-model-choices input { flex-shrink: 0; accent-color: var(--accent); }
+.benchmark-choice-heading { font-size: .75rem; font-weight: 600; margin: 5px 0 2px; }
+.benchmark-choice-row { display: flex; align-items: center; gap: 4px; min-width: 0; }
+.benchmark-choice-row label { flex: 1; min-width: 0; }
+.benchmark-choice-number { display: inline-flex; min-width: 1.5em; justify-content: center; font-weight: 700; color: var(--accent); font-variant-numeric: tabular-nums; }
+.benchmark-order-button { padding: 3px 6px; flex-shrink: 0; font-size: .75rem; }
 .benchmark-selection-body > p { font-size: .72rem; line-height: 1.45; }
 .benchmark-batch { margin-top: 12px; padding: 9px; background: var(--surface-inset); border: 1px solid var(--line); border-radius: 8px; }
 .benchmark-batch > progress { width: 100%; height: 6px; margin: 7px 0; accent-color: var(--accent); }

@@ -52,7 +52,7 @@ export function createModels(session, { refreshControls, requestMetrics }) {
   const profileRun = get('benchmark-profile-run');
   const quickRun = get('benchmark-quick-run');
   const codeModeComparison = get('benchmark-code-mode');
-  const batchPicker = createBenchmarkPicker(session, () => displayedModel(), refreshControls, liveCatalog, labelFor, () => strata() ? 'rustingstrata' : 'ollama');
+  const batchPicker = createBenchmarkPicker(() => displayedModel(), refreshControls, catalogNames, labelFor, mode, name => engineLive(engineFor(name))?.includes(name) === true);
   const description = get('model-description');
   const descriptionForm = get('model-description-form');
   const editDescription = get('edit-description');
@@ -219,11 +219,17 @@ export function createModels(session, { refreshControls, requestMetrics }) {
     get('benchmark-export').disabled=!session.online;
     const batch = session.run?.benchmark_batch;
     const selected = batchPicker.render(blocked);
-    profileRun.disabled = benchmarkBlocked || !selected.length || (strata() ? Boolean(resident?.pinned || session.metrics?.models?.length) : Boolean(session.metrics?.models?.some(entry =>
-      (!entry.context_profile && !selected.some(name => sameModelName(entry.name, name))) ||
-      Date.parse(entry.expires_at) - Date.now() > farFuture)));
+    const unavailable = selected.some(name => !engineLive(engineFor(name))?.includes(name));
+    const unsafeOllama = session.metrics?.models == null || session.metrics.models.some(entry =>
+      (!entry.context_profile && !selected.some(name => !isStrataModel(name) && sameModelName(entry.name, name))) ||
+      Date.parse(entry.expires_at) - Date.now() > farFuture);
+    const unsafeStrata = Boolean(resident?.pinned || resident?.loading || resident?.busy ||
+      (resident?.model && !selected.includes(resident.model)));
+    const benchmarkReason = !session.online ? 'Нет связи с Lyra' : blocked ? 'Дождись завершения текущей операции' :
+      !selected.length ? 'Выбери хотя бы одну модель' : unavailable ? 'Одна из выбранных моделей недоступна' :
+      unsafeOllama || unsafeStrata ? 'Проверь оба движка: выгрузи закреплённые и посторонние модели' : '';
+    profileRun.disabled = Boolean(benchmarkReason);
     quickRun.disabled = profileRun.disabled;
-    const benchmarkReason = !session.online ? 'Нет связи с Lyra' : !installed ? 'Модель недоступна' : blocked ? 'Дождись завершения текущей операции' : engineBlocked ? 'Движок занят или недоступен' : !selected.length ? 'Выбери хотя бы одну модель' : profileRun.disabled ? 'Освободи память: выгрузи закреплённые и посторонние модели' : '';
     profileRun.title = quickRun.title = benchmarkReason || 'Запустить замер выбранных моделей';
     const reasonNode = get('benchmark-block-reason');
     reasonNode.hidden = !profileRun.disabled || !benchmarkReason || Boolean(session.run?.benchmark_running);
@@ -333,14 +339,11 @@ export function createModels(session, { refreshControls, requestMetrics }) {
   });
   profileRun.addEventListener('click', () => {
     if (profileRun.disabled) return;
-    // Selection only changes the list of models; Code Mode disclosure is visual.
-    if (strata()) changeModel('benchmark-profile', '/model/rustingstrata/benchmark/batch', { models: batchPicker.selected(), quick: false });
-    else changeModel('benchmark-profile', '/model/benchmark/batch', { models: batchPicker.selected() });
+    changeModel('benchmark-profile', '/model/benchmark/ordered', { models: batchPicker.selected(), quick: false });
   });
   quickRun.addEventListener('click', () => {
     if (quickRun.disabled) return;
-    if (strata()) changeModel('benchmark-profile', '/model/rustingstrata/benchmark/batch', { models: batchPicker.selected(), quick: true });
-    else changeModel('benchmark-profile', '/model/benchmark/batch/quick', { models: batchPicker.selected() });
+    changeModel('benchmark-profile', '/model/benchmark/ordered', { models: batchPicker.selected(), quick: true });
   });
   benchmarkStop.addEventListener('click', async () => {
     if (benchmarkStop.disabled) return;
@@ -350,9 +353,9 @@ export function createModels(session, { refreshControls, requestMetrics }) {
     modelRequestError = '';
     refreshControls();
     try {
-      const response = isStrataModel(model)
-        ? await strataPost(batch ? 'benchmark/batch/stop' : 'benchmark/stop', batch ? undefined : { model })
-        : await postModel(batch ? '/model/benchmark/batch/stop' : '/model/benchmark/stop', session.run?.model, undefined, batch ? undefined : model);
+      const response = batch ? await postModel('/model/benchmark/ordered/stop', session.run?.model)
+        : isStrataModel(model) ? await strataPost('benchmark/stop', { model })
+        : await postModel('/model/benchmark/stop', session.run?.model, undefined, model);
       if (!response.ok) throw new Error(await errorFor(response, model));
     } catch (error) {
       if (session.run?.benchmark_profile_running) modelRequestError = error.message;
@@ -471,7 +474,7 @@ export function createModels(session, { refreshControls, requestMetrics }) {
       const response = isStrataModel(model) && ['load', 'pin', 'unpin', 'unload'].includes(action)
         ? await strataPost('action', { model, action })
         : await postModel(path, session.run?.model, payload, model);
-      if (!response.ok) throw new Error(await errorFor(response, model));
+      if (!response.ok) throw new Error(path === '/model/benchmark/ordered' ? ((await response.text()) || modelResponseError(response)) : await errorFor(response, model));
       if (isStrataModel(model) && action === 'unload') {
         modelSubmitting = undefined;
         requestMetrics();
@@ -573,7 +576,7 @@ export function createModels(session, { refreshControls, requestMetrics }) {
         'Проверка Pi…' : checkingCodeMode ? benchmarkStages[session.run.benchmark_stage] + (session.run.benchmark_trial ? ' · ' + session.run.benchmark_trial[0] + '/' + session.run.benchmark_trial[1] : '…') : 'Бенчмарк выполняется…') : 'Полный бенчмарк';
     profileRun.title = strata() ? 'Последовательные холодные замеры контекста с перезапуском RustingStrata.' : 'Последовательные холодные замеры. Незакреплённые выбранные модели и профили Lyra будут выгружены.';
     quickRun.title = strata() ? 'Профиль контекста и проверка Pi' : 'Профиль контекста и проверка Pi';
-    get('benchmark-selection-note').textContent = strata() ? 'Замеры идут по списку, по одной модели. Перед запуском сними закрепление и выгрузи модели Ollama. Для замеров окон контекста RustingStrata перезапускается между холодными замерами.' : 'Замеры идут по списку, по одной модели. Lyra выгрузит выбранные незакреплённые модели и свои профили. Закреплённые модели и посторонние раннеры нужно выгрузить заранее.';
+    get('benchmark-selection-note').textContent = 'Цифры — порядок запуска. Сними выбор и выбери модель снова, чтобы переместить её в конец. Стрелки меняют порядок без отдельного списка. Оба движка проверяются и очищаются между моделями.';
     get('ollama').textContent = models === null ? 'Ollama недоступна' : 'Ollama';
     pinModel.checked = action === 'pin' || (action !== 'unpin' && pinned);
     const modelError = modelRequestError || (model === session.run?.operation_model ? session.run?.model_error : '');
@@ -614,47 +617,96 @@ export function createModels(session, { refreshControls, requestMetrics }) {
 // Keep selected models separate from the inspected model. Until the user
 // customizes the picker, it follows the inspected model as before.
 export function selectedBenchmarkModels(installed, current, custom) {
-  return installed.filter(name => custom == null ? name === current : custom.has(name));
+  return custom == null ? installed.filter(name => name === current) :
+    [...new Set(custom)].filter(name => installed.includes(name));
 }
 
-function createBenchmarkPicker(session, current, refresh, liveCatalog, labelFor, provider) {
+export function moveBenchmarkModel(order, name, delta) {
+  const next = [...order];
+  const index = next.indexOf(name);
+  if (index >= 0 && index + delta >= 0 && index + delta < next.length) {
+    [next[index], next[index + delta]] = [next[index + delta], next[index]];
+  }
+  return next;
+}
+
+function createBenchmarkPicker(current, refresh, catalogNames, labelFor, profile, available) {
   const choices = get('benchmark-model-choices');
   const all = get('benchmark-select-all');
   const only = get('benchmark-select-current');
-  const selections = new Map();
-  const custom = () => selections.get(provider()) ?? null;
-  const setCustom = value => selections.set(provider(), value);
-  let rows = new Map();
-  const installed = () => liveCatalog() ?? [];
+  const storageKey = 'lyra.benchmark-selection.v5';
+  let selections = {};
+  try {
+    const stored = JSON.parse(localStorage.getItem(storageKey) ?? '{}');
+    for (const mode of ['both', 'ollama', 'rustingstrata']) {
+      if (Array.isArray(stored?.[mode])) selections[mode] = [...new Set(stored[mode].filter(name => typeof name === 'string'))];
+    }
+  } catch { /* selection is still usable in memory */ }
+  const custom = () => selections[profile()] ?? null;
+  const setCustom = value => {
+    if (value == null) delete selections[profile()];
+    else selections[profile()] = [...value];
+    try { localStorage.setItem(storageKey, JSON.stringify(selections)); } catch {}
+  };
+  let rows = new Map(), structure;
+  const installed = () => catalogNames() ?? [];
   const selected = () => selectedBenchmarkModels(installed(), current(), custom());
-  all.addEventListener('click', () => { setCustom(new Set(installed())); refresh(); });
+  all.addEventListener('click', () => { setCustom([...new Set([...selected(), ...installed().filter(available)])]); refresh(); });
   only.addEventListener('click', () => { setCustom(null); refresh(); });
   function render(blocked) {
     const names = installed();
-    if (liveCatalog() && custom() != null) setCustom(new Set([...custom()].filter(name => names.includes(name))));
-    if (names.length !== rows.size || names.some((name, i) => name !== [...rows.keys()][i])) {
+    const key = JSON.stringify([profile(), names]);
+    if (structure !== key) {
+      structure = key;
       rows = new Map(names.map(name => {
+        const row = element('div', '');
+        row.className = 'benchmark-choice-row';
         const label = element('label', '');
         const input = element('input', '');
         input.type = 'checkbox';
+        const number = element('span', '');
+        number.className = 'benchmark-choice-number';
+        number.setAttribute('aria-hidden', 'true');
+        const text = element('span', labelFor(name));
+        const up = element('button', '↑'), down = element('button', '↓');
+        for (const [button, delta] of [[up, -1], [down, 1]]) {
+          button.type = 'button';
+          button.className = 'benchmark-order-button';
+          button.setAttribute('aria-label', (delta < 0 ? 'Раньше: ' : 'Позже: ') + labelFor(name));
+          button.addEventListener('click', () => { setCustom(moveBenchmarkModel(selected(), name, delta)); refresh(); });
+        }
         input.addEventListener('change', () => {
-          const next = new Set(selected());
-          if (input.checked) next.add(name); else next.delete(name);
+          const next = selected().filter(item => item !== name);
+          if (input.checked) next.push(name);
           setCustom(next);
           refresh();
         });
-        label.append(input, element('span', labelFor(name)));
-        return [name, { label, input }];
+        label.append(input, number, text);
+        row.append(label, up, down);
+        return [name, { row, input, number, text, up, down }];
       }));
-      choices.replaceChildren(...[...rows.values()].map(row => row.label));
+      if (profile() === 'both') {
+        choices.replaceChildren(...['ollama', 'rustingstrata'].flatMap(engine => {
+          const heading = element('div', engine === 'ollama' ? 'Ollama' : 'RustingStrata');
+          heading.className = 'benchmark-choice-heading';
+          return [heading, ...names.filter(name => name.startsWith('rustingstrata::') === (engine === 'rustingstrata')).map(name => rows.get(name).row)];
+        }));
+      } else {
+        choices.replaceChildren(...[...rows.values()].map(row => row.row));
+      }
     }
     const namesSelected = selected();
-    for (const [name, { input, label }] of rows) {
-      label.lastElementChild.textContent = labelFor(name);
-      input.checked = namesSelected.includes(name);
-      input.disabled = blocked;
+    for (const [name, { input, number, text, up, down }] of rows) {
+      const index = namesSelected.indexOf(name);
+      text.textContent = labelFor(name);
+      number.textContent = index < 0 ? '' : String(index + 1);
+      input.checked = index >= 0;
+      input.disabled = blocked || (!input.checked && !available(name));
+      up.hidden = down.hidden = index < 0;
+      up.disabled = blocked || index <= 0;
+      down.disabled = blocked || index < 0 || index === namesSelected.length - 1;
     }
-    all.disabled = blocked || !names.length || namesSelected.length === names.length;
+    all.disabled = blocked || !names.some(name => available(name) && !namesSelected.includes(name));
     only.disabled = blocked || !current() || custom() == null;
     get('benchmark-selection-count').textContent = namesSelected.length + '/' + names.length;
     return namesSelected;
