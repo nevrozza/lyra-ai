@@ -26,8 +26,6 @@ export function createModelList({ selectModel, statusFor, labelFor = name => nam
         modelName.className = 'list-model-name';
         const identity = element('span', '');
         identity.className = 'list-model-identity';
-        const robot = get('model-ai-icon').content.firstElementChild.cloneNode(true);
-        const robotTitle = robot.querySelector('title');
         const badge = element('span', '');
         badge.className = 'list-model-status';
         const statusLine = element('span', '');
@@ -44,11 +42,11 @@ export function createModelList({ selectModel, statusFor, labelFor = name => nam
         badge.append(statusLine, detail);
         const roles = element('span', '');
         roles.className = 'list-model-roles';
-        identity.append(modelName, robot, roles);
+        identity.append(modelName, roles);
         button.append(identity, badge);
         button.addEventListener('click', () => selectModel(name));
         row.append(button);
-        return [name, { row, button, modelName, dot, status, pin, detail, robot, robotTitle, roles }];
+        return [name, { row, button, modelName, dot, status, pin, detail, roles }];
       }));
       if (sections) {
         modelList.replaceChildren(...sections.flatMap(section => {
@@ -64,24 +62,19 @@ export function createModelList({ selectModel, statusFor, labelFor = name => nam
         modelList.replaceChildren(...Array.from(modelRows.values(), ({ row }) => row));
       }
     }
-    for (const [name, { button, modelName, dot, status, pin, detail, robot, robotTitle, roles }] of modelRows) {
+    for (const [name, { button, modelName, dot, status, pin, detail, roles }] of modelRows) {
       modelName.textContent = labelFor(name);
       const roleLabel = rolesFor(name).join(' · ');
       if (roles.textContent !== roleLabel) roles.textContent = roleLabel;
       roles.hidden = !roleLabel;
       const selected = name === selectedModel;
       const view = statusFor(name, loaded);
-      button.title = [labelFor(name), roleLabel, view.label, view.detail].filter(Boolean).join(' · ');
+      const aiLabel = Object.hasOwn(aiActionLabels, view.aiAction) ? aiActionLabels[view.aiAction] : '';
+      button.title = [labelFor(name), roleLabel, view.label, view.detail, aiLabel].filter(Boolean).join(' · ');
       button.setAttribute('aria-pressed', String(selected));
       dot.dataset.state = view.mode;
       if (status.textContent !== view.label) status.textContent = view.label;
       pin.toggleAttribute('hidden', view.mode !== 'resident' || !view.pinned);
-      const aiLabel = Object.hasOwn(aiActionLabels, view.aiAction) ? aiActionLabels[view.aiAction] : '';
-      robot.toggleAttribute('hidden', !aiLabel);
-      if (robotTitle.textContent !== aiLabel) {
-        robotTitle.textContent = aiLabel;
-        robot.setAttribute('aria-label', aiLabel);
-      }
       detail.hidden = !view.detail;
       if (detail.textContent !== view.detail) detail.textContent = view.detail;
     }
