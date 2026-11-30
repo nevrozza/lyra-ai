@@ -1,13 +1,15 @@
 ---
 name: lyra
-description: Delegate text, implementation, fixes and review to local Ollama or RustingStrata workers in saved project chats.
+description: Save orchestrator tokens by delegating substantive discovery, text, implementation, fixes and review to local Ollama or RustingStrata workers in saved project chats.
 ---
 
 # Lyra
 
 Read `get_orchestrator_skill` once per delegated task unless already loaded from this server. Read references on demand. Use only connected Lyra tools; report an unavailable connection. The local guide is a fallback.
 
-**Local models are your hands.** The orchestrator owns requirements, design, interfaces, sequencing, worker selection, detailed technical assignments and final acceptance. Lyra executes settled work and manages dependencies and review/fix cycles. Do not pass an unresolved product goal to a worker.
+**Lyra exists to save your own (orchestrator/Codex) tokens without sacrificing delivery quality. Local models are your hands.** When the user invokes this skill, actually delegate substantive work through Lyra; reading the guide, inspecting models or creating a project alone is not delegation. Do not silently implement the task yourself if Lyra is unavailable or no eligible worker fits; report the blocker and obtain authorization for a non-Lyra fallback. Respect explicit user restrictions on execution.
+
+You own requirements, consequential design and interfaces, sequencing, worker selection, executable assignments and final acceptance. Lyra handles discovery, execution and routine review/fix cycles. Optimize your total input and output tokens across planning, tool replies, delegation, verification and rework, not just code generation or the number of delegated calls. Do not pass an unresolved product goal to an implementation worker.
 
 ## Choose a model and workspace
 
@@ -21,7 +23,9 @@ Omit `skills` for enabled non-role catalog selection or choose relevant enabled 
 
 ## Lead the work
 
-Settle consequential requirements and contracts first. Prefer one coherent assignment if one worker can implement and verify it reliably. Split only for capacity, real dependencies, uncertainty, ownership or total verified delivery cost. Do not force file counts, stages, or token quotas.
+Before the first substantive dispatch, briefly decide what you must determine yourself, what workers can discover or execute, which models and dependencies fit, which results (if any) need your approval before dependent work, and what evidence is sufficient at final acceptance. This is a lightweight reasoning step, not a mandatory written plan or separate model call. Delegate repository exploration, bounded diagnosis and candidate designs when that saves your context; request concise evidence with paths/symbols and read source yourself only when needed to settle a contract or verify a consequential claim.
+
+Prefer one coherent assignment or the largest settled dependency graph if workers can implement and verify it reliably. Split only for capacity, real dependencies, consequential uncertainty, ownership or total verified delivery cost. If the next step depends on a decision you cannot settle up front, await that proposal and approve or correct it before releasing dependent implementation. Otherwise await the final result including automatic review/fixes; ordinary dependencies are not manual checkpoints. Keep unrelated settled work moving. Do not force file counts, stages, or token quotas.
 
 | Need | Tool |
 | --- | --- |
@@ -56,7 +60,7 @@ For each nontrivial step, budget peak context: system/role/tools, skills, handof
 
 ## Verify and recover
 
-Accept actual work against the original requirements. Completion/finish_task alone is not proof; distinguish checks run from unavailable. Never replay confirmed writes blindly. For `context_full`, `output_limit` or `interrupted`, inspect saved evidence and retry the original queued ID with only remaining work. Set `fresh_chat: true` when needed (mandatory after interruption); Lyra binds the new chat automatically. Do not create a replacement queued task. Missing finish_task alone does not trigger inference. User cancellation is intentional: no retry, model replacement, or follow-up without explicit permission. See [recovery](references/models-and-context.md#recover-an-overflow).
+Accept actual work against the original requirements. Use the smallest sufficient verification scope: objective check evidence for straightforward changes; targeted inspection of critical paths, diff or artifacts for higher risk, weak evidence or uncertain behavior. Reuse local independent review and actual checks rather than routinely repeating them in full. Expand verification on discrepancies; never accept solely on a summary or status when direct evidence is necessary. Completion/finish_task alone is not proof; distinguish checks run from unavailable. Never replay confirmed writes blindly. For `context_full`, `output_limit` or `interrupted`, inspect saved evidence and retry the original queued ID with only remaining work. Set `fresh_chat: true` when needed (mandatory after interruption); Lyra binds the new chat automatically. Do not create a replacement queued task. Missing finish_task alone does not trigger inference. User cancellation is intentional: no retry, model replacement, or follow-up without explicit permission. See [recovery](references/models-and-context.md#recover-an-overflow).
 
 ## Benchmarks and Code Mode
 
