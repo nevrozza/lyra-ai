@@ -496,7 +496,7 @@ function renderBenchmarkOverview(record) {
   get('benchmark-full-date').textContent=s.report?.measured_at_unix?date(s.report.measured_at_unix):'';
   const renderFacts=(id,items)=>{
     const node=get(id);
-    node.replaceChildren(...items.map(([title,value])=>{
+    node.replaceChildren(...items.filter(([,value])=>value !== '—').map(([title,value])=>{
       const card=element('div','');card.className='benchmark-inline-fact';
       card.append(element('span',title),element('strong',value));return card;
     }));
