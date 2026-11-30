@@ -17,7 +17,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::{App, providers::{ModelRef, PiProvider, Provider}};
+use super::{App, mcp::AutoChoice, providers::{ModelRef, PiProvider, Provider}};
 use crate::ollama::ModelAction;
 
 const LINK_PREFIX: &str = "lyra-ollama--";
@@ -133,7 +133,13 @@ impl Models {
             return Ok(true);
         }
         if action.uses_context() {
-            let tokens = Provider::RustingStrata.managed_context(app, model, None)?.ok_or("Missing context")?;
+            let tokens = match Provider::RustingStrata.managed_context(app, model, None)? {
+                Some(tokens) => tokens,
+                None => {
+                    let choice = self.auto_context(app, model, &crate::benchmark::gpu_snapshot());
+                    choice.tokens.ok_or(choice.reason)?
+                }
+            };
             self.prepare(&provider, model, tokens)?;
             let mut state = self.state.lock().map_err(|error| error.to_string())?;
             if matches!(action, ModelAction::Pin) { state.pinned = Some((model.to_owned(), tokens)); }
@@ -147,6 +153,93 @@ impl Models {
             return Ok(true);
         }
         Ok(stats.resident() == Some(target.id))
+    }
+
+    // Profiles are valid only for the same local GGUF, engine executable,
+    // GPU/driver and stable upstream load options. Unknown external files
+    // remain usable with manual windows, not automatic memory admission.
+    pub(super) fn profile_identity(&self, provider: &PiProvider, model: &str, gpus: &[crate::telemetry::Gpu]) -> Result<(String, u64), String> {
+        let [gpu] = gpus else { return Err("Auto requires one measurable NVIDIA GPU".into()); };
+        let vram = gpu.vram.as_ref().ok_or("GPU telemetry unavailable")?;
+        if gpu.uuid.is_empty() || gpu.driver_version.is_empty() { return Err("GPU identity unavailable".into()); }
+        let target = ModelRef::parse(model)?;
+        let settings = engine::Settings::load(&self.data).map_err(|error| error.to_string())?;
+        let files = ModelFiles { directory: settings.models_directory(), sources: BTreeMap::new() };
+        let mut models = Vec::new();
+        files.read_models(&files.directory, 0, &mut models).map_err(|error| error.to_string())?;
+        let candidates: Vec<_> = models.iter().filter(|entry| entry.name == target.id).collect();
+        let [entry] = candidates.as_slice() else { return Err("Unique local GGUF identity unavailable".into()); };
+        let fingerprint = |path: &Path| -> Result<(PathBuf, u64, u128), String> {
+            let path = fs::canonicalize(path).map_err(|error| error.to_string())?;
+            let meta = fs::metadata(&path).map_err(|error| error.to_string())?;
+            let stamp = meta.modified().map_err(|error| error.to_string())?
+                .duration_since(std::time::UNIX_EPOCH).map_err(|error| error.to_string())?.as_nanos();
+            Ok((path, meta.len(), stamp))
+        };
+        let file = fingerprint(&files.directory.join(&entry.file))?;
+        let executable = fingerprint(&settings.executable_path().ok_or("Engine executable unavailable")?)?;
+        let inventory = provider.strata_inventory()?;
+        let known: Vec<_> = inventory["models"].as_array().ok_or("Engine catalog unavailable")?
+            .iter().filter(|entry| entry["id"].as_str() == Some(target.id)).collect();
+        let [known] = known.as_slice() else { return Err("Unique engine model identity unavailable".into()); };
+        if known["bytes"].as_u64() != Some(file.1) || file.1 == 0 {
+            return Err("Engine and local weight size disagree".into());
+        }
+        let options = &inventory["options"];
+        if options["gpu"].as_bool() != Some(true) { return Err("Engine GPU mode unavailable".into()); }
+        let value = serde_json::json!({
+            "schema": 1, "model": model, "file": file, "executable": executable,
+            "gpu": [&gpu.uuid, &gpu.driver_version], "vram": vram.total,
+            "kv": options["kv"], "cache_ram": options["cache_ram"], "vram_margin": options["vram_margin"],
+        });
+        Ok((crate::benchmark::stable_revision(&serde_json::to_vec(&value).map_err(|error| error.to_string())?), file.1))
+    }
+
+    pub(super) fn auto_context(&self, app: &App, model: &str, gpus: &[crate::telemetry::Gpu]) -> AutoChoice {
+        let Ok(provider) = Provider::RustingStrata.pi(Some(app)) else { return AutoChoice::unavailable("RustingStrata is offline"); };
+        let Ok(stats) = provider.strata_stats() else { return AutoChoice::unavailable("RustingStrata residency unavailable"); };
+        if stats.loading || stats.busy != 0 { return AutoChoice::unavailable("RustingStrata is busy"); }
+        if self.pinned() {
+            return if stats.resident().is_some_and(|id| model == format!("rustingstrata::{id}")) {
+                AutoChoice::chosen(stats.ctx, "pinned", "reuse pinned context")
+            } else { AutoChoice::unavailable("unpin the current RustingStrata model") };
+        }
+        let Ok(record) = app.strata_benchmarks.get(model) else { return AutoChoice::unavailable("benchmark unavailable"); };
+        let Some(profile) = record.provider_profile else { return AutoChoice::unavailable("run the quick or full benchmark to measure context windows"); };
+        let Ok((identity, _)) = self.profile_identity(&provider, model, gpus) else { return AutoChoice::unavailable("model or GPU identity unavailable"); };
+        if identity != profile.identity { return AutoChoice::unavailable("profile identity changed; rerun benchmark"); }
+        let [gpu] = gpus else { return AutoChoice::unavailable("single GPU telemetry required"); };
+        let Some(vram) = &gpu.vram else { return AutoChoice::unavailable("GPU memory telemetry unavailable"); };
+        // Only credit memory of a matching measured resident profile. Never
+        // credit another runner or an unknown warm load.
+        let reclaim = if stats.resident().is_some_and(|id| model == format!("rustingstrata::{id}")) {
+            profile.points.iter().find(|p| p.sample.context_tokens == stats.ctx)
+                .and_then(|p| p.resident_gpu_bytes).unwrap_or(0)
+        } else { 0 };
+        let available = vram.total.saturating_sub(vram.used).saturating_add(reclaim).min(vram.total);
+        match profile.fit(crate::context::gpu_budget(available, 1)) {
+            Some(tokens) => AutoChoice::chosen(tokens, "measured", "largest cold-measured context fitting VRAM without a large generation slowdown"),
+            None => AutoChoice::unavailable("no measured context fits the VRAM and generation speed limits"),
+        }
+    }
+
+    pub(super) fn empty_for_profile(&self, app: &App) -> Result<PiProvider, String> {
+        let provider = Provider::RustingStrata.pi(Some(app))?;
+        let stats = provider.strata_stats()?;
+        provider.ensure_strata_idle(&stats)?;
+        let mut state = self.state.lock().map_err(|error| error.to_string())?;
+        if state.pinned.is_some() { return Err("Unpin RustingStrata before profiling".into()); }
+        if stats.resident().is_some() || stats.unloaded {
+            let settings = engine::Settings::load(&self.data).map_err(|error| error.to_string())?;
+            state.restart_empty(&settings, &self.data, || app.task.borrow().closed())?;
+        }
+        drop(state);
+        let replacement = Provider::RustingStrata.pi(Some(app))?;
+        let actual = replacement.strata_stats()?;
+        if actual.loading || actual.busy != 0 || actual.resident().is_some() || actual.unloaded {
+            return Err("Cannot confirm an empty RustingStrata engine".into());
+        }
+        Ok(replacement)
     }
 
     pub(super) fn context_tokens(&self) -> Result<u32, String> {

@@ -391,6 +391,26 @@ async fn context_estimate(
     State(app): State<Arc<App>>,
     Query(request): Query<SelectRequest>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
+    if super::providers::ModelRef::parse(&request.model).is_ok_and(|model| model.provider == super::providers::Provider::RustingStrata) {
+        let metrics = app.metrics.lock().await.sample().await;
+        let store = app.clone();
+        let model = request.model;
+        return tokio::task::spawn_blocking(move || {
+            let auto = store.strata_models.auto_context(&store, &model, &metrics.gpus);
+            let record = store.strata_benchmarks.get(&model).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            let preview = |point: &benchmark::ProviderPoint| serde_json::json!({
+                "source":"measured", "total_bytes_excluding_unknown_kv":point.verified_gpu_bytes,
+                "kv_included":true
+            });
+            let points = record.provider_profile.as_ref().filter(|_| auto.source == "measured")
+                .map(|profile| profile.points.iter().filter(|p| p.verified_gpu_bytes.is_some())
+                    .map(|p| (p.sample.context_tokens, preview(p))).collect::<std::collections::BTreeMap<_,_>>()).unwrap_or_default();
+            Ok(Json(serde_json::json!({
+                "auto_context_tokens":auto.tokens,"auto_context_source":auto.source,"auto_context_reason":auto.reason,
+                "auto_memory":auto.tokens.and_then(|tokens| points.get(&tokens)), "memory_by_context":points
+            })))
+        }).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    }
     let model = model_name(&request.model).map_err(|_| StatusCode::BAD_REQUEST)?;
     let source = model.clone();
     let estimate = tokio::task::spawn_blocking(move || context::estimate_auto(&source))

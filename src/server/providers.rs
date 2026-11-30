@@ -154,6 +154,16 @@ impl PiProvider {
         Ok(reused)
     }
 
+    pub(super) fn strata_inventory(&self) -> Result<Value, String> {
+        let root = self.base_url.strip_suffix("/v1").ok_or("Invalid provider URL")?;
+        self.request("GET", &format!("{root}/api/models"), Duration::from_secs(10))
+            .call().map_err(|error| error.to_string())?.into_json().map_err(|error| error.to_string())
+    }
+    pub(super) fn strata_props(&self) -> Result<Value, String> {
+        let root = self.base_url.strip_suffix("/v1").ok_or("Invalid provider URL")?;
+        self.request("GET", &format!("{root}/props"), Duration::from_secs(3))
+            .call().map_err(|error| error.to_string())?.into_json().map_err(|error| error.to_string())
+    }
     pub(super) fn observed_context(&self) -> Option<u64> {
         let root = self.base_url.strip_suffix("/v1")?;
         let props: Value = self
@@ -172,8 +182,7 @@ impl Provider {
     pub(super) fn managed_context(self, app: &App, model: &str, requested: Option<u32>) -> Result<Option<u32>, String> {
         if self == Self::Ollama { return Ok(None); }
         let saved = super::models::model_context(app, model)?;
-        let default = app.strata_models.context_tokens()?;
-        Self::select_context(requested, saved, default).map(Some)
+        requested.or(saved).map(|tokens| Self::select_context(Some(tokens), None, tokens)).transpose()
     }
 
     fn select_context(requested: Option<u32>, saved: Option<u32>, default: u32) -> Result<u32, String> {

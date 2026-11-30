@@ -104,20 +104,6 @@ export function createContextSettings(session, {
 
   function renderContextChoice() {
     const tokens = contextOptions[contextSize.value];
-    if (isStrata(displayedModel())) {
-      const label = value => value == null ? 'По умолчанию' : contextLabel(value);
-      get('context-choice').textContent = label(tokens);
-      summaryValue.textContent = getRecord() ? label(getRecord().context_tokens) : '—';
-      summaryValue.dataset.unavailable = 'false';
-      summaryValue.title = '';
-      contextSize.setAttribute('aria-valuetext', label(tokens));
-      get('context-note').textContent = tokens == null ? 'Контекст сервера. Auto по памяти пока недоступен.' : 'Размер применяется при следующей загрузке.';
-      get('context-memory-warning').hidden = true;
-      get('benchmark-profile-auto').hidden = true;
-      get('benchmark-profile-results').dataset.autoContext = '';
-      markBenchmarkSelection();
-      return;
-    }
     const memory = tokens == null ? autoMemory : contextMemory?.[tokens];
     const auto = tokens == null ? configuredAutoContext : null;
     const label = contextLabel(tokens) + (auto ? ` · ${whole.format(auto)} токенов` : '');
@@ -172,7 +158,7 @@ export function createContextSettings(session, {
       contextMemory = autoMemory = configuredAutoContext = autoSource = autoReason = undefined;
       renderContextChoice();
     }
-    if (!model || isStrata(model)) return;
+    if (!model) return;
     let estimate;
     try {
       const response = await fetch(`/model/context/estimate?model=${encodeURIComponent(model)}`);

@@ -993,7 +993,7 @@ async fn run_pi(
     }
     let requested_context = request.context_tokens.map(NonZeroU32::get);
     let managed_context = engine.managed_context(&app, &model, requested_context)?;
-    let (mut tokens, think, code_mode) = if managed_context.is_some() {
+    let (mut tokens, think, code_mode) = if engine == Provider::RustingStrata {
         let record = model_settings(&app, &model)?;
         if !text_only && record.pi_check == Some(false) {
             return Err(format!("{model} failed Lyra's Pi check. Repeat the check or select another model."));
@@ -1035,11 +1035,7 @@ async fn run_pi(
         session_id,
         work: !text_only,
     };
-    let mut selection = request.context_selection.unwrap_or_else(|| {
-        if managed_context.is_some() && requested_context.is_none() && model_settings(&app, &model).ok().and_then(|record| record.context_tokens).is_none() {
-            AutoChoice::provider(tokens.expect("provider default"))
-        } else { AutoChoice::manual(tokens) }
-    });
+    let mut selection = request.context_selection.unwrap_or_else(|| AutoChoice::manual(tokens));
     let delegation = match reserved {
         Some(id) => {
             if tokens.is_none() {
@@ -1053,7 +1049,7 @@ async fn run_pi(
                 return Err("Lyra is busy, stopped, or the project chat is already active".into());
             }
             if tokens.is_none() {
-                let selected = plan_auto_context(&app, &model, 1, 1).await?
+                let selected = plan_queued_context(&app, &model, requested_context, 1, 1).await?
                     .ok_or("No safe automatic context available while other models are starting or running; wait or specify context_tokens explicitly")?;
                 selection = selected;
                 tokens = selected.tokens;
@@ -1446,9 +1442,13 @@ async fn inspect(app: Arc<App>, request: Inspect) -> Result<String, String> {
             let benchmark = store.strata_benchmarks.get(&model).map_err(|error| error.to_string())?;
             Ok::<_, String>((model, benchmark))
         }).await.map_err(|error| error.to_string())??;
-        let context_window = engine.managed_context(&app, &model, request.context_tokens.map(NonZeroU32::get))?;
-        let context_source = if request.context_tokens.is_some() || benchmark.context_tokens.is_some() { "manual" } else { "provider" };
-        return Ok(json!({ "model": model, "context_tokens": context_window, "context_source": context_source,
+        let selection = match engine.managed_context(&app, &model, request.context_tokens.map(NonZeroU32::get))? {
+            Some(tokens) => AutoChoice::manual(Some(tokens)),
+            None => { let metrics = fresh_metrics(&app).await; app.strata_models.auto_context(&app, &model, &metrics.gpus) }
+        };
+        let context_window = selection.tokens;
+        let context_source = selection.source;
+        return Ok(json!({ "model": model, "context_tokens": context_window, "context_source": context_source, "context_reason": selection.reason,
             "benchmark_and_settings": benchmark, "busy": app.task.borrow().busy() }).to_string());
     }
     let metrics = app.metrics.lock().await.sample().await;
@@ -1705,7 +1705,7 @@ impl AutoChoice {
         Self { tokens: None, source: "unavailable", reason }
     }
 
-    fn chosen(tokens: u32, source: &'static str, reason: &'static str) -> Self {
+    pub(super) fn chosen(tokens: u32, source: &'static str, reason: &'static str) -> Self {
         Self { tokens: Some(tokens), source, reason }
     }
 }
@@ -1904,9 +1904,14 @@ pub(super) async fn plan_auto_context(
 pub(super) async fn plan_queued_context(
     app: &App, model: &str, requested: Option<u32>, slots: usize, models: usize,
 ) -> Result<Option<AutoChoice>, String> {
-    if let Some(tokens) = ModelRef::parse(model)?.provider.managed_context(app, model, requested)? {
-        let manual = requested.is_some() || model_settings(app, model)?.context_tokens.is_some();
-        return Ok(Some(if manual { AutoChoice::manual(Some(tokens)) } else { AutoChoice::provider(tokens) }));
+    let provider = ModelRef::parse(model)?.provider;
+    if provider == Provider::RustingStrata {
+        if let Some(tokens) = provider.managed_context(app, model, requested)? {
+            return Ok(Some(AutoChoice::manual(Some(tokens))));
+        }
+        let metrics = fresh_metrics(app).await;
+        // Synchronous provider inventory reads do not need a Tokio runtime.
+        return Ok(Some(app.strata_models.auto_context(app, model, &metrics.gpus)));
     }
     let manual = match requested {
         Some(_) => requested,
