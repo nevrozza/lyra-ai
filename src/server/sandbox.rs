@@ -93,9 +93,18 @@ impl Sandbox {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&snapshot, fs::Permissions::from_mode(0o755))?;
         }
-        let info = self.control(&config, &["info", "--format", "{{.OSType}}"]).await?;
-        if !info.success() || info.stdout.trim() != "linux" {
+        let info = self.control(&config, &["info", "--format",
+            r#"{"os":{{json .OSType}},"security":{{json .SecurityOptions}},"memory":{{json .MemoryLimit}},"swap":{{json .SwapLimit}},"cpu":{{json .CpuCfsQuota}},"pids":{{json .PidsLimit}}}"#]).await?;
+        if !info.success() {
             return Err(invalid("SANDBOX_UNAVAILABLE: a working local Linux-container engine is required"));
+        }
+        let info: Value = serde_json::from_str(info.stdout.trim())?;
+        if info["os"] != "linux"
+            || !["memory", "swap", "cpu", "pids"].iter().all(|key| info[*key].as_bool() == Some(true))
+            || !info["security"].as_array().is_some_and(|options| options.iter().any(|option|
+                option.as_str().is_some_and(|option| option.starts_with("name=seccomp") && !option.contains("unconfined"))))
+        {
+            return Err(invalid("SANDBOX_UNAVAILABLE: Linux seccomp and enforced CPU/memory/swap/PID limits are required"));
         }
         let image = self.control(&config, &["image", "inspect", "--format", "{{json .Config.Volumes}}", &self.image]).await?;
         if !image.success() || !serde_json::from_str::<Value>(image.stdout.trim())
