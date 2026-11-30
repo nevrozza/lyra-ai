@@ -66,9 +66,8 @@ export function renderBenchmark(record, message, provider = 'Ollama') {
     speed.append(input, output);
     const launch = element('td', point.was_loaded ? 'Прогрета' : elapsed(point.load_ms));
     const status = element('td', '');
-    const failure = point.profile_failure_reason ??
-      (slowdown != null ? `Скорость генерации снизилась на ${slowdown}%.` :
-        !verified ? 'Недостаточно данных о скорости.' : null);
+    const failure = slowdown != null ? `Скорость генерации снизилась на ${slowdown}%.` :
+        !verified ? 'Недостаточно данных о скорости.' : null;
     const marker = element('span', failure ? '✕' : '✓');
     const reason = failure ?? 'Скорость одобрена; наличие памяти проверяется при запуске.';
     marker.className = 'benchmark-status-icon';
@@ -79,7 +78,8 @@ export function renderBenchmark(record, message, provider = 'Ollama') {
     marker.title = reason;
     const fill = point.profile_fill;
     status.title = `${reason} Прирост VRAM: ${mem(coldDelta(point))}. Прирост RAM: ${mem(ramDelta(point))}. По Ollama: ${mem(point.model_vram_bytes)} VRAM / ${mem(point.model_ram_bytes)} RAM.` +
-      (fill ? ` Заполнение: ${fill.input_tokens ?? '—'}/${point.context_tokens}, вывод: ${fill.output_tokens ?? '—'}. ${fill.error ?? ''}` : ' Старый профиль без проверки заполнения.');
+      (fill ? ` Заполнение: ${fill.input_tokens ?? '—'}/${point.context_tokens}, вывод: ${fill.output_tokens ?? '—'}. ${fill.error ?? ''}` : ' Старый профиль без проверки заполнения.') +
+      (point.profile_failure_reason && point.profile_failure_reason!==failure ? ' Диагностика: '+point.profile_failure_reason : '');
     status.append(marker);
     const choice = element('span', 'Выбор Auto');
     choice.className = 'benchmark-auto-choice visually-hidden';
@@ -451,7 +451,10 @@ function renderBenchmarkOverview(record) {
   const date=value=>value?new Date(value*1000).toLocaleString('ru-RU',{dateStyle:'short',timeStyle:'short'}):'';
   const fixed=s.fixed?.status==='complete'?s.fixed.summary:null;
   get('benchmark-quick-state').textContent=s.quickState;
-  get('benchmark-quick-date').textContent=s.fixed?.measured_at_unix?'4K: '+date(s.fixed.measured_at_unix):'';
+  const contextDates=(record?.memory_profile?.points??[]).map(p=>Date.parse(p.measured_at)).filter(Number.isFinite);
+  const providerDates=(record?.provider_profile?.points??[]).map(p=>p.sample.measured_at_unix).filter(Number.isFinite);
+  const contextDate=Math.max(0,...contextDates.map(ms=>ms/1000),...providerDates);
+  get('benchmark-quick-date').textContent=[s.fixed?.measured_at_unix?'4K: '+date(s.fixed.measured_at_unix):'',contextDate?'Контекст: '+date(contextDate):''].filter(Boolean).join(' · ');
   get('benchmark-full-state').textContent=s.fullState;
   get('benchmark-full-date').textContent=s.report?.measured_at_unix?date(s.report.measured_at_unix):'';
   const renderFacts=(id,items)=>{
