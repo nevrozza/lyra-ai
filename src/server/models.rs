@@ -430,6 +430,8 @@ struct ThinkingSettings {
     think: Option<ollama::Think>,
     default: serde_json::Value,
     off_uses_lowest: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    capability: Option<super::rustingstrata::ThinkingCapability>,
 }
 
 async fn model_thinking(
@@ -442,22 +444,20 @@ async fn model_thinking(
         if engine == Provider::RustingStrata {
             let known = engine.catalog(&app).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
             if !known.contains(&request.model) { return Err(StatusCode::NOT_FOUND); }
-            if super::providers::strata_nonthinking_model(&request.model) {
-                return Ok(Json(ThinkingSettings {
-                    options: Vec::new(),
-                    think: Some(ollama::Think::Enabled(false)),
-                    default: serde_json::json!(false),
-                    off_uses_lowest: false,
-                }));
-            }
-            let think = app.strata_benchmarks.get(&request.model).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?.think;
+            use super::rustingstrata::ThinkingCapability;
+            let provider = engine.pi(Some(&app)).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            let capability = app.strata_models.thinking_capability(&provider, &request.model);
+            let saved = app.strata_benchmarks.get(&request.model).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?.think;
+            let think = capability.effective(saved);
+            let non_thinking = capability == ThinkingCapability::NonThinking;
             // Upstream accepts enable_thinking. Whether a model can truly omit
             // reasoning is architecture-specific (e.g. Inkling retains a short block).
             return Ok(Json(ThinkingSettings {
-                options: vec![ollama::Think::Enabled(false), ollama::Think::Enabled(true)],
+                options: if non_thinking { Vec::new() } else { vec![ollama::Think::Enabled(false), ollama::Think::Enabled(true)] },
                 think,
-                default: serde_json::json!(true),
+                default: serde_json::json!(!non_thinking),
                 off_uses_lowest: false,
+                capability: Some(capability),
             }));
         }
         let estimate = context::estimate(&request.model).ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
@@ -474,6 +474,7 @@ async fn model_thinking(
             think,
             default: estimate.thinking["default"].clone(),
             off_uses_lowest,
+            capability: None,
         }))
     })
     .await
@@ -493,10 +494,6 @@ async fn set_model_thinking(
     if let Some(model) = target
         && ModelRef::parse(&model).is_ok_and(|reference| reference.provider == Provider::RustingStrata)
     {
-        if super::providers::strata_nonthinking_model(&model)
-            && request.think.as_ref().is_some_and(|value| !matches!(value, ollama::Think::Enabled(false))) {
-            return StatusCode::BAD_REQUEST;
-        }
         if request.think.as_ref().is_some_and(|value| !matches!(value, ollama::Think::Enabled(_))) {
             return StatusCode::BAD_REQUEST;
         }
@@ -511,6 +508,11 @@ async fn set_model_thinking(
         let result = tokio::task::spawn_blocking(move || {
             let known = Provider::RustingStrata.catalog(&store).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
             if !known.contains(&model) { return Err(StatusCode::NOT_FOUND); }
+            let provider = Provider::RustingStrata.pi(Some(&store)).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            if request.think.as_ref().is_some_and(|value| matches!(value, ollama::Think::Enabled(true)))
+                && store.strata_models.thinking_capability(&provider, &model) == super::rustingstrata::ThinkingCapability::NonThinking {
+                return Err(StatusCode::BAD_REQUEST);
+            }
             store.strata_benchmarks.set_thinking(model, request.think).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
         }).await;
         return match result {
