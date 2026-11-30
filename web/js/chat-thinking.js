@@ -26,6 +26,8 @@ export function createThinkingControl() {
   let settings;
   let saving = false;
   let optionsKey;
+  const thinkingNote = get('chat-thinking-note');
+  const originalNote = thinkingNote.textContent;
 
   function isOpen() {
     return popover.matches(':popover-open');
@@ -62,7 +64,13 @@ export function createThinkingControl() {
     button.setAttribute('aria-label', buttonLabel.textContent);
     button.dataset.active = String(selected != null && selected !== false && selected !== 'off');
     get('chat-thinking-name').textContent = model ?? '';
-    get('chat-thinking-note').hidden = !settings?.off_uses_lowest;
+    const capabilityNote = settings?.capability === 'unknown'
+      ? 'Поддержка Thinking не определена по метаданным модели.'
+      : settings?.capability === 'reasoning'
+        ? 'Шаблон содержит размышления, но возможность переключения не подтверждена.'
+        : '';
+    thinkingNote.textContent = capabilityNote || originalNote;
+    thinkingNote.hidden = !capabilityNote && !settings?.off_uses_lowest;
     const key = JSON.stringify(settings?.options ?? []);
     if (key !== optionsKey) {
       optionsKey = key;
