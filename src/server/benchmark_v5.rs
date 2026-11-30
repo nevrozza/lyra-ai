@@ -299,7 +299,19 @@ pub(super) async fn benchmark_context(app: &Arc<App>, model: &str) -> Result<(u3
             store.strata_models.auto_context(&store, &name, &metrics.gpus)
         }
     }).await.map_err(|error| error.to_string())?;
-    let tokens = choice.tokens.ok_or_else(|| format!("Auto context unavailable: {}", choice.reason))?;
+    let tokens = choice.tokens.ok_or_else(|| {
+        let detail = engine.store(app).get(model).ok().and_then(|record| {
+            if engine == Provider::RustingStrata {
+                record.provider_profile.and_then(|profile| profile.stopped_reason)
+            } else {
+                record.memory_profile.and_then(|profile| profile.stopped_reason)
+            }
+        });
+        match detail {
+            Some(reason) => format!("Auto context unavailable: {}; context profiling stopped: {reason}", choice.reason),
+            None => format!("Auto context unavailable: {}", choice.reason),
+        }
+    })?;
     Ok((tokens, if engine == Provider::Ollama { "auto_solo" } else { choice.source }))
 }
 
@@ -325,6 +337,10 @@ pub(super) async fn run_pi_stage(app: &Arc<App>, model: &str, quick: bool, token
     // Cleanup is required even if preparation failed. Do not turn a cleanup
     // error into a fake successful compatibility result or start another arm.
     let cleanup = models::isolate_benchmark(app, vec![model.to_owned()]).await;
+    if app.task.borrow().benchmark_stop_requested() {
+        // Cancellation is not evidence that the model lacks tool support.
+        return cleanup;
+    }
     let store = app.clone();
     let name = model.to_owned();
     tokio::task::spawn_blocking(move || {
