@@ -93,7 +93,7 @@ fn scorecard(record: &benchmark::Record, identity: Option<bool>, details: bool) 
         if let Some(fields) = value.as_object_mut() {
             // Keep actual per-scenario counts, evidence identity and context.
             // Raw timing/usage samples and verbose environment are opt-in.
-            for key in ["environment", "review", "off", "on", "long_context", "passed_by_scenario_off_on"] {
+            for key in ["environment", "review", "off", "on", "long_context", "long_context_profile", "passed_by_scenario_off_on"] {
                 fields.remove(key);
             }
         }
@@ -191,7 +191,7 @@ fn exact_model(app: &App, metrics: &telemetry::Metrics, requested: &str, window:
                 let point = p.points.iter().find(|p| Some(p.sample.context_tokens) == selection.tokens)?;
                 let (vram, ram) = point.resource_bytes(app.resources.limits().hybrid)?;
                 Some(json!({"source":"measured","context_tokens":selection.tokens,
-                    "total_bytes_excluding_unknown_kv":vram,"required_ram_bytes":ram,"kv_included":true,
+                    "required_vram_bytes":vram,"required_ram_bytes":ram,"kv_included":true,
                     "speed_approved":point.comparable_generation_rate().is_some() && p.slowdown(point).is_none()}))
             }).unwrap_or(Value::Null);
         let capability = engine.thinking_capability(app, &worker, &model);
