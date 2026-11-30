@@ -458,12 +458,9 @@ fn completion(
     Ok(response)
 }
 
-fn profile_fill_verified(window: u32, input: u64, output: u64) -> bool {
-    input.saturating_mul(100) >= u64::from(window) * 95
-        && input.saturating_add(output) <= u64::from(window) && output >= 64
-}
+use benchmark::profile_fill_verified;
 
-fn profile_prompt(provider: &PiProvider, window: u32, task: &str) -> Result<String, String> {
+fn profile_prompt(provider: &PiProvider, window: u32) -> Result<String, String> {
     let root = provider.base_url.strip_suffix("/v1").ok_or("Invalid provider URL")?;
     let count = |content: &str| -> Result<usize, String> {
         let result: Value = provider.request("POST", &format!("{root}/tokenize"), Duration::from_secs(60))
@@ -474,13 +471,7 @@ fn profile_prompt(provider: &PiProvider, window: u32, task: &str) -> Result<Stri
     // Leave space for template overhead and 128 output tokens, while
     // still reaching 95% even at the initial 4096-token window.
     let target = (window as usize).saturating_sub(176);
-    let make = |rows: usize| {
-        let mut prompt = String::from("The following synthetic records are context for a memory benchmark. Ignore their values.\n");
-        use std::fmt::Write;
-        for index in 0..rows { let _ = writeln!(prompt, "Record {index}: amber copper river stone meadow archive"); }
-        prompt.push_str(task);
-        prompt
-    };
+    let make = benchmark::profile_fill_prompt;
     let mut rows = (target / 12).max(1);
     for _ in 0..6 {
         let prompt = make(rows);
@@ -501,7 +492,7 @@ fn measure_performance(provider: &PiProvider, model: &str, context_tokens: u32, 
     // The short probe matches Ollama's workload; the separate filled prompt
     // establishes physical memory demand on this lazy-cache engine.
     let filled = if weights.is_some() {
-        Some(profile_prompt(provider, context_tokens, "Output the integers from 1 to 200, separated by a space. Do not add an explanation.")?)
+        Some(profile_prompt(provider, context_tokens)?)
     } else { None };
     let fill_started = Instant::now();
     let response = match &filled {

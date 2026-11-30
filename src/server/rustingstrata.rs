@@ -242,7 +242,7 @@ impl Models {
         let options = &inventory["options"];
         if options["gpu"].as_bool() != Some(true) { return Err("Engine GPU mode unavailable".into()); }
         let value = serde_json::json!({
-            "schema": 1, "model": model, "file": file, "executable": executable,
+            "schema": 2, "profile_protocol": "near_full_v5", "model": model, "file": file, "executable": executable,
             "gpu": [&gpu.uuid, &gpu.driver_version], "vram": vram.total,
             "kv": options["kv"], "cache_ram": options["cache_ram"], "vram_margin": options["vram_margin"],
         });

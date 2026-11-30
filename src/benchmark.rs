@@ -25,6 +25,30 @@ pub(crate) fn stable_revision(bytes:&[u8])->String{
 pub(crate) const PROMPT: &str = "Explain how a hash table works to a beginner. Cover hashing, collisions, and resizing. Give a short example and then describe the time complexity.";
 pub(crate) const TOKEN_LIMIT: u32 = 128;
 pub(crate) const SEED: u32 = 42;
+pub(crate) const PROFILE_TASK: &str = "Output the integers from 1 to 200, separated by a space. Do not add an explanation.";
+
+pub(crate) fn profile_fill_verified(window: u32, input: u64, output: u64) -> bool {
+    input.saturating_mul(100) >= u64::from(window) * 95
+        && input.saturating_add(output) <= u64::from(window) && output >= 64
+}
+
+pub(crate) fn profile_fill_prompt(rows: usize) -> String {
+    let mut prompt = String::from("The following synthetic records are context for a memory benchmark. Ignore their values.\n");
+    use std::fmt::Write as _;
+    for index in 0..rows { let _ = writeln!(prompt, "Record {index}: amber copper river stone meadow archive"); }
+    prompt.push_str(PROFILE_TASK);
+    prompt
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct ProfileFill {
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    attempts: usize,
+    verified: bool,
+    error: Option<String>,
+}
 
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -415,6 +439,8 @@ pub struct Measurement {
     cold_isolated: bool,
     #[serde(default)]
     profile_gpu_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    profile_fill: Option<ProfileFill>,
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     generation_slowdown_percent: Option<u8>,
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
@@ -480,9 +506,11 @@ pub struct MemoryProfile {
 }
 
 fn environment() -> BTreeMap<String, String> {
-    ["OLLAMA_NUM_PARALLEL", "OLLAMA_KV_CACHE_TYPE", "OLLAMA_FLASH_ATTENTION",
+    let mut result: BTreeMap<_, _> = ["OLLAMA_NUM_PARALLEL", "OLLAMA_KV_CACHE_TYPE", "OLLAMA_FLASH_ATTENTION",
      "OLLAMA_GPU_OVERHEAD", "OLLAMA_CONTEXT_LENGTH", "CUDA_VISIBLE_DEVICES"]
-        .into_iter().map(|key| (key.to_owned(), std::env::var(key).unwrap_or_default())).collect()
+        .into_iter().map(|key| (key.to_owned(), std::env::var(key).unwrap_or_default())).collect();
+    result.insert("LYRA_PROFILE_PROTOCOL".into(), "near_full_v5".into());
+    result
 }
 
 fn identity(digest: String, version: String, gpus: &[telemetry::Gpu]) -> Option<ProfileIdentity> {
@@ -581,6 +609,9 @@ impl Measurement {
         if !self.cold_isolated || self.was_loaded { return Err("Не удалось подтвердить холодный изолированный запуск."); }
         if self.measured_context_tokens.is_none() || self.context_tokens.map(u64::from) != self.measured_context_tokens {
             return Err("Фактический контекст не совпадает с запрошенным или неизвестен.");
+        }
+        if self.profile_fill.as_ref().is_some_and(|fill| !fill.verified) {
+            return Err("Не подтверждено заполнение не менее 95% контекста.");
         }
         if weights == 0 { return Err("Размер весов модели неизвестен."); }
         let total = self.ollama_total_bytes.ok_or("Ollama не сообщила общий объём памяти runner.")?;
@@ -1149,7 +1180,7 @@ pub fn measure_profile(
             profile.stopped_reason = Some(USER_STOPPED.into());
             break;
         }
-        match measure(model, Some(tokens), &mut on_stage) {
+        match measure(model, Some(tokens), &mut on_stage, &should_stop) {
             Ok(mut point) => {
                 point.profile_gpu_bytes = point.verified_gpu_bytes(weights);
                 let available = point.gpu_memory.first()
@@ -1189,6 +1220,7 @@ fn measure(
     model: &str,
     context_tokens: Option<u32>,
     mut on_stage: impl FnMut(Stage),
+    should_stop: impl Fn() -> bool,
 ) -> Result<Measurement, String> {
     let backend = context::backend_model(model, context_tokens)?;
     let loaded = ollama::running_models().ok_or("Не удалось проверить память Ollama.")?;
@@ -1202,8 +1234,9 @@ fn measure(
     });
     let mut request = json!({
         "model": backend,
-        "prompt": PROMPT,
+        "messages": [{"role":"user","content":PROMPT}],
         "stream": true,
+        "think": false,
         "options": { "num_predict": TOKEN_LIMIT, "seed": SEED, "temperature": 0.0 }
     });
     if let Some(tokens) = context_tokens {
@@ -1211,6 +1244,9 @@ fn measure(
     }
     if let Some(keep_alive) = retention(resident) {
         request["keep_alive"] = keep_alive;
+    }
+    if context_tokens.is_some() && resident.is_none() {
+        request["keep_alive"] = json!("5m");
     }
     on_stage(if was_loaded {
         Stage::Prefill
@@ -1221,7 +1257,7 @@ fn measure(
     let sampler = GpuSampler::start();
     let generation = (|| {
         let response = ollama::agent(Duration::from_secs(300))
-        .post("http://127.0.0.1:11434/api/generate")
+        .post("http://127.0.0.1:11434/api/chat")
         .send_json(request)
         .map_err(|error| match error {
             ureq::Error::Status(status, response) => {
@@ -1237,6 +1273,12 @@ fn measure(
 
         read_generation(BufReader::new(response.into_reader()), &mut on_stage)
     })();
+    // Keep the short-probe speed distinct from the filled-window memory.
+    // The same sampler spans both requests so lazy caches are accounted for.
+    let profile_fill = context_tokens.filter(|_| generation.is_ok() && !was_loaded).map(|window| {
+        on_stage(Stage::Prefill);
+        measure_profile_fill(&backend, window, &should_stop)
+    });
     on_stage(Stage::MeasuringMemory);
     let measured_models = ollama::running_models();
     let cold_isolated = loaded.is_empty() && measured_models.as_ref().is_some_and(|models|
@@ -1284,6 +1326,7 @@ fn measure(
         gpu_memory,
         cold_isolated,
         profile_gpu_bytes: None,
+        profile_fill,
         generation_slowdown_percent: None,
         profile_failure_reason: None,
         token_memory_bytes_f16: bytes_per_token
@@ -1305,6 +1348,55 @@ fn measure(
         seed: SEED,
         temperature: 0.0,
     })
+}
+
+fn measure_profile_fill(backend: &str, window: u32, should_stop: impl Fn() -> bool) -> ProfileFill {
+    let mut evidence = ProfileFill::default();
+    let target = (window as usize).saturating_sub(176);
+    let mut rows = (target / 12).max(1);
+    // Ollama has no equivalent public tokenizer endpoint here. Calibrate from
+    // actually reported prompt tokens; never infer a verified fill from text size.
+    for attempt in 1..=6 {
+        if should_stop() { evidence.error = Some(USER_STOPPED.into()); break; }
+        if rows > 200_000 { evidence.error = Some("Synthetic fixture exceeds safety limit".into()); break; }
+        evidence.attempts = attempt;
+        let response = ollama::agent(Duration::from_secs(1800))
+            .post("http://127.0.0.1:11434/api/chat")
+            .send_json(json!({"model":backend,"stream":false,"think":false,"keep_alive":"5m",
+                "messages":[{"role":"user","content":profile_fill_prompt(rows)}],
+                "options":{"num_ctx":window,"num_predict":TOKEN_LIMIT,"seed":SEED,"temperature":0.0}}))
+            .map_err(|error| error.to_string())
+            .and_then(|response| response.into_json::<Value>().map_err(|error| error.to_string()));
+        let response = match response {
+            Ok(value) => value,
+            Err(error) => { evidence.error = Some(error); break; }
+        };
+        evidence.input_tokens = response["prompt_eval_count"].as_u64();
+        evidence.output_tokens = response["eval_count"].as_u64();
+        if response["done"] != true {
+            evidence.error = Some("Incomplete filled-context generation".into()); break;
+        }
+        if let Some((input,output)) = evidence.input_tokens.zip(evidence.output_tokens) {
+            if profile_fill_verified(window,input,output) {
+                evidence.verified = true;
+                evidence.error = None;
+                break;
+            }
+        }
+        let Some(actual) = evidence.input_tokens.filter(|count| *count > 0) else {
+            evidence.error = Some("Missing filled-context usage".into()); break;
+        };
+        let scaled = rows.saturating_mul(target.saturating_sub(12)) / actual as usize;
+        let next = if scaled == rows {
+            if actual as usize > target { rows.saturating_sub(1).max(1) } else { rows.saturating_add(1) }
+        } else { scaled.max(1) };
+        if next == rows { break; }
+        rows = next;
+    }
+    if !evidence.verified && evidence.error.is_none() {
+        evidence.error = Some("Could not verify at least 95% filled context with output reserve".into());
+    }
+    evidence
 }
 
 fn read_generation(
@@ -1329,7 +1421,8 @@ fn read_generation(
         if !started_generating
             && ["response", "thinking"]
                 .iter()
-                .any(|field| chunk[*field].as_str().is_some_and(|text| !text.is_empty()))
+                .any(|field| chunk[*field].as_str().is_some_and(|text| !text.is_empty())
+                    || chunk["message"][if *field == "response" { "content" } else { *field }].as_str().is_some_and(|text| !text.is_empty()))
         {
             started_generating = true;
             on_stage(Stage::Generating);
@@ -1497,6 +1590,16 @@ mod profile_tests {
             "load_ms":1000,"total_ms":2000,"prompt_ms":200,"generation_ms":800,"prompt_tokens":20,
             "generated_tokens":128,"prompt":"test","token_limit":128,"seed":42,"temperature":0
         })).unwrap()
+    }
+
+    #[test]
+    fn v5_rejects_unverified_near_full_window() {
+        let gib = 1u64 << 30;
+        let mut measured = point(4096, 9*gib, 8*gib, 8*gib);
+        measured.profile_fill = Some(ProfileFill { input_tokens: Some(200), output_tokens: Some(128), ..Default::default() });
+        assert!(measured.verified_gpu_bytes(8*gib).is_none());
+        assert!(profile_fill_verified(4096, 3920, 128));
+        assert!(!profile_fill_verified(4096, 200, 128));
     }
 
     #[test]
