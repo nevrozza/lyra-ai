@@ -2,12 +2,27 @@ import { benchmarkStages, renderBenchmark } from './benchmark-results.js';
 import { createContextSettings } from './context-settings.js';
 import { modelResponseError, postModel, sameModelName } from './model-api.js';
 import { createModelList } from './model-list.js';
-import { duration, element, get, memoryAmount, whole, modelCatalogNames, providerModelLabel } from './ui.js';
+import { duration, element, get, memoryAmount, whole, modelCatalogNames, providerModelLabel, importedModelLabel } from './ui.js';
 
 const farFuture = 100 * 365 * 24 * 60 * 60 * 1000;
 
 export function createModels(session, { refreshControls, requestMetrics }) {
   const catalogSelector = get('model-catalog');
+  const strata = () => catalogSelector.value === 'rustingstrata';
+  const providerName = () => strata() ? 'RustingStrata' : 'Ollama';
+  const isStrataModel = name => name?.startsWith('rustingstrata::');
+  const labelFor = name => isStrataModel(name) ? (importedModelLabel(name, session.metrics?.inference_model_labels) ?? name.slice('rustingstrata::'.length)) : name;
+  const benchmarkPath = () => strata() ? '/model/rustingstrata/benchmark' : '/model/benchmark';
+  const strataPost = (path, payload) => postModel('/model/rustingstrata/' + path, session.run?.model, payload);
+  const errorFor = async (response, model) => isStrataModel(model)
+    ? (await response.text() || modelResponseError(response, 'RustingStrata')) : modelResponseError(response);
+  let localModels;
+  const switchButtons = [...get('model-catalog-switch').querySelectorAll('button')];
+  for (const button of switchButtons) button.addEventListener('click', () => {
+    if (catalogSelector.value === button.dataset.provider) return;
+    catalogSelector.value = button.dataset.provider;
+    catalogSelector.dispatchEvent(new Event('change'));
+  });
   const ollamaStart = get('ollama-start');
   const ollamaStartControls = get('ollama-start-controls');
   const ollamaStartError = get('ollama-start-error');
@@ -32,20 +47,23 @@ export function createModels(session, { refreshControls, requestMetrics }) {
   const pinModel = get('pin-model');
   const piCheckStatus = get('pi-check-status');
   const unloadModel = get('unload-model');
+  const loadModel = get('load-model');
   const benchmarkStop = get('benchmark-stop');
   const profileRun = get('benchmark-profile-run');
   const quickRun = get('benchmark-quick-run');
   const codeModeComparison = get('benchmark-code-mode');
-  const batchPicker = createBenchmarkPicker(session, () => displayedModel(), refreshControls);
+  const batchPicker = createBenchmarkPicker(session, () => displayedModel(), refreshControls, liveCatalog, labelFor, () => catalogSelector.value);
   const description = get('model-description');
   const descriptionForm = get('model-description-form');
   const editDescription = get('edit-description');
   const cancelDescription = get('cancel-description');
   const saveDescription = get('save-description');
   let modelSubmitting;
+  let actionRequestPending = false;
   let modelRequestError = '';
-  let inspectedModel;
+  const inspectedModels = new Map();
   let observedModel;
+  let observedProvider;
   let benchmarkRecord;
   let benchmarkRead = 0;
   let descriptionSaving = false;
@@ -53,92 +71,135 @@ export function createModels(session, { refreshControls, requestMetrics }) {
   let descriptionEditId = 0;
   let stopSubmitting = false;
   const analysisText=get('benchmark-analysis-text'),analysisStatus=get('benchmark-analysis-status'),analysisSave=get('benchmark-analysis-save');
-  let analysisRecord, analysisRevision, analysisDirty=false, analysisLoading=false, analysisRequest=0;
+  const analysisStates = new Map();
+  const analysisState = () => {
+    const key = catalogSelector.value;
+    if (!analysisStates.has(key)) analysisStates.set(key, { text: '', dirty: false, loading: false, ticket: 0, status: 'Загружаем…' });
+    return analysisStates.get(key);
+  };
   const scenarioRun=get('benchmark-scenario-run');
-  async function readAnalysis(adoptRevision=false){
-    const ticket=++analysisRequest; analysisLoading=true; refreshControls();
-    try{
-      const response=await fetch('/model/benchmark/analysis');
-      if(!response.ok)throw Error(await modelResponseError(response));
-      const data=await response.json();
-      if(ticket!==analysisRequest)return;
-      analysisRecord=data;
-      if(!analysisDirty){analysisText.value=data.markdown??''; analysisRevision=data.revision??data.current_revision;}
-      if(adoptRevision){analysisRevision=data.current_revision;analysisDirty=true;}
-      analysisStatus.textContent=analysisRevision!==data.current_revision?'Анализ устарел: результаты изменились. Проверь анализ и актуализируй версию.':data.stale&&!analysisDirty?'Анализ устарел':'Анализ относится к текущим результатам.';
-    }catch(error){if(ticket===analysisRequest)analysisStatus.textContent=String(error.message??error);}
-    finally{if(ticket===analysisRequest){analysisLoading=false;refreshControls();}}
+  function showAnalysis() {
+    const state = analysisState();
+    if (analysisText.value !== state.text) analysisText.value = state.text;
+    analysisStatus.textContent = state.status;
   }
-  analysisText.addEventListener('input',()=>{analysisDirty=true;refreshControls();});
-  get('benchmark-analysis').addEventListener('toggle',()=>{if(get('benchmark-analysis').open)readAnalysis();});
-  get('benchmark-analysis-refresh').addEventListener('click',()=>readAnalysis(true));
-  analysisSave.addEventListener('click',async()=>{
-    if(analysisSave.disabled)return;
-    analysisLoading=true;refreshControls();
-    try{
-      const response=await fetch('/model/benchmark/analysis',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({markdown:analysisText.value,revision:analysisRevision})});
-      if(!response.ok)throw Error(response.status===409?'Результаты изменились. Проверь анализ и актуализируй версию.':await modelResponseError(response));
-      analysisDirty=false;await readAnalysis();
-    }catch(error){analysisStatus.textContent=String(error.message??error);}
-    finally{analysisLoading=false;refreshControls();}
+  function switchAnalysis() {
+    showAnalysis();
+    if (get('benchmark-analysis').open && !analysisState().loading) readAnalysis();
+  }
+  async function readAnalysis(adoptRevision = false) {
+    const state = analysisState(), path = benchmarkPath() + '/analysis';
+    if (state.loading) return;
+    const ticket = ++state.ticket;
+    state.loading = true;
+    refreshControls();
+    try {
+      const response = await fetch(path);
+      if (!response.ok) throw Error(await response.text() || 'Не удалось прочитать анализ.');
+      const data = await response.json();
+      if (ticket !== state.ticket) return;
+      state.record = data;
+      if (!state.dirty) {
+        state.text = data.markdown ?? '';
+        state.revision = data.revision ?? data.current_revision;
+      }
+      if (adoptRevision) { state.revision = data.current_revision; state.dirty = true; }
+      state.status = state.revision !== data.current_revision ? 'Анализ устарел: результаты изменились. Проверь анализ и актуализируй версию.' : 'Анализ относится к текущим результатам.';
+    } catch (error) { if (ticket === state.ticket) state.status = String(error.message ?? error); }
+    finally {
+      if (ticket === state.ticket) { state.loading = false; if (state === analysisState()) { showAnalysis(); refreshControls(); } }
+    }
+  }
+  analysisText.addEventListener('input', () => {
+    const state = analysisState(); state.dirty = true; state.text = analysisText.value; refreshControls();
   });
-  get('benchmark-export').addEventListener('click',async()=>{
-    try{
-      const response=await fetch('/model/benchmark/export');
-      if(!response.ok)throw Error(await modelResponseError(response));
-      const data=await response.json();
-      const url=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:'application/json'}));
-      const link=document.createElement('a');link.href=url;link.download='lyra-benchmarks.json';link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
-    }catch(error){analysisStatus.textContent=String(error.message??error);}
+  get('benchmark-analysis').addEventListener('toggle', () => { if (get('benchmark-analysis').open) readAnalysis(); });
+  get('benchmark-analysis-refresh').addEventListener('click', () => readAnalysis(true));
+  analysisSave.addEventListener('click', async () => {
+    if (analysisSave.disabled) return;
+    const state = analysisState(), path = benchmarkPath() + '/analysis';
+    const ticket = ++state.ticket;
+    state.loading = true; refreshControls();
+    try {
+      const response = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ markdown: state.text, revision: state.revision }) });
+      if (!response.ok) throw Error(response.status === 409 ? 'Результаты изменились. Проверь анализ и актуализируй версию.' : await response.text());
+      if (ticket !== state.ticket) return;
+      state.dirty = false;
+      state.status = 'Анализ сохранён.';
+      if (state === analysisState()) {
+        state.loading = false;
+        await readAnalysis();
+      }
+    } catch (error) { if (ticket === state.ticket) state.status = String(error.message ?? error); }
+    finally { if (ticket === state.ticket) { state.loading = false; if (state === analysisState()) { showAnalysis(); refreshControls(); } } }
+  });
+  get('benchmark-export').addEventListener('click', async () => {
+    const state = analysisState(), path = benchmarkPath() + '/export', provider = catalogSelector.value;
+    try {
+      const response = await fetch(path);
+      if (!response.ok) throw Error(await response.text());
+      const data = await response.json();
+      const url = URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:'application/json'}));
+      const link=document.createElement('a');link.href=url;link.download=provider === 'ollama' ? 'lyra-benchmarks.json' : 'lyra-benchmarks-rustingstrata.json';link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+    } catch(error) { state.status=String(error.message??error); if (state === analysisState()) showAnalysis(); }
   });
   scenarioRun.addEventListener('click',()=>{
     if(!scenarioRun.disabled)changeModel('benchmark-profile','/model/benchmark/scenarios',{scenarios:[get('benchmark-scenario').value]});
   });
 
   const roleSettings = createRoleSettings(session);
-  const list = createModelList({ selectModel, statusFor: modelStatus });
+  const list = createModelList({ selectModel, statusFor: modelStatus, labelFor });
   const settings = createContextSettings(session, {
     displayedModel, getRecord: () => benchmarkRecord, isMemoryChanging, refreshControls, requestMetrics,
   });
 
   function isMemoryChanging() {
-    return Boolean(modelSubmitting || session.run?.model_action || session.run?.benchmark_running ||
+    return Boolean(actionRequestPending || modelSubmitting || session.run?.model_action || session.run?.benchmark_running ||
       session.run?.delegated_model);
   }
 
   function isBlocked() {
     return session.closed || !session.run || !session.online ||
-      modelSubmitting != null || session.run.model_action != null || session.run.benchmark_running ||
+      actionRequestPending || modelSubmitting != null || session.run.model_action != null || session.run.benchmark_running ||
       session.run.delegated_model != null || settings.saving;
   }
 
   function renderControls() {
     const ollamaOnline = Array.isArray(session.metrics?.installed_models);
-    ollamaStartControls.hidden = window.location.hostname !== '127.0.0.1' || ollamaOnline || session.closed;
+    ollamaStartControls.hidden = strata() || window.location.hostname !== '127.0.0.1' || ollamaOnline || session.closed;
     ollamaStart.disabled = startingOllama || !session.online;
     ollamaStart.textContent = startingOllama ? 'Ollama запускается…' : 'Запустить Ollama';
     if (ollamaOnline) ollamaStartError.hidden = true;
     const blocked = isBlocked();
-    const installed = session.metrics?.installed_models?.includes(observedModel);
-    pinModel.disabled = blocked || !installed || session.metrics?.models == null;
-    unloadModel.disabled = blocked || !installed || !loadedModel(session.metrics?.models, observedModel);
-    const benchmarkBlocked = blocked || !installed || session.metrics?.models == null;
-    scenarioRun.disabled=benchmarkBlocked||benchmarkRecord?.code_mode_benchmark?.scenario!=='agent_suite_v4';
-    analysisSave.disabled=session.closed||!session.online||analysisLoading||!analysisDirty||!analysisRecord||analysisRevision!==analysisRecord.current_revision;
-    analysisText.disabled=analysisLoading||session.closed;
-    get('benchmark-analysis-refresh').disabled=analysisLoading||!session.online;
+    const installed = liveCatalog()?.includes(observedModel);
+    const resident = session.metrics?.rustingstrata_residency;
+    const loaded = loadedModel(session.metrics?.models, observedModel);
+    const engineBlocked = strata() ? !resident || resident.loading || resident.busy > 0 : session.metrics?.models == null;
+    const otherPinned = strata() && resident?.pinned && resident.model !== observedModel;
+    pinModel.disabled = Boolean(blocked || !installed || engineBlocked || otherPinned);
+    loadModel.disabled = Boolean(pinModel.disabled || loaded);
+    unloadModel.disabled = Boolean(blocked || !installed || engineBlocked || !loaded || (strata() && !resident?.supports_unload));
+    unloadModel.title = strata() ? 'Перезапустит весь движок RustingStrata и выгрузит все его модели из памяти.' : '';
+    const benchmarkBlocked = blocked || !installed || engineBlocked;
+    scenarioRun.disabled=strata()||benchmarkBlocked||benchmarkRecord?.code_mode_benchmark?.scenario!=='agent_suite_v4';
+    scenarioRun.title = strata() ? 'Повтор отдельного сценария пока недоступен для RustingStrata.' : '';
+    const analysis = analysisState();
+    analysisSave.disabled=session.closed||!session.online||analysis.loading||!analysis.dirty||!analysis.record||analysis.revision!==analysis.record.current_revision;
+    analysisText.disabled=analysis.loading||session.closed;
+    get('benchmark-analysis-refresh').disabled=analysis.loading||!session.online;
     get('benchmark-export').disabled=!session.online;
     const batch = session.run?.benchmark_batch;
     const selected = batchPicker.render(blocked);
-    profileRun.disabled = benchmarkBlocked || !selected.length || Boolean(session.metrics?.models?.some(entry =>
+    profileRun.disabled = benchmarkBlocked || !selected.length || (strata() ? Boolean(resident?.pinned || session.metrics?.models?.length) : Boolean(session.metrics?.models?.some(entry =>
       (!entry.context_profile && !selected.some(name => sameModelName(entry.name, name))) ||
-      Date.parse(entry.expires_at) - Date.now() > farFuture));
+      Date.parse(entry.expires_at) - Date.now() > farFuture)));
     quickRun.disabled = profileRun.disabled;
-    const profiling = session.run?.benchmark_profile_running && !session.run?.operation_model?.startsWith('rustingstrata::');
+    const profiling = session.run?.benchmark_profile_running;
+    // Keep the active stop control available even after switching engine tabs.
     benchmarkStop.hidden = !profiling;
     benchmarkStop.disabled = session.closed || !session.online || !profiling || stopSubmitting ||
       session.run?.benchmark_stop_requested || (!batch?.active && session.run?.benchmark_stage === 'saving');
-    renderBenchmarkBatch(batch, session.run);
+    renderBenchmarkBatch(batch, session.run, labelFor);
     benchmarkStop.textContent = session.run?.benchmark_stop_requested || stopSubmitting ? 'Останавливаем…' : 'Остановить';
     const piCheck = benchmarkRecord?.pi_check;
     const checkingPi = profiling && session.run.operation_model === observedModel && session.run?.benchmark_stage === 'checking_pi';
@@ -170,14 +231,23 @@ export function createModels(session, { refreshControls, requestMetrics }) {
     roleSettings.update();
   }
 
+  function liveCatalog() {
+    const metrics = session.metrics;
+    if (!strata()) return metrics?.installed_models;
+    if (!metrics) return undefined;
+    return metrics.rustingstrata_catalog_online
+      ? (metrics.inference_models ?? []).filter(isStrataModel) : null;
+  }
+
   function catalogNames() {
     const metrics = session.metrics;
-    return modelCatalogNames(metrics?.installed_models, metrics?.cached_ollama_models);
+    return modelCatalogNames(liveCatalog(), strata() ? (metrics?.cached_rustingstrata_models ?? localModels) : metrics?.cached_ollama_models);
   }
 
   function displayedModel() {
     const names = catalogNames() ?? [];
-    if (names.includes(inspectedModel)) return inspectedModel;
+    const inspected = inspectedModels.get(catalogSelector.value);
+    if (names.includes(inspected)) return inspected;
     return names.includes(session.run?.model) ? session.run.model : names[0];
   }
 
@@ -186,19 +256,24 @@ export function createModels(session, { refreshControls, requestMetrics }) {
     changeModel(pinned ? 'pin' : 'unpin', '/model/pin', { pinned });
   });
 
-  unloadModel.addEventListener('click', () => changeModel('unload', '/model/unload'));
+  loadModel.addEventListener('click', () => { if (!loadModel.disabled) changeModel('load', '/model/load'); });
+  unloadModel.addEventListener('click', () => { if (!unloadModel.disabled) changeModel('unload', '/model/unload'); });
   catalogSelector.addEventListener('change', () => {
-    if (catalogSelector.value === 'ollama') renderBenchmark(benchmarkRecord);
+    for (const button of switchButtons) button.setAttribute('aria-pressed', String(button.dataset.provider === catalogSelector.value));
+    modelRequestError = '';
+    switchAnalysis();
     renderModel(session.metrics?.models);
   });
   profileRun.addEventListener('click', () => {
     if (profileRun.disabled) return;
     // Selection only changes the list of models; Code Mode disclosure is visual.
-    changeModel('benchmark-profile', '/model/benchmark/batch', { models: batchPicker.selected() });
+    if (strata()) changeModel('benchmark-profile', '/model/rustingstrata/benchmark/batch', { models: batchPicker.selected(), quick: false });
+    else changeModel('benchmark-profile', '/model/benchmark/batch', { models: batchPicker.selected() });
   });
   quickRun.addEventListener('click', () => {
     if (quickRun.disabled) return;
-    changeModel('benchmark-profile', '/model/benchmark/batch/quick', { models: batchPicker.selected() });
+    if (strata()) changeModel('benchmark-profile', '/model/rustingstrata/benchmark/batch', { models: batchPicker.selected(), quick: true });
+    else changeModel('benchmark-profile', '/model/benchmark/batch/quick', { models: batchPicker.selected() });
   });
   benchmarkStop.addEventListener('click', async () => {
     if (benchmarkStop.disabled) return;
@@ -208,8 +283,10 @@ export function createModels(session, { refreshControls, requestMetrics }) {
     modelRequestError = '';
     refreshControls();
     try {
-      const response = await postModel(batch ? '/model/benchmark/batch/stop' : '/model/benchmark/stop', session.run?.model, undefined, batch ? undefined : model);
-      if (!response.ok) throw new Error(modelResponseError(response));
+      const response = isStrataModel(model)
+        ? await strataPost(batch ? 'benchmark/batch/stop' : 'benchmark/stop', batch ? undefined : { model })
+        : await postModel(batch ? '/model/benchmark/batch/stop' : '/model/benchmark/stop', session.run?.model, undefined, batch ? undefined : model);
+      if (!response.ok) throw new Error(await errorFor(response, model));
     } catch (error) {
       if (session.run?.benchmark_profile_running) modelRequestError = error.message;
     } finally {
@@ -259,8 +336,9 @@ export function createModels(session, { refreshControls, requestMetrics }) {
     modelRequestError = '';
     renderModel(session.metrics?.models);
     try {
-      const response = await postModel('/model/description', session.run?.model, { description: text }, model);
-      if (!response.ok) throw new Error(modelResponseError(response));
+      const response = isStrataModel(model) ? await strataPost('preferences', { model, description: text })
+        : await postModel('/model/description', session.run?.model, { description: text }, model);
+      if (!response.ok) throw new Error(await errorFor(response, model));
       if (displayedModel() === model && benchmarkRecord) benchmarkRecord.description = text;
       saved = true;
     } catch (error) {
@@ -286,53 +364,66 @@ export function createModels(session, { refreshControls, requestMetrics }) {
       descriptionEditId++;
       description.value = '';
       settings.reset();
-      if (catalogSelector.value === 'ollama') renderBenchmark(benchmarkRecord, model ? 'Загружаем результаты…' : 'Выбери модель в разделе «Модели».');
+      renderBenchmark(benchmarkRecord, model ? 'Загружаем результаты…' : 'Выбери модель в разделе «Модели».', providerName());
       refreshControls();
     }
     if (!model) return;
     try {
-      const response = await fetch(`/model/benchmark?model=${encodeURIComponent(model)}`);
+      const response = await fetch(`${benchmarkPath()}?model=${encodeURIComponent(model)}`);
       if (!response.ok) throw new Error();
       const record = await response.json();
-      if (request !== benchmarkRead) return;
+      if (request !== benchmarkRead || displayedModel() !== model) return;
       if (!descriptionEditing) description.value = record.description ?? '';
       settings.syncTokens(benchmarkRecord?.context_tokens, record.context_tokens);
       benchmarkRecord = record;
       settings.render();
-      if (catalogSelector.value === 'ollama') renderBenchmark(benchmarkRecord);
+      renderBenchmark(benchmarkRecord, undefined, providerName());
       refreshControls();
     } catch {
       if (request === benchmarkRead) {
-        if (catalogSelector.value === 'ollama') renderBenchmark(benchmarkRecord, 'Не удалось прочитать результаты.');
+        renderBenchmark(benchmarkRecord, 'Не удалось прочитать результаты.', providerName());
         refreshControls();
       }
     }
   }
 
   function selectModel(model) {
-    inspectedModel = model;
+    inspectedModels.set(catalogSelector.value, model);
     modelRequestError = '';
     renderModel(session.metrics?.models);
   }
 
   async function changeModel(action, path, payload) {
     const model = displayedModel();
-    if (!model) return;
+    if (!model || isBlocked()) return;
+    actionRequestPending = true;
     modelSubmitting = { model, action };
     modelRequestError = '';
     renderModel(session.metrics?.models);
     try {
-      const response = await postModel(path, session.run?.model, payload, model);
-      if (!response.ok) throw new Error(modelResponseError(response));
+      const response = isStrataModel(model) && ['load', 'pin', 'unpin', 'unload'].includes(action)
+        ? await strataPost('action', { model, action })
+        : await postModel(path, session.run?.model, payload, model);
+      if (!response.ok) throw new Error(await errorFor(response, model));
+      if (isStrataModel(model) && action === 'unload') {
+        modelSubmitting = undefined;
+        requestMetrics();
+      }
     } catch (error) {
       modelSubmitting = undefined;
       settings.refreshMemoryWarning();
       if (displayedModel() === model) modelRequestError = error.message;
+    } finally {
+      actionRequestPending = false;
       renderModel(session.metrics?.models);
     }
   }
 
   function loadedModel(models, name) {
+    if (isStrataModel(name)) {
+      const resident = session.metrics?.rustingstrata_residency;
+      return resident?.model === name ? { context_length: resident.context_tokens, pinned: resident.pinned } : undefined;
+    }
     const matches = models?.filter((model) => sameModelName(model.name, name));
     const desired = name === observedModel ? benchmarkRecord?.context_tokens : null;
     return matches?.find((model) => desired != null && model.context_length === desired) ?? matches?.[0];
@@ -353,7 +444,7 @@ export function createModels(session, { refreshControls, requestMetrics }) {
     const expiry = Date.parse(loaded?.expires_at);
     const remaining = expiry - Date.now();
     // Ollama represents indefinite retention with a deadline centuries ahead.
-    const pinned = Boolean(loaded && (Number.isFinite(expiry) && expiry > 0 ? remaining > farFuture : isTaskModel && session.run?.pinned));
+    const pinned = Boolean(loaded && (isStrataModel(name) ? loaded.pinned : Number.isFinite(expiry) && expiry > 0 ? remaining > farFuture : isTaskModel && session.run?.pinned));
     let mode = 'idle';
     let label = 'Не загружена';
     if (session.closed) {
@@ -366,9 +457,9 @@ export function createModels(session, { refreshControls, requestMetrics }) {
     } else if (delegated) {
       mode = 'running';
       label = 'Обработка запроса';
-    } else if (models == null) {
+    } else if (isStrataModel(name) ? !session.metrics?.rustingstrata_catalog_online || !session.metrics?.rustingstrata_residency : models == null) {
       mode = 'unknown';
-      label = models === null ? 'Нет связи' : 'Проверяем…';
+      label = session.metrics ? 'Нет связи' : 'Проверяем…';
     } else if (action === 'unload') {
       mode = 'loading';
       label = 'Выгружается';
@@ -391,22 +482,19 @@ export function createModels(session, { refreshControls, requestMetrics }) {
 
   function renderModel(models, benchmarkUpdated = false) {
     const names = catalogNames();
-    const ollamaTab = catalogSelector.value === 'ollama';
-    get('ollama-benchmarks').hidden = !ollamaTab;
-    get('strata-benchmarks').hidden = ollamaTab;
-    get('benchmark-scenario').parentElement.hidden = !ollamaTab;
 
     const model = displayedModel();
-    const modelChanged = model !== observedModel;
+    const modelChanged = model !== observedModel || observedProvider !== catalogSelector.value;
     observedModel = model;
+    observedProvider = catalogSelector.value;
     if (modelChanged || benchmarkUpdated) readBenchmark(model, modelChanged);
-    if (benchmarkUpdated && get('benchmark-analysis').open) readAnalysis();
+    if (benchmarkUpdated && get('benchmark-analysis').open && !analysisState().loading) readAnalysis();
     if (modelChanged || benchmarkUpdated) settings.readEstimate(model, modelChanged);
-    list.render(names, models, observedModel, session.metrics?.installed_models);
+    list.render(names, models, observedModel, liveCatalog(), providerName());
     const hasModel = Boolean(names?.includes(model));
     get('selected-model').hidden = !hasModel;
-    get('model-name').textContent = model ?? '';
-    get('benchmark-model').textContent = model ?? 'Ollama';
+    get('model-name').textContent = labelFor(model) ?? '';
+    get('benchmark-model').textContent = labelFor(model) ?? providerName();
     settings.render();
     const { loaded, action, benchmarking, pinned } = modelStatus(model, models);
     const checkingPi = model === session.run?.operation_model && session.run?.benchmark_stage === 'checking_pi';
@@ -415,31 +503,39 @@ export function createModels(session, { refreshControls, requestMetrics }) {
     profileRun.textContent = activeBatch ? (session.run.benchmark_stop_requested ? 'Остановка очереди…' : 'Бенчмарк ' + (session.run.benchmark_batch.current + 1) + '/' + session.run.benchmark_batch.entries.length) : benchmarking ?
       (session.run?.benchmark_stop_requested ? 'Остановка бенчмарка…' : checkingPi ?
         'Проверка Pi…' : checkingCodeMode ? benchmarkStages[session.run.benchmark_stage] + (session.run.benchmark_trial ? ' · ' + session.run.benchmark_trial[0] + '/' + session.run.benchmark_trial[1] : '…') : 'Бенчмарк выполняется…') : 'Полный бенчмарк';
-    profileRun.title = 'Последовательные холодные замеры. Незакреплённые выбранные модели и профили Lyra будут выгружены.';
+    profileRun.title = strata() ? 'Последовательные холодные замеры контекста с перезапуском RustingStrata.' : 'Последовательные холодные замеры. Незакреплённые выбранные модели и профили Lyra будут выгружены.';
+    quickRun.title = strata() ? 'Профиль контекста и проверка Pi' : 'Профиль контекста и проверка Pi';
+    get('benchmark-selection-note').textContent = strata() ? 'Замеры идут по списку, по одной модели. Перед запуском сними закрепление и выгрузи модели Ollama. Для замеров окон контекста RustingStrata перезапускается между холодными замерами.' : 'Замеры идут по списку, по одной модели. Lyra выгрузит выбранные незакреплённые модели и свои профили. Закреплённые модели и посторонние раннеры нужно выгрузить заранее.';
     get('ollama').textContent = models === null ? 'Ollama недоступна' : 'Ollama';
     pinModel.checked = action === 'pin' || (action !== 'unpin' && pinned);
     const modelError = modelRequestError || (model === session.run?.operation_model ? session.run?.model_error : '');
     get('model-error').hidden = !modelError;
     get('model-error').textContent = modelError ?? '';
     get('model-details').hidden = !loaded;
+    get('model-vram-label').textContent = strata() ? 'VRAM раннера' : 'VRAM раннера по Ollama';
     if (loaded) {
       get('context').textContent = loaded.context_length != null ? `${whole.format(loaded.context_length)} токенов` : '—';
       get('model-vram').textContent = loaded.size_vram != null ? memoryAmount(loaded.size_vram) : '—';
+      get('model-vram').title = strata() ? 'RustingStrata не сообщает отдельный объём VRAM раннера.' : '';
     }
     refreshControls();
   }
 
   return {
     render: renderModel,
+    setLocalModels(models) { localModels = models.map(model => 'rustingstrata::' + model.name); renderModel(session.metrics?.models); },
     updateControls: renderControls,
     isMemoryChanging,
-    acceptRun() { modelSubmitting = undefined; },
+    acceptRun(next) {
+      if (!modelSubmitting) return;
+      if (next?.model_action || next?.benchmark_running || next?.metrics_revision !== session.run?.metrics_revision || next?.closed) modelSubmitting = undefined;
+    },
     showClosed() {
       get('context-memory-warning').hidden = true;
-      list.render(catalogNames(), session.metrics?.models, observedModel, session.metrics?.installed_models);
+      list.render(catalogNames(), session.metrics?.models, observedModel, liveCatalog(), providerName());
     },
     tick() {
-      list.refreshCountdown(catalogNames(), session.metrics?.models, observedModel, session.metrics?.installed_models);
+      list.refreshCountdown(catalogNames(), session.metrics?.models, observedModel, liveCatalog(), providerName());
     },
     refreshMemoryWarning: settings.refreshMemoryWarning,
     beginMemorySample: settings.beginSample,
@@ -453,19 +549,21 @@ export function selectedBenchmarkModels(installed, current, custom) {
   return installed.filter(name => custom == null ? name === current : custom.has(name));
 }
 
-function createBenchmarkPicker(session, current, refresh) {
+function createBenchmarkPicker(session, current, refresh, liveCatalog, labelFor, provider) {
   const choices = get('benchmark-model-choices');
   const all = get('benchmark-select-all');
   const only = get('benchmark-select-current');
-  let custom = null;
+  const selections = new Map();
+  const custom = () => selections.get(provider()) ?? null;
+  const setCustom = value => selections.set(provider(), value);
   let rows = new Map();
-  const installed = () => session.metrics?.installed_models ?? [];
-  const selected = () => selectedBenchmarkModels(installed(), current(), custom);
-  all.addEventListener('click', () => { custom = new Set(installed()); refresh(); });
-  only.addEventListener('click', () => { custom = null; refresh(); });
+  const installed = () => liveCatalog() ?? [];
+  const selected = () => selectedBenchmarkModels(installed(), current(), custom());
+  all.addEventListener('click', () => { setCustom(new Set(installed())); refresh(); });
+  only.addEventListener('click', () => { setCustom(null); refresh(); });
   function render(blocked) {
     const names = installed();
-    if (session.metrics?.installed_models && custom != null) custom = new Set([...custom].filter(name => names.includes(name)));
+    if (liveCatalog() && custom() != null) setCustom(new Set([...custom()].filter(name => names.includes(name))));
     if (names.length !== rows.size || names.some((name, i) => name !== [...rows.keys()][i])) {
       rows = new Map(names.map(name => {
         const label = element('label', '');
@@ -474,21 +572,22 @@ function createBenchmarkPicker(session, current, refresh) {
         input.addEventListener('change', () => {
           const next = new Set(selected());
           if (input.checked) next.add(name); else next.delete(name);
-          custom = next;
+          setCustom(next);
           refresh();
         });
-        label.append(input, element('span', name));
+        label.append(input, element('span', labelFor(name)));
         return [name, { label, input }];
       }));
       choices.replaceChildren(...[...rows.values()].map(row => row.label));
     }
     const namesSelected = selected();
-    for (const [name, { input }] of rows) {
+    for (const [name, { input, label }] of rows) {
+      label.lastElementChild.textContent = labelFor(name);
       input.checked = namesSelected.includes(name);
       input.disabled = blocked;
     }
     all.disabled = blocked || !names.length || namesSelected.length === names.length;
-    only.disabled = blocked || !current() || custom == null;
+    only.disabled = blocked || !current() || custom() == null;
     get('benchmark-selection-count').textContent = namesSelected.length + '/' + names.length;
     return namesSelected;
   }
@@ -496,7 +595,7 @@ function createBenchmarkPicker(session, current, refresh) {
 }
 
 const batchLabels = { pending: 'В очереди', running: 'Выполняется', finished: 'Завершён', failed: 'Ошибка', stopped: 'Остановлен', skipped: 'Пропущен' };
-function renderBenchmarkBatch(batch, run) {
+function renderBenchmarkBatch(batch, run, labelFor) {
   const panel = get('benchmark-batch');
   panel.hidden = !batch;
   if (!batch) return;
@@ -514,7 +613,7 @@ function renderBenchmarkBatch(batch, run) {
   get('benchmark-batch-entries').replaceChildren(...entries.map(entry => {
     const row = element('li', '');
     row.dataset.state = entry.state;
-    const name = element('span', entry.model);
+    const name = element('span', labelFor(entry.model));
     const status = element('span', batchLabels[entry.state] ?? entry.state);
     row.append(name, status);
     if (entry.error) {

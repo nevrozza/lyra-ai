@@ -37,6 +37,8 @@ export function createContextSettings(session, {
   let waitingForMemorySample = false;
   let memorySampleEpoch = 0;
 
+  const isStrata = model => model?.startsWith('rustingstrata::');
+  const postStrata = (path, model, patch) => postModel('/model/rustingstrata/' + path, session.run?.model, { model, ...patch });
   codeMode.addEventListener('change', async () => {
     const model = displayedModel();
     const record = getRecord();
@@ -46,8 +48,8 @@ export function createContextSettings(session, {
     codeModeFeedback.textContent = '';
     refreshControls();
     try {
-      const response = await postModel('/model/code-mode', session.run?.model, { enabled }, model);
-      if (!response.ok) throw new Error(modelResponseError(response));
+      const response = isStrata(model) ? await postStrata('preferences', model, { code_mode: enabled }) : await postModel('/model/code-mode', session.run?.model, { enabled }, model);
+      if (!response.ok) throw new Error(isStrata(model) ? (await response.text() || modelResponseError(response, 'RustingStrata')) : modelResponseError(response));
       if (displayedModel() === model && getRecord()) {
         getRecord().code_mode = enabled;
         codeModeFeedback.textContent = 'Сохранено';
@@ -75,8 +77,8 @@ export function createContextSettings(session, {
     feedback.textContent = '';
     refreshControls();
     try {
-      const response = await postModel('/model/context', session.run?.model, { context_tokens: tokens }, model);
-      if (!response.ok) throw new Error(modelResponseError(response));
+      const response = isStrata(model) ? await postStrata('context', model, { context_tokens: tokens }) : await postModel('/model/context', session.run?.model, { context_tokens: tokens }, model);
+      if (!response.ok) throw new Error(isStrata(model) ? (await response.text() || modelResponseError(response, 'RustingStrata')) : modelResponseError(response));
       if (displayedModel() === model) {
         const record = getRecord();
         if (record) record.context_tokens = tokens;
@@ -125,7 +127,7 @@ export function createContextSettings(session, {
     const note = required == null ? '' :
       `${memory.source === 'measured' ? 'Замер' : 'Оценка'} ≈ ${memoryAmount(required)} VRAM` +
       (budget == null ? '' : ` · бюджет ${memoryAmount(budget)}`) +
-      (memory.kv_included ? '.' : ' · без учёта KV-кэша.');
+      (isStrata(displayedModel()) ? ' · физический прирост при заполненном окне.' : memory.kv_included ? '.' : ' · без учёта KV-кэша.');
     get('context-note').textContent = tokens == null
       ? (auto ? [autoSource === 'pinned' ? 'Закреплённое окно.' : 'Окно уточняется при запуске.', note].filter(Boolean).join(' ')
         : autoReason ? `Авто недоступен: ${autoReason}.` : 'Ожидаем оценку Auto.')

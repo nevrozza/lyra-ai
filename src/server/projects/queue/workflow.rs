@@ -127,7 +127,9 @@ pub(super) fn candidates(
     use crate::server::providers::Provider;
     if let Ok(models) = Provider::RustingStrata.catalog(app) {
         for model in models {
-            let Ok(context) = Provider::RustingStrata.managed_context(app, &model, None) else { continue; };
+            let Ok(manual) = Provider::RustingStrata.managed_context(app, &model, None) else { continue; };
+            let context = manual.or_else(|| app.strata_models.auto_context(app, &model, &metrics.gpus).tokens);
+            if context.is_none() { continue; }
             let Ok(record) = app.strata_benchmarks.get(&model) else { continue; };
             if record.pi_check == Some(false) || (record.pi_check.is_none() && model != reviewer) {
                 continue;
