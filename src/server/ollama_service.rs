@@ -47,6 +47,19 @@ impl Service {
     pub(super) fn benchmark_runners(&self) -> Result<Vec<ollama::Model>, String> {
         let mut child = self.child.lock().map_err(|error| error.to_string())?;
         if let Some(models) = ollama::running_models() { return Ok(models); }
+        if Self::endpoint_is_stopped(&mut child)? {
+            Ok(Vec::new())
+        } else {
+            Err("Cannot verify Ollama runner state: local endpoint is starting, listening without a valid API response, or unreachable for an unknown reason".into())
+        }
+    }
+
+    pub(super) fn confirmed_stopped(&self) -> Result<bool, String> {
+        let mut child = self.child.lock().map_err(|error| error.to_string())?;
+        Self::endpoint_is_stopped(&mut child)
+    }
+
+    fn endpoint_is_stopped(child: &mut Option<ManagedChild>) -> Result<bool, String> {
         let managed_running = match child.as_mut() {
             Some(process) => process.try_wait().map_err(|error| error.to_string())?.is_none(),
             None => false,
@@ -54,11 +67,7 @@ impl Service {
         let connection = TcpStream::connect_timeout(
             &SocketAddr::from((Ipv4Addr::LOCALHOST, PORT)), Duration::from_millis(800),
         );
-        if endpoint_stopped(managed_running, connection.err().map(|error| error.kind())) {
-            Ok(Vec::new())
-        } else {
-            Err("Cannot verify Ollama runner state: local endpoint is starting, listening without a valid API response, or unreachable for an unknown reason".into())
-        }
+        Ok(endpoint_stopped(managed_running, connection.err().map(|error| error.kind())))
     }
 
     pub(super) fn require_benchmark_empty(&self) -> Result<(), String> {
