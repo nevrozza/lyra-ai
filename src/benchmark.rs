@@ -441,6 +441,19 @@ impl TimingAverage {
 }
 
 impl Record {
+    pub(crate) fn routing_settings(&self) -> Value {
+        json!({
+            "description": self.description, "context_tokens": self.context_tokens,
+            "think": self.think, "code_mode": self.code_mode,
+            "pi_check": self.pi_check, "pi_check_error": self.pi_check_error,
+            "context_profile": if let Some(profile) = &self.provider_profile {
+                json!({"points":profile.points.len(),"stopped_reason":profile.stopped_reason})
+            } else if let Some(profile) = &self.memory_profile {
+                json!({"points":profile.points.len(),"stopped_reason":profile.stopped_reason})
+            } else { Value::Null },
+        })
+    }
+
     pub(crate) fn tools_unsupported(&self) -> bool {
         self.pi_check_error.as_deref().is_some_and(|error| {
             let error = error.to_ascii_lowercase();
