@@ -129,7 +129,7 @@ export function initRustingStrataModels(updateInferenceModels = () => {}, setLoc
   }
 
   function showCatalog() {
-    const selected = selector.value === 'rustingstrata';
+    const selected = selector.value !== 'ollama';
     get('strata-models').hidden = !selected;
     get('strata-engine-service').hidden = !selected;
     engine.setVisible(selected);

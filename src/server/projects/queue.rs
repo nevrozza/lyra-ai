@@ -482,12 +482,17 @@ pub(in crate::server) async fn enqueue(
     {
         return Err(invalid("Некорректный batch_id."));
     }
+    let mode = if matches!(origin, MessageOrigin::Orchestrator) {
+        app.project_models.mode().await
+    } else {
+        crate::server::ai_settings::RoutingMode::Both
+    };
     work(app, move |app| {
         if app.task.borrow().closed() {
             return Err((StatusCode::SERVICE_UNAVAILABLE, "Lyra остановлена.".into()));
         }
         let installed = if input.tasks.iter().any(|task| !task.external) {
-            let catalog = Provider::ALL.into_iter().filter_map(|provider| provider.catalog(&app).ok()).collect::<Vec<_>>();
+            let catalog = Provider::ALL.into_iter().filter(|provider| mode.allows(*provider)).filter_map(|provider| provider.catalog(&app).ok()).collect::<Vec<_>>();
             if catalog.is_empty() {
                 return Err((StatusCode::SERVICE_UNAVAILABLE, "Нет доступного движка моделей.".into()));
             }
@@ -912,12 +917,17 @@ async fn run_task(app: Arc<App>, mut task: TaskView, delegation: u64, selection:
             let metrics = mcp::fresh_metrics(&app).await;
             let reviewer = task.job.model.clone();
             let sample = metrics.clone();
+            let (mode, preferred) = app.project_models.snapshot().await;
+            let filter = matches!(task.job.origin, MessageOrigin::Orchestrator);
             candidates = work(app.clone(), move |app| {
-                Ok(workflow::candidates(app, &reviewer, &sample))
+                let mut candidates = workflow::candidates(app, &reviewer, &sample);
+                if filter {
+                    candidates.retain(|candidate| mode.allows_model(&candidate.model));
+                }
+                Ok(candidates)
             })
             .await
             .unwrap_or_default();
-            let preferred = app.project_models.get().await;
             workflow::add_candidates(
                 &mut input.prompt,
                 &candidates,

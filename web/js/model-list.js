@@ -12,10 +12,13 @@ const aiActionLabels = {
 export function createModelList({ selectModel, statusFor, labelFor = name => name, rolesFor = () => [] }) {
   const modelList = get('model-list');
   let modelRows = new Map();
+  let structureKey;
 
-  function render(names, loaded, selectedModel, live, provider = 'Ollama') {
+  function render(names, loaded, selectedModel, live, provider = 'Ollama', sections) {
     const installed = names ?? [];
-    if (installed.length !== modelRows.size || installed.some((name, index) => name !== [...modelRows.keys()][index])) {
+    const key = JSON.stringify([installed, sections?.map(section => [section.title, section.names, section.live === null ? 'offline' : section.live === undefined ? 'loading' : 'online'])]);
+    if (structureKey !== key) {
+      structureKey = key;
       modelRows = new Map(installed.map((name) => {
         const row = element('li', '');
         const button = element('button', '');
@@ -47,7 +50,19 @@ export function createModelList({ selectModel, statusFor, labelFor = name => nam
         row.append(button);
         return [name, { row, button, modelName, dot, status, pin, detail, robot, robotTitle, roles }];
       }));
-      modelList.replaceChildren(...Array.from(modelRows.values(), ({ row }) => row));
+      if (sections) {
+        modelList.replaceChildren(...sections.flatMap(section => {
+          const heading = element('li', '');
+          heading.className = 'model-list-section';
+          const status = section.live === null ? (section.names.length ? 'Нет связи · кэш' : 'Нет связи') : section.live === undefined ? 'Загрузка…' : section.names.length ? String(section.names.length) : 'Нет моделей';
+          const detail = element('span', status);
+          detail.className = 'secondary';
+          heading.append(element('span', section.title), detail);
+          return [heading, ...section.names.map(name => modelRows.get(name).row)];
+        }));
+      } else {
+        modelList.replaceChildren(...Array.from(modelRows.values(), ({ row }) => row));
+      }
     }
     for (const [name, { button, modelName, dot, status, pin, detail, robot, robotTitle, roles }] of modelRows) {
       modelName.textContent = labelFor(name);
@@ -70,9 +85,9 @@ export function createModelList({ selectModel, statusFor, labelFor = name => nam
       detail.hidden = !view.detail;
       if (detail.textContent !== view.detail) detail.textContent = view.detail;
     }
-    modelList.hidden = installed.length === 0;
+    modelList.hidden = !sections && installed.length === 0;
     const message = get('model-list-message');
-    message.hidden = live !== null && installed.length > 0;
+    message.hidden = Boolean(sections) || (live !== null && installed.length > 0);
     message.dataset.state = live === undefined ? 'loading' : live === null ? 'error' : 'empty';
     get('model-list-message-title').textContent = live === undefined ? 'Загружаем модели' : live === null ? `${provider} недоступна` : 'Нет локальных моделей';
     get('model-list-message-text').textContent = live === undefined ? `Ожидаем данные ${provider}.` :
@@ -84,9 +99,9 @@ export function createModelList({ selectModel, statusFor, labelFor = name => nam
     setDisabled(disabled) {
       for (const { button } of modelRows.values()) button.disabled = disabled;
     },
-    refreshCountdown(names, loaded, selectedModel, live, provider) {
+    refreshCountdown(names, loaded, selectedModel, live, provider, sections) {
       if ([...modelRows.values()].some(({ dot, detail }) => dot.dataset.state === 'resident' && !detail.hidden)) {
-        render(names, loaded, selectedModel, live, provider);
+        render(names, loaded, selectedModel, live, provider, sections);
       }
     },
   };

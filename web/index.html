@@ -264,10 +264,12 @@
           <header class="panel-header">
             <h2 id="model-title">Модели</h2>
             <div id="model-catalog-switch" class="project-filters project-mode" role="group" aria-label="Движок моделей">
-              <button type="button" data-provider="ollama" aria-pressed="true">Ollama</button>
-              <button type="button" data-provider="rustingstrata" aria-pressed="false">RustingStrata</button>
+              <button type="button" data-provider="both" aria-pressed="true" disabled>Оба</button>
+              <button type="button" data-provider="ollama" aria-pressed="false" disabled>Ollama</button>
+              <button type="button" data-provider="rustingstrata" aria-pressed="false" disabled>RS</button>
             </div>
             <select id="model-catalog" aria-label="Каталог моделей" hidden>
+              <option value="both">Оба</option>
               <option value="ollama">Ollama</option>
               <option value="rustingstrata">RustingStrata</option>
             </select>

@@ -727,9 +727,29 @@ impl Store {
         Ok(stable_revision(&serde_json::to_vec(&json!({"data":data,"environment":tasks::environment(None)})).map_err(io::Error::other)?))
     }
 
+    pub(crate) fn combined_export(&self, other: &Self) -> io::Result<Value> {
+        let records = self.combined_records(other)?;
+        Ok(json!({"revision":Self::benchmark_revision(&records)?,"models":records}))
+    }
+
+    fn combined_records(&self, other: &Self) -> io::Result<Records> {
+        let mut records = self.read()?;
+        records.extend(other.read()?);
+        Ok(records)
+    }
+
+    pub(crate) fn combined_analysis(&self, other: &Self) -> io::Result<Value> {
+        let revision = Self::benchmark_revision(&self.combined_records(other)?)?;
+        self.read_analysis("both.analysis.json", revision)
+    }
+
     pub(crate) fn benchmark_analysis(&self)->io::Result<Value>{
         let revision=Self::benchmark_revision(&self.read()?)?;
-        let saved:Value=match fs::read(self.path.with_extension("analysis.json")){
+        self.read_analysis("analysis.json", revision)
+    }
+
+    fn read_analysis(&self, extension: &str, revision: String) -> io::Result<Value> {
+        let saved:Value=match fs::read(self.path.with_extension(extension)){
             Ok(bytes)=>serde_json::from_slice(&bytes).map_err(io::Error::other)?,
             Err(e) if e.kind()==io::ErrorKind::NotFound=>json!({"markdown":"","revision":null}),
             Err(e)=>return Err(e),
@@ -737,18 +757,36 @@ impl Store {
         Ok(json!({"markdown":saved["markdown"],"revision":saved["revision"],"current_revision":revision,"stale":saved["revision"].as_str().is_some_and(|r|r!=revision)}))
     }
 
+    pub(crate) fn save_combined_analysis(&self, other: &Self, markdown: String, revision: String) -> io::Result<bool> {
+        self.save_analysis_record(Some(other), "both.analysis.json", markdown, revision)
+    }
+
     pub(crate) fn save_benchmark_analysis(&self,markdown:String,revision:String)->io::Result<bool>{
+        self.save_analysis_record(None, "analysis.json", markdown, revision)
+    }
+
+    fn save_analysis_record(&self, other: Option<&Self>, extension: &str, markdown: String, revision: String) -> io::Result<bool> {
         if markdown.len()>65536{return Err(io::Error::new(io::ErrorKind::InvalidInput,"Analysis exceeds 64 KiB"));}
         if let Some(dir)=self.path.parent().filter(|p|!p.as_os_str().is_empty()){fs::create_dir_all(dir)?;}
         let lock=fs::OpenOptions::new().create(true).truncate(false).write(true).open(self.path.with_extension("json.lock"))?;
         lock.lock()?;
-        if revision!=Self::benchmark_revision(&self.read()?)?{return Ok(false);}
-        let target=self.path.with_extension("analysis.json");
-        let temp=self.path.with_extension("analysis.tmp");
-        let mut file=fs::File::create(&temp)?;
-        serde_json::to_writer_pretty(&mut file,&json!({"markdown":markdown,"revision":revision})).map_err(io::Error::other)?;
-        file.sync_all()?;drop(file);
-        fs::rename(temp,target)?;
+        // Both stores are locked in a fixed order; single-provider updates
+        // take only their own lock. The combined revision cannot change during save.
+        let _other_lock = if let Some(other) = other {
+            if let Some(dir) = other.path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                fs::create_dir_all(dir)?;
+            }
+            let lock = fs::OpenOptions::new().create(true).truncate(false).write(true).open(other.path.with_extension("json.lock"))?;
+            lock.lock()?;
+            Some(lock)
+        } else { None };
+        let records = match other { Some(other) => self.combined_records(other)?, None => self.read()? };
+        if revision!=Self::benchmark_revision(&records)?{return Ok(false);}
+        let target=self.path.with_extension(extension);
+        let mut file = tempfile::NamedTempFile::new_in(target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| std::path::Path::new(".")))?;
+        serde_json::to_writer_pretty(file.as_file_mut(),&json!({"markdown":markdown,"revision":revision})).map_err(io::Error::other)?;
+        file.as_file().sync_all()?;
+        file.persist(target).map_err(io::Error::other)?;
         Ok(true)
     }
 
@@ -1400,6 +1438,24 @@ mod profile_tests {
         let current=analysis["current_revision"].as_str().unwrap().to_owned();
         assert!(store.save_benchmark_analysis("Updated".into(),current).unwrap());
         assert_eq!(store.benchmark_analysis().unwrap()["stale"],false);
+    }
+
+    #[test]
+    fn combined_analysis_is_independent_and_tracks_both_stores() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("benchmarks.json");
+        let ollama = Store::new(Some(path.clone()));
+        let rs = Store::for_rustingstrata(Some(&path));
+        ollama.save_pi_check("local".into(), Ok(true)).unwrap();
+        rs.save_pi_check("rustingstrata::local".into(), Ok(true)).unwrap();
+        let revision = ollama.combined_analysis(&rs).unwrap()["current_revision"].as_str().unwrap().to_owned();
+        assert!(ollama.save_combined_analysis(&rs, "Both".into(), revision.clone()).unwrap());
+        assert_eq!(ollama.benchmark_analysis().unwrap()["markdown"], "");
+        assert_eq!(rs.benchmark_analysis().unwrap()["markdown"], "");
+        assert_eq!(ollama.combined_export(&rs).unwrap()["models"].as_object().unwrap().len(), 2);
+        rs.save_pi_check("rustingstrata::local".into(), Ok(false)).unwrap();
+        assert_eq!(ollama.combined_analysis(&rs).unwrap()["stale"], true);
+        assert!(!ollama.save_combined_analysis(&rs, "Old".into(), revision).unwrap());
     }
 
     #[test]
