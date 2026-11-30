@@ -88,3 +88,17 @@ test('delegation quality belongs to runtime statistics and has distinct sources'
   assert.match(models,/\/model\/delegation-quality\/feedback/);
   assert.match(models,/runtime_profiles:profiles,delegation_quality:/);
 });
+
+
+test('advanced dashboard controls stay accessible without occupying the default view', () => {
+  assert.match(html, /<details id="model-roles" class="model-roles">/);
+  assert.match(html, /id="model-roles-summary"/);
+  assert.match(html, /id="resource-settings-summary"/);
+  assert.match(html, /<details class="settings-secondary-actions"><summary>Статистика всех моделей/);
+  assert.match(html, /<details class="model-setting-help"><summary>Как работает Code Mode/);
+  for (const id of ['runtime-results', 'quality-categories', 'runtime-forecast']) {
+    assert.match(html, new RegExp('<details class="runtime-disclosure">(?:(?!</details>)[\\s\\S])*id="' + id + '"'));
+  }
+  assert.equal((html.match(/<details\\b/g) ?? []).length, (html.match(/<\\/details>/g) ?? []).length);
+  assert.match(read('app.css'), /\\.benchmark-overview-inline:empty \\{ display: none; \\}/);
+});
