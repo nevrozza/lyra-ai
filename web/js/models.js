@@ -14,7 +14,7 @@ export function createModels(session, { refreshControls, requestMetrics }) {
   const strata = () => engineFor(displayedModel()) === 'rustingstrata' || (!displayedModel() && mode() === 'rustingstrata');
   const providerName = () => strata() ? 'RustingStrata' : 'Ollama';
   const isStrataModel = name => name?.startsWith('rustingstrata::');
-  const labelFor = name => isStrataModel(name) ? (importedModelLabel(name, session.metrics?.inference_model_labels) ?? name.slice('rustingstrata::'.length)) : name;
+  const labelFor = name => importedModelLabel(name, session.metrics?.inference_model_labels) ?? (isStrataModel(name) ? name.slice('rustingstrata::'.length) : name);
   const benchmarkPath = () => strata() ? '/model/rustingstrata/benchmark' : '/model/benchmark';
   const analysisPath = () => mode() === 'both' ? '/model/benchmark/both' : mode() === 'rustingstrata' ? '/model/rustingstrata/benchmark' : '/model/benchmark';
   const profileLabel = () => mode() === 'both' ? 'Ollama + RS' : mode() === 'rustingstrata' ? 'RustingStrata' : 'Ollama';
@@ -70,6 +70,69 @@ export function createModels(session, { refreshControls, requestMetrics }) {
   let observedProvider;
   let benchmarkRecord;
   let benchmarkRead = 0;
+  const editAlias = get('edit-model-alias');
+  const aliasForm = get('model-alias-form');
+  const aliasInput = get('model-alias');
+  const aliasOriginal = get('model-alias-original');
+  const aliasError = get('model-alias-error');
+  const aliasSave = get('save-model-alias');
+  const aliasReset = get('reset-model-alias');
+  const aliasCancel = get('cancel-model-alias');
+  let aliasEditing;
+  let aliasSaving = false;
+  const savedAlias = model => session.metrics?.model_aliases?.[model] ?? '';
+
+  function closeAlias() {
+    aliasEditing = undefined;
+    aliasForm.hidden = true;
+    aliasError.hidden = true;
+  }
+
+  editAlias.addEventListener('click', () => {
+    if (editAlias.disabled) return;
+    aliasEditing = displayedModel();
+    aliasInput.value = savedAlias(aliasEditing);
+    aliasOriginal.textContent = aliasEditing;
+    aliasError.hidden = true;
+    refreshControls();
+    aliasInput.focus();
+    aliasInput.select();
+  });
+  aliasCancel.addEventListener('click', () => { closeAlias(); refreshControls(); editAlias.focus(); });
+  aliasInput.addEventListener('input', refreshControls);
+  aliasForm.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && !aliasSaving) { event.preventDefault(); aliasCancel.click(); }
+  });
+  async function writeAlias(value) {
+    const model = aliasEditing;
+    if (!model || aliasSaving || !session.online || session.closed) return;
+    aliasSaving = true;
+    aliasError.hidden = true;
+    refreshControls();
+    try {
+      const response = await fetch('/model/display-name', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model, display_name: value }),
+      });
+      if (!response.ok) throw new Error(modelResponseError(response, providerName()));
+      if (aliasEditing === model) closeAlias();
+      requestMetrics();
+    } catch (error) {
+      if (aliasEditing === model) {
+        aliasError.textContent = error.message;
+        aliasError.hidden = false;
+      }
+    } finally {
+      aliasSaving = false;
+      refreshControls();
+    }
+  }
+  aliasForm.addEventListener('submit', event => {
+    event.preventDefault();
+    if (!aliasSave.disabled) void writeAlias(aliasInput.value);
+  });
+  aliasReset.addEventListener('click', () => { if (!aliasReset.disabled) void writeAlias(''); });
+
   let descriptionSaving = false;
   let descriptionEditing = false;
   let descriptionEditId = 0;
@@ -271,6 +334,16 @@ export function createModels(session, { refreshControls, requestMetrics }) {
     get('benchmark-pi-detail').textContent=piCheckStatus.textContent;
     get('benchmark-pi-detail').dataset.state=piCheckStatus.dataset.state;
     get('benchmark-pi-error').textContent=checkingPi?'':piError??'';
+    const aliasKnown = (isStrataModel(observedModel)
+      ? session.metrics?.cached_rustingstrata_models : session.metrics?.cached_ollama_models)?.includes(observedModel);
+    const canAlias = Boolean(session.online && !session.closed && aliasKnown);
+    editAlias.disabled = !canAlias || aliasSaving;
+    editAlias.hidden = Boolean(aliasEditing);
+    aliasForm.hidden = !aliasEditing;
+    aliasInput.disabled = !canAlias || aliasSaving;
+    aliasSave.disabled = aliasInput.disabled || aliasInput.value.trim() === savedAlias(aliasEditing);
+    aliasReset.disabled = aliasInput.disabled || !savedAlias(aliasEditing);
+    aliasCancel.disabled = aliasSaving;
     const savedDescription = benchmarkRecord?.description ?? '';
     editDescription.textContent = savedDescription.trim() ? savedDescription : 'Добавить описание…';
     editDescription.dataset.empty = String(!savedDescription.trim());
@@ -442,6 +515,7 @@ export function createModels(session, { refreshControls, requestMetrics }) {
   async function readBenchmark(model, modelChanged) {
     const request = ++benchmarkRead;
     if (modelChanged) {
+      closeAlias();
       codeModeComparison.open = false;
       benchmarkRecord = undefined;
       descriptionEditing = false;
@@ -581,6 +655,7 @@ export function createModels(session, { refreshControls, requestMetrics }) {
     const hasModel = Boolean(names?.includes(model));
     get('selected-model').hidden = !hasModel;
     get('model-name').textContent = labelFor(model) ?? '';
+    get('model-name').title = model ?? '';
     get('benchmark-model').textContent = labelFor(model) ?? providerName();
     get('benchmark-details-model').textContent = get('benchmark-model').textContent;
     settings.render();
