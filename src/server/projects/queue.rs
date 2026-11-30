@@ -2288,6 +2288,7 @@ mod tests {
         };
         finish(&root, "implemented", &[]);
         let review = ready().pop().unwrap();
+        assert_eq!(store.workflow_origin(id, root.project_session_id).unwrap().as_str(), "lyra");
         let candidate = workflow::test_candidate("local");
         finish(
             &review,
