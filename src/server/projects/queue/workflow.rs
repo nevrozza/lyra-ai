@@ -363,6 +363,9 @@ impl Workflow {
                             "Список замечаний превышает оставшийся лимит локальных фиксов.".into(),
                         );
                     }
+                    if candidates.is_empty() {
+                        return Err("Нет доступной модели для автоматического исправления. Замечания сохранены в чате проверки.".into());
+                    }
                     for finding in &findings {
                         if !short(&finding.location, 160)
                             || !short(&finding.issue, 360)
