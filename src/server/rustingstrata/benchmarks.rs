@@ -359,7 +359,16 @@ pub(super) async fn run(
             Some(tokens) => (tokens, "manual"),
             None => {
                 let choice = store.strata_models.auto_context(&store, &key, &benchmark::gpu_snapshot());
-                (choice.tokens.ok_or(choice.reason)?, choice.source)
+                let tokens = choice.tokens.ok_or_else(|| {
+                    let detail = store.strata_benchmarks.get(&key).ok()
+                        .and_then(|record| record.provider_profile)
+                        .and_then(|profile| profile.stopped_reason);
+                    match detail {
+                        Some(detail) => format!("Auto context unavailable: {}; context profiling stopped: {detail}", choice.reason),
+                        None => format!("Auto context unavailable: {}", choice.reason),
+                    }
+                })?;
+                (tokens, choice.source)
             }
         };
         let sampler = GpuSampler::start();
