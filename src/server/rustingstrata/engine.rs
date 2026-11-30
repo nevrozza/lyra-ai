@@ -123,7 +123,7 @@ impl State {
         Ok(())
     }
 
-    fn start(&mut self, settings: &Settings, data: &Path) -> Result<(), HttpError> {
+    pub(super) fn start(&mut self, settings: &Settings, data: &Path) -> Result<(), HttpError> {
         if self.running.is_some() {
             return Ok(());
         }
