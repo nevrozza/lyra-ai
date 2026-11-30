@@ -248,8 +248,8 @@ pub(super) struct Reply {
     pub(super) context_overflow: bool,
     pub(super) work_progress: Option<WorkProgress>,
     successful_file_tools: [bool; 3],
-    agent_usage: AgentUsage,
-    observed_context_tokens: Option<u64>,
+    pub(super) agent_usage: AgentUsage,
+    pub(super) observed_context_tokens: Option<u64>,
 }
 
 pub(super) async fn check(model: &str, context_tokens: Option<u32>, think:Option<&ollama::Think>) -> Result<bool, String> {

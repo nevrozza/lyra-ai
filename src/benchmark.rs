@@ -540,6 +540,13 @@ fn environment() -> BTreeMap<String, String> {
     result
 }
 
+pub(crate) fn current_runtime_identity(metrics:&telemetry::Metrics, model:&str)->Option<String> {
+    let digest=metrics.model_digests.as_ref()?.get(model)?.clone();
+    let version=metrics.ollama_version.clone()?;
+    let identity=identity(digest,version,&metrics.gpus)?;
+    serde_json::to_vec(&identity).ok().map(|bytes|stable_revision(&bytes))
+}
+
 fn identity(digest: String, version: String, gpus: &[telemetry::Gpu]) -> Option<ProfileIdentity> {
     let [gpu] = gpus else { return None };
     if digest.is_empty() || version.is_empty() || gpu.uuid.is_empty() || gpu.driver_version.is_empty() {

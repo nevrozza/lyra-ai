@@ -96,7 +96,11 @@ async fn get_analysis(State(app):State<Arc<App>>)->Result<Json<serde_json::Value
     tokio::task::spawn_blocking(move||app.benchmarks.benchmark_analysis()).await.ok().and_then(Result::ok).map(Json).ok_or(StatusCode::INTERNAL_SERVER_ERROR)
 }
 async fn export_benchmarks(State(app):State<Arc<App>>)->Result<Json<serde_json::Value>,StatusCode>{
-    tokio::task::spawn_blocking(move||app.benchmarks.benchmark_export()).await.ok().and_then(Result::ok).map(Json).ok_or(StatusCode::INTERNAL_SERVER_ERROR)
+    tokio::task::spawn_blocking(move||{
+        let mut export=app.benchmarks.benchmark_export()?;
+        export["runtime_profiles"]=app.runtime_profiles.export_provider(Some(false));
+        Ok::<_,std::io::Error>(export)
+    }).await.ok().and_then(Result::ok).map(Json).ok_or(StatusCode::INTERNAL_SERVER_ERROR)
 }
 async fn save_analysis(State(app):State<Arc<App>>,Json(request):Json<AnalysisRequest>)->StatusCode{
     if request.markdown.len()>65536{return StatusCode::BAD_REQUEST;}
@@ -108,7 +112,11 @@ async fn get_both_analysis(State(app):State<Arc<App>>)->Result<Json<serde_json::
     tokio::task::spawn_blocking(move||app.benchmarks.combined_analysis(&app.strata_benchmarks)).await.ok().and_then(Result::ok).map(Json).ok_or(StatusCode::INTERNAL_SERVER_ERROR)
 }
 async fn export_both_benchmarks(State(app):State<Arc<App>>)->Result<Json<serde_json::Value>,StatusCode>{
-    tokio::task::spawn_blocking(move||app.benchmarks.combined_export(&app.strata_benchmarks)).await.ok().and_then(Result::ok).map(Json).ok_or(StatusCode::INTERNAL_SERVER_ERROR)
+    tokio::task::spawn_blocking(move||{
+        let mut export=app.benchmarks.combined_export(&app.strata_benchmarks)?;
+        export["runtime_profiles"]=app.runtime_profiles.export_provider(None);
+        Ok::<_,std::io::Error>(export)
+    }).await.ok().and_then(Result::ok).map(Json).ok_or(StatusCode::INTERNAL_SERVER_ERROR)
 }
 async fn save_both_analysis(State(app):State<Arc<App>>,Json(request):Json<AnalysisRequest>)->StatusCode{
     if request.markdown.len()>65536{return StatusCode::BAD_REQUEST;}

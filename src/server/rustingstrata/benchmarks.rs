@@ -58,8 +58,11 @@ async fn get_analysis(State(app): State<Arc<App>>) -> Result<Json<Value>, Status
 }
 
 async fn export_benchmarks(State(app): State<Arc<App>>) -> Result<Json<Value>, StatusCode> {
-    tokio::task::spawn_blocking(move || app.strata_benchmarks.benchmark_export())
-        .await.ok().and_then(Result::ok).map(Json).ok_or(StatusCode::INTERNAL_SERVER_ERROR)
+    tokio::task::spawn_blocking(move || {
+        let mut export=app.strata_benchmarks.benchmark_export()?;
+        export["runtime_profiles"]=app.runtime_profiles.export_provider(Some(true));
+        Ok::<_,std::io::Error>(export)
+    }).await.ok().and_then(Result::ok).map(Json).ok_or(StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 async fn save_analysis(

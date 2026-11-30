@@ -1063,6 +1063,19 @@ async fn run_pi(
         }
     };
     let context_window = tokens.expect("Pi context selected before delegation");
+    if app.resources.limits().collect_runtime {
+        // Use the last ordinary telemetry sample only; never poll for profiling.
+        let record = model_settings(&app,&model).ok();
+        let cache=app.metrics.lock().await;
+        let baseline=cache.peek().filter(|(at,_)|at.elapsed()<std::time::Duration::from_secs(8));
+        let identity=if engine==Provider::Ollama {
+            baseline.and_then(|(_,metrics)|benchmark::current_runtime_identity(metrics,&model))
+        }else if selection.source=="measured" {
+            record.as_ref().and_then(|r|r.provider_profile.as_ref()).map(|p|p.identity.clone())
+        }else{None};
+        app.runtime_profiles.begin(delegation,&model,context_window,identity,think.as_ref(),code_mode,
+            app.task.borrow().active_delegation_count()>1,baseline.map(|(_,metrics)|metrics),app.resources.limits());
+    }
     let context_description = format!("{context_window} tokens; {}: {}", selection.source, selection.reason);
     trace.event(Kind::Pi, "Context window", &context_description, None);
     let skill_store = app.clone();
@@ -1101,6 +1114,7 @@ async fn run_pi(
         match prepared {
             Ok(worker) => provider = worker,
             Err(error) => {
+                app.runtime_profiles.outcome(delegation,Some(&error),None,None);
                 if reserved.is_none() && finish_delegation(&app, delegation, false, false).await {
                     return Ok(user_cancelled_output(trace, context_window));
                 }
@@ -1158,6 +1172,8 @@ async fn run_pi(
         Ok(reply) => reply.error.as_deref(),
         Err(error) => Some(error.as_str()),
     };
+    app.runtime_profiles.outcome(delegation,error,result.as_ref().ok().map(|reply|&reply.agent_usage),
+        result.as_ref().ok().and_then(|reply|reply.observed_context_tokens));
     if let Some(error) = error {
         trace.event(Kind::Pi, "Pi", error, Some("error"));
     }
@@ -1412,7 +1428,13 @@ fn user_cancelled_output(trace: &Call, context_window: u32) -> ToolOutput {
 }
 
 async fn finish_delegation(app: &App, id: u64, succeeded: bool, context_changed: bool) -> bool {
-    app.metrics.lock().await.invalidate();
+    {
+        let mut cache=app.metrics.lock().await;
+        if let Some((at,metrics))=cache.peek() {
+            app.runtime_profiles.observe(at,metrics,app.task.borrow().active_delegation_count()>1);
+        }
+        cache.invalidate();
+    }
     let mut stopped = false;
     app.task.send_modify(|snapshot| {
         stopped = snapshot.delegation_stopping(id);
@@ -1421,6 +1443,9 @@ async fn finish_delegation(app: &App, id: u64, succeeded: bool, context_changed:
             snapshot.model_record_changed();
         }
     });
+    if app.runtime_profiles.finish(id,succeeded&&!stopped,stopped) {
+        app.task.send_modify(crate::run::Snapshot::model_record_changed);
+    }
     stopped
 }
 
@@ -1813,7 +1838,13 @@ pub(super) fn auto_context_estimate(
     if let Some(profile) = measured_profile(metrics, model, record)
         && slots <= daemon_slots
     {
-        if let Some(tokens) = profile.fit_resources(context::gpu_budget(available, model_slots),ram,weights,maximum,limits.hybrid,|_,v,r|(v,r)) {
+        let gpu=context::gpu_budget(available,model_slots);
+        let identity=profile.runtime_identity();
+        if let Some(tokens) = profile.fit_resources(gpu,ram,weights,maximum,limits.hybrid,|tokens,v,r|{
+            if limits.apply_runtime {
+                app.runtime_profiles.adjust(model,&identity,tokens,record.think.as_ref(),record.code_mode,gpu,ram,v,r)
+            }else{(v,r)}
+        }) {
             return AutoChoice::chosen(tokens, "measured", "largest speed-approved measured context fitting both RAM and VRAM budgets");
         }
         return AutoChoice::unavailable("no speed-approved measured context fits both resource budgets; check RAM, VRAM and hybrid policy");
@@ -1835,7 +1866,11 @@ pub(super) fn auto_context_estimate(
 pub(super) async fn fresh_metrics(app: &App) -> telemetry::Metrics {
     let mut cache = app.metrics.lock().await;
     cache.invalidate();
-    cache.sample().await
+    let metrics=cache.sample().await;
+    if let Some((at,sample))=cache.peek() {
+        app.runtime_profiles.observe(at,sample,app.task.borrow().active_delegation_count()>1);
+    }
+    metrics
 }
 
 // Call only while holding admission with no active delegations, or while

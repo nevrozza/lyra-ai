@@ -289,7 +289,12 @@ impl Models {
         let Some(ram)=crate::telemetry::system_memory().map(|ram|limits.ram_budget(ram.total,ram.used)) else {
             return AutoChoice::unavailable("RAM telemetry unavailable");
         };
-        match profile.fit_resources(crate::context::gpu_budget(available,1),ram,limits.hybrid,|_,v,r|(v,r)) {
+        let gpu=crate::context::gpu_budget(available,1);
+        match profile.fit_resources(gpu,ram,limits.hybrid,|tokens,v,r|{
+            if limits.apply_runtime {
+                app.runtime_profiles.adjust(model,&identity,tokens,record.think.as_ref(),record.code_mode,gpu,ram,v,r)
+            }else{(v,r)}
+        }) {
             Some(tokens) => AutoChoice::chosen(tokens, "measured", "largest speed-approved measured context fitting RAM and VRAM"),
             None => AutoChoice::unavailable("no speed-approved measured context fits RAM and VRAM budgets"),
         }
