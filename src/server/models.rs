@@ -442,6 +442,14 @@ async fn model_thinking(
         if engine == Provider::RustingStrata {
             let known = engine.catalog(&app).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
             if !known.contains(&request.model) { return Err(StatusCode::NOT_FOUND); }
+            if super::providers::strata_nonthinking_model(&request.model) {
+                return Ok(Json(ThinkingSettings {
+                    options: Vec::new(),
+                    think: Some(ollama::Think::Enabled(false)),
+                    default: serde_json::json!(false),
+                    off_uses_lowest: false,
+                }));
+            }
             let think = app.strata_benchmarks.get(&request.model).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?.think;
             // Upstream accepts enable_thinking. Whether a model can truly omit
             // reasoning is architecture-specific (e.g. Inkling retains a short block).
@@ -485,6 +493,10 @@ async fn set_model_thinking(
     if let Some(model) = target
         && ModelRef::parse(&model).is_ok_and(|reference| reference.provider == Provider::RustingStrata)
     {
+        if super::providers::strata_nonthinking_model(&model)
+            && request.think.as_ref().is_some_and(|value| !matches!(value, ollama::Think::Enabled(false))) {
+            return StatusCode::BAD_REQUEST;
+        }
         if request.think.as_ref().is_some_and(|value| !matches!(value, ollama::Think::Enabled(_))) {
             return StatusCode::BAD_REQUEST;
         }
