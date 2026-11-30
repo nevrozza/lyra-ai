@@ -79,13 +79,25 @@ pub(super) async fn serve(options: Options) -> std::io::Result<()> {
     if options.lan_ip.is_some_and(|ip| !ip.is_private()) {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "LAN IP must be a private IPv4 address"));
     }
+    let compute_requested = options.compute_node.is_some();
+    let port = options.port.unwrap_or(if compute_requested { 8788 } else { 8787 });
+    if (compute_requested && port != 8788) || (!compute_requested && port == 8788) {
+        return Err(std::io::Error::other("Port 8788 is reserved for compute-only mode"));
+    }
     let listener = TcpListener::bind((
         if options.lan_ip.is_some() { Ipv4Addr::UNSPECIFIED } else { Ipv4Addr::LOCALHOST },
-        options.port,
+        port,
     )).await?;
     let lan_host = options.lan_ip.map(|ip| format!("{ip}:{}", listener.local_addr().expect("bound listener").port()));
     let host = format!("127.0.0.1:{}", listener.local_addr()?.port());
     let data = std::path::absolute(crate::data_directory())?;
+    std::fs::create_dir_all(&data)?;
+    // Normal and compute servers share model state. Prevent concurrent
+    // instances and accidental exposure of a second, unrestricted listener.
+    let server_lock = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+        .open(data.join("server.lock"))?;
+    server_lock.try_lock().map_err(|error| std::io::Error::other(format!("Another Lyra server is active: {error}")))?;
+    let _server_lock = server_lock;
     // Persist the binding separately from normal local projects. A restart
     // without compute mode cannot run remote jobs against desktop files.
     let mut compute_lock = None;
@@ -189,13 +201,13 @@ pub(super) async fn serve(options: Options) -> std::io::Result<()> {
         println!("Dashboard: {}", app.origin);
     }
     if let Some(host) = &app.lan_host {
-        println!("WARNING: unauthenticated LAN access enabled: http://{host}/");
+        println!("LAN read-only telemetry (unauthenticated): http://{host}/metrics");
     }
     let dispatch = tokio::spawn(projects::queue::dispatch(app.clone()));
     let model_discovery = tokio::spawn(discover_startup_models(app.clone(), preferred_model));
     let cleanup = tokio::spawn(models::clean_context_profiles(app.clone()));
     let result = tokio::select! {
-        result = axum::serve(listener, router) => result,
+        result = axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()) => result,
         result = tokio::signal::ctrl_c() => result,
     };
     cleanup.abort();
@@ -230,6 +242,16 @@ async fn apply_ollama_catalog(app: Arc<App>, preferred: Option<String>, names: V
 }
 
 async fn local_only(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
+    // Never use Host/Origin as proof of the caller's location. Legacy LAN
+    // access is telemetry-only; no remote mutations, project data, or MCP.
+    if app.lan_host.is_some() {
+        let local_peer = request.extensions().get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+            .is_some_and(|peer| peer.0.ip().is_loopback());
+        if !local_peer && (request.method() != axum::http::Method::GET
+            || !matches!(request.uri().path(), "/metrics" | "/ram")) {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+    }
     // This is a separate capability surface even for loopback callers:
     // an SSH tunnel must never expose desktop admin or command routes.
     if app.compute.is_some() && request.uri().path() != "/mcp" {
