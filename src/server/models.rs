@@ -279,10 +279,9 @@ async fn context_estimate(
             let preview = |point: &benchmark::ProviderPoint| {
                 let measured=point.resource_bytes(limits.hybrid);
                 let adjusted=measured.map(|(v,r)|{
-                    if limits.apply_runtime {
-                        if let Some(profile)=record.provider_profile.as_ref() {
-                            return store.runtime_profiles.adjust(&model,&profile.identity,point.sample.context_tokens,record.think.as_ref(),record.code_mode,gpu.unwrap_or(0),ram.unwrap_or(0),v,r);
-                        }
+                    if let Some(profile) = record.provider_profile.as_ref() {
+                        return context_policy::adjust_measured(&store, &model, &profile.identity, &record, limits,
+                            point.sample.context_tokens, (gpu.unwrap_or(0), ram.unwrap_or(0)), (v, r));
                     }
                     (v,r)
                 });
