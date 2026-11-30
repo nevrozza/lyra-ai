@@ -2018,8 +2018,10 @@ pub(super) fn memory_estimate(
     let cache = estimate.auto_kv_bytes_per_token.or(estimate.bytes_per_token_f16).zip(tokens)
         .map(|(bytes, tokens)| bytes.saturating_mul(tokens)
             .saturating_add(estimate.auto_fixed_cache_bytes.unwrap_or(0)));
-    let measured = tokens.zip(weights).and_then(|(tokens, weights)|
-        measured_profile(metrics, model, record)?.gpu_bytes(tokens, weights));
+    let limits = app.resources.limits();
+    let measured_pair = tokens.zip(weights).and_then(|(tokens, weights)|
+        measured_profile(metrics, model, record)?.resources_at(tokens,weights,limits.hybrid));
+    let measured = measured_pair.map(|(v,_)|v);
     let estimated = weights.map(|weights| context::estimated_runner_bytes(
         weights, cache.unwrap_or(0), context::daemon_slots()));
     let compute = if measured.is_some() { None } else { estimated.map(|(_, compute)| compute) };
@@ -2032,11 +2034,24 @@ pub(super) fn memory_estimate(
         && entry.context_length == tokens && tokens.is_some())
         .and_then(|entry| profiled_resident_bytes(metrics, entry, record).or(entry.size_vram))
         .unwrap_or(0);
-    let limits = app.resources.limits();
     let free = gpu_available(metrics, reclaimable.saturating_add(exact_pinned), limits);
     let vram = free.map(|bytes| context::gpu_budget(bytes, 1));
     let ram_reserve = context::RAM_HEADROOM_BYTES;
-    let fallback_ram = required.map(|bytes| bytes.saturating_sub(vram.unwrap_or(0)));
+    let ram_budget=metrics.ram.as_ref().map(|ram|limits.ram_budget(ram.total,ram.used));
+    let adjusted=measured_pair.map(|(v,r)|{
+        if limits.apply_runtime {
+            if let Some((profile,tokens))=measured_profile(metrics,model,record).zip(tokens.and_then(|t|u32::try_from(t).ok())){
+                return app.runtime_profiles.adjust(model,&profile.runtime_identity(),tokens,record.think.as_ref(),record.code_mode,
+                    vram.unwrap_or(0),ram_budget.unwrap_or(0),v,r);
+            }
+        }
+        (v,r)
+    });
+    let runtime_rejected=adjusted.is_some_and(|(v,r)|v==u64::MAX||r==u64::MAX);
+    let adjusted=adjusted.filter(|(v,r)|*v!=u64::MAX&&*r!=u64::MAX);
+    let required=adjusted.map(|(v,_)|v).or(required);
+    let required_ram=adjusted.map(|(_,r)|r);
+    let fallback_ram = required_ram.or_else(||required.map(|bytes| bytes.saturating_sub(vram.unwrap_or(0))));
     json!({
         "context_tokens": tokens, "kv_fp16_bytes_per_token": estimate.bytes_per_token_f16,
         "weights_bytes": weights, "kv_fp16_bytes": kv, "compute_buffer_bytes": compute,
@@ -2044,11 +2059,13 @@ pub(super) fn memory_estimate(
         "source": if measured.is_some() { "measured" } else { "estimated" },
         "ram_available_bytes": metrics.ram.as_ref().map(|ram| limits.ram_budget(ram.total,ram.used)), "ram_reserve_bytes": ram_reserve,
         "resource_limits":limits, "physical_ram_free_bytes":ram,
+        "required_ram_bytes":required_ram, "runtime_adjusted":adjusted!=measured_pair && adjusted.is_some(),
+        "runtime_rejected":runtime_rejected,
         "best_gpu_vram_available_bytes": vram, "best_gpu_free_bytes": free,
         "gpu_headroom_bytes": context::GPU_HEADROOM_BYTES,
         "vram_shortfall_bytes": vram.zip(required).map(|(available, needed)| needed.saturating_sub(available)),
         "fallback_ram_bytes": fallback_ram,
-        "ram_shortfall_bytes": ram.zip(fallback_ram).map(|(ram, needed)| needed.saturating_add(ram_reserve).saturating_sub(ram))
+        "ram_shortfall_bytes": ram_budget.zip(fallback_ram).map(|(ram, needed)| needed.saturating_sub(ram))
     })
 }
 

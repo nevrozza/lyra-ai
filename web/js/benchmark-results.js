@@ -28,7 +28,7 @@ export function renderBenchmark(record, message, provider = 'Ollama') {
     return;
   }
   get('benchmark-launch-label').textContent = 'Нативное время загрузки · старый формат';
-  get('benchmark-vram-heading').textContent = 'VRAM';
+  get('benchmark-vram-heading').textContent = 'VRAM / RAM';
   get('benchmark-vram-heading').title = 'Подтверждённая VRAM для Auto';
   get('benchmark-launch-heading').title = 'Время холодной загрузки модели';
   const profile = record?.memory_profile;
@@ -41,7 +41,7 @@ export function renderBenchmark(record, message, provider = 'Ollama') {
   get('benchmark-count').textContent = `Всего замеров: ${whole.format(points.length)}`;
   get('benchmark-profile').hidden = !profile;
   get('benchmark-profile-note').textContent = points.some(point => point.profile_fill) ?
-    'Auto: короткий тест скорости и физическая память при заполнении не менее 95% окна. Нативное время загрузки в таблице не используется для сравнения движков.' :
+    'Галочка — только скорость. RAM и VRAM проверяются отдельно при заполнении не менее 95% окна. Нативное время загрузки не сравнивается между движками.' :
     'Старый профиль Auto: память измерялась на коротком запросе. Повтори бенчмарк V5.';
   get('benchmark-profile-diagnostics').hidden = !profile?.stopped_reason;
   get('benchmark-profile-reason').textContent = profile?.stopped_reason ?? '';
@@ -107,7 +107,7 @@ function renderProviderBenchmark(record, message, provider) {
   get('benchmark-profile').hidden = !point && !points.length;
   get('benchmark-profile-diagnostics').hidden = !profile?.stopped_reason;
   get('benchmark-profile-reason').textContent = profile?.stopped_reason ?? '';
-  get('benchmark-vram-heading').textContent = 'VRAM Δ';
+  get('benchmark-vram-heading').textContent = 'VRAM / RAM Δ';
   get('benchmark-vram-heading').title = 'Прирост пиковой VRAM при холодном запуске, не отчёт самого раннера';
   get('benchmark-launch-heading').title = 'Время подготовки модели, не гарантированно холодный запуск';
   const body = get('benchmark-profile-results');

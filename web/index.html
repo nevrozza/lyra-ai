@@ -379,6 +379,24 @@
               </section>
               </div>
             </details>
+            <details id="resource-settings" class="model-roles">
+              <summary>Управление ресурсами</summary>
+              <form id="resource-settings-form" class="resource-settings-form">
+                <label for="resource-vram">Лимит VRAM <output id="resource-vram-value">90%</output></label>
+                <input id="resource-vram" name="vram_percent" type="range" min="10" max="100" step="1" value="90" disabled>
+                <p id="resource-vram-capacity" class="secondary"></p>
+                <label for="resource-ram">Лимит RAM <output id="resource-ram-value">75%</output></label>
+                <input id="resource-ram" name="ram_percent" type="range" min="10" max="100" step="1" value="75" disabled>
+                <p id="resource-ram-capacity" class="secondary"></p>
+                <label><input id="resource-hybrid" type="checkbox" checked disabled> Разрешить измеренные гибридные конфигурации</label>
+                <label><input id="resource-collect" type="checkbox" checked disabled> Собирать статистику реальных задач</label>
+                <label><input id="resource-apply" type="checkbox" checked disabled> Использовать накопленные данные в Auto</label>
+                <p class="secondary">Общий бюджет обоих движков, от полной физической ёмкости. Учитывается память других процессов и резерв ОС. Это политика выбора Auto, не аппаратный ограничитель стороннего раннера.</p>
+                <div class="model-actions"><button id="resource-save" class="unload" type="submit" disabled>Применить</button><button id="resource-reload" class="unload" type="button">Обновить</button></div>
+                <div class="model-actions"><button id="resource-export" class="unload" type="button" disabled>Экспорт статистики</button><button id="resource-reset" class="unload" type="button" disabled>Очистить всю статистику</button></div>
+                <p id="resource-feedback" class="secondary" role="status"></p>
+              </form>
+            </details>
             <details id="model-roles" class="model-roles" open>
               <summary>Уровни интеллекта моделей</summary>
               <form id="model-roles-form">
@@ -568,6 +586,17 @@
       <button type="button" data-benchmark-tab="context" aria-pressed="false">Контекст</button>
       <button type="button" data-benchmark-tab="code" aria-pressed="false">Code Mode</button>
       <button type="button" data-benchmark-tab="scenarios" aria-pressed="false">Сценарии</button>
+      <button type="button" data-benchmark-tab="runtime" aria-pressed="false">Статистика работы</button>
+    </div>
+    <div data-benchmark-pane="runtime" hidden>
+      <p class="secondary">Только реальные задачи, без дополнительного запуска моделей. Пики всей системы — диагностика, а не память конкретной модели. Эффективная скорость включает работу агента, инструменты и ожидание.</p>
+      <div id="runtime-summary" class="benchmark-overview-grid"></div>
+      <p id="runtime-status" class="secondary" role="status"></p>
+      <div class="benchmark-table-scroll" role="region" aria-label="Статистика по конфигурациям" tabindex="0">
+        <table class="runtime-table"><thead><tr><th>Конфигурация</th><th>Запуски / успех</th><th>OOM</th><th>Пик раннера VRAM / RAM</th><th>Пик системы VRAM / RAM</th><th>Эфф. ток/с</th></tr></thead><tbody id="runtime-results"></tbody></table>
+      </div>
+      <details><summary>Последние наблюдения</summary><div id="runtime-observations" class="runtime-observations"></div></details>
+      <div class="model-actions"><button id="runtime-refresh" class="unload" type="button">Обновить</button><button id="runtime-export" class="unload" type="button">Экспорт модели</button><button id="runtime-reset" class="unload" type="button">Очистить статистику модели</button></div>
     </div>
     <div data-benchmark-pane="overview">
       <section id="benchmark-fixed-comparison" class="benchmark-fixed-comparison" aria-labelledby="benchmark-fixed-title">

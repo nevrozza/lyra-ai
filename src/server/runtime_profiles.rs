@@ -72,7 +72,7 @@ fn peak(a:&mut Option<u64>, b:Option<u64>) {
 fn oom_reported(error:&str)->bool {
     let e=error.to_ascii_lowercase();
     ["out of memory","cuda_error_out_of_memory","failed to allocate memory","not enough memory","insufficient memory","cannot allocate memory","cuda error: out of memory","недостаточно памяти"]
-        .iter().any(|needle|e.contains(needle))
+        .iter().any(|needle|e.contains(*needle))
 }
 fn atomic_write(path:&std::path::Path, value:&impl Serialize)->io::Result<()> {
     let parent=path.parent().ok_or_else(||io::Error::other("Missing statistics parent"))?;
@@ -171,8 +171,8 @@ impl Store {
             key:a.key,runs:0,successful:0,oom:0,total_elapsed_ms:0,last_seen:0,observations:Vec::new()
         });
         p.runs=p.runs.saturating_add(1);
-        p.successful=p.successful.saturating_add(u64::from(success&&!cancelled));
-        p.oom=p.oom.saturating_add(u64::from(o.status=="oom_reported"));
+        p.successful=p.successful.saturating_add(if success&&!cancelled{1}else{0});
+        p.oom=p.oom.saturating_add(if o.status=="oom_reported"{1}else{0});
         p.total_elapsed_ms=p.total_elapsed_ms.saturating_add(o.elapsed_ms);
         p.last_seen=o.at;
         p.observations.push(a.observed);

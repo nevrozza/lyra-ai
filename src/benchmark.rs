@@ -631,6 +631,10 @@ impl MemoryProfile {
         }).max()
     }
 
+    pub(crate) fn resources_at(&self,tokens:u64,weights:u64,hybrid:bool)->Option<(u64,u64)> {
+        self.points.iter().find(|p|p.context_tokens.map(u64::from)==Some(tokens))?.resource_bytes(weights,hybrid)
+    }
+
     pub(crate) fn gpu_bytes(&self, tokens: u64, weights: u64) -> Option<u64> {
         self.points.iter().find(|point| point.context_tokens.map(u64::from) == Some(tokens))?
             .verified_gpu_bytes(weights)
