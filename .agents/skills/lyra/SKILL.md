@@ -1,6 +1,6 @@
 ---
 name: lyra
-description: Use Lyra MCP to plan and delegate text, implementation, fixes and independent review to local Ollama workers in saved project chats.
+description: Use Lyra MCP to plan and delegate text, implementation, fixes and independent review to local Ollama or RustingStrata workers in saved project chats.
 ---
 
 # Lyra
@@ -20,7 +20,7 @@ Load the current server guide via `get_orchestrator_skill` once per delegated ta
 
 ## Choose the model and workspace
 
-Call global `inspect` once for a shortlist, then inspect exact candidate tags for eligibility and context. Honor explicit model choices and saved settings. Low is for exact mechanical fixes only; Medium or higher for coding/debugging/refactoring; High for difficult bounded reasoning and review that fits. Reserve an eligible independent reviewer before assigning writers. Never equate parameter count, intelligence tier or advertised context with usable working capacity. Use measured performance and prior actual task results when available. See [model selection and context](references/models-and-context.md).
+Call global `inspect` once for a shortlist, then inspect exact candidate tags for eligibility and context. Honor explicit model choices and saved settings. Low is for exact mechanical fixes only; Medium or higher for coding/debugging/refactoring; High for difficult bounded reasoning and review that fits. Reserve an eligible independent reviewer before assigning writers when independent review is warranted. Never equate parameter count, intelligence tier or advertised context with usable working capacity. Use measured performance and prior actual task results when available. See [model selection and context](references/models-and-context.md).
 
 All inference must belong to a saved project chat; never call Ollama directly or infer outside Lyra projects. Resolve existing projects/chats with `list_projects`; direct `run_pi` requires both IDs. Queue tasks create their own chats. All chats inherit registered project folders; `workspace` selects a registered root, not a new per-chat folder. Respect archive state and user authorization.
 
@@ -36,17 +36,17 @@ Chat is text-only. Work is for file inspection, implementation, checks and revie
 
 ## Lead the work; let Lyra execute the pipeline
 
-1. Establish observable requirements and relevant project facts. Settle consequential design choices and reserve a context-feasible reviewer.
+1. Establish observable requirements and relevant project facts. Settle consequential design choices and reserve a context-feasible reviewer when needed.
 2. Prefer one coherent worker assignment if it can reliably implement **and verify** the outcome; split only when capacity, uncertainty, ownership or end-to-end cost justifies it. See the capacity check below.
 3. Submit all settled steps at once, including sequential dependencies and automatic review/fixes. Workers consume ordinary predecessor results without Codex approving each handoff.
 4. Intervene only at a genuinely unresolved consequential decision, actionable blocker or exhausted recovery budget. Keep unrelated settled work moving. Inspect relevant evidence, correct minor textual decisions yourself, request a focused revision if necessary, save the approved contract in the group brief, and submit the largest remaining settled graph.
-5. Accept the assembled result against the original request using actual changes, check evidence and independent review. A completion flag, worker assertion or reviewer verdict is not sufficient by itself.
+5. Accept the assembled result against the original request using actual changes, check evidence and independent review when required. A completion flag, worker assertion or reviewer verdict is not sufficient by itself.
 
 If the user assigns implementation to local workers, do not write or silently finish their code yourself. Orchestrator planning, design decisions, textual corrections to a proposal and final verification are not a license to take over implementation. Preserve successful work and authorized scope.
 
 ## Delegate the full task
 
-Choose the [required pipeline](references/project-pipelines.md#required-pipelines): coherent work or fine-grained implementation, followed by independent local review of the assembled change. Use `follow_up.review` on the real final implementation/integration step. Reserve a reviewer that did not write the changes; exclude that reviewer from automatic fix candidates. If independence or essential verification is unavailable, report the limitation; use a fallback only when authorized. A standalone review is appropriate when automatic attachment cannot express the graph or direct execution was requested. Repeat review after fixes.
+Choose the [pipeline](references/project-pipelines.md#required-pipelines) based on risk and capacity. For a small fully specified change with an objective focused check, one worker may implement and verify it; the orchestrator must inspect the evidence and accept the result. For substantial code changes, nontrivial refactoring, uncertainty, cross-component changes or when the user requests independent review, use `follow_up.review` on the real final implementation/integration step. Do not schedule a ceremonial review or fix chat for an already objectively verified mechanical edit. Reserve a reviewer that did not write the changes; exclude that reviewer from automatic fix candidates. If independence or essential verification is unavailable, report the limitation; use a fallback only when authorized. A standalone review is appropriate when automatic attachment cannot express the graph or direct execution was requested. Repeat review after fixes.
 
 Do not make routine work pass through a design approval gate. Do not invent an integration edit, plan file or todo list solely to satisfy a pipeline. The shared group brief and task graph are the plan.
 
@@ -79,7 +79,7 @@ For every nontrivial implementation, fix and review, check both demonstrated cap
 
 Choose models afresh for each new task using current requirements, configured roles, available context/VRAM and existing compatible benchmarks. Do not learn rankings or preferences from previous task outcomes or unrelated chat history during active development. Include a brief factual `model_reason` for each queued model assignment; optimize total verified delivery (including prefill, loading, review and rework), not just raw generation speed. Current project files, declared prerequisites and verified handoffs remain the source of truth.
 
-If fit or capability is doubtful, narrow to a coherent verifiable outcome, reduce unnecessary reads/skills/history, choose another capable model or run solo. Split only when this improves likely time to **verified** delivery, including model load, prefill, handoffs, checks and rework. Do not force a number of steps, files or tokens. One file may need ordered passes; several coupled files may belong in one task. High with a small context is not a reason to assign the whole project. Budget the independent reviewer separately. See [context-fit planning](references/models-and-context.md#context-fit-planning).
+If fit or capability is doubtful, narrow to a coherent verifiable outcome, reduce unnecessary reads/skills/history, choose another capable model or run solo. Split only when this improves likely time to **verified** delivery, including model load, prefill, handoffs, checks and rework. Do not force a number of steps, files or tokens. One file may need ordered passes; several coupled files may belong in one task. High with a small context is not a reason to assign the whole project. When independent review is needed, budget the reviewer separately. See [context-fit planning](references/models-and-context.md#context-fit-planning).
 
 ## Honor user cancellation
 

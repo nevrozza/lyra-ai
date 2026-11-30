@@ -914,33 +914,35 @@ async fn run_task(app: Arc<App>, mut task: TaskView, delegation: u64, selection:
         if let Some(handoff) = input.retry_prompt.take() {
             input.prompt = format!("{}\n\n## Continuation of this same assignment\nInspect current files and saved evidence before editing. Do not replay successful operations. Complete only remaining requirements and verification; the original scope and result format still apply.\n{handoff}", input.prompt);
         }
-        let reviewing = task
-            .job
-            .workflow
-            .as_ref()
-            .is_some_and(workflow::Workflow::is_review);
-        if reviewing {
-            let metrics = context_policy::fresh_metrics(&app).await;
-            let reviewer = task.job.model.clone();
-            let sample = metrics.clone();
-            let (mode, preferred) = app.project_models.snapshot().await;
-            let filter = matches!(task.job.origin, MessageOrigin::Orchestrator);
-            candidates = work(app.clone(), move |app| {
-                let mut candidates = workflow::candidates(app, &reviewer, &sample);
-                if filter {
-                    candidates.retain(|candidate| mode.allows_model(&candidate.model));
+        if let Some(flow) = task.job.workflow.as_ref().filter(|flow| flow.is_review()) {
+            let slots = flow.remaining_fix_slots();
+            if slots == 0 {
+                input.prompt.push_str("\n\nNo automatic fix slots remain. Complete the full review. For confirmed defects return the full fixes verdict with an empty model field in each finding (report only, no fixes will run); use blocked only when essential verification is unavailable. Return pass only when verified.");
+            } else {
+                let metrics = context_policy::fresh_metrics(&app).await;
+                let reviewer = task.job.model.clone();
+                let sample = metrics.clone();
+                let (mode, preferred) = app.project_models.snapshot().await;
+                let project_id = task.project_id;
+                let root_id = flow.root_id();
+                candidates = work(app.clone(), move |app| {
+                    let origin = app.projects.workflow_origin(project_id, root_id)?;
+                    let independent = matches!(origin, MessageOrigin::Orchestrator);
+                    let mode = if independent { mode } else { crate::server::ai_settings::RoutingMode::Both };
+                    Ok(workflow::candidates(app, &reviewer, &sample, mode, independent))
+                })
+                .await
+                .unwrap_or_default();
+                if candidates.is_empty() {
+                    input.prompt.push_str("\n\nNo eligible automatic fix model is available. Complete the full review. For confirmed defects return the full fixes verdict with an empty model field in each finding (report only); use blocked only when essential verification is unavailable. Return pass only when verified. Do not invent a model tag.");
+                } else {
+                    use std::fmt::Write;
+                    let _ = write!(input.prompt, "\n\nAt most {slots} coherent correction assignments may be scheduled in this round.");
+                    workflow::add_candidates(
+                        &mut input.prompt, &candidates, &metrics, &task.job.model, &preferred,
+                    );
                 }
-                Ok(candidates)
-            })
-            .await
-            .unwrap_or_default();
-            workflow::add_candidates(
-                &mut input.prompt,
-                &candidates,
-                &metrics,
-                &task.job.model,
-                &preferred,
-            );
+            }
         }
         let preparation = if !task.job.after.is_empty() {
             let dependencies = task.job.after.clone();
@@ -1200,6 +1202,16 @@ impl Store {
             view.job.batch_id = None;
             view
         })
+    }
+
+    // Automatic children retain the Lyra UI origin. Their routing policy
+    // comes from the actual workflow root, including old persisted jobs.
+    fn workflow_origin(&self, project_id: u64, root_id: u64) -> Result<MessageOrigin> {
+        let catalog = self.list()?;
+        let project = catalog.projects.iter().find(|project| project.id == project_id)
+            .ok_or_else(|| missing("Project"))?;
+        let job = project.session(root_id)?.job.as_ref().ok_or_else(|| missing("Workflow root"))?;
+        Ok(job.origin)
     }
 
     fn dependency_artifacts(&self, project_id: u64, after: &[u64]) -> Result<Vec<PathBuf>> {
@@ -2235,11 +2247,11 @@ mod tests {
                     "project_id": id,
                     "tasks": [{
                         "name": "Implementation", "model": "local", "prompt": "Implement",
-                        "follow_up": {"review": {"model": "local", "prompt": "Review"}}
+                        "follow_up": {"review": {"model": "reviewer", "prompt": "Review"}}
                     }],
                 }))
                 .unwrap(),
-                MessageOrigin::Lyra,
+                MessageOrigin::Orchestrator,
             )
             .unwrap()
             .try_into()
@@ -2276,10 +2288,12 @@ mod tests {
         };
         finish(&root, "implemented", &[]);
         let review = ready().pop().unwrap();
+        assert_eq!(review.job.origin.as_str(), "lyra");
+        assert_eq!(store.workflow_origin(id, root.project_session_id).unwrap().as_str(), "orchestrator");
         let candidate = workflow::test_candidate("local");
         finish(
             &review,
-            r#"local
+            r#"reviewer
 {"status":"fixes","findings":[
     {"location":"a","issue":"first","instructions":"Read a; preserve the public contract; add a missing guard before returning.","check":"check a","model":"local"},
     {"location":"b","issue":"second","check":"check b","model":"local"},
