@@ -186,16 +186,7 @@ async fn run_code_mode_benchmark(app: &Arc<App>, model: &str, selected: Option<V
         old.measured_at_unix=measured_at_unix;
         old.stopped_reason=None;
         old
-    }else{benchmark::CodeModeBenchmark {
-        measured_at_unix: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default().as_secs(),
-        scenario: benchmark::tasks::SUITE.into(), context_tokens: tokens,
-        context_source: Some(context_source.into()),
-        off: None, on: None, stopped_reason: None, recommendation: None,
-        expected_pairs:benchmark::tasks::SCENARIOS.len()*benchmark::tasks::REPEATS,trials:Vec::new(),
-        model_digest,ollama_version,
-        scenario_recommendations:Default::default(),long_context:None,long_context_skip_reason:None,long_context_profile:Vec::new(),environment:Some(environment),review_samples:Vec::new(),
-    }};
+    }else{super::benchmark_v5::new_agent_report(tokens, context_source, think.as_ref(), model_digest, ollama_version)};
     super::benchmark_v5::run_agent_suite(app, model, tokens, think.as_ref(), selected, report).await
 }
 
@@ -678,7 +669,7 @@ pub(super) async fn start_ordered_benchmark_batch(
 }
 
 fn check_benchmark_isolation(app: &App, allowed: &[String]) -> Result<(), String> {
-    let loaded = ollama::running_models().ok_or("Cannot verify Ollama runner state. Start Ollama before benchmarking.")?;
+    let loaded = app.ollama_service.benchmark_runners()?;
     if !batch_can_release(&loaded, allowed) {
         return Err("Unpin Ollama models and unload unrelated runners before benchmarking".into());
     }
@@ -695,15 +686,15 @@ pub(super) async fn isolate_benchmark(app: &Arc<App>, allowed: Vec<String>) -> R
     let store = app.clone();
     tokio::task::spawn_blocking(move || {
         check_benchmark_isolation(&store, &allowed)?;
-        let loaded = ollama::running_models().ok_or("Cannot verify Ollama runners")?;
+        let loaded = store.ollama_service.benchmark_runners()?;
         if !batch_can_release(&loaded, &allowed) { return Err("Ollama runner state changed".into()); }
         for entry in &loaded { ollama::unload_profile(&entry.name)?; }
-        ollama::wait_unloaded(|_| true)?;
+        if !loaded.is_empty() { ollama::wait_unloaded(|_| true)?; }
         if let Some(resident) = store.strata_models.benchmark_resident(&store)? {
             if !allowed.contains(&resident) { return Err("RustingStrata runner state changed".into()); }
             store.strata_models.empty_for_profile(&store)?;
         }
-        if !ollama::running_models().is_some_and(|entries| entries.is_empty())
+        if !store.ollama_service.benchmark_runners()?.is_empty()
             || store.strata_models.benchmark_resident(&store)?.is_some()
         {
             return Err("Cannot verify cold isolation of both engines".into());
