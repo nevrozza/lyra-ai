@@ -101,8 +101,12 @@ pub(super) async fn serve(options: Options) -> std::io::Result<()> {
     // Persist the binding separately from normal local projects. A restart
     // without compute mode cannot run remote jobs against desktop files.
     let mut compute_lock = None;
-    let (project_store, compute) = if let (Some(alias), Some(root)) = (options.compute_node, options.compute_root) {
+    let (project_store, compute) = if let (Some(alias), Some(root), Some(token_file)) = (options.compute_node, options.compute_root, options.compute_token_file) {
         use std::{fs, io::{self, Write}};
+        let token = fs::read_to_string(token_file)?.trim().to_owned();
+        if !(32..=256).contains(&token.len()) || !token.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte)) {
+            return Err(io::Error::other("Compute-only requires a strong random bearer token (32-256 URL-safe ASCII characters)"));
+        }
         let directory = data.join("compute-projects");
         fs::create_dir_all(&directory)?;
         let lock = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
@@ -130,7 +134,7 @@ pub(super) async fn serve(options: Options) -> std::io::Result<()> {
         }
         let store = projects::Store::new(directory);
         let project_id = store.ensure_compute_project().map_err(|(_, message)| io::Error::other(message))?;
-        let compute = node::Compute { alias, root, project_id, slot: Mutex::default() };
+        let compute = node::Compute { alias, root, project_id, token, slot: Mutex::default() };
         (store, Some(compute))
     } else {
         (projects::Store::new(data.join("projects")), None)
@@ -173,6 +177,11 @@ pub(super) async fn serve(options: Options) -> std::io::Result<()> {
         strata_models: rustingstrata::Models::new(data.clone()),
         ollama_service: ollama_service::Service::new(data),
     });
+    if options.compute_start_rustingstrata {
+        let store = app.clone();
+        tokio::task::spawn_blocking(move || store.strata_models.start_configured())
+            .await.map_err(std::io::Error::other)??;
+    }
     if let Err((_, error)) = app.projects.recover_tasks() {
         eprintln!("Could not recover project tasks: {error}");
     }
@@ -254,8 +263,14 @@ async fn local_only(State(app): State<Arc<App>>, request: Request, next: Next) -
     }
     // This is a separate capability surface even for loopback callers:
     // an SSH tunnel must never expose desktop admin or command routes.
-    if app.compute.is_some() && request.uri().path() != "/mcp" {
-        return StatusCode::FORBIDDEN.into_response();
+    if let Some(compute) = &app.compute {
+        if request.uri().path() != "/mcp" {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        let authorization = request.headers().get(header::AUTHORIZATION).and_then(|value| value.to_str().ok());
+        if !compute.authorized(authorization) {
+            return (StatusCode::UNAUTHORIZED, [(header::WWW_AUTHENTICATE, "Bearer")]).into_response();
+        }
     }
     let host = request.headers().get(header::HOST).and_then(|value| value.to_str().ok());
     let valid_host = host.is_some_and(|host| host == app.host || app.lan_host.as_deref() == Some(host));
