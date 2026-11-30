@@ -37,7 +37,9 @@ const telemetry = createTelemetry(session, {
   },
 });
 const strataBenchmarks = createStrataBenchmarks(session);
-initRustingStrataModels(() => telemetry.scheduleMetrics(0), strataBenchmarks.selectModel);
+const strataModels = initRustingStrataModels(() => telemetry.scheduleMetrics(0), strataBenchmarks.selectModel,
+  strataBenchmarks.setLocalModels, () => session.metrics?.inference_model_labels);
+strataBenchmarks.onSelection(strataModels.setSelection);
 
 function updateControls() {
   models.updateControls();

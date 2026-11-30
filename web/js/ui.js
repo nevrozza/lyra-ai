@@ -5,6 +5,16 @@ export function importedModelLabel(model, labels) {
     ? model.slice(legacy.length).replaceAll('+', '/').replaceAll('~', ':')
     : undefined);
 }
+export function providerModelLabel(model, labels) {
+  const prefix = 'rustingstrata::';
+  const strata = model.startsWith(prefix);
+  const name = strata ? (importedModelLabel(model, labels) ?? model.slice(prefix.length)) : model;
+  return `${name} (${strata ? 'RustingStrata' : 'Ollama'})`;
+}
+// An empty live catalog is a successful response, not a cache miss.
+export function modelCatalogNames(live, cached) {
+  return live ?? cached;
+}
 export const oneDecimal = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 1 });
 export const whole = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 0 });
 

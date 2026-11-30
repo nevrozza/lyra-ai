@@ -13,7 +13,7 @@ export function createModelList({ selectModel, statusFor }) {
   const modelList = get('model-list');
   let modelRows = new Map();
 
-  function render(names, loaded, selectedModel) {
+  function render(names, loaded, selectedModel, live) {
     const installed = names ?? [];
     if (installed.length !== modelRows.size || installed.some((name) => !modelRows.has(name))) {
       modelRows = new Map(installed.map((name) => {
@@ -65,11 +65,11 @@ export function createModelList({ selectModel, statusFor }) {
     }
     modelList.hidden = installed.length === 0;
     const message = get('model-list-message');
-    message.hidden = installed.length > 0;
-    message.dataset.state = names === undefined ? 'loading' : names === null ? 'error' : 'empty';
-    get('model-list-message-title').textContent = names === undefined ? 'Загружаем модели' : names === null ? 'Ollama недоступна' : 'Нет локальных моделей';
-    get('model-list-message-text').textContent = names === undefined ? 'Ожидаем данные Ollama.' :
-      names === null ? 'Проверь, запущена ли Ollama.' : 'Добавь модель с помощью ollama pull.';
+    message.hidden = live != null ? installed.length > 0 : live === undefined && installed.length > 0;
+    message.dataset.state = live === undefined ? 'loading' : live === null ? 'error' : 'empty';
+    get('model-list-message-title').textContent = live === undefined ? 'Загружаем модели' : live === null ? 'Ollama недоступна' : 'Нет локальных моделей';
+    get('model-list-message-text').textContent = live === undefined ? 'Ожидаем данные Ollama.' :
+      live === null ? 'Проверь, запущена ли Ollama.' : 'Добавь модель с помощью ollama pull.';
   }
 
   return {
@@ -77,9 +77,9 @@ export function createModelList({ selectModel, statusFor }) {
     setDisabled(disabled) {
       for (const { button } of modelRows.values()) button.disabled = disabled;
     },
-    refreshCountdown(names, loaded, selectedModel) {
+    refreshCountdown(names, loaded, selectedModel, live) {
       if ([...modelRows.values()].some(({ dot, detail }) => dot.dataset.state === 'resident' && !detail.hidden)) {
-        render(names, loaded, selectedModel);
+        render(names, loaded, selectedModel, live);
       }
     },
   };
