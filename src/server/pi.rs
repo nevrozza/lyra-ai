@@ -1413,11 +1413,7 @@ fn spawn_pi(
         command.env("LYRA_PI_TOKEN_LIMIT", provider.token_limit);
         command.env_remove("LYRA_THINKING_EFFORT");
         command.env_remove("LYRA_STRATA_THINKING");
-        if provider.id == "rustingstrata" && super::providers::strata_nonthinking_model(model) {
-            // Do not open a reasoning block for a model trained without one,
-            // even if an old saved setting or Pi requests thinking.
-            command.env("LYRA_STRATA_THINKING", "0");
-        } else if let Some(think) = task.and_then(|task| task.think).or_else(||benchmark_run.and_then(|b|b.think)) {
+        if let Some(think) = task.and_then(|task| task.think).or_else(||benchmark_run.and_then(|b|b.think)) {
             let effort = match think {
                 ollama::Think::Enabled(true) => "medium",
                 ollama::Think::Enabled(false) => "none",
