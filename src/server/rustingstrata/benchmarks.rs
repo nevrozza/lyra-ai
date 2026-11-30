@@ -387,11 +387,14 @@ pub(super) async fn run(
     {
         return Ok(());
     }
-    let think = if crate::server::providers::strata_nonthinking_model(model) {
-        Some(crate::ollama::Think::Enabled(false))
-    } else {
-        app.strata_benchmarks.get(model).map_err(|error| error.to_string())?.think
-    };
+    let store = app.clone();
+    let key = model.to_owned();
+    let think = tokio::task::spawn_blocking(move || {
+        let provider = Provider::RustingStrata.pi(Some(&store))?;
+        let capability = store.strata_models.thinking_capability(&provider, &key);
+        let saved = store.strata_benchmarks.get(&key).map_err(|error| error.to_string())?.think;
+        Ok::<_, String>(capability.effective(saved))
+    }).await.map_err(|error| error.to_string())??;
     let pi = benchmark_v5::check_pi(app, model, context_tokens, think.as_ref()).await;
     let passed = matches!(pi, Ok(true));
     let store = app.clone();
