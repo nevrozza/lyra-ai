@@ -245,7 +245,8 @@
         <header class="panel-header"><h2 id="system-title">Система</h2><span id="sampled" class="metrics-freshness" data-state="waiting" role="status" tabindex="0">Ожидаем данные</span></header>
         <div class="panel-body system">
           <div class="system-host">
-            <div class="metric"><span>CPU</span><output id="cpu-value">—</output></div>
+            <div class="gpu-heading"><strong>CPU / RAM</strong></div>
+            <div class="metric"><span>CPU</span><output id="cpu-value">—</output><meter id="cpu-meter" max="100" aria-label="Загрузка CPU" hidden></meter></div>
             <button id="ram-expand" class="metric ram-trigger" type="button" aria-haspopup="dialog" aria-controls="ram-dialog">
               <span>RAM</span><span class="ram-total"><output id="ram-value">—</output><span class="chevron" aria-hidden="true"></span></span>
               <meter id="ram" aria-label="Загрузка RAM" max="100" hidden></meter>
@@ -255,6 +256,24 @@
           <div class="metric-history-panel" aria-label="История нагрузки за последние замеры"><span class="secondary">История RAM</span><div id="ram-history" class="metric-history" aria-hidden="true"></div><span class="secondary">История GPU (макс.)</span><div id="gpu-history" class="metric-history" aria-hidden="true"></div></div>
           <p id="no-gpu" class="secondary gpu-empty">Ожидаем данные GPU…</p>
           <p id="ollama-memory-warning" class="memory-warning system-memory-warning" role="status" hidden></p>
+          <details id="resource-settings" class="model-roles system-resources">
+              <summary>Управление ресурсами</summary>
+              <form id="resource-settings-form" class="resource-settings-form">
+                <label for="resource-vram" title="Процент от полной физической ёмкости VRAM. Память других процессов учитывается; лимит общий для движков и применяется при выборе Auto, а не аппаратно.">Лимит VRAM <output id="resource-vram-value">90%</output></label>
+                <input id="resource-vram" name="vram_percent" type="range" min="10" max="100" step="1" value="90" disabled>
+                <p id="resource-vram-capacity" class="secondary"></p>
+                <label for="resource-ram" title="Процент от полной физической ёмкости RAM, с учётом занятой памяти и дополнительного резерва ОС. Не является жёстким лимитом выделения памяти движком.">Лимит RAM <output id="resource-ram-value">75%</output></label>
+                <input id="resource-ram" name="ram_percent" type="range" min="10" max="100" step="1" value="75" disabled>
+                <p id="resource-ram-capacity" class="secondary"></p>
+                <div class="resource-toggle-row"><label for="resource-hybrid">Гибридное размещение</label><span class="resource-help" tabindex="0" aria-label="Разрешает Auto выбирать измеренные конфигурации с размещением части весов или кэша в RAM. Скорость должна быть одобрена. Не заставляет движок переносить данные на CPU." title="Разрешает Auto выбирать измеренные конфигурации с размещением части весов или кэша в RAM. Скорость должна быть одобрена. Не заставляет движок переносить данные на CPU.">ⓘ</span><label class="pin-switch resource-switch" title="Разрешает Auto выбирать измеренные конфигурации с размещением части весов или кэша в RAM. Скорость должна быть одобрена. Не заставляет движок переносить данные на CPU."><input id="resource-hybrid" type="checkbox" role="switch" aria-label="Гибридное размещение" checked disabled><span class="settings-switch" aria-hidden="true"></span></label></div>
+                <div class="resource-toggle-row"><label for="resource-collect">Пассивное профилирование</label><span class="resource-help" tabindex="0" aria-label="Собирает наблюдения во время реальных задач из существующей телеметрии. Не запускает дополнительные запросы, бенчмарки или фоновый опрос. Отключение не удаляет накопленные данные." title="Собирает наблюдения во время реальных задач из существующей телеметрии. Не запускает дополнительные запросы, бенчмарки или фоновый опрос. Отключение не удаляет накопленные данные.">ⓘ</span><label class="pin-switch resource-switch" title="Собирает наблюдения во время реальных задач из существующей телеметрии. Не запускает дополнительные запросы, бенчмарки или фоновый опрос. Отключение не удаляет накопленные данные."><input id="resource-collect" type="checkbox" role="switch" aria-label="Пассивное профилирование" checked disabled><span class="settings-switch" aria-hidden="true"></span></label></div>
+                <div class="resource-toggle-row"><label for="resource-apply">Учитывать статистику в Auto</label><span class="resource-help" tabindex="0" aria-label="Использует достоверные наблюдения для консервативного уточнения потребности в памяти и временного исключения конфигураций с ошибками OOM при похожем бюджете. Не меняет галочку скорости. Работает и с ранее накопленными данными при выключенном сборе." title="Использует достоверные наблюдения для консервативного уточнения потребности в памяти и временного исключения конфигураций с ошибками OOM при похожем бюджете. Не меняет галочку скорости. Работает и с ранее накопленными данными при выключенном сборе.">ⓘ</span><label class="pin-switch resource-switch" title="Использует достоверные наблюдения для консервативного уточнения потребности в памяти и временного исключения конфигураций с ошибками OOM при похожем бюджете. Не меняет галочку скорости. Работает и с ранее накопленными данными при выключенном сборе."><input id="resource-apply" type="checkbox" role="switch" aria-label="Учитывать статистику в Auto" checked disabled><span class="settings-switch" aria-hidden="true"></span></label></div>
+                <p class="secondary">Общий бюджет обоих движков, от полной физической ёмкости. Учитывается память других процессов и резерв ОС. Это политика выбора Auto, не аппаратный ограничитель стороннего раннера.</p>
+                <div class="model-actions"><button id="resource-save" class="unload" type="submit" disabled>Применить</button><button id="resource-reload" class="unload" type="button">Обновить</button></div>
+                <div class="model-actions"><button id="resource-export" class="unload" type="button" disabled>Экспорт статистики</button><button id="resource-reset" class="unload" type="button" disabled>Очистить всю статистику</button></div>
+                <p id="resource-feedback" class="secondary" role="status"></p>
+              </form>
+            </details>
         </div>
       </section>
 
@@ -378,24 +397,6 @@
               <p id="strata-model-error" class="secondary model-error" role="alert" hidden></p>
               </section>
               </div>
-            </details>
-            <details id="resource-settings" class="model-roles">
-              <summary>Управление ресурсами</summary>
-              <form id="resource-settings-form" class="resource-settings-form">
-                <label for="resource-vram">Лимит VRAM <output id="resource-vram-value">90%</output></label>
-                <input id="resource-vram" name="vram_percent" type="range" min="10" max="100" step="1" value="90" disabled>
-                <p id="resource-vram-capacity" class="secondary"></p>
-                <label for="resource-ram">Лимит RAM <output id="resource-ram-value">75%</output></label>
-                <input id="resource-ram" name="ram_percent" type="range" min="10" max="100" step="1" value="75" disabled>
-                <p id="resource-ram-capacity" class="secondary"></p>
-                <label><input id="resource-hybrid" type="checkbox" checked disabled> Разрешить измеренные гибридные конфигурации</label>
-                <label><input id="resource-collect" type="checkbox" checked disabled> Собирать статистику реальных задач</label>
-                <label><input id="resource-apply" type="checkbox" checked disabled> Использовать накопленные данные в Auto</label>
-                <p class="secondary">Общий бюджет обоих движков, от полной физической ёмкости. Учитывается память других процессов и резерв ОС. Это политика выбора Auto, не аппаратный ограничитель стороннего раннера.</p>
-                <div class="model-actions"><button id="resource-save" class="unload" type="submit" disabled>Применить</button><button id="resource-reload" class="unload" type="button">Обновить</button></div>
-                <div class="model-actions"><button id="resource-export" class="unload" type="button" disabled>Экспорт статистики</button><button id="resource-reset" class="unload" type="button" disabled>Очистить всю статистику</button></div>
-                <p id="resource-feedback" class="secondary" role="status"></p>
-              </form>
             </details>
             <details id="model-roles" class="model-roles" open>
               <summary>Уровни интеллекта моделей</summary>
@@ -703,7 +704,8 @@
       <p class="secondary" id="benchmark-analysis-status" role="status"></p>
       <div class="benchmark-analysis-dialog-actions">
         <button id="benchmark-analysis-refresh" class="unload" type="button">Актуализировать версию</button>
-        <button id="benchmark-export" class="unload" type="button">Экспорт JSON</button>
+        <button id="benchmark-export-ollama" class="unload" type="button">Экспорт Ollama JSON</button>
+        <button id="benchmark-export-rs" class="unload" type="button">Экспорт RS JSON</button>
         <span class="analysis-actions-spacer"></span>
         <button id="benchmark-analysis-close" class="unload" type="button">Закрыть</button>
         <button id="benchmark-analysis-save" type="button" disabled>Сохранить</button>

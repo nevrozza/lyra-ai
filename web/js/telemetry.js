@@ -64,7 +64,7 @@ export function createTelemetry(session, { beginSample, onSample }) {
     const panel = card.querySelector('.vram-segments');
     const segments = vramSegments(gpu.vram, models, gpuCount);
     panel.hidden = !segments.length;
-    if (!segments.length) return;
+    if (!segments.length) { panel.replaceChildren(); return; }
     const bar = element('div', ''); bar.className = 'vram-segment-bar'; bar.setAttribute('aria-hidden', 'true');
     const legend = element('div', ''); legend.className = 'vram-segment-legend';
     for (const segment of segments) {
@@ -95,16 +95,19 @@ export function createTelemetry(session, { beginSample, onSample }) {
       const row = element('div', '');
       row.className = 'metric';
       row.append(element('span', name), element('output', label));
-      const bar = element('meter', '');
-      bar.max = 100;
-      bar.setAttribute('aria-label', `${gpu.name} ${name}`);
-      meter(bar, value);
-      row.append(bar);
+      if (name === 'GPU') {
+        const bar = element('meter', '');
+        bar.max = 100;
+        bar.setAttribute('aria-label', `${gpu.name} ${name}`);
+        meter(bar, value);
+        row.append(bar);
+      } else {
+        const segments = element('div', '');
+        segments.className = 'vram-segments';
+        row.append(segments);
+      }
       node.append(row);
     }
-    const segments = element('div', '');
-    segments.className = 'vram-segments';
-    node.append(segments);
     return node;
   }
 
@@ -126,6 +129,7 @@ export function createTelemetry(session, { beginSample, onSample }) {
     metricsFailed = false;
     renderFreshness();
     get('cpu-value').textContent = next.cpu_percent == null ? '—' : `${whole.format(next.cpu_percent)}%`;
+    meter(get('cpu-meter'), next.cpu_percent);
     renderRamTotal((ramDialog.open && detailedRam) || next.ram);
     const gpus = get('gpus');
     // Keep native meters mounted so the fill interpolates between samples.
@@ -142,7 +146,7 @@ export function createTelemetry(session, { beginSample, onSample }) {
         outputs[1].textContent = gpu.load != null ? `${gpu.load}%` : '—';
         outputs[2].textContent = memoryLabel(gpu.vram);
         meter(bars[0], gpu.load);
-        meter(bars[1], memoryPercent(gpu.vram));
+
       });
     }
     next.gpus.forEach((gpu, index) => renderVramSegments(gpus.children[index], gpu, next.models, next.gpus.length));

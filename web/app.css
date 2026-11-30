@@ -1081,3 +1081,21 @@ meter[data-motion-meter]::-moz-meter-bar { background: transparent; }
 .runtime-observations { display:grid; gap:8px; margin:8px 0; }
 .runtime-observation { display:grid; gap:3px; border:1px solid var(--line); border-radius:6px; padding:8px; font-size:.75rem; }
 .runtime-observation small { color:var(--muted); }
+
+/* Shared system cards and resource controls. */
+.system { grid-template-columns: repeat(2,minmax(0,1fr)); align-items:stretch; gap:12px; }
+.system-host,.gpus { align-content:start; }
+.system-host,.gpu { display:grid; grid-template-columns:minmax(0,1fr); grid-template-rows:auto auto 1fr; gap:10px; border:1px solid var(--line); border-radius:var(--radius-control); padding:12px; min-width:0; }
+.system > .gpus { border:0; padding:0; align-content:stretch; }
+.gpu + .gpu { padding:12px; }
+.system-host .metric,.gpu .metric { align-content:start; }
+.system-host .metric meter,.gpu .metric meter { grid-column:1/-1; width:100%; }
+.system-resources,.system-memory-warning { grid-column:1/-1; }
+.system-resources { margin:0; }
+.resource-toggle-row { display:grid; grid-template-columns:minmax(0,1fr) auto auto; align-items:center; gap:8px; }
+.resource-help { cursor:help; color:var(--muted); font-size:.85rem; }
+.resource-help:focus-visible { outline:2px solid var(--accent); border-radius:3px; }
+.resource-switch { margin:0; }
+.resource-toggle-row .pin-switch { display:inline-flex; align-items:center; }
+@container hardware (max-width:480px) { .system {grid-template-columns:minmax(0,1fr);} }
+@media (max-width:650px) { .system {grid-template-columns:minmax(0,1fr);} }

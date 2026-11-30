@@ -21,7 +21,6 @@ pub(super) fn routes() -> Router<Arc<App>> {
         .route("/model/benchmark/models", get(benchmark_models))
         .route("/model/benchmark/analysis", get(get_analysis).post(save_analysis))
         .route("/model/benchmark/both/analysis", get(get_both_analysis).post(save_both_analysis))
-        .route("/model/benchmark/both/export", get(export_both_benchmarks))
         .route("/model/benchmark/export", get(export_benchmarks))
         .route("/model/benchmark/scenarios", post(start_scenarios))
         .route("/model/benchmark/profile", post(start_profile))
@@ -110,13 +109,6 @@ async fn save_analysis(State(app):State<Arc<App>>,Json(request):Json<AnalysisReq
 }
 async fn get_both_analysis(State(app):State<Arc<App>>)->Result<Json<serde_json::Value>,StatusCode>{
     tokio::task::spawn_blocking(move||app.benchmarks.combined_analysis(&app.strata_benchmarks)).await.ok().and_then(Result::ok).map(Json).ok_or(StatusCode::INTERNAL_SERVER_ERROR)
-}
-async fn export_both_benchmarks(State(app):State<Arc<App>>)->Result<Json<serde_json::Value>,StatusCode>{
-    tokio::task::spawn_blocking(move||{
-        let mut export=app.benchmarks.combined_export(&app.strata_benchmarks)?;
-        export["runtime_profiles"]=app.runtime_profiles.export_provider(None);
-        Ok::<_,std::io::Error>(export)
-    }).await.ok().and_then(Result::ok).map(Json).ok_or(StatusCode::INTERNAL_SERVER_ERROR)
 }
 async fn save_both_analysis(State(app):State<Arc<App>>,Json(request):Json<AnalysisRequest>)->StatusCode{
     if request.markdown.len()>65536{return StatusCode::BAD_REQUEST;}
