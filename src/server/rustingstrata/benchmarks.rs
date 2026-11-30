@@ -53,29 +53,18 @@ pub(super) fn routes() -> Router<Arc<App>> {
 }
 
 async fn get_analysis(State(app): State<Arc<App>>) -> Result<Json<Value>, StatusCode> {
-    tokio::task::spawn_blocking(move || app.strata_benchmarks.benchmark_analysis())
-        .await.ok().and_then(Result::ok).map(Json).ok_or(StatusCode::INTERNAL_SERVER_ERROR)
+    crate::server::models::read_analysis(app, crate::server::ai_settings::RoutingMode::Rustingstrata).await
 }
 
 async fn export_benchmarks(State(app): State<Arc<App>>) -> Result<Json<Value>, StatusCode> {
-    tokio::task::spawn_blocking(move || {
-        let mut export=app.strata_benchmarks.benchmark_export()?;
-        export["runtime_profiles"]=app.runtime_profiles.export_provider(Some(true));
-        export["delegation_quality"]=app.delegation_quality.export(None,Some(true),false);
-        Ok::<_,std::io::Error>(export)
-    }).await.ok().and_then(Result::ok).map(Json).ok_or(StatusCode::INTERNAL_SERVER_ERROR)
+    crate::server::models::export_provider(app, Provider::RustingStrata).await
 }
 
 async fn save_analysis(
     State(app): State<Arc<App>>,
     Json(request): Json<crate::server::models::AnalysisRequest>,
 ) -> StatusCode {
-    if request.markdown.len() > 65536 { return StatusCode::BAD_REQUEST; }
-    match tokio::task::spawn_blocking(move || app.strata_benchmarks.save_benchmark_analysis(request.markdown, request.revision)).await {
-        Ok(Ok(true)) => StatusCode::NO_CONTENT,
-        Ok(Ok(false)) => StatusCode::CONFLICT,
-        _ => StatusCode::INTERNAL_SERVER_ERROR,
-    }
+    crate::server::models::write_analysis(app, crate::server::ai_settings::RoutingMode::Rustingstrata, request).await
 }
 
 fn model_id(model: &str) -> Result<&str, HttpError> {
