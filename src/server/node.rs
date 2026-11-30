@@ -1,6 +1,6 @@
 //! Workspace-side tools over a versioned, bounded JSON-lines stdio channel.
 //! OpenSSH supplies authentication and encryption. There is deliberately no
-//! listening socket, shell execution, or unrestricted filesystem RPC here.
+//! listening socket, native shell execution, or unrestricted filesystem RPC here.
 use std::{
     fs::{self, OpenOptions},
     io::{self, BufRead, Read, Write},
@@ -60,13 +60,15 @@ impl Compute {
         {
             return Err(invalid("Node workspace or capability mismatch; refusing to run"));
         }
+        session.sandbox_checks = hello["sandbox_checks"].as_bool() == Some(true)
+            && hello["capabilities"].as_array().is_some_and(|caps| caps.iter().any(|cap| cap == "run_sandboxed_check"));
         Ok(session)
     }
 }
 
-/// Deny-by-default capability policy. No shell is exposed in this release.
-pub(super) fn permitted_tool(tool: &str, review: bool) -> bool {
-    matches!(tool, "read" | "ls") || (!review && matches!(tool, "write" | "edit" | "mkdir"))
+/// Deny-by-default capability policy. Only owner-enabled snapshot checks may execute.
+pub(super) fn permitted_tool(tool: &str, review: bool, sandbox_checks: bool) -> bool {
+    matches!(tool, "read" | "ls") || (sandbox_checks && tool == "run_sandboxed_check") || (!review && matches!(tool, "write" | "edit" | "mkdir"))
 }
 
 fn relative_path(request: &Value) -> io::Result<&Path> {
@@ -86,6 +88,7 @@ fn relative_path(request: &Value) -> io::Result<&Path> {
 struct Workspace<'a> {
     root: &'a Path,
     versions: FileVersions,
+    sandbox: Option<super::sandbox::Sandbox>,
 }
 
 impl Workspace<'_> {
@@ -95,15 +98,25 @@ impl Workspace<'_> {
             return Err(invalid("Node workspace root changed"));
         }
         match request["tool"].as_str() {
-            Some("hello") => Ok(json!({
+            Some("hello") => {
+                let mut capabilities = vec!["read", "write", "edit", "mkdir", "ls", "instructions", "status"];
+                if self.sandbox.is_some() { capabilities.push("run_sandboxed_check"); }
+                Ok(json!({
                 "protocol": VERSION,
                 "os": std::env::consts::OS,
                 "arch": std::env::consts::ARCH,
                 "workspace": self.root.to_string_lossy(),
-                "capabilities": ["read", "write", "edit", "mkdir", "ls", "instructions", "status"],
+                "capabilities": capabilities,
+                "sandbox_checks": self.sandbox.is_some(),
                 "concurrency": 1,
                 "terminal": false,
-            })),
+            }))
+            },
+            Some("run_sandboxed_check") => {
+                let sandbox = self.sandbox.as_ref().ok_or_else(|| invalid("SANDBOX_UNAVAILABLE: Node owner has not enabled checks"))?;
+                let command = request["command"].as_str().ok_or_else(|| invalid("Sandbox command required"))?;
+                sandbox.run(self.root, command)
+            },
             Some("status") => Ok(json!({
                 "unresolved_conflicts": self.versions.unresolved_conflicts(),
             })),
@@ -174,7 +187,7 @@ fn write_frame(writer: &mut impl Write, reply: &Value) -> io::Result<()> {
     writer.flush()
 }
 
-pub(in crate::server) fn serve(root: &Path) -> io::Result<()> {
+pub(in crate::server) fn serve(root: &Path, sandbox: Option<super::sandbox::Sandbox>) -> io::Result<()> {
     if !root.is_absolute() { return Err(invalid("Node root must be an absolute directory")); }
     let root = root.canonicalize()?;
     if !root.is_dir() { return Err(invalid("Node root must be an existing directory")); }
@@ -193,7 +206,7 @@ pub(in crate::server) fn serve(root: &Path) -> io::Result<()> {
         .open(directory.join("node-session.lock"))?;
     lock.try_lock().map_err(|error| io::Error::other(format!("Node session unavailable: {error}")))?;
 
-    let mut workspace = Workspace { root: &root, versions: FileVersions::default() };
+    let mut workspace = Workspace { root: &root, versions: FileVersions::default(), sandbox };
     let mut reader = io::stdin().lock();
     let mut writer = io::stdout().lock();
     let mut frame = Vec::new();
@@ -228,6 +241,7 @@ pub(super) struct Session {
     output: BufReader<tokio::process::ChildStdout>,
     next_id: u64,
     usable: bool,
+    pub(super) sandbox_checks: bool,
 }
 
 impl Session {
@@ -247,20 +261,23 @@ impl Session {
             .kill_on_drop(true).spawn()?;
         let input = child.stdin.take().ok_or_else(|| invalid("Missing SSH input"))?;
         let output = child.stdout.take().ok_or_else(|| invalid("Missing SSH output"))?;
-        Ok(Self { child, input, output: BufReader::new(output), next_id: 1, usable: true })
+        Ok(Self { child, input, output: BufReader::new(output), next_id: 1, usable: true, sandbox_checks: false })
     }
 
     pub(super) async fn request(&mut self, request: Value) -> io::Result<Value> {
         if !self.usable { return Err(invalid("Node connection is no longer usable")); }
         let id = self.next_id;
         self.next_id = id.checked_add(1).ok_or_else(|| invalid("Node request ID exhausted"))?;
+        let deadline = if request["tool"] == "run_sandboxed_check" && self.sandbox_checks {
+            Duration::from_secs(240)
+        } else { RPC_TIMEOUT };
         let mut frame = serde_json::to_vec(&json!({"version": VERSION, "id": id, "request": request}))?;
         frame.push(b'\n');
         if frame.len() > MAX_FRAME { return Err(invalid("Oversized Node request")); }
         // A lost response does not imply the mutation failed. Poison the
         // session on any uncertain transport outcome and never resend blindly.
         self.usable = false;
-        let reply = tokio::time::timeout(RPC_TIMEOUT, async {
+        let reply = tokio::time::timeout(deadline, async {
             self.input.write_all(&frame).await?;
             self.input.flush().await?;
             let mut response = Vec::new();
