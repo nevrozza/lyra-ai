@@ -1,5 +1,4 @@
-import { copyButton } from './ui.js';
-import { element, get, createChatScroll, importedModelLabel } from './ui.js';
+import { copyButton, element, get, createChatScroll, importedModelLabel, oneDecimal, whole } from './ui.js';
 import { createThinkingControl } from './chat-thinking.js';
 import { renderMarkdown } from './markdown.js';
 import { createLiveTools, renderSavedTool } from './tool-preview.js';
@@ -316,11 +315,10 @@ export function createProjects({ onSelection = () => {} } = {}) {
     const progressLabel = currentTool && !stopping ? progressText + ' · ' + currentTool.name : progressText;
     if (progress.textContent !== progressLabel) progress.textContent = progressLabel;
     get('project-empty').hidden = Boolean(active || history.length || sending.has(chatId));
-    const agentStatus = running.length > 2
-      ? `Активные агенты · ${running.length} · ${running.map(agent => agent.model).join(', ')}`
-      : '';
+    const agentStatus = running.length ? `Активные агенты · ${running.length}` : '';
     const activeAgents = get('project-active-agents');
     activeAgents.hidden = !agentStatus;
+    activeAgents.title = running.map(agent => modelLabel(agent.model)).filter(Boolean).join(', ');
     if (activeAgents.textContent !== agentStatus) activeAgents.textContent = agentStatus;
     get('new-project').disabled = !ready;
     for (const button of tree.querySelectorAll('.project-entry-more, .project-entry-add')) button.disabled = !ready;
@@ -779,6 +777,7 @@ export function createProjects({ onSelection = () => {} } = {}) {
     const button = element('button', '');
     button.type = 'button';
     button.title = label;
+    button.className = 'project-chat-entry';
     button.dataset.projectEntry = `${id}/${session ?? ''}`;
     button.setAttribute('aria-current', String(id === projectId && session === chatId));
     button.append(element('span', label));
@@ -863,6 +862,7 @@ export function createProjects({ onSelection = () => {} } = {}) {
     const summary = element('summary', message.model ? `Размышления · ${message.model}` : 'Размышления модели');
     const node = detail(key, 'project-thinking', summary);
     node.append(element('p', message.thinking));
+    if (!message.text?.trim()) appendUsage(node, message);
     return node;
   }
 
@@ -890,7 +890,15 @@ export function createProjects({ onSelection = () => {} } = {}) {
     indicator.title = status;
     indicator.setAttribute('aria-label', status);
     indicator.setAttribute('role', 'img');
-    summary.append(label, indicator);
+    summary.append(label);
+    const elapsed = Number.isFinite(tool.finished_at) && Number.isFinite(message.timestamp) ? tool.finished_at - message.timestamp : null;
+    if (elapsed != null && elapsed >= 0) {
+      const timing = element('span', elapsed < 1000 ? elapsed + ' мс' : oneDecimal.format(elapsed / 1000) + ' с');
+      timing.className = 'project-tool-duration';
+      timing.title = 'От записи вызова до результата';
+      summary.append(timing);
+    }
+    summary.append(indicator);
     const node = detail('tool:' + tool.id, 'project-tool', summary);
     node.dataset.status = tool.status;
     // Do not create large argument/result DOM nodes until this action is opened.
@@ -899,6 +907,7 @@ export function createProjects({ onSelection = () => {} } = {}) {
       const body = element('div', '');
       body.className = 'project-tool-body';
       appendMessageTime(body, message);
+      appendUsage(body, message);
       renderSavedTool(body, tool, (summary) => detail('technical:' + tool.id, 'tool-technical', summary));
       node.append(body);
     };
@@ -1011,6 +1020,7 @@ export function createProjects({ onSelection = () => {} } = {}) {
       if (message.text) {
         item.append(message.role === 'assistant' || message.role === 'user'
           ? renderMarkdown(message.text) : element('p', message.text));
+        if (message.role === 'assistant') appendUsage(item, message);
         if (message.role === 'assistant' || message.role === 'user') item.append(copyButton(() => message.text));
       }
       return item;
@@ -1496,6 +1506,23 @@ export function createProjects({ onSelection = () => {} } = {}) {
       }
     },
   };
+}
+
+export function usageLabel(usage) {
+  if (!usage) return '';
+  return [
+    Number.isFinite(usage.input_tokens) ? 'Вход: ' + whole.format(usage.input_tokens) : '',
+    Number.isFinite(usage.output_tokens) ? 'Выход: ' + whole.format(usage.output_tokens) : '',
+  ].filter(Boolean).join(' · ');
+}
+
+function appendUsage(item, message) {
+  const label = usageLabel(message.usage);
+  if (!label) return;
+  const node = element('small', label + ' ток.');
+  node.className = 'project-message-usage';
+  node.title = 'По отчёту модели за одну генерацию; вход включает кэшированные токены.';
+  item.append(node);
 }
 
 function appendMessageTime(item, message) {

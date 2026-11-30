@@ -150,8 +150,20 @@ export function initLayout() {
   setSidebar(!mobile.matches);
   mobile.addEventListener('change', () => setSidebar(!mobile.matches));
   toggle.addEventListener('click', () => setSidebar(sidebar.dataset.mobileOpen !== 'true'));
+  get('project-sidebar').closest('.project-split').querySelector('.project-main').addEventListener('pointerdown', () => {
+    if (mobile.matches) setSidebar(false);
+  });
+  document.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && mobile.matches && sidebar.dataset.mobileOpen === 'true' && !document.querySelector('dialog[open], :popover-open')) {
+      setSidebar(false);
+      toggle.focus({ preventScroll: true });
+    }
+  });
   sidebar.addEventListener('click', event => {
-    if (mobile.matches && event.target.closest('button[data-project-entry]:not(.project-entry-more):not(.project-entry-add):not(.project-tree-heading):not(.project-group-heading):not(.group-context-entry)')) setSidebar(false);
+    if (mobile.matches && event.target.closest('button[data-project-entry]:not(.project-entry-more):not(.project-entry-add):not(.project-tree-heading):not(.project-group-heading):not(.group-context-entry)')) {
+      setSidebar(false);
+      toggle.focus({ preventScroll: true });
+    }
   });
   const dialog = get('benchmark-details-dialog');
   const tabs = [...get('benchmark-details-tabs').querySelectorAll('button')];

@@ -365,7 +365,7 @@ export function createLiveTools(container, changed) {
       setText(state, tool.phase === 'generating' ? (tool.name === 'write' ? 'Генерация содержимого' : 'Генерация аргументов')
         : tool.phase === 'queued' ? 'Аргументы готовы · ожидает выполнения' : 'Выполнение инструмента');
       const elapsed = tool.generation_ms;
-      setText(count, tool.argument_bytes > 0 ? size(tool.argument_bytes) + (elapsed != null ? ' · ' + format.format(elapsed / 1000) + ' с' : '') : '');
+      setText(count, [tool.argument_bytes > 0 ? size(tool.argument_bytes) : '', elapsed != null ? format.format(elapsed / 1000) + ' с' : ''].filter(Boolean).join(' · '));
       const rate = elapsed >= 250 && tool.argument_bytes > 0 ? size(Math.round(tool.argument_bytes * 1000 / elapsed)) + '/с' : '';
       setText(speed, tool.phase === 'generating' ? rate : '');
       const write = tool.name === 'write';

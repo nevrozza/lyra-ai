@@ -443,6 +443,7 @@
               <p id="benchmark-count"></p>
             </div>
             <p id="pi-check-status" class="benchmark-pi-status secondary" role="status"></p>
+            <div id="benchmark-overview-inline" class="benchmark-overview-inline" hidden></div>
             <button id="benchmark-details-open" class="unload benchmark-details-open" type="button" aria-haspopup="dialog">Подробные результаты</button>
 
           </div>
@@ -599,13 +600,7 @@
                 <p id="benchmark-code-mode-empty" class="secondary code-mode-empty">Сравнение ещё не проводилось.</p>
                 <div id="benchmark-code-mode-data" hidden>
                   <p id="benchmark-code-mode-note" class="secondary"></p>
-                   <div class="model-actions">
-                     <select id="benchmark-scenario" aria-label="Сценарий для повторного замера">
-                       <option value="file_filter">Файлы</option><option value="implement">Реализация</option><option value="bug_fix">Исправление бага</option><option value="refactor">Рефакторинг</option><option value="mcp_filter">MCP</option><option value="review">Ревью</option><option value="long_context">Длинный контекст</option>
-                     </select>
-                     <button id="benchmark-scenario-run" class="unload" type="button" disabled>Повторить сценарий</button>
-                   </div>
-                   <p id="benchmark-review" class="secondary" hidden></p>
+
                   <div id="benchmark-code-mode-highlights" class="code-mode-highlights" hidden>
                     <div class="code-mode-highlight"><span>Токены · ON к OFF</span><strong id="benchmark-code-mode-token-delta">—</strong></div>
                     <div class="code-mode-highlight"><span>Время · ON к OFF</span><strong id="benchmark-code-mode-time-delta">—</strong></div>
@@ -624,6 +619,13 @@
             </details></div>
     <div data-benchmark-pane="scenarios" hidden>
       <p id="benchmark-scenarios-empty" class="secondary">Нет результатов сценариев.</p>
+      <div id="benchmark-scenarios-actions" hidden><div class="model-actions">
+                     <select id="benchmark-scenario" aria-label="Сценарий для повторного замера">
+                       <option value="file_filter">Файлы</option><option value="implement">Реализация</option><option value="bug_fix">Исправление бага</option><option value="refactor">Рефакторинг</option><option value="mcp_filter">MCP</option><option value="review">Ревью</option><option value="long_context">Длинный контекст</option>
+                     </select>
+                     <button id="benchmark-scenario-run" class="unload" type="button" disabled>Повторить сценарий</button>
+                   </div>
+                   <p id="benchmark-review" class="secondary" hidden></p></div>
       <details id="benchmark-agent-trials" class="agent-trials" hidden>
                     <summary>Результаты по задачам</summary>
                     <div class="benchmark-table-scroll" role="region" aria-label="Результаты отдельных задач" tabindex="0">

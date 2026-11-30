@@ -168,6 +168,7 @@ export function renderCodeMode(report, provider = 'Ollama') {
   get('benchmark-agent-trials').hidden = !report;
   get('benchmark-long-context').hidden = !report;
   get('benchmark-scenarios-empty').hidden = Boolean(report);
+  get('benchmark-scenarios-actions').hidden = report?.scenario !== 'agent_suite_v4';
   if (!report) return;
   const measured = report.measured_at_unix ? new Date(report.measured_at_unix * 1000).toLocaleString('ru-RU', {
     dateStyle: 'short', timeStyle: 'short'
@@ -369,6 +370,15 @@ function renderBenchmarkOverview(record) {
     ['Code Mode', report ? (comparableCodeMode(report) ? 'Сопоставим' : 'Не подтверждён') : 'Нет замера'],
   ].map(([title, value]) => {
     const card = element('div', ''); card.className = 'benchmark-overview-card';
+    card.append(element('span', title), element('strong', value)); return card;
+  }));
+  const inline = get('benchmark-overview-inline');
+  inline.hidden = !record || (!points.length && !sample && !report);
+  inline.replaceChildren(...[
+    ['Контекст (проверен)', maxContext ? whole.format(maxContext) : '—'],
+    ['Генерация, ток/с', speed ? rate(speed) : '—'],
+  ].map(([title, value]) => {
+    const card = element('div', ''); card.className = 'benchmark-inline-fact';
     card.append(element('span', title), element('strong', value)); return card;
   }));
   const chart = get('benchmark-context-chart');
