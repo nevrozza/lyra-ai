@@ -16,7 +16,7 @@ use super::{
 use crate::{
     context, ollama,
     run::{ContextNotice, DelegationScope, Snapshot},
-    server::{ai_settings::AI_SETTINGS, mcp, pi, providers::{ModelRef, Provider, resolve_model}},
+    server::{ai_settings::AI_SETTINGS, context_policy, mcp, pi, providers::{ModelRef, Provider, resolve_model}},
 };
 
 mod workflow;
@@ -850,7 +850,7 @@ async fn start_next(app: &Arc<App>, bypassed_head: &mut Option<u64>) -> Result<b
             let models = runner_names.into_iter().collect::<BTreeSet<_>>().len();
             (slots.min(AI_SETTINGS.parallel_project_tasks), models.min(AI_SETTINGS.parallel_project_models))
         } else { (1, 1) };
-        let selected = match mcp::plan_queued_context(app, &task.job.model, requested, slots, models).await {
+        let selected = match context_policy::plan_queued_context(app, &task.job.model, requested, slots, models).await {
             Ok(Some(selected)) => selected,
             Ok(None) => continue, // another runner is starting or safe headroom is unavailable
             Err(error) => {
@@ -905,7 +905,7 @@ async fn start_next(app: &Arc<App>, bypassed_head: &mut Option<u64>) -> Result<b
     Ok(waiting_for_provider)
 }
 
-async fn run_task(app: Arc<App>, mut task: TaskView, delegation: u64, selection: mcp::AutoChoice) {
+async fn run_task(app: Arc<App>, mut task: TaskView, delegation: u64, selection: context_policy::AutoChoice) {
     let key = task.key();
     let quality_started=quality::now_ms();
     let quality_timer=std::time::Instant::now();
@@ -920,7 +920,7 @@ async fn run_task(app: Arc<App>, mut task: TaskView, delegation: u64, selection:
             .as_ref()
             .is_some_and(workflow::Workflow::is_review);
         if reviewing {
-            let metrics = mcp::fresh_metrics(&app).await;
+            let metrics = context_policy::fresh_metrics(&app).await;
             let reviewer = task.job.model.clone();
             let sample = metrics.clone();
             let (mode, preferred) = app.project_models.snapshot().await;
