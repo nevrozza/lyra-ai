@@ -585,6 +585,21 @@ mod brief_tests {
     }
 
     #[test]
+    fn report_only_findings_cannot_schedule_a_fix() {
+        let config = Config::for_dashboard("local".into(), "Review");
+        let mut flow = Workflow::new(1, config);
+        flow.stage = Stage::Review;
+        let result = JobResult {
+            text: "local\n{\"status\":\"fixes\",\"findings\":[{\"location\":\"src/a.rs\",\"issue\":\"missing guard\",\"instructions\":\"restore the guard\",\"check\":\"invalid input rejected\",\"model\":\"\"}]}".into(),
+            stop_reason: None, truncated: false, context: None, work_progress: None,
+        };
+        assert!(flow.advance(&result, &[]).is_err());
+        assert!(matches!(flow.quality_verdict(&result), Some(quality::Verdict::NeedsChanges)));
+        flow.config.as_mut().unwrap().max_fixes = Some(0);
+        assert!(flow.advance(&result, &[test_candidate("local")]).is_err());
+    }
+
+    #[test]
     fn persisted_legacy_findings_remain_readable() {
         let finding: Finding = serde_json::from_str(
             r#"{"location":"src/a.rs","issue":"missing guard","check":"guard rejects invalid input","model":"local","write_paths":["src/a.rs"]}"#,
