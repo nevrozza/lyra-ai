@@ -987,7 +987,7 @@ async fn run_pi(
         if !text_only && record.pi_check == Some(false) {
             return Err(format!("{model} failed Lyra's Pi check. Repeat the check or select another model."));
         }
-        (managed_context, None, record.code_mode)
+        (managed_context, record.think, record.code_mode)
     } else { tokio::task::spawn_blocking(move || {
         let estimate = context::estimate(&source);
         if text_only && estimate.as_ref().and_then(|info| info.capabilities.as_ref())

@@ -512,8 +512,22 @@ async fn model_thinking(
     State(app): State<Arc<App>>,
     Query(request): Query<SelectRequest>,
 ) -> Result<Json<ThinkingSettings>, StatusCode> {
-    model_name(&request.model).map_err(|_| StatusCode::BAD_REQUEST)?;
+    use super::providers::{ModelRef, Provider};
+    let engine = ModelRef::parse(&request.model).map_err(|_| StatusCode::BAD_REQUEST)?.provider;
     tokio::task::spawn_blocking(move || {
+        if engine == Provider::RustingStrata {
+            let known = engine.catalog(&app).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            if !known.contains(&request.model) { return Err(StatusCode::NOT_FOUND); }
+            let think = app.strata_benchmarks.get(&request.model).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?.think;
+            // Upstream accepts enable_thinking. Whether a model can truly omit
+            // reasoning is architecture-specific (e.g. Inkling retains a short block).
+            return Ok(Json(ThinkingSettings {
+                options: vec![ollama::Think::Enabled(false), ollama::Think::Enabled(true)],
+                think,
+                default: serde_json::json!(true),
+                off_uses_lowest: false,
+            }));
+        }
         let estimate = context::estimate(&request.model).ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
         let think = app
             .benchmarks
@@ -539,6 +553,39 @@ async fn set_model_thinking(
     headers: HeaderMap,
     Json(request): Json<ThinkingRequest>,
 ) -> StatusCode {
+    use super::providers::{ModelRef, Provider};
+    let target = match headers.get("x-lyra-target-model") {
+        Some(value) => match value.to_str() { Ok(value) => Some(value.to_owned()), Err(_) => return StatusCode::BAD_REQUEST },
+        None => app.task.borrow().model().map(str::to_owned),
+    };
+    if let Some(model) = target
+        && ModelRef::parse(&model).is_ok_and(|reference| reference.provider == Provider::RustingStrata)
+    {
+        if request.think.as_ref().is_some_and(|value| !matches!(value, ollama::Think::Enabled(_))) {
+            return StatusCode::BAD_REQUEST;
+        }
+        let _admission = app.context_admission.lock().await;
+        {
+            let snapshot = app.task.borrow();
+            if !matches_selection(&snapshot, &headers) || snapshot.closed() {
+                return StatusCode::CONFLICT;
+            }
+        }
+        let store = app.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let known = Provider::RustingStrata.catalog(&store).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            if !known.contains(&model) { return Err(StatusCode::NOT_FOUND); }
+            store.strata_benchmarks.set_thinking(model, request.think).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+        }).await;
+        return match result {
+            Ok(Ok(())) => {
+                app.task.send_modify(run::Snapshot::model_record_changed);
+                StatusCode::NO_CONTENT
+            }
+            Ok(Err(status)) => status,
+            Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+    }
     let model = match control_model(&app, &headers).await {
         Ok(model) => model,
         Err(status) => return status,

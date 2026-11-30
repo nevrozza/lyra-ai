@@ -47,6 +47,30 @@ pub(super) fn routes() -> Router<Arc<App>> {
         .route("/model/rustingstrata/benchmark/stop", post(stop))
         .route("/model/rustingstrata/preferences", post(save_preferences))
         .route("/model/rustingstrata/context", post(save_context))
+        .route("/model/rustingstrata/benchmark/analysis", get(get_analysis).post(save_analysis))
+        .route("/model/rustingstrata/benchmark/export", get(export_benchmarks))
+}
+
+async fn get_analysis(State(app): State<Arc<App>>) -> Result<Json<Value>, StatusCode> {
+    tokio::task::spawn_blocking(move || app.strata_benchmarks.benchmark_analysis())
+        .await.ok().and_then(Result::ok).map(Json).ok_or(StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+async fn export_benchmarks(State(app): State<Arc<App>>) -> Result<Json<Value>, StatusCode> {
+    tokio::task::spawn_blocking(move || app.strata_benchmarks.benchmark_export())
+        .await.ok().and_then(Result::ok).map(Json).ok_or(StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+async fn save_analysis(
+    State(app): State<Arc<App>>,
+    Json(request): Json<crate::server::models::AnalysisRequest>,
+) -> StatusCode {
+    if request.markdown.len() > 65536 { return StatusCode::BAD_REQUEST; }
+    match tokio::task::spawn_blocking(move || app.strata_benchmarks.save_benchmark_analysis(request.markdown, request.revision)).await {
+        Ok(Ok(true)) => StatusCode::NO_CONTENT,
+        Ok(Ok(false)) => StatusCode::CONFLICT,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    }
 }
 
 fn model_id(model: &str) -> Result<&str, HttpError> {
@@ -249,7 +273,8 @@ async fn run(
     {
         return Ok(());
     }
-    let pi = pi::check_on_provider(model, Some(context_tokens), None, Some(provider)).await;
+    let think = app.strata_benchmarks.get(model).map_err(|error| error.to_string())?.think;
+    let pi = pi::check_on_provider(model, Some(context_tokens), think.as_ref(), Some(provider)).await;
     let passed = matches!(pi, Ok(true));
     let store = app.clone();
     let key = model.to_owned();
@@ -259,7 +284,7 @@ async fn run(
         .map_err(|error| error.to_string())?;
     app.task.send_modify(Snapshot::model_record_changed);
     if !quick && passed && !app.task.borrow().benchmark_stop_requested() {
-        let report = full_suite(app, provider, model, context_tokens).await;
+        let report = full_suite(app, provider, model, context_tokens, think.as_ref()).await;
         let store = app.clone();
         let key = model.to_owned();
         app.task
@@ -341,7 +366,7 @@ fn measure_performance(provider: &PiProvider, model: &str, context_tokens: u32) 
     })
 }
 
-async fn full_suite(app: &Arc<App>, provider: &PiProvider, model: &str, context_tokens: u32) -> CodeModeBenchmark {
+async fn full_suite(app: &Arc<App>, provider: &PiProvider, model: &str, context_tokens: u32, think: Option<&crate::ollama::Think>) -> CodeModeBenchmark {
     use tasks::{LONG_FILL_LEVELS, REPEATS, SCENARIOS, Scenario};
     let expected_pairs = SCENARIOS.len() * REPEATS;
     let total = expected_pairs * 2 + REPEATS + LONG_FILL_LEVELS.len();
@@ -364,7 +389,7 @@ async fn full_suite(app: &Arc<App>, provider: &PiProvider, model: &str, context_
         long_context_profile: Vec::new(),
         review_samples: Vec::new(),
         environment: Some(
-            json!({ "provider": provider.id, "cold_isolation": false, "fixtures": tasks::environment(None) }),
+            json!({ "provider": provider.id, "cold_isolation": false, "thinking": think, "fixtures": tasks::environment(None) }),
         ),
     };
     let mut completed = 0;
@@ -404,7 +429,7 @@ async fn full_suite(app: &Arc<App>, provider: &PiProvider, model: &str, context_
                     enabled,
                     seed,
                     scenario,
-                    None,
+                    think,
                     Some(provider),
                 )
                 .await;
@@ -432,7 +457,7 @@ async fn full_suite(app: &Arc<App>, provider: &PiProvider, model: &str, context_
                 false,
                 tasks::seed(repeat, 6),
                 Scenario::Review,
-                None,
+                think,
                 Some(provider),
             )
             .await,
