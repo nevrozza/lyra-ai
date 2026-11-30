@@ -74,15 +74,6 @@ fn oom_reported(error:&str)->bool {
     ["out of memory","cuda_error_out_of_memory","failed to allocate memory","not enough memory","insufficient memory","cannot allocate memory","cuda error: out of memory","недостаточно памяти"]
         .iter().any(|needle|e.contains(*needle))
 }
-fn atomic_write(path:&std::path::Path, value:&impl Serialize)->io::Result<()> {
-    let parent=path.parent().ok_or_else(||io::Error::other("Missing statistics parent"))?;
-    fs::create_dir_all(parent)?;
-    let file=tempfile::NamedTempFile::new_in(parent)?;
-    serde_json::to_writer(file.as_file(),value).map_err(io::Error::other)?;
-    file.as_file().sync_all()?;
-    file.persist(path).map_err(io::Error::other)?;
-    Ok(())
-}
 impl Store {
     pub(super) fn load(path:PathBuf)->io::Result<Self> {
         let mut profiles:Vec<Profile>=match fs::read(&path) {
@@ -179,7 +170,7 @@ impl Store {
         if p.observations.len()>HISTORY {p.observations.remove(0);}
         data.profiles.push(p);
         if data.profiles.len()>MAX_CONFIGS {data.profiles.remove(0);}
-        if let Err(error)=atomic_write(&self.path,&data.profiles){eprintln!("Could not save runtime profiles: {error}");}
+        if let Err(error)=crate::storage::write_json(&self.path,&data.profiles){eprintln!("Could not save runtime profiles: {error}");}
         true
     }
     #[allow(clippy::too_many_arguments)]
@@ -220,7 +211,7 @@ impl Store {
     fn reset(&self,model:Option<&str>)->io::Result<()> {
         let mut data=self.data.lock().map_err(|e|io::Error::other(e.to_string()))?;
         let next:Vec<_>=data.profiles.iter().filter(|p|model.is_some_and(|m|m!=p.key.model)).cloned().collect();
-        atomic_write(&self.path,&next)?;
+        crate::storage::write_json(&self.path,&next)?;
         data.profiles=next;
         Ok(())
     }
