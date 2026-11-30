@@ -159,8 +159,12 @@ impl Models {
 
     // Only the managed RS process is used by Lyra. A starting or
     // unresponsive process is not proof of an empty GPU.
+    pub(super) fn confirmed_stopped(&self) -> Result<bool, String> {
+        self.state.lock().map_err(|error| error.to_string())?.confirmed_stopped()
+    }
+
     pub(super) fn benchmark_resident(&self, app: &App) -> Result<Option<String>, String> {
-        if self.state.lock().map_err(|error| error.to_string())?.confirmed_stopped()? {
+        if self.confirmed_stopped()? {
             return Ok(None);
         }
         let provider = Provider::RustingStrata.pi(Some(app))?;
