@@ -81,8 +81,7 @@ fn measure(app: &App, model: &str, engine: Provider, repeat: usize) -> Result<Va
     let provider = engine.pi(Some(app))?;
     let reference = ModelRef::parse(model)?;
     // Alias creation and RS process restart are outside the model-load timer.
-    let backend = if engine == Provider::Ollama { context::backend_model(model, Some(CONTEXT))? }
-        else { reference.id.to_owned() };
+    let backend = reference.backend_id(Some(CONTEXT))?;
     let baseline = benchmark::gpu_snapshot();
     let identity = if engine == Provider::Ollama {
         let digest = ollama::model_catalog_details().and_then(|mut entries| entries.remove(model));
@@ -94,38 +93,18 @@ fn measure(app: &App, model: &str, engine: Provider, repeat: usize) -> Result<Va
     };
     let sampler = GpuSampler::start();
     let started = Instant::now();
-    if engine == Provider::Ollama {
-        if !ollama::running_models().is_some_and(|entries| entries.is_empty()) {
-            return Err("Ollama is not empty before fixed comparison".into());
-        }
-        ollama::change_model(&backend, ollama::ModelAction::Load, None)?;
-        verify_ollama(&backend, CONTEXT)?;
-    } else if app.strata_models.prepare(&provider, model, CONTEXT)? {
-        return Err("RustingStrata unexpectedly reused a runner".into());
-    }
+    engine.load_cold(app, &provider, model, &backend, CONTEXT)?;
     let load_ms = elapsed(started);
     let loaded = benchmark::gpu_snapshot();
     let resident_gpu = physical_delta(&baseline, &loaded);
     let cold = generate(&provider, engine, &backend, false)?;
     let warm = generate(&provider, engine, &backend, true)?;
-    if engine == Provider::Ollama { verify_ollama(&backend, CONTEXT)?; }
-    else if provider.observed_context() != Some(u64::from(CONTEXT)) {
-        return Err("RustingStrata did not retain the fixed context".into());
-    }
+    engine.verify_context(&provider, &backend, CONTEXT)?;
     let cold_ttft_ms = cold["ttft_ms"].as_f64().map(|value| load_ms + value);
     let memory = sampler.finish_comparison();
     Ok(json!({"repeat":repeat,"load_ready_ms":load_ms,"cold_pipeline_ttft_ms":cold_ttft_ms,
         "warm_ttft_ms":warm["ttft_ms"],"cold":cold,"warm":warm,"identity":identity,
         "resident_gpu_delta_bytes":resident_gpu,"memory":memory,"gpu_baseline":baseline,"gpu_after_load":loaded}))
-}
-
-fn verify_ollama(backend: &str, tokens: u32) -> Result<(), String> {
-    let loaded = ollama::running_models().ok_or("Cannot verify Ollama runner")?;
-    if loaded.len() != 1 || !ollama::same_model(&loaded[0].name, backend)
-        || loaded[0].context_length != Some(u64::from(tokens)) {
-        return Err(format!("Ollama did not confirm model and {tokens} context"));
-    }
-    Ok(())
 }
 
 fn physical_delta(before: &[crate::telemetry::Gpu], after: &[crate::telemetry::Gpu]) -> Option<u64> {
@@ -294,30 +273,17 @@ async fn prepare_trial(app: &Arc<App>, model: &str, tokens: u32) -> Result<Prepa
         let reference = ModelRef::parse(&name)?;
         let engine = reference.provider;
         let provider = engine.pi(Some(&store))?;
-        let backend = if engine == Provider::Ollama { context::backend_model(&name, Some(tokens))? }
-            else { reference.id.to_owned() };
+        let backend = reference.backend_id(Some(tokens))?;
         let sampler = GpuSampler::start();
         let started = Instant::now();
-        if engine == Provider::Ollama {
-            if !ollama::running_models().is_some_and(|entries|entries.is_empty()) {
-                return Err("Ollama no longer empty before agent trial".into());
-            }
-            ollama::change_model(&backend, ollama::ModelAction::Load, None)?;
-            verify_ollama(&backend, tokens)?;
-        } else if store.strata_models.prepare(&provider, &name, tokens)? {
-            return Err("RustingStrata unexpectedly reused runner before agent trial".into());
-        }
+        engine.load_cold(&store, &provider, &name, &backend, tokens)?;
         Ok(Prepared {provider, engine, backend, sampler, load_ms:elapsed(started)})
     }).await.map_err(|error|error.to_string())?
 }
 
 pub(super) async fn check_pi(app: &Arc<App>, model: &str, tokens: u32, think: Option<&ollama::Think>) -> Result<bool, String> {
     let prepared = prepare_trial(app, model, tokens).await?;
-    let result = if prepared.engine == Provider::Ollama {
-        pi::check(model, Some(tokens), think).await
-    } else {
-        pi::check_on_provider(model, Some(tokens), think, Some(&prepared.provider)).await
-    };
+    let result = pi::check_on_provider(model, Some(tokens), think, Some(&prepared.provider)).await;
     drop(prepared);
     let cleanup = models::isolate_benchmark(app, vec![model.to_owned()]).await;
     cleanup.and(result)
@@ -326,11 +292,7 @@ pub(super) async fn check_pi(app: &Arc<App>, model: &str, tokens: u32, think: Op
 async fn agent_sample(app: &Arc<App>, model: &str, tokens: u32, enabled: bool, seed: u64,
     scenario: Scenario, think: Option<&ollama::Think>) -> Result<CodeModeSample, String> {
     let prepared = prepare_trial(app, model, tokens).await?;
-    let mut sample = if prepared.engine == Provider::Ollama {
-        pi::compare_code_mode(model,tokens,enabled,seed,scenario,think).await
-    } else {
-        pi::compare_on_provider(model,tokens,enabled,seed,scenario,think,Some(&prepared.provider)).await
-    };
+    let mut sample = pi::compare_on_provider(model,tokens,enabled,seed,scenario,think,Some(&prepared.provider)).await;
     sample.memory = tokio::task::spawn_blocking(move || prepared.sampler.finish_agent()).await.ok();
     Ok(sample)
 }
