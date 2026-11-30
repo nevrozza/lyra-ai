@@ -238,7 +238,6 @@ async fn stop(
 
 pub(super) async fn run(
     app: &Arc<App>,
-    _provider: &PiProvider,
     model: &str,
     quick: bool,
     manual_context: Option<u32>,
@@ -359,43 +358,7 @@ pub(super) async fn run(
     }).await.map_err(|error| error.to_string())??;
     let Some((context_tokens, context_source)) = prepared else { return Ok(()); };
     app.task.send_modify(Snapshot::model_record_changed);
-    if !app
-        .task
-        .send_if_modified(Snapshot::begin_benchmark_pi_stage)
-    {
-        return Ok(());
-    }
-    let store = app.clone();
-    let key = model.to_owned();
-    let think = tokio::task::spawn_blocking(move || {
-        let provider = Provider::RustingStrata.pi(Some(&store))?;
-        let capability = Provider::RustingStrata.thinking_capability(&store, &provider, &key);
-        let saved = Provider::RustingStrata.store(&store).get(&key).map_err(|error| error.to_string())?.think;
-        Ok::<_, String>(capability.effective(saved))
-    }).await.map_err(|error| error.to_string())??;
-    let pi = benchmark_v5::check_pi(app, model, context_tokens, think.as_ref()).await;
-    let passed = matches!(pi, Ok(true));
-    let store = app.clone();
-    let key = model.to_owned();
-    tokio::task::spawn_blocking(move || store.strata_benchmarks.save_pi_check(key, pi))
-        .await
-        .map_err(|error| error.to_string())?
-        .map_err(|error| error.to_string())?;
-    app.task.send_modify(Snapshot::model_record_changed);
-    if !quick && passed && !app.task.borrow().benchmark_stop_requested() {
-        let mut report = benchmark_v5::new_agent_report(context_tokens, context_source, think.as_ref(), None, None);
-        // Persist the actual live RS identity with this agent run, not the
-        // identity of an unrelated earlier hardware profile.
-        let store=app.clone();
-        let key=model.to_owned();
-        let identity=tokio::task::spawn_blocking(move||{
-            let provider=Provider::RustingStrata.pi(Some(&store)).ok()?;
-            store.strata_models.profile_identity(&provider,&key,&benchmark::gpu_snapshot()).ok().map(|(id,_)|id)
-        }).await.ok().flatten();
-        if let Some(environment)=report.environment.as_mut(){environment["rustingstrata_identity"]=serde_json::json!(identity);}
-        benchmark_v5::run_agent_suite(app, model, context_tokens, think.as_ref(), None, report).await?;
-    }
-    Ok(())
+    benchmark_v5::run_pi_stage(app, model, quick, context_tokens, context_source).await
 }
 
 fn now() -> u64 {
