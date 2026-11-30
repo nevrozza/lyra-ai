@@ -657,6 +657,7 @@ export function createModels(session, { refreshControls, requestMetrics }) {
     get('model-name').textContent = labelFor(model) ?? '';
     get('model-name').title = model ?? '';
     get('benchmark-model').textContent = labelFor(model) ?? providerName();
+    get('benchmark-model').title = model ?? '';
     get('benchmark-details-model').textContent = get('benchmark-model').textContent;
     settings.render();
     const { loaded, action, benchmarking, pinned } = modelStatus(model, models);
@@ -841,6 +842,7 @@ function createRoleSettings(session, onSaved, catalogSelector, switchButtons) {
   const fields = [...form.querySelectorAll('select')];
   const button = get('save-model-roles');
   const feedback = get('model-roles-feedback');
+  const rolesSummary = get('model-roles-summary');
   let saved;
   let draft;
   let busy = false;
@@ -881,7 +883,12 @@ function createRoleSettings(session, onSaved, catalogSelector, switchButtons) {
     }
     for (const button of switchButtons) button.disabled = !online || busy || !modeLoaded;
     for (const field of fields) field.disabled = !online || busy || !draft;
-    button.disabled = !online || busy || !draft || fields.every(field => draft[field.name] === saved[field.name]);
+    const dirty = Boolean(draft && saved && fields.some(field => draft[field.name] !== saved[field.name]));
+    button.disabled = !online || busy || !draft || !dirty;
+    const configured = saved ? fields.filter(field => saved[field.name]).length : null;
+    rolesSummary.textContent = dirty ? 'Есть изменения' : configured == null ? '—' :
+      configured === 0 ? 'Авто' : configured + ' из ' + fields.length;
+    rolesSummary.title = saved ? fields.map(field => field.name + ': ' + (saved[field.name] ? label(saved[field.name]) : 'Авто')).join('\n') : '';
   }
 
   async function refresh() {
@@ -901,6 +908,7 @@ function createRoleSettings(session, onSaved, catalogSelector, switchButtons) {
       feedback.textContent = '';
     } catch {
       feedback.textContent = 'Не удалось загрузить уровни интеллекта моделей.';
+      get('model-roles').open = true;
     } finally {
       busy = false;
       render();
@@ -927,6 +935,7 @@ function createRoleSettings(session, onSaved, catalogSelector, switchButtons) {
         feedback.textContent = '';
       } catch (error) {
         feedback.textContent = error.message || 'Не удалось переключить профиль.';
+        get('model-roles').open = true;
       } finally {
         busy = false;
         render();
@@ -1004,7 +1013,10 @@ function createResourceSettings(session, displayedModel, onChanged) {
     get('resource-ram-capacity').textContent=memory?.total?'До '+mem(Math.floor(memory.total*values.ram_percent/100))+' из '+mem(memory.total)+' (до резерва ОС)':'';
     const disabled=!online||blocked||loading||saving||!saved;
     for(const field of fields)field.disabled=disabled;
-    save.disabled=disabled||JSON.stringify(values)===JSON.stringify(saved);
+    const dirty = Boolean(saved && JSON.stringify(values)!==JSON.stringify(saved));
+    save.disabled=disabled||!dirty;
+    get('resource-settings-summary').textContent = dirty ? 'Есть изменения' :
+      saved ? 'VRAM '+saved.vram_percent+'% · RAM '+saved.ram_percent+'%' : '—';
     reload.disabled=!online||loading||saving;
     exportAll.disabled=!online;
     resetAll.disabled=!online||blocked||saving;
@@ -1024,7 +1036,7 @@ function createResourceSettings(session, displayedModel, onChanged) {
       const response=await fetch('/model/resources');
       if(!response.ok)throw Error('HTTP '+response.status);
       applySaved(await response.json());feedback.textContent='';
-    }catch(error){feedback.textContent='Не удалось загрузить настройки. '+error.message;}
+    }catch(error){feedback.textContent='Не удалось загрузить настройки. '+error.message;panel.open=true;}
     finally{loading=false;render();}
   }
   for(const field of fields)field.addEventListener('input',render);
@@ -1167,12 +1179,17 @@ function createResourceSettings(session, displayedModel, onChanged) {
     }
     runtimeStatus.textContent=data.length?'Сохранено до 20 наблюдений на конфигурацию. Неизвестные значения не подменяются нулями.':'Пока нет завершённых задач для этой модели.';
   }
+  function runtimeForecastMessage(message) {
+    const row=element('tr',''), cell=element('td',message);
+    cell.colSpan=3;row.append(cell);return row;
+  }
   async function readRuntime() {
     const model=displayedModel(), ticket=++runtimeTicket;
     runtimeModel=model;
     if(!model){runtimeData=[];renderRuntime([]);renderQuality({},model);return;}
     void readQuality(model,ticket);
     runtimeStatus.textContent='Загружаем статистику…';
+    get('runtime-forecast').replaceChildren();
     try{
       const response=await fetch('/model/runtime-profiles?model='+encodeURIComponent(model));
       if(!response.ok)throw Error('HTTP '+response.status);
@@ -1187,7 +1204,7 @@ function createResourceSettings(session, displayedModel, onChanged) {
         const forecast=get('runtime-forecast');
         forecast.replaceChildren();
         const candidates=Object.entries(estimate.memory_by_context??{}).filter(([,p])=>p.source==='measured');
-        if(!candidates.length)forecast.append(element('tr','Нет совместимых измеренных профилей.'));
+        if(!candidates.length)forecast.append(runtimeForecastMessage('Нет совместимых измеренных профилей.'));
         for(const [tokens,p] of candidates.sort((a,b)=>Number(a[0])-Number(b[0]))) {
           const selected=Number(tokens)===estimate.auto_context_tokens;
           const decision=selected?'Выбран Auto':p.runtime_rejected?'Недавняя ошибка памяти':p.speed_approved===false?'Скорость не одобрена':
@@ -1198,7 +1215,7 @@ function createResourceSettings(session, displayedModel, onChanged) {
           forecast.append(row);
         }
       } catch {
-        if(ticket===runtimeTicket)get('runtime-forecast').replaceChildren(element('tr','Прогноз недоступен.'));
+        if(ticket===runtimeTicket)get('runtime-forecast').replaceChildren(runtimeForecastMessage('Прогноз недоступен.'));
       }
     }catch(error){if(ticket===runtimeTicket){runtimeData=undefined;runtimeStatus.textContent='Не удалось загрузить статистику. '+error.message;}}
   }
