@@ -9,8 +9,9 @@ final class SourceUpdater {
     private let prepared: (URL, String) -> Void
     private var checking = false
     private var builder: Process?
+    private var presentingResult = false
     private var lastOffered: String?
-    var building: Bool { builder != nil }
+    var building: Bool { builder != nil || presentingResult }
 
     init(prepared: @escaping (URL, String) -> Void) {
         self.prepared = prepared
@@ -98,7 +99,9 @@ final class SourceUpdater {
                 try? output.close()
                 DispatchQueue.main.async {
                     guard let self = self else { return }
+                    self.presentingResult = true
                     self.builder = nil
+                    defer { self.presentingResult = false }
                     let candidate = stage.appendingPathComponent("Lyra Client.app")
                     if finished.terminationStatus != 0 || !Self.matches(candidate, revision: revision) {
                         self.alert("Update build failed", "The installed app is unchanged. Build log: " + log.path)
@@ -114,6 +117,9 @@ final class SourceUpdater {
                     confirm.addButton(withTitle: "Install and Restart")
                     confirm.addButton(withTitle: "Discard")
                     if confirm.runModal() == .alertFirstButtonReturn {
+                        // Release the update guard only after the modal result
+                        // is settled so the explicit restart can terminate.
+                        self.presentingResult = false
                         self.prepared(stage, revision)
                     } else { try? fm.removeItem(at: stage) }
                 }
