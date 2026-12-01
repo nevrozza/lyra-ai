@@ -73,7 +73,7 @@ async fn handle(
     if headers.get("mcp-protocol-version").is_some_and(|version| {
         !version
             .to_str()
-            .is_ok_and(|version| VERSIONS.contains(&version))
+            .is_ok_and(version_supported)
     }) {
         return StatusCode::BAD_REQUEST.into_response();
     }
@@ -100,41 +100,13 @@ pub(super) async fn dispatch(app: Arc<App>, message: Value) -> Option<Value> {
         return None;
     };
     let params = &message["params"];
+    if let Some(reply) = metadata(&message, app.compute.is_some(), || {
+        if let Some(compute) = &app.compute {
+            compute_instructions(&format!("COMPUTE_ONLY: {} authorized projects on Node {}. Configured Pi isolation: {} (runtime startup may still fail).",
+                compute.roots.read().expect("compute roots").len(), compute.alias, compute.pi_isolation()))
+        } else { orchestrator_skill::INSTRUCTIONS.to_owned() }
+    }) { return Some(reply); }
     let result = match method.unwrap_or_default() {
-        "initialize" => {
-            let Some(version) = params["protocolVersion"].as_str() else {
-                return rpc_error(id, -32602, "protocolVersion required");
-            };
-            json!({
-                "protocolVersion": if VERSIONS.contains(&version) { version } else { VERSIONS[0] },
-                "serverInfo": {"name": "lyra", "version": env!("CARGO_PKG_VERSION")},
-                "capabilities": {"tools": {}, "resources": {}},
-                "instructions": if let Some(compute) = &app.compute {
-                    format!("COMPUTE_ONLY: {} authorized projects on Node {}. Select project_id via list_projects. Configured Pi isolation: {} (runtime startup may still fail). Omit workspace; use relative paths. No desktop shell, local filesystem, MCP, Code Mode, external or parallel steps. No desktop terminal or unrestricted Node shell. Owner-enabled run_sandboxed_check may run native offline read-only checks on the workspace device; run_sandboxed_build, if advertised to a non-review worker, may also write only owner-authorized output directories. The laptop owner may have to approve each native command. Report approval denial, expiration, stop or revoked/unavailable Node access as a blocker; do not resubmit equivalent commands or reconnect automatically without new owner authorization. Report actual checks and restrictions; use independent read-only review. {}", compute.roots.read().expect("compute roots").len(), compute.alias, compute.pi_isolation(), orchestrator_skill::INSTRUCTIONS)
-                } else { orchestrator_skill::INSTRUCTIONS.to_owned() }
-            })
-        }
-        "ping" => json!({}),
-        "tools/list" => {
-            let mut available = tools();
-            if app.compute.is_some() {
-                if let Some(items) = available.as_array_mut() {
-                    items.retain(|tool| tool["name"].as_str().is_some_and(compute_tool));
-                }
-            }
-            json!({"tools": available})
-        },
-        "resources/list" => orchestrator_skill::list(),
-        "resources/templates/list" => json!({"resourceTemplates": []}),
-        "resources/read" => {
-            let Some(uri) = params["uri"].as_str() else {
-                return rpc_error(id, -32602, "Resource URI required");
-            };
-            match orchestrator_skill::read(uri) {
-                Some(resource) => resource,
-                None => return rpc_error(id, -32602, "Unknown Lyra resource"),
-            }
-        }
         "tools/call" => {
             let Some(name) = params["name"].as_str() else {
                 return rpc_error(id, -32602, "Tool name required");
@@ -249,6 +221,55 @@ pub(super) async fn dispatch(app: Arc<App>, message: Value) -> Option<Value> {
     };
     Some(json!({"jsonrpc": "2.0", "id": id, "result": result}))
 }
+
+/// Static protocol metadata is also available on the workspace client.
+/// No compute-side application state is needed to list tools or resources.
+pub(super) fn metadata(message: &Value, compute_only: bool, instructions: impl FnOnce() -> String) -> Option<Value> {
+    let id = message.get("id")?;
+    let params = &message["params"];
+    let result = match message["method"].as_str()? {
+        "initialize" => {
+            let Some(version) = params["protocolVersion"].as_str() else {
+                return rpc_error(id, -32602, "protocolVersion required");
+            };
+            json!({
+                "protocolVersion": if VERSIONS.contains(&version) { version } else { VERSIONS[0] },
+                "serverInfo": {"name": "lyra", "version": env!("CARGO_PKG_VERSION")},
+                "capabilities": {"tools": {}, "resources": {}},
+                "instructions": instructions()
+            })
+        }
+        "ping" => json!({}),
+        "tools/list" => {
+            let mut available = tools();
+            if compute_only {
+                if let Some(items) = available.as_array_mut() {
+                    items.retain(|tool| tool["name"].as_str().is_some_and(compute_tool));
+                }
+            }
+            json!({"tools": available})
+        },
+        "resources/list" => orchestrator_skill::list(),
+        "resources/templates/list" => json!({"resourceTemplates": []}),
+        "resources/read" => {
+            let Some(uri) = params["uri"].as_str() else {
+                return rpc_error(id, -32602, "Resource URI required");
+            };
+            match orchestrator_skill::read(uri) {
+                Some(resource) => resource,
+                None => return rpc_error(id, -32602, "Unknown Lyra resource"),
+            }
+        }
+        _ => return None,
+    };
+    Some(json!({"jsonrpc": "2.0", "id": id, "result": result}))
+}
+
+pub(super) fn compute_instructions(prefix: &str) -> String {
+    format!("{prefix} Select project_id via list_projects. Omit workspace; use relative paths. No desktop shell, local filesystem, MCP, Code Mode, external or parallel steps. No desktop terminal or unrestricted Node shell. Owner-enabled run_sandboxed_check may run native offline read-only checks on the workspace device; run_sandboxed_build, if advertised to a non-review worker, may also write only owner-authorized output directories. The laptop owner may have to approve each native command. Report approval denial, expiration, stop or revoked/unavailable Node access as a blocker; do not resubmit equivalent commands or reconnect automatically without new owner authorization. Report actual checks and restrictions; use independent read-only review. {}", orchestrator_skill::INSTRUCTIONS)
+}
+
+pub(super) fn version_supported(version: &str) -> bool { VERSIONS.contains(&version) }
 
 fn rpc_error(id: &Value, code: i32, message: &str) -> Option<Value> {
     Some(json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}}))
