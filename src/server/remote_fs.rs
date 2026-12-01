@@ -94,6 +94,61 @@ impl Root {
         Ok(target)
     }
 
+    /// A native command reads the mounted project directly, not through
+    /// individual guarded file RPCs. Refuse existing hardlinks, special
+    /// files and mount crossings before granting that broader read view.
+    /// Symlinks are not followed: the OS sandbox checks their resolved
+    /// targets against its workspace/toolchain policy.
+    ///
+    /// Bounded preflight, not an atomic snapshot against local editors.
+    #[cfg(unix)]
+    pub(super) fn check_native_tree(&self, cancelled: &impl Fn() -> bool) -> io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        const MAX_ENTRIES: usize = 100_000;
+        self.check()?;
+        #[cfg(target_os = "linux")]
+        super::sandbox::reject_nested_mounts(&self.path, &self.path)?;
+        let device = self.handle.metadata()?.dev();
+        let mut pending = vec![self.path.clone()];
+        let mut count = 0usize;
+        while let Some(dir) = pending.pop() {
+            if cancelled() { return Err(denied("NODE_CANCELLED: native tree inspection stopped")); }
+            // Walk only directories still reachable from the pinned root.
+            let handle = self.open_relative(&dir, true)?;
+            check_handle(&handle, &self.handle)?;
+            let meta = fs::symlink_metadata(&dir)?;
+            if !meta.is_dir() || meta.dev() != device
+                || meta.ino() != handle.metadata()?.ino() {
+                return Err(denied("Native workspace directory changed"));
+            }
+            for entry in fs::read_dir(&dir)? {
+                count += 1;
+                if count > MAX_ENTRIES { return Err(denied("Native workspace exceeds inspection budget (100000 entries)")); }
+                if count % 128 == 0 && cancelled() {
+                    return Err(denied("NODE_CANCELLED: native tree inspection stopped"));
+                }
+                let entry = entry?;
+                let meta = fs::symlink_metadata(entry.path())?;
+                if meta.dev() != device { return Err(denied("Native workspace crosses a filesystem")); }
+                if meta.file_type().is_symlink() { continue; }
+                if meta.is_dir() { pending.push(entry.path()); }
+                else if !meta.is_file() || meta.nlink() != 1 {
+                    return Err(denied("Native workspace contains a hardlinked or special file"));
+                }
+            }
+        }
+        #[cfg(target_os = "linux")]
+        super::sandbox::reject_nested_mounts(&self.path, &self.path)?;
+        self.check()?;
+        if cancelled() { return Err(denied("NODE_CANCELLED: native tree inspection stopped")); }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    pub(super) fn check_native_tree(&self, _: &impl Fn() -> bool) -> io::Result<()> {
+        Err(denied("Native remote workspace checks require the Unix sandbox"))
+    }
+
     pub(in crate::server) fn read(&self, relative: &Path, limit: u64) -> io::Result<(PathBuf, Vec<u8>)> {
         let target = self.resolve(relative, false)?;
         #[cfg(unix)]
