@@ -1,0 +1,309 @@
+//! Private, role-separated credential stores for the standalone client.
+//! The application supplies an owner-controlled local data directory, never
+//! a workspace or path from a network request. Hold the store for the entire
+//! process lifetime; its lock excludes another cooperating instance.
+use std::{fs::{self, File, OpenOptions}, io::{self, Read, Write}, net::SocketAddr, path::{Path, PathBuf}, sync::Mutex};
+
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+
+use crate::{client_pairing::Token, client_tls::{Host, Identity, Peer}};
+
+const VERSION: u16 = 1;
+const MAX_RECORD: usize = 32 * 1024;
+const MAX_DISK: usize = 64 * 1024;
+
+fn invalid() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "Invalid or unsafe Lyra device credential store")
+}
+
+fn safe_metadata(meta: &fs::Metadata, directory: bool) -> io::Result<()> {
+    if meta.file_type().is_symlink() || (if directory { !meta.is_dir() } else { !meta.is_file() }) {
+        return Err(invalid());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid has no arguments or memory access.
+        if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0
+            || (!directory && meta.nlink() != 1) {
+            return Err(invalid());
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // Reject all reparse points, not just ordinary symbolic links.
+        if meta.file_attributes() & 0x400 != 0 { return Err(invalid()); }
+    }
+    Ok(())
+}
+
+fn private_open(path: &Path, write: bool, create: bool) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(write).create(create);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x00200000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    let file = options.open(path)?;
+    safe_metadata(&file.metadata()?, false)?;
+    Ok(file)
+}
+
+struct Store {
+    dir: PathBuf,
+    _lock: File,
+}
+
+impl Store {
+    fn open(base: &Path, name: &str) -> io::Result<Self> {
+        if !base.is_absolute() { return Err(invalid()); }
+        let dir = base.join(name);
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&dir) {
+            Ok(()) => {},
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {},
+            Err(error) => return Err(error),
+        }
+        safe_metadata(&fs::symlink_metadata(&dir)?, true)?;
+        let lock = private_open(&dir.join("owner.lock"), true, true)?;
+        lock.try_lock().map_err(|error| io::Error::other(format!("Lyra credential store already in use: {error}")))?;
+        Ok(Self { dir, _lock: lock })
+    }
+
+    fn path(&self) -> PathBuf { self.dir.join("credentials.bin") }
+
+    fn read<T: DeserializeOwned>(&self) -> io::Result<Option<T>> {
+        safe_metadata(&fs::symlink_metadata(&self.dir)?, true)?;
+        let file = match private_open(&self.path(), false, false) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let mut bytes = Vec::new();
+        file.take((MAX_DISK + 1) as u64).read_to_end(&mut bytes)?;
+        if bytes.is_empty() || bytes.len() > MAX_DISK { return Err(invalid()); }
+        let plain = protection::decode(bytes)?;
+        if plain.is_empty() || plain.len() > MAX_RECORD { return Err(invalid()); }
+        serde_json::from_slice(&plain).map(Some).map_err(|_| invalid())
+    }
+
+    fn write(&self, value: &impl Serialize) -> io::Result<()> {
+        safe_metadata(&fs::symlink_metadata(&self.dir)?, true)?;
+        let path = self.path();
+        match fs::symlink_metadata(&path) {
+            Ok(meta) => safe_metadata(&meta, false)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {},
+            Err(error) => return Err(error),
+        }
+        let plain = serde_json::to_vec(value).map_err(|_| invalid())?;
+        if plain.is_empty() || plain.len() > MAX_RECORD { return Err(invalid()); }
+        let encoded = protection::encode(plain)?;
+        if encoded.is_empty() || encoded.len() > MAX_DISK { return Err(invalid()); }
+        let mut temp = tempfile::NamedTempFile::new_in(&self.dir)?;
+        safe_metadata(&temp.as_file().metadata()?, false)?;
+        temp.write_all(&encoded)?;
+        temp.as_file().sync_all()?;
+        temp.persist(&path).map_err(|error| error.error)?;
+        // Persist the replacement directory entry on Unix, not just its contents.
+        #[cfg(unix)]
+        File::open(&self.dir)?.sync_all()?;
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+mod protection {
+    use std::io;
+    // Unix relies on owner-only 0700 directory / 0600 files. No fake
+    // encryption using a key saved beside the encrypted credentials.
+    pub(super) fn encode(bytes: Vec<u8>) -> io::Result<Vec<u8>> { Ok(bytes) }
+    pub(super) fn decode(bytes: Vec<u8>) -> io::Result<Vec<u8>> { Ok(bytes) }
+}
+
+#[cfg(windows)]
+mod protection {
+    use std::{io, ptr::{null, null_mut}};
+    use windows_sys::Win32::{
+        Foundation::LocalFree,
+        Security::Cryptography::{CryptProtectData, CryptUnprotectData, CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN},
+    };
+
+    struct Blob(CRYPT_INTEGER_BLOB);
+    impl Drop for Blob {
+        fn drop(&mut self) {
+            if !self.0.pbData.is_null() {
+                // SAFETY: DPAPI allocated this output via LocalAlloc. Free it
+                // exactly once after copying, including on an error path.
+                unsafe { LocalFree(self.0.pbData.cast()); }
+            }
+        }
+    }
+
+    fn transform(mut bytes: Vec<u8>, encrypt: bool) -> io::Result<Vec<u8>> {
+        let input = CRYPT_INTEGER_BLOB {
+            cbData: u32::try_from(bytes.len()).map_err(|_| super::invalid())?,
+            pbData: bytes.as_mut_ptr(),
+        };
+        let mut output = Blob(CRYPT_INTEGER_BLOB { cbData: 0, pbData: null_mut() });
+        // SAFETY: input and output buffers remain live for the call. Optional
+        // arguments are null. User-scope DPAPI, never LOCAL_MACHINE or UI.
+        let ok = unsafe {
+            if encrypt {
+                CryptProtectData(&input, null(), null(), null(), null(), CRYPTPROTECT_UI_FORBIDDEN, &mut output.0)
+            } else {
+                CryptUnprotectData(&input, null_mut(), null(), null(), null(), CRYPTPROTECT_UI_FORBIDDEN, &mut output.0)
+            }
+        };
+        if ok == 0 { return Err(io::Error::last_os_error()); }
+        if output.0.pbData.is_null() || output.0.cbData == 0 || output.0.cbData as usize > super::MAX_DISK {
+            return Err(super::invalid());
+        }
+        // SAFETY: successful DPAPI call owns a valid output buffer of cbData bytes.
+        Ok(unsafe { std::slice::from_raw_parts(output.0.pbData, output.0.cbData as usize) }.to_vec())
+    }
+
+    pub(super) fn encode(bytes: Vec<u8>) -> io::Result<Vec<u8>> { transform(bytes, true) }
+    pub(super) fn decode(bytes: Vec<u8>) -> io::Result<Vec<u8>> { transform(bytes, false) }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HostRecord {
+    version: u16,
+    certificate: String,
+    key: String,
+    token: Option<String>,
+}
+
+/// Durable host identity and the currently enrolled device are replaced as
+/// one atomic record. Revoking preserves the host certificate. A missing
+/// record after loss/deletion generates a different certificate: old clients
+/// will not silently trust it.
+pub struct HostStore {
+    store: Store,
+    record: Mutex<HostRecord>,
+}
+
+impl HostStore {
+    pub fn open(base: &Path) -> io::Result<(Self, Host)> {
+        let store = Store::open(base, "client-host")?;
+        let (record, identity) = match store.read::<HostRecord>()? {
+            Some(record) => {
+                if record.version != VERSION { return Err(invalid()); }
+                let identity = Identity::from_der(
+                    URL_SAFE_NO_PAD.decode(&record.certificate).map_err(|_| invalid())?,
+                    URL_SAFE_NO_PAD.decode(&record.key).map_err(|_| invalid())?,
+                )?;
+                (record, identity)
+            }
+            None => {
+                let identity = Identity::generate()?;
+                let record = HostRecord {
+                    version: VERSION,
+                    certificate: URL_SAFE_NO_PAD.encode(identity.certificate_der()),
+                    key: URL_SAFE_NO_PAD.encode(identity.private_key_der()),
+                    token: None,
+                };
+                store.write(&record)?;
+                (record, identity)
+            }
+        };
+        let token = record.token.as_deref().map(Token::parse).transpose()?;
+        Ok((Self { store, record: Mutex::new(record) }, Host::new(identity, token)))
+    }
+
+    pub fn enroll(&self, token: &Token) -> io::Result<()> {
+        let mut record = self.record.lock().expect("host credential store");
+        if record.token.is_some() {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, "Revoke the existing Lyra device first"));
+        }
+        let next = HostRecord {
+            version: VERSION, certificate: record.certificate.clone(), key: record.key.clone(),
+            token: Some(token.expose()),
+        };
+        self.store.write(&next)?;
+        *record = next;
+        Ok(())
+    }
+
+    pub fn clear(&self) -> io::Result<()> {
+        let mut record = self.record.lock().expect("host credential store");
+        let next = HostRecord {
+            version: VERSION, certificate: record.certificate.clone(), key: record.key.clone(), token: None,
+        };
+        self.store.write(&next)?;
+        *record = next;
+        Ok(())
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClientRecord {
+    version: u16,
+    device: Option<SavedPeer>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SavedPeer {
+    endpoint: SocketAddr,
+    certificate: String,
+    token: String,
+}
+
+pub struct Credentials {
+    pub peer: Peer,
+    pub token: Token,
+}
+
+pub struct ClientStore {
+    store: Store,
+}
+
+impl ClientStore {
+    pub fn open(base: &Path) -> io::Result<Self> {
+        Ok(Self { store: Store::open(base, "client-peer")? })
+    }
+
+    pub fn load(&self) -> io::Result<Option<Credentials>> {
+        let Some(record) = self.store.read::<ClientRecord>()? else { return Ok(None); };
+        if record.version != VERSION { return Err(invalid()); }
+        record.device.map(|device| {
+            Ok(Credentials {
+                peer: Peer::from_der(device.endpoint, URL_SAFE_NO_PAD.decode(device.certificate).map_err(|_| invalid())?)?,
+                token: Token::parse(&device.token)?,
+            })
+        }).transpose()
+    }
+
+    /// The caller serializes local pairing/forget actions and stops any
+    /// active supervisor before changing the saved peer.
+    pub fn save(&mut self, peer: &Peer, token: &Token) -> io::Result<()> {
+        if self.load()?.is_some() {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, "Forget the existing Lyra peer first"));
+        }
+        self.store.write(&ClientRecord { version: VERSION, device: Some(SavedPeer {
+            endpoint: peer.endpoint(),
+            certificate: URL_SAFE_NO_PAD.encode(peer.certificate_der()),
+            token: token.expose(),
+        }) })
+    }
+
+    pub fn clear(&mut self) -> io::Result<()> {
+        self.store.write(&ClientRecord { version: VERSION, device: None })
+    }
+}
