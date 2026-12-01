@@ -71,7 +71,7 @@ impl Config {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub(super) struct Candidate {
     pub(super) model: String,
     pi_checked: bool,
