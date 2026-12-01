@@ -429,6 +429,9 @@ async fn run_inner(
         }
     } else { None };
     let native_checks = remote_session.as_ref().is_some_and(|session| session.native_checks);
+    let output_dirs = remote_session.as_ref().map(|session| session.output_dirs.clone()).unwrap_or_default();
+    let native_builds = native_checks && !output_dirs.is_empty()
+        && !task.as_ref().is_some_and(|task| task.text_only || matches!(task.role, Some(Role::Review)));
     let local_native = task.as_ref().is_some_and(|task| task.trace.app().commands.lock().expect("command state lock").native_sandbox());
     let command_owner = project.and_then(|project| project.session_id.map(|chat_id| commands::ChatOwner {
         project_id: project.project.id,
@@ -529,6 +532,11 @@ async fn run_inner(
                 instructions.push_str("\nUse run_sandboxed_check for focused native offline checks against the real workspace. The OS sandbox allows reading sources but writing only private temporary space; use guarded file tools for actual changes. HOME/TMPDIR are private; Linux exposes the workspace at /workspace. Toolchains or caches outside permitted roots may be unavailable. Report checks blocked by these restrictions.\n");
             } else {
                 instructions.push_str("\nNo native checks authorized on this Node; report checks not run.\n");
+            }
+            if native_builds {
+                instructions.push_str("\nThe owner enabled run_sandboxed_build with persistent output directories: ");
+                instructions.push_str(&serde_json::to_string(&output_dirs).map_err(|error| error.to_string())?);
+                instructions.push_str(". Only these directories and scratch are writable by build commands. Use guarded file tools for source changes. Ordinary run_sandboxed_check remains read-only. Do not retry with broader access.\n");
             }
             if let Some(session) = remote_session.as_mut() {
                 let value = session.request(json!({"tool":"instructions"})).await
@@ -645,6 +653,7 @@ async fn run_inner(
         mcp_enabled,
         code_mode,
         native_checks,
+        native_builds,
         benchmark_code_mode.is_some(),
         benchmark_run,
     )
@@ -842,7 +851,7 @@ async fn run_inner(
                         let result = if event["title"] == "lyra:remote-file" && !text_only {
                             let request: Value = serde_json::from_str(raw).map_err(|error| error.to_string())?;
                             let tool = request["tool"].as_str().unwrap_or_default();
-                            if !super::node::permitted_tool(tool, reviewing, native_checks) {
+                            if !super::node::permitted_tool(tool, reviewing, native_checks, native_builds) {
                                 json!({"ok":false,"message":"COMPUTE_ONLY: remote capability denied"})
                             } else {
                                 let session = remote_session.as_mut().ok_or("Remote session unavailable")?;
@@ -1474,6 +1483,7 @@ fn spawn_pi(
     mcp_enabled: bool,
     code_mode: bool,
     native_checks: bool,
+    native_builds: bool,
     comparison: bool,
     benchmark_run: Option<BenchmarkRun<'_>>,
 ) -> io::Result<tokio::process::Child> {
@@ -1518,6 +1528,8 @@ fn spawn_pi(
         command.env_remove("LYRA_PI_TEXT_ONLY");
         command.env_remove("LYRA_PI_REMOTE_WORKSPACE");
         command.env_remove("LYRA_PI_NATIVE_CHECKS");
+        command.env_remove("LYRA_PI_NATIVE_BUILDS");
+        if native_builds { command.env("LYRA_PI_NATIVE_BUILDS", "1"); }
         if native_checks { command.env("LYRA_PI_NATIVE_CHECKS", "1"); }
         let remote = task.is_some_and(|task| task.trace.app().compute.is_some());
         if remote { command.env("LYRA_PI_REMOTE_WORKSPACE", "1"); }
@@ -1564,6 +1576,7 @@ fn spawn_pi(
             };
             let mut tools = tools.to_owned();
             if remote && native_checks { tools.push_str(",run_sandboxed_check"); }
+            if remote && native_builds && !reviewing { tools.push_str(",run_sandboxed_build"); }
             if code_mode { tools.push_str(",codemode"); }
             if mcp_enabled {
                 tools.push_str(",mcp__*,list_mcp_resources,list_mcp_resource_templates,read_mcp_resource");
