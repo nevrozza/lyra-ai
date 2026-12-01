@@ -51,12 +51,14 @@ impl Session {
         Ok(())
     }
 
-    async fn finish(mut self) -> io::Result<()> {
+    async fn finish(mut self) -> io::Result<io::Result<()>> {
         self.cancel();
-        if let Some(worker) = self.worker.take() {
-            worker.await.map_err(io::Error::other)??;
+        // A joined worker that reports owner revocation or a refused file
+        // operation has stopped; that is not an uncertain cleanup.
+        match self.worker.take() {
+            Some(worker) => worker.await.map_err(io::Error::other),
+            None => Ok(Ok(())),
         }
-        Ok(())
     }
 
     fn cancel(&mut self) {
@@ -145,8 +147,13 @@ pub(super) async fn serve(
                                 continue;
                             }
                             let open = session.take().expect("checked session");
-                            open.finish().await?;
-                            reply.send(Outcome::Ok(Value::Null))?;
+                            match open.finish().await? {
+                                Ok(()) => reply.send(Outcome::Ok(Value::Null))?,
+                                Err(_) => {
+                                    reply.send(Outcome::Error("Guarded workspace session ended with an error".into()))?;
+                                    break;
+                                }
+                            }
                         }
                         _ => {
                             reply.send(Outcome::Error("Unsupported client operation".into()))?;
@@ -170,7 +177,11 @@ pub(super) async fn serve(
         Ok(())
     }.await;
     handle.close();
-    if let Some(open) = session.take() { open.finish().await?; }
+    if let Some(open) = session.take() {
+        if let Err(error) = open.finish().await? {
+            eprintln!("Guarded workspace worker stopped: {:?}", error.kind());
+        }
+    }
     // A transport error should reconnect; a failed worker cleanup should
     // stop supervision, rather than let another session race the old one.
     if let Err(error) = result { eprintln!("Client workspace epoch ended: {:?}", error.kind()); }
