@@ -7,7 +7,9 @@ import { duration, element, get, memoryAmount, oneDecimal, whole, modelCatalogNa
 
 const farFuture = 100 * 365 * 24 * 60 * 60 * 1000;
 
-export function createModels(session, { refreshControls, requestMetrics }) {
+export function createModels(session, { requestMetrics }) {
+  // Model-local edits must not re-render unrelated chat/settings panels.
+  const refreshControls = renderControls;
   const catalogSelector = get('model-catalog');
   const mode = () => catalogSelector.value;
   const engineFor = name => isStrataModel(name) ? 'rustingstrata' : 'ollama';
