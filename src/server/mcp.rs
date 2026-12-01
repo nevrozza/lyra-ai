@@ -572,7 +572,7 @@ fn tools() -> Value {
                 "project_session_id": {"type": "integer", "minimum": 1, "description": "Required ID of an active saved chat belonging to project_id."},
                 "mode": {"enum": ["chat", "work"], "description": "Expected saved mode of the chat. Change it with set_project_session_mode if needed; omit to use the saved mode."},
                 "prompt": {"type": "string", "minLength": 1, "description": "Task prompt."},
-                "allow_commands": {"type": "boolean", "deprecated": true, "description": "Accepted for older clients. Lyra's global command mode controls approval."},
+                "allow_commands": {"type": "boolean", "deprecated": true, "description": "Accepted for older clients. Lyra controls approval; unconfined Review commands always require separate owner consent."},
                 "skills": {"type": "array", "items": {"type": "string"}, "description": "Limit this run to enabled Lyra skill names. Omit for enabled non-role skills, or pass [] to run without optional skills. Disabled or removed names are rejected."},
                 "context_tokens": {"type": "integer", "minimum": 1, "maximum": u32::MAX, "description": "Optional context window for this run. Omit for the model or provider default."},
                 "role": worker_role
