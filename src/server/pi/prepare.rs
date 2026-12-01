@@ -78,18 +78,6 @@ pub(super) struct Prepared<'a> {
     _project_run: Option<TemporaryDirectory>,
 }
 
-impl Prepared<'_> {
-    pub(super) fn spawn(&self, workspace: &Path, task: Option<&Task<'_>>,
-        benchmark_run: Option<BenchmarkRun<'_>>) -> io::Result<tokio::process::Child> {
-        spawn_pi(
-            self.remote_cwd.as_deref().unwrap_or(workspace),
-            &self.backend, self.provider, &self.config, self.extension.as_deref(),
-            task.map_or(&[][..], |task| task.skills), self.agents_file.as_deref(),
-            task, self.policy, self.protected_run.as_ref(), benchmark_run,
-        )
-    }
-}
-
 pub(super) async fn prepare<'a>(
     model: &str, config: &Path, context_tokens: Option<u32>,
     task: Option<&Task<'a>>, protected_runtime: Option<&'a compute_worker::Runtime>,
@@ -424,161 +412,160 @@ async fn configure_settings(directory: &Path, code_mode: bool, window: Option<u3
     tokio::fs::write(path, serde_json::to_vec(settings).map_err(io::Error::other)?).await
 }
 
-fn spawn_pi(
-    workspace: &Path,
-    model: &str,
-    provider: &PiProvider,
-    pi_agent_dir: &Path,
-    extension: Option<&Path>,
-    skills: &[PathBuf],
-    agents_file: Option<&Path>,
-    task: Option<&Task<'_>>,
-    policy: Policy,
-    protected: Option<&compute_worker::Run<'_>>,
-    benchmark_run: Option<BenchmarkRun<'_>>,
-) -> io::Result<tokio::process::Child> {
-    let session = task.and_then(|task| {
-        task.project?
-            .session_file
-            .as_deref()
-            .map(|path| (path, task))
-    });
-    let Policy { text_only, reviewing, remote, mcp_enabled, code_mode, native_checks, native_builds } = policy;
-    let spawn = |program: &str| {
-        let mut command = protected.map(|run| run.command()).unwrap_or_else(|| Command::new(program));
-        command.env("PI_CODING_AGENT_DIR", pi_agent_dir);
-        command.env("LYRA_PI_TOKEN_LIMIT", provider.token_limit);
-        command.env_remove("LYRA_THINKING_EFFORT");
-        command.env_remove("LYRA_STRATA_THINKING");
-        if let Some(think) = task.and_then(|task| task.think).or_else(||benchmark_run.and_then(|b|b.think)) {
-            let effort = match think {
-                ollama::Think::Enabled(true) => "medium",
-                ollama::Think::Enabled(false) => "none",
-                ollama::Think::Level(level) => level,
-            };
-            if provider.id == "rustingstrata" {
-                if let ollama::Think::Enabled(enabled) = think {
-                    command.env("LYRA_STRATA_THINKING", if *enabled { "1" } else { "0" });
+impl Prepared<'_> {
+    pub(super) fn spawn(&self, workspace: &Path, task: Option<&Task<'_>>,
+        benchmark_run: Option<BenchmarkRun<'_>>) -> io::Result<tokio::process::Child> {
+        let workspace = self.remote_cwd.as_deref().unwrap_or(workspace);
+        let model = self.backend.as_str();
+        let provider = self.provider;
+        let pi_agent_dir = &self.config;
+        let extension = self.extension.as_deref();
+        let skills = task.map_or(&[][..], |task| task.skills);
+        let agents_file = self.agents_file.as_deref();
+        let policy = self.policy;
+        let protected = self.protected_run.as_ref();
+        let session = task.and_then(|task| {
+            task.project?
+                .session_file
+                .as_deref()
+                .map(|path| (path, task))
+        });
+        let Policy { text_only, reviewing, remote, mcp_enabled, code_mode, native_checks, native_builds } = policy;
+        let spawn = |program: &str| {
+            let mut command = protected.map(|run| run.command()).unwrap_or_else(|| Command::new(program));
+            command.env("PI_CODING_AGENT_DIR", pi_agent_dir);
+            command.env("LYRA_PI_TOKEN_LIMIT", provider.token_limit);
+            command.env_remove("LYRA_THINKING_EFFORT");
+            command.env_remove("LYRA_STRATA_THINKING");
+            if let Some(think) = task.and_then(|task| task.think).or_else(||benchmark_run.and_then(|b|b.think)) {
+                let effort = match think {
+                    ollama::Think::Enabled(true) => "medium",
+                    ollama::Think::Enabled(false) => "none",
+                    ollama::Think::Level(level) => level,
+                };
+                if provider.id == "rustingstrata" {
+                    if let ollama::Think::Enabled(enabled) = think {
+                        command.env("LYRA_STRATA_THINKING", if *enabled { "1" } else { "0" });
+                    }
+                } else {
+                    command.env("LYRA_THINKING_EFFORT", effort);
                 }
-            } else {
-                command.env("LYRA_THINKING_EFFORT", effort);
             }
-        }
-        command.args([
-            "--provider",
-            provider.id,
-            "--model",
-            model,
-            "--mode",
-            if extension.is_some() { "rpc" } else { "json" },
-            "--no-extensions",
-            "--no-skills",
-            "--no-context-files",
-        ]);
-        command.env_remove("LYRA_PI_TEXT_ONLY");
-        command.env_remove("LYRA_PI_REMOTE_WORKSPACE");
-        command.env_remove("LYRA_PI_NATIVE_CHECKS");
-        command.env_remove("LYRA_PI_NATIVE_BUILDS");
-        if native_builds { command.env("LYRA_PI_NATIVE_BUILDS", "1"); }
-        if native_checks { command.env("LYRA_PI_NATIVE_CHECKS", "1"); }
-        if remote { command.env("LYRA_PI_REMOTE_WORKSPACE", "1"); }
-        command.env_remove("LYRA_PI_REVIEW");
-        command.env_remove("LYRA_PI_GUARDED_WRITE");
-        command.env_remove("LYRA_PI_MCP");
-        command.env_remove("LYRA_PI_CODE_MODE");
-        command.env_remove("LYRA_PI_BENCHMARK");
-        if let Some(bench)=benchmark_run {
-            let mode=match bench.scenario {None=>"check",Some(Scenario::Review)=>"review",Some(s) if s.is_code()=>"code",_=>"read"};
-            command.env("LYRA_PI_BENCHMARK",mode);
-        }
-        if code_mode {
-            command.env("LYRA_PI_CODE_MODE", "1").args(["--extension", "builtin:codemode"]);
-        }
-        if mcp_enabled {
-            command.env("LYRA_PI_MCP", "1")
-                .args(["--no-approve", "--extension", "builtin:mcp"]);
-        }
-        let guarded_write = task.is_some() && !text_only && !reviewing;
-        if guarded_write {
-            command.env("LYRA_PI_GUARDED_WRITE", "1");
-        }
-        if reviewing {
-            command.env("LYRA_PI_REVIEW", "1");
-        }
-        if text_only {
-            command.env("LYRA_PI_TEXT_ONLY", "1").arg("--no-tools");
-        } else {
-            let tools = if remote {
-                if reviewing { "read,ls,finish_task" } else { "read,ls,write,edit,mkdir,finish_task" }
-            } else if benchmark_run.is_some() {
-                match benchmark_run.and_then(|b|b.scenario) { None=>"read,write,edit",Some(s) if s.is_code()=>"read,write,edit,finish_task",_=>"read,finish_task" }
-            } else if reviewing {
-                "read,grep,find,ls,run_command,load_skill,finish_task,inspect_review_resources,start_background_command,wait_background_command,read_review_diff"
-            } else if extension.is_some() {
-                // Pi's --tools is an allowlist for extension tools as well as built-ins.
-                // For Work runs the extension overrides read/write/edit with guarded tools
-                // and verifies the overrides before accepting the prompt.
-                "read,grep,find,ls,write,edit,mkdir,copy_skill_resource,load_skill,finish_task,run_command"
-            } else {
-                "read,grep,find,ls,write,edit"
-            };
-            let mut tools = tools.to_owned();
-            if remote && native_checks { tools.push_str(",run_sandboxed_check"); }
-            if remote && native_builds && !reviewing { tools.push_str(",run_sandboxed_build"); }
-            if code_mode { tools.push_str(",codemode"); }
+            command.args([
+                "--provider",
+                provider.id,
+                "--model",
+                model,
+                "--mode",
+                if extension.is_some() { "rpc" } else { "json" },
+                "--no-extensions",
+                "--no-skills",
+                "--no-context-files",
+            ]);
+            command.env_remove("LYRA_PI_TEXT_ONLY");
+            command.env_remove("LYRA_PI_REMOTE_WORKSPACE");
+            command.env_remove("LYRA_PI_NATIVE_CHECKS");
+            command.env_remove("LYRA_PI_NATIVE_BUILDS");
+            if native_builds { command.env("LYRA_PI_NATIVE_BUILDS", "1"); }
+            if native_checks { command.env("LYRA_PI_NATIVE_CHECKS", "1"); }
+            if remote { command.env("LYRA_PI_REMOTE_WORKSPACE", "1"); }
+            command.env_remove("LYRA_PI_REVIEW");
+            command.env_remove("LYRA_PI_GUARDED_WRITE");
+            command.env_remove("LYRA_PI_MCP");
+            command.env_remove("LYRA_PI_CODE_MODE");
+            command.env_remove("LYRA_PI_BENCHMARK");
+            if let Some(bench)=benchmark_run {
+                let mode=match bench.scenario {None=>"check",Some(Scenario::Review)=>"review",Some(s) if s.is_code()=>"code",_=>"read"};
+                command.env("LYRA_PI_BENCHMARK",mode);
+            }
+            if code_mode {
+                command.env("LYRA_PI_CODE_MODE", "1").args(["--extension", "builtin:codemode"]);
+            }
             if mcp_enabled {
-                tools.push_str(",mcp__*,list_mcp_resources,list_mcp_resource_templates,read_mcp_resource");
+                command.env("LYRA_PI_MCP", "1")
+                    .args(["--no-approve", "--extension", "builtin:mcp"]);
             }
-            command.arg("--tools").arg(tools);
-        }
-        command.env_remove("LYRA_MESSAGE_REQUEST_ID");
-        if let Some((path, task)) = session {
-            command.env("LYRA_MESSAGE_ORIGIN", task.origin.as_str());
-            command.env("LYRA_CHAT_MODEL", task.model);
-            if let Some(request_id) = task.request_id {
-                command.env("LYRA_MESSAGE_REQUEST_ID", request_id);
+            let guarded_write = task.is_some() && !text_only && !reviewing;
+            if guarded_write {
+                command.env("LYRA_PI_GUARDED_WRITE", "1");
             }
-            command.arg("--session").arg(protected.and_then(|run| run.session()).unwrap_or(path));
-        } else {
-            command.env_remove("LYRA_MESSAGE_ORIGIN");
-            command.env_remove("LYRA_CHAT_MODEL");
-            command.arg("--no-session");
-        }
-        if extension.is_some() || session.is_some() {
-            command.arg("--no-prompt-templates");
-        }
-        if let Some(path) = extension {
-            command.arg("--extension").arg(path);
-        }
-        if let Some(path) = agents_file {
-            command.arg("--append-system-prompt").arg(path);
-        }
-        // Extension runs use the explicit Lyra catalog and load_skill tool.
-        if extension.is_none() {
-            for skill in skills {
-                command.arg("--skill").arg(skill);
+            if reviewing {
+                command.env("LYRA_PI_REVIEW", "1");
             }
+            if text_only {
+                command.env("LYRA_PI_TEXT_ONLY", "1").arg("--no-tools");
+            } else {
+                let tools = if remote {
+                    if reviewing { "read,ls,finish_task" } else { "read,ls,write,edit,mkdir,finish_task" }
+                } else if benchmark_run.is_some() {
+                    match benchmark_run.and_then(|b|b.scenario) { None=>"read,write,edit",Some(s) if s.is_code()=>"read,write,edit,finish_task",_=>"read,finish_task" }
+                } else if reviewing {
+                    "read,grep,find,ls,run_command,load_skill,finish_task,inspect_review_resources,start_background_command,wait_background_command,read_review_diff"
+                } else if extension.is_some() {
+                    // Pi's --tools is an allowlist for extension tools as well as built-ins.
+                    // For Work runs the extension overrides read/write/edit with guarded tools
+                    // and verifies the overrides before accepting the prompt.
+                    "read,grep,find,ls,write,edit,mkdir,copy_skill_resource,load_skill,finish_task,run_command"
+                } else {
+                    "read,grep,find,ls,write,edit"
+                };
+                let mut tools = tools.to_owned();
+                if remote && native_checks { tools.push_str(",run_sandboxed_check"); }
+                if remote && native_builds && !reviewing { tools.push_str(",run_sandboxed_build"); }
+                if code_mode { tools.push_str(",codemode"); }
+                if mcp_enabled {
+                    tools.push_str(",mcp__*,list_mcp_resources,list_mcp_resource_templates,read_mcp_resource");
+                }
+                command.arg("--tools").arg(tools);
+            }
+            command.env_remove("LYRA_MESSAGE_REQUEST_ID");
+            if let Some((path, task)) = session {
+                command.env("LYRA_MESSAGE_ORIGIN", task.origin.as_str());
+                command.env("LYRA_CHAT_MODEL", task.model);
+                if let Some(request_id) = task.request_id {
+                    command.env("LYRA_MESSAGE_REQUEST_ID", request_id);
+                }
+                command.arg("--session").arg(protected.and_then(|run| run.session()).unwrap_or(path));
+            } else {
+                command.env_remove("LYRA_MESSAGE_ORIGIN");
+                command.env_remove("LYRA_CHAT_MODEL");
+                command.arg("--no-session");
+            }
+            if extension.is_some() || session.is_some() {
+                command.arg("--no-prompt-templates");
+            }
+            if let Some(path) = extension {
+                command.arg("--extension").arg(path);
+            }
+            if let Some(path) = agents_file {
+                command.arg("--append-system-prompt").arg(path);
+            }
+            // Extension runs use the explicit Lyra catalog and load_skill tool.
+            if extension.is_none() {
+                for skill in skills {
+                    command.arg("--skill").arg(skill);
+                }
+            }
+            command.current_dir(workspace);
+            if let Some(run) = protected {
+                return run.spawn(&command);
+            }
+            command.stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+        };
+        let result = spawn("pi");
+        if protected.is_some() { return result; }
+        #[cfg(windows)]
+        if result
+            .as_ref()
+            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+        {
+            // The npm installation uses a CMD shim. Task text always travels via stdin.
+            return spawn("pi.cmd");
         }
-        command.current_dir(workspace);
-        if let Some(run) = protected {
-            return run.spawn(&command);
-        }
-        command.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-    };
-    let result = spawn("pi");
-    if protected.is_some() { return result; }
-    #[cfg(windows)]
-    if result
-        .as_ref()
-        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
-    {
-        // The npm installation uses a CMD shim. Task text always travels via stdin.
-        return spawn("pi.cmd");
+        result
     }
-    result
 }
-
