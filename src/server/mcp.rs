@@ -51,8 +51,8 @@ fn validate_compute_call(compute: &super::node::Compute, name: &str, args: &Valu
     }
     if matches!(name, "inspect" | "get_orchestrator_skill" | "list_projects") { return Ok(()); }
     let input = if name == "enqueue_and_wait" { &args["batch"] } else { args };
-    if input["project_id"].as_u64() != Some(compute.project_id) {
-        return Err("COMPUTE_ONLY: use the pinned remote project".into());
+    if !input["project_id"].as_u64().is_some_and(|id| compute.roots.contains_key(&id)) {
+        return Err("COMPUTE_ONLY: select an authorized remote project from list_projects".into());
     }
     if !input["workspace"].is_null() {
         return Err("COMPUTE_ONLY: omit workspace; the remote root is pinned by the server owner".into());
@@ -105,7 +105,7 @@ async fn handle(
                 "serverInfo": {"name": "lyra", "version": env!("CARGO_PKG_VERSION")},
                 "capabilities": {"tools": {}, "resources": {}},
                 "instructions": if let Some(compute) = &app.compute {
-                    format!("COMPUTE_ONLY: project {} is pinned to a remote Node at {}. Configured Pi isolation: {} (runtime startup may still fail). Omit workspace; use relative paths. No desktop shell, local filesystem, MCP, Code Mode, external or parallel steps. No desktop terminal or unrestricted Node shell. Owner-enabled run_sandboxed_check may run native offline read-only checks on the workspace device; run_sandboxed_build, if advertised to a non-review worker, may also write only owner-authorized output directories. Report actual checks and restrictions; use independent read-only review. {}", compute.project_id, compute.root, compute.pi_isolation(), orchestrator_skill::INSTRUCTIONS)
+                    format!("COMPUTE_ONLY: {} authorized projects on Node {}. Select project_id via list_projects. Configured Pi isolation: {} (runtime startup may still fail). Omit workspace; use relative paths. No desktop shell, local filesystem, MCP, Code Mode, external or parallel steps. No desktop terminal or unrestricted Node shell. Owner-enabled run_sandboxed_check may run native offline read-only checks on the workspace device; run_sandboxed_build, if advertised to a non-review worker, may also write only owner-authorized output directories. Report actual checks and restrictions; use independent read-only review. {}", compute.roots.len(), compute.alias, compute.pi_isolation(), orchestrator_skill::INSTRUCTIONS)
                 } else { orchestrator_skill::INSTRUCTIONS.to_owned() }
             })
         }
@@ -825,9 +825,10 @@ async fn call(
                     .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
                 if let Some(compute) = &app.compute {
                     if let Some(projects) = value["projects"].as_array_mut() {
-                        projects.retain(|project| project["id"].as_u64() == Some(compute.project_id));
+                        projects.retain(|project| project["id"].as_u64().is_some_and(|id| compute.roots.contains_key(&id)));
                         for project in projects {
-                            project["remote_workspace"] = json!({"device": compute.alias, "root": compute.root, "terminal": false, "pi_isolation": compute.pi_isolation()});
+                            let root = &compute.roots[&project["id"].as_u64().expect("authorized project ID")];
+                            project["remote_workspace"] = json!({"device": compute.alias, "id":root.id, "name":root.name, "root":root.root, "terminal": false, "pi_isolation": compute.pi_isolation()});
                             if let Some(sessions) = project["sessions"].as_array_mut() {
                                 for session in sessions {
                                     if let Some(object) = session.as_object_mut() { object.remove("folder"); }
@@ -998,7 +999,7 @@ async fn run_pi(
     }
     let (project_id, owner_id) = require_saved_chat(request.project_id, request.project_session_id)?;
     if let Some(compute) = &app.compute {
-        if project_id != compute.project_id || request.workspace.is_some() {
+        if !compute.roots.contains_key(&project_id) || request.workspace.is_some() {
             return Err("COMPUTE_ONLY: remote project and workspace are pinned".into());
         }
     }
