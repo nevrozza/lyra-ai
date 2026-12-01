@@ -1,4 +1,5 @@
 import { createSessions } from './js/sessions.js';
+import { createDevices } from './js/devices.js';
 import { createCommands } from './js/commands.js';
 import { createSkills } from './js/skills.js';
 import { createMcpServers } from './js/mcp-servers.js';
@@ -23,6 +24,7 @@ const models = createModels(session, {
   requestMetrics: () => telemetry.scheduleMetrics(0),
 });
 const sessions = createSessions();
+const devices = createDevices();
 const commands = createCommands({ openChat: owner => projects.openCommandChat(owner) });
 const skills = createSkills();
 const mcpServers = createMcpServers();
@@ -41,6 +43,7 @@ function updateControls() {
   models.updateControls();
   telemetry.updateControls();
   commands.setOnline(session.online && !session.closed);
+  devices.setOnline(session.online && !session.closed);
   skills.setOnline(session.online && !session.closed, Boolean(session.run?.delegated_model || session.run?.model_action || session.run?.benchmark_running));
   mcpServers.setOnline(session.online && !session.closed);
   projects.update(session.online && !session.closed, session.run, session.metrics?.inference_models ?? session.metrics?.installed_models, session.metrics?.inference_model_labels);
