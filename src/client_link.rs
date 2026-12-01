@@ -15,6 +15,9 @@ const VERSION: u16 = 1;
 // Existing Node frames are bounded to 32 MiB. Allow room for the link envelope.
 const MAX_FRAME: usize = 32 * 1024 * 1024 + 64 * 1024;
 const MAX_CALLS: usize = 4;
+// Leave one client-side slot for manifest synchronization, even when
+// local HTTP callers occupy all of their available capacity.
+const MAX_CLIENT_CALLS: usize = MAX_CALLS - 1;
 const MAX_STATUS_FRAME: usize = 128 * 1024;
 const STATUS_MAX_AGE: Duration = Duration::from_secs(20);
 const FRAME_TIMEOUT: Duration = Duration::from_secs(30);
@@ -206,7 +209,10 @@ impl Handle {
         let receiver = {
             let mut state = shared.state.lock().expect("link state");
             if state.closed { return Err(disconnected()); }
-            if state.pending.len() >= MAX_CALLS {
+            let limit = if shared.role == Role::Client && !matches!(&request, Request::Projects { .. }) {
+                MAX_CLIENT_CALLS
+            } else { MAX_CALLS };
+            if state.pending.len() >= limit {
                 return Err(io::Error::new(io::ErrorKind::WouldBlock, "Lyra link request capacity reached"));
             }
             let id = state.next_id;
