@@ -112,6 +112,7 @@ fn relative_path(request: &Value) -> io::Result<&Path> {
 
 struct Workspace<'a> {
     root: &'a Path,
+    root_guard: super::remote_fs::Root,
     versions: FileVersions,
     native_backend: Option<&'static str>,
     policy: super::sandbox::Policy,
@@ -130,22 +131,21 @@ impl Workspace<'_> {
         let pending = super::node_approval::begin(self.root, script, backend, policy.output_dirs(),
             self.mode == Some(true), self.approval, || {
                 self.admission.check()?;
+                self.root_guard.check()?;
                 if self.disconnected.load(std::sync::atomic::Ordering::Acquire) {
                     return Err(invalid("NODE_DISCONNECTED: command cancelled before execution"));
                 }
                 Ok(())
             })?;
         super::commands::run_native_check(self.root, script, policy, || {
-            pending.stopped() || self.admission.revoked() || self.disconnected.load(std::sync::atomic::Ordering::Acquire)
+            pending.stopped() || self.admission.revoked() || self.root_guard.check().is_err() || self.disconnected.load(std::sync::atomic::Ordering::Acquire)
         })
     }
 
     fn execute(&mut self, request: &Value) -> io::Result<Value> {
         self.admission.check()?;
-        // A replaced or redirected root is not the originally authorized directory.
-        if self.root.canonicalize()?.as_path() != self.root {
-            return Err(invalid("Node workspace root changed"));
-        }
+        // A replacement at the same path must not inherit the old session.
+        self.root_guard.check()?;
         match request["tool"].as_str() {
             Some("hello") => {
                 let mut capabilities = vec!["read", "write", "edit", "mkdir", "ls", "instructions", "status", "set_session_mode"];
@@ -192,7 +192,7 @@ impl Workspace<'_> {
                 let target = if request["path"].as_str() == Some(".") {
                     self.root.to_path_buf()
                 } else {
-                    super::projects::write_scope::resolve(self.root, relative_path(request)?, true)?
+                    self.root_guard.resolve(relative_path(request)?, true)?
                 };
                 let mut entries = Vec::new();
                 let mut truncated = false;
@@ -206,30 +206,33 @@ impl Workspace<'_> {
                 Ok(json!({"entries": entries, "truncated": truncated}))
             }
             Some("instructions") => {
-                let target = super::projects::write_scope::resolve(self.root, Path::new("AGENTS.md"), false)?;
-                let file = match fs::File::open(target) {
-                    Ok(file) => file,
+                let bytes = match self.root_guard.read(Path::new("AGENTS.md"), 48 * 1024) {
+                    Ok((_, bytes)) => bytes,
                     Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(json!({"text": ""})),
                     Err(error) => return Err(error),
                 };
-                let mut text = String::new();
-                file.take(48 * 1024 + 1).read_to_string(&mut text)?;
-                if text.len() > 48 * 1024 { return Err(invalid("Remote AGENTS.md exceeds the instruction limit")); }
+                let text = String::from_utf8(bytes).map_err(|_| invalid("Remote AGENTS.md is not UTF-8"))?;
                 Ok(json!({"text": text}))
             }
             Some("read") => {
                 relative_path(request)?;
-                self.versions.read_scoped(self.root, &request.to_string())
+                self.versions.read_scoped(&self.root_guard, &request.to_string())
             }
             Some("write" | "edit" | "mkdir") => {
                 if self.mode == Some(true) { return Err(invalid("Read-only review session")); }
-                relative_path(request)?;
+                let relative = relative_path(request)?;
+                let directory = request["tool"] == "mkdir";
+                self.root_guard.resolve(relative, directory)?;
                 // This entire workspace session holds the process-wide node lock.
                 // No other cooperating Node can run concurrently in this account.
                 // External editors are still detected by the existing byte checks.
                 mutate_with_skills(
                     self.root, &[], &[], &mut self.versions, &request.to_string(),
-                    |_| Ok(true), |_| {},
+                    |_| {
+                        self.admission.check()?;
+                        self.root_guard.resolve(relative, directory)?;
+                        Ok(true)
+                    }, |_| {},
                 )?;
                 Ok(json!({}))
             }
@@ -327,7 +330,7 @@ pub(super) fn serve_roots(profiles: Vec<super::devices::WorkspaceProfile>, selec
     });
     let mut workspace = if selectable { None } else {
         let (_, root, backend, policy, approval) = &entries[0];
-        Some(Workspace { root, versions:FileVersions::default(), native_backend:*backend, policy:policy.clone(), approval:*approval, disconnected:&disconnected, admission:&admission, mode:None })
+        Some(Workspace { root, root_guard:super::remote_fs::Root::capture(root)?, versions:FileVersions::default(), native_backend:*backend, policy:policy.clone(), approval:*approval, disconnected:&disconnected, admission:&admission, mode:None })
     };
     let mut writer = io::stdout().lock();
     let mut last_id = None;
@@ -358,13 +361,13 @@ pub(super) fn serve_roots(profiles: Vec<super::devices::WorkspaceProfile>, selec
                         Err(invalid("Workspace selection is immutable"))
                     } else if let Some((_, root, backend, policy, approval)) = entries.iter().find(|(entry, _, _, _, _)|
                         input["id"].as_str() == Some(entry.id.as_str()) && input["root"].as_str() == Some(entry.root.as_str())) {
-                        let mut selected = Workspace { root, versions:FileVersions::default(), native_backend:*backend, policy:policy.clone(), approval:*approval, disconnected:&disconnected, admission:&admission, mode:None };
+                        let mut selected = Workspace { root, root_guard:super::remote_fs::Root::capture(root)?, versions:FileVersions::default(), native_backend:*backend, policy:policy.clone(), approval:*approval, disconnected:&disconnected, admission:&admission, mode:None };
                         let result = selected.execute(&json!({"tool":"hello"}));
                         if result.is_ok() { workspace = Some(selected); }
                         result
                     } else { Err(invalid("Workspace is not authorized by the laptop owner")) }
                 } else if let Some(workspace) = workspace.as_mut() {
-                    if selectable && workspace.mode.is_none()
+                    if workspace.mode.is_none()
                         && !matches!(input["tool"].as_str(), Some("hello" | "set_session_mode")) {
                         Err(invalid("Negotiate Work or Review before accessing the selected workspace"))
                     } else { workspace.execute(input) }
