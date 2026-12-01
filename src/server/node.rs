@@ -41,12 +41,12 @@ pub(super) struct Compute {
     pub(super) roots: std::collections::BTreeMap<u64, super::remote_workspaces::RemoteRoot>,
     pub(super) token: String,
     pub(super) slot: tokio::sync::Mutex<()>,
-    pub(super) pi_runtime: Option<super::compute_worker::Runtime>,
+    pub(super) pi_runtime: super::compute_worker::Runtime,
 }
 
 impl Compute {
     pub(super) fn pi_isolation(&self) -> &'static str {
-        self.pi_runtime.as_ref().map_or("legacy-unconfined", |runtime| runtime.backend())
+        self.pi_runtime.backend()
     }
 
     pub(super) fn authorized(&self, authorization: Option<&str>) -> bool {
@@ -60,30 +60,11 @@ impl Compute {
     pub(super) async fn connect(&self, project_id: u64, review: bool) -> io::Result<Session> {
         let root = self.roots.get(&project_id).ok_or_else(|| invalid("Remote project not authorized"))?;
         let mut session = Session::connect(&self.alias)?;
-        let mut hello = session.request(json!({"tool": "hello"})).await?;
-        if hello["protocol"].as_u64() != Some(VERSION) || hello["terminal"] != false {
-            return Err(invalid("Unsupported Node protocol or terminal capability"));
-        }
-        if hello["capabilities"].as_array().is_some_and(|caps| caps.iter().any(|cap| cap == "select_workspace")) {
-            hello = session.request(json!({"tool":"select_workspace","id":root.id,"root":root.root})).await?;
-        } else if root.id != super::remote_workspaces::PRIMARY {
-            return Err(invalid("Node does not support selecting this workspace"));
-        }
-        if hello["protocol"].as_u64() != Some(VERSION)
-            || hello["workspace"].as_str() != Some(root.root.as_str())
-            || hello["terminal"].as_bool() != Some(false)
-            || !["read", "write", "edit", "mkdir", "ls", "instructions", "status"].iter().all(|tool|
-                hello["capabilities"].as_array().is_some_and(|caps| caps.iter().any(|cap| cap.as_str() == Some(*tool))))
-        {
-            return Err(invalid("Node workspace or capability mismatch; refusing to run"));
-        }
+        let (_, hello) = session.select_workspace(Some(root)).await?;
         session.native_checks = matches!(hello["sandbox_backend"].as_str(), Some("seatbelt" | "bubblewrap-seccomp"))
-            && hello["capabilities"].as_array().is_some_and(|caps| caps.iter().any(|cap| cap == "run_sandboxed_check"));
-        let mode_supported = hello["capabilities"].as_array().is_some_and(|caps| caps.iter().any(|cap| cap == "set_session_mode"));
-        if mode_supported {
-            session.request(json!({"tool":"set_session_mode","mode":if review { "review" } else { "work" }})).await?;
-        }
-        if !review && mode_supported && session.native_checks && hello["capabilities"].as_array().is_some_and(|caps| caps.iter().any(|cap| cap == "run_sandboxed_build")) {
+            && has_capability(&hello, "run_sandboxed_check");
+        session.request(json!({"tool":"set_session_mode","mode":if review { "review" } else { "work" }})).await?;
+        if !review && session.native_checks && has_capability(&hello, "run_sandboxed_build") {
             let dirs = hello["sandbox_output_dirs"].as_array().ok_or_else(|| invalid("Missing sandbox output policy"))?;
             if dirs.is_empty() || dirs.len() > 16 || dirs.iter().any(|dir| dir.as_str().is_none_or(|dir| dir.is_empty())) {
                 return Err(invalid("Invalid Node sandbox output policy"));
@@ -98,6 +79,22 @@ impl Compute {
 pub(super) fn permitted_tool(tool: &str, review: bool, native_checks: bool, native_builds: bool) -> bool {
     matches!(tool, "read" | "ls") || (native_checks && tool == "run_sandboxed_check")
         || (!review && (matches!(tool, "write" | "edit" | "mkdir") || (native_builds && tool == "run_sandboxed_build")))
+}
+
+pub(super) fn valid_alias(alias: &str) -> bool {
+    alias.len() <= 128 && alias.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        && alias.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+}
+
+fn has_capability(hello: &Value, capability: &str) -> bool {
+    hello["capabilities"].as_array().is_some_and(|caps| caps.iter().any(|cap| cap.as_str() == Some(capability)))
+}
+
+fn validate_hello(hello: &Value) -> io::Result<()> {
+    if hello["protocol"].as_u64() != Some(VERSION) || hello["terminal"] != false {
+        return Err(invalid("Unsupported Node protocol or terminal capability"));
+    }
+    Ok(())
 }
 
 fn relative_path(request: &Value) -> io::Result<&Path> {
@@ -435,9 +432,7 @@ pub(super) struct Session {
 
 impl Session {
     pub(super) fn connect(alias: &str) -> io::Result<Self> {
-        if !alias.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
-            || !alias.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
-        {
+        if !valid_alias(alias) {
             return Err(invalid("Use a named OpenSSH Host alias"));
         }
         // The user configures HostName, User, IdentityFile and RemoteCommand in
@@ -453,6 +448,39 @@ impl Session {
         let input = child.stdin.take().ok_or_else(|| invalid("Missing SSH input"))?;
         let output = child.stdout.take().ok_or_else(|| invalid("Missing SSH output"))?;
         Ok(Self { child, input, output: BufReader::new(output), next_id: 1, usable: true, native_checks: false, output_dirs: Vec::new() })
+    }
+
+    /// One negotiation path for the dashboard, CLI probe and actual tasks.
+    /// No file or command RPC is sent until the caller chooses Work/Review.
+    pub(super) async fn select_workspace(&mut self, requested: Option<&super::remote_workspaces::RemoteRoot>)
+        -> io::Result<(Vec<super::remote_workspaces::RemoteRoot>, Value)> {
+        use super::remote_workspaces::{self, RemoteRoot};
+        let mut hello = self.request(json!({"tool":"hello"})).await?;
+        validate_hello(&hello)?;
+        let selectable = has_capability(&hello, "select_workspace");
+        let roots: Vec<RemoteRoot> = if selectable {
+            serde_json::from_value(hello["workspaces"].clone())?
+        } else {
+            vec![remote_workspaces::primary(hello["workspace"].as_str().unwrap_or_default().into())]
+        };
+        remote_workspaces::validate(&roots)?;
+        let primary = roots.iter().find(|root| root.id == remote_workspaces::PRIMARY)
+            .ok_or_else(|| invalid("Node has no primary workspace"))?;
+        let root = match requested {
+            Some(requested) => roots.iter().find(|root| root.id == requested.id && root.root == requested.root)
+                .ok_or_else(|| invalid("Requested workspace identity is no longer authorized"))?,
+            None => primary,
+        };
+        if selectable {
+            hello = self.request(json!({"tool":"select_workspace","id":root.id,"root":root.root})).await?;
+        }
+        validate_hello(&hello)?;
+        if hello["workspace"].as_str() != Some(root.root.as_str())
+            || !["read","write","edit","mkdir","ls","instructions","status","set_session_mode"]
+                .iter().all(|tool| has_capability(&hello, tool)) {
+            return Err(invalid("Node workspace or capability mismatch; update both devices"));
+        }
+        Ok((roots, hello))
     }
 
     pub(super) async fn request(&mut self, request: Value) -> io::Result<Value> {
@@ -508,10 +536,8 @@ impl Session {
 
 pub(in crate::server) async fn probe(alias: &str) -> io::Result<()> {
     let mut session = Session::connect(alias)?;
-    let hello = session.request(json!({"tool": "hello"})).await?;
-    if hello["protocol"].as_u64() != Some(VERSION) {
-        return Err(invalid("Unsupported Node hello response"));
-    }
+    let (roots, mut hello) = session.select_workspace(None).await?;
+    hello["workspaces"] = serde_json::to_value(roots)?;
     session.close().await?;
     println!("{}", serde_json::to_string_pretty(&hello)?);
     Ok(())
