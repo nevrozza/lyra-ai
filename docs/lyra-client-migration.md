@@ -82,7 +82,7 @@ the approved scope. Start with one paired client and a serial queue.
    `client_pairing` credential primitives, the `client_tls` authenticated stream adapter,
    `client_store` and `client_connection` are implemented. The paired compute listener now uses the existing protected execution
    application, MCP dispatcher and compute-side workspace adapter. The
-   workspace-side client application remains pending. Never route the listener through the
+   standalone workspace client now implements the first end-to-end adapters. Never route the listener through the
    ordinary dashboard.
 3. Add the separate client executable and loopback MCP/UI. Connect the
    existing guarded workspace execution via the new link, initially using
@@ -301,3 +301,85 @@ readiness.
 The standalone client, its local MCP/guarded workspace adapter, dynamic
 project updates, pairing UI and real-host validation remain to be implemented.
 This experimental host is not yet a complete usable two-device workflow.
+
+## Standalone workspace client (experimental)
+
+Build the second binary from the same package; the main agent remains the
+default Cargo run target. Both binaries share the exact same guarded Node
+implementation, not a second file-tool/sandbox codebase.
+
+```text
+cargo build --bin lyra-client
+lyra-client pair
+lyra-client add-project /absolute/path/to/project
+lyra-client serve
+```
+
+On the compute PC start the paired compute host described above and type
+`pair` in its owner terminal. Paste the resulting bundle into the client's
+interactive `pair` command (not command-line arguments). The client saves the
+peer and drops the enrollment link; `serve` uses that saved pairing and
+maintains a single outbound connection. For development on a single machine,
+choose distinct bind addresses/ports. The application opens no SSH server
+or model engine on the workspace device.
+
+The client uses a separate owner data directory: macOS
+`~/Library/Application Support/LyraClient`, Windows
+`%LOCALAPPDATA%/LyraClient`, or Linux
+`${XDG_DATA_HOME:-~/.local/share}/lyra-client`. The process holds the
+credential store lock across configuration commands and service execution.
+Add an existing absolute directory (optional `--name`), list with
+`lyra-client projects`, and disable with
+`lyra-client disable-project <id>`. These commands require the service to
+be stopped for now. IDs are random and persistent. Disabled entries remain
+as tombstones; no overlapping roots or silent directory rebinding. Stored
+OS directory identity uses device/inode or Windows file ID plus birth time
+where available; it is not a cryptographic guarantee against inode reuse.
+The client pins live directory handles across connection epochs and passes
+the pinned handle into the existing Node engine. A replaced directory is
+refused. The first release does not provide automatic repair/reassignment.
+
+Open the owner link printed by `serve` in an interactive terminal. The
+minimal local web UI shows actual connection/manifest readiness, projects,
+local MCP configuration, a persistent global workspace access switch, and
+command approvals. Access starts disabled: enable it explicitly in the UI;
+changing it rotates the local access generation and closes the old link.
+When disabled, the manifest contains no projects. File operations are
+available only within explicitly registered directories. Native offline
+read-only checks are opt-in per project via `add-project --native-checks`;
+each command requires the owner's UI approval. Persistent native build
+outputs and unrestricted shell execution are not enabled.
+
+The local HTTP server binds only 127.0.0.1 (default port 8787; change with
+`lyra-client serve --port <port>`). The owner UI uses an ephemeral separate
+bearer token in the startup URL fragment; the browser removes the fragment
+from the address bar. Do not share that URL. UI configuration is available
+only to the owner with this token. The independently persisted local MCP
+bearer token is shown only on owner request and never forwarded to compute.
+The MCP adapter validates Host/Origin and supported MCP protocol headers,
+and forwards JSON-RPC only after the manifest acknowledgement. Use the
+configuration displayed by the UI, for example:
+
+```toml
+[mcp_servers.lyra]
+url = "http://127.0.0.1:8787/mcp"
+bearer_token_env_var = "LYRA_CLIENT_TOKEN"
+```
+
+Set LYRA_CLIENT_TOKEN in Codex's environment using the value shown by the
+owner UI. Local JSON requests are capped at 2 MiB and calls at one hour.
+Lost/uncertain calls are not automatically replayed. A logical workspace
+session has one blocking worker and at most one in-flight Node request;
+the link driver stays independent so MCP waits cannot block file responses.
+On disconnect or access revocation the worker's cancellation flag is set,
+its input closed, and cleanup joined before reconnect. If cleanup cannot
+be confirmed, supervision stops instead of opening a competing session.
+
+This is the initial end-to-end implementation, not a runtime-verified
+release. Pairing and project registration are still terminal actions,
+the UI is a local web page rather than a packaged native window, and
+project changes currently require stopping the client/reconnecting.
+Codex-driven project registration/creation, owner setup UI, streamlined
+host launcher/runtime preparation and removal of the legacy SSH mode
+remain subsequent steps. Verify actual TLS, filesystem behavior,
+revocation, command confinement and Codex interoperability on real hosts.
