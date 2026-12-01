@@ -41,7 +41,6 @@ pub(super) async fn serve(options: Options, data: PathBuf) -> io::Result<()> {
     // Pairing secrets are shown only on an explicit local terminal action.
     // Never print them to redirected logs, launch arguments or network replies.
     let interactive = io::stdin().is_terminal() && io::stdout().is_terminal();
-    let _command_sender = commands.clone();
     if interactive {
         std::thread::spawn(move || {
             for line in io::stdin().lock().lines() {
@@ -136,6 +135,7 @@ async fn serve_epoch(mut link: HostLink, options: &Options, data: &Path) -> io::
     };
     let app = super::build_app(options, data.to_path_buf(), "paired-client".into(), None,
         Some(compute), store, None, directory.join("delegation-quality.json"))?;
+    let _shutdown = EpochShutdown(&app);
     if let Err((_, error)) = app.projects.recover_tasks() {
         return Err(io::Error::other(format!("Paired queue recovery failed: {error}")));
     }
@@ -186,17 +186,26 @@ async fn serve_epoch(mut link: HostLink, options: &Options, data: &Path) -> io::
     background.abort_all();
     while background.join_next().await.is_some() {}
     while calls.join_next().await.is_some() {}
-    drain(app).await
+    drain(&app).await
 }
 
-async fn drain(app: Arc<App>) -> io::Result<()> {
+// Also close admission and stop locally managed engines if the supervisor
+// times out and drops this handler before its normal drain completes.
+struct EpochShutdown<'a>(&'a App);
+impl Drop for EpochShutdown<'_> {
+    fn drop(&mut self) {
+        self.0.task.send_modify(Snapshot::close);
+        self.0.strata_models.shutdown();
+        self.0.ollama_service.shutdown();
+    }
+}
+
+async fn drain(app: &Arc<App>) -> io::Result<()> {
     // Existing MCP and queue handlers may spawn work that intentionally
     // outlives their request. Keep the exclusive host lease until all such
     // references are gone. The outer supervisor fails closed on timeout.
-    while Arc::strong_count(&app) != 1 {
+    while Arc::strong_count(app) != 1 {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    app.strata_models.shutdown();
-    app.ollama_service.shutdown();
     Ok(())
 }
