@@ -259,7 +259,7 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
     let result = tokio::select! {
         result = axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()) => result,
         result = tokio::signal::ctrl_c() => result,
-        result = devices::ManagedTunnel::supervise(managed_tunnel) => result,
+        result = devices::ManagedTunnel::supervise(managed_tunnel, supervisor.as_ref()) => result,
         result = launcher_control::Supervisor::wait(supervisor.as_ref()) => result,
     };
     cleanup.abort();

@@ -548,7 +548,7 @@ impl ManagedTunnel {
 
     /// Keep this future owned by the server's select, not a detached task.
     /// Cancellation drops the SSH child (kill_on_drop) even during backoff.
-    pub(super) async fn supervise(tunnel: Option<Self>) -> io::Result<()> {
+    pub(super) async fn supervise(tunnel: Option<Self>, supervisor: Option<&super::launcher_control::Supervisor>) -> io::Result<()> {
         use std::time::Duration;
         let Some(mut tunnel) = tunnel else {
             return std::future::pending::<io::Result<()>>().await;
@@ -556,6 +556,7 @@ impl ManagedTunnel {
         let mut delay = Duration::from_secs(2);
         let mut attempt = 0u64;
         loop {
+            if let Some(supervisor) = supervisor { supervisor.tunnel_status("process_active", attempt); }
             // Wait for the previous child to actually exit before any restart.
             // If wait fails, ownership is uncertain: stop rather than overlap.
             let status = tunnel.child.wait().await.map_err(|error|
@@ -565,6 +566,7 @@ impl ManagedTunnel {
                 attempt = 0;
             }
             attempt = attempt.saturating_add(1);
+            if let Some(supervisor) = supervisor { supervisor.tunnel_status("retrying", attempt); }
             eprintln!("Managed SSH tunnel ended ({status}); reconnect attempt {attempt} in {}s. Local Compute-only MCP remains active; no Node operations are replayed.", delay.as_secs());
             tokio::time::sleep(delay).await;
             // Do not silently adopt new SSH routing or trust settings while a

@@ -37,7 +37,7 @@ impl Supervisor {
             return Err(io::Error::other("Supervisor directory must be under the local Lyra startup directory"));
         }
         // Never reuse a previous child's signals.
-        for marker in ["ready", "stop"] {
+        for marker in ["ready", "stop", "tunnel-status"] {
             match fs::symlink_metadata(directory.join(marker)) {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error),
@@ -57,6 +57,22 @@ impl Supervisor {
         file.as_file().sync_all()?;
         file.persist_noclobber(self.directory.join("ready")).map_err(|error| error.error)?;
         Ok(())
+    }
+
+    /// Local diagnostic only: a live child does not prove forwarding or
+    /// laptop connectivity. Never use this marker for admission decisions.
+    pub(super) fn tunnel_status(&self, state: &'static str, attempt: u64) {
+        let write = || -> io::Result<()> {
+            let mut file = tempfile::NamedTempFile::new_in(&self.directory)?;
+            file.write_all(&serde_json::to_vec(&serde_json::json!({
+                "pid":std::process::id(), "state":state, "attempt":attempt,
+            }))?)?;
+            file.persist(self.directory.join("tunnel-status")).map_err(|error| error.error)?;
+            Ok(())
+        };
+        if let Err(error) = write() {
+            eprintln!("Could not publish local tunnel status: {error}");
+        }
     }
 
     fn check_stop(&self) -> io::Result<()> {
