@@ -206,6 +206,9 @@ async fn serve_epoch(mut link: HostLink, options: &Options, data: &Path, host: A
         loop {
             tokio::select! {
                 biased;
+                result = calls.join_next(), if !calls.is_empty() => {
+                    if result.is_some_and(|result| result.is_err()) { handle.close(); break; }
+                }
                 incoming = link.recv() => {
                     let Some(incoming) = incoming else { break; };
                     let (request, reply) = incoming.into_parts();
@@ -265,9 +268,7 @@ async fn serve_epoch(mut link: HostLink, options: &Options, data: &Path, host: A
                         }
                     }
                 }
-                result = calls.join_next(), if !calls.is_empty() => {
-                    if result.is_some_and(|result| result.is_err()) { handle.close(); break; }
-                }
+
             }
         }
     }
