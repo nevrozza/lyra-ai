@@ -422,7 +422,7 @@ async fn run_inner(
 ) -> Result<Reply, String> {
     let project = task.as_ref().and_then(|task| task.project);
     let remote = task.as_ref().and_then(|task| task.trace.app().compute.as_ref());
-    let protected_runtime = remote.and_then(|compute| compute.pi_runtime.as_ref());
+    let protected_runtime = remote.map(|compute| &compute.pi_runtime);
     let _remote_slot = if let Some(compute) = remote {
         Some(compute.slot.try_lock().map_err(|_| "Remote workspace is busy; wait for its current task")?)
     } else { None };

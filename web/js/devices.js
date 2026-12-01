@@ -2,6 +2,13 @@ import { get } from './ui.js';
 
 const CODEX_CONFIG = '[mcp_servers.lyra]\nurl = "http://127.0.0.1:8788/mcp"\nbearer_token_env_var = "LYRA_COMPUTE_TOKEN"\ntool_timeout_sec = 3600';
 const validAlias = alias => /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(alias);
+// JSON field order differs between typed Rust structs and JSON values.
+// Compare saved settings by value, not object insertion order.
+const canonicalJson = value => JSON.stringify(value, (_, item) =>
+  item && typeof item === 'object' && !Array.isArray(item)
+    ? Object.fromEntries(Object.keys(item).sort().map(key => [key, item[key]]))
+    : item);
+const sameSettings = (a, b) => canonicalJson(a) === canonicalJson(b);
 async function request(path, body) {
   const response = await fetch('/devices/' + path, body === undefined ? { cache: 'no-store' } : {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -20,6 +27,8 @@ export function createDevices() {
   const tunnel = get('device-tunnel-alias');
   const runtime = get('device-runtime');
   const entry = get('device-entry');
+  const runtimeSettings = get('device-runtime-settings');
+  const tunnelSettings = get('device-tunnel-settings');
   const runtimeInstaller = get('device-runtime-installer');
   const runtimeVersion = get('device-runtime-version');
   const runtimeInstall = get('device-runtime-install');
@@ -34,6 +43,7 @@ export function createDevices() {
     if (!preparedRuntime) return;
     runtime.value = preparedRuntime.root;
     entry.value = preparedRuntime.entry;
+    runtimeSettings.open = false;
     runtimeStatus.textContent = 'Pi ' + preparedRuntime.version + ' выбран. Сохрани профиль для применения.';
     update();
   }
@@ -381,6 +391,7 @@ export function createDevices() {
     get('device-role-compute').disabled = busy || !online;
     get('device-role-node').disabled = busy || !online;
     const nodeMode = role === 'node';
+    const nodeSettings = nodeDraft();
     const canAuthorize = online && !busy && nodeMode && nodePairSupported && Boolean(nodeProfile);
     nodeBundle.disabled = !canAuthorize;
     nodeConfirm.disabled = !canAuthorize;
@@ -392,6 +403,7 @@ export function createDevices() {
       || !Number.isInteger(Number(pairPort.value)) || Number(pairPort.value) < 1 || Number(pairPort.value) > 65535;
     pairUse.disabled = !online || busy || nodeMode || !pairing;
     const managed = alias.value.trim() === 'lyra-paired-node';
+    tunnelSettings.hidden = managed;
     nodeRoot.disabled = !online || busy || !nodeMode;
     nodeChecks.disabled = !online || busy || !nodeMode || (!nodeBackend && !nodeChecks.checked);
     nodeOutputs.disabled = !online || busy || !nodeMode || !nodeChecks.checked;
@@ -408,13 +420,10 @@ export function createDevices() {
       checkbox.disabled = !online || busy || nodeMode || checkbox.dataset.primary === 'true';
     }
     nodeSave.disabled = !online || busy || !nodeMode || !nodeRoot.value.trim()
-      || (nodeChecks.checked && !nodeBackend) || nodeDraft().output_dirs.length > 16
+      || (nodeChecks.checked && !nodeBackend) || nodeSettings.output_dirs.length > 16
       || additional.some(project => !project.name.trim() || !project.root.trim()
         || (project.enabled && project.native_checks && (!nodeBackend || project.output_dirs.length > 16)));
-    get('device-node-launch').hidden = !nodeProfile || JSON.stringify(nodeDraft()) !== JSON.stringify({
-      root: nodeProfile.root, native_checks: nodeProfile.native_checks, command_approval: nodeProfile.command_approval ?? "ask", output_dirs: nodeProfile.output_dirs,
-      additional: nodeProfile.additional ?? [],
-    });
+    get('device-node-launch').hidden = !nodeProfile || !sameSettings(nodeSettings, nodeProfile);
     for (const field of [alias, tunnel, runtime, entry, strata, autoTunnel]) field.disabled = !online || busy || nodeMode;
     runtimeInstaller.hidden = !runtimeSupported || nodeMode;
     runtimeVersion.disabled = !online || busy || nodeMode || !runtimeSupported;
@@ -433,8 +442,7 @@ export function createDevices() {
       !root.value || !runtime.value.trim() || !entry.value.trim();
     reveal.disabled = !online || busy || nodeMode || !profile || !tokenReady;
     rotate.disabled = !online || busy || nodeMode || !profile;
-    const currentDraft = draft();
-    const matches = profile && Object.keys(profile).every(key => JSON.stringify(profile[key]) === JSON.stringify(currentDraft[key]));
+    const matches = profile && sameSettings(profile, draft());
     launch.hidden = !matches;
     if (!matches || nodeMode) hideToken();
   }
@@ -462,16 +470,17 @@ export function createDevices() {
     alias.value = profile?.alias ?? snapshot.binding?.alias ?? '';
     root.value = profile?.root ?? snapshot.binding?.root ?? '';
     selectedRoots = profile?.workspaces ?? [];
-    renderRemoteRoots();
     tunnel.value = profile?.tunnel_alias ?? '';
     runtime.value = profile?.pi_runtime ?? '';
     entry.value = profile?.pi_entry ?? '';
+    runtimeSettings.open = !runtimeSupported || Boolean(profile && (!preparedRuntime || profile.pi_runtime !== preparedRuntime.root || profile.pi_entry !== preparedRuntime.entry));
+    tunnelSettings.open = alias.value !== 'lyra-paired-node';
+    get('device-manual-launch').open = !runtimeSupported || !profile?.auto_tunnel;
     strata.checked = profile?.start_rustingstrata ?? false;
     autoTunnel.checked = profile?.auto_tunnel ?? false;
     get('device-binding').hidden = !snapshot.binding;
     get('device-binding').textContent = snapshot.binding ? 'Каталог задач привязан к ' + snapshot.binding.alias + ' · ' + snapshot.binding.root + '. Перенос задач на другой компьютер автоматически запрещён.' : '';
     if (profile) {
-      get('device-launch-command').textContent = 'lyra-agent --compute-saved';
       get('device-tunnel-row').hidden = profile.auto_tunnel;
       get('device-tunnel-note').textContent = profile.auto_tunnel
         ? 'Lyra запустит обратный туннель автоматически. Проверь SSH-ключ хоста и дождись готовности подключения.'

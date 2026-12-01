@@ -865,13 +865,8 @@
         <button id="device-role-node" type="button" aria-pressed="false">Ноутбук (Node)</button>
       </div>
       <div id="device-compute-fields" class="device-fields">
-      <p class="secondary">Этот компьютер выполняет модели. Ноутбук хранит исходники и выполняет разрешённые проверки. Настройки применяются только при запуске Compute-only.</p>
-      <section class="device-security" aria-label="Защита вычислительного ПК">
-        <strong>Вычислительный ПК</strong>
-        <span>Терминал, локальные файлы агента и MCP ПК: запрещены</span>
-        <span>Pi: обязательная системная песочница</span>
-        <span>Подключение: SSH и токен доступа</span>
-      </section>
+      <p class="secondary">ПК выполняет модели, ноутбук хранит проект. Настройки применяются при запуске Compute-only.</p>
+      <p class="secondary">Compute-only: системная песочница Pi, SSH и токен. Удалённый терминал ПК запрещён.</p>
       <details class="device-fields" id="device-pairing">
         <summary>Сопряжение нового ноутбука</summary>
         <p class="secondary">На ноутбуке открой вкладку Node и скопируй данные его SSH-хоста. Lyra создаст два ключа и отдельный SSH-конфиг на этом ПК, не меняя твой ~/.ssh/config.</p>
@@ -892,7 +887,7 @@
           <p class="secondary">Скопируй пакет на ноутбук и вставь во вкладке Node. Только после локального подтверждения Lyra добавит два ограниченных публичных ключа. Приватных ключей в пакете нет.</p>
           <div class="device-copy-row"><pre id="device-pair-bundle"></pre><button class="unload" type="button" data-device-copy="device-pair-bundle">Копировать пакет</button></div>
           <details class="device-fields"><summary>Ручная авторизация</summary>
-          <p class="secondary">Если локальный импорт недоступен, добавь две строки ниже в ~/.ssh/authorized_keys, сохранив существующие записи. На SSH-сервере для выбранной учётной записи установи AllowTcpForwarding remote и GatewayPorts no. Не предоставляй обычный shell этим ключам.</p>
+          <p class="secondary">Если локальный импорт недоступен, добавь две строки ниже в ~/.ssh/authorized_keys, сохранив существующие записи. На SSH-сервере для выбранной учётной записи установи AllowTcpForwarding remote, AllowStreamLocalForwarding no и GatewayPorts no. Не предоставляй обычный shell этим ключам.</p>
           <div class="device-copy-row"><pre id="device-pair-keys"></pre><button class="unload" type="button" data-device-copy="device-pair-keys">Копировать</button></div>
           </details>
           <button id="device-pair-use" class="unload" type="button">Использовать сопряжение</button>
@@ -918,10 +913,13 @@
         <span id="device-output-dirs"></span>
         <span class="secondary">Это заявленные разрешения основной папки, а не результат теста песочницы. Для дополнительных проектов действует их собственная политика.</span>
       </div>
-      <label for="device-tunnel-alias">Отдельный SSH-профиль обратного туннеля</label>
-      <input id="device-tunnel-alias" type="text" maxlength="128" pattern="[a-zA-Z0-9][a-zA-Z0-9._\-]*" placeholder="lyra-mac-tunnel" required spellcheck="false">
-      <label class="pin pin-switch"><input id="device-auto-tunnel" class="visually-hidden" type="checkbox" role="switch"><span class="settings-switch" aria-hidden="true"></span>Автоматически поднимать SSH-туннель</label>
-      <p class="secondary">Только фиксированный порт 8788 на loopback. При разрыве управляемого туннеля Compute-only завершится.</p>
+      <details id="device-tunnel-settings" class="device-fields settings-secondary-actions">
+        <summary>Настройки SSH-туннеля</summary>
+        <label for="device-tunnel-alias">SSH-профиль обратного туннеля</label>
+        <input id="device-tunnel-alias" type="text" maxlength="128" pattern="[a-zA-Z0-9][a-zA-Z0-9._\-]*" placeholder="lyra-mac-tunnel" required spellcheck="false">
+        <label class="pin pin-switch"><input id="device-auto-tunnel" class="visually-hidden" type="checkbox" role="switch"><span class="settings-switch" aria-hidden="true"></span>Автоматический туннель</label>
+        <p class="secondary">Только loopback:8788. Разрыв управляемого туннеля останавливает Compute-only.</p>
+      </details>
       <section id="device-runtime-installer" class="device-fields device-security" hidden>
         <strong>Подготовка изолированного Pi</strong>
         <p class="secondary">Windows: Lyra использует установленный Node.js с npm, скачивает отдельную копию официального Pi без скриптов установки и настраивает права чтения для AppContainer. Обычная установка Pi не изменяется.</p>
@@ -934,10 +932,13 @@
         <p id="device-runtime-status" class="secondary" role="status"></p>
         <p class="secondary">Для установки нужен доступ к npm registry. Новая версия сохраняется отдельно; после подготовки проверь и сохрани профиль. Установка не доказывает работоспособность песочницы.</p>
       </section>
-      <label for="device-runtime">Доверенный runtime Pi на ПК</label>
-      <input id="device-runtime" type="text" placeholder="C:\LyraRuntime" spellcheck="false" required>
-      <label for="device-entry">Относительный путь к CLI Pi в runtime</label>
-      <input id="device-entry" type="text" placeholder="node_modules/…/dist/cli.js" spellcheck="false" required>
+      <details id="device-runtime-settings" class="device-fields settings-secondary-actions" open>
+        <summary>Пути runtime Pi (ручная настройка)</summary>
+        <label for="device-runtime">Доверенный runtime на ПК</label>
+        <input id="device-runtime" type="text" placeholder="C:\LyraRuntime" spellcheck="false" required>
+        <label for="device-entry">Относительный путь к CLI Pi</label>
+        <input id="device-entry" type="text" placeholder="node_modules/…/dist/cli.js" spellcheck="false" required>
+      </details>
       <label class="pin pin-switch"><input id="device-start-strata" class="visually-hidden" type="checkbox" role="switch"><span class="settings-switch" aria-hidden="true"></span>Запускать RustingStrata</label>
       <p id="device-binding" class="secondary" hidden></p>
       <p id="device-status" class="project-feedback" role="status"></p>
@@ -947,11 +948,14 @@
       </div>
       <section id="device-launch" class="device-launch" hidden>
         <h4>Подключение Codex</h4>
-        <p class="secondary">На Windows, если Lyra запущена через Start-Lyra, нажми правой кнопкой на значок в трее → Start Compute-only. Трей проверит профиль и переключит режим. Для возврата выбери Return to ordinary dashboard. Активные задачи могут прерваться. Обычный Dashboard и Compute-only не работают одновременно.</p>
-        <p class="secondary">При ручном запуске сначала закрой обычную Lyra, затем используй команду ниже. Compute-only не открывает Dashboard для удалённых клиентов.</p>
-        <div class="device-copy-row"><code id="device-launch-command"></code><button class="unload" type="button" data-device-copy="device-launch-command">Копировать</button></div>
-        <p id="device-tunnel-note" class="secondary"></p>
-        <div id="device-tunnel-row" class="device-copy-row"><code id="device-tunnel-command"></code><button class="unload" type="button" data-device-copy="device-tunnel-command">Копировать</button></div>
+        <p class="secondary">Windows: в трее Lyra выбери Start Compute-only. Для возврата — Return to ordinary dashboard. Переключение может прервать задачи.</p>
+        <details id="device-manual-launch" class="device-fields settings-secondary-actions">
+          <summary>Ручной запуск и туннель</summary>
+          <p class="secondary">Сначала закрой обычную Lyra.</p>
+          <div class="device-copy-row"><code id="device-launch-command">lyra-agent --compute-saved</code><button class="unload" type="button" data-device-copy="device-launch-command">Копировать</button></div>
+          <p id="device-tunnel-note" class="secondary"></p>
+          <div id="device-tunnel-row" class="device-copy-row"><code id="device-tunnel-command"></code><button class="unload" type="button" data-device-copy="device-tunnel-command">Копировать</button></div>
+        </details>
         <p class="secondary">На ноутбуке добавь в config.toml Codex и передай токен через переменную окружения LYRA_COMPUTE_TOKEN. Не добавляй токен в репозиторий или промпт.</p>
         <div class="device-copy-row"><pre id="device-codex-config"></pre><button class="unload" type="button" data-device-copy="device-codex-config">Копировать</button></div>
         <div class="model-actions"><button id="device-reveal" class="unload" type="button">Показать токен доступа</button><button id="device-rotate" class="unload" type="button">Заменить токен</button></div>
@@ -974,7 +978,7 @@
           <p class="secondary">Перенеси данные на ПК через доверенный канал. Если ключ не найден, проверь Remote Login и публичный файл /etc/ssh/ssh_host_ed25519_key.pub. Приватные ключи не копируй.</p>
           <label for="device-node-pair-bundle">Пакет публичных ключей с вычислительного ПК</label>
           <textarea id="device-node-pair-bundle" rows="5" spellcheck="false" placeholder="JSON-пакет сопряжения"></textarea>
-          <p class="secondary">Один ключ разрешит операции Node в сохранённой рабочей папке, второй — SSH-туннель. Для ограничения туннеля настрой sshd: AllowTcpForwarding remote, GatewayPorts no. Lyra не изменяет sshd_config. Импорт сохраняет существующие ключи, но добавляет новое доверенное устройство.</p>
+          <p class="secondary">Один ключ разрешит операции Node в сохранённой рабочей папке, второй — SSH-туннель. Для ограничения туннеля настрой sshd: AllowTcpForwarding remote, AllowStreamLocalForwarding no, GatewayPorts no. Lyra не изменяет sshd_config. Импорт сохраняет существующие ключи, но добавляет новое доверенное устройство.</p>
           <label class="pin"><input id="device-node-pair-confirm" type="checkbox"> Я проверил ПК и разрешаю доступ этим ключам</label>
           <button id="device-node-pair-authorize" class="unload" type="button" disabled>Авторизовать ключи на ноутбуке</button>
           <p id="device-node-pair-status" class="secondary" role="status"></p>

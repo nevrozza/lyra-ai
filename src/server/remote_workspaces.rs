@@ -49,24 +49,33 @@ struct Binding {
     roots: BTreeMap<u64, RemoteRoot>,
 }
 
+impl Binding {
+    fn verify(&self, alias: &str, active: &[RemoteRoot]) -> io::Result<()> {
+        // Never rebind even an inactive identity, or reuse its path under
+        // a different identity. Both profile setup and startup use this rule.
+        if self.alias != alias {
+            return Err(io::Error::other("Existing compute device binding changed"));
+        }
+        for root in active {
+            for old in self.roots.values() {
+                if (old.id == root.id && old.root != root.root) || (old.root == root.root && old.id != root.id) {
+                    return Err(io::Error::other("Remote workspace identity changed; refusing to reassign saved chats"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 pub(super) fn verify_existing(directory: &Path, alias: &str, active: &[RemoteRoot]) -> io::Result<()> {
+    validate(active)?;
     let path = directory.join("workspace-bindings.json");
     let binding: Binding = match fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes)?,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
-    if binding.alias != alias {
-        return Err(io::Error::other("Existing compute device binding changed"));
-    }
-    for root in active {
-        for old in binding.roots.values() {
-            if (old.id == root.id && old.root != root.root) || (old.root == root.root && old.id != root.id) {
-                return Err(io::Error::other("Remote workspace identity changed; refusing to reassign saved chats"));
-            }
-        }
-    }
-    Ok(())
+    binding.verify(alias, active)
 }
 
 pub(super) fn reconcile(
@@ -104,18 +113,7 @@ pub(super) fn reconcile(
         }
         Err(error) => return Err(error),
     };
-    if binding.alias != alias {
-        return Err(io::Error::other("Existing compute device binding changed"));
-    }
-    // Never rebind even an inactive identity. Path reuse under a different
-    // identity is also rejected to avoid accidentally duplicating a project.
-    for root in active {
-        for old in binding.roots.values() {
-            if (old.id == root.id && old.root != root.root) || (old.root == root.root && old.id != root.id) {
-                return Err(io::Error::other("Remote workspace identity changed; refusing to reassign saved chats"));
-            }
-        }
-    }
+    binding.verify(alias, active)?;
     let catalog = store.list().map_err(err)?;
     if catalog.projects.iter().any(|project| !project.folders.is_empty() || !binding.roots.contains_key(&project.id))
         || binding.roots.keys().any(|id| !catalog.projects.iter().any(|project| project.id == *id)) {

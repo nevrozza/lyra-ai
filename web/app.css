@@ -1165,3 +1165,6 @@ details[open] > .compact-settings-summary::before { transform: rotate(45deg); }
 
 #node-access-panel[data-blocked="true"] { border-color: #b86f63; }
 .node-access-block { border-color: #b86f63 !important; color: #efb3a8 !important; }
+
+.device-fields > details.device-fields > summary { cursor: pointer; }
+.device-fields > details.device-fields[open] > summary { margin-bottom: 4px; }

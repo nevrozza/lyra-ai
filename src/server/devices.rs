@@ -6,7 +6,7 @@ use axum::{Json, Router, extract::State, http::StatusCode, routing::{get, post}}
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{App, compute_worker, node};
+use super::{App, compute_worker, node::{self, valid_alias}};
 
 type ApiResult<T> = Result<Json<T>, (StatusCode, String)>;
 
@@ -60,26 +60,26 @@ pub(super) struct WorkspaceProfile {
 
 fn enabled_default() -> bool { true }
 
+fn validate_workspace(root: &Path, native_checks: bool, output_dirs: &[PathBuf]) -> io::Result<PathBuf> {
+    let root = node::validate_root(root)?;
+    if native_checks {
+        super::sandbox::Policy::new(&root, output_dirs.to_vec())?;
+    } else if !output_dirs.is_empty() {
+        return Err(io::Error::other("Output directories require native checks"));
+    }
+    Ok(root)
+}
+
 impl WorkspaceProfile {
     fn validate(mut self) -> io::Result<Self> {
-        self.root = node::validate_root(&self.root)?;
-        if self.native_checks {
-            super::sandbox::Policy::new(&self.root, self.output_dirs.clone())?;
-        } else if !self.output_dirs.is_empty() {
-            return Err(io::Error::other("Output directories require native checks"));
-        }
+        self.root = validate_workspace(&self.root, self.native_checks, &self.output_dirs)?;
         Ok(self)
     }
 }
 
 impl NodeProfile {
     fn validate(mut self) -> io::Result<Self> {
-        self.root = node::validate_root(&self.root)?;
-        if self.native_checks {
-            super::sandbox::Policy::new(&self.root, self.output_dirs.clone())?;
-        } else if !self.output_dirs.is_empty() {
-            return Err(io::Error::other("Output directories require native checks"));
-        }
+        self.root = validate_workspace(&self.root, self.native_checks, &self.output_dirs)?;
         let mut extra = Vec::new();
         for entry in self.additional {
             extra.push(if entry.enabled { entry.validate()? } else { entry });
@@ -128,12 +128,7 @@ pub(super) fn load_node_for_start(data: &Path) -> io::Result<NodeProfile> {
 }
 
 fn profile_path(data: &Path) -> PathBuf { data.join("compute-profile.json") }
-pub(super) fn token_path(data: &Path) -> PathBuf { data.join("compute-token.txt") }
-
-fn valid_alias(alias: &str) -> bool {
-    alias.len() <= 128 && alias.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
-        && alias.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
-}
+fn token_path(data: &Path) -> PathBuf { data.join("compute-token.txt") }
 
 impl Profile {
     pub(super) fn active_roots(&self) -> Vec<super::remote_workspaces::RemoteRoot> {
@@ -141,7 +136,7 @@ impl Profile {
         else { self.workspaces.clone() }
     }
 
-    fn validate(&self) -> io::Result<()> {
+    fn validate(&self) -> io::Result<compute_worker::Runtime> {
         if !valid_alias(&self.alias) || !valid_alias(&self.tunnel_alias) || self.alias == self.tunnel_alias {
             return Err(io::Error::other("Use two distinct configured SSH aliases (Node and reverse tunnel)"));
         }
@@ -157,7 +152,18 @@ impl Profile {
         if !roots.iter().any(|root| root.id == super::remote_workspaces::PRIMARY && root.root == self.root) {
             return Err(io::Error::other("Primary workspace must retain its original root"));
         }
-        compute_worker::Runtime::new(self.pi_runtime.clone(), self.pi_entry.clone())?;
+        compute_worker::Runtime::new(self.pi_runtime.clone(), self.pi_entry.clone())
+    }
+
+    async fn verify_node(&self) -> io::Result<()> {
+        let mut session = node::Session::connect(&self.alias)?;
+        let (offered, hello) = session.select_workspace(None).await?;
+        session.close().await?;
+        if hello["workspace"].as_str() != Some(self.root.as_str())
+            || self.active_roots().iter().any(|root| !offered.contains(root)) {
+            return Err(io::Error::other("Selected workspaces changed; probe again and verify the remote directories"));
+        }
+        if self.auto_tunnel { validate_tunnel(&self.alias, &self.tunnel_alias).await?; }
         Ok(())
     }
 
@@ -190,8 +196,11 @@ fn read_profile(data: &Path) -> io::Result<Option<Profile>> {
 }
 
 fn read_token(data: &Path) -> io::Result<Option<String>> {
-    let path = token_path(data);
-    let meta = match fs::symlink_metadata(&path) {
+    read_token_file(&token_path(data))
+}
+
+fn read_token_file(path: &Path) -> io::Result<Option<String>> {
+    let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
@@ -202,7 +211,7 @@ fn read_token(data: &Path) -> io::Result<Option<String>> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if meta.mode() & 0o077 != 0 || meta.nlink() != 1 {
+        if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 || meta.nlink() != 1 {
             return Err(io::Error::other("Compute token file must be private (chmod 600) and not hardlinked"));
         }
     }
@@ -213,7 +222,11 @@ fn read_token(data: &Path) -> io::Result<Option<String>> {
             return Err(io::Error::other("Compute token reparse point refused"));
         }
     }
-    let token = fs::read_to_string(path)?.trim().to_owned();
+    use std::io::Read;
+    let mut token = String::new();
+    fs::File::open(path)?.take(1025).read_to_string(&mut token)?;
+    if token.len() > 1024 { return Err(io::Error::other("Oversized compute token file")); }
+    let token = token.trim().to_owned();
     if !(32..=256).contains(&token.len()) || !token.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte)) {
         return Err(io::Error::other("Invalid compute token"));
     }
@@ -243,52 +256,68 @@ fn create_token(data: &Path, replace: bool) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn load_for_start(data: &Path) -> io::Result<Profile> {
+fn load_for_start(data: &Path) -> io::Result<(Profile, compute_worker::Runtime, String)> {
     let profile = read_profile(data)?.ok_or_else(|| io::Error::other("No saved device profile; configure Devices in the ordinary dashboard first"))?;
-    profile.validate()?;
+    let runtime = profile.validate()?;
     profile.verify_binding(data)?;
-    if read_token(data)?.is_none() { return Err(io::Error::other("Saved compute token is missing; resave the profile locally")); }
-    Ok(profile)
+    let token = read_token(data)?.ok_or_else(|| io::Error::other("Saved compute token is missing; resave the profile locally"))?;
+    Ok((profile, runtime, token))
+}
+
+/// Both saved and manual launch paths produce one validated configuration.
+/// The CLI arguments themselves are never rewritten to simulate a manual launch.
+pub(super) struct ComputeLaunch {
+    pub(super) alias: String,
+    pub(super) root: String,
+    pub(super) roots: Vec<super::remote_workspaces::RemoteRoot>,
+    pub(super) runtime: compute_worker::Runtime,
+    pub(super) token: String,
+    pub(super) tunnel: Option<String>,
+    pub(super) start_rustingstrata: bool,
+}
+
+impl ComputeLaunch {
+    pub(super) fn from_options(options: &crate::Options, data: &Path) -> io::Result<Option<Self>> {
+        if options.compute_saved {
+            let (profile, runtime, token) = load_for_start(data)?;
+            let roots = profile.active_roots();
+            return Ok(Some(Self {
+                alias: profile.alias, root: profile.root, roots, runtime, token,
+                tunnel: profile.auto_tunnel.then_some(profile.tunnel_alias),
+                start_rustingstrata: profile.start_rustingstrata,
+            }));
+        }
+        let Some(alias) = &options.compute_node else { return Ok(None); };
+        if !valid_alias(alias) || alias == super::pairing::TUNNEL {
+            return Err(io::Error::other("Invalid Compute-only Node alias"));
+        }
+        let missing = || io::Error::other("Compute-only requires a root, private token and protected runtime");
+        let root = options.compute_root.clone().ok_or_else(missing)?;
+        let roots = vec![super::remote_workspaces::primary(root.clone())];
+        super::remote_workspaces::validate(&roots)?;
+        let token = read_token_file(options.compute_token_file.as_deref().ok_or_else(missing)?)?
+            .ok_or_else(|| io::Error::other("Compute-only token file is missing"))?;
+        let runtime = compute_worker::Runtime::new(
+            options.compute_pi_runtime.clone().ok_or_else(missing)?,
+            options.compute_pi_entry.clone().ok_or_else(missing)?,
+        )?;
+        Ok(Some(Self { alias:alias.clone(), root, roots, runtime, token, tunnel:None,
+            start_rustingstrata:options.compute_start_rustingstrata }))
+    }
 }
 
 /// Owner-side preflight: validate the saved profile and exact advertised
 /// workspace identities without starting a server or executing a command.
 pub(super) async fn check_compute_profile() -> io::Result<()> {
-    let profile = load_for_start(&crate::data_directory())?;
-    let observed = inspect(&profile.alias).await?;
-    let offered: Vec<super::remote_workspaces::RemoteRoot> = serde_json::from_value(observed["workspaces"].clone())?;
-    if observed["root"].as_str() != Some(profile.root.as_str())
-        || profile.active_roots().iter().any(|root| !offered.contains(root)) {
-        return Err(io::Error::other("Saved workspaces no longer match Node; verify and save the profile in the local dashboard"));
-    }
-    if profile.auto_tunnel {
-        validate_tunnel(&profile.alias, &profile.tunnel_alias).await?;
-    }
+    let (profile, _, _) = load_for_start(&crate::data_directory())?;
+    profile.verify_node().await?;
     println!("Saved Compute-only profile and advertised Node workspaces verified; tunnel and OS isolation are not runtime-tested.");
     Ok(())
 }
 
 async fn inspect(alias: &str) -> io::Result<Value> {
-    if !valid_alias(alias) { return Err(io::Error::other("Invalid SSH alias")); }
     let mut session = node::Session::connect(alias)?;
-    let mut hello = session.request(json!({"tool":"hello"})).await?;
-    let roots = if hello["capabilities"].as_array().is_some_and(|caps| caps.iter().any(|cap| cap == "select_workspace")) {
-        let roots: Vec<super::remote_workspaces::RemoteRoot> = serde_json::from_value(hello["workspaces"].clone())?;
-        super::remote_workspaces::validate(&roots)?;
-        let primary = roots.iter().find(|root| root.id == super::remote_workspaces::PRIMARY)
-            .ok_or_else(|| io::Error::other("Node has no primary workspace"))?;
-        hello = session.request(json!({"tool":"select_workspace","id":primary.id,"root":primary.root})).await?;
-        if hello["workspace"].as_str() != Some(primary.root.as_str()) { return Err(io::Error::other("Primary workspace mismatch")); }
-        roots
-    } else {
-        vec![super::remote_workspaces::primary(hello["workspace"].as_str().unwrap_or_default().into())]
-    };
-    if hello["protocol"] != 1 || hello["terminal"] != false
-        || hello["workspace"].as_str().is_none_or(str::is_empty)
-        || !["read","write","edit","mkdir","ls","instructions","status"].iter().all(|tool|
-            hello["capabilities"].as_array().is_some_and(|caps| caps.iter().any(|cap| cap.as_str() == Some(*tool)))) {
-        return Err(io::Error::other("Incompatible Node protocol/capabilities"));
-    }
+    let (roots, hello) = session.select_workspace(None).await?;
     session.close().await?;
     // Only the fields used for display; do not copy arbitrary remote JSON
     // into the persistent profile or interpret it as HTML or commands.
@@ -374,15 +403,7 @@ async fn save(State(app): State<Arc<App>>, Json(profile): Json<Profile>) -> ApiR
     let data = crate::data_directory();
     profile.validate().map_err(bad)?;
     profile.verify_binding(&data).map_err(bad)?;
-    let observed = inspect(&profile.alias).await.map_err(bad)?;
-    if observed["root"].as_str() != Some(profile.root.as_str()) {
-        return Err(bad("Node root changed; probe again and verify the actual remote workspace"));
-    }
-    let offered: Vec<super::remote_workspaces::RemoteRoot> = serde_json::from_value(observed["workspaces"].clone()).map_err(bad)?;
-    if profile.active_roots().iter().any(|root| !offered.contains(root)) {
-        return Err(bad("Selected workspaces changed; probe again and verify the actual remote directories"));
-    }
-    if profile.auto_tunnel { validate_tunnel(&profile.alias, &profile.tunnel_alias).await.map_err(bad)?; }
+    profile.verify_node().await.map_err(bad)?;
     ensure_token(&data).map_err(failed)?;
     crate::storage::write_json_pretty(&profile_path(&data), &profile).map_err(failed)?;
     snapshot(&data)
