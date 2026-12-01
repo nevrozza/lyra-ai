@@ -91,7 +91,7 @@ pub(super) async fn run_pi(
     }
     let (project_id, owner_id) = require_saved_chat(request.project_id, request.project_session_id)?;
     if let Some(compute) = &app.compute {
-        if !compute.roots.contains_key(&project_id) || request.workspace.is_some() {
+        if !compute.has_root(project_id) || request.workspace.is_some() {
             return Err("COMPUTE_ONLY: remote project and workspace are pinned".into());
         }
     }
