@@ -688,9 +688,15 @@ not grant app containers write access there. Each run creates a fresh
 capability-free AppContainer profile, grants its SID access only to a new
 temporary run directory, verifies the process has an AppContainer token
 before resuming it, and places it in a kill-on-close Job Object with one
-active process. No network capabilities or loopback exemptions are added.
-The OS's existing AppContainer-readable objects remain accessible.
-Windows 10/11 with working AppContainer/job support is required.
+active process and a 4 GiB committed-memory ceiling for that job. Windows
+refuses further memory commitment above the ceiling; this is not a
+working-set/VRAM cap and does not limit the separate model engines.
+The helper also watches the original compute server process handle,
+checking PID and creation time before launch; unexpected server death
+triggers worker termination even for a manual CLI launch outside the tray.
+No network capabilities or loopback exemptions are added. The OS's existing
+AppContainer-readable objects remain accessible. 64-bit Windows 10/11
+with working AppContainer/job support is required.
 
 On macOS use the same dedicated runtime layout with native node and Pi
 dependencies; the backend is a restrictive Seatbelt profile. On Linux
@@ -700,6 +706,13 @@ runtime is mounted read-only and the per-run directory writable. Standard
 system/runtime read roots remain accessible. These profiles are experimental;
 a compatible installed Node/Pi version and actual OS enforcement must be
 verified on the compute host.
+
+All protected workers start Node with a 2048 MiB V8 old-generation heap
+limit, independent of model context and output-token limits. This does
+not cap external buffers, other heap regions or total native allocations;
+macOS and Linux do not have the Windows hard committed-memory limit.
+The limits are fixed conservative defaults, not user-configurable yet.
+Ordinary Pi and the separate Ollama/RustingStrata engines are unchanged.
 
 The worker starts with a cleared environment, private HOME/temp directories,
 no model-engine URL or API key and no access to the remote workspace except
@@ -721,6 +734,14 @@ early-aborted runs may lose uncommitted history. Remote file changes are
 not rolled back. The temporary directory and Windows profile are cleaned
 up on normal exit; hard process termination may leave private run data
 or an unused profile. Keep the compute OS account unprivileged.
+After protected Pi stdout closes, Lyra closes its remaining stdin,
+waits up to five seconds for exit, and on timeout requests termination
+and waits up to another five seconds. Unconfirmed termination is reported
+as an error and does not import history on that path. Stderr draining
+after exit also has a five-second deadline; per-run pipe tasks are
+cancelled on early return/drop. There is no new overall generation
+deadline or automatic task retry. These are teardown safeguards, not a
+guarantee of rollback or cleanup after every OS-level failure.
 
 The configured mode is reported in startup logs and MCP list_projects.
 There is no raw Pi retry when protected startup fails. Compute-only always
