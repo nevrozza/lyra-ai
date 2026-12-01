@@ -256,6 +256,10 @@
           <div class="metric-history-panel" aria-label="История нагрузки за последние замеры"><span class="secondary">История RAM</span><div id="ram-history" class="metric-history" aria-hidden="true"></div><span class="secondary">История GPU (макс.)</span><div id="gpu-history" class="metric-history" aria-hidden="true"></div></div>
           <p id="no-gpu" class="secondary gpu-empty">Ожидаем данные GPU…</p>
           <p id="ollama-memory-warning" class="memory-warning system-memory-warning" role="status" hidden></p>
+          <div class="device-settings-row">
+            <div class="settings-info"><strong>Устройства</strong><p id="device-summary" class="secondary">Настройка удалённой работы</p></div>
+            <button id="device-open" class="unload" type="button" disabled>Настроить</button>
+          </div>
           <details id="resource-settings" class="model-roles system-resources">
               <summary class="compact-settings-summary"><span>Управление ресурсами</span><span id="resource-settings-summary" class="compact-settings-value">—</span></summary>
               <form id="resource-settings-form" class="resource-settings-form">
@@ -837,6 +841,60 @@
         <button id="mcp-json-cancel" class="unload" type="button">Отмена</button>
         <button id="mcp-json-save" type="submit">Сохранить</button>
       </div>
+    </form>
+  </dialog>
+  <dialog id="device-dialog" class="project-dialog device-dialog" aria-labelledby="device-title">
+    <form id="device-form" class="project-form">
+      <h3 id="device-title">Устройства</h3>
+      <p class="secondary">Этот компьютер выполняет модели. Ноутбук хранит исходники и выполняет разрешённые проверки. Настройки применяются только при запуске Compute-only.</p>
+      <section class="device-security" aria-label="Защита вычислительного ПК">
+        <strong>Вычислительный ПК</strong>
+        <span>Терминал, локальные файлы агента и MCP ПК: запрещены</span>
+        <span>Pi: обязательная системная песочница</span>
+        <span>Подключение: SSH и токен доступа</span>
+      </section>
+      <label for="device-alias">SSH-профиль ноутбука (Node)</label>
+      <div class="device-input-action">
+        <input id="device-alias" type="text" maxlength="128" pattern="[a-zA-Z0-9][a-zA-Z0-9._-]*" placeholder="lyra-mac" required spellcheck="false">
+        <button id="device-probe" class="unload" type="button">Проверить</button>
+      </div>
+      <label for="device-root">Рабочая папка ноутбука</label>
+      <input id="device-root" type="text" readonly required placeholder="Определится при проверке">
+      <div id="device-capabilities" class="device-security" hidden aria-live="polite">
+        <strong id="device-platform"></strong>
+        <span id="device-sandbox"></span>
+        <span id="device-output-dirs"></span>
+        <span class="secondary">Это заявленные Node разрешения, а не результат теста песочницы. Меняются владельцем ноутбука.</span>
+      </div>
+      <label for="device-tunnel-alias">Отдельный SSH-профиль обратного туннеля</label>
+      <input id="device-tunnel-alias" type="text" maxlength="128" pattern="[a-zA-Z0-9][a-zA-Z0-9._-]*" placeholder="lyra-mac-tunnel" required spellcheck="false">
+      <label for="device-runtime">Доверенный runtime Pi на ПК</label>
+      <input id="device-runtime" type="text" placeholder="C:\LyraRuntime" spellcheck="false" required>
+      <label for="device-entry">Относительный путь к CLI Pi в runtime</label>
+      <input id="device-entry" type="text" placeholder="node_modules/…/dist/cli.js" spellcheck="false" required>
+      <label class="pin pin-switch"><input id="device-start-strata" class="visually-hidden" type="checkbox" role="switch"><span class="settings-switch" aria-hidden="true"></span>Запускать RustingStrata</label>
+      <p id="device-binding" class="secondary" hidden></p>
+      <p id="device-status" class="project-feedback" role="status"></p>
+      <div class="project-controls project-dialog-actions">
+        <button id="device-close" class="unload" type="button">Закрыть</button>
+        <button id="device-save" type="submit" disabled>Сохранить профиль</button>
+      </div>
+      <section id="device-launch" class="device-launch" hidden>
+        <h4>Подключение Codex</h4>
+        <p class="secondary">Закрой обычную Lyra. Запусти собранный исполняемый файл на ПК с сохранённым профилем. Он не открывает Dashboard для удалённых клиентов.</p>
+        <div class="device-copy-row"><code id="device-launch-command"></code><button class="unload" type="button" data-device-copy="device-launch-command">Копировать</button></div>
+        <p class="secondary">В отдельном терминале ПК запусти обратный туннель. Оба SSH-профиля должны указывать на проверенный ноутбук; не пробрасывай порт 8787.</p>
+        <div class="device-copy-row"><code id="device-tunnel-command"></code><button class="unload" type="button" data-device-copy="device-tunnel-command">Копировать</button></div>
+        <p class="secondary">На ноутбуке добавь в config.toml Codex и передай токен через переменную окружения LYRA_COMPUTE_TOKEN. Не добавляй токен в репозиторий или промпт.</p>
+        <div class="device-copy-row"><pre id="device-codex-config"></pre><button class="unload" type="button" data-device-copy="device-codex-config">Копировать</button></div>
+        <button id="device-reveal" class="unload" type="button">Показать токен доступа</button>
+        <div id="device-token-row" class="device-copy-row" hidden><code id="device-token"></code><button class="unload" type="button" data-device-copy="device-token">Копировать</button></div>
+      </section>
+      <details class="settings-secondary-actions">
+        <summary>Первичная настройка SSH и Node</summary>
+        <p class="secondary">На ноутбуке включи SSH только для нужной учётной записи, установи Lyra и авторизуй отдельный ключ ПК. В SSH-конфигурации ПК создай Node-профиль с RemoteCommand, запускающим lyra-agent --node-stdio --node-root с реальным каталогом проекта. Для native checks и записи в каталоги сборки используются --node-native-checks и --node-write-dir на ноутбуке.</p>
+        <p class="secondary">Второй SSH-профиль — для туннеля, без RemoteCommand и дополнительных пробросов. Проверь отпечаток ключа хоста до подключения. Подробные инструкции и ограничения — в README. Автоматическое доверие неизвестным SSH-ключам не используется.</p>
+      </details>
     </form>
   </dialog>
   <dialog closedby="any" id="ram-dialog" class="ram-dialog" aria-labelledby="ram-title">
