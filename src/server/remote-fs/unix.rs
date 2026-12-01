@@ -116,6 +116,7 @@ impl Root {
                 return Err(denied("FILE_CHANGED: remote file was replaced during the edit"));
             }
         }
+        check_handle(&temp.file, &self.handle)?;
         let named_temp = open_entry(self, &parent, &temp.name, false)?;
         if !same_identity(&named_temp, &temp.file)? {
             return Err(denied("Remote temporary file changed"));
@@ -161,7 +162,7 @@ impl Root {
         };
         let mut bytes = Vec::new();
         (&file).take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > limit || bytes != expected {
+        if bytes.len() as u64 > limit || bytes.as_slice() != expected {
             return Err(denied("FILE_CHANGED: remote file changed during edit; read it again"));
         }
         Ok(Some(file))
@@ -193,7 +194,7 @@ impl Root {
             let entry = next_entry(&stream)?;
             let Some(entry) = entry else { break; };
             let entry_name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
-            if matches!(entry_name.to_bytes(), b"." | b"..") { continue; }
+            if entry_name.to_bytes() == b"." || entry_name.to_bytes() == b".." { continue; }
             if entries.len() == 1000 { truncated = true; break; }
             let mut stat: libc::stat = unsafe { std::mem::zeroed() };
             if unsafe { libc::fstatat(directory.as_raw_fd(), entry_name.as_ptr(), &mut stat, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
@@ -228,7 +229,7 @@ impl<'a> Temporary<'a> {
         let suffix: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
         let name = CString::new(format!(".lyra-tmp-{suffix}")).map_err(|_| denied("Invalid temporary filename"))?;
         let fd = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(),
-            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC, 0o666) };
+            libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC, 0o600) };
         if fd < 0 { return Err(io::Error::last_os_error()); }
         let temporary = Self { parent, name, file:unsafe { fs::File::from_raw_fd(fd) }, unlink_on_drop:true };
         check_handle(&temporary.file, &root.handle)?;
