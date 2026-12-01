@@ -16,7 +16,7 @@ use super::{
 use crate::{
     context, ollama,
     run::{ContextNotice, DelegationScope, Snapshot},
-    server::{ai_settings::AI_SETTINGS, context_policy, mcp, pi, providers::{ModelRef, Provider, resolve_model}},
+    server::{ai_settings::AI_SETTINGS, context_policy, execution, pi, providers::{ModelRef, Provider, resolve_model}},
 };
 
 mod workflow;
@@ -101,7 +101,7 @@ pub(in crate::server) struct JobResult {
     pub stop_reason: Option<String>,
     pub truncated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(in crate::server) context: Option<mcp::PiContext>,
+    pub(in crate::server) context: Option<execution::PiContext>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(in crate::server) work_progress: Option<pi::WorkProgress>,
 }
@@ -515,7 +515,7 @@ pub(in crate::server) async fn enqueue(
     if input
         .batch_id
         .as_deref()
-        .is_some_and(|id| !mcp::is_session_id(id))
+        .is_some_and(|id| !super::is_session_id(id))
     {
         return Err(invalid("Некорректный batch_id."));
     }
@@ -547,7 +547,7 @@ pub(in crate::server) async fn enqueue(
             if task.model_reason.as_ref().is_some_and(|reason| reason.trim().is_empty() || reason.len()>1000) {
                 return Err(invalid("model_reason must contain 1–1000 bytes"));
             }
-            if task.key.as_deref().is_some_and(|key| !mcp::is_session_id(key)) {
+            if task.key.as_deref().is_some_and(|key| !super::is_session_id(key)) {
                 return Err(invalid("Некорректный ключ задачи."));
             }
             if task.after.len() > 16 || task.prompt.trim().is_empty() || task.prompt.len() > 32_000 {
@@ -574,7 +574,7 @@ pub(in crate::server) async fn enqueue(
             }
             task.model = resolve_model(&installed, &task.model).map_err(invalid)?;
             ModelRef::parse(&task.model).map_err(invalid)?.provider.managed_context(app, &task.model, task.context_tokens.map(NonZeroU32::get)).map_err(invalid)?;
-            mcp::validate_pi_generation(&task.prompt).map_err(invalid)?;
+            execution::validate_pi_generation(&task.prompt).map_err(invalid)?;
             app.skills.paths(task.skills.as_deref()).map_err(invalid)?;
             if task.follow_up.is_none()
                 && !matches!(task.role, Some(pi::Role::Review))
@@ -647,7 +647,7 @@ pub(in crate::server) async fn enqueue_and_wait(
 ) -> Result<AwaitOutcome> {
     validate_await_seconds(input.timeout_seconds)?;
     // Recover the same IDs after a lost response without a duplicate batch.
-    if input.batch.batch_id.as_deref().is_none_or(|id| !mcp::is_session_id(id)) {
+    if input.batch.batch_id.as_deref().is_none_or(|id| !super::is_session_id(id)) {
         return Err(invalid("enqueue_and_wait requires a valid, stable batch_id."));
     }
     let project_id = input.batch.project_id;
@@ -1021,7 +1021,7 @@ async fn run_task(app: Arc<App>, mut task: TaskView, delegation: u64, selection:
         if let Err((_, error)) = preparation {
             fail_dispatch(&app, delegation, error)
         } else {
-            let mut request = mcp::queued_request(
+            let mut request = execution::queued_request(
                 &key,
                 task.job.model,
                 input,
@@ -1034,7 +1034,7 @@ async fn run_task(app: Arc<App>, mut task: TaskView, delegation: u64, selection:
                 task.job.chat_session_id,
             );
             request.context_selection = Some(selection);
-            mcp::run_queued(app.clone(), request, task.job.origin, delegation).await
+            execution::run_queued(app.clone(), request, task.job.origin, delegation).await
         }
     } else {
         fail_dispatch(
