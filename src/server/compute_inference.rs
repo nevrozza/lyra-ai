@@ -162,7 +162,7 @@ fn validate_body(body: &Value, model: &str) -> Result<(), String> {
         "temperature","top_p","top_k","min_p","frequency_penalty",
         "presence_penalty","stop","seed","reasoning_effort","reasoning",
         "chat_template_kwargs","thinking","store","n","user",
-        "response_format","logprobs","top_logprobs","service_tier",
+        "response_format","logprobs","top_logprobs","service_tier","enable_thinking","thinking_budget","prompt_cache_key","prompt_cache_retention",
     ];
     if map.keys().any(|key| !ALLOWED.contains(&key.as_str())) {
         return Err("Unsupported inference request field".into());
@@ -176,7 +176,7 @@ fn validate_body(body: &Value, model: &str) -> Result<(), String> {
     for message in messages {
         let message = message.as_object().ok_or("Invalid chat message")?;
         if message.keys().any(|key| !["role","content","name","tool_call_id","tool_calls","function_call",
-            "reasoning_content","reasoning","refusal"].contains(&key.as_str()))
+            "reasoning_content","reasoning","reasoning_details","reasoning_opaque","refusal"].contains(&key.as_str()))
             || !message.get("role").and_then(Value::as_str).is_some_and(|role|
                 matches!(role, "system" | "developer" | "user" | "assistant" | "tool" | "function"))
         {
