@@ -274,7 +274,9 @@ export function createDevices() {
       get('device-tunnel-command').textContent = 'ssh -N -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ExitOnForwardFailure=yes -o ForwardAgent=no -o ForwardX11=no -o ControlMaster=no -o ControlPath=none -o PermitLocalCommand=no -o ForkAfterAuthentication=no -o ClearAllForwardings=no -R 127.0.0.1:8788:127.0.0.1:8788 -- ' + profile.tunnel_alias;
       get('device-codex-config').textContent = CODEX_CONFIG;
     }
-    renderObserved(observed && observed.root === root.value ? observed : null);
+    if (observed && observed.root !== root.value) observed = null;
+    renderRemoteRoots();
+    renderObserved(observed);
     hideToken();
     update();
   }
@@ -463,6 +465,7 @@ export function createDevices() {
     say('Проверяем SSH и возможности Node…');
     root.value = '';
     observed = null;
+    renderRemoteRoots();
     renderObserved(null);
     const info = await request('probe', { alias: target });
     if (!current()) return;
