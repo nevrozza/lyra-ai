@@ -118,7 +118,11 @@ impl Policy {
             if !target.is_dir() || !target.starts_with(&workspace) || target == workspace {
                 return Err(denied("Output root must be an existing directory strictly inside the workspace"));
             }
-            if result.iter().any(|other: &PathBuf| crate::run::paths_overlap(other, &target)) {
+            let relative = target.strip_prefix(&workspace).map_err(|_| denied("Output root escaped workspace"))?;
+            if relative.components().any(|part| matches!(part, Component::Normal(name) if protected(name))) {
+                return Err(denied("Canonical output root crosses protected metadata"));
+            }
+            if result.iter().any(|other: &PathBuf| crate::run::paths_overlap(&crate::run::path_key(other), &crate::run::path_key(&target))) {
                 return Err(denied("Output roots must not overlap"));
             }
             validate_output_tree(&workspace, &target)?;
@@ -174,7 +178,7 @@ fn validate_output_tree(workspace: &Path, root: &Path) -> io::Result<()> {
     Ok(())
 }
 #[cfg(target_os = "linux")]
-fn reject_nested_mounts(workspace: &Path, root: &Path) -> io::Result<()> {
+pub(super) fn reject_nested_mounts(workspace: &Path, root: &Path) -> io::Result<()> {
     // dev() alone does not detect same-filesystem bind mounts. Mountinfo
     // encodes whitespace and backslashes as octal byte escapes.
     use std::os::unix::ffi::OsStringExt;
@@ -198,8 +202,8 @@ fn reject_nested_mounts(workspace: &Path, root: &Path) -> io::Result<()> {
             }
         }
         let mount = PathBuf::from(std::ffi::OsString::from_vec(decoded));
-        if mount.starts_with(root) || (mount.starts_with(workspace) && mount != workspace && root.starts_with(&mount)) {
-            return Err(denied("Output root crosses a nested Linux mount"));
+        if mount != workspace && (mount.starts_with(root) || (mount.starts_with(workspace) && root.starts_with(&mount))) {
+            return Err(denied("Remote path crosses a nested Linux mount"));
         }
     }
     Ok(())
@@ -227,6 +231,8 @@ pub(super) fn prepare(workspace: &Path, script: &str, policy: &Policy) -> io::Re
     }
     let scratch = tempfile::Builder::new().prefix("check-").tempdir_in(&base)?;
     let scratch_path = scratch.path().canonicalize()?;
+    #[cfg(target_os = "linux")]
+    reject_nested_mounts(&workspace, &workspace)?;
     let roots = policy.resolve(&workspace)?;
     #[cfg(windows)]
     debug_assert!(roots.is_empty());
