@@ -260,7 +260,7 @@ pub(super) async fn plan_context(
     }
 }
 
-pub(super) async fn plan_queued_context(
+pub(super) async fn plan_model_context(
     app: &Arc<App>, model: &str, requested: Option<u32>, slots: usize, models: usize,
 ) -> Result<Option<AutoChoice>, String> {
     let provider = ModelRef::parse(model)?.provider;
