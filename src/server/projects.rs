@@ -941,6 +941,16 @@ impl Store {
                 }
             }
         }
+        for id in &ids {
+            match fs::remove_dir_all(self.receipt_directory(*id)) {
+                Ok(()) => {},
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {},
+                Err(error) => {
+                    history_cleanup_failed += 1;
+                    eprintln!("Could not remove deleted chat receipts {id}: {error}");
+                }
+            }
+        }
         Ok(DeletedArchive { deleted_session_ids: ids, history_cleanup_failed })
     }
 

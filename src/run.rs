@@ -27,6 +27,7 @@ pub struct Snapshot {
     chat_context: BTreeMap<u64, ContextNotice>,
     chat_errors: BTreeSet<u64>,
     chat_completed: BTreeSet<u64>,
+    task_save_errors: BTreeMap<u64, String>,
     #[serde(skip)]
     next_delegation: u64,
     ai_model_actions: BTreeMap<String, AiAction>,
@@ -151,6 +152,7 @@ impl Snapshot {
             chat_context: BTreeMap::new(),
             chat_errors: BTreeSet::new(),
             chat_completed: BTreeSet::new(),
+            task_save_errors: BTreeMap::new(),
             next_delegation: 0,
             ai_model_actions: BTreeMap::new(),
             pinned: None,
@@ -647,6 +649,20 @@ impl Snapshot {
 
     pub fn projects_changed(&mut self) {
         self.projects_revision += 1;
+    }
+
+    pub(crate) fn task_save_error(&self, id: u64) -> Option<&str> {
+        self.task_save_errors.get(&id).map(String::as_str)
+    }
+
+    pub(crate) fn set_task_save_error(&mut self, id: u64, error: Option<String>) -> bool {
+        if self.task_save_errors.get(&id) == error.as_ref() { return false; }
+        match error {
+            Some(error) => { self.task_save_errors.insert(id, error); }
+            None => { self.task_save_errors.remove(&id); }
+        }
+        self.projects_changed();
+        true
     }
 }
 
