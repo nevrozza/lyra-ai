@@ -158,7 +158,7 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
         println!("LAN read-only telemetry (unauthenticated): http://{host}/metrics");
     }
     if let Some(supervisor) = &supervisor {
-        if let Err(error) = supervisor.ready(false, port, false) {
+        if let Err(error) = supervisor.ready(port) {
             app.strata_models.shutdown();
             app.ollama_service.shutdown();
             return Err(error);
