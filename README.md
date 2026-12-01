@@ -56,6 +56,8 @@ The MCP timeout defaults to 60 seconds in Codex. Lyra's new waits default to 330
 
 See [Codex MCP configuration](https://learn.chatgpt.com/docs/extend/mcp?surface=cli#other-configuration-options). Lyra defaults to loopback. Optional legacy LAN mode exposes only unauthenticated read-only `/metrics` and `/ram` to actual non-loopback peers; the dashboard, project data, MCP and all mutations remain loopback-only. For laptop work use the authenticated compute-only mode below.
 
+Benchmark execution has a dedicated `src/server/benchmark_runner.rs` coordinator shared by the dashboard and MCP. Admission, runner isolation and cleanup use the same checks; the original measurement and cleanup errors are retained when both fail. An empty or interrupted RustingStrata context profile no longer replaces an earlier measured profile. A failed run without any new context points is reported as failed instead of continuing with stale evidence. Measurement protocols and separate benchmark stores remain unchanged.
+
 ## Automatic context sizing
 
 Context preferences now use the same provider contract for chat, queued work, retry, benchmark admission and manual load/pin: explicit window, then saved window, then Auto. Ollama checks manual windows (including saved ones) against available model metadata; unavailable metadata is not treated as an unsupported window. RustingStrata checks its upstream context limits. The shared admission planner retains each provider's own memory and residency algorithm. For manual Load/Pin only, Ollama still permits its engine-default fallback if Auto cannot select a window; RustingStrata requires an explicit or successfully selected window. Neither engine silently falls back during inference. The two benchmark stores remain separate.
