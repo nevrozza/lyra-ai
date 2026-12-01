@@ -549,7 +549,53 @@ does impose the existing telemetry probe overhead while paired, even
 if the browser is closed.
 
 Both binaries must be updated together because older links do not
-recognize the status message. Provider start/stop and other mutations
-are intentionally not part of this read-only export. They require a
-separate explicit owner-authorized workflow. Actual Windows GPU probes,
+recognize the status message. Provider start/stop is not part of this read-only export. The separate
+owner-authorized workflow below handles those operations. Actual Windows GPU probes,
 provider behavior and two-device UI rendering remain to be verified.
+
+## Owner-authorized engine lifecycle control
+
+In the compute PC's local owner dashboard, enable **Управление движками**
+for the currently paired device. The permission is disabled by default,
+scoped to the current enrollment, and kept only for this host process.
+Revoking pairing or restarting the host clears the permission. Disabling
+it prevents further admitted actions but does not roll back an operation
+that has already been accepted.
+
+The laptop owner UI can then request Start/Stop for Ollama or RustingStrata.
+The typed request accepts only these two providers and two actions; there
+is no remote executable, argument list, environment, filesystem path or
+shell command. The local MCP credential cannot invoke the owner UI route,
+and the existing Compute-only MCP allowlist is unchanged. The host checks
+the grant and current device identity itself and uses the same context
+admission lock as delegation. Active Lyra work, benchmarks, concurrent
+admission and closed epochs prevent new engine actions. A queued task
+that has not begun may still be admitted later under normal queue rules.
+
+Starting uses the installed local Ollama executable or the PC's configured
+RustingStrata installation. No model or software download is initiated.
+A successful start response means the launch request was handled, not
+that the API is ready: use the live catalog/status to establish readiness.
+Stopping is limited to children owned by this Lyra instance, using its
+existing managed process tree; an independently started Ollama cannot be
+stopped by the laptop. The process-exit check is for the managed child,
+not a guarantee that every external application or driver has released
+resources. Direct external inference clients are not coordinated by the
+Lyra admission lock.
+
+The client UI shows process ownership separately from catalog availability.
+Actions are disabled when telemetry is absent or stale, permission is
+absent, or Lyra reports busy. These UI checks are advisory; the compute
+host independently enforces the actual admission and permission. Browser
+request cancellation does not cancel a submitted RPC waiter. There is
+no automatic retry, and on uncertain outcomes inspect status before
+another operation. Engine errors stay detailed in the local compute log;
+the laptop receives bounded operation messages, not local log paths.
+
+Both devices need matching builds. Managed engines still belong to the
+current compute epoch and are shut down during its teardown; a reconnect
+does not persist a remote start request. Existing startup options and
+ordinary/SSH modes remain supported. Automatic engine startup and
+persistent provider lifecycle independent of connection epochs are not
+implemented by this change. Runtime and process-exit behavior on actual
+hosts remain unverified.
