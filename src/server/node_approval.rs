@@ -25,6 +25,7 @@ pub(super) struct Request {
     pub(super) backend: String,
     pub(super) output_dirs: Vec<PathBuf>,
     pub(super) review: bool,
+    approval_required: bool,
     pub(super) created: u64,
 }
 
@@ -127,7 +128,7 @@ pub(super) fn begin(workspace: &Path, script: &str, backend: &str, output_dirs: 
     let pending = Pending { request: path(&dir, &id, "request"), decision: path(&dir, &id, "decision"),
         running: path(&dir, &id, "running"), stop: path(&dir, &id, "stop") };
     let request = Request { id, workspace: workspace.to_string_lossy().into_owned(), command: script.into(),
-        backend: backend.into(), output_dirs: output_dirs.to_vec(), review, created: now()? };
+        backend: backend.into(), output_dirs: output_dirs.to_vec(), review, approval_required: mode == Mode::Ask, created: now()? };
     publish(&pending.request, &request)?;
     let start = Instant::now();
     loop {
@@ -168,7 +169,7 @@ pub(super) fn pending() -> io::Result<Vec<View>> {
         if request.id != id || request.created > time || time - request.created >= if running { 460 } else { WAIT.as_secs() } {
             continue;
         }
-        if running || read::<Decision>(&path(&dir, id, "decision"))?.is_none() {
+        if running || (request.approval_required && read::<Decision>(&path(&dir, id, "decision"))?.is_none()) {
             requests.push(View { request, running, stopping: read::<bool>(&path(&dir, id, "stop"))?.is_some() });
         }
     }
@@ -182,7 +183,7 @@ pub(super) fn decide(id: &str, decision: Decision) -> io::Result<()> {
     let request = read::<Request>(&path(&dir, id, "request"))?
         .ok_or_else(|| invalid("Approval request expired or no longer exists"))?;
     let time = now()?;
-    if request.id != id || request.created > time || time - request.created >= WAIT.as_secs() {
+    if !request.approval_required || request.id != id || request.created > time || time - request.created >= WAIT.as_secs() {
         return Err(invalid("Approval request expired"));
     }
     if read::<bool>(&path(&dir, id, "running"))?.is_some() { return Err(invalid("Command is already running")); }
