@@ -1,7 +1,7 @@
 //! TLS transport authentication for the paired-client link. No listener or
 //! file access is created here. The owner provisions/persists identity and
 //! credentials in private storage via the explicit integration boundary.
-use std::{io, net::SocketAddr, sync::{Arc, Mutex}, time::Duration};
+use std::{io, net::SocketAddr, sync::{Arc, Mutex}, time::{Duration, Instant}};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -25,6 +25,7 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_AUTH: usize = 1024;
 const MAX_CERT: usize = 4096;
 const MAX_PAIRING: usize = 8192;
+const ATTEMPT_INTERVAL: Duration = Duration::from_secs(1);
 
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "Invalid Lyra TLS identity or authentication")
@@ -225,10 +226,13 @@ struct State {
     offer: Option<Offer>,
     token: Option<Token>,
     revoked: Option<watch::Sender<bool>>,
+    blocked: bool,
+    next_attempt: Option<Instant>,
 }
 
 /// One locally paired client and one active connection. The listener must
-/// separately bound admission/rate-limit unauthenticated sockets. It must
+/// separately bound socket admission. One handshake is allowed at a time
+/// and attempts are globally spaced by at least one second. It must
 /// also use owner-private durable storage for persistence callbacks.
 pub struct Host {
     identity: Identity,
@@ -240,7 +244,7 @@ impl Host {
     pub fn new(identity: Identity, token: Option<Token>) -> Self {
         Self {
             identity,
-            state: Mutex::new(State { offer: None, token, revoked: None }),
+            state: Mutex::new(State { offer: None, token, revoked: None, blocked: false, next_attempt: None }),
             slot: Arc::new(Semaphore::new(1)),
         }
     }
@@ -249,7 +253,7 @@ impl Host {
     /// a replacement client requires revoking the old identity first.
     pub fn offer(&self, endpoint: SocketAddr) -> io::Result<String> {
         let mut state = self.state.lock().expect("host auth");
-        if state.token.is_some() { return Err(denied()); }
+        if state.blocked || state.token.is_some() { return Err(denied()); }
         let offer = Offer::new(endpoint, fingerprint(&self.identity.certificate))?;
         let bundle = serde_json::to_string(&PairingWire { version: VERSION,
             offer: offer.copy_bundle()?, certificate_der: URL_SAFE_NO_PAD.encode(&self.identity.certificate) })?;
@@ -265,7 +269,10 @@ impl Host {
         state.offer = None;
         state.token = None;
         if let Some(revoked) = state.revoked.take() { revoked.send_replace(true); }
-        clear()
+        state.blocked = true;
+        clear()?;
+        state.blocked = false;
+        Ok(())
     }
 
     pub async fn accept(
@@ -274,6 +281,12 @@ impl Host {
         persist: impl FnOnce(&Token) -> io::Result<()>,
     ) -> io::Result<HostLink> {
         let permit = self.slot.clone().try_acquire_owned().map_err(|_| denied())?;
+        {
+            let mut state = self.state.lock().expect("host auth");
+            let now = Instant::now();
+            if state.blocked || state.next_attempt.is_some_and(|next| now < next) { return Err(denied()); }
+            state.next_attempt = Some(now + ATTEMPT_INTERVAL);
+        }
         timed(async move {
             socket.set_nodelay(true)?;
             let mut tls = TlsAcceptor::from(self.identity.config.clone()).accept(socket).await?;
@@ -282,13 +295,16 @@ impl Host {
             if request.version != VERSION { return Err(denied()); }
             let (reply, mut revoked) = {
                 let mut state = self.state.lock().expect("host auth");
+                if state.blocked { return Err(denied()); }
                 let reply = match request.kind {
                     Kind::Enroll if state.token.is_none() => {
                         let token = state.offer.as_mut().ok_or_else(denied)?.redeem(&request.token)?;
                         state.offer = None;
                         // Never acknowledge enrollment until the owner store
                         // has durably saved the independent device token.
+                        state.blocked = true;
                         persist(&token)?;
+                        state.blocked = false;
                         let reply = AuthReply::Enrolled { version: VERSION, token: token.expose() };
                         state.token = Some(token);
                         reply
@@ -323,6 +339,7 @@ impl HostLink {
     fn new(tls: server::TlsStream<TcpStream>, permit: OwnedSemaphorePermit, mut revoked: watch::Receiver<bool>) -> Self {
         let link = Link::start(Role::Compute, tls);
         let handle = link.handle();
+        if *revoked.borrow() { handle.close(); }
         let mut closed = handle.closed();
         tokio::spawn(async move {
             tokio::select! {
