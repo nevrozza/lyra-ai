@@ -7,8 +7,7 @@ use std::{
 
 use serde_json::{Value, json};
 use tokio::{
-    io::AsyncWriteExt,
-    process::{ChildStdin, Command},
+    process::Command,
 };
 
 use crate::{benchmark::{CodeModeSample, tasks::{Fixture,Scenario}}, ollama, run::ContextNotice};
@@ -39,7 +38,7 @@ mod outcome;
 pub(super) use outcome::{Reply, WorkProgress};
 
 mod process;
-use process::{Process, ScopedIo};
+use process::{Process, ScopedIo, rpc_reply, rpc_send};
 
 mod review_diff;
 mod tool_stream;
@@ -509,6 +508,8 @@ async fn run_inner(
         benchmark_run,
     )
     .map_err(|error| format!("Could not start Pi: {error}"))?;
+    let mut process = Process::new(child, mcp_enabled, protected_run.is_some(),
+        commands.is_some() || benchmark_run.is_some(), prompt)?;
     let log = |kind, title: &str, text: &str, status| {
         if let Some(trace) = trace {
             trace.event(kind, title, text, status);
@@ -520,8 +521,6 @@ async fn run_inner(
         &remote_root.map(|root| root.root.clone()).unwrap_or_else(|| workspace.display().to_string()),
         Some("running"),
     );
-    let mut process = Process::new(child, mcp_enabled, protected_run.is_some(),
-        commands.is_some() || benchmark_run.is_some(), prompt)?;
     let work_mode = commands.is_some() && !text_only;
     let mut outcome = outcome::State::new(
         task.as_ref().map(|task| task.context_description.to_owned()).unwrap_or_default(),
@@ -650,9 +649,7 @@ async fn run_inner(
                             }
                             Err(error) => json!({"ok": false, "message": error}),
                         };
-                        rpc_send(stdin, json!({
-                            "type": "extension_ui_response", "id": id, "value": result.to_string()
-                        })).await?;
+                        rpc_reply(stdin, id, result).await?;
                     }
                     Some("input") if ready && remote.is_some() => {
                         let id = event["id"].as_str().ok_or("Missing remote tool request ID")?;
@@ -677,7 +674,7 @@ async fn run_inner(
                         } else {
                             json!({"ok":false,"message":"COMPUTE_ONLY: desktop tools are disabled"})
                         };
-                        rpc_send(stdin, json!({"type":"extension_ui_response","id":id,"value":result.to_string()})).await?;
+                        rpc_reply(stdin, id, result).await?;
                     }
                     Some("input")
                         if ready && !text_only && event["title"] == "lyra:load-skill" =>
@@ -704,9 +701,7 @@ async fn run_inner(
                             Ok(mut data) => { data["ok"] = json!(true); data },
                             Err(error) => json!({"ok": false, "message": error}),
                         };
-                        rpc_send(stdin, json!({
-                            "type": "extension_ui_response", "id": id, "value": result.to_string()
-                        })).await?;
+                        rpc_reply(stdin, id, result).await?;
                     }
                     Some("input")
                         if ready && !text_only && !reviewing
@@ -753,9 +748,7 @@ async fn run_inner(
                             },
                             Err(error) => json!({"ok": false, "message": error.to_string()}),
                         };
-                        rpc_send(stdin, json!({
-                            "type": "extension_ui_response", "id": id, "value": result.to_string()
-                        })).await?;
+                        rpc_reply(stdin, id, result).await?;
                         if let Some(call_id) = call_id.as_deref() {
                             tool_stream.record_bridge(call_id, bridge_started.elapsed());
                         }
@@ -780,11 +773,7 @@ async fn run_inner(
                             )
                             .map_err(|error| error.to_string())?
                         };
-                        rpc_send(
-                            stdin,
-                            json!({"type": "extension_ui_response", "id": id, "value": result.to_string()}),
-                        )
-                        .await?;
+                        rpc_reply(stdin, id, result).await?;
                     }
                     Some("input") if ready && reviewing => {
                         let id = event["id"]
@@ -832,7 +821,7 @@ async fn run_inner(
                             }
                             _ => continue,
                         };
-                        rpc_send(stdin, json!({"type": "extension_ui_response", "id": id, "value": result.to_string()})).await?;
+                        rpc_reply(stdin, id, result).await?;
                     }
                     _ => {}
                 }
@@ -894,16 +883,7 @@ async fn run_inner(
                 tool_stream.execution_start(&event);
                 publish_tools(&tool_stream);
                 let name = event["toolName"].as_str().unwrap_or("tool");
-                if event["parentToolCallId"].as_str().is_some() {
-                    outcome.agent_usage.nested_calls += 1;
-                } else {
-                    outcome.agent_usage.direct_calls += 1;
-                }
-                if name == "codemode" { outcome.agent_usage.code_mode_calls += 1; }
-                // A previous report no longer describes the final state after more tools.
-                if work_mode || benchmark_run.is_some() {
-                    outcome.work_progress.invalidate_confirmation();
-                }
+                outcome.tool_started(&event, work_mode || benchmark_run.is_some());
                 if commands.is_some() && name == "run_command" {
                     continue;
                 }
@@ -911,11 +891,7 @@ async fn run_inner(
                 log(Kind::Tool, name, path, Some("running"));
             }
             Some("tool_execution_end") => {
-                if event["isError"] == true {
-                    outcome.agent_usage.tool_errors += 1;
-                    if event["toolName"]=="codemode" { *outcome.agent_usage.code_mode_errors.get_or_insert(0)+=1; }
-                    if event["parentToolCallId"].as_str().is_some() { *outcome.agent_usage.nested_tool_errors.get_or_insert(0)+=1; }
-                }
+                let status = outcome.tool_finished(&event, benchmark_run.is_some());
                 let timing = tool_stream.execution_end(&event);
                 publish_tools(&tool_stream);
                 let detail = timing.as_ref().map(|timing| serde_json::to_string(timing).unwrap_or_default()).unwrap_or_default();
@@ -923,27 +899,10 @@ async fn run_inner(
                     outcome.tool_timing(timing);
                 }
                 let name = event["toolName"].as_str().unwrap_or("tool");
-                if benchmark_run.is_some() && name=="finish_task" && event["isError"]!=true {
-                    if let Some(details)=event["result"]["details"].as_object(){let _=outcome.work_progress.confirm(&serde_json::to_string(details).unwrap_or_default());}
-                }
-                if name.starts_with("mcp__") && event["isError"] != true && event["result"]["isError"] != true { outcome.agent_usage.successful_mcp_calls += 1; }
                 if commands.is_some() && name == "run_command" {
                     log(Kind::Pi, "Tool timing", &detail, None);
-                }
-                if commands.is_some() && name == "run_command" {
                     continue;
                 }
-                let status = if event["isError"] == true {
-                    "error"
-                } else {
-                    if let Some(index) = ["read", "write", "edit"]
-                        .iter()
-                        .position(|tool| *tool == name)
-                    {
-                        outcome.successful_file_tools[index] = true;
-                    }
-                    "ok"
-                };
                 log(Kind::Tool, name, &detail, Some(status));
             }
             Some("message_end") if event["message"]["role"] == "assistant" => {
@@ -1087,13 +1046,6 @@ async fn write_project_instructions(
         text.push_str("\nEarlier turns and saved summaries, when present, belong to this same local Lyra chat even if the user switched models. Use the conversation you actually received to answer questions about earlier turns. Say if a specific detail is missing. Identify yourself by your model name or as Lyra.\n");
     }
     tokio::fs::write(path, text).await
-}
-
-async fn rpc_send(stdin: &mut ChildStdin, value: Value) -> Result<(), String> {
-    stdin
-        .write_all(format!("{value}\n").as_bytes())
-        .await
-        .map_err(|error| format!("Could not send RPC message to Pi: {error}"))
 }
 
 async fn configure_pi(
