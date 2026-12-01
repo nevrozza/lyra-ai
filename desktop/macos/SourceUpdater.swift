@@ -42,7 +42,7 @@ final class SourceUpdater {
             }
             DispatchQueue.main.async {
                 guard let self = self else { return }
-                self.checking = false
+                defer { self.checking = false }
                 guard let revision = revision else {
                     if manual { self.alert("Update check failed", "GitHub is unavailable. The installed client is unchanged.") }
                     return
@@ -129,7 +129,7 @@ final class SourceUpdater {
               values.isDirectory == true, values.isSymbolicLink == false,
               let bundle = Bundle(url: app) else { return false }
         return bundle.bundleIdentifier == "io.github.nevrozza.lyra-client"
-            && bundle.object(forInfoDictionaryKey: "LyraSourceRevision") as? String == revision
+            && (bundle.object(forInfoDictionaryKey: "LyraSourceRevision") as? String) == revision
             && FileManager.default.isExecutableFile(atPath: app.appendingPathComponent("Contents/MacOS/lyra-client").path)
     }
 
