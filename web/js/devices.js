@@ -66,7 +66,7 @@ export function createDevices() {
     get('device-role-node').disabled = busy || !online;
     const nodeMode = role === 'node';
     nodeRoot.disabled = !online || busy || !nodeMode;
-    nodeChecks.disabled = !online || busy || !nodeMode || !nodeBackend;
+    nodeChecks.disabled = !online || busy || !nodeMode || (!nodeBackend && !nodeChecks.checked);
     nodeOutputs.disabled = !online || busy || !nodeMode || !nodeChecks.checked;
     nodeSave.disabled = !online || busy || !nodeMode || !nodeRoot.value.trim()
       || (nodeChecks.checked && !nodeBackend) || nodeDraft().output_dirs.length > 16;
