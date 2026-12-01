@@ -268,10 +268,17 @@ administration routes, even through the SSH tunnel.
    to the same SSH hostname and port, and the tunnel alias must have no
    additional forwardings, proxies or remote command. Lyra starts only
    the fixed reverse forwarding from the desktop's port 8788 to the
-   laptop's loopback port 8788. If the managed SSH process exits, Compute-only
-   exits rather than silently switching transport or continuing unattended.
-   Restart to reconnect. This is not a guarantee of tunnel readiness or
-   remote server configuration; verify the connection and remote bind.
+   laptop's loopback port 8788. If the managed SSH process exits, the
+   local protected Compute-only server remains running and retries only
+   the reverse forwarding (2, 4, 8 seconds, capped at 60 seconds; reset
+   after the SSH process has lived for at least 120 seconds). The previous
+   child must exit before another is started. Each retry revalidates the
+   effective configuration of both aliases against the startup snapshot;
+   a configuration change or supervision error stops Compute-only and
+   requires an explicit local restart. Host-key checking stays strict.
+   Startup logs report SSH exit status, retry delay and OpenSSH diagnostics.
+   A running SSH process is not proof of tunnel readiness; verify the
+   connection and remote bind. No alternate transport or dashboard fallback.
    If disabled, the dialog supplies the manual tunnel command instead.
 5. Reveal/copy the token only when needed and transfer it via a trusted
    channel to the laptop. The ordinary settings response excludes it;
@@ -296,8 +303,12 @@ SSH key enrollment, remote admin access, or device discovery.
 On the laptop, explicitly enable new Node connections in System → Remote
 access before probing from the PC (also required after upgrading to this
 version). The profile UI and managed tunnel require manual verification on actual
-hosts before use. A tunnel disconnect during a task may leave remote file
-changes applied; inspect the workspace before retrying.
+hosts before use. A reverse-tunnel disconnect does not cancel already accepted queued tasks
+or automatically resubmit any task. Their separate Node sessions may still
+be connected. A lost Node session is not reconnected by this supervisor;
+existing cancellation, admission revocation and uncertain-RPC safeguards
+remain in force. A disconnect during a task may leave remote file changes
+applied; inspect the workspace before explicitly retrying.
 
 ### Remote security review: filesystem and worker boundaries
 
@@ -408,7 +419,9 @@ including its PID, mode and port; shutdown uses a separate stop marker.
 This directory is owner-controlled and must retain private Windows ACLs.
 Readiness means the local server reached its startup checkpoint, NOT
 proof that SSH forwarding is established or the OS sandbox works.
-The managed tunnel exiting still stops Compute-only. No automatic
+The managed reverse tunnel now reconnects without restarting the local
+Compute-only server. Tray readiness remains local-only, not SSH health;
+use the logs-folder action for retry and OpenSSH diagnostics. No automatic
 fallback to the ordinary dashboard occurs on failure.
 
 Use **Return to ordinary dashboard** to explicitly stop Compute-only and
