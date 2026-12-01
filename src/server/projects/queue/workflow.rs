@@ -147,7 +147,7 @@ pub(super) fn candidates(
             if record.tools_unsupported() || record.pi_check == Some(false) || (record.pi_check.is_none() && model != reviewer) {
                 continue;
             }
-            let Ok(manual) = Provider::RustingStrata.managed_context(app, &model, None) else { continue; };
+            let Ok(manual) = Provider::RustingStrata.context_preference(app, &model, None) else { continue; };
             let context = manual.or_else(|| app.strata_models.auto_context(app, &model, &metrics.gpus).tokens);
             if context.is_none() { continue; }
             let routing_cost=model_inspection::rs_routing_cost(app,&record,metrics,&model,context.map(u64::from));

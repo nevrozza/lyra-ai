@@ -195,7 +195,7 @@ fn exact_model(app: &App, metrics: &telemetry::Metrics, requested: &str, window:
             ollama_routing_cost(&record, metrics, &model, tokens, workload), ollama_score_identity(&record, metrics, &model))
     } else {
         let worker = engine.pi(Some(app))?;
-        let manual = engine.managed_context(app, &model, window)?;
+        let manual = engine.context_preference(app, &model, window)?;
         // A manual selection is not evidence that Auto can admit it.
         let solo = app.strata_models.auto_context(app, &model, &metrics.gpus);
         let selection = manual.map(|tokens| AutoChoice::manual(Some(tokens))).unwrap_or(solo);

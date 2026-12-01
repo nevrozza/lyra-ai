@@ -9,7 +9,7 @@ use axum::{
 
 use crate::{benchmark, context, model_name, ollama, run};
 
-use super::{App, ai_settings::RoutingMode, context_policy, providers::Provider};
+use super::{App, ai_settings::RoutingMode, context_policy, providers::{ModelRef, Provider}};
 
 pub(super) fn routes() -> Router<Arc<App>> {
     Router::new()
@@ -620,7 +620,7 @@ pub(super) async fn start_ordered_benchmark_batch(
                 if !installed.contains(name) {
                     return Err((StatusCode::NOT_FOUND, format!("Model is not installed: {name}")));
                 }
-                provider.managed_context(&store, name, None).map_err(|error| (StatusCode::BAD_REQUEST, error))?;
+                provider.context_preference(&store, name, None).map_err(|error| (StatusCode::BAD_REQUEST, error))?;
             }
         }
         // Never confuse a failed residency query with a clean GPU.
@@ -826,26 +826,25 @@ pub(super) fn execute_model_action(
 ) -> tokio::task::JoinHandle<Result<bool, String>> {
     tokio::spawn(async move {
         let result = async {
-            if super::providers::ModelRef::parse(&model)?.provider == super::providers::Provider::RustingStrata {
-                let store = app.clone();
-                return tokio::task::spawn_blocking(move || store.strata_models.change_model(&store, &model, action))
-                    .await.map_err(|error| error.to_string())?;
-            }
+            let engine = ModelRef::parse(&model)?.provider;
             let tokens = if action.uses_context() {
-                let record = model_settings(&app, &model)?;
-                if record.context_tokens.is_some() {
-                    context_policy::release_idle_profiles(&model, record.context_tokens, false).await?;
-                    record.context_tokens
-                } else {
-                    let selected = context_policy::select_idle_auto(&app, &model, 1, 1).await?;
-                    if selected.tokens.is_none() { eprintln!("Auto context for {model}: {}. Using Ollama default for load/pin.", selected.reason); }
-                    selected.tokens
+                let selected = context_policy::plan_model_context(&app, &model, None, 1, 1).await?
+                    .ok_or("Context admission is busy")?;
+                if selected.tokens.is_none() {
+                    if engine == Provider::RustingStrata { return Err(selected.reason.into()); }
+                    // Preserve Ollama's existing engine-default fallback for
+                    // explicit Load/Pin only. Inference still requires a window.
+                    eprintln!("Auto context for {model}: {}. Using Ollama default for load/pin.", selected.reason);
                 }
+                selected.tokens
             } else {
                 None
             };
-            tokio::task::spawn_blocking(move || ollama::change_model(&model, action, tokens))
-                .await.map_err(|error| error.to_string())?
+            let store = app.clone();
+            tokio::task::spawn_blocking(move || match engine {
+                Provider::Ollama => ollama::change_model(&model, action, tokens),
+                Provider::RustingStrata => store.strata_models.change_model(&store, &model, action, tokens),
+            }).await.map_err(|error| error.to_string())?
         }.await;
         app.metrics.lock().await.invalidate();
         app.task.send_modify(|snapshot| {

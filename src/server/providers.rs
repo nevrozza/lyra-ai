@@ -274,11 +274,7 @@ impl Provider {
             }
         }
         let record = super::models::model_settings(app, model)?;
-        let tokens = if self == Self::RustingStrata {
-            Self::select_context(requested, record.context_tokens)?
-        } else {
-            requested.or(record.context_tokens)
-        };
+        let tokens = self.validate_preferred_context(model, requested.or(record.context_tokens), estimate.as_ref())?;
         if !text_only {
             if self == Self::RustingStrata && record.tools_unsupported() {
                 return Err(format!("{model}: RustingStrata rejected native tools. Select another model or rerun the Pi check after updating the engine. Chat remains available."));
@@ -290,9 +286,6 @@ impl Provider {
                     Self::Ollama => format!("{model} failed Lyra's Pi benchmark. Choose another model or rerun the Pi benchmark in Lyra."),
                 });
             }
-        }
-        if self == Self::Ollama {
-            if let Some(tokens) = requested { context::validate_window(model, tokens, estimate.as_ref())?; }
         }
         Ok((tokens, capability.effective(record.think), record.code_mode))
     }
@@ -343,10 +336,31 @@ impl Provider {
         Ok(())
     }
 
-    pub(super) fn managed_context(self, app: &App, model: &str, requested: Option<u32>) -> Result<Option<u32>, String> {
-        if self == Self::Ollama { return Ok(None); }
-        let saved = super::models::model_context(app, model)?;
-        Self::select_context(requested, saved)
+    // Resolve the manual preference once: explicit > saved > Auto.
+    // Call on a blocking worker, as Ollama metadata may require HTTP.
+    // Missing metadata is not evidence that a window is unsupported.
+    pub(super) fn context_preference(self, app: &App, model: &str, requested: Option<u32>) -> Result<Option<u32>, String> {
+        let preferred = match requested {
+            Some(tokens) => Some(tokens),
+            None => super::models::model_context(app, model)?,
+        };
+        let estimate = if self == Self::Ollama && preferred.is_some() {
+            context::estimate(model)
+        } else { None };
+        self.validate_preferred_context(model, preferred, estimate.as_ref())
+    }
+
+    fn validate_preferred_context(self, model: &str, preferred: Option<u32>, estimate: Option<&context::Estimate>) -> Result<Option<u32>, String> {
+        match self {
+            Self::Ollama => {
+                if let Some(tokens) = preferred {
+                    if tokens == 0 { return Err("Context window must be positive".into()); }
+                    context::validate_window(model, tokens, estimate)?;
+                }
+                Ok(preferred)
+            }
+            Self::RustingStrata => Self::select_context(preferred, None),
+        }
     }
 
     fn select_context(requested: Option<u32>, saved: Option<u32>) -> Result<Option<u32>, String> {

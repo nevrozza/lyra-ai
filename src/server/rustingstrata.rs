@@ -204,7 +204,7 @@ impl Models {
         })
     }
 
-    pub(super) fn change_model(&self, app: &App, model: &str, action: ModelAction) -> Result<bool, String> {
+    pub(super) fn change_model(&self, app: &App, model: &str, action: ModelAction, tokens: Option<u32>) -> Result<bool, String> {
         let target = ModelRef::parse(model)?;
         if target.provider != Provider::RustingStrata { return Err("Wrong provider".into()); }
         let provider = Provider::RustingStrata.pi(Some(app))?;
@@ -239,13 +239,7 @@ impl Models {
             return Ok(true);
         }
         if action.uses_context() {
-            let tokens = match Provider::RustingStrata.managed_context(app, model, None)? {
-                Some(tokens) => tokens,
-                None => {
-                    let choice = self.auto_context(app, model, &crate::benchmark::gpu_snapshot());
-                    choice.tokens.ok_or(choice.reason)?
-                }
-            };
+            let tokens = tokens.ok_or("RustingStrata requires a selected context for load/pin")?;
             self.prepare(&provider, model, tokens)?;
             let mut state = self.state.lock().map_err(|error| error.to_string())?;
             if matches!(action, ModelAction::Pin) { state.pinned = Some((model.to_owned(), tokens)); }
@@ -408,7 +402,7 @@ impl Models {
 pub(super) async fn run_benchmark_model(app: &Arc<App>, model: &str, quick: bool) -> Result<(), String> {
     let store = app.clone();
     let name = model.to_owned();
-    let tokens = tokio::task::spawn_blocking(move || Provider::RustingStrata.managed_context(&store, &name, None))
+    let tokens = tokio::task::spawn_blocking(move || Provider::RustingStrata.context_preference(&store, &name, None))
         .await.map_err(|error| error.to_string())??;
     benchmarks::run(app, model, quick, tokens).await
 }
