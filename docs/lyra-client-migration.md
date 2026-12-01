@@ -432,8 +432,8 @@ flow still needs compilation and real two-device verification.
 
 ## Owner pairing dashboards
 
-Start the paired compute host with the existing explicit protected-runtime
-launch options. Its pairing dashboard binds only 127.0.0.1:8790 (override
+Start the paired compute host with the managed Windows runtime selection
+(or explicit protected-runtime launch options). Its pairing dashboard binds only 127.0.0.1:8790 (override
 with `--paired-ui-port`). Start `lyra-client serve` on the laptop, even
 before it is paired. Both processes print a private owner URL at interactive
 startup. Open each URL on its own device; the random per-process fragment
@@ -460,8 +460,58 @@ cleanup disables further pairing in the running process; inspect local
 work before restarting. Host revocation invalidates the device and signals
 the link to close; already applied operations are not rolled back.
 
-These are local browser interfaces, not native packaged windows. Startup
-still requires launching both programs and explicitly selecting the compute
-listener address and protected Pi runtime. Automatic runtime preparation,
-launcher/tray integration, telemetry and legacy SSH removal remain pending.
+These are local browser interfaces, not native packaged windows. Startup uses the dedicated launchers described below. Native/tray integration,
+telemetry and legacy SSH removal remain pending.
 Terminal pairing commands remain supported for offline administration.
+
+## Simple startup for Windows compute and macOS/Linux client
+
+On the Windows compute PC, run `Start-Lyra-Compute.cmd` from the repository.
+The launcher selects the sole usable private IPv4 address on an active
+physical adapter, asks the owner to choose when several are available,
+and accepts an explicit `-Address` for unusual networks. The RPC port
+defaults to 8789; the separate local owner UI uses 8790. No wildcard
+listener, firewall rule, VPN configuration, SSH key or system-wide
+permission change is installed by the launcher.
+
+For an existing valid managed Windows runtime, no additional Pi setup
+or npm download occurs. On first startup without a managed selection,
+the launcher asks for explicit owner consent and then invokes the
+existing official npm runtime installer. The installer uses installed
+Node.js/npm, checks the registry dependency lock, disables lifecycle
+scripts and grants AppContainer read/execute only on the newly prepared
+runtime tree. The common Lyra server lock is already held, and the
+paired listener is not opened until the runtime validates. The
+selection is persisted by the installer and reused after restart.
+A corrupt or missing-on-disk selected runtime fails closed rather than
+silently downloading a replacement or running unprotected Pi.
+
+Manual CLI examples (replace the address with the actual PC address):
+
+```powershell
+cargo run --bin lyra-agent -- --paired-listen 192.168.1.10:8789
+# First-time Windows provisioning, only with owner consent:
+cargo run --bin lyra-agent -- --paired-listen 192.168.1.10:8789 --paired-install-runtime
+# Optional locally configured RustingStrata startup:
+.\Start-Lyra-Compute.cmd -StartRustingStrata
+```
+
+The `--paired-runtime` and `--paired-entry` options remain available as
+a pair for custom installations; on non-Windows compute hosts they
+are still required. Do not mix explicit paths with installation
+authorization. Runtime preparation does not install Node.js itself
+or automatically update a valid existing Pi installation. Ollama must
+already be running locally when used, and RustingStrata startup remains
+an explicit owner choice. No runtime or engine preparation is performed
+on the workspace client.
+
+On macOS/Linux, run `bash Start-Lyra-Client.sh` from the checkout.
+On Windows (for client development), run `Start-Lyra-Client.cmd`.
+Both launch the separate binary with its loopback UI/MCP, optionally
+accepting `--port <port>`. The development launchers use Cargo's
+normal incremental run/build behavior and keep the interactive console
+open. Open the private owner URLs shown in those consoles and pair
+from the UI once. Subsequent startups reuse the saved pairing and
+projects. Both sides currently need matching builds, and a changed
+PC IP address still requires local reconfiguration/re-pairing.
+The existing ordinary Lyra launcher and legacy SSH setup are unchanged.
