@@ -355,54 +355,32 @@ pub(super) fn validate_root(root: &Path) -> io::Result<std::path::PathBuf> {
 /// the logical session (even while a command is waiting for approval).
 /// Do not carry sessions across reconnects; their mode, versions and root
 /// identity belong to this session only.
-pub(super) fn serve_roots_on(
-    profiles: Vec<super::workspace_policy::WorkspaceProfile>,
-    selectable: bool,
+pub(super) fn serve_workspace(
+    profile: super::workspace_policy::WorkspaceProfile,
     admission: super::node_access::Admission,
     receiver: std::sync::mpsc::Receiver<io::Result<Vec<u8>>>,
     disconnected: &std::sync::atomic::AtomicBool,
-    pinned: Option<super::remote_fs::Root>,
+    pinned: super::remote_fs::Root,
     mut respond: impl FnMut(&[u8]) -> io::Result<()>,
 ) -> io::Result<()> {
     use std::sync::{atomic::Ordering, mpsc};
     admission.check()?;
-    use super::remote_workspaces::RemoteRoot;
-    let mut entries = Vec::new();
-    for profile in profiles {
-        let root = validate_root(&profile.root)?;
-        if (selectable || pinned.is_some()) && root != profile.root { return Err(invalid("Saved workspace path changed")); }
-        let native_backend = if profile.native_checks { Some(super::sandbox::backend()?) } else { None };
-        let policy = if profile.native_checks { super::sandbox::Policy::new(&root, profile.output_dirs)? }
-            else if profile.output_dirs.is_empty() { super::sandbox::Policy::default() }
-            else { return Err(invalid("Output directories require native checks")); };
-        entries.push((RemoteRoot { id:profile.id, name:profile.name, root:root.to_str().ok_or_else(|| invalid("Workspace path is not UTF-8"))?.to_owned() }, root, native_backend, policy, profile.command_approval));
-    }
-    let roots = entries.iter().map(|(root, _, _, _, _)| root.clone()).collect::<Vec<_>>();
-    let selectable = selectable && roots.len() > 1;
-    super::remote_workspaces::validate(&roots)?;
-    for (index, (_, root, _, _, _)) in entries.iter().enumerate() {
-        if entries[..index].iter().any(|(_, other, _, _, _)| crate::run::paths_overlap(&crate::run::path_key(root), &crate::run::path_key(other))) {
-            return Err(invalid("Authorized workspaces must not overlap"));
-        }
-    }
+    let root = validate_root(&profile.root)?;
+    if root != profile.root { return Err(invalid("Saved workspace path changed")); }
+    let backend = if profile.native_checks { Some(super::sandbox::backend()?) } else { None };
+    let policy = if profile.native_checks { super::sandbox::Policy::new(&root, profile.output_dirs)? }
+        else if profile.output_dirs.is_empty() { super::sandbox::Policy::default() }
+        else { return Err(invalid("Output directories require native checks")); };
     // One session per OS account/data directory. Never delete an active lock.
     let directory = crate::data_directory().canonicalize()?;
     let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false)
         .open(directory.join("node-session.lock"))?;
     lock.try_lock().map_err(|error| io::Error::other(format!("Node session unavailable: {error}")))?;
     admission.check()?;
-
-    if pinned.is_some() && (selectable || entries.len() != 1) {
-        return Err(invalid("Pinned workspace session requires exactly one project"));
-    }
-    let mut workspace = if selectable { None } else {
-        let (_, root, backend, policy, approval) = &entries[0];
-        let root_guard = match pinned {
-            Some(guard) => guard.duplicate(root)?,
-            None => super::remote_fs::Root::capture(root)?,
-        };
-        Some(Workspace { root, root_guard, versions:FileVersions::default(), native_backend:*backend, policy:policy.clone(), approval:*approval, disconnected, admission:&admission, mode:None })
-    };
+    let root_guard = pinned.duplicate(&root)?;
+    let mut workspace = Workspace { root: &root, root_guard, versions: FileVersions::default(),
+        native_backend: backend, policy, approval: profile.command_approval, disconnected,
+        admission: &admission, mode: None };
     let mut last_id = None;
     loop {
         admission.check()?;
@@ -414,7 +392,7 @@ pub(super) fn serve_roots_on(
         };
         admission.check()?;
         if disconnected.load(Ordering::Acquire) { break; }
-        // The multiplexed adapter must not be able to bypass stdio's bound.
+        // The paired adapter must not be able to bypass the frame bound.
         if frame.len() > MAX_FRAME || frame.last() != Some(&b'\n') {
             return Err(invalid("Incomplete or oversized Node frame"));
         }
@@ -428,25 +406,10 @@ pub(super) fn serve_roots_on(
             Ok(request) => {
                 last_id = Some(request.id);
                 let input = &request.request;
-                let result = if selectable && input["tool"] == "hello" && workspace.is_none() {
-                    Ok(json!({"protocol":VERSION,"os":std::env::consts::OS,"arch":std::env::consts::ARCH,
-                        "terminal":false,"concurrency":1,"capabilities":["select_workspace"],"workspaces":roots}))
-                } else if selectable && input["tool"] == "select_workspace" {
-                    if workspace.is_some() {
-                        Err(invalid("Workspace selection is immutable"))
-                    } else if let Some((_, root, backend, policy, approval)) = entries.iter().find(|(entry, _, _, _, _)|
-                        input["id"].as_str() == Some(entry.id.as_str()) && input["root"].as_str() == Some(entry.root.as_str())) {
-                        let mut selected = Workspace { root, root_guard:super::remote_fs::Root::capture(root)?, versions:FileVersions::default(), native_backend:*backend, policy:policy.clone(), approval:*approval, disconnected, admission:&admission, mode:None };
-                        let result = selected.execute(&json!({"tool":"hello"}));
-                        if result.is_ok() { workspace = Some(selected); }
-                        result
-                    } else { Err(invalid("Workspace is not authorized by the laptop owner")) }
-                } else if let Some(workspace) = workspace.as_mut() {
-                    if workspace.mode.is_none()
-                        && !matches!(input["tool"].as_str(), Some("hello" | "set_session_mode")) {
-                        Err(invalid("Negotiate Work or Review before accessing the selected workspace"))
-                    } else { workspace.execute(input) }
-                } else { Err(invalid("Select an authorized workspace before using tools")) };
+                let result = if workspace.mode.is_none()
+                    && !matches!(input["tool"].as_str(), Some("hello" | "set_session_mode")) {
+                    Err(invalid("Negotiate Work or Review before accessing the selected workspace"))
+                } else { workspace.execute(input) };
                 match result {
                     Ok(result) => json!({"version": VERSION, "id": request.id, "ok": true, "result": result}),
                     Err(error) => json!({"version": VERSION, "id": request.id, "ok": false, "error": error.to_string()}),
