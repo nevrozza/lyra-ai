@@ -215,7 +215,7 @@ fn rpc_failure(error: std::io::Error) -> Response {
 
 async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(message): Json<Value>) -> Response {
     if headers.get("mcp-protocol-version").is_some_and(|value| {
-        !value.to_str().is_ok_and(|value| matches!(value, "2025-11-25" | "2025-06-18" | "2025-03-26"))
+        !value.to_str().is_ok_and(crate::server::mcp::version_supported)
     }) {
         return StatusCode::BAD_REQUEST.into_response();
     }
@@ -233,6 +233,22 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(message): Jso
     if message["method"] == "tools/call" && message["params"]["name"] == "register_project" {
         return register_project(&state, &message);
     }
+    // Codex can discover this local MCP even if the PC has not started yet.
+    // The advertised compute-only schema is shared with the host; actual
+    // calls still require a ready epoch and server-side authorization.
+    if let Some(mut reply) = crate::server::mcp::metadata(&message, true, || {
+        let mut instructions = crate::server::mcp::compute_instructions(
+            "COMPUTE_ONLY: paired workspace client. The compute PC must be connected and ready for delegated work; use inspect for its current capabilities.");
+        instructions.push_str("\nUse register_project with the exact existing local project directory. Create it locally with Codex first if necessary. New directories require owner approval once; call register_project again after approval to get the numeric Lyra project_id. Do not retry denied requests without permission.");
+        instructions
+    }) {
+        if message["method"] == "tools/list" {
+            if let Some(tools) = reply["result"]["tools"].as_array_mut() {
+                tools.push(registration_tool());
+            }
+        }
+        return Json(reply).into_response();
+    }
     let Some(handle) = ready_handle(&state) else {
         return (StatusCode::SERVICE_UNAVAILABLE, "Compute PC is not ready").into_response();
     };
@@ -248,7 +264,6 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(message): Jso
                 "Two long-running MCP calls already active; use status or cancel before starting another").into_response(),
         }
     } else { None };
-    let message_method = message["method"].as_str().unwrap_or_default().to_owned();
     // An HTTP caller disappearing must not drop a submitted link waiter.
     // Keep draining its reply, with the original bounded deadline; explicit
     // task cancellation remains a separate MCP tool. Never replay a call.
@@ -259,20 +274,7 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(message): Jso
     match result {
         Err(_) => (StatusCode::BAD_GATEWAY, "Compute request outcome unknown").into_response(),
         Ok(Ok(Outcome::Ok(Value::Null))) => StatusCode::ACCEPTED.into_response(),
-        Ok(Ok(Outcome::Ok(mut value))) => {
-            if message_method == "tools/list" {
-                if let Some(tools) = value["result"]["tools"].as_array_mut() {
-                    tools.push(registration_tool());
-                }
-            } else if message_method == "initialize" {
-                if let Some(result) = value["result"].as_object_mut() {
-                    let old = result.get("instructions").and_then(Value::as_str).unwrap_or_default();
-                    let instructions = format!("{old}\nWorkspace client: use register_project with the exact existing local project directory. Create the directory locally with Codex first if necessary. New directories require owner approval once; call register_project again after approval to get the numeric Lyra project_id. Do not retry denied requests without permission.");
-                    result.insert("instructions".into(), Value::String(instructions));
-                }
-            }
-            Json(value).into_response()
-        },
+        Ok(Ok(Outcome::Ok(value))) => Json(value).into_response(),
         Ok(Ok(Outcome::Error(_))) => (StatusCode::BAD_GATEWAY, "Compute request rejected").into_response(),
         Ok(Err(error)) => rpc_failure(error),
     }
