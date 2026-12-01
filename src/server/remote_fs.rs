@@ -1,7 +1,11 @@
 //! Remote-only filesystem boundary. The ordinary local file tools keep their
 //! existing semantics. Refuse aliases, linked regular files and nested mounts;
-//! Unix reads walk descriptors, never reopen a checked path by name.
+//! Unix reads, mutations and listing walk anchored directory descriptors.
 use std::{fs, io::{self, Read}, path::{Path, PathBuf}};
+
+#[cfg(unix)]
+#[path = "remote-fs/unix.rs"]
+mod unix;
 
 fn denied(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, message.into())
@@ -66,7 +70,7 @@ impl Root {
     pub(in crate::server) fn read(&self, relative: &Path, limit: u64) -> io::Result<(PathBuf, Vec<u8>)> {
         let target = self.resolve(relative, false)?;
         #[cfg(unix)]
-        let file = self.open_relative(&target)?;
+        let file = self.open_relative(&target, false)?;
         #[cfg(not(unix))]
         let file = open_file(&target)?;
         check_handle(&file, &self.handle)?;
@@ -76,41 +80,6 @@ impl Root {
         if bytes.len() as u64 > limit { return Err(denied("Remote file exceeds guarded read limit")); }
         self.check()?;
         Ok((target, bytes))
-    }
-
-    #[cfg(unix)]
-    fn open_relative(&self, target: &Path) -> io::Result<fs::File> {
-        use std::{ffi::CString, os::{fd::{AsRawFd, FromRawFd}, unix::ffi::OsStrExt}};
-        let relative = target.strip_prefix(&self.path).map_err(|_| denied("Remote path escaped workspace"))?;
-        let mut parts = relative.components().peekable();
-        let mut parent = self.handle.try_clone()?;
-        while let Some(part) = parts.next() {
-            let std::path::Component::Normal(name) = part else { return Err(denied("Invalid remote component")); };
-            let name = CString::new(name.as_bytes()).map_err(|_| denied("NUL in remote path"))?;
-            let directory = parts.peek().is_some();
-            // Inspect the entry before opening, then validate the opened
-            // object as well. O_NONBLOCK avoids hanging on a substituted FIFO.
-            let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-            if unsafe { libc::fstatat(parent.as_raw_fd(), name.as_ptr(), &mut stat, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let expected = if directory { libc::S_IFDIR } else { libc::S_IFREG };
-            if stat.st_mode & libc::S_IFMT != expected {
-                return Err(denied("Remote path contains a non-regular entry"));
-            }
-            let flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK
-                | if directory { libc::O_DIRECTORY } else { 0 };
-            let fd = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) };
-            if fd < 0 { return Err(io::Error::last_os_error()); }
-            let file = unsafe { fs::File::from_raw_fd(fd) };
-            check_handle(&file, &self.handle)?;
-            let meta = file.metadata()?;
-            if (directory && !meta.is_dir()) || (!directory && !meta.is_file()) {
-                return Err(denied("Remote path changed while opening"));
-            }
-            parent = file;
-        }
-        Ok(parent)
     }
 }
 
@@ -221,3 +190,4 @@ fn same_identity(a: &fs::File, b: &fs::File) -> io::Result<bool> {
     #[cfg(not(any(unix, windows)))]
     { let _ = (a, b); Err(denied("Remote filesystem identity unavailable on this OS")) }
 }
+

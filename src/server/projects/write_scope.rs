@@ -242,6 +242,55 @@ impl FileVersions {
     }
 }
 
+/// Unix Node uses the same edit/version semantics as ordinary Lyra, but
+/// never hands an absolute target to the local path-based mutation helper.
+#[cfg(unix)]
+pub(in crate::server) fn mutate_scoped(
+    root: &crate::server::remote_fs::Root,
+    versions: &mut FileVersions,
+    request: &str,
+    check_access: impl Fn() -> io::Result<()>,
+) -> io::Result<()> {
+    let change: Mutation = serde_json::from_str(request)?;
+    let relative = change.path().to_path_buf();
+    let target = root.resolve(&relative, matches!(&change, Mutation::Mkdir { .. }))?;
+    let result = (|| {
+        check_access()?;
+        if matches!(&change, Mutation::Mkdir { .. }) {
+            return root.mkdir(&relative, &check_access);
+        }
+        if matches!(&change, Mutation::CopySkillResource { .. }) {
+            return Err(invalid("Remote skill copying is not available"));
+        }
+        let current = match root.read(&relative, FILE_LIMIT as u64) {
+            Ok((actual, bytes)) if actual == target => Some(bytes),
+            Ok(_) => return Err(invalid("FILE_CHANGED: remote path changed during read")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        let replacing = matches!(&change, Mutation::Write { .. });
+        versions.validate(&target, current.as_deref(), replacing)?;
+        let full = replacing || versions.seen.get(&crate::run::path_key(&target)).is_some_and(|old| old.full);
+        let content = match change {
+            Mutation::Write { content, .. } => content,
+            Mutation::Edit { edits, .. } => edited_content(
+                std::str::from_utf8(current.as_deref().ok_or_else(|| invalid("File does not exist"))?)
+                    .map_err(|_| invalid("Only UTF-8 text can be edited"))?, edits)?,
+            _ => return Err(invalid("Unsupported remote mutation")),
+        };
+        if content.len() > FILE_LIMIT { return Err(invalid("File exceeds the 4 MiB guarded file limit")); }
+        root.replace(&relative, content.as_bytes(), current.as_deref(), FILE_LIMIT as u64, &check_access)?;
+        versions.remember(&target, content.into_bytes(), full);
+        Ok(())
+    })();
+    if let Err(error) = &result {
+        versions.conflict(&target, error);
+    } else {
+        versions.conflicts.remove(&crate::run::path_key(&target));
+    }
+    result
+}
+
 fn read_bytes(path: &Path) -> io::Result<Vec<u8>> {
     if !fs::metadata(path)?.is_file() {
         return Err(invalid("Only regular files can be read"));
