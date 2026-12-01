@@ -4,7 +4,7 @@
 
 Lyra is a local Pi worker runtime and dashboard for Ollama and RustingStrata. Codex owns planning and final acceptance; by default it submits the full settled dependency graph once, and Lyra autonomously runs queued local tasks, dependencies, guarded file changes, independent review, fixes and repeat review through MCP. Manual checkpoints are for unresolved consequential decisions or actionable blockers, not routine handoffs.
 
-For contributors: `src/server/execution.rs` owns the shared saved-chat and queued Pi execution path (model/context admission, cancellation, runtime observations and outcome). MCP dispatch lives in `mcp.rs`, dashboard chat HTTP handlers in `projects/chat.rs`, and durable queue scheduling in `projects/queue.rs`. Both interactive transports preserve their existing response envelope through `tool_output.rs`; the queue consumes the typed execution outcome directly.
+For contributors: `src/server/execution.rs` owns the shared saved-chat and queued Pi execution path (model/context admission, cancellation, runtime observations and outcome). MCP dispatch lives in `mcp.rs`, dashboard chat HTTP handlers in `projects/chat.rs`, and durable queue scheduling in `projects/queue.rs`. Both interactive transports preserve their existing response envelope through `tool_output.rs`; the queue consumes the typed execution outcome directly. Within Pi, `pi/prepare.rs` owns per-run staging and launch capabilities, `pi/dispatch.rs` handles extension tool requests, `pi/process.rs` owns subprocess I/O and teardown, and `pi/outcome.rs` records generation evidence. The main `pi.rs` connects those components without owning their internal state.
 
 ## Connect Codex
 
