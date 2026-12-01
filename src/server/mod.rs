@@ -206,8 +206,8 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
         strata_models: rustingstrata::Models::new(data.clone()),
         ollama_service: ollama_service::Service::new(data),
     });
-    let mut managed_tunnel = match tunnel_config {
-        Some((node, tunnel)) => Some(devices::start_tunnel(&node, &tunnel).await?),
+    let managed_tunnel = match tunnel_config {
+        Some((node, tunnel)) => Some(devices::ManagedTunnel::start(node, tunnel).await?),
         None => None,
     };
     if start_rustingstrata {
@@ -259,10 +259,9 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
     let result = tokio::select! {
         result = axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()) => result,
         result = tokio::signal::ctrl_c() => result,
-        result = devices::wait_tunnel(&mut managed_tunnel) => result,
+        result = devices::ManagedTunnel::supervise(managed_tunnel) => result,
         result = launcher_control::Supervisor::wait(supervisor.as_ref()) => result,
     };
-    drop(managed_tunnel);
     cleanup.abort();
     dispatch.abort();
     model_discovery.abort();
