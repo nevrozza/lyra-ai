@@ -84,7 +84,10 @@ async fn status(State(state): State<Shared>) -> Result<Json<Value>, ApiError> {
     let gate = node_access::status();
     let access = gate.as_ref().is_ok_and(|gate| !gate.blocked);
     let access_error = gate.err().map(|_| "Cannot read workspace access state; block access explicitly to repair it.");
-    let approvals = node_approval::pending().map_err(failed)?;
+    let (approvals, approval_error) = match node_approval::pending() {
+        Ok(approvals) => (approvals, None),
+        Err(_) => (Vec::new(), Some("Cannot read command approvals; inspect local approval storage.")),
+    };
     let (projects, project_approvals) = state.projects.view();
     Ok(Json(json!({
         "transport": transport,
@@ -100,6 +103,7 @@ async fn status(State(state): State<Shared>) -> Result<Json<Value>, ApiError> {
         "project_approvals": project_approvals,
         "synced": if ready_handle(&state).is_some() && access { state.control.synced.borrow().clone() } else { BTreeMap::new() },
         "approvals": approvals,
+        "approval_error": approval_error,
         "error": view.error,
     })))
 }
