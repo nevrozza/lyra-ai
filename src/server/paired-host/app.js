@@ -1,22 +1,6 @@
 "use strict";
-const fragment = location.hash.slice(1);
-if (fragment) {
-  sessionStorage.setItem("lyra-compute-owner-token", fragment);
-  history.replaceState(null, "", "/");
-}
-const token = sessionStorage.getItem("lyra-compute-owner-token");
-const $ = id => document.getElementById(id);
 let permissionBusy = false;
-let busy = false, refreshing = false, latest = null, expiry = 0;
-function error(message) { $("error").textContent = message; $("error").hidden = !message; }
-async function api(path, method = "GET", body) {
-  if (!token) throw new Error("Открой ссылку владельца, выведенную при запуске Lyra Compute.");
-  const options = {method, headers:{Authorization:"Bearer " + token},cache:"no-store"};
-  if (body !== undefined) { options.headers["Content-Type"] = "application/json"; options.body = JSON.stringify(body); }
-  const response = await fetch(path, options);
-  if (!response.ok) throw new Error(response.status === 401 ? "Открой новую ссылку владельца." : await response.text() || "Ошибка сервера");
-  return response.status === 204 ? null : response.json();
-}
+let busy = false, latest = null, expiry = 0;
 function hide() { expiry = 0; $("bundle").value = ""; $("offer").hidden = true; }
 function render() {
   const state = latest;
@@ -24,7 +8,14 @@ function render() {
   $("revoke").hidden = !state || (!state.paired && !state.blocked && !expiry);
   $("revoke").disabled = busy;
   $("engine-control").disabled = permissionBusy || busy || !state?.paired || !!state?.blocked;
-  if (!state) return;
+  if (!state) {
+    $("connection").textContent = "Недоступно";
+    $("connection").dataset.state = "";
+    $("detail").textContent = "Нет актуального состояния вычислительного сервера.";
+    $("engine-control").checked = false;
+    hide();
+    return;
+  }
   if (!permissionBusy) $("engine-control").checked = !!state.engine_control;
   $("endpoint").textContent = state.endpoint;
   const labels = {listening:"Ожидает подключения",authenticating:"Авторизация",authenticated:"Подключено",stopped:"Остановлено"};
@@ -39,17 +30,11 @@ function render() {
     else $("expiry").textContent = "Осталось " + Math.floor(seconds/60) + ":" + String(seconds%60).padStart(2,"0");
   }
 }
-async function refresh() {
-  if (refreshing) return;
-  refreshing = true;
-  try { latest = await api("/local/status"); render(); }
-  catch(e) { error(e.message); }
-  finally { refreshing = false; }
-}
+const refresh = statusPoll(state => { latest = state; render(); }, () => { latest = null; render(); });
 $("pair").onclick = async () => {
   busy = true; render(); error("");
   try {
-    const offer = await api("/local/pair", "POST");
+    const offer = await api("/local/pair", {});
     $("bundle").value = offer.bundle; expiry = Date.now() + offer.expires_seconds * 1000;
     $("offer").hidden = false;
   } catch(e) { error(e.message); }
@@ -58,7 +43,7 @@ $("pair").onclick = async () => {
 $("revoke").onclick = async () => {
   if (!confirm("Отозвать сопряжение? Активная работа ноутбука будет остановлена.")) return;
   busy = true; render(); error("");
-  try { await api("/local/revoke", "POST"); hide(); }
+  try { await api("/local/revoke", {}); hide(); }
   catch(e) { error(e.message); }
   finally { busy = false; await refresh(); render(); }
 };
@@ -69,8 +54,8 @@ $("copy").onclick = async () => {
 $("hide").onclick = () => { $("bundle").value = ""; $("offer").hidden = true; };
 $("engine-control").onchange = async () => {
   permissionBusy = true; render(); error("");
-  try { await api("/local/engine-control", "POST", {enabled:$("engine-control").checked}); }
+  try { await api("/local/engine-control", {enabled:$("engine-control").checked}); }
   catch(e) { error(e.message); }
   finally { permissionBusy = false; await refresh(); render(); }
 };
-refresh(); setInterval(refresh,2000); setInterval(render,1000);
+refresh(); setInterval(render,1000);
