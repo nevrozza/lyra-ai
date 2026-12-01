@@ -193,10 +193,17 @@ impl Models {
         }
     }
 
-    // Only the desktop owner's explicit startup flag may use this in compute mode.
+    // Only locally configured executables are used in compute mode.
     pub(super) fn start_configured(&self) -> io::Result<()> {
+        self.start_configured_if(|| true)
+    }
+
+    /// Check the epoch while holding the same provider lock used by host
+    /// shutdown. A late blocking worker must not restart a stopped host.
+    pub(super) fn start_configured_if(&self, allowed: impl FnOnce() -> bool) -> io::Result<()> {
         let settings = engine::Settings::load(&self.data)?;
         let mut state = self.state.lock().map_err(|error| io::Error::other(error.to_string()))?;
+        if !allowed() { return Err(io::Error::other("Engine start no longer authorized")); }
         state.confirmed_stopped().map_err(io::Error::other)?;
         state.start(&settings, &self.data).map_err(|(_, message)| io::Error::other(message))
     }

@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use tokio::{net::TcpListener, sync::{Mutex, mpsc, watch}, task::JoinSet};
 
 use crate::{Options, run::Snapshot};
-use super::{App, compute_worker, mcp, node, projects, remote_workspaces};
+use super::{App, EngineServices, compute_worker, mcp, node, projects, remote_workspaces};
 
 fn runtime(options: &Options) -> io::Result<compute_worker::Runtime> {
     compute_worker::Runtime::new(
@@ -57,6 +57,13 @@ pub(super) async fn serve(mut options: Options, data: PathBuf) -> io::Result<()>
         return Err(io::Error::other("Use an explicit private IPv4 or loopback address and nonzero port"));
     }
     prepare_runtime(&mut options).await?;
+    let engines = Arc::new(EngineServices::new(&data));
+    let _shutdown = HostShutdown(engines.clone());
+    if options.paired_start_rustingstrata {
+        let engines = engines.clone();
+        tokio::task::spawn_blocking(move || engines.strata.start_configured())
+            .await.map_err(io::Error::other)??;
+    }
     let (store, host) = HostStore::open(&data)?;
     let store = Arc::new(store);
     let host = Arc::new(host);
@@ -95,11 +102,13 @@ pub(super) async fn serve(mut options: Options, data: PathBuf) -> io::Result<()>
         let options = options.clone();
         let data = data.clone();
         let host = host.clone();
+        let engines = engines.clone();
         move |link| {
             let options = options.clone();
             let data = data.clone();
             let host = host.clone();
-            async move { serve_epoch(link, &options, &data, host).await }
+            let engines = engines.clone();
+            async move { serve_epoch(link, &options, &data, host, &engines).await }
         }
     });
     tokio::pin!(service);
@@ -139,7 +148,7 @@ pub(super) async fn serve(mut options: Options, data: PathBuf) -> io::Result<()>
     }
 }
 
-async fn serve_epoch(mut link: HostLink, options: &Options, data: &Path, host: Arc<Host>) -> io::Result<()> {
+async fn serve_epoch(mut link: HostLink, options: &Options, data: &Path, host: Arc<Host>, engines: &EngineServices) -> io::Result<()> {
     let handle = link.handle();
     let incoming = match tokio::time::timeout(Duration::from_secs(30), link.recv()).await {
         Ok(Some(incoming)) => incoming,
@@ -179,15 +188,10 @@ async fn serve_epoch(mut link: HostLink, options: &Options, data: &Path, host: A
         paired: Some(handle.clone()), slot: Mutex::default(), pi_runtime: runtime(options)?,
     };
     let app = super::build_app(options, data.to_path_buf(), "paired-client".into(), None,
-        Some(compute), store, None, directory.join("delegation-quality.json"))?;
+        Some(compute), store, None, directory.join("delegation-quality.json"), engines)?;
     let _shutdown = EpochShutdown(&app);
     if let Err((_, error)) = app.projects.recover_tasks() {
         return Err(io::Error::other(format!("Paired queue recovery failed: {error}")));
-    }
-    if options.paired_start_rustingstrata {
-        let app = app.clone();
-        tokio::task::spawn_blocking(move || app.strata_models.start_configured())
-            .await.map_err(io::Error::other)??;
     }
     let mut background = JoinSet::new();
     background.spawn(projects::queue::dispatch(app.clone()));
@@ -284,15 +288,20 @@ fn project_mapping(app: &App) -> Value {
     json!({"projects": roots.iter().map(|(id, root)| json!({"project_id": id, "client_id": root.id})).collect::<Vec<_>>()})
 }
 
-// Also close admission and stop locally managed engines if the supervisor
-// times out and drops this handler before its normal drain completes.
+// Close admission even if the supervisor drops the epoch before normal
+// drain completes. Provider lifetime is deliberately not tied to this guard.
 struct EpochShutdown<'a>(&'a App);
 impl Drop for EpochShutdown<'_> {
     fn drop(&mut self) {
         self.0.task.send_modify(Snapshot::close);
-        self.0.strata_models.shutdown();
-        self.0.ollama_service.shutdown();
     }
+}
+
+// The outer service owns provider lifetime, including failed startup or
+// fatal epoch cleanup. A normal reconnect does not run this guard.
+struct HostShutdown(Arc<EngineServices>);
+impl Drop for HostShutdown {
+    fn drop(&mut self) { self.0.shutdown(); }
 }
 
 async fn drain(app: &Arc<App>) -> io::Result<()> {

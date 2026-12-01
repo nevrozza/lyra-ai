@@ -294,9 +294,8 @@ supervisor's five-second cleanup deadline can stop the host rather than
 reconnect if draining is slow; it is not proof of OS process teardown.
 Already-applied file changes are not rolled back; previously queued but
 not executed jobs may resume under existing queue rules after reconnect.
-Configured managed engines are stopped on epoch teardown, so reconnect
-may require engine startup again. Transport status alone is not MCP
-readiness.
+Managed engines now belong to the outer host and survive successful epoch
+teardown. Transport status alone is not MCP readiness.
 
 The standalone client, its local MCP/guarded workspace adapter, dynamic
 project updates, pairing UI and real-host validation remain to be implemented.
@@ -592,10 +591,43 @@ no automatic retry, and on uncertain outcomes inspect status before
 another operation. Engine errors stay detailed in the local compute log;
 the laptop receives bounded operation messages, not local log paths.
 
-Both devices need matching builds. Managed engines still belong to the
-current compute epoch and are shut down during its teardown; a reconnect
-does not persist a remote start request. Existing startup options and
-ordinary/SSH modes remain supported. Automatic engine startup and
-persistent provider lifecycle independent of connection epochs are not
-implemented by this change. Runtime and process-exit behavior on actual
-hosts remain unverified.
+Both devices need matching builds. Managed engines belong to the outer
+compute host process, not the current connection epoch (see below).
+Existing startup options and ordinary/SSH modes remain supported.
+Runtime and process-exit behavior on actual hosts remain unverified.
+
+## Host-owned provider lifetime
+
+The paired compute host constructs its Ollama Service and RustingStrata
+Models once, before accepting clients. Each admitted App gets shared
+references to those services; all task snapshots, project catalogs,
+workspace admission, inference brokers, queues and other epoch-local
+state are constructed separately. No old task authority is transferred
+to the new App. The existing per-epoch shutdown guard still closes its
+snapshot, and the host still drains the old App before admitting the next
+connection. An uncertain cleanup terminates supervision.
+
+A normal disconnect, project permission change or pairing revocation
+does not by itself stop the managed provider processes. The outer host
+shutdown guard stops them when the compute service exits, including fatal
+cleanup failure. An explicit authorized Stop still terminates the owned
+provider. The optional local --paired-start-rustingstrata flag now starts
+the engine once at host startup; it does not undo a later owner stop at
+every reconnect. A blocking paired RustingStrata start rechecks epoch
+authorization inside the provider lock used by host shutdown.
+
+Loaded models can consequently remain resident during a brief network
+interruption, subject to normal provider keep-alive/eviction and actual
+engine health. There is no new pinning policy, no guarantee of VRAM
+residency or task continuation, and no new permission to use another
+device's project catalog. Revocation still ends active workspace access.
+If the owner wants the engines stopped as well, stop them explicitly
+before revoking or exit Lyra Compute. The model services are intentionally
+host-global; a newly paired device does not get a fresh inference process
+or automatic access to the previous device's Lyra history.
+
+A fresh epoch re-samples resources and the catalog; it does not reuse
+stale UI metrics. No wire protocol change is required for this lifetime
+refactor. Ordinary and legacy SSH startup retain their existing shutdown
+behavior. Actual reconnect, GPU residency and process cleanup on Windows
+need manual verification.
