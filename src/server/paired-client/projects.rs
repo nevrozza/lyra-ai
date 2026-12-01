@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use lyra_agent::client_link::Project;
 use serde::{Deserialize, Serialize};
 
-use super::{devices::WorkspaceProfile, node, node_approval, remote_fs, remote_workspaces};
+use super::{workspace_policy::WorkspaceProfile, node, node_approval, remote_fs, remote_workspaces};
 
 const MAX_PROJECTS: usize = 64;
 const MAX_RECORD: u64 = 512 * 1024;
