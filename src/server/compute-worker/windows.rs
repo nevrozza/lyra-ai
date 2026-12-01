@@ -1,0 +1,316 @@
+//! Windows worker bootstrap. Uses an ephemeral, capability-free AppContainer
+//! and a kill-on-close job with an active-process limit of one. No loopback
+//! exception, firewall changes, credentials, shell, or unrestricted retry.
+use std::{
+    ffi::{OsStr, c_void},
+    io, fs,
+    os::windows::ffi::OsStrExt,
+    path::{Path, PathBuf},
+    process::Stdio,
+    ptr::{null, null_mut},
+};
+
+use serde::{Deserialize, Serialize};
+use tokio::process::Command;
+use windows_sys::Win32::{
+    Foundation::{CloseHandle, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, LocalFree, SetHandleInformation, WAIT_OBJECT_0},
+    Security::{
+        SECURITY_CAPABILITIES, PSID, FreeSid, GetTokenInformation, TOKEN_QUERY, TokenIsAppContainer,
+        Authorization::ConvertSidToStringSidW,
+        Isolation::{CreateAppContainerProfile, DeleteAppContainerProfile},
+    },
+    System::{
+        Console::{GetStdHandle, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE},
+        JobObjects::{
+            CreateJobObjectW, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, SetInformationJobObject,
+        },
+        Threading::{
+            CreateProcessW, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
+            DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess,
+            InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcessToken,
+            PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+            PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, ResumeThread, STARTF_USESTDHANDLES,
+            STARTUPINFOEXW, UpdateProcThreadAttribute, WaitForSingleObject, INFINITE,
+        },
+    },
+};
+
+use super::denied;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Plan {
+    executable: PathBuf,
+    args: Vec<String>,
+    env: Vec<(String, String)>,
+    cwd: PathBuf,
+}
+
+pub(super) fn wrap(stage: &Path, command: &Command) -> io::Result<Command> {
+    let source = command.as_std();
+    let string = |value: &OsStr| value.to_str().map(str::to_owned)
+        .ok_or_else(|| denied("Windows protected worker requires Unicode arguments"));
+    let plan = Plan {
+        executable: PathBuf::from(source.get_program()),
+        args: source.get_args().map(string).collect::<io::Result<_>>()?,
+        env: source.get_envs().filter_map(|(name, value)| value.map(|value| (name, value)))
+            .map(|(name, value)| Ok((string(name)?, string(value)?))).collect::<io::Result<_>>()?,
+        cwd: source.get_current_dir().ok_or_else(|| denied("Missing protected worker cwd"))?.to_path_buf(),
+    };
+    let path = stage.join("launch.json");
+    fs::write(&path, serde_json::to_vec(&plan)?)?;
+    let mut wrapped = Command::new(std::env::current_exe()?);
+    wrapped.arg("--internal-compute-worker").arg(path).current_dir(stage).env_clear();
+    for name in ["SystemRoot", "WINDIR", "SystemDrive"] {
+        if let Some(value) = std::env::var_os(name) { wrapped.env(name, value); }
+    }
+    wrapped.creation_flags(CREATE_NO_WINDOW);
+    Ok(wrapped)
+}
+
+struct Handle(HANDLE);
+impl Handle {
+    fn new(raw: HANDLE) -> io::Result<Self> {
+        if raw.is_null() || raw == INVALID_HANDLE_VALUE { return Err(io::Error::last_os_error()); }
+        Ok(Self(raw))
+    }
+}
+impl Drop for Handle {
+    fn drop(&mut self) { unsafe { CloseHandle(self.0); } }
+}
+
+struct Profile {
+    name: Vec<u16>,
+    sid: PSID,
+}
+impl Profile {
+    fn new(name: &str) -> io::Result<Self> {
+        let name = wide(OsStr::new(name))?;
+        let description = wide(OsStr::new("Ephemeral Lyra compute worker"))?;
+        let mut sid = null_mut();
+        let result = unsafe {
+            CreateAppContainerProfile(name.as_ptr(), description.as_ptr(), description.as_ptr(),
+                null(), 0, &mut sid)
+        };
+        // Never reuse a previous identity: it could have old grants or
+        // network exemptions. Creation must succeed for this fresh run.
+        if result < 0 || sid.is_null() {
+            return Err(denied(format!("CreateAppContainerProfile failed: {result:#x}")));
+        }
+        Ok(Self { name, sid })
+    }
+
+    fn sid_string(&self) -> io::Result<String> {
+        let mut text = null_mut();
+        if unsafe { ConvertSidToStringSidW(self.sid, &mut text) } == 0 || text.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let mut length = 0;
+        unsafe {
+            while *text.add(length) != 0 { length += 1; }
+            let result = String::from_utf16_lossy(std::slice::from_raw_parts(text, length));
+            LocalFree(text.cast());
+            Ok(result)
+        }
+    }
+}
+impl Drop for Profile {
+    fn drop(&mut self) {
+        unsafe {
+            FreeSid(self.sid);
+            DeleteAppContainerProfile(self.name.as_ptr());
+        }
+    }
+}
+
+struct Attributes {
+    pointer: LPPROC_THREAD_ATTRIBUTE_LIST,
+    _storage: Vec<usize>,
+}
+impl Attributes {
+    fn new(count: u32) -> io::Result<Self> {
+        let mut size = 0usize;
+        unsafe { InitializeProcThreadAttributeList(null_mut(), count, 0, &mut size); }
+        if size == 0 { return Err(io::Error::last_os_error()); }
+        let mut storage = vec![0usize; size.div_ceil(size_of::<usize>())];
+        let pointer = storage.as_mut_ptr().cast();
+        if unsafe { InitializeProcThreadAttributeList(pointer, count, 0, &mut size) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self { pointer, _storage: storage })
+    }
+
+    fn set<T>(&mut self, attribute: usize, value: &T) -> io::Result<()> {
+        if unsafe {
+            UpdateProcThreadAttribute(self.pointer, 0, attribute,
+                (value as *const T).cast::<c_void>(), size_of::<T>(), null_mut(), null_mut())
+        } == 0 { return Err(io::Error::last_os_error()); }
+        Ok(())
+    }
+}
+impl Drop for Attributes {
+    fn drop(&mut self) { unsafe { DeleteProcThreadAttributeList(self.pointer); } }
+}
+
+pub(super) fn run(plan_path: &Path) -> io::Result<i32> {
+    let stage = plan_path.parent().ok_or_else(|| denied("Missing worker stage"))?.canonicalize()?;
+    if plan_path.file_name() != Some(OsStr::new("launch.json"))
+        || stage.parent() != Some(std::env::temp_dir().canonicalize()?.as_path())
+        || !stage.file_name().and_then(OsStr::to_str).is_some_and(|name| name.starts_with("lyra-pi-project-")) {
+        return Err(denied("Unexpected protected worker launch plan location"));
+    }
+    let path = stage.join("launch.json");
+    let plan: Plan = serde_json::from_slice(&fs::read(&path)?)?;
+    fs::remove_file(&path)?;
+    let executable = plan.executable.canonicalize()?;
+    let cwd = plan.cwd.canonicalize()?;
+    if !executable.is_file() || executable.starts_with(&stage) || !cwd.starts_with(&stage) || !cwd.is_dir() {
+        return Err(denied("Invalid protected worker executable/cwd"));
+    }
+    // Tempfile chooses a fresh name; profile creation rejects collisions.
+    let name = format!("LyraAI.ComputePi.{}.{}", std::process::id(),
+        stage.file_name().and_then(OsStr::to_str).ok_or_else(|| denied("Invalid stage name"))?);
+    let profile = Profile::new(&name)?;
+    grant_stage(&stage, &profile.sid_string()?)?;
+
+    let job = Handle::new(unsafe { CreateJobObjectW(null(), null()) })?;
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+    limits.BasicLimitInformation.ActiveProcessLimit = 1;
+    if unsafe {
+        SetInformationJobObject(job.0, JobObjectExtendedLimitInformation,
+            (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32)
+    } == 0 { return Err(io::Error::last_os_error()); }
+
+    let handles = unsafe { [GetStdHandle(STD_INPUT_HANDLE), GetStdHandle(STD_OUTPUT_HANDLE), GetStdHandle(STD_ERROR_HANDLE)] };
+    for handle in handles {
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE
+            || unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } == 0 {
+            return Err(denied("Protected worker requires three inheritable stdio pipes"));
+        }
+    }
+
+    let capabilities = SECURITY_CAPABILITIES {
+        AppContainerSid: profile.sid,
+        Capabilities: null_mut(),
+        CapabilityCount: 0,
+        Reserved: 0,
+    };
+    let jobs = [job.0];
+    let mut attributes = Attributes::new(3)?;
+    attributes.set(PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES as usize, &capabilities)?;
+    attributes.set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize, &handles)?;
+    // Atomic membership at process creation avoids a runnable or orphaned
+    // untracked child if the helper is killed during startup.
+    attributes.set(PROC_THREAD_ATTRIBUTE_JOB_LIST as usize, &jobs)?;
+    let mut startup = STARTUPINFOEXW::default();
+    startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup.StartupInfo.hStdInput = handles[0];
+    startup.StartupInfo.hStdOutput = handles[1];
+    startup.StartupInfo.hStdError = handles[2];
+    startup.lpAttributeList = attributes.pointer;
+    let mut process = PROCESS_INFORMATION::default();
+    let application = wide(executable.as_os_str())?;
+    let cwd = wide(cwd.as_os_str())?;
+    let mut args = Vec::new();
+    quote(&mut args, executable.as_os_str())?;
+    for arg in &plan.args {
+        args.push(b' ' as u16);
+        quote(&mut args, OsStr::new(arg))?;
+    }
+    args.push(0);
+    let mut environment = environment(&plan.env)?;
+    if unsafe {
+        CreateProcessW(application.as_ptr(), args.as_mut_ptr(), null(), null(), 1,
+            CREATE_NO_WINDOW | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
+            environment.as_mut_ptr().cast(), cwd.as_ptr(), &startup.StartupInfo, &mut process)
+    } == 0 { return Err(io::Error::last_os_error()); }
+    let child = Handle::new(process.hProcess)?;
+    let thread = Handle::new(process.hThread)?;
+    verify_container(child.0)?;
+    if unsafe { ResumeThread(thread.0) } == u32::MAX { return Err(io::Error::last_os_error()); }
+    if unsafe { WaitForSingleObject(child.0, INFINITE) } != WAIT_OBJECT_0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut code = 0u32;
+    if unsafe { GetExitCodeProcess(child.0, &mut code) } == 0 { return Err(io::Error::last_os_error()); }
+    Ok(code as i32)
+}
+
+fn verify_container(process: HANDLE) -> io::Result<()> {
+    let mut token = null_mut();
+    if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let token = Handle::new(token)?;
+    let mut is_container = 0u32;
+    let mut size = 0u32;
+    if unsafe {
+        GetTokenInformation(token.0, TokenIsAppContainer,
+            (&mut is_container as *mut u32).cast(), size_of::<u32>() as u32, &mut size)
+    } == 0 || is_container != 1 {
+        return Err(denied("Worker did not receive an AppContainer token"));
+    }
+    Ok(())
+}
+
+fn grant_stage(stage: &Path, sid: &str) -> io::Result<()> {
+    let system = std::env::var_os("SystemRoot").map(PathBuf::from)
+        .ok_or_else(|| denied("Missing Windows SystemRoot"))?;
+    if !system.is_absolute() { return Err(denied("Invalid SystemRoot")); }
+    let icacls = system.join(r"System32\icacls.exe");
+    // All staged inputs were produced by the trusted server, before the
+    // child starts. Only this ephemeral tree receives the new package SID.
+    let grant = format!("*{sid}:(OI)(CI)M");
+    for args in [vec!["/grant", grant.as_str(), "/T", "/Q"], vec!["/setintegritylevel", "(OI)(CI)L", "/T", "/Q"]] {
+        let status = std::process::Command::new(&icacls).arg(stage).args(args)
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::inherit()).status()?;
+        if !status.success() { return Err(denied("Could not provision isolated worker stage ACL")); }
+    }
+    Ok(())
+}
+
+fn wide(value: &OsStr) -> io::Result<Vec<u16>> {
+    let mut out: Vec<_> = value.encode_wide().collect();
+    if out.contains(&0) { return Err(denied("NUL in Windows process argument")); }
+    out.push(0);
+    Ok(out)
+}
+
+fn quote(out: &mut Vec<u16>, value: &OsStr) -> io::Result<()> {
+    // Windows CRT command-line quoting, not shell interpolation.
+    let units = wide(value)?;
+    let slash = b'\\' as u16;
+    let double = b'"' as u16;
+    out.push(double);
+    let mut slashes = 0;
+    for &unit in &units[..units.len() - 1] {
+        if unit == slash { slashes += 1; continue; }
+        if unit == double {
+            out.extend(std::iter::repeat_n(slash, slashes * 2 + 1));
+        } else {
+            out.extend(std::iter::repeat_n(slash, slashes));
+        }
+        slashes = 0;
+        out.push(unit);
+    }
+    out.extend(std::iter::repeat_n(slash, slashes * 2));
+    out.push(double);
+    Ok(())
+}
+
+fn environment(values: &[(String, String)]) -> io::Result<Vec<u16>> {
+    let mut values = values.to_vec();
+    values.sort_by_key(|(name, _)| name.to_ascii_uppercase());
+    let mut result = Vec::new();
+    for (name, value) in values {
+        if name.is_empty() || name.contains('=') { return Err(denied("Invalid environment key")); }
+        result.extend(wide(OsStr::new(&format!("{name}={value}")))?);
+    }
+    if result.is_empty() { result.push(0); }
+    result.push(0);
+    Ok(result)
+}
