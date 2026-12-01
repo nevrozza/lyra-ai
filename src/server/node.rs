@@ -301,8 +301,10 @@ impl Session {
         }
         // The user configures HostName, User, IdentityFile and RemoteCommand in
         // their local SSH configuration. Never disable host-key verification.
-        let mut child = tokio::process::Command::new("ssh")
-            .args(["-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+        let mut command = tokio::process::Command::new("ssh");
+        if alias == super::pairing::TUNNEL { return Err(invalid("Tunnel alias is not a Node")); }
+        super::pairing::configure(&mut command, alias)?;
+        let mut child = command.args(["-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
                 "-o", "ConnectTimeout=10", "-o", "ForwardAgent=no", "-o", "ClearAllForwardings=yes",
                 "--", alias])
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit())

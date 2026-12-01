@@ -35,6 +35,32 @@ export function createDevices() {
   const rotate = get('device-rotate');
   let observed = null;
   let epoch = 0;
+  let pairing = null;
+  let pairingLoaded = false;
+  let pinned = false;
+  const pairHost = get('device-pair-host');
+  const pairPort = get('device-pair-port');
+  const pairUser = get('device-pair-user');
+  const pairExe = get('device-pair-exe');
+  const pairKey = get('device-pair-host-key');
+  const pairTrust = get('device-pair-trust');
+  const pairGenerate = get('device-pair-generate');
+  const pairUse = get('device-pair-use');
+  const pairStatus = get('device-pair-status');
+  const nodeBundle = get('device-node-pair-bundle');
+  const nodeConfirm = get('device-node-pair-confirm');
+  const nodeAuthorize = get('device-node-pair-authorize');
+  const nodePairStatus = get('device-node-pair-status');
+  let nodePairSupported = false;
+  const pairFields = [pairHost, pairPort, pairUser, pairExe, pairKey, pairTrust];
+  function renderPairing() {
+    get('device-pair-inputs').hidden = Boolean(pairing) || pinned;
+    get('device-pair-result').hidden = !pairing;
+    get('device-pair-target').textContent = pairing ? pairing.user + '@' + pairing.host + ':' + pairing.port : '';
+    get('device-pair-keys').textContent = pairing?.authorized_keys ?? '';
+    get('device-pair-bundle').textContent = pairing ? JSON.stringify(pairing.bundle) : '';
+    if (pinned && !pairing) pairStatus.textContent = 'Существующий каталог привязан к прежнему SSH-профилю. Автоматическая замена устройства запрещена.';
+  }
   let role = 'compute';
   let nodeProfile = null;
   let nodeBackend = null;
@@ -68,6 +94,17 @@ export function createDevices() {
     get('device-role-compute').disabled = busy || !online;
     get('device-role-node').disabled = busy || !online;
     const nodeMode = role === 'node';
+    const canAuthorize = online && !busy && nodeMode && nodePairSupported && Boolean(nodeProfile);
+    nodeBundle.disabled = !canAuthorize;
+    nodeConfirm.disabled = !canAuthorize;
+    nodeAuthorize.disabled = !canAuthorize || !nodeConfirm.checked || !nodeBundle.value.trim();
+    const canPair = online && !busy && !nodeMode && pairingLoaded && !pairing && !pinned;
+    for (const field of pairFields) field.disabled = !canPair;
+    pairGenerate.disabled = !canPair || !pairTrust.checked || !pairHost.value.trim()
+      || !pairUser.value.trim() || !pairExe.value.trim() || !pairKey.value.trim()
+      || !Number.isInteger(Number(pairPort.value)) || Number(pairPort.value) < 1 || Number(pairPort.value) > 65535;
+    pairUse.disabled = !online || busy || nodeMode || !pairing;
+    const managed = alias.value.trim() === 'lyra-paired-node';
     nodeRoot.disabled = !online || busy || !nodeMode;
     nodeChecks.disabled = !online || busy || !nodeMode || (!nodeBackend && !nodeChecks.checked);
     nodeOutputs.disabled = !online || busy || !nodeMode || !nodeChecks.checked;
@@ -77,6 +114,12 @@ export function createDevices() {
       root: nodeProfile.root, native_checks: nodeProfile.native_checks, output_dirs: nodeProfile.output_dirs,
     });
     for (const field of [alias, tunnel, runtime, entry, strata, autoTunnel]) field.disabled = !online || busy || nodeMode;
+    if (managed) {
+      tunnel.value = 'lyra-paired-tunnel';
+      autoTunnel.checked = true;
+      tunnel.disabled = true;
+      autoTunnel.disabled = true;
+    }
     probe.disabled = !online || busy || nodeMode || !validAlias(alias.value.trim());
     save.disabled = !online || busy || nodeMode || !validAlias(alias.value.trim()) ||
       !validAlias(tunnel.value.trim()) || tunnel.value.trim() === alias.value.trim() ||
@@ -101,6 +144,8 @@ export function createDevices() {
   }
   function accept(snapshot) {
     profile = snapshot.profile;
+    pinned = Boolean(snapshot.binding);
+    renderPairing();
     tokenReady = snapshot.token_ready;
     get('device-summary').textContent = profile ? 'Профиль сохранён · ' + profile.alias : 'Нет сохранённого профиля';
     alias.value = profile?.alias ?? snapshot.binding?.alias ?? '';
@@ -127,6 +172,15 @@ export function createDevices() {
   }
   function acceptNode(snapshot) {
     nodeProfile = snapshot.profile;
+    const info = snapshot.pairing_info ?? {};
+    nodePairSupported = Boolean(info.supported && info.host_key && info.node_executable);
+    get('device-node-pairing').hidden = !info.supported;
+    get('device-node-pair-user').textContent = info.user ?? '';
+    get('device-node-pair-exe').textContent = info.node_executable ?? '';
+    get('device-node-pair-key').textContent = info.host_key ?? '';
+    get('device-node-pair-note').textContent = info.host_key
+      ? 'Публичный ключ локального SSH-хоста. Передавай его только после проверки, что это нужный ноутбук.'
+      : 'Публичный ключ SSH-хоста не найден или недоступен. Проверь Remote Login и конфигурацию SSH.';
     nodeBackend = snapshot.native_backend;
     nodeRoot.value = nodeProfile?.root ?? '';
     nodeChecks.checked = nodeProfile?.native_checks ?? false;
@@ -148,8 +202,21 @@ export function createDevices() {
   async function reloadRole(current) {
     const snapshot = await request(role === 'compute' ? 'setup' : 'node');
     if (!current()) return;
-    if (role === 'compute') accept(snapshot);
-    else acceptNode(snapshot);
+    if (role === 'compute') {
+      accept(snapshot);
+      pairingLoaded = false;
+      pairStatus.textContent = 'Загружаем данные сопряжения…';
+      try {
+        const response = await request('pairing');
+        if (!current()) return;
+        pairing = response.pairing;
+        pairingLoaded = true;
+        pairStatus.textContent = '';
+        renderPairing();
+      } catch (error) {
+        if (current()) pairStatus.textContent = error.message;
+      }
+    } else acceptNode(snapshot);
     say('');
   }
   async function action(fn) {
@@ -201,8 +268,66 @@ export function createDevices() {
   dialog.addEventListener('close', () => {
     epoch++;
     hideToken();
+    pairTrust.checked = false;
+    nodeBundle.value = '';
+    nodeConfirm.checked = false;
+    pairingLoaded = false;
     observed = null;
     renderObserved(null);
+  });
+  nodeBundle.addEventListener('input', () => { nodeConfirm.checked = false; update(); });
+  nodeConfirm.addEventListener('input', update);
+  nodeAuthorize.addEventListener('click', () => {
+    if (nodeAuthorize.disabled) return;
+    action(async current => {
+      nodePairStatus.textContent = 'Проверяем публичные ключи и локальные разрешения…';
+      try {
+        const bundle = JSON.parse(nodeBundle.value);
+        const result = await request('pairing/authorize', { bundle, confirmed: nodeConfirm.checked });
+        if (!current()) return;
+        nodePairStatus.textContent = result.added
+          ? 'Авторизовано ключей: ' + result.added + '. Теперь проверь подключение на ПК.'
+          : 'Оба ключа уже авторизованы с требуемыми ограничениями.';
+        nodeBundle.value = '';
+        nodeConfirm.checked = false;
+      } catch (error) {
+        if (current()) nodePairStatus.textContent = error.message;
+      }
+    });
+  });
+  for (const field of pairFields) field.addEventListener('input', update);
+  for (const field of [pairHost, pairPort, pairUser, pairExe, pairKey]) field.addEventListener('input', () => {
+    pairTrust.checked = false;
+    update();
+  });
+  pairGenerate.addEventListener('click', () => action(async current => {
+    if (!pairTrust.checked || pairing || pinned) return;
+    pairStatus.textContent = 'Создаём отдельные SSH-ключи…';
+    try {
+      const response = await request('pairing', {
+        host: pairHost.value.trim(), port: Number(pairPort.value),
+        user: pairUser.value.trim(), host_key: pairKey.value.trim(),
+        node_executable: pairExe.value.trim(),
+      });
+      if (!current()) return;
+      pairing = response.pairing;
+      renderPairing();
+      pairStatus.textContent = 'Пара создана. Авторизуй публичные ключи на ноутбуке.';
+      pairTrust.checked = false;
+    } catch (error) {
+      if (current()) pairStatus.textContent = error.message;
+    }
+  }));
+  pairUse.addEventListener('click', () => {
+    if (!pairing || pairUse.disabled) return;
+    alias.value = pairing.node_alias;
+    tunnel.value = pairing.tunnel_alias;
+    autoTunnel.checked = true;
+    root.value = '';
+    observed = null;
+    renderObserved(null);
+    pairStatus.textContent = 'Выбрано сопряжение. Проверь Node после добавления ключей.';
+    update();
   });
   alias.addEventListener('input', () => {
     observed = null;

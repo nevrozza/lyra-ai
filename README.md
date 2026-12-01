@@ -178,6 +178,63 @@ Node does not open a new HTTP port or use the unauthenticated LAN API.
 
 The connection probe below verifies the Node protocol independently of Pi. To use it for actual delegated Work, see the compute-only configuration below. Do not register a Mac path as a local Windows project.
 
+### Guided SSH pairing (new installations)
+
+The System → Devices dialog can create a dedicated OpenSSH pairing without
+editing the compute PC's general ~/.ssh/config or copying private keys
+between machines. This is a local-owner-confirmed enrollment flow, not
+network discovery or trust-on-first-use.
+
+1. On a macOS/Linux laptop, enable its OpenSSH server for the intended
+   unprivileged account. Open the ordinary local Lyra dashboard, select
+   Node, save the workspace policy, and open the pairing details. Transfer
+   the displayed SSH username, canonical executable path and Ed25519
+   public host key directly to the trusted compute PC. Enter the laptop's
+   private IPv4 address and SSH port. If the public host key is unavailable,
+   obtain it locally from the SSH server configuration; never accept an
+   unverified key from a network scan.
+2. On the desktop, open the new laptop pairing section, enter these values,
+   and explicitly confirm the host key. Lyra calls the locally installed
+   ssh-keygen twice and creates a separate ssh-pairing directory under its
+   local data directory, with dedicated Node and tunnel keys, a pinned
+   known_hosts file and a private SSH configuration. The generated aliases
+   are lyra-paired-node and lyra-paired-tunnel. Their connections use -F
+   with this isolated configuration; existing manual aliases are unaffected.
+   Private keys never appear in the UI or in the transferable bundle.
+3. Transfer the public JSON bundle back to the laptop, paste it into the
+   local Node pairing panel and confirm authorization. Lyra checks the
+   local host public key and executable path, verifies the saved workspace,
+   reconstructs the restrictive authorized_keys entries itself, and appends
+   only missing entries to the standard ~/.ssh/authorized_keys file.
+   It refuses unsafe file permissions, symlinks, hardlinks, oversized files
+   and keys already present with conflicting restrictions. The advisory
+   file lock does not coordinate arbitrary external writers. Manual
+   authorization with the displayed restricted lines is also available.
+4. The Node key has a fixed --node-saved forced command and no forwarding.
+   The separate tunnel key has a false forced command, no PTY/agent/X11,
+   and a fixed permitted reverse listener at 127.0.0.1:8788. Its direct
+   forwarding destination is narrowed to 127.0.0.1:1, not disabled by the
+   key options alone. Configure sshd for the chosen account with
+   AllowTcpForwarding remote and GatewayPorts no to prohibit direct
+   forwarding and non-loopback reverse listeners. Lyra does not change
+   sshd_config or restart SSH. Verify this server-side configuration
+   yourself; public-key enrollment is not proof of confinement.
+5. On the PC select the generated pairing, probe Node, verify the workspace
+   and complete the existing protected compute profile. Managed pairing
+   requires the generated aliases together and automatic tunnel management.
+   Launch with --compute-saved as before.
+
+This initial flow supports one managed pairing on the PC and a macOS/Linux
+workspace owner using the default OpenSSH authorized_keys location.
+It does not replace existing host/key trust or migrate an already bound
+compute catalog. To revoke access, remove the two matching restricted
+public-key entries on the laptop, stop active sessions and remove the
+dedicated pairing files on the PC after inspecting its saved binding.
+No automatic re-pairing/revocation UI or Windows laptop key enrollment yet.
+The unencrypted private keys are intended for unattended local operation;
+keep the Lyra data directory protected by owner-only permissions/ACLs.
+Do not place it inside any authorized workspace.
+
 ### Device setup in the local dashboard
 
 Open **Система → Устройства → Настроить** in the ordinary local Lyra
@@ -198,7 +255,7 @@ administration routes, even through the SSH tunnel.
    `--node-saved`, and a separate reverse-tunnel alias without
    RemoteCommand, proxy or extra forwarding. Prefer a restricted forced
    command for the Node key. Keep the SSH server's GatewayPorts set to no.
-   The UI does not install SSH keys or automatically trust a new host.
+   For the manual-alias path, SSH keys and host trust are configured manually; the guided pairing section above offers local owner-confirmed key enrollment.
 3. On the desktop select **Вычислительный ПК**, enter the Node alias and
    click Проверить. Verify the canonical remote project root, OS and
    advertised sandbox capabilities. Enter the dedicated local Pi runtime
@@ -233,7 +290,7 @@ administration routes, even through the SSH tunnel.
 The profiles are persisted in the local Lyra data directory as
 compute-profile.json and node-profile.json; compute-token.txt is separate.
 Existing explicit CLI options below remain available. There is still one
-pinned remote project/catalog, no automatic SSH key enrollment, no remote
+pinned remote project/catalog, no unattended SSH key enrollment, no remote
 admin access, no per-command remote approval UI, and no device discovery.
 The profile UI and managed tunnel require manual verification on actual
 hosts before use. A tunnel disconnect during a task may leave remote file
@@ -645,7 +702,7 @@ workspace-write policy with protected metadata, granular network and
 toolchain/cache permissions, Node-side approvals and cancellation, and
 runtime validation/hardening of the protected compute worker. No agent command executes
 on the compute PC in compute-only mode, regardless of the Node's policy.
-Multiple remote projects, automatic SSH key enrollment, and remote search/diff remain future
+Multiple remote projects, managed pairing revocation/discovery, and remote search/diff remain future
 work. Native check isolation and compatibility must be validated on real
 hosts; do not treat this experimental policy as a hardened security product.
 

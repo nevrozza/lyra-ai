@@ -82,6 +82,10 @@ impl Profile {
         if self.root.is_empty() || self.root.len() > 4096 || self.root.chars().any(char::is_control) {
             return Err(io::Error::other("Use the exact workspace reported by the Node probe"));
         }
+        if (super::pairing::managed(&self.alias) || super::pairing::managed(&self.tunnel_alias))
+            && (self.alias != super::pairing::NODE || self.tunnel_alias != super::pairing::TUNNEL || !self.auto_tunnel) {
+            return Err(io::Error::other("Managed pairing requires both generated aliases and automatic tunneling"));
+        }
         compute_worker::Runtime::new(self.pi_runtime.clone(), self.pi_entry.clone())?;
         Ok(())
     }
@@ -202,6 +206,8 @@ pub(super) fn routes() -> Router<Arc<App>> {
     Router::new()
         .route("/devices/setup", get(settings).post(save))
         .route("/devices/node", get(node_settings).post(save_node))
+        .route("/devices/pairing", get(pairing_settings).post(enroll_pairing))
+        .route("/devices/pairing/authorize", post(authorize_pairing))
         .route("/devices/probe", post(probe))
         .route("/devices/token", post(reveal))
         .route("/devices/token/rotate", post(rotate))
@@ -278,7 +284,7 @@ async fn reveal(State(app): State<Arc<App>>) -> ApiResult<Value> {
 
 fn node_snapshot(data: &Path) -> ApiResult<Value> {
     let profile = read_node_profile(data).map_err(failed)?;
-    Ok(Json(json!({"profile":profile,"native_backend":super::sandbox::backend().ok()})))
+    Ok(Json(json!({"profile":profile,"native_backend":super::sandbox::backend().ok(),"pairing_info":super::pairing::local_info()})))
 }
 
 async fn node_settings(State(app): State<Arc<App>>) -> ApiResult<Value> {
@@ -305,6 +311,7 @@ async fn save_node(State(app): State<Arc<App>>, Json(profile): Json<NodeProfile>
 async fn ssh_config(alias: &str) -> io::Result<std::collections::BTreeMap<String, String>> {
     if !valid_alias(alias) { return Err(io::Error::other("Invalid SSH alias")); }
     let mut command = tokio::process::Command::new("ssh");
+    super::pairing::configure(&mut command, alias)?;
     command.args(["-G", "--", alias])
         .stdin(std::process::Stdio::null()).kill_on_drop(true);
     let output = tokio::time::timeout(std::time::Duration::from_secs(10), command.output())
@@ -325,6 +332,10 @@ async fn ssh_config(alias: &str) -> io::Result<std::collections::BTreeMap<String
 }
 
 async fn validate_tunnel(node_alias: &str, tunnel_alias: &str) -> io::Result<()> {
+    if (super::pairing::managed(node_alias) || super::pairing::managed(tunnel_alias))
+        && (node_alias != super::pairing::NODE || tunnel_alias != super::pairing::TUNNEL) {
+        return Err(io::Error::other("Use both managed pairing aliases together"));
+    }
     let node = ssh_config(node_alias).await?;
     let tunnel = ssh_config(tunnel_alias).await?;
     for key in ["hostname", "port"] {
@@ -343,8 +354,9 @@ async fn validate_tunnel(node_alias: &str, tunnel_alias: &str) -> io::Result<()>
 
 pub(super) async fn start_tunnel(node_alias: &str, tunnel_alias: &str) -> io::Result<tokio::process::Child> {
     validate_tunnel(node_alias, tunnel_alias).await?;
-    let child = tokio::process::Command::new("ssh")
-        .args(["-N", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+    let mut command = tokio::process::Command::new("ssh");
+    super::pairing::configure(&mut command, tunnel_alias)?;
+    let child = command.args(["-N", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
             "-o", "ExitOnForwardFailure=yes", "-o", "ForwardAgent=no", "-o", "ForwardX11=no",
             "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "PermitLocalCommand=no",
             "-o", "ForkAfterAuthentication=no", "-o", "ClearAllForwardings=no",
@@ -366,4 +378,37 @@ pub(super) async fn wait_tunnel(tunnel: &mut Option<tokio::process::Child>) -> i
         }
         None => std::future::pending::<io::Result<()>>().await,
     }
+}
+
+async fn pairing_settings(State(app): State<Arc<App>>) -> ApiResult<Value> {
+    local_setup(&app)?;
+    let _guard = app.device_setup.lock().await;
+    Ok(Json(json!({"pairing":super::pairing::current().map_err(failed)?})))
+}
+
+async fn enroll_pairing(State(app): State<Arc<App>>, Json(request): Json<super::pairing::Enrollment>) -> ApiResult<Value> {
+    local_setup(&app)?;
+    let _guard = app.device_setup.try_lock().map_err(|_| (StatusCode::CONFLICT, "Device setup is busy".into()))?;
+    if binding(&crate::data_directory()).map_err(failed)?.is_some() {
+        return Err(bad("Existing compute catalog is pinned; creating a new pairing would change its trust binding. Use the existing configuration"));
+    }
+    let pairing = super::pairing::enroll(request).await.map_err(bad)?;
+    Ok(Json(json!({"pairing":pairing})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Authorization {
+    bundle: super::pairing::Bundle,
+    confirmed: bool,
+}
+
+async fn authorize_pairing(State(app): State<Arc<App>>, Json(request): Json<Authorization>) -> ApiResult<Value> {
+    local_setup(&app)?;
+    if !request.confirmed { return Err(bad("Explicit laptop owner confirmation is required")); }
+    let _guard = app.device_setup.try_lock().map_err(|_| (StatusCode::CONFLICT, "Device setup is busy".into()))?;
+    tokio::task::spawn_blocking(move || {
+        load_node_for_start(&crate::data_directory())?;
+        super::pairing::authorize(request.bundle)
+    }).await.map_err(failed)?.map(Json).map_err(bad)
 }

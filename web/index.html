@@ -858,6 +858,34 @@
         <span>Pi: обязательная системная песочница</span>
         <span>Подключение: SSH и токен доступа</span>
       </section>
+      <details class="device-fields" id="device-pairing">
+        <summary>Сопряжение нового ноутбука</summary>
+        <p class="secondary">На ноутбуке открой вкладку Node и скопируй данные его SSH-хоста. Lyra создаст два ключа и отдельный SSH-конфиг на этом ПК, не меняя твой ~/.ssh/config.</p>
+        <div id="device-pair-inputs" class="device-fields">
+          <label for="device-pair-host">IPv4 ноутбука в локальной сети</label>
+          <div class="device-input-action"><input id="device-pair-host" type="text" placeholder="192.168.1.20" spellcheck="false"><input id="device-pair-port" type="number" min="1" max="65535" value="22" aria-label="SSH-порт" style="max-width: 90px"></div>
+          <label for="device-pair-user">SSH-пользователь ноутбука</label>
+          <input id="device-pair-user" type="text" spellcheck="false">
+          <label for="device-pair-exe">Абсолютный путь к Lyra на ноутбуке (macOS/Linux)</label>
+          <input id="device-pair-exe" type="text" spellcheck="false">
+          <label for="device-pair-host-key">Публичный ключ SSH-хоста (Ed25519)</label>
+          <textarea id="device-pair-host-key" rows="3" spellcheck="false" placeholder="ssh-ed25519 AAAA…"></textarea>
+          <label class="pin"><input id="device-pair-trust" type="checkbox"> Я получил этот ключ непосредственно с доверенного ноутбука и проверил его</label>
+          <button id="device-pair-generate" class="unload" type="button" disabled>Создать пару ключей</button>
+        </div>
+        <div id="device-pair-result" class="device-fields" hidden>
+          <p id="device-pair-target"></p>
+          <p class="secondary">Скопируй пакет на ноутбук и вставь во вкладке Node. Только после локального подтверждения Lyra добавит два ограниченных публичных ключа. Приватных ключей в пакете нет.</p>
+          <div class="device-copy-row"><pre id="device-pair-bundle"></pre><button class="unload" type="button" data-device-copy="device-pair-bundle">Копировать пакет</button></div>
+          <details class="device-fields"><summary>Ручная авторизация</summary>
+          <p class="secondary">Если локальный импорт недоступен, добавь две строки ниже в ~/.ssh/authorized_keys, сохранив существующие записи. На SSH-сервере для выбранной учётной записи установи AllowTcpForwarding remote и GatewayPorts no. Не предоставляй обычный shell этим ключам.</p>
+          <div class="device-copy-row"><pre id="device-pair-keys"></pre><button class="unload" type="button" data-device-copy="device-pair-keys">Копировать</button></div>
+          </details>
+          <button id="device-pair-use" class="unload" type="button">Использовать сопряжение</button>
+          <p class="secondary">После авторизации ключей на ноутбуке нажми «Проверить» ниже. Приватные ключи остаются на ПК. Существующая пара не заменяется автоматически.</p>
+        </div>
+        <p id="device-pair-status" class="secondary" role="status"></p>
+      </details>
       <label for="device-alias">SSH-профиль ноутбука (Node)</label>
       <div class="device-input-action">
         <input id="device-alias" type="text" maxlength="128" pattern="[a-zA-Z0-9][a-zA-Z0-9._\-]*" placeholder="lyra-mac" required spellcheck="false">
@@ -905,6 +933,20 @@
       </div>
       <div id="device-node-fields" class="device-fields" hidden>
         <p class="secondary">Настраивается на самом ноутбуке, владельцем его рабочей папки. Из Compute-only изменить этот профиль нельзя.</p>
+        <details id="device-node-pairing" class="device-fields">
+          <summary>Данные для сопряжения с ПК</summary>
+          <p id="device-node-pair-note" class="secondary"></p>
+          <div class="device-copy-row"><code id="device-node-pair-user"></code><button class="unload" type="button" data-device-copy="device-node-pair-user">Копировать</button></div>
+          <div class="device-copy-row"><code id="device-node-pair-exe"></code><button class="unload" type="button" data-device-copy="device-node-pair-exe">Копировать</button></div>
+          <div class="device-copy-row"><code id="device-node-pair-key"></code><button class="unload" type="button" data-device-copy="device-node-pair-key">Копировать</button></div>
+          <p class="secondary">Перенеси данные на ПК через доверенный канал. Если ключ не найден, проверь Remote Login и публичный файл /etc/ssh/ssh_host_ed25519_key.pub. Приватные ключи не копируй.</p>
+          <label for="device-node-pair-bundle">Пакет публичных ключей с вычислительного ПК</label>
+          <textarea id="device-node-pair-bundle" rows="5" spellcheck="false" placeholder="JSON-пакет сопряжения"></textarea>
+          <p class="secondary">Один ключ разрешит операции Node в сохранённой рабочей папке, второй — SSH-туннель. Для ограничения туннеля настрой sshd: AllowTcpForwarding remote, GatewayPorts no. Lyra не изменяет sshd_config. Импорт сохраняет существующие ключи, но добавляет новое доверенное устройство.</p>
+          <label class="pin"><input id="device-node-pair-confirm" type="checkbox"> Я проверил ПК и разрешаю доступ этим ключам</label>
+          <button id="device-node-pair-authorize" class="unload" type="button" disabled>Авторизовать ключи на ноутбуке</button>
+          <p id="device-node-pair-status" class="secondary" role="status"></p>
+        </details>
         <label for="device-node-root">Рабочая папка на этом устройстве</label>
         <input id="device-node-root" type="text" spellcheck="false" placeholder="/Users/me/Code/project">
         <div class="device-security">
