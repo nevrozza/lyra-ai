@@ -11,6 +11,10 @@ Codex, projects and local MCP, with one authenticated outbound TLS link
 instead of SSH. On Windows run `Start-Lyra-Compute.cmd`; on macOS/Linux
 run `bash Start-Lyra-Client.sh`, or on macOS build the native window with
 `bash Build-Lyra-Client-App.sh` and open `target/macos-client/Lyra Client.app`.
+On macOS, `bash Build-Lyra-Client-DMG.sh` packages a drag-to-Applications installer.
+The menu-bar item restores the window; closing it keeps local MCP running until Quit.
+Signed Sparkle updates are available for configured distribution builds; see
+[the release setup](docs/lyra-client-migration.md#macos-distribution-and-updates).
 Open the local owner interfaces and
 pair using the one-time bundle. Existing managed Windows Pi runtimes
 are reused; first-time installation needs owner consent and installed
