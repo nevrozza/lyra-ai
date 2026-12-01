@@ -8,6 +8,7 @@ mod compute_worker;
 mod devices;
 mod pairing;
 mod remote_workspaces;
+mod remote_fs;
 mod node_approval;
 mod node_access;
 mod context_policy;
