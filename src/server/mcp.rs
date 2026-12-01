@@ -10,18 +10,14 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{
-    benchmark, ollama,
-    run::AiAction,
-};
+use crate::{ollama, run::AiAction};
 
 use super::{
     App,
     execution,
     tool_output::ToolOutput,
     model_inspection::{Inspect, inspect},
-    models::{execute_model_action, model_settings, save_description},
-    pi,
+    models::{execute_model_action, save_description},
     projects,
     providers::{ModelRef, Provider},
     sessions::Call,
@@ -907,7 +903,7 @@ async fn manage_model(app: Arc<App>, request: ManageModel) -> Result<String, Str
 #[cfg(test)]
 mod saved_chat_policy_tests {
     use super::*;
-    use crate::server::model_inspection::routing_cost;
+    use crate::{benchmark, server::model_inspection::routing_cost};
 
     #[test]
     fn routing_reference_requires_verified_fixed_context_and_known_usage() {
