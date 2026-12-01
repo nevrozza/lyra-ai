@@ -224,13 +224,39 @@ network discovery or trust-on-first-use.
    requires the generated aliases together and automatic tunnel management.
    Launch with --compute-saved as before.
 
-This initial flow supports one managed pairing on the PC and a macOS/Linux
+This flow supports one managed pairing on the PC and a macOS/Linux
 workspace owner using the default OpenSSH authorized_keys location.
-It does not replace existing host/key trust or migrate an already bound
-compute catalog. To revoke access, remove the two matching restricted
-public-key entries on the laptop, stop active sessions and remove the
-dedicated pairing files on the PC after inspecting its saved binding.
-No automatic re-pairing/revocation UI or Windows laptop key enrollment yet.
+It does not replace host trust or migrate an already bound compute catalog.
+
+**Rotate or revoke keys:** stop Compute-only on the PC and open the ordinary
+local dashboard. In Devices → pairing, use the explicit key replacement
+action to create a fresh Node and tunnel key for the same pinned host key,
+address, port, account and executable. A complete new generation is
+selected atomically; the previous public bundle is displayed for revocation.
+The previous private key files are removed on a best-effort basis, with
+cleanup errors reported. This is not secure disk erasure; a crash can leave
+unused generation files. Keep the data directory owner-private. Retain the
+previous public bundle before another rotation; older public metadata
+remains in the local pairing directory. A missing or invalid generation
+selector does not fall back to old credentials.
+
+On the laptop, paste the old public bundle in the Node pairing panel and
+choose Revoke keys. This verifies the host key, blocks all Node admissions
+and invalidates active session generations, then removes only the exact
+reconstructed restricted entries in the default authorized_keys file.
+Other entries are preserved. Different restrictions for the same key,
+unsafe files, and detected concurrent modifications are refused; once
+revocation reaches the file operation, the Node gate stays closed even
+on failure. The file lock is advisory; do not edit authorized_keys
+concurrently with Lyra. Stop existing SSH tunnel sessions separately:
+removing a public key does not disconnect an already authenticated SSH
+connection or remove authorization from other SSH key sources.
+
+To resume, authorize the new public bundle on the laptop, explicitly
+re-enable Node access, then verify the saved profile on the PC and launch
+protected Compute-only. The project catalog, chat history and token are
+unchanged. No automatic authorization, host replacement, Windows laptop
+key enrollment or remote administration endpoint is added.
 The unencrypted private keys are intended for unattended local operation;
 keep the Lyra data directory protected by owner-only permissions/ACLs.
 Do not place it inside any authorized workspace.
