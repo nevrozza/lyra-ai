@@ -302,7 +302,8 @@ pub(super) fn initialize_brief(
 
 impl Store {
     pub(in crate::server) fn group_context(&self, key: GroupKey) -> Result<Document> {
-        document(&self.list()?, &key)
+        let catalog = self.snapshot()?;
+        document(&catalog, &key)
     }
 
     pub(in crate::server) fn update_group_brief(&self, input: UpdateBrief) -> Result<Document> {
@@ -325,7 +326,7 @@ impl Store {
     }
 
     pub(in crate::server) fn handoff_for(&self, project_id: u64, session_id: u64) -> Result<Option<Snapshot>> {
-        let catalog = self.list()?;
+        let catalog = self.snapshot()?;
         let project = catalog.projects.iter().find(|project| project.id == project_id)
             .ok_or_else(|| missing("Project"))?;
         let session = project.session(session_id)?;
@@ -377,7 +378,7 @@ impl Store {
     pub(in crate::server) fn record_group_answer(&self, project_id: u64, session_id: u64, text: &str,
         truncated: bool, timestamp: u64) -> Result<bool> {
         // Avoid catalog writes for normal, ungrouped chats.
-        let catalog = self.list()?;
+        let catalog = self.snapshot()?;
         let project = catalog.projects.iter().find(|project| project.id == project_id)
             .ok_or_else(|| missing("Project"))?;
         if project.session(session_id)?.group.is_none() { return Ok(false); }
