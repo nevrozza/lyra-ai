@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use lyra_agent::client_link::Project;
 use serde::{Deserialize, Serialize};
 
-use super::{workspace_policy::WorkspaceProfile, node, node_approval, remote_fs, remote_workspaces};
+use super::{workspace_policy::WorkspaceProfile, node, remote_fs, remote_workspaces};
 
 const MAX_PROJECTS: usize = 64;
 const MAX_RECORD: u64 = 512 * 1024;
@@ -81,7 +81,7 @@ impl Registry {
         let roots: Vec<_> = self.entries.iter().map(|entry| remote_workspaces::RemoteRoot {
             id: entry.id.clone(), name: entry.name.clone(), root: entry.root.to_string_lossy().into_owned(),
         }).collect();
-        if !roots.is_empty() { remote_workspaces::validate(&roots)?; }
+        remote_workspaces::validate(&roots)?;
         for (index, entry) in self.entries.iter().enumerate() {
             if !entry.root.is_absolute() || entry.root.to_str().is_none() || entry.identity.is_empty()
                 || entry.identity.len() > 256 || self.entries[..index].iter().any(|old| overlap(&old.root, &entry.root)) {
@@ -157,10 +157,7 @@ impl Registry {
                 id: entry.id.clone(), name: entry.name.clone(),
                 root: root.to_str().ok_or_else(|| invalid("Workspace path is not UTF-8"))?.to_owned(),
             },
-            profile: WorkspaceProfile {
-                id: entry.id.clone(), name: entry.name.clone(), root, enabled: true,
-                native_checks: entry.native_checks, command_approval: node_approval::Mode::Ask, output_dirs: Vec::new(),
-            },
+            profile: WorkspaceProfile { root, native_checks: entry.native_checks },
             guard,
         })
     }
