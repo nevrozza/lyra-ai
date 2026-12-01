@@ -83,6 +83,10 @@ struct Options {
         "compute_start_rustingstrata", "compute_pi_runtime", "compute_pi_entry", "compute_legacy_pi",
         "lan_ip", "node_stdio", "node_probe", "native_command_sandbox", "benchmark_mcp_seed", "internal_compute_worker"])]
     compute_saved: bool,
+    /// Serve the local owner's saved workspace and Node sandbox policy over stdio.
+    #[arg(long, conflicts_with_all = ["node_stdio", "node_root", "node_native_checks", "node_write_dir",
+        "compute_saved", "compute_node", "node_probe", "native_command_sandbox", "lan_ip", "benchmark_mcp_seed", "internal_compute_worker"])]
+    node_saved: bool,
     /// Internal trusted Windows AppContainer bootstrap.
     #[arg(long, hide = true)]
     internal_compute_worker: Option<PathBuf>,
@@ -129,6 +133,7 @@ fn main() -> std::io::Result<()> {
         std::process::exit(server::run_compute_worker(plan)?);
     }
     if let Some(seed)=options.benchmark_mcp_seed { return benchmark::tasks::serve_mcp(seed); }
+    if options.node_saved { return server::serve_saved_node(); }
     if options.node_stdio {
         return server::serve_node(options.node_root.as_deref().expect("required Node root"), options.node_native_checks, options.node_write_dir);
     }
