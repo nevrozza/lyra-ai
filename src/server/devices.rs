@@ -128,7 +128,7 @@ pub(super) fn load_node_for_start(data: &Path) -> io::Result<NodeProfile> {
 }
 
 fn profile_path(data: &Path) -> PathBuf { data.join("compute-profile.json") }
-pub(super) fn token_path(data: &Path) -> PathBuf { data.join("compute-token.txt") }
+fn token_path(data: &Path) -> PathBuf { data.join("compute-token.txt") }
 
 impl Profile {
     pub(super) fn active_roots(&self) -> Vec<super::remote_workspaces::RemoteRoot> {
@@ -136,7 +136,7 @@ impl Profile {
         else { self.workspaces.clone() }
     }
 
-    fn validate(&self) -> io::Result<()> {
+    fn validate(&self) -> io::Result<compute_worker::Runtime> {
         if !valid_alias(&self.alias) || !valid_alias(&self.tunnel_alias) || self.alias == self.tunnel_alias {
             return Err(io::Error::other("Use two distinct configured SSH aliases (Node and reverse tunnel)"));
         }
@@ -152,8 +152,7 @@ impl Profile {
         if !roots.iter().any(|root| root.id == super::remote_workspaces::PRIMARY && root.root == self.root) {
             return Err(io::Error::other("Primary workspace must retain its original root"));
         }
-        compute_worker::Runtime::new(self.pi_runtime.clone(), self.pi_entry.clone())?;
-        Ok(())
+        compute_worker::Runtime::new(self.pi_runtime.clone(), self.pi_entry.clone())
     }
 
     async fn verify_node(&self) -> io::Result<()> {
@@ -200,7 +199,7 @@ fn read_token(data: &Path) -> io::Result<Option<String>> {
     read_token_file(&token_path(data))
 }
 
-pub(super) fn read_token_file(path: &Path) -> io::Result<Option<String>> {
+fn read_token_file(path: &Path) -> io::Result<Option<String>> {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -257,18 +256,60 @@ fn create_token(data: &Path, replace: bool) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn load_for_start(data: &Path) -> io::Result<Profile> {
+fn load_for_start(data: &Path) -> io::Result<(Profile, compute_worker::Runtime, String)> {
     let profile = read_profile(data)?.ok_or_else(|| io::Error::other("No saved device profile; configure Devices in the ordinary dashboard first"))?;
-    profile.validate()?;
+    let runtime = profile.validate()?;
     profile.verify_binding(data)?;
-    if read_token(data)?.is_none() { return Err(io::Error::other("Saved compute token is missing; resave the profile locally")); }
-    Ok(profile)
+    let token = read_token(data)?.ok_or_else(|| io::Error::other("Saved compute token is missing; resave the profile locally"))?;
+    Ok((profile, runtime, token))
+}
+
+/// Both saved and manual launch paths produce one validated configuration.
+/// The CLI arguments themselves are never rewritten to simulate a manual launch.
+pub(super) struct ComputeLaunch {
+    pub(super) alias: String,
+    pub(super) root: String,
+    pub(super) roots: Vec<super::remote_workspaces::RemoteRoot>,
+    pub(super) runtime: compute_worker::Runtime,
+    pub(super) token: String,
+    pub(super) tunnel: Option<String>,
+    pub(super) start_rustingstrata: bool,
+}
+
+impl ComputeLaunch {
+    pub(super) fn from_options(options: &crate::Options, data: &Path) -> io::Result<Option<Self>> {
+        if options.compute_saved {
+            let (profile, runtime, token) = load_for_start(data)?;
+            let roots = profile.active_roots();
+            return Ok(Some(Self {
+                alias: profile.alias, root: profile.root, roots, runtime, token,
+                tunnel: profile.auto_tunnel.then_some(profile.tunnel_alias),
+                start_rustingstrata: profile.start_rustingstrata,
+            }));
+        }
+        let Some(alias) = &options.compute_node else { return Ok(None); };
+        if !valid_alias(alias) || alias == super::pairing::TUNNEL {
+            return Err(io::Error::other("Invalid Compute-only Node alias"));
+        }
+        let missing = || io::Error::other("Compute-only requires a root, private token and protected runtime");
+        let root = options.compute_root.clone().ok_or_else(missing)?;
+        let roots = vec![super::remote_workspaces::primary(root.clone())];
+        super::remote_workspaces::validate(&roots)?;
+        let token = read_token_file(options.compute_token_file.as_deref().ok_or_else(missing)?)?
+            .ok_or_else(|| io::Error::other("Compute-only token file is missing"))?;
+        let runtime = compute_worker::Runtime::new(
+            options.compute_pi_runtime.clone().ok_or_else(missing)?,
+            options.compute_pi_entry.clone().ok_or_else(missing)?,
+        )?;
+        Ok(Some(Self { alias:alias.clone(), root, roots, runtime, token, tunnel:None,
+            start_rustingstrata:options.compute_start_rustingstrata }))
+    }
 }
 
 /// Owner-side preflight: validate the saved profile and exact advertised
 /// workspace identities without starting a server or executing a command.
 pub(super) async fn check_compute_profile() -> io::Result<()> {
-    let profile = load_for_start(&crate::data_directory())?;
+    let (profile, _, _) = load_for_start(&crate::data_directory())?;
     profile.verify_node().await?;
     println!("Saved Compute-only profile and advertised Node workspaces verified; tunnel and OS isolation are not runtime-tested.");
     Ok(())
