@@ -44,6 +44,79 @@ function renderPairing() {
   $("forget").disabled = busy || !!latest?.failed_cleanup;
   if (!changingAccess) $("access").disabled = !paired || busy || !!latest?.failed_cleanup;
 }
+function gib(bytes) {
+  return Number.isFinite(bytes) && bytes >= 0 ? (bytes / 1073741824).toFixed(1) + " ГиБ" : "—";
+}
+function gauge(label, percent, description) {
+  const box = text("div", "", "resource-gauge");
+  const heading = text("div", "", "resource-heading");
+  heading.append(text("strong", label), text("span", description || (Number.isFinite(percent) ? Math.round(percent) + "%" : "—")));
+  box.append(heading);
+  const bar = document.createElement("progress");
+  bar.max = 100;
+  if (Number.isFinite(percent)) bar.value = Math.max(0, Math.min(100, percent));
+  else bar.hidden = true;
+  bar.setAttribute("aria-label", label);
+  box.append(bar);
+  return box;
+}
+function memoryGauge(label, memory) {
+  const valid = Number.isFinite(memory?.used) && Number.isFinite(memory?.total) && memory.total > 0;
+  return gauge(label, valid ? 100 * memory.used / memory.total : null,
+    valid ? gib(memory.used) + " / " + gib(memory.total) : "Нет данных");
+}
+function providerPanel(name, provider, isStrata) {
+  const panel = text("div", "", "provider-panel");
+  const catalog = provider?.catalog;
+  const online = Array.isArray(catalog?.names);
+  const title = text("div", "", "resource-heading");
+  title.append(text("strong", name), text("span", online ? "Доступен · " + catalog.total + " моделей" : "Каталог недоступен", "hint"));
+  panel.append(title);
+  if (isStrata) {
+    const run = provider?.residency;
+    const label = run ? (run.loading ? "Загрузка модели" : run.model ? "Загружена: " + run.model : "Нет загруженной модели") : "Состояние модели неизвестно";
+    panel.append(text("p", label + (run?.context_tokens ? " · контекст " + run.context_tokens.toLocaleString("ru-RU") : ""), "hint"));
+  } else {
+    const loaded = provider?.loaded;
+    if (Array.isArray(loaded) && loaded.length) {
+      for (const model of loaded) {
+        const description = "Загружена: " + model.name +
+          (Number.isFinite(model.size_vram) ? " · VRAM " + gib(model.size_vram) : "") +
+          (Number.isFinite(model.context_length) ? " · контекст " + model.context_length.toLocaleString("ru-RU") : "");
+        panel.append(text("p", description, "hint"));
+      }
+    } else panel.append(text("p", Array.isArray(loaded) ? "Нет загруженных моделей" : "Состояние моделей неизвестно", "hint"));
+  }
+  if (online) {
+    const list = text("div", "", "model-catalog");
+    for (const model of catalog.names) list.append(text("code", model));
+    if (!catalog.names.length) list.append(text("p", "Нет моделей", "hint"));
+    if (catalog.total > catalog.names.length) list.append(text("p", "Показано " + catalog.names.length + " из " + catalog.total, "hint"));
+    panel.append(list);
+  }
+  return panel;
+}
+function renderResources(snapshot) {
+  const bars = $("resource-bars"), models = $("compute-models");
+  bars.replaceChildren(); models.replaceChildren();
+  if (!snapshot) {
+    $("resource-state").textContent = "Нет актуальных данных от ПК.";
+    models.append(text("p", "Каталог появится после подключения.", "hint"));
+    return;
+  }
+  const hw = snapshot.hardware || {};
+  $("resource-state").textContent = "Данные с ПК · активных задач: " + (snapshot.active_tasks ?? "—");
+  bars.append(gauge("CPU", hw.cpu_percent), memoryGauge("RAM", hw.ram));
+  for (const gpu of Array.isArray(hw.gpus) ? hw.gpus : []) {
+    const card = text("div", "", "gpu-resource");
+    card.append(text("strong", gpu.name || "GPU"));
+    card.append(gauge("Загрузка GPU", gpu.load, Number.isFinite(gpu.load) ? gpu.load + "%" + (Number.isFinite(gpu.temperature) ? " · " + gpu.temperature + " °C" : "") : "—"));
+    card.append(memoryGauge("VRAM", gpu.vram));
+    bars.append(card);
+  }
+  if (!Array.isArray(hw.gpus) || !hw.gpus.length) bars.append(text("p", "Данные GPU недоступны.", "hint"));
+  models.append(providerPanel("Ollama", snapshot.ollama, false), providerPanel("RustingStrata", snapshot.rustingstrata, true));
+}
 async function refresh() {
   if (refreshing) return;
   refreshing = true;
@@ -56,6 +129,7 @@ async function refresh() {
     $("detail").textContent = label[1];
     if (!changingAccess) $("access").checked = state.access;
     renderPairing();
+    renderResources(state.compute_status);
     $("endpoint").textContent = state.endpoint;
     const list = $("projects"); list.replaceChildren();
     for (const project of state.projects) {
@@ -94,7 +168,7 @@ async function refresh() {
     }
     if (!state.approvals.length) approvals.append(text("p", "Нет ожидающих запросов.", "hint"));
     error(state.error || "");
-  } catch (e) { error(e.message); } finally { refreshing = false; }
+  } catch (e) { renderResources(null); error(e.message); } finally { refreshing = false; }
 }
 $("access").onchange = async () => {
   changingAccess = true; $("access").disabled = true;
