@@ -799,7 +799,7 @@ async fn call(
                         projects.retain(|project| project["id"].as_u64().is_some_and(|id| roots.contains_key(&id)));
                         for project in projects {
                             let root = &roots[&project["id"].as_u64().expect("authorized project ID")];
-                            if root.id != super::remote_workspaces::PRIMARY { project["name"] = json!(root.name); }
+                            project["name"] = json!(root.name);
                             project["remote_workspace"] = json!({"device": compute.alias, "id":root.id, "name":root.name, "root":root.root, "terminal": false, "pi_isolation": compute.pi_isolation()});
                             if let Some(sessions) = project["sessions"].as_array_mut() {
                                 for session in sessions {
