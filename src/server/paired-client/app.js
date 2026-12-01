@@ -154,17 +154,17 @@ function renderList(id, value, render) {
   renderedLists.set(id, serialized);
 }
 function renderStatus(state) {
-    latest = state;
-    const label = states[state.transport] || ["Недоступно", ""];
-    $("connection").textContent = label[0];
-    $("connection").dataset.state = state.transport;
-    $("detail").textContent = label[1];
-    if (!changingAccess) $("access").checked = state.access;
-    renderPairing();
-    renderResources(state.compute_status);
-    $("endpoint").textContent = state.endpoint;
+  latest = state;
+  const label = states[state.transport] || ["Недоступно", ""];
+  $("connection").textContent = label[0];
+  $("connection").dataset.state = state.transport;
+  $("detail").textContent = label[1];
+  if (!changingAccess) $("access").checked = state.access;
+  renderPairing();
+  renderResources(state.compute_status);
+  $("endpoint").textContent = state.endpoint;
 
-    renderList("projects", [state.projects, state.synced], list => {
+  renderList("projects", [state.projects, state.synced], list => {
     list.replaceChildren();
     for (const project of state.projects) {
       const row = text("div", "", "item");
@@ -180,8 +180,8 @@ function renderStatus(state) {
       list.append(row);
     }
     if (!state.projects.length) list.append(text("p", "Нет добавленных проектов.", "hint"));
-    });
-    renderList("project-approvals", state.project_approvals, requests => {
+  });
+  renderList("project-approvals", state.project_approvals, requests => {
     requests.replaceChildren();
     for (const request of state.project_approvals) {
       const row = text("div", "", "item");
@@ -191,8 +191,8 @@ function renderStatus(state) {
       row.append(buttons); requests.append(row);
     }
     if (!state.project_approvals.length) requests.append(text("p", "Нет ожидающих запросов.", "hint"));
-    });
-    renderList("approvals", [state.approvals, state.approval_error], approvals => {
+  });
+  renderList("approvals", [state.approvals, state.approval_error], approvals => {
     approvals.replaceChildren();
     for (const request of state.approvals) {
       const row = text("div", "", "item");
@@ -206,8 +206,8 @@ function renderStatus(state) {
       row.append(buttons); approvals.append(row);
     }
     if (!state.approvals.length) approvals.append(text("p", state.approval_error || "Нет ожидающих запросов.", "hint"));
-    });
-    error([state.error, state.access_error].filter(Boolean).join(" · "));
+  });
+  error([state.error, state.access_error].filter(Boolean).join(" · "));
 }
 function unavailable() {
   latest = null;
