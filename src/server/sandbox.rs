@@ -98,6 +98,8 @@ impl Policy {
         backend()
     }
 
+    pub(super) fn requires_approval(&self) -> bool { self.windows.is_some() }
+
     pub(super) fn writable(&self) -> bool { !self.roots.is_empty() }
 
     pub(super) fn output_dirs(&self) -> &[PathBuf] { &self.roots }
@@ -106,7 +108,7 @@ impl Policy {
         let workspace = workspace.canonicalize()?;
         let mut result = Vec::new();
         for path in &self.roots {
-            if path.as_os_str().is_empty() || path.components().any(|part| match part {
+            if path.as_os_str().is_empty() || path.to_str().is_none() || path.components().any(|part| match part {
                 Component::Normal(name) => protected(name) || name.to_string_lossy().contains([':', '\\', '\n', '\r', '\0']),
                 _ => true,
             }) {
@@ -134,6 +136,8 @@ fn protected(name: &std::ffi::OsStr) -> bool {
 fn validate_output_tree(workspace: &Path, root: &Path) -> io::Result<()> {
     // Refuse existing aliases to files outside the granted subtree. This
     // check is not atomic against an independent host writer.
+    #[cfg(target_os = "linux")]
+    reject_nested_mounts(workspace, root)?;
     let mut pending = vec![root.to_path_buf()];
     let mut entries = 0usize;
     #[cfg(unix)]
@@ -169,6 +173,38 @@ fn validate_output_tree(workspace: &Path, root: &Path) -> io::Result<()> {
     }
     Ok(())
 }
+#[cfg(target_os = "linux")]
+fn reject_nested_mounts(workspace: &Path, root: &Path) -> io::Result<()> {
+    // dev() alone does not detect same-filesystem bind mounts. Mountinfo
+    // encodes whitespace and backslashes as octal byte escapes.
+    use std::os::unix::ffi::OsStringExt;
+    let mountinfo = fs::read("/proc/self/mountinfo")?;
+    for line in mountinfo.split(|byte| *byte == b'\n').filter(|line| !line.is_empty()) {
+        let field = line.split(|byte| *byte == b' ').nth(4)
+            .ok_or_else(|| denied("Could not inspect Linux mount points"))?;
+        let mut decoded = Vec::new();
+        let mut i = 0;
+        while i < field.len() {
+            if field[i] == b'\\' {
+                if i + 3 >= field.len() || !field[i+1..=i+3].iter().all(|b| (b'0'..=b'7').contains(b)) {
+                    return Err(denied("Invalid mountinfo escape"));
+                }
+                let value = u16::from(field[i+1]-b'0')*64 + u16::from(field[i+2]-b'0')*8 + u16::from(field[i+3]-b'0');
+                decoded.push(u8::try_from(value).map_err(|_| denied("Invalid mountinfo byte"))?);
+                i += 4;
+            } else {
+                decoded.push(field[i]);
+                i += 1;
+            }
+        }
+        let mount = PathBuf::from(std::ffi::OsString::from_vec(decoded));
+        if mount.starts_with(root) || (mount.starts_with(workspace) && mount != workspace && root.starts_with(&mount)) {
+            return Err(denied("Output root crosses a nested Linux mount"));
+        }
+    }
+    Ok(())
+}
+
 pub(super) struct Prepared {
     pub(super) command: Command,
     // Keep scratch alive until the process and its output collection finish.
@@ -254,7 +290,6 @@ fn platform_command(workspace: &Path, scratch: &Path, script: &str, roots: &[Pat
     (literal "/dev/urandom")
     (literal "/dev/random"))
 (allow file-write* (subpath (param "SCRATCH")))
-(deny file-link)
 (allow file-write-data (literal "/dev/null"))
 "#;
     let parameter = |key: &str, path: &Path| -> io::Result<String> {
