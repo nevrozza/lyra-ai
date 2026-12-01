@@ -265,7 +265,7 @@ fn tools() -> Value {
     });
     let follow_up = json!({
         "type": "object",
-        "description": "Automatic independent review, fixes, repeat review, and optional startup verification. Attach to the real final implementation/integration step for substantial/risky changes or requested review so routine corrections need no orchestrator round trip. A fully specified mechanical edit with objective verification can be a single task.",
+        "description": "Independent review, fixes, repeat review and optional startup verification. Attach to the real final implementation/integration step for substantial/risky changes or requested review.",
         "properties": {
             "review": stage,
             "launch": stage,
@@ -276,7 +276,7 @@ fn tools() -> Value {
     });
     let worker_role = json!({"enum": ["implement", "fix", "review"], "description": "Local worker role. Review uses read-only file tools."});
     let mut queue_task = json!({"type": "object", "properties": {
-        "name": {"type": "string"}, "prompt": {"type": "string", "description": "Bounded actionable specification: goal, verified code context, concrete implementation/review actions, scope, constraints, dependencies, focused checks and handoff. Size peak working context (tools, skills, reads, reasoning, code and results) to the selected model's effective window with headroom; split or reassign if it cannot fit. Do not pass a broad product request as a worker task."}, "model": {"type": "string", "description": "Installed model with sufficient capability AND effective context for this bounded task. Inspect exact tag; High is not a substitute for context capacity. Optional tool or model label for an external step."},
+        "name": {"type": "string"}, "prompt": {"type": "string", "description": "Bounded executable assignment: goal, verified code context, concrete actions, scope, dependencies, constraints, checks and handoff. Fit peak working context with headroom; no broad product requests."}, "model": {"type": "string", "description": "Installed exact model ID with sufficient capability AND context. Optional label for an external step."},
         "model_reason": {"type":"string","maxLength":1000,"description":"Optional concise rationale for this assignment based on the current task and current model/context evidence, not past task history."},
         "key": {"type": "string", "description": "Unique key for this task within the batch."},
         "after": {"type": "array", "maxItems": 16, "items": {"anyOf": [{"type": "string"}, {"type": "integer", "minimum": 1}]}, "description": "Earlier task keys in this batch or existing task chat IDs in the same project."},
@@ -305,7 +305,7 @@ fn tools() -> Value {
         "description": "Server-side wait limit; use the default with a 3600-second Codex MCP timeout. Expiry does not cancel work."});
     let enqueue_and_wait = json!({
         "name": "enqueue_and_wait",
-        "description": "Default for the entire settled dependency graph (including sequential tasks and follow_up.review) when no independent orchestrator work is needed. Submit once and wait for completion including automatic review/fix rounds, or actionable failure, pause or ready external step. Do not manually supervise intermediate tasks or routine fixes. Returns task IDs and compact handoffs. Requires stable batch_id; reuse the same batch after a lost response, never duplicate it.",
+        "description": "Submit the entire settled graph once and await completion including automatic review/fixes, actionable failure, pause or ready external step. Returns task IDs and compact handoffs. Stable batch_id required; repeat identical payload after lost response.",
         "inputSchema": {"type": "object", "properties": {
             "batch": blocking_batch_schema, "timeout_seconds": await_timeout.clone()
         }, "required": ["batch"], "additionalProperties": false},
@@ -329,7 +329,7 @@ fn tools() -> Value {
         "inputSchema": {"type": "object", "properties": {
             "project_id": {"type": "integer", "minimum": 1},
             "project_session_id": {"type": "integer", "minimum": 1, "description": "Original queued task ID."},
-            "context_tokens": {"type": "integer", "minimum": 1, "maximum": u32::MAX, "description": "Ollama context for the retry. For context_full, a same-chat retry requires a strictly larger window. For output_limit or a fresh chat, omit to keep the last window."},
+            "context_tokens": {"type": "integer", "minimum": 1, "maximum": u32::MAX, "description": "Provider-supported context for retry. Same-chat context_full requires a strictly larger window. For output_limit or fresh chat, omit to keep the last window."},
             "fresh_chat": {"type": "boolean", "default": false, "description": "Start a new saved chat with the same task workspace and no previous messages. Required after server interruption. The original task specification is preserved."},
             "prompt": {"type": "string", "minLength": 1, "maxLength": 32000, "description": "Continuation prompt for the retry."}
         }, "required": ["project_id", "project_session_id", "prompt"], "additionalProperties": false}
