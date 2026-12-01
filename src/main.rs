@@ -69,6 +69,18 @@ struct Options {
     /// Start the locally configured RustingStrata engine on the compute PC.
     #[arg(long, requires = "compute_node")]
     compute_start_rustingstrata: bool,
+    /// Dedicated owner-installed runtime containing node(.exe) and the Pi CLI package.
+    #[arg(long, requires_all = ["compute_node", "compute_pi_entry"], conflicts_with = "compute_legacy_pi")]
+    compute_pi_runtime: Option<PathBuf>,
+    /// Pi JavaScript CLI entrypoint, relative to the dedicated runtime.
+    #[arg(long, requires = "compute_pi_runtime")]
+    compute_pi_entry: Option<PathBuf>,
+    /// Explicitly opt out of OS worker isolation (trusted development only).
+    #[arg(long, requires = "compute_node", conflicts_with = "compute_pi_runtime")]
+    compute_legacy_pi: bool,
+    /// Internal trusted Windows AppContainer bootstrap.
+    #[arg(long, hide = true)]
+    internal_compute_worker: Option<PathBuf>,
     /// Internal read-only stdio MCP fixture.
     #[arg(long, hide = true)]
     benchmark_mcp_seed: Option<u64>,
@@ -108,6 +120,9 @@ fn data_directory() -> PathBuf {
 
 fn main() -> std::io::Result<()> {
     let options = Options::parse();
+    if let Some(plan) = &options.internal_compute_worker {
+        std::process::exit(server::run_compute_worker(plan)?);
+    }
     if let Some(seed)=options.benchmark_mcp_seed { return benchmark::tasks::serve_mcp(seed); }
     if options.node_stdio {
         return server::serve_node(options.node_root.as_deref().expect("required Node root"), options.node_native_checks, options.node_write_dir);

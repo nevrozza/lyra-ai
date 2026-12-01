@@ -3,6 +3,8 @@ mod ai_settings;
 mod assets;
 mod benchmark_v5;
 mod commands;
+mod compute_inference;
+mod compute_worker;
 mod context_policy;
 mod mcp;
 mod model_inspection;
@@ -71,6 +73,10 @@ pub(super) fn serve_node(root: &std::path::Path, native_checks: bool, output_dir
     node::serve(root, native_checks, output_dirs)
 }
 
+pub(super) fn run_compute_worker(plan: &std::path::Path) -> std::io::Result<i32> {
+    compute_worker::run_windows_helper(plan)
+}
+
 pub(super) async fn probe_node(alias: &str) -> std::io::Result<()> {
     node::probe(alias).await
 }
@@ -84,6 +90,15 @@ pub(super) async fn serve(options: Options) -> std::io::Result<()> {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "LAN IP must be a private IPv4 address"));
     }
     let compute_requested = options.compute_node.is_some();
+    let pi_runtime = match (options.compute_pi_runtime, options.compute_pi_entry) {
+        (Some(root), Some(entry)) if compute_requested => Some(compute_worker::Runtime::new(root, entry)?),
+        (None, None) if !compute_requested => None,
+        (None, None) if options.compute_legacy_pi => {
+            eprintln!("WARNING: legacy Compute-only Pi has no OS process isolation. Use only for trusted development.");
+            None
+        }
+        _ => return Err(std::io::Error::other("Compute-only requires --compute-pi-runtime and --compute-pi-entry; --compute-legacy-pi explicitly opts out of process isolation")),
+    };
     let port = options.port.unwrap_or(if compute_requested { 8788 } else { 8787 });
     if (compute_requested && port != 8788) || (!compute_requested && port == 8788) {
         return Err(std::io::Error::other("Port 8788 is reserved for compute-only mode"));
@@ -138,7 +153,8 @@ pub(super) async fn serve(options: Options) -> std::io::Result<()> {
         }
         let store = projects::Store::new(directory);
         let project_id = store.ensure_compute_project().map_err(|(_, message)| io::Error::other(message))?;
-        let compute = node::Compute { alias, root, project_id, token, slot: Mutex::default() };
+        let compute = node::Compute { alias, root, project_id, token, slot: Mutex::default(), pi_runtime };
+        println!("Configured compute Pi isolation: {}", compute.pi_isolation());
         (store, Some(compute))
     } else {
         (projects::Store::new(data.join("projects")), None)

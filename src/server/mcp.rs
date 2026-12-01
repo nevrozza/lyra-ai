@@ -105,7 +105,7 @@ async fn handle(
                 "serverInfo": {"name": "lyra", "version": env!("CARGO_PKG_VERSION")},
                 "capabilities": {"tools": {}, "resources": {}},
                 "instructions": if let Some(compute) = &app.compute {
-                    format!("COMPUTE_ONLY: project {} is pinned to a remote Node at {}. Omit workspace; use relative paths. No desktop shell, local filesystem, MCP, Code Mode, external or parallel steps. No desktop terminal or unrestricted Node shell. Owner-enabled run_sandboxed_check may run native offline read-only checks on the workspace device; run_sandboxed_build, if advertised to a non-review worker, may also write only owner-authorized output directories. Report actual checks and restrictions; use independent read-only review. {}", compute.project_id, compute.root, orchestrator_skill::INSTRUCTIONS)
+                    format!("COMPUTE_ONLY: project {} is pinned to a remote Node at {}. Configured Pi isolation: {} (runtime startup may still fail). Omit workspace; use relative paths. No desktop shell, local filesystem, MCP, Code Mode, external or parallel steps. No desktop terminal or unrestricted Node shell. Owner-enabled run_sandboxed_check may run native offline read-only checks on the workspace device; run_sandboxed_build, if advertised to a non-review worker, may also write only owner-authorized output directories. Report actual checks and restrictions; use independent read-only review. {}", compute.project_id, compute.root, compute.pi_isolation(), orchestrator_skill::INSTRUCTIONS)
                 } else { orchestrator_skill::INSTRUCTIONS.to_owned() }
             })
         }
@@ -827,7 +827,7 @@ async fn call(
                     if let Some(projects) = value["projects"].as_array_mut() {
                         projects.retain(|project| project["id"].as_u64() == Some(compute.project_id));
                         for project in projects {
-                            project["remote_workspace"] = json!({"device": compute.alias, "root": compute.root, "terminal": false});
+                            project["remote_workspace"] = json!({"device": compute.alias, "root": compute.root, "terminal": false, "pi_isolation": compute.pi_isolation()});
                             if let Some(sessions) = project["sessions"].as_array_mut() {
                                 for session in sessions {
                                     if let Some(object) = session.as_object_mut() { object.remove("folder"); }
