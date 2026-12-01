@@ -315,7 +315,10 @@ pub(super) fn serve_roots(profiles: Vec<super::devices::WorkspaceProfile>, selec
                         result
                     } else { Err(invalid("Workspace is not authorized by the laptop owner")) }
                 } else if let Some(workspace) = workspace.as_mut() {
-                    workspace.execute(input)
+                    if selectable && workspace.mode.is_none()
+                        && !matches!(input["tool"].as_str(), Some("hello" | "set_session_mode")) {
+                        Err(invalid("Negotiate Work or Review before accessing the selected workspace"))
+                    } else { workspace.execute(input) }
                 } else { Err(invalid("Select an authorized workspace before using tools")) };
                 match result {
                     Ok(result) => json!({"version": VERSION, "id": request.id, "ok": true, "result": result}),
