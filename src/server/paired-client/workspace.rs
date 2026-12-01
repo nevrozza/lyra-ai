@@ -199,7 +199,9 @@ pub(super) async fn serve(
 
 async fn publish(handle: &Handle, approved: &[Approved]) -> io::Result<BTreeMap<String, u64>> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "Compute PC rejected or returned an invalid project manifest");
-    for project in approved { project.guard.check()?; }
+    for project in approved {
+        project.guard.check().map_err(|error| io::Error::new(io::ErrorKind::InvalidData, format!("Approved project changed: {error}")))?;
+    }
     let projects = approved.iter().map(|project| project.project.clone()).collect::<Vec<_>>();
     let reply = loop {
         match handle.call(Request::Projects { projects: projects.clone() }, Duration::from_secs(60)).await {
