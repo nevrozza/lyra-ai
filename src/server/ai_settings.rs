@@ -264,11 +264,8 @@ async fn set_roles(
         app.project_models.save(query.mode, roles, move |name| {
             let provider = ModelRef::parse(name).map_err(|error| (StatusCode::BAD_REQUEST, error))?.provider;
             // Roles are saved preferences, not permission to execute an offline model.
-            let installed = match provider.catalog(&store) {
-                Ok(names) => names,
-                Err(error) => store.catalog_cache.blocking_lock().names(provider)
-                    .map(|names| names.to_vec()).ok_or((StatusCode::SERVICE_UNAVAILABLE, error))?,
-            };
+            let installed = provider.preference_catalog(&store)
+                .map_err(|error| (StatusCode::SERVICE_UNAVAILABLE, error))?;
             resolve_model(&installed, name).map_err(|error| (StatusCode::BAD_REQUEST, error))
         }).await
     })

@@ -936,10 +936,7 @@ impl Store {
     }
 
     pub fn describe(&self, model: String, description: String) -> io::Result<()> {
-        self.update(|records| {
-            records.entry(model).or_default().description = description;
-            true
-        })
+        self.set_provider_preferences(model, Some(description), None)
     }
 
     pub(crate) fn set_provider_preferences(&self, model: String, description: Option<String>, code_mode: Option<bool>) -> io::Result<()> {
@@ -968,12 +965,7 @@ impl Store {
     }
 
     pub fn set_code_mode(&self, model: String, enabled: bool) -> io::Result<()> {
-        self.update(|records| {
-            let record = records.entry(model).or_default();
-            let changed = record.code_mode != enabled;
-            record.code_mode = enabled;
-            changed
-        })
+        self.set_provider_preferences(model, None, Some(enabled))
     }
 
     pub(crate) fn set_thinking(

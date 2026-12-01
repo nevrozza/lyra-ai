@@ -273,35 +273,50 @@ async fn set_model_context(
     headers: HeaderMap,
     Json(request): Json<ContextRequest>,
 ) -> StatusCode {
-    if request
-        .context_tokens
-        .is_some_and(|tokens| !context::PRESETS.contains(&tokens))
-    {
-        return StatusCode::BAD_REQUEST;
-    }
-    let model = match control_model(&app, &headers).await {
+    // Use the same target selection rules as the legacy Ollama endpoint.
+    // An explicit model may be configured while the engine is offline.
+    let model = match preference_target(&app, &headers) {
         Ok(model) => model,
         Err(status) => return status,
     };
-    if app.task.borrow().busy() {
-        return StatusCode::CONFLICT;
+    if ModelRef::parse(&model).is_err() { return StatusCode::BAD_REQUEST; }
+    save_context_preference(app, model, request.context_tokens, Some(&headers))
+        .await.unwrap_or_else(|(status, _)| status)
+}
+
+pub(super) async fn save_context_preference(
+    app: Arc<App>,
+    model: String,
+    tokens: Option<u32>,
+    headers: Option<&HeaderMap>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    if tokens.is_some_and(|tokens| !context::PRESETS.contains(&tokens)) {
+        return Err((StatusCode::BAD_REQUEST, "Выбери поддерживаемый размер контекста.".into()));
+    }
+    let provider = ModelRef::parse(&model).map_err(|error| (StatusCode::BAD_REQUEST, error))?.provider;
+    let _admission = app.context_admission.lock().await;
+    {
+        let snapshot = app.task.borrow();
+        if snapshot.busy() || headers.is_some_and(|headers| !matches_selection(&snapshot, headers)) {
+            return Err((StatusCode::CONFLICT, "Lyra занята или модель изменилась.".into()));
+        }
     }
     let store = app.clone();
     let saved_model = model.clone();
-    match tokio::task::spawn_blocking(move || {
-        store.benchmarks.set_context(saved_model, request.context_tokens)
-    })
-    .await
-    {
-        Ok(Ok(())) => {
-            app.task.send_modify(|snapshot| {
-                snapshot.record_model_action(model, None);
-                snapshot.model_record_changed();
-            });
-            StatusCode::NO_CONTENT
+    tokio::task::spawn_blocking(move || {
+        let known = provider.preference_catalog(&store)
+            .map_err(|error| (StatusCode::SERVICE_UNAVAILABLE, error))?;
+        if !known.contains(&saved_model) {
+            return Err((StatusCode::NOT_FOUND, "Модель отсутствует в каталоге.".into()));
         }
-        _ => StatusCode::INTERNAL_SERVER_ERROR,
-    }
+        provider.store(&store).set_context(saved_model, tokens)
+            .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))
+    }).await.map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))??;
+    app.task.send_modify(|snapshot| {
+        snapshot.record_model_action(model, None);
+        snapshot.model_record_changed();
+    });
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub(super) fn model_context(app: &App, model: &str) -> Result<Option<u32>, String> {
@@ -370,8 +385,7 @@ async fn model_thinking(
     let engine = ModelRef::parse(&request.model).map_err(|_| StatusCode::BAD_REQUEST)?.provider;
     tokio::task::spawn_blocking(move || {
         if engine == Provider::RustingStrata {
-            let known = engine.catalog(&app).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-            if !known.contains(&request.model) { return Err(StatusCode::NOT_FOUND); }
+            engine.require_installed(&app, &request.model).map_err(|(status, _)| status)?;
             use super::rustingstrata::ThinkingCapability;
             let provider = engine.pi(Some(&app)).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
             let capability = engine.thinking_capability(&app, &provider, &request.model);
@@ -414,62 +428,51 @@ async fn set_model_thinking(
     headers: HeaderMap,
     Json(request): Json<ThinkingRequest>,
 ) -> StatusCode {
-    use super::providers::{ModelRef, Provider};
-    let target = match headers.get("x-lyra-target-model") {
-        Some(value) => match value.to_str() { Ok(value) => Some(value.to_owned()), Err(_) => return StatusCode::BAD_REQUEST },
-        None => app.task.borrow().model().map(str::to_owned),
-    };
-    if let Some(model) = target
-        && ModelRef::parse(&model).is_ok_and(|reference| reference.provider == Provider::RustingStrata)
-    {
-        if request.think.as_ref().is_some_and(|value| !matches!(value, ollama::Think::Enabled(_))) {
-            return StatusCode::BAD_REQUEST;
-        }
-        let _admission = app.context_admission.lock().await;
-        {
-            let snapshot = app.task.borrow();
-            if !matches_selection(&snapshot, &headers) || snapshot.closed() {
-                return StatusCode::CONFLICT;
-            }
-        }
-        let store = app.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            let known = Provider::RustingStrata.catalog(&store).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-            if !known.contains(&model) { return Err(StatusCode::NOT_FOUND); }
-            let provider = Provider::RustingStrata.pi(Some(&store)).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-            if request.think.as_ref().is_some_and(|value| matches!(value, ollama::Think::Enabled(true)))
-                && Provider::RustingStrata.thinking_capability(&store, &provider, &model) == super::rustingstrata::ThinkingCapability::NonThinking {
-                return Err(StatusCode::BAD_REQUEST);
-            }
-            Provider::RustingStrata.store(&store).set_thinking(model, request.think).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
-        }).await;
-        return match result {
-            Ok(Ok(())) => {
-                app.task.send_modify(run::Snapshot::model_record_changed);
-                StatusCode::NO_CONTENT
-            }
-            Ok(Err(status)) => status,
-            Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
-        };
-    }
-    let model = match control_model(&app, &headers).await {
+    let model = match preference_target(&app, &headers) {
         Ok(model) => model,
         Err(status) => return status,
     };
+    let engine = match ModelRef::parse(&model) {
+        Ok(model) => model.provider,
+        Err(_) => return StatusCode::BAD_REQUEST,
+    };
+    let _admission = app.context_admission.lock().await;
+    {
+        let snapshot = app.task.borrow();
+        if !matches_selection(&snapshot, &headers) || snapshot.closed() {
+            return StatusCode::CONFLICT;
+        }
+    }
     let store = app.clone();
     let result = tokio::task::spawn_blocking(move || {
+        // Preserve the selected Ollama model's ability to reset a saved
+        // thinking preference offline; explicit targets require live names.
+        if engine == Provider::RustingStrata || headers.contains_key("x-lyra-target-model") {
+            engine.require_installed(&store, &model).map_err(|(status, _)| status)?;
+        }
         if let Some(think) = &request.think {
-            let estimate = context::estimate(&model).ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-            if !estimate.thinking_options.contains(think) {
-                return Err(StatusCode::BAD_REQUEST);
+            match engine {
+                Provider::Ollama => {
+                    let estimate = context::estimate(&model).ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+                    if !estimate.thinking_options.contains(think) {
+                        return Err(StatusCode::BAD_REQUEST);
+                    }
+                }
+                Provider::RustingStrata => {
+                    if !matches!(think, ollama::Think::Enabled(_)) {
+                        return Err(StatusCode::BAD_REQUEST);
+                    }
+                    let worker = engine.pi(Some(&store)).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+                    if matches!(think, ollama::Think::Enabled(true))
+                        && engine.thinking_capability(&store, &worker, &model) == super::rustingstrata::ThinkingCapability::NonThinking
+                    {
+                        return Err(StatusCode::BAD_REQUEST);
+                    }
+                }
             }
         }
-        store
-            .benchmarks
-            .set_thinking(model, request.think)
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
-    })
-    .await;
+        engine.store(&store).set_thinking(model, request.think).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+    }).await;
     match result {
         Ok(Ok(())) => {
             app.task.send_modify(run::Snapshot::model_record_changed);
@@ -587,6 +590,17 @@ pub(super) fn matches_selection(snapshot: &run::Snapshot, headers: &HeaderMap) -
     })
 }
 
+fn preference_target(app: &App, headers: &HeaderMap) -> Result<String, StatusCode> {
+    let snapshot = app.task.borrow();
+    if !matches_selection(&snapshot, headers) || snapshot.closed() {
+        return Err(StatusCode::CONFLICT);
+    }
+    match headers.get("x-lyra-target-model") {
+        Some(value) => value.to_str().map(str::to_owned).map_err(|_| StatusCode::BAD_REQUEST),
+        None => snapshot.model().map(str::to_owned).ok_or(StatusCode::CONFLICT),
+    }
+}
+
 pub(super) async fn control_model(app: &App, headers: &HeaderMap) -> Result<String, StatusCode> {
     let explicit = if let Some(value) = headers.get("x-lyra-target-model") {
         let model = model_name(value.to_str().map_err(|_| StatusCode::BAD_REQUEST)?)
@@ -617,23 +631,47 @@ async fn change_model(
     headers: &HeaderMap,
     action: ollama::ModelAction,
 ) -> StatusCode {
-    let model = match control_model(&app, headers).await {
+    let model = match preference_target(&app, headers) {
         Ok(model) => model,
         Err(status) => return status,
     };
-    let admission = app.context_admission.lock().await;
-    if !app.task.send_if_modified(|snapshot| {
-        matches_selection(snapshot, headers) && snapshot.begin_model_action(model.clone(), action)
-    }) {
-        return StatusCode::CONFLICT;
+    if !ModelRef::parse(&model).is_ok_and(|model| model.provider == Provider::Ollama) {
+        return StatusCode::BAD_REQUEST;
     }
-
-    drop(admission);
-    execute_model_action(app, model, action, None);
-    StatusCode::ACCEPTED
+    match start_model_action(app, model, action, Some(headers), None).await {
+        Ok(_) => StatusCode::ACCEPTED,
+        Err((status, _)) => status,
+    }
 }
 
-pub(super) fn execute_model_action(
+// One reservation and detached execution path for Dashboard and MCP. A
+// provider-specific route may still wait for completion (RS unload/restart).
+pub(super) async fn start_model_action(
+    app: Arc<App>,
+    model: String,
+    action: ollama::ModelAction,
+    headers: Option<&HeaderMap>,
+    ai_action: Option<run::AiAction>,
+) -> Result<tokio::task::JoinHandle<Result<bool, String>>, (StatusCode, String)> {
+    let _admission = app.context_admission.lock().await;
+    if app.task.borrow().busy() {
+        return Err((StatusCode::CONFLICT, "Lyra занята или остановлена.".into()));
+    }
+    let engine = ModelRef::parse(&model).map_err(|error| (StatusCode::BAD_REQUEST, error))?.provider;
+    let store = app.clone();
+    let target = model.clone();
+    tokio::task::spawn_blocking(move || engine.require_installed(&store, &target))
+        .await.map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))??;
+    if !app.task.send_if_modified(|snapshot| {
+        headers.is_none_or(|headers| matches_selection(snapshot, headers))
+            && snapshot.begin_model_action(model.clone(), action)
+    }) {
+        return Err((StatusCode::CONFLICT, "Lyra занята или модель изменилась.".into()));
+    }
+    Ok(execute_model_action(app.clone(), model, action, ai_action))
+}
+
+fn execute_model_action(
     app: Arc<App>,
     model: String,
     action: ollama::ModelAction,
