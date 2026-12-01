@@ -543,6 +543,7 @@ pub(in crate::server) async fn enqueue(
         } else {
             Vec::new()
         };
+        let mut validated_contexts = BTreeSet::new();
         for task in &mut input.tasks {
             if task.model_reason.as_ref().is_some_and(|reason| reason.trim().is_empty() || reason.len()>1000) {
                 return Err(invalid("model_reason must contain 1–1000 bytes"));
@@ -573,7 +574,11 @@ pub(in crate::server) async fn enqueue(
                 return Err(invalid("Отдельный шаг проверки выполняется без follow_up."));
             }
             task.model = resolve_model(&installed, &task.model).map_err(invalid)?;
-            ModelRef::parse(&task.model).map_err(invalid)?.provider.context_preference(app, &task.model, task.context_tokens.map(NonZeroU32::get)).map_err(invalid)?;
+            let requested = task.context_tokens.map(NonZeroU32::get);
+            if validated_contexts.insert((task.model.clone(), requested)) {
+                ModelRef::parse(&task.model).map_err(invalid)?.provider
+                    .context_preference(app, &task.model, requested).map_err(invalid)?;
+            }
             execution::validate_pi_generation(&task.prompt).map_err(invalid)?;
             app.skills.paths(task.skills.as_deref()).map_err(invalid)?;
             if task.follow_up.is_none()
