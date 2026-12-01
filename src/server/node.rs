@@ -260,6 +260,9 @@ impl Workspace<'_> {
                     self.root, &[], &[], &mut self.versions, &request.to_string(),
                     |_| {
                         self.admission.check()?;
+                        if self.disconnected.load(std::sync::atomic::Ordering::Acquire) {
+                            return Err(invalid("NODE_DISCONNECTED: remote mutation cancelled"));
+                        }
                         self.root_guard.resolve(relative, directory)?;
                         Ok(true)
                     }, |_| {},
@@ -300,8 +303,30 @@ pub(super) fn validate_root(root: &Path) -> io::Result<std::path::PathBuf> {
     let directory = directory.canonicalize()?;
     let root_key = crate::run::path_key(&root);
     let data_key = crate::run::path_key(&directory);
-    if root_key.starts_with(&data_key) || data_key.starts_with(&root_key) {
+    if crate::run::paths_overlap(&root_key, &data_key) {
         return Err(invalid("Node workspace must not overlap Lyra's private data directory"));
+    }
+    // XDG_DATA_HOME may be outside HOME. Do not rely on the Lyra data
+    // overlap check alone to reject a broad home or credential directory.
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .map(std::path::PathBuf::from).ok_or_else(|| invalid("Missing owner home directory"))?
+        .canonicalize()?;
+    if crate::run::path_key(&home).starts_with(&root_key) {
+        return Err(invalid("Choose a dedicated project, not the owner home or its ancestor"));
+    }
+    for name in [".ssh", ".gnupg", ".aws", ".codex", ".pi"] {
+        let private = home.join(name);
+        let lexical = crate::run::path_key(&private);
+        if crate::run::paths_overlap(&root_key, &lexical) {
+            return Err(invalid("Node workspace overlaps an owner credential directory"));
+        }
+        match private.canonicalize() {
+            Ok(path) if crate::run::paths_overlap(&root_key, &crate::run::path_key(&path)) =>
+                return Err(invalid("Node workspace overlaps a redirected owner credential directory")),
+            Ok(_) => {},
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {},
+            Err(error) => return Err(error),
+        }
     }
     Ok(root)
 }
@@ -441,8 +466,11 @@ impl Session {
         if alias == super::pairing::TUNNEL { return Err(invalid("Tunnel alias is not a Node")); }
         super::pairing::configure(&mut command, alias)?;
         let mut child = command.args(["-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
-                "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", "-o", "ForwardAgent=no", "-o", "ClearAllForwardings=yes",
-                "--", alias])
+                "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
+                "-o", "ForwardAgent=no", "-o", "ForwardX11=no", "-o", "ClearAllForwardings=yes",
+                "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ControlPersist=no",
+                "-o", "PermitLocalCommand=no", "-o", "ForkAfterAuthentication=no",
+                "-o", "UpdateHostKeys=no", "-o", "EscapeChar=none", "--", alias])
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit())
             .kill_on_drop(true).spawn()?;
         let input = child.stdin.take().ok_or_else(|| invalid("Missing SSH input"))?;

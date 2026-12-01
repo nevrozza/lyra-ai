@@ -387,11 +387,33 @@ existing AppContainer-readable objects. The inference broker accepts only
 client-side function tool definitions and supported inline media, not
 engine-hosted tools or external media sources.
 
-Remaining security review items: Windows handle-relative mutations and
+The final remote-contour static review adds the following safeguards:
+Compute-only registers only the MCP router, retaining its bearer check,
+tool allowlist and loopback listener. Node SSH disables inherited
+multiplexing, agent/X11 forwarding, local commands and background
+forking. Node refuses workspace roots covering the owner home, Lyra
+private data or common credential directories (.ssh, .gnupg, .aws,
+.codex, .pi), including redirected credential directories detected at
+validation time. This is not a comprehensive secret scanner; select
+a dedicated project and inspect its contents. Owner-side key mutations
+retain the device setup lock until their blocking filesystem operation
+returns, even if the HTTP caller disconnects.
+
+Compute-only inspect provides compact model routing evidence and
+aggregate hardware telemetry, but not the local skill catalog, raw
+benchmark details, Pi startup errors or running application names.
+Its delegation-quality observations and feedback now live in
+compute-projects/delegation-quality.json, separate from the ordinary
+catalog. Project and session IDs are catalog-local. Existing mixed
+historical observations in the old file are retained without guessing
+their origin or migrating them; the remote quality store starts empty.
+
+Remaining security limitations: Windows handle-relative mutations and
 directory enumeration, stronger concurrent-writer isolation on Unix,
-actual Windows/macOS/Linux sandbox enforcement and
-toolchain compatibility, stronger process-tree teardown and resource
-quotas, and independent verification of SSH server forwarding restrictions.
+actual Windows/macOS/Linux sandbox enforcement and toolchain
+compatibility, stronger process-tree teardown and resource quotas,
+and independent verification of SSH server forwarding restrictions.
+Manual SSH alias configuration remains trusted owner-side input.
 No real-host isolation tests have been run. Never treat static review as
 proof that a sandbox is effective.
 
@@ -405,7 +427,13 @@ preservation and temporary name cleanup. Test both providers
 with text, function tools and inline images in protected Compute-only.
 On Windows inspect the worker's AppContainer SID, capabilities, job
 membership and filesystem/network restrictions. Recheck approval,
-revocation and cancellation with real SSH sessions.
+revocation and cancellation with real SSH sessions. Verify that only
+MCP is routed in protected mode, both valid and invalid bearer tokens
+behave as intended, local inspection fields are omitted, and the two
+catalogs cannot modify each other's quality feedback. Try an inherited
+SSH multiplexing configuration and reject home/credential roots before
+opening a real workspace. Stop active work and keep backups when
+checking key rotation or runtime removal.
 
 ### Setup compatibility
 
@@ -1113,8 +1141,9 @@ workspace-write policy with protected metadata, granular network and
 toolchain/cache permissions, stronger process cleanup, and
 runtime validation/hardening of the protected compute worker. No agent command executes
 on the compute PC in compute-only mode, regardless of the Node's policy.
-Multiple paired devices, managed SSH key revocation/discovery,
-and remote search/diff remain future work. Native check isolation and compatibility must be validated on real
+Multiple paired devices, automatic host discovery and migration,
+and remote search/diff remain future work. Managed client-key rotation
+and laptop-side revocation for the same pinned host are available. Native check isolation and compatibility must be validated on real
 hosts; do not treat this experimental policy as a hardened security product.
 
 Manual checks for this phase: on a scratch Mac project, verify no-token and

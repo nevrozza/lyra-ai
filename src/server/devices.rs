@@ -643,11 +643,13 @@ struct Authorization {
 async fn authorize_pairing(State(app): State<Arc<App>>, Json(request): Json<Authorization>) -> ApiResult<Value> {
     local_setup(&app)?;
     if !request.confirmed { return Err(bad("Explicit laptop owner confirmation is required")); }
-    let _guard = app.device_setup.try_lock().map_err(|_| (StatusCode::CONFLICT, "Device setup is busy".into()))?;
+    // The blocking writer owns the mutex until publication, even if the
+    // HTTP request is cancelled while the operation is still in progress.
     tokio::task::spawn_blocking(move || {
-        load_node_for_start(&crate::data_directory())?;
-        super::pairing::authorize(request.bundle)
-    }).await.map_err(failed)?.map(Json).map_err(bad)
+        let _guard = app.device_setup.try_lock().map_err(|_| (StatusCode::CONFLICT, "Device setup is busy".into()))?;
+        load_node_for_start(&crate::data_directory()).map_err(bad)?;
+        super::pairing::authorize(request.bundle).map(Json).map_err(bad)
+    }).await.map_err(failed)?
 }
 
 async fn rotate_pairing(State(app): State<Arc<App>>, Json(request): Json<Authorization>) -> ApiResult<Value> {
@@ -662,11 +664,12 @@ async fn rotate_pairing(State(app): State<Arc<App>>, Json(request): Json<Authori
 async fn revoke_pairing(State(app): State<Arc<App>>, Json(request): Json<Authorization>) -> ApiResult<Value> {
     local_setup(&app)?;
     if !request.confirmed { return Err(bad("Explicit laptop owner confirmation is required")); }
-    let _guard = app.device_setup.try_lock().map_err(|_| (StatusCode::CONFLICT, "Device setup is busy".into()))?;
     // Revocation must remain possible when the saved Node profile is
-    // invalid or missing. The authorization file is checked separately.
-    tokio::task::spawn_blocking(move || super::pairing::revoke(request.bundle))
-        .await.map_err(failed)?.map(Json).map_err(bad)
+    // invalid or missing. Keep serialization through caller cancellation.
+    tokio::task::spawn_blocking(move || {
+        let _guard = app.device_setup.try_lock().map_err(|_| (StatusCode::CONFLICT, "Device setup is busy".into()))?;
+        super::pairing::revoke(request.bundle).map(Json).map_err(bad)
+    }).await.map_err(failed)?
 }
 
 async fn node_approvals(State(app): State<Arc<App>>) -> ApiResult<Value> {

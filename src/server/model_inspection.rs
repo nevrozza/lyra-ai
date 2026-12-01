@@ -32,6 +32,9 @@ pub(super) async fn inspect(app: Arc<App>, request: Inspect) -> Result<String, S
     if request.context_tokens.is_some() && request.model.is_none() {
         return Err("context_tokens requires model".into());
     }
+    let compute = app.compute.is_some();
+    // Model routing evidence is allowed in Compute-only; raw local
+    // benchmark logs, skill metadata and process inventories are not.
     let engine = request.model.as_deref().map(ModelRef::parse).transpose()?.map(|m| m.provider);
     let metrics = if engine == Some(Provider::RustingStrata) {
         context_policy::fresh_metrics(&app).await
@@ -42,21 +45,21 @@ pub(super) async fn inspect(app: Arc<App>, request: Inspect) -> Result<String, S
         let store = app.clone();
         let metrics = metrics.clone();
         let requested = request.context_tokens.map(NonZeroU32::get);
-        let details = request.details;
+        let details = request.details && !compute;
         tokio::task::spawn_blocking(move || exact_model(&store, &metrics, &model, requested, workload, details))
             .await.map_err(|error| error.to_string())??
     } else {
         let (mode, roles) = app.project_models.snapshot().await;
         let store = app.clone();
         let snapshot = metrics.clone();
-        let details = request.details;
-        let system = request.system;
+        let details = request.details && !compute;
+        let system = request.system && !request.details;
         let (names, models, skills) = tokio::task::spawn_blocking(move || {
             let mut names = snapshot.installed_models().unwrap_or_default().to_vec();
             if mode.allows(Provider::RustingStrata) { names.extend(providers::additional_models(&store)); }
             names.retain(|name| mode.allows_model(name));
             let models = if system && !details { Value::Null } else { catalog_evidence(&store, &snapshot, &names, details) };
-            let skills = store.skills.list().map_err(|error| error.to_string())?;
+            let skills = if compute { Vec::new() } else { store.skills.list().map_err(|error| error.to_string())? };
             Ok::<_, String>((names, models, skills))
         }).await.map_err(|error| error.to_string())??;
         let mut quality = app.delegation_quality.export(None, None, false);
@@ -67,17 +70,31 @@ pub(super) async fn inspect(app: Arc<App>, request: Inspect) -> Result<String, S
         json!({
             "inference_models": names, "models": models, "skills": skills, "model_intelligence": roles,
             "routing_profile": mode, "delegation_quality": quality,
-            "parallel_project_tasks": AI_SETTINGS.parallel_project_tasks,
-            "parallel_project_models": AI_SETTINGS.parallel_project_models,
+            "parallel_project_tasks": if compute { 1 } else { AI_SETTINGS.parallel_project_tasks },
+            "parallel_project_models": if compute { 1 } else { AI_SETTINGS.parallel_project_models },
         })
     };
     result["busy"] = json!(app.task.borrow().busy());
-    result["benchmark_batch"] = json!(app.task.borrow().benchmark_batch());
-    if request.system {
+    if !compute { result["benchmark_batch"] = json!(app.task.borrow().benchmark_batch()); }
+    if request.system && !compute {
         let ram = app.ram.lock().await.sample().await;
         result["system"] = json!({"cpu_percent": metrics.cpu_percent, "ram": metrics.ram, "gpus": metrics.gpus, "ram_breakdown": ram});
-    } else if engine.is_none() {
+    } else if engine.is_none() || request.system {
         result["system"] = json!({"cpu_percent": metrics.cpu_percent, "ram": metrics.ram, "gpus": metrics.gpus});
+    }
+    if compute {
+        // routing_settings includes free-form Pi startup errors, which may
+        // mention private local paths. Preserve compact capability evidence.
+        let redact = |value: &mut Value| {
+            if let Some(fields) = value.get_mut("benchmark_and_settings").and_then(Value::as_object_mut) {
+                fields.remove("pi_check_error");
+            }
+        };
+        redact(&mut result);
+        if let Some(models) = result.get_mut("models").and_then(Value::as_object_mut) {
+            for value in models.values_mut() { redact(value); }
+        }
+        result["inspection_scope"] = json!("Compute-only: compact model routing and aggregate hardware evidence; local skills, raw logs and process names omitted");
     }
     Ok(result.to_string())
 }
