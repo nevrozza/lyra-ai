@@ -35,7 +35,7 @@ pub(super) struct State {
     active: Option<Active>,
     mode: Mode,
     mode_path: PathBuf,
-    native_sandbox: bool,
+    native_sandbox: Option<super::sandbox::Policy>,
 }
 
 impl State {
@@ -49,16 +49,16 @@ impl State {
             active: None,
             mode,
             mode_path,
-            native_sandbox: false,
+            native_sandbox: None,
         }
     }
 
-    pub(super) fn with_native_sandbox(mut self, enabled: bool) -> Self {
-        self.native_sandbox = enabled;
+    pub(super) fn with_native_sandbox(mut self, policy: Option<super::sandbox::Policy>) -> Self {
+        self.native_sandbox = policy;
         self
     }
 
-    pub(super) fn native_sandbox(&self) -> bool { self.native_sandbox }
+    pub(super) fn native_sandbox(&self) -> bool { self.native_sandbox.is_some() }
 
     fn set_mode(&mut self, mode: Mode) -> io::Result<()> {
         if self.mode == mode {
@@ -248,13 +248,13 @@ pub(super) async fn run(
                 owner,
                 workspace: workspace.display().to_string(),
                 command: command.to_owned(),
-                shell: if state.native_sandbox { "Native sandbox /bin/sh" } else { process_tree::SHELL },
+                shell: if state.native_sandbox.is_some() { "Native sandbox" } else { process_tree::SHELL },
                 running: preapproved,
                 stopping: false,
             },
             actions,
         });
-        (preapproved, receiver, state.native_sandbox)
+        (preapproved, receiver, state.native_sandbox.clone())
     };
     let mut request = Request {
         trace,
@@ -265,7 +265,7 @@ pub(super) async fn run(
     trace.event(
         Kind::Tool,
         "run_command",
-        &format!("{} · {}", process_tree::SHELL, workspace.display()),
+        &format!("{} · {}", native_sandbox.as_ref().and_then(|policy| policy.backend().ok()).unwrap_or(process_tree::SHELL), workspace.display()),
         None,
     );
     trace.event(
@@ -294,8 +294,8 @@ pub(super) async fn run(
                 Some("running"),
             );
         }
-        let outcome = if native_sandbox {
-            execute_native(workspace, command, &mut actions, &super::sandbox::Policy::default()).await
+        let outcome = if let Some(policy) = &native_sandbox {
+            execute_native(workspace, command, &mut actions, policy).await
         } else {
             execute(workspace, command, &mut actions).await
         };
