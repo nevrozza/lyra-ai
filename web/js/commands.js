@@ -48,7 +48,10 @@ export function createCommands({ openChat }) {
     if (!visible) return;
     title.textContent = command.stopping ? 'Остановка команды' :
       command.running ? 'Команда выполняется' : 'Разрешить запуск команды?';
-    get('command-workspace').textContent = `${place === 'external' ? 'Вне чата · ' : ''}${command.shell} · ${command.workspace}`;
+    const approvalNote = command.approval_reason === 'review_unconfined'
+      ? ' · Review: без read-only песочницы, отдельное подтверждение'
+      : command.approval_reason === 'native_sandbox' ? ' · Отдельное подтверждение песочницы' : '';
+    get('command-workspace').textContent = `${place === 'external' ? 'Вне чата · ' : ''}${command.shell} · ${command.workspace}${approvalNote}`;
     get('command-script').textContent = command.command.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, character =>
       character === '\n' ? character : `\\u{${character.codePointAt(0).toString(16)}}`);
     for (const button of buttons) {

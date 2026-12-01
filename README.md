@@ -176,6 +176,8 @@ Planned, not yet implemented as new features:
 
 Task-specific machine-verifiable completion contracts are deferred for now.
 
+Local Review uses read-only file tools. Without a read-only native command sandbox, Review terminal commands (including background checks) always require exact per-command owner approval, even with the global Allow All preference. The approval panel explicitly identifies the unconfined command. Approval does not turn an ordinary shell into a sandbox: only run non-source-mutating checks, and report unavailable verification. Compute-only continues to deny desktop shell commands altogether.
+
 ## Runtime profiling
 
 When runtime collection is enabled, Lyra captures a baseline before preparing a worker and samples the shared telemetry cache while a profiled task is active (a four-second ticker, skipping missed ticks). This works with the dashboard closed, including Compute-only. Dashboard and runtime sampling share cached snapshots and duplicate observations are ignored. No extra inference requests, model loads, benchmarks, or per-sample disk writes occur. Ordinary telemetry probes do have overhead, and very short tasks may have no usable in-run sample. Idle or disabled collection does not trigger background probes. Device-wide RAM/VRAM remains diagnostic evidence only; corrections still require matching provider/runner identity and context, and never reduce benchmark-derived memory requirements.

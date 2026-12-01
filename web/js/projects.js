@@ -1108,14 +1108,16 @@ export function createProjects({ onSelection = () => {} } = {}) {
     try {
       const path = `/projects/${projectId}/sessions/${chatId}`;
       const next = await readHistory(path);
-      if (requestId === historyRequest) {
+      if (requestId === historyRequest && online && path === `/projects/${projectId}/sessions/${chatId}`) {
         if (JSON.stringify(history) !== JSON.stringify(next)) {
           history = next;
           renderHistory();
         }
       }
-      // A caller finishing a send must never receive another chat's history.
-      return path === `/projects/${projectId}/sessions/${chatId}` ? next : undefined;
+      // Return the snapshot of the requested chat to the original caller,
+      // even if selection changed while it was loading. Never render it
+      // into a different chat.
+      return next;
     } catch (error) {
       if (requestId === historyRequest) report(error.message, true);
     }
@@ -1481,7 +1483,12 @@ export function createProjects({ onSelection = () => {} } = {}) {
         await refresh();
       }
     } finally {
-      const saved = chatId === chat.id ? await refreshHistory() : undefined;
+      // A stopped/failed send can already have been persisted. Check the
+      // original chat even when the user has navigated away before it ends.
+      const saved = chatId === chat.id ? await refreshHistory()
+        : restoreDraft && online
+          ? await readHistory(`/projects/${project.id}/sessions/${chat.id}`).catch(() => undefined)
+          : undefined;
       sending.delete(chat.id);
       if (restoreDraft && !drafts.has(chat.id) && !saved?.some(message => message.request_id === requestId)) {
         drafts.set(chat.id, text);
@@ -1514,6 +1521,11 @@ export function createProjects({ onSelection = () => {} } = {}) {
     },
     update(connected, state, models, labels) {
       const previous = chatRun(chatId);
+      if (online && !connected) {
+        // Do not publish an in-flight response from the old connection.
+        historyRequest++;
+        catalogRequest++;
+      }
       online = connected;
       run = state;
       installedModels = models ?? [];

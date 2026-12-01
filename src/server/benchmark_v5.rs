@@ -429,7 +429,8 @@ pub(super) async fn run_agent_suite(app: &Arc<App>, model: &str, tokens: u32, th
         + if wants(Scenario::Review){REPEATS}else{0}
         + if wants(Scenario::LongContext){LONG_FILL_LEVELS.len()}else{0};
     let mut completed = 0;
-    checkpoint(app, model, &report, true)?;
+    // Do not replace a previous report until a new trial has produced
+    // evidence. A stop or setup failure can arrive before the first sample.
     'suite: for repeat in 1..=REPEATS {
         for (index, scenario) in SCENARIOS.into_iter().enumerate() {
             if !wants(scenario) { continue; }
@@ -505,8 +506,20 @@ pub(super) async fn run_agent_suite(app: &Arc<App>, model: &str, tokens: u32, th
         }
     }
     let cleanup=super::benchmark_runner::isolate_benchmark(app,vec![model.to_owned()]).await;
-    if let Err(error)=&cleanup {report.stopped_reason=Some(error.clone());}
-    if app.task.borrow().benchmark_stop_requested(){report.stopped_reason=Some("Stopped by user".into());}
+    if let Err(error)=&cleanup {
+        report.stopped_reason = Some(match report.stopped_reason.take() {
+            Some(original) => format!("{original}; cleanup: {error}"),
+            None => format!("Cleanup: {error}"),
+        });
+    } else if app.task.borrow().benchmark_stop_requested() {
+        report.stopped_reason=Some("Stopped by user".into());
+    }
+    if completed == 0 {
+        cleanup?;
+        if app.task.borrow().benchmark_stop_requested() { return Ok(()); }
+        return Err(report.stopped_reason.or(report.long_context_skip_reason)
+            .unwrap_or_else(|| "No agent benchmark trials completed".into()));
+    }
     report.trials.sort_by(|a,b|a.repeat.cmp(&b.repeat).then_with(||a.scenario.cmp(&b.scenario)));
     report.aggregate();
     report.recommendation=report.recommend();

@@ -109,6 +109,8 @@ struct View {
     workspace: String,
     command: String,
     shell: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    approval_reason: Option<&'static str>,
     running: bool,
     stopping: bool,
 }
@@ -218,8 +220,14 @@ impl ResultBody {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Purpose {
+    Work,
+    Review,
+}
+
 pub(super) async fn run(
-    trace: &Call, workspace: &Path, command: &str, owner: Option<ChatOwner>,
+    trace: &Call, workspace: &Path, command: &str, owner: Option<ChatOwner>, purpose: Purpose,
 ) -> ResultBody {
     if command.trim().is_empty() || command.len() > 4000 || command.contains('\0') {
         return ResultBody::error(
@@ -241,8 +249,17 @@ pub(super) async fn run(
         }
         // The experimental Windows adapter has a broader read scope; require
         // explicit per-command consent even if ordinary commands are auto-approved.
-        let preapproved = state.mode == Mode::AllowAll
-            && !state.native_sandbox.as_ref().is_some_and(|policy| policy.requires_approval());
+        // A prompt-only Review restriction does not confine a shell. Never
+        // apply global automatic approval to a review without a read-only
+        // sandbox. The owner must see and approve the exact command.
+        let unconfined_review = purpose == Purpose::Review
+            && state.native_sandbox.as_ref().is_none_or(|policy| policy.writable());
+        let approval_reason = if unconfined_review {
+            Some("review_unconfined")
+        } else if state.native_sandbox.as_ref().is_some_and(|policy| policy.requires_approval()) {
+            Some("native_sandbox")
+        } else { None };
+        let preapproved = state.mode == Mode::AllowAll && approval_reason.is_none();
         state.next_id += 1;
         let (actions, receiver) = watch::channel(None);
         state.active = Some(Active {
@@ -252,6 +269,7 @@ pub(super) async fn run(
                 workspace: workspace.display().to_string(),
                 command: command.to_owned(),
                 shell: if state.native_sandbox.is_some() { "Native sandbox" } else { process_tree::SHELL },
+                approval_reason,
                 running: preapproved,
                 stopping: false,
             },
@@ -558,7 +576,7 @@ mod tests {
                     StatusCode::NO_CONTENT,
                 );
             };
-            let (result, ()) = tokio::join!(biased; run(&trace, workspace.path(), shell, owner), check);
+            let (result, ()) = tokio::join!(biased; run(&trace, workspace.path(), shell, owner, Purpose::Work), check);
             match action {
                 Action::Allow => assert_eq!(result.stdout, "approved"),
                 Action::Deny => assert_eq!(result.status, "denied"),
@@ -570,7 +588,7 @@ mod tests {
             StatusCode::NO_CONTENT,
         );
         assert!(State::new(mode_path.clone()).mode == Mode::AllowAll);
-        let result = timeout(Duration::from_secs(3), run(&trace, workspace.path(), shell, None))
+        let result = timeout(Duration::from_secs(3), run(&trace, workspace.path(), shell, None, Purpose::Work))
             .await
             .unwrap();
         assert_eq!(result.stdout, "approved");

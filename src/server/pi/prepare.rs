@@ -280,6 +280,9 @@ pub(super) async fn prepare<'a>(
         }
         instructions.push_str(&skills_store::prompt_catalog(skills)
             .map_err(|error| format!("Could not prepare skill catalog: {error}"))?);
+        if reviewing && !remote && !local_native {
+            instructions.push_str("\nReview terminal is not OS-confined. Every command requires separate owner approval even in Allow All mode. Use only non-source-mutating checks; report denied or unavailable checks, never retry without authorization.\n");
+        }
         if local_native { instructions.push_str("\nLocal terminal uses native read-only command confinement. Use guarded file tools for source changes. The Windows Codex adapter has a broader read scope and requires per-command approval; do not read unrelated host files. MCP and Code Mode are disabled for this worker. Report blocked checks.\n"); }
         append_code_mode_skill(&mut instructions, code_mode);
         if benchmark_run.is_none_or(|b|b.scenario.is_some()){instructions.push_str(WORK_HANDOFF_RULE);}
