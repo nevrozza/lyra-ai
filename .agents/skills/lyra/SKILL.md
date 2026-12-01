@@ -21,7 +21,7 @@ Choose the workflow from the actual MCP tools available:
   - `denied` or `unavailable`: report the blocker; do not broaden scope, bypass approval or retry without new owner authorization.
   - Discovery and ping work even when the compute PC is offline. They are not proof of readiness.
 - **Ordinary local Lyra (`save_project` available):** Select registered projects with `list_projects`. For a new destination, create a folderless project and saved Work chat; assign only guarded mkdir at the authorized path with an existing parent. End the run after the first folder binds; confirm with `list_projects` before implementing. Register existing authorized folders explicitly.
-- **Legacy compute-only (neither registration tool available):** Select the authorized project by remote_workspace identity and exact root. Ask the owner if no project matches.
+- **Neither registration tool available:** the expected Lyra endpoint is missing or outdated. Report the mismatch; do not use an obsolete remote configuration or delegate against an assumed project.
 
 **All compute-only work:** use the authorized project_id, omit workspace and use relative paths. Serial worker steps only; no unrestricted shell, local skills/MCP, Code Mode, external or launch steps. Use advertised owner-enabled sandboxed checks (read-only workspace, private scratch) and non-review builds (only approved output directories, if advertised). Native commands may need one-shot laptop approval. Denial, timeout, stop or revoked/unavailable workspace access is a blocker: no equivalent retry, reconnect or bypass without new authorization. Never switch to desktop resources to circumvent restrictions.
 

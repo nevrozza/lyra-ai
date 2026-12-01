@@ -472,17 +472,7 @@ impl Store {
         }
     }
 
-    // A compute-only catalog is separate from all desktop projects and cannot
-    // be repurposed as local work. The server pins its Node binding at startup.
-    pub(super) fn ensure_compute_project(&self) -> Result<u64> {
-        let catalog = self.snapshot()?;
-        match catalog.projects.as_slice() {
-            [] => self.save(SaveProject { id: None, name: "Remote workspace".into(), folders: None }).map(|p| p.id),
-            [project] if project.folders.is_empty() && !project.archived => Ok(project.id),
-            _ => Err(invalid("Compute-only catalog must contain exactly one active folderless project")),
-        }
-    }
-
+    // Paired catalogs contain only owner-bound, folderless projects.
     pub(super) fn add_compute_project(&self, name: String) -> Result<u64> {
         self.save(SaveProject { id: None, name, folders: None }).map(|project| project.id)
     }

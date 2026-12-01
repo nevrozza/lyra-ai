@@ -1,8 +1,8 @@
 //! Guarded workspace tools and versioned logical sessions, independent of
-//! transport authentication. The legacy OpenSSH stream is an isolated adapter.
+//! paired transport authentication.
 use std::{
     fs::{self, OpenOptions},
-    io::{self, BufRead, Read, Write},
+    io::{self, Read, Write},
     path::{Component, Path},
     time::Duration,
 };
@@ -10,8 +10,6 @@ use std::{
 use serde::Deserialize;
 use lyra_agent::client_link::{Handle, Outcome, Request as LinkRequest};
 use serde_json::{Value, json};
-#[path = "node_ssh.rs"]
-mod ssh;
 
 use super::projects::write_scope::FileVersions;
 #[cfg(unix)]
@@ -39,8 +37,7 @@ struct Request {
 pub(super) struct Compute {
     pub(super) alias: String,
     pub(super) roots: std::sync::RwLock<std::collections::BTreeMap<u64, super::remote_workspaces::RemoteRoot>>,
-    pub(super) token: String,
-    pub(super) paired: Option<Handle>,
+    pub(super) link: Handle,
     pub(super) slot: tokio::sync::Mutex<()>,
     pub(super) pi_runtime: super::compute_worker::Runtime,
 }
@@ -58,32 +55,16 @@ impl Compute {
         self.pi_runtime.backend()
     }
 
-    pub(super) fn authorized(&self, authorization: Option<&str>) -> bool {
-        if self.paired.is_some() || self.token.is_empty() { return false; }
-        let Some(token) = authorization.and_then(|value| value.strip_prefix("Bearer ")) else { return false; };
-        let expected = self.token.as_bytes();
-        let actual = token.as_bytes();
-        if expected.len() != actual.len() { return false; }
-        expected.iter().zip(actual).fold(0u8, |diff, (a, b)| diff | (*a ^ *b)) == 0
-    }
-
     pub(super) async fn connect(&self, project_id: u64, review: bool) -> io::Result<Session> {
         let root = self.root(project_id).ok_or_else(|| invalid("Remote project not authorized"))?;
-        let (mut session, hello) = if let Some(link) = &self.paired {
-            let mut session = Session::open_paired(link.clone(), &root.id).await?;
-            let hello = session.request(json!({"tool":"hello"})).await?;
-            validate_hello(&hello)?;
-            if hello["workspace"].as_str() != Some(root.root.as_str())
-                || !["read","write","edit","mkdir","ls","instructions","status","set_session_mode"]
-                    .iter().all(|tool| has_capability(&hello, tool)) {
-                return Err(invalid("Paired workspace identity or capability mismatch"));
-            }
-            (session, hello)
-        } else {
-            let mut session = Session::connect(&self.alias)?;
-            let (_, hello) = session.select_workspace(Some(&root)).await?;
-            (session, hello)
-        };
+        let mut session = Session::open_paired(self.link.clone(), &root.id).await?;
+        let hello = session.request(json!({"tool":"hello"})).await?;
+        validate_hello(&hello)?;
+        if hello["workspace"].as_str() != Some(root.root.as_str())
+            || !["read","write","edit","mkdir","ls","instructions","status","set_session_mode"]
+                .iter().all(|tool| has_capability(&hello, tool)) {
+            return Err(invalid("Paired workspace identity or capability mismatch"));
+        }
         session.native_checks = matches!(hello["sandbox_backend"].as_str(), Some("seatbelt" | "bubblewrap-seccomp"))
             && has_capability(&hello, "run_sandboxed_check");
         session.request(json!({"tool":"set_session_mode","mode":if review { "review" } else { "work" }})).await?;
@@ -102,11 +83,6 @@ impl Compute {
 pub(super) fn permitted_tool(tool: &str, review: bool, native_checks: bool, native_builds: bool) -> bool {
     matches!(tool, "read" | "ls") || (native_checks && tool == "run_sandboxed_check")
         || (!review && (matches!(tool, "write" | "edit" | "mkdir") || (native_builds && tool == "run_sandboxed_build")))
-}
-
-pub(super) fn valid_alias(alias: &str) -> bool {
-    alias.len() <= 128 && alias.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
-        && alias.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
 }
 
 fn has_capability(hello: &Value, capability: &str) -> bool {
@@ -303,16 +279,6 @@ impl Workspace<'_> {
     }
 }
 
-fn read_frame(reader: &mut impl BufRead, frame: &mut Vec<u8>) -> io::Result<bool> {
-    frame.clear();
-    let count = Read::take(reader, (MAX_FRAME + 1) as u64).read_until(b'\n', frame)?;
-    if count == 0 { return Ok(false); }
-    if count > MAX_FRAME || frame.last() != Some(&b'\n') {
-        return Err(invalid("Incomplete or oversized Node frame"));
-    }
-    Ok(true)
-}
-
 fn encode_frame(message: &Value) -> io::Result<Vec<u8>> {
     let mut frame = serde_json::to_vec(message)?;
     frame.push(b'\n');
@@ -384,91 +350,37 @@ pub(super) fn validate_root(root: &Path) -> io::Result<std::path::PathBuf> {
     Ok(root)
 }
 
-pub(in crate::server) fn serve(root: &Path, native_checks: bool, output_dirs: Vec<std::path::PathBuf>) -> io::Result<()> {
-    serve_roots(vec![super::workspace_policy::WorkspaceProfile {
-        id: super::remote_workspaces::PRIMARY.into(), name: "Remote workspace".into(), enabled: true,
-        root: root.to_path_buf(), native_checks, command_approval: super::node_approval::Mode::Ask, output_dirs,
-    }], false, super::node_access::Admission::capture()?)
-}
-
-pub(super) fn serve_roots(profiles: Vec<super::workspace_policy::WorkspaceProfile>, selectable: bool, admission: super::node_access::Admission) -> io::Result<()> {
-    use std::sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc};
-    let disconnected = Arc::new(AtomicBool::new(false));
-    let reader_state = disconnected.clone();
-    let (sender, receiver) = mpsc::sync_channel::<io::Result<Vec<u8>>>(1);
-    // Stdio is only an adapter: the workspace loop owns no transport handles.
-    std::thread::spawn(move || {
-        let mut reader = io::stdin().lock();
-        loop {
-            let mut frame = Vec::new();
-            match read_frame(&mut reader, &mut frame) {
-                Ok(true) => { if sender.try_send(Ok(frame)).is_err() { break; } }
-                Ok(false) => break,
-                Err(error) => { reader_state.store(true, Ordering::Release); let _ = sender.try_send(Err(error)); break; }
-            }
-        }
-        reader_state.store(true, Ordering::Release);
-    });
-    let mut writer = io::stdout().lock();
-    serve_roots_on(profiles, selectable, admission, receiver, &disconnected, None, |frame| {
-        writer.write_all(frame)?;
-        writer.flush()
-    })
-}
-
 /// Run one logical workspace session on an already authenticated transport.
 /// The adapter must supply a bounded queue and set disconnected on loss of
 /// the logical session (even while a command is waiting for approval).
 /// Do not carry sessions across reconnects; their mode, versions and root
 /// identity belong to this session only.
-pub(super) fn serve_roots_on(
-    profiles: Vec<super::workspace_policy::WorkspaceProfile>,
-    selectable: bool,
+pub(super) fn serve_workspace(
+    profile: super::workspace_policy::WorkspaceProfile,
     admission: super::node_access::Admission,
     receiver: std::sync::mpsc::Receiver<io::Result<Vec<u8>>>,
     disconnected: &std::sync::atomic::AtomicBool,
-    pinned: Option<super::remote_fs::Root>,
+    pinned: super::remote_fs::Root,
     mut respond: impl FnMut(&[u8]) -> io::Result<()>,
 ) -> io::Result<()> {
     use std::sync::{atomic::Ordering, mpsc};
     admission.check()?;
-    use super::remote_workspaces::RemoteRoot;
-    let mut entries = Vec::new();
-    for profile in profiles {
-        let root = validate_root(&profile.root)?;
-        if (selectable || pinned.is_some()) && root != profile.root { return Err(invalid("Saved workspace path changed")); }
-        let native_backend = if profile.native_checks { Some(super::sandbox::backend()?) } else { None };
-        let policy = if profile.native_checks { super::sandbox::Policy::new(&root, profile.output_dirs)? }
-            else if profile.output_dirs.is_empty() { super::sandbox::Policy::default() }
-            else { return Err(invalid("Output directories require native checks")); };
-        entries.push((RemoteRoot { id:profile.id, name:profile.name, root:root.to_str().ok_or_else(|| invalid("Workspace path is not UTF-8"))?.to_owned() }, root, native_backend, policy, profile.command_approval));
-    }
-    let roots = entries.iter().map(|(root, _, _, _, _)| root.clone()).collect::<Vec<_>>();
-    let selectable = selectable && roots.len() > 1;
-    super::remote_workspaces::validate(&roots)?;
-    for (index, (_, root, _, _, _)) in entries.iter().enumerate() {
-        if entries[..index].iter().any(|(_, other, _, _, _)| crate::run::paths_overlap(&crate::run::path_key(root), &crate::run::path_key(other))) {
-            return Err(invalid("Authorized workspaces must not overlap"));
-        }
-    }
+    let root = validate_root(&profile.root)?;
+    if root != profile.root { return Err(invalid("Saved workspace path changed")); }
+    let backend = if profile.native_checks { Some(super::sandbox::backend()?) } else { None };
+    let policy = if profile.native_checks { super::sandbox::Policy::new(&root, profile.output_dirs)? }
+        else if profile.output_dirs.is_empty() { super::sandbox::Policy::default() }
+        else { return Err(invalid("Output directories require native checks")); };
     // One session per OS account/data directory. Never delete an active lock.
     let directory = crate::data_directory().canonicalize()?;
     let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false)
         .open(directory.join("node-session.lock"))?;
     lock.try_lock().map_err(|error| io::Error::other(format!("Node session unavailable: {error}")))?;
     admission.check()?;
-
-    if pinned.is_some() && (selectable || entries.len() != 1) {
-        return Err(invalid("Pinned workspace session requires exactly one project"));
-    }
-    let mut workspace = if selectable { None } else {
-        let (_, root, backend, policy, approval) = &entries[0];
-        let root_guard = match pinned {
-            Some(guard) => guard.duplicate(root)?,
-            None => super::remote_fs::Root::capture(root)?,
-        };
-        Some(Workspace { root, root_guard, versions:FileVersions::default(), native_backend:*backend, policy:policy.clone(), approval:*approval, disconnected, admission:&admission, mode:None })
-    };
+    let root_guard = pinned.duplicate(&root)?;
+    let mut workspace = Workspace { root: &root, root_guard, versions: FileVersions::default(),
+        native_backend: backend, policy, approval: profile.command_approval, disconnected,
+        admission: &admission, mode: None };
     let mut last_id = None;
     loop {
         admission.check()?;
@@ -480,7 +392,7 @@ pub(super) fn serve_roots_on(
         };
         admission.check()?;
         if disconnected.load(Ordering::Acquire) { break; }
-        // The multiplexed adapter must not be able to bypass stdio's bound.
+        // The paired adapter must not be able to bypass the frame bound.
         if frame.len() > MAX_FRAME || frame.last() != Some(&b'\n') {
             return Err(invalid("Incomplete or oversized Node frame"));
         }
@@ -494,25 +406,10 @@ pub(super) fn serve_roots_on(
             Ok(request) => {
                 last_id = Some(request.id);
                 let input = &request.request;
-                let result = if selectable && input["tool"] == "hello" && workspace.is_none() {
-                    Ok(json!({"protocol":VERSION,"os":std::env::consts::OS,"arch":std::env::consts::ARCH,
-                        "terminal":false,"concurrency":1,"capabilities":["select_workspace"],"workspaces":roots}))
-                } else if selectable && input["tool"] == "select_workspace" {
-                    if workspace.is_some() {
-                        Err(invalid("Workspace selection is immutable"))
-                    } else if let Some((_, root, backend, policy, approval)) = entries.iter().find(|(entry, _, _, _, _)|
-                        input["id"].as_str() == Some(entry.id.as_str()) && input["root"].as_str() == Some(entry.root.as_str())) {
-                        let mut selected = Workspace { root, root_guard:super::remote_fs::Root::capture(root)?, versions:FileVersions::default(), native_backend:*backend, policy:policy.clone(), approval:*approval, disconnected, admission:&admission, mode:None };
-                        let result = selected.execute(&json!({"tool":"hello"}));
-                        if result.is_ok() { workspace = Some(selected); }
-                        result
-                    } else { Err(invalid("Workspace is not authorized by the laptop owner")) }
-                } else if let Some(workspace) = workspace.as_mut() {
-                    if workspace.mode.is_none()
-                        && !matches!(input["tool"].as_str(), Some("hello" | "set_session_mode")) {
-                        Err(invalid("Negotiate Work or Review before accessing the selected workspace"))
-                    } else { workspace.execute(input) }
-                } else { Err(invalid("Select an authorized workspace before using tools")) };
+                let result = if workspace.mode.is_none()
+                    && !matches!(input["tool"].as_str(), Some("hello" | "set_session_mode")) {
+                    Err(invalid("Negotiate Work or Review before accessing the selected workspace"))
+                } else { workspace.execute(input) };
                 match result {
                     Ok(result) => json!({"version": VERSION, "id": request.id, "ok": true, "result": result}),
                     Err(error) => json!({"version": VERSION, "id": request.id, "ok": false, "error": error.to_string()}),
@@ -543,13 +440,8 @@ impl Drop for PairedSession {
     }
 }
 
-enum Transport {
-    Paired(PairedSession),
-    Ssh(ssh::Stream),
-}
-
 pub(super) struct Session {
-    transport: Transport,
+    transport: PairedSession,
     next_id: u64,
     usable: bool,
     pub(super) native_checks: bool,
@@ -557,20 +449,6 @@ pub(super) struct Session {
 }
 
 impl Session {
-    pub(super) fn connect(alias: &str) -> io::Result<Self> {
-        Ok(Self::new(Transport::Ssh(ssh::Stream::connect(alias)?)))
-    }
-
-    fn new(transport: Transport) -> Self {
-        Self {
-            transport,
-            next_id: 1,
-            usable: true,
-            native_checks: false,
-            output_dirs: Vec::new(),
-        }
-    }
-
     async fn open_paired(link: Handle, project_id: &str) -> io::Result<Self> {
         let reply = link.call(LinkRequest::OpenWorkspace { project_id: project_id.to_owned() }, RPC_TIMEOUT).await?;
         let id = match reply {
@@ -581,40 +459,10 @@ impl Session {
             link.close();
             return Err(invalid("Invalid paired workspace session identity"));
         };
-        Ok(Self::new(Transport::Paired(PairedSession { link, id, closed: false })))
-    }
-
-    /// One negotiation path for the dashboard, CLI probe and actual tasks.
-    /// No file or command RPC is sent until the caller chooses Work/Review.
-    pub(super) async fn select_workspace(&mut self, requested: Option<&super::remote_workspaces::RemoteRoot>)
-        -> io::Result<(Vec<super::remote_workspaces::RemoteRoot>, Value)> {
-        use super::remote_workspaces::{self, RemoteRoot};
-        let mut hello = self.request(json!({"tool":"hello"})).await?;
-        validate_hello(&hello)?;
-        let selectable = has_capability(&hello, "select_workspace");
-        let roots: Vec<RemoteRoot> = if selectable {
-            serde_json::from_value(hello["workspaces"].clone())?
-        } else {
-            vec![remote_workspaces::primary(hello["workspace"].as_str().unwrap_or_default().into())]
-        };
-        remote_workspaces::validate(&roots)?;
-        let primary = roots.iter().find(|root| root.id == remote_workspaces::PRIMARY)
-            .ok_or_else(|| invalid("Node has no primary workspace"))?;
-        let root = match requested {
-            Some(requested) => roots.iter().find(|root| root.id == requested.id && root.root == requested.root)
-                .ok_or_else(|| invalid("Requested workspace identity is no longer authorized"))?,
-            None => primary,
-        };
-        if selectable {
-            hello = self.request(json!({"tool":"select_workspace","id":root.id,"root":root.root})).await?;
-        }
-        validate_hello(&hello)?;
-        if hello["workspace"].as_str() != Some(root.root.as_str())
-            || !["read","write","edit","mkdir","ls","instructions","status","set_session_mode"]
-                .iter().all(|tool| has_capability(&hello, tool)) {
-            return Err(invalid("Node workspace or capability mismatch; update both devices"));
-        }
-        Ok((roots, hello))
+        Ok(Self {
+            transport: PairedSession { link, id, closed: false },
+            next_id: 1, usable: true, native_checks: false, output_dirs: Vec::new(),
+        })
     }
 
     pub(super) async fn request(&mut self, request: Value) -> io::Result<Value> {
@@ -625,28 +473,23 @@ impl Session {
             Duration::from_secs(460)
         } else { RPC_TIMEOUT };
         let envelope = json!({"version": VERSION, "id": id, "request": request});
-        let frame = encode_frame(&envelope)?;
-        // Poison before sending on either transport. An uncertain reply
+        encode_frame(&envelope)?;
+        // Poison before sending on the paired transport. An uncertain reply
         // is not proof that the operation failed and must never be replayed.
         self.usable = false;
-        let reply = match &mut self.transport {
-            Transport::Paired(paired) => {
-                match paired.link.call(LinkRequest::Workspace {
-                    session_id: paired.id, message: envelope,
-                }, deadline).await? {
-                    Outcome::Ok(reply) => reply,
-                    Outcome::Error(_) => {
-                        paired.link.close();
-                        return Err(invalid("Paired workspace session unavailable; inspect state before retrying"));
-                    }
-                }
+        let paired = &self.transport;
+        let reply = match paired.link.call(LinkRequest::Workspace {
+            session_id: paired.id, message: envelope,
+        }, deadline).await? {
+            Outcome::Ok(reply) => reply,
+            Outcome::Error(_) => {
+                paired.link.close();
+                return Err(invalid("Paired workspace session unavailable; inspect state before retrying"));
             }
-            Transport::Ssh(stream) => stream.exchange(&frame, deadline).await?,
         };
-        // One reply validator for both adapters.
         if encode_frame(&reply).is_err() || reply["version"].as_u64() != Some(VERSION)
             || reply["id"].as_u64() != Some(id) || reply["ok"].as_bool().is_none() {
-            if let Transport::Paired(paired) = &self.transport { paired.link.close(); }
+            self.transport.link.close();
             return Err(invalid("Invalid workspace reply"));
         }
         self.usable = true;
@@ -659,27 +502,14 @@ impl Session {
 
     pub(super) fn usable(&self) -> bool { self.usable }
 
-    pub(super) async fn close(self) -> io::Result<()> {
-        match self.transport {
-            Transport::Paired(mut paired) => {
-                if !self.usable {
-                    return Err(invalid("Uncertain paired workspace session; connection closed"));
-                }
-                match paired.link.call(LinkRequest::CloseWorkspace { session_id: paired.id }, Duration::from_secs(5)).await? {
-                    Outcome::Ok(_) => { paired.closed = true; Ok(()) }
-                    Outcome::Error(_) => Err(invalid("Client could not close workspace session")),
-                }
-            }
-            Transport::Ssh(stream) => stream.close().await,
+    pub(super) async fn close(mut self) -> io::Result<()> {
+        if !self.usable {
+            return Err(invalid("Uncertain paired workspace session; connection closed"));
+        }
+        let paired = &mut self.transport;
+        match paired.link.call(LinkRequest::CloseWorkspace { session_id: paired.id }, Duration::from_secs(5)).await? {
+            Outcome::Ok(_) => { paired.closed = true; Ok(()) }
+            Outcome::Error(_) => Err(invalid("Client could not close workspace session")),
         }
     }
-}
-
-pub(in crate::server) async fn probe(alias: &str) -> io::Result<()> {
-    let mut session = Session::connect(alias)?;
-    let (roots, mut hello) = session.select_workspace(None).await?;
-    hello["workspaces"] = serde_json::to_value(roots)?;
-    session.close().await?;
-    println!("{}", serde_json::to_string_pretty(&hello)?);
-    Ok(())
 }

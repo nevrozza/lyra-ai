@@ -6,7 +6,7 @@ using System.Web.Script.Serialization;
 namespace LyraTray
 {
     // One fresh local signaling directory per server launch. No network
-    // controls; a tunnel status is diagnostic, never evidence of readiness.
+    // controls; readiness belongs to the ordinary dashboard child only.
     internal sealed class LauncherSignals
     {
         private readonly string directory;
@@ -31,28 +31,13 @@ namespace LyraTray
             }
         }
 
-        public ReadyMarker ReadReady(uint pid, bool compute, int port)
+        public ReadyMarker ReadReady(uint pid, int port)
         {
             var marker = Read<ReadyMarker>("ready");
-            if (marker != null && (marker.pid != pid || marker.mode != (compute ? "compute" : "dashboard")
+            if (marker != null && (marker.pid != pid || marker.mode != "dashboard"
                 || marker.port != port))
                 throw new InvalidOperationException("Unexpected local launcher readiness marker.");
             return marker;
-        }
-
-        public string TunnelLabel(uint pid)
-        {
-            try
-            {
-                var marker = Read<TunnelMarker>("tunnel-status");
-                if (marker != null && marker.pid == pid)
-                {
-                    if (marker.state == "process_active") return "SSH: process active (unverified)";
-                    if (marker.state == "retrying") return "SSH: reconnecting (attempt " + marker.attempt + ")";
-                }
-            }
-            catch (Exception) { /* Status is best-effort, never readiness. */ }
-            return "SSH: status unavailable";
         }
 
         public void RequestStop()
@@ -65,14 +50,7 @@ namespace LyraTray
             public uint pid { get; set; }
             public string mode { get; set; }
             public int port { get; set; }
-            public bool managed_tunnel { get; set; }
         }
 
-        public sealed class TunnelMarker
-        {
-            public uint pid { get; set; }
-            public string state { get; set; }
-            public ulong attempt { get; set; }
-        }
     }
 }

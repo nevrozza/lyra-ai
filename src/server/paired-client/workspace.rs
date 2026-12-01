@@ -29,7 +29,7 @@ impl Session {
         let (input, receiver) = mpsc::sync_channel(1);
         let (output, responses) = async_mpsc::channel(1);
         let worker = tokio::task::spawn_blocking(move || {
-            node::serve_roots_on(vec![profile], false, admission, receiver, &flag, Some(guard), |frame| {
+            node::serve_workspace(profile, admission, receiver, &flag, guard, |frame| {
                 output.try_send(frame.to_vec()).map_err(|_| io::Error::other("Workspace reply channel closed or full"))
             })
         });

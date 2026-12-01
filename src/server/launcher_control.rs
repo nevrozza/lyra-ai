@@ -1,5 +1,5 @@
 //! Local launcher lifecycle signaling. No HTTP endpoint or remotely callable
-//! tool is added to Compute-only. The launcher owns a fresh private directory
+//! tool is added. The launcher owns a fresh private directory
 //! for each child and may request shutdown by creating its stop marker.
 use std::{fs, io::{self, Write}, path::PathBuf, time::Duration};
 
@@ -37,7 +37,7 @@ impl Supervisor {
             return Err(io::Error::other("Supervisor directory must be under the local Lyra startup directory"));
         }
         // Never reuse a previous child's signals.
-        for marker in ["ready", "stop", "tunnel-status"] {
+        for marker in ["ready", "stop"] {
             match fs::symlink_metadata(directory.join(marker)) {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error),
@@ -47,32 +47,15 @@ impl Supervisor {
         Ok(Self { directory })
     }
 
-    pub(super) fn ready(&self, compute: bool, port: u16, managed_tunnel: bool) -> io::Result<()> {
+    pub(super) fn ready(&self, port: u16) -> io::Result<()> {
         self.check_stop()?;
         let mut file = tempfile::NamedTempFile::new_in(&self.directory)?;
         file.write_all(&serde_json::to_vec(&serde_json::json!({
-            "pid":std::process::id(), "mode":if compute {"compute"} else {"dashboard"},
-            "port":port, "managed_tunnel":managed_tunnel,
+            "pid":std::process::id(), "mode":"dashboard", "port":port,
         }))?)?;
         file.as_file().sync_all()?;
         file.persist_noclobber(self.directory.join("ready")).map_err(|error| error.error)?;
         Ok(())
-    }
-
-    /// Local diagnostic only: a live child does not prove forwarding or
-    /// laptop connectivity. Never use this marker for admission decisions.
-    pub(super) fn tunnel_status(&self, state: &'static str, attempt: u64) {
-        let write = || -> io::Result<()> {
-            let mut file = tempfile::NamedTempFile::new_in(&self.directory)?;
-            file.write_all(&serde_json::to_vec(&serde_json::json!({
-                "pid":std::process::id(), "state":state, "attempt":attempt,
-            }))?)?;
-            file.persist(self.directory.join("tunnel-status")).map_err(|error| error.error)?;
-            Ok(())
-        };
-        if let Err(error) = write() {
-            eprintln!("Could not publish local tunnel status: {error}");
-        }
     }
 
     fn check_stop(&self) -> io::Result<()> {

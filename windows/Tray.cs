@@ -20,13 +20,10 @@ namespace LyraTray
         private const int OllamaPort = 11434;
         private const string AgentBinary = "lyra-agent";
         private const string LauncherKey = @"Software\LyraAI\Launcher";
-        private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
-        private const string RunName = "LyraAI.ComputeOnly";
         private static readonly Regex ValidModel = new Regex(@"\A[A-Za-z0-9][A-Za-z0-9._:/-]*\z");
 
         private readonly string root, requestedModel, logs, piDirectory, dashboard;
         private readonly int port;
-        private readonly bool atLogon;
         private readonly string lanSettings;
         private readonly string lanIp;
         private readonly string startupDirectory, target, revision;
@@ -41,11 +38,9 @@ namespace LyraTray
         private Icon trayImage;
         private ContextMenuStrip menu;
         private ToolStripItem updateItem, quitItem, modeStatus, computeItem, normalItem;
-        private ToolStripMenuItem lanMenu, startupMenu, startupDashboard, startupComputeItem, logonItem;
-        private bool startupCompute, logonEnabled, managedTunnel;
-        private ToolStripItem tunnelStatus;
+        private ToolStripMenuItem lanMenu;
         private LauncherSignals signals;
-        private bool computeMode, switching, checkingUpdate;
+        private bool switching, checkingUpdate;
         private Exception startupError;
         private ProcessJob.Child build, lyra;
         private Task<string> probe;
@@ -62,7 +57,7 @@ namespace LyraTray
 
         public static void Run(string root, string cargo, string model, int port, string startupDirectory, string target, string revision, bool atLogon)
         {
-            if (port == OllamaPort || port == 8788) throw new ArgumentException("Dashboard port must differ from Ollama (11434) and Compute-only (8788).");
+            if (port == OllamaPort || port == 8788) throw new ArgumentException("Dashboard port must differ from Ollama (11434) and retired SSH MCP (8788).");
             using (var singleInstance = new Mutex(false, @"Local\LyraAI.Tray"))
             {
                 bool owned;
@@ -90,7 +85,6 @@ namespace LyraTray
         {
             this.root = root;
             this.port = port;
-            this.atLogon = atLogon;
             this.startupDirectory = startupDirectory;
             this.target = target;
             this.revision = revision;
@@ -102,13 +96,10 @@ namespace LyraTray
             logs = Path.Combine(local, "logs");
             piDirectory = Path.Combine(local, "pi-agent");
             Directory.CreateDirectory(logs);
-            startupCompute = ReadStartupCompute();
-            if (atLogon && !startupCompute)
-                throw new InvalidOperationException("Compute-only sign-in startup is no longer authorized.");
-            computeMode = startupCompute;
-            logonEnabled = HasLogonEntry();
-            if (atLogon && !logonEnabled)
-                throw new InvalidOperationException("Compute-only sign-in startup has been disabled.");
+            // The old saved SSH mode must not silently launch an ordinary
+            // server on sign-in or an unattended restart.
+            if (atLogon || ReadStartupCompute())
+                throw new InvalidOperationException("The saved SSH Compute-only startup is retired. Run Start-Lyra-Compute.cmd for paired compute, or clear the old Launcher Mode registry value before starting the ordinary dashboard.");
 
             job = new ProcessJob();
             http = new HttpClient(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(1) };
@@ -135,26 +126,13 @@ namespace LyraTray
             menu = new ContextMenuStrip();
             modeStatus = menu.Items.Add("Lyra status");
             modeStatus.Enabled = false;
-            tunnelStatus = menu.Items.Add("SSH status unavailable");
-            tunnelStatus.Enabled = false;
-            computeItem = menu.Items.Add("Start Compute-only", null, async delegate { await SwitchModeAsync(true); });
-            normalItem = menu.Items.Add("Return to ordinary dashboard", null, async delegate { await SwitchModeAsync(false); });
+            computeItem = menu.Items.Add("Remote compute: Start-Lyra-Compute.cmd");
+            computeItem.Enabled = false;
+            normalItem = menu.Items.Add("Restart dashboard", null, async delegate { await RestartDashboardAsync(); });
             menu.Items.Add("Open logs folder", null, delegate {
                 using (Process.Start(new ProcessStartInfo(logs) { UseShellExecute = true })) { }
             });
             menu.Items.Add(new ToolStripSeparator());
-            startupMenu = new ToolStripMenuItem("Startup");
-            startupDashboard = new ToolStripMenuItem("Start ordinary dashboard");
-            startupDashboard.Click += delegate { SetStartupMode(false); };
-            startupComputeItem = new ToolStripMenuItem("Start protected Compute-only");
-            startupComputeItem.Click += delegate { SetStartupMode(true); };
-            logonItem = new ToolStripMenuItem("Start Compute-only at Windows sign-in");
-            logonItem.Click += delegate { SetLogon(!logonEnabled); };
-            startupMenu.DropDownItems.Add(startupDashboard);
-            startupMenu.DropDownItems.Add(startupComputeItem);
-            startupMenu.DropDownItems.Add(new ToolStripSeparator());
-            startupMenu.DropDownItems.Add(logonItem);
-            menu.Items.Add(startupMenu);
             lanMenu = new ToolStripMenuItem("LAN telemetry (restart required)");
             lanMenu.DropDownItems.Add("Disabled", null, delegate { SaveLanIp(""); });
             foreach (var address in NetworkInterface.GetAllNetworkInterfaces()
@@ -199,73 +177,6 @@ namespace LyraTray
             }
         }
 
-        private static bool HasLogonEntry()
-        {
-            using (var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(RunKey))
-                return key != null && key.GetValue(RunName) != null;
-        }
-
-        private string LogonCommand()
-        {
-            // Use the stable installation launcher, never an update archive,
-            // arbitrary executable/arguments from settings, or an elevated task.
-            string installation = Path.GetDirectoryName(Path.GetFullPath(target));
-            string script = Path.Combine(installation, "Start-Lyra.ps1");
-            string powershell = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
-            if (!File.Exists(script) || !File.Exists(powershell))
-                throw new InvalidOperationException("The installed Lyra launcher or Windows PowerShell is missing.");
-            string command = "\"" + powershell + "\" -NoProfile -NonInteractive -STA -WindowStyle Hidden -ExecutionPolicy Bypass -File \"" + script + "\" -AtLogon";
-            if (command.Length > 260)
-                throw new InvalidOperationException("The installation path is too long for Windows sign-in startup.");
-            return command;
-        }
-
-        private void SetStartupMode(bool compute)
-        {
-            if (compute == startupCompute) return;
-            if (compute && MessageBox.Show(
-                "Start the saved protected Compute-only profile on future launcher starts? Saved compute tasks may run. No ordinary dashboard fallback is allowed. This does not change the running server.",
-                "Lyra AI", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) != DialogResult.OK) return;
-            try
-            {
-                // Remove sign-in startup before permitting a normal default.
-                // The sign-in path also checks the mode independently.
-                if (!compute && logonEnabled) WriteLogon(false);
-                using (var key = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(LauncherKey))
-                    key.SetValue("Mode", compute ? "compute" : "dashboard", Microsoft.Win32.RegistryValueKind.String);
-                startupCompute = compute;
-            }
-            catch (Exception error) { MessageBox.Show(error.Message, "Lyra AI"); }
-            finally { RefreshTray(); }
-        }
-
-        private void WriteLogon(bool enabled)
-        {
-            using (var key = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(RunKey))
-            {
-                if (enabled)
-                    key.SetValue(RunName, LogonCommand(), Microsoft.Win32.RegistryValueKind.String);
-                else
-                    key.DeleteValue(RunName, false);
-            }
-            logonEnabled = enabled;
-        }
-
-        private void SetLogon(bool enabled)
-        {
-            if (enabled && (!startupCompute || MessageBox.Show(
-                "Start protected Compute-only when you sign in to this Windows account? The existing launcher may build or check for updates, and saved tasks may resume. No administrator privileges are required. Quit stops the current session; disable this setting to stop future automatic starts.",
-                "Lyra AI", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) != DialogResult.OK)) return;
-            try
-            {
-                if (enabled && !ReadStartupCompute())
-                    throw new InvalidOperationException("Select protected Compute-only as the startup mode first.");
-                WriteLogon(enabled);
-            }
-            catch (Exception error) { MessageBox.Show(error.Message, "Lyra AI"); }
-            finally { RefreshTray(); }
-        }
-
         private void EnsureTray()
         {
             if (icon != null) return;
@@ -305,7 +216,7 @@ namespace LyraTray
 
         private async Task UpdateAndRestartAsync()
         {
-            if (stopped || quitting || switching || checkingUpdate || computeMode || stage != Stage.Ready) return;
+            if (stopped || quitting || switching || checkingUpdate || stage != Stage.Ready) return;
             checkingUpdate = true;
             updateItem.Text = "Checking for updates...";
             RefreshTray();
@@ -382,12 +293,11 @@ namespace LyraTray
                     if (exitCode != 0) throw new InvalidOperationException("Cargo build failed (exit code " + exitCode + "). See " + Log("build"));
                     Console.WriteLine("Build finished.");
                     BeginProbe(Stage.WaitingForPort);
-                    if (startupCompute) EnsureTray();
                 }
 
                 if (stage == Stage.WaitingForPort)
                 {
-                    string blocked = PortConflict(startupCompute);
+                    string blocked = PortConflict();
                     if (blocked != null)
                     {
                         if (Stopwatch.GetTimestamp() >= deadline) throw new InvalidOperationException(blocked);
@@ -397,19 +307,14 @@ namespace LyraTray
                         return;
                     }
                     waitingFor = null;
-                    // A saved Compute-only startup intentionally does not probe
-                    // the sleeping laptop; server-side profile validation and
-                    // the managed reconnect supervisor remain mandatory.
-                    if (atLogon && (!ReadStartupCompute() || !HasLogonEntry()))
-                        throw new InvalidOperationException("Compute-only sign-in startup is no longer authorized.");
-                    StartChild(startupCompute);
+                    StartChild();
                 }
 
-                CheckAlive(lyra, computeMode ? "Compute-only" : "Lyra", Log(computeMode ? "compute" : "lyra"));
+                CheckAlive(lyra, "Lyra", Log("lyra"));
                 if (stage == Stage.StartingLyra)
                 {
                     if (!ChildReady()) return;
-                    if (!computeMode && ReadWhenReady(dashboard) == null) return;
+                    if (ReadWhenReady(dashboard) == null) return;
                     PrintLogs(drain: true);
                     StopFollowingLogs();
                     stage = Stage.Ready;
@@ -417,14 +322,10 @@ namespace LyraTray
                     bool firstStart = icon == null;
                     EnsureTray();
                     MarkLauncherReady();
-                    Console.WriteLine(computeMode ? "Compute-only local MCP ready on 127.0.0.1:8788; tunnel not verified." : "Ready: " + dashboard);
+                    Console.WriteLine("Ready: " + dashboard);
                     RefreshTray();
-                    if (computeMode)
-                        icon.ShowBalloonTip(4500, "Lyra AI", "Compute-only local MCP ready. Verify the tunnel from your laptop.", ToolTipIcon.Info);
-                    else
-                        OpenDashboard(installedOnly: firstStart);
+                    OpenDashboard(installedOnly: firstStart);
                 }
-                RefreshTunnelStatus();
                 if (!openingDashboard && dashboardActivation != null && dashboardActivation.WaitOne(0)) OpenDashboard();
             }
             catch (Exception error)
@@ -436,8 +337,7 @@ namespace LyraTray
                 }
                 else
                 {
-                    // A failed Compute-only launch must not silently expose
-                    // the ordinary server. Keep the local tray available.
+                    // Keep the local tray available for explicit restart after failure.
                     StopFollowingLogs();
                     job.Dispose();
                     // Retain the old child handle until the next stop/retry
@@ -455,73 +355,43 @@ namespace LyraTray
         {
             if (icon == null) return;
             bool available = !stopped && !quitting && !switching && !checkingUpdate;
-            bool idle = stage == Stage.Ready || stage == Stage.Offline;
             string label = switching ? "Switching mode..." :
                 stage == Stage.Offline ? "Stopped (no server)" :
-                (stage == Stage.StartingLyra || stage == Stage.WaitingForPort) ? "Starting " + (computeMode ? "Compute-only" : "dashboard") + "..." :
-                computeMode ? "Compute-only: local MCP ready" : "Ordinary dashboard";
+                (stage == Stage.StartingLyra || stage == Stage.WaitingForPort) ? "Starting dashboard..." : "Ordinary dashboard";
             modeStatus.Text = label;
             icon.Text = "Lyra AI: " + label;
-            computeItem.Enabled = CanSwitch(true);
-            normalItem.Enabled = CanSwitch(false);
-            startupMenu.Enabled = available && idle;
-            startupDashboard.Checked = !startupCompute;
-            startupComputeItem.Checked = startupCompute;
-            logonItem.Checked = logonEnabled;
-            logonItem.Enabled = startupCompute || logonEnabled;
-            lanMenu.Enabled = available && stage == Stage.Ready && !computeMode;
-            updateItem.Enabled = available && stage == Stage.Ready && !computeMode;
+            computeItem.Enabled = false;
+            normalItem.Enabled = CanRestart();
+            lanMenu.Enabled = available && stage == Stage.Ready;
+            updateItem.Enabled = available && stage == Stage.Ready;
             quitItem.Enabled = available;
-            RefreshTunnelStatus();
         }
 
-        private void RefreshTunnelStatus()
+        private string PortConflict()
         {
-            if (tunnelStatus == null) return;
-            tunnelStatus.Visible = computeMode;
-            if (!computeMode) return;
-            if (stage != Stage.Ready || lyra == null || !lyra.Running)
-            {
-                tunnelStatus.Text = stage == Stage.Offline ? "SSH: stopped" : "SSH: starting";
-                return;
-            }
-            if (!managedTunnel)
-            {
-                tunnelStatus.Text = "SSH: manual tunnel (not monitored)";
-                return;
-            }
-            tunnelStatus.Text = signals.TunnelLabel(lyra.Id);
-        }
-
-        private int ServerPort(bool compute) { return compute ? 8788 : port; }
-
-        private string PortConflict(bool compute)
-        {
-            int serverPort = ServerPort(compute);
+            int serverPort = port;
             return IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners()
                 .Any(endpoint => endpoint.Port == serverPort)
-                ? (compute ? "Compute-only port " : "Dashboard port ") + serverPort + " is in use. Stop the other server."
+                ? "Dashboard port " + serverPort + " is in use. Stop the other server."
                 : null;
         }
 
         private string Executable { get { return Path.Combine(target, "release", AgentBinary + ".exe"); } }
 
-        private void StartChild(bool compute)
+        private void StartChild()
         {
             if (lyra != null) throw new InvalidOperationException("Previous Lyra process has not been released.");
-            computeMode = compute;
-            managedTunnel = false;
             signals = new LauncherSignals(startupDirectory);
             string model = PreferredModel();
             string modelArgument = string.IsNullOrEmpty(model) ? "" : " --model \"" + model + "\"";
-            string arguments = compute ? "--compute-saved" : "--port " + port +
+            string arguments = "--port " + port +
                 (IsPrivateIPv4(lanIp) ? " --lan-ip " + lanIp : "");
             arguments += modelArgument + " --pi-agent-dir \"" + piDirectory + "\"" +
                 " --startup-log \"" + Path.Combine(startupDirectory, "startup.log") + "\"" +
                 " --internal-supervisor-dir \"" + signals.DirectoryPath + "\"";
-            Console.WriteLine("Starting " + (compute ? "Compute-only" : "Lyra dashboard") + "...");
-            lyra = job.Start(Executable, arguments, root, Log(compute ? "compute" : "lyra"));
-            FollowLog(compute ? "compute" : "lyra");
+            Console.WriteLine("Starting Lyra dashboard...");
+            lyra = job.Start(Executable, arguments, root, Log("lyra"));
+            FollowLog("lyra");
             dashboardOpened = false;
             lastDashboardLaunch = 0;
             BeginProbe(Stage.StartingLyra);
@@ -532,9 +402,8 @@ namespace LyraTray
         {
             if (Stopwatch.GetTimestamp() >= deadline)
                 throw new TimeoutException("Lyra startup timed out. Logs: " + logs);
-            var ready = signals.ReadReady(lyra.Id, computeMode, ServerPort(computeMode));
+            var ready = signals.ReadReady(lyra.Id, port);
             if (ready == null) return false;
-            managedTunnel = ready.managed_tunnel;
             return lyra.Running;
         }
 
@@ -556,7 +425,7 @@ namespace LyraTray
                 await WaitForExitAsync(child, 8);
             }
             // Close the entire old job before creating another server. This
-            // also terminates remaining SSH/engine/worker descendants.
+            // also terminates remaining engine/worker descendants.
             job.Dispose();
             if (child != null)
             {
@@ -566,55 +435,32 @@ namespace LyraTray
                 lyra = null;
             }
             signals = null;
-            managedTunnel = false;
         }
 
-        private bool CanSwitch(bool compute)
+        private bool CanRestart()
         {
             return !stopped && !quitting && !switching && !checkingUpdate && !openingDashboard
-                && (stage == Stage.Offline || (stage == Stage.Ready && computeMode != compute));
+                && (stage == Stage.Offline || stage == Stage.Ready);
         }
 
-        private async Task SwitchModeAsync(bool compute)
+        private async Task RestartDashboardAsync()
         {
-            if (!CanSwitch(compute)) return;
-            if (MessageBox.Show(compute ?
-                "Switch to the saved protected Compute-only profile? The ordinary dashboard will close. Active local jobs may be interrupted; saved compute tasks may resume. Only the local tray can switch back." :
-                "Return to ordinary Lyra? Compute-only and its managed tunnel will stop. Active remote jobs may be interrupted; inspect the workspace before retrying.",
+            if (!CanRestart()) return;
+            if (MessageBox.Show("Restart Lyra? Active work may be interrupted.",
                 "Lyra AI", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) != DialogResult.OK) return;
-            // A modal confirmation pumps messages. Recheck the state before
-            // claiming the switch, since the current child may have failed.
-            if (!CanSwitch(compute)) return;
+            if (!CanRestart()) return;
             switching = true;
             RefreshTray();
             bool stoppingOld = false;
             try
             {
-                if (stage == Stage.Ready)
-                {
-                    string conflict = PortConflict(compute);
-                    if (conflict != null) throw new InvalidOperationException(conflict);
-                }
-                if (compute)
-                {
-                    // Run a fixed local validation command, with no arbitrary
-                    // arguments or shell. Keep the old server if it fails.
-                    using (var validationJob = new ProcessJob())
-                    using (var validation = validationJob.Start(Executable, "--check-compute-profile", root, Log("compute-preflight")))
-                    {
-                        if (!await WaitForExitAsync(validation, 100))
-                            throw new TimeoutException("Compute profile check timed out. See " + Log("compute-preflight"));
-                        if (validation.ExitCode != 0)
-                            throw new InvalidOperationException("Compute profile or Node check failed. See " + Log("compute-preflight"));
-                    }
-                }
                 stoppingOld = true;
                 await StopChildAsync();
                 stage = Stage.Offline;
-                string blocked = PortConflict(compute);
+                string blocked = PortConflict();
                 if (blocked != null) throw new InvalidOperationException(blocked);
                 job = new ProcessJob();
-                StartChild(compute);
+                StartChild();
             }
             catch (Exception error)
             {
@@ -718,9 +564,8 @@ namespace LyraTray
         private async void OpenDashboard(bool installedOnly = false)
         {
             if (openingDashboard || quitting || switching || checkingUpdate) return;
-            if (computeMode || stage != Stage.Ready) {
-                if (icon != null) icon.ShowBalloonTip(4000, "Lyra AI", computeMode && stage == Stage.Ready
-                    ? "Compute-only is running. Use the tray menu to return to the dashboard." : "No ordinary dashboard is running. Use the tray menu.", ToolTipIcon.Info);
+            if (stage != Stage.Ready) {
+                if (icon != null) icon.ShowBalloonTip(4000, "Lyra AI", "No ordinary dashboard is running. Use the tray menu.", ToolTipIcon.Info);
                 return;
             }
             if (lastDashboardLaunch != 0 && Stopwatch.GetTimestamp() - lastDashboardLaunch < 2 * Stopwatch.Frequency) return;
@@ -730,13 +575,13 @@ namespace LyraTray
             {
                 string appName = InstalledDashboard.AppName(dashboard);
                 IntPtr window = await Task.Run(() => InstalledDashboard.FindWindow(appName));
-                if (stopped || quitting || switching || computeMode || stage != Stage.Ready) return;
+                if (stopped || quitting || switching || stage != Stage.Ready) return;
                 bool installedDashboard = window != IntPtr.Zero;
                 if (installedOnly && installedDashboard) return;
                 if (!installedDashboard)
                 {
                     bool launched = await Task.Run(() => InstalledDashboard.TryLaunch(appName));
-                    if (stopped || quitting || switching || computeMode || stage != Stage.Ready) return;
+                    if (stopped || quitting || switching || stage != Stage.Ready) return;
                     if (launched)
                     {
                         dashboardOpened = true;
@@ -746,14 +591,14 @@ namespace LyraTray
                     if (installedOnly) return;
                     window = await Task.Run(() => BrowserTab.SelectExisting());
                 }
-                if (stopped || quitting || switching || computeMode || stage != Stage.Ready) return;
+                if (stopped || quitting || switching || stage != Stage.Ready) return;
                 if (window != IntPtr.Zero)
                 {
                     BrowserTab.Activate(window);
                     if (!dashboardOpened)
                     {
                         await Task.Delay(120);
-                        if (!stopped && !quitting && !switching && !computeMode && stage == Stage.Ready) dashboardOpened = BrowserTab.RefreshOnFirstOpen(window, installedDashboard);
+                        if (!stopped && !quitting && !switching && stage == Stage.Ready) dashboardOpened = BrowserTab.RefreshOnFirstOpen(window, installedDashboard);
                     }
                     return;
                 }

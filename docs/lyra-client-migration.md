@@ -1,5 +1,11 @@
 # Lyra Client migration
 
+> **Current status:** the paired client is the supported remote architecture.
+> The SSH transport, old setup UI and CLI entry points have been removed.
+> Earlier sections below document implementation history, not supported SSH
+> setup instructions. For current setup see Simple startup, macOS distribution
+> and updates, and the migration checklist at the end.
+
 This is the migration contract for the separate desktop client. The first
 change extracts the existing workspace and MCP transport seams. It does not
 introduce a network listener or replace the working SSH deployment.
@@ -956,3 +962,39 @@ separate update server or CI workflow is required. Automatic updates
 preserve project/credential data outside the bundle. Update the compute
 PC to a compatible revision separately. No update action is exposed
 through MCP or the remote link.
+
+## Retirement of the legacy SSH architecture
+
+The old Compute-only HTTP server on 8788, SSH tunnel supervisor, Node
+stdio entry points, guided SSH key enrollment, legacy project negotiation
+and Windows tray mode switching have been removed. Ordinary local Lyra
+continues to use its existing dashboard, MCP and optional read-only LAN
+telemetry. Port 8788 remains reserved so stale old Codex configurations
+cannot accidentally reach the ordinary MCP. All remote work now uses the
+paired listener and the authenticated laptop client.
+
+Protected Pi runtime provisioning remains available in System, with
+installation/selection of a managed generation and explicit removal of
+unused generations. The selected runtime cannot be removed. The paired
+host still refuses to start without a valid protected runtime.
+
+Migration is intentionally not an automatic deletion of user data:
+
+- Stop older Lyra/SSH sessions and revoke Lyra-specific public keys on the
+  workspace device. Consult the old pairing records for current and rotated
+  keys; remove only those entries. Close existing authenticated tunnels.
+  The update does not edit authorized_keys, sshd_config or other OS settings.
+- Replace old Codex MCP configuration with the local Lyra Client settings.
+  Old compute bearer tokens are not accepted by the new transport.
+- If the old Windows Compute-only sign-in entry is configured, remove it
+  using the local Windows startup settings or its exact registry entry.
+  Retired -AtLogon invocations exit without starting an ordinary server.
+  A saved compute startup mode is refused rather than silently downgraded.
+  To explicitly restore ordinary dashboard startup, set the old
+  HKCU\Software\LyraAI\Launcher Mode value to dashboard.
+- Existing legacy catalogs and profiles remain on disk. They are never
+  adopted by the new client/device catalog. Register the actual project
+  directories in Lyra Client and retain historical files separately.
+
+Actual paired startup, native checks and both platform launchers still
+need manual end-to-end verification.

@@ -36,10 +36,6 @@ pub(super) fn remove(id: &str, protected_root: Option<&Path>) -> io::Result<()> 
 
 fn selection_path() -> PathBuf { crate::data_directory().join("managed-compute-runtime.json") }
 
-pub(super) fn last() -> Option<Installed> {
-    selected().ok().flatten()
-}
-
 /// Strict startup variant: a damaged selection must not silently trigger
 /// another download or a fallback to an unrestricted Pi executable.
 pub(super) fn selected() -> io::Result<Option<Installed>> {

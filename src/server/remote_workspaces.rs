@@ -11,8 +11,6 @@ pub(super) struct RemoteRoot {
     pub(super) root: String,
 }
 
-pub(super) const PRIMARY: &str = "primary";
-
 pub(super) fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64
         && id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
@@ -34,10 +32,6 @@ pub(super) fn validate(roots: &[RemoteRoot]) -> io::Result<()> {
         }
     }
     Ok(())
-}
-
-pub(super) fn primary(root: String) -> RemoteRoot {
-    RemoteRoot { id: PRIMARY.into(), name: "Remote workspace".into(), root }
 }
 
 /// A durable project ID -> remote root mapping. Removed roots remain as
@@ -67,55 +61,6 @@ impl Binding {
     }
 }
 
-pub(super) fn verify_existing(directory: &Path, alias: &str, active: &[RemoteRoot]) -> io::Result<()> {
-    validate(active)?;
-    let path = directory.join("workspace-bindings.json");
-    let binding: Binding = match fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes)?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    binding.verify(alias, active)
-}
-
-pub(super) fn reconcile(
-    directory: &Path,
-    store: &super::projects::Store,
-    alias: &str,
-    primary_root: &str,
-    active: &[RemoteRoot],
-) -> io::Result<BTreeMap<u64, RemoteRoot>> {
-    validate(active)?;
-    let path = directory.join("workspace-bindings.json");
-    let legacy = directory.join("binding.json");
-    let err = |(_, message): (axum::http::StatusCode, String)| io::Error::other(message);
-    let binding = match fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice::<Binding>(&bytes)?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            // The original catalog has exactly one folderless project. Its
-            // existing immutable binding must match before we adopt its ID.
-            let old = match fs::read(&legacy) {
-                Ok(bytes) => Some(serde_json::from_slice::<serde_json::Value>(&bytes)?),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-                Err(error) => return Err(error),
-            };
-            let catalog = store.list().map_err(err)?;
-            if old.as_ref().is_some_and(|old| old["alias"] != alias || old["root"] != primary_root)
-                || (old.is_none() && !catalog.projects.is_empty()) {
-                return Err(io::Error::other("Existing compute workspace binding does not match"));
-            }
-            let project_id = store.ensure_compute_project().map_err(err)?;
-            let primary = active.iter().find(|root| root.id == PRIMARY && root.root == primary_root)
-                .ok_or_else(|| io::Error::other("Primary workspace must retain its original root"))?;
-            let binding = Binding { alias: alias.into(), roots: BTreeMap::from([(project_id, primary.clone())]) };
-            crate::storage::write_json_pretty(&path, &binding)?;
-            binding
-        }
-        Err(error) => return Err(error),
-    };
-    reconcile_binding(&path, store, alias, active, binding)
-}
-
 /// Paired clients own their manifest. No primary workspace or legacy SSH
 /// adoption. A separate catalog directory is selected using the authenticated
 /// enrollment ID, never a path supplied by the client.
@@ -128,10 +73,9 @@ pub(super) fn reconcile_paired(
     if !active.is_empty() { validate(active)?; }
     let path = directory.join("workspace-bindings.json");
     let err = |(_, message): (axum::http::StatusCode, String)| io::Error::other(message);
-    let catalog = store.list().map_err(err)?;
     let binding = match fs::read(&path) {
         Ok(bytes) => serde_json::from_slice::<Binding>(&bytes)?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound && catalog.projects.is_empty() => {
+        Err(error) if error.kind() == io::ErrorKind::NotFound && store.list().map_err(err)?.projects.is_empty() => {
             let binding = Binding { alias: device.into(), roots: BTreeMap::new() };
             crate::storage::write_json_pretty(&path, &binding)?;
             binding
@@ -141,9 +85,7 @@ pub(super) fn reconcile_paired(
     reconcile_binding(&path, store, device, active, binding)
 }
 
-// After mode-specific initialization, both transports use exactly the
-// same durable binding validation and ID allocation. Never adopt a
-// folder-bearing or unmapped project.
+// Never adopt a folder-bearing or unmapped project.
 fn reconcile_binding(
     path: &Path,
     store: &super::projects::Store,
