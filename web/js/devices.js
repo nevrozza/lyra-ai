@@ -29,6 +29,12 @@ export function createDevices() {
   const tokenRow = get('device-token-row');
   const launch = get('device-launch');
   const commandPanel = get('node-command-panel');
+  const commandLink = get('node-command-link');
+  commandLink.addEventListener('click', () => {
+    const panel = commandPanel.closest('[data-collapse]');
+    if (panel?.dataset.collapsed === 'true') panel.querySelector('.panel-collapse')?.click();
+    commandPanel.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  });
   const commandList = get('node-command-list');
   const commandFeedback = get('node-command-feedback');
   let commandTimer;
@@ -40,6 +46,8 @@ export function createDevices() {
     if (fingerprint === commandFingerprint) return;
     commandFingerprint = fingerprint;
     commandPanel.hidden = !items.length;
+    commandLink.hidden = !items.length;
+    commandLink.textContent = items.some(item => !item.running) ? 'Node: нужно подтверждение' : 'Node: выполняется команда';
     commandList.replaceChildren();
     for (const item of items) {
       const row = document.createElement('div');
@@ -55,7 +63,10 @@ export function createDevices() {
         ? 'Запись: ' + item.output_dirs.join(', ') + '; сеть запрещена'
         : 'Только чтение проекта; сеть запрещена';
       const code = document.createElement('pre');
-      code.textContent = item.command;
+      code.dir = 'ltr';
+      // Make invisible control and direction-changing characters visible,
+      // rather than letting an untrusted shell string disguise the preview.
+      code.textContent = item.command.replace(/[\p{Cc}\p{Cf}]/gu, char => char === '\n' ? char : '\\u{' + char.codePointAt(0).toString(16) + '}');
       const actions = document.createElement('div');
       actions.className = 'model-actions';
       function button(title, decision) {
