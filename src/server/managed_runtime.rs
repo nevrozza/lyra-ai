@@ -2,9 +2,10 @@
 //! Nothing here is callable through Compute-only MCP. The installed Node/npm
 //! and the selected official npm package are trusted installation inputs.
 use std::{io, path::PathBuf};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Installed {
     pub(super) root: PathBuf,
     pub(super) entry: PathBuf,
@@ -13,9 +14,24 @@ pub(super) struct Installed {
 
 pub(super) fn supported() -> bool { cfg!(windows) }
 
+fn selection_path() -> PathBuf { crate::data_directory().join("managed-compute-runtime.json") }
+
+pub(super) fn last() -> Option<Installed> {
+    if !supported() { return None; }
+    let bytes = std::fs::read(selection_path()).ok()?;
+    if bytes.len() > 16384 { return None; }
+    let selected: Installed = serde_json::from_slice(&bytes).ok()?;
+    super::compute_worker::Runtime::new(selected.root.clone(), selected.entry.clone()).ok()?;
+    Some(selected)
+}
+
 pub(super) async fn install(version: String) -> io::Result<Installed> {
     #[cfg(windows)]
-    { windows::install(version).await }
+    {
+        let installed = windows::install(version).await?;
+        crate::storage::write_json_pretty(&selection_path(), &installed)?;
+        Ok(installed)
+    }
     #[cfg(not(windows))]
     {
         let _ = version;
@@ -181,14 +197,22 @@ mod windows {
         let scratch = tempfile::Builder::new().prefix("runtime-install-").tempdir_in(&data)?;
         let staged = tempfile::Builder::new().prefix("install-").tempdir_in(&runtimes)?;
         let log = data.join("compute-runtime-install.log");
-        let empty = scratch.path().join("npmrc");
-        fs::write(&empty, "")?;
+        match fs::symlink_metadata(&log) {
+            Ok(_) => { plain(&log, false)?; fs::remove_file(&log)?; }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        fs::OpenOptions::new().write(true).create_new(true).open(&log)?;
+        let user_config = scratch.path().join("user.npmrc");
+        let global_config = scratch.path().join("global.npmrc");
+        fs::write(&user_config, "")?;
+        fs::write(&global_config, "")?;
         fs::write(staged.path().join("package.json"),
             serde_json::to_vec(&serde_json::json!({"name":"lyra-managed-runtime","private":true,"version":"1.0.0",
                 "dependencies":{(PACKAGE):version}}))?)?;
         let mut npm_command = clean_command(&node, &system, scratch.path());
         npm_command.arg(&npm).current_dir(staged.path())
-            .arg("--userconfig").arg(&empty).arg("--globalconfig").arg(&empty)
+            .arg("--userconfig").arg(&user_config).arg("--globalconfig").arg(&global_config)
             .arg("--cache").arg(scratch.path().join("cache"))
             .args(["--registry", REGISTRY, "--ignore-scripts", "--no-bin-links", "--no-audit",
                 "--no-fund", "--omit=dev", "--engine-strict", "--loglevel=warn",
@@ -197,7 +221,7 @@ mod windows {
         verify_lock(staged.path())?;
         let mut install = clean_command(&node, &system, scratch.path());
         install.arg(&npm).current_dir(staged.path())
-            .arg("--userconfig").arg(&empty).arg("--globalconfig").arg(&empty)
+            .arg("--userconfig").arg(&user_config).arg("--globalconfig").arg(&global_config)
             .arg("--cache").arg(scratch.path().join("cache"))
             .args(["--registry", REGISTRY, "--ignore-scripts", "--no-bin-links", "--no-audit",
                 "--no-fund", "--omit=dev", "--engine-strict", "--loglevel=warn",
