@@ -52,6 +52,7 @@ impl Compute {
     }
 
     pub(super) fn authorized(&self, authorization: Option<&str>) -> bool {
+        if self.paired.is_some() || self.token.is_empty() { return false; }
         let Some(token) = authorization.and_then(|value| value.strip_prefix("Bearer ")) else { return false; };
         let expected = self.token.as_bytes();
         let actual = token.as_bytes();
