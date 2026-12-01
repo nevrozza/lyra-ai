@@ -9,7 +9,7 @@ use lyra_agent::{
 };
 use tokio::{net::TcpListener, sync::watch};
 
-use super::{node, node_access, node_approval, remote_fs, remote_workspaces, devices};
+use super::{node, node_access, node_approval, remote_fs, remote_workspaces, workspace_policy};
 #[path = "paired-client/projects.rs"]
 mod projects;
 #[path = "paired-client/workspace.rs"]
