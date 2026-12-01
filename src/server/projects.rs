@@ -1,9 +1,9 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs,
-    io::{self, BufRead, BufReader},
+    io,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex},
 };
 
 use axum::{
@@ -15,11 +15,13 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{benchmark, context, run::CHAT_THINKING_LIMIT, storage::FileStamp};
+#[cfg(test)]
+use crate::benchmark;
 
 use super::App;
 
 mod chat;
+mod history;
 pub(super) mod folder_picker;
 pub(super) mod group_context;
 pub(super) mod queue;
@@ -38,22 +40,9 @@ pub(super) struct Store {
     directory: PathBuf,
     lock: Mutex<()>,
     cache: crate::storage::JsonCache<Catalog>,
-    // One recent rendered history per view. Dashboard previews and compact
+    // One recent history checkpoint per view. Dashboard previews and compact
     // MCP history must never share a cached representation.
-    history_cache: Mutex<[Option<Arc<HistorySnapshot>>; 2]>,
-}
-
-struct HistorySnapshot {
-    project_id: u64,
-    session_id: u64,
-    catalog: Weak<Catalog>,
-    stamp: FileStamp,
-    aliases: Option<HashMap<String, String>>,
-    messages: VecDeque<Message>,
-}
-
-fn history_aliases(benchmarks: &benchmark::Store) -> io::Result<HashMap<String, String>> {
-    Ok(benchmarks.known_models()?.into_iter().map(|name| (context::alias(&name), name)).collect())
+    history_cache: Mutex<[Option<Arc<history::HistorySnapshot>>; 2]>,
 }
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -259,7 +248,7 @@ impl MessageOrigin {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct MessageOriginEntry {
     message_timestamp: u64,
@@ -1035,250 +1024,7 @@ impl Store {
         self.directory.join("sessions").join(format!("{id}.jsonl"))
     }
 
-    pub(super) fn history(
-        &self,
-        key: SessionKey,
-        benchmarks: &benchmark::Store,
-        dashboard: bool,
-    ) -> Result<VecDeque<Message>> {
-        let catalog = self.snapshot()?;
-        let project = catalog
-            .projects
-            .iter()
-            .find(|project| project.id == key.project_id)
-            .ok_or_else(|| missing("Project"))?;
-        let session = project.session(key.project_session_id)?;
-        let queued_message = session
-            .job
-            .as_ref()
-            .and_then(|job| job.initial_message(session.id));
-        let mut stops = catalog.user_stops.get(&key.project_session_id)
-            .into_iter().flatten().copied().peekable();
-        let status_message = session.job.as_ref().and_then(|job| {
-            job.status_message()
-        });
-        // Running cancellations have an independently persisted timestamped notice.
-        let status_message = status_message.filter(|message| {
-            !(stops.peek().is_some() && message.text == USER_STOP_TEXT)
-        });
-        let mut saw_queued_prompt = false;
-        let mut messages = VecDeque::new();
-        let path = self.session_file(key.project_session_id);
-        let file = match fs::File::open(&path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                messages.extend(queued_message);
-                for timestamp in stops { push_user_stop(&mut messages, timestamp); }
-                messages.extend(status_message);
-                return Ok(messages);
-            }
-            Err(error) => return Err(storage(error)),
-        };
-        let stamp = file.metadata().ok().and_then(|metadata| FileStamp::from_metadata(&metadata));
-        let slot = usize::from(dashboard);
-        let cached = self.history_cache.lock().ok().and_then(|cache| cache[slot].clone());
-        if let Some(cached) = cached
-            && cached.project_id == key.project_id
-            && cached.session_id == key.project_session_id
-            && cached.catalog.ptr_eq(&Arc::downgrade(&catalog))
-            && Some(cached.stamp) == stamp
-            && cached.aliases.as_ref().is_none_or(|aliases|
-                history_aliases(benchmarks).is_ok_and(|current| &current == aliases))
-            && FileStamp::read(&path) == stamp
-        {
-            return Ok(cached.messages.clone());
-        }
-        let mut cacheable = true;
-        let mut pending_origin = None;
-        let mut skill_reads = SkillReads::default();
-        let mut turn_model = None;
-        let mut model_aliases: Option<HashMap<String, String>> = None;
-        for line in BufReader::new(file).lines() {
-            let line = line.map_err(storage)?;
-            let Ok(entry) = serde_json::from_str::<Value>(&line) else {
-                // Pi may be appending a partial final line. Keep the existing
-                // best-effort view, but don't cache a partially parsed log.
-                cacheable = false;
-                continue;
-            };
-            if let Some(timestamp) = entry_timestamp(&entry) {
-                while stops.peek().is_some_and(|stopped| *stopped < timestamp) {
-                    push_user_stop(&mut messages, stops.next().expect("peeked stop"));
-                }
-            }
-            if entry["type"] == "custom" && entry["customType"] == "lyra-message-origin" {
-                pending_origin =
-                    serde_json::from_value::<MessageOriginEntry>(entry["data"].clone()).ok();
-                continue;
-            }
-            if dashboard && entry["type"] == "compaction" {
-                if messages.len() == 100 {
-                    messages.pop_front();
-                }
-                messages.push_back(Message {
-                    tool: None,
-                    usage: None,
-                    role: "notice",
-                    timestamp: entry_timestamp(&entry),
-                    text: "История сжата для модели. Исходная переписка сохранена.".into(),
-                    thinking: None,
-                    model: None,
-                    origin: None,
-                    request_id: None,
-                });
-                continue;
-            }
-            if entry["type"] != "message" {
-                continue;
-            }
-            let message = &entry["message"];
-            if dashboard && let Some(skill) = skill_reads.observe(message) {
-                // Keep failed explicit loads visible as tool cards; successful loads become notices.
-                if message["toolName"] == "load_skill" {
-                    messages.retain(|entry| !entry.tool.as_ref().is_some_and(|tool|
-                        tool.name == "load_skill" && message["toolCallId"].as_str() == Some(tool.id.as_str())));
-                }
-                if messages.len() == 100 {
-                    messages.pop_front();
-                }
-                messages.push_back(Message {
-                    tool: None,
-                    usage: None,
-                    role: "notice",
-                    timestamp: entry_timestamp(&entry),
-                    text: format!("Использован скилл: {skill}"),
-                    thinking: None,
-                    model: None,
-                    origin: None,
-                    request_id: None,
-                });
-            }
-            if message["role"] == "toolResult" {
-                finish_tool(&mut messages, message, entry_timestamp(&entry), dashboard);
-            }
-            let role = match message["role"].as_str() {
-                Some("user") => "user",
-                Some("assistant") => "assistant",
-                _ => continue,
-            };
-            let metadata = if role == "user" {
-                pending_origin.take().filter(|origin| {
-                    Some(origin.message_timestamp) == message["timestamp"].as_u64()
-                })
-            } else {
-                None
-            };
-            if role == "user" {
-                if let Some(queued) = &queued_message {
-                    saw_queued_prompt |= metadata
-                        .as_ref()
-                        .is_some_and(|meta| meta.request_id == queued.request_id);
-                }
-                turn_model = metadata
-                    .as_ref()
-                    .and_then(|metadata| metadata.model.clone());
-            }
-            let content = &message["content"];
-            let text = content.as_str().map(str::to_owned).unwrap_or_else(|| {
-                content
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|part| part["type"] == "text")
-                    .filter_map(|part| part["text"].as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            });
-            let thinking = (dashboard && role == "assistant")
-                .then(|| {
-                    content
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter(|part| part["type"] == "thinking")
-                        .filter_map(|part| part["thinking"].as_str())
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                })
-                .filter(|thinking| !thinking.trim().is_empty());
-            let displayed_message = !text.is_empty() || thinking.is_some();
-            let usage = if dashboard && role == "assistant" { message_usage(message) } else { None };
-            if displayed_message {
-                if messages.len() == 100 {
-                    messages.pop_front();
-                }
-                let model = if role == "assistant" {
-                    turn_model.clone().or_else(|| {
-                        let model = message["model"].as_str()?;
-                        if !context::is_alias(model) {
-                            return Some(model.to_owned());
-                        }
-                        model_aliases
-                            .get_or_insert_with(|| {
-                                history_aliases(benchmarks).unwrap_or_else(|_| {
-                                    cacheable = false;
-                                    HashMap::new()
-                                })
-                            })
-                            .get(context::profile_base(model)?)
-                            .cloned()
-                    })
-                } else {
-                    None
-                };
-                messages.push_back(Message {
-                    tool: None,
-                    usage,
-                    role,
-                    timestamp: entry_timestamp(&entry),
-                    text: text[..text.floor_char_boundary(24_000)].to_owned(),
-                    thinking: thinking.map(|mut text| {
-                        text.truncate(text.floor_char_boundary(CHAT_THINKING_LIMIT));
-                        text
-                    }),
-                    model,
-                    origin: metadata.as_ref().map(|metadata| metadata.origin),
-                    request_id: metadata.and_then(|metadata| metadata.request_id),
-                });
-            }
-            if role == "assistant" {
-                let appended = append_tool_calls(&mut messages, content, entry_timestamp(&entry), dashboard);
-                if !displayed_message && usage.is_some() && appended > 0 {
-                    // A tool-only generation belongs to the first retained call, not every call.
-                    let first = messages.len().saturating_sub(appended);
-                    if let Some(message) = messages.get_mut(first) { message.usage = usage; }
-                }
-            }
-        }
-        if !saw_queued_prompt
-            && messages.len() < 100
-            && let Some(message) = queued_message
-        {
-            messages.push_front(message);
-        }
-        for timestamp in stops { push_user_stop(&mut messages, timestamp); }
-        if let Some(message) = status_message {
-            if messages.len() == 100 {
-                messages.pop_front();
-            }
-            messages.push_back(message);
-        }
-        if cacheable
-            && let Some(stamp) = stamp
-            && FileStamp::read(&path) == Some(stamp)
-            && let Ok(mut cache) = self.history_cache.lock()
-        {
-            cache[slot] = Some(Arc::new(HistorySnapshot {
-                project_id: key.project_id,
-                session_id: key.project_session_id,
-                catalog: Arc::downgrade(&catalog),
-                stamp,
-                aliases: model_aliases,
-                messages: messages.clone(),
-            }));
-        }
-        Ok(messages)
-    }
+
 }
 
 pub(super) const USER_STOP_REASON: &str = "cancelled_by_user";
@@ -1517,7 +1263,7 @@ fn finish_tool(messages: &mut VecDeque<Message>, message: &Value, timestamp: Opt
 
 // Match explicit skill loads or direct SKILL.md reads to their successful results
 // so failed reads and mere mentions never create a dashboard notice.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct SkillReads {
     pending: HashMap<String, String>,
 }
