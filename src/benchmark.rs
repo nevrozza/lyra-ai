@@ -886,7 +886,8 @@ impl Store {
     }
 
     pub(crate) fn benchmark_analysis(&self)->io::Result<Value>{
-        let revision=Self::benchmark_revision(&self.read()?)?;
+        let records = self.snapshot()?;
+        let revision=Self::benchmark_revision(&records)?;
         self.read_analysis("analysis.json", revision)
     }
 
