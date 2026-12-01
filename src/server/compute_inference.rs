@@ -5,12 +5,15 @@ use std::{io::Read, net::SocketAddrV4, time::Duration};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 
 use super::providers::PiProvider;
 
 const REQUEST_LIMIT: usize = 64 * 1024 * 1024;
 const CHUNK: usize = 16 * 1024;
+// A cancelled worker may leave an upstream read in progress. Do not start
+// another provider request until that blocking connection actually exits.
+static UPSTREAM_SLOT: Semaphore = Semaphore::const_new(1);
 
 pub(super) const PRELOAD: &str = include_str!("compute-worker/inference.cjs");
 pub(super) const BASE_URL: &str = "http://lyra-inference.invalid/v1";
@@ -70,13 +73,22 @@ impl Broker {
             return Err("An inference request is already active; finish or cancel it first".into());
         }
         validate_body(&body, &self.model)?;
+        let permit = UPSTREAM_SLOT.try_acquire().map_err(|_| "Previous compute inference is still closing; retry after it releases")?;
         let provider = self.provider.clone();
         let endpoint = self.endpoint.clone();
         let (sender, mut receiver) = mpsc::channel(4);
         tokio::task::spawn_blocking(move || {
-            // Keep the upstream key in the trusted server process. The
-            // request method disables environment proxies and redirects.
-            let response = provider.request("POST", &endpoint, Duration::from_secs(1800))
+            let _permit = permit;
+            // Keep the real key in the trusted server. Bound idle I/O, not
+            // total generation length; never inherit a proxy or follow a redirect.
+            let key = std::env::var(provider.api_key).unwrap_or_else(|_| provider.api_key.into());
+            let response = ureq::AgentBuilder::new()
+                .try_proxy_from_env(false).redirects(0)
+                .timeout_connect(Duration::from_secs(10))
+                .timeout_write(Duration::from_secs(30))
+                .timeout_read(Duration::from_secs(300))
+                .build().post(&endpoint)
+                .set("Authorization", &format!("Bearer {key}"))
                 .set("Accept", "text/event-stream, application/json")
                 .send_json(body);
             let response = match response {
@@ -163,6 +175,13 @@ fn validate_body(body: &Value, model: &str) -> Result<(), String> {
     // text and inline base64 images in chat content.
     for message in messages {
         let message = message.as_object().ok_or("Invalid chat message")?;
+        if message.keys().any(|key| !["role","content","name","tool_call_id","tool_calls","function_call",
+            "reasoning_content","reasoning","refusal"].contains(&key.as_str()))
+            || !message.get("role").and_then(Value::as_str).is_some_and(|role|
+                matches!(role, "system" | "developer" | "user" | "assistant" | "tool" | "function"))
+        {
+            return Err("Unsupported compute chat message fields or role".into());
+        }
         if let Some(content) = message.get("content") {
             match content {
                 Value::String(_) | Value::Null => {}
