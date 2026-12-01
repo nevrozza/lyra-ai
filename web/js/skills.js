@@ -243,6 +243,7 @@ export function createSkills() {
     },
     refreshCatalog,
     setOnline(value, busy = false) {
+      if (online === value && running === busy) return;
       online = value;
       running = busy;
       updateControls();
@@ -361,6 +362,7 @@ function createAgentsEditor() {
   return {
     refresh,
     setOnline(value) {
+      if (online === value) return;
       online = value;
       updateControls();
     },
