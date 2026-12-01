@@ -1,7 +1,7 @@
 //! Loopback-only UI and authenticated Streamable HTTP MCP adapter.
 //! The owner UI token is separate from the MCP token, and neither is sent
 //! to the compute peer.
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
 use axum::{
     Json, Router,
@@ -43,6 +43,7 @@ pub(super) fn routes(state: Shared) -> Router {
         .route("/local/token", post(token))
         .route("/local/pair", post(pair))
         .route("/local/forget", post(forget))
+        .route("/local/endpoint", post(relocate))
         .route("/local/engine", post(engine))
         .route("/local/access", post(access))
         .route("/local/projects", post(add_project))
@@ -103,6 +104,15 @@ struct Pair { bundle: String }
 async fn pair(State(state): State<Shared>, Json(input): Json<Pair>) -> Result<StatusCode, ApiError> {
     if input.bundle.len() > 8192 { return Err(failed("Pairing bundle too large")); }
     state.control.submit(connection::Action::Pair(input.bundle)).await.map_err(failed)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Relocate { endpoint: SocketAddr }
+
+async fn relocate(State(state): State<Shared>, Json(input): Json<Relocate>) -> Result<StatusCode, ApiError> {
+    state.control.submit(connection::Action::Relocate(input.endpoint)).await.map_err(failed)?;
     Ok(StatusCode::NO_CONTENT)
 }
 

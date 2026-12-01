@@ -303,6 +303,23 @@ impl ClientStore {
         }) })
     }
 
+    /// Called by the serialized owner actor only after authenticating the
+    /// replacement endpoint with the saved certificate and device token.
+    /// No replacement identity or token can be supplied by this operation.
+    pub fn relocate(&mut self, expected: SocketAddr, endpoint: SocketAddr) -> io::Result<()> {
+        let mut record = self.store.read::<ClientRecord>()?.ok_or_else(invalid)?;
+        if record.version != VERSION { return Err(invalid()); }
+        let device = record.device.as_mut().ok_or_else(invalid)?;
+        if device.endpoint != expected {
+            return Err(io::Error::other("Saved compute address changed during relocation"));
+        }
+        let peer = Peer::from_der(device.endpoint, URL_SAFE_NO_PAD.decode(&device.certificate).map_err(|_| invalid())?)?;
+        peer.relocated(endpoint)?;
+        Token::parse(&device.token)?;
+        device.endpoint = endpoint;
+        self.store.write(&record)
+    }
+
     pub fn clear(&mut self) -> io::Result<()> {
         self.store.write(&ClientRecord { version: VERSION, device: None })
     }

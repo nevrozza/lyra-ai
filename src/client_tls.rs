@@ -79,7 +79,8 @@ impl Identity {
 }
 
 /// A pinned public certificate and network endpoint. This is safe to persist
-/// alongside the private device credential, but changes require re-pairing.
+/// alongside the private device credential. An endpoint change retains the
+/// exact pinned certificate; a different identity requires re-pairing.
 pub struct Peer {
     endpoint: SocketAddr,
     certificate: Vec<u8>,
@@ -95,6 +96,18 @@ impl Peer {
         let mut roots = RootCertStore::empty();
         roots.add(CertificateDer::from(certificate.clone())).map_err(io::Error::other)?;
         Ok(Self { endpoint, certificate })
+    }
+
+    /// Owner-directed relocation of the same identity, not a new pairing.
+    /// Match the paired host's explicit private IPv4 listener restriction.
+    pub fn relocated(&self, endpoint: SocketAddr) -> io::Result<Self> {
+        match endpoint {
+            SocketAddr::V4(address) if address.port() != 0
+                && (address.ip().is_private() || address.ip().is_loopback()) => {},
+            _ => return Err(io::Error::new(io::ErrorKind::InvalidInput,
+                "Use the compute PC's private IPv4 address and port")),
+        }
+        Self::from_der(endpoint, self.certificate.clone())
     }
 
     pub fn endpoint(&self) -> SocketAddr { self.endpoint }
