@@ -27,6 +27,8 @@ pub(super) struct StateData {
     pub(super) local_mcp: LocalMcp,
     pub(super) projects: Arc<projects::Live>,
     pub(super) control: connection::Controller,
+    // Long-running waits must leave room for task status/cancellation.
+    pub(super) long_calls: Arc<tokio::sync::Semaphore>,
 }
 
 type Shared = Arc<StateData>;
@@ -201,11 +203,28 @@ async fn stop(Path(id): Path<String>) -> Result<StatusCode, ApiError> {
     Ok(StatusCode::NO_CONTENT)
 }
 
+fn rpc_failure(error: std::io::Error) -> Response {
+    let status = if error.kind() == std::io::ErrorKind::WouldBlock {
+        StatusCode::TOO_MANY_REQUESTS
+    } else { StatusCode::SERVICE_UNAVAILABLE };
+    (status, error.to_string()).into_response()
+}
+
 async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(message): Json<Value>) -> Response {
     if headers.get("mcp-protocol-version").is_some_and(|value| {
         !value.to_str().is_ok_and(|value| matches!(value, "2025-11-25" | "2025-06-18" | "2025-03-26"))
     }) {
         return StatusCode::BAD_REQUEST.into_response();
+    }
+    // The existing dispatcher ignores valid notifications. Handle them
+    // locally rather than consuming a remote slot or failing initialization
+    // solely because the computer is momentarily offline.
+    if message["jsonrpc"] != "2.0" || !message["method"].is_string()
+        || message.get("id").is_some_and(|id| !id.is_string() && !id.is_number()) {
+        return Json(json!({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid request"}})).into_response();
+    }
+    if message.get("id").is_none() {
+        return StatusCode::ACCEPTED.into_response();
     }
     // Never forward local authority operations to the compute peer.
     if message["method"] == "tools/call" && message["params"]["name"] == "register_project" {
@@ -214,12 +233,27 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(message): Jso
     let Some(handle) = ready_handle(&state) else {
         return (StatusCode::SERVICE_UNAVAILABLE, "Compute PC is not ready").into_response();
     };
-    // Existing await_project_tasks supports up to 3300 seconds. A timeout
-    // or lost local request does not retry the remote operation.
+    let long = message["method"] == "tools/call" && matches!(message["params"]["name"].as_str(),
+        Some("run_pi" | "enqueue_and_wait" | "await_project_tasks"));
+    let permit = if long {
+        match state.long_calls.clone().try_acquire_owned() {
+            Ok(permit) => Some(permit),
+            Err(_) => return (StatusCode::TOO_MANY_REQUESTS,
+                "Two long-running MCP calls already active; use status or cancel before starting another").into_response(),
+        }
+    } else { None };
     let message_method = message["method"].as_str().unwrap_or_default().to_owned();
-    match handle.call(Rpc::Mcp { message }, Duration::from_secs(3600)).await {
-        Ok(Outcome::Ok(Value::Null)) => StatusCode::ACCEPTED.into_response(),
-        Ok(Outcome::Ok(mut value)) => {
+    // An HTTP caller disappearing must not drop a submitted link waiter.
+    // Keep draining its reply, with the original bounded deadline; explicit
+    // task cancellation remains a separate MCP tool. Never replay a call.
+    let result = tokio::spawn(async move {
+        let _permit = permit;
+        handle.call(Rpc::Mcp { message }, Duration::from_secs(3600)).await
+    }).await;
+    match result {
+        Err(_) => (StatusCode::BAD_GATEWAY, "Compute request outcome unknown").into_response(),
+        Ok(Ok(Outcome::Ok(Value::Null))) => StatusCode::ACCEPTED.into_response(),
+        Ok(Ok(Outcome::Ok(mut value))) => {
             if message_method == "tools/list" {
                 if let Some(tools) = value["result"]["tools"].as_array_mut() {
                     tools.push(registration_tool());
@@ -233,8 +267,8 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(message): Jso
             }
             Json(value).into_response()
         },
-        Ok(Outcome::Error(_)) => (StatusCode::BAD_GATEWAY, "Compute request rejected").into_response(),
-        Err(error) => (StatusCode::SERVICE_UNAVAILABLE, error.to_string()).into_response(),
+        Ok(Ok(Outcome::Error(_))) => (StatusCode::BAD_GATEWAY, "Compute request rejected").into_response(),
+        Ok(Err(error)) => rpc_failure(error),
     }
 }
 
