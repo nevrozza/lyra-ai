@@ -308,9 +308,9 @@ pub(super) fn serve_roots(profiles: Vec<super::devices::WorkspaceProfile>, selec
         loop {
             let mut frame = Vec::new();
             match read_frame(&mut reader, &mut frame) {
-                Ok(true) => { if sender.send(Ok(frame)).is_err() { break; } }
+                Ok(true) => { if sender.try_send(Ok(frame)).is_err() { break; } }
                 Ok(false) => break,
-                Err(error) => { reader_state.store(true, Ordering::Release); let _ = sender.send(Err(error)); break; }
+                Err(error) => { reader_state.store(true, Ordering::Release); let _ = sender.try_send(Err(error)); break; }
             }
         }
         reader_state.store(true, Ordering::Release);
