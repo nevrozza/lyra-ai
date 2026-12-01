@@ -5,6 +5,7 @@ mod benchmark_v5;
 mod commands;
 mod compute_inference;
 mod compute_worker;
+mod devices;
 mod context_policy;
 mod mcp;
 mod model_inspection;
@@ -43,6 +44,7 @@ struct App {
     host: String,
     lan_host: Option<String>,
     compute: Option<node::Compute>,
+    device_setup: Mutex<()>,
     origin: String,
     task: watch::Sender<run::Snapshot>,
     metrics: Mutex<telemetry::Cache>,
@@ -81,7 +83,17 @@ pub(super) async fn probe_node(alias: &str) -> std::io::Result<()> {
     node::probe(alias).await
 }
 
-pub(super) async fn serve(options: Options) -> std::io::Result<()> {
+pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
+    if options.compute_saved {
+        let data = std::path::absolute(crate::data_directory())?;
+        let profile = devices::load_for_start(&data)?;
+        options.compute_node = Some(profile.alias);
+        options.compute_root = Some(profile.root);
+        options.compute_token_file = Some(devices::token_path(&data));
+        options.compute_pi_runtime = Some(profile.pi_runtime);
+        options.compute_pi_entry = Some(profile.pi_entry);
+        options.compute_start_rustingstrata = profile.start_rustingstrata;
+    }
     let native_policy = if options.native_command_sandbox {
         Some(sandbox::Policy::local(options.windows_sandbox_codex.zip(options.windows_sandbox_home))?)
     } else { None };
@@ -171,6 +183,7 @@ pub(super) async fn serve(options: Options) -> std::io::Result<()> {
         host,
         lan_host,
         compute,
+        device_setup: Mutex::default(),
         task: watch::channel(run::Snapshot::new(preferred_model.clone())).0,
         metrics: Mutex::default(),
         catalog_cache: Mutex::new(runtime::CatalogCache::load(data.join("model-catalog.json"))),
@@ -207,6 +220,7 @@ pub(super) async fn serve(options: Options) -> std::io::Result<()> {
     }
     let router = assets::routes()
         .merge(runtime::routes())
+        .merge(devices::routes())
         .merge(resources::routes())
         .merge(runtime_profiles::routes())
         .merge(delegation_quality::routes())
