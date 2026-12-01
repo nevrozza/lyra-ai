@@ -3,13 +3,7 @@
 use std::{collections::{BTreeMap, HashSet}, fs, io, path::Path};
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub(super) struct RemoteRoot {
-    pub(super) id: String,
-    pub(super) name: String,
-    pub(super) root: String,
-}
+pub(super) use crate::client_link::Project as RemoteRoot;
 
 pub(super) fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64
@@ -18,8 +12,8 @@ pub(super) fn valid_id(id: &str) -> bool {
 }
 
 pub(super) fn validate(roots: &[RemoteRoot]) -> io::Result<()> {
-    if roots.is_empty() || roots.len() > 64 {
-        return Err(io::Error::other("Expected 1–64 authorized remote workspaces"));
+    if roots.len() > 64 {
+        return Err(io::Error::other("Expected at most 64 authorized remote workspaces"));
     }
     let mut ids = HashSet::new();
     let mut paths = HashSet::new();
@@ -46,7 +40,7 @@ struct Binding {
 impl Binding {
     fn verify(&self, alias: &str, active: &[RemoteRoot]) -> io::Result<()> {
         // Never rebind even an inactive identity, or reuse its path under
-        // a different identity. Both profile setup and startup use this rule.
+        // a different identity. The rule also applies across reconnections.
         if self.alias != alias {
             return Err(io::Error::other("Existing compute device binding changed"));
         }
@@ -70,7 +64,7 @@ pub(super) fn reconcile_paired(
     device: &str,
     active: &[RemoteRoot],
 ) -> io::Result<BTreeMap<u64, RemoteRoot>> {
-    if !active.is_empty() { validate(active)?; }
+    validate(active)?;
     let path = directory.join("workspace-bindings.json");
     let err = |(_, message): (axum::http::StatusCode, String)| io::Error::other(message);
     let binding = match fs::read(&path) {
