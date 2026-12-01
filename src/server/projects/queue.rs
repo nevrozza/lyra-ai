@@ -906,7 +906,7 @@ async fn start_next(app: &Arc<App>, bypassed_head: &mut Option<u64>) -> Result<b
             let models = runner_names.into_iter().collect::<BTreeSet<_>>().len();
             (slots.min(AI_SETTINGS.parallel_project_tasks), models.min(AI_SETTINGS.parallel_project_models))
         } else { (1, 1) };
-        let selected = match context_policy::plan_queued_context(app, &task.job.model, requested, slots, models).await {
+        let selected = match context_policy::plan_model_context(app, &task.job.model, requested, slots, models).await {
             Ok(Some(selected)) => selected,
             Ok(None) => continue, // another runner is starting or safe headroom is unavailable
             Err(error) => {
