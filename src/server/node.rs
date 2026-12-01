@@ -13,7 +13,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
-use super::projects::write_scope::{FileVersions, mutate_with_skills};
+use super::projects::write_scope::FileVersions;
+#[cfg(unix)]
+use super::projects::write_scope::mutate_scoped;
+#[cfg(not(unix))]
+use super::projects::write_scope::mutate_with_skills;
 
 const VERSION: u64 = 1;
 // Even a 4 MiB text file with maximal JSON escaping fits in this envelope.
@@ -189,6 +193,14 @@ impl Workspace<'_> {
                 "unresolved_conflicts": self.versions.unresolved_conflicts(),
             })),
             Some("ls") => {
+                #[cfg(unix)]
+                {
+                    let relative = if request["path"].as_str() == Some(".") { None }
+                        else { Some(relative_path(request)?) };
+                    self.root_guard.list(relative)
+                }
+                #[cfg(not(unix))]
+                {
                 let target = if request["path"].as_str() == Some(".") {
                     #[cfg(target_os = "linux")]
                     super::sandbox::reject_nested_mounts(self.root, self.root)?;
@@ -207,6 +219,7 @@ impl Workspace<'_> {
                 }
                 self.root_guard.check()?;
                 Ok(json!({"entries": entries, "truncated": truncated}))
+                }
             }
             Some("instructions") => {
                 let bytes = match self.root_guard.read(Path::new("AGENTS.md"), 48 * 1024) {
@@ -224,6 +237,22 @@ impl Workspace<'_> {
             Some("write" | "edit" | "mkdir") => {
                 if self.mode == Some(true) { return Err(invalid("Read-only review session")); }
                 let relative = relative_path(request)?;
+                #[cfg(unix)]
+                {
+                    let admission = self.admission;
+                    let disconnected = self.disconnected;
+                    // Serial Node mutation; recheck revocation at publication,
+                    // not only at RPC admission.
+                    mutate_scoped(&self.root_guard, &mut self.versions, &request.to_string(), || {
+                        admission.check()?;
+                        if disconnected.load(std::sync::atomic::Ordering::Acquire) {
+                            return Err(invalid("NODE_DISCONNECTED: remote mutation cancelled"));
+                        }
+                        Ok(())
+                    })?;
+                }
+                #[cfg(not(unix))]
+                {
                 let directory = request["tool"] == "mkdir";
                 self.root_guard.resolve(relative, directory)?;
                 // This entire workspace session holds the process-wide node lock.
@@ -237,6 +266,7 @@ impl Workspace<'_> {
                         Ok(true)
                     }, |_| {},
                 )?;
+                }
                 Ok(json!({}))
             }
             _ => Err(invalid("Unsupported Node tool; shell and skill copying are not exposed")),
