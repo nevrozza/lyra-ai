@@ -425,7 +425,7 @@ async fn run_inner(
         if task.as_ref().is_some_and(|task| task.text_only) {
             None
         } else {
-            Some(compute.connect().await.map_err(|error| format!("Remote workspace unavailable: {error}"))?)
+            Some(compute.connect(task.as_ref().is_some_and(|task| matches!(task.role, Some(Role::Review)))).await.map_err(|error| format!("Remote workspace unavailable: {error}"))?)
         }
     } else { None };
     let native_checks = remote_session.as_ref().is_some_and(|session| session.native_checks);
@@ -630,7 +630,7 @@ async fn run_inner(
         }
         instructions.push_str(&super::skills::prompt_catalog(skills)
             .map_err(|error| format!("Could not prepare skill catalog: {error}"))?);
-        if local_native { instructions.push_str("\nLocal terminal uses a native read-only sandbox: sources cannot be modified by commands, only private scratch space is writable. Network, home and environment are restricted. MCP and Code Mode are disabled for this worker. Report blocked checks.\n"); }
+        if local_native { instructions.push_str("\nLocal terminal uses native read-only command confinement. Use guarded file tools for source changes. The Windows Codex adapter has a broader read scope and requires per-command approval; do not read unrelated host files. MCP and Code Mode are disabled for this worker. Report blocked checks.\n"); }
         append_code_mode_skill(&mut instructions, code_mode);
         if benchmark_run.is_none_or(|b|b.scenario.is_some()){instructions.push_str(WORK_HANDOFF_RULE);}
         tokio::fs::write(path, instructions).await.map_err(|error| error.to_string())?;
