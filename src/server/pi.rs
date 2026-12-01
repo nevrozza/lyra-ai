@@ -8,10 +8,11 @@ use serde_json::{Value, json};
 use crate::{benchmark::{CodeModeSample, tasks::{Fixture,Scenario}}, ollama, run::ContextNotice};
 
 use super::{
-    commands, projects, providers::{PiProvider, Provider},
+    projects, providers::{PiProvider, Provider},
     sessions::{Call, Kind},
 };
 
+mod dispatch;
 mod prepare;
 use prepare::TemporaryDirectory;
 
@@ -19,7 +20,7 @@ mod outcome;
 pub(super) use outcome::{Reply, WorkProgress};
 
 mod process;
-use process::{Process, ScopedIo, rpc_reply, rpc_send};
+use process::{Process, rpc_send};
 
 mod review_diff;
 mod tool_stream;
@@ -222,16 +223,9 @@ async fn run_inner(
     } else { None };
     let mut prepared = prepare::prepare(model, config, context_tokens, task.as_ref(),
         protected_runtime, &mut remote_session, benchmark_code_mode, benchmark_mcp_seed, benchmark_run).await?;
-    let prepare::Policy { text_only, reviewing, mcp_enabled, native_checks, native_builds, .. } = prepared.policy;
+    let prepare::Policy { text_only, mcp_enabled, .. } = prepared.policy;
     let trace = task.as_ref().map(|task| task.trace);
     let commands = trace;
-    let command_owner = project.and_then(|project| project.session_id.map(|chat_id| commands::ChatOwner {
-        project_id: project.project.id,
-        chat_id,
-    }));
-    let skills = task.as_ref().map_or(&[][..], |task| task.skills);
-    let mut file_versions = projects::write_scope::FileVersions::default();
-    let mut workspace_rebound = false;
     let context_window = prepared.context_window;
     let child = prepared.spawn(workspace, task.as_ref(), benchmark_code_mode.is_some(), benchmark_run)
         .map_err(|error| format!("Could not start Pi: {error}"))?;
@@ -255,7 +249,7 @@ async fn run_inner(
     );
     let mut ready = commands.is_none() && benchmark_run.is_none();
     let mut legacy_rpc = false;
-    let mut background = None::<ScopedIo<commands::ResultBody>>;
+    let mut tools = dispatch::Tools::new(workspace, task.as_ref(), prepared.policy);
     let mut first_thinking_delta = true;
     let mut history_dirty = false;
     let mut tool_stream = tool_stream::Stream::default();
@@ -364,191 +358,8 @@ async fn run_inner(
                         .await?;
                         ready = true;
                     }
-                    Some("input")
-                        if ready && work_mode && event["title"] == "lyra:finish-task" =>
-                    {
-                        let id = event["id"].as_str().ok_or("Missing Pi completion request ID")?;
-                        let request = event["placeholder"].as_str().ok_or("Missing Pi completion request")?;
-                        let result = match outcome.work_progress.confirm(request) {
-                            Ok(()) => {
-                                log(Kind::Tool, "finish_task", outcome.work_progress.confirmation_summary.as_deref().unwrap_or_default(), Some("ok"));
-                                json!({"ok": true, "status": outcome.work_progress.confirmation_status})
-                            }
-                            Err(error) => json!({"ok": false, "message": error}),
-                        };
-                        rpc_reply(stdin, id, result).await?;
-                    }
-                    Some("input") if ready && remote.is_some() => {
-                        let id = event["id"].as_str().ok_or("Missing remote tool request ID")?;
-                        let raw = event["placeholder"].as_str().unwrap_or_default();
-                        let result = if event["title"] == "lyra:remote-file" && !text_only {
-                            let request: Value = serde_json::from_str(raw).map_err(|error| error.to_string())?;
-                            let tool = request["tool"].as_str().unwrap_or_default();
-                            if !super::node::permitted_tool(tool, reviewing, native_checks, native_builds) {
-                                json!({"ok":false,"message":"COMPUTE_ONLY: remote capability denied"})
-                            } else {
-                                let session = remote_session.as_mut().ok_or("Remote session unavailable")?;
-                                match session.request(request).await {
-                                    Ok(mut result) => {
-                                        outcome.work_progress.record_guarded_success(raw);
-                                        result["ok"] = json!(true);
-                                        result
-                                    }
-                                    Err(error) if !session.usable() => return Err(format!("Remote connection lost or access revoked; inspect actual files and any running native checks. Do not retry until the workspace owner confirms access: {error}")),
-                                    Err(error) => json!({"ok":false,"message":error.to_string()}),
-                                }
-                            }
-                        } else {
-                            json!({"ok":false,"message":"COMPUTE_ONLY: desktop tools are disabled"})
-                        };
-                        rpc_reply(stdin, id, result).await?;
-                    }
-                    Some("input")
-                        if ready && !text_only && event["title"] == "lyra:load-skill" =>
-                    {
-                        let id = event["id"].as_str().ok_or("Missing Pi skill request ID")?;
-                        let request = event["placeholder"].as_str().ok_or("Missing Pi skill request")?;
-                        let result = (|| -> Result<Value, String> {
-                            let args: Value = serde_json::from_str(request).map_err(|error| error.to_string())?;
-                            let name = args["name"].as_str().ok_or("Use the exact skill name")?;
-                            let path = super::skills::selected_manifest(skills, name)?;
-                            let read_request = json!({
-                                "path": path,
-                                "offset": args["offset"],
-                                "limit": args["limit"],
-                            });
-                            let mut data = file_versions.read(workspace, &read_request.to_string())
-                                .map_err(|error| error.to_string())?;
-                            data["name"] = json!(name);
-                            data["path"] = json!(path);
-                            data["directory"] = json!(path.parent());
-                            Ok(data)
-                        })();
-                        let result = match result {
-                            Ok(mut data) => { data["ok"] = json!(true); data },
-                            Err(error) => json!({"ok": false, "message": error}),
-                        };
-                        rpc_reply(stdin, id, result).await?;
-                    }
-                    Some("input")
-                        if ready && !text_only && !reviewing
-                            && event["title"] == "lyra:guarded-file" =>
-                    {
-                        let id = event["id"].as_str().ok_or("Missing Pi file request ID")?;
-                        let request = event["placeholder"].as_str().ok_or("Missing Pi file request")?;
-                        let task = task.as_ref().ok_or("Missing file delegation")?;
-                        let app = task.trace.app();
-                        let bridge_started = Instant::now();
-                        let (is_read, call_id) = {
-                            let metadata = serde_json::from_str::<Value>(request).unwrap_or(Value::Null);
-                            (metadata["tool"] == "read", metadata["tool_call_id"].as_str().map(str::to_owned))
-                        };
-                        let result = if is_read
-                        {
-                            file_versions.read(workspace, request)
-                        } else {
-                            let project = project.ok_or("Saved project required for guarded mutation")?;
-                            app.projects.guarded_mutation(
-                                project, skills, &mut file_versions, request,
-                                |path| {
-                                    let mut result = Err("FILE_LOCKED: delegation unavailable".to_owned());
-                                    app.task.send_if_modified(|snapshot| {
-                                        result = snapshot.claim_file(task.delegation, path);
-                                        matches!(result, Ok(true))
-                                    });
-                                    result.map_err(io::Error::other)
-                                },
-                                |path| { app.task.send_if_modified(|snapshot| snapshot.release_file(task.delegation, path)); },
-                            ).map(|bound| {
-                                if let Some(folder) = bound {
-                                    workspace_rebound = true;
-                                    app.task.send_modify(crate::run::Snapshot::projects_changed);
-                                    json!({"workspace_bound": folder})
-                                } else { json!({}) }
-                            })
-                        };
-                        let result = match result {
-                            Ok(mut data) => {
-                                outcome.work_progress.record_guarded_success(request);
-                                data["ok"] = json!(true);
-                                data
-                            },
-                            Err(error) => json!({"ok": false, "message": error.to_string()}),
-                        };
-                        rpc_reply(stdin, id, result).await?;
-                        if let Some(call_id) = call_id.as_deref() {
-                            tool_stream.record_bridge(call_id, bridge_started.elapsed());
-                        }
-                    }
-                    Some("input")
-                        if ready
-                            && !text_only
-                            && event["title"] == "lyra:run-command" =>
-                    {
-                        let id = event["id"]
-                            .as_str()
-                            .ok_or("Missing Pi command request ID")?;
-                        let command = event["placeholder"].as_str().ok_or("Missing Pi command")?;
-                        let result = if workspace_rebound {
-                            json!({"status": "error", "message": "WORKSPACE_CHANGED: finish this run and continue with the new project workspace."})
-                        } else if background.is_some() {
-                            json!({"status": "busy", "message": "Collect the background command first, or use read_review_diff."})
-                        } else {
-                            serde_json::to_value(
-                                commands::run(commands.expect("command trace"), workspace, command, command_owner)
-                                    .await,
-                            )
-                            .map_err(|error| error.to_string())?
-                        };
-                        rpc_reply(stdin, id, result).await?;
-                    }
-                    Some("input") if ready && reviewing => {
-                        let id = event["id"]
-                            .as_str()
-                            .ok_or("Missing Pi review tool request ID")?;
-                        let argument = event["placeholder"].as_str().unwrap_or_default();
-                        let result = match event["title"].as_str() {
-                            Some("lyra:review-resources") => {
-                                let app = commands.expect("command trace").app();
-                                let mut cache = app.metrics.lock().await;
-                                cache.invalidate();
-                                let metrics = cache.sample().await;
-                                json!({
-                                    "cpu_percent": metrics.cpu_percent, "ram": metrics.ram,
-                                    "gpus": metrics.gpus, "loaded_models": metrics.models,
-                                })
-                            }
-                            Some("lyra:start-background-command") if background.is_none() => {
-                                let trace =
-                                    Call::untracked(commands.expect("command trace").app_handle());
-                                let workspace = workspace.to_path_buf();
-                                let command = argument.to_owned();
-                                background = Some(ScopedIo::new(tokio::spawn(async move {
-                                    commands::run(&trace, &workspace, &command, command_owner).await
-                                })));
-                                json!({"status": "pending", "message": "Command submitted through Lyra. Collect the result with wait_background_command."})
-                            }
-                            Some("lyra:start-background-command") => {
-                                json!({"status": "busy", "message": "Collect the previous background result first."})
-                            }
-                            Some("lyra:wait-background-command") => {
-                                if let Some(command) = &mut background {
-                                    let result = command.wait()
-                                        .await
-                                        .map_err(|error| error.to_string())?;
-                                    background = None;
-                                    serde_json::to_value(result)
-                                        .map_err(|error| error.to_string())?
-                                } else {
-                                    json!({"status": "error", "message": "No background command to collect."})
-                                }
-                            }
-                            Some("lyra:read-review-diff") => {
-                                review_diff::read(workspace, argument).await
-                            }
-                            _ => continue,
-                        };
-                        rpc_reply(stdin, id, result).await?;
+                    Some("input") if ready => {
+                        tools.handle(&event, stdin, &mut remote_session, &mut outcome, &mut tool_stream, &log).await?;
                     }
                     _ => {}
                 }
@@ -650,7 +461,7 @@ async fn run_inner(
         }
     }
 
-    if background.is_some() {
+    if tools.has_pending_command() {
         return Err("Проверка закончилась до получения результата фоновой команды.".into());
     }
     let status = process.wait().await?;
@@ -678,7 +489,7 @@ async fn run_inner(
         }
     }
     let classified = outcome.classify(work_mode,
-        || remote_conflicts.or_else(|| file_versions.unresolved_conflicts()), &log);
+        || remote_conflicts.or_else(|| tools.unresolved_conflicts()), &log);
     tool_stream.clear();
     publish_tools(&tool_stream);
     let sample_ollama = prepared.engine == Provider::Ollama && (task.is_some() || benchmark_code_mode.is_some());
