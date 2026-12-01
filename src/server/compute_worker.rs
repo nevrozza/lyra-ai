@@ -20,6 +20,12 @@ pub(super) struct Runtime {
 }
 
 impl Runtime {
+    pub(super) fn backend(&self) -> &'static str {
+        if cfg!(windows) { "appcontainer" }
+        else if cfg!(target_os = "macos") { "seatbelt" }
+        else { "bubblewrap-seccomp" }
+    }
+
     pub(super) fn new(root: PathBuf, entry: PathBuf) -> io::Result<Self> {
         if !root.is_absolute() || entry.as_os_str().is_empty()
             || entry.components().any(|part| !matches!(part, Component::Normal(_))) {
