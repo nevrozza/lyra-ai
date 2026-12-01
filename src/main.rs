@@ -41,6 +41,10 @@ struct Options {
     /// Authorize read-only native command checks on this workspace Node.
     #[arg(long, requires = "node_stdio")]
     node_native_checks: bool,
+    /// Existing project-relative directory allowed to retain sandbox build output.
+    /// Repeat for multiple directories; never grants the whole workspace.
+    #[arg(long, requires = "node_native_checks")]
+    node_write_dir: Vec<PathBuf>,
     /// Use native read-only confinement for local terminal commands.
     #[arg(long, conflicts_with_all = ["node_stdio", "node_probe", "compute_node", "benchmark_mcp_seed"])]
     native_command_sandbox: bool,
@@ -100,7 +104,7 @@ fn main() -> std::io::Result<()> {
     let options = Options::parse();
     if let Some(seed)=options.benchmark_mcp_seed { return benchmark::tasks::serve_mcp(seed); }
     if options.node_stdio {
-        return server::serve_node(options.node_root.as_deref().expect("required Node root"), options.node_native_checks);
+        return server::serve_node(options.node_root.as_deref().expect("required Node root"), options.node_native_checks, options.node_write_dir);
     }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
