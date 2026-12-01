@@ -202,7 +202,7 @@ impl<'a, 'task> Tools<'a, 'task> {
                         "gpus": metrics.gpus, "loaded_models": metrics.models,
                     })
                 }
-                Some("lyra:start-self.background-command") if self.background.is_none() => {
+                Some("lyra:start-background-command") if self.background.is_none() => {
                     let trace =
                         Call::untracked(commands.expect("command trace").app_handle());
                     let workspace = workspace.to_path_buf();
@@ -212,10 +212,10 @@ impl<'a, 'task> Tools<'a, 'task> {
                     })));
                     json!({"status": "pending", "message": "Command submitted through Lyra. Collect the result with wait_background_command."})
                 }
-                Some("lyra:start-self.background-command") => {
+                Some("lyra:start-background-command") => {
                     json!({"status": "busy", "message": "Collect the previous background result first."})
                 }
-                Some("lyra:wait-self.background-command") => {
+                Some("lyra:wait-background-command") => {
                     if let Some(command) = &mut self.background {
                         let result = command.wait()
                             .await
