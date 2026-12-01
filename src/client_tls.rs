@@ -249,6 +249,12 @@ impl Host {
         }
     }
 
+    /// Local owner state only; never expose credentials or pending secrets.
+    pub fn pairing_status(&self) -> (bool, bool) {
+        let state = self.state.lock().expect("host auth");
+        (state.token.is_some(), state.blocked)
+    }
+
     /// The caller invokes this only on explicit local owner action. Pairing
     /// a replacement client requires revoking the old identity first.
     pub fn offer(&self, endpoint: SocketAddr) -> io::Result<String> {
