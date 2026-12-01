@@ -772,7 +772,7 @@ async fn call(
         }
         "save_project" => {
             let input = arguments(args)?;
-            project_result(projects::work(app, |app| projects::save_project(app, input)).await)
+            project_result(projects::admitted_work(app, |app| projects::save_project(app, input)).await)
         }
         "create_project_session" => {
             let input = arguments(args)?;
@@ -781,7 +781,7 @@ async fn call(
         "set_project_session_settings" => {
             let input = arguments(args)?;
             project_result(
-                projects::work(app, |app| projects::set_session_settings(app, input)).await,
+                projects::admitted_work(app, |app| projects::set_session_settings(app, input)).await,
             )
         }
         "get_project_session_mode" => {
@@ -790,7 +790,7 @@ async fn call(
         }
         "set_project_session_mode" => {
             let input = arguments(args)?;
-            project_result(projects::work(app, |app| projects::set_session_mode(app, input)).await)
+            project_result(projects::admitted_work(app, |app| projects::set_session_mode(app, input)).await)
         }
         "get_group_context" => {
             let input = arguments(args)?;
@@ -811,7 +811,7 @@ async fn call(
         }
         "archive_project" => {
             let input = arguments(args)?;
-            project_result(projects::work(app, |app| projects::set_archive(app, input)).await)
+            project_result(projects::admitted_work(app, |app| projects::set_archive(app, input)).await)
         }
         "enqueue_project_tasks" => project_result(
             projects::queue::enqueue(app, arguments(args)?, projects::MessageOrigin::Orchestrator)

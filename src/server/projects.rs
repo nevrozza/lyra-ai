@@ -317,7 +317,7 @@ async fn save(
     State(app): State<Arc<App>>,
     Json(input): Json<SaveProject>,
 ) -> Result<Json<Project>> {
-    work(app, |app| save_project(app, input)).await.map(Json)
+    admitted_work(app, |app| save_project(app, input)).await.map(Json)
 }
 
 async fn create_session(
@@ -331,7 +331,7 @@ async fn update_session_settings(
     State(app): State<Arc<App>>,
     Json(input): Json<SessionSettings>,
 ) -> Result<Json<Session>> {
-    work(app, |app| set_session_settings(app, input))
+    admitted_work(app, |app| set_session_settings(app, input))
         .await
         .map(Json)
 }
@@ -340,7 +340,7 @@ async fn update_session_mode(
     State(app): State<Arc<App>>,
     Json(input): Json<SetSessionMode>,
 ) -> Result<Json<SessionMode>> {
-    work(app, |app| set_session_mode(app, input))
+    admitted_work(app, |app| set_session_mode(app, input))
         .await
         .map(Json)
 }
@@ -354,7 +354,7 @@ async fn update_group(State(app): State<Arc<App>>, Json(input): Json<GroupSettin
 }
 
 async fn archive(State(app): State<Arc<App>>, Json(input): Json<Archive>) -> Result<Json<Project>> {
-    work(app, |app| set_archive(app, input)).await.map(Json)
+    admitted_work(app, |app| set_archive(app, input)).await.map(Json)
 }
 
 async fn restore_archived_chats(State(app): State<Arc<App>>, Json(input): Json<RestoreArchivedChats>) -> Result<Json<Project>> {
@@ -366,7 +366,7 @@ async fn restore_archived_chats(State(app): State<Arc<App>>, Json(input): Json<R
 }
 
 async fn delete_archived(State(app): State<Arc<App>>, Json(input): Json<DeleteArchived>) -> Result<Json<DeletedArchive>> {
-    work(app, move |app| {
+    admitted_work(app, move |app| {
         let deleted = app.projects.delete_archived(input, |id| app.task.borrow().project_chat_active(id))?;
         app.task.send_modify(crate::run::Snapshot::projects_changed);
         Ok(Json(deleted))
@@ -400,7 +400,30 @@ pub(super) async fn work<T: Send + 'static>(
         .map_err(storage)?
 }
 
+// Serialize scope-changing mutations with new execution reservations.
+// Keep the lock until the blocking mutation completes, even if its HTTP/MCP
+// caller disconnects. Do not hold it for history reads or an entire model run.
+pub(super) async fn admitted_work<T: Send + 'static>(
+    app: Arc<App>,
+    job: impl FnOnce(&App) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    tokio::spawn(async move {
+        let _admission = app.context_admission.lock().await;
+        work(app.clone(), job).await
+    }).await.map_err(storage)?
+}
+
 pub(super) fn save_project(app: &App, input: SaveProject) -> Result<Project> {
+    if let (Some(id), Some(folders)) = (input.id, input.folders.as_ref()) {
+        let catalog = app.projects.snapshot()?;
+        let project = catalog.projects.iter().find(|project| project.id == id)
+            .ok_or_else(|| missing("Project"))?;
+        if project.sessions.iter().any(|session| app.task.borrow().project_chat_active(session.id))
+            && folders != &project.folders
+        {
+            return Err((StatusCode::CONFLICT, "Дождитесь завершения работы чатов перед изменением рабочих папок.".into()));
+        }
+    }
     let project = app.projects.save(input)?;
     app.task.send_modify(crate::run::Snapshot::projects_changed);
     Ok(project.summary())
@@ -422,6 +445,9 @@ pub(super) fn set_session_settings(app: &App, input: SessionSettings) -> Result<
 }
 
 pub(super) fn set_session_mode(app: &App, input: SetSessionMode) -> Result<SessionMode> {
+    if app.task.borrow().project_chat_active(input.project_session_id) {
+        return Err((StatusCode::CONFLICT, "Дождитесь завершения ответа перед изменением режима.".into()));
+    }
     let mode = app.projects.set_session_mode(input)?;
     app.task.send_modify(crate::run::Snapshot::projects_changed);
     Ok(mode)
