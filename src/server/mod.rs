@@ -9,6 +9,7 @@ mod devices;
 mod pairing;
 mod remote_workspaces;
 mod node_approval;
+mod node_access;
 mod context_policy;
 mod mcp;
 mod model_inspection;
@@ -79,8 +80,9 @@ pub(super) fn serve_node(root: &std::path::Path, native_checks: bool, output_dir
 }
 
 pub(super) fn serve_saved_node() -> std::io::Result<()> {
+    let admission = node_access::Admission::capture()?;
     let profile = devices::load_node_for_start(&crate::data_directory())?;
-    node::serve_roots(profile.workspaces(), true)
+    node::serve_roots(profile.workspaces(), true, admission)
 }
 
 pub(super) fn run_compute_worker(plan: &std::path::Path) -> std::io::Result<i32> {
