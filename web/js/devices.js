@@ -33,9 +33,52 @@ export function createDevices() {
   const runtimeVersion = get('device-runtime-version');
   const runtimeInstall = get('device-runtime-install');
   const runtimeReuse = get('device-runtime-reuse');
+  const runtimeList = get('device-runtime-installed');
+  const runtimeRemove = get('device-runtime-remove');
+  const runtimeWarnings = get('device-runtime-warnings');
   const runtimeStatus = get('device-runtime-status');
   let runtimeSupported = false;
   let preparedRuntime = null;
+  let installedRuntimes = [];
+  let inventoryLoaded = false;
+  const runtimeId = item => item.root.split(/[\\/]/).pop();
+  const sameRuntime = (left, right) => Boolean(left && right && left.replaceAll('\\', '/').toLowerCase() === right.replaceAll('\\', '/').toLowerCase());
+  function renderRuntimeInventory(preferred = '') {
+    runtimeList.replaceChildren();
+    for (const item of installedRuntimes) {
+      const option = document.createElement('option');
+      option.value = runtimeId(item);
+      option.textContent = 'Pi ' + item.version + ' · ' + option.value.slice(-8) +
+        (sameRuntime(item.root, profile?.pi_runtime) ? ' (сохранён)' : '');
+      option.title = item.root;
+      runtimeList.append(option);
+    }
+    const selected = installedRuntimes.find(item => runtimeId(item) === preferred)
+      ?? installedRuntimes.find(item => sameRuntime(item.root, runtime.value))
+      ?? installedRuntimes[0];
+    runtimeList.value = selected ? runtimeId(selected) : '';
+    preparedRuntime = selected ?? null;
+    update();
+  }
+  async function refreshRuntimeInventory(current, preferred = '') {
+    inventoryLoaded = false;
+    update();
+    try {
+      const result = await request('runtime');
+      if (!current()) return;
+      installedRuntimes = result.runtimes ?? [];
+      inventoryLoaded = true;
+      runtimeWarnings.textContent = (result.warnings ?? []).join('\n');
+      runtimeWarnings.hidden = !runtimeWarnings.textContent;
+      renderRuntimeInventory(preferred);
+    } catch (error) {
+      if (!current()) return;
+      installedRuntimes = [];
+      runtimeWarnings.textContent = 'Не удалось прочитать список runtime: ' + error.message;
+      runtimeWarnings.hidden = false;
+      renderRuntimeInventory();
+    }
+  }
   function validRuntimeVersion(value) {
     return value === 'latest' || (value.length <= 32 && /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/.test(value));
   }
@@ -435,8 +478,10 @@ export function createDevices() {
     runtimeInstaller.hidden = !runtimeSupported || nodeMode;
     runtimeVersion.disabled = !online || busy || nodeMode || !runtimeSupported;
     runtimeInstall.disabled = runtimeVersion.disabled || !validRuntimeVersion(runtimeVersion.value.trim());
-    runtimeReuse.hidden = !preparedRuntime;
-    runtimeReuse.disabled = runtimeVersion.disabled || !preparedRuntime;
+    runtimeList.disabled = runtimeVersion.disabled || !inventoryLoaded || !installedRuntimes.length;
+    runtimeReuse.disabled = runtimeList.disabled || !preparedRuntime;
+    runtimeRemove.disabled = runtimeReuse.disabled || sameRuntime(preparedRuntime?.root, profile?.pi_runtime)
+      || sameRuntime(preparedRuntime?.root, runtime.value.trim());
     if (managed) {
       tunnel.value = 'lyra-paired-tunnel';
       autoTunnel.checked = true;
@@ -468,8 +513,7 @@ export function createDevices() {
   function accept(snapshot) {
     profile = snapshot.profile;
     runtimeSupported = snapshot.runtime_install_supported === true;
-    preparedRuntime = snapshot.managed_runtime ?? null;
-    runtimeStatus.textContent = preparedRuntime ? 'Последний подготовленный Pi: ' + preparedRuntime.version : 'Отдельный runtime ещё не подготовлен.';
+    runtimeStatus.textContent = snapshot.managed_runtime ? 'Последний подготовленный Pi: ' + snapshot.managed_runtime.version : 'Выбери или подготовь отдельный runtime.';
     pinned = Boolean(snapshot.binding);
     renderPairing();
     tokenReady = snapshot.token_ready;
@@ -480,7 +524,7 @@ export function createDevices() {
     tunnel.value = profile?.tunnel_alias ?? '';
     runtime.value = profile?.pi_runtime ?? '';
     entry.value = profile?.pi_entry ?? '';
-    runtimeSettings.open = !runtimeSupported || Boolean(profile && (!preparedRuntime || profile.pi_runtime !== preparedRuntime.root || profile.pi_entry !== preparedRuntime.entry));
+    runtimeSettings.open = !runtimeSupported || Boolean(profile && !installedRuntimes.some(item => sameRuntime(profile.pi_runtime, item.root) && profile.pi_entry === item.entry));
     tunnelSettings.open = alias.value !== 'lyra-paired-node';
     get('device-manual-launch').open = !runtimeSupported || !profile?.auto_tunnel;
     strata.checked = profile?.start_rustingstrata ?? false;
@@ -496,6 +540,7 @@ export function createDevices() {
       get('device-codex-config').textContent = CODEX_CONFIG;
     }
     if (observed && observed.root !== root.value) observed = null;
+    renderRuntimeInventory(runtimeList.value);
     renderRemoteRoots();
     renderObserved(observed);
     hideToken();
@@ -538,6 +583,11 @@ export function createDevices() {
     if (!current()) return;
     if (role === 'compute') {
       accept(snapshot);
+      if (runtimeSupported) {
+        await refreshRuntimeInventory(current);
+        if (!current()) return;
+        runtimeSettings.open = Boolean(profile && !installedRuntimes.some(item => sameRuntime(profile.pi_runtime, item.root) && profile.pi_entry === item.entry));
+      }
       pairingLoaded = false;
       pairStatus.textContent = 'Загружаем данные сопряжения…';
       try {
@@ -719,6 +769,26 @@ export function createDevices() {
     update();
   });
   for (const field of [tunnel, runtime, entry, strata, autoTunnel, runtimeVersion]) field.addEventListener('input', update);
+  runtimeList.addEventListener('change', () => {
+    preparedRuntime = installedRuntimes.find(item => runtimeId(item) === runtimeList.value) ?? null;
+    update();
+  });
+  runtimeRemove.addEventListener('click', () => {
+    if (runtimeRemove.disabled || !preparedRuntime) return;
+    const target = preparedRuntime;
+    if (!window.confirm('Удалить отдельный runtime Pi ' + target.version + ' (' + runtimeId(target) + ')? Убедись, что он не используется вручную за пределами Lyra.')) return;
+    action(async current => {
+      try {
+        await request('runtime/remove', {id: runtimeId(target), confirmed: true});
+        if (!current()) return;
+        runtimeStatus.textContent = 'Runtime удалён.';
+      } catch (error) {
+        if (current()) runtimeStatus.textContent = 'Удаление не подтверждено: ' + error.message;
+      } finally {
+        if (current()) await refreshRuntimeInventory(current);
+      }
+    });
+  });
   runtimeReuse.addEventListener('click', () => {
     if (!runtimeReuse.disabled) selectPreparedRuntime();
   });
@@ -731,9 +801,11 @@ export function createDevices() {
       say('Устанавливаем отдельный runtime. Не переключай режим Lyra во время установки.');
       try {
         const response = await request('runtime/install', {version, confirmed: true});
-        preparedRuntime = response.runtime;
         if (!current()) return;
+        preparedRuntime = response.runtime;
         selectPreparedRuntime();
+        await refreshRuntimeInventory(current, runtimeId(response.runtime));
+        if (!current()) return;
         say('Runtime подготовлен. Проверь настройки и сохрани профиль.');
       } catch (error) {
         runtimeStatus.textContent = 'Не удалось подготовить runtime: ' + error.message;
