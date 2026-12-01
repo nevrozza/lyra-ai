@@ -40,6 +40,24 @@ impl Service {
         }
     }
 
+    /// Only a process owned by this Service may be stopped. Never kill by
+    /// executable name, PID from the peer, or a port occupied by external Ollama.
+    pub(super) fn managed_running(&self) -> Result<bool, String> {
+        let mut child = self.child.lock().map_err(|error| error.to_string())?;
+        match child.as_mut() {
+            Some(process) => Ok(process.try_wait().map_err(|error| error.to_string())?.is_none()),
+            None => Ok(false),
+        }
+    }
+
+    pub(super) fn stop_managed(&self) -> Result<(), String> {
+        let mut child = self.child.lock().map_err(|error| error.to_string())?;
+        let process = child.as_mut().ok_or("Ollama is not managed by this Lyra instance")?;
+        process.terminate_and_wait().map_err(|error| error.to_string())?;
+        *child = None;
+        Ok(())
+    }
+
     // An unavailable HTTP API is not evidence that the runner is empty.
     // Only a refused connection and no live Lyra-managed process establish
     // that the configured local endpoint is stopped. Other failures remain
@@ -75,7 +93,7 @@ impl Service {
         else { Err("Unload Ollama runners before RustingStrata profiling".into()) }
     }
 
-    fn launch(&self, app: &App) -> Result<Option<Vec<String>>, HttpError> {
+    pub(super) fn launch(&self, app: &App) -> Result<Option<Vec<String>>, HttpError> {
         let mut child = self.child.lock().map_err(internal)?;
         if app.task.borrow().closed() {
             return Err((
@@ -119,7 +137,7 @@ impl Service {
         Ok(None)
     }
 
-    fn ready(&self) -> Result<Option<Vec<String>>, HttpError> {
+    pub(super) fn ready(&self) -> Result<Option<Vec<String>>, HttpError> {
         if let Some(models) = ollama::installed_models() {
             return Ok(Some(models));
         }
