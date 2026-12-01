@@ -855,7 +855,7 @@
       </section>
       <label for="device-alias">SSH-профиль ноутбука (Node)</label>
       <div class="device-input-action">
-        <input id="device-alias" type="text" maxlength="128" pattern="[a-zA-Z0-9][a-zA-Z0-9._-]*" placeholder="lyra-mac" required spellcheck="false">
+        <input id="device-alias" type="text" maxlength="128" pattern="[a-zA-Z0-9][a-zA-Z0-9._\-]*" placeholder="lyra-mac" required spellcheck="false">
         <button id="device-probe" class="unload" type="button">Проверить</button>
       </div>
       <label for="device-root">Рабочая папка ноутбука</label>
@@ -867,7 +867,7 @@
         <span class="secondary">Это заявленные Node разрешения, а не результат теста песочницы. Меняются владельцем ноутбука.</span>
       </div>
       <label for="device-tunnel-alias">Отдельный SSH-профиль обратного туннеля</label>
-      <input id="device-tunnel-alias" type="text" maxlength="128" pattern="[a-zA-Z0-9][a-zA-Z0-9._-]*" placeholder="lyra-mac-tunnel" required spellcheck="false">
+      <input id="device-tunnel-alias" type="text" maxlength="128" pattern="[a-zA-Z0-9][a-zA-Z0-9._\-]*" placeholder="lyra-mac-tunnel" required spellcheck="false">
       <label for="device-runtime">Доверенный runtime Pi на ПК</label>
       <input id="device-runtime" type="text" placeholder="C:\LyraRuntime" spellcheck="false" required>
       <label for="device-entry">Относительный путь к CLI Pi в runtime</label>
