@@ -230,6 +230,11 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(message): Jso
     if message.get("id").is_none() {
         return StatusCode::ACCEPTED.into_response();
     }
+    // Serve the same embedded guide as resources/read even offline. The
+    // guide describes the local tool schema; no remote inference needed.
+    if message["method"] == "tools/call" && message["params"]["name"] == "get_orchestrator_skill" {
+        return Json(crate::server::mcp::guide_reply(&message)).into_response();
+    }
     // Never forward local authority operations to the compute peer.
     if message["method"] == "tools/call" && message["params"]["name"] == "register_project" {
         return register_project(&state, &message);
@@ -240,7 +245,7 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(message): Jso
     if let Some(mut reply) = crate::server::mcp::metadata(&message, true, || {
         let mut instructions = crate::server::mcp::compute_instructions(
             "COMPUTE_ONLY: paired workspace client. The compute PC must be connected and ready for delegated work; use inspect for its current capabilities.");
-        instructions.push_str("\nUse register_project with the exact existing local project directory. Create it locally with Codex first if necessary. New directories require owner approval once; call register_project again after approval to get the numeric Lyra project_id. Do not retry denied requests without permission.");
+        instructions.push_str("\nPaired workflow: register_project is the current Codex project directory. Create the intended folder locally if needed. Delegate only after status ready returns its numeric project_id; do not retry denied or unavailable access without owner authorization. Read the local orchestrator guide for the exact workflow.");
         instructions
     }) {
         if message["method"] == "tools/list" {
