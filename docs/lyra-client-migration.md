@@ -511,8 +511,8 @@ accepting `--port <port>`. The development launchers use Cargo's
 normal incremental run/build behavior and keep the interactive console
 open. Open the private owner URLs shown in those consoles and pair
 from the UI once. Subsequent startups reuse the saved pairing and
-projects. Both sides currently need matching builds, and a changed
-PC IP address still requires local reconfiguration/re-pairing.
+projects. Both sides currently need matching builds. A changed PC IP can be
+entered in the client's local owner UI without re-pairing.
 The existing ordinary Lyra launcher and legacy SSH setup are unchanged.
 
 ## Live compute resources on Lyra Client
@@ -631,3 +631,36 @@ stale UI metrics. No wire protocol change is required for this lifetime
 refactor. Ordinary and legacy SSH startup retain their existing shutdown
 behavior. Actual reconnect, GPU residency and process cleanup on Windows
 need manual verification.
+
+## Changing the compute address without re-pairing
+
+If the compute PC receives a new LAN IP, restart its paired listener
+on the new address (the Windows launcher selects the current physical
+LAN address). Read the current address from the local compute dashboard.
+On the laptop, choose **Изменить адрес**, enter the new private IPv4
+address and port, and confirm the reconnect.
+
+The client owner actor stops and joins the old connection supervisor
+before opening another. It authenticates to the new endpoint using the
+exact original pinned TLS certificate and the existing device token.
+Only after successful authentication does it atomically update the
+endpoint field in the private credential record and hand the connected
+link to the new supervisor. No certificate, token, project IDs or
+workspace authorization are replaced. There is no trust-on-first-use,
+DNS discovery, subnet scan, or automatic acceptance of a changed
+certificate. Local MCP cannot invoke this action.
+
+Failed authentication restores the old saved endpoint and its
+supervisor. Up to three bounded authentication attempts allow the old
+host epoch to finish teardown. They are new connections, not retried
+file or model operations. Failed cleanup or uncertain credential
+persistence stops further pairing actions until the owner inspects
+the local state and restarts. A successful TLS check is not yet a
+successful project-manifest acknowledgement; the normal readiness
+indicator remains authoritative.
+
+The new address is saved across restarts. A genuinely different PC
+or regenerated host certificate still requires explicit re-pairing.
+This change does not add automatic discovery or live host rebinding
+when an interface's address changes. Both devices must be reachable
+on the chosen LAN; existing firewall and VPN configuration is unchanged.
