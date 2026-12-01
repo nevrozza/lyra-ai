@@ -130,7 +130,7 @@ async fn serve_epoch(mut link: HostLink, options: &Options, data: &Path) -> io::
         }
     };
     let compute = node::Compute {
-        alias: "paired-client".into(), roots, token: String::new(),
+        alias: "paired-client".into(), roots: std::sync::RwLock::new(roots), token: String::new(),
         paired: Some(handle.clone()), slot: Mutex::default(), pi_runtime: runtime(options)?,
     };
     let app = super::build_app(options, data.to_path_buf(), "paired-client".into(), None,
