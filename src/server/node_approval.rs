@@ -69,7 +69,7 @@ fn directory() -> io::Result<PathBuf> {
 }
 
 fn now() -> io::Result<u64> {
-    Ok(SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_err(invalid)?.as_secs())
+    Ok(SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_err(|error| invalid(error.to_string()))?.as_secs())
 }
 fn valid_id(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
@@ -94,7 +94,13 @@ fn read<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
             return Err(invalid("Unsafe Node approval file permissions"));
         }
     }
-    Ok(Some(serde_json::from_slice(&fs::read(path)?)?))
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if bytes.len() as u64 > MAX_FILE { return Err(invalid("Oversized approval mailbox entry")); }
+    Ok(Some(serde_json::from_slice(&bytes)?))
 }
 
 fn publish<T: Serialize>(target: &Path, value: &T) -> io::Result<()> {
@@ -123,7 +129,7 @@ pub(super) fn begin(workspace: &Path, script: &str, backend: &str, output_dirs: 
     use std::sync::atomic::Ordering;
     let dir = directory()?;
     let mut bytes = [0u8; 16];
-    getrandom::fill(&mut bytes).map_err(invalid)?;
+    getrandom::fill(&mut bytes).map_err(|error| invalid(error.to_string()))?;
     let id: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
     let pending = Pending { request: path(&dir, &id, "request"), decision: path(&dir, &id, "decision"),
         running: path(&dir, &id, "running"), stop: path(&dir, &id, "stop") };
