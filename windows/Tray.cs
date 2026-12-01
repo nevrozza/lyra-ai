@@ -317,7 +317,8 @@ namespace LyraTray
                     // the ordinary server. Keep the local tray available.
                     StopFollowingLogs();
                     job.Dispose();
-                    if (lyra != null) { lyra.Dispose(); lyra = null; }
+                    // Retain the old child handle until the next stop/retry
+                    // has verified that it actually exited.
                     stage = Stage.Offline;
                     RefreshTray();
                     icon.ShowBalloonTip(7000, "Lyra AI: stopped", error.Message, ToolTipIcon.Error);
@@ -347,6 +348,7 @@ namespace LyraTray
 
         private void StartChild(bool compute)
         {
+            if (lyra != null) throw new InvalidOperationException("Previous Lyra process has not been released.");
             computeMode = compute;
             supervisorDirectory = Path.Combine(startupDirectory, "child-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(supervisorDirectory);
@@ -410,7 +412,7 @@ namespace LyraTray
 
         private async Task SwitchModeAsync(bool compute)
         {
-            if (stopped || quitting || switching || checkingUpdate ||
+            if (stopped || quitting || switching || checkingUpdate || openingDashboard ||
                 (stage != Stage.Ready && stage != Stage.Offline) ||
                 (stage == Stage.Ready && computeMode == compute)) return;
             if (MessageBox.Show(compute ?
@@ -577,7 +579,7 @@ namespace LyraTray
                     if (!dashboardOpened)
                     {
                         await Task.Delay(120);
-                        if (!stopped && !quitting) dashboardOpened = BrowserTab.RefreshOnFirstOpen(window, installedDashboard);
+                        if (!stopped && !quitting && !switching && !computeMode && stage == Stage.Ready) dashboardOpened = BrowserTab.RefreshOnFirstOpen(window, installedDashboard);
                     }
                     return;
                 }
