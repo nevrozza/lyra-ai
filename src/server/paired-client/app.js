@@ -216,7 +216,7 @@ async function refresh() {
       }
       row.append(buttons); approvals.append(row);
     }
-    if (!state.approvals.length) approvals.append(text("p", "Нет ожидающих запросов.", "hint"));
+    if (!state.approvals.length) approvals.append(text("p", state.approval_error || "Нет ожидающих запросов.", "hint"));
     error([state.error, state.access_error].filter(Boolean).join(" · "));
   } catch (e) { latest = null; renderPairing(); renderResources(null); error(e.message); } finally { refreshing = false; }
 }
