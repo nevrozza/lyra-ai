@@ -8,6 +8,11 @@ use tokio::process::{Child, Command};
 mod windows;
 
 const HISTORY_LIMIT: u64 = 256 * 1024 * 1024;
+// Node's old-generation heap cap is not a total process memory limit.
+// The Windows job independently limits total committed worker memory.
+#[cfg(windows)]
+const WINDOWS_JOB_MEMORY_LIMIT: u64 = 4 * 1024 * 1024 * 1024;
+const NODE_OLD_SPACE_MIB: &str = "--max-old-space-size=2048";
 
 fn denied(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, message.into())
@@ -98,7 +103,7 @@ impl<'a> Run<'a> {
 
     pub(super) fn command(&self) -> Command {
         let mut command = Command::new(&self.runtime.node);
-        command.env_clear().arg("--require").arg(&self.preload).arg(&self.runtime.entry);
+        command.env_clear().arg(NODE_OLD_SPACE_MIB).arg("--require").arg(&self.preload).arg(&self.runtime.entry);
         let home = self.stage.join("home");
         let tmp = home.join("tmp");
         command.env("HOME", &home).env("USERPROFILE", &home)
