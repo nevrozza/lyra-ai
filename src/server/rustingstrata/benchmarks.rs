@@ -188,7 +188,7 @@ async fn start_batch(
 
 pub(super) async fn start_batch_for_models(app: Arc<App>, models: Vec<String>, quick: bool) -> Result<StatusCode, HttpError> {
     for model in &models { model_id(model)?; }
-    crate::server::models::start_ordered_benchmark_batch(app, models, None, quick).await
+    crate::server::benchmark_runner::start_ordered_benchmark_batch(app, models, None, quick).await
 }
 
 async fn stop_batch(
@@ -214,7 +214,7 @@ async fn start(
 ) -> Result<StatusCode, HttpError> {
     local_dashboard(&app, &headers)?;
     model_id(&request.model)?;
-    crate::server::models::start_ordered_benchmark_batch(app, vec![request.model], None, request.quick).await
+    crate::server::benchmark_runner::start_ordered_benchmark_batch(app, vec![request.model], None, request.quick).await
 }
 
 async fn stop(
@@ -319,7 +319,14 @@ pub(super) async fn run(
                     Err(error) => { search.record(tokens, false); profile.stopped_reason = Some(format!("{tokens} tokens: {error}")); }
                 }
             }
+            // Match Ollama: an interrupted/failed run without any points
+            // must not erase the previously measured profile.
+            if profile.points.is_empty() {
+                if store.task.borrow().benchmark_stop_requested() { return Ok(None); }
+                return Err(profile.stopped_reason.unwrap_or_else(|| "No context measurements completed".into()));
+            }
             profile.points.sort_by_key(|point| point.sample.context_tokens);
+            store.task.send_modify(|state| state.set_benchmark_stage(Stage::Saving));
             store.strata_benchmarks.save_provider_profile(key.clone(), profile).map_err(|error| error.to_string())?;
             store.task.send_modify(Snapshot::model_record_changed);
         } else if manual_context.is_none() {

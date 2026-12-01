@@ -22,7 +22,7 @@ pub(super) async fn run(app: &Arc<App>, model: &str, order: &[String], index: us
     save(app, model, &report)?;
     for repeat in 1..=REPEATS {
         if app.task.borrow().benchmark_stop_requested() { break; }
-        if let Err(error) = models::isolate_benchmark(app, Vec::new()).await {
+        if let Err(error) = super::benchmark_runner::isolate_benchmark(app, Vec::new()).await {
             report["status"] = json!("partial");
             report["error"] = json!(error);
             save(app, model, &report)?;
@@ -49,7 +49,7 @@ pub(super) async fn run(app: &Arc<App>, model: &str, order: &[String], index: us
             Err(error) => { report["error"] = json!(error); report["status"] = json!("partial"); }
         }
         save(app, model, &report)?;
-        if let Err(error) = models::isolate_benchmark(app, vec![model.to_owned()]).await {
+        if let Err(error) = super::benchmark_runner::isolate_benchmark(app, vec![model.to_owned()]).await {
             report["status"] = json!("partial");
             let original = report["error"].as_str().map(|message| format!("{message}; ")).unwrap_or_default();
             report["error"] = json!(format!("{original}Cannot verify cleanup: {error}"));
@@ -265,7 +265,7 @@ struct Prepared {
 // requested context, and a fresh Pi process. Model load is measured separately;
 // the task's elapsed_ms excludes it on both engines.
 async fn prepare_trial(app: &Arc<App>, model: &str, tokens: u32) -> Result<Prepared, String> {
-    models::isolate_benchmark(app, vec![model.to_owned()]).await?;
+    super::benchmark_runner::isolate_benchmark(app, vec![model.to_owned()]).await?;
     if app.task.borrow().benchmark_stop_requested() { return Err("Stopped by user".into()); }
     let store = app.clone();
     let name = model.to_owned();
@@ -284,7 +284,7 @@ async fn prepare_trial(app: &Arc<App>, model: &str, tokens: u32) -> Result<Prepa
 // The adaptive hardware probe is provider-specific. All subsequent Pi
 // checks and agent scenarios share one selected window and one report path.
 pub(super) async fn benchmark_context(app: &Arc<App>, model: &str) -> Result<(u32, &'static str), String> {
-    models::isolate_benchmark(app, vec![model.to_owned()]).await?;
+    super::benchmark_runner::isolate_benchmark(app, vec![model.to_owned()]).await?;
     let engine = ModelRef::parse(model)?.provider;
     let record = engine.store(app).get(model).map_err(|error| error.to_string())?;
     if let Some(tokens) = record.context_tokens { return Ok((tokens, "manual")); }
@@ -336,7 +336,7 @@ pub(super) async fn run_pi_stage(app: &Arc<App>, model: &str, quick: bool, token
     let passed = matches!(&result, Ok(true));
     // Cleanup is required even if preparation failed. Do not turn a cleanup
     // error into a fake successful compatibility result or start another arm.
-    let cleanup = models::isolate_benchmark(app, vec![model.to_owned()]).await;
+    let cleanup = super::benchmark_runner::isolate_benchmark(app, vec![model.to_owned()]).await;
     if app.task.borrow().benchmark_stop_requested() {
         // Cancellation is not evidence that the model lacks tool support.
         return cleanup;
@@ -504,7 +504,7 @@ pub(super) async fn run_agent_suite(app: &Arc<App>, model: &str, tokens: u32, th
             break;
         }
     }
-    let cleanup=models::isolate_benchmark(app,vec![model.to_owned()]).await;
+    let cleanup=super::benchmark_runner::isolate_benchmark(app,vec![model.to_owned()]).await;
     if let Err(error)=&cleanup {report.stopped_reason=Some(error.clone());}
     if app.task.borrow().benchmark_stop_requested(){report.stopped_reason=Some("Stopped by user".into());}
     report.trials.sort_by(|a,b|a.repeat.cmp(&b.repeat).then_with(||a.scenario.cmp(&b.scenario)));

@@ -678,7 +678,7 @@ async fn call(
         "start_benchmark_batch" => {
             let request: super::models::BatchProfileRequest = arguments(args)?;
             let models = request.models;
-            super::models::start_ordered_benchmark_batch(app, models.clone(), None, false).await
+            super::benchmark_runner::start_ordered_benchmark_batch(app, models.clone(), None, false).await
                 .map_err(|(_, error)| error)?;
             Ok(json!({"models":models,"status":"accepted","result":"inspect benchmark_batch for progress"}).to_string())
         }
@@ -701,7 +701,7 @@ async fn call(
         "start_code_mode_benchmark" => {
             let request: StartCodeModeBenchmark = arguments(args)?;
             let model = installed_inference_model(&app, &request.model).await?;
-            match super::models::start_code_mode_comparison(app, model.clone(), None,request.scenarios).await {
+            match super::benchmark_runner::start_code_mode_comparison(app, model.clone(), None,request.scenarios).await {
                 StatusCode::ACCEPTED => Ok(json!({"model":model,"status":"accepted","result":"inspect with details=true after completion"}).to_string()),
                 StatusCode::CONFLICT => Err("Benchmark requires idle Lyra and no pinned or unrelated loaded models".into()),
                 _ => Err("Could not start Code Mode benchmark".into()),
