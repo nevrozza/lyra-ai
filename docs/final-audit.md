@@ -36,17 +36,14 @@ closed on a deadline rather than guaranteeing a reconnect in every case.
 Native checks cannot persist build outputs. Old SSH credentials and OS settings
 must be revoked separately if previously configured.
 
-## First-run blocker
+## Lockfile resolution
 
-Cargo.toml includes rcgen, ring and tokio-rustls, but the committed Cargo.lock
-does not yet contain them. The ordinary Windows launcher explicitly uses
-`cargo build --release --locked` and will fail until the lockfile is updated.
-Do not remove --locked as an automatic workaround. On a trusted checkout
-with Cargo installed, run `cargo generate-lockfile`, review the diff,
-and commit the resulting Cargo.lock before distributing this revision.
-This is dependency resolution, not a build or test. No generated lockfile
-is supplied here because Cargo is unavailable in the review environment.
+The pre-workspace revision was missing rcgen, ring and tokio-rustls from
+Cargo.lock. The protocol extraction updates the root workspace lockfile
+using actual Cargo dependency resolution (temporary GitHub Actions run
+46771622271, successful). The workflow was removed after resolution.
+The Windows launcher's `--locked` requirement stays unchanged.
 
-No builds, tests or CI workflows were run or added. Repository-wide code
+No application builds or tests were run. The temporary dependency-resolution workflow is not part of the final tree. Repository-wide code
 search was unavailable; inspection of known modules and call sites is not
 proof that every source file is free of defects.
