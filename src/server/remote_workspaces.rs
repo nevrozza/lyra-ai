@@ -49,6 +49,26 @@ struct Binding {
     roots: BTreeMap<u64, RemoteRoot>,
 }
 
+pub(super) fn verify_existing(directory: &Path, alias: &str, active: &[RemoteRoot]) -> io::Result<()> {
+    let path = directory.join("workspace-bindings.json");
+    let binding: Binding = match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if binding.alias != alias {
+        return Err(io::Error::other("Existing compute device binding changed"));
+    }
+    for root in active {
+        for old in binding.roots.values() {
+            if (old.id == root.id && old.root != root.root) || (old.root == root.root && old.id != root.id) {
+                return Err(io::Error::other("Remote workspace identity changed; refusing to reassign saved chats"));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn reconcile(
     directory: &Path,
     store: &super::projects::Store,
