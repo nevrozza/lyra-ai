@@ -476,6 +476,13 @@ and managed SSH alias configuration. The laptop must be reachable and
 its Node access enabled. If this check fails, the ordinary server is
 left running; inspect compute-preflight.log in the local logs folder.
 
+The target mode's port is checked before stopping a ready server and
+again before starting its replacement. An occupied port leaves the old
+server running when detected before shutdown; if detected after shutdown,
+the tray remains stopped. The listener check is advisory: the server
+still has to bind its own port. A failed Windows process wait is not
+treated as a confirmed exit.
+
 After a successful check, the launcher asks the old child to shut down,
 waits up to eight seconds for its exit, then closes the old Windows
 Job Object to terminate remaining supervised descendants. It waits for
@@ -505,7 +512,10 @@ start the ordinary local dashboard again. **Quit** stops the current mode.
 The tray provides a logs-folder action and does not attempt to open the
 ordinary dashboard while Compute-only is active. LAN and update settings
 are unavailable in Compute-only. Updates require returning to the ordinary
-mode first. The existing explicit CLI commands remain available on all
+mode first. Update checks preserve the live tray's startup directory
+even if it is more than seven days old; stale directories are pruned on
+a subsequent uncontested ordinary launcher start, excluding reparse
+points. The existing explicit CLI commands remain available on all
 platforms.
 
 **Startup preferences (Windows tray → Startup).** Dashboard remains the
