@@ -206,9 +206,96 @@ try {
                     throw "A Lyra startup process is still active. No ready dashboard was found. Startup logs: $sessions"
                 }
             }
-            Get-ChildItem -LiteralPath $sessions -Directory -ErrorAction SilentlyContinue |
-                Where-Object { $_.Name -cmatch '^[0-9a-f]{32}$' -and $_.LastWriteTime -lt (Get-Date).AddDays(-7) } |
-                Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+            # The updater may still be talking to a live tray whose startup
+            # directory is older than seven days. Preserve its stop/ready markers.
+            if (-not $UpdateAndRestart -and -not (Test-LyraSession)) {
+                Get-ChildItem -LiteralPath $sessions -Directory -ErrorAction SilentlyContinue |
+                    Where-Object { $_.Name -cmatch '^[0-9a-f]{32}
+            $session = Join-Path $sessions ([Guid]::NewGuid().ToString('N'))
+            [void][IO.Directory]::CreateDirectory($session)
+            $startupLog = Join-Path $session 'startup.log'
+            Set-Content -LiteralPath $startupLog -Encoding UTF8 -Value 'Lyra AI startup'
+            $source = $installation
+            if ($UpdateAndRestart) {
+                $source = & "$PSScriptRoot\windows\Update-Lyra.ps1" -Root $installation -Log $startupLog -RequireCheck
+                $revision = Get-LyraRevision $source
+                if (-not $revision) { throw 'Could not identify the available Lyra version.' }
+                if ($revision -eq $RunningRevision) {
+                    Write-UpdateResult 'current'
+                    return
+                }
+                Write-UpdateResult 'restart'
+                $restartRequested = $true
+                # The tray shuts down its child processes before this worker exits.
+                if (-not $previousWorker.WaitForExit(30000)) { throw 'The previous Lyra process did not exit.' }
+            } else {
+                try { $source = & "$PSScriptRoot\windows\Update-Lyra.ps1" -Root $installation -Log $startupLog }
+                catch {
+                    $message = "Update check failed. Starting the installed version. $($_.Exception.Message)"
+                    Write-Warning $message
+                    Add-Content -LiteralPath $startupLog -Encoding UTF8 -Value $message
+                }
+            }
+            Start-LyraWorker $source $session
+        } finally {
+            if ($ownsStartup) { $startup.ReleaseMutex() }
+            $startup.Dispose()
+        }
+        return
+    }
+    $logStream = [IO.File]::Open((Join-Path $WorkerDirectory 'startup.log'), 'Append', 'Write', 'ReadWrite')
+    $logWriter = [IO.StreamWriter]::new($logStream, [Text.Encoding]::UTF8)
+    $logWriter.AutoFlush = $true
+    [Console]::SetOut($logWriter)
+    # The worker can run from an update archive. The build directory belongs to the installation.
+    try { Update-LyraShortcut ([IO.Path]::GetDirectoryName($BuildDirectory)) }
+    catch { [Console]::WriteLine("Could not update the Lyra AI shortcut: $($_.Exception.Message)") }
+    Add-Type -AssemblyName System.Windows.Forms
+    Add-Type -AssemblyName System.Drawing
+    [Console]::WriteLine('Checking Cargo and Pi...')
+    $cargo = Find-Application @('cargo.exe') @("$env:USERPROFILE\.cargo\bin\cargo.exe")
+    $pi = Find-Application @('pi.exe', 'pi.cmd') @("$env:USERPROFILE\.pi\agent\bin\pi.cmd", "$env:LOCALAPPDATA\pi-node\current\pi.cmd", "$env:APPDATA\npm\pi.cmd")
+    $env:PATH = "$(Split-Path -Parent $pi);$(Split-Path -Parent $cargo);$env:PATH"
+    if (-not ('LyraTray.Session' -as [type])) {
+        Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+        $references = @('System.dll', 'System.Core.dll', 'System.Windows.Forms.dll', 'System.Drawing.dll',
+            'System.Net.Http.dll', 'System.Web.Extensions.dll',
+            [Windows.Automation.AutomationElement].Assembly.Location,
+            [Windows.Automation.ControlType].Assembly.Location)
+        Add-Type -Path @("$PSScriptRoot\windows\ProcessJob.cs", "$PSScriptRoot\windows\Tray.cs",
+            "$PSScriptRoot\windows\BrowserTab.cs", "$PSScriptRoot\windows\InstalledDashboard.cs", "$PSScriptRoot\windows\LauncherSignals.cs") -ReferencedAssemblies $references
+    }
+    $revision = ''
+    try { $revision = [string](Get-LyraRevision $PSScriptRoot) }
+    catch { [Console]::WriteLine("Could not identify this Lyra version: $($_.Exception.Message)") }
+    [LyraTray.Session]::Run($PSScriptRoot, $cargo, $Model, $Port, $WorkerDirectory, $BuildDirectory, $revision, [bool]$AtLogon)
+} catch {
+    $message = $_.Exception.GetBaseException().Message
+    if ($UpdateAndRestart -and $UpdateResult) {
+        if ($restartRequested) {
+            Add-Type -AssemblyName System.Windows.Forms
+            [void][Windows.Forms.MessageBox]::Show("$message`n`nStartup log: $startupLog", 'Lyra AI update')
+        } else {
+            Write-UpdateResult 'error' $message
+        }
+    }
+    [Console]::WriteLine($message)
+    if ($WorkerDirectory -and (Test-Path -LiteralPath (Join-Path $WorkerDirectory 'console-hidden'))) {
+        Add-Type -AssemblyName System.Windows.Forms
+        $startupLog = Join-Path $WorkerDirectory 'startup.log'
+        [void][Windows.Forms.MessageBox]::Show("$message`n`nStartup log: $startupLog", 'Lyra AI startup')
+    }
+    if ($HideStartupConsole -and -not [Console]::IsInputRedirected) { [void](Read-Host 'Press Enter to close') }
+    exit 1
+} finally {
+    if ($previousWorker) { $previousWorker.Dispose() }
+    if ($logWriter) { $logWriter.Dispose() }
+}
+ -and
+                        -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -and
+                        $_.LastWriteTime -lt (Get-Date).AddDays(-7) } |
+                    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+            }
             $session = Join-Path $sessions ([Guid]::NewGuid().ToString('N'))
             [void][IO.Directory]::CreateDirectory($session)
             $startupLog = Join-Path $session 'startup.log'
