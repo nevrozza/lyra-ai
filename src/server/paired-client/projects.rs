@@ -106,8 +106,8 @@ impl Registry {
         let guard = remote_fs::Root::capture(&root)?;
         let identity = guard.identity()?;
         if native_checks {
-            super::sandbox::backend()?;
-            super::sandbox::Policy::new(&root, Vec::new())?;
+            crate::server::sandbox::backend()?;
+            crate::server::sandbox::Policy::new(&root, Vec::new())?;
         }
         if let Some(entry) = self.entries.iter_mut().find(|entry| entry.root == root) {
             if entry.identity != identity { return Err(invalid("Registered directory was replaced; old project cannot be rebound")); }
@@ -149,8 +149,8 @@ impl Registry {
             let guard = remote_fs::Root::capture(&root)?;
             if guard.identity()? != entry.identity { return Err(invalid("Registered workspace directory was replaced")); }
             if entry.native_checks {
-                super::sandbox::backend()?;
-                super::sandbox::Policy::new(&root, Vec::new())?;
+                crate::server::sandbox::backend()?;
+                crate::server::sandbox::Policy::new(&root, Vec::new())?;
             }
             Ok(Approved {
                 project: Project {
