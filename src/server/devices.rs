@@ -282,6 +282,7 @@ async fn inspect(alias: &str) -> io::Result<Value> {
         "arch": hello["arch"],
         "sandbox_backend": hello["sandbox_backend"],
         "output_dirs": hello["sandbox_output_dirs"],
+        "command_approval": hello["command_approval"],
         "capabilities": hello["capabilities"],
     }))
 }
