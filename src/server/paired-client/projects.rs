@@ -245,7 +245,7 @@ impl Live {
     fn registered(id: String, synced: &BTreeMap<String, u64>) -> Value {
         match synced.get(&id) {
             Some(project_id) => json!({"status":"ready","project_id":project_id,"client_id":id}),
-            None => json!({"status":"registered","client_id":id,"message":"Approved locally; wait for project synchronization, then call register_project again or list_projects."}),
+            None => json!({"status":"registered","client_id":id,"message":"Approved locally; the compute connection and project access must be ready. After synchronization call register_project again or list_projects; do not delegate without a numeric project_id."}),
         }
     }
 
