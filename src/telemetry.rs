@@ -52,6 +52,21 @@ impl Metrics {
     pub fn installed_models(&self) -> Option<&[String]> {
         self.installed_models.as_deref()
     }
+
+    /// Explicit allowlist for unauthenticated LAN telemetry. Never serialize
+    /// the full Metrics/Gpu objects or any provider/catalog metadata here.
+    pub(crate) fn hardware_summary(&self) -> serde_json::Value {
+        serde_json::json!({
+            "cpu_percent": self.cpu_percent,
+            "ram": self.ram,
+            "gpus": self.gpus.iter().map(|gpu| serde_json::json!({
+                "name": gpu.name,
+                "load": gpu.load,
+                "vram": gpu.vram,
+                "temperature": gpu.temperature,
+            })).collect::<Vec<_>>(),
+        })
+    }
 }
 
 #[derive(Default)]

@@ -364,7 +364,7 @@ fn tools() -> Value {
         }),
         json!({
             "name": "save_mcp_server",
-            "description": "Add or patch one MCP server for subsequent Work runs. Only configure servers explicitly authorized by the user; local processes can execute code. Existing omitted fields are preserved; supplied maps/arrays replace those fields. Use environment references for secrets. Does not start or test the server. Local mode only.",
+            "description": "Propose a new disabled MCP connection for owner review in the local Dashboard. Cannot change existing servers or enable any connection. The owner must review and enable it before test or Work. Use environment references for secrets. Does not start a process or connect. Local mode only.",
             "inputSchema": {"type":"object","properties":{
                 "name":{"type":"string","pattern":"^[A-Za-z0-9_-]+$"},
                 "server":{"type":"object","properties":{
@@ -380,13 +380,13 @@ fn tools() -> Value {
                     "enabled":{"type":"boolean"},
                     "exposure":{"enum":["direct","hidden"]},
                     "toolExposure":{"type":"object","additionalProperties":{"enum":["direct","hidden"]}}
-                },"additionalProperties":false,"description":"For new servers, provide command (stdio) or URL (HTTP). Changing transports removes incompatible fields. Omitted fields are unchanged on update."}
+                },"additionalProperties":false,"description":"Provide command (stdio) or URL (HTTP). The entry is always saved disabled regardless of enabled. Existing entries must be edited in the Dashboard."}
             },"required":["name","server"],"additionalProperties":false},
-            "annotations":{"idempotentHint":true,"destructiveHint":true}
+            "annotations":{"idempotentHint":false,"destructiveHint":false}
         }),
         json!({
             "name":"set_mcp_server_enabled",
-            "description":"Enable or disable a configured MCP server for future Work runs. Does not interrupt existing runs. Local mode only.",
+            "description":"Disable a configured MCP server for future Work runs (enabled=false). Only the owner can enable a server in the local Dashboard. Does not interrupt existing runs. Local mode only.",
             "inputSchema":{"type":"object","properties":{"name":{"type":"string"},"enabled":{"type":"boolean"}},"required":["name","enabled"],"additionalProperties":false},
             "annotations":{"idempotentHint":true,"destructiveHint":false}
         }),
@@ -398,7 +398,7 @@ fn tools() -> Value {
         }),
         json!({
             "name":"test_mcp_server",
-            "description":"Test a configured server (including disabled servers) with a real MCP initialize handshake and tools/list, without calling tools or loading a model. Starts configured stdio processes or connects over HTTP(S); only test user-authorized servers. Returns raw discovered tool names, not a guarantee of Pi exposure. Local mode only.",
+            "description":"Test an existing owner-enabled server with a real MCP initialize handshake and tools/list. Starts the saved stdio process or connects over HTTP(S); disabled entries cannot be tested. Does not call tools or load a model. Returns discovered tool names, not a guarantee of Pi exposure. Local mode only.",
             "inputSchema":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false},
             "annotations":{"readOnlyHint":false,"destructiveHint":false,"openWorldHint":true}
         }),

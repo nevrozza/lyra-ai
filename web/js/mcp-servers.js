@@ -111,7 +111,14 @@ export function createMcpServers() {
         const toggle = settingsSwitch(name, server.enabled !== false);
         toggle.onclick = () => {
           if (!canEdit()) return;
-          void persist(replaceServer(config, name, name, { ...server, enabled: server.enabled === false }));
+          if (server.enabled === false) {
+            // Review the full connection, including command/args or URL,
+            // before approving a potentially executable proposal.
+            openServer(name);
+            report('Проверь команду, аргументы, адрес и параметры доступа, затем включи сервер и сохрани.', false, field('form-status'));
+            return;
+          }
+          void persist(replaceServer(config, name, name, { ...server, enabled: false }));
         };
         const edit = iconButton('Редактировать ' + name, 'm15 5 4 4M4 20l4-1 13-13-4-4L4 15z');
         edit.onclick = () => openServer(name);
@@ -194,6 +201,15 @@ export function createMcpServers() {
 
   async function persist(next, target = status) {
     if (!canEdit()) return false;
+    const activating = Object.entries(next.mcpServers).filter(([name, server]) => {
+      if (server?.enabled === false) return false;
+      const previous = config.mcpServers[name];
+      return !previous || previous.enabled === false || JSON.stringify(previous) !== JSON.stringify(server);
+    });
+    if (activating.length && !window.confirm(
+      'Разрешить MCP-подключения: ' + activating.map(([name]) => name).join(', ') +
+      '?\n\nЛокальные серверы запускают процессы с правами Lyra, HTTP-серверы могут получать данные и заголовки авторизации. Проверь настройки перед подтверждением.'
+    )) return false;
     return request(next, target);
   }
 
