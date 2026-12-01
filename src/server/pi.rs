@@ -214,6 +214,20 @@ impl Role {
     }
 }
 
+// Pipe pumps belong to a Pi run. Do not leave them detached when a run is
+// cancelled, times out during startup, or returns an early RPC error.
+struct ScopedIo<T>(tokio::task::JoinHandle<T>);
+
+impl<T> ScopedIo<T> {
+    async fn join(mut self) -> Result<T, tokio::task::JoinError> {
+        (&mut self.0).await
+    }
+}
+
+impl<T> Drop for ScopedIo<T> {
+    fn drop(&mut self) { self.0.abort(); }
+}
+
 struct BackgroundCommand(tokio::task::JoinHandle<commands::ResultBody>);
 
 impl Drop for BackgroundCommand {
@@ -707,14 +721,14 @@ async fn run_inner(
     let input = if commands.is_none() && benchmark_run.is_none() {
         let mut stdin = stdin.take().expect("piped stdin");
         let prompt = prompt.to_owned();
-        Some(tokio::spawn(async move {
+        Some(ScopedIo(tokio::spawn(async move {
             stdin.write_all(prompt.as_bytes()).await
-        }))
+        })))
     } else {
         None
     };
     let stderr = child.stderr.take().expect("piped stderr");
-    let diagnostics = tokio::spawn(collect_diagnostics(stderr));
+    let diagnostics = ScopedIo(tokio::spawn(collect_diagnostics(stderr)));
     let mut lines = BufReader::new(child.stdout.take().expect("piped stdout"));
     let mut answer = String::new();
     let mut text_deltas = String::new();
@@ -1228,7 +1242,25 @@ async fn run_inner(
     if background.is_some() {
         return Err("Проверка закончилась до получения результата фоновой команды.".into());
     }
-    let status = child.wait().await.map_err(|error| error.to_string())?;
+    let status = if protected_run.is_some() {
+        // EOF from the worker is not proof of process exit. Once output is
+        // closed there can be no further RPC, so close stdin and bound only
+        // teardown (never impose a deadline on normal model generation).
+        drop(stdin.take());
+        match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
+            Ok(status) => status.map_err(|error| error.to_string())?,
+            Err(_) => {
+                child.start_kill().map_err(|error| format!("Protected Pi teardown failed: {error}"))?;
+                match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
+                    Ok(Ok(_)) => return Err("Protected Pi did not exit after stdout EOF and was terminated; inspect task state before retrying".into()),
+                    Ok(Err(error)) => return Err(format!("Protected Pi termination wait failed: {error}")),
+                    Err(_) => return Err("Protected Pi termination could not be confirmed; inspect local process and task state before retrying".into()),
+                }
+            }
+        }
+    } else {
+        child.wait().await.map_err(|error| error.to_string())?
+    };
     // The confined process has stopped. Import only this run's validated
     // history, never give Pi a writable handle to the persistent catalog.
     if ready && let Some(run) = &protected_run {
@@ -1239,7 +1271,13 @@ async fn run_inner(
         }
     }
     drop(inference);
-    let diagnostics = diagnostics.await.unwrap_or_default();
+    let diagnostics = if protected_run.is_some() {
+        tokio::time::timeout(Duration::from_secs(5), diagnostics.join()).await
+            .map_err(|_| "Protected Pi stderr did not close after process exit")?
+            .unwrap_or_default()
+    } else {
+        diagnostics.join().await.unwrap_or_default()
+    };
     if !ready {
         return Err(format!(
             "Pi command extension did not start: {}",
@@ -1248,7 +1286,7 @@ async fn run_inner(
     }
     if status.success() && last_error.is_none() {
         if let Some(input) = input {
-            input
+            input.join()
                 .await
                 .map_err(|error| error.to_string())?
                 .map_err(|error| format!("Could not send task to Pi: {error}"))?;
