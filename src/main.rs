@@ -58,7 +58,7 @@ struct Options {
     #[arg(long, conflicts_with_all = ["node_stdio", "node_root", "benchmark_mcp_seed"])]
     node_probe: Option<String>,
     /// Compute-only server: use this preconfigured OpenSSH Node alias for all project work.
-    #[arg(long, requires_all = ["compute_root", "compute_token_file"], conflicts_with_all = ["lan_ip", "node_stdio", "node_probe", "benchmark_mcp_seed"])]
+    #[arg(long, requires_all = ["compute_root", "compute_token_file", "compute_pi_runtime", "compute_pi_entry"], conflicts_with_all = ["lan_ip", "node_stdio", "node_probe", "benchmark_mcp_seed"])]
     compute_node: Option<String>,
     /// Exact canonical workspace string reported by --node-probe (remote OS syntax).
     #[arg(long, requires = "compute_node")]
@@ -70,17 +70,14 @@ struct Options {
     #[arg(long, requires = "compute_node")]
     compute_start_rustingstrata: bool,
     /// Dedicated owner-installed runtime containing node(.exe) and the Pi CLI package.
-    #[arg(long, requires_all = ["compute_node", "compute_pi_entry"], conflicts_with = "compute_legacy_pi")]
+    #[arg(long, requires_all = ["compute_node", "compute_pi_entry"])]
     compute_pi_runtime: Option<PathBuf>,
     /// Pi JavaScript CLI entrypoint, relative to the dedicated runtime.
     #[arg(long, requires = "compute_pi_runtime")]
     compute_pi_entry: Option<PathBuf>,
-    /// Explicitly opt out of OS worker isolation (trusted development only).
-    #[arg(long, requires = "compute_node", conflicts_with = "compute_pi_runtime")]
-    compute_legacy_pi: bool,
     /// Start the protected Compute-only profile saved by the local Devices dashboard.
     #[arg(long, conflicts_with_all = ["compute_node", "compute_root", "compute_token_file",
-        "compute_start_rustingstrata", "compute_pi_runtime", "compute_pi_entry", "compute_legacy_pi",
+        "compute_start_rustingstrata", "compute_pi_runtime", "compute_pi_entry",
         "lan_ip", "node_stdio", "node_probe", "native_command_sandbox", "benchmark_mcp_seed", "internal_compute_worker"])]
     compute_saved: bool,
     /// Serve the local owner's saved workspace and Node sandbox policy over stdio.
