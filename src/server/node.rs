@@ -360,13 +360,13 @@ pub(super) fn validate_root(root: &Path) -> io::Result<std::path::PathBuf> {
 }
 
 pub(in crate::server) fn serve(root: &Path, native_checks: bool, output_dirs: Vec<std::path::PathBuf>) -> io::Result<()> {
-    serve_roots(vec![super::devices::WorkspaceProfile {
+    serve_roots(vec![super::workspace_policy::WorkspaceProfile {
         id: super::remote_workspaces::PRIMARY.into(), name: "Remote workspace".into(), enabled: true,
         root: root.to_path_buf(), native_checks, command_approval: super::node_approval::Mode::Ask, output_dirs,
     }], false, super::node_access::Admission::capture()?)
 }
 
-pub(super) fn serve_roots(profiles: Vec<super::devices::WorkspaceProfile>, selectable: bool, admission: super::node_access::Admission) -> io::Result<()> {
+pub(super) fn serve_roots(profiles: Vec<super::workspace_policy::WorkspaceProfile>, selectable: bool, admission: super::node_access::Admission) -> io::Result<()> {
     use std::sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc};
     let disconnected = Arc::new(AtomicBool::new(false));
     let reader_state = disconnected.clone();
@@ -397,7 +397,7 @@ pub(super) fn serve_roots(profiles: Vec<super::devices::WorkspaceProfile>, selec
 /// Do not carry sessions across reconnects; their mode, versions and root
 /// identity belong to this session only.
 pub(super) fn serve_roots_on(
-    profiles: Vec<super::devices::WorkspaceProfile>,
+    profiles: Vec<super::workspace_policy::WorkspaceProfile>,
     selectable: bool,
     admission: super::node_access::Admission,
     receiver: std::sync::mpsc::Receiver<io::Result<Vec<u8>>>,
