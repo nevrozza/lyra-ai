@@ -146,6 +146,10 @@ fn read_token(data: &Path) -> io::Result<Option<String>> {
 
 fn ensure_token(data: &Path) -> io::Result<()> {
     if read_token(data)?.is_some() { return Ok(()); }
+    create_token(data, false)
+}
+
+fn create_token(data: &Path, replace: bool) -> io::Result<()> {
     let mut random = [0u8; 32];
     getrandom::fill(&mut random).map_err(|error| io::Error::other(error.to_string()))?;
     let token: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
@@ -155,7 +159,11 @@ fn ensure_token(data: &Path) -> io::Result<()> {
     file.as_file().sync_all()?;
     // Never overwrite an existing credential, including one created by a
     // different owner process in the meantime.
-    file.persist_noclobber(token_path(data)).map_err(|error| error.error)?;
+    if replace {
+        file.persist(token_path(data)).map_err(|error| error.error)?;
+    } else {
+        file.persist_noclobber(token_path(data)).map_err(|error| error.error)?;
+    }
     Ok(())
 }
 
@@ -196,6 +204,7 @@ pub(super) fn routes() -> Router<Arc<App>> {
         .route("/devices/node", get(node_settings).post(save_node))
         .route("/devices/probe", post(probe))
         .route("/devices/token", post(reveal))
+        .route("/devices/token/rotate", post(rotate))
 }
 
 fn local_setup(app: &App) -> Result<(), (StatusCode, String)> {
@@ -241,6 +250,20 @@ async fn save(State(app): State<Arc<App>>, Json(profile): Json<Profile>) -> ApiR
     if profile.auto_tunnel { validate_tunnel(&profile.alias, &profile.tunnel_alias).await.map_err(bad)?; }
     ensure_token(&data).map_err(failed)?;
     crate::storage::write_json_pretty(&profile_path(&data), &profile).map_err(failed)?;
+    snapshot(&data)
+}
+
+async fn rotate(State(app): State<Arc<App>>) -> ApiResult<Value> {
+    local_setup(&app)?;
+    let _guard = app.device_setup.lock().await;
+    let data = crate::data_directory();
+    if read_profile(&data).map_err(failed)?.is_none() {
+        return Err(bad("Save a verified device profile first"));
+    }
+    // Existing compute server cannot be active under the same data-directory
+    // lock. Do not silently rotate another running server's in-memory token.
+    let existing = read_token(&data).map_err(failed)?;
+    create_token(&data, existing.is_some()).map_err(failed)?;
     snapshot(&data)
 }
 
@@ -293,7 +316,9 @@ async fn ssh_config(alias: &str) -> io::Result<std::collections::BTreeMap<String
     let mut fields = std::collections::BTreeMap::new();
     for line in config.lines() {
         if let Some((key, value)) = line.split_once(' ') {
-            fields.entry(key.to_ascii_lowercase()).or_insert_with(|| value.trim().to_owned());
+            fields.entry(key.to_ascii_lowercase()).and_modify(|previous: &mut String| {
+                previous.push('\n'); previous.push_str(value.trim());
+            }).or_insert_with(|| value.trim().to_owned());
         }
     }
     Ok(fields)
@@ -322,6 +347,7 @@ pub(super) async fn start_tunnel(node_alias: &str, tunnel_alias: &str) -> io::Re
         .args(["-N", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
             "-o", "ExitOnForwardFailure=yes", "-o", "ForwardAgent=no", "-o", "ForwardX11=no",
             "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "PermitLocalCommand=no",
+            "-o", "ForkAfterAuthentication=no", "-o", "ClearAllForwardings=no",
             "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
             "-R", "127.0.0.1:8788:127.0.0.1:8788", "--", tunnel_alias])
         .stdin(std::process::Stdio::null())
