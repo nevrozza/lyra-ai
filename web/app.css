@@ -1132,3 +1132,23 @@ details[open] > .compact-settings-summary::before { transform: rotate(45deg); }
 .settings-secondary-actions { margin-top: 4px; }
 .settings-secondary-actions .model-actions { margin-top: 8px; }
 .benchmark-overview-inline:empty { display: none; }
+
+
+/* Device setup follows the existing compact System and settings dialogs. */
+.device-settings-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.device-settings-row .settings-info { min-width: 0; overflow-wrap: anywhere; }
+.device-settings-row p { margin: 4px 0 0; }
+.device-settings-row button { flex-shrink: 0; }
+.device-dialog { width: min(620px, calc(100vw - 28px)); }
+.device-dialog .project-form { gap: 10px; }
+.device-dialog .project-form > p { margin: 0; }
+.device-input-action, .device-copy-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.device-input-action input { min-width: 0; flex: 1; }
+.device-input-action button, .device-copy-row button { flex-shrink: 0; }
+.device-security, .device-launch { display: grid; gap: 7px; padding: 12px; border: 1px solid currentColor; border-color: color-mix(in srgb, currentColor 16%, transparent); border-radius: 10px; overflow-wrap: anywhere; min-width: 0; }
+.device-security span { font-size: .86rem; }
+.device-launch h4, .device-launch p { margin: 0; }
+.device-launch .device-copy-row { align-items: flex-start; }
+.device-copy-row code, .device-copy-row pre { flex: 1; min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: .8rem; user-select: text; margin: 0; padding: 8px; border-radius: 6px; background: color-mix(in srgb, currentColor 7%, transparent); }
+.device-dialog [hidden] { display: none !important; }
+@media (max-width: 480px) { .device-copy-row { flex-direction: column; align-items: stretch !important; } .device-copy-row button { align-self: flex-end; } }
