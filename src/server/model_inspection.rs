@@ -39,7 +39,7 @@ pub(super) async fn inspect(app: Arc<App>, request: Inspect) -> Result<String, S
     let metrics = if engine == Some(Provider::RustingStrata) {
         context_policy::fresh_metrics(&app).await
     } else {
-        app.metrics.lock().await.sample().await
+        super::runtime::sample_metrics(&app, false).await
     };
     let mut result = if let Some(model) = request.model {
         let store = app.clone();
