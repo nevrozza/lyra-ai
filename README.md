@@ -326,15 +326,15 @@ a lost Node connection fails the task rather than selecting desktop files.
 
 No Docker, VM, image, copied project or model runtime on the laptop is
 required. Lyra uses a shared native command policy in both Node and local
-terminal execution. The initial implementation is deliberately read-only
-for commands, even during Work: guarded file tools remain responsible for
-actual source changes and version/locking checks.
+terminal execution. Commands default to read-only. Serial remote Work can
+optionally use explicit persistent build output roots. Guarded file tools
+remain responsible for source changes and version/locking checks.
 
 | Workspace OS | Command backend |
 | --- | --- |
 | macOS | Apple Seatbelt via /usr/bin/sandbox-exec |
 | Linux (x86-64 / arm64) | /usr/bin/bwrap with private namespaces and seccomp |
-| Windows | Not implemented; native checks denied |
+| Windows | Experimental local-only Codex CLI sandbox adapter; remote checks denied |
 
 Linux requires an installed, non-setuid Bubblewrap with working unprivileged
 user namespaces, seccomp and --disable-userns support. Both native backends
@@ -344,7 +344,8 @@ fall back to an ordinary shell. The policy is inspired by the native
 sandbox architecture of OpenAI Codex (see
 https://github.com/openai/codex/tree/main/codex-rs/sandboxing and
 https://openai.com/index/inside-the-codex-sandbox/); this implementation
-does not embed Codex or require its API.
+does not embed Codex or require its model API. The optional Windows adapter
+invokes the installed Codex CLI's sandbox-only subcommand.
 
 **Remote use:** append --node-native-checks to the Node invocation in the
 desktop's SSH alias / laptop's owner-controlled forced command. For example:
@@ -355,7 +356,33 @@ desktop's SSH alias / laptop's owner-controlled forced command. For example:
 
 Omit the flag for the existing file-only mode. This is the workspace owner's
 explicit opt-in for read-only checks, not permission to execute commands on
-the compute server. The Node probe reports sandbox_backend; detection is
+the compute server. To also retain build products, pre-create dedicated
+output/cache directories inside the project and repeat --node-write-dir:
+
+```sh
+/absolute/path/to/lyra-agent --node-stdio --node-root /absolute/path/to/project --node-native-checks --node-write-dir build --node-write-dir .gradle
+```
+
+The Node advertises these grants as sandbox_output_dirs. For non-review Work,
+run_sandboxed_build can write to those existing subtrees and private scratch;
+run_sandboxed_check always remains read-only. New clients negotiate an
+immutable review/work session mode with the Node; reviews are denied both
+file mutations and build writes at the Node as well as the compute bridge.
+Older Nodes remain compatible with file-only/read-only checks; a new Node
+requires explicit Work negotiation before granting persistent build access.
+
+Grant only directories intended to hold disposable/generated artifacts, not
+source directories, project configuration or secrets. Absolute paths, parent
+traversal, overlapping roots, protected metadata components, existing links,
+special files and nested mounts are rejected by the policy validation, subject
+to the platform's filesystem inspection capabilities. The owner is granting
+write access to the entire selected subtree, not just files produced by a
+particular compiler. Newly created metadata inside a granted subtree is not
+individually filtered. The tree is checked again before each build; keep
+other local writers out of the granted directories during builds. No network
+or full-access escalation is introduced. Existing tools may still require
+additional readable toolchain/cache locations; do not broaden access to work
+around a failed build. The Node probe reports sandbox_backend; detection is
 not proof that sandbox setup succeeds. The model sees run_sandboxed_check
 only when the verified Node advertises the capability. No per-command
 approval UI or immediate remote stop protocol yet. The local terminal's
@@ -366,14 +393,43 @@ to route its existing run_command/background command dispatcher through the
 same native backend, retaining its usual local ask/allow approval settings.
 Local agent MCP and Code Mode are disabled in this opt-in mode to avoid
 an alternate command path. Existing launches without this flag retain
-their legacy behavior, not native isolation. On unsupported platforms,
-explicitly enabling the flag refuses startup.
+their legacy behavior, not native isolation. Local native mode remains
+read-only, since persistent build writes have not yet been integrated with
+local parallel file ownership. On Windows, explicitly enabling the flag
+without the following adapter still refuses startup.
+
+**Windows (experimental, local only):** use an owner-installed, trusted native
+Codex CLI executable (not a .cmd shim), with a dedicated credential-free
+CODEX_HOME outside every workspace. Provision and verify its elevated native
+sandbox yourself first. The adapter targets the current CLI syntax
+`codex sandbox --permission-profile :read-only --cd DIR -- COMMAND ...`
+(host-selected sandbox, not the older `sandbox windows` spelling). See
+https://github.com/openai/codex/blob/main/codex-rs/cli/src/lib.rs and
+https://github.com/openai/codex/blob/main/codex-rs/cli/src/debug_sandbox.rs.
+
+```powershell
+.\target\debug\lyra-agent.exe --native-command-sandbox --windows-sandbox-codex 'C:\Tools\Codex\codex.exe' --windows-sandbox-home 'C:\LyraSandbox\codex-home'
+```
+
+The paths above are examples. Use a separate existing directory, never your
+normal authenticated Codex home. Keep the executable, companion binaries,
+and config outside project write scope and owner-controlled. The adapter
+requests the built-in read-only profile and elevated Windows backend, runs
+PowerShell through the sandbox subcommand (not codex exec), and clears the
+inherited API-key/token environment. It neither installs Codex nor starts a
+model task. A compatible CLI and its local sandbox setup are prerequisites;
+there is no automatic retry using ordinary PowerShell. A command requires
+individual approval even if local AllowAll is selected. This is NOT a
+workspace-only read boundary: the built-in read-only profile may permit
+reads outside the project. Its exact filesystem/network behavior, helper
+provisioning and cancellation must be verified manually on Windows before
+use. The adapter is intentionally not exposed through Node or Compute-only.
 
 The actual project is read in place. macOS keeps its native path; Linux
 exposes the original files read-only at /workspace inside the mount
-namespace, not a copied tree. Only private scratch (HOME and TMPDIR) and
-Linux's ephemeral sandbox filesystem are writable; no persistent build
-outputs yet. A clean environment and fixed system/toolchain read roots
+namespace, not a copied tree. Private scratch (HOME and TMPDIR) and
+Linux's ephemeral sandbox filesystem are writable; persistent output roots
+are writable only for explicitly authorized remote builds. A clean environment and fixed system/toolchain read roots
 are used; user-home credentials and arbitrary PATH entries are not passed.
 Seatbelt denies operations by default, allows native process execution and
 selected read roots, limits signals to sandbox peers, denies network and
@@ -402,7 +458,11 @@ use: read a known file; write under TMPDIR; attempt a project-file write,
 a write outside the workspace, a hardlink into scratch, an external
 network connection and a child process performing those operations.
 Verify the actual files and denial outcomes on the workspace host.
-Check missing backend behavior, exit code/output propagation and
+For output-write, create a marker in an allowed directory and confirm it
+survives; try the same from run_sandboxed_check and review, which must fail.
+Check that project source, sibling directories and Git metadata remain
+unchanged, and that existing symlinks/hardlinks/mounts in output roots are
+rejected. Check missing backend behavior, exit code/output propagation and
 cancellation. On the compute PC, continue to verify that run_command,
 local MCP, Code Mode and admin routes cannot be reached even with native
 checks enabled on the Node.
@@ -416,7 +476,7 @@ read/version checks and serialized file sessions. The compute server rejects
 desktop command execution in the Rust command dispatcher even if an old
 permission setting allows it. Its MCP surface is allowlisted, bearer-gated,
 and has no dashboard/admin routes. The model receives only remote RPC file tools and optional native read-only
-checks, no local file built-ins, no desktop shell, and no local skills/MCP/Code Mode.
+checks / owner-authorized builds, no local file built-ins, no desktop shell, and no local skills/MCP/Code Mode.
 Pi starts in a separate empty temporary directory. Node and server never
 fall back to the desktop workspace on errors. The transport is encrypted
 through SSH; neither machine exposes an unauthenticated new LAN service.
@@ -430,11 +490,12 @@ owner-controlled. Do not authorize home directories or sensitive folders.
 A separate local Lyra process on the laptop must not write the same project
 concurrently.
 
-Next native sandbox steps: implement and validate the Windows restricted
-process backend, owner-authorized writable roots/workspace-write policy
-with protected metadata and coordination with file locks, granular network
-and toolchain/cache permissions, Node-side approvals and cancellation,
-and OS confinement of the compute worker itself. No agent command executes
+Next native sandbox steps: validate the Windows local adapter and design a
+workspace-scoped Windows Node backend; extend owner-authorized output roots
+to local parallel work with file-lock coordination, consider broader
+workspace-write policy with protected metadata, granular network and
+toolchain/cache permissions, Node-side approvals and cancellation, and OS
+confinement of the compute worker itself. No agent command executes
 on the compute PC in compute-only mode, regardless of the Node's policy.
 Device UI, multiple remote projects, and remote search/diff remain future
 work. Native check isolation and compatibility must be validated on real
