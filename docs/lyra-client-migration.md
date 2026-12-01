@@ -929,14 +929,20 @@ a mounted DMG is not supported. No administrator escalation is attempted.
 
 After a successful build, confirm Install and Restart. The wrapper
 requests graceful shutdown of the Rust child and only replaces the
-bundle after a clean exit. The old bundle is retained in the private
-staging directory as Previous Lyra Client.app. A failed replacement
-attempt restores it where possible. If launching the new app fails,
-open it manually or restore that previous bundle. Failed builds leave
-the installed bundle untouched; build.log is retained for diagnosis.
-Old staging directories can be removed manually after confirming that
-the new version works. Normal Quit is temporarily refused while the
-source build is running. No background installer or login item is added.
+bundle after a clean exit. The old bundle is kept only temporarily
+while replacing the app. A failed replacement attempt restores it
+where possible; if restoration itself fails, the recovery copy is
+left in staging and its path is shown to the owner. After successful
+replacement, the entire current staging directory (including the old
+bundle) is removed. No version history is maintained. If the new app
+fails to launch, reopen it manually or rebuild and reinstall it.
+Failed builds leave the installed bundle untouched and retain only
+their diagnostic build.log under normal cleanup. Existing staging
+directories from older versions are not swept automatically. If
+cleanup fails, the installed app is still usable and the remaining
+directory can be removed manually. Normal Quit is temporarily refused
+while the source build is running. No background installer or login
+item is added.
 
 This is a source-based development update channel, not signed binary
 release distribution. It trusts the fixed GitHub repository's main
