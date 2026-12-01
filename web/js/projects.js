@@ -1,8 +1,9 @@
 import { requestJson, createReadQueue } from './api.js';
-import { copyButton, element, get, createChatScroll, importedModelLabel, oneDecimal, whole } from './ui.js';
+import { element, get, createChatScroll, importedModelLabel } from './ui.js';
 import { createThinkingControl } from './chat-thinking.js';
 import { renderMarkdown } from './markdown.js';
-import { createLiveTools, renderSavedTool } from './tool-preview.js';
+import { createLiveTools } from './tool-preview.js';
+import { createProjectHistory } from './project-history.js';
 
 const taskStatuses = {
   queued: 'В очереди', running: 'В работе', completed: 'Готово',
@@ -50,35 +51,6 @@ export function recoveryTarget(project, owner, continuation) {
 // steps inside each group. A new step does not move its entire group.
 export function compareTreeChats(a, b) {
   return (b.group?.id ?? b.id) - (a.group?.id ?? a.id) || a.id - b.id;
-}
-
-// Group tool calls and intermediate reasoning, but keep skill notices and
-// visible messages as chronological boundaries. Reasoning alone is not a tool batch.
-export function groupChatHistory(entries) {
-  const blocks = [];
-  let activity = [];
-  const flush = () => {
-    if (activity.length > 1 && activity.some(message => message.tool)) {
-      blocks.push({ kind: 'activity', entries: activity });
-    } else {
-      for (const message of activity) blocks.push({ kind: message.tool ? 'tool' : 'message', message });
-    }
-    activity = [];
-  };
-  for (const message of entries) {
-    if (message.tool || (message.role === 'assistant' && !message.text?.trim() && message.thinking)) {
-      activity.push(message);
-    } else {
-      flush();
-      blocks.push({ kind: 'message', message });
-    }
-  }
-  flush();
-  return blocks;
-}
-
-export function activityOpen(active, manual) {
-  return manual ?? active;
 }
 
 export function shouldSubmitPrompt(event) {
@@ -151,6 +123,15 @@ export function createProjects({ onSelection = () => {} } = {}) {
   // Keep the original payload after an ambiguous transport failure. A
   // deliberate new request needs a new ID; a retry of the same one does not.
   const uncertain = new Map();
+  const chatNotices = new Map();
+  function showChatNotice(id, text = '', error = false) {
+    if (text) chatNotices.set(id, { text, error });
+    else chatNotices.delete(id);
+    if (id !== chatId) return;
+    const target = get('project-message');
+    target.dataset.error = String(error);
+    target.textContent = text;
+  }
   const stopRequests = new Set();
   let catalog;
   let archiveView = false;
@@ -171,12 +152,9 @@ export function createProjects({ onSelection = () => {} } = {}) {
   let preferredSelection;
   let history = [];
   let thinkingDelegation;
-  let renderedChatId;
   const workspaceButton = get('project-chat-workspace');
   const workspacePopover = get('project-workspace-popover');
-  const expandedDetails = new Set();
-  const activityOverrides = new Map();
-  let animateNextHistory = false;
+  const renderSavedHistory = createProjectHistory({ messages, empty: get('project-empty'), chatScroll, modelLabel });
 
   const selectedProject = () => catalog?.projects.find(project => project.id === projectId);
   const selectedChat = () => selectedProject()?.sessions.find(chat => chat.id === chatId);
@@ -816,10 +794,7 @@ export function createProjects({ onSelection = () => {} } = {}) {
       icon.dataset.projectId = id;
       button.append(icon);
     }
-    button.onclick = () => {
-      report();
-      select({ project: id, chat: session });
-    };
+    button.onclick = () => select({ project: id, chat: session });
     return button;
   }
 
@@ -845,6 +820,8 @@ export function createProjects({ onSelection = () => {} } = {}) {
       closeEntryMenu();
       history = [];
       prompt.value = drafts.get(chatId) ?? '';
+      const notice = chatNotices.get(chatId);
+      showChatNotice(chatId, notice?.text, notice?.error);
     }
 
     renderTree(projects);
@@ -878,218 +855,18 @@ export function createProjects({ onSelection = () => {} } = {}) {
     return refreshHistory();
   }
 
-  function detail(key, className, summary) {
-    const node = element('details', '');
-    node.className = className;
-    node.dataset.detailKey = key;
-    node.append(summary);
-    node.open = expandedDetails.has(key);
-    return node;
-  }
-
-  function thinkingDetail(message, key) {
-    const summary = element('summary', message.model ? `Размышления · ${modelLabel(message.model)}` : 'Размышления модели');
-    const node = detail(key, 'project-thinking', summary);
-    node.append(element('p', message.thinking));
-    if (!message.text?.trim()) appendUsage(node, message);
-    return node;
-  }
-
-  function toolDetail(message) {
-    const tool = message.tool;
-    const summary = element('summary', '');
-    const label = element('span', '');
-    label.className = 'project-tool-label';
-    const name = element('span', tool.name);
-    name.className = 'project-tool-name';
-    label.append(name);
-    if (tool.target) {
-      const target = element('span', tool.target);
-      target.className = 'project-tool-target';
-      target.title = tool.target;
-      label.append(target);
-    }
-    const statuses = {
-      pending: ['…', 'Ожидает результата'], ok: ['✓', 'Готово'],
-      error: ['×', 'Ошибка'], cancelled: ['–', 'Остановлено'], unknown: ['?', 'Неизвестно'],
-    };
-    const [mark, status] = statuses[tool.status] ?? statuses.unknown;
-    const indicator = element('span', mark);
-    indicator.className = 'project-tool-indicator';
-    indicator.title = status;
-    indicator.setAttribute('aria-label', status);
-    indicator.setAttribute('role', 'img');
-    summary.append(label);
-    const elapsed = Number.isFinite(tool.finished_at) && Number.isFinite(message.timestamp) ? tool.finished_at - message.timestamp : null;
-    if (elapsed != null && elapsed >= 0) {
-      const timing = element('span', elapsed < 1000 ? elapsed + ' мс' : oneDecimal.format(elapsed / 1000) + ' с');
-      timing.className = 'project-tool-duration';
-      timing.title = 'От записи вызова до результата';
-      summary.append(timing);
-    }
-    summary.append(indicator);
-    const node = detail('tool:' + tool.id, 'project-tool', summary);
-    node.dataset.status = tool.status;
-    // Do not create large argument/result DOM nodes until this action is opened.
-    const populate = () => {
-      if (!node.open || node.querySelector('.project-tool-body')) return;
-      const body = element('div', '');
-      body.className = 'project-tool-body';
-      appendMessageTime(body, message);
-      appendUsage(body, message);
-      renderSavedTool(body, tool, (summary) => detail('technical:' + tool.id, 'tool-technical', summary));
-      node.append(body);
-    };
-    node.addEventListener('toggle', populate);
-    populate();
-    return node;
-  }
-
-  function renderActivity(block, active) {
-    const item = element('li', '');
-    item.dataset.role = 'activity';
-    const entries = block.entries;
-    const tools = entries.filter(message => message.tool);
-    const count = entries.length;
-    const key = 'activity:' + tools[0].tool.id;
-    item.dataset.historyKey = key;
-    item.dataset.historyContent = JSON.stringify([entries, entries.map(message => modelLabel(message.model))]);
-    const summary = element('summary', '');
-    const name = element('span', `Действия · ${count}`);
-    name.className = 'project-activity-label';
-    summary.append(name);
-    const pending = tools.filter(entry => entry.tool.status === 'pending').length;
-    const errors = tools.filter(entry => entry.tool.status === 'error').length;
-    if (pending || errors || tools.length) {
-      const status = element('span', [pending && `В работе: ${pending}`, errors && `Ошибки: ${errors}`, !pending && !errors && `${tools.length} инструментов`].filter(Boolean).join(' · '));
-      status.className = 'project-activity-status';
-      if (errors) status.dataset.error = 'true';
-      summary.append(status);
-    }
-    const node = detail(key, 'project-activity', summary);
-    node.open = activityOpen(active, activityOverrides.get(key));
-    node.dataset.initialOpen = String(node.open);
-    const rows = element('div', '');
-    rows.className = 'project-activity-rows';
-    for (const [index, message] of entries.entries()) {
-      if (message.tool) rows.append(toolDetail(message));
-      else rows.append(thinkingDetail(message, key + ':thinking:' + index));
-    }
-    node.append(rows);
-    item.append(node);
-    return item;
-  }
-
   function renderHistory(scrollToEnd = false) {
     const pending = sending.get(chatId);
     const entries = pending && !history.some(message => message.request_id === pending.request_id)
       ? [...history, pending] : history;
-    const empty = get('project-empty');
-    empty.hidden = entries.length > 0 || Boolean(chatRun(chatId));
-    empty.textContent = chatId ? 'Начни разговор — напиши сообщение ниже.'
-      : archiveView ? 'Выбери чат, чтобы прочитать переписку.'
-        : catalog?.projects.some(project => !project.archived)
-          ? 'Выбери чат или создай новый через меню проекта или группы.'
-          : 'Создай проект, чтобы начать работу.';
-    messages.hidden = !entries.length;
-    // Snapshot open states before replacing history. Keep the outer and inner
-    // disclosures independent even while tool results stream in.
-    expandedDetails.clear();
-    const switched = renderedChatId !== chatId;
-    if (switched) animateNextHistory = true;
-    const previousItems = new Map();
-    if (!switched) {
-      for (const item of messages.children) {
-        if (item.dataset.historyKey) previousItems.set(item.dataset.historyKey, item);
-      }
-      for (const node of messages.querySelectorAll('details[data-detail-key]')) {
-        const key = node.dataset.detailKey;
-        if (node.classList.contains('project-activity')) {
-          // Only a user change becomes an override; an automatic open
-          // must not keep a finished batch expanded on the next render.
-          if (String(node.open) !== node.dataset.initialOpen) activityOverrides.set(key, node.open);
-        } else if (node.open) expandedDetails.add(key);
-      }
-    } else {
-      activityOverrides.clear();
-    }
-    renderedChatId = chatId;
-    const blocks = groupChatHistory(entries);
-    const working = Boolean(chatRun(chatId));
-    const nextItems = blocks.map((block, index) => {
-      if (block.kind === 'activity') return renderActivity(block, working && index === blocks.length - 1);
-      const message = block.message;
-      const item = element('li', '');
-      if (block.kind === 'tool') {
-        item.dataset.role = 'tool';
-        item.dataset.historyKey = 'activity:' + message.tool.id;
-        item.dataset.historyContent = JSON.stringify([message]);
-        item.append(toolDetail(message));
-        return item;
-      }
-      if (message.role === 'assistant' && !message.text?.trim() && message.thinking) {
-        item.dataset.role = 'thinking';
-        item.dataset.historyKey = `thinking:${message.timestamp ?? 'unknown'}:${index}`;
-        item.dataset.historyContent = JSON.stringify([message, modelLabel(message.model)]);
-        item.append(thinkingDetail(message, item.dataset.historyKey));
-        return item;
-      }
-      item.dataset.role = message.role;
-      item.dataset.origin = message.origin ?? '';
-      item.dataset.historyKey = message.request_id ? 'request:' + message.request_id
-        : `message:${message.role}:${message.timestamp ?? 'unknown'}:${index}`;
-      item.dataset.historyContent = JSON.stringify([message, modelLabel(message.model)]);
-      appendMessageTime(item, message);
-      const label = message.role === 'assistant' ? (modelLabel(message.model) || 'Lyra')
-        : { orchestrator: 'Оркестратор', lyra: 'Lyra · Следующий шаг' }[message.origin] ?? '';
-      if (label) item.append(element('strong', label));
-      if (message.thinking) {
-        item.append(thinkingDetail(message, `message:${message.timestamp ?? 'unknown'}:${index}`));
-      }
-      if (message.text) {
-        item.append(message.role === 'assistant' || message.role === 'user'
-          ? renderMarkdown(message.text) : element('p', message.text));
-        if (message.role === 'assistant') appendUsage(item, message);
-        if (message.role === 'assistant' || message.role === 'user') item.append(copyButton(() => message.text));
-      }
-      return item;
+    renderSavedHistory({
+      chatId, entries, working: Boolean(chatRun(chatId)), scrollToEnd,
+      emptyText: chatId ? 'Начни разговор — напиши сообщение ниже.'
+        : archiveView ? 'Выбери чат, чтобы прочитать переписку.'
+          : catalog?.projects.some(project => !project.archived)
+            ? 'Выбери чат или создай новый через меню проекта или группы.'
+            : 'Создай проект, чтобы начать работу.',
     });
-    const enteringChat = animateNextHistory && nextItems.length > 0;
-    if (enteringChat) animateNextHistory = false;
-    const reconciled = nextItems.map(next => {
-      const previous = previousItems.get(next.dataset.historyKey);
-      if (!previous) {
-        if (!enteringChat && !switched) next.classList.add('project-message-enter');
-        return next;
-      }
-      const oldActivity = previous.querySelector(':scope > .project-activity');
-      const newActivity = next.querySelector(':scope > .project-activity');
-      if (oldActivity && newActivity) {
-        // Keep the disclosure itself mounted so automatic close/open can
-        // animate even when a new result changes its children.
-        if (previous.dataset.historyContent !== next.dataset.historyContent) {
-          oldActivity.replaceChildren(...newActivity.children);
-          previous.dataset.historyContent = next.dataset.historyContent;
-        }
-        oldActivity.dataset.initialOpen = newActivity.dataset.initialOpen;
-        if (oldActivity.open !== newActivity.open) oldActivity.open = newActivity.open;
-        return previous;
-      }
-      return previous.dataset.historyContent === next.dataset.historyContent ? previous : next;
-    });
-    // Reconcile in place; appending all existing nodes would restart CSS
-    // animations and discard focus on every history poll.
-    for (const [index, item] of reconciled.entries()) {
-      if (messages.children[index] !== item) messages.insertBefore(item, messages.children[index] ?? null);
-    }
-    while (messages.children.length > reconciled.length) messages.lastElementChild.remove();
-    if (enteringChat) {
-      messages.classList.remove('project-chat-enter');
-      void messages.offsetWidth;
-      messages.classList.add('project-chat-enter');
-    }
-    if (scrollToEnd || switched || enteringChat) chatScroll.goToEnd();
-    else chatScroll.changed();
   }
 
   function renderLiveThinking(delegation) {
@@ -1111,8 +888,8 @@ export function createProjects({ onSelection = () => {} } = {}) {
   async function refreshHistory() {
     const requestId = ++historyRequest;
     if (!chatId || !online) return;
+    const path = `/projects/${projectId}/sessions/${chatId}`;
     try {
-      const path = `/projects/${projectId}/sessions/${chatId}`;
       const next = await readHistory(path);
       if (requestId === historyRequest && online && path === `/projects/${projectId}/sessions/${chatId}`) {
         if (JSON.stringify(history) !== JSON.stringify(next)) {
@@ -1125,7 +902,8 @@ export function createProjects({ onSelection = () => {} } = {}) {
       // into a different chat.
       return next;
     } catch (error) {
-      if (requestId === historyRequest) report(error.message, true);
+      if (requestId === historyRequest && online && path === `/projects/${projectId}/sessions/${chatId}`
+          && !uncertain.has(chatId)) showChatNotice(chatId, error.message, true);
     }
   }
 
@@ -1237,6 +1015,7 @@ export function createProjects({ onSelection = () => {} } = {}) {
       for (const id of result.deleted_session_ids) {
         drafts.delete(id);
         uncertain.delete(id);
+        chatNotices.delete(id);
         chatModels.delete(id);
       }
       await refresh();
@@ -1414,12 +1193,13 @@ export function createProjects({ onSelection = () => {} } = {}) {
   get('retry-project-task').onclick = async () => {
     if (get('retry-project-task').disabled) return;
     const chat = selectedChat();
-    const target = recoveryTarget(selectedProject(), taskChat(chat), prompt.value);
+    const draft = prompt.value;
+    const target = recoveryTarget(selectedProject(), taskChat(chat), draft);
     if (!target || chat?.archived) return;
     await save('/projects/tasks/retry', target, async result => {
-      drafts.delete(chat.id);
+      if (drafts.get(chat.id) === draft) drafts.delete(chat.id);
       if (chatId === chat.id) {
-        prompt.value = '';
+        if (prompt.value === draft) prompt.value = '';
         await refresh({project: target.project_id, chat: result.chat_session_id ?? result.project_session_id});
       } else {
         await refresh();
@@ -1473,25 +1253,22 @@ export function createProjects({ onSelection = () => {} } = {}) {
     sending.set(chat.id, { role: 'user', origin: 'dashboard', model, text, request_id: requestId, timestamp: Date.now() });
     drafts.delete(chat.id);
     prompt.value = '';
-    report();
+    showChatNotice(chat.id);
     renderHistory(true);
     updateControls();
     let restoreDraft = false;
+    let ambiguous = false;
     try {
       const reply = await request('/projects/run', payload);
       restoreDraft = reply.structuredContent?.stop_reason === 'cancelled_by_user';
-      if (chatId === chat.id) {
-        if (restoreDraft) report('Остановлено пользователем.');
-        else if (reply.structuredContent?.truncated) report('Ответ достиг лимита генерации.');
-      }
+      if (restoreDraft) showChatNotice(chat.id, 'Остановлено пользователем.');
+      else if (reply.structuredContent?.truncated) showChatNotice(chat.id, 'Ответ достиг лимита генерации.');
     } catch (error) {
       restoreDraft = true;
-      const ambiguous = error.status == null || error.status >= 500 || error.status === 409;
+      ambiguous = error.status == null || error.status >= 500 || error.status === 409;
       if (ambiguous) uncertain.set(chat.id, payload);
-      if (chatId === chat.id) {
-        report(ambiguous ? error.message + ' Повторная отправка того же запроса проверит сохранённый результат без повторного запуска принятой задачи.' : error.message, true);
-        await refresh();
-      }
+      showChatNotice(chat.id, ambiguous ? error.message + ' Повторная отправка того же запроса проверит сохранённый результат без повторного запуска принятой задачи.' : error.message, true);
+      if (chatId === chat.id && online) await refresh();
     } finally {
       // A stopped/failed send can already have been persisted. Check the
       // original chat even when the user has navigated away before it ends.
@@ -1501,8 +1278,9 @@ export function createProjects({ onSelection = () => {} } = {}) {
           : undefined;
       sending.delete(chat.id);
       const recorded = saved?.some(message => message.request_id === requestId);
-      if (recorded) uncertain.delete(chat.id);
-      if (restoreDraft && !drafts.has(chat.id) && !recorded) {
+      // A saved user message is not a terminal receipt. Preserve the same
+      // request_id on ambiguous failures even if its prompt is in history.
+      if (restoreDraft && !drafts.has(chat.id) && (ambiguous || !recorded)) {
         drafts.set(chat.id, text);
         if (chatId === chat.id) prompt.value = text;
       }
@@ -1533,6 +1311,7 @@ export function createProjects({ onSelection = () => {} } = {}) {
     },
     update(connected, state, models, labels) {
       const previous = chatRun(chatId);
+      const reconnected = connected && !online;
       if (online && !connected) {
         // Do not publish an in-flight response from the old connection.
         historyRequest++;
@@ -1548,7 +1327,7 @@ export function createProjects({ onSelection = () => {} } = {}) {
       if (labelsChanged || Boolean(previous) !== Boolean(current) || (current && current[0] !== previous?.[0])) {
         renderHistory();
       }
-      if ((previous && !current && connected) || (current && (
+      if (reconnected || (previous && !current && connected) || (current && (
         current[0] !== previous?.[0] ||
         current[1].history_revision !== previous?.[1].history_revision
       ))) {
@@ -1556,39 +1335,6 @@ export function createProjects({ onSelection = () => {} } = {}) {
       }
     },
   };
-}
-
-export function usageLabel(usage) {
-  if (!usage) return '';
-  return [
-    Number.isFinite(usage.input_tokens) ? 'Вход: ' + whole.format(usage.input_tokens) : '',
-    Number.isFinite(usage.output_tokens) ? 'Выход: ' + whole.format(usage.output_tokens) : '',
-  ].filter(Boolean).join(' · ');
-}
-
-function appendUsage(item, message) {
-  const label = usageLabel(message.usage);
-  if (!label) return;
-  const node = element('small', label + ' ток.');
-  node.className = 'project-message-usage';
-  node.title = 'По отчёту модели за одну генерацию; вход включает кэшированные токены.';
-  item.append(node);
-}
-
-function appendMessageTime(item, message) {
-  if (message.timestamp == null) return;
-  const date = new Date(message.timestamp);
-  if (Number.isNaN(date.getTime())) return;
-  const time = element('time', date.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' }));
-  time.className = 'project-message-time';
-  time.dateTime = date.toISOString();
-  const full = date.toLocaleString('ru-RU');
-  const end = message.tool?.finished_at == null ? null : new Date(message.tool.finished_at);
-  time.title = end && !Number.isNaN(end.getTime())
-    ? `Вызов: ${full}\nРезультат: ${end.toLocaleString('ru-RU')}`
-    : full;
-  time.setAttribute('aria-label', time.title);
-  item.append(time);
 }
 
 function setOptions(select, pairs, selected) {
