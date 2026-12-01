@@ -454,6 +454,10 @@ impl Store {
         }
     }
 
+    pub(super) fn add_compute_project(&self, name: String) -> Result<u64> {
+        self.save(SaveProject { id: None, name, folders: None }).map(|project| project.id)
+    }
+
     fn snapshot(&self) -> Result<Arc<Catalog>> {
         let path = self.directory.join("projects.json");
         self.cache.read(&path, || self.read_disk()).map_err(storage)

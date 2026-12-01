@@ -69,9 +69,109 @@ export function createDevices() {
   const nodeOutputs = get('device-node-outputs');
   const nodeSave = get('device-node-save');
   const nodeStatus = get('device-node-status');
+  const extraList = get('device-node-projects');
+  const extraAdd = get('device-node-project-add');
+  const remoteList = get('device-remote-projects');
+  let additional = [];
+  let selectedRoots = [];
+  function renderExtras() {
+    extraList.replaceChildren();
+    for (const project of additional) {
+      const row = document.createElement('div');
+      row.className = 'device-fields device-security';
+      function field(label, value, change, multiline = false) {
+        const wrapper = document.createElement('label');
+        wrapper.className = 'device-fields';
+        const title = document.createElement('span');
+        title.textContent = label;
+        const input = document.createElement(multiline ? 'textarea' : 'input');
+        input.value = value;
+        input.spellcheck = false;
+        if (multiline) input.rows = 2;
+        input.addEventListener('input', () => { change(input.value); update(); });
+        wrapper.append(title, input);
+        row.append(wrapper);
+        return input;
+      }
+      field('Название', project.name, value => { project.name = value; });
+      const folder = field('Абсолютная папка', project.root, value => { project.root = value; });
+      // Existing workspace identity cannot be assigned a different path in the UI.
+      folder.readOnly = (nodeProfile?.additional ?? []).some(saved => saved.id === project.id);
+      const checkLabel = document.createElement('label');
+      checkLabel.className = 'pin';
+      const checks = document.createElement('input');
+      checks.type = 'checkbox';
+      checks.checked = project.native_checks;
+      checks.dataset.extraChecks = '';
+      checkLabel.append(checks, document.createTextNode(' Нативные проверки'));
+      row.append(checkLabel);
+      const outputs = field('Каталоги сборки (по одному на строку)', project.output_dirs.join('\n'), value => {
+        project.output_dirs = value.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+      }, true);
+      outputs.dataset.extraOutputs = '';
+      checks.addEventListener('change', () => {
+        project.native_checks = checks.checked;
+        outputs.disabled = !checks.checked;
+        update();
+      });
+      const remove = document.createElement('button');
+      remove.className = 'unload';
+      remove.type = 'button';
+      const saved = (nodeProfile?.additional ?? []).some(entry => entry.id === project.id);
+      remove.textContent = !saved ? 'Убрать' : project.enabled ? 'Отключить доступ' : 'Разрешить доступ';
+      if (!project.enabled) {
+        row.dataset.disabledProject = '';
+        const note = document.createElement('span');
+        note.className = 'secondary';
+        note.textContent = 'Доступ отключён. Идентификатор и настройки сохранены.';
+        row.append(note);
+      }
+      remove.addEventListener('click', () => {
+        if (saved) {
+          if (project.enabled && !window.confirm('Отключить доступ к проекту? Его файлы и история не удаляются.')) return;
+          project.enabled = !project.enabled;
+        } else additional = additional.filter(entry => entry.id !== project.id);
+        renderExtras();
+        update();
+      });
+      row.append(remove);
+      extraList.append(row);
+    }
+  }
+  function renderRemoteRoots() {
+    remoteList.replaceChildren();
+    const available = observed?.workspaces ?? selectedRoots;
+    if (!available.length) {
+      remoteList.textContent = 'Проверь подключение Node для получения списка проектов.';
+      return;
+    }
+    for (const project of available) {
+      const label = document.createElement('label');
+      label.className = 'pin device-project-choice';
+      const checkbox = document.createElement('input');
+      checkbox.type = 'checkbox';
+      checkbox.checked = project.id === "primary" || selectedRoots.some(item => item.id === project.id && item.root === project.root);
+      checkbox.dataset.primary = String(project.id === 'primary');
+      const detail = document.createElement('span');
+      detail.textContent = project.name + ' · ' + project.root;
+      checkbox.addEventListener('change', () => {
+        selectedRoots = selectedRoots.filter(item => item.id !== project.id);
+        if (checkbox.checked) selectedRoots.push(project);
+        // Keep selections in the offered order so persisted comparisons are stable.
+        selectedRoots = available.filter(item => selectedRoots.some(selected => selected.id === item.id && selected.root === item.root));
+        update();
+      });
+      label.append(checkbox, detail);
+      remoteList.append(label);
+    }
+  }
   const nodeDraft = () => ({
     root: nodeRoot.value.trim(), native_checks: nodeChecks.checked,
     output_dirs: nodeChecks.checked ? nodeOutputs.value.split(/\r?\n/).map(line => line.trim()).filter(Boolean) : [],
+    additional: additional.map(project => ({
+      id: project.id, name: project.name.trim(), enabled: project.enabled, root: project.root.trim(), native_checks: project.native_checks,
+      output_dirs: project.native_checks ? project.output_dirs : [],
+    })),
   });
 
   const say = (text, error = false) => {
@@ -83,6 +183,7 @@ export function createDevices() {
     alias: alias.value.trim(), root: root.value,
     pi_runtime: runtime.value.trim(), pi_entry: entry.value.trim(),
     start_rustingstrata: strata.checked, tunnel_alias: tunnel.value.trim(), auto_tunnel: autoTunnel.checked,
+    workspaces: selectedRoots,
   });
   function hideToken() {
     get('device-token').textContent = '';
@@ -108,10 +209,24 @@ export function createDevices() {
     nodeRoot.disabled = !online || busy || !nodeMode;
     nodeChecks.disabled = !online || busy || !nodeMode || (!nodeBackend && !nodeChecks.checked);
     nodeOutputs.disabled = !online || busy || !nodeMode || !nodeChecks.checked;
+    extraAdd.disabled = !online || busy || !nodeMode || additional.length >= 63;
+    for (const [index, row] of Array.from(extraList.children).entries()) {
+      for (const input of row.querySelectorAll('input, textarea, button')) {
+        input.disabled = !online || busy || !nodeMode
+          || (input.hasAttribute('data-extra-checks') && !nodeBackend && !additional[index].native_checks)
+          || (input.hasAttribute('data-extra-outputs') && !additional[index].native_checks);
+      }
+    }
+    for (const checkbox of remoteList.querySelectorAll('input')) {
+      checkbox.disabled = !online || busy || nodeMode || checkbox.dataset.primary === 'true';
+    }
     nodeSave.disabled = !online || busy || !nodeMode || !nodeRoot.value.trim()
-      || (nodeChecks.checked && !nodeBackend) || nodeDraft().output_dirs.length > 16;
+      || (nodeChecks.checked && !nodeBackend) || nodeDraft().output_dirs.length > 16
+      || additional.some(project => !project.name.trim() || !project.root.trim()
+        || (project.enabled && project.native_checks && (!nodeBackend || project.output_dirs.length > 16)));
     get('device-node-launch').hidden = !nodeProfile || JSON.stringify(nodeDraft()) !== JSON.stringify({
       root: nodeProfile.root, native_checks: nodeProfile.native_checks, output_dirs: nodeProfile.output_dirs,
+      additional: nodeProfile.additional ?? [],
     });
     for (const field of [alias, tunnel, runtime, entry, strata, autoTunnel]) field.disabled = !online || busy || nodeMode;
     if (managed) {
@@ -126,7 +241,8 @@ export function createDevices() {
       !root.value || !runtime.value.trim() || !entry.value.trim();
     reveal.disabled = !online || busy || nodeMode || !profile || !tokenReady;
     rotate.disabled = !online || busy || nodeMode || !profile;
-    const matches = profile && Object.keys(profile).every(key => profile[key] === draft()[key]);
+    const currentDraft = draft();
+    const matches = profile && Object.keys(profile).every(key => JSON.stringify(profile[key]) === JSON.stringify(currentDraft[key]));
     launch.hidden = !matches;
     if (!matches || nodeMode) hideToken();
   }
@@ -150,6 +266,8 @@ export function createDevices() {
     get('device-summary').textContent = profile ? 'Профиль сохранён · ' + profile.alias : 'Нет сохранённого профиля';
     alias.value = profile?.alias ?? snapshot.binding?.alias ?? '';
     root.value = profile?.root ?? snapshot.binding?.root ?? '';
+    selectedRoots = profile?.workspaces ?? [];
+    renderRemoteRoots();
     tunnel.value = profile?.tunnel_alias ?? '';
     runtime.value = profile?.pi_runtime ?? '';
     entry.value = profile?.pi_entry ?? '';
@@ -166,7 +284,9 @@ export function createDevices() {
       get('device-tunnel-command').textContent = 'ssh -N -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ExitOnForwardFailure=yes -o ForwardAgent=no -o ForwardX11=no -o ControlMaster=no -o ControlPath=none -o PermitLocalCommand=no -o ForkAfterAuthentication=no -o ClearAllForwardings=no -R 127.0.0.1:8788:127.0.0.1:8788 -- ' + profile.tunnel_alias;
       get('device-codex-config').textContent = CODEX_CONFIG;
     }
-    renderObserved(observed && observed.root === root.value ? observed : null);
+    if (observed && observed.root !== root.value) observed = null;
+    renderRemoteRoots();
+    renderObserved(observed);
     hideToken();
     update();
   }
@@ -185,6 +305,8 @@ export function createDevices() {
     nodeRoot.value = nodeProfile?.root ?? '';
     nodeChecks.checked = nodeProfile?.native_checks ?? false;
     nodeOutputs.value = (nodeProfile?.output_dirs ?? []).join('\n');
+    additional = (nodeProfile?.additional ?? []).map(project => ({ ...project, output_dirs: [...project.output_dirs] }));
+    renderExtras();
     get('device-node-backend').textContent = nodeBackend
       ? 'Backend: ' + nodeBackend + ' (наличие, не проверка изоляции)'
       : 'Нативная песочница недоступна на этом устройстве. Разрешены только файловые инструменты.';
@@ -238,6 +360,7 @@ export function createDevices() {
     epoch++;
     observed = null;
     renderObserved(null);
+    renderRemoteRoots();
     hideToken();
     selectRole(role);
     say('Загружаем настройки…');
@@ -255,6 +378,13 @@ export function createDevices() {
     });
   }
   for (const field of [nodeRoot, nodeChecks, nodeOutputs]) field.addEventListener('input', update);
+  extraAdd.addEventListener('click', () => {
+    if (extraAdd.disabled) return;
+    additional.push({ id: crypto.randomUUID(), name: '', enabled: true, root: '', native_checks: false, output_dirs: [] });
+    renderExtras();
+    update();
+    extraList.lastElementChild?.querySelector('input')?.focus();
+  });
   nodeSave.addEventListener('click', () => {
     if (nodeSave.disabled) return;
     action(async current => {
@@ -324,7 +454,9 @@ export function createDevices() {
     tunnel.value = pairing.tunnel_alias;
     autoTunnel.checked = true;
     root.value = '';
+    selectedRoots = [];
     observed = null;
+    renderRemoteRoots();
     renderObserved(null);
     pairStatus.textContent = 'Выбрано сопряжение. Проверь Node после добавления ключей.';
     update();
@@ -332,6 +464,8 @@ export function createDevices() {
   alias.addEventListener('input', () => {
     observed = null;
     root.value = profile?.alias === alias.value.trim() ? profile.root : '';
+    selectedRoots = profile?.alias === alias.value.trim() ? (profile.workspaces ?? []) : [];
+    renderRemoteRoots();
     renderObserved(null);
     update();
   });
@@ -341,11 +475,16 @@ export function createDevices() {
     say('Проверяем SSH и возможности Node…');
     root.value = '';
     observed = null;
+    renderRemoteRoots();
     renderObserved(null);
     const info = await request('probe', { alias: target });
     if (!current()) return;
     observed = info;
     root.value = info.root;
+    const previouslySelected = selectedRoots;
+    selectedRoots = (info.workspaces ?? []).filter(project => project.id === 'primary' ||
+      previouslySelected.some(selected => selected.id === project.id && selected.root === project.root));
+    renderRemoteRoots();
     if (!tunnel.value) tunnel.value = target + '-tunnel';
     renderObserved(info);
     say('Node ответил. Проверь рабочую папку и выданные разрешения.');

@@ -289,12 +289,72 @@ administration routes, even through the SSH tunnel.
 
 The profiles are persisted in the local Lyra data directory as
 compute-profile.json and node-profile.json; compute-token.txt is separate.
-Existing explicit CLI options below remain available. There is still one
-pinned remote project/catalog, no unattended SSH key enrollment, no remote
-admin access, no per-command remote approval UI, and no device discovery.
+Existing explicit CLI options below remain available for the primary project.
+One paired laptop and a serial queue are supported; there is no unattended
+SSH key enrollment, remote admin access, per-command remote approval UI,
+or device discovery.
 The profile UI and managed tunnel require manual verification on actual
 hosts before use. A tunnel disconnect during a task may leave remote file
 changes applied; inspect the workspace before retrying.
+
+### Multiple remote projects
+
+In the laptop's Devices → Node settings, keep the existing primary folder
+and add additional projects with a name, absolute directory, and optional
+native check/build-output permissions per project. Only enabled projects
+are advertised. Lyra assigns an opaque identity when a project is added;
+enabled roots are canonicalized and must not overlap. Disabled entries
+retain their identity and can be re-enabled. Do not change the root of an
+existing identity; create a different project for a different directory.
+The primary workspace is retained for compatibility with the original
+single-project configuration. Up to 64 registered roots including primary
+and disabled entries are supported.
+
+On the compute PC, probe the Node again and select the additional projects
+that you intend to expose to Codex. Save and restart with --compute-saved.
+The existing primary remains selected. Each approved project receives its
+own stable Lyra project ID, chat history and queue entries in the compute
+catalog. MCP list_projects exposes each selected project's remote_workspace
+identity, name and exact native path; the orchestrator selects project_id
+and continues to omit workspace. It cannot register a root or change the
+mapping. Project paths are not interpreted as paths on the compute PC.
+
+New multi-root Node connections negotiate one exact authorized identity
+and root before running any tools, then negotiate Work/Review. The selected
+workspace cannot change during the session; file versions and sandbox
+policy belong only to that workspace. Single-root explicit CLI Nodes and
+saved Nodes with just primary enabled retain the original handshake.
+Upgrade both machines before using additional roots. All jobs remain
+serial across projects; no parallel remote execution is introduced.
+
+Removing a project from the desktop's selected list and restarting
+Compute-only hides it from MCP and excludes its queued tasks from dispatch.
+Existing history and pending work remain; pending tasks can resume if
+the same identity is approved again. Disabling a laptop project denies
+new Node sessions for that identity, but does not interrupt an already
+connected session or erase history on the desktop. Re-probe and save the
+desktop selection to reflect that change. Policies are checked on each
+new Node session; invalid active roots can block Node startup. No live
+revocation, project migration, or project deletion UI is introduced.
+
+The first startup preserves the existing primary project ID and records
+a separate workspace-bindings.json in the existing compute-projects
+directory. Bindings persist even for disabled projects. Reusing an old
+identity for another path or a bound path for another identity fails
+closed. If startup is interrupted between creation of a new catalog
+project and its binding write, the next startup refuses an unmapped
+catalog rather than guessing; inspect/restore the owner-controlled
+catalog and bindings before retrying. Back up these files before
+migration and never edit them while the server is running.
+
+Manual validation: create two separate scratch projects, approve both,
+and verify distinct project IDs and histories. Read/edit the same relative
+filename in each, check that it resolves only in the selected root, reject
+an unapproved ID and workspace override, and verify review cannot write.
+Disable one project, restart with the updated desktop selection, and
+verify its queued work does not run. Re-enable the same identity and
+verify its ID/history are preserved. No runtime validation is implied
+by the advertised capabilities.
 
 ### Manual connection check
 
@@ -360,13 +420,13 @@ before any retry; a new session starts with no read versions.
 
 This opt-in mode runs Pi and the selected local inference engine on the
 desktop, but exposes only remote file tools to the model. The laptop must run
-the updated Node version. One remote project and one serial Node session are
-supported. No desktop terminal, unrestricted Node shell, worker MCP, Code Mode,
+the updated Node version. A saved profile supports multiple owner-approved
+projects on one laptop and one serial Node session at a time. No desktop terminal, unrestricted Node shell, worker MCP, Code Mode,
 skill assets, direct guarded Git metadata access, or external/launch queue steps
 are available. An optional native sandbox can execute read-only checks on the
 workspace device. Review can read/list files and use enabled checks but cannot
-modify live sources; report unavailable checks as not run. The project root and SSH alias are fixed by the desktop owner; a remote
-client cannot register a different folder or host.
+modify live sources; report unavailable checks as not run. Project roots and the SSH alias are fixed by both owners; a remote client
+cannot register a different folder or host.
 
 Stop the ordinary Lyra server first. Keep desktop SSH Remote Login disabled;
 no inbound connection to the desktop is required. Start Ollama locally
@@ -702,8 +762,8 @@ workspace-write policy with protected metadata, granular network and
 toolchain/cache permissions, Node-side approvals and cancellation, and
 runtime validation/hardening of the protected compute worker. No agent command executes
 on the compute PC in compute-only mode, regardless of the Node's policy.
-Multiple remote projects, managed pairing revocation/discovery, and remote search/diff remain future
-work. Native check isolation and compatibility must be validated on real
+Multiple paired devices, live revocation, managed pairing revocation/discovery,
+and remote search/diff remain future work. Native check isolation and compatibility must be validated on real
 hosts; do not treat this experimental policy as a hardened security product.
 
 Manual checks for this phase: on a scratch Mac project, verify no-token and
