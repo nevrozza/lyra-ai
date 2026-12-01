@@ -302,12 +302,53 @@ pub(super) fn local_info() -> serde_json::Value {
 }
 
 
+#[cfg(unix)]
+fn authorization_file(create: bool) -> io::Result<Option<(PathBuf, fs::File)>> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+    let uid = unsafe { libc::geteuid() };
+    if uid == 0 { return Err(invalid("Manage keys as the unprivileged workspace owner")); }
+    let home = std::env::var_os("HOME").map(PathBuf::from)
+        .ok_or_else(|| invalid("HOME is not configured"))?.canonicalize()?;
+    let home_meta = fs::metadata(&home)?;
+    if !home_meta.is_dir() || home_meta.uid() != uid || home_meta.mode() & 0o022 != 0 {
+        return Err(invalid("Home directory must belong to this user and not be group/world writable"));
+    }
+    let ssh = home.join(".ssh");
+    match fs::symlink_metadata(&ssh) {
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink()
+            && meta.uid() == uid && meta.mode() & 0o022 == 0 => {},
+        Ok(_) => return Err(invalid("Unsafe .ssh directory; inspect it locally")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            if !create { return Ok(None); }
+            fs::DirBuilder::new().mode(0o700).create(&ssh)?;
+        }
+        Err(error) => return Err(error),
+    }
+    let path = ssh.join("authorized_keys");
+    // Open without following a symlink; append under the file lock so no
+    // existing entries are replaced. Open nonblocking to reject a FIFO
+    // without hanging. Other local tools may not honor the advisory lock.
+    let file = match fs::OpenOptions::new().read(true).append(true).create(create)
+        .mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&path) {
+        Ok(file) => file,
+        Err(error) if !create && error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.uid() != uid || meta.nlink() != 1 || meta.mode() & 0o022 != 0
+        || meta.len() > 1024 * 1024 {
+        return Err(invalid("Unsafe authorized_keys file; inspect it locally"));
+    }
+    file.try_lock().map_err(|error| invalid(format!("authorized_keys is busy: {error}")))?;
+    Ok(Some((path, file)))
+}
+
 /// Explicit laptop-owner action: install only the two reconstructed
 /// restricted public-key lines in the standard OpenSSH authorization file.
 /// Never accept raw authorized_keys options or remote commands from input.
 #[cfg(unix)]
 pub(super) fn authorize(bundle: Bundle) -> io::Result<serde_json::Value> {
-    use std::{io::{Read, Write}, os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt}};
+    use std::io::{Read, Write};
     let uid = unsafe { libc::geteuid() };
     if uid == 0 { return Err(invalid("Authorize keys as the unprivileged workspace owner")); }
     let host_key = key(fs::read_to_string("/etc/ssh/ssh_host_ed25519_key.pub")?.trim_end())?;
@@ -325,34 +366,7 @@ pub(super) fn authorize(bundle: Bundle) -> io::Result<serde_json::Value> {
     let tunnel_key = key(&bundle.tunnel_key)?;
     if node_key == tunnel_key { return Err(invalid("Node and tunnel keys must be distinct")); }
     let lines = authorized_lines(&bundle.node_executable, &node_key, &tunnel_key);
-    let home = std::env::var_os("HOME").map(PathBuf::from)
-        .ok_or_else(|| invalid("HOME is not configured"))?.canonicalize()?;
-    let home_meta = fs::metadata(&home)?;
-    if !home_meta.is_dir() || home_meta.uid() != uid || home_meta.mode() & 0o022 != 0 {
-        return Err(invalid("Home directory must belong to this user and not be group/world writable"));
-    }
-    let ssh = home.join(".ssh");
-    match fs::symlink_metadata(&ssh) {
-        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink()
-            && meta.uid() == uid && meta.mode() & 0o022 == 0 => {},
-        Ok(_) => return Err(invalid("Unsafe .ssh directory; inspect it locally")),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            fs::DirBuilder::new().mode(0o700).create(&ssh)?;
-        }
-        Err(error) => return Err(error),
-    }
-    let path = ssh.join("authorized_keys");
-    // Open without following a symlink; append under the file lock so no
-    // existing entries are replaced. Open nonblocking to reject a FIFO
-    // without hanging. Other local tools may not honor the advisory lock.
-    let mut file = fs::OpenOptions::new().read(true).append(true).create(true)
-        .mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&path)?;
-    let meta = file.metadata()?;
-    if !meta.is_file() || meta.uid() != uid || meta.nlink() != 1 || meta.mode() & 0o022 != 0
-        || meta.len() > 1024 * 1024 {
-        return Err(invalid("Unsafe authorized_keys file; inspect it locally"));
-    }
-    file.try_lock().map_err(|error| invalid(format!("authorized_keys is busy: {error}")))?;
+    let (path, mut file) = authorization_file(true)?.ok_or_else(|| invalid("Missing authorization file"))?;
     let mut existing = String::new();
     (&mut file).take(1024 * 1024 + 1).read_to_string(&mut existing)?;
     if existing.len() > 1024 * 1024 { return Err(invalid("authorized_keys exceeds size limit")); }
@@ -384,4 +398,78 @@ pub(super) fn authorize(bundle: Bundle) -> io::Result<serde_json::Value> {
 #[cfg(not(unix))]
 pub(super) fn authorize(_: Bundle) -> io::Result<serde_json::Value> {
     Err(invalid("Guided key authorization currently supports macOS/Linux laptop owners"))
+}
+
+
+/// Remove only exact Lyra-generated restrictions for this public bundle.
+/// Preserve all unrelated bytes, and reject differently authorized copies
+/// of either public key rather than pretending to revoke them.
+#[cfg(unix)]
+pub(super) fn revoke(bundle: Bundle) -> io::Result<serde_json::Value> {
+    use std::{io::{Read, Seek, Write}, os::unix::fs::{MetadataExt, PermissionsExt}};
+    if unsafe { libc::geteuid() } == 0 {
+        return Err(invalid("Revoke keys as the unprivileged workspace owner"));
+    }
+    let host_key = key(fs::read_to_string("/etc/ssh/ssh_host_ed25519_key.pub")?.trim_end())?;
+    if key(&bundle.host_key)? != host_key {
+        return Err(invalid("Pairing bundle is for a different SSH host"));
+    }
+    // An older bundle may refer to a previously installed executable.
+    // Validate its grammar, but use the exact old forced-command line.
+    validate_executable(&bundle.node_executable)?;
+    let node_key = key(&bundle.node_key)?;
+    let tunnel_key = key(&bundle.tunnel_key)?;
+    if node_key == tunnel_key { return Err(invalid("Node and tunnel keys must be distinct")); }
+    let lines = authorized_lines(&bundle.node_executable, &node_key, &tunnel_key);
+    let blobs = [node_key.split_whitespace().nth(1).unwrap(), tunnel_key.split_whitespace().nth(1).unwrap()];
+    // Leave the gate closed even on a failed or incomplete revocation.
+    // This also invalidates the generation of every existing Node session.
+    super::node_access::block_and_change(|| {
+        let Some((path, mut file)) = authorization_file(false)? else {
+            return Ok(serde_json::json!({"removed":0,"blocked":true}));
+        };
+        let mut existing = String::new();
+        (&mut file).take(1024 * 1024 + 1).read_to_string(&mut existing)?;
+        if existing.len() > 1024 * 1024 { return Err(invalid("authorized_keys exceeds size limit")); }
+        let mut retained = String::new();
+        let mut removed = 0usize;
+        for raw in existing.split_inclusive('\n') {
+            let line = raw.trim();
+            if line.starts_with('#') {
+                retained.push_str(raw);
+            } else if lines.iter().any(|expected| expected == line) {
+                removed += 1;
+            } else if line.split_whitespace().any(|field| blobs.contains(&field)) {
+                return Err(invalid("A supplied key has different restrictions; Node remains blocked; inspect authorized_keys manually"));
+            } else {
+                retained.push_str(raw);
+            }
+        }
+        if removed != 0 {
+            let parent = path.parent().ok_or_else(|| invalid("Missing authorized_keys parent"))?;
+            let metadata = file.metadata()?;
+            let mut replacement = tempfile::NamedTempFile::new_in(parent)?;
+            replacement.as_file().set_permissions(fs::Permissions::from_mode(metadata.mode() & 0o777))?;
+            replacement.write_all(retained.as_bytes())?;
+            replacement.as_file().sync_all()?;
+            // Local writers should coordinate with the lock; detect common
+            // concurrent replacement/append cases before atomic publication.
+            let current = fs::symlink_metadata(&path)?;
+            file.seek(io::SeekFrom::Start(0))?;
+            let mut check = String::new();
+            (&mut file).take(1024 * 1024 + 1).read_to_string(&mut check)?;
+            if current.dev() != metadata.dev() || current.ino() != metadata.ino()
+                || current.nlink() != 1 || current.mode() != metadata.mode()
+                || current.uid() != metadata.uid() || check != existing {
+                return Err(invalid("authorized_keys changed during revocation; Node remains blocked"));
+            }
+            replacement.persist(&path).map_err(|error| error.error)?;
+        }
+        Ok(serde_json::json!({"removed":removed,"blocked":true,"path":path}))
+    })
+}
+
+#[cfg(not(unix))]
+pub(super) fn revoke(_: Bundle) -> io::Result<serde_json::Value> {
+    Err(invalid("Guided key revocation currently supports macOS/Linux laptop owners"))
 }
