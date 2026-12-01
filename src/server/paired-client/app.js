@@ -96,16 +96,21 @@ function providerPanel(name, provider, isStrata) {
   }
   return panel;
 }
+let renderedResources;
 function renderResources(snapshot) {
+  const serialized = JSON.stringify(snapshot ?? null);
+  if (serialized === renderedResources) return;
   const bars = $("resource-bars"), models = $("compute-models");
+  const scroll = Array.from(models.querySelectorAll(".model-catalog"), list => list.scrollTop);
   bars.replaceChildren(); models.replaceChildren();
   if (!snapshot) {
     $("resource-state").textContent = "Нет актуальных данных от ПК.";
     models.append(text("p", "Каталог появится после подключения.", "hint"));
+    renderedResources = serialized;
     return;
   }
   const hw = snapshot.hardware || {};
-  $("resource-state").textContent = "Данные с ПК · активных задач: " + (snapshot.active_tasks ?? "—");
+  $("resource-state").textContent = "Данные с ПК · активных исполнений: " + (snapshot.active_tasks ?? "—");
   bars.append(gauge("CPU", hw.cpu_percent), memoryGauge("RAM", hw.ram));
   for (const gpu of Array.isArray(hw.gpus) ? hw.gpus : []) {
     const card = text("div", "", "gpu-resource");
@@ -116,6 +121,8 @@ function renderResources(snapshot) {
   }
   if (!Array.isArray(hw.gpus) || !hw.gpus.length) bars.append(text("p", "Данные GPU недоступны.", "hint"));
   models.append(providerPanel("Ollama", snapshot.ollama, false), providerPanel("RustingStrata", snapshot.rustingstrata, true));
+  models.querySelectorAll(".model-catalog").forEach((list, i) => { list.scrollTop = scroll[i] || 0; });
+  renderedResources = serialized;
 }
 async function refresh() {
   if (refreshing) return;
