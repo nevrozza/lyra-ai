@@ -255,6 +255,7 @@ Use the PC's actual private IPv4 address (or loopback for local development).
 The address and port are examples, not defaults. This mode holds the common
 Lyra server lock and requires the same protected Pi runtime as SSH compute.
 It starts no ordinary dashboard, HTTP MCP, SSH tunnel or LAN telemetry.
+A separate local-only pairing dashboard is available on port 8790.
 Ollama must be available locally; optionally add
 `--paired-start-rustingstrata` to start the configured engine. No new port
 opens in normal Lyra or legacy Compute-only mode.
@@ -264,7 +265,7 @@ one-time pairing bundle, `revoke` to revoke the enrolled device, `status`
 to inspect the transport status, and `quit` to stop. Treat the displayed
 bundle as a secret. Do not copy it into logs or send it through an untrusted
 channel. Redirected input/output cannot enroll or revoke via these commands.
-The owner UI and tray integration will replace this temporary interface.
+The owner UI now provides the same pair/revoke actions; the terminal commands remain optional.
 
 After authentication the client must send `Projects` as its first RPC
 (within 30 seconds), containing zero to 64 previously locally approved
@@ -421,10 +422,46 @@ old connection; a fresh epoch advertises only the remaining enabled
 projects. This intentionally interrupts active remote work, rather than
 allowing a revoked session to continue. Neither process needs a manual
 restart for project additions or removals. The CLI remains available
-for offline administration. Pairing is still terminal-based; automatic
+for offline administration. Pairing is now available in the owner UI; automatic
 Codex working-directory discovery, a native packaged window, simplified
 host setup, and legacy SSH removal are not part of this change.
 
 Both devices need the updated manifest acknowledgement protocol. No
 automatic migration of ordinary/SSH catalogs is performed. The live
 flow still needs compilation and real two-device verification.
+
+## Owner pairing dashboards
+
+Start the paired compute host with the existing explicit protected-runtime
+launch options. Its pairing dashboard binds only 127.0.0.1:8790 (override
+with `--paired-ui-port`). Start `lyra-client serve` on the laptop, even
+before it is paired. Both processes print a private owner URL at interactive
+startup. Open each URL on its own device; the random per-process fragment
+credential is independent of the device enrollment and local MCP tokens.
+
+1. In Lyra Compute, click **Создать код сопряжения**.
+2. Copy the five-minute single-use bundle to the laptop using a trusted
+   channel and paste it into Lyra Client.
+3. Click **Подключиться**. The client persists its peer and uses the same
+   enrolled TLS link for its first project manifest; it then reconnects
+   automatically with the saved credentials.
+4. Explicitly enable workspace access on the laptop. Pairing never
+   automatically grants a new PC the previous peer's workspace permissions.
+
+The host UI has only pairing status, offer generation and revocation
+routes, with strict loopback Host/Origin checks and the owner credential.
+It does not expose inference, project files, desktop commands or the
+ordinary dashboard. Client-side pairing and forgetting are serialized by
+a bounded owner command actor; disconnecting the browser does not cancel
+a submitted enrollment or detach its teardown. Forgetting blocks workspace
+access, stops and joins the old connection supervisor, then clears the
+saved peer. Revoke separately on the old compute PC. A failed supervisor
+cleanup disables further pairing in the running process; inspect local
+work before restarting. Host revocation invalidates the device and signals
+the link to close; already applied operations are not rolled back.
+
+These are local browser interfaces, not native packaged windows. Startup
+still requires launching both programs and explicitly selecting the compute
+listener address and protected Pi runtime. Automatic runtime preparation,
+launcher/tray integration, telemetry and legacy SSH removal remain pending.
+Terminal pairing commands remain supported for offline administration.
