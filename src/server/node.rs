@@ -315,28 +315,15 @@ fn encode_frame(message: &Value) -> io::Result<Vec<u8>> {
     Ok(frame)
 }
 
-pub(super) fn validate_root(root: &Path) -> io::Result<std::path::PathBuf> {
-    if !root.is_absolute() { return Err(invalid("Node root must be an absolute directory")); }
-    let root = root.canonicalize()?;
-    if !root.is_dir() { return Err(invalid("Node root must be an existing directory")); }
-
-    let directory = crate::data_directory();
-    fs::create_dir_all(&directory)?;
-    let directory = directory.canonicalize()?;
-    let root_key = crate::run::path_key(&root);
-    let data_key = crate::run::path_key(&directory);
-    if crate::run::paths_overlap(&root_key, &data_key) {
-        return Err(invalid("Node workspace must not overlap Lyra's private data directory"));
+// Resolve the existing prefix even if the private directory is not yet
+// present. Check both the configured and resolved locations; a redirected
+// home/config directory must not become an authorized project.
+fn reject_private_overlap(root_key: &Path, private: &Path) -> io::Result<()> {
+    let private = std::path::absolute(private)?;
+    if crate::run::paths_overlap(root_key, &crate::run::path_key(&private)) {
+        return Err(invalid("Node workspace overlaps private owner data"));
     }
-    let agent_data = crate::agent_data_directory();
-    if crate::run::paths_overlap(&root_key, &crate::run::path_key(&agent_data))
-        || agent_data.canonicalize().is_ok_and(|path| crate::run::paths_overlap(&root_key, &crate::run::path_key(&path))) {
-        return Err(invalid("Node workspace must not overlap the ordinary Lyra data directory"));
-    }
-    let client_data = crate::client_data_directory()?;
-    // Check both the lexical name and the resolved existing ancestor, so
-    // an absent client directory under a symlinked parent is also excluded.
-    let mut existing = client_data.as_path();
+    let mut existing = private.as_path();
     let mut suffix = Vec::new();
     let resolved = loop {
         match existing.canonicalize() {
@@ -345,15 +332,27 @@ pub(super) fn validate_root(root: &Path) -> io::Result<std::path::PathBuf> {
                 break path;
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                suffix.push(existing.file_name().ok_or_else(|| invalid("Missing client data ancestor"))?.to_os_string());
-                existing = existing.parent().ok_or_else(|| invalid("Missing client data ancestor"))?;
+                suffix.push(existing.file_name().ok_or_else(|| invalid("Missing private data ancestor"))?.to_os_string());
+                existing = existing.parent().ok_or_else(|| invalid("Missing private data ancestor"))?;
             }
             Err(error) => return Err(error),
         }
     };
-    if [&client_data, &resolved].iter().any(|path| crate::run::paths_overlap(&root_key, &crate::run::path_key(path))) {
-        return Err(invalid("Workspace must not overlap Lyra Client private data"));
+    if crate::run::paths_overlap(root_key, &crate::run::path_key(&resolved)) {
+        return Err(invalid("Node workspace overlaps redirected private owner data"));
     }
+    Ok(())
+}
+
+pub(super) fn validate_root(root: &Path) -> io::Result<std::path::PathBuf> {
+    if !root.is_absolute() { return Err(invalid("Node root must be an absolute directory")); }
+    let root = root.canonicalize()?;
+    if !root.is_dir() { return Err(invalid("Node root must be an existing directory")); }
+
+    let root_key = crate::run::path_key(&root);
+    reject_private_overlap(&root_key, &crate::data_directory())?;
+    reject_private_overlap(&root_key, &crate::agent_data_directory())?;
+    reject_private_overlap(&root_key, &crate::client_data_directory()?)?;
     // XDG_DATA_HOME may be outside HOME. Do not rely on the Lyra data
     // overlap check alone to reject a broad home or credential directory.
     let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
@@ -363,17 +362,13 @@ pub(super) fn validate_root(root: &Path) -> io::Result<std::path::PathBuf> {
         return Err(invalid("Choose a dedicated project, not the owner home or its ancestor"));
     }
     for name in [".ssh", ".gnupg", ".aws", ".codex", ".pi"] {
-        let private = home.join(name);
-        let lexical = crate::run::path_key(&private);
-        if crate::run::paths_overlap(&root_key, &lexical) {
-            return Err(invalid("Node workspace overlaps an owner credential directory"));
-        }
-        match private.canonicalize() {
-            Ok(path) if crate::run::paths_overlap(&root_key, &crate::run::path_key(&path)) =>
-                return Err(invalid("Node workspace overlaps a redirected owner credential directory")),
-            Ok(_) => {},
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {},
-            Err(error) => return Err(error),
+        reject_private_overlap(&root_key, &home.join(name))?;
+    }
+    // Explicit owner overrides can place tool credentials outside their
+    // default locations. Never authorize those paths as remote projects.
+    for name in ["CODEX_HOME", "PI_CODING_AGENT_DIR"] {
+        if let Some(path) = std::env::var_os(name).filter(|path| !path.is_empty()) {
+            reject_private_overlap(&root_key, Path::new(&path))?;
         }
     }
     Ok(root)
