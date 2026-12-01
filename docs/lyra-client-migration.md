@@ -71,15 +71,17 @@ the approved scope. Start with one paired client and a serial queue.
 
 ## Migration order
 
-1. **Foundation (this change):** separate guarded Node session execution
+1. **Foundation (implemented):** separate guarded Node session execution
    from the stdio adapter; make compute-side Node sessions accept logical
    async streams; keep bounded frame encoding, monotonic request IDs,
    immutable Work/Review selection and uncertain-outcome handling. Split
    MCP JSON-RPC dispatch from HTTP response encoding; existing HTTP
    authentication and Compute-only tool validation remain in place.
 2. Implement the authenticated full-duplex link, connection lifecycle and
-   logical stream adapter. Add a dedicated compute listener with a restricted
-   route surface; never route it through the ordinary dashboard.
+   logical stream adapter. The shared `client_link` multiplexing layer and
+   `client_pairing` credential primitives are implemented; TLS authentication,
+   credential persistence and the dedicated listener are still pending. Never
+   route the listener through the ordinary dashboard.
 3. Add the separate client executable and loopback MCP/UI. Connect the
    existing guarded workspace execution via the new link, initially using
    approved projects. Show connection and errors, not an optimistic online
@@ -97,3 +99,41 @@ No new transport is activated by step 1. The existing SSH mode and data
 format remain available, and no existing catalog is migrated. The proposed
 network, UI and project-creation changes require subsequent implementation
 and real-host validation.
+
+## Shared wire protocol (implemented, not activated)
+
+The existing Cargo package now also exposes a library, so the future client
+binary can use the same Rust types without depending on the compute binary.
+The transport is a length-prefixed RPC stream rather than requiring WebSocket
+framing. A future adapter must supply an already authenticated TLS stream
+(or equivalent) before calling `Link::start`. The library alone does not provide
+encryption, authentication, heartbeat, network discovery or reconnect.
+
+Each frame is a four-byte unsigned big-endian byte length followed by a UTF-8
+JSON envelope containing `version: 1` and a request or reply. IDs increase
+strictly within each request direction and replies correlate by ID. The
+client sends MCP requests; the compute host sends open/close workspace and
+workspace RPC requests using client-approved project identifiers. The
+receiving application still validates MCP tools, session mode, project
+identity and individual workspace operations.
+
+The reader never waits for a handler to finish. Each direction supports four
+outstanding calls, with separate bounded request and prioritized reply
+queues. The frame limit is 32 MiB + 64 KiB to accommodate the existing Node
+frame envelope; a partially received or unwritable frame times out after
+30 seconds. Idle streams are not timed out at this layer. Handlers must
+dispatch independent calls without blocking their receive loop and must
+observe the connection closure signal. Unexpected replies, queue overflow,
+invalid direction/version and ambiguous in-flight cancellation close the
+whole connection epoch. Callers must inspect actual state before retrying.
+This deliberately does not replay a queued or transmitted request after
+disconnect; transport reconnection will create a fresh Link.
+
+Pairing offers expire after five minutes, contain a random 256-bit enrollment
+token, numeric endpoint and SHA-256 certificate fingerprint, and are copied
+as one JSON bundle. Redemption is one-use and generates an independent
+256-bit device token. The host must serialize redemption and persistence,
+and TLS must validate the pinned certificate before any token is sent.
+The library does not yet provision certificates, perform the handshake,
+persist secrets, rate limit enrollment attempts or revoke active devices.
+A lost enrollment response requires a new locally generated offer.
