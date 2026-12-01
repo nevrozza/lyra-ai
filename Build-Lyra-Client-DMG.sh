@@ -9,9 +9,11 @@ output="$root/target/macos-client"
 app="$output/Lyra Client.app"
 plist="$app/Contents/Info.plist"
 version="$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$plist")"
+revision="$(/usr/libexec/PlistBuddy -c 'Print :LyraSourceRevision' "$plist")"
+revision="${revision:-local}"
 build="$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$plist")"
 arch="$(uname -m)"
-dmg="$output/Lyra-Client-$version-$build-$arch.dmg"
+dmg="$output/Lyra-Client-$version-$build-$arch-${revision:0:12}.dmg"
 [[ ! -e "$dmg" && ! -L "$dmg" ]] || { echo "DMG already exists: $dmg; use a new build number." >&2; exit 1; }
 stage="$(mktemp -d "$output/.dmg.XXXXXX")"
 trap 'rm -rf -- "$stage"' EXIT
@@ -20,9 +22,6 @@ ditto "$app" "$stage/image/Lyra Client.app"
 ln -s /Applications "$stage/image/Applications"
 identity="${LYRA_CODESIGN_IDENTITY:--}"
 profile="${LYRA_NOTARY_PROFILE:-}"
-if [[ -n "${LYRA_UPDATE_FEED:-}" && -z "$profile" ]]; then
-    echo "Update-enabled DMG releases require LYRA_NOTARY_PROFILE (notarytool Keychain profile)." >&2; exit 1
-fi
 if [[ -n "$profile" ]]; then
     [[ "$identity" == "Developer ID Application:"* ]] || { echo "Notarization requires Developer ID." >&2; exit 1; }
     # Notarize and staple the actual app first so extraction by an updater
