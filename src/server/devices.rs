@@ -343,6 +343,8 @@ pub(super) fn routes() -> Router<Arc<App>> {
         .route("/devices/node/approvals/{id}/stop", post(node_stop))
         .route("/devices/pairing", get(pairing_settings).post(enroll_pairing))
         .route("/devices/pairing/authorize", post(authorize_pairing))
+        .route("/devices/pairing/rotate", post(rotate_pairing))
+        .route("/devices/pairing/revoke", post(revoke_pairing))
         .route("/devices/runtime/install", post(install_runtime))
         .route("/devices/probe", post(probe))
         .route("/devices/token", post(reveal))
@@ -614,6 +616,25 @@ async fn authorize_pairing(State(app): State<Arc<App>>, Json(request): Json<Auth
         load_node_for_start(&crate::data_directory())?;
         super::pairing::authorize(request.bundle)
     }).await.map_err(failed)?.map(Json).map_err(bad)
+}
+
+async fn rotate_pairing(State(app): State<Arc<App>>, Json(request): Json<Authorization>) -> ApiResult<Value> {
+    local_setup(&app)?;
+    if !request.confirmed { return Err(bad("Explicit compute owner confirmation is required")); }
+    let _guard = app.device_setup.try_lock().map_err(|_| (StatusCode::CONFLICT, "Device setup is busy".into()))?;
+    // Only the existing pairing is eligible. No host, alias, root or
+    // account parameters can be supplied by this endpoint.
+    super::pairing::rotate(request.bundle).await.map(Json).map_err(bad)
+}
+
+async fn revoke_pairing(State(app): State<Arc<App>>, Json(request): Json<Authorization>) -> ApiResult<Value> {
+    local_setup(&app)?;
+    if !request.confirmed { return Err(bad("Explicit laptop owner confirmation is required")); }
+    let _guard = app.device_setup.try_lock().map_err(|_| (StatusCode::CONFLICT, "Device setup is busy".into()))?;
+    // Revocation must remain possible when the saved Node profile is
+    // invalid or missing. The authorization file is checked separately.
+    tokio::task::spawn_blocking(move || super::pairing::revoke(request.bundle))
+        .await.map_err(failed)?.map(Json).map_err(bad)
 }
 
 async fn node_approvals(State(app): State<Arc<App>>) -> ApiResult<Value> {
