@@ -242,7 +242,32 @@ impl Provider {
     }
 
     pub(super) fn resolve(self, app: &App, requested: &str) -> Result<String, String> {
+        if ModelRef::parse(requested)?.provider != self {
+            return Err("Wrong provider for model resolution".into());
+        }
         resolve_model(&self.catalog(app)?, requested)
+    }
+
+    // Only persisted preferences may use cached names. Execution, loading,
+    // benchmarking and live capability checks must use the live catalog.
+    // Called on a blocking worker, never while holding catalog_cache.
+    pub(super) fn preference_catalog(self, app: &App) -> Result<Vec<String>, String> {
+        match self.catalog(app) {
+            Ok(names) => Ok(names),
+            Err(error) => app.catalog_cache.blocking_lock().names(self)
+                .map(<[String]>::to_vec).ok_or(error),
+        }
+    }
+
+    pub(super) fn require_installed(self, app: &App, model: &str) -> Result<(), (axum::http::StatusCode, String)> {
+        use axum::http::StatusCode;
+        if ModelRef::parse(model).map_err(|error| (StatusCode::BAD_REQUEST, error))?.provider != self {
+            return Err((StatusCode::BAD_REQUEST, "Wrong model provider".into()));
+        }
+        if !self.catalog(app).map_err(|error| (StatusCode::SERVICE_UNAVAILABLE, error))?.iter().any(|name| name == model) {
+            return Err((StatusCode::NOT_FOUND, format!("Model is not installed: {model}")));
+        }
+        Ok(())
     }
 
     pub(super) fn thinking_capability(self, app: &App, worker: &PiProvider, model: &str) -> ThinkingCapability {

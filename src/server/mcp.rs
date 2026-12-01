@@ -17,7 +17,7 @@ use super::{
     execution,
     tool_output::ToolOutput,
     model_inspection::{Inspect, inspect},
-    models::{execute_model_action, save_description},
+    models::{start_model_action, save_description},
     projects,
     providers::{ModelRef, Provider},
     sessions::Call,
@@ -875,22 +875,15 @@ async fn manage_model(app: Arc<App>, request: ManageModel) -> Result<String, Str
         return Err("RustingStrata unload restarts the entire engine; use the explicit dashboard button".into());
     }
     let model = installed_inference_model(&app, &request.model).await?;
-    let admission = app.context_admission.lock().await;
-    if !app
-        .task
-        .send_if_modified(|snapshot| snapshot.begin_model_action(model.clone(), request.action))
-    {
-        return Err("Lyra is busy or stopped".into());
-    }
-    drop(admission);
-    execute_model_action(
+    start_model_action(
         app,
         model.clone(),
         request.action,
+        None,
         Some(AiAction::Model(request.action)),
     )
-    .await
-    .map_err(|_| "Lyra model operation failed")??;
+    .await.map_err(|(_, error)| error)?
+    .await.map_err(|_| "Lyra model operation failed")??;
     let action = match request.action {
         ollama::ModelAction::Load => "load",
         ollama::ModelAction::Pin => "pin",

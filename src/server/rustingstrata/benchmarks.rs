@@ -138,27 +138,7 @@ async fn save_context(
 ) -> Result<StatusCode, HttpError> {
     local_dashboard(&app, &headers)?;
     model_id(&request.model)?;
-    if request.context_tokens.is_some_and(|tokens| !crate::context::PRESETS.contains(&tokens)) {
-        return Err((StatusCode::BAD_REQUEST, "Выбери поддерживаемый размер контекста.".into()));
-    }
-    let _admission = app.context_admission.lock().await;
-    if app.task.borrow().busy() {
-        return Err((StatusCode::CONFLICT, "Lyra занята.".into()));
-    }
-    let store = app.clone();
-    tokio::task::spawn_blocking(move || {
-        let known = match Provider::RustingStrata.catalog(&store) {
-            Ok(names) => names,
-            Err(error) => store.catalog_cache.blocking_lock().names(Provider::RustingStrata)
-                .map(|names| names.to_vec()).ok_or((StatusCode::SERVICE_UNAVAILABLE, error))?,
-        };
-        if !known.contains(&request.model) {
-            return Err((StatusCode::NOT_FOUND, "Модель отсутствует в каталоге RustingStrata.".into()));
-        }
-        store.strata_benchmarks.set_context(request.model, request.context_tokens).map_err(storage_error)
-    }).await.map_err(storage_error)??;
-    app.task.send_modify(Snapshot::model_record_changed);
-    Ok(StatusCode::NO_CONTENT)
+    crate::server::models::save_context_preference(app, request.model, request.context_tokens, None).await
 }
 
 async fn measured_models(State(app): State<Arc<App>>) -> Result<Json<Vec<String>>, HttpError> {

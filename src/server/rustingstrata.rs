@@ -429,18 +429,7 @@ async fn model_action(State(app): State<Arc<App>>, headers: HeaderMap, Json(requ
     if ModelRef::parse(&request.model).map_err(|error| (StatusCode::BAD_REQUEST, error))?.provider != Provider::RustingStrata {
         return Err((StatusCode::BAD_REQUEST, "Выбери модель RustingStrata.".into()));
     }
-    let _admission = app.context_admission.lock().await;
-    if app.task.borrow().busy() { return Err((StatusCode::CONFLICT, "Lyra занята.".into())); }
-    let store = app.clone();
-    let name = request.model.clone();
-    let installed = tokio::task::spawn_blocking(move || Provider::RustingStrata.catalog(&store).map(|names| names.contains(&name)))
-        .await.map_err(storage_error)?.map_err(|error| (StatusCode::SERVICE_UNAVAILABLE, error))?;
-    if !installed { return Err((StatusCode::NOT_FOUND, "Модель отсутствует в каталоге.".into())); }
-    if !app.task.send_if_modified(|state| state.begin_model_action(request.model.clone(), request.action)) {
-        return Err((StatusCode::CONFLICT, "Lyra занята.".into()));
-    }
-    let operation = super::models::execute_model_action(app.clone(), request.model, request.action, None);
-    drop(_admission);
+    let operation = super::models::start_model_action(app, request.model, request.action, None, None).await?;
     if matches!(request.action, ModelAction::Unload) {
         // Report restart failures directly to the dashboard, not just in the snapshot.
         operation.await.map_err(storage_error)?.map_err(|error| (StatusCode::CONFLICT, error))?;
