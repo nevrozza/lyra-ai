@@ -177,7 +177,7 @@ fn inspect_tree(workspace: &Path, root: &Path, output: bool, cancelled: impl Fn(
     };
     while let Some(dir) = pending.pop() {
         check()?;
-        // Never follow a directory that was replaced with a symlink.
+        // Refuse a directory observed to have been replaced with a symlink.
         let directory = fs::symlink_metadata(&dir)?;
         if !directory.is_dir() || directory.file_type().is_symlink() {
             return Err(denied("Sandbox directory changed during inspection"));
