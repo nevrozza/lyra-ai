@@ -80,12 +80,12 @@ pub(super) struct Prepared<'a> {
 
 impl Prepared<'_> {
     pub(super) fn spawn(&self, workspace: &Path, task: Option<&Task<'_>>,
-        comparison: bool, benchmark_run: Option<BenchmarkRun<'_>>) -> io::Result<tokio::process::Child> {
+        benchmark_run: Option<BenchmarkRun<'_>>) -> io::Result<tokio::process::Child> {
         spawn_pi(
             self.remote_cwd.as_deref().unwrap_or(workspace),
             &self.backend, self.provider, &self.config, self.extension.as_deref(),
             task.map_or(&[][..], |task| task.skills), self.agents_file.as_deref(),
-            task, self.policy, self.protected_run.as_ref(), comparison, benchmark_run,
+            task, self.policy, self.protected_run.as_ref(), benchmark_run,
         )
     }
 }
@@ -93,8 +93,7 @@ impl Prepared<'_> {
 pub(super) async fn prepare<'a>(
     model: &str, config: &Path, context_tokens: Option<u32>,
     task: Option<&Task<'a>>, protected_runtime: Option<&'a compute_worker::Runtime>,
-    remote_session: &mut Option<node::Session>, benchmark_code_mode: Option<bool>,
-    benchmark_mcp_seed: Option<u64>, benchmark_run: Option<BenchmarkRun<'a>>,
+    remote_session: &mut Option<node::Session>, benchmark_run: Option<BenchmarkRun<'a>>,
 ) -> Result<Prepared<'a>, String> {
     let project = task.and_then(|task| task.project);
     let remote = protected_runtime.is_some();
@@ -109,7 +108,7 @@ pub(super) async fn prepare<'a>(
     // native confinement and Compute-only never inherit local MCP tools.
     let local_extensions = task.is_some_and(|task| !text_only && !reviewing
         && task.trace.app().lan_host.is_none() && !remote && !local_native);
-    let mcp_snapshot = if let Some(seed) = benchmark_mcp_seed {
+    let mcp_snapshot = if let Some(seed) = benchmark_run.and_then(|run| run.mcp_seed) {
         let executable=std::env::current_exe().map_err(|e|e.to_string())?;
         Some(serde_json::to_vec(&json!({"autoEnableCodemode":false,"mcpServers":{"benchmark":{"command":executable,"args":["--benchmark-mcp-seed",seed.to_string()],"exposure":"direct","description":"Synthetic read-only records"}}})).map_err(|e|e.to_string())?)
     } else if let Some(task) = task.filter(|_| local_extensions)
@@ -124,7 +123,7 @@ pub(super) async fn prepare<'a>(
     } else { None };
     let mcp_enabled = mcp_snapshot.is_some();
     // Only saved, local, non-review Work runs use the experimental script tool.
-    let code_mode = benchmark_code_mode.unwrap_or_else(|| local_extensions && project.is_some() && task.is_some_and(|task| task.code_mode));
+    let code_mode = benchmark_run.map(|run| run.code_mode).unwrap_or_else(|| local_extensions && project.is_some() && task.is_some_and(|task| task.code_mode));
     let project_run = (project.is_some() || mcp_enabled).then_some(())
         .map(|_| TemporaryDirectory::new("project"))
         .transpose()
@@ -436,7 +435,6 @@ fn spawn_pi(
     task: Option<&Task<'_>>,
     policy: Policy,
     protected: Option<&compute_worker::Run<'_>>,
-    comparison: bool,
     benchmark_run: Option<BenchmarkRun<'_>>,
 ) -> io::Result<tokio::process::Child> {
     let session = task.and_then(|task| {
@@ -512,7 +510,7 @@ fn spawn_pi(
         } else {
             let tools = if remote {
                 if reviewing { "read,ls,finish_task" } else { "read,ls,write,edit,mkdir,finish_task" }
-            } else if comparison {
+            } else if benchmark_run.is_some() {
                 match benchmark_run.and_then(|b|b.scenario) { None=>"read,write,edit",Some(s) if s.is_code()=>"read,write,edit,finish_task",_=>"read,finish_task" }
             } else if reviewing {
                 "read,grep,find,ls,run_command,load_skill,finish_task,inspect_review_resources,start_background_command,wait_background_command,read_review_diff"
