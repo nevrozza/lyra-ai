@@ -1,5 +1,4 @@
-use std::panic::AssertUnwindSafe;
-use std::{fmt::Write, num::NonZeroU32, path::PathBuf, sync::Arc};
+use std::{fmt::Write, sync::Arc};
 
 use axum::{
     Json, Router,
@@ -8,24 +7,20 @@ use axum::{
     response::{IntoResponse, Response},
     routing::post,
 };
-use futures_util::FutureExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{
-    benchmark, ollama,
-    run::{AiAction, ContextNotice, DelegationScope},
-};
+use crate::{ollama, run::AiAction};
 
 use super::{
     App,
-    context_policy::{AutoChoice, plan_queued_context, release_idle_profiles},
+    execution,
+    tool_output::ToolOutput,
     model_inspection::{Inspect, inspect},
-    models::{execute_model_action, model_settings, save_description},
-    pi,
-    projects::{self, ChatMode},
+    models::{execute_model_action, save_description},
+    projects,
     providers::{ModelRef, Provider},
-    sessions::{Call, Kind},
+    sessions::Call,
 };
 
 mod orchestrator_skill;
@@ -185,7 +180,7 @@ async fn handle(
             };
             let group = match fields.remove("session_id") {
                 None => None,
-                Some(Value::String(value)) if is_session_id(&value) => Some(value),
+                Some(Value::String(value)) if projects::is_session_id(&value) => Some(value),
                 _ => return rpc_error(id, -32602, "Invalid session_id"),
             };
             if let Some(compute) = &app.compute
@@ -629,13 +624,6 @@ fn tools() -> Value {
     tools
 }
 
-pub(super) fn is_session_id(value: &str) -> bool {
-    (1..=80).contains(&value.len())
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StartCodeModeBenchmark {
@@ -662,65 +650,6 @@ struct SetDescription {
 struct ManageModel {
     model: String,
     action: ollama::ModelAction,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct RunPi {
-    model: String,
-    workspace: Option<PathBuf>,
-    project_id: Option<u64>,
-    project_session_id: Option<u64>,
-    request_id: Option<String>,
-    mode: Option<ChatMode>,
-    context_tokens: Option<NonZeroU32>,
-    #[serde(skip)]
-    chat_session_id: Option<u64>,
-    #[serde(skip)]
-    pub(super) context_selection: Option<AutoChoice>,
-    prompt: String,
-    skills: Option<Vec<String>>,
-    #[serde(rename = "allow_commands")]
-    _allow_commands: Option<bool>,
-    role: Option<pi::Role>,
-}
-
-#[derive(Clone, Deserialize, Serialize)]
-pub(super) struct PiContext {
-    pub(super) context_tokens: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    notice: Option<ContextNotice>,
-}
-
-#[derive(Serialize)]
-struct GenerationInfo {
-    stop_reason: Option<String>,
-    truncated: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    text_only: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    context: Option<PiContext>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    work_progress: Option<pi::WorkProgress>,
-}
-
-struct ToolOutput {
-    text: String,
-    is_error: bool,
-    generation: Option<GenerationInfo>,
-}
-
-impl ToolOutput {
-    fn into_result(self) -> Value {
-        let mut result = json!({"content": [{"type": "text", "text": self.text}]});
-        if self.is_error {
-            result["isError"] = json!(true);
-        }
-        if let Some(generation) = self.generation {
-            result["structuredContent"] = json!(generation);
-        }
-        result
-    }
 }
 
 async fn call(
@@ -808,14 +737,14 @@ async fn call(
         }
         "manage_model" => manage_model(app, arguments(args)?).await,
         "run_pi" => {
-            return run_pi(
+            return execution::run_pi(
                 app,
                 arguments(args)?,
                 trace,
                 projects::MessageOrigin::Orchestrator,
                 None,
             )
-            .await;
+            .await.map(ToolOutput::from);
         }
         "list_projects" => {
             let _: NoArguments = arguments(args)?;
@@ -971,502 +900,10 @@ async fn manage_model(app: Arc<App>, request: ManageModel) -> Result<String, Str
     Ok(format!("model={model} action={action} ok"))
 }
 
-pub(super) fn validate_pi_generation(prompt: &str) -> Result<(), String> {
-    if prompt.trim().is_empty() {
-        return Err("Prompt is empty".into());
-    }
-    Ok(())
-}
-
-fn require_saved_chat(project: Option<u64>, chat: Option<u64>) -> Result<(u64, u64), String> {
-    match (project, chat) {
-        (Some(project), Some(chat)) if project > 0 && chat > 0 => Ok((project, chat)),
-        _ => Err("Model inference requires an existing saved project chat: provide project_id and project_session_id. Use save_project and create_project_session first, or enqueue a project task.".into()),
-    }
-}
-
-async fn run_pi(
-    app: Arc<App>,
-    request: RunPi,
-    trace: &Call,
-    origin: projects::MessageOrigin,
-    reserved: Option<u64>,
-) -> Result<ToolOutput, String> {
-    validate_pi_generation(&request.prompt)?;
-    if reserved.is_none() && matches!(origin, projects::MessageOrigin::Orchestrator)
-        && !app.project_models.mode().await.allows_model(&request.model)
-    {
-        return Err(format!("Model is outside active routing profile: {}", request.model));
-    }
-    let (project_id, owner_id) = require_saved_chat(request.project_id, request.project_session_id)?;
-    if let Some(compute) = &app.compute {
-        if !compute.roots.contains_key(&project_id) || request.workspace.is_some() {
-            return Err("COMPUTE_ONLY: remote project and workspace are pinned".into());
-        }
-    }
-    let session_id = Some(owner_id);
-    let requested_workspace = request.workspace;
-    let chat_session_id = request.chat_session_id.unwrap_or(owner_id);
-    let task_project = projects::work(app.clone(), move |app| {
-        app.projects.task(project_id, Some(chat_session_id), requested_workspace.as_deref())
-    })
-    .await
-    .map_err(|(_, error)| error)?;
-    if app.compute.is_some() && !task_project.project.folders.is_empty() {
-        return Err("COMPUTE_ONLY: refusing a project with local folders".into());
-    }
-    if reserved.is_none() && task_project.project.has_pending_task(owner_id) {
-        return Err("Дождитесь завершения задачи в очереди или отмените её.".into());
-    }
-    let workspace = task_project.workspace.clone();
-    let project = Some(task_project);
-    let saved_mode = project.as_ref().and_then(|project| project.mode);
-    if let Some((expected, current)) = request.mode.zip(saved_mode)
-        && expected != current
-    {
-        return Err(format!(
-            "Режим чата изменился: сейчас {}, ожидался {}.",
-            current.as_str(),
-            expected.as_str(),
-        ));
-    }
-    let mode = saved_mode.or(request.mode).unwrap_or_default();
-    let dashboard = matches!(origin, projects::MessageOrigin::Dashboard);
-    let text_only = mode == ChatMode::Chat;
-    if text_only && request.role.is_some() {
-        return Err("role requires Work mode".into());
-    }
-    let requested_context = request.context_tokens.map(NonZeroU32::get);
-    let store = app.clone();
-    let requested = request.model;
-    let (model, engine, (mut tokens, think, code_mode)) = tokio::task::spawn_blocking(move || {
-        let engine = ModelRef::parse(&requested)?.provider;
-        let model = engine.resolve(&store, &requested)?;
-        let worker = engine.pi(Some(&store))?;
-        let settings = engine.dispatch_settings(&store, &worker, &model, requested_context, text_only, dashboard)?;
-        Ok::<_, String>((model, engine, settings))
-    }).await.map_err(|error| error.to_string())??;
-    let scope = DelegationScope::Project {
-        session_id,
-        work: !text_only,
-    };
-    let mut selection = request.context_selection.unwrap_or_else(|| AutoChoice::manual(tokens));
-    let delegation = match reserved {
-        Some(id) => {
-            if tokens.is_none() {
-                return Err(format!("Auto context unavailable: {}. Run full benchmark or set context_tokens explicitly.", selection.reason));
-            }
-            id
-        }
-        None => {
-            let _admission = app.context_admission.lock().await;
-            if app.compute.is_some() && app.task.borrow().active_delegation_count() != 0 {
-                return Err("Remote workspace is busy; wait for its current task".into());
-            }
-            if !engine.permits(&app.task.borrow()) || !app.task.borrow().can_begin_delegation(&model, scope) {
-                return Err("Lyra is busy, stopped, or the project chat is already active".into());
-            }
-            if tokens.is_none() {
-                let selected = plan_queued_context(&app, &model, requested_context, 1, 1).await?
-                    .ok_or("No safe automatic context available while other models are starting or running; wait or specify context_tokens explicitly")?;
-                selection = selected;
-                tokens = selected.tokens;
-                if tokens.is_none() {
-                    return Err(format!("Auto context unavailable: {}. Run full benchmark or set context_tokens explicitly.", selected.reason));
-                }
-            } else if engine == Provider::Ollama && app.task.borrow().active_delegation_count() == 0 {
-                release_idle_profiles(&model, tokens, false).await?;
-            }
-            let id = begin_delegation(&app, &model, scope)?;
-            app.task.send_modify(|state| state.set_delegation_context_tokens(id, tokens));
-            id
-        }
-    };
-    let context_window = tokens.expect("Pi context selected before delegation");
-    if app.resources.limits().collect_runtime {
-        // Use the last ordinary telemetry sample only; never poll for profiling.
-        let record = model_settings(&app,&model).ok();
-        let cache=app.metrics.lock().await;
-        let baseline=cache.peek().filter(|(at,_)|at.elapsed()<std::time::Duration::from_secs(8));
-        let identity=if engine==Provider::Ollama {
-            baseline.and_then(|(_,metrics)|benchmark::current_runtime_identity(metrics,&model))
-        }else if selection.source=="measured" {
-            record.as_ref().and_then(|r|r.provider_profile.as_ref()).map(|p|p.identity.clone())
-        }else{None};
-        app.runtime_profiles.begin(delegation,&model,context_window,identity,think.as_ref(),code_mode,
-            app.task.borrow().active_delegation_count()>1,baseline.map(|(_,metrics)|metrics),app.resources.limits());
-    }
-    let context_description = format!("{context_window} tokens; {}: {}", selection.source, selection.reason);
-    trace.event(Kind::Pi, "Context window", &context_description, None);
-    let skill_store = app.clone();
-    let selected = if text_only || app.compute.is_some() { Some(Vec::new()) } else { request.skills };
-    let role = request.role;
-    let (skills, role_skill_enabled) = match tokio::task::spawn_blocking(move || {
-        let skills = skill_store.skills.paths(selected.as_deref())?;
-        let role_skill_enabled = match role {
-            Some(role) if !text_only && skill_store.compute.is_none() => skill_store.skills.enabled(role.skill_name())?,
-            _ => false,
-        };
-        Ok::<_, String>((skills, role_skill_enabled))
-    }).await {
-        Ok(Ok(selection)) => selection,
-        result => {
-            if reserved.is_none() {
-                if finish_delegation(&app, delegation, false, false).await {
-                    return Ok(user_cancelled_output(trace, context_window));
-                }
-            }
-            return Err(match result {
-                Ok(Err(error)) => error,
-                _ => "Could not read installed Pi skills".into(),
-            });
-        }
-    };
-    let store = app.clone();
-    let target = model.clone();
-    let prepared = tokio::task::spawn_blocking(move || engine.prepare_worker(&store, &target, context_window))
-        .await.map_err(|error| error.to_string()).and_then(|result| result);
-    let provider = match prepared {
-        Ok(worker) => worker,
-        Err(error) => {
-            app.runtime_profiles.outcome(delegation, Some(&error), None, None);
-            if reserved.is_none() && finish_delegation(&app, delegation, false, false).await {
-                return Ok(user_cancelled_output(trace, context_window));
-            }
-            return Err(error);
-        }
-    };
-    let config = app
-        .pi_agent_dir
-        .clone()
-        .unwrap_or_else(|| std::env::temp_dir().join(format!("lyra-pi-{}", std::process::id())));
-    let result = {
-        let mut state = app.task.subscribe();
-        let task = pi::Task {
-            trace,
-            skills: &skills,
-            agents_file: &app.agents_file,
-            project: project.as_ref(),
-            origin,
-            text_only,
-            model: &model,
-            provider: &provider,
-            delegation,
-            context_window: Some(context_window),
-            context_description: &context_description,
-            think: think.as_ref(),
-            code_mode,
-            role: request.role,
-            role_skill_enabled,
-            request_id: (dashboard || reserved.is_some())
-                .then_some(request.request_id.as_deref())
-                .flatten(),
-        };
-        tokio::select! {
-            biased;
-            cancelled = async {
-                // Drop the watch borrow before cancellation can drop a pending command.
-                state.wait_for(|snapshot| snapshot.closed() || snapshot.delegation_stopping(delegation))
-                    .await.is_ok_and(|snapshot| !snapshot.closed())
-            } => {
-                if cancelled { None } else { Some(Err("Lyra stopped".into())) }
-            },
-            result = AssertUnwindSafe(pi::run(&workspace, &model, &request.prompt, &config, tokens, Some(task)))
-                .catch_unwind() => Some(match result {
-                    Ok(reply) => reply,
-                    Err(_) => Err("Pi failed with an internal Lyra error".into()),
-                }),
-        }
-    };
-    let Some(result) = result else {
-        finish_delegation(&app, delegation, false, false).await;
-        return Ok(user_cancelled_output(trace, context_window));
-    };
-    let error = match &result {
-        Ok(reply) => reply.error.as_deref(),
-        Err(error) => Some(error.as_str()),
-    };
-    app.runtime_profiles.outcome(delegation,error,result.as_ref().ok().map(|reply|&reply.agent_usage),
-        result.as_ref().ok().and_then(|reply|reply.observed_context_tokens));
-    if let Some(error) = error {
-        trace.event(Kind::Pi, "Pi", error, Some("error"));
-    }
-    let context_full = error.is_some_and(pi::is_context_overflow)
-        || result.as_ref().is_ok_and(|reply| reply.context_overflow);
-    if context_full {
-        app.task.send_if_modified(|snapshot| {
-            snapshot.delegation_context(delegation, ContextNotice::Full)
-        });
-    }
-    let context = Some(PiContext {
-        context_tokens: context_window,
-        notice: app.task.borrow().context_notice(delegation),
-    });
-    if finish_delegation(&app, delegation, !context_full && error.is_none(), false).await {
-        return Ok(user_cancelled_output(trace, context_window));
-    }
-    if context_full {
-        let work_progress = result.as_ref().ok().and_then(|reply| reply.work_progress.clone());
-        let evidence = work_progress.as_ref().map(pi::WorkProgress::recovery_note).unwrap_or_default();
-        return Ok(ToolOutput {
-            text: format!(
-                "Контекст модели заполнен. Окно Pi: {context_window} токенов. Увеличьте окно или начните новый чат с кратким состоянием задачи.{evidence}"
-            ),
-            is_error: true,
-            generation: Some(GenerationInfo {
-                stop_reason: Some("context_full".into()),
-                truncated: true,
-                                text_only: text_only.then_some(true),
-                context,
-                work_progress,
-            }),
-        });
-    }
-    let reply = result?;
-    let is_error = reply.error.is_some();
-    if reserved.is_none() && !is_error && !reply.text.trim().is_empty()
-        && !matches!(reply.stop_reason.as_deref(), Some("aborted" | "error"))
-        && let Some(project) = &project
-        && let Some(session_id) = project.session_id
-    {
-        let project_id = project.project.id;
-        let text = reply.text.clone();
-        let truncated = reply.truncated;
-        let timestamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default().as_millis() as u64;
-        match projects::work(app.clone(), move |app| app.projects.record_group_answer(
-            project_id, session_id, &text, truncated, timestamp
-        )).await {
-            Ok(true) => app.task.send_modify(crate::run::Snapshot::projects_changed),
-            Ok(false) => {},
-            Err((_, error)) => trace.event(Kind::Pi, "Group context", &error, Some("error")),
-        }
-    }
-    let status = if reply.stop_reason.as_deref() == Some("length") {
-        " (output limit reached)"
-    } else if reply.truncated {
-        " (partial answer)"
-    } else {
-        ""
-    };
-    let evidence = reply.work_progress.as_ref().map(pi::WorkProgress::recovery_note).unwrap_or_default();
-    Ok(ToolOutput {
-        text: reply
-            .error
-            .map(|error| format!("{error}{evidence}"))
-            .unwrap_or_else(|| format!("{model}{status}\n{}", reply.text)),
-        is_error,
-        generation: Some(GenerationInfo {
-            stop_reason: reply.stop_reason,
-            truncated: reply.truncated,
-                        text_only: text_only.then_some(true),
-            context,
-            work_progress: reply.work_progress,
-        }),
-    })
-}
-
-pub(super) fn queued_request(
-    key: &projects::SessionKey,
-    model: String,
-    input: projects::queue::Prompt,
-    role: Option<pi::Role>,
-    chat_session_id: Option<u64>,
-) -> RunPi {
-    RunPi {
-        model,
-        prompt: input.prompt,
-        skills: input.skills,
-        context_tokens: input.context_tokens,
-        chat_session_id,
-        context_selection: None,
-        workspace: None,
-        project_id: Some(key.project_id),
-        project_session_id: Some(key.project_session_id),
-        request_id: Some(format!("queue-{}", key.project_session_id)),
-        mode: Some(ChatMode::Work),
-        _allow_commands: None,
-        role,
-    }
-}
-
-pub(super) async fn run_queued(
-    app: Arc<App>,
-    request: RunPi,
-    origin: projects::MessageOrigin,
-    delegation: u64,
-) -> (projects::queue::Status, projects::queue::JobResult) {
-    use projects::queue::{JobResult, Status};
-
-    let trace = Call::untracked(app.clone());
-    let result = run_pi(app.clone(), request, &trace, origin, Some(delegation)).await;
-    let mut pending = {
-        let snapshot = app.task.borrow();
-        snapshot
-            .has_delegation(delegation)
-            .then(|| snapshot.delegation_stopping(delegation))
-    };
-    if pending.is_some() {
-        pending = Some(finish_delegation(&app, delegation, false, false).await);
-    }
-    match result {
-        Ok(reply) => {
-            let (stop_reason, truncated, context, work_progress) =
-                reply.generation.map_or((None, false, None, None), |details| {
-                    (details.stop_reason, details.truncated, details.context, details.work_progress)
-                });
-            let status = match stop_reason.as_deref() {
-                Some(projects::USER_STOP_REASON) => Status::Cancelled,
-                Some("context_full") => Status::ContextFull,
-                Some("length") => Status::OutputLimit,
-                Some("file_conflict" | "task_blocked" | "task_incomplete") => Status::Blocked,
-                _ if app.task.borrow().closed() && (reply.is_error || truncated || stop_reason.as_deref() != Some("stop")) => Status::Interrupted,
-                _ if reply.is_error => Status::Failed,
-                _ if truncated || stop_reason.as_deref() != Some("stop") => Status::Blocked,
-                _ => Status::Completed,
-            };
-            (
-                status,
-                JobResult {
-                    text: reply.text,
-                    stop_reason,
-                    truncated,
-                    context,
-                    work_progress,
-                },
-            )
-        }
-        Err(text) => (
-            if pending == Some(true) {
-                Status::Cancelled
-            } else if app.task.borrow().closed() {
-                Status::Interrupted
-            } else {
-                Status::Failed
-            },
-            JobResult {
-                text: if pending == Some(true) { projects::USER_STOP_TEXT.into() } else { text },
-                stop_reason: if pending == Some(true) { Some(projects::USER_STOP_REASON.into()) } else if app.task.borrow().closed() { Some("interrupted".into()) } else { None },
-                truncated: pending != Some(true) && app.task.borrow().closed(),
-                context: None,
-                work_progress: None,
-            },
-        ),
-    }
-}
-
-pub(super) async fn run_project_chat(
-    State(app): State<Arc<App>>,
-    Json(request): Json<RunPi>,
-) -> Result<Json<Value>, (StatusCode, String)> {
-    if request.project_id.is_none() || request.project_session_id.is_none() {
-        return Err((StatusCode::BAD_REQUEST, "Choose a project session".into()));
-    }
-    if request
-        .request_id
-        .as_deref()
-        .is_some_and(|id| !is_session_id(id))
-    {
-        return Err((StatusCode::BAD_REQUEST, "Invalid request_id".into()));
-    }
-    tokio::spawn(async move {
-        let trace = Call::untracked(app.clone());
-        match run_pi(
-            app,
-            request,
-            &trace,
-            projects::MessageOrigin::Dashboard,
-            None,
-        )
-        .await
-        {
-            Ok(reply) if !reply.is_error => Ok(Json(reply.into_result())),
-            Ok(reply) => Err((StatusCode::BAD_REQUEST, reply.text)),
-            Err(error) => Err((StatusCode::BAD_REQUEST, error)),
-        }
-    })
-    .await
-    .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
-}
-
-#[derive(Deserialize)]
-pub(super) struct StopProjectChat {
-    delegation_id: u64,
-    project_session_id: u64,
-}
-
-pub(super) async fn stop_project_chat(
-    State(app): State<Arc<App>>,
-    Json(request): Json<StopProjectChat>,
-) -> StatusCode {
-    if app.task.send_if_modified(|snapshot| {
-        snapshot.stop_project_delegation(request.delegation_id, request.project_session_id)
-    }) {
-        let session_id = request.project_session_id;
-        if let Err((_, error)) = projects::work(app.clone(), move |app| {
-            app.projects.record_user_stop(session_id)
-        }).await {
-            eprintln!("Could not persist user stop: {error}");
-            return StatusCode::INTERNAL_SERVER_ERROR;
-        }
-        app.task.send_modify(crate::run::Snapshot::projects_changed);
-        StatusCode::NO_CONTENT
-    } else {
-        StatusCode::NOT_FOUND
-    }
-}
-
-fn begin_delegation(app: &App, model: &str, scope: DelegationScope) -> Result<u64, String> {
-    let mut id = None;
-    app.task.send_if_modified(|snapshot| {
-        id = snapshot.begin_delegation(model, scope);
-        id.is_some()
-    });
-    id.ok_or_else(|| "Lyra is busy, stopped, or the project chat is already active".into())
-}
-
-fn user_cancelled_output(trace: &Call, context_window: u32) -> ToolOutput {
-    let text = projects::USER_STOP_TEXT;
-    trace.event(Kind::Pi, "Остановлено пользователем", text, Some("ok"));
-    ToolOutput {
-        text: text.into(),
-        is_error: false,
-        generation: Some(GenerationInfo {
-            stop_reason: Some(projects::USER_STOP_REASON.into()),
-            truncated: false,
-                        text_only: None,
-            context: Some(PiContext { context_tokens: context_window, notice: None }),
-            work_progress: None,
-        }),
-    }
-}
-
-async fn finish_delegation(app: &App, id: u64, succeeded: bool, context_changed: bool) -> bool {
-    {
-        let mut cache=app.metrics.lock().await;
-        if let Some((at,metrics))=cache.peek() {
-            app.runtime_profiles.observe(at,metrics,app.task.borrow().active_delegation_count()>1);
-        }
-        cache.invalidate();
-    }
-    let mut stopped = false;
-    app.task.send_modify(|snapshot| {
-        stopped = snapshot.delegation_stopping(id);
-        snapshot.finish_delegation(id, succeeded && !stopped);
-        if context_changed {
-            snapshot.model_record_changed();
-        }
-    });
-    if app.runtime_profiles.finish(id,succeeded&&!stopped,stopped) {
-        app.task.send_modify(crate::run::Snapshot::model_record_changed);
-    }
-    stopped
-}
-
 #[cfg(test)]
 mod saved_chat_policy_tests {
     use super::*;
-    use crate::server::model_inspection::routing_cost;
+    use crate::{benchmark, server::model_inspection::routing_cost};
 
     #[test]
     fn routing_reference_requires_verified_fixed_context_and_known_usage() {
@@ -1486,14 +923,6 @@ mod saved_chat_policy_tests {
             (Some(true),8192,Some((100,50))),(Some(true),4096,None),(Some(true),4096,Some((4096,1)))] {
             assert!(routing_cost(&record,identity,Some(vec![4096]),Some(context),workload)["reference_estimate"].is_null());
         }
-    }
-
-    #[test]
-    fn direct_inference_requires_both_saved_ids() {
-        for (project, chat) in [(None, None), (Some(1), None), (None, Some(2)), (Some(0), Some(2)), (Some(1), Some(0))] {
-            assert!(require_saved_chat(project, chat).is_err());
-        }
-        assert_eq!(require_saved_chat(Some(1), Some(2)).unwrap(), (1, 2));
     }
 
     #[test]
