@@ -998,3 +998,14 @@ Migration is intentionally not an automatic deletion of user data:
 
 Actual paired startup, native checks and both platform launchers still
 need manual end-to-end verification.
+
+### Post-retirement cleanup
+
+The wire project record is also the durable remote root record; its JSON
+format and immutable numeric project mapping are unchanged. Empty manifests
+are valid while workspace access is blocked. The client uses the same bounded
+workspace frame encoder as the compute session. The in-memory workspace
+policy contains only the pinned root path and native-check permission.
+Native commands are read-only and require one-shot local approval;
+old persistent build-output policies are not imported. The protected
+compute worker and ordinary local command policies remain separate.

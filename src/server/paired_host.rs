@@ -159,10 +159,8 @@ async fn serve_epoch(mut link: HostLink, options: &Options, data: &Path, host: A
         let _ = reply.send(Outcome::Error("Send the approved project manifest before MCP".into()));
         return Ok(());
     };
-    let active: Vec<_> = offered.into_iter().map(|root| remote_workspaces::RemoteRoot {
-        id: root.id, name: root.name, root: root.root,
-    }).collect();
-    if !active.is_empty() && remote_workspaces::validate(&active).is_err() {
+    let active = offered;
+    if remote_workspaces::validate(&active).is_err() {
         let _ = reply.send(Outcome::Error("Invalid client project manifest".into()));
         return Ok(());
     }
@@ -231,15 +229,13 @@ async fn serve_epoch(mut link: HostLink, options: &Options, data: &Path, host: A
                             });
                         }
                         Request::Projects { projects: offered } => {
-                            let active: Vec<_> = offered.into_iter().map(|root| remote_workspaces::RemoteRoot {
-                                id: root.id, name: root.name, root: root.root,
-                            }).collect();
+                            let active = offered;
                             let compute = app.compute.as_ref().expect("paired compute");
                             // Additions only. Revoking or changing an existing
                             // binding requires closing the epoch first.
                             let additive = compute.roots.read().expect("compute roots")
                                 .values().all(|old| active.contains(old));
-                            if !additive || (!active.is_empty() && remote_workspaces::validate(&active).is_err()) {
+                            if !additive || remote_workspaces::validate(&active).is_err() {
                                 let _ = reply.send(Outcome::Error("Project changes require a fresh connection".into()));
                                 handle.close();
                                 break;
