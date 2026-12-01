@@ -50,7 +50,7 @@ pub enum Request {
     CloseWorkspace { session_id: u64 },
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Project {
     pub id: String,
