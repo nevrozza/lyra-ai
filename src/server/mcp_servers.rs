@@ -322,29 +322,6 @@ pub(super) struct EnableServer {
     enabled: bool,
 }
 
-fn upsert(config: &mut Config, input: SaveServer) -> Result<Value, Error> {
-    let patch = input.server.as_object().ok_or_else(|| bad_request("server must be an object".into()))?;
-    let previous = config.mcp_servers.get(&input.name);
-    let mut value = previous.map(|server| serde_json::to_value(server).expect("serializable MCP server"))
-        .unwrap_or_else(|| json!({}));
-    let fields = value.as_object_mut().expect("server object");
-    // Switching transport removes only fields incompatible with the new transport.
-    if previous.is_some_and(|server| server.command.is_some()) && patch.get("url").is_some_and(|url| !url.is_null()) && !patch.contains_key("command") {
-        for key in ["command", "args", "env", "cwd", "type"] { fields.remove(key); }
-    }
-    if previous.is_some_and(|server| server.url.is_some()) && patch.get("command").is_some_and(|command| !command.is_null()) && !patch.contains_key("url") {
-        for key in ["url", "headers", "type"] { fields.remove(key); }
-    }
-    for (key, value) in patch {
-        // Keep required/defaulted fields valid; optional nulls clear them.
-        fields.insert(key.clone(), value.clone());
-    }
-    let server: Server = serde_json::from_value(value).map_err(|error| bad_request(format!("Invalid MCP server: {error}")))?;
-    let result = summary(&input.name, &server);
-    config.mcp_servers.insert(input.name, server);
-    Ok(result)
-}
-
 pub(super) async fn list_for_orchestrator(app: &App) -> Result<Value, Error> {
     require_local(app)?;
     let config = app.mcp_servers.load().await.map_err(storage_error)?;
@@ -365,7 +342,10 @@ fn propose(config: &mut Config, mut input: SaveServer) -> Result<Value, Error> {
     }
     let fields = input.server.as_object_mut().ok_or_else(|| bad_request("server must be an object".into()))?;
     fields.insert("enabled".into(), json!(false));
-    let mut result = upsert(config, input)?;
+    let server: Server = serde_json::from_value(input.server)
+        .map_err(|error| bad_request(format!("Invalid MCP server: {error}")))?;
+    let mut result = summary(&input.name, &server);
+    config.mcp_servers.insert(input.name, server);
     result["owner_approval_required"] = json!(true);
     result["note"] = json!("Saved disabled. Owner must review and enable in the local Dashboard before testing or using this connection.");
     Ok(result)
@@ -440,20 +420,19 @@ mod tests {
     }
 
     #[test]
-    fn orchestrator_patch_preserves_secrets_and_other_servers() {
+    fn orchestrator_proposes_disabled_servers_without_changing_existing_connections() {
         let mut config: Config = serde_json::from_value(json!({"mcpServers": {
-            "docs": {"url":"https://example.com/mcp", "headers":{"Authorization":"secret"}, "enabled":false},
+            "docs": {"url":"https://example.com/mcp", "headers":{"Authorization":"secret"}},
             "local": {"command":"node"}
         }})).unwrap();
-        let result = upsert(&mut config, SaveServer { name:"docs".into(), server:json!({"enabled":true}) }).unwrap();
-        assert!(!result.to_string().contains("secret"));
+        assert!(propose(&mut config, SaveServer { name:"docs".into(), server:json!({"url":"https://other.example/mcp"}) }).is_err());
         assert_eq!(config.mcp_servers["docs"].headers["Authorization"], "secret");
-        assert!(config.mcp_servers["docs"].enabled);
-        assert!(config.mcp_servers.contains_key("local"));
-        upsert(&mut config, SaveServer { name:"docs".into(), server:json!({"command":"uvx"}) }).unwrap();
+        assert_eq!(config.mcp_servers["docs"].url.as_deref(), Some("https://example.com/mcp"));
+        let result = propose(&mut config, SaveServer { name:"new".into(), server:json!({"command":"uvx","enabled":true}) }).unwrap();
+        assert_eq!(result["owner_approval_required"], true);
+        assert!(!config.mcp_servers["new"].enabled);
+        assert!(config.mcp_servers["local"].enabled);
         config.validate().unwrap();
-        assert!(config.mcp_servers["docs"].headers.is_empty());
-        assert!(config.mcp_servers["docs"].url.is_none());
     }
 
     #[test]
