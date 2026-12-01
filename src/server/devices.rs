@@ -44,38 +44,8 @@ pub(super) struct NodeProfile {
     pub(super) additional: Vec<WorkspaceProfile>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct WorkspaceProfile {
-    pub(super) id: String,
-    pub(super) name: String,
-    #[serde(default = "enabled_default")]
-    pub(super) enabled: bool,
-    pub(super) root: PathBuf,
-    pub(super) native_checks: bool,
-    #[serde(default)]
-    pub(super) command_approval: super::node_approval::Mode,
-    pub(super) output_dirs: Vec<PathBuf>,
-}
-
-fn enabled_default() -> bool { true }
-
-fn validate_workspace(root: &Path, native_checks: bool, output_dirs: &[PathBuf]) -> io::Result<PathBuf> {
-    let root = node::validate_root(root)?;
-    if native_checks {
-        super::sandbox::Policy::new(&root, output_dirs.to_vec())?;
-    } else if !output_dirs.is_empty() {
-        return Err(io::Error::other("Output directories require native checks"));
-    }
-    Ok(root)
-}
-
-impl WorkspaceProfile {
-    fn validate(mut self) -> io::Result<Self> {
-        self.root = validate_workspace(&self.root, self.native_checks, &self.output_dirs)?;
-        Ok(self)
-    }
-}
+pub(super) use super::workspace_policy::WorkspaceProfile;
+use super::workspace_policy::validate_workspace;
 
 impl NodeProfile {
     fn validate(mut self) -> io::Result<Self> {

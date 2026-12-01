@@ -28,6 +28,7 @@ mod model_inspection;
 mod mcp_servers;
 mod models;
 mod node;
+mod workspace_policy;
 mod sandbox;
 mod ollama_service;
 mod pi;

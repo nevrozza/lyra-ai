@@ -106,6 +106,7 @@ export function createDevices() {
   const commandList = get('node-command-list');
   const commandFeedback = get('node-command-feedback');
   const accessPanel = get('node-access-panel');
+  const legacySettings = get('legacy-device-settings');
   const accessStatus = get('node-access-status');
   const accessFeedback = get('node-access-feedback');
   const accessBlock = get('node-access-block');
@@ -114,6 +115,8 @@ export function createDevices() {
   let accessBusy = false;
   let accessRevision = 0;
   function renderAccess() {
+    // Keep an active or unconfirmed legacy grant immediately visible.
+    if (online && (accessBlocked === false || (accessBlocked === null && !accessFeedback.hidden))) legacySettings.open = true;
     accessPanel.dataset.blocked = String(accessBlocked === true);
     accessStatus.textContent = !online ? 'Нет связи с локальной Lyra'
       : accessBlocked === true ? 'Удалённый доступ заблокирован'

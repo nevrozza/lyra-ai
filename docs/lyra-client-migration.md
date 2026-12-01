@@ -716,3 +716,31 @@ allow it for the client; the app does not bypass OS privacy policy.
 No Apple App Sandbox entitlement is added; existing guarded workspace
 operations and optional native command confinement remain unchanged.
 The window and bundle require actual Mac validation before release.
+
+## Legacy SSH isolation and migration cleanup
+
+The ordinary dashboard now presents the paired client as the normal remote
+setup and groups the old device configuration under a collapsed SSH
+compatibility section. Active or unconfirmed legacy access (including
+a failed status check) expands that section so the owner can still revoke
+access. Pending command approvals remain outside the collapsed section.
+No saved configuration, key, credential or task history is deleted.
+
+Internally, the workspace policy has been moved out of the legacy device
+setup module. Both transports still use the same guarded workspace engine.
+A logical compute-side session now owns exactly one transport variant:
+the authenticated paired handle or a legacy SSH child and its stream.
+There are no dummy asynchronous streams in the paired variant. Reply
+validation, request sequence IDs and uncertain-outcome poisoning remain
+common. The separate SSH adapter retains its existing process flags and
+framing/deadlines; it can be removed after the paired flow is verified.
+
+Before permanent SSH removal, manually exercise both devices: initial
+pairing, project registration, actual Work/Review, command approval and
+revocation, connection loss/reconnect, provider lifecycle, address update,
+and Mac app shutdown. Verify that local ordinary mode still starts and
+that compute cannot access desktop files or shell. Keep existing SSH
+profiles as a rollback option until those checks pass. Existing key
+revocation must remain possible; merely deleting Lyra code would not
+remove keys from OpenSSH authorized_keys or disconnect existing tunnels.
+No automatic migration or OS-level SSH configuration changes are made.

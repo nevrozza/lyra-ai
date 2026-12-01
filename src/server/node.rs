@@ -1,18 +1,17 @@
-//! Workspace-side tools over a versioned, bounded JSON-lines stdio channel.
-//! The current stdio adapter relies on OpenSSH for authentication and encryption.
-//! Workspace authorization and request execution do not depend on that adapter.
+//! Guarded workspace tools and versioned logical sessions, independent of
+//! transport authentication. The legacy OpenSSH stream is an isolated adapter.
 use std::{
     fs::{self, OpenOptions},
     io::{self, BufRead, Read, Write},
     path::{Component, Path},
-    process::Stdio,
     time::Duration,
 };
 
 use serde::Deserialize;
 use lyra_agent::client_link::{Handle, Outcome, Request as LinkRequest};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+#[path = "node_ssh.rs"]
+mod ssh;
 
 use super::projects::write_scope::FileVersions;
 #[cfg(unix)]
@@ -360,13 +359,13 @@ pub(super) fn validate_root(root: &Path) -> io::Result<std::path::PathBuf> {
 }
 
 pub(in crate::server) fn serve(root: &Path, native_checks: bool, output_dirs: Vec<std::path::PathBuf>) -> io::Result<()> {
-    serve_roots(vec![super::devices::WorkspaceProfile {
+    serve_roots(vec![super::workspace_policy::WorkspaceProfile {
         id: super::remote_workspaces::PRIMARY.into(), name: "Remote workspace".into(), enabled: true,
         root: root.to_path_buf(), native_checks, command_approval: super::node_approval::Mode::Ask, output_dirs,
     }], false, super::node_access::Admission::capture()?)
 }
 
-pub(super) fn serve_roots(profiles: Vec<super::devices::WorkspaceProfile>, selectable: bool, admission: super::node_access::Admission) -> io::Result<()> {
+pub(super) fn serve_roots(profiles: Vec<super::workspace_policy::WorkspaceProfile>, selectable: bool, admission: super::node_access::Admission) -> io::Result<()> {
     use std::sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc};
     let disconnected = Arc::new(AtomicBool::new(false));
     let reader_state = disconnected.clone();
@@ -397,7 +396,7 @@ pub(super) fn serve_roots(profiles: Vec<super::devices::WorkspaceProfile>, selec
 /// Do not carry sessions across reconnects; their mode, versions and root
 /// identity belong to this session only.
 pub(super) fn serve_roots_on(
-    profiles: Vec<super::devices::WorkspaceProfile>,
+    profiles: Vec<super::workspace_policy::WorkspaceProfile>,
     selectable: bool,
     admission: super::node_access::Admission,
     receiver: std::sync::mpsc::Receiver<io::Result<Vec<u8>>>,
@@ -518,11 +517,13 @@ impl Drop for PairedSession {
     }
 }
 
+enum Transport {
+    Paired(PairedSession),
+    Ssh(ssh::Stream),
+}
+
 pub(super) struct Session {
-    paired: Option<PairedSession>,
-    child: Option<tokio::process::Child>,
-    input: Box<dyn tokio::io::AsyncWrite + Send + Unpin>,
-    output: BufReader<Box<dyn tokio::io::AsyncRead + Send + Unpin>>,
+    transport: Transport,
     next_id: u64,
     usable: bool,
     pub(super) native_checks: bool,
@@ -531,40 +532,12 @@ pub(super) struct Session {
 
 impl Session {
     pub(super) fn connect(alias: &str) -> io::Result<Self> {
-        if !valid_alias(alias) {
-            return Err(invalid("Use a named OpenSSH Host alias"));
-        }
-        // The user configures HostName, User, IdentityFile and RemoteCommand in
-        // their local SSH configuration. Never disable host-key verification.
-        let mut command = tokio::process::Command::new("ssh");
-        if alias == super::pairing::TUNNEL { return Err(invalid("Tunnel alias is not a Node")); }
-        super::pairing::configure(&mut command, alias)?;
-        let mut child = command.args(["-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
-                "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
-                "-o", "ForwardAgent=no", "-o", "ForwardX11=no", "-o", "ClearAllForwardings=yes",
-                "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ControlPersist=no",
-                "-o", "PermitLocalCommand=no", "-o", "ForkAfterAuthentication=no",
-                "-o", "UpdateHostKeys=no", "-o", "EscapeChar=none", "--", alias])
-            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit())
-            .kill_on_drop(true).spawn()?;
-        let input = child.stdin.take().ok_or_else(|| invalid("Missing SSH input"))?;
-        let output = child.stdout.take().ok_or_else(|| invalid("Missing SSH output"))?;
-        let mut session = Self::from_io(input, output);
-        session.child = Some(child);
-        Ok(session)
+        Ok(Self::new(Transport::Ssh(ssh::Stream::connect(alias)?)))
     }
 
-    /// The caller owns transport authentication, routing, and logical stream
-    /// teardown. Dropping the stream must never replay an uncertain request.
-    pub(super) fn from_io(
-        input: impl tokio::io::AsyncWrite + Send + Unpin + 'static,
-        output: impl tokio::io::AsyncRead + Send + Unpin + 'static,
-    ) -> Self {
+    fn new(transport: Transport) -> Self {
         Self {
-            paired: None,
-            child: None,
-            input: Box::new(input),
-            output: BufReader::new(Box::new(output)),
+            transport,
             next_id: 1,
             usable: true,
             native_checks: false,
@@ -582,9 +555,7 @@ impl Session {
             link.close();
             return Err(invalid("Invalid paired workspace session identity"));
         };
-        let mut session = Self::from_io(tokio::io::sink(), tokio::io::empty());
-        session.paired = Some(PairedSession { link, id, closed: false });
-        Ok(session)
+        Ok(Self::new(Transport::Paired(PairedSession { link, id, closed: false })))
     }
 
     /// One negotiation path for the dashboard, CLI probe and actual tasks.
@@ -629,50 +600,29 @@ impl Session {
         } else { RPC_TIMEOUT };
         let envelope = json!({"version": VERSION, "id": id, "request": request});
         let frame = encode_frame(&envelope)?;
-        if let Some(paired) = &self.paired {
-            self.usable = false;
-            let response = paired.link.call(LinkRequest::Workspace {
-                session_id: paired.id, message: envelope,
-            }, deadline).await?;
-            let reply = match response {
-                Outcome::Ok(reply) => reply,
-                Outcome::Error(_) => {
-                    paired.link.close();
-                    return Err(invalid("Paired workspace session unavailable; inspect state before retrying"));
-                }
-            };
-            // Apply the same envelope and reply size rules as the SSH path.
-            if encode_frame(&reply).is_err() || reply["version"].as_u64() != Some(VERSION)
-                || reply["id"].as_u64() != Some(id) || reply["ok"].as_bool().is_none() {
-                paired.link.close();
-                return Err(invalid("Invalid paired workspace reply"));
-            }
-            self.usable = true;
-            return if reply["ok"] == true { Ok(reply["result"].clone()) }
-                else { Err(io::Error::other(reply["error"].as_str().unwrap_or("Node operation failed"))) };
-        }
-        // A lost response does not imply the mutation failed. Poison the
-        // session on any uncertain transport outcome and never resend blindly.
+        // Poison before sending on either transport. An uncertain reply
+        // is not proof that the operation failed and must never be replayed.
         self.usable = false;
-        let reply = tokio::time::timeout(deadline, async {
-            self.input.write_all(&frame).await?;
-            self.input.flush().await?;
-            let mut response = Vec::new();
-            let count = (&mut self.output).take((MAX_FRAME + 1) as u64)
-                .read_until(b'\n', &mut response).await?;
-            if count == 0 || count > MAX_FRAME || response.last() != Some(&b'\n') {
-                return Err(invalid("Lost or invalid Node response; inspect actual workspace before retrying"));
+        let reply = match &mut self.transport {
+            Transport::Paired(paired) => {
+                match paired.link.call(LinkRequest::Workspace {
+                    session_id: paired.id, message: envelope,
+                }, deadline).await? {
+                    Outcome::Ok(reply) => reply,
+                    Outcome::Error(_) => {
+                        paired.link.close();
+                        return Err(invalid("Paired workspace session unavailable; inspect state before retrying"));
+                    }
+                }
             }
-            let reply: Value = serde_json::from_slice(&response)?;
-            if reply["version"].as_u64() != Some(VERSION)
-                || reply["id"].as_u64() != Some(id)
-                || reply["ok"].as_bool().is_none()
-            {
-                return Err(invalid("Node protocol or request ID mismatch"));
-            }
-            Ok::<Value, io::Error>(reply)
-        }).await.map_err(|_| io::Error::new(io::ErrorKind::TimedOut,
-            "Node response timed out; inspect actual workspace before retrying"))??;
+            Transport::Ssh(stream) => stream.exchange(&frame, deadline).await?,
+        };
+        // One reply validator for both adapters.
+        if encode_frame(&reply).is_err() || reply["version"].as_u64() != Some(VERSION)
+            || reply["id"].as_u64() != Some(id) || reply["ok"].as_bool().is_none() {
+            if let Transport::Paired(paired) = &self.transport { paired.link.close(); }
+            return Err(invalid("Invalid workspace reply"));
+        }
         self.usable = true;
         if reply["ok"] == true {
             Ok(reply["result"].clone())
@@ -683,22 +633,19 @@ impl Session {
 
     pub(super) fn usable(&self) -> bool { self.usable }
 
-    pub(super) async fn close(mut self) -> io::Result<()> {
-        if let Some(mut paired) = self.paired.take() {
-            if !self.usable {
-                return Err(invalid("Uncertain paired workspace session; connection closed"));
+    pub(super) async fn close(self) -> io::Result<()> {
+        match self.transport {
+            Transport::Paired(mut paired) => {
+                if !self.usable {
+                    return Err(invalid("Uncertain paired workspace session; connection closed"));
+                }
+                match paired.link.call(LinkRequest::CloseWorkspace { session_id: paired.id }, Duration::from_secs(5)).await? {
+                    Outcome::Ok(_) => { paired.closed = true; Ok(()) }
+                    Outcome::Error(_) => Err(invalid("Client could not close workspace session")),
+                }
             }
-            match paired.link.call(LinkRequest::CloseWorkspace { session_id: paired.id }, Duration::from_secs(5)).await? {
-                Outcome::Ok(_) => { paired.closed = true; return Ok(()); }
-                Outcome::Error(_) => return Err(invalid("Client could not close workspace session")),
-            }
+            Transport::Ssh(stream) => stream.close().await,
         }
-        self.input.shutdown().await?;
-        drop(self.input);
-        let Some(mut child) = self.child.take() else { return Ok(()); };
-        let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
-            .await.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SSH did not exit after EOF"))??;
-        if status.success() { Ok(()) } else { Err(io::Error::other(format!("SSH exited with {status}"))) }
     }
 }
 
