@@ -31,6 +31,8 @@ export function createDevices() {
   let online = false;
   let busy = false;
   let profile = null;
+  let tokenReady = false;
+  const rotate = get('device-rotate');
   let observed = null;
   let epoch = 0;
   let role = 'compute';
@@ -79,7 +81,8 @@ export function createDevices() {
     save.disabled = !online || busy || nodeMode || !validAlias(alias.value.trim()) ||
       !validAlias(tunnel.value.trim()) || tunnel.value.trim() === alias.value.trim() ||
       !root.value || !runtime.value.trim() || !entry.value.trim();
-    reveal.disabled = !online || busy || nodeMode || !profile;
+    reveal.disabled = !online || busy || nodeMode || !profile || !tokenReady;
+    rotate.disabled = !online || busy || nodeMode || !profile;
     const matches = profile && Object.keys(profile).every(key => profile[key] === draft()[key]);
     launch.hidden = !matches;
     if (!matches || nodeMode) hideToken();
@@ -98,6 +101,7 @@ export function createDevices() {
   }
   function accept(snapshot) {
     profile = snapshot.profile;
+    tokenReady = snapshot.token_ready;
     get('device-summary').textContent = profile ? 'Профиль сохранён · ' + profile.alias : 'Нет сохранённого профиля';
     alias.value = profile?.alias ?? snapshot.binding?.alias ?? '';
     root.value = profile?.root ?? snapshot.binding?.root ?? '';
@@ -114,7 +118,7 @@ export function createDevices() {
       get('device-tunnel-note').textContent = profile.auto_tunnel
         ? 'Lyra запустит обратный туннель автоматически. Проверь SSH-ключ хоста и дождись готовности подключения.'
         : 'В отдельном терминале ПК запусти обратный туннель. Оба SSH-профиля должны указывать на проверенный ноутбук; не пробрасывай порт 8787.';
-      get('device-tunnel-command').textContent = 'ssh -N -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ExitOnForwardFailure=yes -o ForwardAgent=no -o ForwardX11=no -o ControlMaster=no -o ControlPath=none -o PermitLocalCommand=no -R 127.0.0.1:8788:127.0.0.1:8788 -- ' + profile.tunnel_alias;
+      get('device-tunnel-command').textContent = 'ssh -N -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ExitOnForwardFailure=yes -o ForwardAgent=no -o ForwardX11=no -o ControlMaster=no -o ControlPath=none -o PermitLocalCommand=no -o ForkAfterAuthentication=no -o ClearAllForwardings=no -R 127.0.0.1:8788:127.0.0.1:8788 -- ' + profile.tunnel_alias;
       get('device-codex-config').textContent = CODEX_CONFIG;
     }
     renderObserved(observed && observed.root === root.value ? observed : null);
@@ -231,6 +235,16 @@ export function createDevices() {
       if (!current()) return;
       accept(snapshot);
       say('Сохранено. Профиль будет применён при следующем запуске Compute-only.');
+    });
+  });
+  rotate.addEventListener('click', () => {
+    if (rotate.disabled || !window.confirm('Заменить токен Compute-only? Старый токен больше не подойдёт при следующем запуске.')) return;
+    action(async current => {
+      hideToken();
+      const snapshot = await request('token/rotate', {});
+      if (!current()) return;
+      accept(snapshot);
+      say('Токен заменён. Передай новый токен своему ноутбуку.');
     });
   });
   reveal.addEventListener('click', () => {
