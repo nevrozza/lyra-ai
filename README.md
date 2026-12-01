@@ -420,18 +420,47 @@ This directory is owner-controlled and must retain private Windows ACLs.
 Readiness means the local server reached its startup checkpoint, NOT
 proof that SSH forwarding is established or the OS sandbox works.
 The managed reverse tunnel now reconnects without restarting the local
-Compute-only server. Tray readiness remains local-only, not SSH health;
-use the logs-folder action for retry and OpenSSH diagnostics. No automatic
-fallback to the ordinary dashboard occurs on failure.
+Compute-only server. The tray shows the managed SSH process state
+(active but unverified, reconnecting with attempt number, or unavailable)
+from a best-effort status marker in the fresh local child directory.
+Manual tunnels are not monitored. This is not a network reachability
+probe or evidence that the remote forwarding succeeded. Use the
+logs-folder action for OpenSSH diagnostics. No automatic fallback to
+the ordinary dashboard occurs on failure.
 
 Use **Return to ordinary dashboard** to explicitly stop Compute-only and
 start the ordinary local dashboard again. **Quit** stops the current mode.
 The tray provides a logs-folder action and does not attempt to open the
 ordinary dashboard while Compute-only is active. LAN and update settings
 are unavailable in Compute-only. Updates require returning to the ordinary
-mode first. The ordinary launcher still starts in dashboard mode by default;
-there is no persisted automatic mode switch. The existing explicit CLI
-commands remain available on all platforms.
+mode first. The existing explicit CLI commands remain available on all
+platforms.
+
+**Startup preferences (Windows tray → Startup).** Dashboard remains the
+default for a new installation. Choose Start protected Compute-only to
+remember that mode for subsequent launcher starts (including launcher
+updates/restarts). This is separate from changing the current server
+mode. The preference is stored in the current user's registry.
+Optionally enable Start Compute-only at Windows sign-in: the tray
+registers only its fixed installed PowerShell launcher with the explicit
+AtLogon flag in the current user's Run key. No elevation, service or
+pre-login boot startup is added. The installation's Start-Lyra.ps1
+must be updated to this version, including for archive-based installs;
+the Windows Run command is limited to 260 characters. Startup uses the
+existing build and update-check workflow. A sign-in launch does not
+activate or replace a competing session. Choosing dashboard as the
+startup preference removes the sign-in entry; Quit only stops the current
+instance.
+
+Remembered Compute-only starts directly with the saved protected profile
+and existing server-side validation. Unlike a manual tray switch from
+dashboard, it does not require the laptop's Node to be online at startup;
+the managed tunnel can recover when the laptop wakes. An invalid profile,
+missing protected runtime or port conflict never falls back to ordinary
+mode. After a successful launcher build, a failed protected startup
+keeps the tray available for explicit local recovery. Pending saved
+compute tasks may be dispatched on startup under the existing queue
+rules; do not enable unattended startup if this is undesirable.
 
 A mode change can interrupt active work and existing compute queue entries
 may resume when Compute-only is started. Complete or cancel tasks before
