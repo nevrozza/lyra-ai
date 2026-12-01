@@ -25,7 +25,7 @@ impl Root {
     }
 
     pub(in crate::server) fn check(&self) -> io::Result<()> {
-        if self.path.canonicalize()? != self.path {
+        if self.path.canonicalize()?.as_path() != self.path.as_path() {
             return Err(denied("Remote workspace root changed"));
         }
         let current = open_directory(&self.path)?;
@@ -94,7 +94,8 @@ impl Root {
             if unsafe { libc::fstatat(parent.as_raw_fd(), name.as_ptr(), &mut stat, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
                 return Err(io::Error::last_os_error());
             }
-            if stat.st_mode & libc::S_IFMT != if directory { libc::S_IFDIR } else { libc::S_IFREG } {
+            let expected = if directory { libc::S_IFDIR } else { libc::S_IFREG };
+            if stat.st_mode & libc::S_IFMT != expected {
                 return Err(denied("Remote path contains a non-regular entry"));
             }
             let flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK
