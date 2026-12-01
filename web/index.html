@@ -846,6 +846,11 @@
   <dialog id="device-dialog" class="project-dialog device-dialog" aria-labelledby="device-title">
     <form id="device-form" class="project-form">
       <h3 id="device-title">Устройства</h3>
+      <div class="project-filters device-role-switch" role="group" aria-label="Роль этого устройства">
+        <button id="device-role-compute" type="button" aria-pressed="true">Вычислительный ПК</button>
+        <button id="device-role-node" type="button" aria-pressed="false">Ноутбук (Node)</button>
+      </div>
+      <div id="device-compute-fields" class="device-fields">
       <p class="secondary">Этот компьютер выполняет модели. Ноутбук хранит исходники и выполняет разрешённые проверки. Настройки применяются только при запуске Compute-only.</p>
       <section class="device-security" aria-label="Защита вычислительного ПК">
         <strong>Вычислительный ПК</strong>
@@ -895,6 +900,30 @@
         <p class="secondary">На ноутбуке включи SSH только для нужной учётной записи, установи Lyra и авторизуй отдельный ключ ПК. В SSH-конфигурации ПК создай Node-профиль с RemoteCommand, запускающим lyra-agent --node-stdio --node-root с реальным каталогом проекта. Для native checks и записи в каталоги сборки используются --node-native-checks и --node-write-dir на ноутбуке.</p>
         <p class="secondary">Второй SSH-профиль — для туннеля, без RemoteCommand и дополнительных пробросов. Проверь отпечаток ключа хоста до подключения. Подробные инструкции и ограничения — в README. Автоматическое доверие неизвестным SSH-ключам не используется.</p>
       </details>
+      </div>
+      <div id="device-node-fields" class="device-fields" hidden>
+        <p class="secondary">Настраивается на самом ноутбуке, владельцем его рабочей папки. Из Compute-only изменить этот профиль нельзя.</p>
+        <label for="device-node-root">Рабочая папка на этом устройстве</label>
+        <input id="device-node-root" type="text" spellcheck="false" placeholder="/Users/me/Code/project">
+        <div class="device-security">
+          <strong>Разрешения команд</strong>
+          <label class="pin pin-switch"><input id="device-node-checks" class="visually-hidden" type="checkbox" role="switch"><span class="settings-switch" aria-hidden="true"></span>Нативные проверки (read-only)</label>
+          <span id="device-node-backend" class="secondary"></span>
+          <label for="device-node-outputs">Каталоги сборки с записью (по одному на строку)</label>
+          <textarea id="device-node-outputs" rows="3" placeholder="build&#10;.gradle" spellcheck="false"></textarea>
+          <span class="secondary">Только существующие относительные каталоги для генерируемых файлов. Не указывай исходники и секреты. Без выбранных каталогов команды только читают проект. Ревью всегда read-only, сеть закрыта.</span>
+        </div>
+        <p id="device-node-status" class="project-feedback" role="status"></p>
+        <div class="project-controls project-dialog-actions">
+          <button id="device-node-close" class="unload" type="button">Закрыть</button>
+          <button id="device-node-save" type="button" disabled>Сохранить политику Node</button>
+        </div>
+        <section id="device-node-launch" class="device-launch" hidden>
+          <p>В SSH-профиле ПК или forced command укажи абсолютный путь к Lyra с одним аргументом:</p>
+          <div class="device-copy-row"><code id="device-node-command">lyra-agent --node-saved</code><button class="unload" type="button" data-device-copy="device-node-command">Копировать</button></div>
+          <p class="secondary">Изменения вступают в силу при новом соединении Node. Если изменилась корневая папка, ПК не перенесёт существующие задачи автоматически.</p>
+        </section>
+      </div>
     </form>
   </dialog>
   <dialog closedby="any" id="ram-dialog" class="ram-dialog" aria-labelledby="ram-title">
