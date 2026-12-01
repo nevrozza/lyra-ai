@@ -80,9 +80,9 @@ the approved scope. Start with one paired client and a serial queue.
 2. Implement the authenticated full-duplex link, connection lifecycle and
    logical stream adapter. The shared `client_link` multiplexing layer and
    `client_pairing` credential primitives, the `client_tls` authenticated stream adapter,
-   `client_store` and `client_connection` are implemented. Wiring the dedicated
-   listener to the compute application and connecting the logical workspace
-   and MCP adapters remain pending. Never route the listener through the
+   `client_store` and `client_connection` are implemented. The paired compute listener now uses the existing protected execution
+   application, MCP dispatcher and compute-side workspace adapter. The
+   workspace-side client application remains pending. Never route the listener through the
    ordinary dashboard.
 3. Add the separate client executable and loopback MCP/UI. Connect the
    existing guarded workspace execution via the new link, initially using
@@ -242,3 +242,62 @@ The next application integration must wire these components into an actual
 compute-only listener, the standalone client and local MCP, with guarded
 workspace adapters, project registration, owner UI and runtime validation.
 The old SSH mode remains unchanged.
+
+## Experimental paired compute host
+
+The existing lyra-agent binary now accepts an explicit owner-only mode:
+
+```text
+lyra-agent --paired-listen 192.168.1.10:8789 --paired-runtime <absolute-runtime-directory> --paired-entry <relative-pi-entry>
+```
+
+Use the PC's actual private IPv4 address (or loopback for local development).
+The address and port are examples, not defaults. This mode holds the common
+Lyra server lock and requires the same protected Pi runtime as SSH compute.
+It starts no ordinary dashboard, HTTP MCP, SSH tunnel or LAN telemetry.
+Ollama must be available locally; optionally add
+`--paired-start-rustingstrata` to start the configured engine. No new port
+opens in normal Lyra or legacy Compute-only mode.
+
+From an interactive local terminal enter `pair` to generate the copyable
+one-time pairing bundle, `revoke` to revoke the enrolled device, `status`
+to inspect the transport status, and `quit` to stop. Treat the displayed
+bundle as a secret. Do not copy it into logs or send it through an untrusted
+channel. Redirected input/output cannot enroll or revoke via these commands.
+The owner UI and tray integration will replace this temporary interface.
+
+After authentication the client must send `Projects` as its first RPC
+(within 30 seconds), containing zero to 64 previously locally approved
+projects with stable IDs, names and canonical workspace strings. The host
+reconciles an isolated catalog under `paired-projects/<authenticated-device-id>`
+and sends an OK/null acknowledgement after initialization. The client must
+wait for that acknowledgement before forwarding MCP. The manifest is frozen
+for that epoch; a changed manifest currently needs reconnect. The host
+never interprets remote paths as local files. Removed IDs remain tombstones;
+old SSH or ordinary catalogs are not migrated. A partial failed catalog
+publication is fail-closed, not a guessed binding.
+
+MCP calls reuse the existing Compute-only tool and project allowlists,
+queue, context admission, protected Pi and inference broker. OpenWorkspace
+selects a client-approved ID and returns a nonzero session ID; Workspace
+passes the existing versioned Node request and reply envelopes; CloseWorkspace
+ends that logical session. The compute adapter checks the remote hello's
+exact root and capabilities and negotiates Work/Review. An uncertain or
+unclosed workspace session closes the whole connection epoch. The client
+must implement the same guarded workspace tools and independent local
+authorization; it must never accept arbitrary new paths from the host.
+
+On disconnect, the host closes the execution snapshot, wakes waits and
+cancels work. It joins handler/background work and waits for remaining
+application references before permitting a replacement epoch. The current
+supervisor's five-second cleanup deadline can stop the host rather than
+reconnect if draining is slow; it is not proof of OS process teardown.
+Already-applied file changes are not rolled back; previously queued but
+not executed jobs may resume under existing queue rules after reconnect.
+Configured managed engines are stopped on epoch teardown, so reconnect
+may require engine startup again. Transport status alone is not MCP
+readiness.
+
+The standalone client, its local MCP/guarded workspace adapter, dynamic
+project updates, pairing UI and real-host validation remain to be implemented.
+This experimental host is not yet a complete usable two-device workflow.
