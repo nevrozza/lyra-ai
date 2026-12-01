@@ -46,7 +46,7 @@ fn validate_compute_call(compute: &super::node::Compute, name: &str, args: &Valu
     }
     if matches!(name, "inspect" | "get_orchestrator_skill" | "list_projects") { return Ok(()); }
     let input = if name == "enqueue_and_wait" { &args["batch"] } else { args };
-    if !input["project_id"].as_u64().is_some_and(|id| compute.roots.contains_key(&id)) {
+    if !input["project_id"].as_u64().is_some_and(|id| compute.has_root(id)) {
         return Err("COMPUTE_ONLY: select an authorized remote project from list_projects".into());
     }
     if !input["workspace"].is_null() {
@@ -110,7 +110,7 @@ pub(super) async fn dispatch(app: Arc<App>, message: Value) -> Option<Value> {
                 "serverInfo": {"name": "lyra", "version": env!("CARGO_PKG_VERSION")},
                 "capabilities": {"tools": {}, "resources": {}},
                 "instructions": if let Some(compute) = &app.compute {
-                    format!("COMPUTE_ONLY: {} authorized projects on Node {}. Select project_id via list_projects. Configured Pi isolation: {} (runtime startup may still fail). Omit workspace; use relative paths. No desktop shell, local filesystem, MCP, Code Mode, external or parallel steps. No desktop terminal or unrestricted Node shell. Owner-enabled run_sandboxed_check may run native offline read-only checks on the workspace device; run_sandboxed_build, if advertised to a non-review worker, may also write only owner-authorized output directories. The laptop owner may have to approve each native command. Report approval denial, expiration, stop or revoked/unavailable Node access as a blocker; do not resubmit equivalent commands or reconnect automatically without new owner authorization. Report actual checks and restrictions; use independent read-only review. {}", compute.roots.len(), compute.alias, compute.pi_isolation(), orchestrator_skill::INSTRUCTIONS)
+                    format!("COMPUTE_ONLY: {} authorized projects on Node {}. Select project_id via list_projects. Configured Pi isolation: {} (runtime startup may still fail). Omit workspace; use relative paths. No desktop shell, local filesystem, MCP, Code Mode, external or parallel steps. No desktop terminal or unrestricted Node shell. Owner-enabled run_sandboxed_check may run native offline read-only checks on the workspace device; run_sandboxed_build, if advertised to a non-review worker, may also write only owner-authorized output directories. The laptop owner may have to approve each native command. Report approval denial, expiration, stop or revoked/unavailable Node access as a blocker; do not resubmit equivalent commands or reconnect automatically without new owner authorization. Report actual checks and restrictions; use independent read-only review. {}", compute.roots.read().expect("compute roots").len(), compute.alias, compute.pi_isolation(), orchestrator_skill::INSTRUCTIONS)
                 } else { orchestrator_skill::INSTRUCTIONS.to_owned() }
             })
         }
@@ -765,7 +765,7 @@ async fn call(
                     if let Some(projects) = value["projects"].as_array_mut() {
                         projects.retain(|project| project["id"].as_u64().is_some_and(|id| compute.roots.contains_key(&id)));
                         for project in projects {
-                            let root = &compute.roots[&project["id"].as_u64().expect("authorized project ID")];
+                            let root = &roots[&project["id"].as_u64().expect("authorized project ID")];
                             if root.id != super::remote_workspaces::PRIMARY { project["name"] = json!(root.name); }
                             project["remote_workspace"] = json!({"device": compute.alias, "id":root.id, "name":root.name, "root":root.root, "terminal": false, "pi_isolation": compute.pi_isolation()});
                             if let Some(sessions) = project["sessions"].as_array_mut() {
