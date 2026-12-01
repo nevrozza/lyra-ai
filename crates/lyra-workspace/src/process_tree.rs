@@ -120,16 +120,16 @@ mod platform {
     }
 }
 
-pub(in crate::server) use platform::Tree;
-pub(super) use platform::{SHELL, shell, start};
+pub use platform::Tree;
+pub use platform::{SHELL, shell, start};
 
-pub(in crate::server) struct ManagedChild {
+pub struct ManagedChild {
     child: Child,
     _tree: Tree,
 }
 
 impl ManagedChild {
-    pub(in crate::server) fn spawn(command: &mut Command) -> io::Result<Self> {
+    pub fn spawn(command: &mut Command) -> io::Result<Self> {
         command.kill_on_drop(true);
         #[cfg(windows)]
         command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
@@ -140,12 +140,12 @@ impl ManagedChild {
         Ok(Self { child, _tree: tree })
     }
 
-    pub(in crate::server) fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+    pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
         self.child.try_wait()
     }
 
     // Blocking worker only. Confirm the old process exits before starting a replacement.
-    pub(in crate::server) fn terminate_and_wait(&mut self) -> io::Result<()> {
+    pub fn terminate_and_wait(&mut self) -> io::Result<()> {
         if self.child.try_wait()?.is_some() { return Ok(()); }
         self.child.start_kill()?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);

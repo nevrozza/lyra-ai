@@ -128,19 +128,7 @@ pub enum DelegationScope {
     },
 }
 
-pub fn path_key(path: &Path) -> PathBuf {
-    // Be conservative on case- and normalization-insensitive volumes.
-    let folded = path.to_string_lossy().to_uppercase();
-    PathBuf::from(
-        icu_normalizer::ComposingNormalizerBorrowed::new_nfc()
-            .normalize(&folded)
-            .as_ref(),
-    )
-}
-
-pub fn paths_overlap(left: &Path, right: &Path) -> bool {
-    left.starts_with(right) || right.starts_with(left)
-}
+pub use lyra_workspace::{path_key, paths_overlap};
 
 impl Snapshot {
     pub fn new(model: Option<String>) -> Self {

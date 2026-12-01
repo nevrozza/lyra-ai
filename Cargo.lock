@@ -704,6 +704,7 @@ dependencies = [
  "icu_normalizer",
  "libc",
  "lyra-protocol",
+ "lyra-workspace",
  "ring",
  "serde",
  "serde-saphyr",
@@ -728,6 +729,20 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-rustls",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "lyra-workspace"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "icu_normalizer",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
  "windows-sys 0.61.2",
 ]
 
