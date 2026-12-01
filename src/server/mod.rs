@@ -11,6 +11,7 @@ mod launcher_control;
 mod managed_runtime;
 mod pairing;
 mod paired_host;
+mod owner_http;
 mod paired_client;
 mod remote_workspaces;
 mod remote_fs;
