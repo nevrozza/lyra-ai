@@ -489,7 +489,9 @@ async fn ssh_config(alias: &str) -> io::Result<std::collections::BTreeMap<String
     Ok(fields)
 }
 
-async fn validate_tunnel(node_alias: &str, tunnel_alias: &str) -> io::Result<()> {
+type SshConfig = std::collections::BTreeMap<String, String>;
+
+async fn validate_tunnel(node_alias: &str, tunnel_alias: &str) -> io::Result<(SshConfig, SshConfig)> {
     if (super::pairing::managed(node_alias) || super::pairing::managed(tunnel_alias))
         && (node_alias != super::pairing::NODE || tunnel_alias != super::pairing::TUNNEL) {
         return Err(io::Error::other("Use both managed pairing aliases together"));
@@ -507,11 +509,10 @@ async fn validate_tunnel(node_alias: &str, tunnel_alias: &str) -> io::Result<()>
             return Err(io::Error::other(format!("Managed tunnel alias must not configure {key}")));
         }
     }
-    Ok(())
+    Ok((node, tunnel))
 }
 
-pub(super) async fn start_tunnel(node_alias: &str, tunnel_alias: &str) -> io::Result<tokio::process::Child> {
-    validate_tunnel(node_alias, tunnel_alias).await?;
+fn spawn_tunnel(tunnel_alias: &str) -> io::Result<tokio::process::Child> {
     let mut command = tokio::process::Command::new("ssh");
     super::pairing::configure(&mut command, tunnel_alias)?;
     let child = command.args(["-N", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
@@ -528,13 +529,55 @@ pub(super) async fn start_tunnel(node_alias: &str, tunnel_alias: &str) -> io::Re
     Ok(child)
 }
 
-pub(super) async fn wait_tunnel(tunnel: &mut Option<tokio::process::Child>) -> io::Result<()> {
-    match tunnel {
-        Some(child) => {
-            let status = child.wait().await?;
-            Err(io::Error::other(format!("Managed SSH tunnel ended ({status}); restart Compute-only to reconnect")))
+/// Own exactly one reverse-forward process. This never reconnects a Node
+/// session, replays a task/RPC, or changes the Compute-only listener.
+pub(super) struct ManagedTunnel {
+    node_alias: String,
+    tunnel_alias: String,
+    config: (SshConfig, SshConfig),
+    child: tokio::process::Child,
+    started: tokio::time::Instant,
+}
+
+impl ManagedTunnel {
+    pub(super) async fn start(node_alias: String, tunnel_alias: String) -> io::Result<Self> {
+        let config = validate_tunnel(&node_alias, &tunnel_alias).await?;
+        let child = spawn_tunnel(&tunnel_alias)?;
+        Ok(Self { node_alias, tunnel_alias, config, child, started: tokio::time::Instant::now() })
+    }
+
+    /// Keep this future owned by the server's select, not a detached task.
+    /// Cancellation drops the SSH child (kill_on_drop) even during backoff.
+    pub(super) async fn supervise(tunnel: Option<Self>) -> io::Result<()> {
+        use std::time::Duration;
+        let Some(mut tunnel) = tunnel else {
+            return std::future::pending::<io::Result<()>>().await;
+        };
+        let mut delay = Duration::from_secs(2);
+        let mut attempt = 0u64;
+        loop {
+            // Wait for the previous child to actually exit before any restart.
+            // If wait fails, ownership is uncertain: stop rather than overlap.
+            let status = tunnel.child.wait().await.map_err(|error|
+                io::Error::other(format!("Cannot supervise managed SSH tunnel: {error}")))?;
+            if tunnel.started.elapsed() >= Duration::from_secs(120) {
+                delay = Duration::from_secs(2);
+                attempt = 0;
+            }
+            attempt = attempt.saturating_add(1);
+            eprintln!("Managed SSH tunnel ended ({status}); reconnect attempt {attempt} in {}s. Local Compute-only MCP remains active; no Node operations are replayed.", delay.as_secs());
+            tokio::time::sleep(delay).await;
+            // Do not silently adopt new SSH routing or trust settings while a
+            // protected server and its saved workspace binding are running.
+            let config = validate_tunnel(&tunnel.node_alias, &tunnel.tunnel_alias).await
+                .map_err(|error| io::Error::other(format!("Managed SSH configuration revalidation failed; restart Compute-only after local verification: {error}")))?;
+            if config != tunnel.config {
+                return Err(io::Error::other("Managed SSH configuration changed; restart Compute-only after local verification"));
+            }
+            tunnel.child = spawn_tunnel(&tunnel.tunnel_alias)?;
+            tunnel.started = tokio::time::Instant::now();
+            delay = (delay * 2).min(Duration::from_secs(60));
         }
-        None => std::future::pending::<io::Result<()>>().await,
     }
 }
 
