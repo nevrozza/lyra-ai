@@ -414,17 +414,7 @@ pub(super) async fn admitted_work<T: Send + 'static>(
 }
 
 pub(super) fn save_project(app: &App, input: SaveProject) -> Result<Project> {
-    if let (Some(id), Some(folders)) = (input.id, input.folders.as_ref()) {
-        let catalog = app.projects.snapshot()?;
-        let project = catalog.projects.iter().find(|project| project.id == id)
-            .ok_or_else(|| missing("Project"))?;
-        if project.sessions.iter().any(|session| app.task.borrow().project_chat_active(session.id))
-            && folders != &project.folders
-        {
-            return Err((StatusCode::CONFLICT, "Дождитесь завершения работы чатов перед изменением рабочих папок.".into()));
-        }
-    }
-    let project = app.projects.save(input)?;
+    let project = app.projects.save_with_active(input, |id| app.task.borrow().project_chat_active(id))?;
     app.task.send_modify(crate::run::Snapshot::projects_changed);
     Ok(project.summary())
 }
@@ -637,6 +627,10 @@ impl Store {
     }
 
     fn save(&self, input: SaveProject) -> Result<Project> {
+        self.save_with_active(input, |_| false)
+    }
+
+    fn save_with_active(&self, input: SaveProject, active: impl Fn(u64) -> bool) -> Result<Project> {
         let name = checked_name(input.name)?;
         let folders = if let Some(paths) = input.folders {
             if paths.len() > 16 {
@@ -663,6 +657,11 @@ impl Store {
                     .ok_or_else(|| missing("Project"))?;
                 project.ensure_active()?;
                 if let Some(folders) = folders {
+                    // Compare canonical folders while holding the catalog lock.
+                    // A concurrent bootstrap can bind the first folder.
+                    if folders != project.folders && project.sessions.iter().any(|session| active(session.id)) {
+                        return Err((StatusCode::CONFLICT, "Дождитесь завершения работы чатов перед изменением рабочих папок.".into()));
+                    }
                     let keeps_internal_workspace = project.folders.is_empty() && folders.is_empty();
                     if !keeps_internal_workspace && project.sessions.iter().any(|session|
                         session.job.as_ref().is_some_and(queue::Job::pending) && !folders.contains(&session.folder))
