@@ -138,7 +138,7 @@ async fn engine(State(state): State<Shared>, Json(input): Json<EngineRequest>) -
     match result {
         Ok(Outcome::Ok(value)) => Ok(Json(value)),
         Ok(Outcome::Error(message)) => Err((StatusCode::CONFLICT, message)),
-        Err(error) => Err((StatusCode::SERVICE_UNAVAILABLE, error.to_string())),
+        Err(error) => Err((rpc_status(&error), error.to_string())),
     }
 }
 
@@ -203,11 +203,14 @@ async fn stop(Path(id): Path<String>) -> Result<StatusCode, ApiError> {
     Ok(StatusCode::NO_CONTENT)
 }
 
-fn rpc_failure(error: std::io::Error) -> Response {
-    let status = if error.kind() == std::io::ErrorKind::WouldBlock {
+fn rpc_status(error: &std::io::Error) -> StatusCode {
+    if error.kind() == std::io::ErrorKind::WouldBlock {
         StatusCode::TOO_MANY_REQUESTS
-    } else { StatusCode::SERVICE_UNAVAILABLE };
-    (status, error.to_string()).into_response()
+    } else { StatusCode::SERVICE_UNAVAILABLE }
+}
+
+fn rpc_failure(error: std::io::Error) -> Response {
+    (rpc_status(&error), error.to_string()).into_response()
 }
 
 async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(message): Json<Value>) -> Response {
@@ -233,8 +236,11 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(message): Jso
     let Some(handle) = ready_handle(&state) else {
         return (StatusCode::SERVICE_UNAVAILABLE, "Compute PC is not ready").into_response();
     };
-    let long = message["method"] == "tools/call" && matches!(message["params"]["name"].as_str(),
-        Some("run_pi" | "enqueue_and_wait" | "await_project_tasks"));
+    let long = message["method"] == "tools/call" && match message["params"]["name"].as_str() {
+        Some("run_pi" | "enqueue_and_wait" | "await_project_tasks") => true,
+        Some("get_project_tasks") => message["params"]["arguments"]["wait_seconds"].as_u64().unwrap_or(0) > 0,
+        _ => false,
+    };
     let permit = if long {
         match state.long_calls.clone().try_acquire_owned() {
             Ok(permit) => Some(permit),
