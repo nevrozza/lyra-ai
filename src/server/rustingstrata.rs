@@ -40,6 +40,16 @@ pub(super) struct Residency {
     supports_unload: bool,
 }
 
+impl Residency {
+    // Unknown/busy is not equivalent to an idle runner with no matching model.
+    pub(super) fn idle_windows(&self, model: &str) -> Option<Vec<u64>> {
+        if self.loading || self.busy != 0 { return None; }
+        if self.model.as_deref() == Some(model) {
+            Some(vec![u64::from(self.context_tokens?)])
+        } else { Some(Vec::new()) }
+    }
+}
+
 fn pin_allows(pin: Option<&(String, u32)>, model: &str, tokens: u32) -> bool {
     pin.is_none_or(|(name, context)| name == model && *context == tokens)
 }
