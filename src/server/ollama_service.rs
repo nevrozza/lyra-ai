@@ -94,8 +94,15 @@ impl Service {
     }
 
     pub(super) fn launch(&self, app: &App) -> Result<Option<Vec<String>>, HttpError> {
+        self.launch_if(app, || true)
+    }
+
+    /// The caller's authorization can change while waiting for the
+    /// provider lock or probing its local API. Recheck before spawning.
+    pub(super) fn launch_if(&self, app: &App, allowed: impl Fn() -> bool) -> Result<Option<Vec<String>>, HttpError> {
         let mut child = self.child.lock().map_err(internal)?;
-        if app.task.borrow().closed() {
+        let authorized = || !app.task.borrow().closed() && allowed();
+        if !authorized() {
             return Err((
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Lyra завершает работу.".into(),
@@ -132,6 +139,9 @@ impl Service {
             .stdin(Stdio::null())
             .stdout(stdout)
             .stderr(stderr);
+        if !authorized() {
+            return Err((StatusCode::SERVICE_UNAVAILABLE, "Engine start no longer authorized".into()));
+        }
         drop(socket);
         *child = Some(ManagedChild::spawn(&mut command).map_err(internal)?);
         Ok(None)
