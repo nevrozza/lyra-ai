@@ -321,6 +321,11 @@ pub(super) fn validate_root(root: &Path) -> io::Result<std::path::PathBuf> {
     if crate::run::paths_overlap(&root_key, &data_key) {
         return Err(invalid("Node workspace must not overlap Lyra's private data directory"));
     }
+    let agent_data = crate::agent_data_directory();
+    if crate::run::paths_overlap(&root_key, &crate::run::path_key(&agent_data))
+        || agent_data.canonicalize().is_ok_and(|path| crate::run::paths_overlap(&root_key, &crate::run::path_key(&path))) {
+        return Err(invalid("Node workspace must not overlap the ordinary Lyra data directory"));
+    }
     // XDG_DATA_HOME may be outside HOME. Do not rely on the Lyra data
     // overlap check alone to reject a broad home or credential directory.
     let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
@@ -372,7 +377,7 @@ pub(super) fn serve_roots(profiles: Vec<super::devices::WorkspaceProfile>, selec
         reader_state.store(true, Ordering::Release);
     });
     let mut writer = io::stdout().lock();
-    serve_roots_on(profiles, selectable, admission, receiver, &disconnected, |frame| {
+    serve_roots_on(profiles, selectable, admission, receiver, &disconnected, None, |frame| {
         writer.write_all(frame)?;
         writer.flush()
     })
@@ -389,6 +394,7 @@ pub(super) fn serve_roots_on(
     admission: super::node_access::Admission,
     receiver: std::sync::mpsc::Receiver<io::Result<Vec<u8>>>,
     disconnected: &std::sync::atomic::AtomicBool,
+    pinned: Option<super::remote_fs::Root>,
     mut respond: impl FnMut(&[u8]) -> io::Result<()>,
 ) -> io::Result<()> {
     use std::sync::{atomic::Ordering, mpsc};
@@ -397,7 +403,7 @@ pub(super) fn serve_roots_on(
     let mut entries = Vec::new();
     for profile in profiles {
         let root = validate_root(&profile.root)?;
-        if selectable && root != profile.root { return Err(invalid("Saved workspace path changed")); }
+        if (selectable || pinned.is_some()) && root != profile.root { return Err(invalid("Saved workspace path changed")); }
         let native_backend = if profile.native_checks { Some(super::sandbox::backend()?) } else { None };
         let policy = if profile.native_checks { super::sandbox::Policy::new(&root, profile.output_dirs)? }
             else if profile.output_dirs.is_empty() { super::sandbox::Policy::default() }
@@ -419,9 +425,16 @@ pub(super) fn serve_roots_on(
     lock.try_lock().map_err(|error| io::Error::other(format!("Node session unavailable: {error}")))?;
     admission.check()?;
 
+    if pinned.is_some() && (selectable || entries.len() != 1) {
+        return Err(invalid("Pinned workspace session requires exactly one project"));
+    }
     let mut workspace = if selectable { None } else {
         let (_, root, backend, policy, approval) = &entries[0];
-        Some(Workspace { root, root_guard:super::remote_fs::Root::capture(root)?, versions:FileVersions::default(), native_backend:*backend, policy:policy.clone(), approval:*approval, disconnected, admission:&admission, mode:None })
+        let root_guard = match pinned {
+            Some(guard) => guard.duplicate(root)?,
+            None => super::remote_fs::Root::capture(root)?,
+        };
+        Some(Workspace { root, root_guard, versions:FileVersions::default(), native_backend:*backend, policy:policy.clone(), approval:*approval, disconnected, admission:&admission, mode:None })
     };
     let mut last_id = None;
     loop {

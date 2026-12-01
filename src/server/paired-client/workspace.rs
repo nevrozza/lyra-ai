@@ -1,0 +1,189 @@
+//! Adapt one logical client-side session to the existing blocking, guarded
+//! Node engine. No new filesystem operations or unrestricted terminal.
+use std::{io, sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc}, time::Duration};
+
+use lyra_agent::client_link::{Handle, Link, Outcome, Reply, Request};
+use serde_json::{Value, json};
+use tokio::{sync::{mpsc as async_mpsc, watch}, task::JoinHandle};
+
+use super::{node, node_access, projects::Approved};
+
+const MAX_NODE_FRAME: usize = 32 * 1024 * 1024;
+
+struct Session {
+    id: u64,
+    disconnected: Arc<AtomicBool>,
+    input: Option<mpsc::SyncSender<io::Result<Vec<u8>>>>,
+    responses: async_mpsc::Receiver<Vec<u8>>,
+    worker: Option<JoinHandle<io::Result<()>>>,
+    pending: Option<Reply>,
+}
+
+impl Session {
+    fn start(id: u64, approved: &Approved, admission: node_access::Admission) -> io::Result<Self> {
+        admission.check()?;
+        let guard = approved.guard.duplicate(&approved.profile.root)?;
+        let profile = approved.profile.clone();
+        let disconnected = Arc::new(AtomicBool::new(false));
+        let flag = disconnected.clone();
+        let (input, receiver) = mpsc::sync_channel(1);
+        let (output, responses) = async_mpsc::channel(1);
+        let worker = tokio::task::spawn_blocking(move || {
+            node::serve_roots_on(vec![profile], false, admission, receiver, &flag, Some(guard), |frame| {
+                output.try_send(frame.to_vec()).map_err(|_| io::Error::other("Workspace reply channel closed or full"))
+            })
+        });
+        Ok(Self { id, disconnected, input: Some(input), responses, worker: Some(worker), pending: None })
+    }
+
+    fn send(&mut self, message: Value, reply: Reply) -> io::Result<()> {
+        if self.pending.is_some() {
+            return Err(io::Error::other("Concurrent workspace requests are forbidden"));
+        }
+        let mut frame = serde_json::to_vec(&message)?;
+        frame.push(b'\n');
+        if frame.len() > MAX_NODE_FRAME {
+            return Err(io::Error::other("Workspace request exceeds frame limit"));
+        }
+        self.input.as_ref().ok_or_else(|| io::Error::other("Workspace session closed"))?
+            .try_send(Ok(frame)).map_err(|_| io::Error::other("Workspace worker unavailable"))?;
+        self.pending = Some(reply);
+        Ok(())
+    }
+
+    async fn finish(mut self) -> io::Result<io::Result<()>> {
+        self.cancel();
+        // A joined worker that reports owner revocation or a refused file
+        // operation has stopped; that is not an uncertain cleanup.
+        match self.worker.take() {
+            Some(worker) => worker.await.map_err(io::Error::other),
+            None => Ok(Ok(())),
+        }
+    }
+
+    fn cancel(&mut self) {
+        self.disconnected.store(true, Ordering::Release);
+        self.input.take();
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) { self.cancel(); }
+}
+
+struct Ready<'a>(&'a watch::Sender<Option<Handle>>);
+impl Drop for Ready<'_> {
+    fn drop(&mut self) { self.0.send_replace(None); }
+}
+
+/// The manifest is frozen for this epoch. Hold approved directory handles
+/// for the full epoch and never transfer a Node session across reconnects.
+pub(super) async fn serve(
+    mut link: Link,
+    approved: Arc<Vec<Approved>>,
+    ready: watch::Sender<Option<Handle>>,
+) -> io::Result<()> {
+    let handle = link.handle();
+    let admission = if node_access::status()?.blocked { None }
+        else { Some(node_access::Admission::capture()?) };
+    let projects = if admission.is_some() {
+        approved.iter().map(|project| project.project.clone()).collect()
+    } else { Vec::new() };
+    match handle.call(Request::Projects { projects }, Duration::from_secs(60)).await {
+        Ok(Outcome::Ok(_)) => {},
+        Ok(Outcome::Error(_)) => return Err(io::Error::other("Compute PC rejected the project manifest")),
+        Err(_) => return Ok(()), // a fresh connection can negotiate again
+    }
+    if admission.as_ref().is_some_and(|admission| admission.revoked()) {
+        handle.close();
+        return Ok(());
+    }
+    ready.send_replace(Some(handle.clone()));
+    let _ready = Ready(&ready);
+    let mut session: Option<Session> = None;
+    let mut next_id = 1u64;
+    let result: io::Result<()> = async {
+        loop {
+            let has_session = session.is_some();
+            tokio::select! {
+                biased;
+                incoming = link.recv() => {
+                    let Some(incoming) = incoming else { break; };
+                    let (request, reply) = incoming.into_parts();
+                    match request {
+                        Request::OpenWorkspace { project_id } => {
+                            if session.is_some() {
+                                reply.send(Outcome::Error("A workspace session is already active".into()))?;
+                                continue;
+                            }
+                            let Some(admission) = admission.as_ref() else {
+                                reply.send(Outcome::Error("Local workspace access is disabled".into()))?;
+                                continue;
+                            };
+                            let Some(project) = approved.iter().find(|project| project.project.id == project_id) else {
+                                reply.send(Outcome::Error("Project not approved on this client".into()))?;
+                                continue;
+                            };
+                            let id = next_id;
+                            next_id = next_id.checked_add(1).ok_or_else(|| io::Error::other("Workspace session ID exhausted"))?;
+                            match Session::start(id, project, admission.clone()) {
+                                Ok(open) => {
+                                    session = Some(open);
+                                    reply.send(Outcome::Ok(json!({"session_id": id})))?;
+                                }
+                                Err(_) => reply.send(Outcome::Error("Local workspace unavailable or revoked".into()))?,
+                            }
+                        }
+                        Request::Workspace { session_id, message } => {
+                            let Some(open) = session.as_mut().filter(|open| open.id == session_id) else {
+                                reply.send(Outcome::Error("Invalid workspace session".into()))?;
+                                continue;
+                            };
+                            open.send(message, reply)?;
+                        }
+                        Request::CloseWorkspace { session_id } => {
+                            if session.as_ref().is_none_or(|open| open.id != session_id || open.pending.is_some()) {
+                                reply.send(Outcome::Error("Invalid or busy workspace session".into()))?;
+                                continue;
+                            }
+                            let open = session.take().expect("checked session");
+                            match open.finish().await? {
+                                Ok(()) => reply.send(Outcome::Ok(Value::Null))?,
+                                Err(_) => {
+                                    reply.send(Outcome::Error("Guarded workspace session ended with an error".into()))?;
+                                    break;
+                                }
+                            }
+                        }
+                        _ => {
+                            reply.send(Outcome::Error("Unsupported client operation".into()))?;
+                        }
+                    }
+                }
+                response = async { session.as_mut().expect("active session").responses.recv().await }, if has_session => {
+                    let Some(frame) = response else { return Err(io::Error::other("Guarded workspace worker stopped")); };
+                    let reply = session.as_mut().expect("active session").pending.take()
+                        .ok_or_else(|| io::Error::other("Unexpected workspace reply"))?;
+                    let value = serde_json::from_slice::<Value>(&frame)?;
+                    reply.send(Outcome::Ok(value))?;
+                }
+                _ = tokio::time::sleep(Duration::from_millis(250)), if admission.is_some() => {
+                    if admission.as_ref().is_some_and(|admission| admission.revoked()) {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }.await;
+    handle.close();
+    if let Some(open) = session.take() {
+        if let Err(error) = open.finish().await? {
+            eprintln!("Guarded workspace worker stopped: {:?}", error.kind());
+        }
+    }
+    // A transport error should reconnect; a failed worker cleanup should
+    // stop supervision, rather than let another session race the old one.
+    if let Err(error) = result { eprintln!("Client workspace epoch ended: {:?}", error.kind()); }
+    Ok(())
+}

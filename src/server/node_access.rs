@@ -118,6 +118,7 @@ pub(super) fn change_policy<T>(change: impl FnOnce() -> io::Result<T>) -> io::Re
     })
 }
 
+#[derive(Clone)]
 pub(super) struct Admission { generation: String }
 
 impl Admission {

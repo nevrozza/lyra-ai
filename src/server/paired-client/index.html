@@ -1,0 +1,10 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Lyra Client</title><link rel="stylesheet" href="/style.css"><script src="/app.js" defer></script></head>
+<body><main>
+<header><div><h1>Lyra Client</h1><p>Удалённые вычисления · локальные проекты</p></div><span id="connection" class="badge">Подключение…</span></header>
+<p id="error" role="alert" hidden></p>
+<section><h2>Вычислительный ПК</h2><p id="detail">Проверяем состояние соединения.</p><div class="row"><label for="access">Разрешить доступ к проектам</label><input id="access" type="checkbox" disabled></div><p class="hint">Файлы остаются на этом устройстве. Отключение доступа завершает текущую удалённую сессию.</p></section>
+<section><h2>Локальный MCP</h2><code id="endpoint">http://127.0.0.1:8787/mcp</code><p class="hint">В Codex используй HTTP MCP с bearer-токеном из переменной окружения LYRA_CLIENT_TOKEN.</p><button id="show-token">Показать настройки Codex</button><pre id="config" hidden></pre><button id="hide-token" hidden>Скрыть</button></section>
+<section><h2>Проекты</h2><div id="projects"></div><p class="hint">Пока добавление и отключение папок выполняются локальными командами клиента после его остановки.</p><code>lyra-client add-project /absolute/project/path</code></section>
+<section><h2>Подтверждения команд</h2><div id="approvals"></div><p class="hint">Нативные проверки отключены по умолчанию. При их разрешении каждая команда требует подтверждения владельца.</p></section>
+</main></body></html>

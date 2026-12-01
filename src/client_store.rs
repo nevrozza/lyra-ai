@@ -307,3 +307,34 @@ impl ClientStore {
         self.store.write(&ClientRecord { version: VERSION, device: None })
     }
 }
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LocalRecord {
+    version: u16,
+    token: String,
+}
+
+/// Independent local MCP credential. Never sent to the compute peer.
+pub struct LocalMcp {
+    _store: Store,
+    token: Token,
+}
+
+impl LocalMcp {
+    pub fn open(base: &Path) -> io::Result<Self> {
+        let store = Store::open(base, "client-mcp")?;
+        let token = match store.read::<LocalRecord>()? {
+            Some(record) if record.version == VERSION => Token::parse(&record.token)?,
+            Some(_) => return Err(invalid()),
+            None => {
+                let token = Token::generate()?;
+                store.write(&LocalRecord { version: VERSION, token: token.expose() })?;
+                token
+            }
+        };
+        Ok(Self { _store: store, token })
+    }
+
+    pub fn token(&self) -> &Token { &self.token }
+}
