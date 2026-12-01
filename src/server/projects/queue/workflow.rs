@@ -43,7 +43,7 @@ impl Config {
         }
     }
 
-    pub(super) fn validate(&mut self, installed: &[String]) -> Result<()> {
+    pub(super) fn validate(&mut self, installed: &[String], independent_of: Option<&str>) -> Result<()> {
         for model in [
             Some(&mut self.review.model),
             self.launch.as_mut().map(|launch| &mut launch.model),
@@ -52,6 +52,9 @@ impl Config {
         .flatten()
         {
             *model = resolve_model(installed, model).map_err(invalid)?;
+        }
+        if independent_of == Some(self.review.model.as_str()) {
+            return Err(invalid("Independent review must use a different model from the implementation"));
         }
         if self.review.prompt.trim().is_empty() || self.review.prompt.len() > REVIEW_SCOPE_LIMIT {
             return Err(invalid("Укажите ТЗ проверки до 32000 байт."));
@@ -68,7 +71,7 @@ impl Config {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub(super) struct Candidate {
     pub(super) model: String,
     pi_checked: bool,
@@ -490,6 +493,7 @@ Return one JSON verdict. Use {"status":"pass","summary":"change made or confirme
                 origin: MessageOrigin::Lyra,
                 status: Status::Queued,
                 batch_id: None,
+                batch_revision: None,
                 input: Some(Prompt {
                     prompt,
                     skills: None,

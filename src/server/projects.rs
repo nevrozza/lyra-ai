@@ -119,7 +119,7 @@ pub(super) struct SessionSettings {
     name: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct SessionKey {
     pub(super) project_id: u64,

@@ -159,11 +159,11 @@ impl Server {
     }
 }
 
-pub(super) struct Store(PathBuf, Mutex<()>);
+pub(super) struct Store(PathBuf, Arc<Mutex<()>>);
 
 impl Store {
     pub(super) fn new(path: PathBuf) -> Self {
-        Self(path, Mutex::new(()))
+        Self(path, Arc::new(Mutex::new(())))
     }
 
     async fn load(&self) -> io::Result<Config> {
@@ -178,15 +178,13 @@ impl Store {
         }
     }
 
-    async fn save(&self, config: Config) -> io::Result<Config> {
+    async fn save(&self, config: Config, guard: tokio::sync::OwnedMutexGuard<()>) -> io::Result<Config> {
         let path = self.0.clone();
         tokio::task::spawn_blocking(move || {
-            let directory = path.parent().expect("MCP settings directory");
-            std::fs::create_dir_all(directory)?;
-            let file = tempfile::NamedTempFile::new_in(directory)?;
-            serde_json::to_writer_pretty(file.as_file(), &config)?;
-            file.as_file().sync_all()?;
-            file.persist(path)?;
+            // The writer owns the lock until the atomic replacement returns,
+            // including when the caller's future is cancelled.
+            let _guard = guard;
+            crate::storage::write_json_pretty(&path, &config)?;
             Ok(config)
         })
         .await
@@ -205,11 +203,11 @@ impl Store {
     }
 
     async fn update(&self, operation: impl FnOnce(&mut Config) -> Result<Value, Error>) -> Result<Value, Error> {
-        let _guard = self.1.lock().await;
+        let guard = self.1.clone().lock_owned().await;
         let mut config = self.load().await.map_err(storage_error)?;
         let result = operation(&mut config)?;
         config.validate().map_err(bad_request)?;
-        self.save(config).await.map_err(storage_error)?;
+        self.save(config, guard).await.map_err(storage_error)?;
         Ok(result)
     }
 }
@@ -270,16 +268,20 @@ async fn save_settings(
 ) -> Result<(HeaderMap, Json<Config>), Error> {
     require_local(&app)?;
     config.validate().map_err(bad_request)?;
-    let _guard = app.mcp_servers.1.lock().await;
-    if let Some(expected) = headers.get(header::IF_MATCH) {
-        let current = app.mcp_servers.load().await.map_err(storage_error)?;
-        if expected.to_str().ok() != Some(revision(&current).as_str()) {
-            return Err((StatusCode::CONFLICT, "Настройки MCP изменились. Обновите список и повторите изменения.".into()));
+    // Keep the revision check, write and notification together when an
+    // HTTP client disconnects. The blocking writer also retains its lock.
+    tokio::spawn(async move {
+        let guard = app.mcp_servers.1.clone().lock_owned().await;
+        if let Some(expected) = headers.get(header::IF_MATCH) {
+            let current = app.mcp_servers.load().await.map_err(storage_error)?;
+            if expected.to_str().ok() != Some(revision(&current).as_str()) {
+                return Err((StatusCode::CONFLICT, "Настройки MCP изменились. Обновите список и повторите изменения.".into()));
+            }
         }
-    }
-    let config = app.mcp_servers.save(config).await.map_err(storage_error)?;
-    app.task.send_modify(crate::run::Snapshot::mcp_servers_changed);
-    Ok(response(config))
+        let config = app.mcp_servers.save(config, guard).await.map_err(storage_error)?;
+        app.task.send_modify(crate::run::Snapshot::mcp_servers_changed);
+        Ok(response(config))
+    }).await.map_err(|error| storage_error(io::Error::other(error)))?
 }
 
 // The orchestrator sees configuration metadata only, not credential values,
@@ -401,7 +403,7 @@ mod tests {
             "off": {"command": "unused", "enabled": false}
         }})).unwrap();
         config.validate().unwrap();
-        store.save(config).await.unwrap();
+        store.save(config, store.1.clone().lock_owned().await).await.unwrap();
         let snapshot = store.enabled_snapshot().await.unwrap().unwrap();
         let staged: serde_json::Value = serde_json::from_slice(&snapshot).unwrap();
         let servers = staged["mcpServers"].as_object().unwrap();
