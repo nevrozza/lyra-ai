@@ -1,0 +1,190 @@
+//! Guided enrollment using stock OpenSSH. Never change the owner's general
+//! SSH config or authorize a key on a remote machine from this process.
+use std::{fs, io, net::Ipv4Addr, path::{Path, PathBuf}, process::Stdio, time::Duration};
+
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use serde::{Deserialize, Serialize};
+use tokio::process::Command;
+
+pub(super) const NODE: &str = "lyra-paired-node";
+pub(super) const TUNNEL: &str = "lyra-paired-tunnel";
+
+#[derive(Deserialize, Serialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Enrollment {
+    host: Ipv4Addr,
+    port: u16,
+    user: String,
+    host_key: String,
+    node_executable: String,
+}
+
+#[derive(Serialize)]
+pub(super) struct Pairing {
+    pub(super) node_alias: &'static str,
+    pub(super) tunnel_alias: &'static str,
+    pub(super) config_path: PathBuf,
+    pub(super) authorized_keys: String,
+    pub(super) host: Ipv4Addr,
+    pub(super) port: u16,
+    pub(super) user: String,
+    pub(super) host_key: String,
+    pub(super) node_executable: String,
+}
+
+fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message.into())
+}
+
+fn directory() -> io::Result<PathBuf> {
+    Ok(std::path::absolute(crate::data_directory())?.join("ssh-pairing"))
+}
+
+pub(super) fn managed(alias: &str) -> bool {
+    matches!(alias, NODE | TUNNEL)
+}
+
+fn config_path() -> io::Result<PathBuf> {
+    Ok(directory()?.join("config"))
+}
+
+pub(super) fn configure(command: &mut Command, alias: &str) -> io::Result<()> {
+    if managed(alias) {
+        let path = config_path()?;
+        if !path.is_file() { return Err(invalid("Managed SSH pairing is not configured")); }
+        command.arg("-F").arg(path);
+    }
+    Ok(())
+}
+
+impl Enrollment {
+    fn validate(&self) -> io::Result<()> {
+        if !self.host.is_private() || self.port == 0 {
+            return Err(invalid("Use the laptop's private LAN IPv4 address and SSH port"));
+        }
+        if self.user.is_empty() || self.user.len() > 64
+            || !self.user.as_bytes().first().is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            || !self.user.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) {
+            return Err(invalid("Invalid SSH user"));
+        }
+        let path = &self.node_executable;
+        if !path.starts_with('/') || path.len() > 1024 || path.ends_with('/')
+            || path.split('/').skip(1).any(|part| part.is_empty() || matches!(part, "." | ".."))
+            || !path.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._- ".contains(&b)) {
+            return Err(invalid("Use an absolute macOS/Linux Lyra executable path (letters, digits, spaces, /._-)"));
+        }
+        key(&self.host_key)?;
+        Ok(())
+    }
+}
+
+// Parse just an Ed25519 OpenSSH public key, not arbitrary known_hosts syntax
+// or options. Verify the binary SSH string lengths and key algorithm.
+fn key(text: &str) -> io::Result<String> {
+    if text.len() > 1024 || text.contains(['\n', '\r', '\0']) {
+        return Err(invalid("Expected one Ed25519 SSH public-key line"));
+    }
+    let mut fields = text.split_whitespace();
+    if fields.next() != Some("ssh-ed25519") {
+        return Err(invalid("Expected an ssh-ed25519 public key"));
+    }
+    let encoded = fields.next().ok_or_else(|| invalid("Missing public key data"))?;
+    let data = STANDARD.decode(encoded).map_err(|_| invalid("Invalid SSH key encoding"))?;
+    if data.len() != 51 || &data[..4] != 11u32.to_be_bytes().as_slice()
+        || &data[4..15] != b"ssh-ed25519" || &data[15..19] != 32u32.to_be_bytes().as_slice() {
+        return Err(invalid("Invalid Ed25519 SSH public key structure"));
+    }
+    Ok(format!("ssh-ed25519 {}", STANDARD.encode(data)))
+}
+
+fn path_option(path: &Path) -> io::Result<String> {
+    let path = path.to_str().ok_or_else(|| invalid("SSH pairing requires a UTF-8 data directory"))?;
+    // Avoid OpenSSH percent expansion, environment expansion, quotes or
+    // comments. Windows accepts slash-separated absolute filesystem paths.
+    let path = if cfg!(windows) { path.replace('\\', "/") } else { path.to_owned() };
+    if path.chars().any(|c| c.is_control() || matches!(c, '"' | '\\' | '%' | '$' | '#' | '~')) {
+        return Err(invalid("Data directory contains unsupported SSH configuration characters"));
+    }
+    Ok(format!("\"{path}\""))
+}
+
+fn make_config(dir: &Path, request: &Enrollment) -> io::Result<String> {
+    let known = path_option(&dir.join("known_hosts"))?;
+    let node_key = path_option(&dir.join("node_key"))?;
+    let tunnel_key = path_option(&dir.join("tunnel_key"))?;
+    Ok(format!(
+        "Host {NODE} {TUNNEL}\n\
+         HostName {}\nPort {}\nUser {}\n\
+         UserKnownHostsFile {known}\nGlobalKnownHostsFile none\n\
+         HostKeyAlias lyra-paired-host\nHostKeyAlgorithms ssh-ed25519\n\
+         StrictHostKeyChecking yes\nUpdateHostKeys no\nCheckHostIP no\n\
+         BatchMode yes\nIdentitiesOnly yes\nIdentityAgent none\n\
+         PasswordAuthentication no\nKbdInteractiveAuthentication no\n\
+         PreferredAuthentications publickey\nForwardAgent no\nForwardX11 no\n\
+         RequestTTY no\nControlMaster no\nControlPath none\n\
+         PermitLocalCommand no\nProxyCommand none\n\
+         Host {NODE}\nIdentityFile {node_key}\nRemoteCommand '{}'\x20--node-saved\n\
+         Host {TUNNEL}\nIdentityFile {tunnel_key}\n",
+        request.host, request.port, request.user, request.node_executable
+    ))
+}
+
+async fn generate_key(path: &Path, label: &str) -> io::Result<()> {
+    let mut command = Command::new("ssh-keygen");
+    command.args(["-q", "-t", "ed25519", "-N", "", "-C", label, "-f"]).arg(path)
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::inherit()).kill_on_drop(true);
+    let status = tokio::time::timeout(Duration::from_secs(30), command.status()).await
+        .map_err(|_| invalid("ssh-keygen timed out"))??;
+    if !status.success() { return Err(invalid("ssh-keygen failed; check the local OpenSSH installation")); }
+    Ok(())
+}
+
+fn read_pairing(dir: &Path) -> io::Result<Pairing> {
+    let request: Enrollment = serde_json::from_slice(&fs::read(dir.join("enrollment.json"))?)?;
+    request.validate()?;
+    let node_key = key(fs::read_to_string(dir.join("node_key.pub"))?.trim_end())?;
+    let tunnel_key = key(fs::read_to_string(dir.join("tunnel_key.pub"))?.trim_end())?;
+    // restrict disables shell-related features and all forwarding. The
+    // separate tunnel key re-enables forwarding only for the fixed reverse
+    // listener; PermitOpen narrows direct forwarding to an unused endpoint.
+    // Forbid direct forwarding altogether via sshd AllowTcpForwarding remote.
+    let authorized_keys = format!(
+        "restrict,command=\"'{}' --node-saved\" {node_key} lyra-node\n\
+         restrict,port-forwarding,permitlisten=\"127.0.0.1:8788\",permitopen=\"127.0.0.1:1\",command=\"false\" {tunnel_key} lyra-tunnel",
+        request.node_executable
+    );
+    Ok(Pairing {
+        node_alias: NODE, tunnel_alias: TUNNEL, config_path: dir.join("config"),
+        authorized_keys, host: request.host, port: request.port, user: request.user,
+        host_key: key(&request.host_key)?, node_executable: request.node_executable,
+    })
+}
+
+pub(super) fn current() -> io::Result<Option<Pairing>> {
+    let dir = directory()?;
+    if !dir.exists() { return Ok(None); }
+    read_pairing(&dir).map(Some)
+}
+
+pub(super) async fn enroll(request: Enrollment) -> io::Result<Pairing> {
+    request.validate()?;
+    let dir = directory()?;
+    if dir.exists() {
+        return Err(invalid("A managed pairing already exists; no silent key or host replacement"));
+    }
+    let parent = dir.parent().ok_or_else(|| invalid("Missing pairing directory parent"))?;
+    fs::create_dir_all(parent)?;
+    let staging = tempfile::Builder::new().prefix("ssh-pairing-").tempdir_in(parent)?;
+    // Both private keys remain on this computer. No private-key content
+    // appears in HTTP responses, logs, or the enrollment file.
+    generate_key(&staging.path().join("node_key"), "lyra-node").await?;
+    generate_key(&staging.path().join("tunnel_key"), "lyra-tunnel").await?;
+    fs::write(staging.path().join("known_hosts"), format!("lyra-paired-host {}\n", key(&request.host_key)?))?;
+    fs::write(staging.path().join("config"), make_config(&dir, &request)?)?;
+    crate::storage::write_json_pretty(&staging.path().join("enrollment.json"), &request)?;
+    // Owner-side setup mutex and server.lock serialize normal enrollments.
+    // Never replace an existing populated directory.
+    if dir.exists() { return Err(invalid("A managed pairing already exists")); }
+    fs::rename(staging.path(), &dir)?;
+    read_pairing(&dir)
+}
