@@ -2,7 +2,7 @@
 //! This layer does not establish trust or open sockets. The transport adapter
 //! must finish pairing/authentication before starting a Link. A Link is one
 //! connection epoch: never transfer outstanding calls to a replacement stream.
-use std::{collections::BTreeMap, io, sync::{Arc, Mutex}, time::Duration};
+use std::{collections::BTreeMap, io, sync::{Arc, Mutex}, time::{Duration, Instant}};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -15,6 +15,8 @@ const VERSION: u16 = 1;
 // Existing Node frames are bounded to 32 MiB. Allow room for the link envelope.
 const MAX_FRAME: usize = 32 * 1024 * 1024 + 64 * 1024;
 const MAX_CALLS: usize = 4;
+const MAX_STATUS_FRAME: usize = 128 * 1024;
+const STATUS_MAX_AGE: Duration = Duration::from_secs(20);
 const FRAME_TIMEOUT: Duration = Duration::from_secs(30);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
@@ -78,6 +80,7 @@ pub enum Outcome {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Message {
     Heartbeat,
+    ComputeStatus { snapshot: Value },
     Request { id: u64, request: Request },
     Reply { id: u64, outcome: Outcome },
 }
@@ -128,6 +131,8 @@ struct Shared {
     closed: watch::Sender<bool>,
     requests: mpsc::Sender<Vec<u8>>,
     replies: mpsc::Sender<Vec<u8>>,
+    status_out: watch::Sender<Option<Vec<u8>>>,
+    status_in: watch::Sender<Option<(Instant, Value)>>,
 }
 
 impl Shared {
@@ -136,6 +141,7 @@ impl Shared {
         if !state.closed {
             state.closed = true;
             state.pending.clear();
+            self.status_in.send_replace(None);
             self.closed.send_replace(true);
         }
     }
@@ -157,6 +163,31 @@ impl Handle {
     pub fn closed(&self) -> watch::Receiver<bool> { self.0.closed.subscribe() }
 
     pub fn close(&self) { self.0.close(); }
+
+    /// One-way, coalesced, best-effort status publication. Never consumes an
+    /// RPC slot or waits for an acknowledgement. Only compute may publish.
+    pub fn publish_status(&self, snapshot: Value) -> io::Result<()> {
+        if self.0.role != Role::Compute || !snapshot.is_object() {
+            return Err(invalid("Invalid compute status direction or shape"));
+        }
+        let frame = encode(Message::ComputeStatus { snapshot })?;
+        if frame.len() > MAX_STATUS_FRAME { return Err(invalid("Compute status too large")); }
+        let state = self.0.state.lock().expect("link state");
+        if state.closed { return Err(disconnected()); }
+        self.0.status_out.send_replace(Some(frame));
+        Ok(())
+    }
+
+    /// The timestamp is local monotonic receipt time, not the peer's clock.
+    /// Old snapshots and disconnected epochs are never represented as live.
+    pub fn compute_status(&self) -> Option<Value> {
+        if self.0.role != Role::Client { return None; }
+        let state = self.0.state.lock().expect("link state");
+        if state.closed { return None; }
+        self.0.status_in.borrow().as_ref()
+            .filter(|(at, _)| at.elapsed() <= STATUS_MAX_AGE)
+            .map(|(_, snapshot)| snapshot.clone())
+    }
 
     pub async fn call(&self, request: Request, timeout: Duration) -> io::Result<Outcome> {
         let shared = &self.0;
@@ -245,15 +276,17 @@ impl Link {
         let (reply_tx, reply_rx) = mpsc::channel(MAX_CALLS);
         let (incoming_tx, incoming) = mpsc::channel(MAX_CALLS);
         let (closed, mut closed_rx) = watch::channel(false);
+        let (status_out, status_rx) = watch::channel(None);
+        let (status_in, _) = watch::channel(None);
         let shared = Arc::new(Shared {
-            role, closed, requests: request_tx, replies: reply_tx,
+            role, closed, requests: request_tx, replies: reply_tx, status_out, status_in,
             state: Mutex::new(State { closed: false, next_id: 1, pending: BTreeMap::new(), incoming: 0 }),
         });
         let driver = shared.clone();
         tokio::spawn(async move {
             let result = tokio::select! {
                 result = receive(reader, driver.clone(), incoming_tx) => result,
-                result = transmit(writer, request_rx, reply_rx) => result,
+                result = transmit(writer, request_rx, reply_rx, status_rx) => result,
                 _ = wait_closed(&mut closed_rx) => Ok(()),
             };
             // Do not log request/response contents or credentials.
@@ -293,6 +326,15 @@ async fn receive(
     loop {
         match read_frame(&mut reader).await?.message {
             Message::Heartbeat => {},
+            Message::ComputeStatus { snapshot } => {
+                if shared.role != Role::Client || !snapshot.is_object()
+                    || serde_json::to_vec(&snapshot)?.len() > MAX_STATUS_FRAME {
+                    return Err(invalid("Invalid compute status"));
+                }
+                let state = shared.state.lock().expect("link state");
+                if state.closed { return Err(disconnected()); }
+                shared.status_in.send_replace(Some((Instant::now(), snapshot)));
+            }
             Message::Request { id, request } => {
                 if id <= last_id || !request.allowed_from(peer) {
                     return Err(invalid("Invalid Lyra link request ID or direction"));
@@ -322,12 +364,17 @@ async fn transmit(
     mut writer: impl AsyncWrite + Unpin,
     mut requests: mpsc::Receiver<Vec<u8>>,
     mut replies: mpsc::Receiver<Vec<u8>>,
+    mut status: watch::Receiver<Option<Vec<u8>>>,
 ) -> io::Result<()> {
     loop {
         let frame = tokio::select! {
             biased;
             frame = replies.recv() => frame,
             frame = requests.recv() => frame,
+            changed = status.changed() => {
+                changed.map_err(|_| disconnected())?;
+                status.borrow_and_update().clone()
+            }
             _ = tokio::time::sleep(HEARTBEAT_INTERVAL) => Some(encode(Message::Heartbeat)?),
         }.ok_or_else(disconnected)?;
         tokio::time::timeout(FRAME_TIMEOUT, async {
