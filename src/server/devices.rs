@@ -47,10 +47,14 @@ pub(super) struct NodeProfile {
 pub(super) struct WorkspaceProfile {
     pub(super) id: String,
     pub(super) name: String,
+    #[serde(default = "enabled_default")]
+    pub(super) enabled: bool,
     pub(super) root: PathBuf,
     pub(super) native_checks: bool,
     pub(super) output_dirs: Vec<PathBuf>,
 }
+
+fn enabled_default() -> bool { true }
 
 impl WorkspaceProfile {
     fn validate(mut self) -> io::Result<Self> {
@@ -73,10 +77,14 @@ impl NodeProfile {
             return Err(io::Error::other("Output directories require native checks"));
         }
         let mut extra = Vec::new();
-        for entry in self.additional { extra.push(entry.validate()?); }
+        for entry in self.additional {
+            extra.push(if entry.enabled { entry.validate()? } else { entry });
+        }
         self.additional = extra;
         let entries = self.workspaces();
-        let roots = entries.iter().map(|entry| super::remote_workspaces::RemoteRoot {
+        let mut all = vec![entries[0].clone()];
+        all.extend(self.additional.clone());
+        let roots = all.iter().map(|entry| super::remote_workspaces::RemoteRoot {
             id: entry.id.clone(), name: entry.name.clone(), root: entry.root.to_string_lossy().into_owned(),
         }).collect::<Vec<_>>();
         super::remote_workspaces::validate(&roots)?;
@@ -91,10 +99,10 @@ impl NodeProfile {
 
     pub(super) fn workspaces(&self) -> Vec<WorkspaceProfile> {
         let mut result = vec![WorkspaceProfile {
-            id: super::remote_workspaces::PRIMARY.into(), name: "Remote workspace".into(),
+            id: super::remote_workspaces::PRIMARY.into(), name: "Remote workspace".into(), enabled: true,
             root: self.root.clone(), native_checks: self.native_checks, output_dirs: self.output_dirs.clone(),
         }];
-        result.extend(self.additional.clone());
+        result.extend(self.additional.iter().filter(|entry| entry.enabled).cloned());
         result
     }
 }
@@ -375,9 +383,9 @@ async fn save_node(State(app): State<Arc<App>>, Json(profile): Json<NodeProfile>
     let profile = tokio::task::spawn_blocking(move || profile.validate()).await.map_err(failed)?.map_err(bad)?;
     let data = crate::data_directory();
     if let Some(old) = read_node_profile(&data).map_err(failed)? {
-        for new in &profile.additional {
-            if old.additional.iter().any(|entry| entry.id == new.id && entry.root != new.root) {
-                return Err(bad("Cannot change an existing workspace identity's root; create a new workspace instead"));
+        for entry in &old.additional {
+            if !profile.additional.iter().any(|new| new.id == entry.id && new.root == entry.root) {
+                return Err(bad("Retain existing workspace identities; disable them instead of removing or changing their roots"));
             }
         }
     }
