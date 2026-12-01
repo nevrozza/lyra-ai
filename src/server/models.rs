@@ -9,7 +9,7 @@ use axum::{
 
 use crate::{benchmark, context, model_name, ollama, run};
 
-use super::{App, ai_settings::RoutingMode, context_policy, providers::Provider};
+use super::{App, ai_settings::RoutingMode, context_policy, providers::{ModelRef, Provider}};
 
 pub(super) fn routes() -> Router<Arc<App>> {
     Router::new()
