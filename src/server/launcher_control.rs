@@ -32,7 +32,8 @@ impl Supervisor {
         }
         let directory = directory.canonicalize()?;
         let data = crate::data_directory().canonicalize()?;
-        if !directory.starts_with(data.join("startup")) {
+        let startup = data.join("startup").canonicalize()?;
+        if !startup.starts_with(&data) || directory.parent().and_then(|path| path.parent()) != Some(startup.as_path()) {
             return Err(io::Error::other("Supervisor directory must be under the local Lyra startup directory"));
         }
         // Never reuse a previous child's signals.
