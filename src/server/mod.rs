@@ -8,6 +8,7 @@ mod compute_worker;
 mod devices;
 mod pairing;
 mod remote_workspaces;
+mod node_approval;
 mod context_policy;
 mod mcp;
 mod model_inspection;
