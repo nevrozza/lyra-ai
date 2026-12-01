@@ -236,7 +236,7 @@ impl Workspace<'_> {
             }
             Some("write" | "edit" | "mkdir") => {
                 if self.mode == Some(true) { return Err(invalid("Read-only review session")); }
-                let relative = relative_path(request)?;
+                relative_path(request)?;
                 #[cfg(unix)]
                 {
                     let admission = self.admission;
@@ -253,6 +253,7 @@ impl Workspace<'_> {
                 }
                 #[cfg(not(unix))]
                 {
+                let relative = relative_path(request)?;
                 let directory = request["tool"] == "mkdir";
                 self.root_guard.resolve(relative, directory)?;
                 // This entire workspace session holds the process-wide node lock.
