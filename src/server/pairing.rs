@@ -68,15 +68,19 @@ impl Enrollment {
             || !self.user.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) {
             return Err(invalid("Invalid SSH user"));
         }
-        let path = &self.node_executable;
-        if !path.starts_with('/') || path.len() > 1024 || path.ends_with('/')
-            || path.split('/').skip(1).any(|part| part.is_empty() || matches!(part, "." | ".."))
-            || !path.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._- ".contains(&b)) {
-            return Err(invalid("Use an absolute macOS/Linux Lyra executable path (letters, digits, spaces, /._-)"));
-        }
+        validate_executable(&self.node_executable)?;
         key(&self.host_key)?;
         Ok(())
     }
+}
+
+fn validate_executable(path: &str) -> io::Result<()> {
+    if !path.starts_with('/') || path.len() > 1024 || path.ends_with('/')
+        || path.split('/').skip(1).any(|part| part.is_empty() || matches!(part, "." | ".."))
+        || !path.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._- ".contains(&b)) {
+        return Err(invalid("Use an absolute macOS/Linux Lyra executable path (letters, digits, spaces, /._-)"));
+    }
+    Ok(())
 }
 
 // Parse just an Ed25519 OpenSSH public key, not arbitrary known_hosts syntax
@@ -241,10 +245,7 @@ pub(super) fn authorize(bundle: Bundle) -> io::Result<serde_json::Value> {
     }
     // Same conservative path grammar as the desktop. Prevent an embedded
     // shell metacharacter from changing the forced command on this host.
-    Enrollment {
-        host: Ipv4Addr::new(192, 168, 0, 1), port: 22, user: "local".into(),
-        host_key, node_executable: bundle.node_executable.clone(),
-    }.validate()?;
+    validate_executable(&bundle.node_executable)?;
     let node_key = key(&bundle.node_key)?;
     let tunnel_key = key(&bundle.tunnel_key)?;
     if node_key == tunnel_key { return Err(invalid("Node and tunnel keys must be distinct")); }
