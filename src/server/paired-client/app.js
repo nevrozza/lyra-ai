@@ -40,8 +40,13 @@ function renderPairing() {
   $("compute-address").hidden = !paired;
   $("compute-address").textContent = latest?.compute_endpoint || "";
   $("pair").disabled = !latest || busy || !!latest.failed_cleanup || !$("pairing-bundle").value.trim();
-  $("forget").hidden = !paired;
+  $("paired-actions").hidden = !paired;
   $("forget").disabled = busy || !!latest?.failed_cleanup;
+  $("edit-endpoint").disabled = busy || !!latest?.failed_cleanup;
+  $("save-endpoint").disabled = busy || !paired || !!latest?.failed_cleanup;
+  $("cancel-endpoint").disabled = busy;
+  $("new-endpoint").disabled = busy;
+  if (!paired) $("endpoint-form").hidden = true;
   if (!changingAccess) $("access").disabled = !paired || busy || !!latest?.failed_cleanup;
 }
 function gib(bytes) {
@@ -247,6 +252,30 @@ $("forget").onclick = async () => {
   pairingAction = true; renderPairing();
   try { await api("/local/forget", {}); await refresh(); }
   catch(e) { error(e.message); }
+  finally { pairingAction = false; renderPairing(); }
+};
+$("edit-endpoint").onclick = () => {
+  $("new-endpoint").value = latest?.compute_endpoint || "";
+  $("endpoint-result").textContent = "";
+  $("endpoint-form").hidden = false;
+  $("new-endpoint").focus();
+};
+$("cancel-endpoint").onclick = () => { $("endpoint-form").hidden = true; };
+$("endpoint-form").onsubmit = async event => {
+  event.preventDefault();
+  if (pairingAction || $("save-endpoint").disabled) return;
+  const endpoint = $("new-endpoint").value.trim();
+  if (!endpoint || endpoint === latest?.compute_endpoint) {
+    $("endpoint-form").hidden = true; return;
+  }
+  if (!confirm("Переподключиться к тому же ПК по новому адресу? Текущая сессия будет закрыта.")) return;
+  pairingAction = true; renderPairing();
+  $("endpoint-result").textContent = "Проверка прежнего сопряжения…";
+  try {
+    await api("/local/endpoint", {endpoint});
+    $("endpoint-form").hidden = true;
+    await refresh();
+  } catch (e) { $("endpoint-result").textContent = e.message; }
   finally { pairingAction = false; renderPairing(); }
 };
 refresh(); setInterval(refresh, 2000);
