@@ -173,8 +173,9 @@ export function createDevices() {
   let commandEpoch = 0;
   let commandBusy = false;
   let commandFingerprint = '';
+  let commandFresh = false;
   function renderCommands(items) {
-    const fingerprint = JSON.stringify(items);
+    const fingerprint = JSON.stringify([items, commandBusy, commandFresh]);
     if (fingerprint === commandFingerprint) return;
     commandFingerprint = fingerprint;
     commandPanel.hidden = !items.length;
@@ -206,7 +207,7 @@ export function createDevices() {
         control.type = 'button';
         control.className = 'unload';
         control.textContent = title;
-        control.disabled = commandBusy || item.stopping;
+        control.disabled = commandBusy || !commandFresh || item.stopping;
         control.addEventListener('click', () => decideCommand(item.id, decision));
         actions.append(control);
       }
@@ -222,17 +223,25 @@ export function createDevices() {
     try {
       const [result] = await Promise.all([request('node/approvals'), refreshAccess(epoch)]);
       if (!online || epoch !== commandEpoch) return;
+      commandFresh = true;
       renderCommands(result.pending ?? []);
     } catch (error) {
-      if (epoch === commandEpoch && online) commandFeedback.textContent = error.message;
+      if (epoch === commandEpoch && online) {
+        commandFresh = false;
+        commandFingerprint = '';
+        for (const button of commandList.querySelectorAll('button')) button.disabled = true;
+        commandFeedback.textContent = error.message;
+      }
     } finally {
       if (online && epoch === commandEpoch) commandTimer = setTimeout(() => refreshCommands(epoch), 1500);
     }
   }
   async function decideCommand(id, decision) {
-    if (!online || commandBusy) return;
+    if (!online || commandBusy || !commandFresh) return;
     commandBusy = true;
-    const epoch = commandEpoch;
+    commandFresh = false;
+    const epoch = ++commandEpoch;
+    clearTimeout(commandTimer);
     for (const button of commandList.querySelectorAll('button')) button.disabled = true;
     try {
       await request('node/approvals/' + id + (decision === 'stop' ? '/stop' : ''), decision === 'stop' ? {} : decision);
@@ -241,7 +250,7 @@ export function createDevices() {
       if (epoch === commandEpoch) commandFeedback.textContent = error.message;
     } finally {
       commandBusy = false;
-      if (online && epoch === commandEpoch) {
+      if (online) {
         commandFingerprint = '';
         commandEpoch++;
         refreshCommands();
@@ -250,6 +259,7 @@ export function createDevices() {
   }
   let online = false;
   let busy = false;
+  let roleReady = false;
   let profile = null;
   let tokenReady = false;
   const rotate = get('device-rotate');
@@ -435,46 +445,47 @@ export function createDevices() {
     open.disabled = !online || busy;
     get('device-role-compute').disabled = busy || !online;
     get('device-role-node').disabled = busy || !online;
+    const unavailable = !online || busy || !roleReady;
     const nodeMode = role === 'node';
     const nodeSettings = nodeDraft();
-    const canManageKeys = online && !busy && nodeMode && nodePairSupported;
+    const canManageKeys = !unavailable && nodeMode && nodePairSupported;
     const canAuthorize = canManageKeys && Boolean(nodeProfile);
     nodeBundle.disabled = !canManageKeys;
     nodeConfirm.disabled = !canManageKeys;
     nodeAuthorize.disabled = !canAuthorize || !nodeConfirm.checked || !nodeBundle.value.trim();
     nodeRevoke.disabled = !canManageKeys || !nodeConfirm.checked || !nodeBundle.value.trim();
-    const canPair = online && !busy && !nodeMode && pairingLoaded && !pairing && !pinned;
+    const canPair = !unavailable && !nodeMode && pairingLoaded && !pairing && !pinned;
     for (const field of pairFields) field.disabled = !canPair;
     pairGenerate.disabled = !canPair || !pairTrust.checked || !pairHost.value.trim()
       || !pairUser.value.trim() || !pairExe.value.trim() || !pairKey.value.trim()
       || !Number.isInteger(Number(pairPort.value)) || Number(pairPort.value) < 1 || Number(pairPort.value) > 65535;
-    pairUse.disabled = !online || busy || nodeMode || !pairing;
-    pairRotate.disabled = !online || busy || nodeMode || !pairingLoaded || !pairing;
+    pairUse.disabled = unavailable || nodeMode || !pairing;
+    pairRotate.disabled = unavailable || nodeMode || !pairingLoaded || !pairing;
     const managed = alias.value.trim() === 'lyra-paired-node';
     tunnelSettings.hidden = managed;
-    nodeRoot.disabled = !online || busy || !nodeMode;
-    nodeChecks.disabled = !online || busy || !nodeMode || (!nodeBackend && !nodeChecks.checked);
-    nodeOutputs.disabled = !online || busy || !nodeMode || !nodeChecks.checked;
-    nodeApproval.disabled = !online || busy || !nodeMode || !nodeChecks.checked;
-    extraAdd.disabled = !online || busy || !nodeMode || additional.length >= 63;
+    nodeRoot.disabled = unavailable || !nodeMode;
+    nodeChecks.disabled = unavailable || !nodeMode || (!nodeBackend && !nodeChecks.checked);
+    nodeOutputs.disabled = unavailable || !nodeMode || !nodeChecks.checked;
+    nodeApproval.disabled = unavailable || !nodeMode || !nodeChecks.checked;
+    extraAdd.disabled = unavailable || !nodeMode || additional.length >= 63;
     for (const [index, row] of Array.from(extraList.children).entries()) {
       for (const input of row.querySelectorAll('input, textarea, button, select')) {
-        input.disabled = !online || busy || !nodeMode
+        input.disabled = unavailable || !nodeMode
           || (input.hasAttribute('data-extra-checks') && !nodeBackend && !additional[index].native_checks)
           || ((input.hasAttribute('data-extra-outputs') || input.hasAttribute('data-extra-approval')) && !additional[index].native_checks);
       }
     }
     for (const checkbox of remoteList.querySelectorAll('input')) {
-      checkbox.disabled = !online || busy || nodeMode || checkbox.dataset.primary === 'true';
+      checkbox.disabled = unavailable || nodeMode || checkbox.dataset.primary === 'true';
     }
-    nodeSave.disabled = !online || busy || !nodeMode || !nodeRoot.value.trim()
+    nodeSave.disabled = unavailable || !nodeMode || !nodeRoot.value.trim()
       || (nodeChecks.checked && !nodeBackend) || nodeSettings.output_dirs.length > 16
       || additional.some(project => !project.name.trim() || !project.root.trim()
         || (project.enabled && project.native_checks && (!nodeBackend || project.output_dirs.length > 16)));
-    get('device-node-launch').hidden = !nodeProfile || !sameSettings(nodeSettings, nodeProfile);
-    for (const field of [alias, tunnel, runtime, entry, strata, autoTunnel]) field.disabled = !online || busy || nodeMode;
+    get('device-node-launch').hidden = !roleReady || !nodeProfile || !sameSettings(nodeSettings, nodeProfile);
+    for (const field of [alias, tunnel, runtime, entry, strata, autoTunnel]) field.disabled = unavailable || nodeMode;
     runtimeInstaller.hidden = !runtimeSupported || nodeMode;
-    runtimeVersion.disabled = !online || busy || nodeMode || !runtimeSupported;
+    runtimeVersion.disabled = unavailable || nodeMode || !runtimeSupported;
     runtimeInstall.disabled = runtimeVersion.disabled || !validRuntimeVersion(runtimeVersion.value.trim());
     runtimeList.disabled = runtimeVersion.disabled || !inventoryLoaded || !installedRuntimes.length;
     runtimeReuse.disabled = runtimeList.disabled || !preparedRuntime;
@@ -486,15 +497,15 @@ export function createDevices() {
       tunnel.disabled = true;
       autoTunnel.disabled = true;
     }
-    probe.disabled = !online || busy || nodeMode || !validAlias(alias.value.trim());
-    save.disabled = !online || busy || nodeMode || !validAlias(alias.value.trim()) ||
+    probe.disabled = unavailable || nodeMode || !validAlias(alias.value.trim());
+    save.disabled = unavailable || nodeMode || !validAlias(alias.value.trim()) ||
       !validAlias(tunnel.value.trim()) || tunnel.value.trim() === alias.value.trim() ||
       !root.value || !runtime.value.trim() || !entry.value.trim();
-    reveal.disabled = !online || busy || nodeMode || !profile || !tokenReady;
-    rotate.disabled = !online || busy || nodeMode || !profile;
+    reveal.disabled = unavailable || nodeMode || !profile || !tokenReady;
+    rotate.disabled = unavailable || nodeMode || !profile;
     const matches = profile && sameSettings(profile, draft());
-    launch.hidden = !matches;
-    if (!matches || nodeMode) hideToken();
+    launch.hidden = !roleReady || !matches;
+    if (!roleReady || !matches || nodeMode) hideToken();
   }
   function renderObserved(info) {
     get('device-capabilities').hidden = !info;
@@ -568,6 +579,7 @@ export function createDevices() {
     update();
   }
   function selectRole(next) {
+    roleReady = false;
     role = next;
     get('device-role-compute').setAttribute('aria-pressed', String(role === 'compute'));
     get('device-role-node').setAttribute('aria-pressed', String(role === 'node'));
@@ -577,6 +589,7 @@ export function createDevices() {
     update();
   }
   async function reloadRole(current) {
+    roleReady = false;
     const snapshot = await request(role === 'compute' ? 'setup' : 'node');
     if (!current()) return;
     if (role === 'compute') {
@@ -599,6 +612,8 @@ export function createDevices() {
         if (current()) pairStatus.textContent = error.message;
       }
     } else acceptNode(snapshot);
+    if (!current()) return;
+    roleReady = true;
     say('');
   }
   async function action(fn) {
@@ -631,7 +646,7 @@ export function createDevices() {
   get('device-node-close').addEventListener('click', () => dialog.close());
   for (const next of ['compute', 'node']) {
     get('device-role-' + next).addEventListener('click', () => {
-      if (busy || !online || role === next) return;
+      if (busy || !online || (role === next && roleReady)) return;
       selectRole(next);
       say('Загружаем настройки…');
       action(reloadRole);
@@ -657,6 +672,7 @@ export function createDevices() {
   });
   dialog.addEventListener('close', () => {
     epoch++;
+    roleReady = false;
     hideToken();
     pairTrust.checked = false;
     nodeBundle.value = '';
@@ -878,6 +894,7 @@ export function createDevices() {
       if (online === value) return;
       online = value;
       commandEpoch++;
+      commandFresh = false;
       accessRevision++;
       accessBlocked = null;
       renderAccess();
@@ -886,13 +903,21 @@ export function createDevices() {
       else { commandFingerprint = ''; renderCommands([]); commandFeedback.textContent = ''; }
       if (!online) {
         epoch++;
+        roleReady = false;
+        pairingLoaded = false;
+        observed = null;
+        renderObserved(null);
         hideToken();
         if (dialog.open) say('Нет соединения с локальной Lyra', true);
-      } else if (!dialog.open) {
+      } else if (dialog.open) {
+        // Do not silently overwrite an unsaved policy draft after reconnect.
+        say('Связь восстановлена. Выбери роль повторно, чтобы загрузить актуальные настройки. Несохранённые изменения будут сброшены.', true);
+      } else {
+        const connection = epoch;
         request('setup').then(snapshot => {
-          if (!online || dialog.open) return;
+          if (!online || dialog.open || connection !== epoch) return;
           get('device-summary').textContent = snapshot.profile ? 'Профиль сохранён · ' + snapshot.profile.alias : 'Нет сохранённого профиля';
-        }).catch(() => { if (!dialog.open) get('device-summary').textContent = 'Не удалось прочитать профиль'; });
+        }).catch(() => { if (online && !dialog.open && connection === epoch) get('device-summary').textContent = 'Не удалось прочитать профиль'; });
       }
       update();
     },
