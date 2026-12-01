@@ -87,7 +87,7 @@ async fn handle(
 /// Transport-neutral JSON-RPC dispatch. Authentication, peer/origin checks
 /// and transport version headers are the adapter's responsibility. The
 /// Compute-only tool and project restrictions remain inside this dispatcher.
-async fn dispatch(app: Arc<App>, message: Value) -> Option<Value> {
+pub(super) async fn dispatch(app: Arc<App>, message: Value) -> Option<Value> {
     let id = message.get("id");
     let method = message["method"].as_str();
     if message["jsonrpc"] != "2.0"

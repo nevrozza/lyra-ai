@@ -10,6 +10,7 @@ mod devices;
 mod launcher_control;
 mod managed_runtime;
 mod pairing;
+mod paired_host;
 mod remote_workspaces;
 mod remote_fs;
 mod node_approval;
@@ -113,6 +114,9 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
         .open(data.join("server.lock"))?;
     server_lock.try_lock().map_err(|error| std::io::Error::other(format!("Another Lyra server is active: {error}")))?;
     let _server_lock = server_lock;
+    if options.paired_listen.is_some() {
+        return paired_host::serve(options, data).await;
+    }
     let launch = devices::ComputeLaunch::from_options(&options, &data)?;
     let compute_requested = launch.is_some();
     // Defense in depth: never bind the protected service to a LAN address
@@ -124,7 +128,7 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
         .map(|tunnel| (launch.alias.clone(), tunnel.clone())));
     let start_rustingstrata = launch.as_ref().is_some_and(|launch| launch.start_rustingstrata);
     let native_policy = if options.native_command_sandbox {
-        Some(sandbox::Policy::local(options.windows_sandbox_codex.zip(options.windows_sandbox_home))?)
+        Some(sandbox::Policy::local(options.windows_sandbox_codex.clone().zip(options.windows_sandbox_home.clone()))?)
     } else { None };
     std::sync::LazyLock::force(&ai_settings::AI_SETTINGS);
     if options.lan_ip.is_some_and(|ip| !ip.is_private()) {
@@ -171,54 +175,16 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
         }
         let store = projects::Store::new(directory);
         let roots = remote_workspaces::reconcile(&data.join("compute-projects"), &store, &alias, &root, &active)?;
-        let compute = node::Compute { alias, roots, token, slot: Mutex::default(), pi_runtime };
+        let compute = node::Compute { alias, roots, token, paired: None, slot: Mutex::default(), pi_runtime };
         println!("Configured compute Pi isolation: {}", compute.pi_isolation());
         (store, Some(compute), Some(lock))
     } else {
         (projects::Store::new(data.join("projects")), None, None)
     };
-    let skills = skills::Store::new(data.join("skills"));
-    let agents_file = data.join("AGENTS.md");
-    agents::install_default(&agents_file)?;
-    skills.install_defaults()?;
-    let preferred_model = options.model;
-    let app = Arc::new(App {
-        origin: format!("http://{host}"),
-        host,
-        lan_host,
-        compute,
-        device_setup: Mutex::default(),
-        task: watch::channel(run::Snapshot::new(preferred_model.clone())).0,
-        metrics: Mutex::default(),
-        catalog_cache: Mutex::new(runtime::CatalogCache::load(data.join("model-catalog.json"))),
-        context_admission: Mutex::default(),
-        resources: resources::Store::load(data.join("resource-settings.json"))?,
-        runtime_profiles: runtime_profiles::Store::load(data.join("runtime-profiles.json"))?,
-        // Project/session IDs are only unique within their own catalog.
-        // Mixing local and remote observations permits cross-catalog feedback.
-        delegation_quality: delegation_quality::Store::load(
-            if compute_requested { data.join("compute-projects/delegation-quality.json") }
-            else { data.join("delegation-quality.json") }
-        )?,
-        ram: Mutex::default(),
-        startup_log: options.startup_log,
-        pi_agent_dir: options.pi_agent_dir,
-        strata_benchmarks: benchmark::Store::for_rustingstrata(options.benchmark_file.as_deref()),
-        benchmarks: benchmark::Store::new(options.benchmark_file),
-        sessions: std::sync::Mutex::default(),
-        commands: std::sync::Mutex::new(commands::State::new(
-            crate::data_directory().join("command-mode.json"),
-        ).with_native_sandbox(native_policy)),
-        skills,
-        project_models: ai_settings::ProjectModelStore::load(data.join("project-models.json"))?,
-        mcp_servers: mcp_servers::Store::new(data.join("mcp-servers.json")),
-        agents_file,
-        projects: project_store,
-        folder_picker: Mutex::default(),
-        command_slot: Mutex::default(),
-        strata_models: rustingstrata::Models::new(data.clone()),
-        ollama_service: ollama_service::Service::new(data),
-    });
+    let preferred_model = options.model.clone();
+    let quality_file = if compute_requested { data.join("compute-projects/delegation-quality.json") }
+        else { data.join("delegation-quality.json") };
+    let app = build_app(&options, data, host, lan_host, compute, project_store, native_policy, quality_file)?;
     let managed_tunnel = match tunnel_config {
         Some((node, tunnel)) => Some(devices::ManagedTunnel::start(node, tunnel).await?),
         None => None,
@@ -290,6 +256,60 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
     app.strata_models.shutdown();
     app.ollama_service.shutdown();
     result
+}
+
+// The ordinary and paired compute hosts share the same execution engine,
+// models, settings and protected Pi admission. Only catalog and transport differ.
+fn build_app(
+    options: &Options,
+    data: PathBuf,
+    host: String,
+    lan_host: Option<String>,
+    compute: Option<node::Compute>,
+    project_store: projects::Store,
+    native_policy: Option<sandbox::Policy>,
+    quality_file: PathBuf,
+) -> std::io::Result<Arc<App>> {
+    let skills = skills::Store::new(data.join("skills"));
+    let agents_file = data.join("AGENTS.md");
+    agents::install_default(&agents_file)?;
+    skills.install_defaults()?;
+    Ok(Arc::new(App {
+        origin: format!("http://{host}"),
+        host,
+        lan_host,
+        compute,
+        device_setup: Mutex::default(),
+        task: watch::channel(run::Snapshot::new(options.model.clone())).0,
+        metrics: Mutex::default(),
+        catalog_cache: Mutex::new(runtime::CatalogCache::load(data.join("model-catalog.json"))),
+        context_admission: Mutex::default(),
+        resources: resources::Store::load(data.join("resource-settings.json"))?,
+        runtime_profiles: runtime_profiles::Store::load(data.join("runtime-profiles.json"))?,
+        // Project/session IDs are only unique within their own catalog.
+        // Mixing local and remote observations permits cross-catalog feedback.
+        delegation_quality: delegation_quality::Store::load(
+            quality_file
+        )?,
+        ram: Mutex::default(),
+        startup_log: options.startup_log.clone(),
+        pi_agent_dir: options.pi_agent_dir.clone(),
+        strata_benchmarks: benchmark::Store::for_rustingstrata(options.benchmark_file.as_deref()),
+        benchmarks: benchmark::Store::new(options.benchmark_file.clone()),
+        sessions: std::sync::Mutex::default(),
+        commands: std::sync::Mutex::new(commands::State::new(
+            crate::data_directory().join("command-mode.json"),
+        ).with_native_sandbox(native_policy)),
+        skills,
+        project_models: ai_settings::ProjectModelStore::load(data.join("project-models.json"))?,
+        mcp_servers: mcp_servers::Store::new(data.join("mcp-servers.json")),
+        agents_file,
+        projects: project_store,
+        folder_picker: Mutex::default(),
+        command_slot: Mutex::default(),
+        strata_models: rustingstrata::Models::new(data.clone()),
+        ollama_service: ollama_service::Service::new(data),
+    }))
 }
 
 async fn discover_startup_models(app: Arc<App>, preferred: Option<String>) {

@@ -34,6 +34,8 @@ pub enum Role { Client, Compute }
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
     Mcp { message: Value },
+    // Initial epoch manifest; the host never interprets these paths locally.
+    Projects { projects: Vec<Project> },
     // Identifiers refer to client-owned, already approved projects. A compute
     // peer cannot submit a path or change local workspace authorization.
     OpenWorkspace { project_id: String },
@@ -41,10 +43,19 @@ pub enum Request {
     CloseWorkspace { session_id: u64 },
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Project {
+    pub id: String,
+    pub name: String,
+    pub root: String,
+}
+
 impl Request {
     fn allowed_from(&self, role: Role) -> bool {
         match (role, self) {
             (Role::Client, Self::Mcp { message }) => message.is_object(),
+            (Role::Client, Self::Projects { projects }) => projects.len() <= 64,
             (Role::Compute, Self::OpenWorkspace { project_id }) =>
                 !project_id.is_empty() && project_id.len() <= 64
                     && project_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),

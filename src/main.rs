@@ -32,6 +32,21 @@ struct Options {
     /// Path to the JSON file for model descriptions and benchmark results.
     #[arg(long)]
     benchmark_file: Option<PathBuf>,
+    /// Experimental paired compute listener. Bind an explicit private IPv4 address and port.
+    #[arg(long, requires_all = ["paired_runtime", "paired_entry"],
+        conflicts_with_all = ["port", "lan_ip", "node_stdio", "node_saved", "node_probe",
+            "compute_node", "compute_saved", "check_compute_profile", "native_command_sandbox",
+            "benchmark_mcp_seed", "internal_compute_worker", "internal_supervisor_dir"])]
+    paired_listen: Option<std::net::SocketAddrV4>,
+    /// Trusted protected Pi runtime for paired compute.
+    #[arg(long, requires = "paired_listen")]
+    paired_runtime: Option<PathBuf>,
+    /// Relative Pi CLI entry within the protected runtime.
+    #[arg(long, requires = "paired_listen")]
+    paired_entry: Option<PathBuf>,
+    /// Start locally configured RustingStrata for paired compute.
+    #[arg(long, requires = "paired_listen")]
+    paired_start_rustingstrata: bool,
     /// Serve scoped workspace tools on stdin/stdout (normally through OpenSSH).
     #[arg(long, requires = "node_root", conflicts_with_all = ["node_probe", "benchmark_mcp_seed"])]
     node_stdio: bool,
