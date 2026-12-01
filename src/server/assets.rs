@@ -31,6 +31,7 @@ const ASSETS: &[(&str, &str, &str)] = &[
         include_str!("../../web/startup-log.html"),
     ),
     ("/app.js", JAVASCRIPT, include_str!("../../web/app.js")),
+    ("/js/api.js", JAVASCRIPT, include_str!("../../web/js/api.js")),
     ("/js/devices.js", JAVASCRIPT, include_str!("../../web/js/devices.js")),
     (
         "/service-worker.js",

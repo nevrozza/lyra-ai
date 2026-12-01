@@ -18,9 +18,9 @@ const connection = get('connection');
 const connectionLabel = document.createTextNode('Подключение');
 connection.lastChild.replaceWith(connectionLabel);
 let stream;
+let needsResync = true;
 
 const models = createModels(session, {
-  refreshControls: updateControls,
   requestMetrics: () => telemetry.scheduleMetrics(0),
 });
 const sessions = createSessions();
@@ -39,8 +39,8 @@ const telemetry = createTelemetry(session, {
 });
 initRustingStrataModels(() => telemetry.scheduleMetrics(0), models.setLocalModels);
 
-function updateControls() {
-  models.updateControls();
+function updateControls(renderModels = true) {
+  if (renderModels) models.updateControls();
   telemetry.updateControls();
   commands.setOnline(session.online && !session.closed);
   devices.setOnline(session.online && !session.closed);
@@ -49,22 +49,24 @@ function updateControls() {
   projects.update(session.online && !session.closed, session.run, session.metrics?.inference_models ?? session.metrics?.installed_models, session.metrics?.inference_model_labels);
 }
 
-function connectionState(value, label) {
+function connectionState(value, label, render = true) {
   session.online = value === 'online';
   connection.dataset.state = value;
   connectionLabel.textContent = label;
-  updateControls();
+  if (render) updateControls();
 }
 
 function receiveRun(next) {
+  const resync = needsResync;
+  needsResync = false;
   const wasChanging = models.isMemoryChanging();
-  const sessionsUpdated = session.run?.sessions_revision !== next.sessions_revision;
-  const commandsUpdated = session.run?.commands_revision !== next.commands_revision;
-  const projectsUpdated = session.run?.projects_revision !== next.projects_revision;
-  const skillsUpdated = session.run?.skills_revision !== next.skills_revision;
-  const mcpServersUpdated = session.run?.mcp_servers_revision !== next.mcp_servers_revision;
-  const benchmarkUpdated = session.run?.benchmark_revision !== next.benchmark_revision;
-  const metricsUpdated = session.run?.metrics_revision !== next.metrics_revision;
+  const sessionsUpdated = resync || session.run?.sessions_revision !== next.sessions_revision;
+  const commandsUpdated = resync || session.run?.commands_revision !== next.commands_revision;
+  const projectsUpdated = resync || session.run?.projects_revision !== next.projects_revision;
+  const skillsUpdated = resync || session.run?.skills_revision !== next.skills_revision;
+  const mcpServersUpdated = resync || session.run?.mcp_servers_revision !== next.mcp_servers_revision;
+  const benchmarkUpdated = resync || session.run?.benchmark_revision !== next.benchmark_revision;
+  const metricsUpdated = resync || session.run?.metrics_revision !== next.metrics_revision;
   const delegationChanged = session.run?.delegated_model !== next.delegated_model;
   models.acceptRun(next);
   session.run = next;
@@ -73,13 +75,14 @@ function receiveRun(next) {
   } else if (benchmarkUpdated || delegationChanged) {
     telemetry.scheduleMetrics(0);
   }
-  updateControls();
+  models.render(session.metrics?.models, benchmarkUpdated);
+  updateControls(false);
   if (sessionsUpdated) sessions.refresh();
   if (commandsUpdated) commands.refresh();
   if (projectsUpdated) projects.refresh();
-  if (skillsUpdated) skills.refreshCatalog();
+  if (resync) skills.refresh();
+  else if (skillsUpdated) skills.refreshCatalog();
   if (mcpServersUpdated) mcpServers.refresh();
-  models.render(session.metrics?.models, benchmarkUpdated);
 }
 
 function showClosed() {
@@ -95,11 +98,11 @@ function connect() {
   stream = new EventSource('/events');
   stream.onopen = () => {
     if (!session.closed) {
-      connectionState('online', 'Подключено');
-      commands.refresh();
-      sessions.refresh();
-      skills.refresh();
-      projects.refresh();
+      // Refresh catalogs against the first authoritative event, not twice
+      // (on open and on the initial revision snapshot).
+      needsResync = true;
+      // Do not enable actions using the previous connection's snapshot.
+      connectionState('waiting', 'Подключение');
     }
   };
   stream.onerror = () => {
@@ -118,13 +121,12 @@ function connect() {
     }
     const restarted = session.closed;
     session.closed = false;
-    if (restarted) connectionState('online', 'Подключено');
-    receiveRun(next);
-    if (restarted) {
-      telemetry.resume();
-      skills.refresh();
-      projects.refresh();
+    if (restarted || !session.online) {
+      needsResync = true;
+      connectionState('online', 'Подключено', false);
     }
+    receiveRun(next);
+    if (restarted) telemetry.resume();
   };
 }
 
@@ -140,7 +142,7 @@ document.addEventListener('visibilitychange', () => {
     telemetry.pause();
   } else {
     if (!stream) connect();
-    if (!session.closed) commands.refresh();
+    if (session.online && !session.closed) commands.refresh();
     telemetry.resume();
   }
 });

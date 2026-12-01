@@ -1,3 +1,4 @@
+import { requestJson } from './api.js';
 import { get } from './ui.js';
 
 const CODEX_CONFIG = '[mcp_servers.lyra]\nurl = "http://127.0.0.1:8788/mcp"\nbearer_token_env_var = "LYRA_COMPUTE_TOKEN"\ntool_timeout_sec = 3600';
@@ -9,13 +10,10 @@ const canonicalJson = value => JSON.stringify(value, (_, item) =>
     ? Object.fromEntries(Object.keys(item).sort().map(key => [key, item[key]]))
     : item);
 const sameSettings = (a, b) => canonicalJson(a) === canonicalJson(b);
-async function request(path, body) {
-  const response = await fetch('/devices/' + path, body === undefined ? { cache: 'no-store' } : {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body), cache: 'no-store',
+function request(path, body) {
+  return requestJson('/devices/' + path, body, {
+    cache: 'no-store', errorMessage: response => 'Lyra: HTTP ' + response.status,
   });
-  if (!response.ok) throw new Error((await response.text()) || 'Lyra: HTTP ' + response.status);
-  return response.json();
 }
 
 export function createDevices() {

@@ -1,3 +1,4 @@
+import { requestJson, createReadQueue } from './api.js';
 import { copyButton, element, get, createChatScroll, importedModelLabel, oneDecimal, whole } from './ui.js';
 import { createThinkingControl } from './chat-thinking.js';
 import { renderMarkdown } from './markdown.js';
@@ -162,6 +163,8 @@ export function createProjects({ onSelection = () => {} } = {}) {
   let picking = false;
   let catalogRequest = 0;
   let historyRequest = 0;
+  const readHistory = createReadQueue(path => request(path));
+  const readCatalog = createReadQueue(path => request(path));
   let preferredSelection;
   let history = [];
   let thinkingDelegation;
@@ -1103,14 +1106,16 @@ export function createProjects({ onSelection = () => {} } = {}) {
     const requestId = ++historyRequest;
     if (!chatId || !online) return;
     try {
-      const next = await request(`/projects/${projectId}/sessions/${chatId}`);
+      const path = `/projects/${projectId}/sessions/${chatId}`;
+      const next = await readHistory(path);
       if (requestId === historyRequest) {
         if (JSON.stringify(history) !== JSON.stringify(next)) {
           history = next;
           renderHistory();
         }
       }
-      return next;
+      // A caller finishing a send must never receive another chat's history.
+      return path === `/projects/${projectId}/sessions/${chatId}` ? next : undefined;
     } catch (error) {
       if (requestId === historyRequest) report(error.message, true);
     }
@@ -1120,7 +1125,7 @@ export function createProjects({ onSelection = () => {} } = {}) {
     if (preferred) preferredSelection = preferred;
     const requestId = ++catalogRequest;
     try {
-      const next = await request('/projects');
+      const next = await readCatalog('/projects');
       if (requestId !== catalogRequest) return;
       catalog = next;
       const selection = preferredSelection;
@@ -1571,16 +1576,6 @@ function setOptions(select, pairs, selected) {
   if (pairs.some(([value]) => value === selected)) select.value = selected;
 }
 
-async function request(path, data) {
-  const response = await fetch(path, data === undefined ? undefined : {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(data),
-  });
-  if (!response.ok) {
-    const error = new Error(await response.text() || 'Запрос к Lyra завершился ошибкой.');
-    error.status = response.status;
-    throw error;
-  }
-  if (response.status !== 204) return response.json();
+function request(path, data) {
+  return requestJson(path, data, { errorMessage: () => 'Запрос к Lyra завершился ошибкой.' });
 }

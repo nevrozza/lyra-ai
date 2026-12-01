@@ -1,3 +1,4 @@
+import { requestJson } from './api.js';
 import { element, get, memoryAmount } from './ui.js';
 
 const endpoint = '/model/rustingstrata';
@@ -7,16 +8,8 @@ const linkStatuses = {
   source_missing: 'Модель отсутствует в каталоге Ollama',
 };
 
-async function fetchJson(url, body, method = 'GET') {
-  const response = await fetch(url, {
-    method,
-    ...(body && {
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    }),
-  });
-  if (!response.ok) throw new Error((await response.text()) || `Ошибка HTTP ${response.status}`);
-  return response.json();
+function fetchJson(url, body, method = 'GET') {
+  return requestJson(url, body ?? undefined, { method });
 }
 
 export function initRustingStrataModels(updateInferenceModels = () => {}, setLocalModels = () => {}) {

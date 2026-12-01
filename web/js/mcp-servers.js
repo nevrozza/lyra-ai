@@ -374,11 +374,11 @@ export function createMcpServers() {
   return {
     refresh,
     setOnline(value) {
-      const connected = value && !online;
+      if (online === value) return;
       online = value;
       if (!online && !busy && !config && available && status.dataset.error !== 'true') report('Ожидаем подключение к Lyra…');
       render();
-      if (connected) refresh();
+      // app.js refreshes on the authoritative SSE snapshot.
     },
   };
 }
