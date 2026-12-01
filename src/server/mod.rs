@@ -75,6 +75,11 @@ pub(super) fn serve_node(root: &std::path::Path, native_checks: bool, output_dir
     node::serve(root, native_checks, output_dirs)
 }
 
+pub(super) fn serve_saved_node() -> std::io::Result<()> {
+    let profile = devices::load_node_for_start(&crate::data_directory())?;
+    node::serve(&profile.root, profile.native_checks, profile.output_dirs)
+}
+
 pub(super) fn run_compute_worker(plan: &std::path::Path) -> std::io::Result<i32> {
     compute_worker::run_windows_helper(plan)
 }
