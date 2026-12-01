@@ -57,7 +57,7 @@ namespace LyraTray
 
         public static void Run(string root, string cargo, string model, int port, string startupDirectory, string target, string revision, bool atLogon)
         {
-            if (port == OllamaPort || port == 8788) throw new ArgumentException("Dashboard port must differ from Ollama (11434) and Compute-only (8788).");
+            if (port == OllamaPort || port == 8788) throw new ArgumentException("Dashboard port must differ from Ollama (11434) and retired SSH MCP (8788).");
             using (var singleInstance = new Mutex(false, @"Local\LyraAI.Tray"))
             {
                 bool owned;
@@ -337,8 +337,7 @@ namespace LyraTray
                 }
                 else
                 {
-                    // A failed Compute-only launch must not silently expose
-                    // the ordinary server. Keep the local tray available.
+                    // Keep the local tray available for explicit restart after failure.
                     StopFollowingLogs();
                     job.Dispose();
                     // Retain the old child handle until the next stop/retry
@@ -403,7 +402,7 @@ namespace LyraTray
         {
             if (Stopwatch.GetTimestamp() >= deadline)
                 throw new TimeoutException("Lyra startup timed out. Logs: " + logs);
-            var ready = signals.ReadReady(lyra.Id, false, port);
+            var ready = signals.ReadReady(lyra.Id, port);
             if (ready == null) return false;
             return lyra.Running;
         }
@@ -426,7 +425,7 @@ namespace LyraTray
                 await WaitForExitAsync(child, 8);
             }
             // Close the entire old job before creating another server. This
-            // also terminates remaining SSH/engine/worker descendants.
+            // also terminates remaining engine/worker descendants.
             job.Dispose();
             if (child != null)
             {
