@@ -38,6 +38,18 @@ impl Token {
 
     pub fn expose(&self) -> String { URL_SAFE_NO_PAD.encode(self.0) }
 
+    /// Public, stable identifier for this enrollment, not the credential.
+    /// A newly paired device must never inherit the old device's catalog.
+    pub fn device_id(&self) -> String {
+        use std::fmt::Write as _;
+        let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+        hash.update(b"lyra-device-id-v1");
+        hash.update(&self.0);
+        let mut id = String::with_capacity(64);
+        for byte in hash.finish().as_ref() { let _ = write!(id, "{byte:02x}"); }
+        id
+    }
+
     pub fn matches(&self, candidate: &str) -> bool {
         let Ok(candidate) = Self::parse(candidate) else { return false; };
         self.0.iter().zip(candidate.0).fold(0u8, |diff, (a, b)| diff | (*a ^ b)) == 0
