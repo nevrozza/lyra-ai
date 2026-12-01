@@ -1,7 +1,7 @@
 //! Explicit local-owner provisioning of a separate Windows compute runtime.
 //! Nothing here is callable through Compute-only MCP. The installed Node/npm
 //! and the selected official npm package are trusted installation inputs.
-use std::{io, path::PathBuf};
+use std::{io, path::{Path, PathBuf}};
 use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize, Serialize)]
@@ -12,7 +12,27 @@ pub(super) struct Installed {
     pub(super) version: String,
 }
 
+#[derive(Serialize)]
+pub(super) struct Inventory {
+    pub(super) runtimes: Vec<Installed>,
+    pub(super) warnings: Vec<String>,
+}
+
 pub(super) fn supported() -> bool { cfg!(windows) }
+
+pub(super) fn inventory() -> io::Result<Inventory> {
+    #[cfg(windows)]
+    { windows::inventory() }
+    #[cfg(not(windows))]
+    { Ok(Inventory { runtimes: Vec::new(), warnings: Vec::new() }) }
+}
+
+pub(super) fn remove(id: &str, protected_root: Option<&Path>) -> io::Result<()> {
+    #[cfg(windows)]
+    { windows::remove(id, protected_root) }
+    #[cfg(not(windows))]
+    { let _ = (id, protected_root); Err(io::Error::other("Managed runtime removal is Windows-only")) }
+}
 
 fn selection_path() -> PathBuf { crate::data_directory().join("managed-compute-runtime.json") }
 
@@ -43,7 +63,7 @@ pub(super) async fn install(version: String) -> io::Result<Installed> {
 
 #[cfg(windows)]
 mod windows {
-    use super::Installed;
+    use super::{Installed, Inventory};
     use std::{env, fs, io::{self, Read}, os::windows::fs::MetadataExt,
         path::{Component, Path, PathBuf}, process::Stdio, time::Duration};
     use serde_json::Value;
@@ -193,6 +213,112 @@ mod windows {
         Ok(())
     }
 
+    fn runtime_directory(create: bool) -> io::Result<Option<PathBuf>> {
+        let data = crate::data_directory();
+        let data = data.canonicalize()?;
+        // Never manage an arbitrary profile path. Only this fixed sibling
+        // belongs to the managed installer.
+        let parent = data.parent().ok_or_else(|| error("Missing local application data parent"))?;
+        let runtimes = parent.join("LyraAI-runtime");
+        if create {
+            match fs::create_dir(&runtimes) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
+        match fs::symlink_metadata(&runtimes) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !create => return Ok(None),
+            Err(e) => return Err(e),
+            Ok(_) => {}
+        }
+        plain(&runtimes, true)?;
+        let runtimes = runtimes.canonicalize()?;
+        if runtimes.parent() != Some(parent) { return Err(error("Managed runtime directory was redirected")); }
+        Ok(Some(runtimes))
+    }
+
+    fn generation_version(id: &str) -> Option<&str> {
+        let (version, suffix) = id.strip_prefix("pi-")?.rsplit_once('-')?;
+        (version_ok(version) && suffix.len() == 32
+            && suffix.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+            .then_some(version)
+    }
+
+    fn inspect(root: &Path, version: &str) -> io::Result<Installed> {
+        plain(root, true)?;
+        let package_dir = PathBuf::from("node_modules").join(PACKAGE);
+        // Reject redirected ancestors before reading package metadata.
+        for part in ["node_modules", "node_modules/@earendil-works", "node_modules/@earendil-works/pi-coding-agent"] {
+            plain(&root.join(part), true)?;
+        }
+        let package = read_json(&root.join(&package_dir).join("package.json"))?;
+        let lock = read_json(&root.join("package-lock.json"))?;
+        if package["name"] != PACKAGE || package["version"].as_str() != Some(version)
+            || lock["packages"][format!("node_modules/{PACKAGE}")]["version"].as_str() != Some(version) {
+            return Err(error("Managed runtime identity/version mismatch"));
+        }
+        let bin = package["bin"].as_str().or_else(|| package["bin"]["pi"].as_str())
+            .ok_or_else(|| error("Missing managed Pi CLI entrypoint"))?;
+        let bin = Path::new(bin.strip_prefix("./").unwrap_or(bin));
+        if bin.as_os_str().is_empty() || bin.components().any(|part| !matches!(part, Component::Normal(_))) {
+            return Err(error("Unsafe Pi CLI entrypoint"));
+        }
+        let entry = package_dir.join(bin);
+        let mut path = root.to_path_buf();
+        let mut parts = entry.components().peekable();
+        while let Some(part) = parts.next() {
+            path.push(part.as_os_str());
+            plain(&path, parts.peek().is_some())?;
+        }
+        plain(&root.join("node.exe"), false)?;
+        super::super::compute_worker::Runtime::new(root.to_path_buf(), entry.clone())?;
+        Ok(Installed { root: root.to_path_buf(), entry, version: version.to_owned() })
+    }
+
+    pub(super) fn inventory() -> io::Result<Inventory> {
+        let mut result = Inventory { runtimes: Vec::new(), warnings: Vec::new() };
+        let Some(base) = runtime_directory(false)? else { return Ok(result); };
+        for item in fs::read_dir(&base)? {
+            let item = item?;
+            let name = item.file_name();
+            let Some(name) = name.to_str() else { continue; };
+            let Some(version) = generation_version(name) else { continue; };
+            match inspect(&item.path(), version) {
+                Ok(runtime) => result.runtimes.push(runtime),
+                Err(e) => result.warnings.push(format!("{name}: {e}")),
+            }
+            if result.runtimes.len() + result.warnings.len() > 256 {
+                return Err(error("Too many managed runtime generations; inspect the local directory"));
+            }
+        }
+        result.runtimes.sort_by(|a, b| {
+            let parts = |v: &str| v.split('.').map(|p| p.parse::<u64>().unwrap_or(u64::MAX)).collect::<Vec<_>>();
+            parts(&b.version).cmp(&parts(&a.version)).then_with(|| a.root.cmp(&b.root))
+        });
+        Ok(result)
+    }
+
+    pub(super) fn remove(id: &str, protected_root: Option<&Path>) -> io::Result<()> {
+        let version = generation_version(id).ok_or_else(|| error("Invalid managed runtime ID"))?;
+        let base = runtime_directory(false)?.ok_or_else(|| error("No managed runtimes installed"))?;
+        let root = base.join(id);
+        let installed = inspect(&root, version)?;
+        let canonical = installed.root.canonicalize()?;
+        if canonical.parent() != Some(base.as_path()) { return Err(error("Managed runtime path was redirected")); }
+        if let Some(protected) = protected_root {
+            // If the saved profile cannot be resolved, fail closed. Never
+            // remove an ancestor, descendant or alias of its runtime.
+            let protected = protected.canonicalize().map_err(|e| error(format!("Cannot verify saved runtime path: {e}")))?;
+            if crate::run::paths_overlap(&crate::run::path_key(&canonical), &crate::run::path_key(&protected)) {
+                return Err(error("Runtime is referenced by the saved Compute-only profile"));
+            }
+        }
+        check_tree(&canonical)?;
+        fs::remove_dir_all(&canonical)?;
+        Ok(())
+    }
+
     pub(super) async fn install(version: String) -> io::Result<Installed> {
         if version != "latest" && !version_ok(&version) {
             return Err(error("Choose latest or an exact stable Pi version (major.minor.patch)"));
@@ -202,18 +328,7 @@ mod windows {
         let data = crate::data_directory();
         fs::create_dir_all(&data)?;
         let data = data.canonicalize()?;
-        // Never install into the private Lyra data directory or a user-selected
-        // project. Only a fixed sibling receives AppContainer read access.
-        let parent = data.parent().ok_or_else(|| error("Missing local application data parent"))?;
-        let runtimes = parent.join("LyraAI-runtime");
-        match fs::create_dir(&runtimes) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e),
-        }
-        plain(&runtimes, true)?;
-        let runtimes = runtimes.canonicalize()?;
-        if runtimes.parent() != Some(parent) { return Err(error("Managed runtime directory was redirected")); }
+        let runtimes = runtime_directory(true)?.ok_or_else(|| error("Missing managed runtime directory"))?;
 
         let scratch = tempfile::Builder::new().prefix("runtime-install-").tempdir_in(&data)?;
         let staged = tempfile::Builder::new().prefix("install-").tempdir_in(&runtimes)?;
