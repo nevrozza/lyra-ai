@@ -137,7 +137,7 @@ impl Service {
         Ok(None)
     }
 
-    pub(super) fn ready(&self) -> Result<Option<Vec<String>>, HttpError> {
+    fn ready(&self) -> Result<Option<Vec<String>>, HttpError> {
         if let Some(models) = ollama::installed_models() {
             return Ok(Some(models));
         }
