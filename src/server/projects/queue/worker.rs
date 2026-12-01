@@ -1,7 +1,7 @@
 //! Execute one reserved task and publish its result without replaying work.
 use super::{App, JobResult, MessageOrigin, Status, TaskView, execution, quality, work, workflow};
 use axum::http::StatusCode;
-use crate::{run::Snapshot, server::context_policy};
+use crate::{run::Snapshot, server::{context_policy, pi}};
 use std::{sync::Arc, time::Duration};
 
 pub(super) async fn run_task(app: Arc<App>, mut task: TaskView, delegation: u64, selection: context_policy::AutoChoice) {
