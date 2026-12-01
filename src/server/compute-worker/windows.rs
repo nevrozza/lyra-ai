@@ -62,10 +62,11 @@ pub(super) fn wrap(stage: &Path, command: &Command) -> io::Result<Command> {
     fs::write(&path, serde_json::to_vec(&plan)?)?;
     let mut wrapped = Command::new(std::env::current_exe()?);
     wrapped.arg("--internal-compute-worker").arg(path).current_dir(stage).env_clear();
-    for name in ["SystemRoot", "WINDIR", "SystemDrive"] {
+    for name in ["SystemRoot", "WINDIR", "SystemDrive", "USERPROFILE", "APPDATA", "LOCALAPPDATA"] {
         if let Some(value) = std::env::var_os(name) { wrapped.env(name, value); }
     }
-    wrapped.creation_flags(CREATE_NO_WINDOW);
+    let parent = stage.parent().ok_or_else(|| denied("Missing stage parent"))?;
+    wrapped.env("TEMP", parent).env("TMP", parent).creation_flags(CREATE_NO_WINDOW);
     Ok(wrapped)
 }
 
