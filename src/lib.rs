@@ -1,9 +1,5 @@
 //! Shared components for the Lyra compute host and standalone client.
-pub mod client_link;
-pub mod client_pairing;
-pub mod client_tls;
-pub mod client_store;
-pub mod client_connection;
+pub use lyra_protocol::{client_link, client_pairing, client_tls, client_store, client_connection};
 
 // Existing agent and client share the exact same guarded workspace implementation.
 extern crate self as lyra_agent;
