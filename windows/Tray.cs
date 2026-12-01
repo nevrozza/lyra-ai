@@ -44,7 +44,7 @@ namespace LyraTray
         private ToolStripMenuItem lanMenu, startupMenu, startupDashboard, startupComputeItem, logonItem;
         private bool startupCompute, logonEnabled, managedTunnel;
         private ToolStripItem tunnelStatus;
-        private string supervisorDirectory;
+        private LauncherSignals signals;
         private bool computeMode, switching, checkingUpdate;
         private Exception startupError;
         private ProcessJob.Child build, lyra;
@@ -387,12 +387,9 @@ namespace LyraTray
 
                 if (stage == Stage.WaitingForPort)
                 {
-                    var listeners = IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners();
-                    int startupPort = startupCompute ? 8788 : port;
-                    if (listeners.Any(endpoint => endpoint.Port == startupPort))
+                    string blocked = PortConflict(startupCompute);
+                    if (blocked != null)
                     {
-                        string blocked = (startupCompute ? "Compute-only port " : "Dashboard port ") + startupPort +
-                            " is in use. Stop the other server.";
                         if (Stopwatch.GetTimestamp() >= deadline) throw new InvalidOperationException(blocked);
                         if (waitingFor != blocked) Console.WriteLine(blocked);
                         waitingFor = blocked;
@@ -465,8 +462,8 @@ namespace LyraTray
                 computeMode ? "Compute-only: local MCP ready" : "Ordinary dashboard";
             modeStatus.Text = label;
             icon.Text = "Lyra AI: " + label;
-            computeItem.Enabled = available && idle && (stage == Stage.Offline || !computeMode);
-            normalItem.Enabled = available && idle && (stage == Stage.Offline || computeMode);
+            computeItem.Enabled = CanSwitch(true);
+            normalItem.Enabled = CanSwitch(false);
             startupMenu.Enabled = available && idle;
             startupDashboard.Checked = !startupCompute;
             startupComputeItem.Checked = startupCompute;
@@ -493,26 +490,18 @@ namespace LyraTray
                 tunnelStatus.Text = "SSH: manual tunnel (not monitored)";
                 return;
             }
-            tunnelStatus.Text = "SSH: status unavailable";
-            try
-            {
-                string path = Path.Combine(supervisorDirectory, "tunnel-status");
-                if (!File.Exists(path)) return;
-                using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
-                {
-                    if (stream.Length > 4096) return;
-                    using (var reader = new StreamReader(stream, Encoding.UTF8))
-                    {
-                        var status = json.Deserialize<TunnelMarker>(reader.ReadToEnd());
-                        if (status == null || status.pid != lyra.Id) return;
-                        if (status.state == "process_active")
-                            tunnelStatus.Text = "SSH: process active (unverified)";
-                        else if (status.state == "retrying")
-                            tunnelStatus.Text = "SSH: reconnecting (attempt " + status.attempt + ")";
-                    }
-                }
-            }
-            catch (Exception) { /* Diagnostic only; missing/invalid status is never readiness. */ }
+            tunnelStatus.Text = signals.TunnelLabel(lyra.Id);
+        }
+
+        private int ServerPort(bool compute) { return compute ? 8788 : port; }
+
+        private string PortConflict(bool compute)
+        {
+            int serverPort = ServerPort(compute);
+            return IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners()
+                .Any(endpoint => endpoint.Port == serverPort)
+                ? (compute ? "Compute-only port " : "Dashboard port ") + serverPort + " is in use. Stop the other server."
+                : null;
         }
 
         private string Executable { get { return Path.Combine(target, "release", AgentBinary + ".exe"); } }
@@ -522,15 +511,14 @@ namespace LyraTray
             if (lyra != null) throw new InvalidOperationException("Previous Lyra process has not been released.");
             computeMode = compute;
             managedTunnel = false;
-            supervisorDirectory = Path.Combine(startupDirectory, "child-" + Guid.NewGuid().ToString("N"));
-            Directory.CreateDirectory(supervisorDirectory);
+            signals = new LauncherSignals(startupDirectory);
             string model = PreferredModel();
             string modelArgument = string.IsNullOrEmpty(model) ? "" : " --model \"" + model + "\"";
             string arguments = compute ? "--compute-saved" : "--port " + port +
                 (IsPrivateIPv4(lanIp) ? " --lan-ip " + lanIp : "");
             arguments += modelArgument + " --pi-agent-dir \"" + piDirectory + "\"" +
                 " --startup-log \"" + Path.Combine(startupDirectory, "startup.log") + "\"" +
-                " --internal-supervisor-dir \"" + supervisorDirectory + "\"";
+                " --internal-supervisor-dir \"" + signals.DirectoryPath + "\"";
             Console.WriteLine("Starting " + (compute ? "Compute-only" : "Lyra dashboard") + "...");
             lyra = job.Start(Executable, arguments, root, Log(compute ? "compute" : "lyra"));
             FollowLog(compute ? "compute" : "lyra");
@@ -544,12 +532,8 @@ namespace LyraTray
         {
             if (Stopwatch.GetTimestamp() >= deadline)
                 throw new TimeoutException("Lyra startup timed out. Logs: " + logs);
-            string marker = Path.Combine(supervisorDirectory, "ready");
-            if (!File.Exists(marker)) return false;
-            var ready = json.Deserialize<ReadyMarker>(File.ReadAllText(marker));
-            if (ready == null || ready.pid != lyra.Id || ready.mode != (computeMode ? "compute" : "dashboard")
-                || ready.port != (computeMode ? 8788 : port))
-                throw new InvalidOperationException("Unexpected local launcher readiness marker.");
+            var ready = signals.ReadReady(lyra.Id, computeMode, ServerPort(computeMode));
+            if (ready == null) return false;
             managedTunnel = ready.managed_tunnel;
             return lyra.Running;
         }
@@ -567,7 +551,7 @@ namespace LyraTray
             StopFollowingLogs();
             if (child != null && child.Running)
             {
-                try { File.WriteAllText(Path.Combine(supervisorDirectory, "stop"), ""); }
+                try { signals.RequestStop(); }
                 catch (Exception error) { Console.WriteLine("Could not request graceful stop: " + error.Message); }
                 await WaitForExitAsync(child, 8);
             }
@@ -581,22 +565,36 @@ namespace LyraTray
                 child.Dispose();
                 lyra = null;
             }
+            signals = null;
+            managedTunnel = false;
+        }
+
+        private bool CanSwitch(bool compute)
+        {
+            return !stopped && !quitting && !switching && !checkingUpdate && !openingDashboard
+                && (stage == Stage.Offline || (stage == Stage.Ready && computeMode != compute));
         }
 
         private async Task SwitchModeAsync(bool compute)
         {
-            if (stopped || quitting || switching || checkingUpdate || openingDashboard ||
-                (stage != Stage.Ready && stage != Stage.Offline) ||
-                (stage == Stage.Ready && computeMode == compute)) return;
+            if (!CanSwitch(compute)) return;
             if (MessageBox.Show(compute ?
                 "Switch to the saved protected Compute-only profile? The ordinary dashboard will close. Active local jobs may be interrupted; saved compute tasks may resume. Only the local tray can switch back." :
                 "Return to ordinary Lyra? Compute-only and its managed tunnel will stop. Active remote jobs may be interrupted; inspect the workspace before retrying.",
                 "Lyra AI", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) != DialogResult.OK) return;
+            // A modal confirmation pumps messages. Recheck the state before
+            // claiming the switch, since the current child may have failed.
+            if (!CanSwitch(compute)) return;
             switching = true;
             RefreshTray();
             bool stoppingOld = false;
             try
             {
+                if (stage == Stage.Ready)
+                {
+                    string conflict = PortConflict(compute);
+                    if (conflict != null) throw new InvalidOperationException(conflict);
+                }
                 if (compute)
                 {
                     // Run a fixed local validation command, with no arbitrary
@@ -613,6 +611,8 @@ namespace LyraTray
                 stoppingOld = true;
                 await StopChildAsync();
                 stage = Stage.Offline;
+                string blocked = PortConflict(compute);
+                if (blocked != null) throw new InvalidOperationException(blocked);
                 job = new ProcessJob();
                 StartChild(compute);
             }
@@ -725,6 +725,7 @@ namespace LyraTray
             }
             if (lastDashboardLaunch != 0 && Stopwatch.GetTimestamp() - lastDashboardLaunch < 2 * Stopwatch.Frequency) return;
             openingDashboard = true;
+            RefreshTray();
             try
             {
                 string appName = InstalledDashboard.AppName(dashboard);
@@ -764,7 +765,11 @@ namespace LyraTray
             {
                 if (!stopped) icon.ShowBalloonTip(5000, "Lyra AI", error.Message, ToolTipIcon.Error);
             }
-            finally { openingDashboard = false; }
+            finally
+            {
+                openingDashboard = false;
+                if (!stopped) RefreshTray();
+            }
         }
 
         private async Task QuitAsync()
@@ -806,8 +811,6 @@ namespace LyraTray
             timer.Dispose();
         }
 
-        public sealed class ReadyMarker { public uint pid { get; set; } public string mode { get; set; } public int port { get; set; } public bool managed_tunnel { get; set; } }
-        public sealed class TunnelMarker { public uint pid { get; set; } public string state { get; set; } public ulong attempt { get; set; } }
         public sealed class PiSettings { public string defaultModel { get; set; } }
     }
 }
