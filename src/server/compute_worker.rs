@@ -33,6 +33,8 @@ impl Runtime {
             return Err(denied("Node executable and Pi CLI must be contained in the trusted runtime"));
         }
         let data = std::path::absolute(crate::data_directory())?;
+        fs::create_dir_all(&data)?;
+        let data = data.canonicalize()?;
         if crate::run::paths_overlap(&crate::run::path_key(&root), &crate::run::path_key(&data)) {
             return Err(denied("Pi runtime must be separate from Lyra private data"));
         }
@@ -225,8 +227,21 @@ fn read_regular(path: &Path) -> io::Result<Option<Vec<u8>>> {
     if canonical.parent() != Some(parent.as_path()) || canonical.file_name() != path.file_name() {
         return Err(denied("Chat history path changed"));
     }
+    let file = fs::File::open(canonical)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if info.nNumberOfLinks != 1 || info.dwFileAttributes & 0x400 != 0 {
+            return Err(denied("Linked/reparse-point chat history refused"));
+        }
+    }
     let mut bytes = Vec::new();
-    fs::File::open(canonical)?.take(HISTORY_LIMIT + 1).read_to_end(&mut bytes)?;
+    file.take(HISTORY_LIMIT + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > HISTORY_LIMIT { return Err(denied("Chat history exceeds transport limit")); }
     Ok(Some(bytes))
 }
