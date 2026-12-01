@@ -26,6 +26,8 @@ pub(super) struct Profile {
     pub(super) pi_entry: PathBuf,
     pub(super) start_rustingstrata: bool,
     pub(super) tunnel_alias: String,
+    #[serde(default)]
+    pub(super) auto_tunnel: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -236,6 +238,7 @@ async fn save(State(app): State<Arc<App>>, Json(profile): Json<Profile>) -> ApiR
     if observed["root"].as_str() != Some(profile.root.as_str()) {
         return Err(bad("Node root changed; probe again and verify the actual remote workspace"));
     }
+    if profile.auto_tunnel { validate_tunnel(&profile.alias, &profile.tunnel_alias).await.map_err(bad)?; }
     ensure_token(&data).map_err(failed)?;
     crate::storage::write_json_pretty(&profile_path(&data), &profile).map_err(failed)?;
     snapshot(&data)
@@ -269,4 +272,72 @@ async fn save_node(State(app): State<Arc<App>>, Json(profile): Json<NodeProfile>
     // Existing Node sessions retain the policy captured when they started.
     crate::storage::write_json_pretty(&node_profile_path(&data), &profile).map_err(failed)?;
     node_snapshot(&data)
+}
+
+
+// The two aliases are deliberately configured by the owner in OpenSSH.
+// Reject extra forwarding and proxy/remote command configuration before
+// starting a managed tunnel. The owner-controlled SSH configuration must
+// remain unchanged during startup.
+async fn ssh_config(alias: &str) -> io::Result<std::collections::BTreeMap<String, String>> {
+    if !valid_alias(alias) { return Err(io::Error::other("Invalid SSH alias")); }
+    let mut command = tokio::process::Command::new("ssh");
+    command.args(["-G", "--", alias])
+        .stdin(std::process::Stdio::null()).kill_on_drop(true);
+    let output = tokio::time::timeout(std::time::Duration::from_secs(10), command.output())
+        .await.map_err(|_| io::Error::other("SSH configuration inspection timed out"))??;
+    if !output.status.success() || output.stdout.len() > 1024 * 1024 {
+        return Err(io::Error::other("Could not inspect SSH alias configuration"));
+    }
+    let config = String::from_utf8(output.stdout).map_err(io::Error::other)?;
+    let mut fields = std::collections::BTreeMap::new();
+    for line in config.lines() {
+        if let Some((key, value)) = line.split_once(' ') {
+            fields.entry(key.to_ascii_lowercase()).or_insert_with(|| value.trim().to_owned());
+        }
+    }
+    Ok(fields)
+}
+
+async fn validate_tunnel(node_alias: &str, tunnel_alias: &str) -> io::Result<()> {
+    let node = ssh_config(node_alias).await?;
+    let tunnel = ssh_config(tunnel_alias).await?;
+    for key in ["hostname", "port"] {
+        if node.get(key).is_none() || node.get(key) != tunnel.get(key) {
+            return Err(io::Error::other("Node and tunnel aliases must resolve to the same SSH host and port"));
+        }
+    }
+    for key in ["localforward", "remoteforward", "dynamicforward", "remotecommand",
+                "proxycommand", "proxyjump", "localcommand"] {
+        if tunnel.get(key).is_some_and(|value| !value.is_empty() && value != "none") {
+            return Err(io::Error::other(format!("Managed tunnel alias must not configure {key}")));
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn start_tunnel(node_alias: &str, tunnel_alias: &str) -> io::Result<tokio::process::Child> {
+    validate_tunnel(node_alias, tunnel_alias).await?;
+    let child = tokio::process::Command::new("ssh")
+        .args(["-N", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+            "-o", "ExitOnForwardFailure=yes", "-o", "ForwardAgent=no", "-o", "ForwardX11=no",
+            "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "PermitLocalCommand=no",
+            "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
+            "-R", "127.0.0.1:8788:127.0.0.1:8788", "--", tunnel_alias])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::inherit())
+        .kill_on_drop(true).spawn()?;
+    println!("Starting managed reverse SSH tunnel (await SSH authentication/forwarding)");
+    Ok(child)
+}
+
+pub(super) async fn wait_tunnel(tunnel: &mut Option<tokio::process::Child>) -> io::Result<()> {
+    match tunnel {
+        Some(child) => {
+            let status = child.wait().await?;
+            Err(io::Error::other(format!("Managed SSH tunnel ended ({status}); restart Compute-only to reconnect")))
+        }
+        None => std::future::pending::<io::Result<()>>().await,
+    }
 }
