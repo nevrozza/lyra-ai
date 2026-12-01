@@ -1162,3 +1162,6 @@ details[open] > .compact-settings-summary::before { transform: rotate(45deg); }
 
 #node-command-list pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 16rem; overflow: auto; margin: 0; }
 #node-command-panel .device-fields { min-width: 0; }
+
+#node-access-panel[data-blocked="true"] { border-color: #b86f63; }
+.node-access-block { border-color: #b86f63 !important; color: #efb3a8 !important; }

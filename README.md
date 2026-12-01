@@ -292,7 +292,9 @@ compute-profile.json and node-profile.json; compute-token.txt is separate.
 Existing explicit CLI options below remain available for the primary project.
 One paired laptop and a serial queue are supported; there is no unattended
 SSH key enrollment, remote admin access, or device discovery.
-The profile UI and managed tunnel require manual verification on actual
+On the laptop, explicitly enable new Node connections in System → Remote
+access before probing from the PC (also required after upgrading to this
+version). The profile UI and managed tunnel require manual verification on actual
 hosts before use. A tunnel disconnect during a task may leave remote file
 changes applied; inspect the workspace before retrying.
 
@@ -329,12 +331,13 @@ serial across projects; no parallel remote execution is introduced.
 Removing a project from the desktop's selected list and restarting
 Compute-only hides it from MCP and excludes its queued tasks from dispatch.
 Existing history and pending work remain; pending tasks can resume if
-the same identity is approved again. Disabling a laptop project denies
-new Node sessions for that identity, but does not interrupt an already
-connected session or erase history on the desktop. Re-probe and save the
+the same identity is approved again. Saving the laptop's Node profile
+invalidates all existing sessions, including an idle or running session
+for any project. Disabling a project denies future sessions for that
+identity without erasing history on the desktop. Re-probe and save the
 desktop selection to reflect that change. Policies are checked on each
-new Node session; invalid active roots can block Node startup. No live
-revocation, project migration, or project deletion UI is introduced.
+new Node session; invalid active roots can block Node startup. No project
+migration or deletion UI is introduced.
 
 The first startup preserves the existing primary project ID and records
 a separate workspace-bindings.json in the existing compute-projects
@@ -668,10 +671,53 @@ command is active at a time; the ordinary laptop dashboard must run
 under the same OS account and Lyra data directory as the SSH Node.
 The mailbox is not an OS boundary against another process already
 running as the trusted laptop owner. Keep its parent directory private.
-Approval mode changes take effect in new Node sessions only. Existing
-profiles default to Ask; update both machines before using this feature.
+Saving approval mode or other Node profile changes invalidates existing
+sessions. New sessions use the new policy. Existing profiles default to Ask;
+update both machines before using this feature.
 Compute-side command RPC allows up to 460 seconds for approval plus
 execution, not an increase to the 300-second execution limit.
+
+**Emergency access control:** In the local System panel, click Block remote
+access to persistently close the Node gate. It applies to all Node projects
+and both saved and explicit CLI Node launches under the same OS user/data
+directory. A new or missing gate starts blocked; explicitly enable new
+connections on the laptop, including after upgrade. The gate is independent
+of native command approval and of normal local Lyra work. No Compute-only
+endpoint or remote RPC can change it.
+
+The private node-access.json state is atomically replaced under a separate
+owner-side lock; each transition generates a new random generation. Node
+captures its generation before loading its profile, checks it before/after
+each RPC, polls it while idle or waiting for approval, and requests native
+process supervision stop while a command is running. Reopening does not
+revive old sessions, even if the gate is reopened before they next poll.
+Saving the Node profile also rotates this generation before the new profile
+is written; all old sessions are invalidated, even if the save later fails.
+No access-state read cache is used. Missing or invalid state during a
+session invalidates it. A malformed state cannot be reopened directly;
+block again locally to replace it with a known closed state.
+
+This is revocation at the Lyra Node boundary, not a global SSH kill switch:
+the existing tunnel, SSH server and authorized_keys are unchanged. Existing
+desktop chat history or file content already returned cannot be recalled.
+Text-only compute work that does not access Node can continue. A filesystem
+operation already in flight can finish; its response is suppressed if the
+generation change is observed before the response is sent. There is no
+transactional rollback or guarantee against a response already being
+written. Native stop remains best effort through the process supervisor.
+Queued compute work is not automatically deleted, and a later explicitly
+enabled gate can admit new sessions for still-authorized work. Review pending
+tasks before reopening. This gate does not protect against a process already
+running as the trusted owner or older Node binaries; update both machines,
+stop older sessions, and keep the data directory owner-private.
+
+Manual validation: enable access and connect a scratch project; block
+during idle, approval, read/write and a long native check. Confirm future
+requests/new connections fail, approval cannot start a command, active
+processes are inspected for termination, and local Lyra still works.
+Restart while blocked, reopen quickly, and verify old sessions do not
+revive. Save changed project permissions during a session and verify
+only a fresh authorized connection uses them.
 
 **Local use:** launch the ordinary Lyra server with --native-command-sandbox
 to route its existing run_command/background command dispatcher through the
@@ -785,10 +831,10 @@ Next native sandbox steps: validate the Windows local adapter and design a
 workspace-scoped Windows Node backend; extend owner-authorized output roots
 to local parallel work with file-lock coordination, consider broader
 workspace-write policy with protected metadata, granular network and
-toolchain/cache permissions, live policy revocation, stronger process cleanup, and
+toolchain/cache permissions, stronger process cleanup, and
 runtime validation/hardening of the protected compute worker. No agent command executes
 on the compute PC in compute-only mode, regardless of the Node's policy.
-Multiple paired devices, live revocation, managed pairing revocation/discovery,
+Multiple paired devices, managed SSH key revocation/discovery,
 and remote search/diff remain future work. Native check isolation and compatibility must be validated on real
 hosts; do not treat this experimental policy as a hardened security product.
 

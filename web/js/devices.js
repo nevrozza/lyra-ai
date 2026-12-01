@@ -37,6 +37,70 @@ export function createDevices() {
   });
   const commandList = get('node-command-list');
   const commandFeedback = get('node-command-feedback');
+  const accessPanel = get('node-access-panel');
+  const accessStatus = get('node-access-status');
+  const accessFeedback = get('node-access-feedback');
+  const accessBlock = get('node-access-block');
+  const accessEnable = get('node-access-enable');
+  let accessBlocked = null;
+  let accessBusy = false;
+  let accessRevision = 0;
+  function renderAccess() {
+    accessPanel.dataset.blocked = String(accessBlocked === true);
+    accessStatus.textContent = !online ? 'Нет связи с локальной Lyra'
+      : accessBlocked === true ? 'Удалённый доступ заблокирован'
+      : accessBlocked === false ? 'Разрешён только настроенный доступ Node'
+      : 'Состояние не подтверждено';
+    accessBlock.hidden = accessBlocked === true;
+    accessBlock.disabled = !online || accessBusy;
+    accessEnable.hidden = accessBlocked !== true;
+    accessEnable.disabled = !online || accessBusy || accessBlocked !== true;
+  }
+  async function refreshAccess(epoch) {
+    if (!online || accessBusy || epoch !== commandEpoch) return;
+    const revision = accessRevision;
+    try {
+      const result = await request('node/access');
+      if (!online || epoch !== commandEpoch || revision !== accessRevision) return;
+      accessBlocked = typeof result.blocked === 'boolean' ? result.blocked : null;
+    } catch (error) {
+      if (!online || epoch !== commandEpoch || revision !== accessRevision) return;
+      accessBlocked = null;
+      accessFeedback.textContent = error.message;
+      accessFeedback.hidden = false;
+    }
+    renderAccess();
+  }
+  async function changeAccess(blocked) {
+    if (!online || accessBusy || (!blocked && accessBlocked !== true)) return;
+    if (!blocked && !window.confirm('Разрешить новые подключения Node? Старые сессии не восстановятся, но ожидающие задачи смогут создать новые.')) return;
+    accessBusy = true;
+    accessRevision++;
+    const epoch = commandEpoch;
+    accessFeedback.hidden = false;
+    accessFeedback.textContent = blocked ? 'Отзываем доступ…' : 'Разрешаем новые подключения…';
+    renderAccess();
+    try {
+      const result = await request('node/access', { blocked });
+      if (!online || epoch !== commandEpoch) return;
+      if (result.blocked !== blocked) throw new Error('Состояние доступа не подтверждено');
+      accessBlocked = result.blocked;
+      accessFeedback.textContent = blocked
+        ? 'Блокировка сохранена. Ожидающие команды отменяются; остановка уже запущенных процессов не мгновенная.'
+        : 'Новые подключения разрешены. Старые сессии остаются отозванными.';
+    } catch (error) {
+      if (online && epoch === commandEpoch) {
+        accessBlocked = null;
+        accessFeedback.textContent = 'Не удалось подтвердить изменение: ' + error.message;
+      }
+    } finally {
+      accessBusy = false;
+      renderAccess();
+      if (online) refreshAccess(commandEpoch);
+    }
+  }
+  accessBlock.addEventListener('click', () => changeAccess(true));
+  accessEnable.addEventListener('click', () => changeAccess(false));
   let commandTimer;
   let commandEpoch = 0;
   let commandBusy = false;
@@ -88,7 +152,7 @@ export function createDevices() {
     if (!online || epoch !== commandEpoch) return;
     clearTimeout(commandTimer);
     try {
-      const result = await request('node/approvals');
+      const [result] = await Promise.all([request('node/approvals'), refreshAccess(epoch)]);
       if (!online || epoch !== commandEpoch) return;
       renderCommands(result.pending ?? []);
     } catch (error) {
@@ -499,7 +563,7 @@ export function createDevices() {
       const snapshot = await request('node', nodeDraft());
       if (!current()) return;
       acceptNode(snapshot);
-      say('Сохранено. Новые соединения Node используют эту политику.');
+      say('Сохранено. Старые сессии отозваны; новые соединения Node используют эту политику.');
     });
   });
   dialog.addEventListener('close', () => {
@@ -644,6 +708,9 @@ export function createDevices() {
       if (online === value) return;
       online = value;
       commandEpoch++;
+      accessRevision++;
+      accessBlocked = null;
+      renderAccess();
       clearTimeout(commandTimer);
       if (online) refreshCommands();
       else { commandFingerprint = ''; renderCommands([]); commandFeedback.textContent = ''; }

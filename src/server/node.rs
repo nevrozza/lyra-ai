@@ -117,6 +117,7 @@ struct Workspace<'a> {
     policy: super::sandbox::Policy,
     approval: super::node_approval::Mode,
     disconnected: &'a std::sync::atomic::AtomicBool,
+    admission: &'a super::node_access::Admission,
     mode: Option<bool>, // Some(true) = review, immutable after negotiation
 }
 
@@ -127,13 +128,20 @@ impl Workspace<'_> {
         }
         let backend = self.native_backend.ok_or_else(|| invalid("Sandbox unavailable"))?;
         let pending = super::node_approval::begin(self.root, script, backend, policy.output_dirs(),
-            self.mode == Some(true), self.approval, self.disconnected)?;
+            self.mode == Some(true), self.approval, || {
+                self.admission.check()?;
+                if self.disconnected.load(std::sync::atomic::Ordering::Acquire) {
+                    return Err(invalid("NODE_DISCONNECTED: command cancelled before execution"));
+                }
+                Ok(())
+            })?;
         super::commands::run_native_check(self.root, script, policy, || {
-            pending.stopped() || self.disconnected.load(std::sync::atomic::Ordering::Acquire)
+            pending.stopped() || self.admission.revoked() || self.disconnected.load(std::sync::atomic::Ordering::Acquire)
         })
     }
 
     fn execute(&mut self, request: &Value) -> io::Result<Value> {
+        self.admission.check()?;
         // A replaced or redirected root is not the originally authorized directory.
         if self.root.canonicalize()?.as_path() != self.root {
             return Err(invalid("Node workspace root changed"));
@@ -268,10 +276,11 @@ pub(in crate::server) fn serve(root: &Path, native_checks: bool, output_dirs: Ve
     serve_roots(vec![super::devices::WorkspaceProfile {
         id: super::remote_workspaces::PRIMARY.into(), name: "Remote workspace".into(), enabled: true,
         root: root.to_path_buf(), native_checks, command_approval: super::node_approval::Mode::Ask, output_dirs,
-    }], false)
+    }], false, super::node_access::Admission::capture()?)
 }
 
-pub(super) fn serve_roots(profiles: Vec<super::devices::WorkspaceProfile>, selectable: bool) -> io::Result<()> {
+pub(super) fn serve_roots(profiles: Vec<super::devices::WorkspaceProfile>, selectable: bool, admission: super::node_access::Admission) -> io::Result<()> {
+    admission.check()?;
     use super::remote_workspaces::RemoteRoot;
     let mut entries = Vec::new();
     for profile in profiles {
@@ -296,6 +305,7 @@ pub(super) fn serve_roots(profiles: Vec<super::devices::WorkspaceProfile>, selec
     let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false)
         .open(directory.join("node-session.lock"))?;
     lock.try_lock().map_err(|error| io::Error::other(format!("Node session unavailable: {error}")))?;
+    admission.check()?;
 
     use std::sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc};
     let disconnected = Arc::new(AtomicBool::new(false));
@@ -317,12 +327,18 @@ pub(super) fn serve_roots(profiles: Vec<super::devices::WorkspaceProfile>, selec
     });
     let mut workspace = if selectable { None } else {
         let (_, root, backend, policy, approval) = &entries[0];
-        Some(Workspace { root, versions:FileVersions::default(), native_backend:*backend, policy:policy.clone(), approval:*approval, disconnected:&disconnected, mode:None })
+        Some(Workspace { root, versions:FileVersions::default(), native_backend:*backend, policy:policy.clone(), approval:*approval, disconnected:&disconnected, admission:&admission, mode:None })
     };
     let mut writer = io::stdout().lock();
     let mut last_id = None;
-    while let Ok(frame) = receiver.recv() {
-        let frame = frame?;
+    loop {
+        admission.check()?;
+        let frame = match receiver.recv_timeout(Duration::from_millis(200)) {
+            Ok(frame) => frame?,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        admission.check()?;
         if disconnected.load(Ordering::Acquire) { break; }
         let reply = match serde_json::from_slice::<Request>(&frame) {
             Ok(request) if request.version != VERSION => {
@@ -342,7 +358,7 @@ pub(super) fn serve_roots(profiles: Vec<super::devices::WorkspaceProfile>, selec
                         Err(invalid("Workspace selection is immutable"))
                     } else if let Some((_, root, backend, policy, approval)) = entries.iter().find(|(entry, _, _, _, _)|
                         input["id"].as_str() == Some(entry.id.as_str()) && input["root"].as_str() == Some(entry.root.as_str())) {
-                        let mut selected = Workspace { root, versions:FileVersions::default(), native_backend:*backend, policy:policy.clone(), approval:*approval, disconnected:&disconnected, mode:None };
+                        let mut selected = Workspace { root, versions:FileVersions::default(), native_backend:*backend, policy:policy.clone(), approval:*approval, disconnected:&disconnected, admission:&admission, mode:None };
                         let result = selected.execute(&json!({"tool":"hello"}));
                         if result.is_ok() { workspace = Some(selected); }
                         result
@@ -360,6 +376,9 @@ pub(super) fn serve_roots(profiles: Vec<super::devices::WorkspaceProfile>, selec
             }
             Err(_) => json!({"version": VERSION, "id": null, "ok": false, "error": "Invalid Node request"}),
         };
+        // Suppress results of an operation revoked while it was in flight.
+        // Already applied filesystem changes are not rolled back.
+        admission.check()?;
         write_frame(&mut writer, &reply)?;
     }
     Ok(())

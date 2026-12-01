@@ -435,7 +435,7 @@ async fn run_inner(
         if task.as_ref().is_some_and(|task| task.text_only) {
             None
         } else {
-            Some(compute.connect(project.expect("validated remote project").project.id, task.as_ref().is_some_and(|task| matches!(task.role, Some(Role::Review)))).await.map_err(|error| format!("Remote workspace unavailable: {error}"))?)
+            Some(compute.connect(project.expect("validated remote project").project.id, task.as_ref().is_some_and(|task| matches!(task.role, Some(Role::Review)))).await.map_err(|error| format!("Remote workspace unavailable; verify the laptop owner has enabled Node access and the project is still authorized: {error}"))?)
         }
     } else { None };
     let native_checks = remote_session.as_ref().is_some_and(|session| session.native_checks);
@@ -891,7 +891,7 @@ async fn run_inner(
                                         result["ok"] = json!(true);
                                         result
                                     }
-                                    Err(error) if !session.usable() => return Err(format!("Remote connection lost; inspect actual files and any running native checks before retrying: {error}")),
+                                    Err(error) if !session.usable() => return Err(format!("Remote connection lost or access revoked; inspect actual files and any running native checks. Do not retry until the workspace owner confirms access: {error}")),
                                     Err(error) => json!({"ok":false,"message":error.to_string()}),
                                 }
                             }

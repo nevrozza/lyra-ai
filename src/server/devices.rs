@@ -291,6 +291,7 @@ pub(super) fn routes() -> Router<Arc<App>> {
     Router::new()
         .route("/devices/setup", get(settings).post(save))
         .route("/devices/node", get(node_settings).post(save_node))
+        .route("/devices/node/access", get(node_access_status).post(node_access_change))
         .route("/devices/node/approvals", get(node_approvals))
         .route("/devices/node/approvals/{id}", post(node_decide))
         .route("/devices/node/approvals/{id}/stop", post(node_stop))
@@ -397,8 +398,9 @@ async fn save_node(State(app): State<Arc<App>>, Json(profile): Json<NodeProfile>
             }
         }
     }
-    // Existing Node sessions retain the policy captured when they started.
-    crate::storage::write_json_pretty(&node_profile_path(&data), &profile).map_err(failed)?;
+    // Revoke the current generation before publishing new permissions.
+    // Even a failed save leaves old sessions invalidated, not reauthorized.
+    super::node_access::change_policy(|| crate::storage::write_json_pretty(&node_profile_path(&data), &profile)).map_err(failed)?;
     node_snapshot(&data)
 }
 
@@ -529,4 +531,24 @@ async fn node_stop(State(app): State<Arc<App>>, axum::extract::Path(id): axum::e
     local_setup(&app)?;
     tokio::task::spawn_blocking(move || super::node_approval::stop(&id)).await.map_err(failed)?.map_err(bad)?;
     Ok(Json(json!({"accepted":true})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AccessChange {
+    blocked: bool,
+}
+
+async fn node_access_status(State(app): State<Arc<App>>) -> ApiResult<Value> {
+    local_setup(&app)?;
+    let state = tokio::task::spawn_blocking(super::node_access::status).await.map_err(failed)?.map_err(failed)?;
+    Ok(Json(json!({"blocked":state.blocked})))
+}
+
+async fn node_access_change(State(app): State<Arc<App>>, Json(request): Json<AccessChange>) -> ApiResult<Value> {
+    local_setup(&app)?;
+    // Do not wait for the device setup mutex (an SSH probe may be in flight).
+    let state = tokio::task::spawn_blocking(move || super::node_access::set_blocked(request.blocked))
+        .await.map_err(failed)?.map_err(failed)?;
+    Ok(Json(json!({"blocked":state.blocked})))
 }
