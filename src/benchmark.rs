@@ -135,6 +135,14 @@ fn generation_slowdown_percent(rate: f64, reference: f64) -> Option<u8> {
     (rate <= 0.70 * reference).then(|| (100.0 * (1.0 - rate / reference)).round() as u8)
 }
 
+// Share the comparison policy, not the evidence requirements: each
+// provider supplies only comparable speed probes with a verified window.
+fn slowdown_at(tokens: u32, rate: f64, probes: impl Iterator<Item = (u32, f64)>) -> Option<u8> {
+    let reference = probes.filter(|(window, _)| *window < tokens)
+        .map(|(_, rate)| rate).reduce(f64::max)?;
+    generation_slowdown_percent(rate, reference)
+}
+
 impl ProviderPoint {
     pub(crate) fn resource_bytes(&self, hybrid: bool) -> Option<(u64,u64)> {
         let v = self.verified_gpu_bytes?;
@@ -156,19 +164,17 @@ impl ProviderPoint {
 
 impl ProviderProfile {
     pub(crate) fn slowdown(&self, point: &ProviderPoint) -> Option<u8> {
-        let comparable = ProviderPoint::comparable_generation_rate;
-        let rate = comparable(point)?;
-        let reference = self.points.iter()
-            .filter(|p| p.sample.context_tokens < point.sample.context_tokens)
-            .filter_map(comparable).reduce(f64::max)?;
-        generation_slowdown_percent(rate, reference)
+        slowdown_at(point.sample.context_tokens, point.comparable_generation_rate()?,
+            self.points.iter().filter_map(|p| Some((p.sample.context_tokens, p.comparable_generation_rate()?))))
+    }
+    pub(crate) fn speed_approved(&self, point: &ProviderPoint) -> bool {
+        point.comparable_generation_rate().is_some() && self.slowdown(point).is_none()
     }
     pub(crate) fn fit_resources(&self, gpu: u64, ram: u64, hybrid: bool,
         adjust: impl Fn(u32, u64, u64) -> (u64, u64)) -> Option<u32> {
         fit_measured_windows(self.points.iter().filter_map(|p| {
             let (v, r) = p.resource_bytes(hybrid)?;
-            p.comparable_generation_rate()?;
-            if self.slowdown(p).is_some() { return None; }
+            if !self.speed_approved(p) { return None; }
             Some((p.sample.context_tokens, v, r))
         }), gpu, ram, adjust)
     }
@@ -652,14 +658,9 @@ impl MemoryProfile {
     }
 
     fn generation_slowdown(&self, point: &Measurement) -> Option<u8> {
-        let tokens = point.context_tokens?;
-        let rate = point.comparable_generation_rate()?;
-        let reference = self.points.iter()
-            .filter(|smaller| smaller.context_tokens.is_some_and(|window| window < tokens))
-            .filter_map(Measurement::comparable_generation_rate)
-            .reduce(f64::max)?;
         // A large drop is a performance warning, not proof of RAM offload.
-        generation_slowdown_percent(rate, reference)
+        slowdown_at(point.context_tokens?, point.comparable_generation_rate()?,
+            self.points.iter().filter_map(|p| Some((p.context_tokens?, p.comparable_generation_rate()?))))
     }
 
     fn annotate_generation_slowdowns(&mut self) {

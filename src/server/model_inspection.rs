@@ -7,6 +7,7 @@ use super::{
     App, ai_settings::AI_SETTINGS,
     context_policy::{self, AutoChoice},
     providers::{self, ModelRef, Provider, resolve_model},
+    rustingstrata::Residency,
 };
 
 #[derive(Deserialize)]
@@ -39,7 +40,7 @@ pub(super) async fn inspect(app: Arc<App>, request: Inspect) -> Result<String, S
     let metrics = if engine == Some(Provider::RustingStrata) {
         context_policy::fresh_metrics(&app).await
     } else {
-        app.metrics.lock().await.sample().await
+        super::runtime::sample_metrics(&app, false).await
     };
     let mut result = if let Some(model) = request.model {
         let store = app.clone();
@@ -136,11 +137,22 @@ fn tool_status(record: &benchmark::Record, advertised: Option<bool>) -> &'static
     else { "unknown" }
 }
 
+// Keep the same compact evidence keys and redaction behavior for catalog
+// and exact-model inspection. Only the exact view adds workload/context data.
+fn model_evidence(engine: Provider, record: &benchmark::Record, tools: &'static str,
+    cost: Value, identity: Option<bool>, details: bool) -> Value {
+    json!({
+        "provider": engine.id(), "benchmark_and_settings": settings(record, details),
+        "agent_tools": tools, "agent_benchmark_scorecard": scorecard(record, identity, details),
+        "routing_cost": cost,
+    })
+}
+
 fn catalog_evidence(app: &App, metrics: &telemetry::Metrics, names: &[String], details: bool) -> Value {
     let rs = names.iter().filter(|name| ModelRef::parse(name).is_ok_and(|m| m.provider == Provider::RustingStrata)).cloned().collect::<Vec<_>>();
     let worker = (!rs.is_empty()).then(|| Provider::RustingStrata.pi(Some(app)).ok()).flatten();
     let identities = worker.as_ref().map(|p| app.strata_models.profile_identities(p, &rs, &metrics.gpus)).unwrap_or_default();
-    let residency = worker.as_ref().and_then(|p| app.strata_models.residency(p).ok()).and_then(|v| serde_json::to_value(v).ok());
+    let residency = worker.as_ref().and_then(|p| app.strata_models.residency(p).ok());
     let mut result = serde_json::Map::new();
     for name in names {
         let Ok(reference) = ModelRef::parse(name) else { continue; };
@@ -151,15 +163,10 @@ fn catalog_evidence(app: &App, metrics: &telemetry::Metrics, names: &[String], d
                 ollama_score_identity(&record, metrics, name))
         } else {
             let current = identities.get(name).map(String::as_str);
-            let fixed = record.fixed_comparison.as_ref().and_then(|r| fixed_rs_identity(r, current));
-            (routing_cost(&record, fixed, rs_resident_windows(name, residency.as_ref()), record.context_tokens.map(u64::from), None),
+            (strata_cost(&record, current, residency.as_ref(), name, record.context_tokens.map(u64::from), None),
                 strata_score_identity(&record, current))
         };
-        result.insert(name.clone(), json!({
-            "provider": engine.id(), "benchmark_and_settings": settings(&record, details),
-            "agent_tools": tool_status(&record, None), "agent_benchmark_scorecard": scorecard(&record, identity, details),
-            "routing_cost": cost,
-        }));
+        result.insert(name.clone(), model_evidence(engine, &record, tool_status(&record, None), cost, identity, details));
     }
     Value::Object(result)
 }
@@ -201,43 +208,42 @@ fn exact_model(app: &App, metrics: &telemetry::Metrics, requested: &str, window:
         let selection = manual.map(|tokens| AutoChoice::manual(Some(tokens))).unwrap_or(solo);
         let parallel = AutoChoice::unavailable("RustingStrata executes one Lyra worker at a time");
         let current = app.strata_models.profile_identity(&worker, &model, &metrics.gpus).ok().map(|(id, _)| id);
-        let residency = app.strata_models.residency(&worker).ok().and_then(|v| serde_json::to_value(v).ok());
-        let fixed = record.fixed_comparison.as_ref().and_then(|r| fixed_rs_identity(r, current.as_deref()));
+        let residency = app.strata_models.residency(&worker).ok();
         let memory = record.provider_profile.as_ref().filter(|p| Some(p.identity.as_str()) == current.as_deref())
             .and_then(|p| {
                 let point = p.points.iter().find(|p| Some(p.sample.context_tokens) == selection.tokens)?;
                 let (vram, ram) = point.resource_bytes(app.resources.limits().hybrid)?;
                 Some(json!({"source":"measured","context_tokens":selection.tokens,
                     "required_vram_bytes":vram,"required_ram_bytes":ram,"kv_included":true,
-                    "speed_approved":point.comparable_generation_rate().is_some() && p.slowdown(point).is_none()}))
+                    "speed_approved":p.speed_approved(point)}))
             }).unwrap_or(Value::Null);
         let capability = engine.thinking_capability(app, &worker, &model);
         (selection, solo, parallel, memory, None,
             json!({"capability":capability,"effective":capability.effective(record.think.clone())}),
             tool_status(&record, None),
-            routing_cost(&record, fixed, rs_resident_windows(&model, residency.as_ref()), selection.tokens.map(u64::from), workload),
+            strata_cost(&record, current.as_deref(), residency.as_ref(), &model, selection.tokens.map(u64::from), workload),
             strata_score_identity(&record, current.as_deref()))
     };
-    Ok(json!({
-        "model": model, "provider": engine.id(), "context_tokens": selection.tokens,
-        "context_source": selection.source, "context_reason": selection.reason,
-        "auto_context": context_result(solo, parallel), "max_context_tokens": ceiling,
-        "memory_estimate": memory, "agent_tools": tools, "thinking": thinking,
-        "benchmark_and_settings": settings(&record, details),
-        "agent_benchmark_scorecard": scorecard(&record, identity, details), "routing_cost": cost,
-        "delegation_quality": app.delegation_quality.export(Some(&model), None, false),
-    }))
+    let mut evidence = model_evidence(engine, &record, tools, cost, identity, details);
+    evidence["model"] = json!(model);
+    evidence["context_tokens"] = json!(selection.tokens);
+    evidence["context_source"] = json!(selection.source);
+    evidence["context_reason"] = json!(selection.reason);
+    evidence["auto_context"] = context_result(solo, parallel);
+    evidence["max_context_tokens"] = json!(ceiling);
+    evidence["memory_estimate"] = memory;
+    evidence["thinking"] = thinking;
+    evidence["delegation_quality"] = app.delegation_quality.export(Some(&model), None, false);
+    Ok(evidence)
 }
 
 // Resident snapshots are evidence, not a reservation: the queue may evict
 // runners or choose another context before the task actually starts.
-fn rs_resident_windows(model:&str,residency:Option<&Value>)->Option<Vec<u64>> {
-    let r=residency?;
-    if r["loading"].as_bool()? || r["busy"].as_u64()?!=0 {return None;}
-    if r["model"].as_str()==Some(model) {
-        Some(vec![r["context_tokens"].as_u64()?])
-    } else if r.get("model").is_some_and(|v|v.is_null()||v.is_string()) {Some(Vec::new())}
-    else {None}
+fn strata_cost(record: &benchmark::Record, current: Option<&str>, residency: Option<&Residency>,
+    model: &str, context: Option<u64>, workload: Option<(u32,u32)>) -> Value {
+    let identity = record.fixed_comparison.as_ref().and_then(|r| fixed_rs_identity(r, current));
+    let windows = residency.and_then(|r| r.idle_windows(model));
+    routing_cost(record, identity, windows, context, workload)
 }
 
 fn fixed_rs_identity(report:&Value,current:Option<&str>)->Option<bool>{
@@ -260,11 +266,10 @@ pub(super) fn ollama_routing_cost(record:&benchmark::Record,metrics:&telemetry::
 
 pub(super) fn rs_routing_cost(app:&App,record:&benchmark::Record,metrics:&telemetry::Metrics,model:&str,context:Option<u64>)->Value{
     let provider=Provider::RustingStrata.pi(Some(app)).ok();
-    let residency=provider.as_ref().and_then(|p|app.strata_models.residency(p).ok()).and_then(|v|serde_json::to_value(v).ok());
+    let residency=provider.as_ref().and_then(|p|app.strata_models.residency(p).ok());
     let current=record.fixed_comparison.as_ref().and_then(|_|provider.as_ref())
         .and_then(|p|app.strata_models.profile_identity(p,model,&metrics.gpus).ok()).map(|(id,_)|id);
-    let identity=record.fixed_comparison.as_ref().and_then(|r|fixed_rs_identity(r,current.as_deref()));
-    routing_cost(record,identity,rs_resident_windows(model,residency.as_ref()),context,None)
+    strata_cost(record, current.as_deref(), residency.as_ref(), model, context, None)
 }
 
 // A 4K native rate is not a prediction for a 128K Pi task. Only compute
