@@ -339,7 +339,7 @@ export function createProjects({ onSelection = () => {} } = {}) {
     const workModeButton = get('project-mode-work');
     chatModeButton.setAttribute('aria-pressed', String(!working));
     workModeButton.setAttribute('aria-pressed', String(working));
-    chatModeButton.disabled = workModeButton.disabled = !ready || composer.hidden || taskPending;
+    chatModeButton.disabled = workModeButton.disabled = !ready || composer.hidden || Boolean(active);
     prompt.placeholder = recoveryPaused ? 'Опиши оставшуюся работу для продолжения…' : working ? 'Задача для Lyra…' : 'Спроси модель…';
     const model = refreshModels();
     modelSelect.disabled = !online || !model;

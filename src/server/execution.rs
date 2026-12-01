@@ -31,6 +31,7 @@ pub(super) struct RunPi {
     context_selection: Option<AutoChoice>,
     prompt: String,
     skills: Option<Vec<String>>,
+    // Older clients may still send this field. It never grants permission.
     #[serde(rename = "allow_commands")]
     _allow_commands: Option<bool>,
     role: Option<pi::Role>,
@@ -94,6 +95,14 @@ pub(super) async fn run_pi(
             return Err("COMPUTE_ONLY: remote project and workspace are pinned".into());
         }
     }
+    // Direct chats must resolve their project scope under the same admission
+    // lock as archive, mode/folder changes and queue reservations. Queued
+    // workers already have their reservation and persisted Running state.
+    let admission = if reserved.is_none() {
+        Some(app.context_admission.lock().await)
+    } else {
+        None
+    };
     let session_id = Some(owner_id);
     let requested_workspace = request.workspace;
     let chat_session_id = request.chat_session_id.unwrap_or(owner_id);
@@ -149,7 +158,6 @@ pub(super) async fn run_pi(
             id
         }
         None => {
-            let _admission = app.context_admission.lock().await;
             if app.compute.is_some() && app.task.borrow().active_delegation_count() != 0 {
                 return Err("Remote workspace is busy; wait for its current task".into());
             }
@@ -167,6 +175,7 @@ pub(super) async fn run_pi(
             id
         }
     };
+    drop(admission);
     let context_window = tokens.expect("Pi context selected before delegation");
     if app.resources.limits().collect_runtime {
         // A manual-window run may start without any dashboard sample.
