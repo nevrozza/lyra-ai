@@ -1,5 +1,5 @@
-//! Passive task statistics. No timer, additional model requests, background
-//! sampler or per-sample disk writes. Existing telemetry callers supply snapshots.
+//! Bounded task statistics. An active-only sampler shares the dashboard's
+//! telemetry cache. No generation requests or per-sample disk writes.
 use std::{collections::BTreeMap, fs, io, path::PathBuf, sync::{Arc,Mutex}, time::{Instant,SystemTime,UNIX_EPOCH}};
 use axum::{Json,Router,extract::{Query,State},http::StatusCode,routing::{get,post}};
 use serde::{Deserialize,Serialize};
@@ -107,6 +107,10 @@ impl Store {
             start:Instant::now(),last_sample:None,observed,
         });
     }
+    pub(super) fn has_active(&self) -> bool {
+        self.data.lock().is_ok_and(|data| !data.active.is_empty())
+    }
+
     pub(super) fn observe(&self,at:Instant,metrics:&telemetry::Metrics,concurrent:bool) {
         let Ok(mut data)=self.data.lock() else{return;};
         if data.active.is_empty(){return;}
@@ -216,6 +220,20 @@ impl Store {
         Ok(())
     }
 }
+// No catalog registration, model loading or inference. Reuse the same
+// four-second cache as ordinary telemetry; disabled/idle runs make no probes.
+pub(super) async fn sample_active(app: Arc<App>) {
+    let mut ticker = tokio::time::interval(std::time::Duration::from_secs(4));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        ticker.tick().await;
+        if app.task.borrow().closed() { break; }
+        if app.resources.limits().collect_runtime && app.runtime_profiles.has_active() {
+            super::runtime::sample_metrics(&app, false).await;
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct Filter {model:Option<String>}
 pub(super) fn routes()->Router<Arc<App>>{
