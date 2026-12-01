@@ -87,6 +87,13 @@ struct Options {
     #[arg(long, conflicts_with_all = ["node_stdio", "node_root", "node_native_checks", "node_write_dir",
         "compute_saved", "compute_node", "node_probe", "native_command_sandbox", "lan_ip", "benchmark_mcp_seed", "internal_compute_worker"])]
     node_saved: bool,
+    /// Validate the saved Compute-only profile and its Node connection, without starting a server.
+    #[arg(long, conflicts_with_all = ["compute_saved", "compute_node", "node_saved", "node_stdio",
+        "node_probe", "native_command_sandbox", "lan_ip", "benchmark_mcp_seed", "internal_compute_worker", "internal_supervisor_dir"])]
+    check_compute_profile: bool,
+    /// Private lifecycle directory allocated by the local launcher.
+    #[arg(long, hide = true, conflicts_with_all = ["node_stdio", "node_saved", "node_probe", "benchmark_mcp_seed", "internal_compute_worker"])]
+    internal_supervisor_dir: Option<PathBuf>,
     /// Internal trusted Windows AppContainer bootstrap.
     #[arg(long, hide = true)]
     internal_compute_worker: Option<PathBuf>,
@@ -140,7 +147,9 @@ fn main() -> std::io::Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let result = if let Some(alias) = &options.node_probe {
+    let result = if options.check_compute_profile {
+        runtime.block_on(server::check_compute_profile())
+    } else if let Some(alias) = &options.node_probe {
         runtime.block_on(server::probe_node(alias))
     } else {
         runtime.block_on(server::serve(options))
