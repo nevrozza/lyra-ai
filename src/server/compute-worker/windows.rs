@@ -15,14 +15,16 @@ use tokio::process::Command;
 use windows_sys::Win32::{
     Foundation::{CloseHandle, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, LocalFree, SetHandleInformation, WAIT_OBJECT_0},
     Security::{
-        SECURITY_CAPABILITIES, PSID, FreeSid, GetTokenInformation, TOKEN_QUERY, TokenIsAppContainer,
+        SECURITY_CAPABILITIES, PSID, FreeSid, EqualSid, GetTokenInformation, TOKEN_QUERY, TokenIsAppContainer,
+        TOKEN_APPCONTAINER_INFORMATION, TokenAppContainerSid, TokenCapabilities,
         Authorization::ConvertSidToStringSidW,
         Isolation::{CreateAppContainerProfile, DeleteAppContainerProfile},
     },
+    Storage::FileSystem::{GetFileType, FILE_TYPE_PIPE},
     System::{
         Console::{GetStdHandle, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE},
         JobObjects::{
-            CreateJobObjectW, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            CreateJobObjectW, IsProcessInJob, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
             JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, SetInformationJobObject,
         },
         Threading::{
@@ -31,7 +33,7 @@ use windows_sys::Win32::{
             InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcessToken,
             PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
             PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, ResumeThread, STARTF_USESTDHANDLES,
-            STARTUPINFOEXW, UpdateProcThreadAttribute, WaitForSingleObject, INFINITE,
+            STARTUPINFOEXW, UpdateProcThreadAttribute, WaitForSingleObject, TerminateProcess, INFINITE,
         },
     },
 };
@@ -187,7 +189,7 @@ pub(super) fn run(plan_path: &Path) -> io::Result<i32> {
 
     let handles = unsafe { [GetStdHandle(STD_INPUT_HANDLE), GetStdHandle(STD_OUTPUT_HANDLE), GetStdHandle(STD_ERROR_HANDLE)] };
     for handle in handles {
-        if handle.is_null() || handle == INVALID_HANDLE_VALUE
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE || unsafe { GetFileType(handle) } != FILE_TYPE_PIPE
             || unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } == 0 {
             return Err(denied("Protected worker requires three inheritable stdio pipes"));
         }
@@ -231,8 +233,23 @@ pub(super) fn run(plan_path: &Path) -> io::Result<i32> {
     } == 0 { return Err(io::Error::last_os_error()); }
     let child = Handle::new(process.hProcess)?;
     let thread = Handle::new(process.hThread)?;
-    verify_container(child.0)?;
-    if unsafe { ResumeThread(thread.0) } == u32::MAX { return Err(io::Error::last_os_error()); }
+    // Do not resume a process merely because it has some AppContainer token.
+    // Verify the exact fresh SID, absence of capabilities, and our job.
+    let verified = (|| {
+        verify_container(child.0, profile.sid)?;
+        let mut in_job = 0;
+        if unsafe { IsProcessInJob(child.0, job.0, &mut in_job) } == 0 || in_job != 1 {
+            return Err(denied("Worker is not in its dedicated job"));
+        }
+        if unsafe { ResumeThread(thread.0) } == u32::MAX { return Err(io::Error::last_os_error()); }
+        Ok(())
+    })();
+    if let Err(error) = verified {
+        // If membership itself failed, dropping the job might not kill this
+        // suspended process. Terminate it explicitly as well.
+        unsafe { TerminateProcess(child.0, 1); }
+        return Err(error);
+    }
     if unsafe { WaitForSingleObject(child.0, INFINITE) } != WAIT_OBJECT_0 {
         return Err(io::Error::last_os_error());
     }
@@ -241,7 +258,7 @@ pub(super) fn run(plan_path: &Path) -> io::Result<i32> {
     Ok(code as i32)
 }
 
-fn verify_container(process: HANDLE) -> io::Result<()> {
+fn verify_container(process: HANDLE, expected_sid: PSID) -> io::Result<()> {
     let mut token = null_mut();
     if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } == 0 {
         return Err(io::Error::last_os_error());
@@ -255,7 +272,32 @@ fn verify_container(process: HANDLE) -> io::Result<()> {
     } == 0 || is_container != 1 {
         return Err(denied("Worker did not receive an AppContainer token"));
     }
+    let sid = token_info(token.0, TokenAppContainerSid)?;
+    if sid.len() * size_of::<usize>() < size_of::<TOKEN_APPCONTAINER_INFORMATION>() {
+        return Err(denied("Missing worker AppContainer SID"));
+    }
+    let info = unsafe { &*sid.as_ptr().cast::<TOKEN_APPCONTAINER_INFORMATION>() };
+    if info.TokenAppContainer.is_null() || unsafe { EqualSid(info.TokenAppContainer, expected_sid) } == 0 {
+        return Err(denied("Worker AppContainer SID mismatch"));
+    }
+    let capabilities = token_info(token.0, TokenCapabilities)?;
+    // TOKEN_GROUPS has a variable-length trailing array, and an empty
+    // capability list can be shorter than size_of::<TOKEN_GROUPS>().
+    if capabilities.is_empty() || unsafe { *capabilities.as_ptr().cast::<u32>() } != 0 {
+        return Err(denied("Worker has unexpected AppContainer capabilities"));
+    }
     Ok(())
+}
+
+fn token_info(token: HANDLE, class: windows_sys::Win32::Security::TOKEN_INFORMATION_CLASS) -> io::Result<Vec<usize>> {
+    let mut length = 0u32;
+    unsafe { GetTokenInformation(token, class, null_mut(), 0, &mut length); }
+    if length == 0 || length > 65536 { return Err(denied("Unexpected worker token information size")); }
+    let mut data = vec![0usize; (length as usize).div_ceil(size_of::<usize>())];
+    if unsafe { GetTokenInformation(token, class, data.as_mut_ptr().cast(), length, &mut length) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(data)
 }
 
 fn grant_stage(stage: &Path, sid: &str) -> io::Result<()> {
