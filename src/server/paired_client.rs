@@ -56,17 +56,7 @@ enum Command {
 }
 
 fn private_data() -> io::Result<PathBuf> {
-    use std::env;
-    let base = if cfg!(windows) {
-        env::var_os("LOCALAPPDATA").map(PathBuf::from).map(|p| p.join("LyraClient"))
-    } else if cfg!(target_os = "macos") {
-        env::var_os("HOME").map(PathBuf::from).map(|p| p.join("Library/Application Support/LyraClient"))
-    } else {
-        env::var_os("XDG_DATA_HOME").map(PathBuf::from)
-            .or_else(|| env::var_os("HOME").map(|p| PathBuf::from(p).join(".local/share")))
-            .map(|p| p.join("lyra-client"))
-    }.ok_or_else(|| io::Error::other("Missing owner application data directory"))?;
-    if !base.is_absolute() { return Err(io::Error::other("Client data directory must be absolute")); }
+    let base = crate::client_data_directory()?;
     let parent = base.parent().ok_or_else(|| io::Error::other("Missing client data parent"))?;
     fs::create_dir_all(parent)?;
     let mut builder = fs::DirBuilder::new();
