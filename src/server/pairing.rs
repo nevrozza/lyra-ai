@@ -25,6 +25,7 @@ pub(super) struct Pairing {
     pub(super) tunnel_alias: &'static str,
     pub(super) config_path: PathBuf,
     pub(super) authorized_keys: String,
+    pub(super) bundle: Bundle,
     pub(super) host: Ipv4Addr,
     pub(super) port: u16,
     pub(super) user: String,
@@ -139,6 +140,22 @@ async fn generate_key(path: &Path, label: &str) -> io::Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Bundle {
+    host_key: String,
+    node_key: String,
+    tunnel_key: String,
+    node_executable: String,
+}
+
+fn authorized_lines(node_executable: &str, node_key: &str, tunnel_key: &str) -> [String; 2] {
+    [
+        format!("restrict,command=\"'{node_executable}' --node-saved\" {node_key} lyra-node"),
+        format!("restrict,port-forwarding,permitlisten=\"127.0.0.1:8788\",permitopen=\"127.0.0.1:1\",command=\"false\" {tunnel_key} lyra-tunnel"),
+    ]
+}
+
 fn read_pairing(dir: &Path) -> io::Result<Pairing> {
     let request: Enrollment = serde_json::from_slice(&fs::read(dir.join("enrollment.json"))?)?;
     request.validate()?;
@@ -148,14 +165,14 @@ fn read_pairing(dir: &Path) -> io::Result<Pairing> {
     // separate tunnel key re-enables forwarding only for the fixed reverse
     // listener; PermitOpen narrows direct forwarding to an unused endpoint.
     // Forbid direct forwarding altogether via sshd AllowTcpForwarding remote.
-    let authorized_keys = format!(
-        "restrict,command=\"'{}' --node-saved\" {node_key} lyra-node\n\
-         restrict,port-forwarding,permitlisten=\"127.0.0.1:8788\",permitopen=\"127.0.0.1:1\",command=\"false\" {tunnel_key} lyra-tunnel",
-        request.node_executable
-    );
+    let authorized_keys = authorized_lines(&request.node_executable, &node_key, &tunnel_key).join("\n");
+    let bundle = Bundle {
+        host_key: key(&request.host_key)?, node_key, tunnel_key,
+        node_executable: request.node_executable.clone(),
+    };
     Ok(Pairing {
         node_alias: NODE, tunnel_alias: TUNNEL, config_path: dir.join("config"),
-        authorized_keys, host: request.host, port: request.port, user: request.user,
+        authorized_keys, bundle, host: request.host, port: request.port, user: request.user,
         host_key: key(&request.host_key)?, node_executable: request.node_executable,
     })
 }
@@ -203,4 +220,92 @@ pub(super) fn local_info() -> serde_json::Value {
     }
     #[cfg(not(unix))]
     { serde_json::json!({"supported":false}) }
+}
+
+
+/// Explicit laptop-owner action: install only the two reconstructed
+/// restricted public-key lines in the standard OpenSSH authorization file.
+/// Never accept raw authorized_keys options or remote commands from input.
+#[cfg(unix)]
+pub(super) fn authorize(bundle: Bundle) -> io::Result<serde_json::Value> {
+    use std::{io::{Read, Write}, os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt}};
+    let uid = unsafe { libc::geteuid() };
+    if uid == 0 { return Err(invalid("Authorize keys as the unprivileged workspace owner")); }
+    let host_key = key(fs::read_to_string("/etc/ssh/ssh_host_ed25519_key.pub")?.trim_end())?;
+    if key(&bundle.host_key)? != host_key {
+        return Err(invalid("Pairing bundle is for a different SSH host"));
+    }
+    let executable = std::env::current_exe()?.canonicalize()?;
+    if executable.to_str() != Some(bundle.node_executable.as_str()) {
+        return Err(invalid("Pairing bundle executable does not match this Lyra installation"));
+    }
+    // Same conservative path grammar as the desktop. Prevent an embedded
+    // shell metacharacter from changing the forced command on this host.
+    Enrollment {
+        host: Ipv4Addr::new(192, 168, 0, 1), port: 22, user: "local".into(),
+        host_key, node_executable: bundle.node_executable.clone(),
+    }.validate()?;
+    let node_key = key(&bundle.node_key)?;
+    let tunnel_key = key(&bundle.tunnel_key)?;
+    if node_key == tunnel_key { return Err(invalid("Node and tunnel keys must be distinct")); }
+    let lines = authorized_lines(&bundle.node_executable, &node_key, &tunnel_key);
+    let home = std::env::var_os("HOME").map(PathBuf::from)
+        .ok_or_else(|| invalid("HOME is not configured"))?.canonicalize()?;
+    let home_meta = fs::metadata(&home)?;
+    if !home_meta.is_dir() || home_meta.uid() != uid || home_meta.mode() & 0o022 != 0 {
+        return Err(invalid("Home directory must belong to this user and not be group/world writable"));
+    }
+    let ssh = home.join(".ssh");
+    match fs::symlink_metadata(&ssh) {
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink()
+            && meta.uid() == uid && meta.mode() & 0o022 == 0 => {},
+        Ok(_) => return Err(invalid("Unsafe .ssh directory; inspect it locally")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            fs::DirBuilder::new().mode(0o700).create(&ssh)?;
+        }
+        Err(error) => return Err(error),
+    }
+    let path = ssh.join("authorized_keys");
+    // Open without following a symlink; append under the file lock so no
+    // existing entries are replaced. Open nonblocking to reject a FIFO
+    // without hanging. Other local tools may not honor the advisory lock.
+    let mut file = fs::OpenOptions::new().read(true).append(true).create(true)
+        .mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.uid() != uid || meta.nlink() != 1 || meta.mode() & 0o022 != 0
+        || meta.len() > 1024 * 1024 {
+        return Err(invalid("Unsafe authorized_keys file; inspect it locally"));
+    }
+    file.try_lock().map_err(|error| invalid(format!("authorized_keys is busy: {error}")))?;
+    let mut existing = String::new();
+    (&mut file).take(1024 * 1024 + 1).read_to_string(&mut existing)?;
+    if existing.len() > 1024 * 1024 { return Err(invalid("authorized_keys exceeds size limit")); }
+    let mut added = Vec::new();
+    for (line, public) in lines.iter().zip([&node_key, &tunnel_key]) {
+        let blob = public.split_whitespace().nth(1).ok_or_else(|| invalid("Missing SSH public key blob"))?;
+        let mut exact = false;
+        for old in existing.lines() {
+            if old.trim_start().starts_with('#') { continue; }
+            if old.trim() == line {
+                exact = true;
+            } else if old.split_whitespace().any(|field| field == blob) {
+                return Err(invalid("A supplied key already has a different authorization; inspect authorized_keys manually"));
+            }
+        }
+        if !exact { added.push(line.as_str()); }
+    }
+    if !added.is_empty() {
+        let mut append = String::new();
+        if !existing.is_empty() && !existing.ends_with('\n') { append.push('\n'); }
+        append.push_str(&added.join("\n"));
+        append.push('\n');
+        file.write_all(append.as_bytes())?;
+        file.sync_all()?;
+    }
+    Ok(serde_json::json!({"added":added.len(),"path":path}))
+}
+
+#[cfg(not(unix))]
+pub(super) fn authorize(_: Bundle) -> io::Result<serde_json::Value> {
+    Err(invalid("Guided key authorization currently supports macOS/Linux laptop owners"))
 }
