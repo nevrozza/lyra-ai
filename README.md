@@ -312,12 +312,29 @@ attributes, link count, volume and root file identity. Work/Review
 negotiation is required before file operations, including single-root
 sessions. Local file tools retain their existing behavior.
 
-Remote mutation and directory listing still use path-based filesystem
-operations with repeated preflight checks. They are NOT an atomic
-descriptor-relative mutation boundary against arbitrary concurrent
-local filesystem changes. The owner must use dedicated project roots and
-avoid untrusted local writers, nested mounts, reparse points, or links to
-sensitive files. Native shell checks are governed by the platform OS
+On macOS/Linux, remote mkdir, writes, edits and directory listing now
+use the same captured root descriptor. Directory traversal verifies each
+opened component. Directories are created with mkdirat, enumeration uses
+fdopendir/fstatat, and file publication uses a random, exclusively created
+private temporary file in the checked parent directory. Existing files
+are rechecked against their previously read bytes and replaced using
+renameat, not modified in place; new files use no-clobber linkat followed
+by removal of the temporary name. New files are owner-readable/writable
+(0600, subject to umask); replacements preserve ordinary permission bits
+but not special mode bits, ACLs or extended attributes. Access revocation
+and directory identity are rechecked near publication. The existing
+read-before-edit and conflict reporting rules remain intact.
+
+Windows Node mutation and listing still use path-based operations with
+additional preflight checks. On Unix, descriptor anchoring removes
+symlink-following during these operations, but is NOT a transaction
+against arbitrary concurrent local writers: a directory can be moved
+after its last identity check, and renameat is not an atomic comparison
+of expected file contents. A cancelled operation may have created
+directories or published a file. An interrupted create can leave an
+orphaned temporary name or a linked destination; inspect before retrying.
+The owner must use dedicated project roots and avoid untrusted local
+writers, nested mounts, reparse points, or links to sensitive files. Native shell checks are governed by the platform OS
 sandbox, not the file RPC: the shell can read data already exposed inside
 the approved workspace, including hardlinked files, and approved system
 read roots. Linux native checks now refuse nested mounts in the whole
@@ -332,8 +349,9 @@ existing AppContainer-readable objects. The inference broker accepts only
 client-side function tool definitions and supported inline media, not
 engine-hosted tools or external media sources.
 
-Remaining security review items: descriptor-relative remote mutations and
-directory enumeration, actual Windows/macOS/Linux sandbox enforcement and
+Remaining security review items: Windows handle-relative mutations and
+directory enumeration, stronger concurrent-writer isolation on Unix,
+actual Windows/macOS/Linux sandbox enforcement and
 toolchain compatibility, stronger process-tree teardown and resource
 quotas, and independent verification of SSH server forwarding restrictions.
 No real-host isolation tests have been run. Never treat static review as
@@ -341,7 +359,11 @@ proof that a sandbox is effective.
 
 Manual checks for this review: in scratch directories test a replaced
 workspace directory, symlink, hardlinked file, Linux bind mount, denied
-review mutation, and successful ordinary reads/edits. Test both providers
+review mutation, and successful ordinary reads/edits. On macOS/Linux also
+check repeated directory listings, recursive mkdir, new-file publication,
+existing-file replacement, refusal to overwrite unseen or concurrently
+changed content, and cancellation near publication. Check file mode
+preservation and temporary name cleanup. Test both providers
 with text, function tools and inline images in protected Compute-only.
 On Windows inspect the worker's AppContainer SID, capabilities, job
 membership and filesystem/network restrictions. Recheck approval,
