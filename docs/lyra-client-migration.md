@@ -79,10 +79,11 @@ the approved scope. Start with one paired client and a serial queue.
    authentication and Compute-only tool validation remain in place.
 2. Implement the authenticated full-duplex link, connection lifecycle and
    logical stream adapter. The shared `client_link` multiplexing layer and
-   `client_pairing` credential primitives and the `client_tls` authenticated stream adapter are
-   implemented; owner-private credential persistence, reconnect, the dedicated
-   listener and application integration are still pending. Never
-   route the listener through the ordinary dashboard.
+   `client_pairing` credential primitives, the `client_tls` authenticated stream adapter,
+   `client_store` and `client_connection` are implemented. Wiring the dedicated
+   listener to the compute application and connecting the logical workspace
+   and MCP adapters remain pending. Never route the listener through the
+   ordinary dashboard.
 3. Add the separate client executable and loopback MCP/UI. Connect the
    existing guarded workspace execution via the new link, initially using
    approved projects. Show connection and errors, not an optimistic online
@@ -107,8 +108,8 @@ The existing Cargo package now also exposes a library, so the future client
 binary can use the same Rust types without depending on the compute binary.
 The transport is a length-prefixed RPC stream rather than requiring WebSocket
 framing. The `client_tls` adapter supplies an authenticated TLS stream before calling
-`Link::start`. The library still does not provide heartbeat, network discovery,
-reconnect or an application listener.
+`Link::start`. Shared heartbeat and reconnect supervision are now provided;
+network discovery and application listener integration remain pending.
 
 Each frame is a four-byte unsigned big-endian byte length followed by a UTF-8
 JSON envelope containing `version: 1` and a request or reply. IDs increase
@@ -122,7 +123,8 @@ The reader never waits for a handler to finish. Each direction supports four
 outstanding calls, with separate bounded request and prioritized reply
 queues. The frame limit is 32 MiB + 64 KiB to accommodate the existing Node
 frame envelope; a partially received or unwritable frame times out after
-30 seconds. Idle streams are not timed out at this layer. Handlers must
+30 seconds. Each idle writer emits a heartbeat after 15 seconds; a reader
+that receives no frame start for 90 seconds closes the epoch. Handlers must
 dispatch independent calls without blocking their receive loop and must
 observe the connection closure signal. Unexpected replies, queue overflow,
 invalid direction/version and ambiguous in-flight cancellation close the
@@ -136,7 +138,7 @@ as one JSON bundle. Redemption is one-use and generates an independent
 256-bit device token. The host must serialize redemption and persistence,
 and TLS must validate the pinned certificate before any token is sent.
 The TLS adapter implements certificate generation, authentication and in-memory
-revocation; the application must provide durable private identity/token storage.
+revocation; the shared credential store supplies durable private identity/token storage.
 A lost enrollment response requires local revocation and a new pairing offer.
 
 ## TLS adapter (implemented, not activated)
@@ -179,7 +181,64 @@ Local revocation clears the token and offer in memory and signals the active
 link to close. The application must observe closure, stop workspace sessions
 and drop HostLink; already accepted operations are not rolled back. A disk
 revocation failure must be resolved before restarting, as an old persisted
-token might otherwise reload. This library supplies persistence callbacks
-and identity serialization accessors, not a credential store or OS keychain.
-The listener, UI, durable storage, reconnect/heartbeat and real-host validation
-remain pending. No new port is opened in this change.
+token might otherwise reload. The application must keep its owner-private
+credential store alive while the host is running and use the explicit revoke
+operation with its clearing callback. The listener and UI integration and
+real-host validation remain pending. No new port is opened in this change.
+
+## Credential storage and connection lifecycle (implemented, not activated)
+
+Use an existing, absolute, owner-controlled application data directory.
+`HostStore::open` and `ClientStore::open` create separate private child
+directories (`client-host` and `client-peer`) with an exclusive cooperating
+process lock. The host stores its certificate, private key and optional
+enrolled token as one atomic record. The client stores its endpoint, pinned
+certificate and token as one record. Missing host credentials generate a
+new identity; invalid records fail rather than silently regenerating or
+falling back to plaintext. Do not copy these stores between devices.
+
+On Unix, the child directories and files are owner-only (0700/0600 or
+stricter), with ownership, type, link-count (files) and no-follow checks.
+They are not encrypted at rest; macOS Keychain is not integrated. On Windows,
+the record is protected by user-scope DPAPI, without UI or machine-wide
+decryption flags. Reparse points are rejected at the child directory and
+file handles; owner-controlled parent ACLs are still required. DPAPI is
+not protection from an already compromised owner account. Writes stage
+in the same directory, sync the file and atomically replace the record
+(and sync the directory on Unix). The application must not accept a
+remote path for the store. Parent directory integrity and same-account
+local writers remain outside this threat boundary. There is no secure
+erase or backup rollback protection.
+
+The host record survives restart with the same certificate and device
+token. Clear the host enrollment via `Host::revoke(|| store.clear())`;
+forget the peer on the client only after stopping and joining its
+supervisor. Never change these records while another instance is active.
+A newly enrolled token has a new stable device identifier (domain-separated
+SHA-256 of the high-entropy token); the host exposes the authenticated
+identifier on HostLink. Future project catalogs must scope by this ID,
+not by an address, display name or untrusted request parameter.
+
+`run_host` consumes an explicitly owner-bound listener and an owner-opened
+store, authenticates one socket at a time and drives one connection handler.
+It does not expose a dashboard or install routes. The OS accept backlog can
+still be saturated by a malicious peer; this is not DoS protection.
+`run_client` initiates the outbound connection using saved credentials and
+retries with a 2–60 second exponential backoff; the delay resets after two
+minutes of stable authentication. It can reuse the fresh enrollment link.
+Every reconnect is a new epoch: stale handles cannot submit calls and
+no request or mutation is replayed. Idle heartbeat traffic detects a
+silent/half-open connection without consuming a request slot.
+
+Both supervisors signal closure, give the application handler up to five
+seconds to complete cleanup and stop supervision on a cleanup error or
+timeout. The handler is responsible for closing workspace sessions and
+cancelling approvals, including joining any child tasks before returning.
+A timeout is not proof that arbitrary external work has stopped. Status
+reports authentication, not model/MCP readiness. The owner must use the stop
+channel and join the supervisor before changing credentials.
+
+The next application integration must wire these components into an actual
+compute-only listener, the standalone client and local MCP, with guarded
+workspace adapters, project registration, owner UI and runtime validation.
+The old SSH mode remains unchanged.
