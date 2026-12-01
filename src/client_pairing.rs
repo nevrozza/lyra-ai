@@ -74,8 +74,14 @@ pub struct Bundle {
     pub enrollment_token: Token,
 }
 
+/// The paired transport supports explicit private IPv4 addresses and loopback.
+pub(crate) fn allowed_endpoint(endpoint: SocketAddr) -> bool {
+    matches!(endpoint, SocketAddr::V4(address) if address.port() != 0
+        && (address.ip().is_private() || address.ip().is_loopback()))
+}
+
 fn validate_endpoint(endpoint: SocketAddr, pin: &str) -> io::Result<()> {
-    if endpoint.port() == 0 || endpoint.ip().is_unspecified() || endpoint.ip().is_multicast()
+    if !allowed_endpoint(endpoint)
         || pin.len() != 64 || !pin.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
         return Err(invalid());
     }

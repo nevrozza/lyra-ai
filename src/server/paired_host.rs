@@ -53,7 +53,7 @@ async fn prepare_runtime(options: &mut Options) -> io::Result<()> {
 pub(super) async fn serve(mut options: Options, data: PathBuf) -> io::Result<()> {
     // The common server lock is held by our caller throughout this mode.
     let address = options.paired_listen.ok_or_else(|| io::Error::other("Missing paired address"))?;
-    if address.port() == 0 || !(address.ip().is_private() || address.ip().is_loopback()) {
+    if !crate::client_pairing::allowed_endpoint(address.into()) {
         return Err(io::Error::other("Use an explicit private IPv4 or loopback address and nonzero port"));
     }
     prepare_runtime(&mut options).await?;

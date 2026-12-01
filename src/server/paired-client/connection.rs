@@ -130,8 +130,13 @@ impl Manager {
                         Ok(Err(error)) => error.to_string(),
                         Err(error) => error.to_string(),
                     };
-                    // A cleanup failure may leave blocking work alive. Do
-                    // not start a replacement supervisor in this process.
+                    // A cleanup failure may leave blocking work alive. Revoke
+                    // its generation and require fresh owner authorization on
+                    // restart, in addition to latching this process stopped.
+                    let error = match node_access::set_blocked(true) {
+                        Ok(_) => error,
+                        Err(block_error) => format!("{error}; could not persist workspace block: {block_error}"),
+                    };
                     self.view.send_modify(|view| {
                         view.error = Some(error);
                         view.failed_cleanup = true;
@@ -193,6 +198,11 @@ impl Manager {
             if let Err(error) = old.stop().await {
                 self.reset_status();
                 self.view.send_modify(|view| view.failed_cleanup = true);
+                // Failed teardown is not a reason to preserve the old
+                // workspace grant for a future client process.
+                if let Err(block_error) = node_access::set_blocked(true) {
+                    return Err(io::Error::other(format!("{error}; could not persist workspace block: {block_error}")));
+                }
                 return Err(error);
             }
         }
