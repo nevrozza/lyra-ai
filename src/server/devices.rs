@@ -346,6 +346,8 @@ pub(super) fn routes() -> Router<Arc<App>> {
         .route("/devices/pairing/rotate", post(rotate_pairing))
         .route("/devices/pairing/revoke", post(revoke_pairing))
         .route("/devices/runtime/install", post(install_runtime))
+        .route("/devices/runtime", get(runtime_inventory))
+        .route("/devices/runtime/remove", post(remove_runtime))
         .route("/devices/probe", post(probe))
         .route("/devices/token", post(reveal))
         .route("/devices/token/rotate", post(rotate))
@@ -387,6 +389,36 @@ async fn install_runtime(State(app): State<Arc<App>>, Json(request): Json<Instal
     if app.task.borrow().closed() { return Err(bad("Lyra is stopping")); }
     let installed = super::managed_runtime::install(request.version).await.map_err(bad)?;
     Ok(Json(json!({"runtime":installed})))
+}
+
+async fn runtime_inventory(State(app): State<Arc<App>>) -> ApiResult<super::managed_runtime::Inventory> {
+    local_setup(&app)?;
+    let _guard = app.device_setup.lock().await;
+    tokio::task::spawn_blocking(super::managed_runtime::inventory)
+        .await.map_err(failed)?.map(Json).map_err(bad)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RemoveRuntime {
+    id: String,
+    confirmed: bool,
+}
+
+async fn remove_runtime(State(app): State<Arc<App>>, Json(request): Json<RemoveRuntime>) -> ApiResult<Value> {
+    local_setup(&app)?;
+    if !request.confirmed { return Err(bad("Explicit local removal confirmation required")); }
+    // The blocking operation owns the setup lock, even if the HTTP caller
+    // disconnects. Profile save/install cannot race a detached removal.
+    tokio::task::spawn_blocking(move || {
+        let _guard = app.device_setup.try_lock().map_err(|_| (StatusCode::CONFLICT, "Device setup is busy".into()))?;
+        if app.task.borrow().closed() || app.task.borrow().busy() {
+            return Err(bad("Stop active work before removing a managed runtime"));
+        }
+        let profile = read_profile(&crate::data_directory()).map_err(failed)?;
+        super::managed_runtime::remove(&request.id, profile.as_ref().map(|p| p.pi_runtime.as_path())).map_err(bad)?;
+        Ok(Json(json!({"removed":true})))
+    }).await.map_err(failed)?
 }
 
 #[derive(Deserialize)]
