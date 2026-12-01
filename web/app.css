@@ -1159,3 +1159,6 @@ details[open] > .compact-settings-summary::before { transform: rotate(45deg); }
 .device-project-choice { align-items: flex-start; overflow-wrap: anywhere; min-width: 0; }
 .device-project-choice span { min-width: 0; }
 .device-fields > [data-disabled-project] { border-style: dashed; }
+
+#node-command-list pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 16rem; overflow: auto; margin: 0; }
+#node-command-panel .device-fields { min-width: 0; }

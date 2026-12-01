@@ -547,7 +547,7 @@ async fn run_inner(
         if remote.is_some() {
             let mut instructions = String::from("Compute-only worker. All file tools operate on the pinned remote workspace. Use relative paths; . is the root for ls. Never attempt desktop access, unrestricted shell commands, MCP tools or Code Mode. Report verification limits honestly.\n");
             if native_checks {
-                instructions.push_str("\nUse run_sandboxed_check for focused native offline checks against the real workspace. The OS sandbox allows reading sources but writing only private temporary space; use guarded file tools for actual changes. HOME/TMPDIR are private; Linux exposes the workspace at /workspace. Toolchains or caches outside permitted roots may be unavailable. Report checks blocked by these restrictions.\n");
+                instructions.push_str("\nUse run_sandboxed_check for focused native offline checks against the real workspace. The OS sandbox allows reading sources but writing only private temporary space; use guarded file tools for actual changes. HOME/TMPDIR are private; Linux exposes the workspace at /workspace. Toolchains or caches outside permitted roots may be unavailable. The Node owner may need to approve each exact command on the laptop (up to 120 seconds). If approval is denied, expires, or a command is stopped, report it as blocked; do not retry the same or equivalent command without new owner authorization. Report checks blocked by these restrictions.\n");
             } else {
                 instructions.push_str("\nNo native checks authorized on this Node; report checks not run.\n");
             }

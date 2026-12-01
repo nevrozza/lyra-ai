@@ -368,13 +368,31 @@ async fn execute_native(
     supervise_prepared(&mut prepared.command, None, actions).await
 }
 
-pub(super) fn run_native_check(workspace: &Path, script: &str, policy: &super::sandbox::Policy) -> io::Result<serde_json::Value> {
+pub(super) fn run_native_check(workspace: &Path, script: &str, policy: &super::sandbox::Policy, cancelled: impl Fn() -> bool) -> io::Result<serde_json::Value> {
     let backend = super::sandbox::backend()?;
     // Node serves stdio synchronously. A bounded command uses the same
     // supervisor as the normal terminal, on the workspace device.
     let (stop, mut actions) = watch::channel(None);
+    if cancelled() { return Err(io::Error::other("NODE_CANCELLED: command cancelled before execution")); }
     let result = tokio::runtime::Builder::new_current_thread().enable_all().build()?
-        .block_on(execute_native(workspace, script, &mut actions, policy))?;
+        .block_on(async {
+            let mut prepared = super::sandbox::prepare(workspace, script, policy)?;
+            // Preparation may take time (e.g. inspection of build trees).
+            // Recheck local stop/disconnect immediately before spawning.
+            if cancelled() { return Err(io::Error::other("NODE_CANCELLED: command cancelled during preparation")); }
+            let execute = supervise_prepared(&mut prepared.command, None, &mut actions);
+            let monitor = async {
+                loop {
+                    if cancelled() { stop.send_replace(Some(Action::Stop)); break; }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            };
+            tokio::pin!(execute, monitor);
+            tokio::select! {
+                result = &mut execute => result,
+                () = &mut monitor => execute.await,
+            }
+        })?;
     drop(stop);
     let mut result = serde_json::to_value(result)?;
     result["backend"] = serde_json::json!(backend);

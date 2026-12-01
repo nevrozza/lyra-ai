@@ -115,10 +115,24 @@ struct Workspace<'a> {
     versions: FileVersions,
     native_backend: Option<&'static str>,
     policy: super::sandbox::Policy,
+    approval: super::node_approval::Mode,
+    disconnected: &'a std::sync::atomic::AtomicBool,
     mode: Option<bool>, // Some(true) = review, immutable after negotiation
 }
 
 impl Workspace<'_> {
+    fn run_command(&self, script: &str, policy: &super::sandbox::Policy) -> io::Result<Value> {
+        if script.trim().is_empty() || script.len() > 4000 || script.contains('\0') {
+            return Err(invalid("Expected a nonempty native command (max 4000 bytes)"));
+        }
+        let backend = self.native_backend.ok_or_else(|| invalid("Sandbox unavailable"))?;
+        let pending = super::node_approval::begin(self.root, script, backend, policy.output_dirs(),
+            self.mode == Some(true), self.approval, self.disconnected)?;
+        super::commands::run_native_check(self.root, script, policy, || {
+            pending.stopped() || self.disconnected.load(std::sync::atomic::Ordering::Acquire)
+        })
+    }
+
     fn execute(&mut self, request: &Value) -> io::Result<Value> {
         // A replaced or redirected root is not the originally authorized directory.
         if self.root.canonicalize()?.as_path() != self.root {
@@ -137,6 +151,7 @@ impl Workspace<'_> {
                 "capabilities": capabilities,
                 "sandbox_backend": self.native_backend,
                 "sandbox_output_dirs": self.policy.output_dirs(),
+                "command_approval": self.approval,
                 "concurrency": 1,
                 "terminal": false,
             }))
@@ -153,14 +168,14 @@ impl Workspace<'_> {
             Some("run_sandboxed_check") => {
                 if self.native_backend.is_none() { return Err(invalid("SANDBOX_UNAVAILABLE: native checks are not authorized")); }
                 let script = request["command"].as_str().ok_or_else(|| invalid("Expected command"))?;
-                super::commands::run_native_check(self.root, script, &super::sandbox::Policy::default())
+                self.run_command(script, &super::sandbox::Policy::default())
             },
             Some("run_sandboxed_build") => {
                 if self.mode != Some(false) || self.native_backend.is_none() || !self.policy.writable() {
                     return Err(invalid("SANDBOX_UNAVAILABLE: no owner-authorized persistent output directories"));
                 }
                 let script = request["command"].as_str().ok_or_else(|| invalid("Expected command"))?;
-                super::commands::run_native_check(self.root, script, &self.policy)
+                self.run_command(script, &self.policy)
             },
             Some("status") => Ok(json!({
                 "unresolved_conflicts": self.versions.unresolved_conflicts(),
@@ -252,7 +267,7 @@ pub(super) fn validate_root(root: &Path) -> io::Result<std::path::PathBuf> {
 pub(in crate::server) fn serve(root: &Path, native_checks: bool, output_dirs: Vec<std::path::PathBuf>) -> io::Result<()> {
     serve_roots(vec![super::devices::WorkspaceProfile {
         id: super::remote_workspaces::PRIMARY.into(), name: "Remote workspace".into(), enabled: true,
-        root: root.to_path_buf(), native_checks, output_dirs,
+        root: root.to_path_buf(), native_checks, command_approval: super::node_approval::Mode::Ask, output_dirs,
     }], false)
 }
 
@@ -266,13 +281,13 @@ pub(super) fn serve_roots(profiles: Vec<super::devices::WorkspaceProfile>, selec
         let policy = if profile.native_checks { super::sandbox::Policy::new(&root, profile.output_dirs)? }
             else if profile.output_dirs.is_empty() { super::sandbox::Policy::default() }
             else { return Err(invalid("Output directories require native checks")); };
-        entries.push((RemoteRoot { id:profile.id, name:profile.name, root:root.to_str().ok_or_else(|| invalid("Workspace path is not UTF-8"))?.to_owned() }, root, native_backend, policy));
+        entries.push((RemoteRoot { id:profile.id, name:profile.name, root:root.to_str().ok_or_else(|| invalid("Workspace path is not UTF-8"))?.to_owned() }, root, native_backend, policy, profile.command_approval));
     }
-    let roots = entries.iter().map(|(root, _, _, _)| root.clone()).collect::<Vec<_>>();
+    let roots = entries.iter().map(|(root, _, _, _, _)| root.clone()).collect::<Vec<_>>();
     let selectable = selectable && roots.len() > 1;
     super::remote_workspaces::validate(&roots)?;
-    for (index, (_, root, _, _)) in entries.iter().enumerate() {
-        if entries[..index].iter().any(|(_, other, _, _)| crate::run::paths_overlap(&crate::run::path_key(root), &crate::run::path_key(other))) {
+    for (index, (_, root, _, _, _)) in entries.iter().enumerate() {
+        if entries[..index].iter().any(|(_, other, _, _, _)| crate::run::paths_overlap(&crate::run::path_key(root), &crate::run::path_key(other))) {
             return Err(invalid("Authorized workspaces must not overlap"));
         }
     }
@@ -282,15 +297,33 @@ pub(super) fn serve_roots(profiles: Vec<super::devices::WorkspaceProfile>, selec
         .open(directory.join("node-session.lock"))?;
     lock.try_lock().map_err(|error| io::Error::other(format!("Node session unavailable: {error}")))?;
 
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc};
+    let disconnected = Arc::new(AtomicBool::new(false));
+    let reader_state = disconnected.clone();
+    let (sender, receiver) = mpsc::sync_channel::<io::Result<Vec<u8>>>(1);
+    // Read independently of command execution so EOF cancels an outstanding
+    // approval or running command. Never process multiple frames concurrently.
+    std::thread::spawn(move || {
+        let mut reader = io::stdin().lock();
+        loop {
+            let mut frame = Vec::new();
+            match read_frame(&mut reader, &mut frame) {
+                Ok(true) => { if sender.try_send(Ok(frame)).is_err() { break; } }
+                Ok(false) => break,
+                Err(error) => { reader_state.store(true, Ordering::Release); let _ = sender.try_send(Err(error)); break; }
+            }
+        }
+        reader_state.store(true, Ordering::Release);
+    });
     let mut workspace = if selectable { None } else {
-        let (_, root, backend, policy) = &entries[0];
-        Some(Workspace { root, versions:FileVersions::default(), native_backend:*backend, policy:policy.clone(), mode:None })
+        let (_, root, backend, policy, approval) = &entries[0];
+        Some(Workspace { root, versions:FileVersions::default(), native_backend:*backend, policy:policy.clone(), approval:*approval, disconnected:&disconnected, mode:None })
     };
-    let mut reader = io::stdin().lock();
     let mut writer = io::stdout().lock();
-    let mut frame = Vec::new();
     let mut last_id = None;
-    while read_frame(&mut reader, &mut frame)? {
+    while let Ok(frame) = receiver.recv() {
+        let frame = frame?;
+        if disconnected.load(Ordering::Acquire) { break; }
         let reply = match serde_json::from_slice::<Request>(&frame) {
             Ok(request) if request.version != VERSION => {
                 json!({"version": VERSION, "id": request.id, "ok": false, "error": "Unsupported protocol version"})
@@ -307,9 +340,9 @@ pub(super) fn serve_roots(profiles: Vec<super::devices::WorkspaceProfile>, selec
                 } else if selectable && input["tool"] == "select_workspace" {
                     if workspace.is_some() {
                         Err(invalid("Workspace selection is immutable"))
-                    } else if let Some((_, root, backend, policy)) = entries.iter().find(|(entry, _, _, _)|
+                    } else if let Some((_, root, backend, policy, approval)) = entries.iter().find(|(entry, _, _, _, _)|
                         input["id"].as_str() == Some(entry.id.as_str()) && input["root"].as_str() == Some(entry.root.as_str())) {
-                        let mut selected = Workspace { root, versions:FileVersions::default(), native_backend:*backend, policy:policy.clone(), mode:None };
+                        let mut selected = Workspace { root, versions:FileVersions::default(), native_backend:*backend, policy:policy.clone(), approval:*approval, disconnected:&disconnected, mode:None };
                         let result = selected.execute(&json!({"tool":"hello"}));
                         if result.is_ok() { workspace = Some(selected); }
                         result
@@ -357,7 +390,7 @@ impl Session {
         if alias == super::pairing::TUNNEL { return Err(invalid("Tunnel alias is not a Node")); }
         super::pairing::configure(&mut command, alias)?;
         let mut child = command.args(["-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
-                "-o", "ConnectTimeout=10", "-o", "ForwardAgent=no", "-o", "ClearAllForwardings=yes",
+                "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", "-o", "ForwardAgent=no", "-o", "ClearAllForwardings=yes",
                 "--", alias])
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit())
             .kill_on_drop(true).spawn()?;
@@ -371,7 +404,7 @@ impl Session {
         let id = self.next_id;
         self.next_id = id.checked_add(1).ok_or_else(|| invalid("Node request ID exhausted"))?;
         let deadline = if (request["tool"] == "run_sandboxed_check" && self.native_checks) || (request["tool"] == "run_sandboxed_build" && !self.output_dirs.is_empty()) {
-            Duration::from_secs(330)
+            Duration::from_secs(460)
         } else { RPC_TIMEOUT };
         let mut frame = serde_json::to_vec(&json!({"version": VERSION, "id": id, "request": request}))?;
         frame.push(b'\n');

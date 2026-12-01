@@ -28,6 +28,94 @@ export function createDevices() {
   const reveal = get('device-reveal');
   const tokenRow = get('device-token-row');
   const launch = get('device-launch');
+  const commandPanel = get('node-command-panel');
+  const commandLink = get('node-command-link');
+  commandLink.addEventListener('click', () => {
+    const panel = commandPanel.closest('[data-collapse]');
+    if (panel?.dataset.collapsed === 'true') panel.querySelector('.panel-collapse')?.click();
+    commandPanel.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  });
+  const commandList = get('node-command-list');
+  const commandFeedback = get('node-command-feedback');
+  let commandTimer;
+  let commandEpoch = 0;
+  let commandBusy = false;
+  let commandFingerprint = '';
+  function renderCommands(items) {
+    const fingerprint = JSON.stringify(items);
+    if (fingerprint === commandFingerprint) return;
+    commandFingerprint = fingerprint;
+    commandPanel.hidden = !items.length;
+    commandLink.hidden = !items.length;
+    commandLink.textContent = items.some(item => !item.running) ? 'Node: нужно подтверждение' : 'Node: выполняется команда';
+    commandList.replaceChildren();
+    for (const item of items) {
+      const row = document.createElement('div');
+      row.className = 'device-fields';
+      const title = document.createElement('strong');
+      title.textContent = item.running ? (item.stopping ? 'Останавливаем…' : 'Выполняется') : 'Требуется подтверждение';
+      const scope = document.createElement('span');
+      scope.className = 'secondary';
+      scope.textContent = item.workspace + ' · ' + item.backend + (item.review ? ' · Ревью' : '');
+      const permissions = document.createElement('span');
+      permissions.className = 'secondary';
+      permissions.textContent = item.output_dirs?.length
+        ? 'Запись: ' + item.output_dirs.join(', ') + '; сеть запрещена'
+        : 'Только чтение проекта; сеть запрещена';
+      const code = document.createElement('pre');
+      code.dir = 'ltr';
+      // Make invisible control and direction-changing characters visible,
+      // rather than letting an untrusted shell string disguise the preview.
+      code.textContent = item.command.replace(/[\p{Cc}\p{Cf}]/gu, char => char === '\n' ? char : '\\u{' + char.codePointAt(0).toString(16) + '}');
+      const actions = document.createElement('div');
+      actions.className = 'model-actions';
+      function button(title, decision) {
+        const control = document.createElement('button');
+        control.type = 'button';
+        control.className = 'unload';
+        control.textContent = title;
+        control.disabled = commandBusy || item.stopping;
+        control.addEventListener('click', () => decideCommand(item.id, decision));
+        actions.append(control);
+      }
+      if (item.running) button('Остановить', 'stop');
+      else { button('Разрешить один раз', 'allow'); button('Отклонить', 'deny'); }
+      row.append(title, scope, permissions, code, actions);
+      commandList.append(row);
+    }
+  }
+  async function refreshCommands(epoch = commandEpoch) {
+    if (!online || epoch !== commandEpoch) return;
+    clearTimeout(commandTimer);
+    try {
+      const result = await request('node/approvals');
+      if (!online || epoch !== commandEpoch) return;
+      renderCommands(result.pending ?? []);
+    } catch (error) {
+      if (epoch === commandEpoch && online) commandFeedback.textContent = error.message;
+    } finally {
+      if (online && epoch === commandEpoch) commandTimer = setTimeout(() => refreshCommands(epoch), 1500);
+    }
+  }
+  async function decideCommand(id, decision) {
+    if (!online || commandBusy) return;
+    commandBusy = true;
+    const epoch = commandEpoch;
+    for (const button of commandList.querySelectorAll('button')) button.disabled = true;
+    try {
+      await request('node/approvals/' + id + (decision === 'stop' ? '/stop' : ''), decision === 'stop' ? {} : decision);
+      if (epoch === commandEpoch) commandFeedback.textContent = decision === 'stop' ? 'Запрошена остановка' : 'Решение отправлено';
+    } catch (error) {
+      if (epoch === commandEpoch) commandFeedback.textContent = error.message;
+    } finally {
+      commandBusy = false;
+      if (online && epoch === commandEpoch) {
+        commandFingerprint = '';
+        commandEpoch++;
+        refreshCommands();
+      }
+    }
+  }
   let online = false;
   let busy = false;
   let profile = null;
@@ -66,6 +154,7 @@ export function createDevices() {
   let nodeBackend = null;
   const nodeRoot = get('device-node-root');
   const nodeChecks = get('device-node-checks');
+  const nodeApproval = get('device-node-approval');
   const nodeOutputs = get('device-node-outputs');
   const nodeSave = get('device-node-save');
   const nodeStatus = get('device-node-status');
@@ -105,6 +194,21 @@ export function createDevices() {
       checks.dataset.extraChecks = '';
       checkLabel.append(checks, document.createTextNode(' Нативные проверки'));
       row.append(checkLabel);
+      const approvalLabel = document.createElement('label');
+      approvalLabel.className = 'device-fields';
+      approvalLabel.textContent = 'Подтверждение команд';
+      const approval = document.createElement('select');
+      for (const [value, title] of [['ask', 'Спрашивать всегда'], ['allow_sandboxed', 'Разрешать в песочнице']]) {
+        const option = document.createElement('option');
+        option.value = value;
+        option.textContent = title;
+        approval.append(option);
+      }
+      approval.value = project.command_approval ?? 'ask';
+      approval.dataset.extraApproval = '';
+      approval.addEventListener('change', () => { project.command_approval = approval.value; update(); });
+      approvalLabel.append(approval);
+      row.append(approvalLabel);
       const outputs = field('Каталоги сборки (по одному на строку)', project.output_dirs.join('\n'), value => {
         project.output_dirs = value.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
       }, true);
@@ -166,10 +270,11 @@ export function createDevices() {
     }
   }
   const nodeDraft = () => ({
-    root: nodeRoot.value.trim(), native_checks: nodeChecks.checked,
+    root: nodeRoot.value.trim(), native_checks: nodeChecks.checked, command_approval: nodeApproval.value,
     output_dirs: nodeChecks.checked ? nodeOutputs.value.split(/\r?\n/).map(line => line.trim()).filter(Boolean) : [],
     additional: additional.map(project => ({
       id: project.id, name: project.name.trim(), enabled: project.enabled, root: project.root.trim(), native_checks: project.native_checks,
+      command_approval: project.command_approval ?? "ask",
       output_dirs: project.native_checks ? project.output_dirs : [],
     })),
   });
@@ -209,12 +314,13 @@ export function createDevices() {
     nodeRoot.disabled = !online || busy || !nodeMode;
     nodeChecks.disabled = !online || busy || !nodeMode || (!nodeBackend && !nodeChecks.checked);
     nodeOutputs.disabled = !online || busy || !nodeMode || !nodeChecks.checked;
+    nodeApproval.disabled = !online || busy || !nodeMode || !nodeChecks.checked;
     extraAdd.disabled = !online || busy || !nodeMode || additional.length >= 63;
     for (const [index, row] of Array.from(extraList.children).entries()) {
-      for (const input of row.querySelectorAll('input, textarea, button')) {
+      for (const input of row.querySelectorAll('input, textarea, button, select')) {
         input.disabled = !online || busy || !nodeMode
           || (input.hasAttribute('data-extra-checks') && !nodeBackend && !additional[index].native_checks)
-          || (input.hasAttribute('data-extra-outputs') && !additional[index].native_checks);
+          || ((input.hasAttribute('data-extra-outputs') || input.hasAttribute('data-extra-approval')) && !additional[index].native_checks);
       }
     }
     for (const checkbox of remoteList.querySelectorAll('input')) {
@@ -225,7 +331,7 @@ export function createDevices() {
       || additional.some(project => !project.name.trim() || !project.root.trim()
         || (project.enabled && project.native_checks && (!nodeBackend || project.output_dirs.length > 16)));
     get('device-node-launch').hidden = !nodeProfile || JSON.stringify(nodeDraft()) !== JSON.stringify({
-      root: nodeProfile.root, native_checks: nodeProfile.native_checks, output_dirs: nodeProfile.output_dirs,
+      root: nodeProfile.root, native_checks: nodeProfile.native_checks, command_approval: nodeProfile.command_approval ?? "ask", output_dirs: nodeProfile.output_dirs,
       additional: nodeProfile.additional ?? [],
     });
     for (const field of [alias, tunnel, runtime, entry, strata, autoTunnel]) field.disabled = !online || busy || nodeMode;
@@ -253,7 +359,7 @@ export function createDevices() {
     const capabilities = Array.isArray(info.capabilities) ? info.capabilities : [];
     const checks = capabilities.includes('run_sandboxed_check');
     const builds = capabilities.includes('run_sandboxed_build');
-    get('device-sandbox').textContent = checks ? 'Нативные проверки: ' + (info.sandbox_backend || 'неизвестный backend') : 'Только файловые операции, команды отключены';
+    get('device-sandbox').textContent = checks ? 'Нативные проверки: ' + (info.sandbox_backend || 'неизвестный backend') + (info.command_approval === 'ask' ? ' · с подтверждением на Node' : '') : 'Только файловые операции, команды отключены';
     get('device-output-dirs').textContent = builds && Array.isArray(info.output_dirs)
       ? 'Разрешена запись при сборках: ' + info.output_dirs.join(', ')
       : 'Сборки с постоянной записью: запрещены';
@@ -304,6 +410,7 @@ export function createDevices() {
     nodeBackend = snapshot.native_backend;
     nodeRoot.value = nodeProfile?.root ?? '';
     nodeChecks.checked = nodeProfile?.native_checks ?? false;
+    nodeApproval.value = nodeProfile?.command_approval ?? "ask";
     nodeOutputs.value = (nodeProfile?.output_dirs ?? []).join('\n');
     additional = (nodeProfile?.additional ?? []).map(project => ({ ...project, output_dirs: [...project.output_dirs] }));
     renderExtras();
@@ -377,10 +484,10 @@ export function createDevices() {
       action(reloadRole);
     });
   }
-  for (const field of [nodeRoot, nodeChecks, nodeOutputs]) field.addEventListener('input', update);
+  for (const field of [nodeRoot, nodeChecks, nodeOutputs, nodeApproval]) field.addEventListener('input', update);
   extraAdd.addEventListener('click', () => {
     if (extraAdd.disabled) return;
-    additional.push({ id: crypto.randomUUID(), name: '', enabled: true, root: '', native_checks: false, output_dirs: [] });
+    additional.push({ id: crypto.randomUUID(), name: '', enabled: true, root: '', native_checks: false, command_approval: 'ask', output_dirs: [] });
     renderExtras();
     update();
     extraList.lastElementChild?.querySelector('input')?.focus();
@@ -536,6 +643,10 @@ export function createDevices() {
     setOnline(value) {
       if (online === value) return;
       online = value;
+      commandEpoch++;
+      clearTimeout(commandTimer);
+      if (online) refreshCommands();
+      else { commandFingerprint = ''; renderCommands([]); commandFeedback.textContent = ''; }
       if (!online) {
         epoch++;
         hideToken();
