@@ -1,5 +1,5 @@
 //! Atomic JSON replacement shared by persistent settings and state stores.
-use std::{fs, io, path::Path};
+use std::{fs, io::{self, BufWriter, Write}, path::Path, time::SystemTime};
 use serde::Serialize;
 
 pub(crate) fn write_json(path: &Path, value: &(impl Serialize + ?Sized)) -> io::Result<()> {
@@ -17,20 +17,55 @@ fn replace_json(path: &Path, value: &(impl Serialize + ?Sized), pretty: bool) ->
     // A unique temporary file in the same directory permits atomic replacement.
     // The caller still owns validation, locking and publication of in-memory state.
     let file = tempfile::NamedTempFile::new_in(parent)?;
-    if pretty {
-        serde_json::to_writer_pretty(file.as_file(), value)
-    } else {
-        serde_json::to_writer(file.as_file(), value)
-    }.map_err(io::Error::other)?;
+    {
+        // serde emits many small writes, especially for large nested reports.
+        let mut writer = BufWriter::with_capacity(64 * 1024, file.as_file());
+        if pretty {
+            serde_json::to_writer_pretty(&mut writer, value)
+        } else {
+            serde_json::to_writer(&mut writer, value)
+        }.map_err(io::Error::other)?;
+        writer.flush()?;
+    }
     file.as_file().sync_all()?;
     file.persist(path).map_err(io::Error::other)?;
     Ok(())
 }
 
+// Best-effort read-cache fingerprint, not a content hash or authorization
+// check. On Unix include file identity and change time to catch replacement.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FileStamp {
+    len: u64,
+    modified: SystemTime,
+    created: Option<SystemTime>,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+}
+
+impl FileStamp {
+    pub(crate) fn from_metadata(metadata: &fs::Metadata) -> Option<Self> {
+        if !metadata.is_file() { return None; }
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Some(Self {
+            len: metadata.len(),
+            modified: metadata.modified().ok()?,
+            created: metadata.created().ok(),
+            #[cfg(unix)]
+            identity: (metadata.dev(), metadata.ino(), metadata.ctime(), metadata.ctime_nsec()),
+        })
+    }
+
+    pub(crate) fn read(path: &Path) -> Option<Self> {
+        Self::from_metadata(&fs::metadata(path).ok()?)
+    }
+}
+
 // Read-only snapshots of an atomically replaced JSON file. Never use a cached
 // snapshot as the base of a cross-process read/modify/write transaction.
 pub(crate) struct JsonCache<T> {
-    cached: std::sync::Mutex<Option<((u64, std::time::SystemTime), std::sync::Arc<T>)>>,
+    cached: std::sync::Mutex<Option<(FileStamp, std::sync::Arc<T>)>>,
 }
 
 impl<T> Default for JsonCache<T> {
@@ -39,7 +74,7 @@ impl<T> Default for JsonCache<T> {
 
 impl<T> JsonCache<T> {
     pub(crate) fn read(&self, path: &Path, load: impl FnOnce() -> io::Result<T>) -> io::Result<std::sync::Arc<T>> {
-        let stamp = || fs::metadata(path).ok().and_then(|m| Some((m.len(), m.modified().ok()?)));
+        let stamp = || FileStamp::read(path);
         let mut cached = self.cached.lock().map_err(|error| io::Error::other(error.to_string()))?;
         let before = stamp();
         if let (Some(before), Some((old, value))) = (before, cached.as_ref()) {
