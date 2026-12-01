@@ -150,6 +150,7 @@ impl Profile {
     }
 
     fn verify_binding(&self, data: &Path) -> io::Result<()> {
+        super::remote_workspaces::verify_existing(&data.join("compute-projects"), &self.alias, &self.active_roots())?;
         if let Some(binding) = binding(data)? {
             if binding["alias"].as_str() != Some(self.alias.as_str())
                 || binding["root"].as_str() != Some(self.root.as_str()) {
@@ -373,6 +374,13 @@ async fn save_node(State(app): State<Arc<App>>, Json(profile): Json<NodeProfile>
     let _guard = app.device_setup.try_lock().map_err(|_| (StatusCode::CONFLICT, "Device setup is busy".into()))?;
     let profile = tokio::task::spawn_blocking(move || profile.validate()).await.map_err(failed)?.map_err(bad)?;
     let data = crate::data_directory();
+    if let Some(old) = read_node_profile(&data).map_err(failed)? {
+        for new in &profile.additional {
+            if old.additional.iter().any(|entry| entry.id == new.id && entry.root != new.root) {
+                return Err(bad("Cannot change an existing workspace identity's root; create a new workspace instead"));
+            }
+        }
+    }
     // Existing Node sessions retain the policy captured when they started.
     crate::storage::write_json_pretty(&node_profile_path(&data), &profile).map_err(failed)?;
     node_snapshot(&data)
