@@ -41,7 +41,8 @@ namespace LyraTray
         private ContextMenuStrip menu;
         private ToolStripItem updateItem, quitItem, modeStatus, computeItem, normalItem;
         private ToolStripMenuItem lanMenu, startupMenu, startupDashboard, startupComputeItem, logonItem;
-        private bool startupCompute, logonEnabled;
+        private bool startupCompute, logonEnabled, managedTunnel;
+        private ToolStripItem tunnelStatus;
         private string supervisorDirectory;
         private bool computeMode, switching, checkingUpdate;
         private Exception startupError;
@@ -131,6 +132,8 @@ namespace LyraTray
             menu = new ContextMenuStrip();
             modeStatus = menu.Items.Add("Lyra status");
             modeStatus.Enabled = false;
+            tunnelStatus = menu.Items.Add("SSH status unavailable");
+            tunnelStatus.Enabled = false;
             computeItem = menu.Items.Add("Start Compute-only", null, async delegate { await SwitchModeAsync(true); });
             normalItem = menu.Items.Add("Return to ordinary dashboard", null, async delegate { await SwitchModeAsync(false); });
             menu.Items.Add("Open logs folder", null, delegate {
@@ -265,7 +268,8 @@ namespace LyraTray
         {
             // Outer launcher may return once the tray can be used, including
             // an explicitly stopped protected startup after an error.
-            File.WriteAllText(Path.Combine(startupDirectory, "ready"), "");
+            string marker = Path.Combine(startupDirectory, "ready");
+            if (!File.Exists(marker)) File.WriteAllText(marker, "");
         }
 
         private static bool IsPrivateIPv4(string value)
@@ -412,6 +416,7 @@ namespace LyraTray
                     else
                         OpenDashboard(installedOnly: firstStart);
                 }
+                RefreshTunnelStatus();
                 if (!openingDashboard && dashboardActivation != null && dashboardActivation.WaitOne(0)) OpenDashboard();
             }
             catch (Exception error)
@@ -459,6 +464,44 @@ namespace LyraTray
             lanMenu.Enabled = available && stage == Stage.Ready && !computeMode;
             updateItem.Enabled = available && stage == Stage.Ready && !computeMode;
             quitItem.Enabled = available;
+            RefreshTunnelStatus();
+        }
+
+        private void RefreshTunnelStatus()
+        {
+            if (tunnelStatus == null) return;
+            tunnelStatus.Visible = computeMode;
+            if (!computeMode) return;
+            if (stage != Stage.Ready || lyra == null || !lyra.Running)
+            {
+                tunnelStatus.Text = stage == Stage.Offline ? "SSH: stopped" : "SSH: starting";
+                return;
+            }
+            if (!managedTunnel)
+            {
+                tunnelStatus.Text = "SSH: manual tunnel (not monitored)";
+                return;
+            }
+            tunnelStatus.Text = "SSH: status unavailable";
+            try
+            {
+                string path = Path.Combine(supervisorDirectory, "tunnel-status");
+                if (!File.Exists(path)) return;
+                using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                {
+                    if (stream.Length > 4096) return;
+                    using (var reader = new StreamReader(stream, Encoding.UTF8))
+                    {
+                        var status = json.Deserialize<TunnelMarker>(reader.ReadToEnd());
+                        if (status == null || status.pid != lyra.Id) return;
+                        if (status.state == "process_active")
+                            tunnelStatus.Text = "SSH: process active (unverified)";
+                        else if (status.state == "retrying")
+                            tunnelStatus.Text = "SSH: reconnecting (attempt " + status.attempt + ")";
+                    }
+                }
+            }
+            catch (Exception) { /* Diagnostic only; missing/invalid status is never readiness. */ }
         }
 
         private string Executable { get { return Path.Combine(target, "release", AgentBinary + ".exe"); } }
@@ -467,6 +510,7 @@ namespace LyraTray
         {
             if (lyra != null) throw new InvalidOperationException("Previous Lyra process has not been released.");
             computeMode = compute;
+            managedTunnel = false;
             supervisorDirectory = Path.Combine(startupDirectory, "child-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(supervisorDirectory);
             string model = PreferredModel();
@@ -495,6 +539,7 @@ namespace LyraTray
             if (ready == null || ready.pid != lyra.Id || ready.mode != (computeMode ? "compute" : "dashboard")
                 || ready.port != (computeMode ? 8788 : port))
                 throw new InvalidOperationException("Unexpected local launcher readiness marker.");
+            managedTunnel = ready.managed_tunnel;
             return lyra.Running;
         }
 
@@ -750,7 +795,8 @@ namespace LyraTray
             timer.Dispose();
         }
 
-        public sealed class ReadyMarker { public uint pid { get; set; } public string mode { get; set; } public int port { get; set; } }
+        public sealed class ReadyMarker { public uint pid { get; set; } public string mode { get; set; } public int port { get; set; } public bool managed_tunnel { get; set; } }
+        public sealed class TunnelMarker { public uint pid { get; set; } public string state { get; set; } public ulong attempt { get; set; } }
         public sealed class PiSettings { public string defaultModel { get; set; } }
     }
 }
