@@ -839,3 +839,38 @@ silently regenerated, no TLS validation is relaxed, and no new peer
 is authorized by a recovery operation. The host credential store,
 MCP token storage and registry document still fail closed at startup
 when their own data is corrupt. No storage format changes.
+
+## Paired client audit: native sandbox boundary
+
+Native remote checks and legacy sandboxed builds read the project through
+the OS sandbox, not through individual guarded file RPCs. After the
+owner approves a command, the Node engine now inspects the pinned tree
+before launching the command. The inspection rejects existing hardlinked
+regular files, special files, filesystem crossings and nested Linux bind
+mounts. It checks directory identity against the pinned root, does not
+traverse symlinks, and checks cancellation during the walk. The existing
+Seatbelt/Bubblewrap policy still governs resolved symlink targets, network
+access, scratch space and permitted writes. There is no unrestricted
+fallback or new Windows remote command backend.
+
+The conservative preflight inspects at most 100,000 directory entries
+per command. Large generated trees, repositories with hardlinked package
+stores (for example some pnpm layouts), and projects containing sockets
+or other special files may be refused. Individual guarded file operations
+are unchanged. This check is not an atomic filesystem snapshot against
+independent local writers, nor does it remove the sandbox's existing
+trusted toolchain read permissions. It adds preparation overhead only
+when a remote native command is actually approved; ordinary local native
+checks do not use this new scan.
+
+Protected Pi history import also opens the actual history entry with
+no-follow flags (and nonblocking open on Unix), verifies that the
+opened handle is a bounded regular file, and checks Unix inode identity
+and link count in addition to the existing Windows handle validation.
+The worker's stage is not a trusted source just because the worker
+has stopped. Existing JSONL validation and history conflict checks
+remain unchanged.
+
+These are defense-in-depth changes, not a proof of complete OS
+confinement. Native sandbox compatibility, process cleanup and actual
+Windows AppContainer enforcement still need real-device verification.
