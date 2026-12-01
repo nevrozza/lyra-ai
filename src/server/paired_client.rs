@@ -1,11 +1,9 @@
 //! Standalone workspace-side Lyra process. It starts no model engine or
 //! protected compute worker. The only listener is the owner's loopback MCP/UI.
-use std::{collections::BTreeMap, fs, io::{self, BufRead, IsTerminal, Read}, path::PathBuf, sync::Arc, time::Duration};
+use std::{fs, io::{self, BufRead, IsTerminal, Read}, path::PathBuf, sync::Arc, time::Duration};
 
 use clap::{Parser, Subcommand};
 use lyra_agent::{
-    client_connection::{self, ClientStatus},
-    client_link::Handle,
     client_pairing::Token,
     client_store::{ClientStore, LocalMcp},
     client_tls::{self, Pairing},
@@ -19,6 +17,8 @@ mod projects;
 mod workspace;
 #[path = "paired-client/http.rs"]
 mod http;
+#[path = "paired-client/connection.rs"]
+mod connection;
 
 #[derive(Parser)]
 #[command(name = "lyra-client", about = "Local Lyra workspace and MCP client")]
@@ -107,7 +107,10 @@ pub(super) fn main() -> io::Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let result = match args.command.unwrap_or(Command::Serve { port: 8787 }) {
         Command::Pair => runtime.block_on(pair(&mut store)),
-        Command::Forget => store.clear(),
+        Command::Forget => {
+            node_access::set_blocked(true)?;
+            store.clear()
+        },
         Command::AddProject { root, name, native_checks } => {
             projects::Registry::load(&data)?.add(&data, &root, name, native_checks)
         }
@@ -132,6 +135,7 @@ async fn pair(store: &mut ClientStore) -> io::Result<()> {
     io::stdin().lock().take(8193).read_line(&mut bundle)?;
     if bundle.len() > 8192 { return Err(io::Error::other("Pairing bundle too large")); }
     let pairing = Pairing::parse(bundle.trim())?;
+    node_access::set_blocked(true)?;
     let link = client_tls::enroll(pairing, |peer, token| store.save(peer, token)).await?;
     // Enrollment is persisted on both sides. A later serve starts a fresh
     // epoch with the owner's current project manifest.
@@ -142,49 +146,24 @@ async fn pair(store: &mut ClientStore) -> io::Result<()> {
 
 async fn serve(data: PathBuf, store: ClientStore, port: u16) -> io::Result<()> {
     if port == 0 { return Err(io::Error::other("Use a nonzero loopback port")); }
-    let projects = Arc::new(projects::Live::open(data)?);
-    let credentials = store.load()?;
     let local_mcp = LocalMcp::open(&data)?;
-    let ui_token = Token::generate()?;
+    let projects = Arc::new(projects::Live::open(data)?);
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
-    let host = format!("127.0.0.1:{port}");
+    let owner = super::owner_http::Owner::new(listener.local_addr()?)?;
+    let (control, supervisor) = connection::Controller::new(store, projects.clone())?;
     let (stop, stop_rx) = watch::channel(false);
-    let (status, status_rx) = watch::channel(ClientStatus::Stopped);
-    let (ready, ready_rx) = watch::channel::<Option<Handle>>(None);
-    let (synced, synced_rx) = watch::channel(BTreeMap::new());
-    let state = Arc::new(http::StateData {
-        host: host.clone(), ui_token, local_mcp, status: status_rx, ready: ready_rx,
-        projects: projects.clone(), synced: synced_rx, paired: credentials.is_some(), error: std::sync::Mutex::new(None),
-    });
-    let _store = store; // Keep exclusive owner store lock until service shutdown.
-    if io::stdout().is_terminal() {
-        // Fragment is not transmitted to the HTTP server. The page removes
-        // it from the address bar; only this owner receives the UI secret.
-        println!("Lyra Client: http://{host}/#{}", state.ui_token.expose());
-    } else {
-        println!("Lyra Client: http://{host}/ (owner UI requires an interactive launch)");
-    }
-    println!("Local MCP: http://{host}/mcp");
-    let supervisor = credentials.map(|credentials| {
-        let state = state.clone();
-        tokio::spawn(async move {
-            let result = client_connection::run_client(&credentials, None, stop_rx, status, move |link| {
-                workspace::serve(link, projects.subscribe(), ready.clone(), synced.clone())
-            }).await;
-            if let Err(error) = &result {
-                *state.error.lock().expect("client error") = Some(error.to_string());
-            }
-            result
-        })
-    });
-    let server = axum::serve(listener, http::routes(state).into_make_service());
+    let state = Arc::new(http::StateData { owner, local_mcp, projects, control });
+    state.owner.print_url("Lyra Client");
+    println!("Local MCP: http://{}/mcp", state.owner.host());
+    let server = async { axum::serve(listener, http::routes(state).into_make_service()).await };
+    let manager = supervisor.run(stop_rx);
+    tokio::pin!(manager);
     let result = tokio::select! {
+        result = &mut manager => return result,
         result = server => result,
         result = tokio::signal::ctrl_c() => result,
     };
     stop.send_replace(true);
-    if let Some(supervisor) = supervisor {
-        supervisor.await.map_err(io::Error::other)??;
-    }
+    manager.await?;
     result
 }
