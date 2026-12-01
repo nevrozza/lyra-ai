@@ -71,6 +71,7 @@ export function createCommands({ openChat }) {
   }
 
   async function refresh() {
+    if (!online) return;
     const version = ++request;
     try {
       const response = await fetch('/commands');
