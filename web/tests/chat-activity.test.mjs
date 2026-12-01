@@ -4,7 +4,7 @@ import vm from 'node:vm';
 import test from 'node:test';
 
 const context = vm.createContext({});
-const source = readFileSync(new URL('../js/projects.js', import.meta.url), 'utf8');
+const source = readFileSync(new URL('../js/project-history.js', import.meta.url), 'utf8');
 vm.runInContext(source.replace(/^import .*;\s*$/gm, '').replace(/export function /g, 'function '), context);
 const group = entries => JSON.parse(JSON.stringify(context.groupChatHistory(entries)));
 

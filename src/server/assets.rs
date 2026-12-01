@@ -110,6 +110,11 @@ const ASSETS: &[(&str, &str, &str)] = &[
         include_str!("../../web/js/projects.js"),
     ),
     (
+        "/js/project-history.js",
+        JAVASCRIPT,
+        include_str!("../../web/js/project-history.js"),
+    ),
+    (
         "/js/tool-preview.js",
         JAVASCRIPT,
         include_str!("../../web/js/tool-preview.js"),
