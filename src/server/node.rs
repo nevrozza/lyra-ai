@@ -115,21 +115,20 @@ struct Workspace<'a> {
     root_guard: super::remote_fs::Root,
     versions: FileVersions,
     native_backend: Option<&'static str>,
-    policy: super::sandbox::Policy,
-    approval: super::node_approval::Mode,
     disconnected: &'a std::sync::atomic::AtomicBool,
     admission: &'a super::node_access::Admission,
     mode: Option<bool>, // Some(true) = review, immutable after negotiation
 }
 
 impl Workspace<'_> {
-    fn run_command(&self, script: &str, policy: &super::sandbox::Policy) -> io::Result<Value> {
+    fn run_command(&self, script: &str) -> io::Result<Value> {
         if script.trim().is_empty() || script.len() > 4000 || script.contains('\0') {
             return Err(invalid("Expected a nonempty native command (max 4000 bytes)"));
         }
         let backend = self.native_backend.ok_or_else(|| invalid("Sandbox unavailable"))?;
+        let policy = super::sandbox::Policy::default();
         let pending = super::node_approval::begin(self.root, script, backend, policy.output_dirs(),
-            self.mode == Some(true), self.approval, || {
+            self.mode == Some(true), super::node_approval::Mode::Ask, || {
                 self.admission.check()?;
                 self.root_guard.check()?;
                 if self.disconnected.load(std::sync::atomic::Ordering::Acquire) {
@@ -144,7 +143,7 @@ impl Workspace<'_> {
         // after owner approval, close to actual execution, and remain
         // cancellable throughout preparation.
         self.root_guard.check_native_tree(&cancelled)?;
-        super::commands::run_native_check(self.root, script, policy, cancelled)
+        super::commands::run_native_check(self.root, script, &policy, cancelled)
     }
 
     fn execute(&mut self, request: &Value) -> io::Result<Value> {
@@ -155,7 +154,6 @@ impl Workspace<'_> {
             Some("hello") => {
                 let mut capabilities = vec!["read", "write", "edit", "mkdir", "ls", "instructions", "status", "set_session_mode"];
                 if self.native_backend.is_some() { capabilities.push("run_sandboxed_check"); }
-                if self.native_backend.is_some() && self.policy.writable() { capabilities.push("run_sandboxed_build"); }
                 Ok(json!({
                 "protocol": VERSION,
                 "os": std::env::consts::OS,
@@ -163,8 +161,8 @@ impl Workspace<'_> {
                 "workspace": self.root.to_string_lossy(),
                 "capabilities": capabilities,
                 "sandbox_backend": self.native_backend,
-                "sandbox_output_dirs": self.policy.output_dirs(),
-                "command_approval": self.approval,
+                "sandbox_output_dirs": [],
+                "command_approval": super::node_approval::Mode::Ask,
                 "concurrency": 1,
                 "terminal": false,
             }))
@@ -181,15 +179,9 @@ impl Workspace<'_> {
             Some("run_sandboxed_check") => {
                 if self.native_backend.is_none() { return Err(invalid("SANDBOX_UNAVAILABLE: native checks are not authorized")); }
                 let script = request["command"].as_str().ok_or_else(|| invalid("Expected command"))?;
-                self.run_command(script, &super::sandbox::Policy::default())
+                self.run_command(script)
             },
-            Some("run_sandboxed_build") => {
-                if self.mode != Some(false) || self.native_backend.is_none() || !self.policy.writable() {
-                    return Err(invalid("SANDBOX_UNAVAILABLE: no owner-authorized persistent output directories"));
-                }
-                let script = request["command"].as_str().ok_or_else(|| invalid("Expected command"))?;
-                self.run_command(script, &self.policy)
-            },
+            Some("run_sandboxed_build") => Err(invalid("SANDBOX_UNAVAILABLE: no owner-authorized persistent output directories")),
             Some("status") => Ok(json!({
                 "unresolved_conflicts": self.versions.unresolved_conflicts(),
             })),
@@ -279,7 +271,7 @@ impl Workspace<'_> {
     }
 }
 
-fn encode_frame(message: &Value) -> io::Result<Vec<u8>> {
+pub(super) fn encode_frame(message: &Value) -> io::Result<Vec<u8>> {
     let mut frame = serde_json::to_vec(message)?;
     frame.push(b'\n');
     if frame.len() > MAX_FRAME { return Err(invalid("Oversized Node frame")); }
@@ -367,10 +359,10 @@ pub(super) fn serve_workspace(
     admission.check()?;
     let root = validate_root(&profile.root)?;
     if root != profile.root { return Err(invalid("Saved workspace path changed")); }
-    let backend = if profile.native_checks { Some(super::sandbox::backend()?) } else { None };
-    let policy = if profile.native_checks { super::sandbox::Policy::new(&root, profile.output_dirs)? }
-        else if profile.output_dirs.is_empty() { super::sandbox::Policy::default() }
-        else { return Err(invalid("Output directories require native checks")); };
+    let backend = if profile.native_checks {
+        super::sandbox::Policy::new(&root, Vec::new())?;
+        Some(super::sandbox::backend()?)
+    } else { None };
     // One session per OS account/data directory. Never delete an active lock.
     let directory = crate::data_directory().canonicalize()?;
     let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false)
@@ -379,7 +371,7 @@ pub(super) fn serve_workspace(
     admission.check()?;
     let root_guard = pinned.duplicate(&root)?;
     let mut workspace = Workspace { root: &root, root_guard, versions: FileVersions::default(),
-        native_backend: backend, policy, approval: profile.command_approval, disconnected,
+        native_backend: backend, disconnected,
         admission: &admission, mode: None };
     let mut last_id = None;
     loop {
