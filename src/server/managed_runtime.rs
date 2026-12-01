@@ -18,7 +18,9 @@ fn selection_path() -> PathBuf { crate::data_directory().join("managed-compute-r
 
 pub(super) fn last() -> Option<Installed> {
     if !supported() { return None; }
-    let bytes = std::fs::read(selection_path()).ok()?;
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(selection_path()).ok()?.take(16385).read_to_end(&mut bytes).ok()?;
     if bytes.len() > 16384 { return None; }
     let selected: Installed = serde_json::from_slice(&bytes).ok()?;
     super::compute_worker::Runtime::new(selected.root.clone(), selected.entry.clone()).ok()?;
@@ -122,7 +124,10 @@ mod windows {
 
     fn check_tree(root: &Path) -> io::Result<()> {
         let mut pending = vec![root.to_path_buf()];
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
         let mut count = 0usize;
+        let mut total_bytes = 0u64;
         while let Some(dir) = pending.pop() {
             plain(&dir, true)?;
             for item in fs::read_dir(dir)? {
@@ -134,6 +139,22 @@ mod windows {
                     return Err(error("Managed runtime contains a reparse point or special file"));
                 }
                 if metadata.is_dir() { pending.push(item.path()); }
+                else {
+                    total_bytes = total_bytes.saturating_add(metadata.len());
+                    if total_bytes > 4 * 1024 * 1024 * 1024 {
+                        return Err(error("Managed runtime exceeds 4 GiB"));
+                    }
+                    // Recursive ACL changes must never touch a file sharing
+                    // an inode with another location outside this runtime.
+                    let file = fs::File::open(item.path())?;
+                    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+                    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    if info.nNumberOfLinks != 1 || info.dwFileAttributes & 0x400 != 0 {
+                        return Err(error("Managed runtime contains a hardlinked or redirected file"));
+                    }
+                }
             }
         }
         Ok(())
@@ -214,7 +235,8 @@ mod windows {
         npm_command.arg(&npm).current_dir(staged.path())
             .arg("--userconfig").arg(&user_config).arg("--globalconfig").arg(&global_config)
             .arg("--cache").arg(scratch.path().join("cache"))
-            .args(["--registry", REGISTRY, "--ignore-scripts", "--no-bin-links", "--no-audit",
+            .arg("--prefix").arg(staged.path())
+            .args(["--registry", REGISTRY, "--strict-ssl=true", "--global=false", "--ignore-scripts", "--no-bin-links", "--no-audit",
                 "--no-fund", "--omit=dev", "--engine-strict", "--loglevel=warn",
                 "--fetch-retries=1", "--fetch-timeout=60000", "install", "--package-lock-only"]);
         run(&mut npm_command, &log, Duration::from_secs(300), "Resolve official Pi dependencies").await?;
@@ -223,16 +245,20 @@ mod windows {
         install.arg(&npm).current_dir(staged.path())
             .arg("--userconfig").arg(&user_config).arg("--globalconfig").arg(&global_config)
             .arg("--cache").arg(scratch.path().join("cache"))
-            .args(["--registry", REGISTRY, "--ignore-scripts", "--no-bin-links", "--no-audit",
+            .arg("--prefix").arg(staged.path())
+            .args(["--registry", REGISTRY, "--strict-ssl=true", "--global=false", "--ignore-scripts", "--no-bin-links", "--no-audit",
                 "--no-fund", "--omit=dev", "--engine-strict", "--loglevel=warn",
                 "--fetch-retries=1", "--fetch-timeout=60000", "ci"]);
         run(&mut install, &log, Duration::from_secs(600), "Install locked Pi runtime").await?;
+        verify_lock(staged.path())?;
 
         let package_dir = PathBuf::from("node_modules").join(PACKAGE);
         let package = read_json(&staged.path().join(&package_dir).join("package.json"))?;
         let installed = package["version"].as_str().filter(|v| version_ok(v))
             .ok_or_else(|| error("Invalid installed Pi version"))?.to_owned();
-        if package["name"] != PACKAGE || (version != "latest" && version != installed) {
+        let lock = read_json(&staged.path().join("package-lock.json"))?;
+        if package["name"] != PACKAGE || lock["packages"][format!("node_modules/{PACKAGE}")]["version"].as_str() != Some(installed.as_str())
+            || (version != "latest" && version != installed) {
             return Err(error("Installed Pi package identity/version mismatch"));
         }
         let bin = package["bin"].as_str().or_else(|| package["bin"]["pi"].as_str())
