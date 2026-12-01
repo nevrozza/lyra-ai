@@ -186,6 +186,14 @@ impl State {
         self.pinned = None;
     }
 
+    pub(super) fn stop_managed(&mut self) -> io::Result<()> {
+        if let Some(run) = self.running.as_mut() {
+            run.child.terminate_and_wait()?;
+        }
+        self.stop();
+        Ok(())
+    }
+
     // Invoked only by an explicitly reserved dashboard unload action.
     pub(super) fn restart_empty(&mut self, settings: &Settings, data: &Path, closed: impl Fn() -> bool) -> Result<(), String> {
         let run = self.running.as_mut().ok_or("RustingStrata is not running")?;
