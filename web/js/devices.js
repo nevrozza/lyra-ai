@@ -32,10 +32,23 @@ export function createDevices() {
   let profile = null;
   let observed = null;
   let epoch = 0;
+  let role = 'compute';
+  let nodeProfile = null;
+  let nodeBackend = null;
+  const nodeRoot = get('device-node-root');
+  const nodeChecks = get('device-node-checks');
+  const nodeOutputs = get('device-node-outputs');
+  const nodeSave = get('device-node-save');
+  const nodeStatus = get('device-node-status');
+  const nodeDraft = () => ({
+    root: nodeRoot.value.trim(), native_checks: nodeChecks.checked,
+    output_dirs: nodeChecks.checked ? nodeOutputs.value.split(/\r?\n/).map(line => line.trim()).filter(Boolean) : [],
+  });
 
   const say = (text, error = false) => {
-    status.textContent = text;
-    status.dataset.state = error ? 'error' : 'ok';
+    const target = role === 'compute' ? status : nodeStatus;
+    target.textContent = text;
+    target.dataset.state = error ? 'error' : 'ok';
   };
   const draft = () => ({
     alias: alias.value.trim(), root: root.value,
@@ -49,15 +62,26 @@ export function createDevices() {
   }
   function update() {
     open.disabled = !online || busy;
-    for (const field of [alias, tunnel, runtime, entry, strata]) field.disabled = !online || busy;
-    probe.disabled = !online || busy || !validAlias(alias.value.trim());
-    save.disabled = !online || busy || !validAlias(alias.value.trim()) ||
+    get('device-role-compute').disabled = busy || !online;
+    get('device-role-node').disabled = busy || !online;
+    const nodeMode = role === 'node';
+    nodeRoot.disabled = !online || busy || !nodeMode;
+    nodeChecks.disabled = !online || busy || !nodeMode || !nodeBackend;
+    nodeOutputs.disabled = !online || busy || !nodeMode || !nodeChecks.checked;
+    nodeSave.disabled = !online || busy || !nodeMode || !nodeRoot.value.trim()
+      || (nodeChecks.checked && !nodeBackend) || nodeDraft().output_dirs.length > 16;
+    get('device-node-launch').hidden = !nodeProfile || JSON.stringify(nodeDraft()) !== JSON.stringify({
+      root: nodeProfile.root, native_checks: nodeProfile.native_checks, output_dirs: nodeProfile.output_dirs,
+    });
+    for (const field of [alias, tunnel, runtime, entry, strata]) field.disabled = !online || busy || nodeMode;
+    probe.disabled = !online || busy || nodeMode || !validAlias(alias.value.trim());
+    save.disabled = !online || busy || nodeMode || !validAlias(alias.value.trim()) ||
       !validAlias(tunnel.value.trim()) || tunnel.value.trim() === alias.value.trim() ||
       !root.value || !runtime.value.trim() || !entry.value.trim();
-    reveal.disabled = !online || busy || !profile;
+    reveal.disabled = !online || busy || nodeMode || !profile;
     const matches = profile && Object.keys(profile).every(key => profile[key] === draft()[key]);
     launch.hidden = !matches;
-    if (!matches) hideToken();
+    if (!matches || nodeMode) hideToken();
   }
   function renderObserved(info) {
     get('device-capabilities').hidden = !info;
@@ -91,6 +115,33 @@ export function createDevices() {
     hideToken();
     update();
   }
+  function acceptNode(snapshot) {
+    nodeProfile = snapshot.profile;
+    nodeBackend = snapshot.native_backend;
+    nodeRoot.value = nodeProfile?.root ?? '';
+    nodeChecks.checked = nodeProfile?.native_checks ?? false;
+    nodeOutputs.value = (nodeProfile?.output_dirs ?? []).join('\n');
+    get('device-node-backend').textContent = nodeBackend
+      ? 'Backend: ' + nodeBackend + ' (наличие, не проверка изоляции)'
+      : 'Нативная песочница недоступна на этом устройстве. Разрешены только файловые инструменты.';
+    update();
+  }
+  function selectRole(next) {
+    role = next;
+    get('device-role-compute').setAttribute('aria-pressed', String(role === 'compute'));
+    get('device-role-node').setAttribute('aria-pressed', String(role === 'node'));
+    get('device-compute-fields').hidden = role !== 'compute';
+    get('device-node-fields').hidden = role !== 'node';
+    hideToken();
+    update();
+  }
+  async function reloadRole(current) {
+    const snapshot = await request(role === 'compute' ? 'setup' : 'node');
+    if (!current()) return;
+    if (role === 'compute') accept(snapshot);
+    else acceptNode(snapshot);
+    say('');
+  }
   async function action(fn) {
     if (!online || busy) return;
     busy = true;
@@ -111,16 +162,32 @@ export function createDevices() {
     observed = null;
     renderObserved(null);
     hideToken();
+    selectRole(role);
     say('Загружаем настройки…');
     dialog.showModal();
-    action(async current => {
-      const snapshot = await request('setup');
-      if (!current()) return;
-      accept(snapshot);
-      say('');
-    });
+    action(reloadRole);
   });
   get('device-close').addEventListener('click', () => dialog.close());
+  get('device-node-close').addEventListener('click', () => dialog.close());
+  for (const next of ['compute', 'node']) {
+    get('device-role-' + next).addEventListener('click', () => {
+      if (busy || !online || role === next) return;
+      selectRole(next);
+      say('Загружаем настройки…');
+      action(reloadRole);
+    });
+  }
+  for (const field of [nodeRoot, nodeChecks, nodeOutputs]) field.addEventListener('input', update);
+  nodeSave.addEventListener('click', () => {
+    if (nodeSave.disabled) return;
+    action(async current => {
+      say('Проверяем папку и сохраняем политику…');
+      const snapshot = await request('node', nodeDraft());
+      if (!current()) return;
+      acceptNode(snapshot);
+      say('Сохранено. Новые соединения Node используют эту политику.');
+    });
+  });
   dialog.addEventListener('close', () => {
     epoch++;
     hideToken();
@@ -150,7 +217,7 @@ export function createDevices() {
   }));
   form.addEventListener('submit', event => {
     event.preventDefault();
-    if (save.disabled) return;
+    if (role !== 'compute' || save.disabled) return;
     action(async current => {
       const next = draft();
       say('Повторная проверка Node и сохранение…');
