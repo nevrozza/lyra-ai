@@ -6,6 +6,7 @@ mod commands;
 mod compute_inference;
 mod compute_worker;
 mod devices;
+mod launcher_control;
 mod pairing;
 mod remote_workspaces;
 mod remote_fs;
@@ -94,7 +95,12 @@ pub(super) async fn probe_node(alias: &str) -> std::io::Result<()> {
     node::probe(alias).await
 }
 
+pub(super) async fn check_compute_profile() -> std::io::Result<()> {
+    devices::check_compute_profile().await
+}
+
 pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
+    let supervisor = options.internal_supervisor_dir.take().map(launcher_control::Supervisor::new).transpose()?;
     let mut tunnel_config = None;
     let mut saved_roots = None;
     if options.compute_saved {
@@ -266,6 +272,9 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
     if let Some(host) = &app.lan_host {
         println!("LAN read-only telemetry (unauthenticated): http://{host}/metrics");
     }
+    if let Some(supervisor) = &supervisor {
+        supervisor.ready(app.compute.is_some(), port, managed_tunnel.is_some())?;
+    }
     let dispatch = tokio::spawn(projects::queue::dispatch(app.clone()));
     let model_discovery = tokio::spawn(discover_startup_models(app.clone(), preferred_model));
     let cleanup = tokio::spawn(models::clean_context_profiles(app.clone()));
@@ -273,6 +282,7 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
         result = axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()) => result,
         result = tokio::signal::ctrl_c() => result,
         result = devices::wait_tunnel(&mut managed_tunnel) => result,
+        result = launcher_control::Supervisor::wait(supervisor.as_ref()) => result,
     };
     drop(managed_tunnel);
     cleanup.abort();
