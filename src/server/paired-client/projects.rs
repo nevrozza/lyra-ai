@@ -144,25 +144,25 @@ impl Registry {
     }
 
     fn approve(entry: &Entry) -> io::Result<Approved> {
-            let root = node::validate_root(&entry.root)?;
-            if root != entry.root { return Err(invalid("Registered workspace path changed")); }
-            let guard = remote_fs::Root::capture(&root)?;
-            if guard.identity()? != entry.identity { return Err(invalid("Registered workspace directory was replaced")); }
-            if entry.native_checks {
-                crate::server::sandbox::backend()?;
-                crate::server::sandbox::Policy::new(&root, Vec::new())?;
-            }
-            Ok(Approved {
-                project: Project {
-                    id: entry.id.clone(), name: entry.name.clone(),
-                    root: root.to_str().ok_or_else(|| invalid("Workspace path is not UTF-8"))?.to_owned(),
-                },
-                profile: WorkspaceProfile {
-                    id: entry.id.clone(), name: entry.name.clone(), root, enabled: true,
-                    native_checks: entry.native_checks, command_approval: node_approval::Mode::Ask, output_dirs: Vec::new(),
-                },
-                guard,
-            })
+        let root = node::validate_root(&entry.root)?;
+        if root != entry.root { return Err(invalid("Registered workspace path changed")); }
+        let guard = remote_fs::Root::capture(&root)?;
+        if guard.identity()? != entry.identity { return Err(invalid("Registered workspace directory was replaced")); }
+        if entry.native_checks {
+            crate::server::sandbox::backend()?;
+            crate::server::sandbox::Policy::new(&root, Vec::new())?;
+        }
+        Ok(Approved {
+            project: Project {
+                id: entry.id.clone(), name: entry.name.clone(),
+                root: root.to_str().ok_or_else(|| invalid("Workspace path is not UTF-8"))?.to_owned(),
+            },
+            profile: WorkspaceProfile {
+                id: entry.id.clone(), name: entry.name.clone(), root, enabled: true,
+                native_checks: entry.native_checks, command_approval: node_approval::Mode::Ask, output_dirs: Vec::new(),
+            },
+            guard,
+        })
     }
 }
 
