@@ -806,3 +806,36 @@ closed task state after acquiring the provider lock and just before
 spawning a managed process. An already admitted operation can still
 finish; revocation is not rollback. Ordinary startup continues using the
 same launcher with its existing local policy.
+
+## Paired client audit: credential and owner-state recovery
+
+When the saved peer record cannot be read, the client can still start
+its local owner UI and MCP discovery, provided the private store lock,
+local MCP token and project registry themselves are usable. No supervisor
+is started with invalid credentials. The UI distinguishes this from a
+normal unpaired device and offers an explicit local pairing reset.
+Forget writes an empty peer record only through the existing checked
+private store, without deleting the project registry or local MCP token.
+The owner must also revoke the old pairing on the compute PC. An unsafe
+path, damaged directory permissions or failed persistence still requires
+local repair; the client never bypasses the store validation.
+
+Workspace access changes now use the same serialized owner actor as
+pair, forget and endpoint changes. Enabling requires a saved peer and
+a running supervisor. Changing the gate closes the current epoch;
+failed gate writes stop supervision. A corrupt gate or unavailable
+command approval list no longer hides the rest of the owner status.
+The UI exposes explicit blocking to repair a malformed gate. If
+supervision already failed, blocking remains possible but the owner
+must inspect local work and restart before reconnecting. An in-progress
+pairing or address change can delay a queued access action; the bounded
+actor rejects further submissions when full.
+
+If reading the saved peer fails after an owner operation, an active
+supervisor is stopped and access is blocked on a best-effort basis.
+A failed enrollment write is not treated as a successful connection,
+even when the record is subsequently readable. No credentials are
+silently regenerated, no TLS validation is relaxed, and no new peer
+is authorized by a recovery operation. The host credential store,
+MCP token storage and registry document still fail closed at startup
+when their own data is corrupt. No storage format changes.
