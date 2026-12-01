@@ -52,7 +52,16 @@ pub(super) fn managed(alias: &str) -> bool {
 fn active_directory(dir: &Path) -> io::Result<PathBuf> {
     let name: String = match fs::read(dir.join("active.json")) {
         Ok(bytes) => serde_json::from_slice(&bytes)?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(dir.to_path_buf()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            // A missing selector after rotation/crash is not permission
+            // to resurrect the initial credentials.
+            for entry in fs::read_dir(dir)? {
+                if entry?.file_name().to_string_lossy().starts_with("keys-") {
+                    return Err(invalid("Pairing generation selector is missing; inspect the local pairing directory"));
+                }
+            }
+            return Ok(dir.to_path_buf());
+        }
         Err(error) => return Err(error),
     };
     let suffix = name.strip_prefix("keys-").ok_or_else(|| invalid("Invalid pairing generation"))?;
@@ -268,7 +277,13 @@ pub(super) async fn rotate(expected: Bundle) -> io::Result<serde_json::Value> {
     if next.exists() { return Err(invalid("Pairing generation collision")); }
     fs::rename(staging.path(), &next)?;
     // Validate the newly prepared public metadata before selecting it.
-    let new_pairing = read_pairing(&next)?;
+    let new_pairing = match read_pairing(&next) {
+        Ok(pairing) => pairing,
+        Err(error) => {
+            let _ = fs::remove_dir_all(&next);
+            return Err(error);
+        }
+    };
     if let Err(error) = crate::storage::write_json(&dir.join("active.json"), &name) {
         let _ = fs::remove_dir_all(&next);
         return Err(error);
@@ -437,7 +452,7 @@ pub(super) fn revoke(bundle: Bundle) -> io::Result<serde_json::Value> {
             let line = raw.trim();
             if line.starts_with('#') {
                 retained.push_str(raw);
-            } else if lines.iter().any(|expected| expected == line) {
+            } else if lines.iter().any(|expected| expected.as_str() == line) {
                 removed += 1;
             } else if line.split_whitespace().any(|field| blobs.contains(&field)) {
                 return Err(invalid("A supplied key has different restrictions; Node remains blocked; inspect authorized_keys manually"));
