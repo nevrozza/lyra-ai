@@ -349,7 +349,7 @@ fn platform_command(workspace: &Path, scratch: &Path, script: &str, roots: &[Pat
 // the syscall checks. This initial offline policy disallows socket creation
 // and connect entirely (local socketpair remains useful for child IPC).
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
-fn add_seccomp(command: &mut Command) -> io::Result<()> {
+pub(super) fn add_seccomp(command: &mut Command) -> io::Result<()> {
     use std::{io::{Seek, SeekFrom, Write}, os::fd::AsRawFd};
     #[cfg(target_arch = "x86_64")]
     const ARCH: u32 = 0xc000003e;
