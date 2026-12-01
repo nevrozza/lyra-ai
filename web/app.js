@@ -49,11 +49,11 @@ function updateControls(renderModels = true) {
   projects.update(session.online && !session.closed, session.run, session.metrics?.inference_models ?? session.metrics?.installed_models, session.metrics?.inference_model_labels);
 }
 
-function connectionState(value, label) {
+function connectionState(value, label, render = true) {
   session.online = value === 'online';
   connection.dataset.state = value;
   connectionLabel.textContent = label;
-  updateControls();
+  if (render) updateControls();
 }
 
 function receiveRun(next) {
@@ -101,7 +101,8 @@ function connect() {
       // Refresh catalogs against the first authoritative event, not twice
       // (on open and on the initial revision snapshot).
       needsResync = true;
-      connectionState('online', 'Подключено');
+      // Do not enable actions using the previous connection's snapshot.
+      connectionState('waiting', 'Подключение');
     }
   };
   stream.onerror = () => {
@@ -120,9 +121,9 @@ function connect() {
     }
     const restarted = session.closed;
     session.closed = false;
-    if (restarted) {
+    if (restarted || !session.online) {
       needsResync = true;
-      connectionState('online', 'Подключено');
+      connectionState('online', 'Подключено', false);
     }
     receiveRun(next);
     if (restarted) telemetry.resume();
@@ -141,7 +142,7 @@ document.addEventListener('visibilitychange', () => {
     telemetry.pause();
   } else {
     if (!stream) connect();
-    if (!session.closed) commands.refresh();
+    if (session.online && !session.closed) commands.refresh();
     telemetry.resume();
   }
 });
