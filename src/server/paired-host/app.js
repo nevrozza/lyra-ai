@@ -6,11 +6,14 @@ if (fragment) {
 }
 const token = sessionStorage.getItem("lyra-compute-owner-token");
 const $ = id => document.getElementById(id);
+let permissionBusy = false;
 let busy = false, refreshing = false, latest = null, expiry = 0;
 function error(message) { $("error").textContent = message; $("error").hidden = !message; }
-async function api(path, method = "GET") {
+async function api(path, method = "GET", body) {
   if (!token) throw new Error("Открой ссылку владельца, выведенную при запуске Lyra Compute.");
-  const response = await fetch(path, {method, headers:{Authorization:"Bearer " + token},cache:"no-store"});
+  const options = {method, headers:{Authorization:"Bearer " + token},cache:"no-store"};
+  if (body !== undefined) { options.headers["Content-Type"] = "application/json"; options.body = JSON.stringify(body); }
+  const response = await fetch(path, options);
   if (!response.ok) throw new Error(response.status === 401 ? "Открой новую ссылку владельца." : await response.text() || "Ошибка сервера");
   return response.status === 204 ? null : response.json();
 }
@@ -20,7 +23,9 @@ function render() {
   $("pair").disabled = busy || !state || state.paired || state.blocked;
   $("revoke").hidden = !state || (!state.paired && !state.blocked && !expiry);
   $("revoke").disabled = busy;
+  $("engine-control").disabled = permissionBusy || busy || !state?.paired || !!state?.blocked;
   if (!state) return;
+  if (!permissionBusy) $("engine-control").checked = !!state.engine_control;
   $("endpoint").textContent = state.endpoint;
   const labels = {listening:"Ожидает подключения",authenticating:"Авторизация",authenticated:"Подключено",stopped:"Остановлено"};
   $("connection").textContent = labels[state.transport] || "Недоступно";
@@ -62,4 +67,10 @@ $("copy").onclick = async () => {
   catch(_) { $("bundle").select(); error("Скопируй выделенный код вручную."); }
 };
 $("hide").onclick = () => { $("bundle").value = ""; $("offer").hidden = true; };
+$("engine-control").onchange = async () => {
+  permissionBusy = true; render(); error("");
+  try { await api("/local/engine-control", "POST", {enabled:$("engine-control").checked}); }
+  catch(e) { error(e.message); }
+  finally { permissionBusy = false; await refresh(); render(); }
+};
 refresh(); setInterval(refresh,2000); setInterval(render,1000);
