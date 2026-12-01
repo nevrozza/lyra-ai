@@ -1,5 +1,5 @@
 //! Windows worker bootstrap. Uses an ephemeral, capability-free AppContainer
-//! and a kill-on-close job with an active-process limit of one. No loopback
+//! and a kill-on-close job with one active process and bounded committed memory. No loopback
 //! exception, firewall changes, credentials, shell, or unrestricted retry.
 use std::{
     ffi::{OsStr, c_void},
@@ -25,7 +25,8 @@ use windows_sys::Win32::{
         Console::{GetStdHandle, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE},
         JobObjects::{
             CreateJobObjectW, IsProcessInJob, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-            JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, SetInformationJobObject,
+            JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOB_OBJECT_LIMIT_JOB_MEMORY, SetInformationJobObject,
         },
         Threading::{
             CreateProcessW, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
@@ -179,13 +180,21 @@ pub(super) fn run(plan_path: &Path) -> io::Result<i32> {
 
     let job = Handle::new(unsafe { CreateJobObjectW(null(), null()) })?;
     let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+    // Cap committed memory for the entire dedicated job, not the desktop
+    // launcher job or model engines. Windows denies further commitment
+    // above this limit; this is not a working-set or VRAM limit.
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        | JOB_OBJECT_LIMIT_ACTIVE_PROCESS | JOB_OBJECT_LIMIT_JOB_MEMORY;
     limits.BasicLimitInformation.ActiveProcessLimit = 1;
+    limits.JobMemoryLimit = usize::try_from(super::WINDOWS_JOB_MEMORY_LIMIT)
+        .map_err(|_| denied("Protected Pi requires a 64-bit Windows worker for its memory policy"))?;
     if unsafe {
         SetInformationJobObject(job.0, JobObjectExtendedLimitInformation,
             (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
             size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32)
-    } == 0 { return Err(io::Error::last_os_error()); }
+    } == 0 {
+        return Err(denied(format!("Could not enforce protected Pi job limits: {}", io::Error::last_os_error())));
+    }
 
     let handles = unsafe { [GetStdHandle(STD_INPUT_HANDLE), GetStdHandle(STD_OUTPUT_HANDLE), GetStdHandle(STD_ERROR_HANDLE)] };
     for handle in handles {
