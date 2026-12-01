@@ -8,8 +8,6 @@ use tokio::{sync::{mpsc as async_mpsc, watch}, task::JoinHandle};
 
 use super::{node, node_access, projects::Approved};
 
-const MAX_NODE_FRAME: usize = 32 * 1024 * 1024;
-
 struct Session {
     id: u64,
     disconnected: Arc<AtomicBool>,
@@ -40,11 +38,7 @@ impl Session {
         if self.pending.is_some() {
             return Err(io::Error::other("Concurrent workspace requests are forbidden"));
         }
-        let mut frame = serde_json::to_vec(&message)?;
-        frame.push(b'\n');
-        if frame.len() > MAX_NODE_FRAME {
-            return Err(io::Error::other("Workspace request exceeds frame limit"));
-        }
+        let frame = node::encode_frame(&message)?;
         self.input.as_ref().ok_or_else(|| io::Error::other("Workspace session closed"))?
             .try_send(Ok(frame)).map_err(|_| io::Error::other("Workspace worker unavailable"))?;
         self.pending = Some(reply);
