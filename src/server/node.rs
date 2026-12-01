@@ -285,12 +285,11 @@ fn read_frame(reader: &mut impl BufRead, frame: &mut Vec<u8>) -> io::Result<bool
     Ok(true)
 }
 
-fn write_frame(writer: &mut impl Write, reply: &Value) -> io::Result<()> {
-    let mut frame = serde_json::to_vec(reply)?;
+fn encode_frame(message: &Value) -> io::Result<Vec<u8>> {
+    let mut frame = serde_json::to_vec(message)?;
     frame.push(b'\n');
-    if frame.len() > MAX_FRAME { return Err(invalid("Oversized Node response")); }
-    writer.write_all(&frame)?;
-    writer.flush()
+    if frame.len() > MAX_FRAME { return Err(invalid("Oversized Node frame")); }
+    Ok(frame)
 }
 
 pub(super) fn validate_root(root: &Path) -> io::Result<std::path::PathBuf> {
@@ -357,8 +356,9 @@ pub(super) fn serve_roots(profiles: Vec<super::devices::WorkspaceProfile>, selec
         reader_state.store(true, Ordering::Release);
     });
     let mut writer = io::stdout().lock();
-    serve_roots_on(profiles, selectable, admission, receiver, &disconnected, |reply| {
-        write_frame(&mut writer, reply)
+    serve_roots_on(profiles, selectable, admission, receiver, &disconnected, |frame| {
+        writer.write_all(frame)?;
+        writer.flush()
     })
 }
 
@@ -373,7 +373,7 @@ pub(super) fn serve_roots_on(
     admission: super::node_access::Admission,
     receiver: std::sync::mpsc::Receiver<io::Result<Vec<u8>>>,
     disconnected: &std::sync::atomic::AtomicBool,
-    mut respond: impl FnMut(&Value) -> io::Result<()>,
+    mut respond: impl FnMut(&[u8]) -> io::Result<()>,
 ) -> io::Result<()> {
     use std::sync::{atomic::Ordering, mpsc};
     admission.check()?;
@@ -462,7 +462,7 @@ pub(super) fn serve_roots_on(
         // Already applied filesystem changes are not rolled back.
         admission.check()?;
         if disconnected.load(Ordering::Acquire) { break; }
-        respond(&reply)?;
+        respond(&encode_frame(&reply)?)?;
     }
     Ok(())
 }
@@ -560,9 +560,7 @@ impl Session {
         let deadline = if (request["tool"] == "run_sandboxed_check" && self.native_checks) || (request["tool"] == "run_sandboxed_build" && !self.output_dirs.is_empty()) {
             Duration::from_secs(460)
         } else { RPC_TIMEOUT };
-        let mut frame = serde_json::to_vec(&json!({"version": VERSION, "id": id, "request": request}))?;
-        frame.push(b'\n');
-        if frame.len() > MAX_FRAME { return Err(invalid("Oversized Node request")); }
+        let frame = encode_frame(&json!({"version": VERSION, "id": id, "request": request}))?;
         // A lost response does not imply the mutation failed. Poison the
         // session on any uncertain transport outcome and never resend blindly.
         self.usable = false;
