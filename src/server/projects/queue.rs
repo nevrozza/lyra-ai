@@ -267,6 +267,8 @@ struct AwaitTask {
     #[serde(skip_serializing_if = "Option::is_none")]
     role: Option<pi::Role>,
     status: Status,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    publication_error: Option<String>,
     #[serde(skip_serializing_if = "is_false")]
     external: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -321,6 +323,8 @@ pub(in crate::server) struct TaskView {
     group: Option<ChatGroup>,
     #[serde(skip_serializing_if = "Option::is_none")]
     context_notice: Option<ContextNotice>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    publication_error: Option<String>,
     #[serde(flatten)]
     job: Job,
 }
@@ -476,6 +480,7 @@ impl TaskView {
             name: session.name.clone(),
             group: session.group.clone(),
             context_notice: None,
+            publication_error: None,
             job: session.job.clone()?,
         })
     }
@@ -627,6 +632,8 @@ pub(in crate::server) async fn query(app: Arc<App>, input: Query) -> Result<Vec<
             || tasks
                 .iter()
                 .any(|task| matches!(task.job.status, Status::ContextFull | Status::OutputLimit | Status::Interrupted))
+            || tasks.iter().any(|task| task.job.status == Status::Running
+                && state.borrow().task_save_error(task.project_session_id).is_some())
             || tasks.iter().all(|task| !task.job.pending())
             || tokio::time::timeout_at(deadline, state.changed())
                 .await
@@ -638,6 +645,7 @@ pub(in crate::server) async fn query(app: Arc<App>, input: Query) -> Result<Vec<
                 .filter(|task| task.job.status == Status::Running)
             {
                 task.context_notice = snapshot.project_context_notice(task.project_session_id);
+                task.publication_error = snapshot.task_save_error(task.project_session_id).map(str::to_owned);
             }
             return Ok(tasks);
         }
@@ -680,6 +688,23 @@ pub(in crate::server) async fn await_tasks(
         let revision = state.borrow_and_update().projects_revision();
         let query = input.clone();
         let mut snapshot = work(app.clone(), move |app| app.projects.await_snapshot(&query)).await?;
+        // A worker has finished but disk publication is failing. Return
+        // attention rather than asking an orchestrator to wait indefinitely.
+        {
+            let live = state.borrow();
+            for task in &mut snapshot.outcome.tasks {
+                if task.status == Status::Running {
+                    if let Some(error) = live.task_save_error(task.project_session_id) {
+                        task.publication_error = Some(error.to_owned());
+                        snapshot.outcome.attention.push(AwaitAttention {
+                            project_session_id: task.project_session_id,
+                            reason: "result_save_failed",
+                        });
+                        snapshot.reason = Some(AwaitReason::AttentionRequired);
+                    }
+                }
+            }
+        }
         if let Some(reason) = snapshot.reason {
             snapshot.outcome.reason = reason;
             return Ok(snapshot.outcome);
@@ -1049,6 +1074,7 @@ async fn run_task(app: Arc<App>, mut task: TaskView, delegation: u64, selection:
     // Retry only publication of the finished result, never execution. A
     // transient disk failure must not strand a task in Running forever.
     let mut delay = Duration::from_secs(1);
+    let publication_id = key.project_session_id;
     loop {
         let key = key.clone();
         let result = result.clone();
@@ -1067,8 +1093,12 @@ async fn run_task(app: Arc<App>, mut task: TaskView, delegation: u64, selection:
             Ok(())
         }).await;
         match saved {
-            Ok(()) => break,
+            Ok(()) => {
+                app.task.send_if_modified(|state| state.set_task_save_error(publication_id, None));
+                break;
+            }
             Err((code, error)) if code == StatusCode::INTERNAL_SERVER_ERROR && !app.task.borrow().closed() => {
+                app.task.send_if_modified(|state| state.set_task_save_error(publication_id, Some(error.clone())));
                 eprintln!("Could not save project task result; retrying publication in {}s (no task replay): {error}", delay.as_secs());
                 let mut state = app.task.subscribe();
                 tokio::select! {
@@ -1078,6 +1108,7 @@ async fn run_task(app: Arc<App>, mut task: TaskView, delegation: u64, selection:
                 delay = (delay * 2).min(Duration::from_secs(30));
             }
             Err((_, error)) => {
+                app.task.send_if_modified(|state| state.set_task_save_error(publication_id, Some(error.clone())));
                 eprintln!("Could not save project task result: {error}");
                 break;
             }
@@ -1694,6 +1725,7 @@ impl Store {
                 workflow_root_id: job.workflow_root(),
                 role: job.workflow.as_ref().map_or(job.role, |flow| flow.role(job.role.unwrap_or(pi::Role::Implement))),
                 status: job.status,
+                publication_error: None,
                 external: job.external,
                 after: job.after.clone(),
                 external_prompt: if external_ready { job.input.as_ref().map(|input| input.prompt.clone()) } else { None },

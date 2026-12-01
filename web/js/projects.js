@@ -148,6 +148,9 @@ export function createProjects({ onSelection = () => {} } = {}) {
   const chatModels = new Map();
   const chatMode = () => selectedChat()?.mode ?? 'work';
   const sending = new Map();
+  // Keep the original payload after an ambiguous transport failure. A
+  // deliberate new request needs a new ID; a retry of the same one does not.
+  const uncertain = new Map();
   const stopRequests = new Set();
   let catalog;
   let archiveView = false;
@@ -263,11 +266,14 @@ export function createProjects({ onSelection = () => {} } = {}) {
     if (workingName.textContent !== modelLabel(displayedModel)) workingName.textContent = modelLabel(displayedModel);
     workingModelNode.title = displayedModel ?? '';
     const jobStatus = get('project-job-status');
-    const status = delegation ? 'В работе' : owner?.job ? taskStatus(owner.job) : '';
+    const publicationError = owner?.job?.status === 'running' ? run?.task_save_errors?.[owner.id] : undefined;
+    const status = publicationError ? 'Ошибка сохранения результата' : delegation ? 'В работе' : owner?.job ? taskStatus(owner.job) : '';
     jobStatus.hidden = !status;
-    jobStatus.dataset.state = delegation ? 'running' : owner?.job?.status ?? '';
+    jobStatus.dataset.state = publicationError ? 'failed' : delegation ? 'running' : owner?.job?.status ?? '';
     if (jobStatus.textContent !== status) jobStatus.textContent = status;
-    const detailText = taskDetailLines(owner?.job).join('\n');
+    const details = taskDetailLines(owner?.job);
+    if (publicationError) details.unshift('Модель уже завершила работу. Результат не сохранён: ' + publicationError);
+    const detailText = details.join('\n');
     get('project-task-details').hidden = !detailText;
     if (get('project-task-detail-text').textContent !== detailText) {
       get('project-task-detail-text').textContent = detailText;
@@ -319,7 +325,7 @@ export function createProjects({ onSelection = () => {} } = {}) {
     const toolStatus = currentTool?.phase === 'executing' ? 'Выполняем инструменты…'
       : currentTool?.phase === 'generating' ? 'Модель готовит вызов…'
       : activeTools.length ? 'Ожидаем выполнение…' : 'Модель отвечает…';
-    const progressText = stopping ? 'Останавливаем…' : contextNotice === 'compacting'
+    const progressText = publicationError ? 'Не удалось сохранить результат. Проверь хранилище; задача не запускается повторно.' : stopping ? 'Останавливаем…' : contextNotice === 'compacting'
       ? 'Сжимаем историю…' : delegation ? toolStatus : contextPaused ? 'Задача ждёт восстановления контекста…' : outputPaused ? 'Задача ждёт продолжения после лимита генерации…' : interrupted ? 'Задача прервана. Проверь файлы и опиши оставшуюся работу.' : queued ? (owner.job.external ? 'Ждём результат от оркестратора…' : 'Задача в очереди…') : 'Отправляем…';
     const progress = get('project-progress-text');
     const progressLabel = currentTool && !stopping ? progressText + ' · ' + currentTool.name : progressText;
@@ -1230,6 +1236,7 @@ export function createProjects({ onSelection = () => {} } = {}) {
     }, async result => {
       for (const id of result.deleted_session_ids) {
         drafts.delete(id);
+        uncertain.delete(id);
         chatModels.delete(id);
       }
       await refresh();
@@ -1454,7 +1461,15 @@ export function createProjects({ onSelection = () => {} } = {}) {
     const chat = selectedChat();
     const text = prompt.value;
     const model = refreshModels();
-    const requestId = crypto.randomUUID();
+    const previous = uncertain.get(chat.id);
+    const same = previous?.prompt === text && previous.model === model && previous.mode === chatMode();
+    if (previous && !same && !window.confirm('Результат предыдущего запроса неизвестен. Проверь историю и файлы перед запуском новой задачи. Отправить новый запрос?')) return;
+    const payload = same ? previous : {
+      project_id: project.id, project_session_id: chat.id, model,
+      mode: chatMode(), prompt: text, request_id: crypto.randomUUID(),
+    };
+    const requestId = payload.request_id;
+    uncertain.delete(chat.id);
     sending.set(chat.id, { role: 'user', origin: 'dashboard', model, text, request_id: requestId, timestamp: Date.now() });
     drafts.delete(chat.id);
     prompt.value = '';
@@ -1463,14 +1478,7 @@ export function createProjects({ onSelection = () => {} } = {}) {
     updateControls();
     let restoreDraft = false;
     try {
-      const reply = await request('/projects/run', {
-        project_id: project.id,
-        project_session_id: chat.id,
-        model,
-        mode: chatMode(),
-        prompt: text,
-        request_id: requestId,
-      });
+      const reply = await request('/projects/run', payload);
       restoreDraft = reply.structuredContent?.stop_reason === 'cancelled_by_user';
       if (chatId === chat.id) {
         if (restoreDraft) report('Остановлено пользователем.');
@@ -1478,8 +1486,10 @@ export function createProjects({ onSelection = () => {} } = {}) {
       }
     } catch (error) {
       restoreDraft = true;
+      const ambiguous = error.status == null || error.status >= 500 || error.status === 409;
+      if (ambiguous) uncertain.set(chat.id, payload);
       if (chatId === chat.id) {
-        report(error.message, true);
+        report(ambiguous ? error.message + ' Повторная отправка того же запроса проверит сохранённый результат без повторного запуска принятой задачи.' : error.message, true);
         await refresh();
       }
     } finally {
@@ -1490,7 +1500,9 @@ export function createProjects({ onSelection = () => {} } = {}) {
           ? await readHistory(`/projects/${project.id}/sessions/${chat.id}`).catch(() => undefined)
           : undefined;
       sending.delete(chat.id);
-      if (restoreDraft && !drafts.has(chat.id) && !saved?.some(message => message.request_id === requestId)) {
+      const recorded = saved?.some(message => message.request_id === requestId);
+      if (recorded) uncertain.delete(chat.id);
+      if (restoreDraft && !drafts.has(chat.id) && !recorded) {
         drafts.set(chat.id, text);
         if (chatId === chat.id) prompt.value = text;
       }
