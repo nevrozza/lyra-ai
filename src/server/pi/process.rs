@@ -1,7 +1,7 @@
 //! Child process, RPC framing and bounded pipe teardown for one Pi run.
 use std::{io, process::ExitStatus, time::Duration};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout},
@@ -155,6 +155,15 @@ impl Drop for Process {
             });
         }
     }
+}
+
+pub(super) async fn rpc_send(stdin: &mut ChildStdin, value: Value) -> Result<(), String> {
+    stdin.write_all(format!("{value}\n").as_bytes()).await
+        .map_err(|error| format!("Could not send RPC message to Pi: {error}"))
+}
+
+pub(super) async fn rpc_reply(stdin: &mut ChildStdin, id: &str, result: Value) -> Result<(), String> {
+    rpc_send(stdin, json!({"type": "extension_ui_response", "id": id, "value": result.to_string()})).await
 }
 
 async fn next_pi_line(reader: &mut (impl tokio::io::AsyncBufRead + Unpin), limit: usize) -> io::Result<Option<String>> {
