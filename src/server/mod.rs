@@ -92,26 +92,8 @@ pub(super) fn standalone_client_main() -> std::io::Result<()> {
     paired_client::main()
 }
 
-pub(super) fn serve_node(root: &std::path::Path, native_checks: bool, output_dirs: Vec<PathBuf>) -> std::io::Result<()> {
-    node::serve(root, native_checks, output_dirs)
-}
-
-pub(super) fn serve_saved_node() -> std::io::Result<()> {
-    let admission = node_access::Admission::capture()?;
-    let profile = devices::load_node_for_start(&crate::data_directory())?;
-    node::serve_roots(profile.workspaces(), true, admission)
-}
-
 pub(super) fn run_compute_worker(plan: &std::path::Path) -> std::io::Result<i32> {
     compute_worker::run_windows_helper(plan)
-}
-
-pub(super) async fn probe_node(alias: &str) -> std::io::Result<()> {
-    node::probe(alias).await
-}
-
-pub(super) async fn check_compute_profile() -> std::io::Result<()> {
-    devices::check_compute_profile().await
 }
 
 pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
@@ -127,16 +109,6 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
     if options.paired_listen.is_some() {
         return paired_host::serve(options, data).await;
     }
-    let launch = devices::ComputeLaunch::from_options(&options, &data)?;
-    let compute_requested = launch.is_some();
-    // Defense in depth: never bind the protected service to a LAN address
-    // even if future callers bypass CLI argument conflicts.
-    if compute_requested && options.lan_ip.is_some() {
-        return Err(std::io::Error::other("Compute-only cannot enable LAN telemetry"));
-    }
-    let tunnel_config = launch.as_ref().and_then(|launch| launch.tunnel.as_ref()
-        .map(|tunnel| (launch.alias.clone(), tunnel.clone())));
-    let start_rustingstrata = launch.as_ref().is_some_and(|launch| launch.start_rustingstrata);
     let native_policy = if options.native_command_sandbox {
         Some(sandbox::Policy::local(options.windows_sandbox_codex.clone().zip(options.windows_sandbox_home.clone()))?)
     } else { None };
@@ -144,9 +116,9 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
     if options.lan_ip.is_some_and(|ip| !ip.is_private()) {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "LAN IP must be a private IPv4 address"));
     }
-    let port = options.port.unwrap_or(if compute_requested { 8788 } else { 8787 });
-    if (compute_requested && port != 8788) || (!compute_requested && port == 8788) {
-        return Err(std::io::Error::other("Port 8788 is reserved for compute-only mode"));
+    let port = options.port.unwrap_or(8787);
+    if port == 8788 {
+        return Err(std::io::Error::other("Port 8788 was reserved for retired SSH compute mode; choose another port"));
     }
     let listener = TcpListener::bind((
         if options.lan_ip.is_some() { Ipv4Addr::UNSPECIFIED } else { Ipv4Addr::LOCALHOST },
@@ -154,66 +126,15 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
     )).await?;
     let lan_host = options.lan_ip.map(|ip| format!("{ip}:{}", listener.local_addr().expect("bound listener").port()));
     let host = format!("127.0.0.1:{}", listener.local_addr()?.port());
-    // Persist the binding separately from normal local projects. A restart
-    // without compute mode cannot run remote jobs against desktop files.
-    let (project_store, compute, _compute_lock) = if let Some(launch) = launch {
-        use std::{fs, io::{self, Write}};
-        let devices::ComputeLaunch { alias, root, roots: active, runtime: pi_runtime, token, .. } = launch;
-        let directory = data.join("compute-projects");
-        fs::create_dir_all(&directory)?;
-        let lock = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
-            .open(directory.join("server.lock"))?;
-        lock.try_lock().map_err(|error| io::Error::other(format!("Compute-only server already active: {error}")))?;
-        let binding = serde_json::json!({"alias": alias, "root": root});
-        let path = directory.join("binding.json");
-        match fs::read(&path) {
-            Ok(bytes) => {
-                let saved: serde_json::Value = serde_json::from_slice(&bytes)?;
-                if saved != binding {
-                    return Err(io::Error::other("Compute workspace binding changed; refusing to reuse saved tasks"));
-                }
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                if directory.join("projects.json").exists() {
-                    return Err(io::Error::other("Compute catalog exists without its binding"));
-                }
-                let mut file = tempfile::NamedTempFile::new_in(&directory)?;
-                file.write_all(&serde_json::to_vec(&binding)?)?;
-                file.persist_noclobber(&path).map_err(|error| error.error)?;
-            }
-            Err(error) => return Err(error),
-        }
-        let store = projects::Store::new(directory);
-        let roots = remote_workspaces::reconcile(&data.join("compute-projects"), &store, &alias, &root, &active)?;
-        let compute = node::Compute { alias, roots: std::sync::RwLock::new(roots), token, paired: None, slot: Mutex::default(), pi_runtime };
-        println!("Configured compute Pi isolation: {}", compute.pi_isolation());
-        (store, Some(compute), Some(lock))
-    } else {
-        (projects::Store::new(data.join("projects")), None, None)
-    };
+    let project_store = projects::Store::new(data.join("projects"));
     let preferred_model = options.model.clone();
-    let quality_file = if compute_requested { data.join("compute-projects/delegation-quality.json") }
-        else { data.join("delegation-quality.json") };
+    let quality_file = data.join("delegation-quality.json");
     let engines = EngineServices::new(&data);
-    let app = build_app(&options, data, host, lan_host, compute, project_store, native_policy, quality_file, &engines)?;
-    let managed_tunnel = match tunnel_config {
-        Some((node, tunnel)) => Some(devices::ManagedTunnel::start(node, tunnel).await?),
-        None => None,
-    };
-    if start_rustingstrata {
-        let store = app.clone();
-        tokio::task::spawn_blocking(move || store.strata_models.start_configured())
-            .await.map_err(std::io::Error::other)??;
-    }
+    let app = build_app(&options, data, host, lan_host, None, project_store, native_policy, quality_file, &engines)?;
     if let Err((_, error)) = app.projects.recover_tasks() {
         eprintln!("Could not recover project tasks: {error}");
     }
-    // Build the protected surface from MCP alone, rather than registering
-    // all administrative endpoints and depending solely on middleware.
-    let router = if compute_requested {
-        mcp::routes()
-    } else {
-        assets::routes()
+    let router =         assets::routes()
             .merge(runtime::routes())
             .merge(devices::routes())
             .merge(resources::routes())
@@ -230,20 +151,15 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
             .merge(skills::routes())
             .merge(agents::routes())
             .merge(projects::routes())
-    }
     .layer(middleware::from_fn_with_state(app.clone(), local_only))
     .with_state(app.clone());
 
-    if app.compute.is_some() {
-        println!("Compute-only MCP: {}/mcp (loopback only; dashboard disabled)", app.origin);
-    } else {
-        println!("Dashboard: {}", app.origin);
-    }
+    println!("Dashboard: {}", app.origin);
     if let Some(host) = &app.lan_host {
         println!("LAN read-only telemetry (unauthenticated): http://{host}/metrics");
     }
     if let Some(supervisor) = &supervisor {
-        if let Err(error) = supervisor.ready(app.compute.is_some(), port, managed_tunnel.is_some()) {
+        if let Err(error) = supervisor.ready(false, port, false) {
             app.strata_models.shutdown();
             app.ollama_service.shutdown();
             return Err(error);
@@ -256,7 +172,6 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
     let result = tokio::select! {
         result = axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()) => result,
         result = tokio::signal::ctrl_c() => result,
-        result = devices::ManagedTunnel::supervise(managed_tunnel, supervisor.as_ref()) => result,
         result = launcher_control::Supervisor::wait(supervisor.as_ref()) => result,
     };
     sampler.abort();
@@ -383,16 +298,10 @@ async fn local_only(State(app): State<Arc<App>>, request: Request, next: Next) -
             return StatusCode::FORBIDDEN.into_response();
         }
     }
-    // This is a separate capability surface even for loopback callers:
-    // an SSH tunnel must never expose desktop admin or command routes.
-    if let Some(compute) = &app.compute {
-        if request.uri().path() != "/mcp" {
-            return StatusCode::FORBIDDEN.into_response();
-        }
-        let authorization = request.headers().get(header::AUTHORIZATION).and_then(|value| value.to_str().ok());
-        if !compute.authorized(authorization) {
-            return (StatusCode::UNAUTHORIZED, [(header::WWW_AUTHENTICATE, "Bearer")]).into_response();
-        }
+    // The paired host does not mount this router. Fail closed if that
+    // invariant is accidentally violated by future callers.
+    if app.compute.is_some() {
+        return StatusCode::FORBIDDEN.into_response();
     }
     let host = request.headers().get(header::HOST).and_then(|value| value.to_str().ok());
     let valid_host = host.is_some_and(|host| host == app.host || app.lan_host.as_deref() == Some(host));
