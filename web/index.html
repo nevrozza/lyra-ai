@@ -936,8 +936,15 @@
         <input id="device-runtime-version" type="text" value="latest" spellcheck="false" placeholder="latest или точная версия">
         <div class="model-actions">
           <button id="device-runtime-install" type="button" class="unload">Подготовить runtime</button>
-          <button id="device-runtime-reuse" type="button" class="unload" hidden>Выбрать подготовленный</button>
         </div>
+        <label for="device-runtime-installed">Установленные версии Pi</label>
+        <select id="device-runtime-installed"></select>
+        <div class="device-input-action">
+          <button id="device-runtime-reuse" type="button" class="unload" disabled>Выбрать версию</button>
+          <button id="device-runtime-remove" type="button" class="unload" disabled>Удалить версию</button>
+        </div>
+        <p class="secondary">Выбор применяется после сохранения профиля. Для отката выбери ранее установленную версию. Runtime из сохранённого профиля удалить нельзя.</p>
+        <p id="device-runtime-warnings" class="secondary" role="status" hidden></p>
         <p id="device-runtime-status" class="secondary" role="status"></p>
         <p class="secondary">Для установки нужен доступ к npm registry. Новая версия сохраняется отдельно; после подготовки проверь и сохрани профиль. Установка не доказывает работоспособность песочницы.</p>
       </section>
