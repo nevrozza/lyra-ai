@@ -190,6 +190,8 @@ impl Workspace<'_> {
             })),
             Some("ls") => {
                 let target = if request["path"].as_str() == Some(".") {
+                    #[cfg(target_os = "linux")]
+                    super::sandbox::reject_nested_mounts(self.root, self.root)?;
                     self.root.to_path_buf()
                 } else {
                     self.root_guard.resolve(relative_path(request)?, true)?
@@ -203,6 +205,7 @@ impl Workspace<'_> {
                     entries.push(json!({"name": entry.file_name().to_string_lossy(),
                         "type": if kind.is_symlink() { "symlink" } else if kind.is_dir() { "directory" } else if kind.is_file() { "file" } else { "other" }}));
                 }
+                self.root_guard.check()?;
                 Ok(json!({"entries": entries, "truncated": truncated}))
             }
             Some("instructions") => {
