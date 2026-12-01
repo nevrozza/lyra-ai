@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::{benchmark, run::{ContextNotice, DelegationScope}};
 use super::{
     App,
-    context_policy::{AutoChoice, plan_queued_context, release_idle_profiles},
+    context_policy::{AutoChoice, plan_context},
     models::model_settings,
     pi,
     projects::{self, ChatMode},
@@ -156,16 +156,11 @@ pub(super) async fn run_pi(
             if !engine.permits(&app.task.borrow()) || !app.task.borrow().can_begin_delegation(&model, scope) {
                 return Err("Lyra is busy, stopped, or the project chat is already active".into());
             }
+            selection = plan_context(&app, engine, &model, tokens, 1, 1).await?
+                .ok_or("No safe automatic context available while other models are starting or running; wait or specify context_tokens explicitly")?;
+            tokens = selection.tokens;
             if tokens.is_none() {
-                let selected = plan_queued_context(&app, &model, requested_context, 1, 1).await?
-                    .ok_or("No safe automatic context available while other models are starting or running; wait or specify context_tokens explicitly")?;
-                selection = selected;
-                tokens = selected.tokens;
-                if tokens.is_none() {
-                    return Err(format!("Auto context unavailable: {}. Run full benchmark or set context_tokens explicitly.", selected.reason));
-                }
-            } else if engine == Provider::Ollama && app.task.borrow().active_delegation_count() == 0 {
-                release_idle_profiles(&model, tokens, false).await?;
+                return Err(format!("Auto context unavailable: {}. Run full benchmark or set context_tokens explicitly.", selection.reason));
             }
             let id = begin_delegation(&app, &model, scope)?;
             app.task.send_modify(|state| state.set_delegation_context_tokens(id, tokens));
