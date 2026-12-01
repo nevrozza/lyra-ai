@@ -117,10 +117,20 @@ export function createDevices() {
       const remove = document.createElement('button');
       remove.className = 'unload';
       remove.type = 'button';
-      remove.textContent = 'Убрать разрешение';
+      const saved = (nodeProfile?.additional ?? []).some(entry => entry.id === project.id);
+      remove.textContent = !saved ? 'Убрать' : project.enabled ? 'Отключить доступ' : 'Разрешить доступ';
+      if (!project.enabled) {
+        row.dataset.disabledProject = '';
+        const note = document.createElement('span');
+        note.className = 'secondary';
+        note.textContent = 'Доступ отключён. Идентификатор и настройки сохранены.';
+        row.append(note);
+      }
       remove.addEventListener('click', () => {
-        if (!window.confirm('Убрать этот проект из разрешённых? Его файлы и история не удаляются.')) return;
-        additional = additional.filter(entry => entry.id !== project.id);
+        if (saved) {
+          if (project.enabled && !window.confirm('Отключить доступ к проекту? Его файлы и история не удаляются.')) return;
+          project.enabled = !project.enabled;
+        } else additional = additional.filter(entry => entry.id !== project.id);
         renderExtras();
         update();
       });
@@ -159,7 +169,7 @@ export function createDevices() {
     root: nodeRoot.value.trim(), native_checks: nodeChecks.checked,
     output_dirs: nodeChecks.checked ? nodeOutputs.value.split(/\r?\n/).map(line => line.trim()).filter(Boolean) : [],
     additional: additional.map(project => ({
-      id: project.id, name: project.name.trim(), root: project.root.trim(), native_checks: project.native_checks,
+      id: project.id, name: project.name.trim(), enabled: project.enabled, root: project.root.trim(), native_checks: project.native_checks,
       output_dirs: project.native_checks ? project.output_dirs : [],
     })),
   });
@@ -213,7 +223,7 @@ export function createDevices() {
     nodeSave.disabled = !online || busy || !nodeMode || !nodeRoot.value.trim()
       || (nodeChecks.checked && !nodeBackend) || nodeDraft().output_dirs.length > 16
       || additional.some(project => !project.name.trim() || !project.root.trim()
-        || (project.native_checks && (!nodeBackend || project.output_dirs.length > 16)));
+        || (project.enabled && project.native_checks && (!nodeBackend || project.output_dirs.length > 16)));
     get('device-node-launch').hidden = !nodeProfile || JSON.stringify(nodeDraft()) !== JSON.stringify({
       root: nodeProfile.root, native_checks: nodeProfile.native_checks, output_dirs: nodeProfile.output_dirs,
       additional: nodeProfile.additional ?? [],
@@ -370,7 +380,7 @@ export function createDevices() {
   for (const field of [nodeRoot, nodeChecks, nodeOutputs]) field.addEventListener('input', update);
   extraAdd.addEventListener('click', () => {
     if (extraAdd.disabled) return;
-    additional.push({ id: crypto.randomUUID(), name: '', root: '', native_checks: false, output_dirs: [] });
+    additional.push({ id: crypto.randomUUID(), name: '', enabled: true, root: '', native_checks: false, output_dirs: [] });
     renderExtras();
     update();
     extraList.lastElementChild?.querySelector('input')?.focus();
