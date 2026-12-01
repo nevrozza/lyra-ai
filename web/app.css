@@ -1155,3 +1155,7 @@ details[open] > .compact-settings-summary::before { transform: rotate(45deg); }
 .device-copy-row code, .device-copy-row pre { flex: 1; min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: .8rem; user-select: text; margin: 0; padding: 8px; border-radius: 6px; background: color-mix(in srgb, currentColor 7%, transparent); }
 .device-dialog [hidden] { display: none !important; }
 @media (max-width: 480px) { .device-copy-row { flex-direction: column; align-items: stretch !important; } .device-copy-row button { align-self: flex-end; } }
+
+.device-project-choice { align-items: flex-start; overflow-wrap: anywhere; min-width: 0; }
+.device-project-choice span { min-width: 0; }
+.device-fields > [data-disabled-project] { border-style: dashed; }
