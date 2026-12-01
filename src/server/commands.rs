@@ -295,7 +295,7 @@ pub(super) async fn run(
             );
         }
         let outcome = if native_sandbox {
-            execute_native(workspace, command, &mut actions).await
+            execute_native(workspace, command, &mut actions, &super::sandbox::Policy::default()).await
         } else {
             execute(workspace, command, &mut actions).await
         };
@@ -357,24 +357,26 @@ async fn execute_native(
     workspace: &Path,
     script: &str,
     actions: &mut watch::Receiver<Option<Action>>,
+    policy: &super::sandbox::Policy,
 ) -> io::Result<ResultBody> {
-    let prepared = super::sandbox::prepare(workspace, script)?;
+    let prepared = super::sandbox::prepare(workspace, script, policy)?;
     // The prepared scratch directory remains alive while the child runs.
     let mut prepared = prepared;
     supervise_prepared(&mut prepared.command, None, actions).await
 }
 
-pub(super) fn run_native_check(workspace: &Path, script: &str) -> io::Result<serde_json::Value> {
+pub(super) fn run_native_check(workspace: &Path, script: &str, policy: &super::sandbox::Policy) -> io::Result<serde_json::Value> {
     let backend = super::sandbox::backend()?;
     // Node serves stdio synchronously. A bounded command uses the same
     // supervisor as the normal terminal, on the workspace device.
     let (stop, mut actions) = watch::channel(None);
     let result = tokio::runtime::Builder::new_current_thread().enable_all().build()?
-        .block_on(execute_native(workspace, script, &mut actions))?;
+        .block_on(execute_native(workspace, script, &mut actions, policy))?;
     drop(stop);
     let mut result = serde_json::to_value(result)?;
     result["backend"] = serde_json::json!(backend);
-    result["policy"] = serde_json::json!("read-only");
+    result["policy"] = serde_json::json!(if policy.writable() { "output-write" } else { "read-only" });
+    result["output_dirs"] = serde_json::json!(policy.output_dirs());
     result["network"] = serde_json::json!(false);
     Ok(result)
 }
