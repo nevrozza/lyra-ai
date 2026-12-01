@@ -55,6 +55,14 @@ fn authorized(headers: &HeaderMap, token: &Token) -> bool {
         .and_then(|value| value.strip_prefix("Bearer ")).is_some_and(|value| token.matches(value))
 }
 
+pub(super) async fn script() -> impl IntoResponse {
+    ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("owner-ui.js"))
+}
+
+pub(super) async fn style() -> impl IntoResponse {
+    ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], include_str!("paired-client/style.css"))
+}
+
 pub(super) fn rejection(status: StatusCode) -> Response {
     if status == StatusCode::UNAUTHORIZED {
         (status, [(header::WWW_AUTHENTICATE, "Bearer")]).into_response()
