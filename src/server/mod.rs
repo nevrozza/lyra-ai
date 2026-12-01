@@ -228,25 +228,31 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
     if let Err((_, error)) = app.projects.recover_tasks() {
         eprintln!("Could not recover project tasks: {error}");
     }
-    let router = assets::routes()
-        .merge(runtime::routes())
-        .merge(devices::routes())
-        .merge(resources::routes())
-        .merge(runtime_profiles::routes())
-        .merge(delegation_quality::routes())
-        .merge(models::routes())
-        .merge(ollama_service::routes())
-        .merge(rustingstrata::routes())
-        .merge(ai_settings::routes())
-        .merge(mcp::routes())
-        .merge(mcp_servers::routes())
-        .merge(sessions::routes())
-        .merge(commands::routes())
-        .merge(skills::routes())
-        .merge(agents::routes())
-        .merge(projects::routes())
-        .layer(middleware::from_fn_with_state(app.clone(), local_only))
-        .with_state(app.clone());
+    // Build the protected surface from MCP alone, rather than registering
+    // all administrative endpoints and depending solely on middleware.
+    let router = if compute_requested {
+        mcp::routes()
+    } else {
+        assets::routes()
+            .merge(runtime::routes())
+            .merge(devices::routes())
+            .merge(resources::routes())
+            .merge(runtime_profiles::routes())
+            .merge(delegation_quality::routes())
+            .merge(models::routes())
+            .merge(ollama_service::routes())
+            .merge(rustingstrata::routes())
+            .merge(ai_settings::routes())
+            .merge(mcp::routes())
+            .merge(mcp_servers::routes())
+            .merge(sessions::routes())
+            .merge(commands::routes())
+            .merge(skills::routes())
+            .merge(agents::routes())
+            .merge(projects::routes())
+    }
+    .layer(middleware::from_fn_with_state(app.clone(), local_only))
+    .with_state(app.clone());
 
     if app.compute.is_some() {
         println!("Compute-only MCP: {}/mcp (loopback only; dashboard disabled)", app.origin);
