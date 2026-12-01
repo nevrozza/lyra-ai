@@ -1,7 +1,7 @@
 //! Loopback-only UI and authenticated Streamable HTTP MCP adapter.
 //! The owner UI token is separate from the MCP token, and neither is sent
 //! to the compute peer.
-use std::{collections::BTreeMap, path::PathBuf, sync::{Arc, Mutex}, time::Duration};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
 
 use axum::{
     Json, Router,
@@ -14,25 +14,19 @@ use axum::{
 use lyra_agent::{
     client_connection::ClientStatus,
     client_link::{Handle, Outcome, Request as Rpc},
-    client_pairing::Token,
     client_store::LocalMcp,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::watch;
 
-use super::{node_access, node_approval, projects};
+use super::{connection, node_access, node_approval, projects};
+use crate::server::owner_http;
 
 pub(super) struct StateData {
-    pub(super) host: String,
-    pub(super) ui_token: Token,
+    pub(super) owner: owner_http::Owner,
     pub(super) local_mcp: LocalMcp,
-    pub(super) status: watch::Receiver<ClientStatus>,
-    pub(super) ready: watch::Receiver<Option<Handle>>,
     pub(super) projects: Arc<projects::Live>,
-    pub(super) synced: watch::Receiver<BTreeMap<String, u64>>,
-    pub(super) paired: bool,
-    pub(super) error: Mutex<Option<String>>,
+    pub(super) control: connection::Controller,
 }
 
 type Shared = Arc<StateData>;
@@ -47,6 +41,8 @@ pub(super) fn routes(state: Shared) -> Router {
         .route("/style.css", get(|| async { ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], include_str!("style.css")) }))
         .route("/local/status", get(status))
         .route("/local/token", post(token))
+        .route("/local/pair", post(pair))
+        .route("/local/forget", post(forget))
         .route("/local/access", post(access))
         .route("/local/projects", post(add_project))
         .route("/local/projects/{id}/disable", post(disable_project))
@@ -59,48 +55,25 @@ pub(super) fn routes(state: Shared) -> Router {
         .with_state(state)
 }
 
-fn authorized(headers: &HeaderMap, token: &Token) -> bool {
-    headers.get(header::AUTHORIZATION).and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer ")).is_some_and(|value| token.matches(value))
-}
-
 async fn local_only(State(state): State<Shared>, request: Request, next: Next) -> Response {
-    let host = request.headers().get(header::HOST).and_then(|value| value.to_str().ok());
-    let origin = request.headers().get(header::ORIGIN);
-    let expected = format!("http://{}", state.host);
-    let same_origin = origin.is_some_and(|value| value.as_bytes() == expected.as_bytes());
-    let path = request.uri().path();
-    let is_mcp = path == "/mcp";
-    let is_ui = path.starts_with("/local/");
-    if host != Some(state.host.as_str()) || (origin.is_some() && !same_origin)
-        || (is_ui && request.method() == axum::http::Method::POST && !same_origin) {
-        return StatusCode::FORBIDDEN.into_response();
+    match state.owner.check(&request, Some(state.local_mcp.token())) {
+        Ok(()) => owner_http::protect(next.run(request).await),
+        Err(status) => owner_http::rejection(status),
     }
-    if (is_mcp && !authorized(request.headers(), state.local_mcp.token()))
-        || (is_ui && !authorized(request.headers(), &state.ui_token)) {
-        return (StatusCode::UNAUTHORIZED, [(header::WWW_AUTHENTICATE, "Bearer")]).into_response();
-    }
-    let mut response = next.run(request).await;
-    let headers = response.headers_mut();
-    headers.insert(header::CACHE_CONTROL, header::HeaderValue::from_static("no-store"));
-    headers.insert(header::X_CONTENT_TYPE_OPTIONS, header::HeaderValue::from_static("nosniff"));
-    headers.insert(header::REFERRER_POLICY, header::HeaderValue::from_static("no-referrer"));
-    headers.insert(header::CONTENT_SECURITY_POLICY, header::HeaderValue::from_static(
-        "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"));
-    response
 }
 
 fn ready_handle(state: &StateData) -> Option<Handle> {
-    state.ready.borrow().as_ref().filter(|handle| !*handle.closed().borrow()).cloned()
+    state.control.ready.borrow().as_ref().filter(|handle| !*handle.closed().borrow()).cloned()
 }
 
 async fn status(State(state): State<Shared>) -> Result<Json<Value>, ApiError> {
-    let transport = match &*state.status.borrow() {
+    let view = state.control.view.borrow().clone();
+    let transport = match &*state.control.status.borrow() {
         ClientStatus::Connecting => "connecting",
         ClientStatus::Authenticated(_) if ready_handle(&state).is_some() => "ready",
         ClientStatus::Authenticated(_) => "syncing",
         ClientStatus::Reconnecting { .. } => "reconnecting",
-        ClientStatus::Stopped if !state.paired => "not_paired",
+        ClientStatus::Stopped if view.endpoint.is_none() => "not_paired",
         ClientStatus::Stopped => "stopped",
     };
     let gate = node_access::status().map_err(failed)?;
@@ -108,14 +81,32 @@ async fn status(State(state): State<Shared>) -> Result<Json<Value>, ApiError> {
     let (projects, project_approvals) = state.projects.view();
     Ok(Json(json!({
         "transport": transport,
-        "endpoint": format!("http://{}/mcp", state.host),
+        "endpoint": format!("http://{}/mcp", state.owner.host()),
+        "compute_endpoint": view.endpoint,
+        "pairing_busy": view.busy,
+        "failed_cleanup": view.failed_cleanup,
         "access": !gate.blocked,
         "projects": projects,
         "project_approvals": project_approvals,
-        "synced": if ready_handle(&state).is_some() && !gate.blocked { state.synced.borrow().clone() } else { BTreeMap::new() },
+        "synced": if ready_handle(&state).is_some() && !gate.blocked { state.control.synced.borrow().clone() } else { BTreeMap::new() },
         "approvals": approvals,
-        "error": *state.error.lock().expect("client error"),
+        "error": view.error,
     })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Pair { bundle: String }
+
+async fn pair(State(state): State<Shared>, Json(input): Json<Pair>) -> Result<StatusCode, ApiError> {
+    if input.bundle.len() > 8192 { return Err(failed("Pairing bundle too large")); }
+    state.control.submit(connection::Action::Pair(input.bundle)).await.map_err(failed)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn forget(State(state): State<Shared>) -> Result<StatusCode, ApiError> {
+    state.control.submit(connection::Action::Forget).await.map_err(failed)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn token(State(state): State<Shared>) -> Json<Value> {
@@ -127,10 +118,16 @@ async fn token(State(state): State<Shared>) -> Json<Value> {
 struct Access { enabled: bool }
 
 async fn access(State(state): State<Shared>, Json(input): Json<Access>) -> Result<StatusCode, ApiError> {
+    if input.enabled {
+        let view = state.control.view.borrow();
+        if view.endpoint.is_none() || view.busy || view.failed_cleanup {
+            return Err((StatusCode::CONFLICT, "Pair a compute PC and finish connection settings first".into()));
+        }
+    }
     node_access::set_blocked(!input.enabled).map_err(failed)?;
     // A changed generation cannot reopen old sessions. Reconnect with the
     // new manifest, even when the previous connection was still syncing.
-    if let Some(handle) = state.status.borrow().handle() { handle.close(); }
+    if let Some(handle) = state.control.handle() { handle.close(); }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -150,7 +147,7 @@ async fn add_project(State(state): State<Shared>, Json(input): Json<AddProject>)
 
 async fn disable_project(State(state): State<Shared>, Path(id): Path<String>) -> Result<StatusCode, ApiError> {
     state.projects.disable(&id).map_err(failed)?;
-    if let Some(handle) = state.status.borrow().handle() { handle.close(); }
+    if let Some(handle) = state.control.handle() { handle.close(); }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -237,7 +234,7 @@ fn register_project(state: &StateData, message: &Value) -> Response {
             .map_err(|error| error.to_string())?;
         let gate = node_access::status().map_err(|error| error.to_string())?;
         let synced = if ready_handle(state).is_some() && !gate.blocked {
-            state.synced.borrow().clone()
+            state.control.synced.borrow().clone()
         } else { BTreeMap::new() };
         state.projects.request(&input.root, input.name, &synced).map_err(|error| error.to_string())
     })();

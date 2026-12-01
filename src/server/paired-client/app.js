@@ -28,10 +28,22 @@ function action(label, fn) {
   button.onclick = async () => { button.disabled = true; try { await fn(); await refresh(); } catch (e) { error(e.message); } finally { button.disabled = false; } };
   return button;
 }
-const states = { not_paired: ["Нет сопряжения", "На ПК введи pair, затем запусти lyra-client pair на этом устройстве."], connecting: ["Подключение", "Устанавливаем защищённое соединение."], syncing: ["Синхронизация", "Проверяем доступные проекты и runtime."], ready: ["Подключено", "Локальный MCP готов к работе."], reconnecting: ["Переподключение", "Восстанавливаем защищённое соединение."], stopped: ["Остановлено", "Соединение остановлено. Проверь ошибку и перезапусти клиент."] };
+const states = { not_paired: ["Нет сопряжения", "Создай код в Lyra Compute на ПК и вставь сюда."], connecting: ["Подключение", "Устанавливаем защищённое соединение."], syncing: ["Синхронизация", "Проверяем доступные проекты и runtime."], ready: ["Подключено", "Локальный MCP готов к работе."], reconnecting: ["Переподключение", "Восстанавливаем защищённое соединение."], stopped: ["Остановлено", "Соединение остановлено. Проверь ошибку и перезапусти клиент."] };
 let latest;
 let refreshing = false;
 let changingAccess = false;
+let pairingAction = false;
+function renderPairing() {
+  const paired = !!latest?.compute_endpoint;
+  const busy = pairingAction || !!latest?.pairing_busy;
+  $("pairing").hidden = paired;
+  $("compute-address").hidden = !paired;
+  $("compute-address").textContent = latest?.compute_endpoint || "";
+  $("pair").disabled = !latest || busy || !!latest.failed_cleanup || !$("pairing-bundle").value.trim();
+  $("forget").hidden = !paired;
+  $("forget").disabled = busy || !!latest?.failed_cleanup;
+  if (!changingAccess) $("access").disabled = !paired || busy || !!latest?.failed_cleanup;
+}
 async function refresh() {
   if (refreshing) return;
   refreshing = true;
@@ -42,7 +54,8 @@ async function refresh() {
     $("connection").textContent = label[0];
     $("connection").dataset.state = state.transport;
     $("detail").textContent = label[1];
-    if (!changingAccess) { $("access").checked = state.access; $("access").disabled = false; }
+    if (!changingAccess) $("access").checked = state.access;
+    renderPairing();
     $("endpoint").textContent = state.endpoint;
     const list = $("projects"); list.replaceChildren();
     for (const project of state.projects) {
@@ -87,7 +100,7 @@ $("access").onchange = async () => {
   changingAccess = true; $("access").disabled = true;
   try { await api("/local/access", { enabled: $("access").checked }); }
   catch (e) { error(e.message); }
-  finally { changingAccess = false; await refresh(); $("access").disabled = !latest; }
+  finally { changingAccess = false; await refresh(); renderPairing(); }
 };
 $("show-token").onclick = async () => {
   try {
@@ -106,5 +119,21 @@ $("project-form").onsubmit = async event => {
     event.target.reset(); await refresh();
   } catch (e) { error(e.message); }
   finally { $("add-project").disabled = false; }
+};
+$("pairing-bundle").oninput = renderPairing;
+$("pair").onclick = async () => {
+  pairingAction = true; renderPairing();
+  const bundle = $("pairing-bundle").value.trim();
+  $("pairing-bundle").value = "";
+  try { await api("/local/pair", {bundle}); await refresh(); }
+  catch(e) { error(e.message); }
+  finally { pairingAction = false; renderPairing(); }
+};
+$("forget").onclick = async () => {
+  if (!confirm("Забыть вычислительный ПК? Текущая работа будет остановлена. Старое сопряжение нужно отозвать также на самом ПК.")) return;
+  pairingAction = true; renderPairing();
+  try { await api("/local/forget", {}); await refresh(); }
+  catch(e) { error(e.message); }
+  finally { pairingAction = false; renderPairing(); }
 };
 refresh(); setInterval(refresh, 2000);
