@@ -17,7 +17,7 @@ For a new destination, create a folderless project and saved Work chat; assign o
 
 **Compute-only:** MCP's restrictions override this guide. Select the authorized project by remote_workspace identity and exact root; use its project_id, omit workspace and use relative paths. Ask the owner if no project matches. Serial local-worker steps only; no local registration/bootstrap, unrestricted shell, local skills/MCP, Code Mode, external or launch steps. Use advertised owner-enabled sandboxed checks (read-only workspace, private scratch) and non-review builds (only approved output directories). Native commands may need one-shot laptop approval. Denial, timeout, stop or revoked/unavailable Node access is a blocker: no equivalent retry, reconnect or bypass without new authorization. Never switch to desktop resources to circumvent restrictions.
 
-Guarded file tools are mandatory. FILE_CHANGED: reread; FILE_LOCKED: respect dependency, never bypass with shell. Review is read-only. Choose relevant enabled skills by exact name, including requested available ones; omit `skills` for the enabled non-role catalog. Do not restore disabled skills. Worker MCP configuration requires authorization; prefer environment references for secrets and test discovery, not external execution.
+Guarded file tools are mandatory. FILE_CHANGED: reread; FILE_LOCKED: respect dependency, never bypass with shell. Review is read-only. Choose relevant enabled skills by exact name, including requested available ones; omit `skills` for the enabled non-role catalog. Do not restore disabled skills. Propose new worker MCP servers disabled; only the owner may approve/enable or edit their connections. Test discovery only after approval; use environment references for secrets.
 
 ## Select a worker
 
@@ -37,7 +37,7 @@ Briefly settle what you decide, what workers discover/execute, dependencies, gen
 | Specific status/evidence | `get_project_tasks` or `read_project_session` |
 | Paused task recovery | `retry_project_task`, then await original ID |
 
-Use stable `batch_id`; repeat identical payload only after lost response. Await original IDs, never poll; timeout does not cancel. Pass known_completed_ids only for inspected handoffs. Use named groups, concise group_brief, unique keys and real `after` dependencies (information, artifacts, ordered same-file writers). Update only the brief with current brief_revision; Lyra generates read-only CONTEXT.md. Enable parallel only for independent work with memory headroom.
+Use stable `batch_id`; repeat identical payload only after lost response. Await original IDs, never poll; timeout does not cancel. Pass known_completed_ids only for inspected handoffs. Use named groups for related multi-step work, concise group_brief, unique keys and real `after` dependencies (information, artifacts, ordered same-file writers). Update only the brief with current brief_revision; Lyra generates read-only CONTEXT.md. Enable parallel only for independent work with memory headroom.
 
 A manual checkpoint is necessary only for unresolved consequential decisions or explicit user approval. Approve/correct the proposal before dependent implementation; otherwise await automatic review/fixes and final results. Keep unrelated settled work moving.
 
@@ -47,7 +47,7 @@ A manual checkpoint is necessary only for unresolved consequential decisions or 
 - Verified paths/symbols, current behavior, prerequisite contracts and focused discovery needs.
 - Concrete ordered actions, data flow, invariants, errors/edge cases; decide cross-component interfaces yourself.
 - Intended files (not allowlist), workspace, dependencies, approved design and permissions.
-- Focused real checks and expected outcomes; discover commands rather than inventing them.
+- Focused authorized checks and expected outcomes; discover commands rather than inventing them. Carry user restrictions (including no build/test) into implementation, review and correction assignments.
 - Handoff: decisions, changed paths, actual checks, unmet requirements/blockers; honor structured verdicts.
 
 Low needs exact before/after and objective check; Medium needs settled contracts and concrete steps; High gets bounded difficult work, not an unresolved product goal. Allow local implementation judgment within the contract.
@@ -58,7 +58,7 @@ Mechanical, objectively checked work may use one worker plus orchestrator accept
 
 Verify against original criteria, using local review and actual checks. Inspect critical paths/diffs/artifacts when risk or weak evidence warrants it; expand on discrepancies. A summary, Completed or finish_task alone is not proof. Distinguish observed checks from unavailable ones.
 
-For context_full, output_limit or interrupted, inspect saved outcomes/current files and retry the original queued ID with remaining work only. Use fresh_chat:true when needed, mandatory after interruption; never clone/recreate a queued task or blindly replay writes. Missing finish_task alone does not trigger inference. User cancellation is intentional: no retry, model replacement or follow-up without explicit permission. See [recovery](references/models-and-context.md#recover-an-overflow).
+For context_full, output_limit or interrupted, inspect saved outcomes/current files and retry the original queued ID with remaining work only. Use fresh_chat:true when needed, mandatory after interruption; never clone/recreate a queued task or blindly replay writes. Missing finish_task alone does not trigger inference. If `result_save_failed`, resolve storage/publication; the worker has finished and must not run again. User cancellation is intentional: no retry, model replacement or follow-up without explicit permission. See [recovery](references/models-and-context.md#recover-an-overflow).
 
 ## Benchmarks and Code Mode
 

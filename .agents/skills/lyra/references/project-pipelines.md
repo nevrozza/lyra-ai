@@ -2,25 +2,15 @@
 
 ## Required pipelines
 
-Prefer one coherent worker that can implement and verify the outcome; split only for context, real dependencies, complexity or execution cost. A fully specified mechanical edit with an objective check needs only that worker and orchestrator acceptance of actual evidence. Substantial/risky/uncertain changes and requested reviews require an independent eligible reviewer. Reserve it before dispatch, choose a context-feasible model that did not implement/fix the changes, and attach follow_up.review to the real final integration/implementation step. If no such worker fits, report the limitation; fallback requires authorization. Do not manufacture an integration edit or review merely to satisfy a pipeline.
+Use the main guide's planning, assignment and acceptance rules. This reference adds queue mechanics, structured examples and exception handling. The normal pipeline is one coherent worker or a settled dependency graph; independent review is attached to the real final step when required.
 
 ## Delegated delivery and exact file paths
 
-Resolve named chats and registered folders with list_projects, verify mode and relevant saved results. Work in the authorized workspace, specify intended files as plain paths in prompts (not an allowlist). For new destinations use the folderless bootstrap in the main guide; never deploy, relocate or overwrite unexpected files without permission. Worker uses guarded writes; checks can use permitted shell commands but never bypass locks or role/scope restrictions. Verify actual directory, exact paths, expected contents and observable outcomes using the smallest sufficient evidence. For low-risk, objectively checked work, accept credible check results and targeted artifact evidence; for consequential changes, inspect critical paths/diffs or outputs independently. Use local review evidence rather than repeating an entire review by default. Expand inspection when evidence is missing, inconsistent, untrustworthy or insufficient for the risk. If missing/misnamed/failed, prescribe a focused correction and repeat required review. Report checks actually run and blockers.
+Specify the authorized project and intended paths (not a write allowlist). Verify the actual destination, names, contents and observable outcome with evidence proportionate to risk. Expand inspection only when evidence is inadequate or inconsistent. Existing folders require explicit registration; new destinations follow the main guide's folderless bootstrap.
 
 ## Split work on a single file
 
-A single file can need ordered passes when context requires it. Give the first worker a concrete complete slice and the next an explicit dependency on its result; never allow parallel mutations of the same file. Each prompt states exact section, integration contract, preserved content and focused check. No quota on files or chats.
-
-### Worked example with one self-contained landing page
-
-If one worker fits, give it the approved semantic structure, visual tokens/layout, responsive rules, interaction details and verification requirements in one prompt. If not, assign a coherent skeleton/section pass, then ordered style/interaction passes with explicit anchors and shared contracts. Final real integration verifies the requested page as a whole; attach independent review when warranted. Do not split by template or invent a design approval gate.
-
-## Planning and checkpoints
-
-Before dispatch, decide the delegation and acceptance strategy in proportion to the task. Ground observable requirements, relevant facts and risk. Delegate focused discovery when cheaper than inspecting the repository yourself: ask for verified paths/symbols, findings, uncertainties and a concise recommendation rather than raw file dumps. Settle consequential interfaces yourself, prefer vertical slices over arbitrary layers and budget each worker and reviewer using [context-fit planning](models-and-context.md#context-fit-planning).
-
-Choose a manual checkpoint only when its result could materially change the plan or when the user explicitly requires approval. Examples: an unresolved visual direction or architecture, a diagnosis that changes the repair strategy, or an irreversible/high-impact decision. A known bug, settled feature or ordinary refactor normally needs no intermediate orchestrator approval. Submit the largest settled graph; use queue dependencies for routine handoffs, integration, checks and review/fix cycles. Do not wait between settled stages just to read their outputs.
+If one worker cannot fit the whole file, give successive workers complete slices with exact section anchors, shared contracts and explicit after dependencies. Never schedule parallel writes to that file. For a landing page, include semantic structure, approved design tokens, responsive behavior and interactions; one assignment is preferable when it fits.
 
 ## Plan and submit
 
@@ -28,7 +18,7 @@ Use the main guide's technical specification checklist. Group related multi-chat
 
 ### Calibrated task briefs
 
-Low: exact replacement, verified location, no reasoning or implementation, focused objective check. Medium: settled interface, specific files/symbols, ordered implementation, invariants, errors/edge cases, check and handoff. High: bounded difficult design/implementation/review with original criteria and concrete evidence; permit justified local decisions. The orchestrator decides cross-component design and supplies precise technical steps. Do not pass a vague user request or micromanage each tool call. Use measured capability and peak context to decide whether several coupled files belong together.
+Apply the main guide's checklist and role levels. Give verified paths, contracts, concrete actions and checks; avoid both vague product goals and tool-call micromanagement.
 
 ### Example batch
 
@@ -68,13 +58,9 @@ Replace model placeholders with exact inspected catalog tags and choose the proj
 
 The example assumes the response contract is settled. The API and client steps are submitted together, with the client as the final real integration step and the independent reviewer attached. Lyra runs the review and any necessary fixes before the wait returns. Choose an eligible reviewer tag distinct from the implementation tags. If client and API can truly overlap, add a real integration/check step depending on both and attach the review there.
 
-## Example: context-limited website implementation
-
-Settle visual contract and acceptance criteria first; only use a discovery/design checkpoint if consequential choices remain. Assign coherent sections with exact semantic structure, approved design tokens, responsive behavior and interactions. If a single worker cannot fit, use real dependencies between section and integration steps; order shared-file writes. Attach review to the actual assembled page. Do not force separate files if the user requests one; do not reserve High for routine work if it is the only eligible reviewer.
-
 ## Review and fix
 
-When independent review is warranted, attach follow_up.review to the real last implementation/integration step. Lyra checks the assembled diff, schedules coherent correction assignments, and repeats review up to three rounds. Review must be read-only and inspect original criteria, relevant diff/source, tests and actual checks; a completion flag does not imply pass.
+Automatic review schedules coherent corrections and re-reviews the assembled result (up to three rounds). Carry original criteria and user execution restrictions through each round; a completion flag is not a pass.
 
 For each confirmed blocker use location, issue, instructions (verified code pointers, concrete steps, constraints, edge cases), check, exact eligible model and after in the requested JSON verdict. Keep report within the advertised byte limits. Group tightly coupled defects if one worker can implement and verify them within context; separate only for real dependencies or capacity. Order shared-file fixes via after; independent ones may overlap. The fix limit counts assignments, not symptoms. If no fix slots or eligible model remain, still review the result and report unresolved issues, not invented model tags. Never downgrade for memory or let the independent reviewer implement fixes. In standalone review the orchestrator translates findings into equivalent detailed worker assignments and coordinates re-review.
 
@@ -90,19 +76,14 @@ Use `external: true` when a user-authorized external tool must perform a step, s
 
 Prefer one `enqueue_and_wait` with `batch` containing the entire settled graph (including its review/fix configuration) and a stable `batch_id`. Use `enqueue_project_tasks` only when independent useful work can overlap or you must submit without waiting; then call `await_project_tasks` with the returned task IDs. Do not use `get_project_tasks` in a polling loop.
 
-The server waits asynchronously for queue changes, follows automatic review/fix rounds and unresolved prerequisites, and returns `reason`, `task_ids`, compact `tasks`, and any `attention` entries. Use the returned IDs as the task scope. On subsequent awaits, pass `known_completed_ids` for completed handoffs you have already read; failures and pauses are never suppressed. The default server wait is 3300 seconds; configure Codex's MCP timeout to 3600 seconds (see the repository README). Do not shorten waits merely to watch progress; the dashboard shows it.
+The server follows dependencies and automatic review/fix rounds, returning `reason`, `task_ids`, compact `tasks` and `attention`. Use original IDs and `known_completed_ids` only for inspected completed handoffs. Default wait: 3300 seconds; MCP timeout: 3600 seconds (README). Do not shorten waits just to watch progress.
 
 - `completed`: all requested tasks and automatic follow-ups completed; inspect the assembled result for final acceptance, or resolve the specific decision for which this batch was deliberately bounded. Do not insert a new review merely because the batch returned.
-- `attention_required`: handle the listed paused, failed, cancelled or interrupted task, or run the ready external step with its returned prompt and complete it using `complete_project_step`. Do not await the unchanged blocked scope repeatedly. Independent tasks may continue; await their IDs separately if needed.
+- `attention_required`: resolve the indicated blocker or complete a ready authorized external step. `result_save_failed` means execution ended but publication failed: resolve storage; do not retry inference. Independent tasks may continue; await their IDs separately. Do not repeatedly await an unchanged blocked scope.
 - `timeout`: work may still be running; await the same IDs again, omitting already-read completed results. If the MCP transport lost the combined response before IDs arrived, repeat exactly the same batch ID and payload, or recover IDs with a one-off inspection. Never create a second batch as a timeout recovery.
 - `stopped`: the Lyra service is stopping; do not assume success or restart tasks automatically.
 
-User command approvals still happen in the dashboard. Manual checkpoints are exceptional: pause only a branch needing an unresolved consequential decision or actionable attention. Do not interrupt a settled dependency graph for routine checks or findings. Read a specific blocked or failed step and its evidence before deciding recovery.
-
-- `queued` or `running` means the task is pending. Respect tool and shell approvals.
-- `context_full`, `output_limit` or `interrupted` means the step can be recovered and dependent work is waiting. Use `retry_project_task` on the original queued task ID for recovery; set `fresh_chat: true` to let Lyra create and bind a fresh continuation (mandatory after interruption). Never copy the chat or enqueue a duplicate recovery task. Inspect current files and saved tool outcomes first, then await the original ID, or cancel when appropriate. Use the [context recovery procedure](models-and-context.md#recover-an-overflow).
-- Use `cancel_project_task` for an authorized cancellation of a queued or context-paused task. A running task can be stopped from its dashboard chat.
-- Validate completed results against the goal. Record verification, changed files, and any remaining blockers in the user's language.
+User command approvals still happen in the Dashboard. Use [context recovery](models-and-context.md#recover-an-overflow) for paused or interrupted steps; inspect evidence first. Cancel queued/paused work with `cancel_project_task` when authorized; stop running work from its Dashboard chat. Report actual acceptance evidence and remaining blockers.
 
 ### Intentional user cancellation
 
@@ -119,16 +100,15 @@ Workers report decisions, paths, checks and blockers; orchestrator reads handoff
 
 ## Orchestrator-led checkpoints
 
-This is an exception to autonomous execution, not the standard pipeline. Use the existing queue, group context and brief revision APIs; `after` waits for attached automatic review/fix cycles but does not constitute approval of an unresolved design. Plan the decision boundary before dispatch when foreseeable, and pause only the dependent branch when a consequential decision genuinely cannot be settled up front or an unexpected contract-changing blocker arises. Keep unrelated settled work queued. Read only the evidence needed to make that decision, then release the remaining settled graph; do not make a checkpoint a second full implementation or review.
+For genuinely unresolved consequential decisions (or explicit approval requirements), pause only the dependent branch:
 
-For such an unsettled design/architecture or other consequential decision:
-1. Create the group and its shared user requirements. Enqueue only the discovery/design step(s). Require a concrete, inspectable text proposal and evidence, not an implementation.
-2. Use enqueue_and_wait or await_project_tasks on the returned IDs. Inspect the returned handoff; use get_group_context or read_project_session only when necessary for missing context/evidence. A Completed status alone does not prove that the proposal or actual work meets the acceptance criteria. Inspect finish_task confirmation and the actual result yourself. Lyra does not send a follow-up prompt to obtain a missing confirmation.
-3. Personally evaluate whether it meets the original goal, has a coherent idea and is feasible. Accept it, make minor textual corrections yourself, or delegate a substantial revision with targeted feedback. Stay within the user's permission; do not edit implementation code when workers are meant to execute it. No extra model run for a small decision you can settle yourself.
-4. Persist the approved contract in the shared group brief using its current revision, preserving requirements and stating which earlier candidate it supersedes. Then submit the entire remaining settled implementation/integration graph with the approved contract, precise execution plans and automatic review/fix configuration; use after for the actual prerequisite IDs. If a prior text proposal is inadequate, do not schedule its implementation.
-5. Let the local review/fix loop handle routine technical checks and settled corrections without intervention. Inspect the returned implementation handoffs and assembled result at completion; intervene only if a blocker or contract-changing correction requires it. Personally assess the final result against the user's goal, not merely the review JSON.
+1. Submit discovery/design with concrete inspectable proposal, evidence and shared requirements.
+2. Await original IDs and inspect the handoff; fetch specific missing evidence only. No extra inference for missing finish_task alone.
+3. Accept, make minor textual corrections, or delegate substantive revision with precise feedback. Do not implement an unapproved proposal or take over worker implementation.
+4. Save the approved contract in the group brief with its current revision and mark superseded decisions. Submit the remaining settled graph with actual prerequisites and review configuration.
+5. Let automatic checks and corrections proceed; intervene only for blockers or contract changes. Accept the assembled result against original criteria.
 
-For example, a proposed exhibition landing design might specify palette, hierarchy, grid, hero artwork, and mobile treatment. The orchestrator can reject a generic corporate hero, choose an editorial composition, correct the hierarchy and approve a coherent visual contract in CONTEXT.md. Only then should a new chat receive a precise implementation plan (semantic structure, approved visual tokens and layout, anchor behavior, responsive rules, and concrete verification). If a larger conceptual rework is needed, ask the designer for that revision before implementation. This does not authorize writing the implementation instead of the worker.
 
-Do not make ordinary work pass through this process. Both independent and sequential settled tasks belong in one autonomous graph. A manual decision boundary, not a task count, determines when another orchestrator submission is necessary. A task that returns task_incomplete/task_blocked does not release its dependents. Inspect it before deciding on recovery; never override user cancellation.
+Example: for an unresolved landing-page design, decide palette, hierarchy, grid, hero and mobile treatment from a proposal. Persist the approved visual contract before assigning the implementation. For a settled design, skip this checkpoint entirely.
 
+An incomplete/blocked task does not release dependents. Do not override cancellation or create duplicate tasks to bypass a blocker.
