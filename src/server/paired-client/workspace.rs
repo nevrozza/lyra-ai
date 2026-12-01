@@ -85,8 +85,7 @@ pub(super) async fn serve(
     synced: watch::Sender<BTreeMap<String, u64>>,
 ) -> io::Result<()> {
     let handle = link.handle();
-    let admission = if node_access::status()?.blocked { None }
-        else { Some(node_access::Admission::capture()?) };
+    let admission = node_access::Admission::capture_optional()?;
     let approved = updates.borrow_and_update().clone();
     let initial = if admission.is_some() { approved.as_slice() } else { &[] };
     let mapping = match publish(&handle, initial).await {
@@ -106,11 +105,19 @@ pub(super) async fn serve(
     tokio::pin!(sync);
     let mut session: Option<Session> = None;
     let mut next_id = 1u64;
+    let mut revocation = tokio::time::interval(Duration::from_millis(250));
+    revocation.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let result: io::Result<()> = async {
         loop {
             let has_session = session.is_some();
             tokio::select! {
                 biased;
+                _ = revocation.tick(), if admission.is_some() => {
+                    if admission.as_ref().is_some_and(|admission| admission.revoked()) {
+                        break;
+                    }
+                }
+                updated = &mut sync => { updated?; break; }
                 incoming = link.recv() => {
                     let Some(incoming) = incoming else { break; };
                     let (request, reply) = incoming.into_parts();
@@ -165,18 +172,12 @@ pub(super) async fn serve(
                         }
                     }
                 }
-                updated = &mut sync => { updated?; break; }
                 response = async { session.as_mut().expect("active session").responses.recv().await }, if has_session => {
                     let Some(frame) = response else { return Err(io::Error::other("Guarded workspace worker stopped")); };
                     let reply = session.as_mut().expect("active session").pending.take()
                         .ok_or_else(|| io::Error::other("Unexpected workspace reply"))?;
                     let value = serde_json::from_slice::<Value>(&frame)?;
                     reply.send(Outcome::Ok(value))?;
-                }
-                _ = tokio::time::sleep(Duration::from_millis(250)), if admission.is_some() => {
-                    if admission.as_ref().is_some_and(|admission| admission.revoked()) {
-                        break;
-                    }
                 }
             }
         }

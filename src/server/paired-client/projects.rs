@@ -106,8 +106,8 @@ impl Registry {
         let guard = remote_fs::Root::capture(&root)?;
         let identity = guard.identity()?;
         if native_checks {
-            super::sandbox::backend()?;
-            super::sandbox::Policy::new(&root, Vec::new())?;
+            crate::server::sandbox::backend()?;
+            crate::server::sandbox::Policy::new(&root, Vec::new())?;
         }
         if let Some(entry) = self.entries.iter_mut().find(|entry| entry.root == root) {
             if entry.identity != identity { return Err(invalid("Registered directory was replaced; old project cannot be rebound")); }
@@ -143,31 +143,28 @@ impl Registry {
         })).collect())
     }
 
-    pub(super) fn approved(&self) -> io::Result<Vec<Approved>> {
-        self.entries.iter().filter(|entry| entry.enabled).map(|entry| {
-            let root = node::validate_root(&entry.root)?;
-            if root != entry.root { return Err(invalid("Registered workspace path changed")); }
-            let guard = remote_fs::Root::capture(&root)?;
-            if guard.identity()? != entry.identity { return Err(invalid("Registered workspace directory was replaced")); }
-            if entry.native_checks {
-                super::sandbox::backend()?;
-                super::sandbox::Policy::new(&root, Vec::new())?;
-            }
-            Ok(Approved {
-                project: Project {
-                    id: entry.id.clone(), name: entry.name.clone(),
-                    root: root.to_str().ok_or_else(|| invalid("Workspace path is not UTF-8"))?.to_owned(),
-                },
-                profile: WorkspaceProfile {
-                    id: entry.id.clone(), name: entry.name.clone(), root, enabled: true,
-                    native_checks: entry.native_checks, command_approval: node_approval::Mode::Ask, output_dirs: Vec::new(),
-                },
-                guard,
-            })
-        }).collect()
+    fn approve(entry: &Entry) -> io::Result<Approved> {
+        let root = node::validate_root(&entry.root)?;
+        if root != entry.root { return Err(invalid("Registered workspace path changed")); }
+        let guard = remote_fs::Root::capture(&root)?;
+        if guard.identity()? != entry.identity { return Err(invalid("Registered workspace directory was replaced")); }
+        if entry.native_checks {
+            crate::server::sandbox::backend()?;
+            crate::server::sandbox::Policy::new(&root, Vec::new())?;
+        }
+        Ok(Approved {
+            project: Project {
+                id: entry.id.clone(), name: entry.name.clone(),
+                root: root.to_str().ok_or_else(|| invalid("Workspace path is not UTF-8"))?.to_owned(),
+            },
+            profile: WorkspaceProfile {
+                id: entry.id.clone(), name: entry.name.clone(), root, enabled: true,
+                native_checks: entry.native_checks, command_approval: node_approval::Mode::Ask, output_dirs: Vec::new(),
+            },
+            guard,
+        })
     }
 }
-
 
 const MAX_PENDING: usize = 16;
 const APPROVAL_LIFETIME: Duration = Duration::from_secs(300);
@@ -184,6 +181,7 @@ struct Pending {
 struct Local {
     registry: Registry,
     pending: Vec<Pending>,
+    unavailable: BTreeMap<String, String>,
 }
 
 /// Local authorization is independent from the remote manifest. An addition
@@ -198,8 +196,18 @@ pub(super) struct Live {
 impl Live {
     pub(super) fn open(data: PathBuf) -> io::Result<Self> {
         let registry = Registry::load(&data)?;
-        let updates = watch::channel(Arc::new(registry.approved()?)).0;
-        Ok(Self { data, local: Mutex::new(Local { registry, pending: Vec::new() }), updates })
+        // A missing disk or changed project directory must not prevent
+        // access to the owner UI. Exclude it from the advertised manifest.
+        let mut approved = Vec::new();
+        let mut unavailable = BTreeMap::new();
+        for entry in registry.entries.iter().filter(|entry| entry.enabled) {
+            match Registry::approve(entry) {
+                Ok(project) => approved.push(project),
+                Err(error) => { unavailable.insert(entry.id.clone(), error.to_string()); }
+            }
+        }
+        let updates = watch::channel(Arc::new(approved)).0;
+        Ok(Self { data, local: Mutex::new(Local { registry, pending: Vec::new(), unavailable }), updates })
     }
 
     pub(super) fn subscribe(&self) -> watch::Receiver<Arc<Vec<Approved>>> { self.updates.subscribe() }
@@ -210,7 +218,15 @@ impl Live {
         let pending = local.pending.iter().filter(|request| !request.denied).map(|request| json!({
             "id": request.id, "root": request.root, "name": request.name,
         })).collect::<Vec<_>>();
-        (local.registry.view(), json!(pending))
+        let mut projects = local.registry.view();
+        if let Some(rows) = projects.as_array_mut() {
+            for row in rows {
+                if let Some(issue) = row["id"].as_str().and_then(|id| local.unavailable.get(id)) {
+                    row["issue"] = json!(issue);
+                }
+            }
+        }
+        (projects, json!(pending))
     }
 
     fn expire(local: &mut Local) {
@@ -241,6 +257,10 @@ impl Live {
         let identity = guard.identity()?;
         let mut local = self.local.lock().expect("local projects");
         if let Some(id) = Self::existing(&local, &root, &identity)? {
+            if local.unavailable.contains_key(&id) {
+                return Ok(json!({"status":"unavailable","client_id":id,
+                    "message":"The owner must restore this registered directory and explicitly enable it in Lyra Client."}));
+            }
             if let Some(approved) = self.updates.borrow().iter().find(|entry| entry.project.id == id) {
                 approved.guard.check()?;
             }
@@ -267,33 +287,36 @@ impl Live {
         Ok(json!({"status":"approval_required","request_id":id,"message":"Approve this exact directory in Lyra Client, then call register_project again."}))
     }
 
-    fn publish(&self, local: &mut Local, next: Registry, revoking: bool) -> io::Result<()> {
-        next.validate()?;
-        let approved = next.approved()?;
-        // Never silently substitute a newly captured handle for a replaced
-        // directory already approved by this running process.
-        for old in self.updates.borrow().iter() {
-            if approved.iter().any(|entry| entry.project.id == old.project.id) { old.guard.check()?; }
-        }
-        if revoking {
-            super::node_access::change_policy(|| next.save(&self.data))?;
-        } else {
-            next.save(&self.data)?;
-        }
-        local.registry = next;
-        self.updates.send_replace(Arc::new(approved));
-        Ok(())
+    /// Preserve pinned identities for all surviving entries. Do not
+    /// recapture unrelated roots during an owner action or silently grant
+    /// previously unavailable projects.
+    fn surviving(&self, excluding: &str) -> io::Result<Vec<Approved>> {
+        self.updates.borrow().iter().filter(|entry| entry.project.id != excluding).map(|entry| {
+            Ok(Approved { project: entry.project.clone(), profile: entry.profile.clone(),
+                guard: entry.guard.duplicate(&entry.profile.root)? })
+        }).collect()
     }
 
     fn register(&self, local: &mut Local, root: &Path, name: Option<String>, native_checks: bool, guard: &remote_fs::Root) -> io::Result<String> {
         let identity = guard.identity()?;
-        if let Some(id) = Self::existing(local, root, &identity)? { return Ok(id); }
+        if let Some(id) = Self::existing(local, root, &identity)? {
+            if !local.unavailable.contains_key(&id) { return Ok(id); }
+        }
         let mut next = local.registry.clone();
-        // Keep the original display name for an existing disabled binding.
         let name = next.entries.iter().find(|entry| entry.root == root).map(|entry| entry.name.clone()).or(name);
         let id = next.prepare_add(root, name, native_checks)?;
         guard.check()?;
-        self.publish(local, next, false)?;
+        let entry = next.entries.iter().find(|entry| entry.id == id).expect("prepared project");
+        let project = Registry::approve(entry)?;
+        // A new capture cannot replace the directory the owner approved.
+        guard.check()?;
+        if project.guard.identity()? != identity { return Err(invalid("Approved directory changed")); }
+        let mut approved = self.surviving(&id)?;
+        approved.push(project);
+        next.save(&self.data)?;
+        local.registry = next;
+        local.unavailable.remove(&id);
+        self.updates.send_replace(Arc::new(approved));
         Ok(id)
     }
 
@@ -329,7 +352,21 @@ impl Live {
             .ok_or_else(|| invalid("Unknown client project ID"))?;
         entry.enabled = false;
         let root = entry.root.clone();
-        self.publish(&mut local, next, true)?;
+        // Revocation must succeed even if some OTHER approved root has
+        // disappeared. Exclude all now-invalid roots, never recapture.
+        let mut approved = Vec::new();
+        let mut unavailable = local.unavailable.clone();
+        for old in self.updates.borrow().iter().filter(|old| old.project.id != id) {
+            match old.guard.duplicate(&old.profile.root) {
+                Ok(guard) => approved.push(Approved { project: old.project.clone(), profile: old.profile.clone(), guard }),
+                Err(error) => { unavailable.insert(old.project.id.clone(), error.to_string()); }
+            }
+        }
+        super::node_access::change_policy(|| next.save(&self.data))?;
+        local.registry = next;
+        unavailable.remove(id);
+        local.unavailable = unavailable;
+        self.updates.send_replace(Arc::new(approved));
         local.pending.retain(|request| request.root != root);
         Ok(())
     }

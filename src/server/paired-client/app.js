@@ -181,7 +181,8 @@ async function refresh() {
       row.append(text("strong", project.name), text("code", project.root), text("small", project.enabled ? (project.native_checks ? "Файлы · проверки с подтверждением" : "Файлы") : "Отключён"));
       const id = state.synced[project.id];
       if (project.enabled) {
-        row.append(text("small", id ? "Lyra project_id: " + id : "Ожидает синхронизации"));
+        row.append(text("small", project.issue ? "Папка недоступна · " + project.issue : id ? "Lyra project_id: " + id : "Ожидает синхронизации"));
+        if (project.issue) row.append(action("Проверить и включить", () => api("/local/projects", {root:project.root, native_checks:project.native_checks})));
         row.append(action("Отключить", () => { if (confirm("Отключить проект? Текущая удалённая работа будет остановлена.")) return api("/local/projects/" + project.id + "/disable", {}); }));
       } else {
         row.append(action("Включить", () => api("/local/projects", {root:project.root, native_checks:project.native_checks})));

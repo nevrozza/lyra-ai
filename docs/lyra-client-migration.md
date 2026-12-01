@@ -744,3 +744,31 @@ profiles as a rollback option until those checks pass. Existing key
 revocation must remain possible; merely deleting Lyra code would not
 remove keys from OpenSSH authorized_keys or disconnect existing tunnels.
 No automatic migration or OS-level SSH configuration changes are made.
+
+## Paired client audit: recovery and resource bounds
+
+An enabled project whose directory is missing, replaced, or whose native
+sandbox policy cannot validate is omitted from the initial advertised
+manifest. The owner UI still starts and displays its local error. Restore
+the original directory and explicitly check/enable it from the UI; a
+different directory identity cannot inherit the saved project. A disabled
+project remains a tombstone. An unavailable project is not automatically
+granted access by registering another project. Live additions preserve
+the pinned identities of surviving roots. Disabling a project rotates the
+access generation even if unrelated roots have disappeared; those invalid
+roots are also excluded. A damaged registry document itself still fails
+closed rather than silently discarding bindings. Live root replacement
+is refused by the existing guarded filesystem checks.
+
+Both legacy and paired workspace validation now exclude the standalone
+client's private data path, including a resolved existing ancestor when
+the directory has not yet been created. The path is derived by the same
+function as client startup. No credentials or settings are moved.
+
+The paired workspace loop captures its optional admission generation in
+one read, and uses a periodic prioritized revocation check rather than a
+sleep recreated by incoming traffic. The compute loop reaps completed
+RPC tasks before accepting more requests, avoiding accumulation of
+finished JoinSet entries under sustained traffic. No protocol or credential
+format changes. These fixes have been statically reviewed; no local build
+or device-level execution was performed.
