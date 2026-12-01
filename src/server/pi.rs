@@ -7,7 +7,7 @@ use std::{
 
 use serde_json::{Value, json};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{ChildStdin, Command},
 };
 
@@ -742,7 +742,7 @@ async fn run_inner(
             task.trace.app().task.send_if_modified(|snapshot| snapshot.set_chat_tools(task.delegation, tools));
         }
     };
-    let startup_deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let startup_deadline = tokio::time::Instant::now() + Duration::from_secs(if protected_run.is_some() { 90 } else { 20 });
 
     loop {
         let frame_limit = if protected_run.is_some() { 80 * 1024 * 1024 } else { usize::MAX };
@@ -1693,16 +1693,18 @@ async fn next_pi_line(reader: &mut (impl tokio::io::AsyncBufRead + Unpin), limit
     String::from_utf8(frame).map(Some).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
-async fn collect_diagnostics(stderr: tokio::process::ChildStderr) -> String {
-    let mut lines = BufReader::new(stderr).lines();
-    let mut tail = String::new();
-    while let Ok(Some(line)) = lines.next_line().await {
-        if !line.trim().is_empty() {
-            append_tail(&mut tail, &line, 1_200);
-            append_tail(&mut tail, "\n", 1_200);
-        }
+async fn collect_diagnostics(mut stderr: tokio::process::ChildStderr) -> String {
+    // Drain in bounded chunks even if a worker emits a huge unterminated line.
+    let mut tail = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while let Ok(count) = stderr.read(&mut chunk).await {
+        if count == 0 { break; }
+        tail.extend_from_slice(&chunk[..count]);
+        let remove = tail.len().saturating_sub(4800);
+        tail.drain(..remove);
     }
-    tail
+    let text = String::from_utf8_lossy(&tail);
+    text[text.ceil_char_boundary(text.len().saturating_sub(1200))..].trim().to_owned()
 }
 
 fn append_tail(buffer: &mut String, chunk: &str, limit: usize) {
