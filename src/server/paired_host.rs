@@ -21,13 +21,42 @@ fn runtime(options: &Options) -> io::Result<compute_worker::Runtime> {
     )
 }
 
-pub(super) async fn serve(options: Options, data: PathBuf) -> io::Result<()> {
+/// Resolve only local owner-controlled runtime inputs under the common server
+/// lock. The network listener is not opened until preparation succeeds.
+async fn prepare_runtime(options: &mut Options) -> io::Result<()> {
+    match (&options.paired_runtime, &options.paired_entry) {
+        (Some(_), Some(_)) => {
+            runtime(options)?;
+            return Ok(());
+        }
+        (None, None) => {},
+        _ => return Err(io::Error::other("Supply both protected runtime and relative Pi entry")),
+    }
+    let selected = match super::managed_runtime::selected()? {
+        Some(selected) => selected,
+        None if options.paired_install_runtime && super::managed_runtime::supported() => {
+            println!("Preparing the official Pi runtime using the existing protected installer...");
+            super::managed_runtime::install("latest".to_owned()).await?
+        }
+        None if super::managed_runtime::supported() => {
+            return Err(io::Error::other("No managed Pi runtime. Start with --paired-install-runtime to authorize initial installation, or supply explicit runtime paths."));
+        }
+        None => return Err(io::Error::other("Managed Pi preparation is Windows-only; supply --paired-runtime and --paired-entry on this platform.")),
+    };
+    println!("Using managed protected Pi {}", selected.version);
+    options.paired_runtime = Some(selected.root);
+    options.paired_entry = Some(selected.entry);
+    runtime(options)?;
+    Ok(())
+}
+
+pub(super) async fn serve(mut options: Options, data: PathBuf) -> io::Result<()> {
     // The common server lock is held by our caller throughout this mode.
     let address = options.paired_listen.ok_or_else(|| io::Error::other("Missing paired address"))?;
     if address.port() == 0 || !(address.ip().is_private() || address.ip().is_loopback()) {
         return Err(io::Error::other("Use an explicit private IPv4 or loopback address and nonzero port"));
     }
-    runtime(&options)?;
+    prepare_runtime(&mut options).await?;
     let (store, host) = HostStore::open(&data)?;
     let store = Arc::new(store);
     let host = Arc::new(host);
