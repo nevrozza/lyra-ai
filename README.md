@@ -9,7 +9,9 @@ Lyra is a local Pi worker runtime and dashboard for Ollama and RustingStrata. Co
 Use the Windows PC for protected Pi/model execution and the laptop for
 Codex, projects and local MCP, with one authenticated outbound TLS link
 instead of SSH. On Windows run `Start-Lyra-Compute.cmd`; on macOS/Linux
-run `bash Start-Lyra-Client.sh`. Open the local owner interfaces and
+run `bash Start-Lyra-Client.sh`, or on macOS build the native window with
+`bash Build-Lyra-Client-App.sh` and open `target/macos-client/Lyra Client.app`.
+Open the local owner interfaces and
 pair using the one-time bundle. Existing managed Windows Pi runtimes
 are reused; first-time installation needs owner consent and installed
 Node.js/npm. See [the paired-client workflow and limitations](docs/lyra-client-migration.md#simple-startup-for-windows-compute-and-macoslinux-client).
