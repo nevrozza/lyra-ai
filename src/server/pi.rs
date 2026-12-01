@@ -7,7 +7,7 @@ use std::{
 
 use serde_json::{Value, json};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::AsyncWriteExt,
     process::{ChildStdin, Command},
 };
 
@@ -169,6 +169,9 @@ fn append_code_mode_skill(instructions: &mut String, enabled: bool) {
     }
 }
 
+mod process;
+use process::{Process, ScopedIo};
+
 mod review_diff;
 mod tool_stream;
 
@@ -214,28 +217,6 @@ impl Role {
     }
 }
 
-// Pipe pumps belong to a Pi run. Do not leave them detached when a run is
-// cancelled, times out during startup, or returns an early RPC error.
-struct ScopedIo<T>(tokio::task::JoinHandle<T>);
-
-impl<T> ScopedIo<T> {
-    async fn join(mut self) -> Result<T, tokio::task::JoinError> {
-        (&mut self.0).await
-    }
-}
-
-impl<T> Drop for ScopedIo<T> {
-    fn drop(&mut self) { self.0.abort(); }
-}
-
-struct BackgroundCommand(tokio::task::JoinHandle<commands::ResultBody>);
-
-impl Drop for BackgroundCommand {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
 pub(super) struct Task<'a> {
     pub(super) trace: &'a Call,
     pub(super) skills: &'a [PathBuf],
@@ -269,7 +250,7 @@ pub(super) struct Reply {
 
 pub(super) async fn check_on_provider(model: &str, context_tokens: Option<u32>, think: Option<&ollama::Think>, provider: &PiProvider) -> Result<bool, String> {
     let nonce = nonce();
-    let directory = TemporaryDirectory::new("check", nonce)
+    let directory = TemporaryDirectory::new("check")
         .map_err(|error| format!("Не удалось создать папку проверки Pi: {error}"))?;
     let workspace = directory.0.join("workspace");
     tokio::fs::create_dir(&workspace)
@@ -320,7 +301,7 @@ pub(super) async fn compare_on_provider(model:&str,tokens:u32,enabled:bool,seed:
     let checks_total=fixture.total();
     let started=Instant::now();
     let result=tokio::time::timeout(Duration::from_secs(180),async{
-        let directory=TemporaryDirectory::new("agent-check",nonce()).map_err(|e|e.to_string())?;
+        let directory=TemporaryDirectory::new("agent-check").map_err(|e|e.to_string())?;
         let workspace=directory.0.join("workspace");
         tokio::fs::create_dir(&workspace).await.map_err(|e|e.to_string())?;
         for (path,contents) in &fixture.files{tokio::fs::write(workspace.join(path),contents).await.map_err(|e|e.to_string())?;}
@@ -369,7 +350,7 @@ fn nonce() -> u128 {
 struct TemporaryDirectory(PathBuf);
 
 impl TemporaryDirectory {
-    fn new(kind: &str, _nonce: u128) -> io::Result<Self> {
+    fn new(kind: &str) -> io::Result<Self> {
         let dir = tempfile::Builder::new().prefix(&format!("lyra-pi-{kind}-")).tempdir()?;
         let path = dir.path().canonicalize()?;
         let _ = dir.keep();
@@ -387,32 +368,6 @@ impl TemporaryDirectory {
 impl Drop for TemporaryDirectory {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-#[cfg(unix)]
-struct McpProcess {
-    child: Option<tokio::process::Child>,
-    enabled: bool,
-}
-
-#[cfg(unix)]
-impl Drop for McpProcess {
-    fn drop(&mut self) {
-        if !self.enabled { return; }
-        if let Some(mut child) = self.child.take()
-            && let Some(pid) = child.id()
-            && let Ok(runtime) = tokio::runtime::Handle::try_current()
-        {
-            // Pi handles SIGTERM in RPC mode and closes its MCP connections.
-            // Its stdio servers may be in process groups of their own.
-            unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM); }
-            runtime.spawn(async move {
-                if tokio::time::timeout(Duration::from_secs(3), child.wait()).await.is_err() {
-                    let _ = child.kill().await;
-                }
-            });
-        }
     }
 }
 
@@ -481,7 +436,7 @@ async fn run_inner(
         && !matches!(task.role, Some(Role::Review)) && task.project.is_some()
         && task.trace.app().lan_host.is_none() && remote.is_none() && !local_native));
     let project_run = (project.is_some() || mcp_enabled).then_some(())
-        .map(|_| TemporaryDirectory::new("project", nonce()))
+        .map(|_| TemporaryDirectory::new("project"))
         .transpose()
         .map_err(|error| format!("Could not prepare Pi project: {error}"))?;
     let runtime_config = match &project_run {
@@ -633,7 +588,7 @@ async fn run_inner(
     let command_directory = (commands.is_some()||benchmark_run.is_some()).then_some(())
         .map(|_| if protected_runtime.is_some() {
             TemporaryDirectory::inside(&project_run.as_ref().expect("protected run directory").0)
-        } else { TemporaryDirectory::new("commands", nonce()) })
+        } else { TemporaryDirectory::new("commands") })
         .transpose()
         .map_err(|error| format!("Could not prepare Pi commands: {error}"))?;
     let extension = command_directory
@@ -697,15 +652,6 @@ async fn run_inner(
         benchmark_run,
     )
     .map_err(|error| format!("Could not start Pi: {error}"))?;
-    #[cfg(windows)]
-    let _mcp_process_tree = mcp_enabled.then(|| super::commands::process_tree::Tree::attach(&child))
-        .transpose().map_err(|error| format!("Could not supervise Pi MCP subprocesses: {error}"))?;
-    #[cfg(unix)]
-    let mut process = McpProcess { child: Some(child), enabled: mcp_enabled };
-    #[cfg(unix)]
-    let child = process.child.as_mut().expect("Pi child");
-    #[cfg(not(unix))]
-    let mut child = child;
     let log = |kind, title: &str, text: &str, status| {
         if let Some(trace) = trace {
             trace.event(kind, title, text, status);
@@ -717,19 +663,8 @@ async fn run_inner(
         &remote_root.map(|root| root.root.clone()).unwrap_or_else(|| workspace.display().to_string()),
         Some("running"),
     );
-    let mut stdin = child.stdin.take();
-    let input = if commands.is_none() && benchmark_run.is_none() {
-        let mut stdin = stdin.take().expect("piped stdin");
-        let prompt = prompt.to_owned();
-        Some(ScopedIo(tokio::spawn(async move {
-            stdin.write_all(prompt.as_bytes()).await
-        })))
-    } else {
-        None
-    };
-    let stderr = child.stderr.take().expect("piped stderr");
-    let diagnostics = ScopedIo(tokio::spawn(collect_diagnostics(stderr)));
-    let mut lines = BufReader::new(child.stdout.take().expect("piped stdout"));
+    let mut process = Process::new(child, mcp_enabled, protected_run.is_some(),
+        commands.is_some() || benchmark_run.is_some(), prompt)?;
     let mut answer = String::new();
     let mut text_deltas = String::new();
     let work_mode = commands.is_some() && !text_only;
@@ -748,7 +683,7 @@ async fn run_inner(
     let mut agent_usage = AgentUsage {code_mode_errors:Some(0),nested_tool_errors:Some(0),..Default::default()};
     let mut ready = commands.is_none() && benchmark_run.is_none();
     let mut legacy_rpc = false;
-    let mut background = None::<BackgroundCommand>;
+    let mut background = None::<ScopedIo<commands::ResultBody>>;
     let mut first_thinking_delta = true;
     let mut history_dirty = false;
     let mut tool_stream = tool_stream::Stream::default();
@@ -758,22 +693,7 @@ async fn run_inner(
             task.trace.app().task.send_if_modified(|snapshot| snapshot.set_chat_tools(task.delegation, tools));
         }
     };
-    let startup_deadline = tokio::time::Instant::now() + Duration::from_secs(if protected_run.is_some() { 90 } else { 20 });
-
-    loop {
-        let frame_limit = if protected_run.is_some() { 80 * 1024 * 1024 } else { usize::MAX };
-        let line = if ready {
-            next_pi_line(&mut lines, frame_limit).await
-        } else {
-            tokio::time::timeout_at(startup_deadline, next_pi_line(&mut lines, frame_limit)).await
-                .map_err(|_| "Pi command extension did not start. Check that Pi supports RPC extensions.")?
-        }.map_err(|error| format!("Could not read Pi output: {error}"))?;
-        let Some(line) = line else {
-            break;
-        };
-        let Ok(event) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
+    while let Some(event) = process.next_event(ready).await? {
         // Pi can emit message_end before appending the message to its session.
         // The next lifecycle event is emitted after that append has completed.
         let event_type = event["type"].as_str();
@@ -801,7 +721,7 @@ async fn run_inner(
         match event_type {
             Some("lyra_inference_request") if inference.is_some() => {
                 let response = inference.as_mut().expect("protected inference broker").handle(&event).await?;
-                rpc_send(stdin.as_mut().expect("protected Pi RPC input"), response).await?;
+                rpc_send(process.stdin(), response).await?;
             }
             Some("auto_compaction_start") => {
                 report_context(task.as_ref(), ContextNotice::Compacting)
@@ -811,7 +731,7 @@ async fn run_inner(
             }
             Some("auto_compaction_end") => report_context(task.as_ref(), ContextNotice::NearLimit),
             Some("extension_ui_request") if commands.is_some() || benchmark_run.is_some() => {
-                let stdin = stdin.as_mut().expect("Pi RPC input");
+                let stdin = process.stdin();
                 match event["method"].as_str() {
                     Some("notify") if mcp_enabled && event["message"].as_str().is_some_and(|message|
                         message.starts_with("MCP servers need attention:") || message.starts_with("MCP failed to load:")) =>
@@ -1042,7 +962,7 @@ async fn run_inner(
                                     Call::untracked(commands.expect("command trace").app_handle());
                                 let workspace = workspace.to_path_buf();
                                 let command = argument.to_owned();
-                                background = Some(BackgroundCommand(tokio::spawn(async move {
+                                background = Some(ScopedIo::new(tokio::spawn(async move {
                                     commands::run(&trace, &workspace, &command, command_owner).await
                                 })));
                                 json!({"status": "pending", "message": "Command submitted through Lyra. Collect the result with wait_background_command."})
@@ -1052,7 +972,7 @@ async fn run_inner(
                             }
                             Some("lyra:wait-background-command") => {
                                 if let Some(command) = &mut background {
-                                    let result = (&mut command.0)
+                                    let result = command.wait()
                                         .await
                                         .map_err(|error| error.to_string())?;
                                     background = None;
@@ -1081,7 +1001,7 @@ async fn run_inner(
             Some("agent_end") if legacy_rpc => {
                 // Pi 0.x checks extension shutdown requests after handling an RPC command.
                 rpc_send(
-                    stdin.as_mut().expect("Pi RPC input"),
+                    process.stdin(),
                     json!({"type": "get_state"}),
                 )
                 .await?;
@@ -1242,25 +1162,7 @@ async fn run_inner(
     if background.is_some() {
         return Err("Проверка закончилась до получения результата фоновой команды.".into());
     }
-    let status = if protected_run.is_some() {
-        // EOF from the worker is not proof of process exit. Once output is
-        // closed there can be no further RPC, so close stdin and bound only
-        // teardown (never impose a deadline on normal model generation).
-        drop(stdin.take());
-        match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
-            Ok(status) => status.map_err(|error| error.to_string())?,
-            Err(_) => {
-                child.start_kill().map_err(|error| format!("Protected Pi teardown failed: {error}"))?;
-                match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
-                    Ok(Ok(_)) => return Err("Protected Pi did not exit after stdout EOF and was terminated; inspect task state before retrying".into()),
-                    Ok(Err(error)) => return Err(format!("Protected Pi termination wait failed: {error}")),
-                    Err(_) => return Err("Protected Pi termination could not be confirmed; inspect local process and task state before retrying".into()),
-                }
-            }
-        }
-    } else {
-        child.wait().await.map_err(|error| error.to_string())?
-    };
+    let status = process.wait().await?;
     // The confined process has stopped. Import only this run's validated
     // history, never give Pi a writable handle to the persistent catalog.
     if ready && let Some(run) = &protected_run {
@@ -1271,37 +1173,7 @@ async fn run_inner(
         }
     }
     drop(inference);
-    let diagnostics = if protected_run.is_some() {
-        tokio::time::timeout(Duration::from_secs(5), diagnostics.join()).await
-            .map_err(|_| "Protected Pi stderr did not close after process exit")?
-            .unwrap_or_default()
-    } else {
-        diagnostics.join().await.unwrap_or_default()
-    };
-    if !ready {
-        return Err(format!(
-            "Pi command extension did not start: {}",
-            diagnostics.trim()
-        ));
-    }
-    if status.success() && last_error.is_none() {
-        if let Some(input) = input {
-            input.join()
-                .await
-                .map_err(|error| error.to_string())?
-                .map_err(|error| format!("Could not send task to Pi: {error}"))?;
-        }
-    } else {
-        let reason = last_error
-            .as_deref()
-            .filter(|text| !text.is_empty())
-            .unwrap_or(diagnostics.trim());
-        last_error = Some(if reason.is_empty() {
-            format!("Pi exited with {status}")
-        } else {
-            format!("Pi: {reason}")
-        });
-    }
+    process.finish_io(status, ready, &mut last_error).await?;
     let mut remote_conflicts = None;
     if let Some(mut session) = remote_session.take() {
         match session.request(json!({"tool":"status"})).await {
@@ -1711,46 +1583,6 @@ fn spawn_pi(
         return spawn("pi.cmd");
     }
     result
-}
-
-async fn next_pi_line(reader: &mut (impl tokio::io::AsyncBufRead + Unpin), limit: usize) -> io::Result<Option<String>> {
-    let mut frame = Vec::new();
-    loop {
-        let available = reader.fill_buf().await?;
-        if available.is_empty() { break; }
-        let end = available.iter().position(|byte| *byte == b'\n');
-        let count = end.map_or(available.len(), |index| index + 1);
-        if frame.len().saturating_add(count) > limit {
-            return Err(io::Error::other("Pi RPC frame exceeds transport limit"));
-        }
-        frame.extend_from_slice(&available[..count]);
-        reader.consume(count);
-        if end.is_some() { break; }
-    }
-    if frame.is_empty() { return Ok(None); }
-    if frame.last() == Some(&b'\n') { frame.pop(); }
-    if frame.last() == Some(&b'\r') { frame.pop(); }
-    String::from_utf8(frame).map(Some).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
-}
-
-async fn collect_diagnostics(mut stderr: tokio::process::ChildStderr) -> String {
-    // Drain in bounded chunks even if a worker emits a huge unterminated line.
-    let mut tail = Vec::new();
-    let mut chunk = [0u8; 4096];
-    while let Ok(count) = stderr.read(&mut chunk).await {
-        if count == 0 { break; }
-        tail.extend_from_slice(&chunk[..count]);
-        let remove = tail.len().saturating_sub(4800);
-        tail.drain(..remove);
-    }
-    let text = String::from_utf8_lossy(&tail);
-    text[text.ceil_char_boundary(text.len().saturating_sub(1200))..].trim().to_owned()
-}
-
-fn append_tail(buffer: &mut String, chunk: &str, limit: usize) {
-    buffer.push_str(chunk);
-    let remove = buffer.ceil_char_boundary(buffer.len().saturating_sub(limit));
-    buffer.drain(..remove);
 }
 
 #[cfg(test)]
