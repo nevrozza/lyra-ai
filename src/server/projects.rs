@@ -15,7 +15,8 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{benchmark, context};
+#[cfg(test)]
+use crate::benchmark;
 
 use super::App;
 
