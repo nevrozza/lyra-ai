@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/lyra-protocol"]
+members = ["crates/lyra-protocol", "crates/lyra-workspace"]
 default-members = ["."]
 resolver = "3"
 
@@ -11,6 +11,7 @@ default-run = "lyra-agent"
 
 [dependencies]
 lyra-protocol = { path = "crates/lyra-protocol" }
+lyra-workspace = { path = "crates/lyra-workspace" }
 axum = "0.8"
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["std"] }

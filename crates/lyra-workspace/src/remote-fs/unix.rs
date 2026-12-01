@@ -86,13 +86,13 @@ impl Root {
         Ok(parent)
     }
 
-    pub(in crate::server) fn mkdir(&self, relative: &Path, check_access: impl Fn() -> io::Result<()>) -> io::Result<()> {
+    pub fn mkdir(&self, relative: &Path, check_access: impl Fn() -> io::Result<()>) -> io::Result<()> {
         let target = self.resolve(relative, true)?;
         self.ensure_directory(&target, &check_access)?;
         check_access()
     }
 
-    pub(in crate::server) fn replace(&self, relative: &Path, content: &[u8], expected: Option<&[u8]>,
+    pub fn replace(&self, relative: &Path, content: &[u8], expected: Option<&[u8]>,
         limit: u64, check_access: impl Fn() -> io::Result<()>) -> io::Result<()> {
         if content.len() as u64 > limit { return Err(denied("Remote file exceeds guarded write limit")); }
         let target = self.resolve(relative, false)?;
@@ -168,14 +168,14 @@ impl Root {
         Ok(Some(file))
     }
 
-    pub(in crate::server) fn list(&self, relative: Option<&Path>) -> io::Result<serde_json::Value> {
+    pub fn list(&self, relative: Option<&Path>) -> io::Result<serde_json::Value> {
         let target = match relative {
             Some(path) => self.resolve(path, true)?,
             None => self.path.clone(),
         };
         self.check()?;
         #[cfg(target_os = "linux")]
-        super::super::sandbox::reject_nested_mounts(&self.path, &target)?;
+        crate::sandbox::reject_nested_mounts(&self.path, &target)?;
         let directory = self.open_relative(&target, true)?;
         // Open a fresh description so enumeration never shares the root
         // descriptor's directory offset across RPC calls.
