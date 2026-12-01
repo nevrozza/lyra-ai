@@ -59,7 +59,7 @@ async fn start_next(app: &Arc<App>, bypassed_head: &mut Option<u64>) -> Result<b
     // Revoked workspaces retain their history and queued work but cannot
     // be admitted, even when tasks were persisted before the revocation.
     if let Some(compute) = &app.compute {
-        ready.retain(|task| compute.roots.contains_key(&task.project_id));
+        ready.retain(|task| compute.has_root(task.project_id));
     }
     let head = ready.first().map(|task|task.project_session_id);
     if *bypassed_head != head { *bypassed_head=None; }
