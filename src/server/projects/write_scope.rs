@@ -165,21 +165,23 @@ impl FileVersions {
 
     /// Remote sessions may read only inside their explicitly authorized root.
     /// Keep the existing local read semantics unchanged for Pi skills/context.
-    pub(in crate::server) fn read_scoped(&mut self, root: &Path, request: &str) -> io::Result<serde_json::Value> {
+    pub(in crate::server) fn read_scoped(&mut self, root: &crate::server::remote_fs::Root, request: &str) -> io::Result<serde_json::Value> {
         let input: ReadRequest = serde_json::from_str(request)?;
-        let target = resolve(root, &input.path, false)?;
-        let mut scoped: serde_json::Value = serde_json::from_str(request)?;
-        scoped["path"] = serde_json::to_value(target)?;
-        self.read(root, &scoped.to_string())
+        let (target, bytes) = root.read(&input.path, FILE_LIMIT as u64)?;
+        self.render_read(input, &target, bytes)
     }
 
     pub(in crate::server) fn read(&mut self, root: &Path, request: &str) -> io::Result<serde_json::Value> {
-        use base64::{Engine, engine::general_purpose::STANDARD};
         let input: ReadRequest = serde_json::from_str(request)?;
-        let path = if input.path.is_absolute() { input.path } else { root.join(input.path) };
+        let path = if input.path.is_absolute() { input.path.clone() } else { root.join(&input.path) };
         let target = path.canonicalize()?;
         let bytes = read_bytes(&target)?;
-        let key = crate::run::path_key(&target);
+        self.render_read(input, &target, bytes)
+    }
+
+    fn render_read(&mut self, input: ReadRequest, target: &Path, bytes: Vec<u8>) -> io::Result<serde_json::Value> {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let key = crate::run::path_key(target);
         let old_full = self.seen.get(&key).is_some_and(|old| old.full && old.bytes == bytes);
         // Keep ordinary image reads available; file edits themselves remain text-only.
         let mime = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") { Some("image/png") }
