@@ -28,7 +28,7 @@ pub(super) struct RunPi {
     #[serde(skip)]
     chat_session_id: Option<u64>,
     #[serde(skip)]
-    pub(super) context_selection: Option<AutoChoice>,
+    context_selection: Option<AutoChoice>,
     prompt: String,
     skills: Option<Vec<String>>,
     #[serde(rename = "allow_commands")]
@@ -361,6 +361,7 @@ pub(super) fn queued_request(
     input: projects::queue::Prompt,
     role: Option<pi::Role>,
     chat_session_id: Option<u64>,
+    selection: AutoChoice,
 ) -> RunPi {
     RunPi {
         model,
@@ -368,7 +369,7 @@ pub(super) fn queued_request(
         skills: input.skills,
         context_tokens: input.context_tokens,
         chat_session_id,
-        context_selection: None,
+        context_selection: Some(selection),
         workspace: None,
         project_id: Some(key.project_id),
         project_session_id: Some(key.project_session_id),
