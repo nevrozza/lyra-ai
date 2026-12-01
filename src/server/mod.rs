@@ -67,8 +67,8 @@ struct App {
     ollama_service: ollama_service::Service,
 }
 
-pub(super) fn serve_node(root: &std::path::Path, native_checks: bool) -> std::io::Result<()> {
-    node::serve(root, native_checks)
+pub(super) fn serve_node(root: &std::path::Path, native_checks: bool, output_dirs: Vec<PathBuf>) -> std::io::Result<()> {
+    node::serve(root, native_checks, output_dirs)
 }
 
 pub(super) async fn probe_node(alias: &str) -> std::io::Result<()> {
