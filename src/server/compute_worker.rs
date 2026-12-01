@@ -1,0 +1,247 @@
+//! OS-confined Pi runtime for compute-only mode. Only the trusted Rust
+//! server can reach model engines or the remote workspace bridge.
+use std::{fs, io::{self, Read, Write}, path::{Component, Path, PathBuf}, process::Stdio};
+use tokio::process::{Child, Command};
+
+#[cfg(windows)]
+#[path = "compute-worker/windows.rs"]
+mod windows;
+
+const HISTORY_LIMIT: u64 = 256 * 1024 * 1024;
+
+fn denied(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, message.into())
+}
+
+pub(super) struct Runtime {
+    root: PathBuf,
+    node: PathBuf,
+    entry: PathBuf,
+}
+
+impl Runtime {
+    pub(super) fn new(root: PathBuf, entry: PathBuf) -> io::Result<Self> {
+        if !root.is_absolute() || entry.as_os_str().is_empty()
+            || entry.components().any(|part| !matches!(part, Component::Normal(_))) {
+            return Err(denied("Use an absolute trusted Pi runtime directory and a relative CLI entry path"));
+        }
+        let root = root.canonicalize()?;
+        let node = root.join(if cfg!(windows) { "node.exe" } else { "node" }).canonicalize()?;
+        let entry = root.join(entry).canonicalize()?;
+        if !root.is_dir() || !node.is_file() || !entry.is_file()
+            || !node.starts_with(&root) || !entry.starts_with(&root) {
+            return Err(denied("Node executable and Pi CLI must be contained in the trusted runtime"));
+        }
+        let data = std::path::absolute(crate::data_directory())?;
+        if crate::run::paths_overlap(&crate::run::path_key(&root), &crate::run::path_key(&data)) {
+            return Err(denied("Pi runtime must be separate from Lyra private data"));
+        }
+        #[cfg(unix)]
+        if unsafe { libc::geteuid() } == 0 { return Err(denied("Protected Pi requires a non-root account")); }
+        #[cfg(target_os = "macos")]
+        if !Path::new("/usr/bin/sandbox-exec").is_file() { return Err(denied("Seatbelt unavailable")); }
+        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+        if !Path::new("/usr/bin/bwrap").is_file() { return Err(denied("Bubblewrap unavailable")); }
+        #[cfg(not(any(windows, target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))))]
+        return Err(denied("Protected Pi is unavailable on this platform"));
+        Ok(Self { root, node, entry })
+    }
+}
+
+/// A fresh run directory contains only this chat's staged history, generated
+/// Pi configuration, trusted extension and broker preload. Never grant the
+/// worker access to the actual catalog, token, SSH config or other sessions.
+pub(super) struct Run<'a> {
+    runtime: &'a Runtime,
+    stage: PathBuf,
+    preload: PathBuf,
+    session: Option<Session>,
+}
+
+struct Session {
+    original: PathBuf,
+    staged: PathBuf,
+    before: Option<Vec<u8>>,
+}
+
+impl<'a> Run<'a> {
+    pub(super) fn new(runtime: &'a Runtime, stage: &Path, history: Option<&Path>) -> io::Result<Self> {
+        let stage = stage.canonicalize()?;
+        if crate::run::paths_overlap(&crate::run::path_key(&stage), &crate::run::path_key(&runtime.root)) {
+            return Err(denied("Protected run overlaps trusted Pi runtime"));
+        }
+        let preload = stage.join("inference.cjs");
+        fs::write(&preload, super::compute_inference::PRELOAD)?;
+        let home = stage.join("home");
+        fs::create_dir(&home)?;
+        fs::create_dir(home.join("tmp"))?;
+        let session = history.map(|original| -> io::Result<Session> {
+            let staged = stage.join("chat.jsonl");
+            let before = read_regular(original)?;
+            if let Some(bytes) = &before { fs::write(&staged, bytes)?; }
+            Ok(Session { original: original.to_path_buf(), staged, before })
+        }).transpose()?;
+        Ok(Self { runtime, stage, preload, session })
+    }
+
+    pub(super) fn session(&self) -> Option<&Path> {
+        self.session.as_ref().map(|session| session.staged.as_path())
+    }
+
+    pub(super) fn command(&self) -> Command {
+        let mut command = Command::new(&self.runtime.node);
+        command.env_clear().arg("--require").arg(&self.preload).arg(&self.runtime.entry);
+        let home = self.stage.join("home");
+        let tmp = home.join("tmp");
+        command.env("HOME", &home).env("USERPROFILE", &home)
+            .env("XDG_CONFIG_HOME", &home).env("XDG_DATA_HOME", &home)
+            .env("APPDATA", &home).env("LOCALAPPDATA", &home)
+            .env("TMPDIR", &tmp).env("TEMP", &tmp).env("TMP", &tmp)
+            .env("LANG", "C.UTF-8").env("NO_COLOR", "1")
+            .env("PATH", &self.runtime.root);
+        #[cfg(windows)]
+        for name in ["SystemRoot", "WINDIR", "SystemDrive"] {
+            if let Some(value) = std::env::var_os(name) { command.env(name, value); }
+        }
+        command
+    }
+
+    pub(super) fn spawn(&self, command: &Command) -> io::Result<Child> {
+        // Only launch the trusted Node executable with a fixed CLI/preload.
+        // On unsupported or failed OS setup, there is no raw Pi fallback.
+        #[cfg(windows)]
+        let mut wrapped = windows::wrap(&self.stage, command)?;
+        #[cfg(target_os = "macos")]
+        let mut wrapped = self.seatbelt(command)?;
+        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+        let mut wrapped = self.bubblewrap(command)?;
+        #[cfg(not(any(windows, target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))))]
+        let mut wrapped: Command = return Err(denied("Protected Pi unavailable"));
+        wrapped.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+        wrapped.spawn()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn seatbelt(&self, original: &Command) -> io::Result<Command> {
+        const PROFILE: &str = r#"
+(version 1)
+(deny default)
+(allow process-exec (literal (param "NODE")))
+(allow process-info* (target same-sandbox))
+(allow sysctl-read)
+(allow file-read-metadata)
+(allow file-read*
+    (subpath (param "RUNTIME"))
+    (subpath (param "STAGE"))
+    (subpath "/System")
+    (subpath "/usr/lib")
+    (subpath "/usr/share")
+    (subpath "/private/var/db/dyld")
+    (literal "/private/etc/localtime")
+    (literal "/dev/null")
+    (literal "/dev/random")
+    (literal "/dev/urandom"))
+(allow file-write* (subpath (param "STAGE")))
+(deny file-link)
+(allow file-write-data (literal "/dev/null"))
+"#;
+        let mut command = Command::new("/usr/bin/sandbox-exec");
+        command.arg("-p").arg(PROFILE);
+        for (name, path) in [("NODE", &self.runtime.node), ("RUNTIME", &self.runtime.root), ("STAGE", &self.stage)] {
+            command.arg("-D").arg(format!("{name}={}", path.to_str().ok_or_else(|| denied("Non-UTF8 sandbox path"))?));
+        }
+        command.arg(&self.runtime.node).args(original.as_std().get_args());
+        copy_environment(&mut command, original);
+        command.current_dir(original.as_std().get_current_dir().unwrap_or(&self.stage)).process_group(0);
+        Ok(command)
+    }
+
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    fn bubblewrap(&self, original: &Command) -> io::Result<Command> {
+        let mut command = Command::new("/usr/bin/bwrap");
+        command.args(["--unshare-all", "--unshare-user", "--disable-userns", "--die-with-parent",
+            "--new-session", "--cap-drop", "ALL", "--proc", "/proc", "--dev", "/dev", "--dir", "/etc", "--dir", "/tmp"]);
+        for path in ["/usr", "/bin", "/sbin", "/lib", "/lib64"] {
+            if Path::new(path).exists() { command.args(["--ro-bind", path, path]); }
+        }
+        for path in ["/etc/ld.so.cache", "/etc/ld.so.conf", "/etc/localtime"] {
+            if Path::new(path).is_file() { command.args(["--ro-bind", path, path]); }
+        }
+        command.arg("--ro-bind").arg(&self.runtime.root).arg(&self.runtime.root)
+            .arg("--bind").arg(&self.stage).arg(&self.stage)
+            .arg("--chdir").arg(original.as_std().get_current_dir().unwrap_or(&self.stage))
+            .arg("--").arg(&self.runtime.node).args(original.as_std().get_args());
+        // The helper uses a private network namespace AND socket/connect
+        // seccomp restrictions, so even pathname Unix sockets are unavailable.
+        super::sandbox::add_seccomp(&mut command)?;
+        copy_environment(&mut command, original);
+        command.process_group(0);
+        Ok(command)
+    }
+
+    /// Call only after the supervised worker has exited. The only persisted
+    /// output is its bounded, regular JSONL file for this exact chat.
+    pub(super) fn commit_history(&self) -> io::Result<bool> {
+        let Some(session) = &self.session else { return Ok(false); };
+        let Some(bytes) = read_regular(&session.staged)? else { return Ok(false); };
+        if session.before.as_deref() == Some(bytes.as_slice()) { return Ok(false); }
+        if read_regular(&session.original)? != session.before {
+            return Err(denied("Chat history changed outside the protected run; refusing to overwrite"));
+        }
+        if !bytes.ends_with(b"\n") || bytes.split(|byte| *byte == b'\n').filter(|line| !line.is_empty())
+            .any(|line| !serde_json::from_slice::<serde_json::Value>(line).is_ok_and(|value| value.is_object())) {
+            return Err(denied("Protected Pi returned incomplete or invalid JSONL history"));
+        }
+        let parent = session.original.parent().ok_or_else(|| denied("Missing chat history directory"))?;
+        let mut file = tempfile::NamedTempFile::new_in(parent)?;
+        file.write_all(&bytes)?;
+        file.as_file().sync_all()?;
+        file.persist(&session.original).map_err(|error| error.error)?;
+        Ok(true)
+    }
+}
+
+fn read_regular(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() > HISTORY_LIMIT {
+        return Err(denied("Invalid or oversized protected chat history"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.nlink() != 1 { return Err(denied("Hardlinked chat history refused")); }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & 0x400 != 0 { return Err(denied("Reparse-point chat history refused")); }
+    }
+    let canonical = path.canonicalize()?;
+    let parent = path.parent().ok_or_else(|| denied("History has no parent"))?.canonicalize()?;
+    if canonical.parent() != Some(parent.as_path()) || canonical.file_name() != path.file_name() {
+        return Err(denied("Chat history path changed"));
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(canonical)?.take(HISTORY_LIMIT + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > HISTORY_LIMIT { return Err(denied("Chat history exceeds transport limit")); }
+    Ok(Some(bytes))
+}
+
+#[cfg(unix)]
+fn copy_environment(target: &mut Command, original: &Command) {
+    target.env_clear();
+    for (name, value) in original.as_std().get_envs() {
+        if let Some(value) = value { target.env(name, value); }
+    }
+}
+
+pub(in crate::server) fn run_windows_helper(plan: &Path) -> io::Result<i32> {
+    #[cfg(windows)]
+    { windows::run(plan) }
+    #[cfg(not(windows))]
+    { let _ = plan; Err(denied("Windows AppContainer helper is Windows-only")) }
+}
