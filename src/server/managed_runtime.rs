@@ -37,14 +37,36 @@ pub(super) fn remove(id: &str, protected_root: Option<&Path>) -> io::Result<()> 
 fn selection_path() -> PathBuf { crate::data_directory().join("managed-compute-runtime.json") }
 
 pub(super) fn last() -> Option<Installed> {
-    if !supported() { return None; }
-    use std::io::Read;
+    selected().ok().flatten()
+}
+
+/// Strict startup variant: a damaged selection must not silently trigger
+/// another download or a fallback to an unrestricted Pi executable.
+pub(super) fn selected() -> io::Result<Option<Installed>> {
+    if !supported() { return Ok(None); }
+    use std::{fs, io::Read};
+    let path = selection_path();
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > 16384 {
+        return Err(io::Error::other("Invalid managed runtime selection"));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return Err(io::Error::other("Managed runtime selection is a reparse point"));
+        }
+    }
     let mut bytes = Vec::new();
-    std::fs::File::open(selection_path()).ok()?.take(16385).read_to_end(&mut bytes).ok()?;
-    if bytes.len() > 16384 { return None; }
-    let selected: Installed = serde_json::from_slice(&bytes).ok()?;
-    super::compute_worker::Runtime::new(selected.root.clone(), selected.entry.clone()).ok()?;
-    Some(selected)
+    fs::File::open(path)?.take(16385).read_to_end(&mut bytes)?;
+    if bytes.len() > 16384 { return Err(io::Error::other("Managed runtime selection too large")); }
+    let selected: Installed = serde_json::from_slice(&bytes)?;
+    super::compute_worker::Runtime::new(selected.root.clone(), selected.entry.clone())?;
+    Ok(Some(selected))
 }
 
 pub(super) async fn install(version: String) -> io::Result<Installed> {
