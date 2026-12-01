@@ -236,30 +236,39 @@ pub(super) async fn plan_auto_context(
     Ok(selected.tokens.map(|_| selected))
 }
 
+// Shared context admission after the saved/explicit preference was resolved.
+// The caller holds context_admission until the resulting reservation is made.
+pub(super) async fn plan_context(
+    app: &Arc<App>, provider: Provider, model: &str, manual: Option<u32>,
+    slots: usize, models: usize,
+) -> Result<Option<AutoChoice>, String> {
+    if let Some(tokens) = manual {
+        if provider == Provider::Ollama && app.task.borrow().active_delegation_count() == 0 {
+            release_idle_profiles(model, Some(tokens), false).await?;
+        }
+        return Ok(Some(AutoChoice::manual(Some(tokens))));
+    }
+    match provider {
+        Provider::Ollama => plan_auto_context(app, model, slots, models).await,
+        Provider::RustingStrata => {
+            let metrics = fresh_metrics(app).await;
+            let store = app.clone();
+            let model = model.to_owned();
+            tokio::task::spawn_blocking(move || Some(store.strata_models.auto_context(&store, &model, &metrics.gpus)))
+                .await.map_err(|error| error.to_string())
+        }
+    }
+}
+
 pub(super) async fn plan_queued_context(
     app: &Arc<App>, model: &str, requested: Option<u32>, slots: usize, models: usize,
 ) -> Result<Option<AutoChoice>, String> {
     let provider = ModelRef::parse(model)?.provider;
-    if provider == Provider::RustingStrata {
-        if let Some(tokens) = provider.managed_context(app, model, requested)? {
-            return Ok(Some(AutoChoice::manual(Some(tokens))));
-        }
-        let metrics = fresh_metrics(app).await;
-        let store = app.clone();
-        let model = model.to_owned();
-        return tokio::task::spawn_blocking(move || Some(store.strata_models.auto_context(&store, &model, &metrics.gpus)))
-            .await.map_err(|error| error.to_string());
-    }
-    let manual = match requested {
-        Some(_) => requested,
-        None => model_settings(app, model)?.context_tokens,
-    };
-    if let Some(tokens) = manual {
-        let idle = app.task.borrow().active_delegation_count() == 0;
-        if idle { release_idle_profiles(model, Some(tokens), false).await?; }
-        return Ok(Some(AutoChoice::manual(manual)));
-    }
-    plan_auto_context(app, model, slots, models).await
+    let store = app.clone();
+    let name = model.to_owned();
+    let manual = tokio::task::spawn_blocking(move || provider.context_preference(&store, &name, requested))
+        .await.map_err(|error| error.to_string())??;
+    plan_context(app, provider, model, manual, slots, models).await
 }
 
 pub(super) fn memory_estimate(
