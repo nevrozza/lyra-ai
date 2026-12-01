@@ -188,3 +188,19 @@ pub(super) async fn enroll(request: Enrollment) -> io::Result<Pairing> {
     fs::rename(staging.path(), &dir)?;
     read_pairing(&dir)
 }
+
+
+/// Public information for a locally present laptop owner to transfer to the
+/// compute machine. No discovery, private key access, or remote mutation.
+pub(super) fn local_info() -> serde_json::Value {
+    #[cfg(unix)]
+    {
+        let host_key = fs::read_to_string("/etc/ssh/ssh_host_ed25519_key.pub")
+            .ok().and_then(|value| key(value.trim_end()).ok());
+        let executable = std::env::current_exe().ok().and_then(|path| path.canonicalize().ok());
+        serde_json::json!({"supported":true,"host_key":host_key,
+            "node_executable":executable,"user":std::env::var("USER").ok()})
+    }
+    #[cfg(not(unix))]
+    { serde_json::json!({"supported":false}) }
+}
