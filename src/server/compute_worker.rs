@@ -238,7 +238,33 @@ fn read_regular(path: &Path) -> io::Result<Option<Vec<u8>>> {
     if canonical.parent() != Some(parent.as_path()) || canonical.file_name() != path.file_name() {
         return Err(denied("Chat history path changed"));
     }
-    let file = fs::File::open(canonical)?;
+    // The staged history was writable by the confined worker. Open the
+    // entry without following a final alias or waiting on a substituted FIFO,
+    // and validate the actual opened handle rather than just the path.
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path)?;
+    let opened = file.metadata()?;
+    if !opened.is_file() || opened.len() > HISTORY_LIMIT {
+        return Err(denied("Invalid opened protected chat history"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if opened.nlink() != 1 || opened.dev() != metadata.dev() || opened.ino() != metadata.ino() {
+            return Err(denied("Protected chat history changed while opening"));
+        }
+    }
     #[cfg(windows)]
     {
         use std::os::windows::io::AsRawHandle;
