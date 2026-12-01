@@ -225,10 +225,12 @@ export function createDevices() {
   const pairTrust = get('device-pair-trust');
   const pairGenerate = get('device-pair-generate');
   const pairUse = get('device-pair-use');
+  const pairRotate = get('device-pair-rotate');
   const pairStatus = get('device-pair-status');
   const nodeBundle = get('device-node-pair-bundle');
   const nodeConfirm = get('device-node-pair-confirm');
   const nodeAuthorize = get('device-node-pair-authorize');
+  const nodeRevoke = get('device-node-pair-revoke');
   const nodePairStatus = get('device-node-pair-status');
   let nodePairSupported = false;
   const pairFields = [pairHost, pairPort, pairUser, pairExe, pairKey, pairTrust];
@@ -238,6 +240,8 @@ export function createDevices() {
     get('device-pair-target').textContent = pairing ? pairing.user + '@' + pairing.host + ':' + pairing.port : '';
     get('device-pair-keys').textContent = pairing?.authorized_keys ?? '';
     get('device-pair-bundle').textContent = pairing ? JSON.stringify(pairing.bundle) : '';
+    get('device-pair-previous').hidden = !pairing?.previous_bundle;
+    get('device-pair-previous-bundle').textContent = pairing?.previous_bundle ? JSON.stringify(pairing.previous_bundle) : '';
     if (pinned && !pairing) pairStatus.textContent = 'Существующий каталог привязан к прежнему SSH-профилю. Автоматическая замена устройства запрещена.';
   }
   let role = 'compute';
@@ -392,16 +396,19 @@ export function createDevices() {
     get('device-role-node').disabled = busy || !online;
     const nodeMode = role === 'node';
     const nodeSettings = nodeDraft();
-    const canAuthorize = online && !busy && nodeMode && nodePairSupported && Boolean(nodeProfile);
-    nodeBundle.disabled = !canAuthorize;
-    nodeConfirm.disabled = !canAuthorize;
+    const canManageKeys = online && !busy && nodeMode && nodePairSupported;
+    const canAuthorize = canManageKeys && Boolean(nodeProfile);
+    nodeBundle.disabled = !canManageKeys;
+    nodeConfirm.disabled = !canManageKeys;
     nodeAuthorize.disabled = !canAuthorize || !nodeConfirm.checked || !nodeBundle.value.trim();
+    nodeRevoke.disabled = !canManageKeys || !nodeConfirm.checked || !nodeBundle.value.trim();
     const canPair = online && !busy && !nodeMode && pairingLoaded && !pairing && !pinned;
     for (const field of pairFields) field.disabled = !canPair;
     pairGenerate.disabled = !canPair || !pairTrust.checked || !pairHost.value.trim()
       || !pairUser.value.trim() || !pairExe.value.trim() || !pairKey.value.trim()
       || !Number.isInteger(Number(pairPort.value)) || Number(pairPort.value) < 1 || Number(pairPort.value) > 65535;
     pairUse.disabled = !online || busy || nodeMode || !pairing;
+    pairRotate.disabled = !online || busy || nodeMode || !pairingLoaded || !pairing;
     const managed = alias.value.trim() === 'lyra-paired-node';
     tunnelSettings.hidden = managed;
     nodeRoot.disabled = !online || busy || !nodeMode;
@@ -627,6 +634,43 @@ export function createDevices() {
         nodeConfirm.checked = false;
       } catch (error) {
         if (current()) nodePairStatus.textContent = error.message;
+      }
+    });
+  });
+  nodeRevoke.addEventListener('click', () => {
+    if (nodeRevoke.disabled || !window.confirm('Отозвать эти SSH-ключи и заблокировать все Node-сессии? Открытый SSH-туннель нужно остановить отдельно.')) return;
+    action(async current => {
+      nodePairStatus.textContent = 'Отзываем ключи…';
+      accessRevision++;
+      try {
+        const bundle = JSON.parse(nodeBundle.value);
+        const result = await request('pairing/revoke', { bundle, confirmed: nodeConfirm.checked });
+        if (!current()) return;
+        nodePairStatus.textContent = 'Удалено записей: ' + result.removed + '. Доступ Node заблокирован. Разреши новые подключения только после проверки ключей.';
+        nodeBundle.value = '';
+        nodeConfirm.checked = false;
+      } catch (error) {
+        if (current()) nodePairStatus.textContent = error.message;
+      } finally {
+        if (online) refreshAccess(commandEpoch);
+      }
+    });
+  });
+  pairRotate.addEventListener('click', () => {
+    if (pairRotate.disabled || !window.confirm('Заменить ключи для этого же SSH-хоста? Сохрани предыдущий пакет для отзыва. Новые ключи нужно вручную авторизовать на ноутбуке.')) return;
+    action(async current => {
+      pairStatus.textContent = 'Создаём новую пару ключей…';
+      try {
+        const response = await request('pairing/rotate', { bundle: pairing.bundle, confirmed: true });
+        if (!current()) return;
+        pairing = response.pairing;
+        observed = null;
+        renderPairing();
+        renderObserved(null);
+        pairStatus.textContent = 'Ключи заменены. Отзови предыдущий пакет, авторизуй новый и проверь Node.' +
+          (response.cleanup_errors?.length ? ' Не удалось удалить старые приватные файлы: ' + response.cleanup_errors.join('; ') : '');
+      } catch (error) {
+        if (current()) pairStatus.textContent = error.message;
       }
     });
   });
