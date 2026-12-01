@@ -490,6 +490,7 @@ Return one JSON verdict. Use {"status":"pass","summary":"change made or confirme
                 origin: MessageOrigin::Lyra,
                 status: Status::Queued,
                 batch_id: None,
+                batch_revision: None,
                 input: Some(Prompt {
                     prompt,
                     skills: None,
