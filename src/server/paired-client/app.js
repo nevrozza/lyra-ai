@@ -1,24 +1,4 @@
 "use strict";
-const fragment = location.hash.slice(1);
-if (fragment) {
-  sessionStorage.setItem("lyra-owner-token", fragment);
-  history.replaceState(null, "", "/");
-}
-const token = sessionStorage.getItem("lyra-owner-token");
-const $ = id => document.getElementById(id);
-const errors = $("error");
-function error(message) { errors.textContent = message; errors.hidden = !message; }
-async function api(path, body) {
-  if (!token) throw new Error("Открой ссылку владельца, выведенную при запуске Lyra Client.");
-  const headers = { Authorization: "Bearer " + token };
-  const options = { headers, cache: "no-store" };
-  if (body !== undefined) {
-    options.method = "POST"; headers["Content-Type"] = "application/json"; options.body = JSON.stringify(body);
-  }
-  const response = await fetch(path, options);
-  if (!response.ok) throw new Error(response.status === 401 ? "Ссылка владельца устарела. Открой новую ссылку из терминала." : await response.text() || "Ошибка клиента");
-  return response.status === 204 ? null : response.json();
-}
 function text(tag, value, className) {
   const node = document.createElement(tag); node.textContent = value;
   if (className) node.className = className; return node;
@@ -30,7 +10,6 @@ function action(label, fn) {
 }
 const states = { not_paired: ["Нет сопряжения", "Создай код в Lyra Compute на ПК и вставь сюда."], connecting: ["Подключение", "Устанавливаем защищённое соединение."], syncing: ["Синхронизация", "Проверяем доступные проекты и runtime."], ready: ["Подключено", "Локальный MCP готов к работе."], reconnecting: ["Переподключение", "Восстанавливаем защищённое соединение."], credential_error: ["Ошибка сопряжения", "Сохранённое сопряжение недоступно. Забудь его на ноутбуке и отзови на ПК."], stopped: ["Остановлено", "Соединение остановлено. Проверь ошибку и перезапусти клиент."] };
 let latest;
-let refreshing = false;
 let changingAccess = false;
 let pairingAction = false;
 function renderPairing() {
@@ -166,11 +145,15 @@ function renderResources(snapshot) {
   models.querySelectorAll(".model-catalog").forEach((list, i) => { list.scrollTop = scroll[i] || 0; });
   renderedResources = serialized;
 }
-async function refresh() {
-  if (refreshing) return;
-  refreshing = true;
-  try {
-    const state = await api("/local/status");
+// Keep row identity, focus and in-flight buttons while status is unchanged.
+const renderedLists = new Map();
+function renderList(id, value, render) {
+  const serialized = JSON.stringify(value);
+  if (renderedLists.get(id) === serialized) return;
+  render($(id));
+  renderedLists.set(id, serialized);
+}
+function renderStatus(state) {
     latest = state;
     const label = states[state.transport] || ["Недоступно", ""];
     $("connection").textContent = label[0];
@@ -180,7 +163,9 @@ async function refresh() {
     renderPairing();
     renderResources(state.compute_status);
     $("endpoint").textContent = state.endpoint;
-    const list = $("projects"); list.replaceChildren();
+
+    renderList("projects", [state.projects, state.synced], list => {
+    list.replaceChildren();
     for (const project of state.projects) {
       const row = text("div", "", "item");
       row.append(text("strong", project.name), text("code", project.root), text("small", project.enabled ? (project.native_checks ? "Файлы · проверки с подтверждением" : "Файлы") : "Отключён"));
@@ -195,7 +180,9 @@ async function refresh() {
       list.append(row);
     }
     if (!state.projects.length) list.append(text("p", "Нет добавленных проектов.", "hint"));
-    const requests = $("project-approvals"); requests.replaceChildren();
+    });
+    renderList("project-approvals", state.project_approvals, requests => {
+    requests.replaceChildren();
     for (const request of state.project_approvals) {
       const row = text("div", "", "item");
       row.append(text("strong", request.name || "Новый проект"), text("code", request.root), text("small", "Доступ на чтение и изменение файлов только в этой папке; нативные команды не разрешаются."));
@@ -204,7 +191,9 @@ async function refresh() {
       row.append(buttons); requests.append(row);
     }
     if (!state.project_approvals.length) requests.append(text("p", "Нет ожидающих запросов.", "hint"));
-    const approvals = $("approvals"); approvals.replaceChildren();
+    });
+    renderList("approvals", [state.approvals, state.approval_error], approvals => {
+    approvals.replaceChildren();
     for (const request of state.approvals) {
       const row = text("div", "", "item");
       row.append(text("strong", request.running ? "Выполняется" : "Требуется подтверждение"), text("code", request.workspace), text("pre", request.command));
@@ -217,9 +206,23 @@ async function refresh() {
       row.append(buttons); approvals.append(row);
     }
     if (!state.approvals.length) approvals.append(text("p", state.approval_error || "Нет ожидающих запросов.", "hint"));
+    });
     error([state.error, state.access_error].filter(Boolean).join(" · "));
-  } catch (e) { latest = null; renderPairing(); renderResources(null); error(e.message); } finally { refreshing = false; }
 }
+function unavailable() {
+  latest = null;
+  $("connection").textContent = "Недоступно";
+  $("connection").dataset.state = "";
+  $("detail").textContent = "Нет актуального состояния клиента.";
+  $("access").checked = false;
+  renderPairing();
+  renderResources(null);
+  for (const id of ["projects", "project-approvals", "approvals"]) {
+    $(id).replaceChildren(text("p", "Нет актуальных данных.", "hint"));
+  }
+  renderedLists.clear();
+}
+const refresh = statusPoll(renderStatus, unavailable);
 $("access").onchange = async () => {
   changingAccess = true; $("access").disabled = true;
   try { await api("/local/access", { enabled: $("access").checked }); }
@@ -290,4 +293,4 @@ $("endpoint-form").onsubmit = async event => {
   } catch (e) { $("endpoint-result").textContent = e.message; }
   finally { pairingAction = false; renderPairing(); }
 };
-refresh(); setInterval(refresh, 2000);
+refresh();
