@@ -376,7 +376,11 @@ pub(super) fn run_native_check(workspace: &Path, script: &str, policy: &super::s
     if cancelled() { return Err(io::Error::other("NODE_CANCELLED: command cancelled before execution")); }
     let result = tokio::runtime::Builder::new_current_thread().enable_all().build()?
         .block_on(async {
-            let execute = execute_native(workspace, script, &mut actions, policy);
+            let mut prepared = super::sandbox::prepare(workspace, script, policy)?;
+            // Preparation may take time (e.g. inspection of build trees).
+            // Recheck local stop/disconnect immediately before spawning.
+            if cancelled() { return Err(io::Error::other("NODE_CANCELLED: command cancelled during preparation")); }
+            let execute = supervise_prepared(&mut prepared.command, None, &mut actions);
             let monitor = async {
                 loop {
                     if cancelled() { stop.send_replace(Some(Action::Stop)); break; }
