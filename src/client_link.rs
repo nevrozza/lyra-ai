@@ -34,7 +34,7 @@ pub enum Role { Client, Compute }
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
     Mcp { message: Value },
-    // Initial epoch manifest; the host never interprets these paths locally.
+    // Initial or additive epoch manifest; the host never interprets these paths locally.
     Projects { projects: Vec<Project> },
     // Identifiers refer to client-owned, already approved projects. A compute
     // peer cannot submit a path or change local workspace authorization.
