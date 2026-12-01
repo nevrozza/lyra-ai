@@ -46,7 +46,9 @@ pub(super) async fn execute(
                 store.ollama_service.stop_managed()?;
             }
             (Engine::RustingStrata, EngineAction::Start) => {
-                store.strata_models.start_configured().map_err(|error| error.to_string())?;
+                store.strata_models.start_configured_if(|| {
+                    host.engine_control_for(&device) && !*handle.closed().borrow() && !store.task.borrow().closed()
+                }).map_err(|error| error.to_string())?;
             }
             (Engine::RustingStrata, EngineAction::Stop) => {
                 store.strata_models.stop_managed().map_err(|error| error.to_string())?;
