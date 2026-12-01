@@ -50,7 +50,7 @@ test('resource controls and passive statistics are shared across engines', () =>
   for (const id of ['resource-vram','resource-ram','resource-hybrid','resource-collect','resource-apply','runtime-results','runtime-forecast','runtime-reset']) {
     assert.match(html,new RegExp('id="'+id+'"'));
   }
-  const models=read('js/models.js');
+  const models=read('js/resource-settings.js');
   assert.match(models,/fetch\('\/model\/resources'/);
   assert.match(models,/\/model\/runtime-profiles/);
 });
@@ -81,7 +81,7 @@ test('benchmark summary separates speed approval from fit and full from quick',(
 test('delegation quality belongs to runtime statistics and has distinct sources',()=>{
   const runtime=html.slice(html.indexOf('data-benchmark-pane="runtime"'),html.indexOf('data-benchmark-pane="quick"'));
   for(const id of ['delegation-quality-panel','quality-summary','quality-categories','quality-recent'])assert.match(runtime,new RegExp('id="'+id+'"'));
-  const models=read('js/models.js');
+  const models=read('js/resource-settings.js');
   assert.match(models,/first_review_accepted,s\.reviewed/);
   assert.match(models,/orchestrator_accepted,s\.orchestrator_rated/);
   assert.match(models,/user_accepted,s\.user_rated/);

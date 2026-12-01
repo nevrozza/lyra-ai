@@ -84,6 +84,11 @@ const ASSETS: &[(&str, &str, &str)] = &[
         include_str!("../../web/js/models.js"),
     ),
     (
+        "/js/resource-settings.js",
+        JAVASCRIPT,
+        include_str!("../../web/js/resource-settings.js"),
+    ),
+    (
         "/js/rustingstrata.js",
         JAVASCRIPT,
         include_str!("../../web/js/rustingstrata.js"),
