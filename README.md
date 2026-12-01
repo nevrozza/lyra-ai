@@ -291,8 +291,7 @@ The profiles are persisted in the local Lyra data directory as
 compute-profile.json and node-profile.json; compute-token.txt is separate.
 Existing explicit CLI options below remain available for the primary project.
 One paired laptop and a serial queue are supported; there is no unattended
-SSH key enrollment, remote admin access, per-command remote approval UI,
-or device discovery.
+SSH key enrollment, remote admin access, or device discovery.
 The profile UI and managed tunnel require manual verification on actual
 hosts before use. A tunnel disconnect during a task may leave remote file
 changes applied; inspect the workspace before retrying.
@@ -647,9 +646,32 @@ or full-access escalation is introduced. Existing tools may still require
 additional readable toolchain/cache locations; do not broaden access to work
 around a failed build. The Node probe reports sandbox_backend; detection is
 not proof that sandbox setup succeeds. The model sees run_sandboxed_check
-only when the verified Node advertises the capability. No per-command
-approval UI or immediate remote stop protocol yet. The local terminal's
-approval setting is not transferred to another device.
+only when the verified Node advertises the capability.
+
+**Command approval on the workspace device:** In the laptop's local
+Devices → Node profile, choose Ask every time (the default, including
+existing profiles and explicit --node-native-checks launches) or Allow in
+sandbox. Each project has its own setting. This does not enable commands
+by itself, widen writable roots, or allow network access. The ordinary
+local terminal's approval setting is separate and never transferred.
+
+Keep the ordinary local Lyra dashboard open on the laptop. The System
+panel shows the exact remote command, workspace, backend, review status
+and writable output directories. Approve once or deny; without approval
+within 120 seconds the command is rejected. Running commands, including
+automatically authorized sandbox commands, can be stopped locally.
+The request and decisions are exchanged through a private, owner-only
+mailbox under Lyra's local data directory, with a fresh random ID per
+command and no overwrite of an existing decision. The compute MCP
+cannot access this mailbox or its local HTTP endpoints. Only one Node
+command is active at a time; the ordinary laptop dashboard must run
+under the same OS account and Lyra data directory as the SSH Node.
+The mailbox is not an OS boundary against another process already
+running as the trusted laptop owner. Keep its parent directory private.
+Approval mode changes take effect in new Node sessions only. Existing
+profiles default to Ask; update both machines before using this feature.
+Compute-side command RPC allows up to 460 seconds for approval plus
+execution, not an increase to the 300-second execution limit.
 
 **Local use:** launch the ordinary Lyra server with --native-command-sandbox
 to route its existing run_command/background command dispatcher through the
@@ -710,10 +732,14 @@ Some installed tools (including Xcode, Gradle and user-installed language
 toolchains) need more filesystem, IPC, cache or network permissions and
 may fail. No unrestricted retry. Results are bounded by the existing
 terminal output limit and 300-second timeout. The local process-group
-supervisor is reused; macOS detached descendants are not guaranteed to
-terminate, and a disconnected remote caller is not proof of cancellation.
-A remote command can continue until its deadline; verify on the Node before
-retrying. CPU/memory/disk quotas and complete descendant supervision remain
+supervisor is reused. Node observes SSH stdin EOF independently of
+command execution and cancels pending approval or requests a stop of
+the running process group. This requires the Node actually to observe
+EOF: a network partition, forced termination or detached macOS
+descendant may prevent complete cleanup. A disconnected MCP waiter
+does not by itself cancel an independent queued task. Verify actual
+process and workspace state before retrying; stopping does not roll back
+writes. CPU/memory/disk quotas and complete descendant supervision remain
 separate work.
 
 Manual verification on a scratch project before enabling this in normal
@@ -759,7 +785,7 @@ Next native sandbox steps: validate the Windows local adapter and design a
 workspace-scoped Windows Node backend; extend owner-authorized output roots
 to local parallel work with file-lock coordination, consider broader
 workspace-write policy with protected metadata, granular network and
-toolchain/cache permissions, Node-side approvals and cancellation, and
+toolchain/cache permissions, live policy revocation, stronger process cleanup, and
 runtime validation/hardening of the protected compute worker. No agent command executes
 on the compute PC in compute-only mode, regardless of the Node's policy.
 Multiple paired devices, live revocation, managed pairing revocation/discovery,
