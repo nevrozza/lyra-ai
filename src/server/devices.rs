@@ -283,7 +283,7 @@ async fn reveal(State(app): State<Arc<App>>) -> ApiResult<Value> {
 
 fn node_snapshot(data: &Path) -> ApiResult<Value> {
     let profile = read_node_profile(data).map_err(failed)?;
-    Ok(Json(json!({"profile":profile,"native_backend":super::sandbox::backend().ok()})))
+    Ok(Json(json!({"profile":profile,"native_backend":super::sandbox::backend().ok(),"pairing_info":super::pairing::local_info()})))
 }
 
 async fn node_settings(State(app): State<Arc<App>>) -> ApiResult<Value> {
@@ -388,10 +388,8 @@ async fn pairing_settings(State(app): State<Arc<App>>) -> ApiResult<Value> {
 async fn enroll_pairing(State(app): State<Arc<App>>, Json(request): Json<super::pairing::Enrollment>) -> ApiResult<Value> {
     local_setup(&app)?;
     let _guard = app.device_setup.try_lock().map_err(|_| (StatusCode::CONFLICT, "Device setup is busy".into()))?;
-    if let Some(binding) = binding(&crate::data_directory()).map_err(failed)? {
-        if binding["alias"] != super::pairing::NODE {
-            return Err(bad("Existing compute catalog is bound to a different alias; use the existing configuration"));
-        }
+    if binding(&crate::data_directory()).map_err(failed)?.is_some() {
+        return Err(bad("Existing compute catalog is pinned; creating a new pairing would change its trust binding. Use the existing configuration"));
     }
     let pairing = super::pairing::enroll(request).await.map_err(bad)?;
     Ok(Json(json!({"pairing":pairing})))
