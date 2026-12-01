@@ -146,8 +146,20 @@ async fn pair(store: &mut ClientStore) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+fn desktop_pipes() -> bool {
+    [libc::STDIN_FILENO, libc::STDOUT_FILENO].into_iter().all(|fd| {
+        // SAFETY: fstat initializes the provided stat on success.
+        let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+        unsafe { libc::fstat(fd, stat.as_mut_ptr()) == 0
+            && stat.assume_init().st_mode & libc::S_IFMT == libc::S_IFIFO }
+    })
+}
+#[cfg(not(target_os = "macos"))]
+fn desktop_pipes() -> bool { false }
+
 async fn serve(data: PathBuf, store: ClientStore, port: u16, desktop: bool) -> io::Result<()> {
-    if desktop && (!cfg!(target_os = "macos") || io::stdin().is_terminal() || io::stdout().is_terminal()) {
+    if desktop && !desktop_pipes() {
         return Err(io::Error::other("Desktop mode requires macOS and private parent pipes"));
     }
     if port == 0 { return Err(io::Error::other("Use a nonzero loopback port")); }
