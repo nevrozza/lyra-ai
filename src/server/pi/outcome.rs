@@ -158,8 +158,8 @@ pub(super) struct State {
     stop_reason: Option<String>,
     pub(super) last_error: Option<String>,
     pub(super) work_progress: WorkProgress,
-    pub(super) successful_file_tools: [bool; 3],
-    pub(super) agent_usage: AgentUsage,
+    successful_file_tools: [bool; 3],
+    agent_usage: AgentUsage,
     diagnostic: PiDiagnostics,
     started: Instant,
 }
@@ -194,6 +194,42 @@ impl State {
     pub(super) fn tool_timing(&mut self, timing: tool_stream::Timing) {
         if self.diagnostic.tool_timings.len() == 64 { self.diagnostic.tool_timings.remove(0); }
         self.diagnostic.tool_timings.push(timing);
+    }
+
+    pub(super) fn tool_started(&mut self, event: &Value, track_confirmation: bool) {
+        if event["parentToolCallId"].as_str().is_some() {
+            self.agent_usage.nested_calls += 1;
+        } else {
+            self.agent_usage.direct_calls += 1;
+        }
+        if event["toolName"] == "codemode" { self.agent_usage.code_mode_calls += 1; }
+        // A previous report no longer describes the final state after more tools.
+        if track_confirmation { self.work_progress.invalidate_confirmation(); }
+    }
+
+    pub(super) fn tool_finished(&mut self, event: &Value, benchmark: bool) -> &'static str {
+        let name = event["toolName"].as_str().unwrap_or("tool");
+        let failed = event["isError"] == true;
+        if failed {
+            self.agent_usage.tool_errors += 1;
+            if name == "codemode" { *self.agent_usage.code_mode_errors.get_or_insert(0) += 1; }
+            if event["parentToolCallId"].as_str().is_some() {
+                *self.agent_usage.nested_tool_errors.get_or_insert(0) += 1;
+            }
+        } else {
+            if benchmark && name == "finish_task"
+                && let Some(details) = event["result"]["details"].as_object()
+            {
+                let _ = self.work_progress.confirm(&serde_json::to_string(details).unwrap_or_default());
+            }
+            if name.starts_with("mcp__") && event["result"]["isError"] != true {
+                self.agent_usage.successful_mcp_calls += 1;
+            }
+            if let Some(index) = ["read", "write", "edit"].iter().position(|tool| *tool == name) {
+                self.successful_file_tools[index] = true;
+            }
+        }
+        if failed { "error" } else { "ok" }
     }
 
     pub(super) fn start_message(&mut self) { self.text_deltas.clear(); }
