@@ -223,7 +223,7 @@ impl FileVersions {
         } else if more {
             output.push_str(&format!("\n[More text available: read with offset={}.]", start + count + 1));
         }
-        self.remember(&target, bytes, full || old_full);
+        self.remember(target, bytes, full || old_full);
         Ok(serde_json::json!({"text": output}))
     }
 
