@@ -89,9 +89,11 @@ pub(super) async fn probe_node(alias: &str) -> std::io::Result<()> {
 }
 
 pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
+    let mut tunnel_config = None;
     if options.compute_saved {
         let data = std::path::absolute(crate::data_directory())?;
         let profile = devices::load_for_start(&data)?;
+        if profile.auto_tunnel { tunnel_config = Some((profile.alias.clone(), profile.tunnel_alias.clone())); }
         options.compute_node = Some(profile.alias);
         options.compute_root = Some(profile.root);
         options.compute_token_file = Some(devices::token_path(&data));
@@ -215,6 +217,10 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
         strata_models: rustingstrata::Models::new(data.clone()),
         ollama_service: ollama_service::Service::new(data),
     });
+    let mut managed_tunnel = match tunnel_config {
+        Some((node, tunnel)) => Some(devices::start_tunnel(&node, &tunnel).await?),
+        None => None,
+    };
     if options.compute_start_rustingstrata {
         let store = app.clone();
         tokio::task::spawn_blocking(move || store.strata_models.start_configured())
@@ -257,7 +263,9 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
     let result = tokio::select! {
         result = axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()) => result,
         result = tokio::signal::ctrl_c() => result,
+        result = devices::wait_tunnel(&mut managed_tunnel) => result,
     };
+    drop(managed_tunnel);
     cleanup.abort();
     dispatch.abort();
     model_discovery.abort();
