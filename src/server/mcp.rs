@@ -763,7 +763,8 @@ async fn call(
                     .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
                 if let Some(compute) = &app.compute {
                     if let Some(projects) = value["projects"].as_array_mut() {
-                        projects.retain(|project| project["id"].as_u64().is_some_and(|id| compute.roots.contains_key(&id)));
+                        let roots = compute.roots.read().expect("compute roots");
+                        projects.retain(|project| project["id"].as_u64().is_some_and(|id| roots.contains_key(&id)));
                         for project in projects {
                             let root = &roots[&project["id"].as_u64().expect("authorized project ID")];
                             if root.id != super::remote_workspaces::PRIMARY { project["name"] = json!(root.name); }
