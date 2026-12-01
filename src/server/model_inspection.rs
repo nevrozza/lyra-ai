@@ -136,6 +136,17 @@ fn tool_status(record: &benchmark::Record, advertised: Option<bool>) -> &'static
     else { "unknown" }
 }
 
+// Keep the same compact evidence keys and redaction behavior for catalog
+// and exact-model inspection. Only the exact view adds workload/context data.
+fn model_evidence(engine: Provider, record: &benchmark::Record, tools: &'static str,
+    cost: Value, identity: Option<bool>, details: bool) -> Value {
+    json!({
+        "provider": engine.id(), "benchmark_and_settings": settings(record, details),
+        "agent_tools": tools, "agent_benchmark_scorecard": scorecard(record, identity, details),
+        "routing_cost": cost,
+    })
+}
+
 fn catalog_evidence(app: &App, metrics: &telemetry::Metrics, names: &[String], details: bool) -> Value {
     let rs = names.iter().filter(|name| ModelRef::parse(name).is_ok_and(|m| m.provider == Provider::RustingStrata)).cloned().collect::<Vec<_>>();
     let worker = (!rs.is_empty()).then(|| Provider::RustingStrata.pi(Some(app)).ok()).flatten();
@@ -155,11 +166,7 @@ fn catalog_evidence(app: &App, metrics: &telemetry::Metrics, names: &[String], d
             (routing_cost(&record, fixed, rs_resident_windows(name, residency.as_ref()), record.context_tokens.map(u64::from), None),
                 strata_score_identity(&record, current))
         };
-        result.insert(name.clone(), json!({
-            "provider": engine.id(), "benchmark_and_settings": settings(&record, details),
-            "agent_tools": tool_status(&record, None), "agent_benchmark_scorecard": scorecard(&record, identity, details),
-            "routing_cost": cost,
-        }));
+        result.insert(name.clone(), model_evidence(engine, &record, tool_status(&record, None), cost, identity, details));
     }
     Value::Object(result)
 }
@@ -209,7 +216,7 @@ fn exact_model(app: &App, metrics: &telemetry::Metrics, requested: &str, window:
                 let (vram, ram) = point.resource_bytes(app.resources.limits().hybrid)?;
                 Some(json!({"source":"measured","context_tokens":selection.tokens,
                     "required_vram_bytes":vram,"required_ram_bytes":ram,"kv_included":true,
-                    "speed_approved":point.comparable_generation_rate().is_some() && p.slowdown(point).is_none()}))
+                    "speed_approved":p.speed_approved(point)}))
             }).unwrap_or(Value::Null);
         let capability = engine.thinking_capability(app, &worker, &model);
         (selection, solo, parallel, memory, None,
@@ -218,15 +225,17 @@ fn exact_model(app: &App, metrics: &telemetry::Metrics, requested: &str, window:
             routing_cost(&record, fixed, rs_resident_windows(&model, residency.as_ref()), selection.tokens.map(u64::from), workload),
             strata_score_identity(&record, current.as_deref()))
     };
-    Ok(json!({
-        "model": model, "provider": engine.id(), "context_tokens": selection.tokens,
-        "context_source": selection.source, "context_reason": selection.reason,
-        "auto_context": context_result(solo, parallel), "max_context_tokens": ceiling,
-        "memory_estimate": memory, "agent_tools": tools, "thinking": thinking,
-        "benchmark_and_settings": settings(&record, details),
-        "agent_benchmark_scorecard": scorecard(&record, identity, details), "routing_cost": cost,
-        "delegation_quality": app.delegation_quality.export(Some(&model), None, false),
-    }))
+    let mut evidence = model_evidence(engine, &record, tools, cost, identity, details);
+    evidence["model"] = json!(model);
+    evidence["context_tokens"] = json!(selection.tokens);
+    evidence["context_source"] = json!(selection.source);
+    evidence["context_reason"] = json!(selection.reason);
+    evidence["auto_context"] = context_result(solo, parallel);
+    evidence["max_context_tokens"] = json!(ceiling);
+    evidence["memory_estimate"] = memory;
+    evidence["thinking"] = thinking;
+    evidence["delegation_quality"] = app.delegation_quality.export(Some(&model), None, false);
+    Ok(evidence)
 }
 
 // Resident snapshots are evidence, not a reservation: the queue may evict
