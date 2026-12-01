@@ -188,9 +188,7 @@ impl<'a, 'task> Tools<'a, 'task> {
                 let result = match event["title"].as_str() {
                     Some("lyra:review-resources") => {
                         let app = commands.expect("command trace").app();
-                        let mut cache = app.metrics.lock().await;
-                        cache.invalidate();
-                        let metrics = cache.sample().await;
+                        let metrics = crate::server::runtime::sample_metrics(app, true).await;
                         json!({
                             "cpu_percent": metrics.cpu_percent, "ram": metrics.ram,
                             "gpus": metrics.gpus, "loaded_models": metrics.models,
