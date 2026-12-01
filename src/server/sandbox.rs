@@ -1,6 +1,6 @@
 //! Native command confinement, independent of Pi and the transport.
 //! A sandbox is a restriction on a command, not a way to grant desktop access.
-//! Deliberately no unrestricted fallback. Windows needs a separate backend.
+//! Deliberately no unrestricted fallback. Windows local checks use an explicit Codex adapter.
 use std::{fs, io, path::{Component, Path, PathBuf}, process::Stdio};
 use tokio::process::Command;
 
@@ -26,15 +26,76 @@ pub(super) fn backend() -> io::Result<&'static str> {
 #[derive(Clone, Default)]
 pub(super) struct Policy {
     roots: Vec<PathBuf>,
+    windows: Option<WindowsRunner>,
+}
+
+#[derive(Clone)]
+struct WindowsRunner {
+    executable: PathBuf,
+    home: PathBuf,
+}
+
+impl WindowsRunner {
+    fn new(executable: PathBuf, home: PathBuf) -> io::Result<Self> {
+        if !cfg!(windows) { return Err(denied("The Codex Windows sandbox adapter is Windows-only")); }
+        if !executable.is_absolute() || !home.is_absolute() {
+            return Err(denied("Codex executable and dedicated CODEX_HOME must be absolute"));
+        }
+        let executable = executable.canonicalize()?;
+        let home = home.canonicalize()?;
+        if !executable.is_file() || !executable.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe")) || !home.is_dir() {
+            return Err(denied("Expected a native Codex .exe and existing dedicated CODEX_HOME"));
+        }
+        if home.join("auth.json").exists() {
+            return Err(denied("Use a dedicated sandbox-only CODEX_HOME without auth.json"));
+        }
+        Ok(Self { executable, home })
+    }
+
+    #[cfg(windows)]
+    fn command(&self, workspace: &Path, script: &str) -> io::Result<Command> {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        if crate::run::paths_overlap(&crate::run::path_key(workspace), &crate::run::path_key(&self.home))
+            || crate::run::path_key(&self.executable).starts_with(crate::run::path_key(workspace))
+            || self.home.join("auth.json").exists() {
+            return Err(denied("Codex runtime and its credential-free configuration must be outside the workspace"));
+        }
+        let system = std::env::var_os("SystemRoot").map(PathBuf::from)
+            .ok_or_else(|| denied("Missing Windows SystemRoot"))?;
+        let shell = system.join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        if !system.is_absolute() || !shell.is_file() { return Err(denied("System PowerShell unavailable")); }
+        let encoded = STANDARD.encode(script.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
+        let mut command = Command::new(&self.executable);
+        // Current host-selected Codex CLI sandbox subcommand; no model task
+        // or dangerous full-access fallback. This built-in profile is only
+        // for local checks, not a workspace-only remote read boundary.
+        command.args(["-c", r#"windows.sandbox="elevated""#,
+            "sandbox", "--permission-profile", ":read-only", "--include-managed-config", "--cd"])
+            .arg(workspace).arg("--").arg(shell)
+            .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded]);
+        Ok(command)
+    }
 }
 
 impl Policy {
     pub(super) fn new(workspace: &Path, roots: Vec<PathBuf>) -> io::Result<Self> {
         backend()?;
         if roots.len() > 16 { return Err(denied("At most 16 persistent output roots")); }
-        let policy = Self { roots };
+        let policy = Self { roots, windows: None };
         policy.resolve(workspace)?;
         Ok(policy)
+    }
+
+    pub(super) fn local(windows: Option<(PathBuf, PathBuf)>) -> io::Result<Self> {
+        let windows = windows.map(|(exe, home)| WindowsRunner::new(exe, home)).transpose()?;
+        let policy = Self { roots: Vec::new(), windows };
+        policy.backend()?;
+        Ok(policy)
+    }
+
+    pub(super) fn backend(&self) -> io::Result<&'static str> {
+        if self.windows.is_some() { return Ok("codex-windows-local-read-only"); }
+        backend()
     }
 
     pub(super) fn writable(&self) -> bool { !self.roots.is_empty() }
@@ -115,7 +176,7 @@ pub(super) struct Prepared {
 }
 
 pub(super) fn prepare(workspace: &Path, script: &str, policy: &Policy) -> io::Result<Prepared> {
-    backend()?;
+    policy.backend()?;
     if script.trim().is_empty() || script.len() > 4000 || script.contains('\0') {
         return Err(denied("Expected a nonempty native check command (max 4000 bytes)"));
     }
@@ -131,6 +192,12 @@ pub(super) fn prepare(workspace: &Path, script: &str, policy: &Policy) -> io::Re
     let scratch = tempfile::Builder::new().prefix("check-").tempdir_in(&base)?;
     let scratch_path = scratch.path().canonicalize()?;
     let roots = policy.resolve(&workspace)?;
+    #[cfg(windows)]
+    debug_assert!(roots.is_empty());
+    #[cfg(windows)]
+    let mut command = policy.windows.as_ref().ok_or_else(|| denied("SANDBOX_UNAVAILABLE: configure a local Codex Windows backend"))?
+        .command(&workspace, script)?;
+    #[cfg(not(windows))]
     let mut command = platform_command(&workspace, &scratch_path, script, &roots)?;
     command.current_dir(&workspace).env_clear()
         .env("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin")
@@ -139,6 +206,19 @@ pub(super) fn prepare(workspace: &Path, script: &str, policy: &Policy) -> io::Re
         .env("TMP", &scratch_path).env("TEMP", &scratch_path)
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(windows)]
+    if let Some(windows) = &policy.windows {
+        // Bootstrap uses the trusted Codex installation, not PATH lookup or
+        // project-local executables. No inherited API key or token.
+        command.current_dir(&windows.home).env("CODEX_HOME", &windows.home);
+        for name in ["SystemRoot", "WINDIR", "SystemDrive", "ProgramFiles", "ProgramFiles(x86)", "ProgramData", "LOCALAPPDATA", "APPDATA", "USERPROFILE"] {
+            if let Some(value) = std::env::var_os(name) { command.env(name, value); }
+        }
+        let system = std::env::var_os("SystemRoot").map(PathBuf::from)
+            .ok_or_else(|| denied("Missing Windows SystemRoot"))?;
+        command.env("PATH", system.join("System32"))
+            .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    }
     #[cfg(unix)]
     command.process_group(0);
     Ok(Prepared { command, _scratch: scratch })
