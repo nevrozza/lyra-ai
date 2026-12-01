@@ -42,6 +42,10 @@ pub(super) struct Compute {
 }
 
 impl Compute {
+    pub(super) fn pi_isolation(&self) -> &'static str {
+        self.pi_runtime.as_ref().map_or("legacy-unconfined", |runtime| runtime.backend())
+    }
+
     pub(super) fn authorized(&self, authorization: Option<&str>) -> bool {
         let Some(token) = authorization.and_then(|value| value.strip_prefix("Bearer ")) else { return false; };
         let expected = self.token.as_bytes();
