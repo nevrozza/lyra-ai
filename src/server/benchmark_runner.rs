@@ -160,6 +160,7 @@ async fn run_benchmark_batch(app: Arc<App>, models: Vec<String>, quick: bool) {
     }
     for (index, model) in models.iter().cloned().enumerate() {
         if app.task.borrow().benchmark_stop_requested() {
+            app.metrics.lock().await.invalidate();
             app.task.send_modify(|snapshot| { snapshot.advance_benchmark_batch(Ok(()), false); });
             break;
         }
@@ -167,7 +168,15 @@ async fn run_benchmark_batch(app: Arc<App>, models: Vec<String>, quick: bool) {
         // implicitly evicted after admission.
         let ready = isolate_benchmark(&app, Vec::new()).await;
         if let Err(error) = ready {
+            app.metrics.lock().await.invalidate();
             app.task.send_modify(|snapshot| { snapshot.advance_benchmark_batch(Err(error), false); });
+            break;
+        }
+        // A stop can arrive during isolation. Do not initialize a new
+        // report (and replace old measurements) after that stop.
+        if app.task.borrow().benchmark_stop_requested() {
+            app.metrics.lock().await.invalidate();
+            app.task.send_modify(|snapshot| { snapshot.advance_benchmark_batch(Ok(()), false); });
             break;
         }
         let comparison = benchmark_v5::run(&app, &model, &models, index, quick).await;
