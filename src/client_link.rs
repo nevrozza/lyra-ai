@@ -1,0 +1,323 @@
+//! Bounded, symmetric RPC over an already authenticated, encrypted byte stream.
+//! This layer does not establish trust or open sockets. The transport adapter
+//! must finish pairing/authentication before starting a Link. A Link is one
+//! connection epoch: never transfer outstanding calls to a replacement stream.
+use std::{collections::BTreeMap, io, sync::{Arc, Mutex}, time::Duration};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    sync::{mpsc, oneshot, watch},
+};
+
+const VERSION: u16 = 1;
+// Existing Node frames are bounded to 32 MiB. Allow room for the link envelope.
+const MAX_FRAME: usize = 32 * 1024 * 1024 + 64 * 1024;
+const MAX_CALLS: usize = 4;
+const FRAME_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.into())
+}
+fn disconnected() -> io::Error {
+    io::Error::new(io::ErrorKind::ConnectionAborted,
+        "Lyra link lost; outcome may be unknown, inspect state before retrying")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role { Client, Compute }
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Request {
+    Mcp { message: Value },
+    // Identifiers refer to client-owned, already approved projects. A compute
+    // peer cannot submit a path or change local workspace authorization.
+    OpenWorkspace { project_id: String },
+    Workspace { session_id: u64, message: Value },
+    CloseWorkspace { session_id: u64 },
+}
+
+impl Request {
+    fn allowed_from(&self, role: Role) -> bool {
+        match (role, self) {
+            (Role::Client, Self::Mcp { message }) => message.is_object(),
+            (Role::Compute, Self::OpenWorkspace { project_id }) =>
+                !project_id.is_empty() && project_id.len() <= 64
+                    && project_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+            (Role::Compute, Self::Workspace { session_id, message }) =>
+                *session_id != 0 && message.is_object(),
+            (Role::Compute, Self::CloseWorkspace { session_id }) => *session_id != 0,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "status", content = "value", rename_all = "snake_case")]
+pub enum Outcome {
+    Ok(Value),
+    Error(String),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum Message {
+    Request { id: u64, request: Request },
+    Reply { id: u64, outcome: Outcome },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Envelope {
+    version: u16,
+    message: Message,
+}
+
+fn encode(message: Message) -> io::Result<Vec<u8>> {
+    let bytes = serde_json::to_vec(&Envelope { version: VERSION, message })?;
+    if bytes.len() > MAX_FRAME {
+        return Err(invalid("Oversized Lyra link frame"));
+    }
+    Ok(bytes)
+}
+
+async fn read_frame(reader: &mut (impl AsyncRead + Unpin)) -> io::Result<Envelope> {
+    // An idle connection can live indefinitely; once a frame starts, bound
+    // the time spent waiting for the remainder (including the length header).
+    let first = reader.read_u8().await?;
+    tokio::time::timeout(FRAME_TIMEOUT, async {
+        let mut header = [first, 0, 0, 0];
+        reader.read_exact(&mut header[1..]).await?;
+        let len = u32::from_be_bytes(header) as usize;
+        if len == 0 || len > MAX_FRAME { return Err(invalid("Invalid Lyra link frame size")); }
+        let mut bytes = vec![0; len];
+        reader.read_exact(&mut bytes).await?;
+        let envelope: Envelope = serde_json::from_slice(&bytes)?;
+        if envelope.version != VERSION { return Err(invalid("Unsupported Lyra link protocol")); }
+        Ok(envelope)
+    }).await.map_err(|_| invalid("Incomplete Lyra link frame timed out"))?
+}
+
+struct State {
+    closed: bool,
+    next_id: u64,
+    pending: BTreeMap<u64, oneshot::Sender<Outcome>>,
+    incoming: usize,
+}
+
+struct Shared {
+    role: Role,
+    state: Mutex<State>,
+    closed: watch::Sender<bool>,
+    requests: mpsc::Sender<Vec<u8>>,
+    replies: mpsc::Sender<Vec<u8>>,
+}
+
+impl Shared {
+    fn close(&self) {
+        let mut state = self.state.lock().expect("link state");
+        if !state.closed {
+            state.closed = true;
+            state.pending.clear();
+            self.closed.send_replace(true);
+        }
+    }
+}
+
+// Cancellation after submission cannot prove whether the peer applied a
+// mutation. Close the epoch, not just its waiter; no implicit retry.
+struct UncertainCall(Option<Arc<Shared>>);
+impl Drop for UncertainCall {
+    fn drop(&mut self) {
+        if let Some(shared) = self.0.take() { shared.close(); }
+    }
+}
+
+#[derive(Clone)]
+pub struct Handle(Arc<Shared>);
+
+impl Handle {
+    pub fn closed(&self) -> watch::Receiver<bool> { self.0.closed.subscribe() }
+
+    pub fn close(&self) { self.0.close(); }
+
+    pub async fn call(&self, request: Request, timeout: Duration) -> io::Result<Outcome> {
+        let shared = &self.0;
+        if !request.allowed_from(shared.role) { return Err(invalid("Operation not allowed for this link role")); }
+        let receiver = {
+            let mut state = shared.state.lock().expect("link state");
+            if state.closed { return Err(disconnected()); }
+            if state.pending.len() >= MAX_CALLS {
+                return Err(io::Error::new(io::ErrorKind::WouldBlock, "Lyra link request capacity reached"));
+            }
+            let id = state.next_id;
+            let next_id = id.checked_add(1).ok_or_else(|| invalid("Lyra link request ID exhausted"))?;
+            let frame = encode(Message::Request { id, request })?;
+            let (sender, receiver) = oneshot::channel();
+            // Enqueue and allocate IDs under the same lock, preserving their
+            // order even when multiple local MCP requests start concurrently.
+            state.pending.insert(id, sender);
+            if shared.requests.try_send(frame).is_err() {
+                state.pending.remove(&id);
+                return Err(io::Error::new(io::ErrorKind::WouldBlock, "Lyra link request not submitted"));
+            }
+            state.next_id = next_id;
+            receiver
+        };
+        let mut guard = UncertainCall(Some(shared.clone()));
+        let outcome = tokio::time::timeout(timeout, receiver).await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut,
+                "Lyra link request timed out; inspect actual state before retrying"))?
+            .map_err(|_| disconnected())?;
+        guard.0 = None;
+        Ok(outcome)
+    }
+}
+
+/// Each admitted request must be answered exactly once or the epoch closes.
+/// The request handler must enforce the existing Compute/Node permissions;
+/// role validation is a transport boundary, not workspace authorization.
+pub struct Incoming {
+    pub request: Request,
+    reply: Reply,
+}
+
+impl Incoming {
+    pub fn into_parts(self) -> (Request, Reply) { (self.request, self.reply) }
+}
+
+pub struct Reply {
+    id: u64,
+    shared: Option<Arc<Shared>>,
+}
+
+impl Reply {
+    pub fn send(mut self, outcome: Outcome) -> io::Result<()> {
+        let shared = self.shared.take().expect("reply already consumed");
+        let result = (|| {
+            let frame = encode(Message::Reply { id: self.id, outcome })?;
+            let mut state = shared.state.lock().expect("link state");
+            if state.closed { return Err(disconnected()); }
+            shared.replies.try_send(frame).map_err(|_| invalid("Lyra link reply queue overflow"))?;
+            state.incoming -= 1;
+            Ok(())
+        })();
+        if result.is_err() { shared.close(); }
+        result
+    }
+}
+
+impl Drop for Reply {
+    fn drop(&mut self) {
+        if let Some(shared) = self.shared.take() { shared.close(); }
+    }
+}
+
+/// Owner of the connection. Handlers should observe closed() and discard
+/// logical workspace sessions on closure. Dropping Link always closes it.
+pub struct Link {
+    handle: Handle,
+    incoming: mpsc::Receiver<Incoming>,
+}
+
+impl Link {
+    pub fn start<S>(role: Role, stream: S) -> Self
+    where S: AsyncRead + AsyncWrite + Unpin + Send + 'static {
+        let (reader, writer) = tokio::io::split(stream);
+        let (request_tx, request_rx) = mpsc::channel(MAX_CALLS);
+        let (reply_tx, reply_rx) = mpsc::channel(MAX_CALLS);
+        let (incoming_tx, incoming) = mpsc::channel(MAX_CALLS);
+        let (closed, closed_rx) = watch::channel(false);
+        let shared = Arc::new(Shared {
+            role, closed, requests: request_tx, replies: reply_tx,
+            state: Mutex::new(State { closed: false, next_id: 1, pending: BTreeMap::new(), incoming: 0 }),
+        });
+        let driver = shared.clone();
+        tokio::spawn(async move {
+            let result = tokio::select! {
+                result = receive(reader, driver.clone(), incoming_tx) => result,
+                result = transmit(writer, request_rx, reply_rx) => result,
+                _ = wait_closed(closed_rx) => Ok(()),
+            };
+            // Do not log request/response contents or credentials.
+            if let Err(error) = result { eprintln!("Lyra link closed: {:?}", error.kind()); }
+            driver.close();
+        });
+        Self { handle: Handle(shared), incoming }
+    }
+
+    pub fn handle(&self) -> Handle { self.handle.clone() }
+
+    pub async fn recv(&mut self) -> Option<Incoming> {
+        let mut closed = self.handle.closed();
+        tokio::select! {
+            biased;
+            _ = wait_closed(&mut closed) => None,
+            message = self.incoming.recv() => message,
+        }
+    }
+}
+
+impl Drop for Link {
+    fn drop(&mut self) { self.handle.close(); }
+}
+
+async fn wait_closed(mut closed: impl std::borrow::BorrowMut<watch::Receiver<bool>>) {
+    let closed = closed.borrow_mut();
+    let _ = closed.wait_for(|closed| *closed).await;
+}
+
+async fn receive(
+    mut reader: impl AsyncRead + Unpin,
+    shared: Arc<Shared>,
+    incoming: mpsc::Sender<Incoming>,
+) -> io::Result<()> {
+    let mut last_id = 0;
+    let peer = match shared.role { Role::Client => Role::Compute, Role::Compute => Role::Client };
+    loop {
+        match read_frame(&mut reader).await?.message {
+            Message::Request { id, request } => {
+                if id <= last_id || !request.allowed_from(peer) {
+                    return Err(invalid("Invalid Lyra link request ID or direction"));
+                }
+                last_id = id;
+                {
+                    let mut state = shared.state.lock().expect("link state");
+                    if state.closed { return Err(disconnected()); }
+                    if state.incoming >= MAX_CALLS { return Err(invalid("Lyra link peer exceeded request capacity")); }
+                    state.incoming += 1;
+                }
+                // Never wait for handlers here: a long MCP wait can depend
+                // on an RPC in the opposite direction on this same stream.
+                incoming.try_send(Incoming { request, reply: Reply { id, shared: Some(shared.clone()) } })
+                    .map_err(|_| invalid("Lyra link incoming queue overflow"))?;
+            }
+            Message::Reply { id, outcome } => {
+                let sender = shared.state.lock().expect("link state").pending.remove(&id)
+                    .ok_or_else(|| invalid("Unexpected or duplicate Lyra link reply"))?;
+                sender.send(outcome).map_err(|_| disconnected())?;
+            }
+        }
+    }
+}
+
+async fn transmit(
+    mut writer: impl AsyncWrite + Unpin,
+    mut requests: mpsc::Receiver<Vec<u8>>,
+    mut replies: mpsc::Receiver<Vec<u8>>,
+) -> io::Result<()> {
+    loop {
+        let frame = tokio::select! {
+            biased;
+            frame = replies.recv() => frame,
+            frame = requests.recv() => frame,
+        }.ok_or_else(disconnected)?;
+        tokio::time::timeout(FRAME_TIMEOUT, async {
+            writer.write_all(&(frame.len() as u32).to_be_bytes()).await?;
+            writer.write_all(&frame).await?;
+            writer.flush().await
+        }).await.map_err(|_| invalid("Lyra link write timed out"))??;
+    }
+}
