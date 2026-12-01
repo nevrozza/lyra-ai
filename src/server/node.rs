@@ -333,6 +333,27 @@ pub(super) fn validate_root(root: &Path) -> io::Result<std::path::PathBuf> {
         || agent_data.canonicalize().is_ok_and(|path| crate::run::paths_overlap(&root_key, &crate::run::path_key(&path))) {
         return Err(invalid("Node workspace must not overlap the ordinary Lyra data directory"));
     }
+    let client_data = crate::client_data_directory()?;
+    // Check both the lexical name and the resolved existing ancestor, so
+    // an absent client directory under a symlinked parent is also excluded.
+    let mut existing = client_data.as_path();
+    let mut suffix = Vec::new();
+    let resolved = loop {
+        match existing.canonicalize() {
+            Ok(mut path) => {
+                for part in suffix.iter().rev() { path.push(part); }
+                break path;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                suffix.push(existing.file_name().ok_or_else(|| invalid("Missing client data ancestor"))?.to_os_string());
+                existing = existing.parent().ok_or_else(|| invalid("Missing client data ancestor"))?;
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    if [&client_data, &resolved].iter().any(|path| crate::run::paths_overlap(&root_key, &crate::run::path_key(path))) {
+        return Err(invalid("Workspace must not overlap Lyra Client private data"));
+    }
     // XDG_DATA_HOME may be outside HOME. Do not rely on the Lyra data
     // overlap check alone to reject a broad home or credential directory.
     let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
