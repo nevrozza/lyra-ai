@@ -123,9 +123,14 @@ pub(super) struct Admission { generation: String }
 
 impl Admission {
     pub(super) fn capture() -> io::Result<Self> {
+        Self::capture_optional()?.ok_or_else(|| invalid("NODE_ACCESS_BLOCKED: remote access disabled by workspace owner"))
+    }
+
+    /// The paired link is allowed to exist with no workspace grant.
+    /// Read the blocked flag and generation together, not via two reads.
+    pub(super) fn capture_optional() -> io::Result<Option<Self>> {
         let state = status()?;
-        if state.blocked { return Err(invalid("NODE_ACCESS_BLOCKED: remote access disabled by workspace owner")); }
-        Ok(Self { generation: state.generation })
+        Ok((!state.blocked).then(|| Self { generation: state.generation }))
     }
 
     pub(super) fn check(&self) -> io::Result<()> {
