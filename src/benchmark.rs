@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::{self, BufRead, BufReader, Write},
+    io::{self, BufRead, BufReader},
     path::PathBuf,
     sync::{Mutex, mpsc},
     thread,
@@ -1072,13 +1072,7 @@ impl Store {
 
         let mut records = self.read_disk()?;
         if edit(&mut records) {
-            let temp = self.path.with_extension("json.tmp");
-            let mut file = fs::File::create(&temp)?;
-            serde_json::to_writer_pretty(&mut file, &records).map_err(io::Error::other)?;
-            file.write_all(b"\n")?;
-            file.sync_all()?;
-            drop(file);
-            fs::rename(temp, &self.path)?;
+            crate::storage::write_json_pretty(&self.path, &records)?;
             self.cache.invalidate();
         }
         Ok(())
