@@ -38,6 +38,7 @@ pub(super) struct Compute {
     pub(super) project_id: u64,
     pub(super) token: String,
     pub(super) slot: tokio::sync::Mutex<()>,
+    pub(super) pi_runtime: Option<super::compute_worker::Runtime>,
 }
 
 impl Compute {
