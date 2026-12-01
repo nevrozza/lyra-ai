@@ -1,6 +1,6 @@
 //! Adapt one logical client-side session to the existing blocking, guarded
 //! Node engine. No new filesystem operations or unrestricted terminal.
-use std::{io, sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc}, time::Duration};
+use std::{collections::BTreeMap, io, sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc}, time::Duration};
 
 use lyra_agent::client_link::{Handle, Link, Outcome, Reply, Request};
 use serde_json::{Value, json};
@@ -71,35 +71,39 @@ impl Drop for Session {
     fn drop(&mut self) { self.cancel(); }
 }
 
-struct Ready<'a>(&'a watch::Sender<Option<Handle>>);
+struct Ready<'a>(&'a watch::Sender<Option<Handle>>, &'a watch::Sender<BTreeMap<String, u64>>);
 impl Drop for Ready<'_> {
-    fn drop(&mut self) { self.0.send_replace(None); }
+    fn drop(&mut self) { self.0.send_replace(None); self.1.send_replace(BTreeMap::new()); }
 }
 
-/// The manifest is frozen for this epoch. Hold approved directory handles
-/// for the full epoch and never transfer a Node session across reconnects.
+/// Publish additions in place. Removals rotate the admission generation and
+/// force a new epoch. Never transfer a Node session across reconnects.
 pub(super) async fn serve(
     mut link: Link,
-    approved: Arc<Vec<Approved>>,
+    mut updates: watch::Receiver<Arc<Vec<Approved>>>,
     ready: watch::Sender<Option<Handle>>,
+    synced: watch::Sender<BTreeMap<String, u64>>,
 ) -> io::Result<()> {
     let handle = link.handle();
     let admission = if node_access::status()?.blocked { None }
         else { Some(node_access::Admission::capture()?) };
-    let projects = if admission.is_some() {
-        approved.iter().map(|project| project.project.clone()).collect()
-    } else { Vec::new() };
-    match handle.call(Request::Projects { projects }, Duration::from_secs(60)).await {
-        Ok(Outcome::Ok(_)) => {},
-        Ok(Outcome::Error(_)) => return Err(io::Error::other("Compute PC rejected the project manifest")),
-        Err(_) => return Ok(()), // a fresh connection can negotiate again
-    }
+    let approved = updates.borrow_and_update().clone();
+    let initial = if admission.is_some() { approved.as_slice() } else { &[] };
+    let mapping = match publish(&handle, initial).await {
+        Ok(mapping) => mapping,
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => return Err(error),
+        Err(_) => return Ok(()),
+    };
     if admission.as_ref().is_some_and(|admission| admission.revoked()) {
         handle.close();
         return Ok(());
     }
+    synced.send_replace(mapping);
     ready.send_replace(Some(handle.clone()));
-    let _ready = Ready(&ready);
+    let _ready = Ready(&ready, &synced);
+    let mut incoming_projects = updates.clone();
+    let sync = sync_additions(&handle, &mut updates, &synced, admission.as_ref());
+    tokio::pin!(sync);
     let mut session: Option<Session> = None;
     let mut next_id = 1u64;
     let result: io::Result<()> = async {
@@ -120,6 +124,7 @@ pub(super) async fn serve(
                                 reply.send(Outcome::Error("Local workspace access is disabled".into()))?;
                                 continue;
                             };
+                            let approved = incoming_projects.borrow_and_update().clone();
                             let Some(project) = approved.iter().find(|project| project.project.id == project_id) else {
                                 reply.send(Outcome::Error("Project not approved on this client".into()))?;
                                 continue;
@@ -160,6 +165,7 @@ pub(super) async fn serve(
                         }
                     }
                 }
+                updated = &mut sync => { updated?; break; }
                 response = async { session.as_mut().expect("active session").responses.recv().await }, if has_session => {
                     let Some(frame) = response else { return Err(io::Error::other("Guarded workspace worker stopped")); };
                     let reply = session.as_mut().expect("active session").pending.take()
@@ -184,6 +190,58 @@ pub(super) async fn serve(
     }
     // A transport error should reconnect; a failed worker cleanup should
     // stop supervision, rather than let another session race the old one.
-    if let Err(error) = result { eprintln!("Client workspace epoch ended: {:?}", error.kind()); }
+    if let Err(error) = result {
+        if error.kind() == io::ErrorKind::InvalidData { return Err(error); }
+        eprintln!("Client workspace epoch ended: {:?}", error.kind());
+    }
+    Ok(())
+}
+
+async fn publish(handle: &Handle, approved: &[Approved]) -> io::Result<BTreeMap<String, u64>> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "Compute PC rejected or returned an invalid project manifest");
+    for project in approved { project.guard.check()?; }
+    let projects = approved.iter().map(|project| project.project.clone()).collect::<Vec<_>>();
+    let reply = loop {
+        match handle.call(Request::Projects { projects: projects.clone() }, Duration::from_secs(60)).await {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            result => break result?,
+        }
+    };
+    let Outcome::Ok(value) = reply else { return Err(invalid()); };
+    let rows = value["projects"].as_array().ok_or_else(invalid)?;
+    if rows.len() != projects.len() { return Err(invalid()); }
+    let mut mapping = BTreeMap::new();
+    let mut ids = std::collections::BTreeSet::new();
+    for row in rows {
+        let local = row["client_id"].as_str().ok_or_else(invalid)?;
+        let remote = row["project_id"].as_u64().filter(|id| *id != 0).ok_or_else(invalid)?;
+        if !projects.iter().any(|project| project.id == local)
+            || !ids.insert(remote) || mapping.insert(local.to_owned(), remote).is_some() {
+            return Err(invalid());
+        }
+    }
+    Ok(mapping)
+}
+
+async fn sync_additions(
+    handle: &Handle,
+    updates: &mut watch::Receiver<Arc<Vec<Approved>>>,
+    synced: &watch::Sender<BTreeMap<String, u64>>,
+    admission: Option<&node_access::Admission>,
+) -> io::Result<()> {
+    while updates.changed().await.is_ok() {
+        let approved = updates.borrow_and_update().clone();
+        let Some(admission) = admission else { continue; };
+        if admission.revoked() { return Ok(()); }
+        let mapping = publish(handle, &approved).await?;
+        if admission.revoked() { return Ok(()); }
+        // An existing numeric project ID must remain immutable.
+        if synced.borrow().iter().any(|(local, remote)| mapping.get(local) != Some(remote)) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "Compute project mapping changed"));
+        }
+        synced.send_replace(mapping);
+    }
     Ok(())
 }
