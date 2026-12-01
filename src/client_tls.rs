@@ -293,7 +293,7 @@ impl Host {
             if tls.get_ref().1.alpn_protocol() != Some(ALPN) { return Err(invalid()); }
             let request: AuthRequest = read(&mut tls).await?;
             if request.version != VERSION { return Err(denied()); }
-            let (reply, mut revoked) = {
+            let (reply, device_id, mut revoked) = {
                 let mut state = self.state.lock().expect("host auth");
                 if state.blocked { return Err(denied()); }
                 let reply = match request.kind {
@@ -315,7 +315,8 @@ impl Host {
                 };
                 let (sender, receiver) = watch::channel(false);
                 state.revoked = Some(sender);
-                (reply, receiver)
+                let device_id = state.token.as_ref().ok_or_else(denied)?.device_id();
+                (reply, device_id, receiver)
             };
             tokio::select! {
                 biased;
@@ -323,7 +324,7 @@ impl Host {
                 result = write(&mut tls, &reply) => result?,
             }
             if *revoked.borrow() { return Err(denied()); }
-            Ok(HostLink::new(tls, permit, revoked))
+            Ok(HostLink::new(tls, permit, device_id, revoked))
         }).await
     }
 }
@@ -332,11 +333,12 @@ impl Host {
 /// Dropping it closes the connection and releases admission for a fresh one.
 pub struct HostLink {
     link: Link,
+    device_id: String,
     _permit: OwnedSemaphorePermit,
 }
 
 impl HostLink {
-    fn new(tls: server::TlsStream<TcpStream>, permit: OwnedSemaphorePermit, mut revoked: watch::Receiver<bool>) -> Self {
+    fn new(tls: server::TlsStream<TcpStream>, permit: OwnedSemaphorePermit, device_id: String, mut revoked: watch::Receiver<bool>) -> Self {
         let link = Link::start(Role::Compute, tls);
         let handle = link.handle();
         if *revoked.borrow() { handle.close(); }
@@ -347,9 +349,10 @@ impl HostLink {
                 _ = closed.wait_for(|value| *value) => {},
             }
         });
-        Self { link, _permit: permit }
+        Self { link, device_id, _permit: permit }
     }
 
+    pub fn device_id(&self) -> &str { &self.device_id }
     pub fn handle(&self) -> Handle { self.link.handle() }
     pub async fn recv(&mut self) -> Option<Incoming> { self.link.recv().await }
 }
