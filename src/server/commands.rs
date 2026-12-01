@@ -395,6 +395,9 @@ pub(super) fn run_native_check(workspace: &Path, script: &str, policy: &super::s
     let result = tokio::runtime::Builder::new_current_thread().enable_all().build()?
         .block_on(async {
             let mut prepared = super::sandbox::prepare(workspace, script, policy)?;
+            // Native tools bypass the guarded per-file API. Inspect the
+            // readable tree only for remote commands, after owner approval.
+            super::sandbox::validate_remote_tree(workspace, &cancelled)?;
             // Preparation may take time (e.g. inspection of build trees).
             // Recheck local stop/disconnect immediately before spawning.
             if cancelled() { return Err(io::Error::other("NODE_CANCELLED: command cancelled during preparation")); }
