@@ -9,7 +9,6 @@ mod compute_worker;
 mod devices;
 mod launcher_control;
 mod managed_runtime;
-mod pairing;
 mod paired_host;
 mod paired_metrics;
 mod paired_engines;
@@ -134,7 +133,7 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
     if let Err((_, error)) = app.projects.recover_tasks() {
         eprintln!("Could not recover project tasks: {error}");
     }
-    let router =         assets::routes()
+    let router = assets::routes()
             .merge(runtime::routes())
             .merge(devices::routes())
             .merge(resources::routes())
