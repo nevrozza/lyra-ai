@@ -42,10 +42,14 @@ struct InstallRuntime {
 async fn install_runtime(State(app): State<Arc<App>>, Json(request): Json<InstallRuntime>) -> ApiResult<Value> {
     local_setup(&app)?;
     if !request.confirmed { return Err(bad("Explicit local installation confirmation required")); }
-    let _guard = app.device_setup.try_lock().map_err(|_| (StatusCode::CONFLICT, "Device setup is busy".into()))?;
-    if app.task.borrow().closed() { return Err(bad("Lyra is stopping")); }
-    let installed = super::managed_runtime::install(request.version).await.map_err(bad)?;
-    Ok(Json(json!({"runtime":installed})))
+    // Keep ownership of the setup lock through the installation and
+    // selection write, even if the owner closes the browser request.
+    tokio::spawn(async move {
+        let _guard = app.device_setup.try_lock().map_err(|_| (StatusCode::CONFLICT, "Device setup is busy".into()))?;
+        if app.task.borrow().closed() { return Err(bad("Lyra is stopping")); }
+        let installed = super::managed_runtime::install(request.version).await.map_err(bad)?;
+        Ok(Json(json!({"runtime":installed})))
+    }).await.map_err(failed)?
 }
 
 async fn runtime_inventory(State(app): State<Arc<App>>) -> ApiResult<super::managed_runtime::Inventory> {
@@ -66,7 +70,7 @@ async fn remove_runtime(State(app): State<Arc<App>>, Json(request): Json<RemoveR
     local_setup(&app)?;
     if !request.confirmed { return Err(bad("Explicit local removal confirmation required")); }
     // The blocking operation owns the setup lock, even if the HTTP caller
-    // disconnects. Profile save/install cannot race a detached removal.
+    // disconnects. Installation cannot race a detached removal.
     tokio::task::spawn_blocking(move || {
         let _guard = app.device_setup.try_lock().map_err(|_| (StatusCode::CONFLICT, "Device setup is busy".into()))?;
         if app.task.borrow().closed() || app.task.borrow().busy() {
