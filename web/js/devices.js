@@ -1,0 +1,288 @@
+import { get } from './ui.js';
+
+const CODEX_CONFIG = '[mcp_servers.lyra]\nurl = "http://127.0.0.1:8788/mcp"\nbearer_token_env_var = "LYRA_COMPUTE_TOKEN"\ntool_timeout_sec = 3600';
+const validAlias = alias => /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(alias);
+async function request(path, body) {
+  const response = await fetch('/devices/' + path, body === undefined ? { cache: 'no-store' } : {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body), cache: 'no-store',
+  });
+  if (!response.ok) throw new Error((await response.text()) || 'Lyra: HTTP ' + response.status);
+  return response.json();
+}
+
+export function createDevices() {
+  const dialog = get('device-dialog');
+  const form = get('device-form');
+  const open = get('device-open');
+  const alias = get('device-alias');
+  const root = get('device-root');
+  const tunnel = get('device-tunnel-alias');
+  const runtime = get('device-runtime');
+  const entry = get('device-entry');
+  const strata = get('device-start-strata');
+  const autoTunnel = get('device-auto-tunnel');
+  const probe = get('device-probe');
+  const save = get('device-save');
+  const status = get('device-status');
+  const reveal = get('device-reveal');
+  const tokenRow = get('device-token-row');
+  const launch = get('device-launch');
+  let online = false;
+  let busy = false;
+  let profile = null;
+  let tokenReady = false;
+  const rotate = get('device-rotate');
+  let observed = null;
+  let epoch = 0;
+  let role = 'compute';
+  let nodeProfile = null;
+  let nodeBackend = null;
+  const nodeRoot = get('device-node-root');
+  const nodeChecks = get('device-node-checks');
+  const nodeOutputs = get('device-node-outputs');
+  const nodeSave = get('device-node-save');
+  const nodeStatus = get('device-node-status');
+  const nodeDraft = () => ({
+    root: nodeRoot.value.trim(), native_checks: nodeChecks.checked,
+    output_dirs: nodeChecks.checked ? nodeOutputs.value.split(/\r?\n/).map(line => line.trim()).filter(Boolean) : [],
+  });
+
+  const say = (text, error = false) => {
+    const target = role === 'compute' ? status : nodeStatus;
+    target.textContent = text;
+    target.dataset.state = error ? 'error' : 'ok';
+  };
+  const draft = () => ({
+    alias: alias.value.trim(), root: root.value,
+    pi_runtime: runtime.value.trim(), pi_entry: entry.value.trim(),
+    start_rustingstrata: strata.checked, tunnel_alias: tunnel.value.trim(), auto_tunnel: autoTunnel.checked,
+  });
+  function hideToken() {
+    get('device-token').textContent = '';
+    tokenRow.hidden = true;
+    reveal.textContent = 'Показать токен доступа';
+  }
+  function update() {
+    open.disabled = !online || busy;
+    get('device-role-compute').disabled = busy || !online;
+    get('device-role-node').disabled = busy || !online;
+    const nodeMode = role === 'node';
+    nodeRoot.disabled = !online || busy || !nodeMode;
+    nodeChecks.disabled = !online || busy || !nodeMode || (!nodeBackend && !nodeChecks.checked);
+    nodeOutputs.disabled = !online || busy || !nodeMode || !nodeChecks.checked;
+    nodeSave.disabled = !online || busy || !nodeMode || !nodeRoot.value.trim()
+      || (nodeChecks.checked && !nodeBackend) || nodeDraft().output_dirs.length > 16;
+    get('device-node-launch').hidden = !nodeProfile || JSON.stringify(nodeDraft()) !== JSON.stringify({
+      root: nodeProfile.root, native_checks: nodeProfile.native_checks, output_dirs: nodeProfile.output_dirs,
+    });
+    for (const field of [alias, tunnel, runtime, entry, strata, autoTunnel]) field.disabled = !online || busy || nodeMode;
+    probe.disabled = !online || busy || nodeMode || !validAlias(alias.value.trim());
+    save.disabled = !online || busy || nodeMode || !validAlias(alias.value.trim()) ||
+      !validAlias(tunnel.value.trim()) || tunnel.value.trim() === alias.value.trim() ||
+      !root.value || !runtime.value.trim() || !entry.value.trim();
+    reveal.disabled = !online || busy || nodeMode || !profile || !tokenReady;
+    rotate.disabled = !online || busy || nodeMode || !profile;
+    const matches = profile && Object.keys(profile).every(key => profile[key] === draft()[key]);
+    launch.hidden = !matches;
+    if (!matches || nodeMode) hideToken();
+  }
+  function renderObserved(info) {
+    get('device-capabilities').hidden = !info;
+    if (!info) return;
+    get('device-platform').textContent = [info.os, info.arch].filter(Boolean).join(' · ') || 'Node';
+    const capabilities = Array.isArray(info.capabilities) ? info.capabilities : [];
+    const checks = capabilities.includes('run_sandboxed_check');
+    const builds = capabilities.includes('run_sandboxed_build');
+    get('device-sandbox').textContent = checks ? 'Нативные проверки: ' + (info.sandbox_backend || 'неизвестный backend') : 'Только файловые операции, команды отключены';
+    get('device-output-dirs').textContent = builds && Array.isArray(info.output_dirs)
+      ? 'Разрешена запись при сборках: ' + info.output_dirs.join(', ')
+      : 'Сборки с постоянной записью: запрещены';
+  }
+  function accept(snapshot) {
+    profile = snapshot.profile;
+    tokenReady = snapshot.token_ready;
+    get('device-summary').textContent = profile ? 'Профиль сохранён · ' + profile.alias : 'Нет сохранённого профиля';
+    alias.value = profile?.alias ?? snapshot.binding?.alias ?? '';
+    root.value = profile?.root ?? snapshot.binding?.root ?? '';
+    tunnel.value = profile?.tunnel_alias ?? '';
+    runtime.value = profile?.pi_runtime ?? '';
+    entry.value = profile?.pi_entry ?? '';
+    strata.checked = profile?.start_rustingstrata ?? false;
+    autoTunnel.checked = profile?.auto_tunnel ?? false;
+    get('device-binding').hidden = !snapshot.binding;
+    get('device-binding').textContent = snapshot.binding ? 'Каталог задач привязан к ' + snapshot.binding.alias + ' · ' + snapshot.binding.root + '. Перенос задач на другой компьютер автоматически запрещён.' : '';
+    if (profile) {
+      get('device-launch-command').textContent = 'lyra-agent --compute-saved';
+      get('device-tunnel-row').hidden = profile.auto_tunnel;
+      get('device-tunnel-note').textContent = profile.auto_tunnel
+        ? 'Lyra запустит обратный туннель автоматически. Проверь SSH-ключ хоста и дождись готовности подключения.'
+        : 'В отдельном терминале ПК запусти обратный туннель. Оба SSH-профиля должны указывать на проверенный ноутбук; не пробрасывай порт 8787.';
+      get('device-tunnel-command').textContent = 'ssh -N -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ExitOnForwardFailure=yes -o ForwardAgent=no -o ForwardX11=no -o ControlMaster=no -o ControlPath=none -o PermitLocalCommand=no -o ForkAfterAuthentication=no -o ClearAllForwardings=no -R 127.0.0.1:8788:127.0.0.1:8788 -- ' + profile.tunnel_alias;
+      get('device-codex-config').textContent = CODEX_CONFIG;
+    }
+    renderObserved(observed && observed.root === root.value ? observed : null);
+    hideToken();
+    update();
+  }
+  function acceptNode(snapshot) {
+    nodeProfile = snapshot.profile;
+    nodeBackend = snapshot.native_backend;
+    nodeRoot.value = nodeProfile?.root ?? '';
+    nodeChecks.checked = nodeProfile?.native_checks ?? false;
+    nodeOutputs.value = (nodeProfile?.output_dirs ?? []).join('\n');
+    get('device-node-backend').textContent = nodeBackend
+      ? 'Backend: ' + nodeBackend + ' (наличие, не проверка изоляции)'
+      : 'Нативная песочница недоступна на этом устройстве. Разрешены только файловые инструменты.';
+    update();
+  }
+  function selectRole(next) {
+    role = next;
+    get('device-role-compute').setAttribute('aria-pressed', String(role === 'compute'));
+    get('device-role-node').setAttribute('aria-pressed', String(role === 'node'));
+    get('device-compute-fields').hidden = role !== 'compute';
+    get('device-node-fields').hidden = role !== 'node';
+    hideToken();
+    update();
+  }
+  async function reloadRole(current) {
+    const snapshot = await request(role === 'compute' ? 'setup' : 'node');
+    if (!current()) return;
+    if (role === 'compute') accept(snapshot);
+    else acceptNode(snapshot);
+    say('');
+  }
+  async function action(fn) {
+    if (!online || busy) return;
+    busy = true;
+    update();
+    const current = epoch;
+    try {
+      await fn(() => current === epoch && dialog.open);
+    } catch (error) {
+      if (current === epoch && dialog.open) say(error.message, true);
+    } finally {
+      busy = false;
+      update();
+    }
+  }
+  open.addEventListener('click', () => {
+    if (!online || busy) return;
+    epoch++;
+    observed = null;
+    renderObserved(null);
+    hideToken();
+    selectRole(role);
+    say('Загружаем настройки…');
+    dialog.showModal();
+    action(reloadRole);
+  });
+  get('device-close').addEventListener('click', () => dialog.close());
+  get('device-node-close').addEventListener('click', () => dialog.close());
+  for (const next of ['compute', 'node']) {
+    get('device-role-' + next).addEventListener('click', () => {
+      if (busy || !online || role === next) return;
+      selectRole(next);
+      say('Загружаем настройки…');
+      action(reloadRole);
+    });
+  }
+  for (const field of [nodeRoot, nodeChecks, nodeOutputs]) field.addEventListener('input', update);
+  nodeSave.addEventListener('click', () => {
+    if (nodeSave.disabled) return;
+    action(async current => {
+      say('Проверяем папку и сохраняем политику…');
+      const snapshot = await request('node', nodeDraft());
+      if (!current()) return;
+      acceptNode(snapshot);
+      say('Сохранено. Новые соединения Node используют эту политику.');
+    });
+  });
+  dialog.addEventListener('close', () => {
+    epoch++;
+    hideToken();
+    observed = null;
+    renderObserved(null);
+  });
+  alias.addEventListener('input', () => {
+    observed = null;
+    root.value = profile?.alias === alias.value.trim() ? profile.root : '';
+    renderObserved(null);
+    update();
+  });
+  for (const field of [tunnel, runtime, entry, strata, autoTunnel]) field.addEventListener('input', update);
+  probe.addEventListener('click', () => action(async current => {
+    const target = alias.value.trim();
+    say('Проверяем SSH и возможности Node…');
+    root.value = '';
+    observed = null;
+    renderObserved(null);
+    const info = await request('probe', { alias: target });
+    if (!current()) return;
+    observed = info;
+    root.value = info.root;
+    if (!tunnel.value) tunnel.value = target + '-tunnel';
+    renderObserved(info);
+    say('Node ответил. Проверь рабочую папку и выданные разрешения.');
+  }));
+  form.addEventListener('submit', event => {
+    event.preventDefault();
+    if (role !== 'compute' || save.disabled) return;
+    action(async current => {
+      const next = draft();
+      say('Повторная проверка Node и сохранение…');
+      const snapshot = await request('setup', next);
+      if (!current()) return;
+      accept(snapshot);
+      say('Сохранено. Профиль будет применён при следующем запуске Compute-only.');
+    });
+  });
+  rotate.addEventListener('click', () => {
+    if (rotate.disabled || !window.confirm('Заменить токен Compute-only? Старый токен больше не подойдёт при следующем запуске.')) return;
+    action(async current => {
+      hideToken();
+      const snapshot = await request('token/rotate', {});
+      if (!current()) return;
+      accept(snapshot);
+      say('Токен заменён. Передай новый токен своему ноутбуку.');
+    });
+  });
+  reveal.addEventListener('click', () => {
+    if (!tokenRow.hidden) { hideToken(); return; }
+    action(async current => {
+      const result = await request('token', {});
+      if (!current()) return;
+      get('device-token').textContent = result.token;
+      tokenRow.hidden = false;
+      reveal.textContent = 'Скрыть токен';
+      say('Токен предоставляет доступ к удалённой работе. Не передавай его посторонним.');
+    });
+  });
+  for (const button of dialog.querySelectorAll('[data-device-copy]')) {
+    button.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(get(button.dataset.deviceCopy).textContent);
+        say('Скопировано');
+      } catch {
+        say('Буфер обмена недоступен. Скопируй текст вручную.', true);
+      }
+    });
+  }
+  return {
+    setOnline(value) {
+      if (online === value) return;
+      online = value;
+      if (!online) {
+        epoch++;
+        hideToken();
+        if (dialog.open) say('Нет соединения с локальной Lyra', true);
+      } else if (!dialog.open) {
+        request('setup').then(snapshot => {
+          if (!online || dialog.open) return;
+          get('device-summary').textContent = snapshot.profile ? 'Профиль сохранён · ' + snapshot.profile.alias : 'Нет сохранённого профиля';
+        }).catch(() => { if (!dialog.open) get('device-summary').textContent = 'Не удалось прочитать профиль'; });
+      }
+      update();
+    },
+  };
+}

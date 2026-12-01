@@ -5,6 +5,7 @@ mod benchmark_v5;
 mod commands;
 mod compute_inference;
 mod compute_worker;
+mod devices;
 mod context_policy;
 mod mcp;
 mod model_inspection;
@@ -43,6 +44,7 @@ struct App {
     host: String,
     lan_host: Option<String>,
     compute: Option<node::Compute>,
+    device_setup: Mutex<()>,
     origin: String,
     task: watch::Sender<run::Snapshot>,
     metrics: Mutex<telemetry::Cache>,
@@ -73,6 +75,11 @@ pub(super) fn serve_node(root: &std::path::Path, native_checks: bool, output_dir
     node::serve(root, native_checks, output_dirs)
 }
 
+pub(super) fn serve_saved_node() -> std::io::Result<()> {
+    let profile = devices::load_node_for_start(&crate::data_directory())?;
+    node::serve(&profile.root, profile.native_checks, profile.output_dirs)
+}
+
 pub(super) fn run_compute_worker(plan: &std::path::Path) -> std::io::Result<i32> {
     compute_worker::run_windows_helper(plan)
 }
@@ -81,7 +88,19 @@ pub(super) async fn probe_node(alias: &str) -> std::io::Result<()> {
     node::probe(alias).await
 }
 
-pub(super) async fn serve(options: Options) -> std::io::Result<()> {
+pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
+    let mut tunnel_config = None;
+    if options.compute_saved {
+        let data = std::path::absolute(crate::data_directory())?;
+        let profile = devices::load_for_start(&data)?;
+        if profile.auto_tunnel { tunnel_config = Some((profile.alias.clone(), profile.tunnel_alias.clone())); }
+        options.compute_node = Some(profile.alias);
+        options.compute_root = Some(profile.root);
+        options.compute_token_file = Some(devices::token_path(&data));
+        options.compute_pi_runtime = Some(profile.pi_runtime);
+        options.compute_pi_entry = Some(profile.pi_entry);
+        options.compute_start_rustingstrata = profile.start_rustingstrata;
+    }
     let native_policy = if options.native_command_sandbox {
         Some(sandbox::Policy::local(options.windows_sandbox_codex.zip(options.windows_sandbox_home))?)
     } else { None };
@@ -171,6 +190,7 @@ pub(super) async fn serve(options: Options) -> std::io::Result<()> {
         host,
         lan_host,
         compute,
+        device_setup: Mutex::default(),
         task: watch::channel(run::Snapshot::new(preferred_model.clone())).0,
         metrics: Mutex::default(),
         catalog_cache: Mutex::new(runtime::CatalogCache::load(data.join("model-catalog.json"))),
@@ -197,6 +217,10 @@ pub(super) async fn serve(options: Options) -> std::io::Result<()> {
         strata_models: rustingstrata::Models::new(data.clone()),
         ollama_service: ollama_service::Service::new(data),
     });
+    let mut managed_tunnel = match tunnel_config {
+        Some((node, tunnel)) => Some(devices::start_tunnel(&node, &tunnel).await?),
+        None => None,
+    };
     if options.compute_start_rustingstrata {
         let store = app.clone();
         tokio::task::spawn_blocking(move || store.strata_models.start_configured())
@@ -207,6 +231,7 @@ pub(super) async fn serve(options: Options) -> std::io::Result<()> {
     }
     let router = assets::routes()
         .merge(runtime::routes())
+        .merge(devices::routes())
         .merge(resources::routes())
         .merge(runtime_profiles::routes())
         .merge(delegation_quality::routes())
@@ -238,7 +263,9 @@ pub(super) async fn serve(options: Options) -> std::io::Result<()> {
     let result = tokio::select! {
         result = axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()) => result,
         result = tokio::signal::ctrl_c() => result,
+        result = devices::wait_tunnel(&mut managed_tunnel) => result,
     };
+    drop(managed_tunnel);
     cleanup.abort();
     dispatch.abort();
     model_discovery.abort();

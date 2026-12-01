@@ -225,14 +225,11 @@ fn write_frame(writer: &mut impl Write, reply: &Value) -> io::Result<()> {
     writer.flush()
 }
 
-pub(in crate::server) fn serve(root: &Path, native_checks: bool, output_dirs: Vec<std::path::PathBuf>) -> io::Result<()> {
-    let native_backend = if native_checks { Some(super::sandbox::backend()?) } else { None };
+pub(super) fn validate_root(root: &Path) -> io::Result<std::path::PathBuf> {
     if !root.is_absolute() { return Err(invalid("Node root must be an absolute directory")); }
     let root = root.canonicalize()?;
     if !root.is_dir() { return Err(invalid("Node root must be an existing directory")); }
 
-    // One session per OS account/data directory for this initial protocol.
-    // OS locks are released on disconnect/process exit, not by deleting the file.
     let directory = crate::data_directory();
     fs::create_dir_all(&directory)?;
     let directory = directory.canonicalize()?;
@@ -241,6 +238,14 @@ pub(in crate::server) fn serve(root: &Path, native_checks: bool, output_dirs: Ve
     if root_key.starts_with(&data_key) || data_key.starts_with(&root_key) {
         return Err(invalid("Node workspace must not overlap Lyra's private data directory"));
     }
+    Ok(root)
+}
+
+pub(in crate::server) fn serve(root: &Path, native_checks: bool, output_dirs: Vec<std::path::PathBuf>) -> io::Result<()> {
+    let native_backend = if native_checks { Some(super::sandbox::backend()?) } else { None };
+    let root = validate_root(root)?;
+    // One session per OS account/data directory. Never delete an active lock.
+    let directory = crate::data_directory().canonicalize()?;
     let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false)
         .open(directory.join("node-session.lock"))?;
     lock.try_lock().map_err(|error| io::Error::other(format!("Node session unavailable: {error}")))?;
