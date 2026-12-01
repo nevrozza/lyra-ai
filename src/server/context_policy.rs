@@ -222,7 +222,7 @@ pub(super) async fn plan_auto_context(
     }
     let occupied = active.iter().collect::<BTreeSet<_>>().len();
     let source = model.to_owned();
-    let store = app.benchmarks.get(model).unwrap_or_default();
+    let store = model_settings(app, model)?;
     let estimate = tokio::task::spawn_blocking(move || context::estimate_auto(&source))
         .await.ok().flatten().unwrap_or_default();
     let selected = auto_context_estimate(&app, &metrics, model, &store, &estimate, slots,
@@ -248,8 +248,14 @@ pub(super) async fn plan_context(
             let metrics = fresh_metrics(app).await;
             let store = app.clone();
             let model = model.to_owned();
-            tokio::task::spawn_blocking(move || Some(store.strata_models.auto_context(&store, &model, &metrics.gpus)))
-                .await.map_err(|error| error.to_string())
+            tokio::task::spawn_blocking(move || {
+                let record = model_settings(&store, &model)?;
+                let choice = match store.strata_models.context_budget(&store, &model, &metrics.gpus, metrics.ram.as_ref(), &record) {
+                    Ok(budget) => budget.choose(&store, &model, &record),
+                    Err(choice) => choice,
+                };
+                Ok(Some(choice))
+            }).await.map_err(|error| error.to_string())?
         }
     }
 }
@@ -325,7 +331,7 @@ pub(super) fn memory_estimate(
     });
     let runtime_rejected=adjusted.is_some_and(|(v,r)|v==u64::MAX||r==u64::MAX);
     let adjusted=adjusted.filter(|(v,r)|*v!=u64::MAX&&*r!=u64::MAX);
-    let required=adjusted.map(|(v,_)|v).or(required);
+    let required = if runtime_rejected { None } else { adjusted.map(|(v,_)|v).or(required) };
     let required_ram=adjusted.map(|(_,r)|r);
     let fallback_ram = required_ram.or_else(||required.map(|bytes| bytes.saturating_sub(vram.unwrap_or(0))));
     json!({
