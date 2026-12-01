@@ -260,6 +260,11 @@
             <div class="settings-info"><strong>Устройства</strong><p id="device-summary" class="secondary">Настройка удалённой работы</p></div>
             <button id="device-open" class="unload" type="button" disabled>Настроить</button>
           </div>
+          <section id="node-command-panel" class="device-security" hidden aria-label="Удалённые команды на этом устройстве">
+            <strong>Команды на этом устройстве</strong>
+            <div id="node-command-list" class="device-fields"></div>
+            <p id="node-command-feedback" class="secondary" role="status"></p>
+          </section>
           <details id="resource-settings" class="model-roles system-resources">
               <summary class="compact-settings-summary"><span>Управление ресурсами</span><span id="resource-settings-summary" class="compact-settings-value">—</span></summary>
               <form id="resource-settings-form" class="resource-settings-form">
@@ -958,6 +963,9 @@
           <strong>Разрешения команд</strong>
           <label class="pin pin-switch"><input id="device-node-checks" class="visually-hidden" type="checkbox" role="switch"><span class="settings-switch" aria-hidden="true"></span>Нативные проверки (read-only)</label>
           <span id="device-node-backend" class="secondary"></span>
+          <label for="device-node-approval">Подтверждение команд</label>
+          <select id="device-node-approval"><option value="ask">Спрашивать всегда</option><option value="allow_sandboxed">Разрешать в песочнице</option></select>
+          <p class="secondary">Подтверждение появляется в разделе «Система» на этом устройстве. Без ответа команда отклоняется через 120 секунд.</p>
           <label for="device-node-outputs">Каталоги сборки с записью (по одному на строку)</label>
           <textarea id="device-node-outputs" rows="3" placeholder="build&#10;.gradle" spellcheck="false"></textarea>
           <span class="secondary">Только существующие относительные каталоги для генерируемых файлов. Не указывай исходники и секреты. Без выбранных каталогов команды только читают проект. Ревью всегда read-only, сеть закрыта.</span>
