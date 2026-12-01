@@ -66,6 +66,7 @@ export function createDevices() {
   let nodeBackend = null;
   const nodeRoot = get('device-node-root');
   const nodeChecks = get('device-node-checks');
+  const nodeApproval = get('device-node-approval');
   const nodeOutputs = get('device-node-outputs');
   const nodeSave = get('device-node-save');
   const nodeStatus = get('device-node-status');
@@ -105,6 +106,21 @@ export function createDevices() {
       checks.dataset.extraChecks = '';
       checkLabel.append(checks, document.createTextNode(' Нативные проверки'));
       row.append(checkLabel);
+      const approvalLabel = document.createElement('label');
+      approvalLabel.className = 'device-fields';
+      approvalLabel.textContent = 'Подтверждение команд';
+      const approval = document.createElement('select');
+      for (const [value, title] of [['ask', 'Спрашивать всегда'], ['allow_sandboxed', 'Разрешать в песочнице']]) {
+        const option = document.createElement('option');
+        option.value = value;
+        option.textContent = title;
+        approval.append(option);
+      }
+      approval.value = project.command_approval ?? 'ask';
+      approval.dataset.extraApproval = '';
+      approval.addEventListener('change', () => { project.command_approval = approval.value; update(); });
+      approvalLabel.append(approval);
+      row.append(approvalLabel);
       const outputs = field('Каталоги сборки (по одному на строку)', project.output_dirs.join('\n'), value => {
         project.output_dirs = value.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
       }, true);
@@ -166,10 +182,11 @@ export function createDevices() {
     }
   }
   const nodeDraft = () => ({
-    root: nodeRoot.value.trim(), native_checks: nodeChecks.checked,
+    root: nodeRoot.value.trim(), native_checks: nodeChecks.checked, command_approval: nodeApproval.value,
     output_dirs: nodeChecks.checked ? nodeOutputs.value.split(/\r?\n/).map(line => line.trim()).filter(Boolean) : [],
     additional: additional.map(project => ({
       id: project.id, name: project.name.trim(), enabled: project.enabled, root: project.root.trim(), native_checks: project.native_checks,
+      command_approval: project.command_approval ?? "ask",
       output_dirs: project.native_checks ? project.output_dirs : [],
     })),
   });
@@ -209,12 +226,13 @@ export function createDevices() {
     nodeRoot.disabled = !online || busy || !nodeMode;
     nodeChecks.disabled = !online || busy || !nodeMode || (!nodeBackend && !nodeChecks.checked);
     nodeOutputs.disabled = !online || busy || !nodeMode || !nodeChecks.checked;
+    nodeApproval.disabled = !online || busy || !nodeMode || !nodeChecks.checked;
     extraAdd.disabled = !online || busy || !nodeMode || additional.length >= 63;
     for (const [index, row] of Array.from(extraList.children).entries()) {
-      for (const input of row.querySelectorAll('input, textarea, button')) {
+      for (const input of row.querySelectorAll('input, textarea, button, select')) {
         input.disabled = !online || busy || !nodeMode
           || (input.hasAttribute('data-extra-checks') && !nodeBackend && !additional[index].native_checks)
-          || (input.hasAttribute('data-extra-outputs') && !additional[index].native_checks);
+          || ((input.hasAttribute('data-extra-outputs') || input.hasAttribute('data-extra-approval')) && !additional[index].native_checks);
       }
     }
     for (const checkbox of remoteList.querySelectorAll('input')) {
@@ -225,7 +243,7 @@ export function createDevices() {
       || additional.some(project => !project.name.trim() || !project.root.trim()
         || (project.enabled && project.native_checks && (!nodeBackend || project.output_dirs.length > 16)));
     get('device-node-launch').hidden = !nodeProfile || JSON.stringify(nodeDraft()) !== JSON.stringify({
-      root: nodeProfile.root, native_checks: nodeProfile.native_checks, output_dirs: nodeProfile.output_dirs,
+      root: nodeProfile.root, native_checks: nodeProfile.native_checks, command_approval: nodeProfile.command_approval ?? "ask", output_dirs: nodeProfile.output_dirs,
       additional: nodeProfile.additional ?? [],
     });
     for (const field of [alias, tunnel, runtime, entry, strata, autoTunnel]) field.disabled = !online || busy || nodeMode;
@@ -304,6 +322,7 @@ export function createDevices() {
     nodeBackend = snapshot.native_backend;
     nodeRoot.value = nodeProfile?.root ?? '';
     nodeChecks.checked = nodeProfile?.native_checks ?? false;
+    nodeApproval.value = nodeProfile?.command_approval ?? "ask";
     nodeOutputs.value = (nodeProfile?.output_dirs ?? []).join('\n');
     additional = (nodeProfile?.additional ?? []).map(project => ({ ...project, output_dirs: [...project.output_dirs] }));
     renderExtras();
@@ -377,10 +396,10 @@ export function createDevices() {
       action(reloadRole);
     });
   }
-  for (const field of [nodeRoot, nodeChecks, nodeOutputs]) field.addEventListener('input', update);
+  for (const field of [nodeRoot, nodeChecks, nodeOutputs, nodeApproval]) field.addEventListener('input', update);
   extraAdd.addEventListener('click', () => {
     if (extraAdd.disabled) return;
-    additional.push({ id: crypto.randomUUID(), name: '', enabled: true, root: '', native_checks: false, output_dirs: [] });
+    additional.push({ id: crypto.randomUUID(), name: '', enabled: true, root: '', native_checks: false, command_approval: 'ask', output_dirs: [] });
     renderExtras();
     update();
     extraList.lastElementChild?.querySelector('input')?.focus();
