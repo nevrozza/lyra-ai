@@ -39,7 +39,7 @@ struct Request {
 
 pub(super) struct Compute {
     pub(super) alias: String,
-    pub(super) roots: std::collections::BTreeMap<u64, super::remote_workspaces::RemoteRoot>,
+    pub(super) roots: std::sync::RwLock<std::collections::BTreeMap<u64, super::remote_workspaces::RemoteRoot>>,
     pub(super) token: String,
     pub(super) paired: Option<Handle>,
     pub(super) slot: tokio::sync::Mutex<()>,
@@ -47,6 +47,14 @@ pub(super) struct Compute {
 }
 
 impl Compute {
+    pub(super) fn root(&self, id: u64) -> Option<super::remote_workspaces::RemoteRoot> {
+        self.roots.read().expect("compute roots").get(&id).cloned()
+    }
+
+    pub(super) fn has_root(&self, id: u64) -> bool {
+        self.roots.read().expect("compute roots").contains_key(&id)
+    }
+
     pub(super) fn pi_isolation(&self) -> &'static str {
         self.pi_runtime.backend()
     }
@@ -61,7 +69,7 @@ impl Compute {
     }
 
     pub(super) async fn connect(&self, project_id: u64, review: bool) -> io::Result<Session> {
-        let root = self.roots.get(&project_id).ok_or_else(|| invalid("Remote project not authorized"))?;
+        let root = self.root(project_id).ok_or_else(|| invalid("Remote project not authorized"))?;
         let (mut session, hello) = if let Some(link) = &self.paired {
             let mut session = Session::open_paired(link.clone(), &root.id).await?;
             let hello = session.request(json!({"tool":"hello"})).await?;
@@ -74,7 +82,7 @@ impl Compute {
             (session, hello)
         } else {
             let mut session = Session::connect(&self.alias)?;
-            let (_, hello) = session.select_workspace(Some(root)).await?;
+            let (_, hello) = session.select_workspace(Some(&root)).await?;
             (session, hello)
         };
         session.native_checks = matches!(hello["sandbox_backend"].as_str(), Some("seatbelt" | "bubblewrap-seccomp"))
