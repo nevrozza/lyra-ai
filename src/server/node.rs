@@ -62,13 +62,21 @@ impl Compute {
         }
         session.native_checks = matches!(hello["sandbox_backend"].as_str(), Some("seatbelt" | "bubblewrap-seccomp"))
             && hello["capabilities"].as_array().is_some_and(|caps| caps.iter().any(|cap| cap == "run_sandboxed_check"));
+        if session.native_checks && hello["capabilities"].as_array().is_some_and(|caps| caps.iter().any(|cap| cap == "run_sandboxed_build")) {
+            let dirs = hello["sandbox_output_dirs"].as_array().ok_or_else(|| invalid("Missing sandbox output policy"))?;
+            if dirs.is_empty() || dirs.len() > 16 || dirs.iter().any(|dir| dir.as_str().is_none_or(|dir| dir.is_empty())) {
+                return Err(invalid("Invalid Node sandbox output policy"));
+            }
+            session.output_dirs = dirs.iter().filter_map(|dir| dir.as_str().map(str::to_owned)).collect();
+        }
         Ok(session)
     }
 }
 
 /// Deny by default. Checks execute only on the owner-authorized Node.
-pub(super) fn permitted_tool(tool: &str, review: bool, native_checks: bool) -> bool {
-    matches!(tool, "read" | "ls") || (native_checks && tool == "run_sandboxed_check") || (!review && matches!(tool, "write" | "edit" | "mkdir"))
+pub(super) fn permitted_tool(tool: &str, review: bool, native_checks: bool, native_builds: bool) -> bool {
+    matches!(tool, "read" | "ls") || (native_checks && tool == "run_sandboxed_check")
+        || (!review && (matches!(tool, "write" | "edit" | "mkdir") || (native_builds && tool == "run_sandboxed_build")))
 }
 
 fn relative_path(request: &Value) -> io::Result<&Path> {
@@ -89,6 +97,7 @@ struct Workspace<'a> {
     root: &'a Path,
     versions: FileVersions,
     native_backend: Option<&'static str>,
+    policy: super::sandbox::Policy,
 }
 
 impl Workspace<'_> {
@@ -101,6 +110,7 @@ impl Workspace<'_> {
             Some("hello") => {
                 let mut capabilities = vec!["read", "write", "edit", "mkdir", "ls", "instructions", "status"];
                 if self.native_backend.is_some() { capabilities.push("run_sandboxed_check"); }
+                if self.native_backend.is_some() && self.policy.writable() { capabilities.push("run_sandboxed_build"); }
                 Ok(json!({
                 "protocol": VERSION,
                 "os": std::env::consts::OS,
@@ -108,6 +118,7 @@ impl Workspace<'_> {
                 "workspace": self.root.to_string_lossy(),
                 "capabilities": capabilities,
                 "sandbox_backend": self.native_backend,
+                "sandbox_output_dirs": self.policy.output_dirs(),
                 "concurrency": 1,
                 "terminal": false,
             }))
@@ -115,7 +126,14 @@ impl Workspace<'_> {
             Some("run_sandboxed_check") => {
                 if self.native_backend.is_none() { return Err(invalid("SANDBOX_UNAVAILABLE: native checks are not authorized")); }
                 let script = request["command"].as_str().ok_or_else(|| invalid("Expected command"))?;
-                super::commands::run_native_check(self.root, script)
+                super::commands::run_native_check(self.root, script, &super::sandbox::Policy::default())
+            },
+            Some("run_sandboxed_build") => {
+                if self.native_backend.is_none() || !self.policy.writable() {
+                    return Err(invalid("SANDBOX_UNAVAILABLE: no owner-authorized persistent output directories"));
+                }
+                let script = request["command"].as_str().ok_or_else(|| invalid("Expected command"))?;
+                super::commands::run_native_check(self.root, script, &self.policy)
             },
             Some("status") => Ok(json!({
                 "unresolved_conflicts": self.versions.unresolved_conflicts(),
@@ -187,7 +205,7 @@ fn write_frame(writer: &mut impl Write, reply: &Value) -> io::Result<()> {
     writer.flush()
 }
 
-pub(in crate::server) fn serve(root: &Path, native_checks: bool) -> io::Result<()> {
+pub(in crate::server) fn serve(root: &Path, native_checks: bool, output_dirs: Vec<std::path::PathBuf>) -> io::Result<()> {
     let native_backend = if native_checks { Some(super::sandbox::backend()?) } else { None };
     if !root.is_absolute() { return Err(invalid("Node root must be an absolute directory")); }
     let root = root.canonicalize()?;
@@ -207,7 +225,10 @@ pub(in crate::server) fn serve(root: &Path, native_checks: bool) -> io::Result<(
         .open(directory.join("node-session.lock"))?;
     lock.try_lock().map_err(|error| io::Error::other(format!("Node session unavailable: {error}")))?;
 
-    let mut workspace = Workspace { root: &root, versions: FileVersions::default(), native_backend };
+    let policy = if native_checks { super::sandbox::Policy::new(&root, output_dirs)? }
+        else if output_dirs.is_empty() { super::sandbox::Policy::default() }
+        else { return Err(invalid("Output directories require native checks")); };
+    let mut workspace = Workspace { root: &root, versions: FileVersions::default(), native_backend, policy };
     let mut reader = io::stdin().lock();
     let mut writer = io::stdout().lock();
     let mut frame = Vec::new();
@@ -243,6 +264,7 @@ pub(super) struct Session {
     next_id: u64,
     usable: bool,
     pub(super) native_checks: bool,
+    pub(super) output_dirs: Vec<String>,
 }
 
 impl Session {
@@ -262,14 +284,14 @@ impl Session {
             .kill_on_drop(true).spawn()?;
         let input = child.stdin.take().ok_or_else(|| invalid("Missing SSH input"))?;
         let output = child.stdout.take().ok_or_else(|| invalid("Missing SSH output"))?;
-        Ok(Self { child, input, output: BufReader::new(output), next_id: 1, usable: true, native_checks: false })
+        Ok(Self { child, input, output: BufReader::new(output), next_id: 1, usable: true, native_checks: false, output_dirs: Vec::new() })
     }
 
     pub(super) async fn request(&mut self, request: Value) -> io::Result<Value> {
         if !self.usable { return Err(invalid("Node connection is no longer usable")); }
         let id = self.next_id;
         self.next_id = id.checked_add(1).ok_or_else(|| invalid("Node request ID exhausted"))?;
-        let deadline = if request["tool"] == "run_sandboxed_check" && self.native_checks {
+        let deadline = if (request["tool"] == "run_sandboxed_check" && self.native_checks) || (request["tool"] == "run_sandboxed_build" && !self.output_dirs.is_empty()) {
             Duration::from_secs(330)
         } else { RPC_TIMEOUT };
         let mut frame = serde_json::to_vec(&json!({"version": VERSION, "id": id, "request": request}))?;
