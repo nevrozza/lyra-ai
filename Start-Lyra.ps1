@@ -206,9 +206,15 @@ try {
                     throw "A Lyra startup process is still active. No ready dashboard was found. Startup logs: $sessions"
                 }
             }
-            Get-ChildItem -LiteralPath $sessions -Directory -ErrorAction SilentlyContinue |
-                Where-Object { $_.Name -cmatch '^[0-9a-f]{32}$' -and $_.LastWriteTime -lt (Get-Date).AddDays(-7) } |
-                Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+            # The updater may still be talking to a live tray whose startup
+            # directory is older than seven days. Preserve its stop/ready markers.
+            if (-not $UpdateAndRestart -and -not (Test-LyraSession)) {
+                Get-ChildItem -LiteralPath $sessions -Directory -ErrorAction SilentlyContinue |
+                    Where-Object { $_.Name -cmatch '^[0-9a-f]{32}$' -and
+                        -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -and
+                        $_.LastWriteTime -lt (Get-Date).AddDays(-7) } |
+                    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+            }
             $session = Join-Path $sessions ([Guid]::NewGuid().ToString('N'))
             [void][IO.Directory]::CreateDirectory($session)
             $startupLog = Join-Path $session 'startup.log'
@@ -261,7 +267,7 @@ try {
             [Windows.Automation.AutomationElement].Assembly.Location,
             [Windows.Automation.ControlType].Assembly.Location)
         Add-Type -Path @("$PSScriptRoot\windows\ProcessJob.cs", "$PSScriptRoot\windows\Tray.cs",
-            "$PSScriptRoot\windows\BrowserTab.cs", "$PSScriptRoot\windows\InstalledDashboard.cs") -ReferencedAssemblies $references
+            "$PSScriptRoot\windows\BrowserTab.cs", "$PSScriptRoot\windows\InstalledDashboard.cs", "$PSScriptRoot\windows\LauncherSignals.cs") -ReferencedAssemblies $references
     }
     $revision = ''
     try { $revision = [string](Get-LyraRevision $PSScriptRoot) }
