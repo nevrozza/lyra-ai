@@ -128,7 +128,7 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
         .map(|tunnel| (launch.alias.clone(), tunnel.clone())));
     let start_rustingstrata = launch.as_ref().is_some_and(|launch| launch.start_rustingstrata);
     let native_policy = if options.native_command_sandbox {
-        Some(sandbox::Policy::local(options.windows_sandbox_codex.zip(options.windows_sandbox_home))?)
+        Some(sandbox::Policy::local(options.windows_sandbox_codex.clone().zip(options.windows_sandbox_home.clone()))?)
     } else { None };
     std::sync::LazyLock::force(&ai_settings::AI_SETTINGS);
     if options.lan_ip.is_some_and(|ip| !ip.is_private()) {
