@@ -27,7 +27,7 @@ pub(super) fn validate(roots: &[RemoteRoot]) -> io::Result<()> {
     let mut paths = HashSet::new();
     for root in roots {
         if !valid_id(&root.id) || !ids.insert(&root.id)
-            || root.name.trim().is_empty() || root.name.len() > 128 || root.name.chars().any(char::is_control)
+            || root.name.trim().is_empty() || root.name.chars().count() > 120 || root.name.chars().any(char::is_control)
             || root.root.is_empty() || root.root.len() > 4096 || root.root.chars().any(char::is_control)
             || !paths.insert(&root.root) {
             return Err(io::Error::other("Invalid or duplicate remote workspace identity"));
