@@ -159,7 +159,10 @@ async fn serve(data: PathBuf, store: ClientStore, port: u16, desktop: bool) -> i
     let owner = super::owner_http::Owner::new(listener.local_addr()?)?;
     let (control, supervisor) = connection::Controller::new(store, projects.clone())?;
     let (stop, stop_rx) = watch::channel(false);
-    let state = Arc::new(http::StateData { owner, local_mcp, projects, control });
+    let state = Arc::new(http::StateData {
+        owner, local_mcp, projects, control,
+        long_calls: Arc::new(tokio::sync::Semaphore::new(2)),
+    });
     let parent = if desktop {
         // This is a private inherited pipe, not stdout redirected to a log.
         // Send the owner URL exactly once, after successful initialization.

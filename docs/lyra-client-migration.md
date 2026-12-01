@@ -772,3 +772,37 @@ RPC tasks before accepting more requests, avoiding accumulation of
 finished JoinSet entries under sustained traffic. No protocol or credential
 format changes. These fixes have been statically reviewed; no local build
 or device-level execution was performed.
+
+## Paired client audit: MCP availability and RPC admission
+
+The local MCP server now answers initialize, ping, tools/list and static
+resource discovery/read locally, even before the compute PC is available.
+It uses the same protocol version list, tool definitions, compute-only
+allowlist and orchestrator resource as the compute dispatcher, plus the
+local register_project tool. Actual delegated operations still require a
+ready compute epoch and server-side authorization. Local ping means the
+client is running, not that the PC is ready; inspect and the owner status
+screen establish compute readiness. Both binaries should use matching
+builds. Valid JSON-RPC notifications retain the existing ignore/HTTP 202
+behavior without consuming a network request.
+
+The four outbound client RPC slots now permit at most three ordinary
+calls and one project manifest update. Two local long-running waits
+(run_pi, enqueue_and_wait, await_project_tasks and legacy nonzero
+get_project_tasks waits) may be active at a time, leaving ordinary
+capacity for a status/cancel call when not otherwise occupied. This
+is backpressure, not a scheduler or guarantee of immediate cancellation.
+Saturated local requests return HTTP 429 before submission.
+
+Dropping a local MCP HTTP request no longer drops the underlying submitted
+RPC waiter. The bounded waiter drains the reply or ends with the original
+deadline/epoch closure; it never replays the operation. Explicit task
+cancellation remains a separate tool. A disconnected HTTP caller does
+not imply that its task stopped. A genuine uncertain link failure or
+RPC timeout still closes the epoch as before. No wire-format changes.
+
+The paired Ollama startup path also rechecks the owner grant, link and
+closed task state after acquiring the provider lock and just before
+spawning a managed process. An already admitted operation can still
+finish; revocation is not rollback. Ordinary startup continues using the
+same launcher with its existing local policy.

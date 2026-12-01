@@ -15,6 +15,9 @@ const VERSION: u16 = 1;
 // Existing Node frames are bounded to 32 MiB. Allow room for the link envelope.
 const MAX_FRAME: usize = 32 * 1024 * 1024 + 64 * 1024;
 const MAX_CALLS: usize = 4;
+// Leave one client-side slot for manifest synchronization, even when
+// local HTTP callers occupy all of their available capacity.
+const MAX_CLIENT_CALLS: usize = MAX_CALLS - 1;
 const MAX_STATUS_FRAME: usize = 128 * 1024;
 const STATUS_MAX_AGE: Duration = Duration::from_secs(20);
 const FRAME_TIMEOUT: Duration = Duration::from_secs(30);
@@ -129,10 +132,15 @@ async fn read_frame(reader: &mut (impl AsyncRead + Unpin)) -> io::Result<Envelop
     }).await.map_err(|_| invalid("Incomplete Lyra link frame timed out"))?
 }
 
+struct PendingCall {
+    manifest: bool,
+    sender: oneshot::Sender<Outcome>,
+}
+
 struct State {
     closed: bool,
     next_id: u64,
-    pending: BTreeMap<u64, oneshot::Sender<Outcome>>,
+    pending: BTreeMap<u64, PendingCall>,
     incoming: usize,
 }
 
@@ -206,7 +214,11 @@ impl Handle {
         let receiver = {
             let mut state = shared.state.lock().expect("link state");
             if state.closed { return Err(disconnected()); }
-            if state.pending.len() >= MAX_CALLS {
+            let manifest = matches!(&request, Request::Projects { .. });
+            let has_manifest = state.pending.values().any(|call| call.manifest);
+            let ordinary = state.pending.values().filter(|call| !call.manifest).count();
+            if state.pending.len() >= MAX_CALLS || (shared.role == Role::Client &&
+                if manifest { has_manifest } else { ordinary >= MAX_CLIENT_CALLS }) {
                 return Err(io::Error::new(io::ErrorKind::WouldBlock, "Lyra link request capacity reached"));
             }
             let id = state.next_id;
@@ -215,7 +227,7 @@ impl Handle {
             let (sender, receiver) = oneshot::channel();
             // Enqueue and allocate IDs under the same lock, preserving their
             // order even when multiple local MCP requests start concurrently.
-            state.pending.insert(id, sender);
+            state.pending.insert(id, PendingCall { manifest, sender });
             if shared.requests.try_send(frame).is_err() {
                 state.pending.remove(&id);
                 return Err(io::Error::new(io::ErrorKind::WouldBlock, "Lyra link request not submitted"));
@@ -365,7 +377,7 @@ async fn receive(
             Message::Reply { id, outcome } => {
                 let sender = shared.state.lock().expect("link state").pending.remove(&id)
                     .ok_or_else(|| invalid("Unexpected or duplicate Lyra link reply"))?;
-                sender.send(outcome).map_err(|_| disconnected())?;
+                sender.sender.send(outcome).map_err(|_| disconnected())?;
             }
         }
     }

@@ -40,7 +40,9 @@ pub(super) async fn execute(
         }
         match (engine, action) {
             (Engine::Ollama, EngineAction::Start) => {
-                store.ollama_service.launch(&store).map_err(|(_, message)| message)?;
+                store.ollama_service.launch_if(&store, || {
+                    host.engine_control_for(&device) && !*handle.closed().borrow()
+                }).map_err(|(_, message)| message)?;
             }
             (Engine::Ollama, EngineAction::Stop) => {
                 store.ollama_service.stop_managed()?;
