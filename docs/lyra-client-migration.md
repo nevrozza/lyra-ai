@@ -270,9 +270,8 @@ After authentication the client must send `Projects` as its first RPC
 (within 30 seconds), containing zero to 64 previously locally approved
 projects with stable IDs, names and canonical workspace strings. The host
 reconciles an isolated catalog under `paired-projects/<authenticated-device-id>`
-and sends an OK/null acknowledgement after initialization. The client must
-wait for that acknowledgement before forwarding MCP. The manifest is frozen
-for that epoch; a changed manifest currently needs reconnect. The host
+and sends an OK acknowledgement with numeric project ID mappings after initialization. The client must
+wait for that acknowledgement before forwarding MCP. The initial manifest may be extended in that epoch; removals or changes to existing bindings require reconnect. The host
 never interprets remote paths as local files. Removed IDs remain tombstones;
 old SSH or ordinary catalogs are not migrated. A partial failed catalog
 publication is fail-closed, not a guessed binding.
@@ -383,3 +382,49 @@ Codex-driven project registration/creation, owner setup UI, streamlined
 host launcher/runtime preparation and removal of the legacy SSH mode
 remain subsequent steps. Verify actual TLS, filesystem behavior,
 revocation, command confinement and Codex interoperability on real hosts.
+
+## Live project registration
+
+The workspace client now owns a live, persistent registry. In its local
+UI, add an existing absolute directory directly, or approve a pending
+request from Codex. The local MCP adapter adds the `register_project`
+tool to the compute tool list:
+
+```json
+{"root":"/absolute/path/to/current/project","name":"Optional name"}
+```
+
+Codex creates missing directories using its own local tools first; MCP
+does not implicitly know Codex's current directory. For an already
+registered, unchanged directory the tool returns the existing numeric
+Lyra `project_id` once synchronized. For a new directory it returns
+`approval_required`; the user approves the exact canonical directory in
+Lyra Client, then Codex calls the tool again. Pending requests expire
+after five minutes, are bounded, and do not grant any access before
+approval. Registration requested through MCP grants file access only,
+not native command checks; the compute peer cannot call this local tool
+or approve requests. Owner UI registration can explicitly opt into
+native read-only checks with approval.
+
+The local registry publishes additions over the existing authenticated
+link, including while a workspace request or MCP wait is in flight.
+The compute host only accepts additive manifests with identical existing
+bindings. It persists new catalog entries, then publishes the new
+authorization map atomically and returns client-ID to numeric-project-ID
+mappings. The client validates these mappings, keeps its old workspace
+guards and reports a project ready only after acknowledgement. A failed
+manifest update is not silently treated as success. Existing project
+IDs and tasks retain their bindings.
+
+Disabling a project rotates the local access generation and closes the
+old connection; a fresh epoch advertises only the remaining enabled
+projects. This intentionally interrupts active remote work, rather than
+allowing a revoked session to continue. Neither process needs a manual
+restart for project additions or removals. The CLI remains available
+for offline administration. Pairing is still terminal-based; automatic
+Codex working-directory discovery, a native packaged window, simplified
+host setup, and legacy SSH removal are not part of this change.
+
+Both devices need the updated manifest acknowledgement protocol. No
+automatic migration of ordinary/SSH catalogs is performed. The live
+flow still needs compilation and real two-device verification.
