@@ -1,0 +1,10 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Lyra Compute</title><link rel="stylesheet" href="/style.css"><script src="/app.js" defer></script></head>
+<body><main><header><div><h1>Lyra Compute</h1><p>Защищённые удалённые вычисления</p></div><span id="connection" class="badge">Подключение…</span></header>
+<p id="error" role="alert" hidden></p>
+<section><h2>Подключение ноутбука</h2><p>Адрес вычислительного ПК: <code id="endpoint">—</code></p><p id="detail"></p>
+<div class="buttons"><button id="pair" disabled>Создать код сопряжения</button><button id="revoke" hidden>Отозвать доступ</button></div>
+<div id="offer" hidden><label for="bundle">Одноразовый код</label><textarea id="bundle" rows="6" readonly autocomplete="off" spellcheck="false"></textarea><div class="buttons"><button id="copy">Копировать</button><button id="hide">Скрыть</button></div><p id="expiry" class="hint"></p></div>
+<p class="hint">Передай код только на свой ноутбук и вставь его в Lyra Client. Код действует пять минут. Новая выдача отменяет старую.</p></section>
+<section><h2>Безопасность</h2><p>Клиент получает доступ к защищённому исполнителю задач, а не к терминалу и файловой системе этого ПК. Отзыв сопряжения закрывает активное соединение.</p><p class="hint">Эта страница доступна только локально. Подключение устройства использует отдельный TLS-порт.</p></section>
+</main></body></html>
