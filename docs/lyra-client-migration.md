@@ -515,3 +515,41 @@ from the UI once. Subsequent startups reuse the saved pairing and
 projects. Both sides currently need matching builds, and a changed
 PC IP address still requires local reconfiguration/re-pairing.
 The existing ordinary Lyra launcher and legacy SSH setup are unchanged.
+
+## Live compute resources on Lyra Client
+
+The authenticated compute host publishes a read-only status snapshot during
+the admitted project epoch, approximately every six seconds (slower when
+probes are slow). It uses the existing shared hardware/Ollama telemetry
+cache and the existing RustingStrata catalog/residency queries. No model
+loads, benchmark runs or inference calls are initiated by the publisher.
+The client UI's normal local status polling reads the latest received
+snapshot, not an additional network request.
+
+The explicit export includes CPU utilization, physical RAM, GPU utilization,
+temperature and VRAM where the existing probes provide them, active Lyra
+executions, live Ollama and RustingStrata catalogs and resident-model
+information. Provider catalog availability is distinct from confirmed
+engine shutdown. Unknown metrics and catalogs are not represented as zero
+or empty. Catalogs are capped at 128 display names per provider (and 32
+Ollama resident rows); names may be truncated for display, not for MCP
+model selection. No process list, GPU UUID, credentials, raw task state
+or local project paths are exported. No new control tool, port or HTTP
+route is exposed on the compute network.
+
+Status frames are one-way (compute to client only), bounded to 128 KiB,
+coalesced into a single latest pending frame, and lower priority than
+RPC requests/replies. They do not occupy RPC call slots or require
+acknowledgements. A skipped/oversized sample is not a task failure.
+The latest received snapshot is kept only in the current connection
+epoch, with a 20-second local monotonic receipt-age limit; stale or
+disconnected status is hidden. This is diagnostic information, not a
+resource admission guarantee or exact per-process accounting. Sampling
+does impose the existing telemetry probe overhead while paired, even
+if the browser is closed.
+
+Both binaries must be updated together because older links do not
+recognize the status message. Provider start/stop and other mutations
+are intentionally not part of this read-only export. They require a
+separate explicit owner-authorized workflow. Actual Windows GPU probes,
+provider behavior and two-device UI rendering remain to be verified.
