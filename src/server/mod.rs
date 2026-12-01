@@ -154,6 +154,7 @@ pub(super) async fn serve(options: Options) -> std::io::Result<()> {
         let store = projects::Store::new(directory);
         let project_id = store.ensure_compute_project().map_err(|(_, message)| io::Error::other(message))?;
         let compute = node::Compute { alias, root, project_id, token, slot: Mutex::default(), pi_runtime };
+        println!("Configured compute Pi isolation: {}", compute.pi_isolation());
         (store, Some(compute))
     } else {
         (projects::Store::new(data.join("projects")), None)
