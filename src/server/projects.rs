@@ -1,7 +1,8 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs,
-    io::{self, BufRead, BufReader},
+    hash::{DefaultHasher, Hasher},
+    io::{self, BufRead, BufReader, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, Weak},
 };
@@ -20,6 +21,7 @@ use crate::{benchmark, context, run::CHAT_THINKING_LIMIT, storage::FileStamp};
 use super::App;
 
 mod chat;
+mod history;
 pub(super) mod folder_picker;
 pub(super) mod group_context;
 pub(super) mod queue;
@@ -48,8 +50,42 @@ struct HistorySnapshot {
     session_id: u64,
     catalog: Weak<Catalog>,
     stamp: FileStamp,
-    aliases: Option<HashMap<String, String>>,
+    offset: u64,
+    prefix_digest: u64,
+    state: HistoryState,
+}
+
+// Store the parser state before adding synthetic trailing messages. A later
+// tool result may update an earlier tool card, and new timestamps may move
+// stop notices into the middle of the visible history.
+#[derive(Clone, Default)]
+struct HistoryState {
     messages: VecDeque<Message>,
+    pending_origin: Option<MessageOriginEntry>,
+    skill_reads: SkillReads,
+    turn_model: Option<String>,
+    model_aliases: Option<HashMap<String, String>>,
+    saw_queued_prompt: bool,
+    consumed_stops: usize,
+}
+
+impl HistoryState {
+    fn render(&self, queued: Option<Message>, status: Option<Message>, stops: &[u64]) -> VecDeque<Message> {
+        let mut messages = self.messages.clone();
+        if !self.saw_queued_prompt && messages.len() < 100
+            && let Some(message) = queued
+        {
+            messages.push_front(message);
+        }
+        for &timestamp in &stops[self.consumed_stops..] {
+            push_user_stop(&mut messages, timestamp);
+        }
+        if let Some(message) = status {
+            if messages.len() == 100 { messages.pop_front(); }
+            messages.push_back(message);
+        }
+        messages
+    }
 }
 
 fn history_aliases(benchmarks: &benchmark::Store) -> io::Result<HashMap<String, String>> {
@@ -259,7 +295,7 @@ impl MessageOrigin {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct MessageOriginEntry {
     message_timestamp: u64,
@@ -1052,52 +1088,78 @@ impl Store {
             .job
             .as_ref()
             .and_then(|job| job.initial_message(session.id));
-        let mut stops = catalog.user_stops.get(&key.project_session_id)
-            .into_iter().flatten().copied().peekable();
+        let all_stops = catalog.user_stops.get(&key.project_session_id)
+            .map(Vec::as_slice).unwrap_or_default();
         let status_message = session.job.as_ref().and_then(|job| {
             job.status_message()
         });
         // Running cancellations have an independently persisted timestamped notice.
         let status_message = status_message.filter(|message| {
-            !(stops.peek().is_some() && message.text == USER_STOP_TEXT)
+            !(!all_stops.is_empty() && message.text == USER_STOP_TEXT)
         });
-        let mut saw_queued_prompt = false;
-        let mut messages = VecDeque::new();
         let path = self.session_file(key.project_session_id);
         let file = match fs::File::open(&path) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let mut messages = VecDeque::new();
                 messages.extend(queued_message);
-                for timestamp in stops { push_user_stop(&mut messages, timestamp); }
+                for &timestamp in all_stops { push_user_stop(&mut messages, timestamp); }
                 messages.extend(status_message);
                 return Ok(messages);
             }
             Err(error) => return Err(storage(error)),
         };
-        let stamp = file.metadata().ok().and_then(|metadata| FileStamp::from_metadata(&metadata));
+        let metadata = file.metadata().ok();
+        let stamp = metadata.as_ref().and_then(FileStamp::from_metadata);
         let slot = usize::from(dashboard);
-        let cached = self.history_cache.lock().ok().and_then(|cache| cache[slot].clone());
-        if let Some(cached) = cached
-            && cached.project_id == key.project_id
-            && cached.session_id == key.project_session_id
-            && cached.catalog.ptr_eq(&Arc::downgrade(&catalog))
+        let cached = self.history_cache.lock().ok().and_then(|cache| cache[slot].clone())
+            .filter(|cached| cached.project_id == key.project_id
+                && cached.session_id == key.project_session_id
+                && cached.catalog.ptr_eq(&Arc::downgrade(&catalog))
+                && cached.state.model_aliases.as_ref().is_none_or(|aliases|
+                    history_aliases(benchmarks).is_ok_and(|current| &current == aliases)));
+        if let Some(cached) = &cached
             && Some(cached.stamp) == stamp
-            && cached.aliases.as_ref().is_none_or(|aliases|
-                history_aliases(benchmarks).is_ok_and(|current| &current == aliases))
             && FileStamp::read(&path) == stamp
         {
-            return Ok(cached.messages.clone());
+            return Ok(cached.state.render(queued_message, status_message, all_stops));
         }
+
+        let mut reader = BufReader::new(file);
+        let mut hasher = DefaultHasher::new();
+        let mut offset = 0;
+        let mut state = HistoryState::default();
+        if let Some(cached) = cached
+            && metadata.as_ref().is_some_and(|metadata| metadata.len() > cached.offset)
+        {
+            match history::verified_prefix(&mut reader, cached.offset, cached.prefix_digest).map_err(storage)? {
+                Some(prefix) => {
+                    hasher = prefix;
+                    offset = cached.offset;
+                    state = cached.state.clone();
+                }
+                None => { reader.seek(SeekFrom::Start(0)).map_err(storage)?; }
+            }
+        }
+        let HistoryState {
+            mut messages, mut pending_origin, mut skill_reads, mut turn_model,
+            mut model_aliases, mut saw_queued_prompt, consumed_stops,
+        } = state;
+        let mut stops = all_stops.iter().copied().skip(consumed_stops).peekable();
         let mut cacheable = true;
-        let mut pending_origin = None;
-        let mut skill_reads = SkillReads::default();
-        let mut turn_model = None;
-        let mut model_aliases: Option<HashMap<String, String>> = None;
-        for line in BufReader::new(file).lines() {
-            let line = line.map_err(storage)?;
-            let Ok(entry) = serde_json::from_str::<Value>(&line) else {
-                // Pi may be appending a partial final line. Keep the existing
-                // best-effort view, but don't cache a partially parsed log.
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let read = reader.read_until(b'\n', &mut line).map_err(storage)?;
+            if read == 0 { break; }
+            offset += read as u64;
+            // Do not resume from an unterminated line, even if it is valid JSON.
+            cacheable &= line.ends_with(b"\n");
+            hasher.write(&line);
+            // Preserve the original BufRead::lines invalid UTF-8 behavior.
+            let line = std::str::from_utf8(&line).map_err(|error|
+                storage(io::Error::new(io::ErrorKind::InvalidData, error)))?;
+            let Ok(entry) = serde_json::from_str::<Value>(line) else {
                 cacheable = false;
                 continue;
             };
@@ -1250,21 +1312,14 @@ impl Store {
                 }
             }
         }
-        if !saw_queued_prompt
-            && messages.len() < 100
-            && let Some(message) = queued_message
-        {
-            messages.push_front(message);
-        }
-        for timestamp in stops { push_user_stop(&mut messages, timestamp); }
-        if let Some(message) = status_message {
-            if messages.len() == 100 {
-                messages.pop_front();
-            }
-            messages.push_back(message);
-        }
+        let state = HistoryState {
+            messages, pending_origin, skill_reads, turn_model, model_aliases,
+            saw_queued_prompt, consumed_stops: all_stops.len() - stops.count(),
+        };
+        let rendered = state.render(queued_message, status_message, all_stops);
         if cacheable
             && let Some(stamp) = stamp
+            && metadata.as_ref().is_some_and(|metadata| metadata.len() == offset)
             && FileStamp::read(&path) == Some(stamp)
             && let Ok(mut cache) = self.history_cache.lock()
         {
@@ -1272,12 +1327,10 @@ impl Store {
                 project_id: key.project_id,
                 session_id: key.project_session_id,
                 catalog: Arc::downgrade(&catalog),
-                stamp,
-                aliases: model_aliases,
-                messages: messages.clone(),
+                stamp, offset, prefix_digest: hasher.finish(), state,
             }));
         }
-        Ok(messages)
+        Ok(rendered)
     }
 }
 
@@ -1517,7 +1570,7 @@ fn finish_tool(messages: &mut VecDeque<Message>, message: &Value, timestamp: Opt
 
 // Match explicit skill loads or direct SKILL.md reads to their successful results
 // so failed reads and mere mentions never create a dashboard notice.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct SkillReads {
     pending: HashMap<String, String>,
 }
