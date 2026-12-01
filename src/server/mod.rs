@@ -273,7 +273,11 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
         println!("LAN read-only telemetry (unauthenticated): http://{host}/metrics");
     }
     if let Some(supervisor) = &supervisor {
-        supervisor.ready(app.compute.is_some(), port, managed_tunnel.is_some())?;
+        if let Err(error) = supervisor.ready(app.compute.is_some(), port, managed_tunnel.is_some()) {
+            app.strata_models.shutdown();
+            app.ollama_service.shutdown();
+            return Err(error);
+        }
     }
     let dispatch = tokio::spawn(projects::queue::dispatch(app.clone()));
     let model_discovery = tokio::spawn(discover_startup_models(app.clone(), preferred_model));
