@@ -894,94 +894,59 @@ to the remote link or task cancellation semantics.
 
 ## macOS distribution and updates
 
-The menu-bar status item is available in all app builds. It indicates
-local client startup/running/stopped state (not authenticated compute
-readiness). Open Lyra Client restores the window without starting a
-second Rust child. Closing the window keeps the MCP server and the
-outbound connection active; Quit / Cmd+Q stops them via the existing
-parent-pipe shutdown. There is deliberately no login item, LaunchAgent,
-or automatic start on boot.
+The menu-bar item restores the existing window; closing it keeps local MCP
+and the compute connection alive. Quit / Cmd+Q stops both. No login item,
+LaunchAgent or automatic startup is installed.
 
-For a local installer, quit the running app and build on the Mac:
+For a local installer, quit the running client and build on the Mac:
 
 ```sh
 bash Build-Lyra-Client-DMG.sh
 ```
 
-The generated `target/macos-client/Lyra-Client-0.1.0-1-arm64.dmg`
-(on Apple Silicon with default version) contains the app and an
-Applications link. Drag the app into Applications, eject the image,
-then launch the installed copy. Intel builds use x86_64 in the filename.
-Local builds are ad-hoc signed by default and do not contain an updater.
+The generated DMG in `target/macos-client/` contains the app and an
+Applications link. Its name includes version, build, architecture and
+source revision. Drag the app into Applications and eject the DMG.
+Local builds are ad-hoc signed by default. Developer ID signing and
+notarization remain optional for distributing a DMG to other users.
 
-### Enable signed updates for a distributed build
+### Updates from GitHub main (like Windows)
 
-Use the current stable official Sparkle 2 release (at least 2.9), unpacked
-in a trusted local directory. Verify the downloaded distribution's
-provenance before using its framework or signing tools. The normal
-build does not fetch or execute arbitrary downloaded dependencies.
-Sparkle documentation: https://sparkle-project.org/documentation/
+The Mac client checks the same repository and branch as the Windows
+archive updater: `nevrozza/lyra-ai` / `main`. The app records its source
+commit when built from a clean Git checkout or the updater's exact
+commit archive. An unknown revision (e.g. a manually downloaded archive
+or modified working copy) is treated as eligible for an update.
 
-Set up an Apple Developer ID Application certificate, a notarytool
-Keychain profile, and one Sparkle EdDSA signing key using the official
-`bin/generate_keys` tool. Store the private signing key in Keychain and
-back it up securely; never commit it, put it in an app, or pass it in
-command-line arguments. Only the base64 **public** key goes in the app.
-Choose a stable HTTPS static hosting location for the signed appcast
-and archives. Use a separate feed for each architecture; do not mix
-arm64 and x86_64 builds in the same feed. No hosting provider is assumed.
+On launch or Check for Updates in the menu bar, the client queries the
+GitHub commit API. If the SHA differs, the owner can download and build
+that exact source archive. The build runs locally in a separate private
+staging directory next to the installed application, leaving the
+running MCP server and installed bundle intact. Rust/Cargo and Apple
+developer tools must remain installed on the Mac. The installation
+directory must be writable by the current user; updating directly from
+a mounted DMG is not supported. No administrator escalation is attempted.
 
-Example release build (substitute your actual values):
+After a successful build, confirm Install and Restart. The wrapper
+requests graceful shutdown of the Rust child and only replaces the
+bundle after a clean exit. The old bundle is retained in the private
+staging directory as Previous Lyra Client.app. A failed replacement
+attempt restores it where possible. If launching the new app fails,
+open it manually or restore that previous bundle. Failed builds leave
+the installed bundle untouched; build.log is retained for diagnosis.
+Old staging directories can be removed manually after confirming that
+the new version works. Normal Quit is temporarily refused while the
+source build is running. No background installer or login item is added.
 
-```sh
-export LYRA_SPARKLE_DIR="$HOME/tools/Sparkle"
-export LYRA_CODESIGN_IDENTITY="Developer ID Application: YOUR NAME (TEAMID)"
-export LYRA_NOTARY_PROFILE="lyra-notary"
-export LYRA_UPDATE_PUBLIC_KEY="YOUR_PUBLIC_EDDSA_KEY"
-export LYRA_UPDATE_FEED="https://YOUR-HOST/mac/arm64/appcast.xml"
-export LYRA_CLIENT_VERSION="0.1.1"
-export LYRA_CLIENT_BUILD=2
-bash Build-Lyra-Client-DMG.sh
-```
-
-The build links Sparkle in the native wrapper only. It embeds the feed
-and public key in the signed bundle, requires signed feed/archives,
-verifies archives before extraction, and disables expiry of failed
-feed signatures. The DMG release script notarizes/staples the app and
-DMG with the configured Keychain profile. It never publishes an
-artifact by itself. Use strictly increasing build numbers for each
-architecture; keep the same signing identity and update key.
-
-For each release, copy the finalized DMG into a dedicated local archive
-directory for its architecture. Generate the signed appcast using the
-same Sparkle release and Keychain key:
-
-```sh
-mkdir -p "$HOME/lyra-releases/arm64"
-cp target/macos-client/Lyra-Client-0.1.1-2-arm64.dmg "$HOME/lyra-releases/arm64/"
-"$LYRA_SPARKLE_DIR/bin/generate_appcast" \
-  --download-url-prefix "https://YOUR-HOST/mac/arm64/" \
-  "$HOME/lyra-releases/arm64"
-```
-
-Inspect the generated feed and archive URLs. Upload the immutable signed
-archives/deltas and release notes first, then the signed appcast to its
-exact configured HTTPS URL. Do not edit the generated signed feed
-afterwards. Publish client releases only when compatible compute builds
-are available; update Compute separately if needed.
-
-Update-enabled builds check automatically (Sparkle's default daily
-schedule) and provide Check for Updates in the app and status menus.
-Sparkle presents the standard update UI; automatic installation is off
-by default but can be enabled by the owner through Sparkle. An update
-can interrupt the current remote connection; finish Codex work first
-and ensure the compute host is on a compatible version. The updater
-targets only the Mac app bundle, not project data or the Windows PC.
-There is no updater route in MCP and no permission for the compute
-peer to supply an update URL. Local development builds still work
-without Sparkle.
-
-The release feed, Developer ID identity, notarization profile and
-EdDSA key are not provisioned by this repository. A first signed
-release must be built and published before installed clients can
-receive updates. No CI or automatic publishing workflow is added.
+This is a source-based development update channel, not signed binary
+release distribution. It trusts the fixed GitHub repository's main
+branch, HTTPS and the normal build dependency supply chain, like the
+Windows archive path. It does not independently verify commit signatures.
+The owner explicitly confirms building executable source and restarting.
+It uses local ad-hoc signing for automatic builds; replacing a Developer
+ID-signed build this way may change macOS privacy permission attribution.
+No Apple Developer account, Sparkle, release feed, published binaries,
+separate update server or CI workflow is required. Automatic updates
+preserve project/credential data outside the bundle. Update the compute
+PC to a compatible revision separately. No update action is exposed
+through MCP or the remote link.
