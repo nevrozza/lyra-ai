@@ -9,7 +9,8 @@ param(
     [switch]$UpdateAndRestart,
     [int]$PreviousWorkerId,
     [string]$RunningRevision,
-    [string]$UpdateResult
+    [string]$UpdateResult,
+    [switch]$AtLogon
 )
 
 $ErrorActionPreference = 'Stop'
@@ -84,6 +85,7 @@ function Confirm-LyraStartupRestart($Directory, $Sessions) {
 function Start-LyraWorker($SourceRoot, $Directory) {
     $arguments = '-NoProfile -NonInteractive -STA -ExecutionPolicy Bypass -File "{0}" -Port {1} -WorkerDirectory "{2}" -BuildDirectory "{3}"' -f
         (Join-Path $SourceRoot 'Start-Lyra.ps1'), $Port, $Directory, $BuildDirectory
+    if ($AtLogon) { $arguments += ' -AtLogon' }
     if ($Model) {
         if ($Model -cnotmatch '^[a-zA-Z0-9][a-zA-Z0-9._:/-]*\z') { throw 'Invalid model name.' }
         $arguments += ' -Model "' + $Model + '"'
@@ -156,6 +158,12 @@ function Find-Application($Names, $Fallbacks) {
 }
 
 try {
+    if ($AtLogon) {
+        if ($UpdateAndRestart) { throw 'Sign-in startup cannot request an update restart.' }
+        $mode = (Get-ItemProperty -LiteralPath 'HKCU:\Software\LyraAI\Launcher' -Name Mode -ErrorAction SilentlyContinue).Mode
+        $entry = (Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'LyraAI.ComputeOnly' -ErrorAction SilentlyContinue).'LyraAI.ComputeOnly'
+        if ($mode -cne 'compute' -or -not $entry) { return }
+    }
     if (-not $WorkerDirectory) {
         if ($UpdateAndRestart) {
             if (-not $BuildDirectory -or -not $UpdateResult -or $PreviousWorkerId -le 0) {
@@ -173,12 +181,16 @@ try {
             $startupWait = if ($UpdateAndRestart) { 5000 } else { 0 }
             try { $ownsStartup = $startup.WaitOne($startupWait) }
             catch [Threading.AbandonedMutexException] { $ownsStartup = $true }
-            if (-not $UpdateAndRestart -and (Request-LyraDashboard)) {
+            # A sign-in launch must never stop, activate, or replace a
+            # competing session, or ask an unattended user to do so.
+            if ($AtLogon -and (-not $ownsStartup -or (Test-LyraSession))) { return }
+            if (-not $UpdateAndRestart -and -not $AtLogon -and (Request-LyraDashboard)) {
                 Write-Host 'Opening the dashboard in the existing Lyra session.'
                 return
             }
             $sessions = Join-Path $env:LOCALAPPDATA 'LyraAI\startup'
             if (-not $ownsStartup -or (-not $UpdateAndRestart -and (Test-LyraSession))) {
+                if ($AtLogon) { return }
                 if (-not $UpdateAndRestart -and (Confirm-LyraStartupRestart $BuildDirectory $sessions)) {
                     if (-not $ownsStartup) {
                         try { $ownsStartup = $startup.WaitOne(5000) }
@@ -254,7 +266,7 @@ try {
     $revision = ''
     try { $revision = [string](Get-LyraRevision $PSScriptRoot) }
     catch { [Console]::WriteLine("Could not identify this Lyra version: $($_.Exception.Message)") }
-    [LyraTray.Session]::Run($PSScriptRoot, $cargo, $Model, $Port, $WorkerDirectory, $BuildDirectory, $revision)
+    [LyraTray.Session]::Run($PSScriptRoot, $cargo, $Model, $Port, $WorkerDirectory, $BuildDirectory, $revision, [bool]$AtLogon)
 } catch {
     $message = $_.Exception.GetBaseException().Message
     if ($UpdateAndRestart -and $UpdateResult) {
