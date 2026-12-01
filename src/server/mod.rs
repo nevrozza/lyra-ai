@@ -110,19 +110,11 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
         .open(data.join("server.lock"))?;
     server_lock.try_lock().map_err(|error| std::io::Error::other(format!("Another Lyra server is active: {error}")))?;
     let _server_lock = server_lock;
-    let mut tunnel_config = None;
-    let mut saved_roots = None;
-    if options.compute_saved {
-        let profile = devices::load_for_start(&data)?;
-        if profile.auto_tunnel { tunnel_config = Some((profile.alias.clone(), profile.tunnel_alias.clone())); }
-        saved_roots = Some(profile.active_roots());
-        options.compute_node = Some(profile.alias);
-        options.compute_root = Some(profile.root);
-        options.compute_token_file = Some(devices::token_path(&data));
-        options.compute_pi_runtime = Some(profile.pi_runtime);
-        options.compute_pi_entry = Some(profile.pi_entry);
-        options.compute_start_rustingstrata = profile.start_rustingstrata;
-    }
+    let launch = devices::ComputeLaunch::from_options(&options, &data)?;
+    let compute_requested = launch.is_some();
+    let tunnel_config = launch.as_ref().and_then(|launch| launch.tunnel.as_ref()
+        .map(|tunnel| (launch.alias.clone(), tunnel.clone())));
+    let start_rustingstrata = launch.as_ref().is_some_and(|launch| launch.start_rustingstrata);
     let native_policy = if options.native_command_sandbox {
         Some(sandbox::Policy::local(options.windows_sandbox_codex.zip(options.windows_sandbox_home))?)
     } else { None };
@@ -130,12 +122,6 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
     if options.lan_ip.is_some_and(|ip| !ip.is_private()) {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "LAN IP must be a private IPv4 address"));
     }
-    let compute_requested = options.compute_node.is_some();
-    let pi_runtime = match (options.compute_pi_runtime, options.compute_pi_entry) {
-        (Some(root), Some(entry)) if compute_requested => Some(compute_worker::Runtime::new(root, entry)?),
-        (None, None) if !compute_requested => None,
-        _ => return Err(std::io::Error::other("Compute-only requires a protected Pi runtime")),
-    };
     let port = options.port.unwrap_or(if compute_requested { 8788 } else { 8787 });
     if (compute_requested && port != 8788) || (!compute_requested && port == 8788) {
         return Err(std::io::Error::other("Port 8788 is reserved for compute-only mode"));
@@ -148,18 +134,14 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
     let host = format!("127.0.0.1:{}", listener.local_addr()?.port());
     // Persist the binding separately from normal local projects. A restart
     // without compute mode cannot run remote jobs against desktop files.
-    let mut compute_lock = None;
-    let (project_store, compute) = if let (Some(alias), Some(root), Some(token_file)) = (options.compute_node, options.compute_root, options.compute_token_file) {
+    let (project_store, compute, _compute_lock) = if let Some(launch) = launch {
         use std::{fs, io::{self, Write}};
-        let token = devices::read_token_file(&token_file)?
-            .ok_or_else(|| io::Error::other("Compute-only token file is missing"))?;
-        let pi_runtime = pi_runtime.ok_or_else(|| io::Error::other("Compute-only requires a protected Pi runtime"))?;
+        let devices::ComputeLaunch { alias, root, roots: active, runtime: pi_runtime, token, .. } = launch;
         let directory = data.join("compute-projects");
         fs::create_dir_all(&directory)?;
         let lock = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
             .open(directory.join("server.lock"))?;
         lock.try_lock().map_err(|error| io::Error::other(format!("Compute-only server already active: {error}")))?;
-        compute_lock = Some(lock);
         let binding = serde_json::json!({"alias": alias, "root": root});
         let path = directory.join("binding.json");
         match fs::read(&path) {
@@ -180,16 +162,13 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
             Err(error) => return Err(error),
         }
         let store = projects::Store::new(directory);
-        let active = saved_roots.unwrap_or_else(|| vec![remote_workspaces::primary(root.clone())]);
         let roots = remote_workspaces::reconcile(&data.join("compute-projects"), &store, &alias, &root, &active)?;
         let compute = node::Compute { alias, roots, token, slot: Mutex::default(), pi_runtime };
         println!("Configured compute Pi isolation: {}", compute.pi_isolation());
-        (store, Some(compute))
+        (store, Some(compute), Some(lock))
     } else {
-        (projects::Store::new(data.join("projects")), None)
+        (projects::Store::new(data.join("projects")), None, None)
     };
-    // Keep the OS lock alive for the entire server lifetime.
-    let _compute_lock = compute_lock;
     let skills = skills::Store::new(data.join("skills"));
     let agents_file = data.join("AGENTS.md");
     agents::install_default(&agents_file)?;
@@ -231,7 +210,7 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
         Some((node, tunnel)) => Some(devices::start_tunnel(&node, &tunnel).await?),
         None => None,
     };
-    if options.compute_start_rustingstrata {
+    if start_rustingstrata {
         let store = app.clone();
         tokio::task::spawn_blocking(move || store.strata_models.start_configured())
             .await.map_err(std::io::Error::other)??;
