@@ -60,26 +60,26 @@ pub(super) struct WorkspaceProfile {
 
 fn enabled_default() -> bool { true }
 
+fn validate_workspace(root: &Path, native_checks: bool, output_dirs: &[PathBuf]) -> io::Result<PathBuf> {
+    let root = node::validate_root(root)?;
+    if native_checks {
+        super::sandbox::Policy::new(&root, output_dirs.to_vec())?;
+    } else if !output_dirs.is_empty() {
+        return Err(io::Error::other("Output directories require native checks"));
+    }
+    Ok(root)
+}
+
 impl WorkspaceProfile {
     fn validate(mut self) -> io::Result<Self> {
-        self.root = node::validate_root(&self.root)?;
-        if self.native_checks {
-            super::sandbox::Policy::new(&self.root, self.output_dirs.clone())?;
-        } else if !self.output_dirs.is_empty() {
-            return Err(io::Error::other("Output directories require native checks"));
-        }
+        self.root = validate_workspace(&self.root, self.native_checks, &self.output_dirs)?;
         Ok(self)
     }
 }
 
 impl NodeProfile {
     fn validate(mut self) -> io::Result<Self> {
-        self.root = node::validate_root(&self.root)?;
-        if self.native_checks {
-            super::sandbox::Policy::new(&self.root, self.output_dirs.clone())?;
-        } else if !self.output_dirs.is_empty() {
-            return Err(io::Error::other("Output directories require native checks"));
-        }
+        self.root = validate_workspace(&self.root, self.native_checks, &self.output_dirs)?;
         let mut extra = Vec::new();
         for entry in self.additional {
             extra.push(if entry.enabled { entry.validate()? } else { entry });
