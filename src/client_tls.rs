@@ -227,6 +227,7 @@ struct State {
     token: Option<Token>,
     revoked: Option<watch::Sender<bool>>,
     blocked: bool,
+    engine_control: bool,
     next_attempt: Option<Instant>,
 }
 
@@ -244,7 +245,7 @@ impl Host {
     pub fn new(identity: Identity, token: Option<Token>) -> Self {
         Self {
             identity,
-            state: Mutex::new(State { offer: None, token, revoked: None, blocked: false, next_attempt: None }),
+            state: Mutex::new(State { offer: None, token, revoked: None, blocked: false, engine_control: false, next_attempt: None }),
             slot: Arc::new(Semaphore::new(1)),
         }
     }
@@ -253,6 +254,25 @@ impl Host {
     pub fn pairing_status(&self) -> (bool, bool) {
         let state = self.state.lock().expect("host auth");
         (state.token.is_some(), state.blocked)
+    }
+
+    /// Separate, process-lifetime permission, granted only by the PC owner.
+    pub fn set_engine_control(&self, enabled: bool) -> io::Result<()> {
+        let mut state = self.state.lock().expect("host auth");
+        if enabled && (state.blocked || state.token.is_none()) { return Err(denied()); }
+        state.engine_control = enabled;
+        Ok(())
+    }
+
+    pub fn engine_control_enabled(&self) -> bool {
+        let state = self.state.lock().expect("host auth");
+        state.engine_control && !state.blocked && state.token.is_some()
+    }
+
+    pub fn engine_control_for(&self, device_id: &str) -> bool {
+        let state = self.state.lock().expect("host auth");
+        state.engine_control && !state.blocked
+            && state.token.as_ref().is_some_and(|token| token.device_id() == device_id)
     }
 
     /// The caller invokes this only on explicit local owner action. Pairing
@@ -274,6 +294,7 @@ impl Host {
         let mut state = self.state.lock().expect("host auth");
         state.offer = None;
         state.token = None;
+        state.engine_control = false;
         if let Some(revoked) = state.revoked.take() { revoked.send_replace(true); }
         state.blocked = true;
         clear()?;
