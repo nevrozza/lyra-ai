@@ -251,7 +251,7 @@ pub(super) fn validate_root(root: &Path) -> io::Result<std::path::PathBuf> {
 
 pub(in crate::server) fn serve(root: &Path, native_checks: bool, output_dirs: Vec<std::path::PathBuf>) -> io::Result<()> {
     serve_roots(vec![super::devices::WorkspaceProfile {
-        id: super::remote_workspaces::PRIMARY.into(), name: "Remote workspace".into(),
+        id: super::remote_workspaces::PRIMARY.into(), name: "Remote workspace".into(), enabled: true,
         root: root.to_path_buf(), native_checks, output_dirs,
     }], false)
 }
@@ -269,6 +269,7 @@ pub(super) fn serve_roots(profiles: Vec<super::devices::WorkspaceProfile>, selec
         entries.push((RemoteRoot { id:profile.id, name:profile.name, root:root.to_str().ok_or_else(|| invalid("Workspace path is not UTF-8"))?.to_owned() }, root, native_backend, policy));
     }
     let roots = entries.iter().map(|(root, _, _, _)| root.clone()).collect::<Vec<_>>();
+    let selectable = selectable && roots.len() > 1;
     super::remote_workspaces::validate(&roots)?;
     for (index, (_, root, _, _)) in entries.iter().enumerate() {
         if entries[..index].iter().any(|(_, other, _, _)| crate::run::paths_overlap(&crate::run::path_key(root), &crate::run::path_key(other))) {
