@@ -9,7 +9,7 @@ use lyra_agent::{
     client_store::HostStore,
     client_tls::HostLink,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::{net::TcpListener, sync::{Mutex, mpsc, watch}, task::JoinSet};
 
 use crate::{Options, run::Snapshot};
@@ -130,7 +130,7 @@ async fn serve_epoch(mut link: HostLink, options: &Options, data: &Path) -> io::
         }
     };
     let compute = node::Compute {
-        alias: "paired-client".into(), roots, token: String::new(),
+        alias: "paired-client".into(), roots: std::sync::RwLock::new(roots), token: String::new(),
         paired: Some(handle.clone()), slot: Mutex::default(), pi_runtime: runtime(options)?,
     };
     let app = super::build_app(options, data.to_path_buf(), "paired-client".into(), None,
@@ -152,7 +152,7 @@ async fn serve_epoch(mut link: HostLink, options: &Options, data: &Path) -> io::
     let mut calls = JoinSet::new();
     // The manifest reply is the application readiness checkpoint, not merely
     // the TLS handshake. Queued work has the exact epoch's approved roots.
-    if reply.send(Outcome::Ok(Value::Null)).is_ok() {
+    if reply.send(Outcome::Ok(project_mapping(&app))).is_ok() {
         loop {
             tokio::select! {
                 biased;
@@ -167,8 +167,41 @@ async fn serve_epoch(mut link: HostLink, options: &Options, data: &Path) -> io::
                                 let _ = reply.send(Outcome::Ok(result));
                             });
                         }
+                        Request::Projects { projects: offered } => {
+                            let active: Vec<_> = offered.into_iter().map(|root| remote_workspaces::RemoteRoot {
+                                id: root.id, name: root.name, root: root.root,
+                            }).collect();
+                            let compute = app.compute.as_ref().expect("paired compute");
+                            // Additions only. Revoking or changing an existing
+                            // binding requires closing the epoch first.
+                            let additive = compute.roots.read().expect("compute roots")
+                                .values().all(|old| active.contains(old));
+                            if !additive || (!active.is_empty() && remote_workspaces::validate(&active).is_err()) {
+                                let _ = reply.send(Outcome::Error("Project changes require a fresh connection".into()));
+                                handle.close();
+                                break;
+                            }
+                            let app_for_update = app.clone();
+                            let directory = directory.clone();
+                            let device = device.clone();
+                            let updated = tokio::task::spawn_blocking(move || {
+                                remote_workspaces::reconcile_paired(&directory, &app_for_update.projects, &device, &active)
+                            }).await;
+                            match updated {
+                                Ok(Ok(roots)) => {
+                                    *compute.roots.write().expect("compute roots") = roots;
+                                    app.task.send_modify(Snapshot::projects_changed);
+                                    if reply.send(Outcome::Ok(project_mapping(&app))).is_err() { break; }
+                                }
+                                _ => {
+                                    let _ = reply.send(Outcome::Error("Could not reconcile project catalog".into()));
+                                    handle.close();
+                                    break;
+                                }
+                            }
+                        }
                         _ => {
-                            let _ = reply.send(Outcome::Error("Only MCP is accepted after the manifest; reconnect to change projects".into()));
+                            let _ = reply.send(Outcome::Error("Unsupported compute operation".into()));
                         }
                     }
                 }
@@ -187,6 +220,12 @@ async fn serve_epoch(mut link: HostLink, options: &Options, data: &Path) -> io::
     while background.join_next().await.is_some() {}
     while calls.join_next().await.is_some() {}
     drain(&app).await
+}
+
+fn project_mapping(app: &App) -> Value {
+    let compute = app.compute.as_ref().expect("paired compute");
+    let roots = compute.roots.read().expect("compute roots");
+    json!({"projects": roots.iter().map(|(id, root)| json!({"project_id": id, "client_id": root.id})).collect::<Vec<_>>()})
 }
 
 // Also close admission and stop locally managed engines if the supervisor

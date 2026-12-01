@@ -180,7 +180,7 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
         }
         let store = projects::Store::new(directory);
         let roots = remote_workspaces::reconcile(&data.join("compute-projects"), &store, &alias, &root, &active)?;
-        let compute = node::Compute { alias, roots, token, paired: None, slot: Mutex::default(), pi_runtime };
+        let compute = node::Compute { alias, roots: std::sync::RwLock::new(roots), token, paired: None, slot: Mutex::default(), pi_runtime };
         println!("Configured compute Pi isolation: {}", compute.pi_isolation());
         (store, Some(compute), Some(lock))
     } else {

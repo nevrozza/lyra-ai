@@ -48,9 +48,25 @@ async function refresh() {
     for (const project of state.projects) {
       const row = text("div", "", "item");
       row.append(text("strong", project.name), text("code", project.root), text("small", project.enabled ? (project.native_checks ? "Файлы · проверки с подтверждением" : "Файлы") : "Отключён"));
+      const id = state.synced[project.id];
+      if (project.enabled) {
+        row.append(text("small", id ? "Lyra project_id: " + id : "Ожидает синхронизации"));
+        row.append(action("Отключить", () => { if (confirm("Отключить проект? Текущая удалённая работа будет остановлена.")) return api("/local/projects/" + project.id + "/disable", {}); }));
+      } else {
+        row.append(action("Включить", () => api("/local/projects", {root:project.root, native_checks:project.native_checks})));
+      }
       list.append(row);
     }
     if (!state.projects.length) list.append(text("p", "Нет добавленных проектов.", "hint"));
+    const requests = $("project-approvals"); requests.replaceChildren();
+    for (const request of state.project_approvals) {
+      const row = text("div", "", "item");
+      row.append(text("strong", request.name || "Новый проект"), text("code", request.root), text("small", "Доступ на чтение и изменение файлов только в этой папке; нативные команды не разрешаются."));
+      const buttons = text("div", "", "buttons");
+      buttons.append(action("Разрешить", () => api("/local/project-approvals/" + request.id, {allow:true})), action("Отклонить", () => api("/local/project-approvals/" + request.id, {allow:false})));
+      row.append(buttons); requests.append(row);
+    }
+    if (!state.project_approvals.length) requests.append(text("p", "Нет ожидающих запросов.", "hint"));
     const approvals = $("approvals"); approvals.replaceChildren();
     for (const request of state.approvals) {
       const row = text("div", "", "item");
@@ -82,4 +98,13 @@ $("show-token").onclick = async () => {
   } catch (e) { error(e.message); }
 };
 $("hide-token").onclick = () => { $("config").textContent = ""; $("config").hidden = true; $("hide-token").hidden = true; };
+$("project-form").onsubmit = async event => {
+  event.preventDefault();
+  $("add-project").disabled = true;
+  try {
+    await api("/local/projects", {root:$("project-root").value.trim(), name:$("project-name").value.trim() || null, native_checks:$("project-checks").checked});
+    event.target.reset(); await refresh();
+  } catch (e) { error(e.message); }
+  finally { $("add-project").disabled = false; }
+};
 refresh(); setInterval(refresh, 2000);

@@ -1,6 +1,8 @@
 //! Owner-selected local project registry for the standalone client. The
 //! compute peer can only select a previously approved stable identifier.
-use std::{fs, io::{self, Read}, path::{Path, PathBuf}};
+use std::{collections::BTreeMap, fs, io::{self, Read}, path::{Path, PathBuf}, sync::{Arc, Mutex}, time::{Duration, Instant}};
+use tokio::sync::watch;
+use serde_json::{Value, json};
 
 use lyra_agent::client_link::Project;
 use serde::{Deserialize, Serialize};
@@ -21,7 +23,7 @@ struct Entry {
     native_checks: bool,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Registry {
     entries: Vec<Entry>,
@@ -95,6 +97,11 @@ impl Registry {
     }
 
     pub(super) fn add(&mut self, data: &Path, root: &Path, name: Option<String>, native_checks: bool) -> io::Result<()> {
+        self.prepare_add(root, name, native_checks)?;
+        self.save(data)
+    }
+
+    fn prepare_add(&mut self, root: &Path, name: Option<String>, native_checks: bool) -> io::Result<String> {
         let root = node::validate_root(root)?;
         let guard = remote_fs::Root::capture(&root)?;
         let identity = guard.identity()?;
@@ -107,6 +114,7 @@ impl Registry {
             if let Some(name) = name { entry.name = name; }
             entry.enabled = true;
             entry.native_checks = native_checks;
+            Ok(entry.id.clone())
         } else {
             if self.entries.iter().any(|entry| overlap(&entry.root, &root)) {
                 return Err(invalid("Choose a non-overlapping dedicated project directory"));
@@ -115,9 +123,9 @@ impl Registry {
             getrandom::fill(&mut random).map_err(|error| invalid(error.to_string()))?;
             let id = random.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
             let name = name.unwrap_or_else(|| root.file_name().unwrap_or_default().to_string_lossy().into_owned());
-            self.entries.push(Entry { id, name, root, identity, enabled: true, native_checks });
+            self.entries.push(Entry { id: id.clone(), name, root, identity, enabled: true, native_checks });
+            Ok(id)
         }
-        self.save(data)
     }
 
     pub(super) fn disable(&mut self, data: &Path, id: &str) -> io::Result<()> {
@@ -157,5 +165,172 @@ impl Registry {
                 guard,
             })
         }).collect()
+    }
+}
+
+
+const MAX_PENDING: usize = 16;
+const APPROVAL_LIFETIME: Duration = Duration::from_secs(300);
+
+struct Pending {
+    id: String,
+    root: PathBuf,
+    name: Option<String>,
+    guard: remote_fs::Root,
+    expires: Instant,
+    denied: bool,
+}
+
+struct Local {
+    registry: Registry,
+    pending: Vec<Pending>,
+}
+
+/// Local authorization is independent from the remote manifest. An addition
+/// is published only after the owner has approved the exact directory and
+/// the durable registry has been written. Removals rotate the access gate.
+pub(super) struct Live {
+    data: PathBuf,
+    local: Mutex<Local>,
+    updates: watch::Sender<Arc<Vec<Approved>>>,
+}
+
+impl Live {
+    pub(super) fn open(data: PathBuf) -> io::Result<Self> {
+        let registry = Registry::load(&data)?;
+        let updates = watch::channel(Arc::new(registry.approved()?)).0;
+        Ok(Self { data, local: Mutex::new(Local { registry, pending: Vec::new() }), updates })
+    }
+
+    pub(super) fn subscribe(&self) -> watch::Receiver<Arc<Vec<Approved>>> { self.updates.subscribe() }
+
+    pub(super) fn view(&self) -> (Value, Value) {
+        let mut local = self.local.lock().expect("local projects");
+        Self::expire(&mut local);
+        let pending = local.pending.iter().filter(|request| !request.denied).map(|request| json!({
+            "id": request.id, "root": request.root, "name": request.name,
+        })).collect::<Vec<_>>();
+        (local.registry.view(), json!(pending))
+    }
+
+    fn expire(local: &mut Local) {
+        let now = Instant::now();
+        local.pending.retain(|request| request.expires > now);
+    }
+
+    fn existing(local: &Local, root: &Path, identity: &str) -> io::Result<Option<String>> {
+        if let Some(entry) = local.registry.entries.iter().find(|entry| entry.root == root) {
+            if entry.identity != identity { return Err(invalid("Registered directory was replaced; old project cannot be rebound")); }
+            if entry.enabled { return Ok(Some(entry.id.clone())); }
+        }
+        Ok(None)
+    }
+
+    fn registered(id: String, synced: &BTreeMap<String, u64>) -> Value {
+        match synced.get(&id) {
+            Some(project_id) => json!({"status":"ready","project_id":project_id,"client_id":id}),
+            None => json!({"status":"registered","client_id":id,"message":"Approved locally; wait for project synchronization, then call register_project again or list_projects."}),
+        }
+    }
+
+    /// Called only by the authenticated local MCP adapter, never by the
+    /// compute peer. Codex may create the directory locally before this call.
+    pub(super) fn request(&self, root: &Path, name: Option<String>, synced: &BTreeMap<String, u64>) -> io::Result<Value> {
+        let root = node::validate_root(root)?;
+        let guard = remote_fs::Root::capture(&root)?;
+        let identity = guard.identity()?;
+        let mut local = self.local.lock().expect("local projects");
+        if let Some(id) = Self::existing(&local, &root, &identity)? {
+            if let Some(approved) = self.updates.borrow().iter().find(|entry| entry.project.id == id) {
+                approved.guard.check()?;
+            }
+            return Ok(Self::registered(id, synced));
+        }
+        if name.as_ref().is_some_and(|name| name.trim().is_empty() || name.chars().count() > 120 || name.chars().any(char::is_control)) {
+            return Err(invalid("Invalid project name"));
+        }
+        // Reject unregistrable paths before requesting owner approval.
+        let mut candidate = local.registry.clone();
+        candidate.prepare_add(&root, name.clone(), false)?;
+        candidate.validate()?;
+        Self::expire(&mut local);
+        if let Some(request) = local.pending.iter().find(|request| request.root == root) {
+            request.guard.check()?;
+            return Ok(json!({"status":if request.denied {"denied"} else {"approval_required"},
+                "request_id":request.id,"message":if request.denied {"Owner denied this project. Do not retry without permission."} else {"Approve this exact directory in Lyra Client, then call register_project again."}}));
+        }
+        if local.pending.len() >= MAX_PENDING { return Err(invalid("Too many pending project approvals")); }
+        let mut random = [0u8; 16];
+        getrandom::fill(&mut random).map_err(|error| invalid(error.to_string()))?;
+        let id = random.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+        local.pending.push(Pending { id: id.clone(), root, name, guard, expires: Instant::now() + APPROVAL_LIFETIME, denied: false });
+        Ok(json!({"status":"approval_required","request_id":id,"message":"Approve this exact directory in Lyra Client, then call register_project again."}))
+    }
+
+    fn publish(&self, local: &mut Local, next: Registry, revoking: bool) -> io::Result<()> {
+        next.validate()?;
+        let approved = next.approved()?;
+        // Never silently substitute a newly captured handle for a replaced
+        // directory already approved by this running process.
+        for old in self.updates.borrow().iter() {
+            if approved.iter().any(|entry| entry.project.id == old.project.id) { old.guard.check()?; }
+        }
+        if revoking {
+            super::node_access::change_policy(|| next.save(&self.data))?;
+        } else {
+            next.save(&self.data)?;
+        }
+        local.registry = next;
+        self.updates.send_replace(Arc::new(approved));
+        Ok(())
+    }
+
+    fn register(&self, local: &mut Local, root: &Path, name: Option<String>, native_checks: bool, guard: &remote_fs::Root) -> io::Result<String> {
+        let identity = guard.identity()?;
+        if let Some(id) = Self::existing(local, root, &identity)? { return Ok(id); }
+        let mut next = local.registry.clone();
+        // Keep the original display name for an existing disabled binding.
+        let name = next.entries.iter().find(|entry| entry.root == root).map(|entry| entry.name.clone()).or(name);
+        let id = next.prepare_add(root, name, native_checks)?;
+        guard.check()?;
+        self.publish(local, next, false)?;
+        Ok(id)
+    }
+
+    /// Direct local owner action, independent of the MCP credential.
+    pub(super) fn add(&self, root: &Path, name: Option<String>, native_checks: bool) -> io::Result<String> {
+        let root = node::validate_root(root)?;
+        let guard = remote_fs::Root::capture(&root)?;
+        let mut local = self.local.lock().expect("local projects");
+        let id = self.register(&mut local, &root, name, native_checks, &guard)?;
+        local.pending.retain(|request| request.root != root);
+        Ok(id)
+    }
+
+    pub(super) fn decide(&self, id: &str, allow: bool) -> io::Result<()> {
+        let mut local = self.local.lock().expect("local projects");
+        Self::expire(&mut local);
+        let index = local.pending.iter().position(|request| request.id == id && !request.denied)
+            .ok_or_else(|| invalid("Project approval expired or already decided"))?;
+        if !allow {
+            local.pending[index].denied = true;
+            return Ok(());
+        }
+        let request = local.pending.remove(index);
+        request.guard.check()?;
+        self.register(&mut local, &request.root, request.name, false, &request.guard)?;
+        Ok(())
+    }
+
+    pub(super) fn disable(&self, id: &str) -> io::Result<()> {
+        let mut local = self.local.lock().expect("local projects");
+        let mut next = local.registry.clone();
+        let entry = next.entries.iter_mut().find(|entry| entry.id == id)
+            .ok_or_else(|| invalid("Unknown client project ID"))?;
+        entry.enabled = false;
+        let root = entry.root.clone();
+        self.publish(&mut local, next, true)?;
+        local.pending.retain(|request| request.root != root);
+        Ok(())
     }
 }

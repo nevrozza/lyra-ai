@@ -5,6 +5,9 @@
 <p id="error" role="alert" hidden></p>
 <section><h2>Вычислительный ПК</h2><p id="detail">Проверяем состояние соединения.</p><div class="row"><label for="access">Разрешить доступ к проектам</label><input id="access" type="checkbox" disabled></div><p class="hint">Файлы остаются на этом устройстве. Отключение доступа завершает текущую удалённую сессию.</p></section>
 <section><h2>Локальный MCP</h2><code id="endpoint">http://127.0.0.1:8787/mcp</code><p class="hint">В Codex используй HTTP MCP с bearer-токеном из переменной окружения LYRA_CLIENT_TOKEN.</p><button id="show-token">Показать настройки Codex</button><pre id="config" hidden></pre><button id="hide-token" hidden>Скрыть</button></section>
-<section><h2>Проекты</h2><div id="projects"></div><p class="hint">Пока добавление и отключение папок выполняются локальными командами клиента после его остановки.</p><code>lyra-client add-project /absolute/project/path</code></section>
+<section><h2>Проекты</h2><div id="projects"></div>
+<form id="project-form"><label for="project-root">Папка проекта</label><input id="project-root" type="text" placeholder="/Users/me/Code/project" required><label for="project-name">Название (необязательно)</label><input id="project-name" type="text" maxlength="120"><label class="row" for="project-checks">Разрешить проверки с подтверждением<input id="project-checks" type="checkbox"></label><button id="add-project" type="submit">Добавить проект</button></form>
+<p class="hint">Codex может зарегистрировать свою папку через register_project. Новую папку нужно подтвердить один раз. Добавление не останавливает текущую работу; отключение проекта закрывает удалённую сессию.</p>
+<h2>Запросы на доступ к проектам</h2><div id="project-approvals"></div></section>
 <section><h2>Подтверждения команд</h2><div id="approvals"></div><p class="hint">Нативные проверки отключены по умолчанию. При их разрешении каждая команда требует подтверждения владельца.</p></section>
 </main></body></html>
