@@ -104,7 +104,7 @@ pub(super) async fn prepare<'a>(
     let output_dirs = remote_session.as_ref().map(|session| session.output_dirs.clone()).unwrap_or_default();
     let native_builds = native_checks && !output_dirs.is_empty()
         && !text_only && !reviewing;
-    let local_native = task.as_ref().is_some_and(|task| task.trace.app().commands.lock().expect("command state lock").native_sandbox());
+    let local_native = task.is_some_and(|task| task.trace.app().commands.lock().expect("command state lock").native_sandbox());
     // Shared admission gate for local extensions. Review, Chat, LAN,
     // native confinement and Compute-only never inherit local MCP tools.
     let local_extensions = task.is_some_and(|task| !text_only && !reviewing
@@ -136,28 +136,23 @@ pub(super) async fn prepare<'a>(
                 .await
                 .map_err(|error| error.to_string())?;
             if !remote {
-            match tokio::fs::copy(config.join("settings.json"), target.join("settings.json")).await
-            {
-                Ok(_) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(format!("Could not copy Lyra Pi settings: {error}")),
-            }
+                match tokio::fs::copy(config.join("settings.json"), target.join("settings.json")).await {
+                    Ok(_) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(format!("Could not copy Lyra Pi settings: {error}")),
+                }
             }
             Some(target)
         }
         None => None,
     };
     let config = runtime_config.as_deref().unwrap_or(config);
-    if code_mode {
-        tokio::fs::create_dir_all(config).await.map_err(|e| e.to_string())?;
-        configure_code_mode(config).await.map_err(|error| format!("Could not configure Pi Code Mode: {error}"))?;
-    }
     if let Some(snapshot) = mcp_snapshot {
         tokio::fs::write(config.join("mcp.json"), snapshot).await
             .map_err(|error| format!("Could not prepare Pi MCP settings: {error}"))?;
     }
     let model_ref = ModelRef::parse(model)?;
-    let provider = task.as_ref().map(|task| task.provider)
+    let provider = task.map(|task| task.provider)
         .or_else(|| benchmark_run.map(|run| run.provider))
         .ok_or("Missing Pi provider configuration")?;
     if provider.id != model_ref.provider.id() {
@@ -167,7 +162,6 @@ pub(super) async fn prepare<'a>(
     let backend = tokio::task::spawn_blocking(move || ModelRef::parse(&source)?.backend_id(context_tokens))
         .await.map_err(|error| error.to_string())??;
     let context_window = task
-        .as_ref()
         .and_then(|task| task.context_window)
         .or(context_tokens);
     let inference = if protected_runtime.is_some() {
@@ -181,14 +175,12 @@ pub(super) async fn prepare<'a>(
     configure_pi(config, &worker_provider, &backend, model, context_window)
         .await
         .map_err(|error| format!("Could not configure Pi: {error}"))?;
-    if let Some(window) = task.as_ref().and_then(|task| {
+    let compaction_window = task.and_then(|task| {
         task.project?.session_file.as_ref()?;
         task.context_window
-    }) {
-        configure_chat_compaction(config, window)
-            .await
-            .map_err(|error| format!("Could not configure Pi history compaction: {error}"))?;
-    }
+    });
+    configure_settings(config, code_mode, compaction_window).await
+        .map_err(|error| format!("Could not configure Pi settings: {error}"))?;
     let skills = task.map_or(&[][..], |task| task.skills);
     let project_instructions;
     let agents_file = if let (Some(project), Some(directory), Some(task)) =
@@ -407,36 +399,9 @@ pub(super) async fn configure_pi(
     tokio::fs::write(directory.join("models.json"), config.to_string()).await
 }
 
-async fn configure_chat_compaction(directory: &Path, window: u32) -> io::Result<()> {
-    let path = directory.join("settings.json");
-    let mut settings: Value = match tokio::fs::read(&path).await {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::other)?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => json!({}),
-        Err(error) => return Err(error),
-    };
-    let settings = settings
-        .as_object_mut()
-        .ok_or_else(|| io::Error::other("Pi settings must be an object"))?;
-    let compaction = settings
-        .entry("compaction")
-        .or_insert_with(|| json!({}))
-        .as_object_mut()
-        .ok_or_else(|| io::Error::other("Pi compaction settings must be an object"))?;
-    // Pi's defaults target large windows. Scale defaults to leave room for a summary on small models.
-    compaction
-        .entry("reserveTokens")
-        .or_insert_with(|| json!((window / 4).min(16_384)));
-    compaction
-        .entry("keepRecentTokens")
-        .or_insert_with(|| json!((window / 2).min(20_000)));
-    tokio::fs::write(
-        path,
-        serde_json::to_vec(settings).map_err(io::Error::other)?,
-    )
-    .await
-}
-
-async fn configure_code_mode(directory: &Path) -> io::Result<()> {
+// Read and write the per-run settings once, even when both features are on.
+async fn configure_settings(directory: &Path, code_mode: bool, window: Option<u32>) -> io::Result<()> {
+    if !code_mode && window.is_none() { return Ok(()); }
     let path = directory.join("settings.json");
     let mut settings: Value = match tokio::fs::read(&path).await {
         Ok(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::other)?,
@@ -444,10 +409,19 @@ async fn configure_code_mode(directory: &Path) -> io::Result<()> {
         Err(error) => return Err(error),
     };
     let settings = settings.as_object_mut().ok_or_else(|| io::Error::other("Pi settings must be an object"))?;
-    let mode = settings.entry("codemode").or_insert_with(|| json!({})).as_object_mut()
-        .ok_or_else(|| io::Error::other("Pi codemode settings must be an object"))?;
-    // Additive, regardless of user-global Pi preferences. Never hide direct tools.
-    mode.insert("mode".into(), json!("on"));
+    if code_mode {
+        let mode = settings.entry("codemode").or_insert_with(|| json!({})).as_object_mut()
+            .ok_or_else(|| io::Error::other("Pi codemode settings must be an object"))?;
+        // Additive, regardless of user-global Pi preferences. Never hide direct tools.
+        mode.insert("mode".into(), json!("on"));
+    }
+    if let Some(window) = window {
+        let compaction = settings.entry("compaction").or_insert_with(|| json!({})).as_object_mut()
+            .ok_or_else(|| io::Error::other("Pi compaction settings must be an object"))?;
+        // Pi's defaults target large windows. Scale defaults to leave room for a summary on small models.
+        compaction.entry("reserveTokens").or_insert_with(|| json!((window / 4).min(16_384)));
+        compaction.entry("keepRecentTokens").or_insert_with(|| json!((window / 2).min(20_000)));
+    }
     tokio::fs::write(path, serde_json::to_vec(settings).map_err(io::Error::other)?).await
 }
 
