@@ -197,7 +197,12 @@ impl Models {
     pub(super) fn start_configured(&self) -> io::Result<()> {
         let settings = engine::Settings::load(&self.data)?;
         let mut state = self.state.lock().map_err(|error| io::Error::other(error.to_string()))?;
+        state.confirmed_stopped().map_err(io::Error::other)?;
         state.start(&settings, &self.data).map_err(|(_, message)| io::Error::other(message))
+    }
+
+    pub(super) fn stop_managed(&self) -> io::Result<()> {
+        self.state.lock().map_err(|error| io::Error::other(error.to_string()))?.stop_managed()
     }
 
     pub(super) fn shutdown(&self) {
