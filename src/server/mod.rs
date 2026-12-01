@@ -76,7 +76,9 @@ pub(super) async fn probe_node(alias: &str) -> std::io::Result<()> {
 }
 
 pub(super) async fn serve(options: Options) -> std::io::Result<()> {
-    if options.native_command_sandbox { sandbox::backend()?; }
+    let native_policy = if options.native_command_sandbox {
+        Some(sandbox::Policy::local(options.windows_sandbox_codex.zip(options.windows_sandbox_home))?)
+    } else { None };
     std::sync::LazyLock::force(&ai_settings::AI_SETTINGS);
     if options.lan_ip.is_some_and(|ip| !ip.is_private()) {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "LAN IP must be a private IPv4 address"));
@@ -168,7 +170,7 @@ pub(super) async fn serve(options: Options) -> std::io::Result<()> {
         sessions: std::sync::Mutex::default(),
         commands: std::sync::Mutex::new(commands::State::new(
             crate::data_directory().join("command-mode.json"),
-        ).with_native_sandbox(options.native_command_sandbox)),
+        ).with_native_sandbox(native_policy)),
         skills,
         project_models: ai_settings::ProjectModelStore::load(data.join("project-models.json"))?,
         mcp_servers: mcp_servers::Store::new(data.join("mcp-servers.json")),
