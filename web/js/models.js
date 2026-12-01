@@ -1204,7 +1204,12 @@ function createResourceSettings(session, displayedModel, onChanged) {
         const forecast=get('runtime-forecast');
         forecast.replaceChildren();
         const candidates=Object.entries(estimate.memory_by_context??{}).filter(([,p])=>p.source==='measured');
-        if(!candidates.length)forecast.append(runtimeForecastMessage('Нет совместимых измеренных профилей.'));
+        if (!candidates.length) {
+          const message = estimate.auto_context_source === 'pinned'
+            ? 'Auto использует закреплённый контекст: ' + whole.format(estimate.auto_context_tokens) + ' токенов. Прогноз новой загрузки недоступен.'
+            : 'Нет доступного прогноза по совместимым измерениям.' + (estimate.auto_context_reason ? ' ' + estimate.auto_context_reason : '');
+          forecast.append(runtimeForecastMessage(message));
+        }
         for(const [tokens,p] of candidates.sort((a,b)=>Number(a[0])-Number(b[0]))) {
           const selected=Number(tokens)===estimate.auto_context_tokens;
           const decision=selected?'Выбран Auto':p.runtime_rejected?'Недавняя ошибка памяти':p.speed_approved===false?'Скорость не одобрена':
