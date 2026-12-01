@@ -116,6 +116,7 @@ struct Workspace<'a> {
     native_backend: Option<&'static str>,
     policy: super::sandbox::Policy,
     approval: super::node_approval::Mode,
+    disconnected: &'a std::sync::atomic::AtomicBool,
     mode: Option<bool>, // Some(true) = review, immutable after negotiation
 }
 
@@ -125,10 +126,11 @@ impl Workspace<'_> {
             return Err(invalid("Expected a nonempty native command (max 4000 bytes)"));
         }
         let backend = self.native_backend.ok_or_else(|| invalid("Sandbox unavailable"))?;
-        if self.approval == super::node_approval::Mode::Ask {
-            super::node_approval::ask(self.root, script, backend, policy.output_dirs(), self.mode == Some(true))?;
-        }
-        super::commands::run_native_check(self.root, script, policy)
+        let pending = super::node_approval::begin(self.root, script, backend, policy.output_dirs(),
+            self.mode == Some(true), self.approval, self.disconnected)?;
+        super::commands::run_native_check(self.root, script, policy, || {
+            pending.stopped() || self.disconnected.load(std::sync::atomic::Ordering::Acquire)
+        })
     }
 
     fn execute(&mut self, request: &Value) -> io::Result<Value> {
@@ -295,15 +297,33 @@ pub(super) fn serve_roots(profiles: Vec<super::devices::WorkspaceProfile>, selec
         .open(directory.join("node-session.lock"))?;
     lock.try_lock().map_err(|error| io::Error::other(format!("Node session unavailable: {error}")))?;
 
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc};
+    let disconnected = Arc::new(AtomicBool::new(false));
+    let reader_state = disconnected.clone();
+    let (sender, receiver) = mpsc::sync_channel::<io::Result<Vec<u8>>>(1);
+    // Read independently of command execution so EOF cancels an outstanding
+    // approval or running command. Never process multiple frames concurrently.
+    std::thread::spawn(move || {
+        let mut reader = io::stdin().lock();
+        loop {
+            let mut frame = Vec::new();
+            match read_frame(&mut reader, &mut frame) {
+                Ok(true) => { if sender.send(Ok(frame)).is_err() { break; } }
+                Ok(false) => break,
+                Err(error) => { reader_state.store(true, Ordering::Release); let _ = sender.send(Err(error)); break; }
+            }
+        }
+        reader_state.store(true, Ordering::Release);
+    });
     let mut workspace = if selectable { None } else {
         let (_, root, backend, policy, approval) = &entries[0];
-        Some(Workspace { root, versions:FileVersions::default(), native_backend:*backend, policy:policy.clone(), approval:*approval, mode:None })
+        Some(Workspace { root, versions:FileVersions::default(), native_backend:*backend, policy:policy.clone(), approval:*approval, disconnected:&disconnected, mode:None })
     };
-    let mut reader = io::stdin().lock();
     let mut writer = io::stdout().lock();
-    let mut frame = Vec::new();
     let mut last_id = None;
-    while read_frame(&mut reader, &mut frame)? {
+    while let Ok(frame) = receiver.recv() {
+        let frame = frame?;
+        if disconnected.load(Ordering::Acquire) { break; }
         let reply = match serde_json::from_slice::<Request>(&frame) {
             Ok(request) if request.version != VERSION => {
                 json!({"version": VERSION, "id": request.id, "ok": false, "error": "Unsupported protocol version"})
@@ -322,7 +342,7 @@ pub(super) fn serve_roots(profiles: Vec<super::devices::WorkspaceProfile>, selec
                         Err(invalid("Workspace selection is immutable"))
                     } else if let Some((_, root, backend, policy, approval)) = entries.iter().find(|(entry, _, _, _, _)|
                         input["id"].as_str() == Some(entry.id.as_str()) && input["root"].as_str() == Some(entry.root.as_str())) {
-                        let mut selected = Workspace { root, versions:FileVersions::default(), native_backend:*backend, policy:policy.clone(), approval:*approval, mode:None };
+                        let mut selected = Workspace { root, versions:FileVersions::default(), native_backend:*backend, policy:policy.clone(), approval:*approval, disconnected:&disconnected, mode:None };
                         let result = selected.execute(&json!({"tool":"hello"}));
                         if result.is_ok() { workspace = Some(selected); }
                         result
