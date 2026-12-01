@@ -505,10 +505,18 @@ impl Store {
     }
 
     fn change<T>(&self, update: impl FnOnce(&mut Catalog) -> Result<T>) -> Result<T> {
+        self.change_if(|catalog| update(catalog).map(|result| (result, true)))
+    }
+
+    // Rejected conditional transitions and idempotent replays must not
+    // rewrite the entire catalog (or fail merely because it is read-only).
+    fn change_if<T>(&self, update: impl FnOnce(&mut Catalog) -> Result<(T, bool)>) -> Result<T> {
         let _guard = self.lock.lock().expect("project store lock");
         let mut catalog = self.read_disk().map_err(storage)?;
-        let result = update(&mut catalog)?;
-        self.persist_catalog(&catalog)?;
+        let (result, changed) = update(&mut catalog)?;
+        if changed {
+            self.persist_catalog(&catalog)?;
+        }
         Ok(result)
     }
 
