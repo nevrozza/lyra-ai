@@ -37,6 +37,8 @@ pub(super) struct Profile {
 pub(super) struct NodeProfile {
     pub(super) root: PathBuf,
     pub(super) native_checks: bool,
+    #[serde(default)]
+    pub(super) command_approval: super::node_approval::Mode,
     pub(super) output_dirs: Vec<PathBuf>,
     #[serde(default)]
     pub(super) additional: Vec<WorkspaceProfile>,
@@ -51,6 +53,8 @@ pub(super) struct WorkspaceProfile {
     pub(super) enabled: bool,
     pub(super) root: PathBuf,
     pub(super) native_checks: bool,
+    #[serde(default)]
+    pub(super) command_approval: super::node_approval::Mode,
     pub(super) output_dirs: Vec<PathBuf>,
 }
 
@@ -100,7 +104,7 @@ impl NodeProfile {
     pub(super) fn workspaces(&self) -> Vec<WorkspaceProfile> {
         let mut result = vec![WorkspaceProfile {
             id: super::remote_workspaces::PRIMARY.into(), name: "Remote workspace".into(), enabled: true,
-            root: self.root.clone(), native_checks: self.native_checks, output_dirs: self.output_dirs.clone(),
+            root: self.root.clone(), native_checks: self.native_checks, command_approval: self.command_approval, output_dirs: self.output_dirs.clone(),
         }];
         result.extend(self.additional.iter().filter(|entry| entry.enabled).cloned());
         result
@@ -286,6 +290,8 @@ pub(super) fn routes() -> Router<Arc<App>> {
     Router::new()
         .route("/devices/setup", get(settings).post(save))
         .route("/devices/node", get(node_settings).post(save_node))
+        .route("/devices/node/approvals", get(node_approvals))
+        .route("/devices/node/approvals/{id}", post(node_decide))
         .route("/devices/pairing", get(pairing_settings).post(enroll_pairing))
         .route("/devices/pairing/authorize", post(authorize_pairing))
         .route("/devices/probe", post(probe))
@@ -502,4 +508,17 @@ async fn authorize_pairing(State(app): State<Arc<App>>, Json(request): Json<Auth
         load_node_for_start(&crate::data_directory())?;
         super::pairing::authorize(request.bundle)
     }).await.map_err(failed)?.map(Json).map_err(bad)
+}
+
+async fn node_approvals(State(app): State<Arc<App>>) -> ApiResult<Value> {
+    local_setup(&app)?;
+    let pending = tokio::task::spawn_blocking(super::node_approval::pending).await.map_err(failed)?.map_err(failed)?;
+    Ok(Json(json!({"pending":pending})))
+}
+
+async fn node_decide(State(app): State<Arc<App>>, axum::extract::Path(id): axum::extract::Path<String>,
+    Json(decision): Json<super::node_approval::Decision>) -> ApiResult<Value> {
+    local_setup(&app)?;
+    tokio::task::spawn_blocking(move || super::node_approval::decide(&id, decision)).await.map_err(failed)?.map_err(bad)?;
+    Ok(Json(json!({"accepted":true})))
 }
