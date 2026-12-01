@@ -57,6 +57,9 @@ impl Compute {
         let root = self.roots.get(&project_id).ok_or_else(|| invalid("Remote project not authorized"))?;
         let mut session = Session::connect(&self.alias)?;
         let mut hello = session.request(json!({"tool": "hello"})).await?;
+        if hello["protocol"].as_u64() != Some(VERSION) || hello["terminal"] != false {
+            return Err(invalid("Unsupported Node protocol or terminal capability"));
+        }
         if hello["capabilities"].as_array().is_some_and(|caps| caps.iter().any(|cap| cap == "select_workspace")) {
             hello = session.request(json!({"tool":"select_workspace","id":root.id,"root":root.root})).await?;
         } else if root.id != super::remote_workspaces::PRIMARY {
