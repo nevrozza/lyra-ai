@@ -7,6 +7,7 @@ mod compute_inference;
 mod compute_worker;
 mod devices;
 mod pairing;
+mod remote_workspaces;
 mod context_policy;
 mod mcp;
 mod model_inspection;
@@ -78,7 +79,7 @@ pub(super) fn serve_node(root: &std::path::Path, native_checks: bool, output_dir
 
 pub(super) fn serve_saved_node() -> std::io::Result<()> {
     let profile = devices::load_node_for_start(&crate::data_directory())?;
-    node::serve(&profile.root, profile.native_checks, profile.output_dirs)
+    node::serve_roots(profile.workspaces(), true)
 }
 
 pub(super) fn run_compute_worker(plan: &std::path::Path) -> std::io::Result<i32> {
@@ -91,10 +92,12 @@ pub(super) async fn probe_node(alias: &str) -> std::io::Result<()> {
 
 pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
     let mut tunnel_config = None;
+    let mut saved_roots = None;
     if options.compute_saved {
         let data = std::path::absolute(crate::data_directory())?;
         let profile = devices::load_for_start(&data)?;
         if profile.auto_tunnel { tunnel_config = Some((profile.alias.clone(), profile.tunnel_alias.clone())); }
+        saved_roots = Some(profile.active_roots());
         options.compute_node = Some(profile.alias);
         options.compute_root = Some(profile.root);
         options.compute_token_file = Some(devices::token_path(&data));
@@ -172,8 +175,9 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
             Err(error) => return Err(error),
         }
         let store = projects::Store::new(directory);
-        let project_id = store.ensure_compute_project().map_err(|(_, message)| io::Error::other(message))?;
-        let compute = node::Compute { alias, root, project_id, token, slot: Mutex::default(), pi_runtime };
+        let active = saved_roots.unwrap_or_else(|| vec![remote_workspaces::primary(root.clone())]);
+        let roots = remote_workspaces::reconcile(&data.join("compute-projects"), &store, &alias, &root, &active)?;
+        let compute = node::Compute { alias, roots, token, slot: Mutex::default(), pi_runtime };
         println!("Configured compute Pi isolation: {}", compute.pi_isolation());
         (store, Some(compute))
     } else {
