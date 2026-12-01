@@ -673,9 +673,25 @@ Keep the local application data and runtime parent owner-controlled and
 do not grant app containers write access through inherited ACLs.
 
 The form selects the newly prepared runtime and its discovered entrypoint.
-Save the device profile explicitly to use it. The last successful
-preparation can be selected again without downloading. Preparing another
-version does not change a saved profile or update a running worker.
+Save the device profile explicitly to use it. The installed-versions list
+discovers existing managed generations by their directory identity and
+package metadata, including versions prepared before the inventory was
+added. Choose an older installed version and save the profile for rollback
+without downloading. Preparing another version does not change a saved
+profile or update a running worker.
+
+Remove an unused version explicitly from the same Windows dashboard.
+Lyra accepts only a managed generation ID, verifies its fixed parent,
+package metadata and regular, nonlinked tree, and refuses to remove
+a path overlapping the saved Compute-only runtime. Stop active work first;
+the existing server lock excludes a concurrent Compute-only instance.
+Manual/custom runtimes, unrecognized or damaged generations and ordinary
+Pi are not removed by this action. The list reports recognized generations
+whose metadata fails validation. It is not a full sandbox or integrity
+test. Deletion is not transactional if a filesystem error interrupts it.
+External processes or manually launched tools using these directories are
+not tracked: stop those before deletion and do not edit the managed tree
+concurrently. No versions are deleted automatically.
 Preparation failures are reported in the form and in the local
 LyraAI/compute-runtime-install.log. No remote MCP tool can invoke this
 installer. The initial download may consume significant disk space and
