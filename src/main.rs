@@ -78,6 +78,11 @@ struct Options {
     /// Explicitly opt out of OS worker isolation (trusted development only).
     #[arg(long, requires = "compute_node", conflicts_with = "compute_pi_runtime")]
     compute_legacy_pi: bool,
+    /// Start the protected Compute-only profile saved by the local Devices dashboard.
+    #[arg(long, conflicts_with_all = ["compute_node", "compute_root", "compute_token_file",
+        "compute_start_rustingstrata", "compute_pi_runtime", "compute_pi_entry", "compute_legacy_pi",
+        "lan_ip", "node_stdio", "node_probe", "native_command_sandbox", "benchmark_mcp_seed", "internal_compute_worker"])]
+    compute_saved: bool,
     /// Internal trusted Windows AppContainer bootstrap.
     #[arg(long, hide = true)]
     internal_compute_worker: Option<PathBuf>,
