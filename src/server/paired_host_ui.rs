@@ -9,6 +9,7 @@ use axum::{
     response::{Html, Response},
     routing::{get, post},
 };
+use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::watch;
 use crate::{client_connection::HostStatus, client_store::HostStore, client_tls::Host};
@@ -32,6 +33,7 @@ pub(super) fn routes(state: Shared) -> Router {
         .route("/local/status", get(status))
         .route("/local/pair", post(pair))
         .route("/local/revoke", post(revoke))
+        .route("/local/engine-control", post(engine_control))
         .layer(DefaultBodyLimit::max(8192))
         .layer(middleware::from_fn_with_state(state.clone(), local_only))
         .with_state(state)
@@ -52,7 +54,7 @@ async fn status(State(state): State<Shared>) -> Json<Value> {
         HostStatus::Authenticated { .. } => "authenticated",
         HostStatus::Stopped => "stopped",
     };
-    Json(json!({"endpoint": state.endpoint, "paired": paired, "blocked": blocked, "transport": transport}))
+    Json(json!({"endpoint": state.endpoint, "paired": paired, "blocked": blocked, "transport": transport, "engine_control": state.host.engine_control_enabled()}))
 }
 
 async fn pair(State(state): State<Shared>) -> Result<Json<Value>, (StatusCode, &'static str)> {
@@ -66,6 +68,17 @@ async fn revoke(State(state): State<Shared>) -> Result<StatusCode, (StatusCode, 
     state.host.revoke(|| state.store.clear()).map_err(|_| (
         StatusCode::INTERNAL_SERVER_ERROR,
         "Access blocked in memory; credential revocation could not be saved. Repair storage before restarting."
+    ))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EnginePermission { enabled: bool }
+
+async fn engine_control(State(state): State<Shared>, Json(input): Json<EnginePermission>) -> Result<StatusCode, (StatusCode, &'static str)> {
+    state.host.set_engine_control(input.enabled).map_err(|_| (
+        StatusCode::CONFLICT, "Pair a device before granting engine control"
     ))?;
     Ok(StatusCode::NO_CONTENT)
 }

@@ -13,7 +13,7 @@ use axum::{
 };
 use lyra_agent::{
     client_connection::ClientStatus,
-    client_link::{Handle, Outcome, Request as Rpc},
+    client_link::{Engine, EngineAction, Handle, Outcome, Request as Rpc},
     client_store::LocalMcp,
 };
 use serde::Deserialize;
@@ -43,6 +43,7 @@ pub(super) fn routes(state: Shared) -> Router {
         .route("/local/token", post(token))
         .route("/local/pair", post(pair))
         .route("/local/forget", post(forget))
+        .route("/local/engine", post(engine))
         .route("/local/access", post(access))
         .route("/local/projects", post(add_project))
         .route("/local/projects/{id}/disable", post(disable_project))
@@ -108,6 +109,25 @@ async fn pair(State(state): State<Shared>, Json(input): Json<Pair>) -> Result<St
 async fn forget(State(state): State<Shared>) -> Result<StatusCode, ApiError> {
     state.control.submit(connection::Action::Forget).await.map_err(failed)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EngineRequest { engine: Engine, action: EngineAction }
+
+async fn engine(State(state): State<Shared>, Json(input): Json<EngineRequest>) -> Result<Json<Value>, ApiError> {
+    let handle = ready_handle(&state).ok_or((StatusCode::SERVICE_UNAVAILABLE, "Compute PC is not ready".into()))?;
+    // Only the owner UI can submit this request, not the MCP bearer.
+    // Once submitted, a cancelled browser request must not cancel the
+    // RPC waiter and thereby close the whole connection epoch.
+    let result = tokio::spawn(async move {
+        handle.call(Rpc::EngineControl { engine: input.engine, action: input.action }, Duration::from_secs(60)).await
+    }).await.map_err(|_| (StatusCode::BAD_GATEWAY, "Engine operation outcome unknown".into()))?;
+    match result {
+        Ok(Outcome::Ok(value)) => Ok(Json(value)),
+        Ok(Outcome::Error(message)) => Err((StatusCode::CONFLICT, message)),
+        Err(error) => Err((StatusCode::SERVICE_UNAVAILABLE, error.to_string())),
+    }
 }
 
 async fn token(State(state): State<Shared>) -> Json<Value> {

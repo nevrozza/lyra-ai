@@ -6,5 +6,6 @@
 <div class="buttons"><button id="pair" disabled>Создать код сопряжения</button><button id="revoke" hidden>Отозвать доступ</button></div>
 <div id="offer" hidden><label for="bundle">Одноразовый код</label><textarea id="bundle" rows="6" readonly autocomplete="off" spellcheck="false"></textarea><div class="buttons"><button id="copy">Копировать</button><button id="hide">Скрыть</button></div><p id="expiry" class="hint"></p></div>
 <p class="hint">Передай код только на свой ноутбук и вставь его в Lyra Client. Код действует пять минут. Новая выдача отменяет старую.</p></section>
+<section><h2>Управление движками</h2><label class="row" for="engine-control">Разрешить запуск и остановку Ollama и RustingStrata с ноутбука<input id="engine-control" type="checkbox" disabled></label><p class="hint">Только процессы Lyra, только когда она не выполняет задачи. Разрешение сбрасывается при перезапуске ПК-приложения или отзыве сопряжения.</p></section>
 <section><h2>Безопасность</h2><p>Клиент получает доступ к защищённому исполнителю задач, а не к терминалу и файловой системе этого ПК. Отзыв сопряжения закрывает активное соединение.</p><p class="hint">Эта страница доступна только локально. Подключение устройства использует отдельный TLS-порт.</p></section>
 </main></body></html>

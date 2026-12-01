@@ -6,7 +6,7 @@ use lyra_agent::{
     client_connection::{self, HostStatus},
     client_link::{Outcome, Request},
     client_store::HostStore,
-    client_tls::HostLink,
+    client_tls::{Host, HostLink},
 };
 use serde_json::{Value, json};
 use tokio::{net::TcpListener, sync::{Mutex, mpsc, watch}, task::JoinSet};
@@ -94,10 +94,12 @@ pub(super) async fn serve(mut options: Options, data: PathBuf) -> io::Result<()>
     let service = client_connection::run_host(listener, host.clone(), store.clone(), stop_rx, status, {
         let options = options.clone();
         let data = data.clone();
+        let host = host.clone();
         move |link| {
             let options = options.clone();
             let data = data.clone();
-            async move { serve_epoch(link, &options, &data).await }
+            let host = host.clone();
+            async move { serve_epoch(link, &options, &data, host).await }
         }
     });
     tokio::pin!(service);
@@ -137,7 +139,7 @@ pub(super) async fn serve(mut options: Options, data: PathBuf) -> io::Result<()>
     }
 }
 
-async fn serve_epoch(mut link: HostLink, options: &Options, data: &Path) -> io::Result<()> {
+async fn serve_epoch(mut link: HostLink, options: &Options, data: &Path, host: Arc<Host>) -> io::Result<()> {
     let handle = link.handle();
     let incoming = match tokio::time::timeout(Duration::from_secs(30), link.recv()).await {
         Ok(Some(incoming)) => incoming,
@@ -196,7 +198,7 @@ async fn serve_epoch(mut link: HostLink, options: &Options, data: &Path) -> io::
     // The manifest reply is the application readiness checkpoint, not merely
     // the TLS handshake. Queued work has the exact epoch's approved roots.
     if reply.send(Outcome::Ok(project_mapping(&app))).is_ok() {
-        background.spawn(super::paired_metrics::publish(app.clone(), handle.clone()));
+        background.spawn(super::paired_metrics::publish(app.clone(), handle.clone(), host.clone(), device.clone()));
         loop {
             tokio::select! {
                 biased;
@@ -209,6 +211,16 @@ async fn serve_epoch(mut link: HostLink, options: &Options, data: &Path) -> io::
                             calls.spawn(async move {
                                 let result = mcp::dispatch(app, message).await.unwrap_or(Value::Null);
                                 let _ = reply.send(Outcome::Ok(result));
+                            });
+                        }
+                        Request::EngineControl { engine, action } => {
+                            let app = app.clone();
+                            let host = host.clone();
+                            let device = device.clone();
+                            let handle = handle.clone();
+                            calls.spawn(async move {
+                                let result = super::paired_engines::execute(app, host, device, handle, engine, action).await;
+                                let _ = reply.send(result);
                             });
                         }
                         Request::Projects { projects: offered } => {
