@@ -47,7 +47,40 @@ final class ClientApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
             edit.addItem(withTitle: title, action: NSSelectorFromString(action), keyEquivalent: key)
         }
         editItem.submenu = edit
+        let projectsItem = NSMenuItem()
+        menu.addItem(projectsItem)
+        let projects = NSMenu(title: "Projects")
+        let choose = NSMenuItem(title: "Choose Project Folder…", action: #selector(chooseFolder(_:)), keyEquivalent: "o")
+        choose.keyEquivalentModifierMask = [.command, .shift]
+        choose.target = self
+        projects.addItem(choose)
+        projectsItem.submenu = projects
         NSApp.mainMenu = menu
+    }
+
+    @objc private func chooseFolder(_ sender: Any?) {
+        guard !quitting, !failed, let browser = web, isLocal(browser.url) else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = true
+        panel.prompt = "Choose"
+        panel.beginSheetModal(for: window) { response in
+            guard response == .OK, let path = panel.url?.path,
+                  !self.quitting, !self.failed, self.web === browser,
+                  self.isLocal(browser.url) else { return }
+            // Choosing a directory only fills the existing form. The Rust
+            // registry still validates it and requires the owner to Add.
+            browser.callAsyncJavaScript("""
+                const field = document.getElementById('project-root');
+                if (field) {
+                    field.value = path;
+                    field.focus();
+                    field.scrollIntoView({block: 'center'});
+                }
+                """, arguments: ["path": path], in: nil, in: .page, completionHandler: nil)
+        }
     }
 
     private func showStatus(_ message: String) {
