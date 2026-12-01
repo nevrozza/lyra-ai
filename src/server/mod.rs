@@ -102,10 +102,17 @@ pub(super) async fn check_compute_profile() -> std::io::Result<()> {
 
 pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
     let supervisor = options.internal_supervisor_dir.take().map(launcher_control::Supervisor::new).transpose()?;
+    let data = std::path::absolute(crate::data_directory())?;
+    std::fs::create_dir_all(&data)?;
+    // Normal and compute servers share model state. Prevent concurrent
+    // instances and accidental exposure of a second, unrestricted listener.
+    let server_lock = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+        .open(data.join("server.lock"))?;
+    server_lock.try_lock().map_err(|error| std::io::Error::other(format!("Another Lyra server is active: {error}")))?;
+    let _server_lock = server_lock;
     let mut tunnel_config = None;
     let mut saved_roots = None;
     if options.compute_saved {
-        let data = std::path::absolute(crate::data_directory())?;
         let profile = devices::load_for_start(&data)?;
         if profile.auto_tunnel { tunnel_config = Some((profile.alias.clone(), profile.tunnel_alias.clone())); }
         saved_roots = Some(profile.active_roots());
@@ -127,11 +134,7 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
     let pi_runtime = match (options.compute_pi_runtime, options.compute_pi_entry) {
         (Some(root), Some(entry)) if compute_requested => Some(compute_worker::Runtime::new(root, entry)?),
         (None, None) if !compute_requested => None,
-        (None, None) if options.compute_legacy_pi => {
-            eprintln!("WARNING: legacy Compute-only Pi has no OS process isolation. Use only for trusted development.");
-            None
-        }
-        _ => return Err(std::io::Error::other("Compute-only requires --compute-pi-runtime and --compute-pi-entry; --compute-legacy-pi explicitly opts out of process isolation")),
+        _ => return Err(std::io::Error::other("Compute-only requires a protected Pi runtime")),
     };
     let port = options.port.unwrap_or(if compute_requested { 8788 } else { 8787 });
     if (compute_requested && port != 8788) || (!compute_requested && port == 8788) {
@@ -143,23 +146,14 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
     )).await?;
     let lan_host = options.lan_ip.map(|ip| format!("{ip}:{}", listener.local_addr().expect("bound listener").port()));
     let host = format!("127.0.0.1:{}", listener.local_addr()?.port());
-    let data = std::path::absolute(crate::data_directory())?;
-    std::fs::create_dir_all(&data)?;
-    // Normal and compute servers share model state. Prevent concurrent
-    // instances and accidental exposure of a second, unrestricted listener.
-    let server_lock = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
-        .open(data.join("server.lock"))?;
-    server_lock.try_lock().map_err(|error| std::io::Error::other(format!("Another Lyra server is active: {error}")))?;
-    let _server_lock = server_lock;
     // Persist the binding separately from normal local projects. A restart
     // without compute mode cannot run remote jobs against desktop files.
     let mut compute_lock = None;
     let (project_store, compute) = if let (Some(alias), Some(root), Some(token_file)) = (options.compute_node, options.compute_root, options.compute_token_file) {
         use std::{fs, io::{self, Write}};
-        let token = fs::read_to_string(token_file)?.trim().to_owned();
-        if !(32..=256).contains(&token.len()) || !token.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte)) {
-            return Err(io::Error::other("Compute-only requires a strong random bearer token (32-256 URL-safe ASCII characters)"));
-        }
+        let token = devices::read_token_file(&token_file)?
+            .ok_or_else(|| io::Error::other("Compute-only token file is missing"))?;
+        let pi_runtime = pi_runtime.ok_or_else(|| io::Error::other("Compute-only requires a protected Pi runtime"))?;
         let directory = data.join("compute-projects");
         fs::create_dir_all(&directory)?;
         let lock = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
