@@ -138,44 +138,79 @@ fn protected(name: &std::ffi::OsStr) -> bool {
 }
 
 fn validate_output_tree(workspace: &Path, root: &Path) -> io::Result<()> {
-    // Refuse existing aliases to files outside the granted subtree. This
-    // check is not atomic against an independent host writer.
+    inspect_tree(workspace, root, true, || false)
+}
+
+/// Native tools can read the entire sandbox-mounted project, not just
+/// paths opened through remote_fs::Root. Apply the same existing-alias
+/// checks to the readable tree before launching a remote command.
+/// Symlinks are not traversed: the OS sandbox still controls their
+/// resolved destinations. Output trees retain their stricter policy.
+pub(super) fn validate_remote_tree(workspace: &Path, cancelled: impl Fn() -> bool) -> io::Result<()> {
+    inspect_tree(workspace, workspace, false, cancelled)
+}
+
+fn inspect_tree(workspace: &Path, root: &Path, output: bool, cancelled: impl Fn() -> bool) -> io::Result<()> {
+    // Preflight, not a transaction against an independent local writer.
     #[cfg(target_os = "linux")]
     reject_nested_mounts(workspace, root)?;
     let mut pending = vec![root.to_path_buf()];
     let mut entries = 0usize;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     #[cfg(unix)]
     let device = {
         use std::os::unix::fs::MetadataExt;
         let device = fs::metadata(workspace)?.dev();
         if fs::metadata(root)?.dev() != device {
-            return Err(denied("Output root is on a different filesystem"));
+            return Err(denied("Sandbox root is on a different filesystem"));
         }
         device
     };
     #[cfg(not(unix))]
     let _ = workspace;
+    let check = || -> io::Result<()> {
+        if cancelled() { return Err(denied("NODE_CANCELLED: sandbox tree inspection cancelled")); }
+        if !output && std::time::Instant::now() >= deadline {
+            return Err(denied("Remote sandbox tree inspection exceeded its time budget"));
+        }
+        Ok(())
+    };
     while let Some(dir) = pending.pop() {
+        check()?;
+        // Never follow a directory that was replaced with a symlink.
+        let directory = fs::symlink_metadata(&dir)?;
+        if !directory.is_dir() || directory.file_type().is_symlink() {
+            return Err(denied("Sandbox directory changed during inspection"));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if directory.dev() != device { return Err(denied("Sandbox mount crossing refused")); }
+        }
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
             entries += 1;
-            if entries > 100_000 { return Err(denied("Output tree exceeds inspection budget")); }
+            if entries > 100_000 { return Err(denied("Sandbox tree exceeds inspection budget")); }
+            if entries % 128 == 0 { check()?; }
             let metadata = fs::symlink_metadata(entry.path())?;
-            if protected(&entry.file_name()) || metadata.file_type().is_symlink() {
+            if output && (protected(&entry.file_name()) || metadata.file_type().is_symlink()) {
                 return Err(denied("Output tree contains protected metadata or symlinks"));
             }
+            if metadata.file_type().is_symlink() { continue; }
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt;
                 if metadata.dev() != device || (metadata.is_file() && metadata.nlink() != 1) {
-                    return Err(denied("Output tree contains a mount or hardlink"));
+                    return Err(denied("Sandbox tree contains a mount or hardlink"));
                 }
             }
             if metadata.is_dir() { pending.push(entry.path()); }
-            else if !metadata.is_file() { return Err(denied("Output tree contains special files")); }
+            else if !metadata.is_file() { return Err(denied("Sandbox tree contains special files")); }
         }
     }
-    Ok(())
+    #[cfg(target_os = "linux")]
+    reject_nested_mounts(workspace, root)?;
+    check()
 }
 #[cfg(target_os = "linux")]
 pub(super) fn reject_nested_mounts(workspace: &Path, root: &Path) -> io::Result<()> {
