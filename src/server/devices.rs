@@ -28,6 +28,8 @@ pub(super) struct Profile {
     pub(super) tunnel_alias: String,
     #[serde(default)]
     pub(super) auto_tunnel: bool,
+    #[serde(default)]
+    pub(super) workspaces: Vec<super::remote_workspaces::RemoteRoot>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -36,6 +38,30 @@ pub(super) struct NodeProfile {
     pub(super) root: PathBuf,
     pub(super) native_checks: bool,
     pub(super) output_dirs: Vec<PathBuf>,
+    #[serde(default)]
+    pub(super) additional: Vec<WorkspaceProfile>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct WorkspaceProfile {
+    pub(super) id: String,
+    pub(super) name: String,
+    pub(super) root: PathBuf,
+    pub(super) native_checks: bool,
+    pub(super) output_dirs: Vec<PathBuf>,
+}
+
+impl WorkspaceProfile {
+    fn validate(mut self) -> io::Result<Self> {
+        self.root = node::validate_root(&self.root)?;
+        if self.native_checks {
+            super::sandbox::Policy::new(&self.root, self.output_dirs.clone())?;
+        } else if !self.output_dirs.is_empty() {
+            return Err(io::Error::other("Output directories require native checks"));
+        }
+        Ok(self)
+    }
 }
 
 impl NodeProfile {
@@ -46,7 +72,30 @@ impl NodeProfile {
         } else if !self.output_dirs.is_empty() {
             return Err(io::Error::other("Output directories require native checks"));
         }
+        let mut extra = Vec::new();
+        for entry in self.additional { extra.push(entry.validate()?); }
+        self.additional = extra;
+        let entries = self.workspaces();
+        let roots = entries.iter().map(|entry| super::remote_workspaces::RemoteRoot {
+            id: entry.id.clone(), name: entry.name.clone(), root: entry.root.to_string_lossy().into_owned(),
+        }).collect::<Vec<_>>();
+        super::remote_workspaces::validate(&roots)?;
+        for (index, entry) in entries.iter().enumerate() {
+            if entries[..index].iter().any(|other| crate::run::paths_overlap(&crate::run::path_key(&entry.root), &crate::run::path_key(&other.root))) {
+                return Err(io::Error::other("Authorized workspaces must not overlap"));
+            }
+            if entry.root.to_str().is_none() { return Err(io::Error::other("Workspace path is not UTF-8")); }
+        }
         Ok(self)
+    }
+
+    pub(super) fn workspaces(&self) -> Vec<WorkspaceProfile> {
+        let mut result = vec![WorkspaceProfile {
+            id: super::remote_workspaces::PRIMARY.into(), name: "Remote workspace".into(),
+            root: self.root.clone(), native_checks: self.native_checks, output_dirs: self.output_dirs.clone(),
+        }];
+        result.extend(self.additional.clone());
+        result
     }
 }
 
@@ -60,9 +109,9 @@ fn read_node_profile(data: &Path) -> io::Result<Option<NodeProfile>> {
 }
 pub(super) fn load_node_for_start(data: &Path) -> io::Result<NodeProfile> {
     let profile = read_node_profile(data)?.ok_or_else(|| io::Error::other("Configure the local Node profile in Devices first"))?;
-    let original = profile.root.clone();
+    let original = profile.workspaces().into_iter().map(|entry| entry.root).collect::<Vec<_>>();
     let validated = profile.validate()?;
-    if validated.root != original { return Err(io::Error::other("Saved Node workspace changed; verify and save it locally again")); }
+    if validated.workspaces().into_iter().map(|entry| entry.root).collect::<Vec<_>>() != original { return Err(io::Error::other("Saved Node workspace changed; verify and save it locally again")); }
     Ok(validated)
 }
 
@@ -75,6 +124,11 @@ fn valid_alias(alias: &str) -> bool {
 }
 
 impl Profile {
+    pub(super) fn active_roots(&self) -> Vec<super::remote_workspaces::RemoteRoot> {
+        if self.workspaces.is_empty() { vec![super::remote_workspaces::primary(self.root.clone())] }
+        else { self.workspaces.clone() }
+    }
+
     fn validate(&self) -> io::Result<()> {
         if !valid_alias(&self.alias) || !valid_alias(&self.tunnel_alias) || self.alias == self.tunnel_alias {
             return Err(io::Error::other("Use two distinct configured SSH aliases (Node and reverse tunnel)"));
@@ -85,6 +139,11 @@ impl Profile {
         if (super::pairing::managed(&self.alias) || super::pairing::managed(&self.tunnel_alias))
             && (self.alias != super::pairing::NODE || self.tunnel_alias != super::pairing::TUNNEL || !self.auto_tunnel) {
             return Err(io::Error::other("Managed pairing requires both generated aliases and automatic tunneling"));
+        }
+        let roots = self.active_roots();
+        super::remote_workspaces::validate(&roots)?;
+        if !roots.iter().any(|root| root.id == super::remote_workspaces::PRIMARY && root.root == self.root) {
+            return Err(io::Error::other("Primary workspace must retain its original root"));
         }
         compute_worker::Runtime::new(self.pi_runtime.clone(), self.pi_entry.clone())?;
         Ok(())
@@ -182,7 +241,18 @@ pub(super) fn load_for_start(data: &Path) -> io::Result<Profile> {
 async fn inspect(alias: &str) -> io::Result<Value> {
     if !valid_alias(alias) { return Err(io::Error::other("Invalid SSH alias")); }
     let mut session = node::Session::connect(alias)?;
-    let hello = session.request(json!({"tool":"hello"})).await?;
+    let mut hello = session.request(json!({"tool":"hello"})).await?;
+    let roots = if hello["capabilities"].as_array().is_some_and(|caps| caps.iter().any(|cap| cap == "select_workspace")) {
+        let roots: Vec<super::remote_workspaces::RemoteRoot> = serde_json::from_value(hello["workspaces"].clone())?;
+        super::remote_workspaces::validate(&roots)?;
+        let primary = roots.iter().find(|root| root.id == super::remote_workspaces::PRIMARY)
+            .ok_or_else(|| io::Error::other("Node has no primary workspace"))?;
+        hello = session.request(json!({"tool":"select_workspace","id":primary.id,"root":primary.root})).await?;
+        if hello["workspace"].as_str() != Some(primary.root.as_str()) { return Err(io::Error::other("Primary workspace mismatch")); }
+        roots
+    } else {
+        vec![super::remote_workspaces::primary(hello["workspace"].as_str().unwrap_or_default().into())]
+    };
     if hello["protocol"] != 1 || hello["terminal"] != false
         || hello["workspace"].as_str().is_none_or(str::is_empty)
         || !["read","write","edit","mkdir","ls","instructions","status"].iter().all(|tool|
@@ -194,6 +264,7 @@ async fn inspect(alias: &str) -> io::Result<Value> {
     // into the persistent profile or interpret it as HTML or commands.
     Ok(json!({
         "root": hello["workspace"],
+        "workspaces": roots,
         "os": hello["os"],
         "arch": hello["arch"],
         "sandbox_backend": hello["sandbox_backend"],
@@ -252,6 +323,10 @@ async fn save(State(app): State<Arc<App>>, Json(profile): Json<Profile>) -> ApiR
     let observed = inspect(&profile.alias).await.map_err(bad)?;
     if observed["root"].as_str() != Some(profile.root.as_str()) {
         return Err(bad("Node root changed; probe again and verify the actual remote workspace"));
+    }
+    let offered: Vec<super::remote_workspaces::RemoteRoot> = serde_json::from_value(observed["workspaces"].clone()).map_err(bad)?;
+    if profile.active_roots().iter().any(|root| !offered.contains(root)) {
+        return Err(bad("Selected workspaces changed; probe again and verify the actual remote directories"));
     }
     if profile.auto_tunnel { validate_tunnel(&profile.alias, &profile.tunnel_alias).await.map_err(bad)?; }
     ensure_token(&data).map_err(failed)?;
