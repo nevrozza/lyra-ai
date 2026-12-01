@@ -78,6 +78,16 @@ async fn handle(
         return StatusCode::BAD_REQUEST.into_response();
     }
 
+    match dispatch(app, message).await {
+        Some(reply) => Json(reply).into_response(),
+        None => StatusCode::ACCEPTED.into_response(),
+    }
+}
+
+/// Transport-neutral JSON-RPC dispatch. Authentication, peer/origin checks
+/// and transport version headers are the adapter's responsibility. The
+/// Compute-only tool and project restrictions remain inside this dispatcher.
+async fn dispatch(app: Arc<App>, message: Value) -> Option<Value> {
     let id = message.get("id");
     let method = message["method"].as_str();
     if message["jsonrpc"] != "2.0"
@@ -87,7 +97,7 @@ async fn handle(
         return rpc_error(&Value::Null, -32600, "Invalid request");
     }
     let Some(id) = id else {
-        return StatusCode::ACCEPTED.into_response();
+        return None;
     };
     let params = &message["params"];
     let result = match method.unwrap_or_default() {
@@ -237,12 +247,11 @@ async fn handle(
         }
         _ => return rpc_error(id, -32601, "Method not found"),
     };
-    Json(json!({"jsonrpc": "2.0", "id": id, "result": result})).into_response()
+    Some(json!({"jsonrpc": "2.0", "id": id, "result": result}))
 }
 
-fn rpc_error(id: &Value, code: i32, message: &str) -> Response {
-    Json(json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}}))
-        .into_response()
+fn rpc_error(id: &Value, code: i32, message: &str) -> Option<Value> {
+    Some(json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}}))
 }
 
 fn tools() -> Value {
