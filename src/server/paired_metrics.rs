@@ -3,7 +3,7 @@
 //! lists, paths, provider credentials or the ordinary dashboard response.
 use std::{sync::Arc, time::Duration};
 
-use crate::client_link::Handle;
+use crate::{client_link::Handle, client_tls::Host};
 use serde_json::{Value, json};
 use super::{App, providers::Provider, runtime};
 
@@ -23,7 +23,7 @@ fn names(models: Option<&[String]>) -> Value {
     }
 }
 
-async fn snapshot(app: &Arc<App>) -> Value {
+async fn snapshot(app: &Arc<App>, host: &Host, device: &str) -> Value {
     // Share existing hardware/Ollama sampling with runtime profiling.
     // No model loads, benchmark registrations or extra inference calls.
     let metrics = runtime::sample_metrics(app, false).await;
@@ -34,29 +34,38 @@ async fn snapshot(app: &Arc<App>) -> Value {
         "context_length": model.context_length,
     })).collect::<Vec<_>>());
     let store = app.clone();
-    let (strata, residency) = tokio::task::spawn_blocking(move || {
+    let (strata, residency, ollama_managed, strata_managed) = tokio::task::spawn_blocking(move || {
         let provider = Provider::RustingStrata;
         let catalog = provider.catalog(&store).ok();
         let residency = provider.pi(Some(&store)).ok()
             .and_then(|worker| store.strata_models.residency(&worker).ok());
-        (catalog, residency)
+        let ollama_managed = store.ollama_service.managed_running().ok();
+        let strata_managed = store.strata_models.confirmed_stopped().ok().map(|stopped| !stopped);
+        (catalog, residency, ollama_managed, strata_managed)
     }).await.unwrap_or_default();
-    let active = app.task.borrow().active_delegation_count();
+    let (active, busy) = {
+        let task = app.task.borrow();
+        (task.active_delegation_count(), task.busy() || task.active_delegation_count() != 0 || task.benchmark_model().is_some())
+    };
     json!({
         "hardware": hardware,
         "active_tasks": active,
+        "engine_control": host.engine_control_for(device),
+        "busy": busy,
         "ollama": {
             "catalog": names(metrics.installed_models()),
+            "managed": ollama_managed,
             "loaded": loaded,
         },
         "rustingstrata": {
             "catalog": names(strata.as_deref()),
+            "managed": strata_managed,
             "residency": residency,
         },
     })
 }
 
-pub(super) async fn publish(app: Arc<App>, handle: Handle) {
+pub(super) async fn publish(app: Arc<App>, handle: Handle, host: Arc<Host>, device: String) {
     let mut timer = tokio::time::interval(INTERVAL);
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut closed = handle.closed();
@@ -66,7 +75,7 @@ pub(super) async fn publish(app: Arc<App>, handle: Handle) {
             _ = closed.wait_for(|value| *value) => break,
             _ = timer.tick() => {}
         }
-        let status = snapshot(&app).await;
+        let status = snapshot(&app, &host, &device).await;
         if let Err(error) = handle.publish_status(status) {
             if *closed.borrow() { break; }
             // Never turn failure to export telemetry into a work failure.
