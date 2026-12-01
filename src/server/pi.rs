@@ -109,7 +109,7 @@ pub(super) async fn check_on_provider(model: &str, context_tokens: Option<u32>, 
             "Use the read tool to read input.txt. Use the write tool to copy its contents exactly into result.txt. Then use the edit tool on result.txt to replace status=pending with status=passed. Reply Done when finished.",
             &config,
             context_tokens,
-            None,Some(false),None,Some(BenchmarkRun{think,scenario:None,provider}),
+            None, Some(BenchmarkRun { think, scenario: None, provider, code_mode: false, mcp_seed: None }),
         ),
     )
     .await
@@ -144,7 +144,7 @@ pub(super) async fn compare_on_provider(model:&str,tokens:u32,enabled:bool,seed:
         tokio::fs::create_dir(&workspace).await.map_err(|e|e.to_string())?;
         for (path,contents) in &fixture.files{tokio::fs::write(workspace.join(path),contents).await.map_err(|e|e.to_string())?;}
         let prompt=format!("{}\nCall finish_task directly with your actual outcome before the final answer. The evaluator performs hidden checks after the run; do not claim unavailable runtime checks.",fixture.prompt);
-        let reply=run_inner(&workspace,model,&prompt,&directory.0.join("config"),Some(tokens),None,Some(enabled),scenario.is_mcp().then_some(seed),Some(BenchmarkRun{think,scenario:Some(scenario),provider})).await?;
+        let reply=run_inner(&workspace,model,&prompt,&directory.0.join("config"),Some(tokens),None,Some(BenchmarkRun{think,scenario:Some(scenario),provider,code_mode:enabled,mcp_seed:scenario.is_mcp().then_some(seed)})).await?;
         let source=if let Some(file)=fixture.result_file(){tokio::fs::read_to_string(workspace.join(file)).await.unwrap_or_default()}else{reply.text.clone()};
         let verification=fixture.evaluate(&source);
         let checks_passed=verification.passed;
@@ -193,15 +193,21 @@ pub(super) async fn run(
     context_tokens: Option<u32>,
     task: Option<Task<'_>>,
 ) -> Result<Reply, String> {
-    run_inner(workspace, model, prompt, config, context_tokens, task, None, None, None).await
+    run_inner(workspace, model, prompt, config, context_tokens, task, None).await
 }
 
 #[derive(Clone, Copy)]
-struct BenchmarkRun<'a>{think:Option<&'a ollama::Think>,scenario:Option<Scenario>,provider:&'a PiProvider}
+struct BenchmarkRun<'a> {
+    think: Option<&'a ollama::Think>,
+    scenario: Option<Scenario>,
+    provider: &'a PiProvider,
+    code_mode: bool,
+    mcp_seed: Option<u64>,
+}
 
 async fn run_inner(
     workspace: &Path, model: &str, prompt: &str, config: &Path,
-    context_tokens: Option<u32>, task: Option<Task<'_>>, benchmark_code_mode: Option<bool>, benchmark_mcp_seed: Option<u64>, benchmark_run: Option<BenchmarkRun<'_>>,
+    context_tokens: Option<u32>, task: Option<Task<'_>>, benchmark_run: Option<BenchmarkRun<'_>>,
 ) -> Result<Reply, String> {
     let project = task.as_ref().and_then(|task| task.project);
     let remote = task.as_ref().and_then(|task| task.trace.app().compute.as_ref());
@@ -222,12 +228,12 @@ async fn run_inner(
         }
     } else { None };
     let mut prepared = prepare::prepare(model, config, context_tokens, task.as_ref(),
-        protected_runtime, &mut remote_session, benchmark_code_mode, benchmark_mcp_seed, benchmark_run).await?;
+        protected_runtime, &mut remote_session, benchmark_run).await?;
     let prepare::Policy { text_only, mcp_enabled, .. } = prepared.policy;
     let trace = task.as_ref().map(|task| task.trace);
     let commands = trace;
     let context_window = prepared.context_window;
-    let child = prepared.spawn(workspace, task.as_ref(), benchmark_code_mode.is_some(), benchmark_run)
+    let child = prepared.spawn(workspace, task.as_ref(), benchmark_run)
         .map_err(|error| format!("Could not start Pi: {error}"))?;
     let mut process = Process::new(child, mcp_enabled, prepared.protected_run.is_some(),
         commands.is_some() || benchmark_run.is_some(), prompt)?;
@@ -492,7 +498,7 @@ async fn run_inner(
         || remote_conflicts.or_else(|| tools.unresolved_conflicts()), &log);
     tool_stream.clear();
     publish_tools(&tool_stream);
-    let sample_ollama = prepared.engine == Provider::Ollama && (task.is_some() || benchmark_code_mode.is_some());
+    let sample_ollama = prepared.engine == Provider::Ollama && (task.is_some() || benchmark_run.is_some());
     Ok(outcome.finish(classified, work_mode || benchmark_run.is_some(),
         sample_ollama.then_some(prepared.backend.as_str()), benchmark_run.map(|run| run.provider), &log).await)
 
