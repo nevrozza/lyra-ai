@@ -116,7 +116,7 @@ export function createDevices() {
   let accessRevision = 0;
   function renderAccess() {
     // Keep an active or unconfirmed legacy grant immediately visible.
-    if (online && accessBlocked !== true) legacySettings.open = true;
+    if (online && (accessBlocked === false || (accessBlocked === null && !accessFeedback.hidden))) legacySettings.open = true;
     accessPanel.dataset.blocked = String(accessBlocked === true);
     accessStatus.textContent = !online ? 'Нет связи с локальной Lyra'
       : accessBlocked === true ? 'Удалённый доступ заблокирован'
