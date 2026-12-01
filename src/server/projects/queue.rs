@@ -57,6 +57,8 @@ pub(in crate::server) struct Job {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     batch_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    batch_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     input: Option<Prompt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     result: Option<JobResult>,
@@ -104,7 +106,7 @@ pub(in crate::server) struct JobResult {
     pub(in crate::server) work_progress: Option<pi::WorkProgress>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::server) struct Enqueue {
     project_id: u64,
@@ -115,7 +117,7 @@ pub(in crate::server) struct Enqueue {
     tasks: Vec<NewJob>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct NewJob {
     name: String,
@@ -138,11 +140,41 @@ struct NewJob {
     external: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(untagged)]
 enum Prerequisite {
     Key(String),
     Id(u64),
+}
+
+impl Enqueue {
+    fn batch_revision(&self) -> Result<Option<String>> {
+        if self.batch_id.is_none() { return Ok(None); }
+        // Content revision for accidental ID reuse, not an authorization
+        // signature. Version the representation for persisted compatibility.
+        let bytes = serde_json::to_vec(self).map_err(|error| invalid(error.to_string()))?;
+        Ok(Some(format!("v1:{}", crate::benchmark::stable_revision(&bytes))))
+    }
+}
+
+fn existing_batch(project: &Project, input: &Enqueue, origin: MessageOrigin, revision: Option<&str>) -> Result<Option<Vec<TaskView>>> {
+    let Some(batch) = &input.batch_id else { return Ok(None); };
+    let mut existing = project.sessions.iter()
+        .filter(|session| session.job.as_ref().is_some_and(|job|
+            job.batch_id.as_ref() == Some(batch) && job.origin.as_str() == origin.as_str()))
+        .filter_map(|session| TaskView::from_session(project.id, session))
+        .collect::<Vec<_>>();
+    if existing.is_empty() { return Ok(None); }
+    if existing.iter().any(|task| task.job.batch_revision.is_none()) {
+        return Err((StatusCode::CONFLICT, "Legacy batch_id cannot be verified; inspect existing tasks by ID rather than resubmitting".into()));
+    }
+    if revision.is_none() || existing.len() != input.tasks.len()
+        || existing.iter().any(|task| task.job.batch_revision.as_deref() != revision)
+    {
+        return Err((StatusCode::CONFLICT, "batch_id already belongs to a different or incomplete submission".into()));
+    }
+    for task in &mut existing { task.job.omit_payload(); }
+    Ok(Some(existing))
 }
 
 #[derive(Deserialize)]
@@ -381,6 +413,7 @@ impl Job {
         self.input = None;
         self.result = None;
         self.batch_id = None;
+        self.batch_revision = None;
         if let Some(workflow) = &mut self.workflow {
             workflow.omit_config();
         }
@@ -486,6 +519,9 @@ pub(in crate::server) async fn enqueue(
     {
         return Err(invalid("Некорректный batch_id."));
     }
+    // Fingerprint the submitted request before resolving aliases or adding
+    // dashboard defaults. A lost response can be recovered even offline.
+    let revision = input.batch_revision()?;
     let mode = if matches!(origin, MessageOrigin::Orchestrator) {
         app.project_models.mode().await
     } else {
@@ -494,6 +530,9 @@ pub(in crate::server) async fn enqueue(
     work(app, move |app| {
         if app.task.borrow().closed() {
             return Err((StatusCode::SERVICE_UNAVAILABLE, "Lyra остановлена.".into()));
+        }
+        if let Some(tasks) = app.projects.replay_batch(&input, origin, revision.as_deref())? {
+            return Ok(tasks);
         }
         let installed = if input.tasks.iter().any(|task| !task.external) {
             let catalog = Provider::ALL.into_iter().filter(|provider| mode.allows(*provider)).filter_map(|provider| provider.catalog(&app).ok()).collect::<Vec<_>>();
@@ -550,7 +589,7 @@ pub(in crate::server) async fn enqueue(
                 follow_up.validate(&installed)?;
             }
         }
-        let tasks = app.projects.enqueue(input, origin)?;
+        let tasks = app.projects.enqueue_with_revision(input, origin, revision)?;
         app.task.send_modify(Snapshot::projects_changed);
         Ok(tasks)
     })
@@ -694,8 +733,11 @@ pub(in crate::server) async fn retry(app: Arc<App>, input: Retry) -> Result<Task
                 .ok_or_else(retry_conflict)?
                 .model
                 .clone();
-            context::validate_window(&model, tokens.get(), context::estimate(&model).as_ref())
-                .map_err(invalid)?;
+            match ModelRef::parse(&model).map_err(invalid)?.provider {
+                Provider::Ollama => context::validate_window(&model, tokens.get(), context::estimate(&model).as_ref())
+                    .map_err(invalid)?,
+                Provider::RustingStrata => { Provider::RustingStrata.managed_context(app, &model, Some(tokens.get())).map_err(invalid)?; }
+            }
         }
         let task = app.projects.retry_task(input)?;
         app.task.send_modify(Snapshot::projects_changed);
@@ -1211,6 +1253,7 @@ impl Store {
         .map(|mut view| {
             view.job.input = None;
             view.job.batch_id = None;
+            view.job.batch_revision = None;
             view
         })
     }
@@ -1378,33 +1421,28 @@ impl Store {
         })
     }
 
+    fn replay_batch(&self, input: &Enqueue, origin: MessageOrigin, revision: Option<&str>) -> Result<Option<Vec<TaskView>>> {
+        let catalog = self.snapshot()?;
+        let project = catalog.projects.iter().find(|project| project.id == input.project_id)
+            .ok_or_else(|| missing("Project"))?;
+        project.ensure_active()?;
+        existing_batch(project, input, origin, revision)
+    }
+
+    #[cfg(test)]
     fn enqueue(&self, input: Enqueue, origin: MessageOrigin) -> Result<Vec<TaskView>> {
+        let revision = input.batch_revision()?;
+        self.enqueue_with_revision(input, origin, revision)
+    }
+
+    fn enqueue_with_revision(&self, input: Enqueue, origin: MessageOrigin, revision: Option<String>) -> Result<Vec<TaskView>> {
         self.change(|catalog| {
-            let project = catalog
-                .projects
-                .iter_mut()
-                .find(|project| project.id == input.project_id)
+            let project = catalog.projects.iter_mut().find(|project| project.id == input.project_id)
                 .ok_or_else(|| missing("Project"))?;
             project.ensure_active()?;
-            if let Some(batch) = &input.batch_id {
-                let existing = project
-                    .sessions
-                    .iter()
-                    .filter(|session| {
-                        session.job.as_ref().is_some_and(|job| {
-                            job.batch_id.as_ref() == Some(batch)
-                                && job.origin.as_str() == origin.as_str()
-                        })
-                    })
-                    .filter_map(|session| TaskView::from_session(project.id, session))
-                    .map(|mut task| {
-                        task.job.omit_payload();
-                        task
-                    })
-                    .collect::<Vec<_>>();
-                if !existing.is_empty() {
-                    return Ok(existing);
-                }
+            // Repeat the comparison under the catalog mutation lock.
+            if let Some(existing) = existing_batch(project, &input, origin, revision.as_deref())? {
+                return Ok(existing);
             }
             // A multi-step batch or automatic workflow is one group by default.
             let group_name = if input.group_id.is_none() && input.group_name.is_none()
@@ -1474,6 +1512,7 @@ impl Store {
                         origin,
                         status: Status::Queued,
                         batch_id: input.batch_id.clone(),
+                        batch_revision: revision.clone(),
                         input: Some(Prompt {
                             prompt: new.prompt,
                             skills: new.skills,
@@ -1536,6 +1575,7 @@ impl Store {
         for task in &mut tasks {
             task.job.input = None;
             task.job.batch_id = None;
+            task.job.batch_revision = None;
             if let Some(workflow) = &mut task.job.workflow {
                 workflow.omit_config();
             }
