@@ -1,6 +1,6 @@
 //! Remote-only filesystem boundary. The ordinary local file tools keep their
 //! existing semantics. Refuse aliases, linked regular files and nested mounts;
-//! Unix reads walk descriptors, never reopen a checked path by name.
+//! Unix reads, mutations and listing walk anchored directory descriptors.
 use std::{fs, io::{self, Read}, path::{Path, PathBuf}};
 
 #[cfg(unix)]
@@ -193,5 +193,3 @@ fn same_identity(a: &fs::File, b: &fs::File) -> io::Result<bool> {
     { let _ = (a, b); Err(denied("Remote filesystem identity unavailable on this OS")) }
 }
 
-#[cfg(unix)]
-pub(in crate::server) use unix::EditTarget;
