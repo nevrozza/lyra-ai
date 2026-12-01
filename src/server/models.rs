@@ -828,7 +828,7 @@ pub(super) fn execute_model_action(
         let result = async {
             let engine = ModelRef::parse(&model)?.provider;
             let tokens = if action.uses_context() {
-                let selected = context_policy::plan_queued_context(&app, &model, None, 1, 1).await?
+                let selected = context_policy::plan_model_context(&app, &model, None, 1, 1).await?
                     .ok_or("Context admission is busy")?;
                 if selected.tokens.is_none() {
                     if engine == Provider::RustingStrata { return Err(selected.reason.into()); }
