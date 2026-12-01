@@ -125,8 +125,8 @@ impl Drop for Pending {
 }
 
 pub(super) fn begin(workspace: &Path, script: &str, backend: &str, output_dirs: &[PathBuf], review: bool,
-    mode: Mode, disconnected: &std::sync::atomic::AtomicBool) -> io::Result<Pending> {
-    use std::sync::atomic::Ordering;
+    mode: Mode, check_access: impl Fn() -> io::Result<()>) -> io::Result<Pending> {
+    check_access()?;
     let dir = directory()?;
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).map_err(|error| invalid(error.to_string()))?;
@@ -138,7 +138,7 @@ pub(super) fn begin(workspace: &Path, script: &str, backend: &str, output_dirs: 
     publish(&pending.request, &request)?;
     let start = Instant::now();
     loop {
-        if disconnected.load(Ordering::Acquire) { return Err(invalid("NODE_DISCONNECTED: command cancelled before execution")); }
+        check_access()?;
         if mode == Mode::AllowSandboxed { break; }
         if start.elapsed() >= WAIT { return Err(invalid("NODE_APPROVAL_TIMEOUT: command was not approved on the workspace device")); }
         if let Some(decision) = read::<Decision>(&pending.decision)? {
@@ -149,6 +149,7 @@ pub(super) fn begin(workspace: &Path, script: &str, backend: &str, output_dirs: 
         }
         std::thread::sleep(Duration::from_millis(200));
     }
+    check_access()?;
     publish(&pending.running, &true)?;
     Ok(pending)
 }
