@@ -4,6 +4,7 @@ set -euo pipefail
 [[ $# == 2 && "$1" =~ ^[0-9a-f]{40}$ && -d "$2" ]] || exit 2
 revision="$1"
 stage="$2"
+trap 'rm -rf -- "$stage/source" "$stage/source.zip"' EXIT
 export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 # Do not inherit release signing overrides, developer build flags or alternate
 # Cargo targets from the running app's launch environment.
