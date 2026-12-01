@@ -3,7 +3,7 @@ use std::{
     fs,
     io::{self, BufRead, BufReader},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
 };
 
 use axum::{
@@ -15,7 +15,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{benchmark, context, run::CHAT_THINKING_LIMIT};
+use crate::{benchmark, context, run::CHAT_THINKING_LIMIT, storage::FileStamp};
 
 use super::App;
 
@@ -38,6 +38,22 @@ pub(super) struct Store {
     directory: PathBuf,
     lock: Mutex<()>,
     cache: crate::storage::JsonCache<Catalog>,
+    // One recent rendered history per view. Dashboard previews and compact
+    // MCP history must never share a cached representation.
+    history_cache: Mutex<[Option<Arc<HistorySnapshot>>; 2]>,
+}
+
+struct HistorySnapshot {
+    project_id: u64,
+    session_id: u64,
+    catalog: Weak<Catalog>,
+    stamp: FileStamp,
+    aliases: Option<HashMap<String, String>>,
+    messages: VecDeque<Message>,
+}
+
+fn history_aliases(benchmarks: &benchmark::Store) -> io::Result<HashMap<String, String>> {
+    Ok(benchmarks.known_models()?.into_iter().map(|name| (context::alias(&name), name)).collect())
 }
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -187,7 +203,7 @@ struct GroupSettings {
     name: String,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub(super) struct Message {
     role: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -447,13 +463,14 @@ impl Store {
             directory,
             lock: Mutex::new(()),
             cache: Default::default(),
+            history_cache: Default::default(),
         }
     }
 
     // A compute-only catalog is separate from all desktop projects and cannot
     // be repurposed as local work. The server pins its Node binding at startup.
     pub(super) fn ensure_compute_project(&self) -> Result<u64> {
-        let catalog = self.list()?;
+        let catalog = self.snapshot()?;
         match catalog.projects.as_slice() {
             [] => self.save(SaveProject { id: None, name: "Remote workspace".into(), folders: None }).map(|p| p.id),
             [project] if project.folders.is_empty() && !project.archived => Ok(project.id),
@@ -489,10 +506,13 @@ impl Store {
     }
 
     pub(super) fn catalog_summary(&self) -> Result<Catalog> {
-        let mut catalog = self.list()?;
-        catalog.projects = catalog.projects.into_iter().map(Project::summary).collect();
-        catalog.group_memory.clear();
-        Ok(catalog)
+        let catalog = self.snapshot()?;
+        Ok(Catalog {
+            next_id: catalog.next_id,
+            user_stops: catalog.user_stops.clone(),
+            group_memory: HashMap::new(),
+            projects: catalog.projects.iter().cloned().map(Project::summary).collect(),
+        })
     }
 
     fn change<T>(&self, update: impl FnOnce(&mut Catalog) -> Result<T>) -> Result<T> {
@@ -714,7 +734,7 @@ impl Store {
     }
 
     pub(super) fn session_mode(&self, key: SessionKey) -> Result<SessionMode> {
-        let catalog = self.list()?;
+        let catalog = self.snapshot()?;
         let project = catalog
             .projects
             .iter()
@@ -941,11 +961,12 @@ impl Store {
         session_id: Option<u64>,
         workspace: Option<&Path>,
     ) -> Result<Task> {
-        let catalog = self.list()?;
+        let catalog = self.snapshot()?;
         let project = catalog
             .projects
-            .into_iter()
+            .iter()
             .find(|project| project.id == project_id)
+            .cloned()
             .ok_or_else(|| missing("Project"))?;
         project.ensure_active()?;
         let (workspace, folders, session_file, mode) = if let Some(id) = session_id {
@@ -1020,7 +1041,7 @@ impl Store {
         benchmarks: &benchmark::Store,
         dashboard: bool,
     ) -> Result<VecDeque<Message>> {
-        let catalog = self.list()?;
+        let catalog = self.snapshot()?;
         let project = catalog
             .projects
             .iter()
@@ -1042,7 +1063,8 @@ impl Store {
         });
         let mut saw_queued_prompt = false;
         let mut messages = VecDeque::new();
-        let file = match fs::File::open(self.session_file(key.project_session_id)) {
+        let path = self.session_file(key.project_session_id);
+        let file = match fs::File::open(&path) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 messages.extend(queued_message);
@@ -1052,6 +1074,21 @@ impl Store {
             }
             Err(error) => return Err(storage(error)),
         };
+        let stamp = file.metadata().ok().and_then(|metadata| FileStamp::from_metadata(&metadata));
+        let slot = usize::from(dashboard);
+        let cached = self.history_cache.lock().ok().and_then(|cache| cache[slot].clone());
+        if let Some(cached) = cached
+            && cached.project_id == key.project_id
+            && cached.session_id == key.project_session_id
+            && cached.catalog.ptr_eq(&Arc::downgrade(&catalog))
+            && Some(cached.stamp) == stamp
+            && cached.aliases.as_ref().is_none_or(|aliases|
+                history_aliases(benchmarks).is_ok_and(|current| &current == aliases))
+            && FileStamp::read(&path) == stamp
+        {
+            return Ok(cached.messages.clone());
+        }
+        let mut cacheable = true;
         let mut pending_origin = None;
         let mut skill_reads = SkillReads::default();
         let mut turn_model = None;
@@ -1059,6 +1096,9 @@ impl Store {
         for line in BufReader::new(file).lines() {
             let line = line.map_err(storage)?;
             let Ok(entry) = serde_json::from_str::<Value>(&line) else {
+                // Pi may be appending a partial final line. Keep the existing
+                // best-effort view, but don't cache a partially parsed log.
+                cacheable = false;
                 continue;
             };
             if let Some(timestamp) = entry_timestamp(&entry) {
@@ -1175,12 +1215,10 @@ impl Store {
                         }
                         model_aliases
                             .get_or_insert_with(|| {
-                                benchmarks
-                                    .known_models()
-                                    .unwrap_or_default()
-                                    .into_iter()
-                                    .map(|name| (context::alias(&name), name))
-                                    .collect()
+                                history_aliases(benchmarks).unwrap_or_else(|_| {
+                                    cacheable = false;
+                                    HashMap::new()
+                                })
                             })
                             .get(context::profile_base(model)?)
                             .cloned()
@@ -1225,6 +1263,20 @@ impl Store {
             }
             messages.push_back(message);
         }
+        if cacheable
+            && let Some(stamp) = stamp
+            && FileStamp::read(&path) == Some(stamp)
+            && let Ok(mut cache) = self.history_cache.lock()
+        {
+            cache[slot] = Some(Arc::new(HistorySnapshot {
+                project_id: key.project_id,
+                session_id: key.project_session_id,
+                catalog: Arc::downgrade(&catalog),
+                stamp,
+                aliases: model_aliases,
+                messages: messages.clone(),
+            }));
+        }
         Ok(messages)
     }
 }
@@ -1260,7 +1312,7 @@ fn entry_timestamp(entry: &Value) -> Option<u64> {
 
 const TOOL_PREVIEW_LIMIT: usize = 8_000;
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct ToolTrace {
     id: String,
     name: String,
@@ -1280,7 +1332,7 @@ struct ToolTrace {
 
 const WRITE_PREVIEW_LIMIT: usize = 16 * 1024;
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct WritePreview {
     text: String,
     truncated: bool,
@@ -1293,14 +1345,14 @@ fn write_preview(name: &str, arguments: &Value) -> Option<WritePreview> {
     Some(WritePreview { text: text[..end].to_owned(), truncated: end < text.len() })
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct EditReplacementPreview {
     before: String,
     after: String,
     truncated: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct EditPreview {
     replacements: Vec<EditReplacementPreview>,
     total: usize,
