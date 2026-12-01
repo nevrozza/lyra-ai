@@ -620,7 +620,7 @@ pub(super) async fn start_ordered_benchmark_batch(
                 if !installed.contains(name) {
                     return Err((StatusCode::NOT_FOUND, format!("Model is not installed: {name}")));
                 }
-                provider.managed_context(&store, name, None).map_err(|error| (StatusCode::BAD_REQUEST, error))?;
+                provider.context_preference(&store, name, None).map_err(|error| (StatusCode::BAD_REQUEST, error))?;
             }
         }
         // Never confuse a failed residency query with a clean GPU.
@@ -826,16 +826,20 @@ pub(super) fn execute_model_action(
 ) -> tokio::task::JoinHandle<Result<bool, String>> {
     tokio::spawn(async move {
         let result = async {
-            if super::providers::ModelRef::parse(&model)?.provider == super::providers::Provider::RustingStrata {
+            let engine = ModelRef::parse(&model)?.provider;
+            if engine == Provider::RustingStrata {
                 let store = app.clone();
                 return tokio::task::spawn_blocking(move || store.strata_models.change_model(&store, &model, action))
                     .await.map_err(|error| error.to_string())?;
             }
             let tokens = if action.uses_context() {
-                let record = model_settings(&app, &model)?;
-                if record.context_tokens.is_some() {
-                    context_policy::release_idle_profiles(&model, record.context_tokens, false).await?;
-                    record.context_tokens
+                let store = app.clone();
+                let name = model.clone();
+                let manual = tokio::task::spawn_blocking(move || engine.context_preference(&store, &name, None))
+                    .await.map_err(|error| error.to_string())??;
+                if manual.is_some() {
+                    context_policy::release_idle_profiles(&model, manual, false).await?;
+                    manual
                 } else {
                     let selected = context_policy::select_idle_auto(&app, &model, 1, 1).await?;
                     if selected.tokens.is_none() { eprintln!("Auto context for {model}: {}. Using Ollama default for load/pin.", selected.reason); }
