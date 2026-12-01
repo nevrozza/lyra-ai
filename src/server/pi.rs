@@ -355,10 +355,17 @@ fn nonce() -> u128 {
 struct TemporaryDirectory(PathBuf);
 
 impl TemporaryDirectory {
-    fn new(kind: &str, nonce: u128) -> io::Result<Self> {
-        let path =
-            std::env::temp_dir().join(format!("lyra-pi-{kind}-{}-{nonce}", std::process::id()));
-        std::fs::create_dir(&path)?;
+    fn new(kind: &str, _nonce: u128) -> io::Result<Self> {
+        let dir = tempfile::Builder::new().prefix(&format!("lyra-pi-{kind}-")).tempdir()?;
+        let path = dir.path().canonicalize()?;
+        let _ = dir.keep();
+        Ok(Self(path))
+    }
+
+    fn inside(parent: &Path) -> io::Result<Self> {
+        let dir = tempfile::Builder::new().prefix("commands-").tempdir_in(parent)?;
+        let path = dir.path().canonicalize()?;
+        let _ = dir.keep();
         Ok(Self(path))
     }
 }
@@ -415,6 +422,7 @@ async fn run_inner(
 ) -> Result<Reply, String> {
     let project = task.as_ref().and_then(|task| task.project);
     let remote = task.as_ref().and_then(|task| task.trace.app().compute.as_ref());
+    let protected_runtime = remote.and_then(|compute| compute.pi_runtime.as_ref());
     let _remote_slot = if let Some(compute) = remote {
         Some(compute.slot.try_lock().map_err(|_| "Remote workspace is busy; wait for its current task")?)
     } else { None };
@@ -501,7 +509,15 @@ async fn run_inner(
         .as_ref()
         .and_then(|task| task.context_window)
         .or(context_tokens);
-    configure_pi(config, provider, &backend, model, context_window)
+    let mut inference = if protected_runtime.is_some() {
+        Some(super::compute_inference::Broker::new(provider, &backend)?)
+    } else { None };
+    let mut worker_provider = (*provider).clone();
+    if inference.is_some() {
+        worker_provider.base_url = super::compute_inference::BASE_URL.to_owned();
+        worker_provider.api_key = super::compute_inference::TOKEN;
+    }
+    configure_pi(config, &worker_provider, &backend, model, context_window)
         .await
         .map_err(|error| format!("Could not configure Pi: {error}"))?;
     if let Some(window) = task.as_ref().and_then(|task| {
@@ -599,7 +615,9 @@ async fn run_inner(
             .map_err(|error| format!("Could not prepare Pi session: {error}"))?;
     }
     let command_directory = (commands.is_some()||benchmark_run.is_some()).then_some(())
-        .map(|_| TemporaryDirectory::new("commands", nonce()))
+        .map(|_| if protected_runtime.is_some() {
+            TemporaryDirectory::inside(&project_run.as_ref().expect("protected run directory").0)
+        } else { TemporaryDirectory::new("commands", nonce()) })
         .transpose()
         .map_err(|error| format!("Could not prepare Pi commands: {error}"))?;
     let extension = command_directory
@@ -641,6 +659,10 @@ async fn run_inner(
         tokio::fs::create_dir(&path).await.map_err(|error| error.to_string())?;
         Some(path)
     } else { None };
+    let protected_run = protected_runtime.map(|runtime| {
+        let stage = &project_run.as_ref().expect("protected project run").0;
+        super::compute_worker::Run::new(runtime, stage, project.and_then(|project| project.session_file.as_deref()))
+    }).transpose().map_err(|error| format!("Could not stage protected Pi: {error}"))?;
     let child = spawn_pi(
         remote_cwd.as_deref().unwrap_or(workspace),
         &backend,
@@ -654,6 +676,7 @@ async fn run_inner(
         code_mode,
         native_checks,
         native_builds,
+        protected_run.as_ref(),
         benchmark_code_mode.is_some(),
         benchmark_run,
     )
@@ -690,7 +713,7 @@ async fn run_inner(
     };
     let stderr = child.stderr.take().expect("piped stderr");
     let diagnostics = tokio::spawn(collect_diagnostics(stderr));
-    let mut lines = BufReader::new(child.stdout.take().expect("piped stdout")).lines();
+    let mut lines = BufReader::new(child.stdout.take().expect("piped stdout"));
     let mut answer = String::new();
     let mut text_deltas = String::new();
     let work_mode = commands.is_some() && !text_only;
@@ -722,10 +745,11 @@ async fn run_inner(
     let startup_deadline = tokio::time::Instant::now() + Duration::from_secs(20);
 
     loop {
+        let frame_limit = if protected_run.is_some() { 80 * 1024 * 1024 } else { usize::MAX };
         let line = if ready {
-            lines.next_line().await
+            next_pi_line(&mut lines, frame_limit).await
         } else {
-            tokio::time::timeout_at(startup_deadline, lines.next_line()).await
+            tokio::time::timeout_at(startup_deadline, next_pi_line(&mut lines, frame_limit)).await
                 .map_err(|_| "Pi command extension did not start. Check that Pi supports RPC extensions.")?
         }.map_err(|error| format!("Could not read Pi output: {error}"))?;
         let Some(line) = line else {
@@ -759,6 +783,10 @@ async fn run_inner(
             history_dirty = true;
         }
         match event_type {
+            Some("lyra_inference_request") if inference.is_some() => {
+                let response = inference.as_mut().expect("protected inference broker").handle(&event).await?;
+                rpc_send(stdin.as_mut().expect("protected Pi RPC input"), response).await?;
+            }
             Some("auto_compaction_start") => {
                 report_context(task.as_ref(), ContextNotice::Compacting)
             }
@@ -1199,6 +1227,16 @@ async fn run_inner(
         return Err("Проверка закончилась до получения результата фоновой команды.".into());
     }
     let status = child.wait().await.map_err(|error| error.to_string())?;
+    // The confined process has stopped. Import only this run's validated
+    // history, never give Pi a writable handle to the persistent catalog.
+    if ready && let Some(run) = &protected_run {
+        if run.commit_history().map_err(|error| format!("Could not persist protected Pi history: {error}"))?
+            && let Some(task) = &task
+        {
+            task.trace.app().task.send_if_modified(|snapshot| snapshot.chat_history_changed(task.delegation));
+        }
+    }
+    drop(inference);
     let diagnostics = diagnostics.await.unwrap_or_default();
     if !ready {
         return Err(format!(
@@ -1484,6 +1522,7 @@ fn spawn_pi(
     code_mode: bool,
     native_checks: bool,
     native_builds: bool,
+    protected: Option<&super::compute_worker::Run<'_>>,
     comparison: bool,
     benchmark_run: Option<BenchmarkRun<'_>>,
 ) -> io::Result<tokio::process::Child> {
@@ -1495,7 +1534,7 @@ fn spawn_pi(
     });
     let text_only = task.is_some_and(|task| task.text_only);
     let spawn = |program: &str| {
-        let mut command = Command::new(program);
+        let mut command = protected.map(|run| run.command()).unwrap_or_else(|| Command::new(program));
         command.env("PI_CODING_AGENT_DIR", pi_agent_dir);
         command.env("LYRA_PI_TOKEN_LIMIT", provider.token_limit);
         command.env_remove("LYRA_THINKING_EFFORT");
@@ -1590,7 +1629,7 @@ fn spawn_pi(
             if let Some(request_id) = task.request_id {
                 command.env("LYRA_MESSAGE_REQUEST_ID", request_id);
             }
-            command.arg("--session").arg(path);
+            command.arg("--session").arg(protected.and_then(|run| run.session()).unwrap_or(path));
         } else {
             command.env_remove("LYRA_MESSAGE_ORIGIN");
             command.env_remove("LYRA_CHAT_MODEL");
@@ -1611,15 +1650,18 @@ fn spawn_pi(
                 command.arg("--skill").arg(skill);
             }
         }
-        command
-            .current_dir(workspace)
-            .stdin(Stdio::piped())
+        command.current_dir(workspace);
+        if let Some(run) = protected {
+            return run.spawn(&command);
+        }
+        command.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
     };
     let result = spawn("pi");
+    if protected.is_some() { return result; }
     #[cfg(windows)]
     if result
         .as_ref()
@@ -1629,6 +1671,26 @@ fn spawn_pi(
         return spawn("pi.cmd");
     }
     result
+}
+
+async fn next_pi_line(reader: &mut (impl tokio::io::AsyncBufRead + Unpin), limit: usize) -> io::Result<Option<String>> {
+    let mut frame = Vec::new();
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() { break; }
+        let end = available.iter().position(|byte| *byte == b'\n');
+        let count = end.map_or(available.len(), |index| index + 1);
+        if frame.len().saturating_add(count) > limit {
+            return Err(io::Error::other("Pi RPC frame exceeds transport limit"));
+        }
+        frame.extend_from_slice(&available[..count]);
+        reader.consume(count);
+        if end.is_some() { break; }
+    }
+    if frame.is_empty() { return Ok(None); }
+    if frame.last() == Some(&b'\n') { frame.pop(); }
+    if frame.last() == Some(&b'\r') { frame.pop(); }
+    String::from_utf8(frame).map(Some).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
 async fn collect_diagnostics(stderr: tokio::process::ChildStderr) -> String {
