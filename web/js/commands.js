@@ -200,7 +200,11 @@ export function createCommands({ openChat }) {
       render(current);
     },
     setOnline(value) {
-      if (online && !value) fresh = false;
+      if (online === value) return;
+      if (!value) {
+        fresh = false;
+        request++;
+      }
       online = value;
       updateMode();
       render(current);
