@@ -86,7 +86,18 @@ namespace LyraTray
 
             public Child(IntPtr process, uint id) { handle = process; Id = id; }
 
-            public bool Running { get { return WaitForSingleObject(handle, 0) == WaitTimeout; } }
+            public bool Running
+            {
+                get
+                {
+                    uint result = WaitForSingleObject(handle, 0);
+                    if (result == WaitTimeout) return true;
+                    if (result == 0) return false; // WAIT_OBJECT_0: confirmed exit
+                    // WAIT_FAILED or an unexpected status is not evidence that
+                    // the previous server is gone. Refuse a replacement.
+                    throw new Win32Exception();
+                }
+            }
 
             public uint ExitCode
             {
