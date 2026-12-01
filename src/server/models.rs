@@ -827,29 +827,24 @@ pub(super) fn execute_model_action(
     tokio::spawn(async move {
         let result = async {
             let engine = ModelRef::parse(&model)?.provider;
-            if engine == Provider::RustingStrata {
-                let store = app.clone();
-                return tokio::task::spawn_blocking(move || store.strata_models.change_model(&store, &model, action))
-                    .await.map_err(|error| error.to_string())?;
-            }
             let tokens = if action.uses_context() {
-                let store = app.clone();
-                let name = model.clone();
-                let manual = tokio::task::spawn_blocking(move || engine.context_preference(&store, &name, None))
-                    .await.map_err(|error| error.to_string())??;
-                if manual.is_some() {
-                    context_policy::release_idle_profiles(&model, manual, false).await?;
-                    manual
-                } else {
-                    let selected = context_policy::select_idle_auto(&app, &model, 1, 1).await?;
-                    if selected.tokens.is_none() { eprintln!("Auto context for {model}: {}. Using Ollama default for load/pin.", selected.reason); }
-                    selected.tokens
+                let selected = context_policy::plan_queued_context(&app, &model, None, 1, 1).await?
+                    .ok_or("Context admission is busy")?;
+                if selected.tokens.is_none() {
+                    if engine == Provider::RustingStrata { return Err(selected.reason.into()); }
+                    // Preserve Ollama's existing engine-default fallback for
+                    // explicit Load/Pin only. Inference still requires a window.
+                    eprintln!("Auto context for {model}: {}. Using Ollama default for load/pin.", selected.reason);
                 }
+                selected.tokens
             } else {
                 None
             };
-            tokio::task::spawn_blocking(move || ollama::change_model(&model, action, tokens))
-                .await.map_err(|error| error.to_string())?
+            let store = app.clone();
+            tokio::task::spawn_blocking(move || match engine {
+                Provider::Ollama => ollama::change_model(&model, action, tokens),
+                Provider::RustingStrata => store.strata_models.change_model(&store, &model, action, tokens),
+            }).await.map_err(|error| error.to_string())?
         }.await;
         app.metrics.lock().await.invalidate();
         app.task.send_modify(|snapshot| {
