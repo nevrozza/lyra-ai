@@ -317,11 +317,16 @@ async fn apply_ollama_catalog(app: Arc<App>, preferred: Option<String>, names: V
 async fn local_only(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
     // Never use Host/Origin as proof of the caller's location. Legacy LAN
     // access is telemetry-only; no remote mutations, project data, or MCP.
-    if app.lan_host.is_some() {
-        let local_peer = request.extensions().get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-            .is_some_and(|peer| peer.0.ip().is_loopback());
-        if !local_peer && (request.method() != axum::http::Method::GET
-            || !matches!(request.uri().path(), "/metrics" | "/ram")) {
+    let peer = request.extensions().get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|peer| peer.0.ip());
+    let remote_lan = app.lan_host.is_some() && !peer.is_some_and(|ip| ip.is_loopback());
+    if remote_lan {
+        // The listener binds all IPv4 interfaces in LAN mode. Do not treat
+        // public/VPN-routed Internet peers as LAN clients just because Host
+        // matches. Missing peer information is denied as well.
+        let private_peer = matches!(peer, Some(std::net::IpAddr::V4(ip)) if ip.is_private());
+        if !private_peer || request.method() != axum::http::Method::GET
+            || !matches!(request.uri().path(), "/metrics" | "/ram") {
             return StatusCode::FORBIDDEN.into_response();
         }
     }
@@ -355,7 +360,13 @@ async fn local_only(State(app): State<Arc<App>>, request: Request, next: Next) -
     {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
-    let mut response = next.run(request).await;
+    // LAN never enters the dashboard telemetry handlers, which also
+    // refresh model catalogs and return private application details.
+    let mut response = if remote_lan {
+        runtime::lan_telemetry(&app, request.uri().path()).await
+    } else {
+        next.run(request).await
+    };
     response.headers_mut().insert(
         header::CACHE_CONTROL,
         header::HeaderValue::from_static("no-store"),

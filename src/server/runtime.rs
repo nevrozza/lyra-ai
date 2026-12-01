@@ -196,6 +196,17 @@ pub(super) async fn sample_metrics(app: &App, fresh: bool) -> telemetry::Metrics
     metrics
 }
 
+// LAN shares the hardware sample cache, not the dashboard's model catalog
+// or per-process RAM view. This route cannot write benchmark registrations.
+pub(super) async fn lan_telemetry(app: &App, path: &str) -> Response {
+    let metrics = app.metrics.lock().await.sample().await;
+    match path {
+        "/metrics" => Json(metrics.hardware_summary()).into_response(),
+        "/ram" => Json(serde_json::json!({"physical": metrics.ram})).into_response(),
+        _ => StatusCode::FORBIDDEN.into_response(),
+    }
+}
+
 async fn metrics(State(app): State<Arc<App>>) -> Json<DashboardMetrics> {
     // Serialize refreshes so a late older poll cannot replace a newer catalog.
     let mut cache = app.catalog_cache.lock().await;

@@ -224,7 +224,7 @@ pub(super) fn routes() -> Router<Arc<App>> {
 }
 
 fn require_local(app: &App) -> Result<(), Error> {
-    if app.lan_host.is_none() {
+    if app.lan_host.is_none() && app.compute.is_none() {
         return Ok(());
     }
     Err((
@@ -272,11 +272,14 @@ async fn save_settings(
     // HTTP client disconnects. The blocking writer also retains its lock.
     tokio::spawn(async move {
         let guard = app.mcp_servers.1.clone().lock_owned().await;
-        if let Some(expected) = headers.get(header::IF_MATCH) {
-            let current = app.mcp_servers.load().await.map_err(storage_error)?;
-            if expected.to_str().ok() != Some(revision(&current).as_str()) {
-                return Err((StatusCode::CONFLICT, "Настройки MCP изменились. Обновите список и повторите изменения.".into()));
-            }
+        // A stale editor must not enable an entry whose command or
+        // credentials changed after the owner reviewed it.
+        let expected = headers.get(header::IF_MATCH).ok_or_else(|| (
+            StatusCode::PRECONDITION_REQUIRED, "Обновите настройки MCP перед сохранением.".into()
+        ))?;
+        let current = app.mcp_servers.load().await.map_err(storage_error)?;
+        if expected.to_str().ok() != Some(revision(&current).as_str()) {
+            return Err((StatusCode::CONFLICT, "Настройки MCP изменились. Обновите список и повторите изменения.".into()));
         }
         let config = app.mcp_servers.save(config, guard).await.map_err(storage_error)?;
         app.task.send_modify(crate::run::Snapshot::mcp_servers_changed);
@@ -319,29 +322,6 @@ pub(super) struct EnableServer {
     enabled: bool,
 }
 
-fn upsert(config: &mut Config, input: SaveServer) -> Result<Value, Error> {
-    let patch = input.server.as_object().ok_or_else(|| bad_request("server must be an object".into()))?;
-    let previous = config.mcp_servers.get(&input.name);
-    let mut value = previous.map(|server| serde_json::to_value(server).expect("serializable MCP server"))
-        .unwrap_or_else(|| json!({}));
-    let fields = value.as_object_mut().expect("server object");
-    // Switching transport removes only fields incompatible with the new transport.
-    if previous.is_some_and(|server| server.command.is_some()) && patch.get("url").is_some_and(|url| !url.is_null()) && !patch.contains_key("command") {
-        for key in ["command", "args", "env", "cwd", "type"] { fields.remove(key); }
-    }
-    if previous.is_some_and(|server| server.url.is_some()) && patch.get("command").is_some_and(|command| !command.is_null()) && !patch.contains_key("url") {
-        for key in ["url", "headers", "type"] { fields.remove(key); }
-    }
-    for (key, value) in patch {
-        // Keep required/defaulted fields valid; optional nulls clear them.
-        fields.insert(key.clone(), value.clone());
-    }
-    let server: Server = serde_json::from_value(value).map_err(|error| bad_request(format!("Invalid MCP server: {error}")))?;
-    let result = summary(&input.name, &server);
-    config.mcp_servers.insert(input.name, server);
-    Ok(result)
-}
-
 pub(super) async fn list_for_orchestrator(app: &App) -> Result<Value, Error> {
     require_local(app)?;
     let config = app.mcp_servers.load().await.map_err(storage_error)?;
@@ -349,18 +329,41 @@ pub(super) async fn list_for_orchestrator(app: &App) -> Result<Value, Error> {
         "applies_to": "next Work run"}))
 }
 
+fn owner_required() -> Error {
+    (StatusCode::FORBIDDEN, "Изменять или включать подключения MCP может только владелец в локальном Dashboard. Откройте «Серверы MCP» и проверьте настройки.".into())
+}
+
+// The orchestrator may prepare a new inactive entry, but cannot alter an
+// existing connection or grant itself permission to launch a process or
+// send credentials. The dashboard's revision-checked save is the owner gate.
+fn propose(config: &mut Config, mut input: SaveServer) -> Result<Value, Error> {
+    if config.mcp_servers.contains_key(&input.name) {
+        return Err(owner_required());
+    }
+    let fields = input.server.as_object_mut().ok_or_else(|| bad_request("server must be an object".into()))?;
+    fields.insert("enabled".into(), json!(false));
+    let server: Server = serde_json::from_value(input.server)
+        .map_err(|error| bad_request(format!("Invalid MCP server: {error}")))?;
+    let mut result = summary(&input.name, &server);
+    config.mcp_servers.insert(input.name, server);
+    result["owner_approval_required"] = json!(true);
+    result["note"] = json!("Saved disabled. Owner must review and enable in the local Dashboard before testing or using this connection.");
+    Ok(result)
+}
+
 pub(super) async fn save_for_orchestrator(app: &App, input: SaveServer) -> Result<Value, Error> {
     require_local(app)?;
-    let result = app.mcp_servers.update(|config| upsert(config, input)).await?;
+    let result = app.mcp_servers.update(|config| propose(config, input)).await?;
     app.task.send_modify(crate::run::Snapshot::mcp_servers_changed);
     Ok(result)
 }
 
 pub(super) async fn enable_for_orchestrator(app: &App, input: EnableServer) -> Result<Value, Error> {
     require_local(app)?;
+    if input.enabled { return Err(owner_required()); }
     let result = app.mcp_servers.update(|config| {
         let server = config.mcp_servers.get_mut(&input.name).ok_or_else(|| missing_server(&input.name))?;
-        server.enabled = input.enabled;
+        server.enabled = false;
         Ok(summary(&input.name, server))
     }).await?;
     app.task.send_modify(crate::run::Snapshot::mcp_servers_changed);
@@ -381,6 +384,9 @@ pub(super) async fn test_for_orchestrator(app: &App, input: NamedServer) -> Resu
     require_local(app)?;
     let config = app.mcp_servers.load().await.map_err(storage_error)?;
     let server = config.mcp_servers.get(&input.name).ok_or_else(|| missing_server(&input.name))?;
+    // A handshake can execute stdio code or transmit HTTP credentials.
+    // Only the exact saved, owner-enabled configuration may be tested.
+    if !server.enabled { return Err(owner_required()); }
     let tools = probe::test(server).await.map_err(|message| (StatusCode::BAD_GATEWAY, message))?;
     Ok(json!({"name": input.name, "connected": true, "enabled": server.enabled, "tools": tools,
         "note": "MCP handshake succeeded; tools discovered when supported. No tool invoked. Work uses its own Pi connection."}))
@@ -414,20 +420,19 @@ mod tests {
     }
 
     #[test]
-    fn orchestrator_patch_preserves_secrets_and_other_servers() {
+    fn orchestrator_proposes_disabled_servers_without_changing_existing_connections() {
         let mut config: Config = serde_json::from_value(json!({"mcpServers": {
-            "docs": {"url":"https://example.com/mcp", "headers":{"Authorization":"secret"}, "enabled":false},
+            "docs": {"url":"https://example.com/mcp", "headers":{"Authorization":"secret"}},
             "local": {"command":"node"}
         }})).unwrap();
-        let result = upsert(&mut config, SaveServer { name:"docs".into(), server:json!({"enabled":true}) }).unwrap();
-        assert!(!result.to_string().contains("secret"));
+        assert!(propose(&mut config, SaveServer { name:"docs".into(), server:json!({"url":"https://other.example/mcp"}) }).is_err());
         assert_eq!(config.mcp_servers["docs"].headers["Authorization"], "secret");
-        assert!(config.mcp_servers["docs"].enabled);
-        assert!(config.mcp_servers.contains_key("local"));
-        upsert(&mut config, SaveServer { name:"docs".into(), server:json!({"command":"uvx"}) }).unwrap();
+        assert_eq!(config.mcp_servers["docs"].url.as_deref(), Some("https://example.com/mcp"));
+        let result = propose(&mut config, SaveServer { name:"new".into(), server:json!({"command":"uvx","enabled":true}) }).unwrap();
+        assert_eq!(result["owner_approval_required"], true);
+        assert!(!config.mcp_servers["new"].enabled);
+        assert!(config.mcp_servers["local"].enabled);
         config.validate().unwrap();
-        assert!(config.mcp_servers["docs"].headers.is_empty());
-        assert!(config.mcp_servers["docs"].url.is_none());
     }
 
     #[test]
