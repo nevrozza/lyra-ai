@@ -874,3 +874,19 @@ remain unchanged.
 These are defense-in-depth changes, not a proof of complete OS
 confinement. Native sandbox compatibility, process cleanup and actual
 Windows AppContainer enforcement still need real-device verification.
+
+## Shared owner UI
+
+The compute and workspace owner pages reuse the same local-only asset
+handlers, token-fragment handling, authenticated HTTP helper and
+single-flight status polling. The owner token remains separate from MCP
+credentials and browser storage is scoped to the respective loopback
+origin. No new network listener or authority is introduced.
+
+An explicit status refresh following an owner action queues a follow-up
+if an earlier poll is still active; periodic polling does not accumulate
+requests. Unchanged project and approval lists retain their DOM nodes.
+If polling fails, stale project/command controls and compute permission
+indicators are cleared or disabled until a fresh status arrives.
+Polling remains every two seconds; this is a UI cleanup, not a change
+to the remote link or task cancellation semantics.
