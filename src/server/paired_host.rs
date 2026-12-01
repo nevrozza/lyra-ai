@@ -1,6 +1,5 @@
-//! Experimental paired compute host. No HTTP, dashboard, SSH server or
-//! desktop terminal is exposed. Only the authenticated RPC transport reaches
-//! the existing protected Compute-only dispatcher.
+//! Experimental paired compute host. Only authenticated TLS RPC reaches the
+//! protected Compute-only dispatcher. Pairing has its own loopback owner UI.
 use std::{io::{self, BufRead, IsTerminal}, path::{Path, PathBuf}, sync::Arc, time::Duration};
 
 use lyra_agent::{
@@ -36,6 +35,16 @@ pub(super) async fn serve(options: Options, data: PathBuf) -> io::Result<()> {
     let endpoint = listener.local_addr()?;
     let (stop, stop_rx) = watch::channel(false);
     let (status, mut status_rx) = watch::channel(HostStatus::Listening);
+    let ui_port = options.paired_ui_port.unwrap_or(8790);
+    if ui_port == 0 { return Err(io::Error::other("Use a nonzero owner UI port")); }
+    let ui_listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, ui_port)).await?;
+    let owner = super::owner_http::Owner::new(ui_listener.local_addr()?)?;
+    owner.print_url("Lyra Compute");
+    let setup = Arc::new(super::paired_host_ui::Setup {
+        owner, endpoint, host: host.clone(), store: store.clone(), status: status_rx.clone(),
+    });
+    let ui = async { axum::serve(ui_listener, super::paired_host_ui::routes(setup).into_make_service()).await };
+    tokio::pin!(ui);
     let options = Arc::new(options);
     let (commands, mut command_rx) = mpsc::channel::<String>(4);
     // Pairing secrets are shown only on an explicit local terminal action.
@@ -68,6 +77,11 @@ pub(super) async fn serve(options: Options, data: PathBuf) -> io::Result<()> {
     loop {
         tokio::select! {
             result = &mut service => return result,
+            result = &mut ui => {
+                stop.send_replace(true);
+                service.await?;
+                return result;
+            }
             result = &mut interrupt => {
                 stop.send_replace(true);
                 result?;
