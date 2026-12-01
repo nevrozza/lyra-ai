@@ -1021,7 +1021,7 @@ async fn run_task(app: Arc<App>, mut task: TaskView, delegation: u64, selection:
         if let Err((_, error)) = preparation {
             fail_dispatch(&app, delegation, error)
         } else {
-            let mut request = execution::queued_request(
+            let request = execution::queued_request(
                 &key,
                 task.job.model,
                 input,
@@ -1032,8 +1032,8 @@ async fn run_task(app: Arc<App>, mut task: TaskView, delegation: u64, selection:
                         flow.role(task.job.role.unwrap_or(pi::Role::Implement))
                     }),
                 task.job.chat_session_id,
+                selection,
             );
-            request.context_selection = Some(selection);
             execution::run_queued(app.clone(), request, task.job.origin, delegation).await
         }
     } else {
