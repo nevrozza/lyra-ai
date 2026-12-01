@@ -1,6 +1,6 @@
 //! Workspace-side tools over a versioned, bounded JSON-lines stdio channel.
-//! OpenSSH supplies authentication and encryption. There is deliberately no
-//! listening socket, unrestricted shell execution, or unrestricted filesystem RPC here.
+//! The current stdio adapter relies on OpenSSH for authentication and encryption.
+//! Workspace authorization and request execution do not depend on that adapter.
 use std::{
     fs::{self, OpenOptions},
     io::{self, BufRead, Read, Write},
@@ -339,6 +339,43 @@ pub(in crate::server) fn serve(root: &Path, native_checks: bool, output_dirs: Ve
 }
 
 pub(super) fn serve_roots(profiles: Vec<super::devices::WorkspaceProfile>, selectable: bool, admission: super::node_access::Admission) -> io::Result<()> {
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc};
+    let disconnected = Arc::new(AtomicBool::new(false));
+    let reader_state = disconnected.clone();
+    let (sender, receiver) = mpsc::sync_channel::<io::Result<Vec<u8>>>(1);
+    // Stdio is only an adapter: the workspace loop owns no transport handles.
+    std::thread::spawn(move || {
+        let mut reader = io::stdin().lock();
+        loop {
+            let mut frame = Vec::new();
+            match read_frame(&mut reader, &mut frame) {
+                Ok(true) => { if sender.try_send(Ok(frame)).is_err() { break; } }
+                Ok(false) => break,
+                Err(error) => { reader_state.store(true, Ordering::Release); let _ = sender.try_send(Err(error)); break; }
+            }
+        }
+        reader_state.store(true, Ordering::Release);
+    });
+    let mut writer = io::stdout().lock();
+    serve_roots_on(profiles, selectable, admission, receiver, &disconnected, |reply| {
+        write_frame(&mut writer, reply)
+    })
+}
+
+/// Run one logical workspace session on an already authenticated transport.
+/// The adapter must supply a bounded queue and set disconnected on loss of
+/// the logical session (even while a command is waiting for approval).
+/// Do not carry sessions across reconnects; their mode, versions and root
+/// identity belong to this session only.
+pub(super) fn serve_roots_on(
+    profiles: Vec<super::devices::WorkspaceProfile>,
+    selectable: bool,
+    admission: super::node_access::Admission,
+    receiver: std::sync::mpsc::Receiver<io::Result<Vec<u8>>>,
+    disconnected: &std::sync::atomic::AtomicBool,
+    mut respond: impl FnMut(&Value) -> io::Result<()>,
+) -> io::Result<()> {
+    use std::sync::{atomic::Ordering, mpsc};
     admission.check()?;
     use super::remote_workspaces::RemoteRoot;
     let mut entries = Vec::new();
@@ -366,32 +403,14 @@ pub(super) fn serve_roots(profiles: Vec<super::devices::WorkspaceProfile>, selec
     lock.try_lock().map_err(|error| io::Error::other(format!("Node session unavailable: {error}")))?;
     admission.check()?;
 
-    use std::sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc};
-    let disconnected = Arc::new(AtomicBool::new(false));
-    let reader_state = disconnected.clone();
-    let (sender, receiver) = mpsc::sync_channel::<io::Result<Vec<u8>>>(1);
-    // Read independently of command execution so EOF cancels an outstanding
-    // approval or running command. Never process multiple frames concurrently.
-    std::thread::spawn(move || {
-        let mut reader = io::stdin().lock();
-        loop {
-            let mut frame = Vec::new();
-            match read_frame(&mut reader, &mut frame) {
-                Ok(true) => { if sender.try_send(Ok(frame)).is_err() { break; } }
-                Ok(false) => break,
-                Err(error) => { reader_state.store(true, Ordering::Release); let _ = sender.try_send(Err(error)); break; }
-            }
-        }
-        reader_state.store(true, Ordering::Release);
-    });
     let mut workspace = if selectable { None } else {
         let (_, root, backend, policy, approval) = &entries[0];
-        Some(Workspace { root, root_guard:super::remote_fs::Root::capture(root)?, versions:FileVersions::default(), native_backend:*backend, policy:policy.clone(), approval:*approval, disconnected:&disconnected, admission:&admission, mode:None })
+        Some(Workspace { root, root_guard:super::remote_fs::Root::capture(root)?, versions:FileVersions::default(), native_backend:*backend, policy:policy.clone(), approval:*approval, disconnected, admission:&admission, mode:None })
     };
-    let mut writer = io::stdout().lock();
     let mut last_id = None;
     loop {
         admission.check()?;
+        if disconnected.load(Ordering::Acquire) { break; }
         let frame = match receiver.recv_timeout(Duration::from_millis(200)) {
             Ok(frame) => frame?,
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
@@ -399,6 +418,10 @@ pub(super) fn serve_roots(profiles: Vec<super::devices::WorkspaceProfile>, selec
         };
         admission.check()?;
         if disconnected.load(Ordering::Acquire) { break; }
+        // The multiplexed adapter must not be able to bypass stdio's bound.
+        if frame.len() > MAX_FRAME || frame.last() != Some(&b'\n') {
+            return Err(invalid("Incomplete or oversized Node frame"));
+        }
         let reply = match serde_json::from_slice::<Request>(&frame) {
             Ok(request) if request.version != VERSION => {
                 json!({"version": VERSION, "id": request.id, "ok": false, "error": "Unsupported protocol version"})
@@ -417,7 +440,7 @@ pub(super) fn serve_roots(profiles: Vec<super::devices::WorkspaceProfile>, selec
                         Err(invalid("Workspace selection is immutable"))
                     } else if let Some((_, root, backend, policy, approval)) = entries.iter().find(|(entry, _, _, _, _)|
                         input["id"].as_str() == Some(entry.id.as_str()) && input["root"].as_str() == Some(entry.root.as_str())) {
-                        let mut selected = Workspace { root, root_guard:super::remote_fs::Root::capture(root)?, versions:FileVersions::default(), native_backend:*backend, policy:policy.clone(), approval:*approval, disconnected:&disconnected, admission:&admission, mode:None };
+                        let mut selected = Workspace { root, root_guard:super::remote_fs::Root::capture(root)?, versions:FileVersions::default(), native_backend:*backend, policy:policy.clone(), approval:*approval, disconnected, admission:&admission, mode:None };
                         let result = selected.execute(&json!({"tool":"hello"}));
                         if result.is_ok() { workspace = Some(selected); }
                         result
@@ -438,17 +461,17 @@ pub(super) fn serve_roots(profiles: Vec<super::devices::WorkspaceProfile>, selec
         // Suppress results of an operation revoked while it was in flight.
         // Already applied filesystem changes are not rolled back.
         admission.check()?;
-        write_frame(&mut writer, &reply)?;
+        if disconnected.load(Ordering::Acquire) { break; }
+        respond(&reply)?;
     }
     Ok(())
 }
 
-// Keep the transport separate from workspace operations. Future Pi integration
-// can use a session without changing the protocol or starting SSH for every tool.
+// A Session owns one logical, ordered workspace conversation, not a network connection.
 pub(super) struct Session {
-    child: tokio::process::Child,
-    input: tokio::process::ChildStdin,
-    output: BufReader<tokio::process::ChildStdout>,
+    child: Option<tokio::process::Child>,
+    input: Box<dyn tokio::io::AsyncWrite + Send + Unpin>,
+    output: BufReader<Box<dyn tokio::io::AsyncRead + Send + Unpin>>,
     next_id: u64,
     usable: bool,
     pub(super) native_checks: bool,
@@ -475,7 +498,26 @@ impl Session {
             .kill_on_drop(true).spawn()?;
         let input = child.stdin.take().ok_or_else(|| invalid("Missing SSH input"))?;
         let output = child.stdout.take().ok_or_else(|| invalid("Missing SSH output"))?;
-        Ok(Self { child, input, output: BufReader::new(output), next_id: 1, usable: true, native_checks: false, output_dirs: Vec::new() })
+        let mut session = Self::from_io(input, output);
+        session.child = Some(child);
+        Ok(session)
+    }
+
+    /// The caller owns transport authentication, routing, and logical stream
+    /// teardown. Dropping the stream must never replay an uncertain request.
+    pub(super) fn from_io(
+        input: impl tokio::io::AsyncWrite + Send + Unpin + 'static,
+        output: impl tokio::io::AsyncRead + Send + Unpin + 'static,
+    ) -> Self {
+        Self {
+            child: None,
+            input: Box::new(input),
+            output: BufReader::new(Box::new(output)),
+            next_id: 1,
+            usable: true,
+            native_checks: false,
+            output_dirs: Vec::new(),
+        }
     }
 
     /// One negotiation path for the dashboard, CLI probe and actual tasks.
@@ -556,7 +598,8 @@ impl Session {
     pub(super) async fn close(mut self) -> io::Result<()> {
         self.input.shutdown().await?;
         drop(self.input);
-        let status = tokio::time::timeout(Duration::from_secs(5), self.child.wait())
+        let Some(mut child) = self.child.take() else { return Ok(()); };
+        let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
             .await.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SSH did not exit after EOF"))??;
         if status.success() { Ok(()) } else { Err(io::Error::other(format!("SSH exited with {status}"))) }
     }
