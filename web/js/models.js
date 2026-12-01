@@ -4,7 +4,7 @@ import { createContextSettings } from './context-settings.js';
 import { createResourceSettings } from './resource-settings.js';
 import { modelResponseError, postModel, sameModelName } from './model-api.js';
 import { createModelList } from './model-list.js';
-import { duration, element, get, memoryAmount, oneDecimal, whole, modelCatalogNames, providerModelLabel, importedModelLabel } from './ui.js';
+import { duration, element, get, memoryAmount, whole, modelCatalogNames, providerModelLabel, importedModelLabel } from './ui.js';
 
 const farFuture = 100 * 365 * 24 * 60 * 60 * 1000;
 
@@ -978,8 +978,9 @@ function createRoleSettings(session, onSaved, catalogSelector, switchButtons) {
         body: JSON.stringify(draft),
       });
       if (!response.ok) throw new Error(await response.text());
+      const next = await response.json();
       roleDrafts.delete(mode());
-      acceptRoles(await response.json());
+      acceptRoles(next);
       feedback.textContent = 'Уровни сохранены.';
     } catch (error) {
       feedback.textContent = error.message || 'Не удалось сохранить уровни интеллекта моделей.';

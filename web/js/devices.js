@@ -459,7 +459,7 @@ export function createDevices() {
     pairGenerate.disabled = !canPair || !pairTrust.checked || !pairHost.value.trim()
       || !pairUser.value.trim() || !pairExe.value.trim() || !pairKey.value.trim()
       || !Number.isInteger(Number(pairPort.value)) || Number(pairPort.value) < 1 || Number(pairPort.value) > 65535;
-    pairUse.disabled = unavailable || nodeMode || !pairing;
+    pairUse.disabled = unavailable || nodeMode || !pairingLoaded || !pairing;
     pairRotate.disabled = unavailable || nodeMode || !pairingLoaded || !pairing;
     const managed = alias.value.trim() === 'lyra-paired-node';
     tunnelSettings.hidden = managed;
@@ -600,6 +600,8 @@ export function createDevices() {
         runtimeSettings.open = Boolean(profile && !installedRuntimes.some(item => sameRuntime(profile.pi_runtime, item.root) && profile.pi_entry === item.entry));
       }
       pairingLoaded = false;
+      pairing = null;
+      renderPairing();
       pairStatus.textContent = 'Загружаем данные сопряжения…';
       try {
         const response = await request('pairing');
