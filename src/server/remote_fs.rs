@@ -28,6 +28,33 @@ impl Root {
         Ok(root)
     }
 
+    /// Persist the OS directory identity, not mutable modification times.
+    /// The live descriptor is also retained across reconnects.
+    pub(super) fn identity(&self) -> io::Result<String> {
+        self.check()?;
+        let meta = self.handle.metadata()?;
+        let birth = meta.created().ok().and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|time| format!("{}:{}", time.as_secs(), time.subsec_nanos())).unwrap_or_default();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Ok(format!("unix:{}:{}:{birth}", meta.dev(), meta.ino()))
+        }
+        #[cfg(windows)]
+        {
+            let info = windows_info(&self.handle)?;
+            Ok(format!("windows:{}:{}:{}:{birth}", info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow))
+        }
+        #[cfg(not(any(unix, windows)))]
+        Err(denied("Remote filesystem identity unavailable"))
+    }
+
+    pub(super) fn duplicate(&self, path: &Path) -> io::Result<Self> {
+        if self.path != path { return Err(denied("Pinned workspace path changed")); }
+        self.check()?;
+        Ok(Self { path: self.path.clone(), handle: self.handle.try_clone()? })
+    }
+
     pub(in crate::server) fn check(&self) -> io::Result<()> {
         if self.path.canonicalize()?.as_path() != self.path.as_path() {
             return Err(denied("Remote workspace root changed"));
