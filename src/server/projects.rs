@@ -19,10 +19,17 @@ use crate::{benchmark, context, run::CHAT_THINKING_LIMIT};
 
 use super::App;
 
+mod chat;
 pub(super) mod folder_picker;
 pub(super) mod group_context;
 pub(super) mod queue;
 pub(super) mod write_scope;
+
+// Stable IDs are shared by project submissions, dashboard chats and MCP sessions.
+pub(super) fn is_session_id(value: &str) -> bool {
+    (1..=80).contains(&value.len())
+        && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+}
 
 type HttpError = (StatusCode, String);
 type Result<T> = std::result::Result<T, HttpError>;
@@ -268,8 +275,8 @@ pub(super) fn routes() -> Router<Arc<App>> {
         .route("/projects/{project_id}/groups/{group_id}/context", get(read_group_context))
         .route("/projects/groups/context", post(update_group_context))
         .route("/projects/{project_id}/sessions/{session_id}", get(history))
-        .route("/projects/run", post(super::mcp::run_project_chat))
-        .route("/projects/run/stop", post(super::mcp::stop_project_chat))
+        .route("/projects/run", post(chat::run_project_chat))
+        .route("/projects/run/stop", post(chat::stop_project_chat))
         .route("/projects/tasks", post(queue::enqueue_http))
         .route("/projects/tasks/cancel", post(queue::cancel_http))
         .route("/projects/tasks/retry", post(queue::retry_http))
