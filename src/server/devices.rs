@@ -57,7 +57,11 @@ fn read_node_profile(data: &Path) -> io::Result<Option<NodeProfile>> {
     }
 }
 pub(super) fn load_node_for_start(data: &Path) -> io::Result<NodeProfile> {
-    read_node_profile(data)?.ok_or_else(|| io::Error::other("Configure the local Node profile in Devices first"))?.validate()
+    let profile = read_node_profile(data)?.ok_or_else(|| io::Error::other("Configure the local Node profile in Devices first"))?;
+    let original = profile.root.clone();
+    let validated = profile.validate()?;
+    if validated.root != original { return Err(io::Error::other("Saved Node workspace changed; verify and save it locally again")); }
+    Ok(validated)
 }
 
 fn profile_path(data: &Path) -> PathBuf { data.join("compute-profile.json") }
