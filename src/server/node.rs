@@ -49,7 +49,7 @@ impl Compute {
         expected.iter().zip(actual).fold(0u8, |diff, (a, b)| diff | (*a ^ *b)) == 0
     }
 
-    pub(super) async fn connect(&self) -> io::Result<Session> {
+    pub(super) async fn connect(&self, review: bool) -> io::Result<Session> {
         let mut session = Session::connect(&self.alias)?;
         let hello = session.request(json!({"tool": "hello"})).await?;
         if hello["protocol"].as_u64() != Some(VERSION)
@@ -62,7 +62,11 @@ impl Compute {
         }
         session.native_checks = matches!(hello["sandbox_backend"].as_str(), Some("seatbelt" | "bubblewrap-seccomp"))
             && hello["capabilities"].as_array().is_some_and(|caps| caps.iter().any(|cap| cap == "run_sandboxed_check"));
-        if session.native_checks && hello["capabilities"].as_array().is_some_and(|caps| caps.iter().any(|cap| cap == "run_sandboxed_build")) {
+        let mode_supported = hello["capabilities"].as_array().is_some_and(|caps| caps.iter().any(|cap| cap == "set_session_mode"));
+        if mode_supported {
+            session.request(json!({"tool":"set_session_mode","mode":if review { "review" } else { "work" }})).await?;
+        }
+        if !review && mode_supported && session.native_checks && hello["capabilities"].as_array().is_some_and(|caps| caps.iter().any(|cap| cap == "run_sandboxed_build")) {
             let dirs = hello["sandbox_output_dirs"].as_array().ok_or_else(|| invalid("Missing sandbox output policy"))?;
             if dirs.is_empty() || dirs.len() > 16 || dirs.iter().any(|dir| dir.as_str().is_none_or(|dir| dir.is_empty())) {
                 return Err(invalid("Invalid Node sandbox output policy"));
@@ -98,6 +102,7 @@ struct Workspace<'a> {
     versions: FileVersions,
     native_backend: Option<&'static str>,
     policy: super::sandbox::Policy,
+    mode: Option<bool>, // Some(true) = review, immutable after negotiation
 }
 
 impl Workspace<'_> {
@@ -108,7 +113,7 @@ impl Workspace<'_> {
         }
         match request["tool"].as_str() {
             Some("hello") => {
-                let mut capabilities = vec!["read", "write", "edit", "mkdir", "ls", "instructions", "status"];
+                let mut capabilities = vec!["read", "write", "edit", "mkdir", "ls", "instructions", "status", "set_session_mode"];
                 if self.native_backend.is_some() { capabilities.push("run_sandboxed_check"); }
                 if self.native_backend.is_some() && self.policy.writable() { capabilities.push("run_sandboxed_build"); }
                 Ok(json!({
@@ -123,13 +128,22 @@ impl Workspace<'_> {
                 "terminal": false,
             }))
             },
+            Some("set_session_mode") => {
+                if self.mode.is_some() { return Err(invalid("Session mode is immutable")); }
+                self.mode = Some(match request["mode"].as_str() {
+                    Some("review") => true,
+                    Some("work") => false,
+                    _ => return Err(invalid("Expected review or work mode")),
+                });
+                Ok(json!({}))
+            },
             Some("run_sandboxed_check") => {
                 if self.native_backend.is_none() { return Err(invalid("SANDBOX_UNAVAILABLE: native checks are not authorized")); }
                 let script = request["command"].as_str().ok_or_else(|| invalid("Expected command"))?;
                 super::commands::run_native_check(self.root, script, &super::sandbox::Policy::default())
             },
             Some("run_sandboxed_build") => {
-                if self.native_backend.is_none() || !self.policy.writable() {
+                if self.mode != Some(false) || self.native_backend.is_none() || !self.policy.writable() {
                     return Err(invalid("SANDBOX_UNAVAILABLE: no owner-authorized persistent output directories"));
                 }
                 let script = request["command"].as_str().ok_or_else(|| invalid("Expected command"))?;
@@ -172,6 +186,7 @@ impl Workspace<'_> {
                 self.versions.read_scoped(self.root, &request.to_string())
             }
             Some("write" | "edit" | "mkdir") => {
+                if self.mode == Some(true) { return Err(invalid("Read-only review session")); }
                 relative_path(request)?;
                 // This entire workspace session holds the process-wide node lock.
                 // No other cooperating Node can run concurrently in this account.
@@ -228,7 +243,7 @@ pub(in crate::server) fn serve(root: &Path, native_checks: bool, output_dirs: Ve
     let policy = if native_checks { super::sandbox::Policy::new(&root, output_dirs)? }
         else if output_dirs.is_empty() { super::sandbox::Policy::default() }
         else { return Err(invalid("Output directories require native checks")); };
-    let mut workspace = Workspace { root: &root, versions: FileVersions::default(), native_backend, policy };
+    let mut workspace = Workspace { root: &root, versions: FileVersions::default(), native_backend, policy, mode: None };
     let mut reader = io::stdin().lock();
     let mut writer = io::stdout().lock();
     let mut frame = Vec::new();
