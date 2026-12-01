@@ -229,7 +229,7 @@ impl Link {
         let (request_tx, request_rx) = mpsc::channel(MAX_CALLS);
         let (reply_tx, reply_rx) = mpsc::channel(MAX_CALLS);
         let (incoming_tx, incoming) = mpsc::channel(MAX_CALLS);
-        let (closed, closed_rx) = watch::channel(false);
+        let (closed, mut closed_rx) = watch::channel(false);
         let shared = Arc::new(Shared {
             role, closed, requests: request_tx, replies: reply_tx,
             state: Mutex::new(State { closed: false, next_id: 1, pending: BTreeMap::new(), incoming: 0 }),
@@ -239,7 +239,7 @@ impl Link {
             let result = tokio::select! {
                 result = receive(reader, driver.clone(), incoming_tx) => result,
                 result = transmit(writer, request_rx, reply_rx) => result,
-                _ = wait_closed(closed_rx) => Ok(()),
+                _ = wait_closed(&mut closed_rx) => Ok(()),
             };
             // Do not log request/response contents or credentials.
             if let Err(error) = result { eprintln!("Lyra link closed: {:?}", error.kind()); }
@@ -264,8 +264,7 @@ impl Drop for Link {
     fn drop(&mut self) { self.handle.close(); }
 }
 
-async fn wait_closed(mut closed: impl std::borrow::BorrowMut<watch::Receiver<bool>>) {
-    let closed = closed.borrow_mut();
+async fn wait_closed(closed: &mut watch::Receiver<bool>) {
     let _ = closed.wait_for(|closed| *closed).await;
 }
 
