@@ -922,6 +922,18 @@
       <input id="device-tunnel-alias" type="text" maxlength="128" pattern="[a-zA-Z0-9][a-zA-Z0-9._\-]*" placeholder="lyra-mac-tunnel" required spellcheck="false">
       <label class="pin pin-switch"><input id="device-auto-tunnel" class="visually-hidden" type="checkbox" role="switch"><span class="settings-switch" aria-hidden="true"></span>Автоматически поднимать SSH-туннель</label>
       <p class="secondary">Только фиксированный порт 8788 на loopback. При разрыве управляемого туннеля Compute-only завершится.</p>
+      <section id="device-runtime-installer" class="device-fields device-security" hidden>
+        <strong>Подготовка изолированного Pi</strong>
+        <p class="secondary">Windows: Lyra использует установленный Node.js с npm, скачивает отдельную копию официального Pi без скриптов установки и настраивает права чтения для AppContainer. Обычная установка Pi не изменяется.</p>
+        <label for="device-runtime-version">Версия Pi</label>
+        <input id="device-runtime-version" type="text" value="latest" spellcheck="false" placeholder="latest или точная версия">
+        <div class="model-actions">
+          <button id="device-runtime-install" type="button" class="unload">Подготовить runtime</button>
+          <button id="device-runtime-reuse" type="button" class="unload" hidden>Выбрать подготовленный</button>
+        </div>
+        <p id="device-runtime-status" class="secondary" role="status"></p>
+        <p class="secondary">Для установки нужен доступ к npm registry. Новая версия сохраняется отдельно; после подготовки проверь и сохрани профиль. Установка не доказывает работоспособность песочницы.</p>
+      </section>
       <label for="device-runtime">Доверенный runtime Pi на ПК</label>
       <input id="device-runtime" type="text" placeholder="C:\LyraRuntime" spellcheck="false" required>
       <label for="device-entry">Относительный путь к CLI Pi в runtime</label>

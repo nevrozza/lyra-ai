@@ -314,6 +314,7 @@ pub(super) fn routes() -> Router<Arc<App>> {
         .route("/devices/node/approvals/{id}/stop", post(node_stop))
         .route("/devices/pairing", get(pairing_settings).post(enroll_pairing))
         .route("/devices/pairing/authorize", post(authorize_pairing))
+        .route("/devices/runtime/install", post(install_runtime))
         .route("/devices/probe", post(probe))
         .route("/devices/token", post(reveal))
         .route("/devices/token/rotate", post(rotate))
@@ -330,13 +331,31 @@ fn snapshot(data: &Path) -> ApiResult<Value> {
     let profile = read_profile(data).map_err(failed)?;
     let token_ready = read_token(data).map_err(failed)?.is_some();
     let binding = binding(data).map_err(failed)?;
-    Ok(Json(json!({"profile":profile,"token_ready":token_ready,"binding":binding})))
+    Ok(Json(json!({"profile":profile,"token_ready":token_ready,"binding":binding,
+        "runtime_install_supported":super::managed_runtime::supported(),
+        "managed_runtime":super::managed_runtime::last()})))
 }
 
 async fn settings(State(app): State<Arc<App>>) -> ApiResult<Value> {
     local_setup(&app)?;
     let _guard = app.device_setup.lock().await;
     snapshot(&crate::data_directory())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InstallRuntime {
+    version: String,
+    confirmed: bool,
+}
+
+async fn install_runtime(State(app): State<Arc<App>>, Json(request): Json<InstallRuntime>) -> ApiResult<Value> {
+    local_setup(&app)?;
+    if !request.confirmed { return Err(bad("Explicit local installation confirmation required")); }
+    let _guard = app.device_setup.try_lock().map_err(|_| (StatusCode::CONFLICT, "Device setup is busy".into()))?;
+    if app.task.borrow().closed() { return Err(bad("Lyra is stopping")); }
+    let installed = super::managed_runtime::install(request.version).await.map_err(bad)?;
+    Ok(Json(json!({"runtime":installed})))
 }
 
 #[derive(Deserialize)]

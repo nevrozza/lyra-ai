@@ -561,7 +561,54 @@ This is separate from the laptop's command sandbox: it confines the agent
 harness itself on the compute machine. No container daemon, VM, Codex
 account or additional inference model is needed.
 
-Create a directory containing only trusted runtime files. It must contain
+**Windows guided preparation:** In the ordinary dashboard, open System →
+Devices → Compute PC → Prepare runtime. Select latest (the stable registry
+tag, resolved at preparation time) or an exact stable Pi version. Lyra
+looks for an installed Node.js with its npm CLI (standard Program Files,
+Pi's local Node directory, or absolute PATH entries). Use trusted Node.js
+22.19 or newer. If npm is missing, install official Node.js locally and
+restart Lyra; the guided preparation does not install or update system
+Node.js.
+
+After explicit local confirmation Lyra resolves the official
+@earendil-works/pi-coding-agent package using the public HTTPS npm registry
+and a private temporary npm configuration/cache. It checks the generated
+lockfile for registry-only dependencies and integrity fields before
+npm ci, checks it again afterwards, and checks the package identity,
+resolved version and relative CLI bin entry. Both npm calls disable
+lifecycle scripts and bin links; existing npm credentials and Node
+environment overrides are not passed through. Registry resolution and
+package extraction still trust the installed npm/Node tools and the
+upstream supply chain; integrity is not an independent security audit.
+An incompatible package or non-registry dependency can fail preparation.
+
+The installer copies the installed node.exe into the fresh runtime,
+rejects reparse points, hardlinked files and oversized extracted trees,
+then grants ALL APPLICATION PACKAGES RX only on that tree. It never grants
+access to the private Lyra data directory. The resulting directory is
+published under the fixed sibling LyraAI-runtime next to LyraAI in the
+local application data directory. Each installation uses a new directory;
+previously selected runtimes are not overwritten or automatically deleted.
+Keep the local application data and runtime parent owner-controlled and
+do not grant app containers write access through inherited ACLs.
+
+The form selects the newly prepared runtime and its discovered entrypoint.
+Save the device profile explicitly to use it. The last successful
+preparation can be selected again without downloading. Preparing another
+version does not change a saved profile or update a running worker.
+Preparation failures are reported in the form and in the local
+LyraAI/compute-runtime-install.log. No remote MCP tool can invoke this
+installer. The initial download may consume significant disk space and
+take time; extraction limits are checked after download, not a disk quota.
+The normal Pi installation and its configuration are unchanged.
+
+Windows guided preparation is experimental; it checks the runtime layout
+and provisions permissions, but does not execute Pi or prove AppContainer
+isolation. Verify actual protected model/tool calls on the PC. On macOS
+and Linux, or when using a custom Windows runtime, retain the manual
+procedure below.
+
+**Manual preparation:** Create a directory containing only trusted runtime files. It must contain
 a native Node.js executable (node.exe on Windows, node on Unix) and the
 installed Pi JavaScript CLI and its dependencies. Use the same Pi package
 and compatible Node version as your existing working Lyra installation;

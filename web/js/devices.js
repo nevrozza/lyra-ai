@@ -20,6 +20,23 @@ export function createDevices() {
   const tunnel = get('device-tunnel-alias');
   const runtime = get('device-runtime');
   const entry = get('device-entry');
+  const runtimeInstaller = get('device-runtime-installer');
+  const runtimeVersion = get('device-runtime-version');
+  const runtimeInstall = get('device-runtime-install');
+  const runtimeReuse = get('device-runtime-reuse');
+  const runtimeStatus = get('device-runtime-status');
+  let runtimeSupported = false;
+  let preparedRuntime = null;
+  function validRuntimeVersion(value) {
+    return value === 'latest' || (value.length <= 32 && /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/.test(value));
+  }
+  function selectPreparedRuntime() {
+    if (!preparedRuntime) return;
+    runtime.value = preparedRuntime.root;
+    entry.value = preparedRuntime.entry;
+    runtimeStatus.textContent = 'Pi ' + preparedRuntime.version + ' выбран. Сохрани профиль для применения.';
+    update();
+  }
   const strata = get('device-start-strata');
   const autoTunnel = get('device-auto-tunnel');
   const probe = get('device-probe');
@@ -399,6 +416,11 @@ export function createDevices() {
       additional: nodeProfile.additional ?? [],
     });
     for (const field of [alias, tunnel, runtime, entry, strata, autoTunnel]) field.disabled = !online || busy || nodeMode;
+    runtimeInstaller.hidden = !runtimeSupported || nodeMode;
+    runtimeVersion.disabled = !online || busy || nodeMode || !runtimeSupported;
+    runtimeInstall.disabled = runtimeVersion.disabled || !validRuntimeVersion(runtimeVersion.value.trim());
+    runtimeReuse.hidden = !preparedRuntime;
+    runtimeReuse.disabled = runtimeVersion.disabled || !preparedRuntime;
     if (managed) {
       tunnel.value = 'lyra-paired-tunnel';
       autoTunnel.checked = true;
@@ -430,6 +452,9 @@ export function createDevices() {
   }
   function accept(snapshot) {
     profile = snapshot.profile;
+    runtimeSupported = snapshot.runtime_install_supported === true;
+    preparedRuntime = snapshot.managed_runtime ?? null;
+    runtimeStatus.textContent = preparedRuntime ? 'Последний подготовленный Pi: ' + preparedRuntime.version : 'Отдельный runtime ещё не подготовлен.';
     pinned = Boolean(snapshot.binding);
     renderPairing();
     tokenReady = snapshot.token_ready;
@@ -640,7 +665,29 @@ export function createDevices() {
     renderObserved(null);
     update();
   });
-  for (const field of [tunnel, runtime, entry, strata, autoTunnel]) field.addEventListener('input', update);
+  for (const field of [tunnel, runtime, entry, strata, autoTunnel, runtimeVersion]) field.addEventListener('input', update);
+  runtimeReuse.addEventListener('click', () => {
+    if (!runtimeReuse.disabled) selectPreparedRuntime();
+  });
+  runtimeInstall.addEventListener('click', () => {
+    if (runtimeInstall.disabled) return;
+    const version = runtimeVersion.value.trim();
+    if (!window.confirm('Скачать официальный Pi (' + version + ') и зависимости из npm registry? Для подготовки будет использован доверенный установленный Node.js. Установка выполняется на этом ПК.')) return;
+    action(async current => {
+      runtimeStatus.textContent = 'Подготовка Node.js и установка Pi…';
+      say('Устанавливаем отдельный runtime. Не переключай режим Lyra во время установки.');
+      try {
+        const response = await request('runtime/install', {version, confirmed: true});
+        preparedRuntime = response.runtime;
+        if (!current()) return;
+        selectPreparedRuntime();
+        say('Runtime подготовлен. Проверь настройки и сохрани профиль.');
+      } catch (error) {
+        runtimeStatus.textContent = 'Не удалось подготовить runtime: ' + error.message;
+        throw error;
+      }
+    });
+  });
   probe.addEventListener('click', () => action(async current => {
     const target = alias.value.trim();
     say('Проверяем SSH и возможности Node…');
