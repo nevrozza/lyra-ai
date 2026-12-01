@@ -10,7 +10,7 @@ use std::{
 // Use identical line boundaries for both fresh parsing and prefix validation.
 // The digest is an in-memory cache fingerprint, not a security guarantee.
 // Even atomic replacements can reuse the parser if their prefix is unchanged.
-pub(super) fn verified_prefix(
+fn verified_prefix(
     reader: &mut impl BufRead, length: u64, digest: u64,
 ) -> io::Result<Option<DefaultHasher>> {
     let mut prefix = reader.take(length);
@@ -102,7 +102,7 @@ impl Store {
         });
         // Running cancellations have an independently persisted timestamped notice.
         let status_message = status_message.filter(|message| {
-            !(!all_stops.is_empty() && message.text == USER_STOP_TEXT)
+            all_stops.is_empty() || message.text != USER_STOP_TEXT
         });
         let path = self.session_file(key.project_session_id);
         let file = match fs::File::open(&path) {
