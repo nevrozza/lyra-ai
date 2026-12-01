@@ -169,7 +169,9 @@ pub(super) async fn run_pi(
     };
     let context_window = tokens.expect("Pi context selected before delegation");
     if app.resources.limits().collect_runtime {
-        // Use the last ordinary telemetry sample only; never poll for profiling.
+        // A manual-window run may start without any dashboard sample.
+        // Capture a baseline through the shared cache before model preparation.
+        super::runtime::sample_metrics(&app, false).await;
         let record = model_settings(&app,&model).ok();
         let cache=app.metrics.lock().await;
         let baseline=cache.peek().filter(|(at,_)|at.elapsed()<std::time::Duration::from_secs(8));
