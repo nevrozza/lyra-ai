@@ -298,6 +298,55 @@ version). The profile UI and managed tunnel require manual verification on actua
 hosts before use. A tunnel disconnect during a task may leave remote file
 changes applied; inspect the workspace before retrying.
 
+### Remote security review: filesystem and worker boundaries
+
+Node now captures the identity of the selected workspace directory when
+a session is established. Replacing the directory at the same path does
+not inherit that session. Remote reads and AGENTS.md reads reject linked
+regular files, symlinks, special files, and mount crossings; Unix reads
+open components relative to the captured directory descriptor with
+no-follow checks and read from the validated file handle. Linux also
+checks descriptor mount IDs and nested mountinfo entries, including
+same-filesystem bind mounts. Windows file-only Node checks reparse
+attributes, link count, volume and root file identity. Work/Review
+negotiation is required before file operations, including single-root
+sessions. Local file tools retain their existing behavior.
+
+Remote mutation and directory listing still use path-based filesystem
+operations with repeated preflight checks. They are NOT an atomic
+descriptor-relative mutation boundary against arbitrary concurrent
+local filesystem changes. The owner must use dedicated project roots and
+avoid untrusted local writers, nested mounts, reparse points, or links to
+sensitive files. Native shell checks are governed by the platform OS
+sandbox, not the file RPC: the shell can read data already exposed inside
+the approved workspace, including hardlinked files, and approved system
+read roots. Linux native checks now refuse nested mounts in the whole
+workspace. Native output-root overlap checks use normalized path keys.
+
+On Windows the compute worker is started suspended. Before it resumes,
+the launcher verifies the exact newly created AppContainer SID, an empty
+capability list, membership in the dedicated Job Object, and pipe-only
+inherited standard handles. Failed verification terminates the suspended
+child. This does not replace checking Windows ACLs and the platform's
+existing AppContainer-readable objects. The inference broker accepts only
+client-side function tool definitions and supported inline media, not
+engine-hosted tools or external media sources.
+
+Remaining security review items: descriptor-relative remote mutations and
+directory enumeration, actual Windows/macOS/Linux sandbox enforcement and
+toolchain compatibility, stronger process-tree teardown and resource
+quotas, and independent verification of SSH server forwarding restrictions.
+No real-host isolation tests have been run. Never treat static review as
+proof that a sandbox is effective.
+
+Manual checks for this review: in scratch directories test a replaced
+workspace directory, symlink, hardlinked file, Linux bind mount, denied
+review mutation, and successful ordinary reads/edits. Test both providers
+with text, function tools and inline images in protected Compute-only.
+On Windows inspect the worker's AppContainer SID, capabilities, job
+membership and filesystem/network restrictions. Recheck approval,
+revocation and cancellation with real SSH sessions.
+
 ### Multiple remote projects
 
 In the laptop's Devices → Node settings, keep the existing primary folder
