@@ -11,7 +11,7 @@ use tokio::{
     process::{ChildStdin, Command},
 };
 
-use crate::{benchmark::{AgentUsage, CodeModeSample, tasks::{Fixture,Scenario}}, ollama, run::ContextNotice};
+use crate::{benchmark::{CodeModeSample, tasks::{Fixture,Scenario}}, ollama, run::ContextNotice};
 
 use super::{
     commands, projects, providers::{ModelRef, PiProvider, Provider},
@@ -19,140 +19,6 @@ use super::{
 };
 
 const WORK_HANDOFF_RULE: &str = "\n\n# Work result\nVerify each material claim using an appropriate actual check; distinguish static inspection from tests/builds/runtime/rendering. Report observed results and necessary checks denied, skipped or unavailable. Before the final answer call finish_task directly with completed or blocked and a factual summary (changes or findings, checks, unmet requirements). Completed means the assigned work is finished, not that a review's implementation verdict is pass. Use blocked for unfinished work or essential missing verification. Return the requested handoff or exact verdict format; if you do more tool work, update finish_task before ending.\n";
-
-fn input_window_exhausted(input: Option<u64>, output: Option<u64>, window: Option<u32>) -> bool {
-    input.zip(window).is_some_and(|(input, window)| input.saturating_add(output.unwrap_or(0)) >= u64::from(window))
-}
-
-// Evidence records successful guarded operations, not the model's claims.
-// It does not establish that the files satisfy the assignment.
-const RECENT_MUTATION_LIMIT: usize = 32;
-
-#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
-struct ConfirmedMutation {
-    tool: String,
-    path: String,
-}
-
-#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
-pub(super) struct WorkProgress {
-    generation_stop_reason: Option<String>,
-    confirmation_status: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    confirmation_summary: Option<String>,
-    handoff_complete: bool,
-    // Legacy persisted diagnostic; new runs never auto-continue.
-    #[serde(default)]
-    continuation_attempts: u8,
-    confirmed_mutation_count: usize,
-    recent_mutations: Vec<ConfirmedMutation>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    diagnostics: Option<PiDiagnostics>,
-}
-
-#[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
-struct PiDiagnostics {
-    context_selection: String,
-    context_window: Option<u32>,
-    last_input_tokens: Option<u64>,
-    last_output_tokens: Option<u64>,
-    observed_ollama_context_tokens: Option<u64>,
-    provider_request_count: u64,
-    last_provider_request: Option<Value>,
-    elapsed_ms: u64,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    tool_timings: Vec<tool_stream::Timing>,
-}
-
-impl Default for WorkProgress {
-    fn default() -> Self {
-        Self {
-            generation_stop_reason: None,
-            confirmation_status: "unconfirmed".into(),
-            confirmation_summary: None,
-            handoff_complete: false,
-            continuation_attempts: 0,
-            confirmed_mutation_count: 0,
-            recent_mutations: Vec::new(),
-            diagnostics: None,
-        }
-    }
-}
-
-impl WorkProgress {
-    fn invalidate_confirmation(&mut self) {
-        self.confirmation_status = "unconfirmed".into();
-        self.confirmation_summary = None;
-    }
-
-    fn confirm(&mut self, request: &str) -> Result<(), String> {
-        self.invalidate_confirmation();
-        let value: Value = serde_json::from_str(request).map_err(|error| error.to_string())?;
-        let status = value["status"].as_str()
-            .filter(|status| matches!(*status, "completed" | "blocked"))
-            .ok_or("Use status completed or blocked")?;
-        let summary = value["summary"].as_str().map(str::trim)
-            .filter(|summary| !summary.is_empty() && summary.chars().count() <= 2000)
-            .ok_or("Provide a concrete outcome or blocker in summary (1–2000 characters)")?;
-        self.confirmation_status = status.into();
-        self.confirmation_summary = Some(summary.into());
-        Ok(())
-    }
-
-    fn reported_blocker(&self) -> Option<&str> {
-        if self.confirmation_status == "blocked" {
-            self.confirmation_summary.as_deref()
-        } else {
-            None
-        }
-    }
-
-    fn record_guarded_success(&mut self, request: &str) {
-        let Ok(request) = serde_json::from_str::<Value>(request) else { return };
-        let (Some(tool), Some(path)) = (request["tool"].as_str(), request["path"].as_str()) else { return };
-        if !matches!(tool, "mkdir" | "write" | "edit" | "copy_skill_resource") { return; }
-        self.confirmed_mutation_count = self.confirmed_mutation_count.saturating_add(1);
-        if self.recent_mutations.len() == RECENT_MUTATION_LIMIT {
-            self.recent_mutations.remove(0);
-        }
-        self.recent_mutations.push(ConfirmedMutation { tool: tool.into(), path: path.into() });
-    }
-
-    fn finish(&mut self, reason: Option<String>, handoff_complete: bool) {
-        self.generation_stop_reason = reason;
-        self.handoff_complete = handoff_complete;
-    }
-
-    pub(super) fn compact_diagnostics(&self) -> Value {
-        json!({
-            "confirmation":self.confirmation_status,
-            "handoff_complete":self.handoff_complete,
-            "confirmed_mutations":self.confirmed_mutation_count,
-            "recent_mutations":self.recent_mutations.iter().rev().take(6).map(|mutation|json!({"tool":mutation.tool,"path":&mutation.path[..mutation.path.floor_char_boundary(240)]})).collect::<Vec<_>>(),
-            "context":self.diagnostics.as_ref().map(|d|json!({"window":d.context_window,"observed":d.observed_ollama_context_tokens,"last_input":d.last_input_tokens,"last_output":d.last_output_tokens,"elapsed_ms":d.elapsed_ms,"requests":d.provider_request_count})),
-        })
-    }
-
-    pub(super) fn recovery_note(&self) -> String {
-        let mut note = format!(
-            "\n\nWork evidence: generation stop={}, worker confirmation={}, final handoff={}, successful guarded mutations={}.",
-            self.generation_stop_reason.as_deref().unwrap_or("unknown"), self.confirmation_status,
-            if self.handoff_complete { "received" } else { "incomplete" },
-            self.confirmed_mutation_count,
-        );
-        if let Some(diagnostics) = &self.diagnostics {
-            note.push_str(&format!("\nPi diagnostics: {}", serde_json::to_string(diagnostics).unwrap_or_default()));
-        }
-        let recent = self.recent_mutations.len().min(8);
-        if recent > 0 {
-            note.push_str("\nMost recent confirmed operations (not proof of task completion):");
-            for mutation in &self.recent_mutations[self.recent_mutations.len() - recent..] {
-                note.push_str(&format!("\n- {} {}", mutation.tool, mutation.path));
-            }
-        }
-        note
-    }
-}
 
 const COMMAND_EXTENSION: &str = include_str!("commands/pi-extension.ts");
 const CODE_MODE_SKILL: &str = include_str!("../../defaults/skills/lyra-code-mode/SKILL.md");
@@ -168,6 +34,9 @@ fn append_code_mode_skill(instructions: &mut String, enabled: bool) {
         instructions.push('\n');
     }
 }
+
+mod outcome;
+pub(super) use outcome::{Reply, WorkProgress};
 
 mod process;
 use process::{Process, ScopedIo};
@@ -234,18 +103,6 @@ pub(super) struct Task<'a> {
     pub(super) code_mode: bool,
     pub(super) role: Option<Role>,
     pub(super) role_skill_enabled: bool,
-}
-
-pub(super) struct Reply {
-    pub(super) text: String,
-    pub(super) stop_reason: Option<String>,
-    pub(super) truncated: bool,
-    pub(super) error: Option<String>,
-    pub(super) context_overflow: bool,
-    pub(super) work_progress: Option<WorkProgress>,
-    successful_file_tools: [bool; 3],
-    pub(super) agent_usage: AgentUsage,
-    pub(super) observed_context_tokens: Option<u64>,
 }
 
 pub(super) async fn check_on_provider(model: &str, context_tokens: Option<u32>, think: Option<&ollama::Think>, provider: &PiProvider) -> Result<bool, String> {
@@ -665,22 +522,11 @@ async fn run_inner(
     );
     let mut process = Process::new(child, mcp_enabled, protected_run.is_some(),
         commands.is_some() || benchmark_run.is_some(), prompt)?;
-    let mut answer = String::new();
-    let mut text_deltas = String::new();
     let work_mode = commands.is_some() && !text_only;
-    let mut work_progress = WorkProgress::default();
-    let mut last_error = None;
-    let mut stop_reason = None;
-    let started = Instant::now();
-    let mut diagnostic = PiDiagnostics {
-        context_selection: task.as_ref().map(|task| task.context_description.to_owned()).unwrap_or_default(),
+    let mut outcome = outcome::State::new(
+        task.as_ref().map(|task| task.context_description.to_owned()).unwrap_or_default(),
         context_window,
-        ..Default::default()
-    };
-    let mut last_input_tokens = None;
-    let mut last_output_tokens = None;
-    let mut successful_file_tools = [false; 3];
-    let mut agent_usage = AgentUsage {code_mode_errors:Some(0),nested_tool_errors:Some(0),..Default::default()};
+    );
     let mut ready = commands.is_none() && benchmark_run.is_none();
     let mut legacy_rpc = false;
     let mut background = None::<ScopedIo<commands::ResultBody>>;
@@ -764,8 +610,7 @@ async fn run_inner(
                     Some("notify") if event["message"].as_str().is_some_and(|message| message.starts_with("lyra:provider-request:")) => {
                         let raw = event["message"].as_str().unwrap_or_default().trim_start_matches("lyra:provider-request:");
                         if let Ok(value) = serde_json::from_str::<Value>(raw) {
-                            diagnostic.provider_request_count = diagnostic.provider_request_count.saturating_add(1);
-                            diagnostic.last_provider_request = Some(value);
+                            outcome.provider_request(value);
                             log(Kind::Pi, "Provider request limits (hook)", raw, None);
                         }
                     }
@@ -798,10 +643,10 @@ async fn run_inner(
                     {
                         let id = event["id"].as_str().ok_or("Missing Pi completion request ID")?;
                         let request = event["placeholder"].as_str().ok_or("Missing Pi completion request")?;
-                        let result = match work_progress.confirm(request) {
+                        let result = match outcome.work_progress.confirm(request) {
                             Ok(()) => {
-                                log(Kind::Tool, "finish_task", work_progress.confirmation_summary.as_deref().unwrap_or_default(), Some("ok"));
-                                json!({"ok": true, "status": work_progress.confirmation_status})
+                                log(Kind::Tool, "finish_task", outcome.work_progress.confirmation_summary.as_deref().unwrap_or_default(), Some("ok"));
+                                json!({"ok": true, "status": outcome.work_progress.confirmation_status})
                             }
                             Err(error) => json!({"ok": false, "message": error}),
                         };
@@ -821,7 +666,7 @@ async fn run_inner(
                                 let session = remote_session.as_mut().ok_or("Remote session unavailable")?;
                                 match session.request(request).await {
                                     Ok(mut result) => {
-                                        work_progress.record_guarded_success(raw);
+                                        outcome.work_progress.record_guarded_success(raw);
                                         result["ok"] = json!(true);
                                         result
                                     }
@@ -902,7 +747,7 @@ async fn run_inner(
                         };
                         let result = match result {
                             Ok(mut data) => {
-                                work_progress.record_guarded_success(request);
+                                outcome.work_progress.record_guarded_success(request);
                                 data["ok"] = json!(true);
                                 data
                             },
@@ -1013,7 +858,7 @@ async fn run_inner(
                 ));
             }
             Some("message_start") if event["message"]["role"] == "assistant" => {
-                text_deltas.clear();
+                outcome.start_message();
                 first_thinking_delta = true;
                 tool_stream.clear();
                 publish_tools(&tool_stream);
@@ -1039,7 +884,7 @@ async fn run_inner(
                             log(Kind::Thinking, "Pi", delta, None);
                         }
                         Some("text_delta") => {
-                            text_deltas.push_str(delta);
+                            outcome.text_delta(delta);
                         }
                         _ => {}
                     }
@@ -1050,14 +895,14 @@ async fn run_inner(
                 publish_tools(&tool_stream);
                 let name = event["toolName"].as_str().unwrap_or("tool");
                 if event["parentToolCallId"].as_str().is_some() {
-                    agent_usage.nested_calls += 1;
+                    outcome.agent_usage.nested_calls += 1;
                 } else {
-                    agent_usage.direct_calls += 1;
+                    outcome.agent_usage.direct_calls += 1;
                 }
-                if name == "codemode" { agent_usage.code_mode_calls += 1; }
+                if name == "codemode" { outcome.agent_usage.code_mode_calls += 1; }
                 // A previous report no longer describes the final state after more tools.
                 if work_mode || benchmark_run.is_some() {
-                    work_progress.invalidate_confirmation();
+                    outcome.work_progress.invalidate_confirmation();
                 }
                 if commands.is_some() && name == "run_command" {
                     continue;
@@ -1067,22 +912,21 @@ async fn run_inner(
             }
             Some("tool_execution_end") => {
                 if event["isError"] == true {
-                    agent_usage.tool_errors += 1;
-                    if event["toolName"]=="codemode" { *agent_usage.code_mode_errors.get_or_insert(0)+=1; }
-                    if event["parentToolCallId"].as_str().is_some() { *agent_usage.nested_tool_errors.get_or_insert(0)+=1; }
+                    outcome.agent_usage.tool_errors += 1;
+                    if event["toolName"]=="codemode" { *outcome.agent_usage.code_mode_errors.get_or_insert(0)+=1; }
+                    if event["parentToolCallId"].as_str().is_some() { *outcome.agent_usage.nested_tool_errors.get_or_insert(0)+=1; }
                 }
                 let timing = tool_stream.execution_end(&event);
                 publish_tools(&tool_stream);
                 let detail = timing.as_ref().map(|timing| serde_json::to_string(timing).unwrap_or_default()).unwrap_or_default();
                 if let Some(timing) = timing {
-                    if diagnostic.tool_timings.len() == 64 { diagnostic.tool_timings.remove(0); }
-                    diagnostic.tool_timings.push(timing);
+                    outcome.tool_timing(timing);
                 }
                 let name = event["toolName"].as_str().unwrap_or("tool");
                 if benchmark_run.is_some() && name=="finish_task" && event["isError"]!=true {
-                    if let Some(details)=event["result"]["details"].as_object(){let _=work_progress.confirm(&serde_json::to_string(details).unwrap_or_default());}
+                    if let Some(details)=event["result"]["details"].as_object(){let _=outcome.work_progress.confirm(&serde_json::to_string(details).unwrap_or_default());}
                 }
-                if name.starts_with("mcp__") && event["isError"] != true && event["result"]["isError"] != true { agent_usage.successful_mcp_calls += 1; }
+                if name.starts_with("mcp__") && event["isError"] != true && event["result"]["isError"] != true { outcome.agent_usage.successful_mcp_calls += 1; }
                 if commands.is_some() && name == "run_command" {
                     log(Kind::Pi, "Tool timing", &detail, None);
                 }
@@ -1096,7 +940,7 @@ async fn run_inner(
                         .iter()
                         .position(|tool| *tool == name)
                     {
-                        successful_file_tools[index] = true;
+                        outcome.successful_file_tools[index] = true;
                     }
                     "ok"
                 };
@@ -1110,50 +954,11 @@ async fn run_inner(
                 }
                 let message = &event["message"];
                 let reason = message["stopReason"].as_str();
-                stop_reason = reason.map(str::to_owned);
                 if matches!(reason, Some("error" | "aborted" | "length")) {
                     tool_stream.clear();
                     publish_tools(&tool_stream);
                 }
-                let usage = &message["usage"];
-                last_input_tokens = usage["input"].as_u64().map(|input| {
-                    input
-                        .saturating_add(usage["cacheRead"].as_u64().unwrap_or_default())
-                        .saturating_add(usage["cacheWrite"].as_u64().unwrap_or_default())
-                });
-                last_output_tokens = usage["output"].as_u64();
-                agent_usage.generation(last_input_tokens, last_output_tokens);
-                agent_usage.last_stop_reason=reason.map(str::to_owned);
-                agent_usage.thinking_chars=agent_usage.thinking_chars.saturating_add(message["content"].as_array().into_iter().flatten().filter(|block|block["type"]=="thinking").filter_map(|block|block["thinking"].as_str()).map(|s|s.chars().count() as u64).sum::<u64>());
-                diagnostic.last_input_tokens = last_input_tokens;
-                diagnostic.last_output_tokens = last_output_tokens;
-                log(Kind::Pi, "Provider generation", &json!({"input_tokens": last_input_tokens,
-                    "output_tokens": last_output_tokens, "stop_reason": reason, "context_window": context_window,
-                    "elapsed_ms": started.elapsed().as_millis()}).to_string(), None);
-                last_error = match reason {
-                    Some("error" | "aborted") => Some(
-                        message["errorMessage"]
-                            .as_str()
-                            .unwrap_or("Pi interrupted the reply")
-                            .to_owned(),
-                    ),
-                    _ => None,
-                };
-                let content = message["content"].as_array().into_iter().flatten();
-                let text = content
-                    .filter(|block| block["type"] == "text")
-                    .filter_map(|block| block["text"].as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                answer = if text.is_empty() { std::mem::take(&mut text_deltas) } else { text };
-                if !answer.trim().is_empty() {
-                    log(
-                        Kind::Answer,
-                        "Pi",
-                        &answer,
-                        (reason == Some("length")).then_some("partial"),
-                    );
-                }
+                outcome.message_end(message, &log);
             }
             _ => {}
         }
@@ -1173,87 +978,27 @@ async fn run_inner(
         }
     }
     drop(inference);
-    process.finish_io(status, ready, &mut last_error).await?;
+    process.finish_io(status, ready, &mut outcome.last_error).await?;
     let mut remote_conflicts = None;
     if let Some(mut session) = remote_session.take() {
         match session.request(json!({"tool":"status"})).await {
             Ok(status) => remote_conflicts = status["unresolved_conflicts"].as_str().map(str::to_owned),
             Err(error) => {
-                if last_error.is_none() { last_error = Some(format!("Remote status unavailable: {error}")); }
+                if outcome.last_error.is_none() { outcome.last_error = Some(format!("Remote status unavailable: {error}")); }
             }
         }
         if let Err(error) = session.close().await {
-            if last_error.is_none() { last_error = Some(format!("Remote session close failed: {error}")); }
+            if outcome.last_error.is_none() { outcome.last_error = Some(format!("Remote session close failed: {error}")); }
         }
     }
-    let truncated = matches!(stop_reason.as_deref(), Some("length" | "aborted" | "toolUse" | "deferred"));
-    let generation_stop_reason = stop_reason.clone();
-    let context_overflow = stop_reason.as_deref() == Some("length")
-        && input_window_exhausted(last_input_tokens, last_output_tokens, context_window);
-    if last_error.is_none()
-        && !matches!(stop_reason.as_deref(), Some("aborted" | "length"))
-        && let Some(conflicts) = remote_conflicts.or_else(|| file_versions.unresolved_conflicts())
-    {
-        // A worker's final "done" is not sufficient evidence if a mutation
-        // was refused and never resolved by a successful guarded change.
-        stop_reason = Some("file_conflict".into());
-        last_error = Some(format!("{conflicts}\n\nWorker's final answer:\n{answer}"));
-        log(Kind::Pi, "File conflict", &conflicts, Some("error"));
-    }
-    if work_mode && last_error.is_none() && stop_reason.as_deref() == Some("stop")
-        && let Some(summary) = work_progress.reported_blocker()
-    {
-        stop_reason = Some("task_blocked".into());
-        last_error = Some(format!("Task blocked: {summary}\n\nWorker's final answer:\n{answer}"));
-    }
-    if work_mode && last_error.is_none() && stop_reason.as_deref() == Some("length") {
-        last_error = Some(format!("Pi stopped at its provider generation/context limit.\n\nWorker's last answer:\n{answer}"));
-    }
-    if last_error.is_none() {
-        if answer.trim().is_empty() {
-            last_error = Some(if stop_reason.as_deref() == Some("length") {
-"Pi reached its generation limit before returning text".into()
-            } else {
-                "Pi returned no text".into()
-            });
-        } else {
-            let detail = if truncated {
-                "Частичный ответ"
-            } else {
-                ""
-            };
-            log(Kind::Pi, "Pi", detail, Some("ok"));
-        }
-    }
-    // A normal answer is only a received handoff, not proof that the task is done.
-    let handoff_complete = last_error.is_none() && stop_reason.as_deref() == Some("stop") && !truncated && !answer.trim().is_empty();
+    let classified = outcome.classify(work_mode,
+        || remote_conflicts.or_else(|| file_versions.unresolved_conflicts()), &log);
     tool_stream.clear();
     publish_tools(&tool_stream);
-    diagnostic.elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    if model_ref.provider == Provider::Ollama && (task.is_some() || benchmark_code_mode.is_some()) {
-        let backend = backend.clone();
-        diagnostic.observed_ollama_context_tokens = tokio::task::spawn_blocking(move || {
-            ollama::running_models()?.into_iter().find(|entry| ollama::same_model(&entry.name, &backend))?.context_length
-        }).await.ok().flatten();
-    }
-    log(Kind::Pi, "Run diagnostics", &serde_json::to_string(&diagnostic).unwrap_or_default(), None);
-    let observed_context_tokens = if let Some(provider) = benchmark_run.map(|run| run.provider) {
-        let provider = provider.clone();
-        tokio::task::spawn_blocking(move || provider.observed_context()).await.ok().flatten()
-    } else { diagnostic.observed_ollama_context_tokens };
-    work_progress.diagnostics = Some(diagnostic);
-    work_progress.finish(generation_stop_reason, handoff_complete);
-    Ok(Reply {
-        context_overflow,
-        work_progress: (work_mode||benchmark_run.is_some()).then_some(work_progress),
-        text: answer,
-        stop_reason,
-        truncated,
-        error: last_error,
-        successful_file_tools,
-        agent_usage,
-        observed_context_tokens,
-    })
+    let sample_ollama = model_ref.provider == Provider::Ollama && (task.is_some() || benchmark_code_mode.is_some());
+    Ok(outcome.finish(classified, work_mode || benchmark_run.is_some(),
+        sample_ollama.then_some(backend.as_str()), benchmark_run.map(|run| run.provider), &log).await)
+
 }
 
 fn report_context(task: Option<&Task<'_>>, notice: ContextNotice) {
@@ -1612,56 +1357,4 @@ mod tests {
         assert_eq!(model["contextWindow"], 8192);
     }
 
-    #[test]
-    fn context_exhaustion_is_still_detected() {
-        assert!(input_window_exhausted(Some(4096), None, Some(4096)));
-        assert!(input_window_exhausted(Some(8000), Some(8384), Some(16384)));
-        assert!(!input_window_exhausted(Some(3000), Some(1000), Some(4096)));
-        assert!(!input_window_exhausted(None, Some(4096), Some(4096)));
-    }
-
-    #[test]
-    fn work_evidence_keeps_successful_mutations_separate_from_handoff() {
-        let mut progress = WorkProgress::default();
-        progress.record_guarded_success(r#"{"tool":"read","path":"a.txt"}"#);
-        progress.record_guarded_success(r#"{"tool":"mkdir","path":"site"}"#);
-        progress.record_guarded_success(r#"{"tool":"write","path":"site/index.html","content":"not retained"}"#);
-        progress.finish(Some("length".into()), false);
-        assert_eq!(progress.confirmed_mutation_count, 2);
-        assert_eq!(progress.recent_mutations[1].path, "site/index.html");
-        assert_eq!(progress.confirmation_status, "unconfirmed");
-        assert!(!progress.handoff_complete);
-        assert!(!serde_json::to_string(&progress).unwrap().contains("not retained"));
-        for _ in 0..40 { progress.record_guarded_success(r#"{"tool":"edit","path":"site/index.html"}"#); }
-        assert_eq!(progress.confirmed_mutation_count, 42);
-        assert_eq!(progress.recent_mutations.len(), RECENT_MUTATION_LIMIT);
-    }
-
-    #[test]
-    fn finish_task_records_outcome_without_continuation() {
-        let mut progress = WorkProgress::default();
-        assert!(progress.confirm(r#"{"status":"completed","summary":" "}"#).is_err());
-        assert!(progress.confirm(r#"{"status":"invalid","summary":"done"}"#).is_err());
-        progress.confirm(r#"{"status":"completed","summary":"Wrote file and ran tests"}"#).unwrap();
-        progress.finish(Some("stop".into()), true);
-        assert_eq!(progress.confirmation_status, "completed");
-        assert_eq!(progress.confirmation_summary.as_deref(), Some("Wrote file and ran tests"));
-        assert_eq!(progress.continuation_attempts, 0);
-        assert!(progress.reported_blocker().is_none());
-        progress.invalidate_confirmation();
-        assert_eq!(progress.confirmation_status, "unconfirmed");
-        assert!(progress.confirmation_summary.is_none());
-        progress.confirm(r#"{"status":"blocked","summary":"Missing dependency"}"#).unwrap();
-        assert_eq!(progress.reported_blocker(), Some("Missing dependency"));
-        assert_eq!(progress.continuation_attempts, 0);
-    }
-
-    #[test]
-    fn ordinary_handoff_is_not_a_completion_confirmation() {
-        let mut progress = WorkProgress::default();
-        progress.finish(Some("stop".into()), true);
-        assert!(progress.handoff_complete);
-        assert_eq!(progress.confirmation_status, "unconfirmed");
-        assert_eq!(progress.continuation_attempts, 0);
-    }
 }
