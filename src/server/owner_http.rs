@@ -17,9 +17,13 @@ impl Owner {
 
     pub(super) fn host(&self) -> &str { &self.host }
 
+    pub(super) fn private_url(&self) -> String {
+        format!("http://{}/#{}", self.host, self.token.expose())
+    }
+
     pub(super) fn print_url(&self, name: &str) {
         if io::stdout().is_terminal() {
-            println!("{name}: http://{}/#{}", self.host, self.token.expose());
+            println!("{name}: {}", self.private_url());
         } else {
             println!("{name}: http://{}/ (owner URL requires an interactive launch)", self.host);
         }
