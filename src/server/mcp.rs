@@ -269,6 +269,17 @@ pub(super) fn compute_instructions(prefix: &str) -> String {
     format!("{prefix} Select project_id via list_projects. Omit workspace; use relative paths. No desktop shell, local filesystem, MCP, Code Mode, external or parallel steps. No desktop terminal or unrestricted Node shell. Owner-enabled run_sandboxed_check may run native offline read-only checks on the workspace device; run_sandboxed_build, if advertised to a non-review worker, may also write only owner-authorized output directories. The laptop owner may have to approve each native command. Report approval denial, expiration, stop or revoked/unavailable Node access as a blocker; do not resubmit equivalent commands or reconnect automatically without new owner authorization. Report actual checks and restrictions; use independent read-only review. {}", orchestrator_skill::INSTRUCTIONS)
 }
 
+/// The paired client serves the same static guide as the local server.
+pub(super) fn guide_reply(message: &Value) -> Value {
+    let args = message["params"].get("arguments").cloned().unwrap_or_else(|| json!({}));
+    let result = arguments::<orchestrator_skill::Request>(args).and_then(orchestrator_skill::get);
+    let output = match result {
+        Ok(text) => ToolOutput { text, is_error: false, generation: None },
+        Err(text) => ToolOutput { text, is_error: true, generation: None },
+    };
+    json!({"jsonrpc":"2.0","id":message["id"],"result":output.into_result()})
+}
+
 pub(super) fn version_supported(version: &str) -> bool { VERSIONS.contains(&version) }
 
 fn rpc_error(id: &Value, code: i32, message: &str) -> Option<Value> {

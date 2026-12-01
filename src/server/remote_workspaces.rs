@@ -89,7 +89,7 @@ pub(super) fn reconcile(
     let path = directory.join("workspace-bindings.json");
     let legacy = directory.join("binding.json");
     let err = |(_, message): (axum::http::StatusCode, String)| io::Error::other(message);
-    let mut binding = match fs::read(&path) {
+    let binding = match fs::read(&path) {
         Ok(bytes) => serde_json::from_slice::<Binding>(&bytes)?,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             // The original catalog has exactly one folderless project. Its
@@ -113,28 +113,7 @@ pub(super) fn reconcile(
         }
         Err(error) => return Err(error),
     };
-    binding.verify(alias, active)?;
-    let catalog = store.list().map_err(err)?;
-    if catalog.projects.iter().any(|project| !project.folders.is_empty() || !binding.roots.contains_key(&project.id))
-        || binding.roots.keys().any(|id| !catalog.projects.iter().any(|project| project.id == *id)) {
-        return Err(io::Error::other("Unmapped or local project in remote catalog; refusing to start"));
-    }
-    let mut enabled = BTreeMap::new();
-    for root in active {
-        let id = match binding.roots.iter().find(|(_, old)| old.id == root.id).map(|(id, _)| *id) {
-            Some(id) => id,
-            None => {
-                let id = store.add_compute_project(root.name.clone()).map_err(err)?;
-                binding.roots.insert(id, root.clone());
-                // Crash between catalog creation and this write is fail-closed
-                // on the next startup (unmapped project), not a guessed mapping.
-                crate::storage::write_json_pretty(&path, &binding)?;
-                id
-            }
-        };
-        enabled.insert(id, root.clone());
-    }
-    Ok(enabled)
+    reconcile_binding(&path, store, alias, active, binding)
 }
 
 /// Paired clients own their manifest. No primary workspace or legacy SSH
@@ -150,7 +129,7 @@ pub(super) fn reconcile_paired(
     let path = directory.join("workspace-bindings.json");
     let err = |(_, message): (axum::http::StatusCode, String)| io::Error::other(message);
     let catalog = store.list().map_err(err)?;
-    let mut binding = match fs::read(&path) {
+    let binding = match fs::read(&path) {
         Ok(bytes) => serde_json::from_slice::<Binding>(&bytes)?,
         Err(error) if error.kind() == io::ErrorKind::NotFound && catalog.projects.is_empty() => {
             let binding = Binding { alias: device.into(), roots: BTreeMap::new() };
@@ -159,19 +138,35 @@ pub(super) fn reconcile_paired(
         }
         Err(error) => return Err(error),
     };
-    binding.verify(device, active)?;
+    reconcile_binding(&path, store, device, active, binding)
+}
+
+// After mode-specific initialization, both transports use exactly the
+// same durable binding validation and ID allocation. Never adopt a
+// folder-bearing or unmapped project.
+fn reconcile_binding(
+    path: &Path,
+    store: &super::projects::Store,
+    alias: &str,
+    active: &[RemoteRoot],
+    mut binding: Binding,
+) -> io::Result<BTreeMap<u64, RemoteRoot>> {
+    binding.verify(alias, active)?;
+    let catalog = store.list().map_err(|(_, message)| io::Error::other(message))?;
     if catalog.projects.iter().any(|project| !project.folders.is_empty() || !binding.roots.contains_key(&project.id))
         || binding.roots.keys().any(|id| !catalog.projects.iter().any(|project| project.id == *id)) {
-        return Err(io::Error::other("Unmapped or local project in paired catalog; refusing to start"));
+        return Err(io::Error::other("Unmapped or local project in remote catalog; refusing to start"));
     }
     let mut enabled = BTreeMap::new();
     for root in active {
         let id = match binding.roots.iter().find(|(_, old)| old.id == root.id).map(|(id, _)| *id) {
             Some(id) => id,
             None => {
-                let id = store.add_compute_project(root.name.clone()).map_err(err)?;
+                let id = store.add_compute_project(root.name.clone()).map_err(|(_, message)| io::Error::other(message))?;
                 binding.roots.insert(id, root.clone());
-                crate::storage::write_json_pretty(&path, &binding)?;
+                // Crash between catalog creation and this write is fail-closed
+                // on the next startup (unmapped project), not a guessed mapping.
+                crate::storage::write_json_pretty(path, &binding)?;
                 id
             }
         };
