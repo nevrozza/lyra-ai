@@ -136,3 +136,46 @@ pub(super) fn reconcile(
     }
     Ok(enabled)
 }
+
+/// Paired clients own their manifest. No primary workspace or legacy SSH
+/// adoption. A separate catalog directory is selected using the authenticated
+/// enrollment ID, never a path supplied by the client.
+pub(super) fn reconcile_paired(
+    directory: &Path,
+    store: &super::projects::Store,
+    device: &str,
+    active: &[RemoteRoot],
+) -> io::Result<BTreeMap<u64, RemoteRoot>> {
+    if !active.is_empty() { validate(active)?; }
+    let path = directory.join("workspace-bindings.json");
+    let err = |(_, message): (axum::http::StatusCode, String)| io::Error::other(message);
+    let catalog = store.list().map_err(err)?;
+    let mut binding = match fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice::<Binding>(&bytes)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound && catalog.projects.is_empty() => {
+            let binding = Binding { alias: device.into(), roots: BTreeMap::new() };
+            crate::storage::write_json_pretty(&path, &binding)?;
+            binding
+        }
+        Err(error) => return Err(error),
+    };
+    binding.verify(device, active)?;
+    if catalog.projects.iter().any(|project| !project.folders.is_empty() || !binding.roots.contains_key(&project.id))
+        || binding.roots.keys().any(|id| !catalog.projects.iter().any(|project| project.id == *id)) {
+        return Err(io::Error::other("Unmapped or local project in paired catalog; refusing to start"));
+    }
+    let mut enabled = BTreeMap::new();
+    for root in active {
+        let id = match binding.roots.iter().find(|(_, old)| old.id == root.id).map(|(id, _)| *id) {
+            Some(id) => id,
+            None => {
+                let id = store.add_compute_project(root.name.clone()).map_err(err)?;
+                binding.roots.insert(id, root.clone());
+                crate::storage::write_json_pretty(&path, &binding)?;
+                id
+            }
+        };
+        enabled.insert(id, root.clone());
+    }
+    Ok(enabled)
+}
