@@ -112,6 +112,11 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
     let _server_lock = server_lock;
     let launch = devices::ComputeLaunch::from_options(&options, &data)?;
     let compute_requested = launch.is_some();
+    // Defense in depth: never bind the protected service to a LAN address
+    // even if future callers bypass CLI argument conflicts.
+    if compute_requested && options.lan_ip.is_some() {
+        return Err(std::io::Error::other("Compute-only cannot enable LAN telemetry"));
+    }
     let tunnel_config = launch.as_ref().and_then(|launch| launch.tunnel.as_ref()
         .map(|tunnel| (launch.alias.clone(), tunnel.clone())));
     let start_rustingstrata = launch.as_ref().is_some_and(|launch| launch.start_rustingstrata);
@@ -186,7 +191,12 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
         context_admission: Mutex::default(),
         resources: resources::Store::load(data.join("resource-settings.json"))?,
         runtime_profiles: runtime_profiles::Store::load(data.join("runtime-profiles.json"))?,
-        delegation_quality: delegation_quality::Store::load(data.join("delegation-quality.json"))?,
+        // Project/session IDs are only unique within their own catalog.
+        // Mixing local and remote observations permits cross-catalog feedback.
+        delegation_quality: delegation_quality::Store::load(
+            if compute_requested { data.join("compute-projects/delegation-quality.json") }
+            else { data.join("delegation-quality.json") }
+        )?,
         ram: Mutex::default(),
         startup_log: options.startup_log,
         pi_agent_dir: options.pi_agent_dir,
