@@ -102,6 +102,9 @@ final class SourceUpdater {
                     let candidate = stage.appendingPathComponent("Lyra Client.app")
                     if finished.terminationStatus != 0 || !Self.matches(candidate, revision: revision) {
                         self.alert("Update build failed", "The installed app is unchanged. Build log: " + log.path)
+                        // Keep only the diagnostic log on failure, not a
+                        // partially built application or source checkout.
+                        try? fm.removeItem(at: candidate)
                         return
                     }
                     NSApp.activate(ignoringOtherApps: true)
@@ -133,23 +136,44 @@ final class SourceUpdater {
             && FileManager.default.isExecutableFile(atPath: app.appendingPathComponent("Contents/MacOS/lyra-client").path)
     }
 
-    // Only called after the old Rust child has exited. Preserve the old
-    // bundle in the private staging directory as a manual rollback copy.
-    func install(stage: URL, revision: String) throws -> URL {
+    // Keep the previous bundle only during the replacement transaction.
+    // Once the new bundle is installed, discard this update's whole stage.
+    // If restoration itself fails, preserve the only recovery copy.
+    func install(stage: URL, revision: String) throws -> String? {
         let candidate = stage.appendingPathComponent("Lyra Client.app")
         let backup = stage.appendingPathComponent("Previous Lyra Client.app")
+        let fm = FileManager.default
         guard Self.valid(revision), Self.matches(candidate, revision: revision) else {
+            try? fm.removeItem(at: stage)
             throw CocoaError(.fileReadCorruptFile)
         }
-        let fm = FileManager.default
-        try fm.moveItem(at: installed, to: backup)
+        do {
+            try fm.moveItem(at: installed, to: backup)
+        } catch {
+            // Do not discard a backup if the filesystem reports an
+            // uncertain move outcome.
+            if !fm.fileExists(atPath: backup.path) {
+                try? fm.removeItem(at: stage)
+            }
+            throw error
+        }
         do {
             try fm.moveItem(at: candidate, to: installed)
         } catch {
             do { try fm.moveItem(at: backup, to: installed) }
-            catch { throw NSError(domain: "LyraUpdate", code: 1, userInfo: [NSLocalizedDescriptionKey: "Restore the previous app from " + backup.path]) }
+            catch {
+                throw NSError(domain: "LyraUpdate", code: 1, userInfo: [NSLocalizedDescriptionKey: "Restore the previous app from " + backup.path])
+            }
+            try? fm.removeItem(at: stage)
             throw error
         }
-        return backup
+        // Installation succeeded. A cleanup error must not be reported
+        // as a failed replacement or trigger another update.
+        do {
+            try fm.removeItem(at: stage)
+            return nil
+        } catch {
+            return "The update is installed, but temporary files could not be removed. Remove this folder manually: " + stage.path
+        }
     }
 }
