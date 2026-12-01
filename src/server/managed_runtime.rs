@@ -269,8 +269,17 @@ mod windows {
         }
         let entry = package_dir.join(bin);
         plain(&staged.path().join(&entry), false)?;
-        fs::copy(&node, staged.path().join("node.exe"))?;
-        check_tree(staged.path())?;
+        let scan_root = staged.path().to_path_buf();
+        let executable = scan_root.join("node.exe");
+        // Never follow an unexpected destination or overwrite any existing
+        // entry, even inside the fresh installation tree.
+        let mut source = fs::File::open(&node)?;
+        let mut destination = fs::OpenOptions::new().write(true).create_new(true).open(executable)?;
+        io::copy(&mut source, &mut destination)?;
+        destination.sync_all()?;
+        drop(destination);
+        tokio::task::spawn_blocking(move || check_tree(&scan_root))
+            .await.map_err(io::Error::other)??;
 
         // Use the documented AppContainer RX grant only on this newly created
         // tree. No broad grants on Lyra data, home, models or projects.
