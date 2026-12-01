@@ -21,6 +21,7 @@ export function createDevices() {
   const runtime = get('device-runtime');
   const entry = get('device-entry');
   const strata = get('device-start-strata');
+  const autoTunnel = get('device-auto-tunnel');
   const probe = get('device-probe');
   const save = get('device-save');
   const status = get('device-status');
@@ -53,7 +54,7 @@ export function createDevices() {
   const draft = () => ({
     alias: alias.value.trim(), root: root.value,
     pi_runtime: runtime.value.trim(), pi_entry: entry.value.trim(),
-    start_rustingstrata: strata.checked, tunnel_alias: tunnel.value.trim(),
+    start_rustingstrata: strata.checked, tunnel_alias: tunnel.value.trim(), auto_tunnel: autoTunnel.checked,
   });
   function hideToken() {
     get('device-token').textContent = '';
@@ -73,7 +74,7 @@ export function createDevices() {
     get('device-node-launch').hidden = !nodeProfile || JSON.stringify(nodeDraft()) !== JSON.stringify({
       root: nodeProfile.root, native_checks: nodeProfile.native_checks, output_dirs: nodeProfile.output_dirs,
     });
-    for (const field of [alias, tunnel, runtime, entry, strata]) field.disabled = !online || busy || nodeMode;
+    for (const field of [alias, tunnel, runtime, entry, strata, autoTunnel]) field.disabled = !online || busy || nodeMode;
     probe.disabled = !online || busy || nodeMode || !validAlias(alias.value.trim());
     save.disabled = !online || busy || nodeMode || !validAlias(alias.value.trim()) ||
       !validAlias(tunnel.value.trim()) || tunnel.value.trim() === alias.value.trim() ||
@@ -104,11 +105,16 @@ export function createDevices() {
     runtime.value = profile?.pi_runtime ?? '';
     entry.value = profile?.pi_entry ?? '';
     strata.checked = profile?.start_rustingstrata ?? false;
+    autoTunnel.checked = profile?.auto_tunnel ?? false;
     get('device-binding').hidden = !snapshot.binding;
     get('device-binding').textContent = snapshot.binding ? 'Каталог задач привязан к ' + snapshot.binding.alias + ' · ' + snapshot.binding.root + '. Перенос задач на другой компьютер автоматически запрещён.' : '';
     if (profile) {
       get('device-launch-command').textContent = 'lyra-agent --compute-saved';
-      get('device-tunnel-command').textContent = 'ssh -N -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ExitOnForwardFailure=yes -o ForwardAgent=no -R 127.0.0.1:8788:127.0.0.1:8788 -- ' + profile.tunnel_alias;
+      get('device-tunnel-row').hidden = profile.auto_tunnel;
+      get('device-tunnel-note').textContent = profile.auto_tunnel
+        ? 'Lyra запустит обратный туннель автоматически. Проверь SSH-ключ хоста и дождись готовности подключения.'
+        : 'В отдельном терминале ПК запусти обратный туннель. Оба SSH-профиля должны указывать на проверенный ноутбук; не пробрасывай порт 8787.';
+      get('device-tunnel-command').textContent = 'ssh -N -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ExitOnForwardFailure=yes -o ForwardAgent=no -o ForwardX11=no -o ControlMaster=no -o ControlPath=none -o PermitLocalCommand=no -R 127.0.0.1:8788:127.0.0.1:8788 -- ' + profile.tunnel_alias;
       get('device-codex-config').textContent = CODEX_CONFIG;
     }
     renderObserved(observed && observed.root === root.value ? observed : null);
@@ -200,7 +206,7 @@ export function createDevices() {
     renderObserved(null);
     update();
   });
-  for (const field of [tunnel, runtime, entry, strata]) field.addEventListener('input', update);
+  for (const field of [tunnel, runtime, entry, strata, autoTunnel]) field.addEventListener('input', update);
   probe.addEventListener('click', () => action(async current => {
     const target = alias.value.trim();
     say('Проверяем SSH и возможности Node…');
