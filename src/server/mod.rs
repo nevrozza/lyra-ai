@@ -11,6 +11,7 @@ mod launcher_control;
 mod managed_runtime;
 mod pairing;
 mod paired_host;
+mod paired_client;
 mod remote_workspaces;
 mod remote_fs;
 mod node_approval;
@@ -80,6 +81,10 @@ struct App {
     command_slot: Mutex<()>,
     strata_models: rustingstrata::Models,
     ollama_service: ollama_service::Service,
+}
+
+pub(super) fn standalone_client_main() -> std::io::Result<()> {
+    paired_client::main()
 }
 
 pub(super) fn serve_node(root: &std::path::Path, native_checks: bool, output_dirs: Vec<PathBuf>) -> std::io::Result<()> {
