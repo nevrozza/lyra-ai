@@ -4,7 +4,6 @@ use std::{fs, io::{self, BufRead, IsTerminal, Read}, path::PathBuf, sync::Arc, t
 
 use clap::{Parser, Subcommand};
 use lyra_agent::{
-    client_pairing::Token,
     client_store::{ClientStore, LocalMcp},
     client_tls::{self, Pairing},
 };
