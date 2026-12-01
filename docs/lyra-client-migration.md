@@ -839,3 +839,41 @@ silently regenerated, no TLS validation is relaxed, and no new peer
 is authorized by a recovery operation. The host credential store,
 MCP token storage and registry document still fail closed at startup
 when their own data is corrupt. No storage format changes.
+
+## Paired client audit: remote native command boundary
+
+Remote native checks and builds now inspect the readable workspace tree
+after command approval and before launching the OS sandbox. The direct
+remote file API already refuses hardlinked regular files and mount
+crossings; native tools must not bypass those checks simply by reading
+through the mounted tree. Reuse the output-tree inspector, preserving
+its stricter rules for writable output directories.
+
+The remote read-tree preflight refuses observed hardlinked regular files,
+special files, filesystem crossings, and nested Linux bind mounts.
+It does not traverse symlinks; their resolved destinations are still
+subject to the existing OS sandbox. Inspect at most 100,000 entries
+with a cooperative 15-second inspection budget and periodic cancellation
+checks. An individual blocked filesystem syscall may take longer.
+Large dependency trees (including hardlink-based package installations)
+can therefore refuse native checks; ordinary guarded file operations
+do not incur this full-tree scan. Ordinary local native checks are not
+subjected to the new read-tree preflight. There is no unrestricted
+fallback if the inspection fails.
+
+This is defense in depth, not a race-free guarantee against a separate
+local process modifying the workspace while the command runs. System
+dependency paths already permitted by the platform sandbox remain
+permitted. Use a dedicated project and avoid placing credentials in it.
+
+Root validation now uses a single private-path exclusion helper for
+ordinary Lyra data, client data, the existing owner credential directories,
+and nonempty CODEX_HOME / PI_CODING_AGENT_DIR overrides. It checks both
+the configured path and the resolved existing prefix even when the final
+directory does not yet exist. It no longer creates the private data
+directory just to validate a candidate project. Relative overrides are
+resolved against the local process working directory. This is not a
+general secret discovery mechanism. Existing project authorization,
+compute confinement, explicit command approval, and Windows remote
+file-only behavior remain in place. Manual OS-level checks are still
+required.
