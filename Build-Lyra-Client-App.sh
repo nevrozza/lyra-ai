@@ -12,33 +12,20 @@ command -v cargo >/dev/null || { echo "Install Rust/Cargo first." >&2; exit 1; }
 xcrun --find swiftc >/dev/null
 arch="$(uname -m)"
 case "$arch" in arm64) rust_target=aarch64-apple-darwin;; x86_64) rust_target=x86_64-apple-darwin;; *) echo "Unsupported Mac architecture" >&2; exit 1;; esac
-# A normal development build stays dependency-free. A distribution build
-# explicitly opts into a trusted, locally unpacked Sparkle 2.9+ release.
-sparkle="${LYRA_SPARKLE_DIR:-}"
-feed="${LYRA_UPDATE_FEED:-}"
-public_key="${LYRA_UPDATE_PUBLIC_KEY:-}"
+# The installed app compares the exact source revision with GitHub main.
+# Archive builds explicitly supply their downloaded revision.
 identity="${LYRA_CODESIGN_IDENTITY:--}"
 version="${LYRA_CLIENT_VERSION:-0.1.0}"
 build="${LYRA_CLIENT_BUILD:-1}"
-[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$build" =~ ^[1-9][0-9]*$ ]] || {
-    echo "Use a three-part release version and a positive, increasing build number." >&2; exit 1;
-}
-if [[ -n "$sparkle$feed$public_key" ]]; then
-    [[ -n "$sparkle" && "$feed" == https://* && "$public_key" =~ ^[A-Za-z0-9+/]{43}=$ ]] || {
-        echo "Updates require LYRA_SPARKLE_DIR, an HTTPS LYRA_UPDATE_FEED, and the base64 public EdDSA key." >&2; exit 1;
-    }
-    [[ "$identity" == "Developer ID Application:"* ]] || {
-        echo "Update-enabled distribution requires a Developer ID Application signing identity." >&2; exit 1;
-    }
-    sparkle="$(cd -- "$sparkle" && pwd)"
-    [[ -d "$sparkle/Sparkle.framework/Versions/B" && -x "$sparkle/bin/generate_appcast" ]] || {
-        echo "Use an unpacked official Sparkle 2 distribution (framework and bin tools)." >&2; exit 1;
-    }
-    sparkle_version="$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$sparkle/Sparkle.framework/Resources/Info.plist")"
-    [[ "$sparkle_version" =~ ^2\.([0-9]+)\.([0-9]+)$ ]] && (( 10#${BASH_REMATCH[1]} >= 9 )) || {
-        echo "Use a current stable Sparkle 2 release, version 2.9 or later." >&2; exit 1;
-    }
+revision="${LYRA_CLIENT_REVISION:-}"
+if [[ -z "$revision" && -e "$root/.git" ]]; then
+    revision="$(git -C "$root" rev-parse --verify HEAD)"
+    if [[ -n "$(git -C "$root" status --porcelain --untracked-files=no)" ]]; then revision=""; fi
 fi
+[[ -z "$revision" || "$revision" =~ ^[0-9a-f]{40}$ ]] || { echo "Invalid source revision." >&2; exit 1; }
+[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$build" =~ ^[1-9][0-9]*$ ]] || {
+    echo "Use a three-part version and positive build number." >&2; exit 1;
+}
 export MACOSX_DEPLOYMENT_TARGET=13.0
 output="$root/target/macos-client"
 mkdir -p "$output"
@@ -59,41 +46,18 @@ plist="$app/Contents/Info.plist"
 plistbuddy=/usr/libexec/PlistBuddy
 "$plistbuddy" -c "Set :CFBundleShortVersionString $version" "$plist"
 "$plistbuddy" -c "Set :CFBundleVersion $build" "$plist"
-swift_flags=()
-if [[ -n "$sparkle" ]]; then
-    mkdir -p "$app/Contents/Frameworks"
-    ditto "$sparkle/Sparkle.framework" "$app/Contents/Frameworks/Sparkle.framework"
-    framework="$app/Contents/Frameworks/Sparkle.framework"
-    swift_flags=(-D LYRA_SPARKLE -F "$app/Contents/Frameworks" -framework Sparkle -Xlinker -rpath -Xlinker '@executable_path/../Frameworks')
-    # Write literal strings without interpolating them into PlistBuddy commands.
-    plutil -insert SUFeedURL -string "$feed" "$plist"
-    plutil -insert SUPublicEDKey -string "$public_key" "$plist"
-    plutil -insert SUEnableAutomaticChecks -bool YES "$plist"
-    plutil -insert SUAutomaticallyUpdate -bool NO "$plist"
-    plutil -insert SUAllowsAutomaticUpdates -bool YES "$plist"
-    plutil -insert SUVerifyUpdateBeforeExtraction -bool YES "$plist"
-    plutil -insert SURequireSignedFeed -bool YES "$plist"
-    plutil -insert SUSignedFeedFailureExpirationInterval -integer 0 "$plist"
-fi
+plutil -insert LyraSourceRevision -string "$revision" "$plist"
+mkdir -p "$app/Contents/Resources"
+cp "$root/desktop/macos/update-source.sh" "$app/Contents/Resources/update-source.sh"
 cp "$output/rust/$rust_target/release/lyra-client" "$app/Contents/MacOS/lyra-client"
 xcrun swiftc -swift-version 5 -target "$arch-apple-macos13.0" -O \
-    -framework AppKit -framework WebKit ${swift_flags[@]+"${swift_flags[@]}"} "$root/desktop/macos/main.swift" \
+    -framework AppKit -framework WebKit "$root/desktop/macos/main.swift" "$root/desktop/macos/SourceUpdater.swift" \
     -o "$app/Contents/MacOS/LyraClient"
 chmod +x "$app/Contents/MacOS/lyra-client" "$app/Contents/MacOS/LyraClient"
 # Local development signing only by default; optionally use an installed
 # Apple-issued signing identity for more stable macOS privacy attribution.
 sign_flags=(--force --sign "$identity")
 if [[ "$identity" != "-" ]]; then sign_flags+=(--options runtime --timestamp); fi
-if [[ -n "$sparkle" ]]; then
-    # Sign nested components explicitly; do not deep-sign and lose their
-    # entitlements. This app is not Apple App Sandbox-entitled.
-    version_dir="$framework/Versions/B"
-    codesign "${sign_flags[@]}" "$version_dir/XPCServices/Installer.xpc"
-    codesign "${sign_flags[@]}" --preserve-metadata=entitlements "$version_dir/XPCServices/Downloader.xpc"
-    codesign "${sign_flags[@]}" "$version_dir/Autoupdate"
-    codesign "${sign_flags[@]}" "$version_dir/Updater.app"
-    codesign "${sign_flags[@]}" "$framework"
-fi
 codesign "${sign_flags[@]}" "$app/Contents/MacOS/lyra-client"
 codesign "${sign_flags[@]}" "$app"
 codesign --verify --deep --strict "$app"
