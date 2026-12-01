@@ -108,9 +108,9 @@ pub(super) async fn run_pi(
     if reserved.is_none() && task_project.project.has_pending_task(owner_id) {
         return Err("Дождитесь завершения задачи в очереди или отмените её.".into());
     }
-    let workspace = task_project.workspace.clone();
-    let project = Some(task_project);
-    let saved_mode = project.as_ref().and_then(|project| project.mode);
+    let project = task_project;
+    let workspace = &project.workspace;
+    let saved_mode = project.mode;
     if let Some((expected, current)) = request.mode.zip(saved_mode)
         && expected != current
     {
@@ -202,7 +202,7 @@ pub(super) async fn run_pi(
         Ok(Ok(selection)) => selection,
         result => {
             if reserved.is_none() {
-                if finish_delegation(&app, delegation, false, false).await {
+                if finish_delegation(&app, delegation, false).await {
                     return Ok(user_cancelled_output(trace, context_window));
                 }
             }
@@ -220,7 +220,7 @@ pub(super) async fn run_pi(
         Ok(worker) => worker,
         Err(error) => {
             app.runtime_profiles.outcome(delegation, Some(&error), None, None);
-            if reserved.is_none() && finish_delegation(&app, delegation, false, false).await {
+            if reserved.is_none() && finish_delegation(&app, delegation, false).await {
                 return Ok(user_cancelled_output(trace, context_window));
             }
             return Err(error);
@@ -236,7 +236,7 @@ pub(super) async fn run_pi(
             trace,
             skills: &skills,
             agents_file: &app.agents_file,
-            project: project.as_ref(),
+            project: Some(&project),
             origin,
             text_only,
             model: &model,
@@ -261,7 +261,7 @@ pub(super) async fn run_pi(
             } => {
                 if cancelled { None } else { Some(Err("Lyra stopped".into())) }
             },
-            result = AssertUnwindSafe(pi::run(&workspace, &model, &request.prompt, &config, tokens, Some(task)))
+            result = AssertUnwindSafe(pi::run(workspace, &model, &request.prompt, &config, tokens, Some(task)))
                 .catch_unwind() => Some(match result {
                     Ok(reply) => reply,
                     Err(_) => Err("Pi failed with an internal Lyra error".into()),
@@ -269,7 +269,7 @@ pub(super) async fn run_pi(
         }
     };
     let Some(result) = result else {
-        finish_delegation(&app, delegation, false, false).await;
+        finish_delegation(&app, delegation, false).await;
         return Ok(user_cancelled_output(trace, context_window));
     };
     let error = match &result {
@@ -292,7 +292,7 @@ pub(super) async fn run_pi(
         context_tokens: context_window,
         notice: app.task.borrow().context_notice(delegation),
     });
-    if finish_delegation(&app, delegation, !context_full && error.is_none(), false).await {
+    if finish_delegation(&app, delegation, !context_full && error.is_none()).await {
         return Ok(user_cancelled_output(trace, context_window));
     }
     if context_full {
@@ -306,7 +306,7 @@ pub(super) async fn run_pi(
             generation: GenerationInfo {
                 stop_reason: Some("context_full".into()),
                 truncated: true,
-                                text_only: text_only.then_some(true),
+                text_only: text_only.then_some(true),
                 context,
                 work_progress,
             },
@@ -316,7 +316,6 @@ pub(super) async fn run_pi(
     let is_error = reply.error.is_some();
     if reserved.is_none() && !is_error && !reply.text.trim().is_empty()
         && !matches!(reply.stop_reason.as_deref(), Some("aborted" | "error"))
-        && let Some(project) = &project
         && let Some(session_id) = project.session_id
     {
         let project_id = project.project.id;
@@ -349,7 +348,7 @@ pub(super) async fn run_pi(
         generation: GenerationInfo {
             stop_reason: reply.stop_reason,
             truncated: reply.truncated,
-                        text_only: text_only.then_some(true),
+            text_only: text_only.then_some(true),
             context,
             work_progress: reply.work_progress,
         },
@@ -397,7 +396,7 @@ pub(super) async fn run_queued(
             .then(|| snapshot.delegation_stopping(delegation))
     };
     if pending.is_some() {
-        pending = Some(finish_delegation(&app, delegation, false, false).await);
+        pending = Some(finish_delegation(&app, delegation, false).await);
     }
     match result {
         Ok(reply) => {
@@ -460,14 +459,14 @@ fn user_cancelled_output(trace: &Call, context_window: u32) -> Outcome {
         generation: GenerationInfo {
             stop_reason: Some(projects::USER_STOP_REASON.into()),
             truncated: false,
-                        text_only: None,
+            text_only: None,
             context: Some(PiContext { context_tokens: context_window, notice: None }),
             work_progress: None,
         },
     }
 }
 
-async fn finish_delegation(app: &App, id: u64, succeeded: bool, context_changed: bool) -> bool {
+async fn finish_delegation(app: &App, id: u64, succeeded: bool) -> bool {
     {
         let mut cache=app.metrics.lock().await;
         if let Some((at,metrics))=cache.peek() {
@@ -479,9 +478,6 @@ async fn finish_delegation(app: &App, id: u64, succeeded: bool, context_changed:
     app.task.send_modify(|snapshot| {
         stopped = snapshot.delegation_stopping(id);
         snapshot.finish_delegation(id, succeeded && !stopped);
-        if context_changed {
-            snapshot.model_record_changed();
-        }
     });
     if app.runtime_profiles.finish(id,succeeded&&!stopped,stopped) {
         app.task.send_modify(crate::run::Snapshot::model_record_changed);
