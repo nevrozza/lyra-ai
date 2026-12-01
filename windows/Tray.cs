@@ -102,13 +102,10 @@ namespace LyraTray
             logs = Path.Combine(local, "logs");
             piDirectory = Path.Combine(local, "pi-agent");
             Directory.CreateDirectory(logs);
-            startupCompute = ReadStartupCompute();
-            if (atLogon && !startupCompute)
-                throw new InvalidOperationException("Compute-only sign-in startup is no longer authorized.");
-            computeMode = startupCompute;
-            logonEnabled = HasLogonEntry();
-            if (atLogon && !logonEnabled)
-                throw new InvalidOperationException("Compute-only sign-in startup has been disabled.");
+            // The old saved SSH mode must not silently launch an ordinary
+            // server on sign-in or an unattended restart.
+            if (atLogon || ReadStartupCompute())
+                throw new InvalidOperationException("The saved SSH Compute-only startup is retired. Run Start-Lyra-Compute.cmd for paired compute, or clear the old Launcher Mode registry value before starting the ordinary dashboard.");
 
             job = new ProcessJob();
             http = new HttpClient(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(1) };
@@ -137,24 +134,13 @@ namespace LyraTray
             modeStatus.Enabled = false;
             tunnelStatus = menu.Items.Add("SSH status unavailable");
             tunnelStatus.Enabled = false;
-            computeItem = menu.Items.Add("Start Compute-only", null, async delegate { await SwitchModeAsync(true); });
-            normalItem = menu.Items.Add("Return to ordinary dashboard", null, async delegate { await SwitchModeAsync(false); });
+            computeItem = menu.Items.Add("Remote compute: Start-Lyra-Compute.cmd");
+            computeItem.Enabled = false;
+            normalItem = menu.Items.Add("Restart ordinary dashboard", null, async delegate { await SwitchModeAsync(false); });
             menu.Items.Add("Open logs folder", null, delegate {
                 using (Process.Start(new ProcessStartInfo(logs) { UseShellExecute = true })) { }
             });
             menu.Items.Add(new ToolStripSeparator());
-            startupMenu = new ToolStripMenuItem("Startup");
-            startupDashboard = new ToolStripMenuItem("Start ordinary dashboard");
-            startupDashboard.Click += delegate { SetStartupMode(false); };
-            startupComputeItem = new ToolStripMenuItem("Start protected Compute-only");
-            startupComputeItem.Click += delegate { SetStartupMode(true); };
-            logonItem = new ToolStripMenuItem("Start Compute-only at Windows sign-in");
-            logonItem.Click += delegate { SetLogon(!logonEnabled); };
-            startupMenu.DropDownItems.Add(startupDashboard);
-            startupMenu.DropDownItems.Add(startupComputeItem);
-            startupMenu.DropDownItems.Add(new ToolStripSeparator());
-            startupMenu.DropDownItems.Add(logonItem);
-            menu.Items.Add(startupMenu);
             lanMenu = new ToolStripMenuItem("LAN telemetry (restart required)");
             lanMenu.DropDownItems.Add("Disabled", null, delegate { SaveLanIp(""); });
             foreach (var address in NetworkInterface.GetAllNetworkInterfaces()
@@ -462,13 +448,8 @@ namespace LyraTray
                 computeMode ? "Compute-only: local MCP ready" : "Ordinary dashboard";
             modeStatus.Text = label;
             icon.Text = "Lyra AI: " + label;
-            computeItem.Enabled = CanSwitch(true);
+            computeItem.Enabled = false;
             normalItem.Enabled = CanSwitch(false);
-            startupMenu.Enabled = available && idle;
-            startupDashboard.Checked = !startupCompute;
-            startupComputeItem.Checked = startupCompute;
-            logonItem.Checked = logonEnabled;
-            logonItem.Enabled = startupCompute || logonEnabled;
             lanMenu.Enabled = available && stage == Stage.Ready && !computeMode;
             updateItem.Enabled = available && stage == Stage.Ready && !computeMode;
             quitItem.Enabled = available;
@@ -508,6 +489,7 @@ namespace LyraTray
 
         private void StartChild(bool compute)
         {
+            if (compute) throw new InvalidOperationException("SSH Compute-only is retired. Use Start-Lyra-Compute.cmd.");
             if (lyra != null) throw new InvalidOperationException("Previous Lyra process has not been released.");
             computeMode = compute;
             managedTunnel = false;
@@ -571,7 +553,7 @@ namespace LyraTray
 
         private bool CanSwitch(bool compute)
         {
-            return !stopped && !quitting && !switching && !checkingUpdate && !openingDashboard
+            return !compute && !stopped && !quitting && !switching && !checkingUpdate && !openingDashboard
                 && (stage == Stage.Offline || (stage == Stage.Ready && computeMode != compute));
         }
 
