@@ -207,6 +207,7 @@ pub(super) fn routes() -> Router<Arc<App>> {
         .route("/devices/setup", get(settings).post(save))
         .route("/devices/node", get(node_settings).post(save_node))
         .route("/devices/pairing", get(pairing_settings).post(enroll_pairing))
+        .route("/devices/pairing/authorize", post(authorize_pairing))
         .route("/devices/probe", post(probe))
         .route("/devices/token", post(reveal))
         .route("/devices/token/rotate", post(rotate))
@@ -393,4 +394,21 @@ async fn enroll_pairing(State(app): State<Arc<App>>, Json(request): Json<super::
     }
     let pairing = super::pairing::enroll(request).await.map_err(bad)?;
     Ok(Json(json!({"pairing":pairing})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Authorization {
+    bundle: super::pairing::Bundle,
+    confirmed: bool,
+}
+
+async fn authorize_pairing(State(app): State<Arc<App>>, Json(request): Json<Authorization>) -> ApiResult<Value> {
+    local_setup(&app)?;
+    if !request.confirmed { return Err(bad("Explicit laptop owner confirmation is required")); }
+    let _guard = app.device_setup.try_lock().map_err(|_| (StatusCode::CONFLICT, "Device setup is busy".into()))?;
+    tokio::task::spawn_blocking(move || {
+        load_node_for_start(&crate::data_directory())?;
+        super::pairing::authorize(request.bundle)
+    }).await.map_err(failed)?.map(Json).map_err(bad)
 }
