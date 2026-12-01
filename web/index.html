@@ -868,7 +868,7 @@
       <p class="secondary">ПК выполняет модели, ноутбук хранит проект. Настройки применяются при запуске Compute-only.</p>
       <p class="secondary">Compute-only: системная песочница Pi, SSH и токен. Удалённый терминал ПК запрещён.</p>
       <details class="device-fields" id="device-pairing">
-        <summary>Сопряжение нового ноутбука</summary>
+        <summary>Сопряжение и SSH-ключи</summary>
         <p class="secondary">На ноутбуке открой вкладку Node и скопируй данные его SSH-хоста. Lyra создаст два ключа и отдельный SSH-конфиг на этом ПК, не меняя твой ~/.ssh/config.</p>
         <div id="device-pair-inputs" class="device-fields">
           <label for="device-pair-host">IPv4 ноутбука в локальной сети</label>
@@ -891,6 +891,15 @@
           <div class="device-copy-row"><pre id="device-pair-keys"></pre><button class="unload" type="button" data-device-copy="device-pair-keys">Копировать</button></div>
           </details>
           <button id="device-pair-use" class="unload" type="button">Использовать сопряжение</button>
+          <details class="device-fields">
+            <summary>Замена ключей</summary>
+            <p class="secondary">Заменяет только ключи этого ПК. SSH-хост, адрес, пользователь и привязки проектов остаются прежними. Сначала отзови старый пакет на ноутбуке, затем авторизуй новый и явно разреши доступ Node.</p>
+            <div id="device-pair-previous" class="device-fields" hidden>
+              <p class="secondary">Предыдущий пакет для отзыва на ноутбуке:</p>
+              <div class="device-copy-row"><pre id="device-pair-previous-bundle"></pre><button class="unload" type="button" data-device-copy="device-pair-previous-bundle">Копировать старый пакет</button></div>
+            </div>
+            <button id="device-pair-rotate" class="unload" type="button" disabled>Заменить SSH-ключи</button>
+          </details>
           <p class="secondary">После авторизации ключей на ноутбуке нажми «Проверить» ниже. Приватные ключи остаются на ПК. Существующая пара не заменяется автоматически.</p>
         </div>
         <p id="device-pair-status" class="secondary" role="status"></p>
@@ -981,6 +990,8 @@
           <p class="secondary">Один ключ разрешит операции Node в сохранённой рабочей папке, второй — SSH-туннель. Для ограничения туннеля настрой sshd: AllowTcpForwarding remote, AllowStreamLocalForwarding no, GatewayPorts no. Lyra не изменяет sshd_config. Импорт сохраняет существующие ключи, но добавляет новое доверенное устройство.</p>
           <label class="pin"><input id="device-node-pair-confirm" type="checkbox"> Я проверил ПК и разрешаю доступ этим ключам</label>
           <button id="device-node-pair-authorize" class="unload" type="button" disabled>Авторизовать ключи на ноутбуке</button>
+          <button id="device-node-pair-revoke" class="unload" type="button" disabled>Отозвать ключи из пакета</button>
+          <p class="secondary">Отзыв блокирует весь доступ Node и удаляет только точные записи ключей из пакета. Уже открытый SSH-туннель нужно остановить отдельно. Повторное включение Node — только вручную.</p>
           <p id="device-node-pair-status" class="secondary" role="status"></p>
         </details>
         <label for="device-node-root">Основная рабочая папка на этом устройстве</label>

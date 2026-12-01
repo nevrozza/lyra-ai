@@ -98,6 +98,15 @@ pub(super) fn set_blocked(blocked: bool) -> io::Result<State> {
     })
 }
 
+/// Block new admissions and invalidate every old generation before
+/// modifying local SSH authorization. A failed operation stays blocked.
+pub(super) fn block_and_change<T>(change: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    locked(|| {
+        write(&new_state(true)?)?;
+        change()
+    })
+}
+
 /// Before changing the saved policy, permanently invalidate all admitted
 /// sessions. Admission takes the same lock before reading its profile; a
 /// session that read the older profile cannot capture the newer generation.
