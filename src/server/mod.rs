@@ -12,6 +12,7 @@ mod managed_runtime;
 mod pairing;
 mod paired_host;
 mod paired_metrics;
+mod paired_engines;
 mod paired_host_ui;
 mod owner_http;
 mod paired_client;
