@@ -239,7 +239,10 @@ pub(super) async fn run(
         if state.active.is_some() {
             return ResultBody::error("busy", "Another command is active");
         }
-        let preapproved = state.mode == Mode::AllowAll;
+        // The experimental Windows adapter has a broader read scope; require
+        // explicit per-command consent even if ordinary commands are auto-approved.
+        let preapproved = state.mode == Mode::AllowAll
+            && !state.native_sandbox.as_ref().is_some_and(|policy| policy.requires_approval());
         state.next_id += 1;
         let (actions, receiver) = watch::channel(None);
         state.active = Some(Active {
