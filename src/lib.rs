@@ -42,20 +42,23 @@ struct Options {
     #[arg(long)]
     benchmark_file: Option<PathBuf>,
     /// Experimental paired compute listener. Bind an explicit private IPv4 address and port.
-    #[arg(long, requires_all = ["paired_runtime", "paired_entry"],
-        conflicts_with_all = ["port", "lan_ip", "node_stdio", "node_saved", "node_probe",
+    #[arg(long, conflicts_with_all = ["port", "lan_ip", "node_stdio", "node_saved", "node_probe",
             "compute_node", "compute_saved", "check_compute_profile", "native_command_sandbox",
             "benchmark_mcp_seed", "internal_compute_worker", "internal_supervisor_dir"])]
     paired_listen: Option<std::net::SocketAddrV4>,
     /// Local owner-only pairing dashboard port (default 8790).
     #[arg(long, requires = "paired_listen")]
     paired_ui_port: Option<u16>,
-    /// Trusted protected Pi runtime for paired compute.
-    #[arg(long, requires = "paired_listen")]
+    /// Explicit trusted protected Pi runtime; omit to reuse the managed selection.
+    #[arg(long, requires_all = ["paired_listen", "paired_entry"], conflicts_with = "paired_install_runtime")]
     paired_runtime: Option<PathBuf>,
     /// Relative Pi CLI entry within the protected runtime.
-    #[arg(long, requires = "paired_listen")]
+    #[arg(long, requires_all = ["paired_listen", "paired_runtime"], conflicts_with = "paired_install_runtime")]
     paired_entry: Option<PathBuf>,
+    /// Owner authorizes installing official Pi into a dedicated protected runtime
+    /// on Windows only if no managed runtime has been selected yet.
+    #[arg(long, requires = "paired_listen", conflicts_with_all = ["paired_runtime", "paired_entry"])]
+    paired_install_runtime: bool,
     /// Start locally configured RustingStrata for paired compute.
     #[arg(long, requires = "paired_listen")]
     paired_start_rustingstrata: bool,
