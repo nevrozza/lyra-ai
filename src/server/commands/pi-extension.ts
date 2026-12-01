@@ -114,8 +114,8 @@ export default function (pi) {
     }
     if (nativeChecks && !textOnly) for (const name of ["run_sandboxed_check", ...(nativeBuilds ? ["run_sandboxed_build"] : [])]) {
         const description = name === "run_sandboxed_build"
-            ? "Run a native offline build on the remote device. Only owner-authorized output directories and private scratch are writable; no network or unrestricted fallback. Edit source through guarded tools."
-            : "Run a native offline shell check on the remote device in its OS sandbox. Read the actual workspace, write only private scratch (TMPDIR), no network or native unsandboxed fallback. Source changes require guarded file tools.";
+            ? "Run a native offline build on the remote device. Only owner-authorized output directories and private scratch are writable; no network or unrestricted fallback. Edit source through guarded tools. The laptop owner may need to approve this exact command. Do not retry denied, expired or stopped commands without new owner authorization."
+            : "Run a native offline shell check on the remote device in its OS sandbox. Read the actual workspace, write only private scratch (TMPDIR), no network or native unsandboxed fallback. Source changes require guarded file tools. The laptop owner may need to approve this exact command. Do not retry denied, expired or stopped commands without new owner authorization.";
         guardedDescriptions.set(name, description);
         pi.registerTool({
             name, label: name === "run_sandboxed_build" ? "Run sandboxed build" : "Run native sandboxed check", description, executionMode: "sequential",
