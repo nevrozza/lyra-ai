@@ -32,6 +32,7 @@ reader.on("close", () => {
     pending.clear();
 });
 Object.defineProperty(process, "stdin", { value: forwarded, configurable: true });
+require("node:module").syncBuiltinESMExports();
 
 function send(operation, data = {}) {
     if (closed) throw new Error("Lyra inference channel closed");
