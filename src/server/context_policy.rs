@@ -137,13 +137,7 @@ pub(super) fn auto_context_estimate(
 }
 
 pub(super) async fn fresh_metrics(app: &App) -> telemetry::Metrics {
-    let mut cache = app.metrics.lock().await;
-    cache.invalidate();
-    let metrics=cache.sample().await;
-    if let Some((at,sample))=cache.peek() {
-        app.runtime_profiles.observe(at,sample,app.task.borrow().active_delegation_count()>1);
-    }
-    metrics
+    super::runtime::sample_metrics(app, true).await
 }
 
 // Call only while holding admission with no active delegations, or while
