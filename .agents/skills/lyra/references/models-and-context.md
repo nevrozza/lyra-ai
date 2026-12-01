@@ -13,18 +13,18 @@ Use saved Thinking or engine default; keep Thinking directives out of task promp
 
 ## Context-fit planning
 
-Budget the orchestrator's context separately from worker context. Prefer compact evidence, targeted source reads, and reusable group briefs over loading full files, session transcripts, or repeated handoffs into Codex. Compare the total orchestrator input/output and expected rework for alternative delegation strategies: one coherent assignment when it fits, bounded discovery or checkpoints when they avoid expensive mistakes, and splitting only when it materially improves verified delivery. Do not trade correctness, permissions or required verification for token savings; do not invent exact savings or add measurement calls solely to estimate them.
+Budget orchestrator and worker contexts separately. Use compact evidence, targeted reads and shared briefs instead of full transcripts. Estimate total cost including checks/rework; never invent exact token savings or sacrifice required verification.
 
 Estimate the **peak** working set before dispatch. Include system/role/tools, selected skills, group brief, predecessor handoffs, source reads, reasoning, generated code and tool arguments, tool replies, rereads, check output and final handoff. Repeated reads/writes may retain several copies. Use known file sizes and observed comparable diagnostics as approximations, never as exact token counts. Leave margin for iteration.
 
-Match the actual intended solo/parallel schedule; usable context and intelligence are independent. If fit is doubtful, limit irrelevant reads/skills/history, use targeted edits, run solo, select a more capable larger-window model, or split by coherent deliverable. A high-intelligence small-window worker cannot implement an oversized application reliably. Budget the independent reviewer separately for original criteria, diff, source, checks and correction instructions; use scoped review gates plus assembled review for large changes. Do not accept an unverifiable required scope.
+Budget independent review separately for original criteria, diff, source, checks and corrections. Apply the main guide's fit remedies before splitting; scoped reviews and assembled review may be needed for large changes.
 
 ## Interpret the result
 
 - `near_limit`, `compacting`, `compacted` describe context pressure/history; check actual outcome.
 - `context_full`: inspect `context.context_tokens` from direct structuredContent or queued result; it is Pi's configured window.
 - `length`/output_limit: inspect `truncated`, error, usage and `work_progress.diagnostics`. Compare configured/observed context and provider request limits. The hook is not a network capture; length alone does not establish a finite output cap. There is no automatic continuation.
-- A normal stop, finish_task, or successful guarded mutation does not prove acceptance. Check saved results and actual files. Interrupted/failed/cancelled work is incomplete.
+- A normal stop, finish_task or successful mutation does not establish acceptance. `result_save_failed` concerns publication, not inference; do not restart the worker.
 
 ## Recover an overflow
 
@@ -46,7 +46,7 @@ Await `task_ids:[34]` using original project_session_id; use returned chat_sessi
 
 ## Benchmark evidence and Code Mode
 
-Read `models[tag].agent_benchmark_scorecard` and `routing_cost` from global inspect, then exact inspect; raw trials only with details:true. Eligibility and correctness precede speed. Basic Pi compatibility is not coding ability. Compare scenario attempts/verified passes and relevant checks, not pooled assertions; missing attempts are unknown. Synthetic restricted JavaScript and read-only filtering do not establish general coding or external MCP quality.
+Pi compatibility is not coding ability. Compare relevant scenario attempts/verified passes and checks, not pooled assertions. Missing attempts are unknown. Synthetic JavaScript/read-only filtering does not establish general coding or external MCP quality.
 
 Use complete compatible suites, equal intended/observed window, matching identity and prompt revision for recommendations. V4 fixtures with the V5 fresh-preloaded protocol use fixed seeds and saved Thinking. Do not compare older V2/V3 or mismatched environments as controlled measurements. Different Auto windows describe deployment, not equal-window comparisons. Two repeats do not establish statistical confidence. Unknown metrics are not zero.
 
