@@ -178,6 +178,67 @@ Node does not open a new HTTP port or use the unauthenticated LAN API.
 
 The connection probe below verifies the Node protocol independently of Pi. To use it for actual delegated Work, see the compute-only configuration below. Do not register a Mac path as a local Windows project.
 
+### Device setup in the local dashboard
+
+Open **Система → Устройства → Настроить** in the ordinary local Lyra
+dashboard on each device. These settings are owner-side only; Compute-only
+does not expose the dashboard, setup API, token reveal/rotation, or local
+administration routes, even through the SSH tunnel.
+
+1. On the laptop select **Ноутбук (Node)**. Enter the absolute project
+   directory, optionally enable native read-only checks, and list existing
+   project-relative output directories for persistent build writes. Save.
+   The owner-selected policy is checked again on every new Node session;
+   changing it does not alter an already running session. An unsupported
+   native backend cannot be enabled. Windows Node is still file-only.
+2. Install/authorize a dedicated SSH key from the desktop on the laptop
+   and independently verify its host-key fingerprint. Configure two
+   OpenSSH aliases on the desktop: one Node alias with RemoteCommand
+   pointing to the absolute path of the laptop's Lyra executable plus
+   `--node-saved`, and a separate reverse-tunnel alias without
+   RemoteCommand, proxy or extra forwarding. Prefer a restricted forced
+   command for the Node key. Keep the SSH server's GatewayPorts set to no.
+   The UI does not install SSH keys or automatically trust a new host.
+3. On the desktop select **Вычислительный ПК**, enter the Node alias and
+   click Проверить. Verify the canonical remote project root, OS and
+   advertised sandbox capabilities. Enter the dedicated local Pi runtime
+   directory and relative CLI entrypoint (see runtime preparation below),
+   select whether to start the configured RustingStrata engine, and save.
+   Saving repeats the Node probe and validates any existing catalog binding.
+   It creates a cryptographically random 256-bit bearer token if none
+   exists; it does not silently replace an existing valid token.
+4. Optionally enable the managed reverse tunnel. Both aliases must resolve
+   to the same SSH hostname and port, and the tunnel alias must have no
+   additional forwardings, proxies or remote command. Lyra starts only
+   the fixed reverse forwarding from the desktop's port 8788 to the
+   laptop's loopback port 8788. If the managed SSH process exits, Compute-only
+   exits rather than silently switching transport or continuing unattended.
+   Restart to reconnect. This is not a guarantee of tunnel readiness or
+   remote server configuration; verify the connection and remote bind.
+   If disabled, the dialog supplies the manual tunnel command instead.
+5. Reveal/copy the token only when needed and transfer it via a trusted
+   channel to the laptop. The ordinary settings response excludes it;
+   it is not stored in browser persistence. Replacing the token invalidates
+   the previous saved-profile credential at the next Compute-only startup.
+   The token file is private owner data; keep Windows local data ACLs
+   restricted and never forward the ordinary dashboard port 8787.
+6. Stop the ordinary desktop Lyra and launch the built executable with
+   `--compute-saved`. The dialog supplies Codex's MCP configuration,
+   using LYRA_COMPUTE_TOKEN from the laptop's Codex environment. Start the
+   local Ollama service on the desktop if needed. No legacy/unconfined Pi
+   option is exposed by this profile. A missing runtime or invalid profile
+   fails closed. For the laptop, the SSH forced command/RemoteCommand now
+   needs only `--node-saved`; it reads the local owner's saved policy.
+
+The profiles are persisted in the local Lyra data directory as
+compute-profile.json and node-profile.json; compute-token.txt is separate.
+Existing explicit CLI options below remain available. There is still one
+pinned remote project/catalog, no automatic SSH key enrollment, no remote
+admin access, no per-command remote approval UI, and no device discovery.
+The profile UI and managed tunnel require manual verification on actual
+hosts before use. A tunnel disconnect during a task may leave remote file
+changes applied; inspect the workspace before retrying.
+
 ### Manual connection check
 
 Build the current branch on each machine with the current Rust toolchain.
@@ -584,7 +645,7 @@ workspace-write policy with protected metadata, granular network and
 toolchain/cache permissions, Node-side approvals and cancellation, and
 runtime validation/hardening of the protected compute worker. No agent command executes
 on the compute PC in compute-only mode, regardless of the Node's policy.
-Device UI, multiple remote projects, and remote search/diff remain future
+Multiple remote projects, automatic SSH key enrollment, and remote search/diff remain future
 work. Native check isolation and compatibility must be validated on real
 hosts; do not treat this experimental policy as a hardened security product.
 
