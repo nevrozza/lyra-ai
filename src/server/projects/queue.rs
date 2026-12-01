@@ -14,12 +14,14 @@ use super::{
     invalid, missing, work,
 };
 use crate::{
-    context, ollama,
-    run::{ContextNotice, DelegationScope, Snapshot},
-    server::{ai_settings::AI_SETTINGS, context_policy, execution, pi, providers::{ModelRef, Provider, resolve_model}},
+    run::{ContextNotice, Snapshot},
+    server::{execution, pi, providers::{ModelRef, Provider, resolve_model}},
 };
 
+mod scheduler;
+mod worker;
 mod workflow;
+pub(in crate::server) use scheduler::dispatch;
 use crate::server::delegation_quality as quality;
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq)]
@@ -34,6 +36,34 @@ pub(in crate::server) enum Status {
     Cancelled,
     Interrupted,
     Blocked,
+}
+
+impl Status {
+    fn paused(self) -> bool {
+        matches!(self, Self::ContextFull | Self::OutputLimit | Self::Interrupted)
+    }
+
+    fn pending(self) -> bool {
+        matches!(self, Self::Queued | Self::Running) || self.paused()
+    }
+
+    fn cancellable(self) -> bool {
+        self == Self::Queued || self.paused()
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::ContextFull => "context_full",
+            Self::OutputLimit => "output_limit",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+            Self::Interrupted => "interrupted",
+            Self::Blocked => "blocked",
+        }
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -387,25 +417,11 @@ impl Job {
     }
 
     pub(super) fn handoff(&self) -> (&'static str, Option<&JobResult>) {
-        let status = match self.status {
-            Status::Queued => "queued",
-            Status::Running => "running",
-            Status::ContextFull => "context_full",
-            Status::OutputLimit => "output_limit",
-            Status::Completed => "completed",
-            Status::Failed => "failed",
-            Status::Cancelled => "cancelled",
-            Status::Interrupted => "interrupted",
-            Status::Blocked => "blocked",
-        };
-        (status, self.result.as_ref())
+        (self.status.as_str(), self.result.as_ref())
     }
 
     pub(super) fn pending(&self) -> bool {
-        matches!(
-            self.status,
-            Status::Queued | Status::Running | Status::ContextFull | Status::OutputLimit | Status::Interrupted
-        )
+        self.status.pending()
     }
 
     pub(super) fn omit_payload(&mut self) {
@@ -439,10 +455,9 @@ impl Job {
     }
 
     pub(super) fn status_message(&self) -> Option<Message> {
-        if !matches!(
-            self.status,
-            Status::Failed | Status::Blocked | Status::ContextFull | Status::OutputLimit | Status::Interrupted | Status::Cancelled
-        ) && !(self.external && self.status == Status::Completed)
+        if !self.status.paused()
+            && !matches!(self.status, Status::Failed | Status::Blocked | Status::Cancelled)
+            && !(self.external && self.status == Status::Completed)
         {
             return None;
         }
@@ -624,31 +639,27 @@ pub(in crate::server) async fn query(app: Arc<App>, input: Query) -> Result<Vec<
     let deadline = tokio::time::Instant::now() + Duration::from_secs(input.wait_seconds.min(25));
     let input = Arc::new(input);
     loop {
-        state.borrow_and_update();
+        let revision = state.borrow_and_update().projects_revision();
         let query = input.clone();
         let mut tasks = work(app.clone(), move |app| app.projects.query_tasks(&query)).await?;
-        if input.wait_seconds == 0
-            || state.borrow().closed()
-            || tasks
-                .iter()
-                .any(|task| matches!(task.job.status, Status::ContextFull | Status::OutputLimit | Status::Interrupted))
-            || tasks.iter().any(|task| task.job.status == Status::Running
-                && state.borrow().task_save_error(task.project_session_id).is_some())
-            || tasks.iter().all(|task| !task.job.pending())
-            || tokio::time::timeout_at(deadline, state.changed())
-                .await
-                .is_err()
         {
             let snapshot = state.borrow();
-            for task in tasks
-                .iter_mut()
-                .filter(|task| task.job.status == Status::Running)
-            {
+            for task in tasks.iter_mut().filter(|task| task.job.status == Status::Running) {
                 task.context_notice = snapshot.project_context_notice(task.project_session_id);
                 task.publication_error = snapshot.task_save_error(task.project_session_id).map(str::to_owned);
             }
-            return Ok(tasks);
+            if input.wait_seconds == 0
+                || snapshot.closed()
+                || tasks.iter().any(|task| task.job.status.paused() || task.publication_error.is_some())
+                || tasks.iter().all(|task| !task.job.pending())
+                || tokio::time::Instant::now() >= deadline
+            {
+                return Ok(tasks);
+            }
         }
+        // Like await_tasks, ignore streaming/telemetry updates and re-read
+        // persisted state after a timeout instead of returning an old snapshot.
+        wait_for_queue_change(&mut state, revision, deadline).await;
     }
 }
 
@@ -760,7 +771,7 @@ pub(in crate::server) async fn retry(app: Arc<App>, input: Retry) -> Result<Task
                 .session(input.project_session_id)?
                 .job
                 .as_ref()
-                .filter(|job| matches!(job.status, Status::ContextFull | Status::OutputLimit | Status::Interrupted))
+                .filter(|job| job.status.paused())
                 .ok_or_else(retry_conflict)?
                 .model
                 .clone();
@@ -776,9 +787,9 @@ pub(in crate::server) async fn retry(app: Arc<App>, input: Retry) -> Result<Task
 
 pub(in crate::server) async fn cancel(app: Arc<App>, key: SessionKey, by_user: bool) -> Result<()> {
     work(app, move |app| {
-        if !app.projects.set_job(
+        if !app.projects.transition_job(
             &key,
-            &[Status::Queued, Status::ContextFull, Status::OutputLimit, Status::Interrupted],
+            Status::cancellable,
             Status::Cancelled,
             Some(JobResult {
                 text: if by_user { super::USER_STOP_TEXT.into() } else { "Task intentionally cancelled by request. Do not automatically restart it.".into() },
@@ -787,6 +798,7 @@ pub(in crate::server) async fn cancel(app: Arc<App>, key: SessionKey, by_user: b
                 context: None,
                 work_progress: None,
             }),
+            None,
         )? {
             return Err((
                 StatusCode::CONFLICT,
@@ -799,341 +811,6 @@ pub(in crate::server) async fn cancel(app: Arc<App>, key: SessionKey, by_user: b
     .await
 }
 
-pub(in crate::server) async fn dispatch(app: Arc<App>) {
-    let mut state = app.task.subscribe();
-    let mut bypassed_head = None;
-    while !state.borrow_and_update().closed() {
-        let waiting_for_provider = match start_next(&app, &mut bypassed_head).await {
-            Ok(waiting) => waiting,
-            Err((_, error)) => {
-                eprintln!("Could not dispatch project task: {error}");
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                continue;
-            }
-        };
-        let changed = if waiting_for_provider {
-            tokio::select! {
-                changed = state.changed() => changed,
-                () = tokio::time::sleep(Duration::from_secs(2)) => Ok(()),
-            }
-        } else {
-            state.changed().await
-        };
-        if changed.is_err() {
-            break;
-        }
-    }
-}
-
-// One bounded warm-model promotion within a single batch of ready serial
-// tasks. Review, recovery, parallel and unrelated batches are barriers.
-fn preferred_ready_index(ready: &[TaskView], bypassed_head: Option<u64>, warm: impl Fn(&TaskView)->bool) -> Option<usize> {
-    let head=ready.first()?;
-    let ordinary=|task:&TaskView| !task.job.parallel && !task.job.external
-        && !matches!(task.job.role,Some(pi::Role::Review))
-        && !task.job.workflow.as_ref().is_some_and(workflow::Workflow::is_follow_up)
-        && !task.job.input.as_ref().is_some_and(|input|input.retry_prompt.is_some());
-    if bypassed_head==Some(head.project_session_id) || head.job.batch_id.is_none() || !ordinary(head) || warm(head) {
-        return None;
-    }
-    ready.iter().enumerate().skip(1).take(3).take_while(|(_,task)|
-        ordinary(task) && task.project_id==head.project_id && task.job.batch_id==head.job.batch_id
-        && task.job.origin.as_str()==head.job.origin.as_str())
-        .find_map(|(index,task)|warm(task).then_some(index))
-}
-
-// Returns true when a queued task should be retried after its provider starts.
-async fn start_next(app: &Arc<App>, bypassed_head: &mut Option<u64>) -> Result<bool> {
-    if work(app.clone(), |app| app.projects.block_failed_dependencies()).await? {
-        app.task.send_modify(Snapshot::projects_changed);
-    }
-    let mut ready = work(app.clone(), |app| app.projects.ready_tasks()).await?;
-    // Revoked workspaces retain their history and queued work but cannot
-    // be admitted, even when tasks were persisted before the revocation.
-    if let Some(compute) = &app.compute {
-        ready.retain(|task| compute.roots.contains_key(&task.project_id));
-    }
-    let head = ready.first().map(|task|task.project_session_id);
-    if *bypassed_head != head { *bypassed_head=None; }
-    if ready.is_empty() {
-        return Ok(false);
-    }
-    let has_ollama = ready.iter().any(|task| ModelRef::parse(&task.job.model).is_ok_and(|model| model.provider == Provider::Ollama));
-    let loaded = if has_ollama {
-        tokio::task::spawn_blocking(ollama::running_models).await.ok().flatten()
-    } else { None };
-    let mut promoted=None;
-    if let Some(loaded) = &loaded
-        && ready.len()>1 && app.task.borrow().active_delegation_count()==0
-    {
-        let warm=|task:&TaskView| {
-            let requested=task.job.input.as_ref().and_then(|p|p.context_tokens).map(NonZeroU32::get);
-            let Ok(model) = ModelRef::parse(&task.job.model) else { return false; };
-            if model.provider != Provider::Ollama { return false; }
-            let base=context::alias(model.id);
-            loaded.iter().any(|entry| {
-                (ollama::same_model(&entry.name,&task.job.model) || context::profile_base(&entry.name)==Some(base.as_str()))
-                && entry.context_length.is_some_and(|window|requested.is_none_or(|tokens|u64::from(tokens)==window))
-            })
-        };
-        if let Some(index)=preferred_ready_index(&ready,*bypassed_head,warm) {
-            let task=ready.remove(index);
-            promoted=Some(task.project_session_id);
-            ready.insert(0,task);
-        }
-    }
-    let eligible_models: Vec<_> = ready.iter()
-        .map(|task| (task.job.parallel && ModelRef::parse(&task.job.model).is_ok_and(|model| model.provider == Provider::Ollama))
-            .then(|| task.job.model.clone())).collect();
-    let mut waiting_for_provider = false;
-    for (index, mut task) in ready.into_iter().enumerate() {
-        let provider = ModelRef::parse(&task.job.model).map_err(invalid)?.provider;
-        let ready = if provider == Provider::Ollama { loaded.is_some() } else {
-            let store = app.clone();
-            tokio::task::spawn_blocking(move || provider.ready(&store)).await.unwrap_or(false)
-        };
-        if !ready {
-            waiting_for_provider = true;
-            continue;
-        }
-        let parallel = app.compute.is_none() && task.job.parallel && provider == Provider::Ollama;
-        let _admission = app.context_admission.lock().await;
-        if app.compute.is_some() && app.task.borrow().active_delegation_count() != 0 {
-            break;
-        }
-        let requested = task.job.input.as_ref()
-            .and_then(|input| input.context_tokens).map(NonZeroU32::get);
-        let scope = |context_tokens| DelegationScope::Queued {
-            session_id: task.project_session_id,
-            parallel,
-            context_tokens,
-            max_tasks: AI_SETTINGS.parallel_project_tasks,
-            max_models: AI_SETTINGS.parallel_project_models,
-        };
-        let can_attempt = {
-            let state = app.task.borrow();
-            let hint = requested.or_else(|| state.active_context_for_model(&task.job.model).flatten());
-            provider.permits(&state) && state.can_begin_delegation(&task.job.model, scope(hint))
-        };
-        if !can_attempt {
-            if !parallel { break; }
-            continue;
-        }
-        let (slots, models) = if parallel {
-            let active = app.task.borrow().active_context_profiles();
-            let waiting = eligible_models[index + 1..].iter().map_while(Option::as_deref);
-            let runner_names: Vec<_> = std::iter::once(task.job.model.as_str())
-                .chain(active.iter().map(|(model, _)| model.as_str()))
-                .chain(waiting).collect();
-            // Marking a lone job parallel permits overlap, but by itself
-            // should not reserve VRAM for work that is not currently ready.
-            let slots = runner_names.iter().filter(|&&model| model == task.job.model).count();
-            let models = runner_names.into_iter().collect::<BTreeSet<_>>().len();
-            (slots.min(AI_SETTINGS.parallel_project_tasks), models.min(AI_SETTINGS.parallel_project_models))
-        } else { (1, 1) };
-        let selected = match context_policy::plan_model_context(app, &task.job.model, requested, slots, models).await {
-            Ok(Some(selected)) => selected,
-            Ok(None) => continue, // another runner is starting or safe headroom is unavailable
-            Err(error) => {
-                let key = task.key();
-                let updated = work(app.clone(), move |app| {
-                    app.projects.set_job(&key, &[Status::Queued], Status::Failed, Some(JobResult {
-                        text: format!("Could not prepare model/context: {error}"),
-                        stop_reason: None, truncated: false, context: None, work_progress: None,
-                    }))
-                }).await?;
-                if updated { app.task.send_modify(Snapshot::projects_changed); }
-                continue;
-            }
-        };
-        let scope = scope(selected.tokens);
-        let mut delegation = None;
-        if !app.task.send_if_modified(|state| {
-            delegation = state.begin_delegation(&task.job.model, scope);
-            delegation.is_some()
-        }) {
-            if !parallel {
-                break;
-            }
-            continue;
-        }
-        let delegation = delegation.expect("queue reservation");
-        // Set only the execution copy, not the stored prompt: Auto is recalculated
-        // for each dispatch, and a later retry can still use an explicit window.
-        if let Some(input) = task.job.input.as_mut() {
-            input.context_tokens = selected.tokens.and_then(NonZeroU32::new);
-        }
-        let key = task.key();
-        let warm_preference=promoted==Some(task.project_session_id);
-        let info=DispatchInfo {
-            reason: if warm_preference {"resident_model_preference"} else {"ready_queue_order"}.into(),
-            context_tokens:selected.tokens,context_source:selected.source.into(),context_reason:selected.reason.into(),
-        };
-        let claimed = work(app.clone(), move |app| {
-            app.projects.set_job_with_dispatch(&key, &[Status::Queued], Status::Running, None, Some(info))
-        })
-        .await;
-        if !matches!(claimed, Ok(true)) {
-            app.task
-                .send_modify(|state| state.finish_delegation(delegation, false));
-            claimed?;
-            continue;
-        }
-        if warm_preference { *bypassed_head=head; }
-        app.task.send_modify(Snapshot::projects_changed);
-        tokio::spawn(run_task(app.clone(), task, delegation, selected));
-    }
-    Ok(waiting_for_provider)
-}
-
-async fn run_task(app: Arc<App>, mut task: TaskView, delegation: u64, selection: context_policy::AutoChoice) {
-    let key = task.key();
-    let quality_started=quality::now_ms();
-    let quality_timer=std::time::Instant::now();
-    let mut candidates = Vec::new();
-    let (status, result) = if let Some(mut input) = task.job.input.take() {
-        if let Some(handoff) = input.retry_prompt.take() {
-            input.prompt = format!("{}\n\n## Continuation of this same assignment\nInspect current files and saved evidence before editing. Do not replay successful operations. Complete only remaining requirements and verification; the original scope and result format still apply.\n{handoff}", input.prompt);
-        }
-        if let Some(flow) = task.job.workflow.as_ref().filter(|flow| flow.is_review()) {
-            let slots = flow.remaining_fix_slots();
-            if slots == 0 {
-                input.prompt.push_str("\n\nNo automatic fix slots remain. Complete the full review. For confirmed defects return the full fixes verdict with an empty model field in each finding (report only, no fixes will run); use blocked only when essential verification is unavailable. Return pass only when verified.");
-            } else {
-                let metrics = context_policy::fresh_metrics(&app).await;
-                let reviewer = task.job.model.clone();
-                let sample = metrics.clone();
-                let (mode, preferred) = app.project_models.snapshot().await;
-                let project_id = task.project_id;
-                let root_id = flow.root_id();
-                candidates = work(app.clone(), move |app| {
-                    let origin = app.projects.workflow_origin(project_id, root_id)?;
-                    let independent = matches!(origin, MessageOrigin::Orchestrator);
-                    let mode = if independent { mode } else { crate::server::ai_settings::RoutingMode::Both };
-                    Ok(workflow::candidates(app, &reviewer, &sample, mode, independent))
-                })
-                .await
-                .unwrap_or_default();
-                if candidates.is_empty() {
-                    input.prompt.push_str("\n\nNo eligible automatic fix model is available. Complete the full review. For confirmed defects return the full fixes verdict with an empty model field in each finding (report only); use blocked only when essential verification is unavailable. Return pass only when verified. Do not invent a model tag.");
-                } else {
-                    use std::fmt::Write;
-                    let _ = write!(input.prompt, "\n\nAt most {slots} coherent correction assignments may be scheduled in this round.");
-                    workflow::add_candidates(
-                        &mut input.prompt, &candidates, &metrics, &task.job.model, &preferred,
-                    );
-                }
-            }
-        }
-        let preparation = if !task.job.after.is_empty() {
-            let dependencies = task.job.after.clone();
-            let project_id = task.project_id;
-            work(app.clone(), move |app| {
-                app.projects.dependency_artifacts(project_id, &dependencies)
-            })
-            .await
-            .map(|artifacts| {
-                if !artifacts.is_empty() {
-                    input.prompt.push_str(
-                        "\n\nFiles produced by completed prerequisite steps in this project:\n",
-                    );
-                    input.prompt.push_str(
-                        &serde_json::to_string(&artifacts).expect("serialize project artifacts"),
-                    );
-                }
-            })
-        } else {
-            Ok(())
-        };
-        if let Err((_, error)) = preparation {
-            fail_dispatch(&app, delegation, error)
-        } else {
-            let request = execution::queued_request(
-                &key,
-                task.job.model,
-                input,
-                task.job
-                    .workflow
-                    .as_ref()
-                    .map_or(Some(task.job.role.unwrap_or(pi::Role::Implement)), |flow| {
-                        flow.role(task.job.role.unwrap_or(pi::Role::Implement))
-                    }),
-                task.job.chat_session_id,
-                selection,
-            );
-            execution::run_queued(app.clone(), request, task.job.origin, delegation).await
-        }
-    } else {
-        fail_dispatch(
-            &app,
-            delegation,
-            "У задачи отсутствует сохранённый запрос.".into(),
-        )
-    };
-    let quality_elapsed=u64::try_from(quality_timer.elapsed().as_millis()).unwrap_or(u64::MAX);
-    // Retry only publication of the finished result, never execution. A
-    // transient disk failure must not strand a task in Running forever.
-    let mut delay = Duration::from_secs(1);
-    let publication_id = key.project_session_id;
-    loop {
-        let key = key.clone();
-        let result = result.clone();
-        let candidates = candidates.clone();
-        let saved = work(app.clone(), move |app| {
-            let event = app.projects.complete_job(&key, status, result, &candidates)?;
-            if let Some(mut event) = event {
-                event.started_at_ms = quality_started;
-                event.elapsed_ms = quality_elapsed;
-                match app.delegation_quality.record(event, app.resources.limits().collect_runtime) {
-                    Ok(true) => app.task.send_modify(Snapshot::model_record_changed),
-                    Ok(false) => {},
-                    Err(error) => eprintln!("Could not save delegation quality: {error}"),
-                }
-            }
-            Ok(())
-        }).await;
-        match saved {
-            Ok(()) => {
-                app.task.send_if_modified(|state| state.set_task_save_error(publication_id, None));
-                break;
-            }
-            Err((code, error)) if code == StatusCode::INTERNAL_SERVER_ERROR && !app.task.borrow().closed() => {
-                app.task.send_if_modified(|state| state.set_task_save_error(publication_id, Some(error.clone())));
-                eprintln!("Could not save project task result; retrying publication in {}s (no task replay): {error}", delay.as_secs());
-                let mut state = app.task.subscribe();
-                tokio::select! {
-                    _ = tokio::time::sleep(delay) => {},
-                    _ = state.wait_for(|snapshot| snapshot.closed()) => break,
-                }
-                delay = (delay * 2).min(Duration::from_secs(30));
-            }
-            Err((_, error)) => {
-                app.task.send_if_modified(|state| state.set_task_save_error(publication_id, Some(error.clone())));
-                eprintln!("Could not save project task result: {error}");
-                break;
-            }
-        }
-    }
-    app.task.send_modify(Snapshot::projects_changed);
-}
-
-fn fail_dispatch(app: &App, delegation: u64, text: String) -> (Status, JobResult) {
-    let mut stopped = false;
-    app.task.send_modify(|state| {
-        stopped = state.delegation_stopping(delegation);
-        state.finish_delegation(delegation, false);
-    });
-    (
-        if stopped { Status::Cancelled } else { Status::Failed },
-        JobResult {
-            text: if stopped { super::USER_STOP_TEXT.into() } else { text },
-            stop_reason: stopped.then(|| super::USER_STOP_REASON.into()),
-            truncated: false,
-            context: None,
-                work_progress: None,
-        },
-    )
-}
 
 impl Store {
     fn retry_task(&self, input: Retry) -> Result<TaskView> {
@@ -1158,7 +835,7 @@ impl Store {
             let job = session
                 .job
                 .as_mut()
-                .filter(|job| matches!(job.status, Status::ContextFull | Status::OutputLimit | Status::Interrupted))
+                .filter(|job| job.status.paused())
                 .ok_or_else(retry_conflict)?;
             let interrupted=job.status==Status::Interrupted;
             if interrupted && !input.fresh_chat {
@@ -1381,7 +1058,7 @@ impl Store {
         {
             return Ok(false);
         }
-        self.change(|catalog| {
+        self.change_if(|catalog| {
             let mut changed = false;
             for project in &mut catalog.projects {
                 let failed = blocked(project);
@@ -1401,7 +1078,7 @@ impl Store {
                     }
                 }
             }
-            Ok(changed)
+            Ok((changed, changed))
         })
     }
 
@@ -1412,7 +1089,7 @@ impl Store {
         mut result: JobResult,
         candidates: &[workflow::Candidate],
     ) -> Result<Option<quality::Event>> {
-        self.change(|catalog| {
+        self.change_if(|catalog| {
             let project = catalog
                 .projects
                 .iter_mut()
@@ -1425,7 +1102,7 @@ impl Store {
                 .ok_or_else(|| missing("Task"))?;
             let job = session.job.as_mut().ok_or_else(|| missing("Task"))?;
             if job.status != Status::Running {
-                return Ok(None);
+                return Ok((None, false));
             }
             let stage=job.workflow.as_ref().map_or(quality::Stage::Root,workflow::Workflow::quality_stage);
             let root_id=job.workflow_root().unwrap_or(session.id);
@@ -1471,7 +1148,7 @@ impl Store {
                     job: Some(step.job),
                 });
             }
-            Ok(event)
+            Ok((event, true))
         })
     }
 
@@ -1490,13 +1167,13 @@ impl Store {
     }
 
     fn enqueue_with_revision(&self, input: Enqueue, origin: MessageOrigin, revision: Option<String>) -> Result<Vec<TaskView>> {
-        self.change(|catalog| {
+        self.change_if(|catalog| {
             let project = catalog.projects.iter_mut().find(|project| project.id == input.project_id)
                 .ok_or_else(|| missing("Project"))?;
             project.ensure_active()?;
             // Repeat the comparison under the catalog mutation lock.
             if let Some(existing) = existing_batch(project, &input, origin, revision.as_deref())? {
-                return Ok(existing);
+                return Ok((existing, false));
             }
             // A multi-step batch or automatic workflow is one group by default.
             let group_name = if input.group_id.is_none() && input.group_name.is_none()
@@ -1587,7 +1264,7 @@ impl Store {
                 tasks.push(task);
                 project.sessions.push(session);
             }
-            Ok(tasks)
+            Ok((tasks, true))
         })
     }
 
@@ -1697,12 +1374,8 @@ impl Store {
             let external_ready = job.external && job.status == Status::Queued
                 && job.after.iter().all(|id| project.dependency_state(*id) == Dependency::Ready);
             let action = match job.status {
-                Status::ContextFull => Some("context_full"),
-                Status::OutputLimit => Some("output_limit"),
-                Status::Failed => Some("failed"),
-                Status::Blocked => Some("blocked"),
-                Status::Cancelled => Some("cancelled"),
-                Status::Interrupted => Some("interrupted"),
+                status if status.paused() => Some(status.as_str()),
+                Status::Failed | Status::Blocked | Status::Cancelled => Some(job.status.as_str()),
                 Status::Queued if external_ready => Some("external_ready"),
                 _ => None,
             };
@@ -1780,11 +1453,18 @@ impl Store {
         status: Status,
         result: Option<JobResult>,
     ) -> Result<bool> {
-        self.set_job_with_dispatch(key, expected, status, result, None)
+        self.transition_job(key, |current| expected.contains(&current), status, result, None)
     }
 
-    fn set_job_with_dispatch(&self,key:&SessionKey,expected:&[Status],status:Status,result:Option<JobResult>,dispatch:Option<DispatchInfo>) -> Result<bool> {
-        self.change(|catalog| {
+    fn transition_job(
+        &self,
+        key: &SessionKey,
+        allowed: impl FnOnce(Status) -> bool,
+        status: Status,
+        result: Option<JobResult>,
+        dispatch: Option<DispatchInfo>,
+    ) -> Result<bool> {
+        self.change_if(|catalog| {
             let job = catalog
                 .projects
                 .iter_mut()
@@ -1797,13 +1477,13 @@ impl Store {
                 })
                 .and_then(|session| session.job.as_mut())
                 .ok_or_else(|| missing("Task"))?;
-            if !expected.contains(&job.status) {
-                return Ok(false);
+            if !allowed(job.status) {
+                return Ok((false, false));
             }
             job.status = status;
             job.result = result;
-            if let Some(dispatch)=dispatch {job.dispatch=Some(dispatch);}
-            Ok(true)
+            if let Some(dispatch) = dispatch { job.dispatch = Some(dispatch); }
+            Ok((true, true))
         })
     }
 
@@ -1864,10 +1544,10 @@ impl Project {
             });
         let mut pending = false;
         for job in std::iter::once(root_job).chain(chain) {
-            match job.status {
-                Status::Completed => {}
-                Status::Queued | Status::Running | Status::ContextFull | Status::OutputLimit | Status::Interrupted => pending = true,
-                _ => return Dependency::Failed,
+            if job.status.pending() {
+                pending = true;
+            } else if job.status != Status::Completed {
+                return Dependency::Failed;
             }
         }
         if pending {
@@ -1881,6 +1561,7 @@ impl Project {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::scheduler::preferred_ready_index;
 
     #[test]
     fn folderless_queue_reserves_the_internal_workspace() {
