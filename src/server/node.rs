@@ -161,9 +161,14 @@ impl Workspace<'_> {
                 }
                 Ok(())
             })?;
-        super::commands::run_native_check(self.root, script, policy, || {
+        let cancelled = || {
             pending.stopped() || self.admission.revoked() || self.root_guard.check().is_err() || self.disconnected.load(std::sync::atomic::Ordering::Acquire)
-        })
+        };
+        // Native reads bypass the per-file RPC guards. Inspect the tree
+        // after owner approval, close to actual execution, and remain
+        // cancellable throughout preparation.
+        self.root_guard.check_native_tree(&cancelled)?;
+        super::commands::run_native_check(self.root, script, policy, cancelled)
     }
 
     fn execute(&mut self, request: &Value) -> io::Result<Value> {
