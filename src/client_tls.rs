@@ -16,7 +16,7 @@ use tokio_rustls::{
         pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName}},
 };
 
-use crate::{client_link::{Handle, Incoming, Link, Role}, client_pairing::{Bundle, Offer, Token}};
+use crate::{client_link::{Handle, Incoming, Link, Role}, client_pairing::{Bundle, Offer, Token, allowed_endpoint}};
 
 const NAME: &str = "lyra-compute.local";
 const ALPN: &[u8] = b"lyra-client/1";
@@ -88,7 +88,7 @@ pub struct Peer {
 
 impl Peer {
     pub fn from_der(endpoint: SocketAddr, certificate: Vec<u8>) -> io::Result<Self> {
-        if endpoint.port() == 0 || endpoint.ip().is_unspecified() || endpoint.ip().is_multicast()
+        if !allowed_endpoint(endpoint)
             || certificate.is_empty() || certificate.len() > MAX_CERT {
             return Err(invalid());
         }
@@ -101,11 +101,9 @@ impl Peer {
     /// Owner-directed relocation of the same identity, not a new pairing.
     /// Match the paired host's explicit private IPv4 listener restriction.
     pub fn relocated(&self, endpoint: SocketAddr) -> io::Result<Self> {
-        match endpoint {
-            SocketAddr::V4(address) if address.port() != 0
-                && (address.ip().is_private() || address.ip().is_loopback()) => {},
-            _ => return Err(io::Error::new(io::ErrorKind::InvalidInput,
-                "Use the compute PC's private IPv4 address and port")),
+        if !allowed_endpoint(endpoint) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput,
+                "Use the compute PC's private IPv4 address and port"));
         }
         Self::from_der(endpoint, self.certificate.clone())
     }
