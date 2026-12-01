@@ -215,8 +215,8 @@ network discovery or trust-on-first-use.
    and a fixed permitted reverse listener at 127.0.0.1:8788. Its direct
    forwarding destination is narrowed to 127.0.0.1:1, not disabled by the
    key options alone. Configure sshd for the chosen account with
-   AllowTcpForwarding remote and GatewayPorts no to prohibit direct
-   forwarding and non-loopback reverse listeners. Lyra does not change
+   AllowTcpForwarding remote, AllowStreamLocalForwarding no, and GatewayPorts no
+   to prohibit direct TCP forwarding, Unix-socket forwarding and non-loopback reverse listeners. Lyra does not change
    sshd_config or restart SSH. Verify this server-side configuration
    yourself; public-key enrollment is not proof of confinement.
 5. On the PC select the generated pairing, probe Node, verify the workspace
@@ -277,14 +277,15 @@ administration routes, even through the SSH tunnel.
    channel to the laptop. The ordinary settings response excludes it;
    it is not stored in browser persistence. Replacing the token invalidates
    the previous saved-profile credential at the next Compute-only startup.
-   The token file is private owner data; keep Windows local data ACLs
-   restricted and never forward the ordinary dashboard port 8787.
+   The token file is private owner data. Both manual and saved startup enforce
+   the same bounded token reader (on Unix, owned by the current user, mode 0600
+   or stricter and no hardlinks). Keep Windows local data ACLs restricted and
+   never forward the ordinary dashboard port 8787.
 6. Stop the ordinary desktop Lyra and launch the built executable with
    `--compute-saved`. The dialog supplies Codex's MCP configuration,
    using LYRA_COMPUTE_TOKEN from the laptop's Codex environment. Start the
-   local Ollama service on the desktop if needed. No legacy/unconfined Pi
-   option is exposed by this profile. A missing runtime or invalid profile
-   fails closed. For the laptop, the SSH forced command/RemoteCommand now
+   local Ollama service on the desktop if needed. Compute-only always requires
+   protected Pi; a missing runtime or invalid profile fails closed. For the laptop, the SSH forced command/RemoteCommand now
    needs only `--node-saved`; it reads the local owner's saved policy.
 
 The profiles are persisted in the local Lyra data directory as
@@ -368,6 +369,17 @@ with text, function tools and inline images in protected Compute-only.
 On Windows inspect the worker's AppContainer SID, capabilities, job
 membership and filesystem/network restrictions. Recheck approval,
 revocation and cancellation with real SSH sessions.
+
+### Setup compatibility
+
+The guided pairing/runtime controls are the main setup path. Manual SSH
+configuration, runtime paths and CLI launch remain available under
+collapsible settings. Saved profile JSON and project identity bindings
+retain their existing format. No data migration or deletion is necessary.
+All probes and task connections now share the same protocol and workspace
+validation, including mandatory Work/Review support. Upgrade both machines
+if using an older Node binary. The CLI probe reports the primary workspace's
+capabilities and the advertised workspace list, just like dashboard discovery.
 
 ### Windows tray: switch to Compute-only without a terminal
 
@@ -969,7 +981,7 @@ checks enabled on the Node.
 Remote file operations remain capability-based. Optional native command
 checks add OS confinement on the workspace device. Protected Compute-only
 also confines Pi itself on the compute PC with a separate native worker
-backend; the explicit legacy opt-out does not. The Node process uses guarded path resolution,
+backend. The Node process uses guarded path resolution,
 read/version checks and serialized file sessions. The compute server rejects
 desktop command execution in the Rust command dispatcher even if an old
 permission setting allows it. Its MCP surface is allowlisted, bearer-gated,
