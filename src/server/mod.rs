@@ -83,8 +83,8 @@ struct App {
     projects: projects::Store,
     folder_picker: Mutex<()>,
     command_slot: Mutex<()>,
-    strata_models: rustingstrata::Models,
-    ollama_service: ollama_service::Service,
+    strata_models: Arc<rustingstrata::Models>,
+    ollama_service: Arc<ollama_service::Service>,
 }
 
 pub(super) fn standalone_client_main() -> std::io::Result<()> {
@@ -193,7 +193,8 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
     let preferred_model = options.model.clone();
     let quality_file = if compute_requested { data.join("compute-projects/delegation-quality.json") }
         else { data.join("delegation-quality.json") };
-    let app = build_app(&options, data, host, lan_host, compute, project_store, native_policy, quality_file)?;
+    let engines = EngineServices::new(&data);
+    let app = build_app(&options, data, host, lan_host, compute, project_store, native_policy, quality_file, &engines)?;
     let managed_tunnel = match tunnel_config {
         Some((node, tunnel)) => Some(devices::ManagedTunnel::start(node, tunnel).await?),
         None => None,
@@ -267,6 +268,27 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
     result
 }
 
+// Only provider process ownership is shared across paired epochs. Never
+// share App, its task snapshot, project catalog or workspace authority.
+struct EngineServices {
+    strata: Arc<rustingstrata::Models>,
+    ollama: Arc<ollama_service::Service>,
+}
+
+impl EngineServices {
+    fn new(data: &std::path::Path) -> Self {
+        Self {
+            strata: Arc::new(rustingstrata::Models::new(data.to_path_buf())),
+            ollama: Arc::new(ollama_service::Service::new(data.to_path_buf())),
+        }
+    }
+
+    fn shutdown(&self) {
+        self.strata.shutdown();
+        self.ollama.shutdown();
+    }
+}
+
 // The ordinary and paired compute hosts share the same execution engine,
 // models, settings and protected Pi admission. Only catalog and transport differ.
 fn build_app(
@@ -278,6 +300,7 @@ fn build_app(
     project_store: projects::Store,
     native_policy: Option<sandbox::Policy>,
     quality_file: PathBuf,
+    engines: &EngineServices,
 ) -> std::io::Result<Arc<App>> {
     let skills = skills::Store::new(data.join("skills"));
     let agents_file = data.join("AGENTS.md");
@@ -316,8 +339,8 @@ fn build_app(
         projects: project_store,
         folder_picker: Mutex::default(),
         command_slot: Mutex::default(),
-        strata_models: rustingstrata::Models::new(data.clone()),
-        ollama_service: ollama_service::Service::new(data),
+        strata_models: engines.strata.clone(),
+        ollama_service: engines.ollama.clone(),
     }))
 }
 
