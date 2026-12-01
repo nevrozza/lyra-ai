@@ -150,7 +150,7 @@ export function createDevices() {
       label.className = 'pin device-project-choice';
       const checkbox = document.createElement('input');
       checkbox.type = 'checkbox';
-      checkbox.checked = selectedRoots.some(item => item.id === project.id && item.root === project.root);
+      checkbox.checked = project.id === "primary" || selectedRoots.some(item => item.id === project.id && item.root === project.root);
       checkbox.dataset.primary = String(project.id === 'primary');
       const detail = document.createElement('span');
       detail.textContent = project.name + ' · ' + project.root;
