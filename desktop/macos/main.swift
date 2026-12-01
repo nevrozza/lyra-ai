@@ -83,7 +83,10 @@ final class ClientApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
     }
 
     private func prepareUpdate(stage: URL, revision: String) {
-        guard !quitting else { return }
+        guard !quitting else {
+            try? FileManager.default.removeItem(at: stage)
+            return
+        }
         pendingUpdate = (stage, revision)
         NSApp.terminate(nil)
     }
@@ -92,6 +95,7 @@ final class ClientApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
         guard let update = pendingUpdate else { return }
         pendingUpdate = nil
         guard childStatus == 0 else {
+            try? FileManager.default.removeItem(at: update.stage)
             let alert = NSAlert()
             alert.messageText = "Update not installed"
             alert.informativeText = "The local client did not shut down cleanly. The old app is unchanged. Reopen it and check local work."
@@ -100,7 +104,12 @@ final class ClientApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
             return
         }
         do {
-            let backup = try updater.install(stage: update.stage, revision: update.revision)
+            if let warning = try updater.install(stage: update.stage, revision: update.revision) {
+                let alert = NSAlert()
+                alert.messageText = "Update installed"
+                alert.informativeText = warning
+                alert.runModal()
+            }
             let config = NSWorkspace.OpenConfiguration()
             config.createsNewApplicationInstance = true
             NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: config) { app, error in
@@ -108,7 +117,7 @@ final class ClientApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
                     if app == nil || error != nil {
                         let alert = NSAlert()
                         alert.messageText = "Update installed, but restart failed"
-                        alert.informativeText = "Open Lyra Client manually. If necessary restore the previous app from " + backup.path
+                        alert.informativeText = "Open Lyra Client manually. If the new version is broken, rebuild and reinstall it."
                         alert.runModal()
                     }
                     NSApp.reply(toApplicationShouldTerminate: true)
