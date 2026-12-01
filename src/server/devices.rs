@@ -28,6 +28,38 @@ pub(super) struct Profile {
     pub(super) tunnel_alias: String,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct NodeProfile {
+    pub(super) root: PathBuf,
+    pub(super) native_checks: bool,
+    pub(super) output_dirs: Vec<PathBuf>,
+}
+
+impl NodeProfile {
+    fn validate(mut self) -> io::Result<Self> {
+        self.root = node::validate_root(&self.root)?;
+        if self.native_checks {
+            super::sandbox::Policy::new(&self.root, self.output_dirs.clone())?;
+        } else if !self.output_dirs.is_empty() {
+            return Err(io::Error::other("Output directories require native checks"));
+        }
+        Ok(self)
+    }
+}
+
+fn node_profile_path(data: &Path) -> PathBuf { data.join("node-profile.json") }
+fn read_node_profile(data: &Path) -> io::Result<Option<NodeProfile>> {
+    match fs::read(node_profile_path(data)) {
+        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+pub(super) fn load_node_for_start(data: &Path) -> io::Result<NodeProfile> {
+    read_node_profile(data)?.ok_or_else(|| io::Error::other("Configure the local Node profile in Devices first"))?.validate()
+}
+
 fn profile_path(data: &Path) -> PathBuf { data.join("compute-profile.json") }
 pub(super) fn token_path(data: &Path) -> PathBuf { data.join("compute-token.txt") }
 
@@ -155,6 +187,7 @@ async fn inspect(alias: &str) -> io::Result<Value> {
 pub(super) fn routes() -> Router<Arc<App>> {
     Router::new()
         .route("/devices/setup", get(settings).post(save))
+        .route("/devices/node", get(node_settings).post(save_node))
         .route("/devices/probe", post(probe))
         .route("/devices/token", post(reveal))
 }
@@ -211,4 +244,25 @@ async fn reveal(State(app): State<Arc<App>>) -> ApiResult<Value> {
     if read_profile(&data).map_err(failed)?.is_none() { return Err(bad("Save a verified device profile first")); }
     let token = read_token(&data).map_err(failed)?.ok_or_else(|| bad("No saved token; resave the profile"))?;
     Ok(Json(json!({"token":token})))
+}
+
+fn node_snapshot(data: &Path) -> ApiResult<Value> {
+    let profile = read_node_profile(data).map_err(failed)?;
+    Ok(Json(json!({"profile":profile,"native_backend":super::sandbox::backend().ok()})))
+}
+
+async fn node_settings(State(app): State<Arc<App>>) -> ApiResult<Value> {
+    local_setup(&app)?;
+    let _guard = app.device_setup.lock().await;
+    node_snapshot(&crate::data_directory())
+}
+
+async fn save_node(State(app): State<Arc<App>>, Json(profile): Json<NodeProfile>) -> ApiResult<Value> {
+    local_setup(&app)?;
+    let _guard = app.device_setup.try_lock().map_err(|_| (StatusCode::CONFLICT, "Device setup is busy".into()))?;
+    let profile = tokio::task::spawn_blocking(move || profile.validate()).await.map_err(failed)?.map_err(bad)?;
+    let data = crate::data_directory();
+    // Existing Node sessions retain the policy captured when they started.
+    crate::storage::write_json_pretty(&node_profile_path(&data), &profile).map_err(failed)?;
+    node_snapshot(&data)
 }
