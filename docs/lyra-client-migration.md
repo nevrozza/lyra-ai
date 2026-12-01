@@ -79,8 +79,9 @@ the approved scope. Start with one paired client and a serial queue.
    authentication and Compute-only tool validation remain in place.
 2. Implement the authenticated full-duplex link, connection lifecycle and
    logical stream adapter. The shared `client_link` multiplexing layer and
-   `client_pairing` credential primitives are implemented; TLS authentication,
-   credential persistence and the dedicated listener are still pending. Never
+   `client_pairing` credential primitives and the `client_tls` authenticated stream adapter are
+   implemented; owner-private credential persistence, reconnect, the dedicated
+   listener and application integration are still pending. Never
    route the listener through the ordinary dashboard.
 3. Add the separate client executable and loopback MCP/UI. Connect the
    existing guarded workspace execution via the new link, initially using
@@ -105,9 +106,9 @@ and real-host validation.
 The existing Cargo package now also exposes a library, so the future client
 binary can use the same Rust types without depending on the compute binary.
 The transport is a length-prefixed RPC stream rather than requiring WebSocket
-framing. A future adapter must supply an already authenticated TLS stream
-(or equivalent) before calling `Link::start`. The library alone does not provide
-encryption, authentication, heartbeat, network discovery or reconnect.
+framing. The `client_tls` adapter supplies an authenticated TLS stream before calling
+`Link::start`. The library still does not provide heartbeat, network discovery,
+reconnect or an application listener.
 
 Each frame is a four-byte unsigned big-endian byte length followed by a UTF-8
 JSON envelope containing `version: 1` and a request or reply. IDs increase
@@ -134,6 +135,51 @@ token, numeric endpoint and SHA-256 certificate fingerprint, and are copied
 as one JSON bundle. Redemption is one-use and generates an independent
 256-bit device token. The host must serialize redemption and persistence,
 and TLS must validate the pinned certificate before any token is sent.
-The library does not yet provision certificates, perform the handshake,
-persist secrets, rate limit enrollment attempts or revoke active devices.
-A lost enrollment response requires a new locally generated offer.
+The TLS adapter implements certificate generation, authentication and in-memory
+revocation; the application must provide durable private identity/token storage.
+A lost enrollment response requires local revocation and a new pairing offer.
+
+## TLS adapter (implemented, not activated)
+
+Use rustls via tokio-rustls, with the ring provider, TLS 1.3 only, ALPN
+`lyra-client/1`, no early data and no TLS session resumption. The compute
+owner generates a self-signed certificate for the fixed logical server name
+`lyra-compute.local` and persists the certificate and PKCS#8 private key
+before accepting connections. The name is not looked up in DNS: the client
+connects to the numeric endpoint in the trusted pairing bundle.
+
+The copyable JSON bundle wraps the previous enrollment offer and the public
+certificate DER (base64url). The client checks its SHA-256 fingerprint and
+uses that certificate as its only trust anchor with the normal rustls
+certificate, signature, name and validity verifier. After the handshake it
+also compares the actual peer leaf with the exact paired certificate before
+sending an enrollment or device secret. There is no custom certificate
+verifier, system trust fallback or plaintext mode. The bundle itself must
+be transferred via a trusted owner-to-owner channel. A changed certificate
+requires new local authorization.
+
+The bounded authentication exchange runs inside TLS before RPC begins.
+Enrollment consumes an in-memory five-minute offer, generates an independent
+device token and requires a durable host persistence callback before
+acknowledging. The client also persists the peer certificate and token before
+starting its Link. Enrollment and normal RPC use the same connection.
+Subsequent connections authenticate with the saved token.
+
+The Host admits one handshake/connection at a time, globally spaces attempts
+by at least one second and applies a ten-second asynchronous handshake
+deadline. The listener must also bound accepted sockets; a hostile peer can
+still monopolize the handshake slot, so this is not denial-of-service
+protection. Persistence callbacks are synchronous and not subject to
+preemptive async timeout. They must be small, atomic, owner-private writes.
+A failed store update latches the live host closed to new authorization
+until successful local clearing. If enrollment acknowledgement or client
+persistence fails, revoke on the host and issue a new offer.
+
+Local revocation clears the token and offer in memory and signals the active
+link to close. The application must observe closure, stop workspace sessions
+and drop HostLink; already accepted operations are not rolled back. A disk
+revocation failure must be resolved before restarting, as an old persisted
+token might otherwise reload. This library supplies persistence callbacks
+and identity serialization accessors, not a credential store or OS keychain.
+The listener, UI, durable storage, reconnect/heartbeat and real-host validation
+remain pending. No new port is opened in this change.
