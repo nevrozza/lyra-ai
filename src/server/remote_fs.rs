@@ -81,8 +81,6 @@ impl Root {
         self.check()?;
         Ok((target, bytes))
     }
-
-
 }
 
 fn open_directory(path: &Path) -> io::Result<fs::File> {
