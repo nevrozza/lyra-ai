@@ -77,10 +77,13 @@ async fn status(State(state): State<Shared>) -> Result<Json<Value>, ApiError> {
         ClientStatus::Authenticated(_) if ready_handle(&state).is_some() => "ready",
         ClientStatus::Authenticated(_) => "syncing",
         ClientStatus::Reconnecting { .. } => "reconnecting",
+        ClientStatus::Stopped if view.credential_error => "credential_error",
         ClientStatus::Stopped if view.endpoint.is_none() => "not_paired",
         ClientStatus::Stopped => "stopped",
     };
-    let gate = node_access::status().map_err(failed)?;
+    let gate = node_access::status();
+    let access = gate.as_ref().is_ok_and(|gate| !gate.blocked);
+    let access_error = gate.err().map(|_| "Cannot read workspace access state; block access explicitly to repair it.");
     let approvals = node_approval::pending().map_err(failed)?;
     let (projects, project_approvals) = state.projects.view();
     Ok(Json(json!({
@@ -90,10 +93,12 @@ async fn status(State(state): State<Shared>) -> Result<Json<Value>, ApiError> {
         "compute_endpoint": view.endpoint,
         "pairing_busy": view.busy,
         "failed_cleanup": view.failed_cleanup,
-        "access": !gate.blocked,
+        "credential_error": view.credential_error,
+        "access_error": access_error,
+        "access": access && view.endpoint.is_some() && !view.credential_error && !view.failed_cleanup,
         "projects": projects,
         "project_approvals": project_approvals,
-        "synced": if ready_handle(&state).is_some() && !gate.blocked { state.control.synced.borrow().clone() } else { BTreeMap::new() },
+        "synced": if ready_handle(&state).is_some() && access { state.control.synced.borrow().clone() } else { BTreeMap::new() },
         "approvals": approvals,
         "error": view.error,
     })))
@@ -151,16 +156,7 @@ async fn token(State(state): State<Shared>) -> Json<Value> {
 struct Access { enabled: bool }
 
 async fn access(State(state): State<Shared>, Json(input): Json<Access>) -> Result<StatusCode, ApiError> {
-    if input.enabled {
-        let view = state.control.view.borrow();
-        if view.endpoint.is_none() || view.busy || view.failed_cleanup {
-            return Err((StatusCode::CONFLICT, "Pair a compute PC and finish connection settings first".into()));
-        }
-    }
-    node_access::set_blocked(!input.enabled).map_err(failed)?;
-    // A changed generation cannot reopen old sessions. Reconnect with the
-    // new manifest, even when the previous connection was still syncing.
-    if let Some(handle) = state.control.handle() { handle.close(); }
+    state.control.submit(connection::Action::Access(input.enabled)).await.map_err(failed)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
