@@ -287,7 +287,13 @@ pub(super) async fn benchmark_context(app: &Arc<App>, model: &str) -> Result<(u3
     super::benchmark_runner::isolate_benchmark(app, vec![model.to_owned()]).await?;
     let engine = ModelRef::parse(model)?.provider;
     let record = engine.store(app).get(model).map_err(|error| error.to_string())?;
-    if let Some(tokens) = record.context_tokens { return Ok((tokens, "manual")); }
+    if let Some(saved) = record.context_tokens {
+        let store = app.clone();
+        let name = model.to_owned();
+        let manual = tokio::task::spawn_blocking(move || engine.context_preference(&store, &name, Some(saved)))
+            .await.map_err(|error| error.to_string())??;
+        if let Some(tokens) = manual { return Ok((tokens, "manual")); }
+    }
     let metrics = super::context_policy::fresh_metrics(app).await;
     let store = app.clone();
     let name = model.to_owned();

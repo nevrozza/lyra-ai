@@ -204,37 +204,18 @@ async fn context_estimate(
         let store = app.clone();
         let model = request.model;
         return tokio::task::spawn_blocking(move || {
-            let auto = store.strata_models.auto_context(&store, &model, &metrics.gpus);
             let record = store.strata_benchmarks.get(&model).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-            let limits=store.resources.limits();
-            let ram=metrics.ram.as_ref().map(|r|limits.ram_budget(r.total,r.used));
-            let gpu=metrics.gpus.iter().filter_map(|g|g.vram.as_ref()).map(|v|context::gpu_budget(limits.vram_available(v.total,v.used,0),1)).max();
-            let preview = |point: &benchmark::ProviderPoint| {
-                let measured=point.resource_bytes(limits.hybrid);
-                let adjusted=measured.map(|(v,r)|{
-                    if let Some(profile) = record.provider_profile.as_ref() {
-                        return context_policy::adjust_measured(&store, &model, &profile.identity, &record, limits,
-                            point.sample.context_tokens, (gpu.unwrap_or(0), ram.unwrap_or(0)), (v, r));
-                    }
-                    (v,r)
-                });
-                let rejected=adjusted.is_some_and(|(v,r)|v==u64::MAX||r==u64::MAX);
-                let adjusted=adjusted.filter(|(v,r)|*v!=u64::MAX&&*r!=u64::MAX);
-                let demand=adjusted.or(measured);
-                serde_json::json!({
-                    "source":"measured", "total_bytes_excluding_unknown_kv":demand.map(|(v,_)|v),
-                    "required_ram_bytes":demand.map(|(_,r)|r), "ram_available_bytes":ram,
-                    "best_gpu_vram_available_bytes":gpu, "kv_included":true,
-                    "runtime_adjusted":adjusted!=measured&&adjusted.is_some(),"runtime_rejected":rejected,
-                    "speed_approved":record.provider_profile.as_ref().map(|p|point.comparable_generation_rate().is_some()&&p.slowdown(point).is_none()),
-                    "vram_shortfall_bytes":demand.zip(gpu).map(|((v,_),b)|v.saturating_sub(b)),
-                    "ram_shortfall_bytes":demand.zip(ram).map(|((_,r),b)|r.saturating_sub(b)),
-                    "resource_limits":limits
-                })
+            let (auto, points) = match store.strata_models.context_budget(&store, &model, &metrics.gpus, metrics.ram.as_ref(), &record) {
+                Ok(budget) => {
+                    let auto = budget.choose(&store, &model, &record);
+                    let points = record.provider_profile.iter().flat_map(|profile| &profile.points)
+                        .filter(|point| point.resource_bytes(store.resources.limits().hybrid).is_some())
+                        .map(|point| (point.sample.context_tokens, budget.preview(&store, &model, &record, point)))
+                        .collect::<std::collections::BTreeMap<_,_>>();
+                    (auto, points)
+                }
+                Err(choice) => (choice, std::collections::BTreeMap::new()),
             };
-            let points = record.provider_profile.as_ref()
-                .map(|profile| profile.points.iter().filter(|p| p.verified_gpu_bytes.is_some())
-                    .map(|p| (p.sample.context_tokens, preview(p))).collect::<std::collections::BTreeMap<_,_>>()).unwrap_or_default();
             Ok(Json(serde_json::json!({
                 "auto_context_tokens":auto.tokens,"auto_context_source":auto.source,"auto_context_reason":auto.reason,
                 "auto_memory":auto.tokens.and_then(|tokens| points.get(&tokens)), "memory_by_context":points

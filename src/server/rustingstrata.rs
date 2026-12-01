@@ -21,7 +21,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 
 use super::{App, context_policy::AutoChoice, providers::{ModelRef, PiProvider, Provider, strata_inventory_entry}};
-use crate::ollama::ModelAction;
+use crate::{benchmark, context, ollama::ModelAction, telemetry};
 
 const LINK_PREFIX: &str = "lyra-ollama--";
 const WEIGHTS_LAYER: &str = "application/vnd.ollama.image.model";
@@ -127,6 +127,55 @@ fn profile_identity_for(model: &str, gpus: &[crate::telemetry::Gpu], directory: 
         "kv": options["kv"], "cache_ram": options["cache_ram"], "vram_margin": options["vram_margin"],
     });
     Ok((crate::benchmark::stable_revision(&serde_json::to_vec(&value).map_err(|error| error.to_string())?), file.1))
+}
+
+// Verified profile and budgets for a single observation.
+pub(super) struct ContextBudget {
+    gpu: u64,
+    ram: u64,
+    limits: context::ResourceLimits,
+}
+
+impl ContextBudget {
+    fn adjust(&self, app: &App, model: &str, record: &benchmark::Record,
+        profile: &benchmark::ProviderProfile, tokens: u32, v: u64, r: u64) -> (u64, u64) {
+        super::context_policy::adjust_measured(app, model, &profile.identity, record,
+            self.limits, tokens, (self.gpu, self.ram), (v, r))
+    }
+
+    pub(super) fn choose(&self, app: &App, model: &str, record: &benchmark::Record) -> AutoChoice {
+        let Some(profile) = record.provider_profile.as_ref() else {
+            return AutoChoice::unavailable("benchmark unavailable");
+        };
+        match profile.fit_resources(self.gpu, self.ram, self.limits.hybrid, |tokens, v, r|
+            self.adjust(app, model, record, profile, tokens, v, r)) {
+            Some(tokens) => AutoChoice::chosen(tokens, "measured", "largest speed-approved measured context fitting RAM and VRAM"),
+            None => AutoChoice::unavailable("no speed-approved measured context fits RAM and VRAM budgets"),
+        }
+    }
+
+    pub(super) fn preview(&self, app: &App, model: &str, record: &benchmark::Record,
+        point: &benchmark::ProviderPoint) -> serde_json::Value {
+        let Some(profile) = record.provider_profile.as_ref() else { return serde_json::Value::Null; };
+        let measured = point.resource_bytes(self.limits.hybrid);
+        let tokens = point.sample.context_tokens;
+        let adjusted = measured.map(|(v, r)| self.adjust(app, model, record, profile, tokens, v, r));
+        let rejected = adjusted.is_some_and(|(v,r)| v == u64::MAX || r == u64::MAX);
+        let demand = adjusted.filter(|(v,r)| *v != u64::MAX && *r != u64::MAX);
+        serde_json::json!({
+            "source": "measured", "context_tokens": tokens,
+            "total_bytes_excluding_unknown_kv": demand.map(|(v,_)| v),
+            "required_vram_bytes": demand.map(|(v,_)| v),
+            "required_ram_bytes": demand.map(|(_,r)| r),
+            "ram_available_bytes": self.ram, "best_gpu_vram_available_bytes": self.gpu,
+            "kv_included": measured.is_some(),
+            "runtime_adjusted": demand != measured && demand.is_some(), "runtime_rejected": rejected,
+            "speed_approved": profile.speed_approved(point),
+            "vram_shortfall_bytes": demand.map(|(v,_)| v.saturating_sub(self.gpu)),
+            "ram_shortfall_bytes": demand.map(|(_,r)| r.saturating_sub(self.ram)),
+            "resource_limits": self.limits
+        })
+    }
 }
 
 pub(super) struct Models {
@@ -327,29 +376,31 @@ impl Models {
         read().unwrap_or_default()
     }
 
-    pub(super) fn auto_context(&self, app: &App, model: &str, gpus: &[crate::telemetry::Gpu]) -> AutoChoice {
-        let Ok(provider) = Provider::RustingStrata.pi(Some(app)) else { return AutoChoice::unavailable("RustingStrata is offline"); };
-        let Ok(stats) = provider.strata_stats() else { return AutoChoice::unavailable("RustingStrata residency unavailable"); };
-        if stats.loading || stats.busy != 0 { return AutoChoice::unavailable("RustingStrata is busy"); }
+    // Read-only assessment shared by admission and previews. Only credit
+    // resident memory when its measurement matches the current profile identity.
+    pub(super) fn context_budget(&self, app: &App, model: &str, gpus: &[telemetry::Gpu],
+        ram: Option<&telemetry::Memory>, record: &benchmark::Record,
+    ) -> Result<ContextBudget, AutoChoice> {
+        let unavailable = |reason| AutoChoice::unavailable(reason);
+        let provider = Provider::RustingStrata.pi(Some(app)).map_err(|_| unavailable("RustingStrata is offline"))?;
+        let stats = provider.strata_stats().map_err(|_| unavailable("RustingStrata residency unavailable"))?;
+        if stats.loading || stats.busy != 0 { return Err(unavailable("RustingStrata is busy")); }
         if stats.resident().is_some() && !matches!(stats.backend.as_str(), "cuda" | "vulkan") {
-            return AutoChoice::unavailable("GPU backend not confirmed; use a manual window");
+            return Err(unavailable("GPU backend not confirmed; use a manual window"));
         }
         if self.pinned() {
-            return if stats.resident().is_some_and(|id| model == format!("rustingstrata::{id}")) {
+            return Err(if stats.resident().is_some_and(|id| model == format!("rustingstrata::{id}")) {
                 AutoChoice::chosen(stats.ctx, "pinned", "reuse pinned context")
-            } else { AutoChoice::unavailable("unpin the current RustingStrata model") };
+            } else { unavailable("unpin the current RustingStrata model") });
         }
-        let Ok(record) = app.strata_benchmarks.get(model) else { return AutoChoice::unavailable("benchmark unavailable"); };
-        let Some(profile) = record.provider_profile.as_ref() else { return AutoChoice::unavailable("run the quick or full benchmark to measure context windows"); };
+        let profile = record.provider_profile.as_ref().ok_or_else(|| unavailable("run the quick or full benchmark to measure context windows"))?;
         if !profile.points.iter().any(|point| point.comparable_generation_rate().is_some()) {
-            return AutoChoice::unavailable("No comparable short speed probes recorded; inspect the context profile stop reason");
+            return Err(unavailable("No comparable short speed probes recorded; inspect the context profile stop reason"));
         }
-        let Ok((identity, _)) = self.profile_identity(&provider, model, gpus) else { return AutoChoice::unavailable("model or GPU identity unavailable"); };
-        if identity != profile.identity { return AutoChoice::unavailable("profile identity changed; rerun benchmark"); }
-        let [gpu] = gpus else { return AutoChoice::unavailable("single GPU telemetry required"); };
-        let Some(vram) = &gpu.vram else { return AutoChoice::unavailable("GPU memory telemetry unavailable"); };
-        // The single runner is released when /api/load replaces it. Credit
-        // only identity-compatible measured bytes, including another model.
+        let (identity, _) = self.profile_identity(&provider, model, gpus).map_err(|_| unavailable("model or GPU identity unavailable"))?;
+        if identity != profile.identity { return Err(unavailable("profile identity changed; rerun benchmark")); }
+        let [gpu] = gpus else { return Err(unavailable("single GPU telemetry required")); };
+        let vram = gpu.vram.as_ref().ok_or_else(|| unavailable("GPU memory telemetry unavailable"))?;
         let reclaim = stats.resident().and_then(|id| {
             let resident = format!("rustingstrata::{id}");
             if resident == model {
@@ -362,17 +413,19 @@ impl Models {
             saved.points.iter().find(|p| p.sample.context_tokens == stats.ctx)
                 .and_then(|p| p.resident_gpu_bytes)
         }).unwrap_or(0);
-        let available = app.resources.limits().vram_available(vram.total, vram.used, reclaim);
-        let limits=app.resources.limits();
-        let Some(ram)=crate::telemetry::system_memory().map(|ram|limits.ram_budget(ram.total,ram.used)) else {
-            return AutoChoice::unavailable("RAM telemetry unavailable");
-        };
-        let gpu=crate::context::gpu_budget(available,1);
-        match profile.fit_resources(gpu,ram,limits.hybrid,|tokens,v,r|{
-            super::context_policy::adjust_measured(app, model, &identity, &record, limits, tokens, (gpu, ram), (v, r))
-        }) {
-            Some(tokens) => AutoChoice::chosen(tokens, "measured", "largest speed-approved measured context fitting RAM and VRAM"),
-            None => AutoChoice::unavailable("no speed-approved measured context fits RAM and VRAM budgets"),
+        let limits = app.resources.limits();
+        let ram = ram.map(|ram| limits.ram_budget(ram.total, ram.used))
+            .ok_or_else(|| unavailable("RAM telemetry unavailable"))?;
+        let gpu = context::gpu_budget(limits.vram_available(vram.total, vram.used, reclaim), 1);
+        Ok(ContextBudget { gpu, ram, limits })
+    }
+
+    pub(super) fn auto_context(&self, app: &App, model: &str, gpus: &[telemetry::Gpu]) -> AutoChoice {
+        let Ok(record) = app.strata_benchmarks.get(model) else { return AutoChoice::unavailable("benchmark unavailable"); };
+        let ram = telemetry::system_memory();
+        match self.context_budget(app, model, gpus, ram.as_ref(), &record) {
+            Ok(budget) => budget.choose(app, model, &record),
+            Err(choice) => choice,
         }
     }
 

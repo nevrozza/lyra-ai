@@ -204,19 +204,20 @@ fn exact_model(app: &App, metrics: &telemetry::Metrics, requested: &str, window:
         let worker = engine.pi(Some(app))?;
         let manual = engine.context_preference(app, &model, window)?;
         // A manual selection is not evidence that Auto can admit it.
-        let solo = app.strata_models.auto_context(app, &model, &metrics.gpus);
+        let budget = app.strata_models.context_budget(app, &model, &metrics.gpus, metrics.ram.as_ref(), &record);
+        let solo = match &budget {
+            Ok(budget) => budget.choose(app, &model, &record),
+            Err(choice) => *choice,
+        };
         let selection = manual.map(|tokens| AutoChoice::manual(Some(tokens))).unwrap_or(solo);
         let parallel = AutoChoice::unavailable("RustingStrata executes one Lyra worker at a time");
         let current = app.strata_models.profile_identity(&worker, &model, &metrics.gpus).ok().map(|(id, _)| id);
         let residency = app.strata_models.residency(&worker).ok();
-        let memory = record.provider_profile.as_ref().filter(|p| Some(p.identity.as_str()) == current.as_deref())
-            .and_then(|p| {
-                let point = p.points.iter().find(|p| Some(p.sample.context_tokens) == selection.tokens)?;
-                let (vram, ram) = point.resource_bytes(app.resources.limits().hybrid)?;
-                Some(json!({"source":"measured","context_tokens":selection.tokens,
-                    "required_vram_bytes":vram,"required_ram_bytes":ram,"kv_included":true,
-                    "speed_approved":p.speed_approved(point)}))
-            }).unwrap_or(Value::Null);
+        let memory = budget.ok().and_then(|budget| {
+            let profile = record.provider_profile.as_ref()?;
+            let point = profile.points.iter().find(|p| Some(p.sample.context_tokens) == selection.tokens)?;
+            Some(budget.preview(app, &model, &record, point))
+        }).unwrap_or(Value::Null);
         let capability = engine.thinking_capability(app, &worker, &model);
         (selection, solo, parallel, memory, None,
             json!({"capability":capability,"effective":capability.effective(record.think.clone())}),
