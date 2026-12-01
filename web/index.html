@@ -261,6 +261,14 @@
             <div class="settings-info"><strong>Устройства</strong><p id="device-summary" class="secondary">Настройка удалённой работы</p></div>
             <button id="device-open" class="unload" type="button" disabled>Настроить</button>
           </div>
+          <section id="node-access-panel" class="device-security" aria-label="Удалённый доступ к этому устройству">
+            <strong>Удалённый доступ к этому устройству</strong>
+            <span id="node-access-status" class="secondary" role="status">Проверяем состояние…</span>
+            <button id="node-access-block" type="button" class="unload node-access-block" disabled>Заблокировать удалённый доступ</button>
+            <button id="node-access-enable" type="button" class="unload" hidden disabled>Разрешить новые подключения</button>
+            <p class="secondary">Блокировка завершает сессии Node, отклоняет новые запросы и инициирует остановку команд. Локальная Lyra продолжает работать.</p>
+            <p id="node-access-feedback" class="secondary" role="status" hidden></p>
+          </section>
           <section id="node-command-panel" class="device-security" hidden aria-label="Удалённые команды на этом устройстве">
             <strong>Команды на этом устройстве</strong>
             <div id="node-command-list" class="device-fields"></div>
@@ -985,7 +993,7 @@
         <section id="device-node-launch" class="device-launch" hidden>
           <p>В SSH-профиле ПК или forced command укажи абсолютный путь к Lyra с одним аргументом:</p>
           <div class="device-copy-row"><code id="device-node-command">lyra-agent --node-saved</code><button class="unload" type="button" data-device-copy="device-node-command">Копировать</button></div>
-          <p class="secondary">Изменения вступают в силу при новом соединении Node. Если изменилась корневая папка, ПК не перенесёт существующие задачи автоматически.</p>
+          <p class="secondary">Сохранение политики отзывает текущие сессии Node. Новые соединения используют обновлённые разрешения. Если изменилась корневая папка, ПК не перенесёт существующие задачи автоматически.</p>
         </section>
       </div>
     </form>
