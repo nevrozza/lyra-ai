@@ -459,8 +459,7 @@ cleanup disables further pairing in the running process; inspect local
 work before restarting. Host revocation invalidates the device and signals
 the link to close; already applied operations are not rolled back.
 
-These are local browser interfaces, not native packaged windows. Startup uses the dedicated launchers described below. Native/tray integration,
-telemetry and legacy SSH removal remain pending.
+These are local browser interfaces, not native packaged windows. Startup uses the dedicated launchers described below. Native packaging is described below; legacy SSH removal remains pending.
 Terminal pairing commands remain supported for offline administration.
 
 ## Simple startup for Windows compute and macOS/Linux client
@@ -664,3 +663,56 @@ or regenerated host certificate still requires explicit re-pairing.
 This change does not add automatic discovery or live host rebinding
 when an interface's address changes. Both devices must be reachable
 on the chosen LAN; existing firewall and VPN configuration is unchanged.
+
+## Standalone macOS application
+
+The native macOS window is a small AppKit/WKWebView wrapper around the
+existing Rust client, not a second implementation of pairing, MCP,
+authorization or the project UI. It requires macOS 13 or later, Rust
+and the Apple command-line developer tools to build locally. Build
+on the Mac using:
+
+```sh
+bash Build-Lyra-Client-App.sh
+open "target/macos-client/Lyra Client.app"
+```
+
+The script builds for the Mac's current architecture, embeds the
+`lyra-client` executable inside the app, compiles the small Swift
+wrapper, and signs the bundle locally. Quit the old app before rebuilding.
+The resulting app can be moved to Applications or launched from Finder;
+Cargo and a terminal are not needed to run the built bundle. The existing
+CLI/browser launcher remains supported on macOS, Linux and Windows.
+Only one instance may own the client data and loopback port (8787).
+The current native launcher does not expose a configurable port.
+
+The wrapper launches its bundled child directly, using inherited
+stdin/stdout pipes rather than shell commands or a secret in launch
+arguments. A single readiness line contains the private owner URL;
+the wrapper validates the expected loopback endpoint and token shape,
+does not log the URL, and uses a nonpersistent WKWebView data store.
+Main-frame navigation is restricted to that local UI. Existing HTTP
+owner-token, Host/Origin and MCP credential checks remain in Rust.
+No JavaScript-to-native command bridge is installed. The native
+Projects menu (Cmd+Shift+O) opens a directory picker; it fills the
+existing project form without granting any access. The owner still
+adds the directory through the normal guarded registry. JavaScript
+confirmation dialogs remain explicit native confirmation sheets.
+
+Closing the last window or quitting closes the parent's pipe to ask
+the child to stop and join its sessions. The app waits for the child's
+exit before completing normal termination. Parent death also closes
+that pipe; the existing supervisor handles epoch cleanup. Forced OS
+termination is not a guarantee of graceful cleanup. No background
+agent, tray process, auto-start, Pi installation or model engine is
+introduced on the Mac. The native wrapper does not retain child
+stderr; use the existing CLI launcher for detailed diagnostics.
+
+The default ad-hoc signature is intended for local development, not
+notarized distribution or App Store submission. An installed signing
+identity can be selected with `LYRA_CODESIGN_IDENTITY`; notarization
+is not part of this script. If macOS requests local network access,
+allow it for the client; the app does not bypass OS privacy policy.
+No Apple App Sandbox entitlement is added; existing guarded workspace
+operations and optional native command confinement remain unchanged.
+The window and bundle require actual Mac validation before release.

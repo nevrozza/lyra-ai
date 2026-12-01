@@ -32,6 +32,9 @@ enum Command {
     Serve {
         #[arg(long, default_value_t = 8787)]
         port: u16,
+        /// Internal desktop parent pipe protocol. Not a public network API.
+        #[arg(long, hide = true)]
+        desktop: bool,
     },
     /// Paste the one-time pairing bundle from the compute PC.
     Pair,
@@ -104,7 +107,7 @@ pub(super) fn main() -> io::Result<()> {
     // and pairing commands with the running client.
     let mut store = ClientStore::open(&data)?;
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-    let result = match args.command.unwrap_or(Command::Serve { port: 8787 }) {
+    let result = match args.command.unwrap_or(Command::Serve { port: 8787, desktop: false }) {
         Command::Pair => runtime.block_on(pair(&mut store)),
         Command::Forget => {
             node_access::set_blocked(true)?;
@@ -118,7 +121,7 @@ pub(super) fn main() -> io::Result<()> {
             println!("{}", serde_json::to_string_pretty(&projects::Registry::load(&data)?.view())?);
             Ok(())
         }
-        Command::Serve { port } => runtime.block_on(serve(data, store, port)),
+        Command::Serve { port, desktop } => runtime.block_on(serve(data, store, port, desktop)),
     };
     runtime.shutdown_timeout(Duration::from_secs(1));
     result
@@ -143,7 +146,22 @@ async fn pair(store: &mut ClientStore) -> io::Result<()> {
     Ok(())
 }
 
-async fn serve(data: PathBuf, store: ClientStore, port: u16) -> io::Result<()> {
+#[cfg(target_os = "macos")]
+fn desktop_pipes() -> bool {
+    [libc::STDIN_FILENO, libc::STDOUT_FILENO].into_iter().all(|fd| {
+        // SAFETY: fstat initializes the provided stat on success.
+        let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+        unsafe { libc::fstat(fd, stat.as_mut_ptr()) == 0
+            && stat.assume_init().st_mode & libc::S_IFMT == libc::S_IFIFO }
+    })
+}
+#[cfg(not(target_os = "macos"))]
+fn desktop_pipes() -> bool { false }
+
+async fn serve(data: PathBuf, store: ClientStore, port: u16, desktop: bool) -> io::Result<()> {
+    if desktop && !desktop_pipes() {
+        return Err(io::Error::other("Desktop mode requires macOS and private parent pipes"));
+    }
     if port == 0 { return Err(io::Error::other("Use a nonzero loopback port")); }
     let local_mcp = LocalMcp::open(&data)?;
     let projects = Arc::new(projects::Live::open(data)?);
@@ -152,8 +170,25 @@ async fn serve(data: PathBuf, store: ClientStore, port: u16) -> io::Result<()> {
     let (control, supervisor) = connection::Controller::new(store, projects.clone())?;
     let (stop, stop_rx) = watch::channel(false);
     let state = Arc::new(http::StateData { owner, local_mcp, projects, control });
-    state.owner.print_url("Lyra Client");
-    println!("Local MCP: http://{}/mcp", state.owner.host());
+    let parent = if desktop {
+        // This is a private inherited pipe, not stdout redirected to a log.
+        // Send the owner URL exactly once, after successful initialization.
+        // The parent keeps stdin open; EOF also handles a crashed GUI.
+        use std::io::Write;
+        let (gone, rx) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = io::copy(&mut io::stdin().lock(), &mut io::sink());
+            let _ = gone.send(());
+        });
+        let mut output = io::stdout().lock();
+        writeln!(output, "LYRA_DESKTOP_READY {}", state.owner.private_url())?;
+        output.flush()?;
+        Some(rx)
+    } else {
+        state.owner.print_url("Lyra Client");
+        println!("Local MCP: http://{}/mcp", state.owner.host());
+        None
+    };
     let server = async { axum::serve(listener, http::routes(state).into_make_service()).await };
     let manager = supervisor.run(stop_rx);
     tokio::pin!(manager);
@@ -161,6 +196,12 @@ async fn serve(data: PathBuf, store: ClientStore, port: u16) -> io::Result<()> {
         result = &mut manager => return result,
         result = server => result,
         result = tokio::signal::ctrl_c() => result,
+        _ = async {
+            match parent {
+                Some(rx) => { let _ = rx.await; }
+                None => std::future::pending::<()>().await,
+            }
+        } => Ok(()),
     };
     stop.send_replace(true);
     manager.await?;
