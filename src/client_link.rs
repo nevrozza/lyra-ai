@@ -16,6 +16,8 @@ const VERSION: u16 = 1;
 const MAX_FRAME: usize = 32 * 1024 * 1024 + 64 * 1024;
 const MAX_CALLS: usize = 4;
 const FRAME_TIMEOUT: Duration = Duration::from_secs(30);
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
@@ -64,6 +66,7 @@ pub enum Outcome {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Message {
+    Heartbeat,
     Request { id: u64, request: Request },
     Reply { id: u64, outcome: Outcome },
 }
@@ -84,9 +87,10 @@ fn encode(message: Message) -> io::Result<Vec<u8>> {
 }
 
 async fn read_frame(reader: &mut (impl AsyncRead + Unpin)) -> io::Result<Envelope> {
-    // An idle connection can live indefinitely; once a frame starts, bound
-    // the time spent waiting for the remainder (including the length header).
-    let first = reader.read_u8().await?;
+    // Both endpoints send heartbeats even when no application calls are
+    // pending. A silent/half-open connection must not keep an epoch alive.
+    let first = tokio::time::timeout(IDLE_TIMEOUT, reader.read_u8()).await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Lyra link heartbeat lost"))??;
     tokio::time::timeout(FRAME_TIMEOUT, async {
         let mut header = [first, 0, 0, 0];
         reader.read_exact(&mut header[1..]).await?;
@@ -277,6 +281,7 @@ async fn receive(
     let peer = match shared.role { Role::Client => Role::Compute, Role::Compute => Role::Client };
     loop {
         match read_frame(&mut reader).await?.message {
+            Message::Heartbeat => {},
             Message::Request { id, request } => {
                 if id <= last_id || !request.allowed_from(peer) {
                     return Err(invalid("Invalid Lyra link request ID or direction"));
@@ -312,6 +317,7 @@ async fn transmit(
             biased;
             frame = replies.recv() => frame,
             frame = requests.recv() => frame,
+            _ = tokio::time::sleep(HEARTBEAT_INTERVAL) => Some(encode(Message::Heartbeat)?),
         }.ok_or_else(disconnected)?;
         tokio::time::timeout(FRAME_TIMEOUT, async {
             writer.write_all(&(frame.len() as u32).to_be_bytes()).await?;
