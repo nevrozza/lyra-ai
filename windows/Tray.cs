@@ -26,6 +26,7 @@ namespace LyraTray
 
         private readonly string root, requestedModel, logs, piDirectory, dashboard;
         private readonly int port;
+        private readonly bool atLogon;
         private readonly string lanSettings;
         private readonly string lanIp;
         private readonly string startupDirectory, target, revision;
@@ -89,6 +90,7 @@ namespace LyraTray
         {
             this.root = root;
             this.port = port;
+            this.atLogon = atLogon;
             this.startupDirectory = startupDirectory;
             this.target = target;
             this.revision = revision;
@@ -104,8 +106,9 @@ namespace LyraTray
             if (atLogon && !startupCompute)
                 throw new InvalidOperationException("Compute-only sign-in startup is no longer authorized.");
             computeMode = startupCompute;
-            using (var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(RunKey))
-                logonEnabled = key != null && key.GetValue(RunName) != null;
+            logonEnabled = HasLogonEntry();
+            if (atLogon && !logonEnabled)
+                throw new InvalidOperationException("Compute-only sign-in startup has been disabled.");
 
             job = new ProcessJob();
             http = new HttpClient(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(1) };
@@ -194,6 +197,12 @@ namespace LyraTray
                 if ("compute".Equals(mode)) return true;
                 throw new InvalidOperationException("Invalid saved Lyra startup mode; no server started.");
             }
+        }
+
+        private static bool HasLogonEntry()
+        {
+            using (var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(RunKey))
+                return key != null && key.GetValue(RunName) != null;
         }
 
         private string LogonCommand()
@@ -394,6 +403,8 @@ namespace LyraTray
                     // A saved Compute-only startup intentionally does not probe
                     // the sleeping laptop; server-side profile validation and
                     // the managed reconnect supervisor remain mandatory.
+                    if (atLogon && (!ReadStartupCompute() || !HasLogonEntry()))
+                        throw new InvalidOperationException("Compute-only sign-in startup is no longer authorized.");
                     StartChild(startupCompute);
                 }
 
