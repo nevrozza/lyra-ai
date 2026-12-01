@@ -37,17 +37,22 @@ impl<'a, 'task> Tools<'a, 'task> {
         tool_stream: &mut tool_stream::Stream,
         log: impl Fn(Kind, &str, &str, Option<&'static str>),
     ) -> Result<(), String> {
-        let task = self.task;
+        // Synthetic benchmark tools execute in their fixture extension.
+        // No real workspace/terminal bridge is available to a benchmark.
+        let Some(task) = self.task else {
+            return Err("Unexpected workspace RPC during a synthetic benchmark".into());
+        };
         let workspace = self.workspace;
         let Policy { text_only, reviewing, remote, native_checks, native_builds, .. } = self.policy;
-        let project = task.and_then(|task| task.project);
-        let commands = task.map(|task| task.trace);
+        let project = task.project;
+        let trace = task.trace;
+        let purpose = if reviewing { commands::Purpose::Review } else { commands::Purpose::Work };
         let command_owner = project.and_then(|project| project.session_id.map(|chat_id| commands::ChatOwner {
             project_id: project.project.id,
             chat_id,
         }));
-        let skills = task.map_or(&[][..], |task| task.skills);
-        let work_mode = commands.is_some() && !text_only;
+        let skills = task.skills;
+        let work_mode = !text_only;
         match event["title"].as_str() {
             Some("lyra:finish-task") if work_mode =>
             {
@@ -117,8 +122,7 @@ impl<'a, 'task> Tools<'a, 'task> {
             {
                 let id = event["id"].as_str().ok_or("Missing Pi file request ID")?;
                 let request = event["placeholder"].as_str().ok_or("Missing Pi file request")?;
-                let task = task.as_ref().ok_or("Missing file delegation")?;
-                let app = task.trace.app();
+                let app = trace.app();
                 let bridge_started = Instant::now();
                 let (is_read, call_id) = {
                     let metadata = serde_json::from_str::<Value>(request).unwrap_or(Value::Null);
@@ -173,21 +177,21 @@ impl<'a, 'task> Tools<'a, 'task> {
                     json!({"status": "busy", "message": "Collect the background command first, or use read_review_diff."})
                 } else {
                     serde_json::to_value(
-                        commands::run(commands.expect("command trace"), workspace, command, command_owner)
+                        commands::run(trace, workspace, command, command_owner, purpose)
                             .await,
                     )
                     .map_err(|error| error.to_string())?
                 };
                 rpc_reply(stdin, id, result).await?;
             }
-            _ if reviewing => {
+            _ if reviewing && !text_only => {
                 let id = event["id"]
                     .as_str()
                     .ok_or("Missing Pi review tool request ID")?;
                 let argument = event["placeholder"].as_str().unwrap_or_default();
                 let result = match event["title"].as_str() {
                     Some("lyra:review-resources") => {
-                        let app = commands.expect("command trace").app();
+                        let app = trace.app();
                         let metrics = crate::server::runtime::sample_metrics(app, true).await;
                         json!({
                             "cpu_percent": metrics.cpu_percent, "ram": metrics.ram,
@@ -196,11 +200,11 @@ impl<'a, 'task> Tools<'a, 'task> {
                     }
                     Some("lyra:start-background-command") if self.background.is_none() => {
                         let trace =
-                            Call::untracked(commands.expect("command trace").app_handle());
+                            Call::untracked(trace.app_handle());
                         let workspace = workspace.to_path_buf();
                         let command = argument.to_owned();
                         self.background = Some(ScopedIo::new(tokio::spawn(async move {
-                            commands::run(&trace, &workspace, &command, command_owner).await
+                            commands::run(&trace, &workspace, &command, command_owner, commands::Purpose::Review).await
                         })));
                         json!({"status": "pending", "message": "Command submitted through Lyra. Collect the result with wait_background_command."})
                     }
