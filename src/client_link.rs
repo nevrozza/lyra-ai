@@ -38,6 +38,8 @@ pub enum Request {
     Mcp { message: Value },
     // Initial or additive epoch manifest; the host never interprets these paths locally.
     Projects { projects: Vec<Project> },
+    // Fixed provider lifecycle operations, not a command or path surface.
+    EngineControl { engine: Engine, action: EngineAction },
     // Identifiers refer to client-owned, already approved projects. A compute
     // peer cannot submit a path or change local workspace authorization.
     OpenWorkspace { project_id: String },
@@ -53,11 +55,20 @@ pub struct Project {
     pub root: String,
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Engine { Ollama, RustingStrata }
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EngineAction { Start, Stop }
+
 impl Request {
     fn allowed_from(&self, role: Role) -> bool {
         match (role, self) {
             (Role::Client, Self::Mcp { message }) => message.is_object(),
             (Role::Client, Self::Projects { projects }) => projects.len() <= 64,
+            (Role::Client, Self::EngineControl { .. }) => true,
             (Role::Compute, Self::OpenWorkspace { project_id }) =>
                 !project_id.is_empty() && project_id.len() <= 64
                     && project_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
