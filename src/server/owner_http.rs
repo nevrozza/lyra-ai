@@ -38,7 +38,7 @@ impl Owner {
             return Err(StatusCode::FORBIDDEN);
         }
         let required = if local { Some(&self.token) }
-            else if path == "/mcp" { mcp } else { None };
+            else if path == "/mcp" { Some(mcp.ok_or(StatusCode::FORBIDDEN)?) } else { None };
         if required.is_some_and(|token| !authorized(headers, token)) {
             return Err(StatusCode::UNAUTHORIZED);
         }
