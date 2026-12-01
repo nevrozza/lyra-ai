@@ -96,8 +96,40 @@ function providerPanel(name, provider, isStrata) {
   }
   return panel;
 }
+let engineBusy = false;
+function renderEngineControls(snapshot) {
+  const available = !!snapshot?.engine_control && snapshot.busy === false && !engineBusy;
+  $("engine-hint").textContent = !snapshot ? "Нет актуальной связи с ПК." :
+    !snapshot.engine_control ? "Разреши управление движками на ПК в Lyra Compute." :
+    snapshot.busy ? "Дождись завершения активной работы Lyra." :
+    "Можно остановить только процесс, запущенный самой Lyra.";
+  for (const button of document.querySelectorAll("#engine-actions button")) {
+    const provider = button.dataset.engine === "ollama" ? snapshot?.ollama : snapshot?.rustingstrata;
+    const online = Array.isArray(provider?.catalog?.names);
+    button.disabled = !available || (button.dataset.action === "stop" ? provider?.managed !== true : online || provider?.managed !== false);
+  }
+}
+for (const button of document.querySelectorAll("#engine-actions button")) {
+  button.onclick = async () => {
+    if (engineBusy || button.disabled) return;
+    if (button.dataset.action === "stop" && !confirm("Остановить управляемый процесс движка на ПК?")) return;
+    engineBusy = true; renderEngineControls(latest?.compute_status);
+    $("engine-result").textContent = "Выполняется…";
+    try {
+      await api("/local/engine", {engine:button.dataset.engine, action:button.dataset.action});
+      $("engine-result").textContent = "Запрос выполнен. Фактическое состояние появится в телеметрии.";
+    } catch (e) {
+      $("engine-result").textContent = e.message;
+    } finally {
+      engineBusy = false;
+      await refresh();
+      renderEngineControls(latest?.compute_status);
+    }
+  };
+}
 let renderedResources;
 function renderResources(snapshot) {
+  renderEngineControls(snapshot);
   const serialized = JSON.stringify(snapshot ?? null);
   if (serialized === renderedResources) return;
   const bars = $("resource-bars"), models = $("compute-models");
@@ -175,7 +207,7 @@ async function refresh() {
     }
     if (!state.approvals.length) approvals.append(text("p", "Нет ожидающих запросов.", "hint"));
     error(state.error || "");
-  } catch (e) { renderResources(null); error(e.message); } finally { refreshing = false; }
+  } catch (e) { latest = null; renderResources(null); error(e.message); } finally { refreshing = false; }
 }
 $("access").onchange = async () => {
   changingAccess = true; $("access").disabled = true;
