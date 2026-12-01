@@ -669,12 +669,10 @@ up on normal exit; hard process termination may leave private run data
 or an unused profile. Keep the compute OS account unprivileged.
 
 The configured mode is reported in startup logs and MCP list_projects.
-There is no automatic raw Pi retry when protected startup fails. For
-explicit trusted-development compatibility only, the owner can replace
-both runtime arguments with --compute-legacy-pi; that retains the older
-unconfined Pi behavior and is not equivalent to OS isolation. It is not
-selectable from MCP. The desktop command dispatcher remains denied in
-both modes.
+There is no raw Pi retry when protected startup fails. Compute-only always
+requires a protected Pi runtime; the old --compute-legacy-pi opt-out has
+been removed. Ordinary local Lyra is still available for trusted local
+development. The desktop command dispatcher remains denied in Compute-only.
 
 Manual validation before normal use: confirm protected Pi actually starts
 and streams with both providers; exercise one guarded remote file task and
