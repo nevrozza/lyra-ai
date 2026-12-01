@@ -28,6 +28,83 @@ export function createDevices() {
   const reveal = get('device-reveal');
   const tokenRow = get('device-token-row');
   const launch = get('device-launch');
+  const commandPanel = get('node-command-panel');
+  const commandList = get('node-command-list');
+  const commandFeedback = get('node-command-feedback');
+  let commandTimer;
+  let commandEpoch = 0;
+  let commandBusy = false;
+  let commandFingerprint = '';
+  function renderCommands(items) {
+    const fingerprint = JSON.stringify(items);
+    if (fingerprint === commandFingerprint) return;
+    commandFingerprint = fingerprint;
+    commandPanel.hidden = !items.length;
+    commandList.replaceChildren();
+    for (const item of items) {
+      const row = document.createElement('div');
+      row.className = 'device-fields';
+      const title = document.createElement('strong');
+      title.textContent = item.running ? (item.stopping ? 'Останавливаем…' : 'Выполняется') : 'Требуется подтверждение';
+      const scope = document.createElement('span');
+      scope.className = 'secondary';
+      scope.textContent = item.workspace + ' · ' + item.backend + (item.review ? ' · Ревью' : '');
+      const permissions = document.createElement('span');
+      permissions.className = 'secondary';
+      permissions.textContent = item.output_dirs?.length
+        ? 'Запись: ' + item.output_dirs.join(', ') + '; сеть запрещена'
+        : 'Только чтение проекта; сеть запрещена';
+      const code = document.createElement('pre');
+      code.textContent = item.command;
+      const actions = document.createElement('div');
+      actions.className = 'model-actions';
+      function button(title, decision) {
+        const control = document.createElement('button');
+        control.type = 'button';
+        control.className = 'unload';
+        control.textContent = title;
+        control.disabled = commandBusy || item.stopping;
+        control.addEventListener('click', () => decideCommand(item.id, decision));
+        actions.append(control);
+      }
+      if (item.running) button('Остановить', 'stop');
+      else { button('Разрешить один раз', 'allow'); button('Отклонить', 'deny'); }
+      row.append(title, scope, permissions, code, actions);
+      commandList.append(row);
+    }
+  }
+  async function refreshCommands(epoch = commandEpoch) {
+    if (!online || epoch !== commandEpoch) return;
+    clearTimeout(commandTimer);
+    try {
+      const result = await request('node/approvals');
+      if (!online || epoch !== commandEpoch) return;
+      renderCommands(result.pending ?? []);
+    } catch (error) {
+      if (epoch === commandEpoch && online) commandFeedback.textContent = error.message;
+    } finally {
+      if (online && epoch === commandEpoch) commandTimer = setTimeout(() => refreshCommands(epoch), 1500);
+    }
+  }
+  async function decideCommand(id, decision) {
+    if (!online || commandBusy) return;
+    commandBusy = true;
+    const epoch = commandEpoch;
+    for (const button of commandList.querySelectorAll('button')) button.disabled = true;
+    try {
+      await request('node/approvals/' + id + (decision === 'stop' ? '/stop' : ''), decision === 'stop' ? {} : decision);
+      if (epoch === commandEpoch) commandFeedback.textContent = decision === 'stop' ? 'Запрошена остановка' : 'Решение отправлено';
+    } catch (error) {
+      if (epoch === commandEpoch) commandFeedback.textContent = error.message;
+    } finally {
+      commandBusy = false;
+      if (online && epoch === commandEpoch) {
+        commandFingerprint = '';
+        commandEpoch++;
+        refreshCommands();
+      }
+    }
+  }
   let online = false;
   let busy = false;
   let profile = null;
@@ -271,7 +348,7 @@ export function createDevices() {
     const capabilities = Array.isArray(info.capabilities) ? info.capabilities : [];
     const checks = capabilities.includes('run_sandboxed_check');
     const builds = capabilities.includes('run_sandboxed_build');
-    get('device-sandbox').textContent = checks ? 'Нативные проверки: ' + (info.sandbox_backend || 'неизвестный backend') : 'Только файловые операции, команды отключены';
+    get('device-sandbox').textContent = checks ? 'Нативные проверки: ' + (info.sandbox_backend || 'неизвестный backend') + (info.command_approval === 'ask' ? ' · с подтверждением на Node' : '') : 'Только файловые операции, команды отключены';
     get('device-output-dirs').textContent = builds && Array.isArray(info.output_dirs)
       ? 'Разрешена запись при сборках: ' + info.output_dirs.join(', ')
       : 'Сборки с постоянной записью: запрещены';
@@ -555,6 +632,10 @@ export function createDevices() {
     setOnline(value) {
       if (online === value) return;
       online = value;
+      commandEpoch++;
+      clearTimeout(commandTimer);
+      if (online) refreshCommands();
+      else { commandFingerprint = ''; renderCommands([]); commandFeedback.textContent = ''; }
       if (!online) {
         epoch++;
         hideToken();
