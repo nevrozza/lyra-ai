@@ -369,6 +369,52 @@ On Windows inspect the worker's AppContainer SID, capabilities, job
 membership and filesystem/network restrictions. Recheck approval,
 revocation and cancellation with real SSH sessions.
 
+### Windows tray: switch to Compute-only without a terminal
+
+Start the usual Windows launcher (Start-Lyra.cmd / Start-Lyra.ps1) and
+save the device profile from the ordinary local dashboard. Right-click
+the Lyra tray icon and choose **Start Compute-only**. Confirm locally.
+Before stopping the ordinary server, the launcher executes the fixed
+local `--check-compute-profile` validation command: it checks the saved
+token, runtime path, pinned catalog binding, advertised Node workspaces
+and managed SSH alias configuration. The laptop must be reachable and
+its Node access enabled. If this check fails, the ordinary server is
+left running; inspect compute-preflight.log in the local logs folder.
+
+After a successful check, the launcher asks the old child to shut down,
+waits up to eight seconds for its exit, then closes the old Windows
+Job Object to terminate remaining supervised descendants. It waits for
+the previous server to exit before starting a new job with the fixed
+`--compute-saved` arguments. The ordinary dashboard port is no longer
+served by this instance. Compute-only remains loopback MCP with the
+existing bearer-token requirements and protected Pi. There is no new
+HTTP listener, remote mode-switch endpoint or arbitrary launcher command.
+
+The tray reports starting, local MCP ready, or stopped. Each child
+publishes an atomic readiness marker in its own local startup directory,
+including its PID, mode and port; shutdown uses a separate stop marker.
+This directory is owner-controlled and must retain private Windows ACLs.
+Readiness means the local server reached its startup checkpoint, NOT
+proof that SSH forwarding is established or the OS sandbox works.
+The managed tunnel exiting still stops Compute-only. No automatic
+fallback to the ordinary dashboard occurs on failure.
+
+Use **Return to ordinary dashboard** to explicitly stop Compute-only and
+start the ordinary local dashboard again. **Quit** stops the current mode.
+The tray provides a logs-folder action and does not attempt to open the
+ordinary dashboard while Compute-only is active. LAN and update settings
+are unavailable in Compute-only. Updates require returning to the ordinary
+mode first. The ordinary launcher still starts in dashboard mode by default;
+there is no persisted automatic mode switch. The existing explicit CLI
+commands remain available on all platforms.
+
+A mode change can interrupt active work and existing compute queue entries
+may resume when Compute-only is started. Complete or cancel tasks before
+switching when possible; inspect the workspace after interrupted work.
+Shutdown is best effort, with job teardown as a fallback, not a guarantee
+of rollback or full remote descendant cleanup. Verify the actual tunnel
+from the laptop. Both modes retain the existing exclusive server lock.
+
 ### Multiple remote projects
 
 In the laptop's Devices → Node settings, keep the existing primary folder

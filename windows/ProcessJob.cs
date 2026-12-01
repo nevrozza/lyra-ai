@@ -60,7 +60,7 @@ namespace LyraTray
                         CloseHandle(process.Process);
                         throw error;
                     }
-                    return new Child(process.Process);
+                    return new Child(process.Process, process.Pid);
                 }
                 finally { CloseHandle(process.Thread); }
             }
@@ -82,7 +82,9 @@ namespace LyraTray
         {
             private IntPtr handle;
 
-            public Child(IntPtr process) { handle = process; }
+            public uint Id { get; private set; }
+
+            public Child(IntPtr process, uint id) { handle = process; Id = id; }
 
             public bool Running { get { return WaitForSingleObject(handle, 0) == WaitTimeout; } }
 

@@ -251,6 +251,23 @@ pub(super) fn load_for_start(data: &Path) -> io::Result<Profile> {
     Ok(profile)
 }
 
+/// Owner-side preflight: validate the saved profile and exact advertised
+/// workspace identities without starting a server or executing a command.
+pub(super) async fn check_compute_profile() -> io::Result<()> {
+    let profile = load_for_start(&crate::data_directory())?;
+    let observed = inspect(&profile.alias).await?;
+    let offered: Vec<super::remote_workspaces::RemoteRoot> = serde_json::from_value(observed["workspaces"].clone())?;
+    if observed["root"].as_str() != Some(profile.root.as_str())
+        || profile.active_roots().iter().any(|root| !offered.contains(root)) {
+        return Err(io::Error::other("Saved workspaces no longer match Node; verify and save the profile in the local dashboard"));
+    }
+    if profile.auto_tunnel {
+        validate_tunnel(&profile.alias, &profile.tunnel_alias).await?;
+    }
+    println!("Saved Compute-only profile and advertised Node workspaces verified; tunnel and OS isolation are not runtime-tested.");
+    Ok(())
+}
+
 async fn inspect(alias: &str) -> io::Result<Value> {
     if !valid_alias(alias) { return Err(io::Error::other("Invalid SSH alias")); }
     let mut session = node::Session::connect(alias)?;
