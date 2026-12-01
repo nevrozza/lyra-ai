@@ -6,6 +6,7 @@ mod commands;
 mod compute_inference;
 mod compute_worker;
 mod devices;
+mod pairing;
 mod context_policy;
 mod mcp;
 mod model_inspection;
