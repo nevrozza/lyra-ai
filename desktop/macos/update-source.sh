@@ -1,0 +1,32 @@
+#!/bin/bash
+# Called only by the native owner's update action. No remote/MCP entrypoint.
+set -euo pipefail
+[[ $# == 2 && "$1" =~ ^[0-9a-f]{40}$ && -d "$2" ]] || exit 2
+revision="$1"
+stage="$2"
+export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+# Do not inherit release signing overrides, developer build flags or alternate
+# Cargo targets from the running app's launch environment.
+unset LYRA_CODESIGN_IDENTITY LYRA_CLIENT_VERSION LYRA_CLIENT_BUILD CARGO_TARGET_DIR
+export LYRA_CLIENT_REVISION="$revision"
+command -v cargo >/dev/null || { echo "Install Rust/Cargo first." >&2; exit 1; }
+xcrun --find swiftc >/dev/null
+# Same source trust model as the Windows archive updater: the fixed GitHub
+# repository's HTTPS main revision. No release server or signing key needed.
+curl --disable --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+    --connect-timeout 15 --max-time 180 --max-filesize 104857600 \
+    "https://codeload.github.com/nevrozza/lyra-ai/zip/$revision" -o "$stage/source.zip"
+mkdir "$stage/source"
+/usr/bin/ditto -x -k "$stage/source.zip" "$stage/source"
+source="$stage/source/lyra-ai-$revision"
+[[ -d "$source" && ! -L "$source" && -f "$source/Cargo.toml" && -f "$source/Build-Lyra-Client-App.sh" ]] || {
+    echo "Invalid Lyra source archive." >&2; exit 1;
+}
+cd "$source"
+/bin/bash Build-Lyra-Client-App.sh
+app="$source/target/macos-client/Lyra Client.app"
+/usr/bin/codesign --verify --deep --strict "$app"
+[[ "$(/usr/libexec/PlistBuddy -c 'Print :LyraSourceRevision' "$app/Contents/Info.plist")" == "$revision" ]] || {
+    echo "Built application has the wrong source revision." >&2; exit 1;
+}
+/usr/bin/ditto "$app" "$stage/Lyra Client.app"
