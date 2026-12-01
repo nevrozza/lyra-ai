@@ -573,7 +573,7 @@ pub(in crate::server) async fn enqueue(
                 return Err(invalid("Отдельный шаг проверки выполняется без follow_up."));
             }
             task.model = resolve_model(&installed, &task.model).map_err(invalid)?;
-            ModelRef::parse(&task.model).map_err(invalid)?.provider.managed_context(app, &task.model, task.context_tokens.map(NonZeroU32::get)).map_err(invalid)?;
+            ModelRef::parse(&task.model).map_err(invalid)?.provider.context_preference(app, &task.model, task.context_tokens.map(NonZeroU32::get)).map_err(invalid)?;
             execution::validate_pi_generation(&task.prompt).map_err(invalid)?;
             app.skills.paths(task.skills.as_deref()).map_err(invalid)?;
             if task.follow_up.is_none()
@@ -734,11 +734,8 @@ pub(in crate::server) async fn retry(app: Arc<App>, input: Retry) -> Result<Task
                 .ok_or_else(retry_conflict)?
                 .model
                 .clone();
-            match ModelRef::parse(&model).map_err(invalid)?.provider {
-                Provider::Ollama => context::validate_window(&model, tokens.get(), context::estimate(&model).as_ref())
-                    .map_err(invalid)?,
-                Provider::RustingStrata => { Provider::RustingStrata.managed_context(app, &model, Some(tokens.get())).map_err(invalid)?; }
-            }
+            ModelRef::parse(&model).map_err(invalid)?.provider
+                .context_preference(app, &model, Some(tokens.get())).map_err(invalid)?;
         }
         let task = app.projects.retry_task(input)?;
         app.task.send_modify(Snapshot::projects_changed);
