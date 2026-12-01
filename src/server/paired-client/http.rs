@@ -81,6 +81,7 @@ async fn status(State(state): State<Shared>) -> Result<Json<Value>, ApiError> {
     let (projects, project_approvals) = state.projects.view();
     Ok(Json(json!({
         "transport": transport,
+        "compute_status": ready_handle(&state).and_then(|handle| handle.compute_status()),
         "endpoint": format!("http://{}/mcp", state.owner.host()),
         "compute_endpoint": view.endpoint,
         "pairing_busy": view.busy,

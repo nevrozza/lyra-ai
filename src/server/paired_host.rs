@@ -196,6 +196,7 @@ async fn serve_epoch(mut link: HostLink, options: &Options, data: &Path) -> io::
     // The manifest reply is the application readiness checkpoint, not merely
     // the TLS handshake. Queued work has the exact epoch's approved roots.
     if reply.send(Outcome::Ok(project_mapping(&app))).is_ok() {
+        background.spawn(super::paired_metrics::publish(app.clone(), handle.clone()));
         loop {
             tokio::select! {
                 biased;
