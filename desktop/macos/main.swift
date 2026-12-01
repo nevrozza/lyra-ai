@@ -1,5 +1,8 @@
 import AppKit
 import WebKit
+#if LYRA_SPARKLE
+import Sparkle
+#endif
 
 // The Rust child remains the only owner of pairing, project authorization,
 // MCP and the network link. No native command bridge is exposed to web content.
@@ -13,9 +16,18 @@ final class ClientApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
     private var ownerURL: URL?
     private var quitting = false
     private var failed = false
+    private var statusItem: NSStatusItem!
+    private var statusLabel: NSMenuItem!
+    #if LYRA_SPARKLE
+    private var updater: SPUStandardUpdaterController!
+    #endif
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        #if LYRA_SPARKLE
+        updater = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil)
+        #endif
         installMenu()
+        installStatusMenu()
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 820, height: 800),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable],
                           backing: .buffered, defer: false)
@@ -34,6 +46,10 @@ final class ClientApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
         let appItem = NSMenuItem()
         menu.addItem(appItem)
         let appMenu = NSMenu()
+        #if LYRA_SPARKLE
+        appMenu.addItem(updateItem())
+        appMenu.addItem(.separator())
+        #endif
         appMenu.addItem(withTitle: "Quit Lyra Client", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appItem.submenu = appMenu
         let editItem = NSMenuItem()
@@ -56,6 +72,54 @@ final class ClientApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
         projects.addItem(choose)
         projectsItem.submenu = projects
         NSApp.mainMenu = menu
+    }
+
+    #if LYRA_SPARKLE
+    private func updateItem() -> NSMenuItem {
+        let item = NSMenuItem(title: "Check for Updates…", action: #selector(SPUStandardUpdaterController.checkForUpdates(_:)), keyEquivalent: "")
+        item.target = updater
+        return item
+    }
+    #endif
+
+    private func installStatusMenu() {
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        if let button = statusItem.button {
+            let icon = NSImage(systemSymbolName: "network", accessibilityDescription: "Lyra Client")
+            icon?.isTemplate = true
+            button.image = icon
+            if icon == nil { button.title = "Lyra" }
+        }
+        let menu = NSMenu()
+        statusLabel = NSMenuItem(title: "Starting local client…", action: nil, keyEquivalent: "")
+        statusLabel.isEnabled = false
+        menu.addItem(statusLabel)
+        let show = NSMenuItem(title: "Open Lyra Client", action: #selector(openWindow(_:)), keyEquivalent: "")
+        show.target = self
+        menu.addItem(show)
+        menu.addItem(.separator())
+        #if LYRA_SPARKLE
+        menu.addItem(updateItem())
+        menu.addItem(.separator())
+        #endif
+        menu.addItem(withTitle: "Quit Lyra Client", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        statusItem.menu = menu
+    }
+
+    private func localStatus(_ label: String) {
+        statusLabel.title = label
+        statusItem.button?.toolTip = "Lyra Client — " + label
+    }
+
+    @objc private func openWindow(_ sender: Any?) {
+        guard !quitting else { return }
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        openWindow(nil)
+        return true
     }
 
     @objc private func chooseFolder(_ sender: Any?) {
@@ -169,6 +233,7 @@ final class ClientApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
         }
         startupBytes.removeAll()
         ownerURL = url
+        localStatus("Local MCP running")
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
@@ -188,6 +253,7 @@ final class ClientApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
     private func fail(_ message: String) {
         guard !failed, !quitting else { return }
         failed = true
+        localStatus("Local client stopped")
         startupBytes.removeAll()
         ownerURL = nil
         web?.stopLoading()
@@ -208,13 +274,14 @@ final class ClientApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
         }
     }
 
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard child != nil else { return .terminateNow }
         // EOF asks the Rust supervisor to close and join its workspace
         // session before exiting. Keep the parent alive until child exit.
         quitting = true
+        localStatus("Closing local client…")
         web?.stopLoading()
         showStatus("Closing local workspace sessions…")
         closeInput()
