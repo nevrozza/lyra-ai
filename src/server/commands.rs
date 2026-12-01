@@ -35,7 +35,7 @@ pub(super) struct State {
     active: Option<Active>,
     mode: Mode,
     mode_path: PathBuf,
-    native_sandbox: bool,
+    native_sandbox: Option<super::sandbox::Policy>,
 }
 
 impl State {
@@ -49,16 +49,16 @@ impl State {
             active: None,
             mode,
             mode_path,
-            native_sandbox: false,
+            native_sandbox: None,
         }
     }
 
-    pub(super) fn with_native_sandbox(mut self, enabled: bool) -> Self {
-        self.native_sandbox = enabled;
+    pub(super) fn with_native_sandbox(mut self, policy: Option<super::sandbox::Policy>) -> Self {
+        self.native_sandbox = policy;
         self
     }
 
-    pub(super) fn native_sandbox(&self) -> bool { self.native_sandbox }
+    pub(super) fn native_sandbox(&self) -> bool { self.native_sandbox.is_some() }
 
     fn set_mode(&mut self, mode: Mode) -> io::Result<()> {
         if self.mode == mode {
@@ -239,7 +239,10 @@ pub(super) async fn run(
         if state.active.is_some() {
             return ResultBody::error("busy", "Another command is active");
         }
-        let preapproved = state.mode == Mode::AllowAll;
+        // The experimental Windows adapter has a broader read scope; require
+        // explicit per-command consent even if ordinary commands are auto-approved.
+        let preapproved = state.mode == Mode::AllowAll
+            && !state.native_sandbox.as_ref().is_some_and(|policy| policy.requires_approval());
         state.next_id += 1;
         let (actions, receiver) = watch::channel(None);
         state.active = Some(Active {
@@ -248,13 +251,13 @@ pub(super) async fn run(
                 owner,
                 workspace: workspace.display().to_string(),
                 command: command.to_owned(),
-                shell: if state.native_sandbox { "Native sandbox /bin/sh" } else { process_tree::SHELL },
+                shell: if state.native_sandbox.is_some() { "Native sandbox" } else { process_tree::SHELL },
                 running: preapproved,
                 stopping: false,
             },
             actions,
         });
-        (preapproved, receiver, state.native_sandbox)
+        (preapproved, receiver, state.native_sandbox.clone())
     };
     let mut request = Request {
         trace,
@@ -265,7 +268,7 @@ pub(super) async fn run(
     trace.event(
         Kind::Tool,
         "run_command",
-        &format!("{} · {}", process_tree::SHELL, workspace.display()),
+        &format!("{} · {}", native_sandbox.as_ref().and_then(|policy| policy.backend().ok()).unwrap_or(process_tree::SHELL), workspace.display()),
         None,
     );
     trace.event(
@@ -294,8 +297,8 @@ pub(super) async fn run(
                 Some("running"),
             );
         }
-        let outcome = if native_sandbox {
-            execute_native(workspace, command, &mut actions).await
+        let outcome = if let Some(policy) = &native_sandbox {
+            execute_native(workspace, command, &mut actions, policy).await
         } else {
             execute(workspace, command, &mut actions).await
         };
@@ -357,24 +360,26 @@ async fn execute_native(
     workspace: &Path,
     script: &str,
     actions: &mut watch::Receiver<Option<Action>>,
+    policy: &super::sandbox::Policy,
 ) -> io::Result<ResultBody> {
-    let prepared = super::sandbox::prepare(workspace, script)?;
+    let prepared = super::sandbox::prepare(workspace, script, policy)?;
     // The prepared scratch directory remains alive while the child runs.
     let mut prepared = prepared;
     supervise_prepared(&mut prepared.command, None, actions).await
 }
 
-pub(super) fn run_native_check(workspace: &Path, script: &str) -> io::Result<serde_json::Value> {
+pub(super) fn run_native_check(workspace: &Path, script: &str, policy: &super::sandbox::Policy) -> io::Result<serde_json::Value> {
     let backend = super::sandbox::backend()?;
     // Node serves stdio synchronously. A bounded command uses the same
     // supervisor as the normal terminal, on the workspace device.
     let (stop, mut actions) = watch::channel(None);
     let result = tokio::runtime::Builder::new_current_thread().enable_all().build()?
-        .block_on(execute_native(workspace, script, &mut actions))?;
+        .block_on(execute_native(workspace, script, &mut actions, policy))?;
     drop(stop);
     let mut result = serde_json::to_value(result)?;
     result["backend"] = serde_json::json!(backend);
-    result["policy"] = serde_json::json!("read-only");
+    result["policy"] = serde_json::json!(if policy.writable() { "output-write" } else { "read-only" });
+    result["output_dirs"] = serde_json::json!(policy.output_dirs());
     result["network"] = serde_json::json!(false);
     Ok(result)
 }

@@ -1,7 +1,7 @@
 //! Native command confinement, independent of Pi and the transport.
 //! A sandbox is a restriction on a command, not a way to grant desktop access.
-//! Deliberately no unrestricted fallback. Windows needs a separate backend.
-use std::{io, path::Path, process::Stdio};
+//! Deliberately no unrestricted fallback. Windows local checks use an explicit Codex adapter.
+use std::{fs, io, path::{Component, Path, PathBuf}, process::Stdio};
 use tokio::process::Command;
 
 fn denied(message: impl Into<String>) -> io::Error {
@@ -20,18 +20,199 @@ pub(super) fn backend() -> io::Result<&'static str> {
     Err(denied("SANDBOX_UNAVAILABLE: native sandbox not installed or unsupported on this OS"))
 }
 
-/// The first policy preserves guarded source changes and read-only review:
-/// commands can read the real workspace, use native tools, and write only
-/// their private scratch space. Writable source/build roots need an explicit
-/// owner policy and coordination with the guarded file/version system.
+/// Persistent output roots are chosen by the owner at Node startup, not by
+/// the agent. The default remains read-only. Only serial Node builds may use
+/// these grants; review and ordinary local native checks remain read-only.
+#[derive(Clone, Default)]
+pub(super) struct Policy {
+    roots: Vec<PathBuf>,
+    windows: Option<WindowsRunner>,
+}
+
+#[derive(Clone)]
+struct WindowsRunner {
+    executable: PathBuf,
+    home: PathBuf,
+}
+
+impl WindowsRunner {
+    fn new(executable: PathBuf, home: PathBuf) -> io::Result<Self> {
+        if !cfg!(windows) { return Err(denied("The Codex Windows sandbox adapter is Windows-only")); }
+        if !executable.is_absolute() || !home.is_absolute() {
+            return Err(denied("Codex executable and dedicated CODEX_HOME must be absolute"));
+        }
+        let executable = executable.canonicalize()?;
+        let home = home.canonicalize()?;
+        if !executable.is_file() || !executable.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe")) || !home.is_dir() {
+            return Err(denied("Expected a native Codex .exe and existing dedicated CODEX_HOME"));
+        }
+        if home.join("auth.json").exists() {
+            return Err(denied("Use a dedicated sandbox-only CODEX_HOME without auth.json"));
+        }
+        Ok(Self { executable, home })
+    }
+
+    #[cfg(windows)]
+    fn command(&self, workspace: &Path, script: &str) -> io::Result<Command> {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        if crate::run::paths_overlap(&crate::run::path_key(workspace), &crate::run::path_key(&self.home))
+            || crate::run::path_key(&self.executable).starts_with(crate::run::path_key(workspace))
+            || self.home.join("auth.json").exists() {
+            return Err(denied("Codex runtime and its credential-free configuration must be outside the workspace"));
+        }
+        let system = std::env::var_os("SystemRoot").map(PathBuf::from)
+            .ok_or_else(|| denied("Missing Windows SystemRoot"))?;
+        let shell = system.join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        if !system.is_absolute() || !shell.is_file() { return Err(denied("System PowerShell unavailable")); }
+        let encoded = STANDARD.encode(script.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
+        let mut command = Command::new(&self.executable);
+        // Current host-selected Codex CLI sandbox subcommand; no model task
+        // or dangerous full-access fallback. This built-in profile is only
+        // for local checks, not a workspace-only remote read boundary.
+        command.args(["-c", r#"windows.sandbox="elevated""#,
+            "sandbox", "--permission-profile", ":read-only", "--include-managed-config", "--cd"])
+            .arg(workspace).arg("--").arg(shell)
+            .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded]);
+        Ok(command)
+    }
+}
+
+impl Policy {
+    pub(super) fn new(workspace: &Path, roots: Vec<PathBuf>) -> io::Result<Self> {
+        backend()?;
+        if roots.len() > 16 { return Err(denied("At most 16 persistent output roots")); }
+        let policy = Self { roots, windows: None };
+        policy.resolve(workspace)?;
+        Ok(policy)
+    }
+
+    pub(super) fn local(windows: Option<(PathBuf, PathBuf)>) -> io::Result<Self> {
+        let windows = windows.map(|(exe, home)| WindowsRunner::new(exe, home)).transpose()?;
+        let policy = Self { roots: Vec::new(), windows };
+        policy.backend()?;
+        Ok(policy)
+    }
+
+    pub(super) fn backend(&self) -> io::Result<&'static str> {
+        if self.windows.is_some() { return Ok("codex-windows-local-read-only"); }
+        backend()
+    }
+
+    pub(super) fn requires_approval(&self) -> bool { self.windows.is_some() }
+
+    pub(super) fn writable(&self) -> bool { !self.roots.is_empty() }
+
+    pub(super) fn output_dirs(&self) -> &[PathBuf] { &self.roots }
+
+    fn resolve(&self, workspace: &Path) -> io::Result<Vec<PathBuf>> {
+        let workspace = workspace.canonicalize()?;
+        let mut result = Vec::new();
+        for path in &self.roots {
+            if path.as_os_str().is_empty() || path.to_str().is_none() || path.components().any(|part| match part {
+                Component::Normal(name) => protected(name) || name.to_string_lossy().contains([':', '\\', '\n', '\r', '\0']),
+                _ => true,
+            }) {
+                return Err(denied("Output root must be a relative directory without protected metadata"));
+            }
+            let target = super::projects::write_scope::resolve(&workspace, path, true)?;
+            if !target.is_dir() || !target.starts_with(&workspace) || target == workspace {
+                return Err(denied("Output root must be an existing directory strictly inside the workspace"));
+            }
+            if result.iter().any(|other: &PathBuf| crate::run::paths_overlap(other, &target)) {
+                return Err(denied("Output roots must not overlap"));
+            }
+            validate_output_tree(&workspace, &target)?;
+            result.push(target);
+        }
+        Ok(result)
+    }
+}
+
+fn protected(name: &std::ffi::OsStr) -> bool {
+    matches!(name.to_string_lossy().to_ascii_lowercase().as_str(),
+        ".git" | ".agents" | ".codex" | ".ssh" | ".lyra" | ".hg" | ".svn")
+}
+
+fn validate_output_tree(workspace: &Path, root: &Path) -> io::Result<()> {
+    // Refuse existing aliases to files outside the granted subtree. This
+    // check is not atomic against an independent host writer.
+    #[cfg(target_os = "linux")]
+    reject_nested_mounts(workspace, root)?;
+    let mut pending = vec![root.to_path_buf()];
+    let mut entries = 0usize;
+    #[cfg(unix)]
+    let device = {
+        use std::os::unix::fs::MetadataExt;
+        let device = fs::metadata(workspace)?.dev();
+        if fs::metadata(root)?.dev() != device {
+            return Err(denied("Output root is on a different filesystem"));
+        }
+        device
+    };
+    #[cfg(not(unix))]
+    let _ = workspace;
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            entries += 1;
+            if entries > 100_000 { return Err(denied("Output tree exceeds inspection budget")); }
+            let metadata = fs::symlink_metadata(entry.path())?;
+            if protected(&entry.file_name()) || metadata.file_type().is_symlink() {
+                return Err(denied("Output tree contains protected metadata or symlinks"));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if metadata.dev() != device || (metadata.is_file() && metadata.nlink() != 1) {
+                    return Err(denied("Output tree contains a mount or hardlink"));
+                }
+            }
+            if metadata.is_dir() { pending.push(entry.path()); }
+            else if !metadata.is_file() { return Err(denied("Output tree contains special files")); }
+        }
+    }
+    Ok(())
+}
+#[cfg(target_os = "linux")]
+fn reject_nested_mounts(workspace: &Path, root: &Path) -> io::Result<()> {
+    // dev() alone does not detect same-filesystem bind mounts. Mountinfo
+    // encodes whitespace and backslashes as octal byte escapes.
+    use std::os::unix::ffi::OsStringExt;
+    let mountinfo = fs::read("/proc/self/mountinfo")?;
+    for line in mountinfo.split(|byte| *byte == b'\n').filter(|line| !line.is_empty()) {
+        let field = line.split(|byte| *byte == b' ').nth(4)
+            .ok_or_else(|| denied("Could not inspect Linux mount points"))?;
+        let mut decoded = Vec::new();
+        let mut i = 0;
+        while i < field.len() {
+            if field[i] == b'\\' {
+                if i + 3 >= field.len() || !field[i+1..=i+3].iter().all(|b| (b'0'..=b'7').contains(b)) {
+                    return Err(denied("Invalid mountinfo escape"));
+                }
+                let value = u16::from(field[i+1]-b'0')*64 + u16::from(field[i+2]-b'0')*8 + u16::from(field[i+3]-b'0');
+                decoded.push(u8::try_from(value).map_err(|_| denied("Invalid mountinfo byte"))?);
+                i += 4;
+            } else {
+                decoded.push(field[i]);
+                i += 1;
+            }
+        }
+        let mount = PathBuf::from(std::ffi::OsString::from_vec(decoded));
+        if mount.starts_with(root) || (mount.starts_with(workspace) && mount != workspace && root.starts_with(&mount)) {
+            return Err(denied("Output root crosses a nested Linux mount"));
+        }
+    }
+    Ok(())
+}
+
 pub(super) struct Prepared {
     pub(super) command: Command,
     // Keep scratch alive until the process and its output collection finish.
     _scratch: tempfile::TempDir,
 }
 
-pub(super) fn prepare(workspace: &Path, script: &str) -> io::Result<Prepared> {
-    backend()?;
+pub(super) fn prepare(workspace: &Path, script: &str, policy: &Policy) -> io::Result<Prepared> {
+    policy.backend()?;
     if script.trim().is_empty() || script.len() > 4000 || script.contains('\0') {
         return Err(denied("Expected a nonempty native check command (max 4000 bytes)"));
     }
@@ -46,7 +227,14 @@ pub(super) fn prepare(workspace: &Path, script: &str) -> io::Result<Prepared> {
     }
     let scratch = tempfile::Builder::new().prefix("check-").tempdir_in(&base)?;
     let scratch_path = scratch.path().canonicalize()?;
-    let mut command = platform_command(&workspace, &scratch_path, script)?;
+    let roots = policy.resolve(&workspace)?;
+    #[cfg(windows)]
+    debug_assert!(roots.is_empty());
+    #[cfg(windows)]
+    let mut command = policy.windows.as_ref().ok_or_else(|| denied("SANDBOX_UNAVAILABLE: configure a local Codex Windows backend"))?
+        .command(&workspace, script)?;
+    #[cfg(not(windows))]
+    let mut command = platform_command(&workspace, &scratch_path, script, &roots)?;
     command.current_dir(&workspace).env_clear()
         .env("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin")
         .env("LANG", "C").env("LC_ALL", "C")
@@ -54,13 +242,26 @@ pub(super) fn prepare(workspace: &Path, script: &str) -> io::Result<Prepared> {
         .env("TMP", &scratch_path).env("TEMP", &scratch_path)
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(windows)]
+    if let Some(windows) = &policy.windows {
+        // Bootstrap uses the trusted Codex installation, not PATH lookup or
+        // project-local executables. No inherited API key or token.
+        command.current_dir(&windows.home).env("CODEX_HOME", &windows.home);
+        for name in ["SystemRoot", "WINDIR", "SystemDrive", "ProgramFiles", "ProgramFiles(x86)", "ProgramData", "LOCALAPPDATA", "APPDATA", "USERPROFILE"] {
+            if let Some(value) = std::env::var_os(name) { command.env(name, value); }
+        }
+        let system = std::env::var_os("SystemRoot").map(PathBuf::from)
+            .ok_or_else(|| denied("Missing Windows SystemRoot"))?;
+        command.env("PATH", system.join("System32"))
+            .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    }
     #[cfg(unix)]
     command.process_group(0);
     Ok(Prepared { command, _scratch: scratch })
 }
 
 #[cfg(target_os = "macos")]
-fn platform_command(workspace: &Path, scratch: &Path, script: &str) -> io::Result<Command> {
+fn platform_command(workspace: &Path, scratch: &Path, script: &str, roots: &[PathBuf]) -> io::Result<Command> {
     // Parameter substitution keeps arbitrary filesystem names out of SBPL source.
     // Closed by default: no network or general Mach service access. The native
     // process and descendants inherit Seatbelt. This is intentionally narrower
@@ -89,23 +290,31 @@ fn platform_command(workspace: &Path, scratch: &Path, script: &str) -> io::Resul
     (literal "/dev/urandom")
     (literal "/dev/random"))
 (allow file-write* (subpath (param "SCRATCH")))
-(deny file-link)
 (allow file-write-data (literal "/dev/null"))
 "#;
     let parameter = |key: &str, path: &Path| -> io::Result<String> {
         let path = path.to_str().ok_or_else(|| denied("Sandbox path is not UTF-8"))?;
         Ok(format!("{key}={path}"))
     };
+    // Only numeric parameter names are inserted into the policy text.
+    let mut profile = PROFILE.to_owned();
+    for index in 0..roots.len() {
+        profile.push_str(&format!("\n(allow file-write* (subpath (param \"OUTPUT_{index}\")))\n"));
+    }
+    profile.push_str("\n(deny file-link)\n");
     let mut command = Command::new("/usr/bin/sandbox-exec");
-    command.arg("-p").arg(PROFILE)
+    command.arg("-p").arg(profile)
         .arg("-D").arg(parameter("WORKSPACE", workspace)?)
-        .arg("-D").arg(parameter("SCRATCH", scratch)?)
-        .args(["/bin/sh", "-c", script]);
+        .arg("-D").arg(parameter("SCRATCH", scratch)?);
+    for (index, root) in roots.iter().enumerate() {
+        command.arg("-D").arg(parameter(&format!("OUTPUT_{index}"), root)?);
+    }
+    command.args(["/bin/sh", "-c", script]);
     Ok(command)
 }
 
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
-fn platform_command(workspace: &Path, scratch: &Path, script: &str) -> io::Result<Command> {
+fn platform_command(workspace: &Path, scratch: &Path, script: &str, roots: &[PathBuf]) -> io::Result<Command> {
     // No image, container daemon or copied source. Build a minimal native
     // mount namespace with the real project mounted read-only at /workspace.
     // A private PID namespace contains descendants, and a private network
@@ -122,8 +331,12 @@ fn platform_command(workspace: &Path, scratch: &Path, script: &str) -> io::Resul
     for path in ["/etc/ld.so.cache", "/etc/ld.so.conf", "/etc/localtime"] {
         if Path::new(path).is_file() { command.args(["--ro-bind", path, path]); }
     }
-    command.arg("--ro-bind").arg(workspace).arg("/workspace")
-        .arg("--bind").arg(scratch).arg("/scratch")
+    command.arg("--ro-bind").arg(workspace).arg("/workspace");
+    for root in roots {
+        let relative = root.strip_prefix(workspace).map_err(|_| denied("Output root escaped workspace"))?;
+        command.arg("--bind").arg(root).arg(Path::new("/workspace").join(relative));
+    }
+    command.arg("--bind").arg(scratch).arg("/scratch")
         .args(["--setenv", "HOME", "/scratch", "--setenv", "TMPDIR", "/scratch",
             "--setenv", "TMP", "/scratch", "--setenv", "TEMP", "/scratch",
             "--chdir", "/workspace", "--", "/bin/sh", "-c", script]);
@@ -195,6 +408,6 @@ fn add_seccomp(command: &mut Command) -> io::Result<()> {
 }
 
 #[cfg(not(any(target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))))]
-fn platform_command(_: &Path, _: &Path, _: &str) -> io::Result<Command> {
+fn platform_command(_: &Path, _: &Path, _: &str, _: &[PathBuf]) -> io::Result<Command> {
     Err(denied("SANDBOX_UNAVAILABLE: native sandbox backend is not implemented for this platform"))
 }
