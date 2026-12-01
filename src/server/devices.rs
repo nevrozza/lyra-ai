@@ -292,6 +292,7 @@ pub(super) fn routes() -> Router<Arc<App>> {
         .route("/devices/node", get(node_settings).post(save_node))
         .route("/devices/node/approvals", get(node_approvals))
         .route("/devices/node/approvals/{id}", post(node_decide))
+        .route("/devices/node/approvals/{id}/stop", post(node_stop))
         .route("/devices/pairing", get(pairing_settings).post(enroll_pairing))
         .route("/devices/pairing/authorize", post(authorize_pairing))
         .route("/devices/probe", post(probe))
@@ -520,5 +521,11 @@ async fn node_decide(State(app): State<Arc<App>>, axum::extract::Path(id): axum:
     Json(decision): Json<super::node_approval::Decision>) -> ApiResult<Value> {
     local_setup(&app)?;
     tokio::task::spawn_blocking(move || super::node_approval::decide(&id, decision)).await.map_err(failed)?.map_err(bad)?;
+    Ok(Json(json!({"accepted":true})))
+}
+
+async fn node_stop(State(app): State<Arc<App>>, axum::extract::Path(id): axum::extract::Path<String>) -> ApiResult<Value> {
+    local_setup(&app)?;
+    tokio::task::spawn_blocking(move || super::node_approval::stop(&id)).await.map_err(failed)?.map_err(bad)?;
     Ok(Json(json!({"accepted":true})))
 }
