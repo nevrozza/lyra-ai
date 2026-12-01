@@ -426,14 +426,16 @@ async fn run_inner(
     let _remote_slot = if let Some(compute) = remote {
         Some(compute.slot.try_lock().map_err(|_| "Remote workspace is busy; wait for its current task")?)
     } else { None };
+    let remote_root = if let Some(compute) = remote {
+        let project = project.filter(|project| project.project.folders.is_empty())
+            .ok_or("COMPUTE_ONLY: invalid remote project binding")?;
+        Some(compute.roots.get(&project.project.id).ok_or("COMPUTE_ONLY: remote project not authorized")?)
+    } else { None };
     let mut remote_session = if let Some(compute) = remote {
-        if project.is_none_or(|project| project.project.id != compute.project_id || !project.project.folders.is_empty()) {
-            return Err("COMPUTE_ONLY: invalid remote project binding".into());
-        }
         if task.as_ref().is_some_and(|task| task.text_only) {
             None
         } else {
-            Some(compute.connect(task.as_ref().is_some_and(|task| matches!(task.role, Some(Role::Review)))).await.map_err(|error| format!("Remote workspace unavailable: {error}"))?)
+            Some(compute.connect(project.expect("validated remote project").project.id, task.as_ref().is_some_and(|task| matches!(task.role, Some(Role::Review)))).await.map_err(|error| format!("Remote workspace unavailable: {error}"))?)
         }
     } else { None };
     let native_checks = remote_session.as_ref().is_some_and(|session| session.native_checks);
@@ -698,7 +700,7 @@ async fn run_inner(
     log(
         Kind::Pi,
         "Pi",
-        &remote.map(|compute| compute.root.clone()).unwrap_or_else(|| workspace.display().to_string()),
+        &remote_root.map(|root| root.root.clone()).unwrap_or_else(|| workspace.display().to_string()),
         Some("running"),
     );
     let mut stdin = child.stdin.take();
