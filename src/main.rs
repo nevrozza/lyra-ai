@@ -48,6 +48,12 @@ struct Options {
     /// Use native read-only confinement for local terminal commands.
     #[arg(long, conflicts_with_all = ["node_stdio", "node_probe", "compute_node", "benchmark_mcp_seed"])]
     native_command_sandbox: bool,
+    /// Trusted native Codex CLI executable for experimental local Windows confinement.
+    #[arg(long, requires_all = ["native_command_sandbox", "windows_sandbox_home"])]
+    windows_sandbox_codex: Option<PathBuf>,
+    /// Dedicated, credential-free CODEX_HOME, provisioned by the Windows owner.
+    #[arg(long, requires = "windows_sandbox_codex")]
+    windows_sandbox_home: Option<PathBuf>,
     /// Verify a configured OpenSSH Node alias and print its capabilities.
     #[arg(long, conflicts_with_all = ["node_stdio", "node_root", "benchmark_mcp_seed"])]
     node_probe: Option<String>,
