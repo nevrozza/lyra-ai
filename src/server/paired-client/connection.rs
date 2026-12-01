@@ -21,7 +21,7 @@ pub(super) struct View {
     pub failed_cleanup: bool,
 }
 
-pub(super) enum Action { Pair(String), Forget }
+pub(super) enum Action { Pair(String), Relocate(SocketAddr), Forget }
 
 struct Command {
     action: Action,
@@ -157,6 +157,57 @@ impl Manager {
         Ok(())
     }
 
+    async fn stop_current(&self, running: &mut Option<Running>) -> io::Result<()> {
+        if let Some(old) = running.take() {
+            if let Err(error) = old.stop().await {
+                self.reset_status();
+                self.view.send_modify(|view| view.failed_cleanup = true);
+                return Err(error);
+            }
+        }
+        self.reset_status();
+        Ok(())
+    }
+
+    async fn relocate(&mut self, endpoint: SocketAddr, running: &mut Option<Running>) -> io::Result<()> {
+        let old = self.store.load()?.ok_or_else(|| io::Error::other("Pair a compute PC first"))?;
+        let previous = old.peer.endpoint();
+        if previous == endpoint && running.is_some() { return Ok(()); }
+        let peer = old.peer.relocated(endpoint)?;
+        // Do not leave competing supervisors or workspace workers active.
+        // Existing local workspace permission belongs to this enrollment;
+        // it need not be widened or reset for a verified address change.
+        self.stop_current(running).await?;
+        self.status.send_replace(ClientStatus::Connecting);
+        // Allow the previous authenticated host epoch to finish cleanup.
+        // These are fresh authentication attempts, not replayed work.
+        let mut link = None;
+        for attempt in 0..3 {
+            if attempt != 0 { tokio::time::sleep(std::time::Duration::from_secs(2)).await; }
+            if let Ok(connected) = client_tls::connect(&peer, &old.token).await {
+                link = Some(connected);
+                break;
+            }
+        }
+        let Some(link) = link else {
+            *running = Some(self.start(old, None));
+            return Err(io::Error::other("Could not authenticate the saved PC at the new address. Previous address retained."));
+        };
+        // TLS already verified the exact original certificate before
+        // transmitting the existing device token, and host accepted it.
+        // Never install unverified credentials or downgrade TLS.
+        if let Err(error) = self.store.relocate(previous, endpoint) {
+            drop(link);
+            self.reset_status();
+            // The atomic file may have been replaced before a later sync
+            // failed. Do not guess which endpoint is now durable.
+            self.view.send_modify(|view| view.failed_cleanup = true);
+            return Err(io::Error::other(format!("Address persistence failed; restart after checking local storage: {error}")));
+        }
+        *running = Some(self.start(Credentials { peer, token: old.token }, Some(link)));
+        Ok(())
+    }
+
     async fn apply(&mut self, action: Action, running: &mut Option<Running>) -> io::Result<()> {
         match action {
             Action::Pair(bundle) => {
@@ -173,16 +224,10 @@ impl Manager {
                 *running = Some(self.start(credentials, Some(link)));
                 Ok(())
             }
+            Action::Relocate(endpoint) => self.relocate(endpoint, running).await,
             Action::Forget => {
                 node_access::set_blocked(true)?;
-                if let Some(old) = running.take() {
-                    if let Err(error) = old.stop().await {
-                        self.reset_status();
-                        self.view.send_modify(|view| view.failed_cleanup = true);
-                        return Err(error);
-                    }
-                }
-                self.reset_status();
+                self.stop_current(running).await?;
                 self.store.clear()
             }
         }
