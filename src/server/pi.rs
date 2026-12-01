@@ -218,7 +218,7 @@ async fn run_inner(
     let remote_root = if let Some(compute) = remote {
         let project = project.filter(|project| project.project.folders.is_empty())
             .ok_or("COMPUTE_ONLY: invalid remote project binding")?;
-        Some(compute.roots.get(&project.project.id).ok_or("COMPUTE_ONLY: remote project not authorized")?)
+        Some(compute.root(project.project.id).ok_or("COMPUTE_ONLY: remote project not authorized")?)
     } else { None };
     let mut remote_session = if let Some(compute) = remote {
         if task.as_ref().is_some_and(|task| task.text_only) {
