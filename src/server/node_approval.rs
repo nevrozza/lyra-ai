@@ -32,6 +32,14 @@ pub(super) struct Request {
 #[serde(rename_all = "snake_case")]
 pub(super) enum Decision { Allow, Deny }
 
+#[derive(Serialize)]
+pub(super) struct View {
+    #[serde(flatten)]
+    request: Request,
+    running: bool,
+    stopping: bool,
+}
+
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::other(message.into())
 }
@@ -97,39 +105,55 @@ fn publish<T: Serialize>(target: &Path, value: &T) -> io::Result<()> {
     Ok(())
 }
 
-struct Pending { request: PathBuf, decision: PathBuf }
+pub(super) struct Pending { request: PathBuf, decision: PathBuf, running: PathBuf, stop: PathBuf }
 impl Drop for Pending {
     fn drop(&mut self) {
         // Remove the request first. A late decision can only target the old,
         // never-reused random ID; it cannot approve another command.
         let _ = fs::remove_file(&self.request);
         let _ = fs::remove_file(&self.decision);
+        let _ = fs::remove_file(&self.running);
+        let _ = fs::remove_file(&self.stop);
     }
 }
 
-pub(super) fn ask(workspace: &Path, script: &str, backend: &str, output_dirs: &[PathBuf], review: bool) -> io::Result<()> {
+pub(super) fn begin(workspace: &Path, script: &str, backend: &str, output_dirs: &[PathBuf], review: bool,
+    mode: Mode, disconnected: &std::sync::atomic::AtomicBool) -> io::Result<Pending> {
+    use std::sync::atomic::Ordering;
     let dir = directory()?;
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).map_err(invalid)?;
     let id: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-    let pending = Pending { request: path(&dir, &id, "request"), decision: path(&dir, &id, "decision") };
+    let pending = Pending { request: path(&dir, &id, "request"), decision: path(&dir, &id, "decision"),
+        running: path(&dir, &id, "running"), stop: path(&dir, &id, "stop") };
     let request = Request { id, workspace: workspace.to_string_lossy().into_owned(), command: script.into(),
         backend: backend.into(), output_dirs: output_dirs.to_vec(), review, created: now()? };
     publish(&pending.request, &request)?;
     let start = Instant::now();
     loop {
+        if disconnected.load(Ordering::Acquire) { return Err(invalid("NODE_DISCONNECTED: command cancelled before execution")); }
+        if mode == Mode::AllowSandboxed { break; }
         if start.elapsed() >= WAIT { return Err(invalid("NODE_APPROVAL_TIMEOUT: command was not approved on the workspace device")); }
         if let Some(decision) = read::<Decision>(&pending.decision)? {
-            return match decision {
-                Decision::Allow => Ok(()),
-                Decision::Deny => Err(invalid("NODE_APPROVAL_DENIED: workspace owner denied command")),
-            };
+            match decision {
+                Decision::Allow => break,
+                Decision::Deny => return Err(invalid("NODE_APPROVAL_DENIED: workspace owner denied command")),
+            }
         }
         std::thread::sleep(Duration::from_millis(200));
     }
+    publish(&pending.running, &true)?;
+    Ok(pending)
 }
 
-pub(super) fn pending() -> io::Result<Vec<Request>> {
+impl Pending {
+    pub(super) fn stopped(&self) -> bool {
+        // Invalid stop mailbox also fails closed.
+        read::<bool>(&self.stop).map_or(true, |value| value.is_some())
+    }
+}
+
+pub(super) fn pending() -> io::Result<Vec<View>> {
     let dir = directory()?;
     let time = now()?;
     let mut requests = Vec::new();
@@ -140,14 +164,15 @@ pub(super) fn pending() -> io::Result<Vec<Request>> {
         let Some(id) = name.strip_suffix(".request") else { continue; };
         if !valid_id(id) { continue; }
         let Some(request) = read::<Request>(&entry.path())? else { continue; };
-        if request.id != id || request.created > time || time - request.created >= WAIT.as_secs() {
+        let running = read::<bool>(&path(&dir, id, "running"))?.unwrap_or(false);
+        if request.id != id || request.created > time || time - request.created >= if running { 460 } else { WAIT.as_secs() } {
             continue;
         }
-        if read::<Decision>(&path(&dir, id, "decision"))?.is_none() {
-            requests.push(request);
+        if running || read::<Decision>(&path(&dir, id, "decision"))?.is_none() {
+            requests.push(View { request, running, stopping: read::<bool>(&path(&dir, id, "stop"))?.is_some() });
         }
     }
-    requests.sort_by_key(|r| r.created);
+    requests.sort_by_key(|r| r.request.created);
     Ok(requests)
 }
 
@@ -160,5 +185,18 @@ pub(super) fn decide(id: &str, decision: Decision) -> io::Result<()> {
     if request.id != id || request.created > time || time - request.created >= WAIT.as_secs() {
         return Err(invalid("Approval request expired"));
     }
+    if read::<bool>(&path(&dir, id, "running"))?.is_some() { return Err(invalid("Command is already running")); }
     publish(&path(&dir, id, "decision"), &decision)
+}
+
+pub(super) fn stop(id: &str) -> io::Result<()> {
+    if !valid_id(id) { return Err(invalid("Invalid approval ID")); }
+    let dir = directory()?;
+    let request = read::<Request>(&path(&dir, id, "request"))?.ok_or_else(|| invalid("Command no longer exists"))?;
+    let time = now()?;
+    if request.id != id || request.created > time || time - request.created >= 460
+        || read::<bool>(&path(&dir, id, "running"))? != Some(true) {
+        return Err(invalid("Command is not running"));
+    }
+    publish(&path(&dir, id, "stop"), &true)
 }
