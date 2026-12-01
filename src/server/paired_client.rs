@@ -1,6 +1,6 @@
 //! Standalone workspace-side Lyra process. It starts no model engine or
 //! protected compute worker. The only listener is the owner's loopback MCP/UI.
-use std::{fs, io::{self, BufRead, IsTerminal, Read}, path::PathBuf, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, fs, io::{self, BufRead, IsTerminal, Read}, path::PathBuf, sync::Arc, time::Duration};
 
 use clap::{Parser, Subcommand};
 use lyra_agent::{
@@ -142,8 +142,7 @@ async fn pair(store: &mut ClientStore) -> io::Result<()> {
 
 async fn serve(data: PathBuf, store: ClientStore, port: u16) -> io::Result<()> {
     if port == 0 { return Err(io::Error::other("Use a nonzero loopback port")); }
-    let registry = projects::Registry::load(&data)?;
-    let approved = Arc::new(registry.approved()?);
+    let projects = Arc::new(projects::Live::open(data)?);
     let credentials = store.load()?;
     let local_mcp = LocalMcp::open(&data)?;
     let ui_token = Token::generate()?;
@@ -152,9 +151,10 @@ async fn serve(data: PathBuf, store: ClientStore, port: u16) -> io::Result<()> {
     let (stop, stop_rx) = watch::channel(false);
     let (status, status_rx) = watch::channel(ClientStatus::Stopped);
     let (ready, ready_rx) = watch::channel::<Option<Handle>>(None);
+    let (synced, synced_rx) = watch::channel(BTreeMap::new());
     let state = Arc::new(http::StateData {
         host: host.clone(), ui_token, local_mcp, status: status_rx, ready: ready_rx,
-        projects: registry.view(), paired: credentials.is_some(), error: std::sync::Mutex::new(None),
+        projects: projects.clone(), synced: synced_rx, paired: credentials.is_some(), error: std::sync::Mutex::new(None),
     });
     let _store = store; // Keep exclusive owner store lock until service shutdown.
     if io::stdout().is_terminal() {
@@ -169,7 +169,7 @@ async fn serve(data: PathBuf, store: ClientStore, port: u16) -> io::Result<()> {
         let state = state.clone();
         tokio::spawn(async move {
             let result = client_connection::run_client(&credentials, None, stop_rx, status, move |link| {
-                workspace::serve(link, approved.clone(), ready.clone())
+                workspace::serve(link, projects.subscribe(), ready.clone(), synced.clone())
             }).await;
             if let Err(error) = &result {
                 *state.error.lock().expect("client error") = Some(error.to_string());
