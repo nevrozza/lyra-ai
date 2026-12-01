@@ -257,6 +257,91 @@ first configure its executable, model directory and context in the local
 dashboard, stop that instance, then add the locally authorized
 `--compute-start-rustingstrata` flag to the command below.
 
+#### Prepare the protected Pi runtime on the compute PC
+
+Compute-only now requires a dedicated, owner-installed Pi runtime by default.
+This is separate from the laptop's command sandbox: it confines the agent
+harness itself on the compute machine. No container daemon, VM, Codex
+account or additional inference model is needed.
+
+Create a directory containing only trusted runtime files. It must contain
+a native Node.js executable (node.exe on Windows, node on Unix) and the
+installed Pi JavaScript CLI and its dependencies. Use the same Pi package
+and compatible Node version as your existing working Lyra installation;
+install/copy them manually into this dedicated runtime, not from an agent.
+Do not place projects, model weights, SSH keys, API keys or Lyra data there.
+The CLI entrypoint must be relative to the runtime directory. Consult the
+installed package's package.json bin field rather than guessing the entry.
+
+Example Windows configuration (adjust the package path to your actual
+installed Pi package):
+
+```powershell
+$runtime = 'C:\LyraRuntime'
+$entry = 'node_modules\<installed-pi-package>\dist\cli.js'
+# After placing node.exe, the Pi CLI and its dependencies in this directory:
+icacls $runtime /grant '*S-1-15-2-1:(OI)(CI)RX' /T /Q
+```
+
+The ACL grants ALL APPLICATION PACKAGES read/execute access to the dedicated
+runtime only. Never apply it to your home, project, model directory, system
+drive or ordinary Lyra data. Preserve owner control of the runtime and do
+not grant app containers write access there. Each run creates a fresh
+capability-free AppContainer profile, grants its SID access only to a new
+temporary run directory, verifies the process has an AppContainer token
+before resuming it, and places it in a kill-on-close Job Object with one
+active process. No network capabilities or loopback exemptions are added.
+The OS's existing AppContainer-readable objects remain accessible.
+Windows 10/11 with working AppContainer/job support is required.
+
+On macOS use the same dedicated runtime layout with native node and Pi
+dependencies; the backend is a restrictive Seatbelt profile. On Linux
+(x86-64/arm64) it uses Bubblewrap with private namespaces and seccomp; the
+same prerequisites as the native command sandbox apply. The selected
+runtime is mounted read-only and the per-run directory writable. Standard
+system/runtime read roots remain accessible. These profiles are experimental;
+a compatible installed Node/Pi version and actual OS enforcement must be
+verified on the compute host.
+
+The worker starts with a cleared environment, private HOME/temp directories,
+no model-engine URL or API key and no access to the remote workspace except
+the existing guarded RPC. A trusted Node preload multiplexes chat-completion
+HTTP requests over Pi's private stdin/stdout channel. The Rust server
+selects a fixed numeric loopback provider endpoint and exact admitted model,
+attaches the upstream credential, rejects unsupported fields and remote
+media URLs, and forwards bounded streaming chunks. No new listener or
+arbitrary proxy is exposed. One upstream request at a time; a cancelled
+connection may block a retry until its idle I/O deadline. No generation-token
+cap is introduced by this transport.
+
+Pi receives a copy of only the current chat's JSONL history and generated
+run data, not a writable path to the persistent catalog. After process exit
+the server checks the staged regular file, its link count, size and JSONL
+format and compares the previous history before atomically importing it.
+Saved history is therefore updated at the end of a run in protected mode;
+early-aborted runs may lose uncommitted history. Remote file changes are
+not rolled back. The temporary directory and Windows profile are cleaned
+up on normal exit; hard process termination may leave private run data
+or an unused profile. Keep the compute OS account unprivileged.
+
+The configured mode is reported in startup logs and MCP list_projects.
+There is no automatic raw Pi retry when protected startup fails. For
+explicit trusted-development compatibility only, the owner can replace
+both runtime arguments with --compute-legacy-pi; that retains the older
+unconfined Pi behavior and is not equivalent to OS isolation. It is not
+selectable from MCP. The desktop command dispatcher remains denied in
+both modes.
+
+Manual validation before normal use: confirm protected Pi actually starts
+and streams with both providers; exercise one guarded remote file task and
+a resumed saved chat; verify direct local-network connections, writes
+outside the run directory and attempts to read an unrelated private file
+are denied using a locally controlled diagnostic worker in a scratch setup.
+On Windows also confirm the AppContainer token, job membership, runtime
+read-only ACL and absence of unexpected app-container network grants.
+Verify unavailable backends fail closed. No actual Windows/macOS/Linux
+execution or isolation test has been performed for this implementation.
+
 On the desktop, generate a random secret in PowerShell, store it privately
 and transfer it to your laptop through a trusted channel:
 
@@ -276,7 +361,7 @@ existing lyra-mac Node alias and run --node-probe first. Copy the exact
 canonical remote workspace from the probe, including its native OS syntax.
 
 ```powershell
-.\target\debug\lyra-agent.exe --compute-node lyra-mac --compute-root "/Users/your-mac-user/Code/MyProject" --compute-token-file $tokenFile
+.\target\debug\lyra-agent.exe --compute-node lyra-mac --compute-root "/Users/your-mac-user/Code/MyProject" --compute-token-file $tokenFile --compute-pi-runtime $runtime --compute-pi-entry $entry
 ```
 
 Use the same Pi installation/configuration prerequisites as the desktop
@@ -470,8 +555,9 @@ checks enabled on the Node.
 #### Security boundary and remaining work
 
 Remote file operations remain capability-based. Optional native command
-checks add OS confinement on the workspace device. Pi itself on the
-compute PC is not yet isolated by an OS process sandbox. The Node process uses guarded path resolution,
+checks add OS confinement on the workspace device. Protected Compute-only
+also confines Pi itself on the compute PC with a separate native worker
+backend; the explicit legacy opt-out does not. The Node process uses guarded path resolution,
 read/version checks and serialized file sessions. The compute server rejects
 desktop command execution in the Rust command dispatcher even if an old
 permission setting allows it. Its MCP surface is allowlisted, bearer-gated,
@@ -481,9 +567,10 @@ Pi starts in a separate empty temporary directory. Node and server never
 fall back to the desktop workspace on errors. The transport is encrypted
 through SSH; neither machine exposes an unauthenticated new LAN service.
 
-These controls do not make a compromised Pi binary or an arbitrary native
-process safe; Pi still runs under the desktop OS account. Use a dedicated
-unprivileged desktop account where practical. The existing path resolver is
+These controls reduce a compromised Pi's access but are not a guarantee
+against OS sandbox or trusted broker/engine vulnerabilities. The installed
+runtime, server and engine remain trusted. Use a dedicated unprivileged
+compute account where practical, and validate the actual isolation. The existing path resolver is
 not a kernel sandbox and cannot eliminate all races with arbitrary local
 writers. The SSH configuration, token file and allowed Node root remain
 owner-controlled. Do not authorize home directories or sensitive folders.
@@ -494,8 +581,8 @@ Next native sandbox steps: validate the Windows local adapter and design a
 workspace-scoped Windows Node backend; extend owner-authorized output roots
 to local parallel work with file-lock coordination, consider broader
 workspace-write policy with protected metadata, granular network and
-toolchain/cache permissions, Node-side approvals and cancellation, and OS
-confinement of the compute worker itself. No agent command executes
+toolchain/cache permissions, Node-side approvals and cancellation, and
+runtime validation/hardening of the protected compute worker. No agent command executes
 on the compute PC in compute-only mode, regardless of the Node's policy.
 Device UI, multiple remote projects, and remote search/diff remain future
 work. Native check isolation and compatibility must be validated on real
