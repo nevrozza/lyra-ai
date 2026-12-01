@@ -586,7 +586,8 @@ pub(in crate::server) async fn enqueue(
                 ));
             }
             if let Some(follow_up) = &mut task.follow_up {
-                follow_up.validate(&installed)?;
+                let independent_of = matches!(origin, MessageOrigin::Orchestrator).then_some(task.model.as_str());
+                follow_up.validate(&installed, independent_of)?;
             }
         }
         let tasks = app.projects.enqueue_with_revision(input, origin, revision)?;
@@ -1043,22 +1044,42 @@ async fn run_task(app: Arc<App>, mut task: TaskView, delegation: u64, selection:
         )
     };
     let quality_elapsed=u64::try_from(quality_timer.elapsed().as_millis()).unwrap_or(u64::MAX);
-    if let Err((_, error)) = work(app.clone(), move |app| {
-        let event=app.projects.complete_job(&key, status, result, &candidates)?;
-        if let Some(mut event)=event {
-            event.started_at_ms=quality_started;
-            event.elapsed_ms=quality_elapsed;
-            match app.delegation_quality.record(event,app.resources.limits().collect_runtime){
-                Ok(true)=>{app.task.send_modify(Snapshot::model_record_changed);}
-                Ok(false)=>{},
-                Err(error)=>eprintln!("Could not save delegation quality: {error}"),
+    // Retry only publication of the finished result, never execution. A
+    // transient disk failure must not strand a task in Running forever.
+    let mut delay = Duration::from_secs(1);
+    loop {
+        let key = key.clone();
+        let result = result.clone();
+        let candidates = candidates.clone();
+        let saved = work(app.clone(), move |app| {
+            let event = app.projects.complete_job(&key, status, result, &candidates)?;
+            if let Some(mut event) = event {
+                event.started_at_ms = quality_started;
+                event.elapsed_ms = quality_elapsed;
+                match app.delegation_quality.record(event, app.resources.limits().collect_runtime) {
+                    Ok(true) => app.task.send_modify(Snapshot::model_record_changed),
+                    Ok(false) => {},
+                    Err(error) => eprintln!("Could not save delegation quality: {error}"),
+                }
+            }
+            Ok(())
+        }).await;
+        match saved {
+            Ok(()) => break,
+            Err((code, error)) if code == StatusCode::INTERNAL_SERVER_ERROR && !app.task.borrow().closed() => {
+                eprintln!("Could not save project task result; retrying publication in {}s (no task replay): {error}", delay.as_secs());
+                let mut state = app.task.subscribe();
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {},
+                    _ = state.wait_for(|snapshot| snapshot.closed()) => break,
+                }
+                delay = (delay * 2).min(Duration::from_secs(30));
+            }
+            Err((_, error)) => {
+                eprintln!("Could not save project task result: {error}");
+                break;
             }
         }
-        Ok(())
-    })
-    .await
-    {
-        eprintln!("Could not save project task result: {error}");
     }
     app.task.send_modify(Snapshot::projects_changed);
 }
