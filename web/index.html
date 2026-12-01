@@ -873,6 +873,8 @@
       </div>
       <label for="device-tunnel-alias">Отдельный SSH-профиль обратного туннеля</label>
       <input id="device-tunnel-alias" type="text" maxlength="128" pattern="[a-zA-Z0-9][a-zA-Z0-9._\-]*" placeholder="lyra-mac-tunnel" required spellcheck="false">
+      <label class="pin pin-switch"><input id="device-auto-tunnel" class="visually-hidden" type="checkbox" role="switch"><span class="settings-switch" aria-hidden="true"></span>Автоматически поднимать SSH-туннель</label>
+      <p class="secondary">Только фиксированный порт 8788 на loopback. При разрыве управляемого туннеля Compute-only завершится.</p>
       <label for="device-runtime">Доверенный runtime Pi на ПК</label>
       <input id="device-runtime" type="text" placeholder="C:\LyraRuntime" spellcheck="false" required>
       <label for="device-entry">Относительный путь к CLI Pi в runtime</label>
@@ -888,8 +890,8 @@
         <h4>Подключение Codex</h4>
         <p class="secondary">Закрой обычную Lyra. Запусти собранный исполняемый файл на ПК с сохранённым профилем. Он не открывает Dashboard для удалённых клиентов.</p>
         <div class="device-copy-row"><code id="device-launch-command"></code><button class="unload" type="button" data-device-copy="device-launch-command">Копировать</button></div>
-        <p class="secondary">В отдельном терминале ПК запусти обратный туннель. Оба SSH-профиля должны указывать на проверенный ноутбук; не пробрасывай порт 8787.</p>
-        <div class="device-copy-row"><code id="device-tunnel-command"></code><button class="unload" type="button" data-device-copy="device-tunnel-command">Копировать</button></div>
+        <p id="device-tunnel-note" class="secondary"></p>
+        <div id="device-tunnel-row" class="device-copy-row"><code id="device-tunnel-command"></code><button class="unload" type="button" data-device-copy="device-tunnel-command">Копировать</button></div>
         <p class="secondary">На ноутбуке добавь в config.toml Codex и передай токен через переменную окружения LYRA_COMPUTE_TOKEN. Не добавляй токен в репозиторий или промпт.</p>
         <div class="device-copy-row"><pre id="device-codex-config"></pre><button class="unload" type="button" data-device-copy="device-codex-config">Копировать</button></div>
         <button id="device-reveal" class="unload" type="button">Показать токен доступа</button>
