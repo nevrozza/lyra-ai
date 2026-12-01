@@ -19,9 +19,10 @@ pub(super) struct View {
     pub busy: bool,
     pub error: Option<String>,
     pub failed_cleanup: bool,
+    pub credential_error: bool,
 }
 
-pub(super) enum Action { Pair(String), Relocate(SocketAddr), Forget }
+pub(super) enum Action { Pair(String), Relocate(SocketAddr), Forget, Access(bool) }
 
 struct Command {
     action: Action,
@@ -61,12 +62,23 @@ pub(super) struct Manager {
 
 impl Controller {
     pub(super) fn new(store: ClientStore, projects: Arc<projects::Live>) -> io::Result<(Self, Manager)> {
-        let initial = store.load()?;
+        let (initial, credential_error) = match store.load() {
+            Ok(saved) => (saved, false),
+            Err(error) => {
+                eprintln!("Saved client credential unavailable: {:?}", error.kind());
+                // Never connect using damaged credentials. Keep the owner
+                // interface available for an explicit local forget action.
+                (None, true)
+            }
+        };
         let (status, status_rx) = watch::channel(ClientStatus::Stopped);
         let (ready, ready_rx) = watch::channel(None);
         let (synced, synced_rx) = watch::channel(BTreeMap::new());
         let (view, view_rx) = watch::channel(View {
-            endpoint: initial.as_ref().map(|value| value.peer.endpoint()), ..View::default()
+            endpoint: initial.as_ref().map(|value| value.peer.endpoint()),
+            credential_error,
+            error: credential_error.then(|| "Saved pairing cannot be read. Forget it locally and revoke the old pairing on the PC.".into()),
+            ..View::default()
         });
         let (commands, receiver) = mpsc::channel(1);
         Ok((Self { status: status_rx, ready: ready_rx, synced: synced_rx, view: view_rx, commands },
@@ -127,20 +139,39 @@ impl Manager {
                 }
                 command = self.commands.recv() => {
                     let Some(command) = command else { break; };
-                    if self.view.borrow().failed_cleanup {
+                    let view = self.view.borrow().clone();
+                    // Blocking remains available after supervisor failure.
+                    // Never restart or forget while cleanup is uncertain.
+                    if view.failed_cleanup && !matches!(&command.action, Action::Access(false)) {
                         let _ = command.reply.send(Err(io::Error::other("Connection supervisor stopped; restart the client after checking local work")));
+                        continue;
+                    }
+                    if view.credential_error && !matches!(&command.action, Action::Forget | Action::Access(false)) {
+                        let _ = command.reply.send(Err(io::Error::other("Forget the unreadable saved pairing first")));
                         continue;
                     }
                     self.view.send_modify(|view| { view.busy = true; view.error = None; });
                     let result = self.apply(command.action, &mut running).await;
                     let endpoint = self.store.load().map(|saved| saved.map(|value| value.peer.endpoint()));
+                    if endpoint.is_err() && running.is_some() {
+                        // Do not continue a live connection with a now
+                        // unreadable record, even if it worked at startup.
+                        let _ = node_access::set_blocked(true);
+                        if let Err(error) = self.stop_current(&mut running).await {
+                            eprintln!("Credential recovery cleanup failed: {:?}", error.kind());
+                        }
+                    }
                     self.view.send_modify(|view| {
                         view.busy = false;
                         match endpoint {
-                            Ok(endpoint) => view.endpoint = endpoint,
+                            Ok(endpoint) => {
+                                view.endpoint = endpoint;
+                                view.credential_error = false;
+                            }
                             Err(_) => {
-                                view.failed_cleanup = true;
-                                view.error = Some("Credential store could not be read; repair it before restarting".into());
+                                view.endpoint = None;
+                                view.credential_error = true;
+                                view.error = Some("Saved pairing cannot be read. Forget it locally and revoke the old pairing on the PC.".into());
                             }
                         }
                         if view.error.is_none() {
@@ -218,10 +249,35 @@ impl Manager {
                 // Never automatically grant the new PC the previous peer's
                 // project permissions. Owner must enable access explicitly.
                 node_access::set_blocked(true)?;
-                let link = client_tls::enroll(pairing, |peer, token| self.store.save(peer, token)).await
-                    .map_err(|_| io::Error::other("Pairing failed. Check the code and PC; if it shows paired, revoke there and generate a new code."))?;
+                let mut persistence_failed = false;
+                let enrolled = client_tls::enroll(pairing, |peer, token| {
+                    let result = self.store.save(peer, token);
+                    persistence_failed = result.is_err();
+                    result
+                }).await;
+                if persistence_failed {
+                    // A replacement may have occurred before its final
+                    // sync failed. Do not start a supervisor on ambiguity.
+                    return Err(io::Error::other("Pairing could not be saved. Forget the local record and revoke pairing on the PC before trying again."));
+                }
+                let link = enrolled.map_err(|_| io::Error::other("Pairing failed. Check the code and PC; if it shows paired, revoke there and generate a new code."))?;
                 let credentials = self.store.load()?.ok_or_else(|| io::Error::other("Saved pairing could not be loaded"))?;
                 *running = Some(self.start(credentials, Some(link)));
+                Ok(())
+            }
+            Action::Access(enabled) => {
+                if enabled && (running.is_none() || self.store.load()?.is_none()) {
+                    return Err(io::Error::other("Pair a compute PC before granting workspace access"));
+                }
+                let result = node_access::set_blocked(!enabled);
+                // Even a failed write must close the current epoch; its
+                // permission outcome may be uncertain.
+                if let Some(handle) = self.status.borrow().handle() { handle.close(); }
+                if let Err(error) = result {
+                    self.stop_current(running).await?;
+                    self.view.send_modify(|view| view.failed_cleanup = true);
+                    return Err(error);
+                }
                 Ok(())
             }
             Action::Relocate(endpoint) => self.relocate(endpoint, running).await,

@@ -28,26 +28,31 @@ function action(label, fn) {
   button.onclick = async () => { button.disabled = true; try { await fn(); await refresh(); } catch (e) { error(e.message); } finally { button.disabled = false; } };
   return button;
 }
-const states = { not_paired: ["Нет сопряжения", "Создай код в Lyra Compute на ПК и вставь сюда."], connecting: ["Подключение", "Устанавливаем защищённое соединение."], syncing: ["Синхронизация", "Проверяем доступные проекты и runtime."], ready: ["Подключено", "Локальный MCP готов к работе."], reconnecting: ["Переподключение", "Восстанавливаем защищённое соединение."], stopped: ["Остановлено", "Соединение остановлено. Проверь ошибку и перезапусти клиент."] };
+const states = { not_paired: ["Нет сопряжения", "Создай код в Lyra Compute на ПК и вставь сюда."], connecting: ["Подключение", "Устанавливаем защищённое соединение."], syncing: ["Синхронизация", "Проверяем доступные проекты и runtime."], ready: ["Подключено", "Локальный MCP готов к работе."], reconnecting: ["Переподключение", "Восстанавливаем защищённое соединение."], credential_error: ["Ошибка сопряжения", "Сохранённое сопряжение недоступно. Забудь его на ноутбуке и отзови на ПК."], stopped: ["Остановлено", "Соединение остановлено. Проверь ошибку и перезапусти клиент."] };
 let latest;
 let refreshing = false;
 let changingAccess = false;
 let pairingAction = false;
 function renderPairing() {
   const paired = !!latest?.compute_endpoint;
-  const busy = pairingAction || !!latest?.pairing_busy;
-  $("pairing").hidden = paired;
+  const damaged = !!latest?.credential_error;
+  const busy = pairingAction || changingAccess || !!latest?.pairing_busy;
+  $("pairing").hidden = paired || damaged;
   $("compute-address").hidden = !paired;
   $("compute-address").textContent = latest?.compute_endpoint || "";
-  $("pair").disabled = !latest || busy || !!latest.failed_cleanup || !$("pairing-bundle").value.trim();
-  $("paired-actions").hidden = !paired;
+  $("pair").disabled = !latest || busy || !!latest.failed_cleanup || damaged || !$("pairing-bundle").value.trim();
+  $("paired-actions").hidden = !paired && !damaged;
+  $("forget").textContent = damaged ? "Сбросить сопряжение" : "Забыть устройство";
   $("forget").disabled = busy || !!latest?.failed_cleanup;
-  $("edit-endpoint").disabled = busy || !!latest?.failed_cleanup;
+  $("edit-endpoint").hidden = !paired;
+  $("edit-endpoint").disabled = busy || damaged || !!latest?.failed_cleanup;
   $("save-endpoint").disabled = busy || !paired || !!latest?.failed_cleanup;
   $("cancel-endpoint").disabled = busy;
   $("new-endpoint").disabled = busy;
   if (!paired) $("endpoint-form").hidden = true;
-  if (!changingAccess) $("access").disabled = !paired || busy || !!latest?.failed_cleanup;
+  if (!changingAccess) $("access").disabled = !paired || busy || damaged || !!latest?.failed_cleanup || !!latest?.access_error;
+  $("repair-access").hidden = !latest?.access_error && !latest?.failed_cleanup;
+  $("repair-access").disabled = busy || !latest;
 }
 function gib(bytes) {
   return Number.isFinite(bytes) && bytes >= 0 ? (bytes / 1073741824).toFixed(1) + " ГиБ" : "—";
@@ -211,14 +216,20 @@ async function refresh() {
       }
       row.append(buttons); approvals.append(row);
     }
-    if (!state.approvals.length) approvals.append(text("p", "Нет ожидающих запросов.", "hint"));
-    error(state.error || "");
-  } catch (e) { latest = null; renderResources(null); error(e.message); } finally { refreshing = false; }
+    if (!state.approvals.length) approvals.append(text("p", state.approval_error || "Нет ожидающих запросов.", "hint"));
+    error([state.error, state.access_error].filter(Boolean).join(" · "));
+  } catch (e) { latest = null; renderPairing(); renderResources(null); error(e.message); } finally { refreshing = false; }
 }
 $("access").onchange = async () => {
   changingAccess = true; $("access").disabled = true;
   try { await api("/local/access", { enabled: $("access").checked }); }
   catch (e) { error(e.message); }
+  finally { changingAccess = false; await refresh(); renderPairing(); }
+};
+$("repair-access").onclick = async () => {
+  changingAccess = true; renderPairing();
+  try { await api("/local/access", {enabled:false}); }
+  catch(e) { error(e.message); }
   finally { changingAccess = false; await refresh(); renderPairing(); }
 };
 $("show-token").onclick = async () => {
