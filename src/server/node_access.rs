@@ -72,9 +72,10 @@ fn initialize_locked() -> io::Result<State> {
     match read() {
         Ok(state) => Ok(state),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            // Compatibility for an installation that has never used the gate.
+            // An uninitialized or missing gate is closed, including after
+            // an upgrade. Only the local owner may explicitly enable it.
             // A missing state during an admitted session is NOT initialization.
-            let state = new_state(false)?;
+            let state = new_state(true)?;
             write(&state)?;
             Ok(state)
         }
