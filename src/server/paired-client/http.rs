@@ -118,6 +118,12 @@ async fn token(State(state): State<Shared>) -> Json<Value> {
 struct Access { enabled: bool }
 
 async fn access(State(state): State<Shared>, Json(input): Json<Access>) -> Result<StatusCode, ApiError> {
+    if input.enabled {
+        let view = state.control.view.borrow();
+        if view.endpoint.is_none() || view.busy || view.failed_cleanup {
+            return Err((StatusCode::CONFLICT, "Pair a compute PC and finish connection settings first".into()));
+        }
+    }
     node_access::set_blocked(!input.enabled).map_err(failed)?;
     // A changed generation cannot reopen old sessions. Reconnect with the
     // new manifest, even when the previous connection was still syncing.
