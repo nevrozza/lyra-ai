@@ -104,15 +104,20 @@ function connect() {
     const controller = new AbortController();
     stream = { close: () => controller.abort() };
     (async () => {
-      let previous, previousEpoch, offlineReadAt = 0;
+      let previous, previousEpoch, offlineReadAt = 0, offlineShown = false, previousReadable;
       const scope = window.lyraDashboard;
       const enterOffline = () => {
         scope.offline();
         previous = previousEpoch = undefined;
         needsResync = true;
-        session.run = undefined;
-        session.closed = false;
-        connectionState('waiting', 'Клиент не в сети');
+        if (!offlineShown || previousReadable !== scope.readable) {
+          offlineShown = true;
+          previousReadable = scope.readable;
+          offlineReadAt = 0;
+          session.run = undefined;
+          session.closed = false;
+          connectionState('waiting', scope.readable ? 'Клиент не в сети' : 'Сопряжение изменилось');
+        }
         if (scope.readable && Date.now() >= offlineReadAt) {
           offlineReadAt = Date.now() + 3000;
           void projects.refresh();
@@ -134,6 +139,7 @@ function connect() {
             const body = await response.text();
             const next = JSON.parse(body);
             if (next.closed || !scope.activate(epoch)) throw new Error('Client disconnected');
+            offlineShown = false;
             if (body !== previous || previousEpoch !== epoch || !session.online) {
               previous = body;
               previousEpoch = epoch;

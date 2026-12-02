@@ -104,3 +104,32 @@ fn reconcile_binding(
     }
     Ok(enabled)
 }
+
+
+#[cfg(test)]
+mod saved_catalog_tests {
+    use super::*;
+    use crate::server::projects::Store;
+
+    #[test]
+    fn missing_history_is_empty_without_creating_a_catalog() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("not-created");
+        let store = Store::new(directory.clone());
+        assert!(saved_catalog(&directory, &store, "device-a").unwrap().projects.is_empty());
+        assert!(!directory.exists());
+    }
+
+    #[test]
+    fn saved_history_refuses_wrong_enrollment_or_unmapped_project() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path();
+        let store = Store::new(directory.to_path_buf());
+        let binding = Binding { alias: "device-a".into(), roots: BTreeMap::new() };
+        lyra_workspace::storage::write_json_pretty(&directory.join("workspace-bindings.json"), &binding).unwrap();
+        assert!(saved_catalog(directory, &store, "device-a").is_ok());
+        assert!(saved_catalog(directory, &store, "device-b").is_err());
+        store.add_compute_project("Unmapped".into()).unwrap();
+        assert!(saved_catalog(directory, &store, "device-a").is_err());
+    }
+}

@@ -1328,13 +1328,16 @@ export function createProjects({ onSelection = () => {} } = {}) {
   return {
     refresh,
     clearDeviceHistory() {
-      if (!catalog && projectId == null) return;
+      // Invalidate even the first outstanding catalog read on revocation.
       historyRequest++; catalogRequest++;
+      if (!catalog && projectId == null) return;
       catalog = undefined; preferredSelection = undefined;
       projectId = chatId = undefined;
       history = [];
       drafts.clear(); chatModels.clear(); sending.clear(); uncertain.clear(); chatNotices.clear();
       prompt.value = '';
+      showChatNotice(undefined);
+      report();
       select();
     },
     async openCommandChat(owner) {
