@@ -413,7 +413,7 @@ pub fn add_seccomp(command: &mut Command) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(not(any(target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))))]
+#[cfg(not(any(windows, target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))))]
 fn platform_command(_: &Path, _: &Path, _: &str, _: &[PathBuf]) -> io::Result<Command> {
     Err(denied("SANDBOX_UNAVAILABLE: native sandbox backend is not implemented for this platform"))
 }
