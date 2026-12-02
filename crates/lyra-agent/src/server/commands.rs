@@ -347,35 +347,12 @@ mod tests {
     async fn asks_for_each_command_and_persists_automatic_approval() {
         let workspace = tempfile::tempdir().unwrap();
         let mode_path = workspace.path().join("command-mode.json");
-        let app = Arc::new(App {
-            host: String::new(),
-            lan_host: None,
-            origin: String::new(),
-            task: watch::channel(crate::run::Snapshot::new(None)).0,
-            metrics: Default::default(),
-            context_admission: Default::default(),
-            ram: Default::default(),
-            startup_log: None,
-            pi_agent_dir: None,
-            benchmarks: crate::benchmark::Store::new(Some(
-                workspace.path().join("benchmarks.json"),
-            )),
-            strata_benchmarks: crate::benchmark::Store::for_rustingstrata(Some(&workspace.path().join("benchmarks.json"))),
-            sessions: Default::default(),
-            commands: std::sync::Mutex::new(State::new(mode_path.clone())),
-            skills: super::super::skills::Store::new(workspace.path().join("skills")),
-            project_models: super::super::ai_settings::ProjectModelStore::load(
-                workspace.path().join("project-models.json"),
-            )
-            .unwrap(),
-            mcp_servers: super::super::mcp_servers::Store::new(workspace.path().join("mcp-servers.json")),
-            agents_file: workspace.path().join("AGENTS.md"),
-            projects: super::super::projects::Store::new(workspace.path().join("projects")),
-            folder_picker: Default::default(),
-            command_slot: Default::default(),
-            strata_models: super::super::rustingstrata::Models::new(workspace.path().to_path_buf()),
-            ollama_service: super::super::ollama_service::Service::new(workspace.path().to_path_buf()),
-        });
+        let mut options = <crate::Options as clap::Parser>::parse_from(["lyra-agent"]);
+        options.benchmark_file = Some(workspace.path().join("benchmarks.json"));
+        let shared = super::super::Shared::new(&options, workspace.path()).unwrap();
+        let app = super::super::build_app(&options, workspace.path().to_path_buf(), String::new(), None, None,
+            super::super::projects::Store::new(workspace.path().join("projects")), None,
+            workspace.path().join("delegation-quality.json"), &shared).unwrap();
         let trace = Call::start(app.clone(), "run_pi", None, "", None);
         let shell = "printf approved";
         let owner = Some(ChatOwner { project_id: 7, chat_id: 13 });
