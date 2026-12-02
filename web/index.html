@@ -321,6 +321,7 @@
 
       <div id="model-workspace" class="model-workspace">
         <div id="workspace-resizer" class="column-resizer" role="separator" aria-orientation="vertical" aria-labelledby="model-title" aria-controls="model-workspace" title="Потяните, чтобы изменить ширину" tabindex="0"></div>
+        <div class="model-column">
         <section id="models-panel" class="panel models-panel" aria-labelledby="model-title">
           <header class="panel-header">
             <h2 id="model-title">Модели</h2>
@@ -337,20 +338,12 @@
           </header>
           <div class="panel-body">
             <span id="ollama" class="visually-hidden" role="status">Ollama</span>
+            <p id="model-routing-error" class="secondary model-error" role="alert" hidden></p>
             <div id="model-list-message" class="empty-state empty-state-compact" data-state="loading"><span class="empty-state-icon"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7l8-4 8 4v10l-8 4-8-4zM4 7l8 4 8-4m-8 4v10"/></svg></span><div class="empty-state-copy"><strong id="model-list-message-title">Загружаем модели</strong><p id="model-list-message-text">Ожидаем данные Ollama.</p></div></div>
             <ul id="model-list" class="model-list" aria-label="Установленные модели" hidden></ul>
             <div id="ollama-start-controls" class="model-service-start" hidden>
               <button id="ollama-start" class="unload" type="button" disabled>Запустить Ollama</button>
               <p id="ollama-start-error" class="secondary model-error" role="alert" hidden></p>
-            </div>
-            <div id="strata-engine-service" class="model-service-start" hidden>
-              <div class="strata-engine-controls">
-                <span id="strata-engine-status" class="secondary" role="status">Проверяем RustingStrata…</span>
-                <button id="strata-engine-start" class="unload" type="button" disabled>Запустить</button>
-                <button id="strata-engine-stop" class="unload" type="button" hidden>Остановить</button>
-                <a id="strata-engine-open" class="unload strata-open-link" target="_blank" rel="noopener noreferrer" title="Открыть веб-интерфейс RustingStrata в новой вкладке" hidden><span>Веб-интерфейс</span><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 5h6v6m0-6-9 9M19 13v5a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h5"/></svg></a>
-              </div>
-              <p id="strata-engine-error" class="secondary model-error" role="alert" hidden></p>
             </div>
             <div id="selected-model" hidden>
               <div class="model-name-row">
@@ -396,22 +389,66 @@
               </details>
               <p id="context-memory-warning" class="memory-warning" role="status" hidden></p>
               <div class="model-code-mode-setting">
-              <label class="pin pin-switch"><input id="model-code-mode" class="visually-hidden" type="checkbox" role="switch" aria-describedby="code-mode-note code-mode-feedback" disabled><span class="settings-switch" aria-hidden="true"></span>Code Mode</label>
-              <details class="model-setting-help"><summary>Как работает Code Mode</summary><p id="code-mode-note" class="secondary">Дополнительный инструмент для группировки и фильтрации вызовов в локальном Work. Обычные инструменты остаются доступны. Со следующего запуска.</p></details>
-              <p id="code-mode-feedback" class="secondary" role="status"></p>
+                <label class="pin pin-switch model-switch-row code-mode-switch">
+                  <span class="model-switch-title">Code Mode</span>
+                  <input id="model-code-mode" class="visually-hidden" type="checkbox" role="switch" aria-label="Code Mode" aria-describedby="code-mode-note code-mode-feedback" disabled>
+                  <span class="settings-switch" aria-hidden="true"></span>
+                  <span id="code-mode-note" class="model-switch-tooltip" role="tooltip"><strong>Как работает Code Mode</strong><span>Группирует и фильтрует вызовы инструментов в локальном Work, уменьшая объём данных в контексте. Обычные инструменты остаются доступны. Применяется со следующего запуска.</span></span>
+                </label>
+                <p id="code-mode-feedback" class="secondary" role="status"></p>
               </div>
-              <div class="model-actions">
-                <label class="pin pin-switch"><input id="pin-model" class="visually-hidden" type="checkbox" role="switch" disabled><span class="settings-switch" aria-hidden="true"></span>Держать в памяти</label>
-                <button id="load-model" class="unload" type="button" disabled>Загрузить</button>
-                <button id="unload-model" class="unload" type="button" disabled>Выгрузить</button>
-              </div>
+              <section class="model-memory" aria-labelledby="model-memory-title">
+                <div class="model-memory-heading"><h3 id="model-memory-title">Память модели</h3><span id="model-memory-status" class="model-memory-status secondary" role="status"><span class="model-dot" aria-hidden="true"></span><span id="model-memory-label">—</span></span></div>
+                <label class="pin pin-switch model-switch-row"><span class="model-switch-title">Держать в памяти</span><input id="pin-model" class="visually-hidden" type="checkbox" role="switch" disabled><span class="settings-switch" aria-hidden="true"></span></label>
+                <div class="model-memory-actions">
+                  <button id="load-model" class="unload memory-load" type="button" disabled><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="13" width="16" height="7" rx="2"/><path d="M12 3v10m-4-4 4 4 4-4M7 17h1"/></svg><span>Загрузить</span></button>
+                  <button id="unload-model" class="unload memory-unload" type="button" disabled><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="13" width="16" height="7" rx="2"/><path d="M12 13V3m-4 4 4-4 4 4M7 17h1"/></svg><span>Выгрузить</span></button>
+                </div>
+                <p id="model-memory-note" class="secondary" hidden>Выгрузка перезапускает RustingStrata и освобождает память всех его моделей.</p>
+              </section>
             </div>
             <p id="model-error" class="secondary model-error" role="alert" hidden></p>
-            <details id="strata-models" class="code-mode-comparison strata-management" hidden>
-              <summary><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 2v3m0 14v3M2 12h3m14 0h3M5 5l2 2m10 10 2 2M5 19l2-2M17 7l2-2"/><circle cx="12" cy="12" r="7"/></svg><span>Настройки движка</span></summary>
-              <div class="strata-management-body">
+          </div>
+        </section>
+        <section id="model-roles" class="panel model-roles-panel collapsible-panel" data-collapse="model-roles" aria-labelledby="model-roles-title">
+          <header class="panel-header"><h2 id="model-roles-title">Уровни интеллекта</h2><span id="model-roles-summary" class="compact-settings-value">—</span></header>
+          <div class="panel-body model-roles-body">
+            <div class="role-profile-heading"><span class="secondary">Профиль движков</span><strong id="model-roles-provider">Оба</strong></div>
+            <p class="secondary">Модели для ролей Low, Medium и High. Авто выбирает модель автоматически.</p>
+              <form id="model-roles-form">
+                <div class="model-role-row">
+                  <label for="role-low"><strong>Low</strong><small id="role-low-hint">Простые правки</small></label>
+                  <select id="role-low" name="low" aria-describedby="role-low-hint" disabled></select>
+                </div>
+                <div class="model-role-row">
+                  <label for="role-medium"><strong>Medium</strong><small id="role-medium-hint">Написание кода</small></label>
+                  <select id="role-medium" name="medium" aria-describedby="role-medium-hint" disabled></select>
+                </div>
+                <div class="model-role-row">
+                  <label for="role-high"><strong>High</strong><small id="role-high-hint">Сложный код и ревью</small></label>
+                  <select id="role-high" name="high" aria-describedby="role-high-hint" disabled></select>
+                </div>
+                <div class="model-role-actions">
+                  <button id="save-model-roles" class="unload" type="submit" disabled>Применить</button>
+                  <p id="model-roles-feedback" class="secondary" role="status"></p>
+                </div>
+              </form>
+          </div>
+        </section>
+        <section id="strata-models" class="panel strata-management collapsible-panel" data-collapse="strata-engine" aria-labelledby="strata-management-title" hidden>
+          <header class="panel-header"><h2 id="strata-management-title">RustingStrata</h2><span class="secondary">Движок</span></header>
+          <div class="panel-body strata-management-body">
+            <div id="strata-engine-service" class="model-service-start" hidden>
+              <div class="strata-engine-controls">
+                <div class="strata-service-identity"><strong>RustingStrata</strong><span id="strata-engine-status" class="secondary" role="status">Проверяем движок…</span></div>
+                <button id="strata-engine-start" class="unload" type="button" disabled><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m8 5 12 7-12 7z"/></svg><span>Запустить</span></button>
+                <button id="strata-engine-stop" class="unload" type="button" hidden><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/></svg><span>Остановить</span></button>
+                <a id="strata-engine-open" class="unload strata-open-link" target="_blank" rel="noopener noreferrer" title="Открыть веб-интерфейс RustingStrata в новой вкладке" hidden><span>Веб-интерфейс</span><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 5h6v6m0-6-9 9M19 13v5a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h5"/></svg></a>
+              </div>
+              <p id="strata-engine-error" class="secondary model-error" role="alert" hidden></p>
+            </div>
               <section id="strata-engine-settings" class="strata-engine-settings" aria-labelledby="strata-engine-settings-title">
-                <h3 id="strata-engine-settings-title">Запуск и контекст</h3>
+                <h3 id="strata-engine-settings-title">Конфигурация сервера</h3>
                 <form id="strata-settings-form" class="strata-import">
                   <label for="strata-executable">Исполняемый файл</label>
                   <div class="strata-path-input">
@@ -433,50 +470,29 @@
                     <option value="65536">64K</option>
                     <option value="131072">128K</option>
                   </select>
-                  <p class="secondary">Стартовый контекст сервера. Контекст каждой модели задаётся отдельно в разделе «Модели», Auto использует результаты бенчмарка.</p>
+                  <p class="secondary">Стартовый контекст сервера. Контекст конкретной модели настраивается отдельно. Auto учитывает бенчмарки.</p>
+                  <p id="strata-settings-lock" class="secondary" hidden>Останови движок, чтобы изменить конфигурацию.</p>
                   <button id="strata-settings-save" class="unload" type="submit" disabled>Сохранить</button>
                 </form>
               </section>
               <section class="strata-files" aria-labelledby="strata-files-title">
-              <h3 id="strata-files-title">Файлы моделей</h3>
+              <h3 id="strata-files-title">Подключённые веса</h3>
               <div class="strata-catalog-header">
                 <code id="strata-model-directory" class="secondary"></code>
                 <button id="strata-model-refresh" class="unload" type="button">Обновить</button>
               </div>
               <ul id="strata-model-list" class="model-list strata-model-list" aria-label="Подключённые файлы моделей"></ul>
               <form id="strata-import" class="strata-import">
-                <label for="strata-ollama-source">Веса из Ollama</label>
+                <label for="strata-ollama-source">Подключить GGUF из Ollama</label>
                 <select id="strata-ollama-source" required disabled></select>
-                <button id="strata-model-connect" class="unload" type="submit" disabled>Подключить из Ollama</button>
+                <button id="strata-model-connect" class="unload" type="submit" disabled>Подключить</button>
               </form>
               <p id="strata-model-status" class="secondary" role="status"></p>
               <p id="strata-model-error" class="secondary model-error" role="alert" hidden></p>
               </section>
-              </div>
-            </details>
-            <details id="model-roles" class="model-roles">
-              <summary class="compact-settings-summary"><span>Уровни интеллекта моделей</span><span id="model-roles-summary" class="compact-settings-value">—</span></summary>
-              <form id="model-roles-form">
-                <div class="model-role-row">
-                  <label for="role-low"><strong>Low</strong><small id="role-low-hint">Простые правки</small></label>
-                  <select id="role-low" name="low" aria-describedby="role-low-hint" disabled></select>
-                </div>
-                <div class="model-role-row">
-                  <label for="role-medium"><strong>Medium</strong><small id="role-medium-hint">Написание кода</small></label>
-                  <select id="role-medium" name="medium" aria-describedby="role-medium-hint" disabled></select>
-                </div>
-                <div class="model-role-row">
-                  <label for="role-high"><strong>High</strong><small id="role-high-hint">Сложный код и ревью</small></label>
-                  <select id="role-high" name="high" aria-describedby="role-high-hint" disabled></select>
-                </div>
-                <div class="model-role-actions">
-                  <button id="save-model-roles" class="unload" type="submit" disabled>Применить</button>
-                  <p id="model-roles-feedback" class="secondary" role="status"></p>
-                </div>
-              </form>
-            </details>
           </div>
         </section>
+        </div>
         <section id="benchmark-panel" class="panel model-benchmark" aria-labelledby="benchmark-title">
           <div id="benchmark-resizer" class="column-resizer" role="separator" aria-orientation="vertical" aria-labelledby="benchmark-title" aria-controls="benchmark-panel" title="Потяните, чтобы изменить ширину" tabindex="0"></div>
           <header class="benchmark-heading">

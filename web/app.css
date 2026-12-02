@@ -55,7 +55,8 @@ button:disabled { color: #aeb5bd; background: #34383e; cursor: default; }
 }
 .system-stack { grid-area: system; display: grid; gap: 16px; min-width: 0; align-content: start; }
 .system-panel { container: hardware / inline-size; }
-.model-workspace { grid-area: models; min-width: 0; }
+.model-workspace { grid-area: models; min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr); align-items: start; gap: 16px; }
+.model-column { display: grid; min-width: 0; gap: 16px; align-content: start; }
 .activity { grid-area: activity; display: grid; gap: 16px; min-width: 0; align-content: start; }
 .column-resizer { display: none; }
 .panel { border: 1px solid var(--line); background: var(--panel); border-radius: 12px; min-width: 0; }
@@ -763,11 +764,8 @@ meter::-moz-meter-bar { background: #b6d99a; border-radius: 7px; }
 }
 
 @media (width < 1180px) {
-  .model-workspace:has(.model-benchmark:not([hidden])) .models-panel { border-bottom: 0; border-radius: 12px 12px 0 0; }
-  .model-workspace:has(.model-benchmark:not([hidden])) .models-panel > .panel-body { padding-bottom: 15px; }
-  .model-benchmark { padding: 0 19px 20px; border-top: 0; border-radius: 0 0 12px 12px; }
-  .benchmark-heading { padding: 13px 0 10px; border-top: 1px solid var(--line); }
-  .benchmark-heading h2 { font-size: .9rem; }
+  .model-benchmark { border: 1px solid var(--line); }
+  .benchmark-heading { padding: 12px 18px; border-bottom: 1px solid var(--line); }
 }
 
 @media (max-width: 720px) {
@@ -1369,14 +1367,7 @@ dialog::backdrop { background: #090b0da8; }
   .dashboard-navigation *, .project-workspace *, .resource-toggle-row * { transition-duration: 0s !important; }
 }
 
-/* Keep the model workspace legible when stacked at narrow widths. */
-@media (width < 1180px) {
-  .shell:not([data-view="models"]) .model-benchmark { padding: 0 18px 18px; }
-  .shell:not([data-view="models"]) .benchmark-body { padding: 0; }
-}
-@media (width < 900px) {
-  .shell[data-view="models"] .benchmark-body { padding: 0; }
-}
+/* Model panels remain independent when stacked on narrow screens. */
 .project-workspace-header select { max-width: min(45%, 250px); padding: 7px 10px; font-size: .79rem; border: 1px solid var(--line); border-radius: 8px; background: var(--surface-inset); color: var(--text); }
 #remote-access-error:not(:empty), #network-dashboard-error:not(:empty) { color: #e0bf83; }
 #remote-access-error:empty, #network-dashboard-error:empty { display: none; }
@@ -1461,3 +1452,72 @@ dialog::backdrop { background: #090b0da8; }
   .launcher-action { grid-column: 2; justify-self: start; }
   .runtime-current .runtime-state { flex-basis: 100%; }
 }
+
+
+/* Selected-model controls: clear separation of preferences and residency. */
+.models-panel { container: model-panel / inline-size; }
+.model-switch-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 34px; }
+.model-switch-title { font-size: .83rem; font-weight: 550; color: var(--text); }
+.model-code-mode-setting { margin-top: 14px; padding: 3px 0; gap: 3px; }
+.model-code-mode-setting .pin { justify-self: auto; min-height: 34px; }
+.code-mode-switch { position: relative; display: flex; align-items: center; justify-content: space-between; padding: 6px 0; }
+.model-switch-tooltip { position: absolute; z-index: 20; inset-inline-end: 0; bottom: calc(100% + 6px); width: min(270px, 76vw); max-width: calc(100cqw - 16px); padding: 12px; display: grid; gap: 5px; background: var(--surface-raised); color: var(--text); border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 8px 26px #0007; font-size: .76rem; line-height: 1.5; font-weight: 400; visibility: hidden; opacity: 0; pointer-events: none; }
+.model-switch-tooltip strong { font-weight: 600; }
+.code-mode-switch:is(:hover, :focus-within) .model-switch-tooltip { visibility: visible; opacity: 1; }
+.model-memory { display: grid; gap: 10px; padding: 13px; margin-top: 12px; border-radius: 12px; background: var(--surface-inset); }
+.model-memory-heading { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 6px; }
+.model-memory-heading h3 { font-size: .87rem; font-weight: 650; margin: 0; }
+.model-memory-status { display: inline-flex; align-items: center; gap: 6px; font-size: .72rem; }
+.model-memory .model-switch-row { border-top: 1px solid var(--line-subtle); padding-top: 8px; }
+.model-memory-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.model-memory-actions button, .strata-engine-controls button { display: inline-flex; align-items: center; justify-content: center; gap: 7px; min-width: 0; min-height: 36px; padding: 8px 10px; white-space: normal; }
+.model-memory-actions svg, .strata-engine-controls svg { flex: 0 0 auto; }
+.model-memory-actions .memory-load.memory-primary:not(:disabled) { background: var(--accent); color: #1b2816; border-color: transparent; }
+.model-memory-actions .memory-load.memory-primary:hover:not(:disabled) { background: #d7f6b6; }
+.model-memory-actions .memory-unload.memory-primary:not(:disabled) { background: var(--surface-raised); border-color: #555e67; color: var(--text); }
+.model-memory-actions .memory-unload.memory-primary:hover:not(:disabled) { background: var(--surface-hover); border-color: var(--accent); }
+.model-memory-actions button:disabled { opacity: .48; }
+#model-memory-note { font-size: .73rem; line-height: 1.45; }
+@container model-panel (max-width: 240px) { .model-memory-actions { grid-template-columns: minmax(0,1fr); } }
+
+/* Routing is a separate profile-level setting, not a model property. */
+.model-roles-panel .panel-header { gap: 8px; flex-wrap: wrap; }
+.model-roles-panel .model-roles-body > p { font-size: .78rem; }
+.model-roles-panel #model-roles-form { margin-top: 8px; }
+.model-roles-panel .model-role-row { gap: 8px 12px; padding-block: 12px; }
+.model-roles-panel #save-model-roles:not(:disabled) { background: var(--accent); color: #1b2816; border-color: transparent; }
+
+/* RustingStrata management is deliberately available only in the RS profile. */
+.strata-management > .panel-header { gap: 8px; flex-wrap: wrap; }
+.strata-management > .strata-management-body { padding: 18px; border-top: 0; gap: 16px; }
+#strata-engine-service { margin: 0; padding: 12px; border: 0; background: var(--surface-inset); border-radius: 11px; }
+.strata-engine-controls { gap: 8px; align-items: center; }
+.strata-service-identity { flex: 1 1 100%; display: grid; gap: 4px; min-width: 0; }
+.strata-service-identity strong { font-weight: 650; font-size: .94rem; }
+#strata-engine-status { flex: auto; }
+#strata-engine-start:not(:disabled), #strata-settings-save:not(:disabled) { background: var(--accent); color: #1b2816; border-color: transparent; }
+#strata-engine-start:hover:not(:disabled), #strata-settings-save:hover:not(:disabled) { background: #d7f6b6; }
+#strata-engine-stop:not(:disabled) { color: #f0ac9c; }
+.strata-open-link { min-height: 36px; padding: 8px 10px; }
+.strata-management-body h3 { font-size: .88rem; font-weight: 650; margin: 0 0 10px; }
+.strata-management .strata-import { gap: 8px; margin: 0; }
+.strata-management .strata-import label { font-size: .78rem; font-weight: 550; }
+.strata-management .strata-import :is(input, select) { min-height: 35px; padding: 8px 10px; border-radius: var(--radius-control); }
+.strata-management .strata-path-input { gap: 6px; align-items: stretch; }
+.strata-management .strata-path-input input { flex: 1 1 120px; }
+.strata-management .strata-import > button { justify-self: start; min-height: 34px; }
+#strata-settings-lock { color: #e0bf83; font-size: .75rem; }
+.strata-management .strata-files { padding-top: 16px; border-color: var(--line-subtle); }
+.strata-catalog-header { padding: 9px 10px; border-radius: 9px; background: var(--surface-inset); }
+.strata-catalog-header code { flex: 1 1 120px; }
+.strata-model-list { margin-bottom: 12px; }
+.strata-model-row { border: 0; border-bottom: 1px solid var(--line-subtle); border-radius: 0; padding: 10px 0; }
+.strata-model-row:last-child { border-bottom: 0; }
+.strata-model-list .strata-file-action { padding: 6px 9px; background: transparent; border: 1px solid var(--line); }
+.strata-model-list .strata-file-disconnect { color: #f0ac9c; }
+.strata-management .strata-files .strata-import { margin-top: 12px; }
+@media (max-width: 720px) { .strata-management > .strata-management-body { padding: 14px; } }
+
+.role-profile-heading { display: flex; align-items: baseline; flex-wrap: wrap; justify-content: space-between; gap: 5px 10px; padding: 10px 12px; border-radius: 9px; background: var(--surface-inset); margin-bottom: 10px; }
+.role-profile-heading strong { color: var(--text); font-size: .79rem; font-weight: 600; }
+#model-routing-error { margin: 0 0 10px; }
