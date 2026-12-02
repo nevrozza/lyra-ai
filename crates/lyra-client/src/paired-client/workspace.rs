@@ -82,7 +82,7 @@ pub(super) async fn serve(
     let admission = node_access::Admission::capture_optional()?;
     let approved = updates.borrow_and_update().clone();
     let initial = if admission.is_some() { approved.as_slice() } else { &[] };
-    let mapping = match publish(&handle, initial).await {
+    let mapping = match publish(&handle, initial, true).await {
         Ok(mapping) => mapping,
         Err(error) if error.kind() == io::ErrorKind::InvalidData => return Err(error),
         Err(_) => return Ok(()),
@@ -92,6 +92,7 @@ pub(super) async fn serve(
         return Ok(());
     }
     synced.send_replace(mapping);
+    lyra_protocol::client_connection::connection_log("client: project manifest synchronized");
     ready.send_replace(Some(handle.clone()));
     let _ready = Ready(&ready, &synced);
     let mut incoming_projects = updates.clone();
@@ -192,7 +193,23 @@ pub(super) async fn serve(
     Ok(())
 }
 
-async fn publish(handle: &Handle, approved: &[Approved]) -> io::Result<BTreeMap<String, u64>> {
+fn device_name() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    let name = std::process::Command::new("/usr/sbin/scutil").args(["--get", "ComputerName"])
+        .output().ok().filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok());
+    #[cfg(not(target_os = "macos"))]
+    let name: Option<String> = None;
+    name.or_else(|| std::env::var("COMPUTERNAME").ok())
+        .or_else(|| std::env::var("HOSTNAME").ok())
+        .or_else(|| std::process::Command::new("hostname").output().ok()
+            .filter(|output| output.status.success())
+            .and_then(|output| String::from_utf8(output.stdout).ok()))
+        .map(|name| name.trim().to_owned())
+        .filter(|name| lyra_protocol::client_link::valid_device_name(name))
+}
+
+async fn publish(handle: &Handle, approved: &[Approved], announce_name: bool) -> io::Result<BTreeMap<String, u64>> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "Compute PC rejected or returned an invalid project manifest");
     for project in approved {
         project.guard.check().map_err(|error| io::Error::new(io::ErrorKind::InvalidData, format!("Approved project changed: {error}")))?;
@@ -219,6 +236,16 @@ async fn publish(handle: &Handle, approved: &[Approved]) -> io::Result<BTreeMap<
             return Err(invalid());
         }
     }
+    // Older hosts never receive the new message. Keep metadata out of the
+    // RPC lifecycle; no extra waiter can close an otherwise healthy epoch.
+    if announce_name && value["device_name_supported"].as_bool() == Some(true) {
+        let handle = handle.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Some(name) = device_name() {
+                let _ = handle.publish_device_name(name);
+            }
+        });
+    }
     Ok(mapping)
 }
 
@@ -232,7 +259,7 @@ async fn sync_additions(
         let approved = updates.borrow_and_update().clone();
         let Some(admission) = admission else { continue; };
         if admission.revoked() { return Ok(()); }
-        let mapping = publish(handle, &approved).await?;
+        let mapping = publish(handle, &approved, false).await?;
         if admission.revoked() { return Ok(()); }
         // An existing numeric project ID must remain immutable.
         if synced.borrow().iter().any(|(local, remote)| mapping.get(local) != Some(remote)) {

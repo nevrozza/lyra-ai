@@ -85,6 +85,8 @@ function renderPairing() {
   $("forget").textContent = damaged ? "Сбросить сопряжение" : "Забыть устройство";
   $("forget").disabled = !latest || busy || !!latest?.failed_cleanup;
   $("edit-endpoint").hidden = !paired;
+  $("reconnect").hidden = !paired || damaged;
+  $("reconnect").disabled = busy || !paired || damaged || !!latest?.failed_cleanup;
   $("edit-endpoint").disabled = busy || damaged || !!latest?.failed_cleanup;
   $("save-endpoint").disabled = busy || !paired || !!latest?.failed_cleanup;
   $("cancel-endpoint").disabled = busy;
@@ -374,6 +376,14 @@ $("pair-form").onsubmit = async event => {
   pairingAction = true; renderPairing();
   $("pairing-code").value = "";
   try { await api("/local/pair", {endpoint, code}); checkedEndpoint = ""; checkedUntil = 0; await refresh(); }
+  catch(e) { error(e.message); }
+  finally { pairingAction = false; renderPairing(); }
+};
+$("reconnect").onclick = async () => {
+  if ($("reconnect").disabled) return;
+  if (["ready", "syncing"].includes(latest?.transport) && !confirm("Переподключиться к ПК? Текущая удалённая работа будет остановлена.")) return;
+  pairingAction = true; renderPairing();
+  try { await api("/local/reconnect", {}); await refresh(); }
   catch(e) { error(e.message); }
   finally { pairingAction = false; renderPairing(); }
 };

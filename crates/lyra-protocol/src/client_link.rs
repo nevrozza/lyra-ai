@@ -66,6 +66,10 @@ pub enum Engine { Ollama, RustingStrata }
 #[serde(rename_all = "snake_case")]
 pub enum EngineAction { Start, Stop }
 
+pub fn valid_device_name(name: &str) -> bool {
+    !name.trim().is_empty() && name.len() <= 256 && !name.chars().any(char::is_control)
+}
+
 impl Request {
     fn allowed_from(&self, role: Role) -> bool {
         match (role, self) {
@@ -94,6 +98,8 @@ pub enum Outcome {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Message {
     Heartbeat,
+    // Optional one-way display metadata; negotiated in the manifest reply.
+    DeviceName { name: String },
     ComputeStatus { snapshot: Value },
     Request { id: u64, request: Request },
     Reply { id: u64, outcome: Outcome },
@@ -118,7 +124,10 @@ async fn read_frame(reader: &mut (impl AsyncRead + Unpin)) -> io::Result<Envelop
     // Both endpoints send heartbeats even when no application calls are
     // pending. A silent/half-open connection must not keep an epoch alive.
     let first = tokio::time::timeout(IDLE_TIMEOUT, reader.read_u8()).await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Lyra link heartbeat lost"))??;
+        .map_err(|_| {
+            crate::client_connection::connection_log("transport: heartbeat receive deadline expired");
+            io::Error::new(io::ErrorKind::TimedOut, "Lyra link heartbeat lost")
+        })??;
     tokio::time::timeout(FRAME_TIMEOUT, async {
         let mut header = [first, 0, 0, 0];
         reader.read_exact(&mut header[1..]).await?;
@@ -129,7 +138,10 @@ async fn read_frame(reader: &mut (impl AsyncRead + Unpin)) -> io::Result<Envelop
         let envelope: Envelope = serde_json::from_slice(&bytes)?;
         if envelope.version != VERSION { return Err(invalid("Unsupported Lyra link protocol")); }
         Ok(envelope)
-    }).await.map_err(|_| invalid("Incomplete Lyra link frame timed out"))?
+    }).await.map_err(|_| {
+        crate::client_connection::connection_log("transport: frame receive deadline expired");
+        invalid("Incomplete Lyra link frame timed out")
+    })?
 }
 
 struct PendingCall {
@@ -152,13 +164,17 @@ struct Shared {
     replies: mpsc::Sender<Vec<u8>>,
     status_out: watch::Sender<Option<Vec<u8>>>,
     status_in: watch::Sender<Option<(Instant, Value)>>,
+    device_name: watch::Sender<Option<String>>,
 }
 
 impl Shared {
-    fn close(&self) {
+    fn close(&self) { self.close_with_reason("local close"); }
+
+    fn close_with_reason(&self, reason: &str) {
         let mut state = self.state.lock().expect("link state");
         if !state.closed {
             state.closed = true;
+            crate::client_connection::connection_log(&format!("{:?}: link closed: {reason}", self.role));
             state.pending.clear();
             self.status_in.send_replace(None);
             self.closed.send_replace(true);
@@ -171,7 +187,7 @@ impl Shared {
 struct UncertainCall(Option<Arc<Shared>>);
 impl Drop for UncertainCall {
     fn drop(&mut self) {
-        if let Some(shared) = self.0.take() { shared.close(); }
+        if let Some(shared) = self.0.take() { shared.close_with_reason("submitted RPC cancelled or timed out"); }
     }
 }
 
@@ -182,6 +198,23 @@ impl Handle {
     pub fn closed(&self) -> watch::Receiver<bool> { self.0.closed.subscribe() }
 
     pub fn close(&self) { self.0.close(); }
+
+    /// Display metadata is one-way and consumes no RPC capacity or timeout.
+    /// Call only after the remote manifest advertises support.
+    pub fn publish_device_name(&self, name: String) -> io::Result<()> {
+        if self.0.role != Role::Client || !valid_device_name(&name) {
+            return Err(invalid("Invalid client device name"));
+        }
+        let frame = encode(Message::DeviceName { name })?;
+        let state = self.0.state.lock().expect("link state");
+        if state.closed { return Err(disconnected()); }
+        self.0.status_out.send_replace(Some(frame));
+        Ok(())
+    }
+
+    pub fn device_name(&self) -> watch::Receiver<Option<String>> {
+        self.0.device_name.subscribe()
+    }
 
     /// One-way, coalesced, best-effort status publication. Never consumes an
     /// RPC slot or waits for an acknowledgement. Only compute may publish.
@@ -237,8 +270,11 @@ impl Handle {
         };
         let mut guard = UncertainCall(Some(shared.clone()));
         let outcome = tokio::time::timeout(timeout, receiver).await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut,
-                "Lyra link request timed out; inspect actual state before retrying"))?
+            .map_err(|_| {
+                shared.close_with_reason("RPC response timeout");
+                io::Error::new(io::ErrorKind::TimedOut,
+                    "Lyra link request timed out; inspect actual state before retrying")
+            })?
             .map_err(|_| disconnected())?;
         guard.0 = None;
         Ok(outcome)
@@ -280,7 +316,7 @@ impl Reply {
 
 impl Drop for Reply {
     fn drop(&mut self) {
-        if let Some(shared) = self.shared.take() { shared.close(); }
+        if let Some(shared) = self.shared.take() { shared.close_with_reason("incoming RPC dropped without reply"); }
     }
 }
 
@@ -301,20 +337,24 @@ impl Link {
         let (closed, mut closed_rx) = watch::channel(false);
         let (status_out, status_rx) = watch::channel(None);
         let (status_in, _) = watch::channel(None);
+        let (device_name, _) = watch::channel(None);
         let shared = Arc::new(Shared {
-            role, closed, requests: request_tx, replies: reply_tx, status_out, status_in,
+            role, closed, requests: request_tx, replies: reply_tx, status_out, status_in, device_name,
             state: Mutex::new(State { closed: false, next_id: 1, pending: BTreeMap::new(), incoming: 0 }),
         });
         let driver = shared.clone();
         tokio::spawn(async move {
-            let result = tokio::select! {
-                result = receive(reader, driver.clone(), incoming_tx) => result,
-                result = transmit(writer, request_rx, reply_rx, status_rx) => result,
-                _ = wait_closed(&mut closed_rx) => Ok(()),
+            let (stage, result) = tokio::select! {
+                result = receive(reader, driver.clone(), incoming_tx) => ("read", result),
+                result = transmit(writer, request_rx, reply_rx, status_rx) => ("write", result),
+                _ = wait_closed(&mut closed_rx) => ("local shutdown", Ok(())),
             };
-            // Do not log request/response contents or credentials.
-            if let Err(error) = result { eprintln!("Lyra link closed: {:?}", error.kind()); }
-            driver.close();
+            // Error kinds only: never record peer-supplied payloads.
+            if let Err(error) = result {
+                driver.close_with_reason(&format!("{stage}: {:?}", error.kind()));
+            } else {
+                driver.close_with_reason(stage);
+            }
         });
         Self { handle: Handle(shared), incoming }
     }
@@ -349,6 +389,12 @@ async fn receive(
     loop {
         match read_frame(&mut reader).await?.message {
             Message::Heartbeat => {},
+            Message::DeviceName { name } => {
+                if shared.role != Role::Compute || !valid_device_name(&name) {
+                    return Err(invalid("Invalid device name metadata"));
+                }
+                shared.device_name.send_replace(Some(name));
+            }
             Message::ComputeStatus { snapshot } => {
                 if shared.role != Role::Client || !snapshot.is_object()
                     || serde_json::to_vec(&snapshot)?.len() > MAX_STATUS_FRAME {
@@ -404,6 +450,9 @@ async fn transmit(
             writer.write_all(&(frame.len() as u32).to_be_bytes()).await?;
             writer.write_all(&frame).await?;
             writer.flush().await
-        }).await.map_err(|_| invalid("Lyra link write timed out"))??;
+        }).await.map_err(|_| {
+            crate::client_connection::connection_log("transport: frame write deadline expired");
+            invalid("Lyra link write timed out")
+        })??;
     }
 }

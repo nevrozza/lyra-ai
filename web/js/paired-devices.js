@@ -177,7 +177,9 @@ export function startPairedDevices(api, onStatus = () => {}) {
     toggle.disabled = busy || !available || (!enabled && !endpoint);
     feedback(remoteError, accessError || state?.error || '');
     device.hidden = !state?.device_id;
-    device.options[1].textContent = online ? 'Lyra Client · в сети' : 'Lyra Client · не в сети';
+    const clientName = state?.device_name || 'Lyra Client';
+    get('device-client-title').textContent = clientName;
+    device.options[1].textContent = clientName + (online ? ' · в сети' : ' · не в сети');
     device.value = 'local';
 
     const clientLabel = !available ? 'Нет данных' : blocked ? 'Заблокирован' : online ? 'В сети' :

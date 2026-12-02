@@ -6,7 +6,7 @@ const TOAST_DURATION = 5000;
 // Keep transport failures and authoritative device observations separate.
 // Unknown/unreachable status is not evidence that a device disconnected.
 export function createConnectionMonitor({ showLoss, hideLoss, showDevice, schedule = setTimeout, cancel = clearTimeout }) {
-  let knownDevice, lossTimer, lost = false, stopped = false;
+  let knownDevice, knownName, lossTimer, lost = false, stopped = false;
   function hostUnavailable(isStopped = false) {
     const newlyStopped = isStopped && !stopped;
     if (isStopped) stopped = true;
@@ -38,10 +38,11 @@ export function createConnectionMonitor({ showLoss, hideLoss, showDevice, schedu
     if (status.client_ready && !status.device_id) return;
     const next = status.client_ready ? status.device_id : null;
     if (knownDevice !== undefined && knownDevice !== next) {
-      if (knownDevice !== null) showDevice(false);
-      if (next !== null) showDevice(true);
+      if (knownDevice !== null) showDevice(false, knownName);
+      if (next !== null) showDevice(true, status.device_name);
     }
     knownDevice = next;
+    if (next !== null) knownName = status.device_name || 'Lyra Client';
   }
   return { hostUnavailable, hostAvailable, observeDevice };
 }
@@ -59,7 +60,7 @@ export function createDashboardNotifications({ retry }) {
     timers.delete(node);
     node.remove();
   }
-  function showDevice(online) {
+  function showDevice(online, name = 'Lyra Client') {
     // At most two cards; repeated transitions must not fill the viewport.
     while (region.children.length >= 2) removeToast(region.firstElementChild);
     const card = element('div', '');
@@ -69,7 +70,7 @@ export function createDashboardNotifications({ retry }) {
     const body = element('div', '');
     body.className = 'device-toast-copy';
     body.append(element('strong', online ? 'Устройство подключено' : 'Устройство отключено'),
-      element('p', online ? 'Lyra Client готов к работе.' : 'Lyra Client не в сети. История чатов сохранена.'));
+      element('p', online ? `${name} · готово к работе.` : `${name} · не в сети. История чатов сохранена.`));
     const close = iconButton('Закрыть уведомление', 'M6 6l12 12M18 6 6 18');
     close.className = 'device-toast-close';
     close.onclick = () => removeToast(card);

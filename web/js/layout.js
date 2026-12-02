@@ -105,7 +105,14 @@ export function showDashboardView(view, { persist = true, scroll = true } = {}) 
   const shell = document.querySelector('.shell');
   const nav = get('dashboard-navigation');
   if (!shell || !nav) return;
-  if (window.lyraDashboard) view = 'projects';
+  if (window.lyraDashboard && view !== 'projects') {
+    if (dashboardViews.has(view)) {
+      const params = new URLSearchParams({ view, client: window.lyraDashboard.device });
+      location.assign('/?' + params);
+      return;
+    }
+    view = 'projects';
+  }
   if (!dashboardViews.has(view)) view = 'projects';
   const changed = shell.dataset.view !== view;
   shell.dataset.view = view;
@@ -120,14 +127,29 @@ export function showDashboardView(view, { persist = true, scroll = true } = {}) 
 
 function initNavigation() {
   const nav = get('dashboard-navigation');
-  if (window.lyraDashboard) nav.hidden = true;
+  nav.hidden = false;
+  const params = new URLSearchParams(location.search);
+  const returnDevice = params.get('client');
+  const returnToClient = /^[a-f0-9]{64}$/.test(returnDevice || '');
   let view = 'projects';
   try { view = localStorage.getItem('lyra.dashboard.view') || view; } catch {}
+  if (dashboardViews.has(params.get('view'))) view = params.get('view');
+  if (window.lyraDashboard) view = 'projects';
   if (location.hash === '#command-panel') view = 'projects';
   showDashboardView(view, { persist: false, scroll: false });
   nav.addEventListener('click', event => {
     const button = event.target.closest('button[data-view]');
-    if (button) showDashboardView(button.dataset.view);
+    if (!button) return;
+    const next = button.dataset.view;
+    if (!window.lyraDashboard && returnToClient && next === 'projects') {
+      location.assign('/client-dashboard?device=' + encodeURIComponent(returnDevice));
+      return;
+    }
+    if (!window.lyraDashboard && returnToClient && dashboardViews.has(next)) {
+      params.set('view', next);
+      history.replaceState(null, '', '/?' + params);
+    }
+    showDashboardView(next);
   });
 }
 
