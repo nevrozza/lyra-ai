@@ -292,7 +292,7 @@ pub(super) async fn benchmark_context(app: &Arc<App>, model: &str) -> Result<(u3
         let name = model.to_owned();
         let manual = tokio::task::spawn_blocking(move || engine.context_preference(&store, &name, Some(saved)))
             .await.map_err(|error| error.to_string())??;
-        if let Some(tokens) = manual { return Ok((tokens, "manual")); }
+        if let Some(window) = tasks::solo_window(manual, None) { return Ok(window); }
     }
     let metrics = super::context_policy::fresh_metrics(app).await;
     let store = app.clone();
@@ -305,7 +305,7 @@ pub(super) async fn benchmark_context(app: &Arc<App>, model: &str) -> Result<(u3
             store.strata_models.auto_context(&store, &name, &metrics.gpus)
         }
     }).await.map_err(|error| error.to_string())?;
-    let tokens = choice.tokens.ok_or_else(|| {
+    let (tokens, solo_source) = tasks::solo_window(None, choice.tokens).ok_or_else(|| {
         let detail = engine.store(app).get(model).ok().and_then(|record| {
             if engine == Provider::RustingStrata {
                 record.provider_profile.and_then(|profile| profile.stopped_reason)
@@ -318,7 +318,7 @@ pub(super) async fn benchmark_context(app: &Arc<App>, model: &str) -> Result<(u3
             None => format!("Auto context unavailable: {}", choice.reason),
         }
     })?;
-    Ok((tokens, if engine == Provider::Ollama { "auto_solo" } else { choice.source }))
+    Ok((tokens, if engine == Provider::Ollama { solo_source } else { choice.source }))
 }
 
 async fn effective_think(app: &Arc<App>, model: &str) -> Result<Option<ollama::Think>, String> {
