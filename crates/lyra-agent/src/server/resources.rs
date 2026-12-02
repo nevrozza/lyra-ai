@@ -28,7 +28,7 @@ impl Store {
     fn set(&self, limits: ResourceLimits) -> io::Result<()> {
         if !limits.valid() { return Err(io::Error::new(io::ErrorKind::InvalidInput,"Resource percentages must be between 10 and 100")); }
         let mut current = self.limits.lock().map_err(|error|io::Error::other(error.to_string()))?;
-        crate::storage::write_json_pretty(&self.path, &limits)?;
+        lyra_workspace::storage::write_json_pretty(&self.path, &limits)?;
         *current=limits;
         Ok(())
     }

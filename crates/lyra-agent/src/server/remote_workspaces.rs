@@ -48,7 +48,7 @@ pub(super) fn reconcile_paired(
         Ok(bytes) => serde_json::from_slice::<Binding>(&bytes)?,
         Err(error) if error.kind() == io::ErrorKind::NotFound && store.list().map_err(err)?.projects.is_empty() => {
             let binding = Binding { alias: device.into(), roots: BTreeMap::new() };
-            crate::storage::write_json_pretty(&path, &binding)?;
+            lyra_workspace::storage::write_json_pretty(&path, &binding)?;
             binding
         }
         Err(error) => return Err(error),
@@ -79,7 +79,7 @@ fn reconcile_binding(
                 binding.roots.insert(id, root.clone());
                 // Crash between catalog creation and this write is fail-closed
                 // on the next startup (unmapped project), not a guessed mapping.
-                crate::storage::write_json_pretty(path, &binding)?;
+                lyra_workspace::storage::write_json_pretty(path, &binding)?;
                 id
             }
         };

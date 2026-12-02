@@ -328,7 +328,7 @@ impl Store {
     }
 
     fn save_state(&self, state: &SkillState) -> io::Result<()> {
-        crate::storage::write_json(&self.directory.join(".skill-state.json"), state)
+        lyra_workspace::storage::write_json(&self.directory.join(".skill-state.json"), state)
     }
 
     fn installed_skill(&self, name: &str) -> Result<(PathBuf, Skill), HttpError> {

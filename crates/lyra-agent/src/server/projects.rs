@@ -39,7 +39,7 @@ type Result<T> = std::result::Result<T, HttpError>;
 pub(super) struct Store {
     directory: PathBuf,
     lock: Mutex<()>,
-    cache: crate::storage::JsonCache<Catalog>,
+    cache: lyra_workspace::storage::JsonCache<Catalog>,
     // One recent history checkpoint per view. Dashboard previews and compact
     // MCP history must never share a cached representation.
     history_cache: Mutex<[Option<Arc<history::HistorySnapshot>>; 2]>,
@@ -527,7 +527,7 @@ impl Store {
     }
 
     fn persist_catalog(&self, catalog: &Catalog) -> Result<()> {
-        crate::storage::write_json(&self.directory.join("projects.json"), catalog).map_err(storage)?;
+        lyra_workspace::storage::write_json(&self.directory.join("projects.json"), catalog).map_err(storage)?;
         self.cache.invalidate();
         Ok(())
     }

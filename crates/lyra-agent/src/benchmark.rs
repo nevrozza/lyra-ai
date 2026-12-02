@@ -765,7 +765,7 @@ type Records = BTreeMap<String, Record>;
 pub struct Store {
     path: PathBuf,
     registered: Mutex<BTreeSet<String>>,
-    cache: crate::storage::JsonCache<Records>,
+    cache: lyra_workspace::storage::JsonCache<Records>,
 }
 
 impl Store {
@@ -927,7 +927,7 @@ impl Store {
         if let Some(other) = other { records.extend(other.read_disk()?); }
         if revision!=Self::benchmark_revision(&records)?{return Ok(false);}
         let target=self.path.with_extension(extension);
-        crate::storage::write_json_pretty(&target, &json!({"markdown":markdown,"revision":revision}))?;
+        lyra_workspace::storage::write_json_pretty(&target, &json!({"markdown":markdown,"revision":revision}))?;
         Ok(true)
     }
 
@@ -1065,7 +1065,7 @@ impl Store {
 
         let mut records = self.read_disk()?;
         if edit(&mut records) {
-            crate::storage::write_json_pretty(&self.path, &records)?;
+            lyra_workspace::storage::write_json_pretty(&self.path, &records)?;
             self.cache.invalidate();
         }
         Ok(())

@@ -213,7 +213,7 @@ impl ProjectModelStore {
 
 async fn persist(path: PathBuf, profiles: Profiles) -> Result<Profiles, (StatusCode, String)> {
     tokio::task::spawn_blocking(move || {
-        crate::storage::write_json(&path, &profiles).map_err(storage_error)?;
+        lyra_workspace::storage::write_json(&path, &profiles).map_err(storage_error)?;
         Ok(profiles)
     }).await.map_err(storage_error)?
 }
