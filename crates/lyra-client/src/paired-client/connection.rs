@@ -278,8 +278,8 @@ impl Manager {
                     .filter(|(peer, checked)| peer.endpoint() == endpoint && checked.elapsed() < std::time::Duration::from_secs(300))
                     .map(|(peer, _)| peer)
                     .ok_or_else(|| io::Error::other("Check the PC address again before entering a pairing code"))?;
-                // Never automatically grant the new PC the previous peer's
-                // project permissions. Owner must enable access explicitly.
+                // Pairing grants new projects by default, but never silently
+                // transfer existing enabled workspace grants to a new PC.
                 node_access::set_blocked(true)?;
                 let mut persistence_failed = false;
                 let enrolled = client_tls::enroll_code(peer, &code, |peer, token| {
@@ -296,8 +296,13 @@ impl Manager {
                 let credentials = self.store.load()?.ok_or_else(|| io::Error::other("Saved pairing could not be loaded"))?;
                 self.probed = None;
                 self.view.send_modify(|view| view.probed_endpoint = None);
+                let access = if self.projects.has_enabled_projects() {
+                    Ok(())
+                } else {
+                    node_access::set_blocked(false).map(|_| ())
+                };
                 *running = Some(self.start(credentials, Some(link)));
-                Ok(())
+                access
             }
             Action::Access(enabled) => {
                 if enabled && (running.is_none() || self.store.load()?.is_none()) {

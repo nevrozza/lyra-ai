@@ -6,7 +6,7 @@ Use the main guide's planning, assignment and acceptance rules. This reference a
 
 ## Delegated delivery and exact file paths
 
-Specify the authorized project and intended paths (not a write allowlist). Verify the actual destination, names, contents and observable outcome with evidence proportionate to risk. Expand inspection only when evidence is inadequate or inconsistent. Use the main guide's mode-specific project registration: paired clients use the exact Codex directory through register_project; only ordinary local Lyra uses folderless bootstrap.
+Specify the authorized project and intended paths (not a write allowlist). Verify the actual destination, names, contents and observable outcome with evidence proportionate to risk. Expand inspection only when evidence is inadequate or inconsistent. Use the main guide's mode-specific project registration: paired clients use the exact Codex directory through register_project (create:true for a missing directory with an existing parent, otherwise register an existing directory); only ordinary local Lyra uses folderless bootstrap.
 
 ## Split work on a single file
 

@@ -100,3 +100,14 @@ test('manual reconnect is available only for a safe saved pairing', () => {
   ctx.renderStatus(state({transport:'stopped',compute_endpoint:'192.168.1.10:8789',failed_cleanup:true}));
   assert.equal(get('reconnect').disabled, true);
 });
+
+test('workspace access has no routine toggle and only exposes recovery when blocked', () => {
+  const {ctx,get} = fixture();
+  assert.ok(!html.includes('id="access"'));
+  ctx.renderStatus(state({transport:'ready',compute_endpoint:'192.168.1.10:8789',access:true}));
+  assert.equal(get('restore-access').hidden, true);
+  ctx.renderStatus(state({transport:'ready',compute_endpoint:'192.168.1.10:8789',access:false}));
+  assert.equal(get('restore-access').hidden, false);
+  ctx.renderStatus(state({transport:'stopped',compute_endpoint:'192.168.1.10:8789',failed_cleanup:true}));
+  assert.equal(get('restore-access').hidden, true);
+});

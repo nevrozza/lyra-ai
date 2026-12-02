@@ -279,7 +279,7 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(message): Jso
     if let Some(mut reply) = lyra_protocol::mcp::metadata(&message, true, || {
         let mut instructions = lyra_protocol::mcp::compute_instructions(
             "COMPUTE_ONLY: paired workspace client. The compute PC must be connected and ready for delegated work; use inspect for its current capabilities.");
-        instructions.push_str("\nPaired workflow: register_project is the current Codex project directory. Create the intended folder locally if needed. Delegate only after status ready returns its numeric project_id; do not retry denied or unavailable access without owner authorization. Read the local orchestrator guide for the exact workflow.");
+        instructions.push_str("\nPaired workflow: register_project is the current Codex project directory. Use register_project with create:true to create a missing project directory without a separate approval (existing parent required). Existing unregistered folders require owner approval. Delegate only after status ready returns its numeric project_id; do not retry denied or unavailable access without owner authorization. Read the local orchestrator guide for the exact workflow.");
         instructions
     }) {
         if message["method"] == "tools/list" {
@@ -323,17 +323,18 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(message): Jso
 fn registration_tool() -> Value {
     json!({
         "name":"register_project",
-        "description":"Register an existing absolute directory on this local workspace device. Create a missing directory using your own local Codex tools first. An existing approved project returns its numeric Lyra project_id when synchronized. New directories require owner confirmation in Lyra Client; do not retry denied requests.",
+        "description":"Register the exact user-authorized directory on this local workspace device. Set create:true to create and register a new missing directory under an existing parent without separate approval. Existing unregistered directories require owner approval. No native command permission is granted automatically. Return numeric project_id when synchronized; do not retry denied requests.",
         "inputSchema":{"type":"object","properties":{
             "root":{"type":"string","description":"Exact absolute directory of the current Codex project"},
-            "name":{"type":"string","description":"Optional display name for a new project"}
+            "name":{"type":"string","description":"Optional display name for a new project"},
+            "create":{"type":"boolean","description":"Create exactly one missing directory under an existing parent, then register it; never auto-approve existing folders.","default":false}
         },"required":["root"],"additionalProperties":false}
     })
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RegisterProject { root: PathBuf, name: Option<String> }
+struct RegisterProject { root: PathBuf, name: Option<String>, #[serde(default)] create: bool }
 
 fn register_project(state: &StateData, message: &Value) -> Response {
     let Some(id) = message.get("id").filter(|id| id.is_string() || id.is_number()) else {
@@ -346,10 +347,16 @@ fn register_project(state: &StateData, message: &Value) -> Response {
         let input: RegisterProject = serde_json::from_value(message["params"]["arguments"].clone())
             .map_err(|error| error.to_string())?;
         let gate = node_access::status().map_err(|error| error.to_string())?;
+        if input.create {
+            let view = state.control.view.borrow();
+            if view.endpoint.is_none() || view.busy || view.failed_cleanup || view.credential_error || gate.blocked {
+                return Err("Pair a PC and restore healthy workspace access before creating a project".into());
+            }
+        }
         let synced = if ready_handle(state).is_some() && !gate.blocked {
             state.control.synced.borrow().clone()
         } else { BTreeMap::new() };
-        state.projects.request(&input.root, input.name, &synced).map_err(|error| error.to_string())
+        state.projects.request(&input.root, input.name, input.create, &synced).map_err(|error| error.to_string())
     })();
     let (text, is_error) = match result {
         Ok(value) => (value.to_string(), false),
