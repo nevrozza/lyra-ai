@@ -204,7 +204,27 @@ fn internal(error: impl std::fmt::Display) -> HttpError {
 }
 
 pub(super) fn routes() -> Router<Arc<App>> {
-    Router::new().route("/model/ollama/start", post(start))
+    Router::new()
+        .route("/model/ollama/start", post(start))
+        .route("/model/ollama/stop", post(stop))
+}
+
+async fn stop(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<StatusCode, HttpError> {
+    if app.compute.is_some() || !headers.get(header::HOST).is_some_and(|host| host == app.host.as_str()) {
+        return Err((StatusCode::FORBIDDEN, "Остановка Ollama доступна только в локальной панели.".into()));
+    }
+    let _admission = app.context_admission.try_lock()
+        .map_err(|_| (StatusCode::CONFLICT, "Дождись завершения текущей операции Lyra.".into()))?;
+    let (active, busy) = app.global_activity();
+    if active != 0 || busy || app.task.borrow().benchmark_model().is_some() {
+        return Err((StatusCode::CONFLICT, "Дождись завершения активных задач и бенчмарков.".into()));
+    }
+    let store = app.clone();
+    tokio::task::spawn_blocking(move || store.ollama_service.stop_managed())
+        .await.map_err(internal)?
+        .map_err(|error| (StatusCode::CONFLICT, error))?;
+    app.metrics.lock().await.invalidate();
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn start(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<StatusCode, HttpError> {

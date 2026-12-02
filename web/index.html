@@ -270,6 +270,15 @@
           <div class="metric-history-panel" aria-label="История нагрузки за последние замеры"><span class="secondary">История RAM</span><div id="ram-history" class="metric-history" aria-hidden="true"></div><span class="secondary">История GPU (макс.)</span><div id="gpu-history" class="metric-history" aria-hidden="true"></div></div>
           <p id="no-gpu" class="secondary gpu-empty">Ожидаем данные GPU…</p>
           <p id="ollama-memory-warning" class="memory-warning system-memory-warning" role="status" hidden></p>
+          <details id="engine-startup-settings" class="model-roles system-resources" hidden>
+            <summary class="compact-settings-summary"><span>Запуск вместе с Lyra</span><span id="engine-startup-summary" class="compact-settings-value">—</span></summary>
+            <div class="resource-settings-form">
+              <div class="resource-toggle-row"><label for="startup-ollama">Ollama</label><label class="pin-switch resource-switch"><input id="startup-ollama" class="visually-hidden" type="checkbox" role="switch" aria-label="Запускать Ollama вместе с Lyra" disabled><span class="settings-switch" aria-hidden="true"></span></label></div>
+              <div class="resource-toggle-row"><label for="startup-rs">RustingStrata</label><label class="pin-switch resource-switch"><input id="startup-rs" class="visually-hidden" type="checkbox" role="switch" aria-label="Запускать RustingStrata вместе с Lyra" disabled><span class="settings-switch" aria-hidden="true"></span></label></div>
+              <p class="secondary">Применяется при следующем запуске Lyra. Запускаются только движки, без загрузки моделей.</p>
+              <p id="engine-startup-feedback" class="secondary" role="status" hidden></p>
+            </div>
+          </details>
           <details id="resource-settings" class="model-roles system-resources">
               <summary class="compact-settings-summary"><span>Управление ресурсами</span><span id="resource-settings-summary" class="compact-settings-value">—</span></summary>
               <form id="resource-settings-form" class="resource-settings-form">
@@ -342,10 +351,6 @@
             <p id="model-routing-error" class="secondary model-error" role="alert" hidden></p>
             <div id="model-list-message" class="empty-state empty-state-compact" data-state="loading"><span class="empty-state-icon"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7l8-4 8 4v10l-8 4-8-4zM4 7l8 4 8-4m-8 4v10"/></svg></span><div class="empty-state-copy"><strong id="model-list-message-title">Загружаем модели</strong><p id="model-list-message-text">Ожидаем данные Ollama.</p></div></div>
             <ul id="model-list" class="model-list" aria-label="Установленные модели" hidden></ul>
-            <div id="ollama-start-controls" class="model-service-start" hidden>
-              <button id="ollama-start" class="unload" type="button" disabled>Запустить Ollama</button>
-              <p id="ollama-start-error" class="secondary model-error" role="alert" hidden></p>
-            </div>
             <div id="selected-model" hidden>
               <div class="model-name-row">
                 <strong id="model-name" class="model-name">—</strong>
@@ -434,6 +439,19 @@
                   <p id="model-roles-feedback" class="secondary" role="status"></p>
                 </div>
               </form>
+          </div>
+        </section>
+        <section id="ollama-start-controls" class="panel strata-management collapsible-panel" data-collapse="ollama-engine" aria-labelledby="ollama-management-title" hidden>
+          <header class="panel-header"><h2 id="ollama-management-title">Ollama</h2><span class="secondary">Движок</span></header>
+          <div class="panel-body strata-management-body">
+            <div class="model-service-start">
+              <div class="strata-engine-controls">
+                <div class="strata-service-identity"><strong>Ollama</strong><span id="ollama-engine-status" class="secondary" role="status">Проверяем движок…</span></div>
+                <button id="ollama-start" class="unload" type="button" disabled>Запустить</button>
+                <button id="ollama-stop" class="unload" type="button" hidden disabled>Остановить</button>
+              </div>
+              <p id="ollama-start-error" class="secondary model-error" role="alert" hidden></p>
+            </div>
           </div>
         </section>
         <section id="strata-models" class="panel strata-management collapsible-panel" data-collapse="strata-engine" aria-labelledby="strata-management-title" hidden>
