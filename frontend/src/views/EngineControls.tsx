@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { ownerControls } from '../api/global';
-import type { Metrics, Snapshot } from '../api/types';
+import type { Metrics } from '../api/types';
+import type { ModelActivity } from '../state/model-activity';
 import { useModelMutation, useSetting } from '../state/model-data';
 import { modelBusy } from './ModelDetails';
 import { QueryState } from '../components/QueryState';
@@ -9,11 +10,11 @@ interface EngineSettings { executable: string | null; directory: string | null; 
 interface EngineView { settings: EngineSettings; detected_executable?: string; directory: string; status: string; url?: string; error?: string; log?: string }
 interface Catalog { directory: string; models: { name:string; file:string; ollama_model?:string; size_bytes?:number; status:string; can_reconnect:boolean }[]; available: {name:string;size_bytes:number}[] }
 const rs = '/model/rustingstrata';
-export function EngineControls({provider,data,run}:{provider:'ollama'|'rs';data:Metrics;run?:Snapshot}) {
+export function EngineControls({provider,data,run}:{provider:'ollama'|'rs';data:Metrics;run?:ModelActivity}) {
   if(window.location.hostname!=='127.0.0.1') return null;
   return provider==='ollama'?<Ollama data={data} run={run}/>:<RustingStrata run={run}/>;
 }
-function Ollama({data,run}:{data:Metrics;run?:Snapshot}) {
+function Ollama({data,run}:{data:Metrics;run?:ModelActivity}) {
   const action=useModelMutation();
   const online=Array.isArray(data.installed_models), managed=data.ollama_managed, stopped=data.ollama_confirmed_stopped;
   const disabled=!ownerControls()||modelBusy(run)||action.pending;
@@ -25,7 +26,7 @@ function Ollama({data,run}:{data:Metrics;run?:Snapshot}) {
       {action.error&&<p className="settings-feedback" data-error="true">{action.error}</p>}
     </div></section>;
 }
-function RustingStrata({run}:{run?:Snapshot}) {
+function RustingStrata({run}:{run?:ModelActivity}) {
   const query=useSetting<EngineView>('rs-engine',rs+'/engine',true,1500);
   const action=useModelMutation();
   const [draft,setDraft]=useState<Partial<EngineSettings>>({});

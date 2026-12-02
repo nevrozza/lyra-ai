@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import type { Metrics, Snapshot } from '../api/types';
+import type { Metrics } from '../api/types';
+import type { ModelActivity } from '../state/model-activity';
 import { analysisPath, isRs, type RoutingMode } from '../api/model-paths';
 import { canControlModels, readModel } from '../api/global';
 import { useModelMutation } from '../state/model-data';
@@ -20,7 +21,7 @@ function readOrder(): Partial<Record<RoutingMode, string[]>> {
 }
 const stages: Record<string, string> = { preparing: 'Подготовка', checking_pi: 'Проверка Pi', code_mode_off: 'Code Mode: OFF', code_mode_on: 'Code Mode: ON', long_context: 'Длинный контекст', loading_and_prefill: 'Загрузка и промпт', prefill: 'Обработка промпта', generating: 'Генерация', measuring_memory: 'Замер памяти', saving: 'Сохранение' };
 const states: Record<string, string> = { pending: 'В очереди', running: 'Выполняется', finished: 'Завершён', failed: 'Ошибка', stopped: 'Остановлен', skipped: 'Пропущен' };
-export function BenchmarkQueue({ data, run, mode, names, inspected }: { data: Metrics; run?: Snapshot; mode: RoutingMode; names: string[]; inspected?: string }) {
+export function BenchmarkQueue({ data, run, mode, names, inspected }: { data: Metrics; run?: ModelActivity; mode: RoutingMode; names: string[]; inspected?: string }) {
   const [orders, setOrders] = useState(readOrder);
   const selected = selectedModels(names, inspected, orders[mode]);
   const action = useModelMutation();

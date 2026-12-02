@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { localScope, scopeKey, scopedRead } from '../src/api/scope.ts';
 import { dashboardLocation } from '../src/state/navigation.ts';
-import { changedHistory } from '../src/state/revisions.ts';
+import { changedHistory, matchesHistorySession } from '../src/state/revisions.ts';
 
 const device = 'a'.repeat(64);
 const remote = { kind: 'client', device, epoch: 'epoch-1' };
@@ -31,4 +31,12 @@ test('history invalidation is scoped to changed and completed chats', () => {
   const before = { delegations: { 1: d(4, 1), 2: d(5, 1), 3: d(6, 1) } };
   const after = { delegations: { 1: d(4, 2), 3: d(6, 1) } };
   assert.deepEqual(changedHistory(before, after), [4, 5]);
+});
+
+test('history cache invalidates session ID rather than project ID',()=>{
+ const prefix=[...scopeKey(remote),'history'];
+ assert.equal(matchesHistorySession([...prefix,10,20],prefix,20),true);
+ assert.equal(matchesHistorySession([...prefix,20,10],prefix,20),false);
+ assert.equal(matchesHistorySession([...scopeKey(localScope),'history',10,20],prefix,20),false);
+ assert.equal(matchesHistorySession([...scopeKey({...remote,epoch:'epoch-2'}),'history',10,20],prefix,20),false);
 });

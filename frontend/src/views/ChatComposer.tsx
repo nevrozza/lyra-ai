@@ -2,10 +2,11 @@ import { ModelSelect } from '../components/ModelSelect';
 import { ThinkingControl } from '../components/ThinkingControl';
 import { LiveToolPreview } from '../components/ToolDetails';
 import { useEffect, useRef } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import { useIsMutating } from '@tanstack/react-query';
 import { chatKey, type Scope } from '../api/scope';
 import type { Chat, Project, Delegation } from '../api/types';
-import { snapshotFor, useConnection, useScopedSnapshot, useWritable } from '../state/connections';
+import { snapshotFor, useConnection, useWritable } from '../state/connections';
 import { useChat, chatState, patchChat, sendChat, stopChat } from '../state/chat';
 import { useMetrics } from '../state/metrics';
 import { useUi } from '../state/ui';
@@ -41,19 +42,24 @@ export function LiveChat({ scope, chat, owner, onUpdate }: {
 export function ChatComposer({ scope, project, chat, owner }: { scope: Scope; project: Project; chat: Chat; owner?: Chat }) {
   const key = chatKey(scope, project.id, chat.id);
   const ui = useChat(key);
-  const run = useScopedSnapshot(scope);
+  const run = useConnection(useShallow(state=>{
+    const snapshot=snapshotFor(state,scope);
+    const active=activeChat(snapshot?.delegations,chat,owner);
+    return {model:snapshot?.model,activeId:active?.[0],sessionId:active?.[1].project_session_id,
+      stopping:active?.[1].stopping,notice:active?.[1].context_notice??snapshot?.chat_context?.[chat.id]??(owner?snapshot?.chat_context?.[owner.id]:undefined),
+      saveError:owner?snapshot?.task_save_errors?.[owner.id]:undefined};
+  }));
   const writable = useWritable(scope);
   const metrics = useMetrics();
   const action = useProjectMutation(scope);
-  const active = activeChat(run?.delegations, chat, owner);
+  const active = run.activeId!==undefined ? [run.activeId,{project_session_id:run.sessionId??null,stopping:run.stopping}] as const : undefined;
   const models = metrics.data?.inference_models ?? [];
   const model = ui.model ?? owner?.job?.model ?? (run?.model && models.includes(run.model) ? run.model : models[0] ?? '');
   const recovery = ['context_full', 'output_limit', 'interrupted'].includes(owner?.job?.status ?? '');
   const queued = owner?.job?.status === 'queued';
   const busy = Boolean(active || ui.pending || queued || owner?.job?.status === 'running');
   const disabled = !writable || busy || action.pending;
-  const notice = active?.[1].context_notice ?? run?.chat_context?.[chat.id] ?? (owner ? run?.chat_context?.[owner.id] : undefined);
-  const saveError = owner && run?.task_save_errors?.[owner.id];
+  const {notice,saveError}=run;
   const thinkingPending = useIsMutating({mutationKey:['global','model-mutation','thinking']}) > 0;
   const canSend = !thinkingPending && !disabled && !recovery && Boolean(model && models.includes(model) && ui.draft.trim());
   const canStop = writable && !ui.stopping && !active?.[1].stopping && !action.pending;
@@ -99,7 +105,7 @@ export function ChatComposer({ scope, project, chat, owner }: { scope: Scope; pr
       <ThinkingControl model={model} disabled={disabled || recovery || !models.includes(model)}/>
       <div className="react-composer-submit">
         {recovery && !active && <button type="button" disabled={disabled || !ui.draft.trim()} onClick={() => void retry()}>Продолжить в новом чате</button>}
-        {active ? <button type="button" disabled={!canStop} onClick={() => void stopChat(scope, key, active)}>{ui.stopping || active[1].stopping ? 'Останавливаем…' : 'Остановить'}</button> :
+        {active ? <button type="button" disabled={!canStop} onClick={() => void stopChat(scope, key, [active[0],active[1]])}>{ui.stopping || active[1].stopping ? 'Останавливаем…' : 'Остановить'}</button> :
           (queued || recovery) && owner ? <button type="button" className="unload" disabled={!canStop || Boolean(ui.pending)}
             onClick={() => void action.perform('/projects/tasks/cancel', { project_id: project.id, project_session_id: owner.id })}>Отменить задачу</button> :
             <button type="submit" disabled={!canSend}>Отправить</button>}

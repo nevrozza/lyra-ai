@@ -4,7 +4,7 @@ import { create } from 'zustand';
 import { readGlobal, readScoped } from '../api/read';
 import { localScope, type Scope, validDevice } from '../api/scope';
 import type { PairStatus, Snapshot } from '../api/types';
-import { changedHistory } from './revisions';
+import { changedHistory, matchesHistorySession } from './revisions';
 import { keys, queries, queueInvalidation } from './query';
 import { useUi } from './ui';
 import { unresolvedClient } from './navigation';
@@ -27,8 +27,7 @@ function invalidate(scope: Scope, previous: Snapshot | undefined, next: Snapshot
   else for (const chat of changedHistory(previous, next)) {
     const prefix = keys.histories(scope);
     queueInvalidation([...prefix, 'session', chat], { predicate: query =>
-      prefix.every((part, index) => query.queryKey[index] === part) &&
-      query.queryKey[prefix.length + 1] === chat });
+      matchesHistorySession(query.queryKey,prefix,chat) });
   }
   for (const [kind, changed] of [['journal', !previous || previous.sessions_revision !== next.sessions_revision], ['commands', !previous || previous.commands_revision !== next.commands_revision]] as const) {
     if (changed) {

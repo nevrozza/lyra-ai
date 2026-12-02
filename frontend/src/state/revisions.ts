@@ -12,3 +12,8 @@ export function changedHistory(previous: Snapshot, next: Snapshot): number[] {
   }
   return [...changed];
 }
+
+export function matchesHistorySession(key:readonly unknown[],prefix:readonly unknown[],chat:number){
+  // [...scope, 'history', project_id, session_id]
+  return key.length===prefix.length+2&&prefix.every((part,index)=>key[index]===part)&&key[prefix.length+1]===chat;
+}

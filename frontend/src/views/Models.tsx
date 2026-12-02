@@ -1,6 +1,7 @@
 import { useMemo } from 'react';
-import type { Metrics, Snapshot } from '../api/types';
-import { useConnection } from '../state/connections';
+import type { Metrics } from '../api/types';
+import type { ModelActivity } from '../state/model-activity';
+import { useModelActivity } from '../state/use-model-activity';
 import { useMetrics } from '../state/metrics';
 import { useUi } from '../state/ui';
 import { QueryState } from '../components/QueryState';
@@ -11,7 +12,7 @@ import { BenchmarkQueue } from './BenchmarkQueue';
 import { EngineControls } from './EngineControls';
 import { RoutingSettings, useRouting } from './RoutingSettings';
 
-function modelState(name: string, data: Metrics, run?: Snapshot, pending?: string) {
+function modelState(name: string, data: Metrics, run?: ModelActivity, pending?: string) {
   const rs = isRs(name);
   const resident = data.rustingstrata_residency;
   const loaded = rs ? resident?.model === name : data.models?.some(model => sameModel(model.name, name));
@@ -34,7 +35,7 @@ function modelState(name: string, data: Metrics, run?: Snapshot, pending?: strin
 
 export function Models() {
   const metrics = useMetrics();
-  const run = useConnection(state => state.local);
+  const run = useModelActivity();
   const routing = useRouting();
   const selected = useUi(state => state.inspectedModels[routing.mode]);
   const select = useUi(state => state.selectModel);

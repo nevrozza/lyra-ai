@@ -3,7 +3,7 @@ import { Switch } from '../components/Switch';
 import { QueryState } from '../components/QueryState';
 import { canControlModels, ownerControls } from '../api/global';
 import type { Metrics } from '../api/types';
-import { useConnection } from '../state/connections';
+import { useModelActivity } from '../state/use-model-activity';
 import { useModelMutation, useSetting } from '../state/model-data';
 import { modelBusy } from './ModelDetails';
 
@@ -36,7 +36,7 @@ const gib = (n: number) => (n / 2 ** 30).toFixed(1) + ' GiB';
 export function ResourceSettings({ data }: { data?: Metrics }) {
   const query = useSetting<Resources>('resources','/model/resources');
   const action = useModelMutation();
-  const run = useConnection(state => state.local);
+  const run = useModelActivity();
   const [draft,setDraft] = useState<Partial<Resources>>({});
   const saved = query.data;
   const current = saved && { ...saved, ...draft };

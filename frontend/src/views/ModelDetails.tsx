@@ -1,7 +1,8 @@
 import { useState } from 'react';
 import { actionRequest, isRs, modelPrefix, sameModel } from '../api/model-paths';
 import { canControlModels } from '../api/global';
-import type { Metrics, Snapshot } from '../api/types';
+import type { Metrics } from '../api/types';
+import type { ModelActivity } from '../state/model-activity';
 import { useEstimate, useModelMutation, useModelRecord } from '../state/model-data';
 import { QueryState } from '../components/QueryState';
 import { BenchmarkResults } from './BenchmarkResults';
@@ -9,7 +10,7 @@ import { RuntimeEvidence } from './RuntimeEvidence';
 
 const presets = [2048, 4096, 8192, 16384, 32768, 65536, 131072];
 const mem = (n?: number) => n == null ? '—' : (n / 2 ** 30).toFixed(2) + ' GiB';
-export function modelBusy(run?: Snapshot) {
+export function modelBusy(run?: ModelActivity) {
   return !run || run.closed || Boolean(run.model_action || run.benchmark_running || run.delegated_model || Object.keys(run.delegations).length);
 }
 export function loadedModel(name: string, data: Metrics) {
@@ -23,7 +24,7 @@ export function loadedModel(name: string, data: Metrics) {
 export function modelLive(name: string, data: Metrics) {
   return isRs(name) ? data.rustingstrata_catalog_online && data.inference_models.includes(name) : Boolean(data.installed_models?.includes(name));
 }
-export function ModelDetails({ name, data, run }: { name: string; data: Metrics; run?: Snapshot }) {
+export function ModelDetails({ name, data, run }: { name: string; data: Metrics; run?: ModelActivity }) {
   const record = useModelRecord(name);
   const action = useModelMutation();
   const [context, setContext] = useState<number | null | undefined>();
