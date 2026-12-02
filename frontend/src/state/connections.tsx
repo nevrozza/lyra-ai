@@ -132,6 +132,10 @@ export function snapshotFor(state: ConnectionState, scope: Scope): Snapshot | un
 export function useScopedSnapshot(scope: Scope) {
   return useConnection(state => snapshotFor(state, scope));
 }
+export function useWritable(scope: Scope) {
+  const available = useConnection(state => Boolean(snapshotFor(state, scope)));
+  return available && canWrite(scope);
+}
 export function canWrite(scope: Scope) {
   if (import.meta.env.DEV) return false; // Vite is a read-only preview; Rust owns Origin validation.
   const selected = useUi.getState().device;

@@ -2,11 +2,14 @@ import { useQuery } from '@tanstack/react-query';
 import { Fragment, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { readScoped } from '../api/read';
 import type { Catalog, Chat, Message, Project } from '../api/types';
-import { scopeKey, type Scope } from '../api/scope';
-import { useConnection, usePairing, useProjectScope } from '../state/connections';
+import { chatKey, scopeKey, type Scope } from '../api/scope';
+import { useConnection, usePairing, useProjectScope, useWritable } from '../state/connections';
 import { keys } from '../state/query';
 import { useUi } from '../state/ui';
 import { QueryState } from '../components/QueryState';
+import { ChatComposer, LiveChat } from './ChatComposer';
+import { ProjectActions, ProjectChatActions, ProjectGroupActions } from './ProjectActions';
+import { useChat } from '../state/chat';
 
 export function Projects() {
   const pairing = usePairing();
@@ -45,6 +48,7 @@ function groupChats(chats: Chat[]) {
 function ProjectScope({ scope }: { scope: Scope }) {
   const id = scope.kind === 'local' ? 'local' : scope.device;
   const online = useConnection(state => state.online);
+  const writable = useWritable(scope);
   const offline = scope.kind === 'client' && !scope.epoch;
   const selected = useUi(state => state.selections[id]);
   const archived = useUi(state => state.archived[id] ?? false);
@@ -65,27 +69,34 @@ function ProjectScope({ scope }: { scope: Scope }) {
   const chat = project && (visibleChats(project).find(item => item.id === selected?.chat) ?? visibleChats(project)[0]);
 
   const chatButton = (project: Project, chat: Chat) =>
-    <button className="react-chat-row" type="button" key={chat.id}
-      aria-pressed={project.id === selectedProjectId && chat.id === selectedChatId}
-      onClick={() => select(id, { project: project.id, chat: chat.id })}>
-      <span>{chat.name}</span>{chat.job && <small className="secondary">{chat.job.status}</small>}
-    </button>;
+    <div key={chat.id} className="react-chat-entry">
+      <button className="react-chat-row" type="button"
+        aria-pressed={project.id === selectedProjectId && chat.id === selectedChatId}
+        onClick={() => select(id, { project: project.id, chat: chat.id })}>
+        <span>{chat.name}</span>{chat.job && <small className="secondary">{chat.job.status}</small>}
+      </button>
+      <ProjectChatActions scope={scope} project={project} chat={chat} writable={writable}/>
+    </div>;
   const selectedProjectId = project?.id, selectedChatId = chat?.id;
   return <>
     {offline && <p className="project-device-notice secondary" role="status">Клиент не в сети. Сохранённая история доступна для чтения.</p>}
     <QueryState data={catalog.data} pending={catalog.isPending} error={catalog.error}>
       <div className="react-project-grid">
         <aside className="react-project-tree">
+          {scope.kind === 'local' && !archived && <ProjectActions scope={scope} writable={writable}/>}
           <div className="project-filters">
             <button type="button" aria-pressed={!archived} onClick={() => showArchived(id, false)}>Рабочие</button>
             <button type="button" aria-pressed={archived} onClick={() => showArchived(id, true)}>Архив</button>
           </div>
           {projects.map(project => {
             const { ungrouped, groups } = groupChats(visibleChats(project));
-            return <Fragment key={project.id}><h3>{project.name}</h3>
+            return <Fragment key={project.id}><div className="react-project-heading"><h3>{project.name}</h3>
+              <ProjectActions scope={scope} project={project} writable={writable}/></div>
               {ungrouped.map(chat => chatButton(project, chat))}
               {groups.map(([groupId, group]) => <details key={groupId} open>
-                <summary>{group.name}</summary>{group.chats.map(chat => chatButton(project, chat))}
+                <summary>{group.name}</summary>
+                <ProjectGroupActions scope={scope} project={project} group={{ id: groupId, name: group.name }} writable={writable}/>
+                {group.chats.map(chat => chatButton(project, chat))}
               </details>)}
             </Fragment>;
           })}
@@ -115,6 +126,8 @@ function History({ scope, project, chat }: { scope: Scope; project: Project; cha
     refetchInterval: scope.kind === 'client' && !scope.epoch ? 3_000 : false,
     gcTime: 120_000,
   });
+  const ui = useChat(chatKey(scope, project.id, chat.id));
+  const owner = chat.job ? chat : project.sessions.find(item => item.job?.chat_session_id === chat.id);
   const viewport = useRef<HTMLDivElement>(null);
   const scrollKey = JSON.stringify([scope.kind === 'local' ? 'local' : scope.device, project.id, chat.id]);
   const restored = useRef(false);
@@ -127,7 +140,7 @@ function History({ scope, project, chat }: { scope: Scope; project: Project; cha
       const saved = chatPositions.get(scrollKey);
       node.scrollTop = saved && !saved.follow ? saved.top : node.scrollHeight;
     } else if (follow.current) node.scrollTop = node.scrollHeight;
-  }, [history.data, scrollKey]);
+  }, [history.data, ui.pending, scrollKey]);
 
   return <article className="react-chat">
     <header><span className="secondary">{project.name}{chat.group && ' / ' + chat.group.name}</span><h2>{chat.name}</h2></header>
@@ -139,9 +152,15 @@ function History({ scope, project, chat }: { scope: Scope; project: Project; cha
       }}>
         {history.data?.map((message, index) => <HistoryMessage
           key={message.tool?.id ?? `${message.timestamp ?? ''}:${message.role}:${index}`} message={message}/>)}
-        {history.data?.length === 0 && <p className="secondary">История пуста.</p>}
+        {ui.pending && !history.data?.some(message => message.request_id === ui.pending?.request_id) &&
+          <HistoryMessage message={{ role: 'user', text: ui.pending.prompt, model: ui.pending.model, timestamp: ui.started }}/>}
+        {history.data?.length === 0 && !ui.pending && <p className="secondary">История пуста.</p>}
+        <LiveChat scope={scope} chat={chat} owner={owner} onUpdate={() => {
+          if (follow.current && viewport.current) viewport.current.scrollTop = viewport.current.scrollHeight;
+        }}/>
       </div>
     </QueryState>
+    <ChatComposer scope={scope} project={project} chat={chat} owner={owner}/>
   </article>;
 }
 
