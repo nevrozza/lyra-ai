@@ -931,9 +931,11 @@ commit when built from a clean Git checkout or the updater's exact
 commit archive. An unknown revision (e.g. a manually downloaded archive
 or modified working copy) is treated as eligible for an update.
 
-On launch or Check for Updates in the menu bar, the client queries the
-GitHub commit API. If the SHA differs, the owner can download and build
-that exact source archive. The build runs locally in a separate private
+On launch, every 15 minutes while running, or Check for Updates in the menu
+bar, the client queries the uncached GitHub main reference. If that request
+fails, it tries a bounded public HTTPS Git reference lookup (no credentials).
+If the SHA differs, the owner can download and build that exact source
+archive. The build runs locally in a separate private
 staging directory next to the installed application, leaving the
 running MCP server and installed bundle intact. Rust/Cargo and Apple
 developer tools must remain installed on the Mac. The installation
@@ -950,7 +952,8 @@ replacement, the entire current staging directory (including the old
 bundle) is removed. No version history is maintained. If the new app
 fails to launch, reopen it manually or rebuild and reinstall it.
 Failed builds leave the installed bundle untouched and retain only
-their diagnostic build.log under normal cleanup. Existing staging
+their diagnostic build.log under normal cleanup. The failure dialog shows
+the exit status and a short log tail, with a button to open the full log. Existing staging
 directories from older versions are not swept automatically. If
 cleanup fails, the installed app is still usable and the remaining
 directory can be removed manually. Normal Quit is temporarily refused

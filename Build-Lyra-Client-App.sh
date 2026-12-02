@@ -27,6 +27,13 @@ fi
     echo "Use a three-part version and positive build number." >&2; exit 1;
 }
 export MACOSX_DEPLOYMENT_TARGET=13.0
+# Cargo normally ships with its host target. If rustup is managing a
+# different host architecture (e.g. Rosetta), the required target may be
+# absent. Report it before attempting a long release build.
+if command -v rustup >/dev/null 2>&1 && ! rustup target list --installed | grep -Fxq "$rust_target"; then
+    echo "Rust target $rust_target is missing. Run: rustup target add $rust_target" >&2
+    exit 1
+fi
 output="$root/target/macos-client"
 mkdir -p "$output"
 cargo build --release --locked -p lyra-client --bin lyra-client --target "$rust_target" --target-dir "$output/rust"
