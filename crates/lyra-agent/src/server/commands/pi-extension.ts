@@ -1,8 +1,27 @@
 import { Type } from "@sinclair/typebox";
 
-export default function (pi) {
+export default async function (pi) {
     const textOnly = process.env.LYRA_PI_TEXT_ONLY === "1";
     const remote = process.env.LYRA_PI_REMOTE_WORKSPACE === "1";
+    if (remote) {
+        const fetch = globalThis[Symbol.for("lyra.protectedInferenceFetch")];
+        const provider = process.env.LYRA_PI_BROKER_PROVIDER;
+        if (typeof fetch !== "function" || !["ollama", "rustingstrata"].includes(provider)) {
+            throw new Error("Protected Pi inference broker is not configured");
+        }
+        // Reuse Pi's own OpenAI-compatible conversion, tools, usage and SSE
+        // handling. Override only the transport, keeping models.json metadata.
+        // An explicit fetch option survives undici.install() and SDK defaults.
+        const { streamSimpleOpenAICompletions } = await import("@earendil-works/pi-ai");
+        if (typeof streamSimpleOpenAICompletions !== "function") {
+            throw new Error("Protected Pi requires the OpenAI completions streaming API");
+        }
+        pi.registerProvider(provider, {
+            api: "openai-completions",
+            streamSimple: (model, context, options) =>
+                streamSimpleOpenAICompletions(model, context, { ...options, fetch }),
+        });
+    }
     const nativeChecks = remote && process.env.LYRA_PI_NATIVE_CHECKS === "1";
     const review = process.env.LYRA_PI_REVIEW === "1" && !textOnly;
     const nativeBuilds = nativeChecks && !review && process.env.LYRA_PI_NATIVE_BUILDS === "1";
