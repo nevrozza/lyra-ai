@@ -244,7 +244,6 @@
       <section class="panel system-panel collapsible-panel" data-collapse="system" aria-labelledby="system-title">
         <header class="panel-header"><h2 id="system-title">Система</h2><span id="sampled" class="metrics-freshness" data-state="waiting" role="status" tabindex="0">Ожидаем данные</span></header>
         <div class="panel-body system">
-          <p class="secondary">Режим: Lyra Local. На Windows переключение на Lyra Compute доступно в меню значка Lyra в трее.</p>
           <div class="system-host">
             <div class="gpu-heading"><strong>CPU / RAM</strong></div>
             <div class="metric"><span>CPU</span><output id="cpu-value">—</output><meter id="cpu-meter" max="100" aria-label="Загрузка CPU" hidden></meter></div>
@@ -257,11 +256,6 @@
           <div class="metric-history-panel" aria-label="История нагрузки за последние замеры"><span class="secondary">История RAM</span><div id="ram-history" class="metric-history" aria-hidden="true"></div><span class="secondary">История GPU (макс.)</span><div id="gpu-history" class="metric-history" aria-hidden="true"></div></div>
           <p id="no-gpu" class="secondary gpu-empty">Ожидаем данные GPU…</p>
           <p id="ollama-memory-warning" class="memory-warning system-memory-warning" role="status" hidden></p>
-          <section class="device-security" aria-label="Lyra Client">
-            <strong>Удалённая работа · Lyra Client</strong>
-            <p class="secondary">На ПК запусти <code>Start-Lyra-Compute.cmd</code>, на ноутбуке — Lyra Client. Сопряжение и проекты настраиваются в отдельном клиенте, SSH не нужен.</p>
-            <p class="secondary">Перед запуском вычислительного режима останови обычную Lyra.</p>
-          </section>
           <details id="protected-runtime" class="model-roles system-resources">
             <summary class="compact-settings-summary"><span>Защищённый Pi runtime</span><span id="runtime-summary" class="compact-settings-value">—</span></summary>
             <p class="secondary">Используется Lyra Compute. Установка выбирает новую версию; удалить можно только невыбранные версии.</p>
