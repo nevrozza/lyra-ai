@@ -1,4 +1,5 @@
 import { get } from './ui.js';
+import { showDashboardView } from './layout.js';
 
 export function commandLocation(command, selection) {
   if (!command) return null;
@@ -43,8 +44,9 @@ export function createCommands({ openChat }) {
     externalHost.hidden = place !== 'external';
     if (visible && panel.parentElement !== host) host.append(panel);
     panel.hidden = !visible;
-    pendingLink.hidden = place !== 'other';
-    pendingLink.textContent = command?.running ? 'Команда в другом чате' : 'Терминал ждёт подтверждения';
+    pendingLink.hidden = !command;
+    pendingLink.dataset.running = String(Boolean(command?.running));
+    pendingLink.textContent = command?.running ? 'Команда выполняется' : 'Подтвердить команду';
     if (!visible) return;
     title.textContent = command.stopping ? 'Остановка команды' :
       command.running ? 'Команда выполняется' : 'Разрешить запуск команды?';
@@ -160,6 +162,7 @@ export function createCommands({ openChat }) {
   async function reveal() {
     const command = current;
     if (!command) return;
+    showDashboardView('projects', { persist: false });
     if (command.owner) await openChat(command.owner);
     if (current?.id === command.id && !panel.hidden) panel.scrollIntoView({ block: 'nearest' });
   }
