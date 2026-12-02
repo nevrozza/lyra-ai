@@ -17,10 +17,12 @@ pub(super) fn routes(state: Shared) -> Router<Arc<App>> {
         .route("/local/status", get(status))
         .route("/local/remote-access", post(configure))
         .route("/local/pair", post(pair))
+        .route("/local/pair/cancel", post(cancel_pairing_code))
         .route("/local/revoke", post(revoke))
         .route("/local/engine-control", post(engine_control))
         .route("/local/network-dashboard", get(network_status).post(network_toggle))
         .route("/client-api/{*path}", any(client_dashboard))
+        .route("/local/client-history/{*path}", get(client_history))
         .with_state(state)
 }
 
@@ -38,6 +40,11 @@ async fn configure(State(access): State<Shared>, Json(config): Json<Config>) -> 
 
 async fn pair(State(access): State<Shared>) -> Result<Json<Value>, Error> {
     access.pair().await.map(Json).map_err(failed)
+}
+
+async fn cancel_pairing_code(State(access): State<Shared>) -> StatusCode {
+    access.cancel_pairing_code().await;
+    StatusCode::NO_CONTENT
 }
 
 async fn revoke(State(access): State<Shared>) -> Result<StatusCode, Error> {
@@ -69,4 +76,8 @@ async fn client_dashboard(State(access): State<Shared>, mut request: Request) ->
     };
     *request.uri_mut() = uri;
     access.client_dashboard(request).await
+}
+
+async fn client_history(State(access): State<Shared>, request: Request) -> Response {
+    access.client_history(request).await
 }

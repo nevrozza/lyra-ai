@@ -1,4 +1,4 @@
-import { get, element } from './ui.js';
+import { get } from './ui.js';
 
 function setStatus(node, label, kind = 'offline') {
   if (node.textContent !== label) node.textContent = label;
@@ -10,9 +10,9 @@ function feedback(node, message = '') {
   node.hidden = !message;
 }
 
-export function startPairedDevices(api) {
+export function startPairedDevices(api, onStatus = () => {}) {
   let state, busy = false, reading, revision = 0;
-  let offer, offerVisible = false, accessError = '', clientError = '';
+  let offer, offerSource, offerVisible = true, accessError = '', clientError = '';
   const toggle = get('remote-access-enabled');
   const address = get('remote-access-endpoint');
   const addressMode = get('remote-address-mode');
@@ -129,19 +129,23 @@ export function startPairedDevices(api) {
   const revoke = get('paired-revoke');
   const permissions = get('paired-permissions');
   const engine = get('paired-engine');
-  const bundle = get('paired-bundle');
+  const codeInput = get('paired-bundle');
   const offerPanel = get('paired-offer');
   get('paired-devices-panel').hidden = false;
   get('paired-only-settings').hidden = false;
+  function clientUrl() {
+    return state?.device_id ? '/client-dashboard?device=' + encodeURIComponent(state.device_id) : '';
+  }
   device.onchange = () => {
-    if (device.value === 'client' && state?.dashboard_epoch) location.assign('/client-dashboard');
+    const url = clientUrl();
+    if (device.value === 'client' && url) location.assign(url);
     else device.value = 'local';
   };
 
   function clearOffer() {
     offer = undefined;
     offerVisible = false;
-    bundle.value = '';
+    codeInput.value = '';
     offerPanel.hidden = true;
   }
   function render() {
@@ -155,6 +159,14 @@ export function startPairedDevices(api) {
       toggle.checked = enabled;
       engine.checked = Boolean(state?.engine_control);
     }
+    const remoteOffer = state?.pairing_code;
+    if (remoteOffer?.code && remoteOffer.expires_seconds > 0) {
+      if (offerSource !== remoteOffer) {
+        offerSource = remoteOffer;
+        if (offer?.code !== remoteOffer.code) offerVisible = true;
+        offer = { code: remoteOffer.code, expiresAt: Date.now() + remoteOffer.expires_seconds * 1000, attempts: remoteOffer.attempts };
+      }
+    } else if (!busy) { offerSource = undefined; clearOffer(); }
     const remaining = offer ? Math.max(0, Math.ceil((offer.expiresAt - Date.now()) / 1000)) : 0;
     if (offer && (!remaining || paired || blocked || !enabled)) clearOffer();
     setStatus(get('paired-connection'), busy ? 'Обновление…' : !available ? 'Недоступно' :
@@ -164,7 +176,8 @@ export function startPairedDevices(api) {
     const endpoint = renderAddress(enabled);
     toggle.disabled = busy || !available || (!enabled && !endpoint);
     feedback(remoteError, accessError || state?.error || '');
-    device.hidden = !online;
+    device.hidden = !state?.device_id;
+    device.options[1].textContent = online ? 'Lyra Client · в сети' : 'Lyra Client · не в сети';
     device.value = 'local';
 
     const clientLabel = !available ? 'Нет данных' : blocked ? 'Заблокирован' : online ? 'В сети' :
@@ -178,19 +191,23 @@ export function startPairedDevices(api) {
       online ? 'Задачи клиента выполняются на этом ПК.' :
       authenticating ? 'Проверяем подключение и готовим рабочую сессию.' :
       paired ? (enabled ? 'Клиент сможет подключиться снова без нового кода.' : 'Сопряжение сохранено. Включи удалённый доступ для подключения.') :
-      enabled ? (offer ? 'Открой Lyra Client и вставь одноразовый код.' : 'Создай одноразовый код для подключения ноутбука.') :
+      enabled ? (offer ? 'Открой Lyra Client, проверь адрес и введи код.' : 'Создай одноразовый код для подключения ноутбука.') :
       'Сначала включи удалённые подключения на этом ПК.';
-    pair.hidden = paired || blocked || Boolean(offer && offerVisible);
+    pair.hidden = paired || blocked;
     pair.disabled = busy || !enabled || paired || blocked;
-    get('paired-pair-label').textContent = offer ? 'Показать код' : 'Подключить устройство';
+    get('paired-pair-label').textContent = offer ? (offerVisible ? 'Обновить код' : 'Показать код') : 'Создать код';
     revoke.hidden = !available || (!paired && !blocked && !offer);
     revoke.disabled = busy;
     revoke.textContent = offer && !paired && !blocked ? 'Отозвать код' : 'Отозвать доступ';
     permissions.hidden = !paired || blocked;
     engine.disabled = busy || !paired || blocked;
-    get('client-dashboard-link').hidden = !online;
+    const clientLink = get('client-dashboard-link');
+    clientLink.hidden = !state?.device_id;
+    if (state?.device_id) clientLink.href = clientUrl();
     offerPanel.hidden = !offer || !offerVisible;
     if (offer) {
+      codeInput.value = offerVisible ? offer.code : '';
+      get('paired-attempts').textContent = 'Осталось попыток: ' + offer.attempts;
       get('paired-expiry').textContent = Math.floor(remaining / 60) + ':' + String(remaining % 60).padStart(2, '0');
       get('paired-copy').disabled = busy;
       get('paired-hide').disabled = busy;
@@ -207,6 +224,7 @@ export function startPairedDevices(api) {
         const next = await api('/local/status');
         if (ticket !== revision) return;
         state = next;
+        onStatus(next);
         if (accessErrorKind === 'read') { accessError = ''; accessErrorKind = ''; }
       } catch (e) {
         if (ticket !== revision) return;
@@ -271,10 +289,9 @@ export function startPairedDevices(api) {
   addressSettings.addEventListener('toggle', () => { if (addressSettings.open) void refreshAddresses(); });
   pair.onclick = () => {
     if (pair.disabled) return;
-    if (offer) { offerVisible = true; bundle.value = offer.bundle; render(); return; }
+    if (offer && !offerVisible) { offerVisible = true; render(); return; }
     void mutate('pair', {}, next => {
-      offer = { bundle: next.bundle, expiresAt: Date.now() + next.expires_seconds * 1000 };
-      bundle.value = offer.bundle;
+      state = { ...state, pairing_code: next };
       offerVisible = true;
     });
   };
@@ -283,14 +300,16 @@ export function startPairedDevices(api) {
     const message = offer && !state?.paired && !state?.blocked ?
       'Отозвать одноразовый код подключения?' :
       'Отозвать сопряжение? Активная работа клиента будет остановлена.';
-    if (confirm(message)) void mutate('revoke', {}, clearOffer);
+    if (confirm(message)) void mutate(offer && !state?.paired && !state?.blocked ? 'pair/cancel' : 'revoke', {}, () => {
+      state = { ...state, pairing_code: null }; offerSource = undefined; clearOffer();
+    });
   };
   engine.onchange = event => void mutate('engine-control', { enabled: event.target.checked });
-  get('paired-hide').onclick = () => { offerVisible = false; bundle.value = ''; render(); };
+  get('paired-hide').onclick = () => { offerVisible = false; codeInput.value = ''; render(); };
   get('paired-copy').onclick = async () => {
-    if (!offer || !offerVisible || !bundle.value) return;
-    try { await navigator.clipboard.writeText(bundle.value); }
-    catch { bundle.select(); clientError = 'Скопируй выделенный код вручную.'; render(); }
+    if (!offer || !offerVisible || !codeInput.value) return;
+    try { await navigator.clipboard.writeText(codeInput.value); }
+    catch { codeInput.select(); clientError = 'Скопируй выделенный код вручную.'; render(); }
   };
   startNetworkDashboard(api);
   render(); void refresh(); void refreshAddresses();
@@ -302,34 +321,19 @@ export function startPairedDevices(api) {
 function startNetworkDashboard(api) {
   const toggle = get('network-dashboard-enabled');
   const details = get('network-dashboard-details');
-  const link = get('network-dashboard-url');
-  const fingerprint = get('network-dashboard-fingerprint');
   const error = get('network-dashboard-error');
-  const reveal = get('network-dashboard-reveal');
   let state, busy = false, reading, revision = 0, message = '', readError = false;
   function render() {
     const enabled = Boolean(state?.enabled);
-    toggle.disabled = busy || !state || !state.available;
+    toggle.disabled = busy || !state?.available;
     if (!busy) toggle.checked = enabled;
     details.hidden = !enabled;
-    if (link.value !== (state?.url ?? '')) {
-      link.type = 'password';
-      reveal.textContent = 'Показать';
-      link.value = state?.url ?? '';
-    }
-    if (fingerprint.value !== (state?.fingerprint ?? '')) fingerprint.value = state?.fingerprint ?? '';
-    if (!enabled) {
-      link.type = 'password';
-      reveal.textContent = 'Показать';
-      get('network-dashboard-certificate').open = false;
-    }
-    setStatus(get('network-dashboard-state'), busy ? 'Обновление…' : !state ? 'Нет данных' : enabled ? 'Включён' :
-      state.available ? 'Выключен' : 'Недоступен', busy ? 'waiting' : enabled ? 'ready' : 'offline');
-    get('network-dashboard-hint').textContent = state && !state.available ?
-      'Включи удалённые подключения на приватном LAN IPv4.' :
-      'Без доступа к локальным настройкам, терминалу и проектам этого ПК.';
-    for (const id of ['network-dashboard-copy', 'network-dashboard-reveal', 'network-dashboard-cert'])
-      get(id).disabled = busy || !enabled;
+    setStatus(get('network-dashboard-state'), busy ? 'Обновление…' : !state?.available ? 'Недоступен' :
+      !enabled ? 'Выключен' : state.connected ? 'Доступен клиенту' : 'Ожидает клиента',
+      busy || enabled && !state?.connected ? 'waiting' : enabled ? 'ready' : 'offline');
+    get('network-dashboard-hint').textContent = state?.available ?
+      'Только через сопряжённый Lyra Client. Без доступа к локальным настройкам и терминалу.' :
+      'Сначала включи удалённые подключения.';
     feedback(error, message);
   }
   function refresh() {
@@ -352,7 +356,6 @@ function startNetworkDashboard(api) {
   toggle.onchange = async () => {
     const enabled = toggle.checked;
     if (busy || !state?.available) { render(); return; }
-    if (enabled && !confirm('Открыть HTTPS-панель для просмотра ресурсов и разрешённых клиентских проектов? Ссылка с ключом даёт доступ к этим данным.')) { render(); return; }
     revision++; busy = true; message = ''; readError = false; render();
     try { state = await api('/local/network-dashboard', { enabled }); }
     catch (e) { message = e.message; }
@@ -360,24 +363,6 @@ function startNetworkDashboard(api) {
       if (reading) await reading;
       busy = false; await refresh(); render();
     }
-  };
-  get('network-dashboard-copy').onclick = async () => {
-    if (!state?.enabled || busy || !link.value) return;
-    try { await navigator.clipboard.writeText(link.value); }
-    catch { link.type = 'text'; reveal.textContent = 'Скрыть'; link.select(); message = 'Скопируй ссылку вручную.'; render(); }
-  };
-  reveal.onclick = () => {
-    if (!state?.enabled || busy) return;
-    link.type = link.type === 'password' ? 'text' : 'password';
-    reveal.textContent = link.type === 'password' ? 'Показать' : 'Скрыть';
-  };
-  get('network-dashboard-cert').onclick = () => {
-    if (!state?.enabled || busy || !state.certificate_der) return;
-    const bytes = Uint8Array.from(atob(state.certificate_der), value => value.charCodeAt(0));
-    const url = URL.createObjectURL(new Blob([bytes], {type:'application/pkix-cert'}));
-    const a = element('a', '');
-    a.href = url; a.download = 'lyra-network-dashboard.cer';
-    a.click(); setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
   render(); void refresh();
   setInterval(refresh, 2000);

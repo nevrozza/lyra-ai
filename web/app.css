@@ -1306,8 +1306,6 @@ meter, .vram-segment-bar { height: 8px; border-radius: 5px; }
 .resource-toggle-row > input[type="checkbox"]:checked { background: var(--accent); border-color: var(--accent); }
 .resource-toggle-row > input[type="checkbox"]:checked::before { transform: translateX(15px); background: #263822; }
 .resource-toggle-row > input[type="checkbox"]:disabled { opacity: .48; cursor: default; }
-#client-dashboard-link { display: block; color: var(--accent); font-size: .83rem; text-decoration: none; }
-#client-dashboard-link:hover { text-decoration: underline; }
 dialog { border-color: var(--line); border-radius: 15px; box-shadow: 0 16px 70px #0008; }
 dialog::backdrop { background: #090b0da8; }
 .terminal-popover, .project-action-menu { border-radius: 12px; border-color: var(--line); background: var(--surface-raised); box-shadow: 0 10px 32px #0007; }
@@ -1566,12 +1564,13 @@ dialog::backdrop { background: #090b0da8; }
 .device-actions svg { width: 15px; height: 15px; flex: none; }
 .device-actions .device-primary:not(:disabled) { background: var(--accent); color: #1b2816; border-color: transparent; }
 .device-actions .device-primary:hover:not(:disabled) { background: #d7f6b6; }
+.device-actions > a:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.device-actions > a { font-size: .78rem; }
 .device-actions .device-danger:not(:disabled) { color: #f0ac9c; }
 .device-actions .device-danger:hover:not(:disabled) { border-color: #65413d; background: #342422; }
-.device-offer, .device-network-details { background: var(--surface-inset); padding: 12px; border-radius: 10px; }
+.device-offer { background: var(--surface-inset); padding: 12px; border-radius: 10px; }
 .device-offer-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
 .device-offer-heading strong, .device-permissions h4 { margin: 0; font-size: .82rem; font-weight: 600; }
-.device-offer #paired-bundle { word-break: break-all; }
 .device-permissions { display: grid; gap: 8px; padding-top: 12px; border-top: 1px solid var(--line-subtle); }
 .device-permissions .device-toggle { border: 0; padding: 0; }
 .device-feedback { margin: 0; padding: 9px 10px; background: #342422; color: #f0ac9c; font-size: .76rem; line-height: 1.5; border-radius: 8px; overflow-wrap: anywhere; white-space: pre-wrap; }
@@ -1596,3 +1595,34 @@ dialog::backdrop { background: #090b0da8; }
 .device-address-settings > summary > .secondary { margin-left: auto; font-weight: 400; }
 .device-address-settings .device-fields > select { min-width: 0; width: 100%; padding: 8px 10px; border: 1px solid var(--line); border-radius: var(--radius-control); background: var(--surface-inset); color: var(--text); font: .78rem/1.5 var(--mono); }
 .device-address-settings input[type="number"] { max-width: 130px; }
+
+/* A disconnected client remains a readable project source. */
+.project-device-notice { margin: 10px 14px 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: 9px; background: var(--surface-inset); color: #e0bf83; font-size: .79rem; }
+.project-composer textarea[readonly] { cursor: default; }
+
+.device-card .device-fields > .device-short-code { text-align: center; font: 650 1.65rem/1.5 var(--mono); letter-spacing: .12em; color: var(--accent); padding: 14px; }
+
+
+/* Device notifications are non-blocking; a lost host is a modal state. */
+.device-notifications { position: fixed; top: max(86px, env(safe-area-inset-top)); right: max(24px, env(safe-area-inset-right)); z-index: 60; width: min(358px, calc(100vw - 32px)); display: grid; gap: 8px; pointer-events: none; }
+.device-toast { display: grid; grid-template-columns: auto minmax(0,1fr) auto; align-items: start; gap: 12px; padding: 14px; background: var(--surface-raised); color: var(--text); border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 8px 26px #0007; pointer-events: auto; animation: device-toast-in .18s ease-out both; }
+.device-toast-icon { display: grid; place-items: center; width: 38px; height: 38px; border-radius: 10px; background: #2b3a28; color: var(--accent); }
+.device-toast[data-state="disconnected"] .device-toast-icon { background: #3a3023; color: #e0bf83; }
+.device-toast-copy { display: grid; gap: 4px; min-width: 0; }
+.device-toast-copy strong { font-size: .86rem; font-weight: 650; }
+.device-toast-copy p { margin: 0; color: var(--muted); font-size: .77rem; line-height: 1.5; }
+.device-toast-close { display: grid; place-items: center; width: 26px; height: 26px; padding: 4px; background: transparent; color: var(--muted); border: 0; border-radius: 6px; }
+.device-toast-close:hover { background: var(--surface-hover); color: var(--text); }
+.lyra-disconnected-dialog { width: min(430px, calc(100vw - 32px)); max-height: calc(100dvh - 32px); padding: 0; background: var(--surface-raised); color: var(--text); border: 1px solid var(--line); border-radius: 16px; }
+.lyra-disconnected-dialog::backdrop { background: #090b0dc9; }
+.lyra-disconnected-body { display: grid; justify-items: center; text-align: center; gap: 13px; padding: 28px 24px 24px; }
+.lyra-disconnected-icon { display: grid; place-items: center; width: 60px; height: 60px; border-radius: 16px; color: #e0bf83; background: #3a3023; margin-bottom: 4px; }
+.lyra-disconnected-body h2 { margin: 0; font-size: 1.15rem; font-weight: 650; letter-spacing: -.025em; }
+.lyra-disconnected-body p { margin: 0; font-size: .85rem; line-height: 1.6; }
+.lyra-reconnecting { display: flex; align-items: center; justify-content: center; gap: 8px; color: var(--muted); font-size: .76rem; margin: 4px 0; }
+.lyra-reconnecting-dot { width: 8px; height: 8px; flex: none; border-radius: 50%; background: #e0bf83; animation: lyra-reconnecting-pulse 1.6s ease-in-out infinite; }
+#lyra-disconnected-retry { width: 100%; padding: 10px 12px; }
+@keyframes device-toast-in { from { opacity: 0; transform: translateX(12px); } to { opacity: 1; transform: translateX(0); } }
+@keyframes lyra-reconnecting-pulse { 50% { opacity: .35; } }
+@media (max-width: 600px) { .device-notifications { top: 16px; right: 16px; } }
+@media (prefers-reduced-motion: reduce) { .device-toast, .lyra-reconnecting-dot { animation: none; } }

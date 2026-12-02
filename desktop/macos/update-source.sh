@@ -5,17 +5,26 @@ set -euo pipefail
 revision="$1"
 stage="$2"
 trap 'rm -rf -- "$stage/source" "$stage/source.zip"' EXIT
+trap 'echo "Update step failed at line $LINENO (exit $?)." >&2' ERR
+echo "Updating Lyra Client to $revision"
 export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 # Do not inherit release signing overrides, developer build flags or alternate
 # Cargo targets from the running app's launch environment.
 unset LYRA_CODESIGN_IDENTITY LYRA_CLIENT_VERSION LYRA_CLIENT_BUILD CARGO_TARGET_DIR
 export LYRA_CLIENT_REVISION="$revision"
 command -v cargo >/dev/null || { echo "Install Rust/Cargo first." >&2; exit 1; }
-xcrun --find swiftc >/dev/null
+echo "Checking local build tools"
+cargo --version
+rustc --version
+if ! xcode-select -p >/dev/null 2>&1 || ! xcrun --find swiftc >/dev/null 2>&1; then
+    echo "Install Apple Command Line Tools with: xcode-select --install" >&2
+    exit 1
+fi
+echo "Downloading exact GitHub revision"
 # Same source trust model as the Windows archive updater: the fixed GitHub
 # repository's HTTPS main revision. No release server or signing key needed.
 curl --disable --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
-    --connect-timeout 15 --max-time 180 --max-filesize 104857600 \
+    --connect-timeout 15 --max-time 180 --retry 2 --retry-max-time 180 --max-filesize 104857600 \
     "https://codeload.github.com/nevrozza/lyra-ai/zip/$revision" -o "$stage/source.zip"
 mkdir "$stage/source"
 /usr/bin/ditto -x -k "$stage/source.zip" "$stage/source"
@@ -24,8 +33,10 @@ source="$stage/source/lyra-ai-$revision"
     echo "Invalid Lyra source archive." >&2; exit 1;
 }
 cd "$source"
+echo "Compiling native client"
 /bin/bash Build-Lyra-Client-App.sh
 app="$source/target/macos-client/Lyra Client.app"
+echo "Validating signed application"
 /usr/bin/codesign --verify --deep --strict "$app"
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :LyraSourceRevision' "$app/Contents/Info.plist")" == "$revision" ]] || {
     echo "Built application has the wrong source revision." >&2; exit 1;

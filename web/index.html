@@ -41,6 +41,7 @@
         <button id="project-sidebar-toggle" class="unload mobile-project-toggle" type="button" aria-controls="project-sidebar" aria-expanded="true">Чаты и проекты</button>
         <p id="project-active-agents" class="secondary" role="status" hidden></p>
       </header>
+      <p id="project-device-notice" class="project-device-notice secondary" role="status" hidden></p>
       <div id="command-external-host" class="command-external-host" hidden></div>
       <div class="project-split">
         <aside id="project-sidebar" class="project-sidebar" aria-label="Проекты и чаты">
@@ -601,14 +602,15 @@
                 </div>
                 <p id="paired-client-hint" class="secondary">Подключи ноутбук к Lyra для выполнения задач на этом ПК.</p>
                 <div class="device-actions">
-                  <button id="paired-pair" class="unload device-primary" type="button" disabled><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="4"/><path d="m11 11 9 9m-4-4 3-3m-6 0 3-3"/></svg><span id="paired-pair-label">Подключить устройство</span></button>
+                  <button id="paired-pair" class="unload device-primary" type="button" disabled><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="4"/><path d="m11 11 9 9m-4-4 3-3m-6 0 3-3"/></svg><span id="paired-pair-label">Создать код</span></button>
                   <a id="client-dashboard-link" class="unload device-primary" href="/client-dashboard" target="_blank" rel="noopener" hidden>Проекты клиента <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 5h6v6m0-6-9 9M19 13v5a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h5"/></svg></a>
                   <button id="paired-revoke" class="unload device-danger" type="button" hidden>Отозвать доступ</button>
                 </div>
                 <div id="paired-offer" class="device-fields device-offer" hidden>
                   <div class="device-offer-heading"><strong>Одноразовый код</strong><span id="paired-expiry" class="device-status" data-state="waiting"></span></div>
-                  <p class="secondary">Вставь код в Lyra Client на ноутбуке. Не передавай его другим людям.</p>
-                  <textarea id="paired-bundle" aria-label="Одноразовый код сопряжения" rows="3" readonly autocomplete="off" spellcheck="false"></textarea>
+                  <p class="secondary">На клиенте проверь IP и порт этого ПК, затем введи код.</p>
+                  <input id="paired-bundle" class="device-short-code" aria-label="Одноразовый код сопряжения" type="text" readonly autocomplete="off" spellcheck="false">
+                  <p id="paired-attempts" class="secondary"></p>
                   <div class="device-actions"><button id="paired-copy" class="unload device-primary" type="button"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>Копировать код</button><button id="paired-hide" class="unload" type="button">Скрыть код</button></div>
                 </div>
                 <div id="paired-permissions" class="device-permissions" hidden>
@@ -624,7 +626,7 @@
               <section class="device-card" aria-labelledby="device-web-title">
                 <div class="device-card-heading">
                   <span class="device-card-icon"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M7 6.5h.01M10 6.5h.01"/></svg></span>
-                  <div class="device-card-identity"><h3 id="device-web-title">Сетевой дашборд</h3><span class="secondary">HTTPS · только просмотр</span></div>
+                  <div class="device-card-identity"><h3 id="device-web-title">Сетевой дашборд</h3><span class="secondary">Через Lyra Client · только просмотр</span></div>
                   <span id="network-dashboard-state" class="device-status" data-state="offline" role="status">—</span>
                 </div>
                 <label class="pin pin-switch device-toggle" for="network-dashboard-enabled">
@@ -632,21 +634,7 @@
                     <input id="network-dashboard-enabled" class="visually-hidden" type="checkbox" role="switch" disabled><span class="settings-switch" aria-hidden="true"></span>
                   </label>
                 <p id="network-dashboard-hint" class="secondary">Без доступа к локальным настройкам, терминалу и проектам этого ПК.</p>
-                <div id="network-dashboard-details" class="device-fields device-network-details" hidden>
-                  <label for="network-dashboard-url">Приватная ссылка</label>
-                  <input id="network-dashboard-url" readonly autocomplete="off" spellcheck="false" type="password">
-                  <div class="device-actions"><button id="network-dashboard-copy" class="unload device-primary" type="button"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>Копировать ссылку</button><button id="network-dashboard-reveal" class="unload" type="button">Показать</button></div>
-                  <details id="network-dashboard-certificate" class="device-certificate">
-                    <summary><span>Сертификат HTTPS</span><span class="disclosure-chevron" aria-hidden="true"></span></summary>
-                    <div class="device-fields">
-                      <label for="network-dashboard-fingerprint">Отпечаток SHA-256</label>
-                      <textarea id="network-dashboard-fingerprint" rows="2" readonly spellcheck="false"></textarea>
-                      <button id="network-dashboard-cert" class="unload" type="button">Сохранить сертификат (.cer)</button>
-                      <p class="secondary">На другом устройстве проверь отпечаток и установи доверие только к этому сертификату перед открытием приватной ссылки.</p>
-                    </div>
-                  </details>
-                  <p class="secondary">При выключении доступ по ссылке отзывается. При повторном включении ключ и сертификат меняются.</p>
-                </div>
+                <p id="network-dashboard-details" class="secondary" hidden>Открой дашборд в Lyra Client. Отдельная ссылка и сертификат не нужны.</p>
                 <p id="network-dashboard-error" class="device-feedback" role="status" hidden></p>
               </section>
             </div>
@@ -1050,6 +1038,22 @@
           <dt title="Разница между общей занятой RAM и измеренными строками. Сюда может входить общая память, сжатая память и системные выделения.">Прочая память</dt><dd id="ram-unattributed-value"></dd>
         </div>
       </dl>
+    </div>
+  </dialog>
+  <div id="device-notifications" class="device-notifications" role="status" aria-live="polite" aria-relevant="additions"></div>
+  <template id="device-toast-connected-icon">
+    <span class="device-toast-icon" aria-hidden="true"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5h18v12H3zM2 21h20M8 11l3 3 5-6"/></svg></span>
+  </template>
+  <template id="device-toast-disconnected-icon">
+    <span class="device-toast-icon" aria-hidden="true"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5h18v12H3zM2 21h20M9 9l6 5m0-5-6 5"/></svg></span>
+  </template>
+  <dialog id="lyra-disconnected-dialog" class="lyra-disconnected-dialog" closedby="none" aria-labelledby="lyra-disconnected-title" aria-describedby="lyra-disconnected-detail">
+    <div class="lyra-disconnected-body">
+      <span class="lyra-disconnected-icon" aria-hidden="true"><svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M2 2l20 20M5 8a12 12 0 0 1 17 2M2 10l1-1m4 5a8 8 0 0 1 7-2m3 2 1 1m-8 3a3 3 0 0 1 4 0M12 21h.01"/></svg></span>
+      <h2 id="lyra-disconnected-title">Соединение с Lyra потеряно</h2>
+      <p id="lyra-disconnected-detail" class="secondary">Проверь, что приложение запущено.</p>
+      <div class="lyra-reconnecting"><span class="lyra-reconnecting-dot" aria-hidden="true"></span><span>Автоматическое переподключение…</span></div>
+      <button id="lyra-disconnected-retry" class="unload" type="button" autofocus>Повторить подключение</button>
     </div>
   </dialog>
   <template id="model-pin-icon">
