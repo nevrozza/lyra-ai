@@ -79,6 +79,8 @@ export function useModelMutation(channel = 'control') {
         /\/rustingstrata\/(start|stop|settings)$/.test(path) ? 'rs-engine' :
         /\/rustingstrata\/(connect|disconnect)$/.test(path) ? 'rs-catalog' : null;
       if (name) queueInvalidation(settingsKey(name), { queryKey: settingsKey(name) });
+      if (name === 'roles') queueInvalidation(['global', 'roles'], { queryKey: ['global', 'roles'] });
+      if (path === '/model/resources') queueInvalidation(['global', 'context-estimate'], { queryKey: ['global', 'context-estimate'] });
       if (path === '/model/rustingstrata/settings') queueInvalidation(settingsKey('rs-catalog'), { queryKey: settingsKey('rs-catalog') });
       if (path.endsWith('/analysis')) queueInvalidation(['global', 'benchmark-analysis'], { queryKey: ['global', 'benchmark-analysis'] });
     },

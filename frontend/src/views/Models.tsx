@@ -5,6 +5,9 @@ import { useMetrics } from '../state/metrics';
 import { useUi } from '../state/ui';
 import { QueryState } from '../components/QueryState';
 import { ModelDetails } from './ModelDetails';
+import { BenchmarkQueue } from './BenchmarkQueue';
+import { EngineControls } from './EngineControls';
+import { RoutingSettings, useRouting } from './RoutingSettings';
 
 const isRs = (name: string) => name.startsWith('rustingstrata::');
 const sameModel = (left: string, right: string) => left === right || left === right + ':latest' || left + ':latest' === right;
@@ -33,8 +36,9 @@ export function Models() {
   const run = useConnection(state => state.local);
   const selected = useUi(state => state.model);
   const select = useUi(state => state.selectModel);
-  const provider = useUi(state => state.provider);
-  const setProvider = useUi(state => state.selectProvider);
+  const routing = useRouting();
+  const provider = routing.mode === 'rustingstrata' ? 'rs' : routing.mode;
+  const setProvider = (value: 'both' | 'ollama' | 'rs') => routing.change(value === 'rs' ? 'rustingstrata' : value);
   const data = metrics.data;
   const sections = useMemo(() => {
     if (!data) return [];
@@ -49,11 +53,12 @@ export function Models() {
   return <div className="react-model-workspace"><section className="panel react-models">
     <header className="panel-header"><h2>Модели</h2>
       <div className="react-segments">{(['both', 'ollama', 'rs'] as const).map(item =>
-        <button type="button" key={item} aria-pressed={provider === item} onClick={() => setProvider(item)}>
+        <button type="button" key={item} aria-pressed={provider === item} disabled={routing.pending || !routing.editable} onClick={() => void setProvider(item)}>
           {item === 'both' ? 'Оба' : item === 'rs' ? 'RS' : 'Ollama'}
         </button>)}</div>
     </header>
     <div className="panel-body">
+      {routing.error && <p className="settings-feedback" data-error="true">{routing.error}</p>}
       <QueryState data={data} pending={metrics.isPending} error={metrics.error}>
         {data && sections.map(section => <div key={section.id} className="react-model-section">
           <div className="model-list-section"><span>{section.title}</span><span className="secondary">{section.live ? section.names.length : 'Нет связи · кэш'}</span></div>
@@ -70,6 +75,10 @@ export function Models() {
       </QueryState>
     </div>
   </section>
-  {data && inspected && <ModelDetails key={inspected} name={inspected} data={data} run={run}/>}
-  </div>;
+  <div className="react-model-side">
+    {data && inspected && <ModelDetails key={inspected} name={inspected} data={data} run={run}/>}
+    {data && <BenchmarkQueue data={data} run={run} mode={routing.mode} names={sections.flatMap(section => section.names)} inspected={inspected ?? undefined}/>}
+    {data && <RoutingSettings key={routing.mode} data={data} mode={routing.mode}/>}
+    {data && provider !== 'both' && <EngineControls key={provider} provider={provider} data={data} run={run}/>}
+  </div></div>;
 }

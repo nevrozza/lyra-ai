@@ -47,3 +47,15 @@
 .react-editor form, .react-editor-body { display: grid; gap: 12px; }
 .react-editor footer { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
 .react-editor label { display: grid; gap: 5px; font-size: .85rem; }
+
+.react-model-workspace { display:grid; grid-template-columns:minmax(230px,.8fr) minmax(0,1.3fr); gap:16px; align-items:start; }
+.react-model-side { display:grid; gap:16px; min-width:0; }
+.react-benchmark-facts { display:grid; grid-template-columns:repeat(auto-fit,minmax(110px,1fr)); gap:8px; }
+.react-benchmark-facts > span { display:grid; gap:4px; background:var(--surface-inset); padding:10px; border-radius:8px; font-size:.8rem; color:var(--muted); }
+.react-benchmark-facts strong { color:var(--text); }
+.react-benchmark-table { width:100%; border-collapse:collapse; font-size:.77rem; }
+.react-benchmark-table :is(th,td) { text-align:left; padding:7px; border-bottom:1px solid var(--line); }
+.react-batch-entry { display:flex; flex-wrap:wrap; justify-content:space-between; gap:6px; }
+.react-batch-entry small { flex-basis:100%; }
+.react-role-row { display:grid; grid-template-columns:80px minmax(0,1fr); align-items:center; gap:8px; }
+@media(max-width:850px) { .react-model-workspace { grid-template-columns:minmax(0,1fr); } }

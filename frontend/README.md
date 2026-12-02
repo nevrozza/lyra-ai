@@ -30,7 +30,8 @@ Migration checklist:
 - [x] Project/chat/group editors, folder selection, archive actions, queued tasks, shared CONTEXT.md editor with revision checks, bounded Markdown and basic saved tool details.
 - [ ] Projects: final parity (thinking controls, detailed tool/diff views, command approval integration, task diagnostic views, navigation polish and integration checks).
 - [x] Read-only model catalogs and model activity state; basic system telemetry.
-- [ ] Models: load/pin/unload, profiles, context, benchmarks, roles, RS import.
+- [x] Model load/pin/unload, descriptions, aliases, context/Auto estimates, Code Mode, basic benchmark results and ordered queues, separate export and analysis, server routing and roles, engine controls and RS import (code migrated; integration unverified).
+- [ ] Models: advanced benchmark scenario/diff/report parity, runtime/quality evidence and final UI polish.
 - [ ] System: telemetry, resource preferences, Pi runtime, startup, paired controls.
 - [ ] Tools: skills, MCP, sessions, commands, approval and notifications.
 - [ ] Client shell and shared design parity.

@@ -2,7 +2,6 @@ import { create } from 'zustand';
 import { validDevice } from '../api/scope';
 import { dashboardLocation, isView, type View } from './navigation';
 
-export type ProviderFilter = 'both' | 'ollama' | 'rs';
 type Selection = { project: number; chat: number };
 function initial() {
   const params = new URLSearchParams(window.location.search);
@@ -19,18 +18,16 @@ interface UiState {
   selections: Record<string, Selection | undefined>;
   archived: Record<string, boolean | undefined>;
   model: string | null;
-  provider: ProviderFilter;
   navigate(view: View): void;
   chooseDevice(device: string | null): void;
   restoreLocation(): void;
   select(scope: string, selection: Selection): void;
   showArchived(scope: string, archived: boolean): void;
   selectModel(model: string): void;
-  selectProvider(provider: ProviderFilter): void;
 }
 export const useUi = create<UiState>((set, get) => ({
   ...initial(),
-  selections: {}, archived: {}, model: null, provider: 'both',
+  selections: {}, archived: {}, model: null,
   navigate(view) {
     if (view === get().view) return;
     set({ view });
@@ -46,5 +43,4 @@ export const useUi = create<UiState>((set, get) => ({
   select(scope, selection) { set(state => ({ selections: { ...state.selections, [scope]: selection } })); },
   showArchived(scope, archived) { set(state => ({ archived: { ...state.archived, [scope]: archived } })); },
   selectModel(model) { set({ model }); },
-  selectProvider(provider) { set({ provider }); },
 }));

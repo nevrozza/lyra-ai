@@ -79,6 +79,7 @@ export interface Metrics {
   cached_ollama_models?: string[] | null;
   cached_rustingstrata_models?: string[] | null;
   inference_model_labels?: Record<string, string>;
+  model_aliases?: Record<string, string>;
   rustingstrata_catalog_online: boolean;
   rustingstrata_residency?: { model: string | null; loading: boolean; pinned: boolean; busy: number; supports_unload: boolean; context_tokens?: number } | null;
   ollama_managed?: boolean;

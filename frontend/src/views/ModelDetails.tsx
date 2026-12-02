@@ -17,7 +17,7 @@ export function loadedModel(name: string, data: Metrics) {
     return rs?.model === name ? { context_length: rs.context_tokens, pinned: rs.pinned, size_vram: undefined } : undefined;
   }
   const model = data.models?.find(item => sameModel(name, item.name));
-  return model ? { ...model, pinned: Date.parse(model.expires_at ?? '') - Date.now() > 365 * 86400_000 } : undefined;
+  return model ? { ...model, pinned: Date.parse(model.expires_at ?? '') - Date.now() > 100 * 365 * 86400_000 } : undefined;
 }
 export function modelLive(name: string, data: Metrics) {
   return isRs(name) ? data.rustingstrata_catalog_online && data.inference_models.includes(name) : Boolean(data.installed_models?.includes(name));
@@ -41,7 +41,7 @@ export function ModelDetails({ name, data, run }: { name: string; data: Metrics;
   const tokens = context === undefined ? saved?.context_tokens ?? null : context;
   const values = [...new Set([...presets, ...(tokens ? [tokens] : [])])].sort((a,b) => a-b);
   const memory = tokens == null ? estimate.data?.auto_memory : estimate.data?.memory_by_context?.[tokens];
-  const aliasValue = Object.hasOwn(data.inference_model_labels ?? {}, name) ? data.inference_model_labels![name] : '';
+  const aliasValue = Object.hasOwn(data.model_aliases ?? {}, name) ? data.model_aliases![name] : '';
   async function control(kind: 'load' | 'unload' | 'pin' | 'unpin') {
     if (kind === 'unload' && rs && !window.confirm('Выгрузка перезапустит RustingStrata и освободит все его модели. Продолжить?')) return;
     const request = actionRequest(name, kind);
@@ -52,7 +52,7 @@ export function ModelDetails({ name, data, run }: { name: string; data: Metrics;
     if ((await action.perform(modelPrefix(name) + '/context', body, name)).ok) setContext(undefined);
   }
   return <section className="panel react-model-detail">
-    <header className="panel-header"><h2>{aliasValue || name.replace(/^rustingstrata::/, '')}</h2><span className="secondary">{rs ? 'RS' : 'Ollama'}</span></header>
+    <header className="panel-header"><h2>{data.inference_model_labels?.[name] || name.replace(/^rustingstrata::/, '')}</h2><span className="secondary">{rs ? 'RS' : 'Ollama'}</span></header>
     <div className="panel-body react-editor-body">
       <div className="react-composer-actions">
         <button type="button" disabled={blocked || engineBlocked || Boolean(otherPinned) || Boolean(loaded)} onClick={() => void control('load')}>Загрузить</button>
