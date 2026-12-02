@@ -40,6 +40,11 @@ function renderPairing() {
   $("probe").disabled = locked || !address;
   $("pairing-ip").disabled = $("pairing-port").disabled = locked;
   $("pair-form").hidden = !checked;
+  if (!paired && checkedEndpoint && Date.now() >= checkedUntil) {
+    checkedEndpoint = ""; checkedUntil = 0;
+    $("pairing-code").value = "";
+    $("probe-result").textContent = "Проверка устарела. Проверь соединение ещё раз.";
+  }
   $("pairing-code").disabled = locked || !checked;
   $("pair").disabled = locked || !checked || !/^[A-HJ-NP-Z2-9]{3}-[A-HJ-NP-Z2-9]{3}$/.test(codeInput());
   $("paired-actions").hidden = !paired && !damaged;

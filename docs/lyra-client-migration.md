@@ -1,5 +1,7 @@
 # Lyra Client migration
 
+> **Current workflow:** use the [short-code pairing and network viewer](#current-short-code-pairing-and-network-viewer) section below. Earlier rollout notes describing JSON enrollment bundles, separate pairing windows and HTTPS on port 8791 are historical.
+
 > **Current status:** the paired client is the supported remote architecture.
 > The SSH transport, old setup UI and CLI entry points have been removed.
 > Earlier sections below document implementation history, not supported SSH

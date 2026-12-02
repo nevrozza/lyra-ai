@@ -129,7 +129,7 @@ export function startPairedDevices(api) {
   const revoke = get('paired-revoke');
   const permissions = get('paired-permissions');
   const engine = get('paired-engine');
-  const bundle = get('paired-bundle');
+  const codeInput = get('paired-bundle');
   const offerPanel = get('paired-offer');
   get('paired-devices-panel').hidden = false;
   get('paired-only-settings').hidden = false;
@@ -145,7 +145,7 @@ export function startPairedDevices(api) {
   function clearOffer() {
     offer = undefined;
     offerVisible = false;
-    bundle.value = '';
+    codeInput.value = '';
     offerPanel.hidden = true;
   }
   function render() {
@@ -206,7 +206,7 @@ export function startPairedDevices(api) {
     if (state?.device_id) clientLink.href = clientUrl();
     offerPanel.hidden = !offer || !offerVisible;
     if (offer) {
-      bundle.value = offerVisible ? offer.code : '';
+      codeInput.value = offerVisible ? offer.code : '';
       get('paired-attempts').textContent = 'Осталось попыток: ' + offer.attempts;
       get('paired-expiry').textContent = Math.floor(remaining / 60) + ':' + String(remaining % 60).padStart(2, '0');
       get('paired-copy').disabled = busy;
@@ -304,11 +304,11 @@ export function startPairedDevices(api) {
     });
   };
   engine.onchange = event => void mutate('engine-control', { enabled: event.target.checked });
-  get('paired-hide').onclick = () => { offerVisible = false; bundle.value = ''; render(); };
+  get('paired-hide').onclick = () => { offerVisible = false; codeInput.value = ''; render(); };
   get('paired-copy').onclick = async () => {
-    if (!offer || !offerVisible || !bundle.value) return;
-    try { await navigator.clipboard.writeText(bundle.value); }
-    catch { bundle.select(); clientError = 'Скопируй выделенный код вручную.'; render(); }
+    if (!offer || !offerVisible || !codeInput.value) return;
+    try { await navigator.clipboard.writeText(codeInput.value); }
+    catch { codeInput.select(); clientError = 'Скопируй выделенный код вручную.'; render(); }
   };
   startNetworkDashboard(api);
   render(); void refresh(); void refreshAddresses();

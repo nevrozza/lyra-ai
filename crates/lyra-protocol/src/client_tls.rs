@@ -564,6 +564,68 @@ impl HostLink {
 #[cfg(test)]
 mod pairing_proof_tests {
     use super::*;
+    #[tokio::test]
+    async fn discovery_does_not_create_offer_and_enrollment_requires_code() {
+        let host = Host::new(Identity::generate().unwrap(), None);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = listener.local_addr().unwrap();
+
+        // A probe is unauthenticated and must not create an offer or a
+        // device credential, even though it returns the public certificate.
+        let (discovered, probe) = tokio::join!(discover(endpoint), async {
+            let (socket, _) = listener.accept().await.unwrap();
+            host.accept(socket, |_| panic!("Probe must not enroll")).await
+        });
+        let peer = discovered.unwrap();
+        assert_eq!(peer.certificate_der(), host.identity.certificate_der());
+        assert_eq!(probe.err().unwrap().kind(), io::ErrorKind::WouldBlock);
+        assert!(host.code_status().is_none());
+        assert_eq!(host.pairing_status(), (false, false));
+
+        let (code, _, attempts) = host.offer_code().unwrap();
+        assert_eq!(attempts, 5);
+        let incorrect = if code == "ABC-DEF" { "ABC-DEG" } else { "ABC-DEF" };
+        tokio::time::sleep(ATTEMPT_INTERVAL + Duration::from_millis(50)).await;
+        let (client, server) = tokio::join!(
+            enroll_code(&peer, incorrect, |_, _| panic!("Wrong code must not persist")),
+            async {
+                let (socket, _) = listener.accept().await.unwrap();
+                host.accept(socket, |_| panic!("Wrong code must not enroll")).await
+            }
+        );
+        assert!(client.is_err());
+        assert!(server.is_err());
+        assert_eq!(host.code_status().unwrap().2, 4);
+        assert_eq!(host.pairing_status(), (false, false));
+
+        tokio::time::sleep(ATTEMPT_INTERVAL + Duration::from_millis(50)).await;
+        let mut client_device = None;
+        let mut host_device = None;
+        let (client, server) = tokio::join!(
+            enroll_code(&peer, &code, |saved_peer, token| {
+                assert_eq!(saved_peer.certificate_der(), host.identity.certificate_der());
+                client_device = Some(token.device_id());
+                Ok(())
+            }),
+            async {
+                let (socket, _) = listener.accept().await.unwrap();
+                host.accept(socket, |token| {
+                    host_device = Some(token.device_id());
+                    Ok(())
+                }).await
+            }
+        );
+        let client = client.unwrap();
+        let server = server.unwrap();
+        assert_eq!(client_device, host_device);
+        assert_eq!(host.paired_device_id(), host_device);
+        assert_eq!(host.pairing_status(), (true, false));
+        assert!(host.code_status().is_none());
+        assert_eq!(Some(server.device_id().to_owned()), host_device);
+        drop(client);
+        drop(server);
+    }
+
     #[test]
     fn matching_password_and_channel_required() {
         let (a, a_share) = pake_start("ABC-DEF", true);
