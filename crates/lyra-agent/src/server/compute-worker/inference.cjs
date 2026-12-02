@@ -44,6 +44,12 @@ if (process.platform === "win32") {
     fs.realpath.native = realpath.native;
     require("node:module").syncBuiltinESMExports();
 }
+// Capture the original private RPC pipe before Pi loads. Pi RPC mode
+// takes over process.stdout.write and redirects ordinary extension output
+// to stderr. Broker frames are protocol records, not extension diagnostics;
+// using the mutable stdout method would silently send the entire prompt to
+// stderr and leave the worker waiting for a reply that can never arrive.
+const writeRpc = process.stdout.write.bind(process.stdout);
 const { PassThrough } = require("node:stream");
 const readline = require("node:readline");
 const input = process.stdin;
@@ -81,9 +87,14 @@ function send(operation, data = {}) {
     const id = ++sequence;
     const promise = new Promise((resolve, reject) => {
         pending.set(id, { resolve, reject });
-        process.stdout.write(JSON.stringify({ type: "lyra_inference_request", id, operation, ...data }) + "\n", (error) => {
-            if (error && pending.delete(id)) reject(error);
-        });
+        try {
+            writeRpc(JSON.stringify({ type: "lyra_inference_request", id, operation, ...data }) + "\n", (error) => {
+                if (error && pending.delete(id)) reject(error);
+            });
+        } catch (error) {
+            pending.delete(id);
+            reject(error);
+        }
     });
     return { id, promise };
 }
