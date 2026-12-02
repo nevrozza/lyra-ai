@@ -10,6 +10,20 @@ const taskStatuses = {
   context_full: 'Ждёт восстановления контекста', output_limit: 'Ждёт продолжения после лимита генерации', failed: 'Ошибка', cancelled: 'Отменена', interrupted: 'Прервана', blocked: 'Заблокирована',
 };
 
+export function delegationProgress(phase) {
+  return ({
+    preparing: 'Подготавливаем задачу…',
+    preparing_provider: 'Подготавливаем движок и модель…',
+    connecting_workspace: 'Подключаем папку клиента…',
+    preparing_pi: 'Подготавливаем окружение Pi…',
+    starting_pi: 'Запускаем Pi…',
+    awaiting_provider: 'Ожидаем запрос Pi к движку…',
+    awaiting_first_token: 'Ожидаем первый токен · загрузка модели или обработка контекста…',
+    generating: 'Модель отвечает…',
+    finishing: 'Завершаем сессию…',
+  })[phase] ?? 'Выполняем задачу…';
+}
+
 function taskStatus(job) {
   if (job.external && job.status === 'queued') return 'Внешний шаг';
   return taskStatuses[job.status] ?? '';
@@ -315,7 +329,7 @@ export function createProjects({ onSelection = () => {} } = {}) {
     const currentTool = activeTools.find(tool => tool.phase === 'executing') ?? activeTools.at(-1);
     const toolStatus = currentTool?.phase === 'executing' ? 'Выполняем инструменты…'
       : currentTool?.phase === 'generating' ? 'Модель готовит вызов…'
-      : activeTools.length ? 'Ожидаем выполнение…' : 'Модель отвечает…';
+      : activeTools.length ? 'Ожидаем выполнение…' : delegationProgress(delegation?.[1].phase);
     const progressText = publicationError ? 'Не удалось сохранить результат. Проверь хранилище; задача не запускается повторно.' : stopping ? 'Останавливаем…' : contextNotice === 'compacting'
       ? 'Сжимаем историю…' : delegation ? toolStatus : contextPaused ? 'Задача ждёт восстановления контекста…' : outputPaused ? 'Задача ждёт продолжения после лимита генерации…' : interrupted ? 'Задача прервана. Проверь файлы и опиши оставшуюся работу.' : queued ? (owner.job.external ? 'Ждём результат от оркестратора…' : 'Задача в очереди…') : waiting ? 'Ожидаем в общей очереди…' : 'Отправляем…';
     const progress = get('project-progress-text');

@@ -82,8 +82,23 @@ pub(crate) struct LiveTool {
     pub preview_truncated: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RunPhase {
+    Preparing,
+    PreparingProvider,
+    ConnectingWorkspace,
+    PreparingPi,
+    StartingPi,
+    AwaitingProvider,
+    AwaitingFirstToken,
+    Generating,
+    Finishing,
+}
+
 #[derive(Serialize)]
 struct Delegation {
+    phase: RunPhase,
     model: String,
     project_session_id: Option<u64>,
     stopping: bool,
@@ -253,6 +268,13 @@ impl Snapshot {
             .map(|active| active.context_tokens)
     }
 
+    pub(crate) fn set_delegation_phase(&mut self, id: u64, phase: RunPhase) -> bool {
+        let Some(active) = self.delegations.get_mut(&id) else { return false; };
+        if active.phase == phase { return false; }
+        active.phase = phase;
+        true
+    }
+
     pub fn set_delegation_context_tokens(&mut self, id: u64, tokens: Option<u32>) {
         if let Some(active) = self.delegations.get_mut(&id) {
             active.context_tokens = tokens;
@@ -272,6 +294,7 @@ impl Snapshot {
         self.delegations.insert(
             self.next_delegation,
             Delegation {
+                phase: RunPhase::Preparing,
                 model: model.to_owned(),
                 project_session_id,
                 stopping: false,
@@ -837,5 +860,20 @@ mod benchmark_stop_tests {
         assert!(snapshot.busy());
         snapshot.finish_benchmark(Ok(()));
         assert!(!snapshot.busy());
+    }
+}
+
+#[cfg(test)]
+mod phase_tests {
+    use super::*;
+    #[test]
+    fn admitted_chat_is_preparing_until_execution_reports_progress() {
+        let mut state = Snapshot::new(None);
+        let id = state.begin_delegation("model", DelegationScope::Project { session_id: Some(1), work: true }).unwrap();
+        assert_eq!(serde_json::to_value(&state).unwrap()["delegations"][id.to_string()]["phase"], "preparing");
+        assert!(state.set_delegation_phase(id, RunPhase::AwaitingFirstToken));
+        assert!(!state.set_delegation_phase(id, RunPhase::AwaitingFirstToken));
+        assert_eq!(serde_json::to_value(&state).unwrap()["delegations"][id.to_string()]["phase"], "awaiting_first_token");
+        assert!(state.set_delegation_phase(id, RunPhase::Generating));
     }
 }

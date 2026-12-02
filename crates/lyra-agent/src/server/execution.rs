@@ -4,7 +4,7 @@ use std::{num::NonZeroU32, panic::AssertUnwindSafe, path::PathBuf, sync::Arc};
 use futures_util::FutureExt;
 use serde::{Deserialize, Serialize};
 
-use crate::{benchmark, run::{ContextNotice, DelegationScope}};
+use crate::{benchmark, run::{ContextNotice, DelegationScope, RunPhase}};
 use super::{
     App,
     context_policy::{AutoChoice, plan_context},
@@ -73,6 +73,12 @@ fn require_saved_chat(project: Option<u64>, chat: Option<u64>) -> Result<(u64, u
     match (project, chat) {
         (Some(project), Some(chat)) if project > 0 && chat > 0 => Ok((project, chat)),
         _ => Err("Model inference requires an existing saved project chat: provide project_id and project_session_id. Use save_project and create_project_session first, or enqueue a project task.".into()),
+    }
+}
+
+pub(super) fn report_phase(app: &App, id: u64, phase: RunPhase) {
+    if app.task.send_if_modified(|snapshot| snapshot.set_delegation_phase(id, phase)) && app.compute.is_some() {
+        lyra_protocol::client_connection::connection_log(&format!("host: delegation {id} phase {phase:?}"));
     }
 }
 
@@ -178,12 +184,22 @@ pub(super) async fn run_pi(
     drop(admission);
     let context_window = tokens.expect("Pi context selected before delegation");
     if app.resources.limits().collect_runtime {
-        // A manual-window run may start without any dashboard sample.
-        // Capture a baseline through the shared cache before model preparation.
-        super::runtime::sample_metrics(&app, false).await;
-        let record = model_settings(&app,&model).ok();
-        let cache=app.metrics.lock().await;
-        let baseline=cache.peek().filter(|(at,_)|at.elapsed()<std::time::Duration::from_secs(8));
+        // Runtime profiling is optional. For paired work never queue behind
+        // LAN dashboard telemetry or an unavailable secondary engine just
+        // to capture a baseline. The periodic sampler will observe the run.
+        if app.compute.is_none() {
+            super::runtime::sample_metrics(&app, false).await;
+        }
+        let record = if selection.source == "measured" && engine == Provider::RustingStrata {
+            model_settings(&app,&model).ok()
+        } else { None };
+        let cache = if app.compute.is_some() {
+            app.metrics.try_lock().ok()
+        } else {
+            Some(app.metrics.lock().await)
+        };
+        let baseline=cache.as_ref().and_then(|cache| cache.peek())
+            .filter(|(at,_)|at.elapsed()<std::time::Duration::from_secs(8));
         let identity=if engine==Provider::Ollama {
             baseline.and_then(|(_,metrics)|benchmark::current_runtime_identity(metrics,&model))
         }else if selection.source=="measured" {
@@ -218,6 +234,7 @@ pub(super) async fn run_pi(
             });
         }
     };
+    report_phase(&app, delegation, RunPhase::PreparingProvider);
     let store = app.clone();
     let target = model.clone();
     let prepared = tokio::task::spawn_blocking(move || engine.prepare_worker(&store, &target, context_window))

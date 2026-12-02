@@ -72,8 +72,17 @@ impl Broker {
         if self.active.is_some() {
             return Err("An inference request is already active; finish or cancel it first".into());
         }
-        validate_body(&body, &self.model)?;
-        let permit = UPSTREAM_SLOT.try_acquire().map_err(|_| "Previous compute inference is still closing; retry after it releases")?;
+        let log = lyra_protocol::client_connection::connection_log;
+        validate_body(&body, &self.model).map_err(|error| {
+            log("host: inference request validation rejected");
+            error
+        })?;
+        let permit = UPSTREAM_SLOT.try_acquire().map_err(|_| {
+            log("host: inference start blocked by previous upstream connection");
+            "Previous compute inference is still closing; retry after it releases"
+        })?;
+        log("host: sending inference request to local engine");
+        let started = std::time::Instant::now();
         let provider = self.provider.clone();
         let endpoint = self.endpoint.clone();
         let (sender, mut receiver) = mpsc::channel(4);
@@ -95,11 +104,13 @@ impl Broker {
                 Ok(response) => response,
                 Err(ureq::Error::Status(_, response)) => response,
                 Err(_) => {
+                    log("host: local inference provider unreachable or header deadline expired");
                     let _ = sender.blocking_send(json!({"error":"Local inference provider unreachable"}));
                     return;
                 }
             };
             let status = response.status();
+            log(&format!("host: engine response HTTP {status} after {}ms", started.elapsed().as_millis()));
             if !(200..=599).contains(&status) || (300..400).contains(&status) {
                 let _ = sender.blocking_send(json!({"error":"Provider redirect or unsupported status rejected"}));
                 return;

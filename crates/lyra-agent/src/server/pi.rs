@@ -5,7 +5,7 @@ use std::{
 };
 
 use serde_json::{Value, json};
-use crate::{benchmark::{CodeModeSample, tasks::{Fixture,Scenario}}, ollama, run::ContextNotice};
+use crate::{benchmark::{CodeModeSample, tasks::{Fixture,Scenario}}, ollama, run::{ContextNotice, RunPhase}};
 
 use super::{
     projects, providers::{PiProvider, Provider},
@@ -220,6 +220,9 @@ async fn run_inner(
             .ok_or("COMPUTE_ONLY: invalid remote project binding")?;
         Some(compute.root(project.project.id).ok_or("COMPUTE_ONLY: remote project not authorized")?)
     } else { None };
+    if remote.is_some() && !task.as_ref().is_some_and(|task| task.text_only) {
+        report_phase(task.as_ref(), RunPhase::ConnectingWorkspace);
+    }
     let mut remote_session = if let Some(compute) = remote {
         if task.as_ref().is_some_and(|task| task.text_only) {
             None
@@ -233,6 +236,7 @@ async fn run_inner(
     // healthy remote workspace session. Keep the remote slot until the client
     // acknowledges close. Cancellation or an uncertain workspace request still
     // drops the session fail-closed, invalidating the entire link epoch.
+    report_phase(task.as_ref(), RunPhase::Finishing);
     if let Some(session) = remote_session.take() {
         if let Err(error) = session.close().await {
             return Err(match result {
@@ -251,12 +255,14 @@ async fn run_session(
     remote_root: Option<lyra_protocol::workspace_manifest::RemoteRoot>,
     remote_session: &mut Option<super::node::Session>, benchmark_run: Option<BenchmarkRun<'_>>,
 ) -> Result<Reply, String> {
+    report_phase(task, RunPhase::PreparingPi);
     let mut prepared = prepare::prepare(model, config, context_tokens, task,
         protected_runtime, remote_session, benchmark_run).await?;
     let prepare::Policy { text_only, mcp_enabled, .. } = prepared.policy;
     let trace = task.map(|task| task.trace);
     let commands = trace;
     let context_window = prepared.context_window;
+    report_phase(task, RunPhase::StartingPi);
     let child = prepared.spawn(workspace, task, benchmark_run)
         .map_err(|error| format!("Could not start Pi: {error}"))?;
     let mut process = Process::new(child, mcp_enabled, prepared.protected_run.is_some(),
@@ -289,7 +295,21 @@ async fn run_session(
             task.trace.app().task.send_if_modified(|snapshot| snapshot.set_chat_tools(task.delegation, tools));
         }
     };
-    while let Some(event) = process.next_event(ready).await? {
+    // The extension-ready deadline only covers initialization. After the
+    // prompt is sent, require the protected broker to actually receive its
+    // first start request. Never apply this deadline to model loading,
+    // prefill, generation, or a later tool call.
+    let mut first_provider_deadline = None;
+    loop {
+        let next = match first_provider_deadline {
+            Some(deadline) => tokio::time::timeout_at(deadline, process.next_event(ready)).await
+                .map_err(|_| {
+                    lyra_protocol::client_connection::connection_log("host: Pi prompt sent but no inference broker start within 90s");
+                    "Protected Pi did not submit an inference request within 90 seconds after receiving the prompt. Check the Pi runtime and connection.log.".to_owned()
+                })??,
+            None => process.next_event(ready).await?,
+        };
+        let Some(event) = next else { break; };
         // Pi can emit message_end before appending the message to its session.
         // The next lifecycle event is emitted after that append has completed.
         let event_type = event["type"].as_str();
@@ -316,7 +336,15 @@ async fn run_session(
         }
         match event_type {
             Some("lyra_inference_request") if prepared.inference.is_some() => {
+                let starting = event["operation"] == "start";
+                if starting {
+                    first_provider_deadline = None;
+                    report_phase(task, RunPhase::AwaitingFirstToken);
+                }
                 let response = prepared.inference.as_mut().expect("protected inference broker").handle(&event).await?;
+                if starting && response["ok"] == false {
+                    lyra_protocol::client_connection::connection_log("host: inference broker start rejected");
+                }
                 rpc_send(process.stdin(), response).await?;
             }
             Some("auto_compaction_start") => {
@@ -360,6 +388,7 @@ async fn run_session(
                     Some("notify") if event["message"].as_str().is_some_and(|message| message.starts_with("lyra:provider-request:")) => {
                         let raw = event["message"].as_str().unwrap_or_default().trim_start_matches("lyra:provider-request:");
                         if let Ok(value) = serde_json::from_str::<Value>(raw) {
+                            if protected_runtime.is_none() { report_phase(task, RunPhase::AwaitingFirstToken); }
                             outcome.provider_request(value);
                             log(Kind::Pi, "Provider request limits (hook)", raw, None);
                         }
@@ -387,6 +416,10 @@ async fn run_session(
                         )
                         .await?;
                         ready = true;
+                        report_phase(task, RunPhase::AwaitingProvider);
+                        if protected_runtime.is_some() {
+                            first_provider_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(90));
+                        }
                     }
                     Some("input") if ready => {
                         tools.handle(&event, stdin, remote_session, &mut outcome, &mut tool_stream, &log).await?;
@@ -424,6 +457,10 @@ async fn run_session(
                 let update = &event["assistantMessageEvent"];
                 if tool_stream.update(update, &event["message"]) {
                     publish_tools(&tool_stream);
+                }
+                if update["delta"].as_str().is_some_and(|delta| !delta.is_empty())
+                    || matches!(update["type"].as_str(), Some("toolcall_start" | "toolcall_delta" | "toolcall_end")) {
+                    report_phase(task, RunPhase::Generating);
                 }
                 if let Some(delta) = update["delta"].as_str() {
                     match update["type"].as_str() {
@@ -526,6 +563,12 @@ async fn run_session(
     Ok(outcome.finish(classified, work_mode || benchmark_run.is_some(),
         sample_ollama.then_some(prepared.backend.as_str()), benchmark_run.map(|run| run.provider), &log).await)
 
+}
+
+fn report_phase(task: Option<&Task<'_>>, phase: RunPhase) {
+    if let Some(task) = task {
+        super::execution::report_phase(task.trace.app(), task.delegation, phase);
+    }
 }
 
 fn report_context(task: Option<&Task<'_>>, notice: ContextNotice) {
