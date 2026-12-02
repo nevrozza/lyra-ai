@@ -181,6 +181,9 @@ impl Access {
         }
         let (store, host) = self.identity(state)?;
         if host.pairing_status().1 { return Err(io::Error::other("Pairing is blocked; resolve credential storage first")); }
+        let disabled = Config { enabled: false, endpoint: config.endpoint };
+        self.save(disabled)?;
+        state.config = disabled;
         Self::stop_locked(state).await?;
         if self.local.other_scope_present() {
             return Err(io::Error::other("Previous client execution has not drained"));
