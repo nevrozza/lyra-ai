@@ -191,7 +191,7 @@ pub(super) async fn sample_metrics(app: &App, fresh: bool) -> telemetry::Metrics
     if fresh { cache.invalidate(); }
     let metrics = cache.sample().await;
     if let Some((at, sample)) = cache.peek() {
-        app.runtime_profiles.observe(at, sample, app.task.borrow().active_delegation_count() > 1);
+        app.runtime_profiles.observe(at, sample, app.any_parallel());
     }
     metrics
 }
