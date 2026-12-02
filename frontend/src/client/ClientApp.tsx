@@ -8,7 +8,7 @@ type View=typeof views[number];
 const titles:Record<View,string>={projects:'Проекты',system:'Система',connection:'Подключение',overview:'Обзор'};
 const states:Record<string,string>={not_paired:'Нет сопряжения',connecting:'Подключение',syncing:'Синхронизация',ready:'Подключено',reconnecting:'Переподключение',credential_error:'Ошибка сопряжения',stopped:'Остановлено'};
 function initial():View|undefined{try{const saved=sessionStorage.getItem('lyra-client-view');return views.find(v=>v===saved);}catch{return undefined;}}
-export function ClientApp(){
+export function ClientApp({openViewer}:{openViewer():void}){
   const query=useStatus(true);
   const status=currentStatus(query);
   const [selected,setSelected]=useState(initial);
@@ -26,7 +26,7 @@ export function ClientApp(){
       {(view==='connection'||view==='overview')&&<ClientConnection status={status}/>}
       {(view==='projects'||view==='overview')&&<ClientProjects status={status}/>}
       <ClientApprovals status={status} visible={view==='projects'||view==='overview'||approvals>0||Boolean(status?.approvals.some(a=>a.running))}/>
-      {(view==='system'||view==='overview')&&<ClientResources status={status}/>}
+      {(view==='system'||view==='overview')&&<ClientResources status={status} openViewer={openViewer}/>}
       {(view==='connection'||view==='system'||view==='overview')&&<ClientMcp status={status}/>}
     </div>
   </main>;

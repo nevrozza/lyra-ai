@@ -1,3 +1,5 @@
+import {useEffect,useState} from 'react';
+import {Viewer} from './Viewer';
 import {createRoot} from 'react-dom/client';
 import {QueryClientProvider} from '@tanstack/react-query';
 import {initializeOwner} from './api';
@@ -7,4 +9,10 @@ import '../../../web/app.css';
 import '../../../web/client.css';
 import '../dashboard.css';
 initializeOwner();
-createRoot(document.getElementById('root')!).render(<QueryClientProvider client={clientQueries}><ClientApp/></QueryClientProvider>);
+function Shell(){
+  const [viewer,setViewer]=useState(()=>location.pathname==='/viewer');
+  useEffect(()=>{const update=()=>setViewer(location.pathname==='/viewer');window.addEventListener('popstate',update);return()=>window.removeEventListener('popstate',update);},[]);
+  function navigate(next:boolean){history.pushState(null,'',next?'/viewer':'/');setViewer(next);}
+  return viewer?<Viewer back={()=>navigate(false)}/>:<ClientApp openViewer={()=>navigate(true)}/>;
+}
+createRoot(document.getElementById('root')!).render(<QueryClientProvider client={clientQueries}><Shell/></QueryClientProvider>);

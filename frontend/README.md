@@ -39,7 +39,8 @@ Migration checklist:
 - [x] Shell-level local command and connection notifications; reconnect without navigation.
 - [ ] Tools: structured MCP editor parity and final verification.
 - [x] Separate React Client entry, owner token transport, pairing/probe, registered projects and local approvals, compute resources and engine controls, MCP configuration reveal (source migrated; not yet served by Rust).
-- [ ] Client network viewer, shared design parity and integration verification.
+- [x] Client network viewer using only its restricted read endpoint; in-app navigation.
+- [ ] Client shared design parity and integration verification.
 - [ ] Reproducible lockfile/build, Rust embedding, release integration, regression tests.
 - [ ] Remove old dashboard entry/controllers only after parity; final single PR.
 
