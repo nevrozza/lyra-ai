@@ -20,7 +20,7 @@ curl --disable --fail --silent --show-error --location --proto '=https' --proto-
 mkdir "$stage/source"
 /usr/bin/ditto -x -k "$stage/source.zip" "$stage/source"
 source="$stage/source/lyra-ai-$revision"
-[[ -d "$source" && ! -L "$source" && -f "$source/Cargo.toml" && -f "$source/Cargo.lock" && -f "$source/crates/lyra-client/Cargo.toml" && -f "$source/Build-Lyra-Client-App.sh" ]] || {
+[[ -d "$source" && ! -L "$source" && -f "$source/Cargo.toml" && -f "$source/Cargo.lock" && -f "$source/crates/lyra-client/Cargo.toml" && -f "$source/crates/lyra-agent/Cargo.toml" && -f "$source/crates/lyra-protocol/Cargo.toml" && -f "$source/crates/lyra-workspace/Cargo.toml" && -f "$source/Build-Lyra-Client-App.sh" ]] || {
     echo "Invalid Lyra source archive." >&2; exit 1;
 }
 cd "$source"

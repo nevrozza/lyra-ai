@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import test from 'node:test';
 
-const source = readFileSync(new URL('../../src/server/commands/provider-request.ts', import.meta.url), 'utf8');
+const source = readFileSync(new URL('../../crates/lyra-agent/src/server/commands/provider-request.ts', import.meta.url), 'utf8');
 function prepare(env, payload) {
   const context = vm.createContext({ process: { env }, payload });
   vm.runInContext(source, context);

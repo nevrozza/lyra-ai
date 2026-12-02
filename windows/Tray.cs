@@ -109,7 +109,7 @@ namespace LyraTray
             try
             {
                 Console.WriteLine("Building Lyra in release mode...");
-                build = job.Start(cargo, "build --release --locked --bin " + AgentBinary +
+                build = job.Start(cargo, "build --release --locked -p " + AgentBinary + " --bin " + AgentBinary +
                     " --target-dir \"" + target + "\"", root, Log("build"));
                 FollowLog("build");
                 timer.Start();

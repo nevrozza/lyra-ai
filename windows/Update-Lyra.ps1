@@ -21,8 +21,15 @@ function Get-ArchiveVersion($Revision) {
 
 function Test-ArchiveVersion($Directory) {
     (Test-Path -LiteralPath (Join-Path $Directory 'Start-Lyra.ps1') -PathType Leaf) -and
+    (Test-Path -LiteralPath (Join-Path $Directory 'Cargo.toml') -PathType Leaf) -and
     (Test-Path -LiteralPath (Join-Path $Directory 'Cargo.lock') -PathType Leaf) -and
-    (Test-Path -LiteralPath (Join-Path $Directory 'windows\Update-Lyra.ps1') -PathType Leaf)
+    (Test-Path -LiteralPath (Join-Path $Directory 'windows\Update-Lyra.ps1') -PathType Leaf) -and
+    (
+        # Keep already-installed pre-workspace archives usable for fallback.
+        ((Test-Path -LiteralPath (Join-Path $Directory 'crates\lyra-agent\Cargo.toml') -PathType Leaf) -and
+         (Test-Path -LiteralPath (Join-Path $Directory 'crates\lyra-agent\src\main.rs') -PathType Leaf)) -or
+        (Test-Path -LiteralPath (Join-Path $Directory 'src\main.rs') -PathType Leaf)
+    )
 }
 
 function Receive-ArchiveVersion($Revision) {
