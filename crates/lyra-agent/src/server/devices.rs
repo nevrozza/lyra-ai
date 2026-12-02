@@ -73,7 +73,7 @@ async fn remove_runtime(State(app): State<Arc<App>>, Json(request): Json<RemoveR
     // disconnects. Installation cannot race a detached removal.
     tokio::task::spawn_blocking(move || {
         let _guard = app.device_setup.try_lock().map_err(|_| (StatusCode::CONFLICT, "Device setup is busy".into()))?;
-        if app.task.borrow().closed() || app.task.borrow().busy() {
+        if app.other_scope_present() || app.task.borrow().closed() || app.task.borrow().busy() {
             return Err(bad("Stop active work before removing a managed runtime"));
         }
         let selected = super::managed_runtime::selected().map_err(failed)?;
