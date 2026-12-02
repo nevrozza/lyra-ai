@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use tokio::{net::TcpListener, sync::{Mutex, watch}, task::{JoinHandle, JoinSet}};
 use crate::{Options, run::Snapshot};
 use super::{App, compute_worker, mcp, node, projects, remote_workspaces,
-    paired_dashboard::Dashboard, network_dashboard::NetworkDashboard};
+    paired_dashboard::Dashboard};
 
 fn runtime(options: &Options) -> io::Result<compute_worker::Runtime> {
     compute_worker::Runtime::new(
@@ -71,12 +71,10 @@ struct Listening {
     stop: watch::Sender<bool>,
     status: watch::Receiver<HostStatus>,
     task: JoinHandle<io::Result<()>>,
-    network: NetworkDashboard,
 }
 impl Listening {
     async fn stop(self) -> io::Result<()> {
         self.stop.send_replace(true);
-        let _ = self.network.set_enabled(false).await;
         self.task.await.map_err(io::Error::other)?
     }
 }
@@ -98,7 +96,7 @@ pub(super) struct Access {
 }
 impl Access {
     pub(super) fn new(options: Options, data: PathBuf, local: Arc<App>) -> Self {
-        Self { options, data, dashboard: Arc::new(Dashboard::new(local.clone())), local, state: Mutex::default() }
+        Self { options, data, dashboard: Arc::new(Dashboard::new()), local, state: Mutex::default() }
     }
 
     fn path(&self) -> PathBuf { self.data.join("remote-access.json") }
@@ -145,7 +143,10 @@ impl Access {
     }
 
     async fn stop_locked(state: &mut State) -> io::Result<()> {
-        if let Some((_, host)) = &state.identity { host.cancel_offer(); }
+        if let Some((_, host)) = &state.identity {
+            host.cancel_offer();
+            host.set_viewer_enabled(false);
+        }
         if let Some(running) = state.running.take() { running.stop().await?; }
         Ok(())
     }
@@ -202,8 +203,7 @@ impl Access {
             let (options, data, local, dashboard, host) = (options.clone(), data.clone(), local.clone(), dashboard.clone(), handler_host.clone());
             async move { serve_epoch(link, &options, &data, host, &local, &dashboard).await }
         }));
-        state.running = Some(Listening { endpoint: config.endpoint, stop, status: status_rx, task,
-            network: NetworkDashboard::new(config.endpoint.into(), self.dashboard.clone()) });
+        state.running = Some(Listening { endpoint: config.endpoint, stop, status: status_rx, task });
         Ok(())
     }
 
@@ -229,19 +229,26 @@ impl Access {
         });
         let device = state.identity.as_ref().and_then(|(_, host)| host.paired_device_id());
         let epoch = device.as_deref().and_then(|id| self.dashboard.epoch_for(id));
+        let code = state.identity.as_ref().and_then(|(_, host)| host.code_status())
+            .map(|(code, expires_seconds, attempts)| json!({"code": code, "expires_seconds": expires_seconds, "attempts": attempts}));
         json!({"enabled": state.running.is_some(), "endpoint": state.config.endpoint,
             "paired": paired, "blocked": blocked, "engine_control": engine_control,
-            "transport": transport, "dashboard_epoch": epoch, "device_id": device, "client_ready": epoch.is_some(),
+            "transport": transport, "dashboard_epoch": epoch, "device_id": device, "client_ready": epoch.is_some(), "pairing_code": code,
             "error": state.error})
     }
 
     pub(super) async fn pair(&self) -> io::Result<Value> {
         let mut state = self.state.lock().await;
-        let endpoint = state.running.as_ref().filter(|run| !run.task.is_finished())
-            .ok_or_else(|| io::Error::other("Enable remote access first"))?.endpoint;
+        state.running.as_ref().filter(|run| !run.task.is_finished())
+            .ok_or_else(|| io::Error::other("Enable remote access first"))?;
         let (_, host) = self.identity(&mut state)?;
-        let bundle = host.offer(endpoint.into())?;
-        Ok(json!({"bundle": bundle, "expires_seconds": 300}))
+        let (code, expires_seconds, attempts) = host.offer_code()?;
+        Ok(json!({"code": code, "expires_seconds": expires_seconds, "attempts": attempts}))
+    }
+
+    pub(super) async fn cancel_pairing_code(&self) {
+        let state = self.state.lock().await;
+        if let Some((_, host)) = &state.identity { host.cancel_offer(); }
     }
 
     pub(super) async fn revoke(&self) -> io::Result<()> {
@@ -258,18 +265,22 @@ impl Access {
 
     pub(super) async fn network_status(&self) -> Value {
         let state = self.state.lock().await;
-        match &state.running {
-            Some(run) if !run.task.is_finished() => run.network.status().await,
-            _ => json!({"available": false, "enabled": false}),
-        }
+        let available = state.running.as_ref().is_some_and(|run| !run.task.is_finished());
+        let enabled = available && state.identity.as_ref().is_some_and(|(_, host)| host.viewer_enabled());
+        let connected = state.identity.as_ref().and_then(|(_, host)| host.paired_device_id())
+            .is_some_and(|device| self.dashboard.epoch_for(&device).is_some());
+        json!({"available": available, "enabled": enabled, "connected": connected})
     }
 
     pub(super) async fn network_toggle(&self, enabled: bool) -> Result<Value, (axum::http::StatusCode, &'static str)> {
         let state = self.state.lock().await;
-        match &state.running {
-            Some(run) if !run.task.is_finished() => run.network.set_enabled(enabled).await,
-            _ => Err((axum::http::StatusCode::CONFLICT, "Enable remote access first")),
+        if !state.running.as_ref().is_some_and(|run| !run.task.is_finished()) {
+            return Err((axum::http::StatusCode::CONFLICT, "Enable remote access first"));
         }
+        let (_, host) = state.identity.as_ref().ok_or((axum::http::StatusCode::CONFLICT, "No host identity"))?;
+        host.set_viewer_enabled(enabled);
+        let connected = host.paired_device_id().is_some_and(|device| self.dashboard.epoch_for(&device).is_some());
+        Ok(json!({"available": true, "enabled": host.viewer_enabled(), "connected": connected}))
     }
 
     pub(super) async fn client_dashboard(&self, request: axum::extract::Request) -> axum::response::Response {

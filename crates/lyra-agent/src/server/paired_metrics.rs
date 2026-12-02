@@ -44,10 +44,21 @@ async fn snapshot(app: &Arc<App>, host: &Host, device: &str) -> Value {
         (catalog, residency, ollama_managed, strata_managed)
     }).await.unwrap_or_default();
     let (active, busy) = app.global_activity();
+    let viewer_enabled = host.viewer_enabled_for(device);
+    // Only the already approved client project names. No filesystem paths,
+    // prompts, local projects or command state are exported.
+    let viewer_projects = if viewer_enabled {
+        app.compute.as_ref().map(|compute| {
+            let roots = compute.roots.read().expect("compute roots");
+            roots.values().take(64).map(|root| root.name.chars().take(MAX_NAME_CHARS).collect::<String>()).collect::<Vec<_>>()
+        })
+    } else { None };
     json!({
         "hardware": hardware,
         "active_tasks": active,
         "engine_control": host.engine_control_for(device),
+        "viewer_enabled": viewer_enabled,
+        "viewer_projects": viewer_projects,
         "busy": busy,
         "ollama": {
             "catalog": names(metrics.installed_models()),

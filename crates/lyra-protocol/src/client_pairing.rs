@@ -152,3 +152,72 @@ impl Offer {
 
     pub fn revoke(&mut self) { self.bundle = None; }
 }
+
+const CODE_ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+const CODE_ATTEMPTS: u8 = 5;
+
+pub fn normalize_code(input: &str) -> io::Result<String> {
+    let code = input.trim().to_ascii_uppercase();
+    let raw = match code.as_bytes() {
+        [a,b,c,b'-',d,e,f] => [*a,*b,*c,*d,*e,*f],
+        [a,b,c,d,e,f] => [*a,*b,*c,*d,*e,*f],
+        _ => return Err(invalid()),
+    };
+    if !raw.iter().all(|byte| CODE_ALPHABET.contains(byte)) { return Err(invalid()); }
+    Ok(format!("{}-{}", std::str::from_utf8(&raw[..3]).map_err(|_| invalid())?,
+        std::str::from_utf8(&raw[3..]).map_err(|_| invalid())?))
+}
+
+/// A one-time password, used only inside SPAKE2, never as a wire token.
+pub struct ShortOffer {
+    code: zeroize::Zeroizing<String>,
+    generation: Token,
+    expires: Instant,
+    attempts: u8,
+}
+
+impl ShortOffer {
+    pub fn new() -> io::Result<Self> {
+        let mut bytes = [0u8; 6];
+        getrandom::fill(&mut bytes).map_err(|error| io::Error::other(error.to_string()))?;
+        for byte in &mut bytes { *byte = CODE_ALPHABET[usize::from(*byte & 31)]; }
+        let code = normalize_code(std::str::from_utf8(&bytes).map_err(|_| invalid())?)?;
+        Ok(Self { code: zeroize::Zeroizing::new(code), generation: Token::generate()?, expires: Instant::now() + LIFETIME, attempts: CODE_ATTEMPTS })
+    }
+
+    pub fn view(&self) -> Option<(String, u64, u8)> {
+        let remaining = self.expires.checked_duration_since(Instant::now())?;
+        if self.attempts == 0 { return None; }
+        Some((self.code.as_str().to_owned(), remaining.as_secs().saturating_add(1), self.attempts))
+    }
+
+    pub fn begin(&mut self) -> io::Result<(String, String)> {
+        if self.view().is_none() { return Err(invalid()); }
+        self.attempts -= 1;
+        Ok((self.code.as_str().to_owned(), self.generation.expose()))
+    }
+
+    pub fn consume(&self, generation: &str) -> io::Result<()> {
+        if Instant::now() >= self.expires || !self.generation.matches(generation) { return Err(invalid()); }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod short_code_tests {
+    use super::*;
+    #[test]
+    fn code_format_and_attempt_limit() {
+        let mut offer = ShortOffer::new().unwrap();
+        let (code, _, remaining) = offer.view().unwrap();
+        assert_eq!(code.len(), 7);
+        assert_eq!(remaining, 5);
+        assert_eq!(normalize_code(&code.to_lowercase()).unwrap(), code);
+        assert!(normalize_code("000-111").is_err());
+        let mut generation = String::new();
+        for _ in 0..5 { generation = offer.begin().unwrap().1; }
+        assert!(offer.begin().is_err());
+        assert!(offer.consume(&generation).is_ok());
+        assert!(ShortOffer::new().unwrap().consume(&generation).is_err());
+    }
+}

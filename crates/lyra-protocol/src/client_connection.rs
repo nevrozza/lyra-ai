@@ -180,6 +180,7 @@ where
                     status.send_replace(HostStatus::Authenticated { device_id: link.device_id().to_owned() });
                     drive(handle, &mut stop, handler(link)).await?;
                 }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {},
                 Err(error) => {
                     eprintln!("Lyra host authentication failed: {:?}", error.kind());
                     if !delay(&mut stop, Duration::from_secs(1)).await { return Ok(()); }

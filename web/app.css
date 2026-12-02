@@ -1561,10 +1561,9 @@ dialog::backdrop { background: #090b0da8; }
 .device-actions .device-primary:hover:not(:disabled) { background: #d7f6b6; }
 .device-actions .device-danger:not(:disabled) { color: #f0ac9c; }
 .device-actions .device-danger:hover:not(:disabled) { border-color: #65413d; background: #342422; }
-.device-offer, .device-network-details { background: var(--surface-inset); padding: 12px; border-radius: 10px; }
+.device-offer { background: var(--surface-inset); padding: 12px; border-radius: 10px; }
 .device-offer-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
 .device-offer-heading strong, .device-permissions h4 { margin: 0; font-size: .82rem; font-weight: 600; }
-.device-offer #paired-bundle { word-break: break-all; }
 .device-permissions { display: grid; gap: 8px; padding-top: 12px; border-top: 1px solid var(--line-subtle); }
 .device-permissions .device-toggle { border: 0; padding: 0; }
 .device-feedback { margin: 0; padding: 9px 10px; background: #342422; color: #f0ac9c; font-size: .76rem; line-height: 1.5; border-radius: 8px; overflow-wrap: anywhere; white-space: pre-wrap; }
@@ -1593,3 +1592,5 @@ dialog::backdrop { background: #090b0da8; }
 /* A disconnected client remains a readable project source. */
 .project-device-notice { margin: 10px 14px 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: 9px; background: var(--surface-inset); color: #e0bf83; font-size: .79rem; }
 .project-composer textarea[readonly] { cursor: default; }
+
+.device-card .device-fields > .device-short-code { text-align: center; font: 650 1.65rem/1.5 var(--mono); letter-spacing: .12em; color: var(--accent); padding: 14px; }

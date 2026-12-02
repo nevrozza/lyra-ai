@@ -1,10 +1,10 @@
 <!doctype html>
-<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="dark"><title>Lyra · Сетевой дашборд</title><link rel="icon" href="/lyra.svg"><link rel="stylesheet" href="/app.css"><script type="module" src="/viewer.js"></script></head>
-<body><main class="shell">
-<header class="topbar"><h1 class="identity">Lyra · Система</h1><p id="viewer-status" class="secondary" role="status">Подключение…</p></header>
-<p class="secondary">Сетевая панель · только просмотр</p>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="dark"><title>Lyra · Сетевой дашборд</title><link rel="stylesheet" href="/style.css"><script defer src="/owner-ui.js"></script><script defer src="/viewer.js"></script></head>
+<body class="lyra-client"><main class="client-shell">
+<header class="client-header"><div class="client-identity"><h1>Lyra<span class="client-star" aria-hidden="true">✦</span></h1><p>Сетевой дашборд · только просмотр</p></div><span id="viewer-status" class="badge" role="status">Подключение…</span></header>
+<p><a href="/">← Lyra Client</a></p><p id="error" role="alert" hidden></p>
 <div id="viewer-content" hidden>
-<section class="panel"><header class="panel-header"><h2>Система</h2><span id="viewer-work" class="secondary"></span></header><div class="panel-body device-fields"><p id="viewer-cpu"></p><p id="viewer-ram"></p><div id="viewer-gpus" class="device-fields"></div></div></section>
-<section class="panel"><header class="panel-header"><h2>Модели</h2></header><div class="panel-body device-fields"><strong>Ollama</strong><ul id="viewer-ollama"></ul><strong>RustingStrata · кэш</strong><ul id="viewer-strata"></ul></div></section>
-<section class="panel"><header class="panel-header"><h2>Проекты клиента</h2></header><div class="panel-body"><ul id="viewer-projects"></ul></div></section>
+<section><h2>Система</h2><p id="viewer-work"></p><p id="viewer-cpu"></p><p id="viewer-ram"></p><div id="viewer-gpus"></div></section>
+<section><h2>Модели</h2><strong>Ollama</strong><ul id="viewer-ollama"></ul><strong>RustingStrata</strong><ul id="viewer-strata"></ul></section>
+<section><h2>Проекты клиента</h2><ul id="viewer-projects"></ul></section>
 </div></main></body></html>
