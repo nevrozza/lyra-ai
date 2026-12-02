@@ -16,7 +16,7 @@ use tokio_rustls::{
         pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName}},
 };
 
-use crate::{client_link::{Handle, Incoming, Link, Role}, client_pairing::{Bundle, Offer, Token, allowed_endpoint}};
+use crate::{client_link::{Handle, Incoming, Link, Role}, client_pairing::{Bundle, Offer, ShortOffer, Token, allowed_endpoint, normalize_code}};
 
 const NAME: &str = "lyra-compute.local";
 const ALPN: &[u8] = b"lyra-client/1";
@@ -26,6 +26,8 @@ const MAX_AUTH: usize = 1024;
 const MAX_CERT: usize = 4096;
 const MAX_PAIRING: usize = 8192;
 const ATTEMPT_INTERVAL: Duration = Duration::from_secs(1);
+const DISCOVERY: &[u8] = b"LYRA-PAIR-1\n";
+const EXPORTER: &[u8] = b"EXPORTER-Lyra-SPAKE2-v1";
 
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "Invalid Lyra TLS identity or authentication")
@@ -166,7 +168,7 @@ impl Pairing {
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum Kind { Enroll, Connect }
+enum Kind { Enroll, Connect, EnrollCode }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -181,6 +183,87 @@ struct AuthRequest {
 enum AuthReply {
     Connected { version: u16 },
     Enrolled { version: u16, token: String },
+    CodeChallenge { version: u16, share: String, proof: String },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CodeConfirmation { proof: String }
+
+fn share_bytes(value: &str) -> io::Result<Vec<u8>> {
+    let bytes = URL_SAFE_NO_PAD.decode(value).map_err(|_| invalid())?;
+    if bytes.len() != 33 { return Err(invalid()); }
+    Ok(bytes)
+}
+
+fn pake_start(code: &str, client_side: bool) -> (spake2::Spake2<spake2::Ed25519Group>, Vec<u8>) {
+    let password = spake2::Password::new(code.as_bytes());
+    let client = spake2::Identity::new(b"lyra-client-pair-v1");
+    let host = spake2::Identity::new(b"lyra-host-pair-v1");
+    if client_side { spake2::Spake2::start_a(&password, &client, &host) }
+    else { spake2::Spake2::start_b(&password, &client, &host) }
+}
+
+fn proof_input(binding: &[u8; 32], client_side: bool) -> Vec<u8> {
+    let mut message = if client_side { b"lyra-client-confirm-v1".to_vec() }
+        else { b"lyra-host-confirm-v1".to_vec() };
+    message.extend_from_slice(binding);
+    message
+}
+
+fn proof(key: &[u8], binding: &[u8; 32], client_side: bool) -> String {
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key);
+    URL_SAFE_NO_PAD.encode(ring::hmac::sign(&key, &proof_input(binding, client_side)).as_ref())
+}
+
+fn verify_proof(key: &[u8], binding: &[u8; 32], client_side: bool, candidate: &str) -> io::Result<()> {
+    let bytes = URL_SAFE_NO_PAD.decode(candidate).map_err(|_| denied())?;
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key);
+    ring::hmac::verify(&key, &proof_input(binding, client_side), &bytes).map_err(|_| denied())
+}
+
+/// Unauthenticated discovery supplies a candidate certificate only. It
+/// never creates a code or exposes credentials. PAKE authenticates the
+/// exact TLS channel before the certificate is persisted.
+pub async fn discover(endpoint: SocketAddr) -> io::Result<Peer> {
+    if !allowed_endpoint(endpoint) { return Err(invalid()); }
+    timed(async move {
+        let mut stream = TcpStream::connect(endpoint).await?;
+        stream.write_all(DISCOVERY).await?;
+        stream.flush().await?;
+        let length = stream.read_u32().await? as usize;
+        if length == 0 || length > MAX_CERT { return Err(invalid()); }
+        let mut certificate = vec![0; length];
+        stream.read_exact(&mut certificate).await?;
+        Peer::from_der(endpoint, certificate)
+    }).await
+}
+
+/// Initial certificate trust is granted only after mutual PAKE proof bound
+/// to the TLS exporter. The short code never appears on the wire.
+pub async fn enroll_code(
+    peer: &Peer, code: &str, persist: impl FnOnce(&Peer, &Token) -> io::Result<()>,
+) -> io::Result<Link> {
+    let code = normalize_code(code)?;
+    timed(async {
+        let mut tls = peer.tls().await?;
+        let binding = tls.get_ref().1.export_keying_material([0u8; 32], EXPORTER, None).map_err(io::Error::other)?;
+        let (pake, share) = pake_start(&code, true);
+        write(&mut tls, &AuthRequest { version: VERSION, kind: Kind::EnrollCode,
+            token: URL_SAFE_NO_PAD.encode(share) }).await?;
+        let AuthReply::CodeChallenge { version: VERSION, share, proof: host_proof } = read(&mut tls).await? else {
+            return Err(denied());
+        };
+        let key = pake.finish(&share_bytes(&share)?).map_err(|_| denied())?;
+        verify_proof(&key, &binding, false, &host_proof)?;
+        write(&mut tls, &CodeConfirmation { proof: proof(&key, &binding, true) }).await?;
+        let AuthReply::Enrolled { version: VERSION, token } = read(&mut tls).await? else {
+            return Err(denied());
+        };
+        let token = Token::parse(&token)?;
+        persist(peer, &token)?;
+        Ok(Link::start(Role::Client, tls))
+    }).await
 }
 
 async fn read<T: DeserializeOwned>(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<T> {
@@ -235,6 +318,7 @@ pub async fn connect(peer: &Peer, token: &Token) -> io::Result<Link> {
 
 struct State {
     offer: Option<Offer>,
+    short_offer: Option<ShortOffer>,
     token: Option<Token>,
     revoked: Option<watch::Sender<bool>>,
     blocked: bool,
@@ -256,7 +340,7 @@ impl Host {
     pub fn new(identity: Identity, token: Option<Token>) -> Self {
         Self {
             identity,
-            state: Mutex::new(State { offer: None, token, revoked: None, blocked: false, engine_control: false, next_attempt: None }),
+            state: Mutex::new(State { offer: None, short_offer: None, token, revoked: None, blocked: false, engine_control: false, next_attempt: None }),
             slot: Arc::new(Semaphore::new(1)),
         }
     }
@@ -302,14 +386,33 @@ impl Host {
         let bundle = serde_json::to_string(&PairingWire { version: VERSION,
             offer: offer.copy_bundle()?, certificate_der: URL_SAFE_NO_PAD.encode(&self.identity.certificate) })?;
         if bundle.len() > MAX_PAIRING { return Err(invalid()); }
+        state.short_offer = None;
         state.offer = Some(offer);
         Ok(bundle)
+    }
+
+    pub fn offer_code(&self) -> io::Result<(String, u64, u8)> {
+        let mut state = self.state.lock().expect("host auth");
+        if state.blocked || state.token.is_some() { return Err(denied()); }
+        let offer = ShortOffer::new()?;
+        let view = offer.view().ok_or_else(denied)?;
+        state.offer = None;
+        state.short_offer = Some(offer);
+        Ok(view)
+    }
+
+    pub fn code_status(&self) -> Option<(String, u64, u8)> {
+        let state = self.state.lock().expect("host auth");
+        if state.blocked || state.token.is_some() { return None; }
+        state.short_offer.as_ref()?.view()
     }
 
     /// Turning the listener off invalidates a one-time offer without
     /// revoking a previously enrolled device or changing its permissions.
     pub fn cancel_offer(&self) {
-        self.state.lock().expect("host auth").offer = None;
+        let mut state = self.state.lock().expect("host auth");
+        state.offer = None;
+        state.short_offer = None;
     }
 
     /// Revoke in memory even if disk clearing fails. The owner must resolve
@@ -317,6 +420,7 @@ impl Host {
     pub fn revoke(&self, clear: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
         let mut state = self.state.lock().expect("host auth");
         state.offer = None;
+        state.short_offer = None;
         state.token = None;
         state.engine_control = false;
         if let Some(revoked) = state.revoked.take() { revoked.send_replace(true); }
@@ -328,7 +432,7 @@ impl Host {
 
     pub async fn accept(
         &self,
-        socket: TcpStream,
+        mut socket: TcpStream,
         persist: impl FnOnce(&Token) -> io::Result<()>,
     ) -> io::Result<HostLink> {
         let permit = self.slot.clone().try_acquire_owned().map_err(|_| denied())?;
@@ -340,17 +444,49 @@ impl Host {
         }
         timed(async move {
             socket.set_nodelay(true)?;
+            let mut first = [0; 1];
+            if socket.peek(&mut first).await? == 0 { return Err(invalid()); }
+            if first[0] == DISCOVERY[0] {
+                let mut magic = [0u8; DISCOVERY.len()];
+                socket.read_exact(&mut magic).await?;
+                if magic.as_slice() != DISCOVERY { return Err(invalid()); }
+                socket.write_u32(self.identity.certificate.len() as u32).await?;
+                socket.write_all(&self.identity.certificate).await?;
+                socket.shutdown().await?;
+                return Err(io::Error::from(io::ErrorKind::WouldBlock));
+            }
             let mut tls = TlsAcceptor::from(self.identity.config.clone()).accept(socket).await?;
             if tls.get_ref().1.alpn_protocol() != Some(ALPN) { return Err(invalid()); }
             let request: AuthRequest = read(&mut tls).await?;
             if request.version != VERSION { return Err(denied()); }
+            let code_generation = if matches!(&request.kind, Kind::EnrollCode) {
+                let (code, generation) = {
+                    let mut state = self.state.lock().expect("host auth");
+                    if state.blocked || state.token.is_some() { return Err(denied()); }
+                    state.short_offer.as_mut().ok_or_else(denied)?.begin()?
+                };
+                let binding = tls.get_ref().1.export_keying_material([0u8; 32], EXPORTER, None).map_err(io::Error::other)?;
+                let (pake, share) = pake_start(&code, false);
+                let key = pake.finish(&share_bytes(&request.token)?).map_err(|_| denied())?;
+                write(&mut tls, &AuthReply::CodeChallenge { version: VERSION,
+                    share: URL_SAFE_NO_PAD.encode(share), proof: proof(&key, &binding, false) }).await?;
+                let confirmation: CodeConfirmation = read(&mut tls).await?;
+                verify_proof(&key, &binding, true, &confirmation.proof)?;
+                Some(generation)
+            } else { None };
             let (reply, device_id, mut revoked) = {
                 let mut state = self.state.lock().expect("host auth");
                 if state.blocked { return Err(denied()); }
                 let reply = match request.kind {
-                    Kind::Enroll if state.token.is_none() => {
-                        let token = state.offer.as_mut().ok_or_else(denied)?.redeem(&request.token)?;
+                    Kind::Enroll | Kind::EnrollCode if state.token.is_none() => {
+                        let token = if let Some(generation) = code_generation {
+                            state.short_offer.as_ref().ok_or_else(denied)?.consume(&generation)?;
+                            Token::generate()?
+                        } else {
+                            state.offer.as_mut().ok_or_else(denied)?.redeem(&request.token)?
+                        };
                         state.offer = None;
+                        state.short_offer = None;
                         // Never acknowledge enrollment until the owner store
                         // has durably saved the independent device token.
                         state.blocked = true;
@@ -406,4 +542,26 @@ impl HostLink {
     pub fn device_id(&self) -> &str { &self.device_id }
     pub fn handle(&self) -> Handle { self.link.handle() }
     pub async fn recv(&mut self) -> Option<Incoming> { self.link.recv().await }
+}
+
+#[cfg(test)]
+mod pairing_proof_tests {
+    use super::*;
+    #[test]
+    fn matching_password_and_channel_required() {
+        let (a, a_share) = pake_start("ABC-DEF", true);
+        let (b, b_share) = pake_start("ABC-DEF", false);
+        let a = a.finish(&b_share).unwrap();
+        let b = b.finish(&a_share).unwrap();
+        let binding = [4; 32];
+        let host = proof(&b, &binding, false);
+        assert!(verify_proof(&a, &binding, false, &host).is_ok());
+        assert!(verify_proof(&a, &[5; 32], false, &host).is_err());
+        assert!(verify_proof(&a, &binding, true, &host).is_err());
+        let (a, a_share) = pake_start("ABC-DEF", true);
+        let (b, b_share) = pake_start("ABC-DEG", false);
+        let a = a.finish(&b_share).unwrap();
+        let b = b.finish(&a_share).unwrap();
+        assert!(verify_proof(&a, &binding, false, &proof(&b, &binding, false)).is_err());
+    }
 }
