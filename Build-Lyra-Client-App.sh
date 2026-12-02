@@ -37,12 +37,8 @@ if [[ ! -d "$target_libdir" ]]; then
 fi
 output="$root/target/macos-client"
 mkdir -p "$output"
-if [[ "${LYRA_REACT_PREVIEW:-}" == 1 ]]; then
-    bash frontend/prepare-preview.sh
-    cargo build --release --locked -p lyra-client --bin lyra-client --features react-ui --target "$rust_target" --target-dir "$output/rust"
-else
-    cargo build --release --locked -p lyra-client --bin lyra-client --target "$rust_target" --target-dir "$output/rust"
-fi
+bash frontend/prepare.sh
+cargo build --release --locked -p lyra-client --bin lyra-client --target "$rust_target" --target-dir "$output/rust"
 stage="$(mktemp -d "$output/.bundle.XXXXXX")"
 app="$stage/Lyra Client.app"
 destination="$output/Lyra Client.app"

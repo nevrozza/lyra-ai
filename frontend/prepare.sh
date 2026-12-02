@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Explicit developer preview. Installed release updates will use the
-# locked build after migration; never implicitly install Node itself.
+# Shared source build preparation. Never implicitly install Node itself.
 set -euo pipefail
 cd -- "$(dirname -- "$0")"
 export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"

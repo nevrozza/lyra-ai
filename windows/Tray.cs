@@ -111,19 +111,11 @@ namespace LyraTray
             try
             {
                 Console.WriteLine("Building Lyra in release mode...");
-                if (Environment.GetEnvironmentVariable("LYRA_REACT_PREVIEW") == "1")
-                {
-                    var powershell = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), @"WindowsPowerShell\v1.0\powershell.exe");
-                    var script = Path.Combine(root, "frontend", "build-preview.ps1");
-                    if (!File.Exists(script)) throw new InvalidOperationException("React preview is not present in this source revision.");
-                    build = job.Start(powershell, "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"" + script +
-                        "\" -Cargo \"" + cargo + "\" -Target \"" + target + "\"", root, Log("build"));
-                }
-                else
-                {
-                    build = job.Start(cargo, "build --release --locked -p " + AgentBinary + " --bin " + AgentBinary +
-                        " --target-dir \"" + target + "\"", root, Log("build"));
-                }
+                var powershell = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), @"WindowsPowerShell\v1.0\powershell.exe");
+                var script = Path.Combine(root, "frontend", "build.ps1");
+                if (!File.Exists(script)) throw new InvalidOperationException("Missing Lyra frontend build script.");
+                build = job.Start(powershell, "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"" + script +
+                    "\" -Cargo \"" + cargo + "\" -Target \"" + target + "\"", root, Log("build"));
                 FollowLog("build");
                 timer.Start();
             }

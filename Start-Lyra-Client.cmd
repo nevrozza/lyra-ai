@@ -1,5 +1,11 @@
 @echo off
 pushd "%~dp0"
+call npm.cmd --prefix frontend run prepare:ui
+if errorlevel 1 (
+    popd
+    pause
+    exit /b 1
+)
 cargo run --locked -p lyra-client --bin lyra-client -- serve %*
 set "LYRA_EXIT=%ERRORLEVEL%"
 popd
