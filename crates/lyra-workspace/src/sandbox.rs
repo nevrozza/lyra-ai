@@ -26,18 +26,20 @@ pub fn backend() -> io::Result<&'static str> {
 #[derive(Clone, Default)]
 pub struct Policy {
     roots: Vec<PathBuf>,
+    #[cfg(windows)]
     windows: Option<WindowsRunner>,
 }
 
+#[cfg(windows)]
 #[derive(Clone)]
 struct WindowsRunner {
     executable: PathBuf,
     home: PathBuf,
 }
 
+#[cfg(windows)]
 impl WindowsRunner {
     fn new(executable: PathBuf, home: PathBuf) -> io::Result<Self> {
-        if !cfg!(windows) { return Err(denied("The Codex Windows sandbox adapter is Windows-only")); }
         if !executable.is_absolute() || !home.is_absolute() {
             return Err(denied("Codex executable and dedicated CODEX_HOME must be absolute"));
         }
@@ -52,7 +54,6 @@ impl WindowsRunner {
         Ok(Self { executable, home })
     }
 
-    #[cfg(windows)]
     fn command(&self, workspace: &Path, script: &str) -> io::Result<Command> {
         use base64::{Engine as _, engine::general_purpose::STANDARD};
         if crate::paths_overlap(&crate::path_key(workspace), &crate::path_key(&self.home))
@@ -81,24 +82,36 @@ impl Policy {
     pub fn new(workspace: &Path, roots: Vec<PathBuf>) -> io::Result<Self> {
         backend()?;
         if roots.len() > 16 { return Err(denied("At most 16 persistent output roots")); }
-        let policy = Self { roots, windows: None };
+        let policy = Self { roots, ..Self::default() };
         policy.resolve(workspace)?;
         Ok(policy)
     }
 
     pub fn local(windows: Option<(PathBuf, PathBuf)>) -> io::Result<Self> {
-        let windows = windows.map(|(exe, home)| WindowsRunner::new(exe, home)).transpose()?;
-        let policy = Self { roots: Vec::new(), windows };
+        #[cfg(not(windows))]
+        if windows.is_some() {
+            return Err(denied("The Codex Windows sandbox adapter is Windows-only"));
+        }
+        let policy = Self {
+            roots: Vec::new(),
+            #[cfg(windows)]
+            windows: windows.map(|(exe, home)| WindowsRunner::new(exe, home)).transpose()?,
+        };
         policy.backend()?;
         Ok(policy)
     }
 
     pub fn backend(&self) -> io::Result<&'static str> {
-        if self.windows.is_some() { return Ok("codex-windows-local-read-only"); }
+        if self.requires_approval() { return Ok("codex-windows-local-read-only"); }
         backend()
     }
 
-    pub fn requires_approval(&self) -> bool { self.windows.is_some() }
+    pub fn requires_approval(&self) -> bool {
+        #[cfg(windows)]
+        { self.windows.is_some() }
+        #[cfg(not(windows))]
+        { false }
+    }
 
     pub fn writable(&self) -> bool { !self.roots.is_empty() }
 
