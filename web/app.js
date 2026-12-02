@@ -182,7 +182,6 @@ setInterval(() => {
 }, 1_000);
 
 initLayout();
-if (!window.lyraDashboard) startLauncher();
-startPairedDevices(requestJson);
+if (!window.lyraDashboard) { startLauncher(); startPairedDevices(requestJson); }
 connect();
 telemetry.scheduleMetrics(0);
