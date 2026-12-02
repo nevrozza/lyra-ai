@@ -496,6 +496,9 @@ async fn run_session(
                 log(Kind::Tool, name, path, Some("running"));
             }
             Some("tool_execution_end") => {
+                // A tool result is not proof the next inference has begun.
+                // The next provider request or output event advances the phase.
+                report_phase(task, RunPhase::AwaitingProvider);
                 let status = outcome.tool_finished(&event, benchmark_run.is_some());
                 let timing = tool_stream.execution_end(&event);
                 publish_tools(&tool_stream);

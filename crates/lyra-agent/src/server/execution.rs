@@ -182,6 +182,9 @@ pub(super) async fn run_pi(
         }
     };
     drop(admission);
+    if app.compute.is_some() {
+        lyra_protocol::client_connection::connection_log(&format!("host: delegation {delegation} admitted; preparing"));
+    }
     let context_window = tokens.expect("Pi context selected before delegation");
     if app.resources.limits().collect_runtime {
         // Runtime profiling is optional. For paired work never queue behind
