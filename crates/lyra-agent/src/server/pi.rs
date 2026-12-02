@@ -300,6 +300,7 @@ async fn run_session(
     // first start request. Never apply this deadline to model loading,
     // prefill, generation, or a later tool call.
     let mut first_provider_deadline = None;
+    let event_result: Result<(), String> = async {
     loop {
         let next = match first_provider_deadline {
             Some(deadline) => tokio::time::timeout_at(deadline, process.next_event(ready)).await
@@ -533,6 +534,21 @@ async fn run_session(
 
     if tools.has_pending_command() {
         return Err("Проверка закончилась до получения результата фоновой команды.".into());
+    }
+    Ok(())
+    }.await;
+    // On transport/extension failure, stop the worker before importing any
+    // complete records. Never replay a request whose tools may have run.
+    if let Err(error) = event_result {
+        if let Some(run) = &prepared.protected_run {
+            process.terminate_protected().await.map_err(|stop| format!("{error}; {stop}"))?;
+            if ready && run.commit_history().map_err(|save| format!("{error}; Could not recover Pi history: {save}"))?
+                && let Some(task) = task
+            {
+                task.trace.app().task.send_if_modified(|snapshot| snapshot.chat_history_changed(task.delegation));
+            }
+        }
+        return Err(error);
     }
     let status = process.wait().await?;
     // The confined process has stopped. Import only this run's validated

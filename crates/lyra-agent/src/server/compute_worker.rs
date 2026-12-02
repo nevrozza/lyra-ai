@@ -1,6 +1,6 @@
 //! OS-confined Pi runtime for compute-only mode. Only the trusted Rust
 //! server can reach model engines or the remote workspace bridge.
-use std::{fs, io::{self, Read, Write}, path::{Component, Path, PathBuf}, process::Stdio};
+use std::{fs, io::{self, BufRead, BufReader, Read, Write}, path::{Component, Path, PathBuf}, process::Stdio};
 use tokio::process::{Child, Command};
 
 #[cfg(windows)]
@@ -83,12 +83,17 @@ pub(super) struct Run<'a> {
 struct Session {
     original: PathBuf,
     staged: PathBuf,
-    before: Option<Vec<u8>>,
+    before: Option<ring::digest::Digest>,
+    baseline: Option<ring::digest::Digest>,
 }
 
 impl<'a> Run<'a> {
-    pub(super) fn new(runtime: &'a Runtime, stage: &Path, history: Option<&Path>) -> io::Result<Self> {
+    pub(super) fn new(runtime: &'a Runtime, stage: &Path, cwd: &Path, history: Option<&Path>) -> io::Result<Self> {
         let stage = stage.canonicalize()?;
+        let actual_cwd = cwd.canonicalize()?;
+        if !actual_cwd.is_dir() || !actual_cwd.starts_with(&stage) {
+            return Err(denied("Protected Pi working directory is outside its run"));
+        }
         if lyra_workspace::paths_overlap(&lyra_workspace::path_key(&stage), &lyra_workspace::path_key(&runtime.root)) {
             return Err(denied("Protected run overlaps trusted Pi runtime"));
         }
@@ -99,9 +104,15 @@ impl<'a> Run<'a> {
         fs::create_dir(home.join("tmp"))?;
         let session = history.map(|original| -> io::Result<Session> {
             let staged = stage.join("chat.jsonl");
-            let before = read_regular(original)?;
-            if let Some(bytes) = &before { fs::write(&staged, bytes)?; }
-            Ok(Session { original: original.to_path_buf(), staged, before })
+            let (before, baseline) = match open_regular(original)? {
+                Some(source) => {
+                    let mut target = fs::File::create(&staged)?;
+                    let (before, baseline) = copy_history(source, &mut target, Some(cwd))?;
+                    (Some(before), Some(baseline))
+                }
+                None => (None, None),
+            };
+            Ok(Session { original: original.to_path_buf(), staged, before, baseline })
         }).transpose()?;
         Ok(Self { runtime, stage, preload, session })
     }
@@ -212,25 +223,24 @@ impl<'a> Run<'a> {
     /// output is its bounded, regular JSONL file for this exact chat.
     pub(super) fn commit_history(&self) -> io::Result<bool> {
         let Some(session) = &self.session else { return Ok(false); };
-        let Some(bytes) = read_regular(&session.staged)? else { return Ok(false); };
-        if session.before.as_deref() == Some(bytes.as_slice()) { return Ok(false); }
-        if read_regular(&session.original)? != session.before {
-            return Err(denied("Chat history changed outside the protected run; refusing to overwrite"));
-        }
-        if !bytes.ends_with(b"\n") || bytes.split(|byte| *byte == b'\n').filter(|line| !line.is_empty())
-            .any(|line| !serde_json::from_slice::<serde_json::Value>(line).is_ok_and(|value| value.is_object())) {
-            return Err(denied("Protected Pi returned incomplete or invalid JSONL history"));
-        }
+        let Some(source) = open_regular(&session.staged)? else { return Ok(false); };
         let parent = session.original.parent().ok_or_else(|| denied("Missing chat history directory"))?;
         let mut file = tempfile::NamedTempFile::new_in(parent)?;
-        file.write_all(&bytes)?;
+        let (_, updated) = copy_history(source, &mut file, None)?;
+        if same_digest(Some(&updated), session.baseline.as_ref()) { return Ok(false); }
+        // Never replace a saved chat with an empty file from an interrupted worker.
+        if file.as_file().metadata()?.len() == 0 { return Ok(false); }
+        let current = fingerprint(&session.original)?;
+        if !same_digest(current.as_ref(), session.before.as_ref()) {
+            return Err(denied("Chat history changed outside the protected run; refusing to overwrite"));
+        }
         file.as_file().sync_all()?;
         file.persist(&session.original).map_err(|error| error.error)?;
         Ok(true)
     }
 }
 
-fn read_regular(path: &Path) -> io::Result<Option<Vec<u8>>> {
+fn open_regular(path: &Path) -> io::Result<Option<fs::File>> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -293,10 +303,99 @@ fn read_regular(path: &Path) -> io::Result<Option<Vec<u8>>> {
             return Err(denied("Linked/reparse-point chat history refused"));
         }
     }
-    let mut bytes = Vec::new();
-    file.take(HISTORY_LIMIT + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > HISTORY_LIMIT { return Err(denied("Chat history exceeds transport limit")); }
-    Ok(Some(bytes))
+    Ok(Some(file))
+}
+
+fn same_digest(left: Option<&ring::digest::Digest>, right: Option<&ring::digest::Digest>) -> bool {
+    left.map(|value| value.as_ref()) == right.map(|value| value.as_ref())
+}
+
+fn fingerprint(path: &Path) -> io::Result<Option<ring::digest::Digest>> {
+    let Some(file) = open_regular(path)? else { return Ok(None); };
+    let mut input = file.take(HISTORY_LIMIT + 1);
+    let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buffer = [0u8; 8192];
+    let mut total = 0u64;
+    loop {
+        let count = input.read(&mut buffer)?;
+        if count == 0 { break; }
+        total += count as u64;
+        if total > HISTORY_LIMIT { return Err(denied("Chat history exceeds transport limit")); }
+        hash.update(&buffer[..count]);
+    }
+    Ok(Some(hash.finish()))
+}
+
+// Pi stores the working directory in the first JSONL record. Only rewrite
+// that record, preserving IDs, branches, compaction entries and tool history.
+// A crash can leave an unterminated final record; keep the valid prefix,
+// never discard a malformed complete record or silently reset the chat.
+// Stream one record at a time instead of retaining multiple full histories.
+fn copy_history(source: fs::File, target: &mut impl Write, cwd: Option<&Path>)
+    -> io::Result<(ring::digest::Digest, ring::digest::Digest)>
+{
+    let mut input = BufReader::new(source.take(HISTORY_LIMIT + 1));
+    let mut original = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut output = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut line = Vec::new();
+    let mut total = 0u64;
+    let mut written = 0u64;
+    let mut header = false;
+    loop {
+        line.clear();
+        let count = input.read_until(b'\n', &mut line)?;
+        if count == 0 { break; }
+        total += count as u64;
+        if total > HISTORY_LIMIT { return Err(denied("Chat history exceeds transport limit")); }
+        original.update(&line);
+        let complete = line.ends_with(b"\n");
+        if !header || !line.iter().all(|byte| byte.is_ascii_whitespace()) {
+            let mut value = match serde_json::from_slice::<serde_json::Value>(&line) {
+                Ok(value) if value.is_object() => value,
+                _ if header && !complete => break,
+                _ => return Err(denied("Invalid complete Pi history record")),
+            };
+            if !header {
+                if value["type"] != "session" || !value["cwd"].is_string() {
+                    return Err(denied("Invalid Pi session header"));
+                }
+                if let Some(cwd) = cwd {
+                    let cwd = cwd.to_str().ok_or_else(|| denied("Non-UTF8 Pi working directory"))?;
+                    if value["cwd"] != cwd {
+                        value["cwd"] = serde_json::Value::String(cwd.to_owned());
+                        line = serde_json::to_vec(&value).map_err(io::Error::other)?;
+                        line.push(b'\n');
+                    }
+                }
+                header = true;
+            }
+        }
+        if !line.ends_with(b"\n") { line.push(b'\n'); }
+        written += line.len() as u64;
+        if written > HISTORY_LIMIT { return Err(denied("Chat history exceeds transport limit")); }
+        output.update(&line);
+        target.write_all(&line)?;
+    }
+    Ok((original.finish(), output.finish()))
+}
+
+// Local Pi uses its real, already-authorized workspace and writes directly
+// to the chat file. Repair only before starting a new run, atomically.
+pub(super) fn repair_local_history(path: &Path, cwd: &Path) -> io::Result<()> {
+    let Some(source) = open_regular(path)? else { return Ok(()); };
+    let cwd = std::path::absolute(cwd)?;
+    if !cwd.is_dir() { return Err(denied("Pi working directory is unavailable")); }
+    let parent = path.parent().ok_or_else(|| denied("Missing chat history directory"))?;
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    let (before, after) = copy_history(source, &mut file, Some(&cwd))?;
+    if same_digest(Some(&before), Some(&after)) { return Ok(()); }
+    let current = fingerprint(path)?;
+    if !same_digest(current.as_ref(), Some(&before)) {
+        return Err(denied("Chat history changed during recovery"));
+    }
+    file.as_file().sync_all()?;
+    file.persist(path).map_err(|error| error.error)?;
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -312,4 +411,57 @@ pub(in crate::server) fn run_windows_helper(plan: &Path) -> io::Result<i32> {
     { windows::run(plan) }
     #[cfg(not(windows))]
     { let _ = plan; Err(denied("Windows AppContainer helper is Windows-only")) }
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn rebase_preserves_history_and_repairs_only_torn_tail() {
+        let temp = tempfile::tempdir().unwrap();
+        let original = temp.path().join("chat.jsonl");
+        let cwd = temp.path().join("empty");
+        fs::create_dir(&cwd).unwrap();
+        let header = json!({"type":"session","version":3,"id":"chat","cwd":"old"});
+        let body = concat!(
+            "{\"type\":\"message\",\"id\":\"a\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"toolCall\",\"id\":\"t\",\"name\":\"write\",\"arguments\":{}}]}}\n",
+            "{\"type\":\"message\",\"id\":\"b\",\"parentId\":\"a\",\"message\":{\"role\":\"toolResult\",\"toolCallId\":\"t\"}}\n",
+            "{\"type\":\"compaction\",\"id\":\"c\",\"parentId\":\"b\"}\n"
+        );
+        let raw = format!("{header}\n{body}{{\"type\":");
+        fs::write(&original, &raw).unwrap();
+        let mut staged = Vec::new();
+        copy_history(open_regular(&original).unwrap().unwrap(), &mut staged, Some(&cwd)).unwrap();
+        let staged = String::from_utf8(staged).unwrap();
+        let (first, rest) = staged.split_once('\n').unwrap();
+        let first: serde_json::Value = serde_json::from_str(first).unwrap();
+        assert_eq!(first["cwd"], cwd.to_str().unwrap());
+        assert_eq!(first["id"], "chat");
+        assert_eq!(rest, body);
+        assert_eq!(fs::read_to_string(&original).unwrap(), raw);
+    }
+
+    #[test]
+    fn rejects_complete_corruption_and_preserves_original() {
+        let temp = tempfile::tempdir().unwrap();
+        let original = temp.path().join("chat.jsonl");
+        let raw = "{\"type\":\"session\",\"cwd\":\"old\"}\ninvalid\n";
+        fs::write(&original, raw).unwrap();
+        assert!(repair_local_history(&original, temp.path()).is_err());
+        assert_eq!(fs::read_to_string(&original).unwrap(), raw);
+    }
+
+    #[test]
+    fn local_recovery_is_idempotent_and_preserves_complete_last_record() {
+        let temp = tempfile::tempdir().unwrap();
+        let original = temp.path().join("chat.jsonl");
+        fs::write(&original, "{\"type\":\"session\",\"cwd\":\"old\"}\n{\"type\":\"message\",\"id\":\"a\"}").unwrap();
+        repair_local_history(&original, temp.path()).unwrap();
+        let first = fs::read(&original).unwrap();
+        repair_local_history(&original, temp.path()).unwrap();
+        assert_eq!(fs::read(&original).unwrap(), first);
+        assert!(first.ends_with(b"\"id\":\"a\"}\n"));
+    }
 }
