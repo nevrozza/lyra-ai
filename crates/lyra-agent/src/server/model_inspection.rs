@@ -75,7 +75,9 @@ pub(super) async fn inspect(app: Arc<App>, request: Inspect) -> Result<String, S
             "parallel_project_models": if compute { 1 } else { AI_SETTINGS.parallel_project_models },
         })
     };
-    result["busy"] = json!(app.task.borrow().busy());
+    let (active, busy) = app.global_activity();
+    result["busy"] = json!(busy);
+    result["active_tasks"] = json!(active);
     if !compute { result["benchmark_batch"] = json!(app.task.borrow().benchmark_batch()); }
     if request.system && !compute {
         let ram = app.ram.lock().await.sample().await;
@@ -185,7 +187,7 @@ fn exact_model(app: &App, metrics: &telemetry::Metrics, requested: &str, window:
     let record = engine.store(app).get(&model).map_err(|error| error.to_string())?;
     let (selection, solo, parallel, memory, ceiling, thinking, tools, cost, identity) = if engine == Provider::Ollama {
         let estimate = context::estimate_auto(&model).unwrap_or_default();
-        let reclaimable = if app.task.borrow().busy() { 0 } else { context_policy::preview_reclaimable(app, metrics, &model, &record) };
+        let reclaimable = if app.global_activity().1 { 0 } else { context_policy::preview_reclaimable(app, metrics, &model, &record) };
         let solo = context_policy::auto_context_estimate(app, metrics, &model, &record, &estimate, 1, 1, reclaimable);
         let parallel = context_policy::auto_context_estimate(app, metrics, &model, &record, &estimate,
             AI_SETTINGS.parallel_project_tasks, AI_SETTINGS.parallel_project_models, reclaimable);

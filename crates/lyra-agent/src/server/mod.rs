@@ -70,6 +70,7 @@ struct App {
     folder_picker: Mutex<()>,
     command_slot: Mutex<()>,
     shared: Arc<Shared>,
+    queue_ready: std::sync::atomic::AtomicBool,
 }
 
 struct Shared {
@@ -89,6 +90,7 @@ struct Shared {
     strata_models: Arc<rustingstrata::Models>,
     ollama_service: Arc<ollama_service::Service>,
     scopes: std::sync::Mutex<Vec<Weak<App>>>,
+    fifo: Arc<projects::queue::Order>,
 }
 
 impl std::ops::Deref for App {
@@ -113,6 +115,17 @@ impl App {
         self.shared.scopes.lock().expect("scope registry").iter()
             .filter_map(Weak::upgrade)
             .any(|app| !std::ptr::eq(self, app.as_ref()))
+    }
+
+    // Only aggregate physical activity across authorization domains.
+    // Never export another scope's task IDs, names, prompts or history.
+    fn global_activity(&self) -> (usize, bool) {
+        self.shared.scopes.lock().expect("scope registry").iter()
+            .filter_map(Weak::upgrade)
+            .fold((0usize, false), |(count, busy), app| {
+                let state = app.task.borrow();
+                (count.saturating_add(state.active_delegation_count()), busy || state.busy())
+            })
     }
 
     fn any_parallel(&self) -> bool {
@@ -163,11 +176,12 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
     let quality_file = data.join("delegation-quality.json");
     let shared = Shared::new(&options, &data)?;
     let app = build_app(&options, data.clone(), host, lan_host, None, project_store, native_policy, quality_file, &shared)?;
+    match app.projects.recover_tasks() {
+        Ok(()) => app.queue_ready.store(true, std::sync::atomic::Ordering::Release),
+        Err((_, error)) => eprintln!("Could not recover project tasks; local queue disabled until restart: {error}"),
+    }
     let access = Arc::new(paired_host::Access::new(options.clone(), data, app.clone()));
     access.restore().await;
-    if let Err((_, error)) = app.projects.recover_tasks() {
-        eprintln!("Could not recover project tasks: {error}");
-    }
     let router = assets::routes()
         .merge(dashboard_api_routes())
         .merge(mcp::routes())
@@ -246,6 +260,7 @@ impl Shared {
             strata_models: Arc::new(rustingstrata::Models::new(data.to_path_buf())),
             ollama_service: Arc::new(ollama_service::Service::new(data.to_path_buf())),
             scopes: Default::default(),
+            fifo: Arc::new(projects::queue::Order::load(data.join("queue-order.json"))?),
         }))
     }
 
@@ -280,10 +295,11 @@ fn build_app(
         commands: std::sync::Mutex::new(commands::State::new(
             data.join("command-mode.json"),
         ).with_native_sandbox(native_policy)),
-        projects: project_store,
+        projects: project_store.with_fifo(shared.fifo.clone()),
         folder_picker: Mutex::default(),
         command_slot: Mutex::default(),
         shared: shared.clone(),
+        queue_ready: Default::default(),
     });
     let mut scopes = shared.scopes.lock().expect("scope registry");
     scopes.retain(|scope| scope.strong_count() != 0);

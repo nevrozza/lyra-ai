@@ -43,10 +43,7 @@ async fn snapshot(app: &Arc<App>, host: &Host, device: &str) -> Value {
         let strata_managed = store.strata_models.confirmed_stopped().ok().map(|stopped| !stopped);
         (catalog, residency, ollama_managed, strata_managed)
     }).await.unwrap_or_default();
-    let (active, busy) = {
-        let task = app.task.borrow();
-        (task.active_delegation_count(), task.busy() || task.active_delegation_count() != 0 || task.benchmark_model().is_some())
-    };
+    let (active, busy) = app.global_activity();
     json!({
         "hardware": hardware,
         "active_tasks": active,

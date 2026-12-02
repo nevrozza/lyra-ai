@@ -1143,7 +1143,9 @@ Connection and disconnection never switch the local project catalog. The optiona
 client project view is explicitly selected and tied to the current connection epoch.
 Provider services, model settings and admission are shared, while project stores,
 workspace permissions and task snapshots remain distinct. Conflicting work across
-scopes is conservatively serialized, not a unified FIFO; only one remote client is
-supported. Disabling access cancels/drains remote work and closes the optional
+scopes uses one host-global FIFO for eligible local and client submissions, including
+direct chats. Persisted jobs retain their admission order after restart/reconnect;
+retries and new workflow steps join the tail. The protected remote execution scope
+remains serial, and only one remote client is supported. Disabling access cancels/drains remote work and closes the optional
 network viewer without stopping the local engines. Runtime isolation and all
 lifecycle behavior still require real-device verification.
