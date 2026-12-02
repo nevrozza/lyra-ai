@@ -96,7 +96,7 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
     server_lock.try_lock().map_err(|error| std::io::Error::other(format!("Another Lyra server is active: {error}")))?;
     let _server_lock = server_lock;
     if options.paired_listen.is_some() {
-        return paired_host::serve(options, data).await;
+        return paired_host::serve(options, data, supervisor).await;
     }
     let native_policy = if options.native_command_sandbox {
         Some(sandbox::Policy::local(options.windows_sandbox_codex.clone().zip(options.windows_sandbox_home.clone()))?)
@@ -148,7 +148,7 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
         println!("LAN read-only telemetry (unauthenticated): http://{host}/metrics");
     }
     if let Some(supervisor) = &supervisor {
-        if let Err(error) = supervisor.ready(port) {
+        if let Err(error) = supervisor.ready("dashboard", port, None) {
             app.strata_models.shutdown();
             app.ollama_service.shutdown();
             return Err(error);

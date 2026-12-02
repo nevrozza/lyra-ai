@@ -47,11 +47,11 @@ impl Supervisor {
         Ok(Self { directory })
     }
 
-    pub(super) fn ready(&self, port: u16) -> io::Result<()> {
+    pub(super) fn ready(&self, mode: &str, port: u16, owner_url: Option<&str>) -> io::Result<()> {
         self.check_stop()?;
         let mut file = tempfile::NamedTempFile::new_in(&self.directory)?;
         file.write_all(&serde_json::to_vec(&serde_json::json!({
-            "pid":std::process::id(), "mode":"dashboard", "port":port,
+            "pid":std::process::id(), "mode":mode, "port":port, "owner_url":owner_url,
         }))?)?;
         file.as_file().sync_all()?;
         file.persist_noclobber(self.directory.join("ready")).map_err(|error| error.error)?;

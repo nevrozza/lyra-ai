@@ -250,8 +250,12 @@ try {
     Add-Type -AssemblyName System.Drawing
     [Console]::WriteLine('Checking Cargo and Pi...')
     $cargo = Find-Application @('cargo.exe') @("$env:USERPROFILE\.cargo\bin\cargo.exe")
-    $pi = Find-Application @('pi.exe', 'pi.cmd') @("$env:USERPROFILE\.pi\agent\bin\pi.cmd", "$env:LOCALAPPDATA\pi-node\current\pi.cmd", "$env:APPDATA\npm\pi.cmd")
-    $env:PATH = "$(Split-Path -Parent $pi);$(Split-Path -Parent $cargo);$env:PATH"
+    $env:PATH = "$(Split-Path -Parent $cargo);$env:PATH"
+    # The protected runtime does not depend on the ordinary Pi installation.
+    try {
+        $pi = Find-Application @('pi.exe', 'pi.cmd') @("$env:USERPROFILE\.pi\agent\bin\pi.cmd", "$env:LOCALAPPDATA\pi-node\current\pi.cmd", "$env:APPDATA\npm\pi.cmd")
+        $env:PATH = "$(Split-Path -Parent $pi);$env:PATH"
+    } catch { [Console]::WriteLine('Ordinary Pi not found; protected Compute can still start.') }
     if (-not ('LyraTray.Session' -as [type])) {
         Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
         $references = @('System.dll', 'System.Core.dll', 'System.Windows.Forms.dll', 'System.Drawing.dll',
