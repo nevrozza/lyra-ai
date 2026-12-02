@@ -85,8 +85,9 @@ pub(super) async fn serve(mut options: Options, data: PathBuf, supervisor: Optio
     }
     let setup = Arc::new(super::paired_host_ui::Setup {
         owner, endpoint, host: host.clone(), store: store.clone(), status: status_rx.clone(), dashboard: dashboard.clone(), supervisor: supervisor.clone(),
+        network: super::network_dashboard::NetworkDashboard::new(endpoint, dashboard.clone()),
     });
-    let ui = async { axum::serve(ui_listener, super::paired_host_ui::routes(setup).into_make_service_with_connect_info::<SocketAddr>()).await };
+    let ui = async { axum::serve(ui_listener, super::paired_host_ui::routes(setup).into_make_service_with_connect_info::<std::net::SocketAddr>()).await };
     tokio::pin!(ui);
     let options = Arc::new(options);
     let (commands, mut command_rx) = mpsc::channel::<String>(4);

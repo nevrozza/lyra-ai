@@ -23,6 +23,7 @@ pub(super) struct Setup {
     pub(super) status: watch::Receiver<HostStatus>,
     pub(super) dashboard: Arc<super::paired_dashboard::Dashboard>,
     pub(super) supervisor: Option<Arc<super::launcher_control::Supervisor>>,
+    pub(super) network: super::network_dashboard::NetworkDashboard,
 }
 
 type Shared = Arc<Setup>;
@@ -35,6 +36,7 @@ pub(super) fn routes(state: Shared) -> Router {
         .route("/local/revoke", post(revoke))
         .route("/local/engine-control", post(engine_control))
         .route("/local/client-enabled", post(client_enabled))
+        .route("/local/network-dashboard", get(network_status).post(network_toggle))
         .fallback(dashboard)
         .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
         .layer(middleware::from_fn_with_state(state.clone(), local_only))
@@ -116,4 +118,16 @@ struct ClientEnabled { enabled: bool }
 async fn client_enabled(State(state): State<Shared>, Json(input): Json<ClientEnabled>) -> Result<StatusCode, (StatusCode, &'static str)> {
     state.dashboard.set_client_enabled(input.enabled)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn network_status(State(state): State<Shared>) -> Json<Value> {
+    Json(state.network.status().await)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NetworkToggle { enabled: bool }
+
+async fn network_toggle(State(state): State<Shared>, Json(input): Json<NetworkToggle>) -> Result<Json<Value>, (StatusCode, &'static str)> {
+    state.network.set_enabled(input.enabled).await.map(Json)
 }

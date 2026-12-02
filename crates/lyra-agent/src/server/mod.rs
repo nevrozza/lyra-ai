@@ -9,6 +9,7 @@ mod compute_worker;
 mod devices;
 mod launcher_control;
 mod managed_runtime;
+mod network_dashboard;
 mod paired_dashboard;
 mod paired_host;
 mod paired_metrics;
@@ -110,11 +111,8 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
     if port == 8788 {
         return Err(std::io::Error::other("Port 8788 was reserved for retired SSH compute mode; choose another port"));
     }
-    let listener = TcpListener::bind((
-        if options.lan_ip.is_some() { Ipv4Addr::UNSPECIFIED } else { Ipv4Addr::LOCALHOST },
-        port,
-    )).await?;
-    let lan_host = options.lan_ip.map(|ip| format!("{ip}:{}", listener.local_addr().expect("bound listener").port()));
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
+    let lan_host = None;
     let host = format!("127.0.0.1:{}", listener.local_addr()?.port());
     let project_store = projects::Store::new(data.join("projects"));
     let preferred_model = options.model.clone();
@@ -132,10 +130,7 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
     .with_state(app.clone());
 
     println!("Dashboard: {}", app.origin);
-    if let Some(host) = &app.lan_host {
-        println!("LAN read-only telemetry (unauthenticated): http://{host}/metrics");
-    }
-    if let Some(supervisor) = &supervisor {
+     if let Some(supervisor) = &supervisor {
         if let Err(error) = supervisor.ready("dashboard", port, None) {
             app.strata_models.shutdown();
             app.ollama_service.shutdown();
@@ -287,17 +282,6 @@ async fn local_only(State(app): State<Arc<App>>, request: Request, next: Next) -
     if !peer.is_some_and(|ip| ip.is_loopback()) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let remote_lan = false;
-    if remote_lan {
-        // The listener binds all IPv4 interfaces in LAN mode. Do not treat
-        // public/VPN-routed Internet peers as LAN clients just because Host
-        // matches. Missing peer information is denied as well.
-        let private_peer = matches!(peer, Some(std::net::IpAddr::V4(ip)) if ip.is_private());
-        if !private_peer || request.method() != axum::http::Method::GET
-            || !matches!(request.uri().path(), "/metrics" | "/ram") {
-            return StatusCode::FORBIDDEN.into_response();
-        }
-    }
     // The paired host does not mount this router. Fail closed if that
     // invariant is accidentally violated by future callers.
     if app.compute.is_some() {
@@ -323,13 +307,7 @@ async fn local_only(State(app): State<Arc<App>>, request: Request, next: Next) -
     {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
-    // LAN never enters the dashboard telemetry handlers, which also
-    // refresh model catalogs and return private application details.
-    let mut response = if remote_lan {
-        runtime::lan_telemetry(&app, request.uri().path()).await
-    } else {
-        next.run(request).await
-    };
+    let mut response = next.run(request).await;
     response.headers_mut().insert(
         header::CACHE_CONTROL,
         header::HeaderValue::from_static("no-store"),
