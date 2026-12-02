@@ -11,7 +11,7 @@ use std::{path::PathBuf, time::Duration};
 
 use clap::Parser;
 
-#[derive(Parser)]
+#[derive(Parser, Clone)]
 #[command(about = "Local dashboard for a Pi agent running on Ollama")]
 struct Options {
     /// Preferred local model, as shown by `ollama list`.
@@ -33,23 +33,23 @@ struct Options {
     #[arg(long)]
     benchmark_file: Option<PathBuf>,
     /// Paired compute listener. Bind an explicit private IPv4 address and port.
-    #[arg(long, conflicts_with_all = ["port", "lan_ip", "native_command_sandbox", "benchmark_mcp_seed", "internal_compute_worker"])]
+    #[arg(long, conflicts_with_all = ["lan_ip", "benchmark_mcp_seed", "internal_compute_worker"])]
     paired_listen: Option<std::net::SocketAddrV4>,
     /// Local owner-only pairing dashboard port (default 8790).
-    #[arg(long, requires = "paired_listen")]
+    #[arg(long, hide = true)]
     paired_ui_port: Option<u16>,
     /// Explicit trusted protected Pi runtime; omit to reuse the managed selection.
-    #[arg(long, requires_all = ["paired_listen", "paired_entry"], conflicts_with = "install_pi_runtime")]
+    #[arg(long, requires_all = ["paired_entry"], conflicts_with = "install_pi_runtime")]
     paired_runtime: Option<PathBuf>,
     /// Relative Pi CLI entry within the protected runtime.
-    #[arg(long, requires_all = ["paired_listen", "paired_runtime"], conflicts_with = "install_pi_runtime")]
+    #[arg(long, requires_all = ["paired_runtime"], conflicts_with = "install_pi_runtime")]
     paired_entry: Option<PathBuf>,
     /// Owner authorizes first-time installation of the shared managed Windows Pi.
     /// Existing valid selections are reused in both Local and Compute.
     #[arg(long, alias = "paired-install-runtime", conflicts_with_all = ["paired_runtime", "paired_entry", "internal_compute_worker", "benchmark_mcp_seed"])]
     install_pi_runtime: bool,
     /// Start locally configured RustingStrata for paired compute.
-    #[arg(long, requires = "paired_listen")]
+    #[arg(long, hide = true)]
     paired_start_rustingstrata: bool,
     /// Use native read-only confinement for local terminal commands.
     #[arg(long, conflicts_with_all = ["benchmark_mcp_seed", "internal_compute_worker"])]
