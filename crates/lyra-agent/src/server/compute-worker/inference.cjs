@@ -92,7 +92,7 @@ const ENDPOINT = "http://lyra-inference.invalid/v1/chat/completions";
 const NativeRequest = globalThis.Request;
 const NativeResponse = globalThis.Response;
 const NativeStream = globalThis.ReadableStream;
-globalThis.fetch = async function (input, init) {
+async function brokerFetch(input, init) {
     const request = new NativeRequest(input, init);
     if (request.url !== ENDPOINT || request.method !== "POST") {
         throw new Error("Compute-only Pi may request only its local inference broker");
@@ -153,18 +153,13 @@ globalThis.fetch = async function (input, init) {
         status: header.status,
         headers: { "content-type": header.content_type || "application/json" },
     });
-};
-
-// Pi initializes its HTTP dispatcher after this preload. Its npm undici
-// install() replaces fetch AND the Web API constructors, discarding the
-// broker and causing DNS requests to the deliberately invalid hostname.
-// Patch Pi's own dependency before it is imported, preserving the matched
-// native Request/Response/ReadableStream constructors used by the broker.
-// Direct imports of undici.fetch also use the same endpoint-restricted RPC.
-const brokerFetch = globalThis.fetch;
-const piRequire = require("node:module").createRequire(process.argv[1]);
-const undici = piRequire("undici");
-undici.fetch = brokerFetch;
-if (typeof undici.install === "function") {
-    undici.install = function () {};
 }
+
+// Keep an explicit reference independent of Pi's HTTP dispatcher and SDK
+// initialization. The trusted remote extension passes this exact function
+// to the OpenAI-compatible provider, rather than relying on global fetch.
+// No network fallback; the Rust broker still validates every request.
+Object.defineProperty(globalThis, Symbol.for("lyra.protectedInferenceFetch"), {
+    value: brokerFetch,
+});
+globalThis.fetch = brokerFetch;
