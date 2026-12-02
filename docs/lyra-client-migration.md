@@ -470,9 +470,14 @@ Terminal pairing commands remain supported for offline administration.
 
 ## Simple startup for Windows compute and macOS/Linux client
 
-On the Windows PC, start `Start-Lyra.cmd` and choose **Switch to Lyra Compute**
-in the tray. Explicitly select a private IPv4 address (or loopback for testing).
-The RPC port is 8789; the local owner dashboard uses loopback 8790.
+The remote-access refactor supersedes the older mode-switching and separate
+owner-port implementation notes elsewhere in this migration history.
+
+On the Windows PC, start `Start-Lyra.cmd` normally. In the local dashboard
+open Devices and enable remote access with an explicit private IPv4 address
+(or loopback for testing). The default RPC port is 8789; the ordinary owner
+dashboard and local MCP remain on their existing loopback port (default 8787).
+No process or model engine is restarted by this setting.
 The launcher does not install firewall rules, VPN settings, SSH keys,
 or system-wide permission changes.
 
@@ -496,8 +501,6 @@ Manual CLI examples (replace the address with the actual PC address):
 cargo run --locked -p lyra-agent --bin lyra-agent -- --paired-listen 192.168.1.10:8789
 # First-time Windows provisioning, only with owner consent:
 cargo run --locked -p lyra-agent --bin lyra-agent -- --paired-listen 192.168.1.10:8789 --install-pi-runtime
-# Optional locally configured RustingStrata startup:
-cargo run --locked -p lyra-agent --bin lyra-agent -- --paired-listen 192.168.1.10:8789 --paired-start-rustingstrata
 ```
 
 For Local CLI setup, use `cargo run --locked -p lyra-agent -- --install-pi-runtime`.
@@ -1131,3 +1134,16 @@ engine management, pairing or launcher operations. It is not the full
 owner dashboard. Full remote project interaction and enabling Compute
 itself without host restart require further work. Manual Windows/browser
 verification, including certificate trust and port conflicts, is required.
+
+### Permanent local server and optional remote access (current design)
+
+The local dashboard and MCP are always available. The Devices panel controls
+an independent authenticated listener; its setting is saved in `remote-access.json`.
+Connection and disconnection never switch the local project catalog. The optional
+client project view is explicitly selected and tied to the current connection epoch.
+Provider services, model settings and admission are shared, while project stores,
+workspace permissions and task snapshots remain distinct. Conflicting work across
+scopes is conservatively serialized, not a unified FIFO; only one remote client is
+supported. Disabling access cancels/drains remote work and closes the optional
+network viewer without stopping the local engines. Runtime isolation and all
+lifecycle behavior still require real-device verification.
