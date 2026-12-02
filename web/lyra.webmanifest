@@ -5,6 +5,8 @@
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
+  "theme_color": "#141618",
+  "background_color": "#141618",
   "launch_handler": { "client_mode": "navigate-existing" },
   "icons": [
     { "src": "/lyra.svg", "sizes": "any", "type": "image/svg+xml" }
