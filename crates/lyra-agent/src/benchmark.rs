@@ -331,10 +331,6 @@ impl CodeModeBenchmark {
     }
 
     // Compact catalog view; detailed inspect still returns raw paired trials.
-    fn scorecard(&self, digest: Option<&String>, version: Option<&String>) -> Value {
-        self.scorecard_with_identity(self.identity_matches(digest, version))
-    }
-
     pub(crate) fn scorecard_with_identity(&self, identity_matches: Option<bool>) -> Value {
         let stats = |on: bool, sample: Option<&CodeModeSample>| {
             let attempts = self.trials.iter().filter_map(|t| if on { t.on.as_ref() } else { t.off.as_ref() }).collect::<Vec<_>>();
@@ -627,13 +623,6 @@ impl MemoryProfile {
         (average.samples > 0).then_some(average)
     }
 
-    fn latest_generation_rate(&self) -> Option<f64> {
-        self.points.iter()
-            .filter_map(|point| point.generated_tokens_per_second.map(|rate| (&point.measured_at, rate)))
-            .max_by(|left, right| left.0.cmp(right.0))
-            .map(|(_, rate)| rate)
-    }
-
     pub(crate) fn matches(&self, metrics: &telemetry::Metrics, model: &str) -> bool {
         let current = metrics.model_digests.as_ref().and_then(|digests| digests.get(model))
             .zip(metrics.ollama_version.as_ref())
@@ -821,33 +810,6 @@ impl Store {
                 || record.provider_performance.is_some() || record.provider_profile.is_some() || record.code_mode_benchmark.is_some()
                 || record.pi_check.is_some() || record.pi_check_error.is_some()
                 || record.fixed_comparison.is_some()).then(|| name.clone())
-        }).collect())
-    }
-
-    pub fn summaries(&self, names: &[String]) -> io::Result<Vec<(Option<f64>, Option<f64>)>> {
-        let records = self.snapshot()?;
-        Ok(names
-            .iter()
-            .map(|name| {
-                records.get(name).map_or((None, None), |record| {
-                    (
-                        record.average_launch().map(|timing| timing.mean_ms),
-                        match &record.memory_profile {
-                            Some(profile) => profile.latest_generation_rate(),
-                            None => record.latest.as_ref().and_then(|run| run.generated_tokens_per_second),
-                        },
-                    )
-                })
-            })
-            .collect())
-    }
-
-    pub(crate) fn agent_scorecards(&self, names: &[String], digests: Option<&BTreeMap<String,String>>, version: Option<&String>) -> io::Result<BTreeMap<String,Value>> {
-        let records = self.snapshot()?;
-        Ok(names.iter().filter_map(|name| {
-            let report = records.get(name)?.code_mode_benchmark.as_ref()?;
-            if report.expected_pairs == 0 { return None; }
-            Some((name.clone(), report.scorecard(digests.and_then(|d| d.get(name)), version)))
         }).collect())
     }
 
