@@ -14,7 +14,7 @@ export interface Chat {
   archived?: boolean;
   mode: 'chat' | 'work';
   group?: { id: number; name: string };
-  job?: { status: string };
+  job?: { status: string; model?: string; chat_session_id?: number; external?: boolean };
 }
 export interface Message {
   role: string;
@@ -23,16 +23,25 @@ export interface Message {
   model?: string;
   thinking?: string;
   request_id?: string;
-  tool?: { id: string; name: string; target?: string; status: string };
+  origin?: string;
+  usage?: { input_tokens?: number; output_tokens?: number };
+  tool?: { id: string; name: string; target?: string; status: string; arguments?: string; result?: string; write_preview?: { text: string; truncated: boolean } };
 }
 export interface Delegation {
   model: string;
   phase: string;
   project_session_id: number | null;
   history_revision: number;
+  stopping?: boolean;
+  thinking?: string;
+  context_notice?: string;
+  live_tools?: { id: string; name: string; target: string; phase: string; preview?: string; preview_truncated?: boolean; argument_bytes: number; generation_ms?: number }[];
 }
 export interface Snapshot {
   closed: boolean;
+  model?: string | null;
+  chat_context?: Record<string, string>;
+  task_save_errors?: Record<string, string>;
   ui_revision?: string;
   projects_revision: number;
   metrics_revision: number;

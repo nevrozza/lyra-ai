@@ -13,6 +13,6 @@ export function useMetrics() {
     staleTime: 15_000,
     refetchInterval: 15_000,
     // React Query deduplicates the shared metrics request. No poll while
-    // neither models nor system is mounted, and cached data renders immediately.
+    // no interested view is mounted, and cached data renders immediately.
   });
 }

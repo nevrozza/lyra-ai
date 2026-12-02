@@ -20,6 +20,7 @@ export const keys = {
   projects: (scope: Scope) => [...scopeKey(scope), 'projects'] as const,
   histories: (scope: Scope) => [...scopeKey(scope), 'history'] as const,
   history: (scope: Scope, project: number, chat: number) => [...scopeKey(scope), 'history', project, chat] as const,
+  group: (scope: Scope, project: number, group: number) => [...scopeKey(scope), 'group', project, group] as const,
   snapshot: (scope: Scope) => [...scopeKey(scope), 'snapshot'] as const,
 };
 

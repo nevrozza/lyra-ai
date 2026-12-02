@@ -11,6 +11,7 @@ import { useUi } from './ui';
 interface ConnectionState {
   online: boolean;
   local?: Snapshot;
+  client?: { device: string; epoch: string; snapshot: Snapshot };
 }
 export const useConnection = create<ConnectionState>(() => ({ online: false }));
 
@@ -92,11 +93,13 @@ function ClientEvents() {
   const previous = useRef<{ key: string; snapshot: Snapshot } | undefined>(undefined);
   useEffect(() => {
     if (!active || !snapshot.data || snapshot.isError || snapshot.data.closed) {
+      useConnection.setState({ client: undefined });
       previous.current = undefined;
       if (active && (snapshot.isError || snapshot.data?.closed))
         queueInvalidation(keys.pairing, { queryKey: keys.pairing });
       return;
     }
+    useConnection.setState({ client: { device: active.device, epoch: active.epoch!, snapshot: snapshot.data } });
     const key = JSON.stringify(keys.scope(active));
     const before = previous.current?.key === key ? previous.current.snapshot : undefined;
     invalidate(active, before, snapshot.data);
@@ -118,4 +121,27 @@ function ClientEvents() {
 export function Connections() {
   // Not mounted inside a tab: switching view never opens another SSE or poll loop.
   return <><LocalEvents /><ClientEvents /></>;
+}
+
+export function snapshotFor(state: ConnectionState, scope: Scope): Snapshot | undefined {
+  if (scope.kind === 'local') return state.online ? state.local : undefined;
+  const client = state.client;
+  return state.online && client && client.device === scope.device && client.epoch === scope.epoch
+    ? client.snapshot : undefined;
+}
+export function useScopedSnapshot(scope: Scope) {
+  return useConnection(state => snapshotFor(state, scope));
+}
+export function canWrite(scope: Scope) {
+  if (import.meta.env.DEV) return false; // Vite is a read-only preview; Rust owns Origin validation.
+  const selected = useUi.getState().device;
+  if (scope.kind === 'local' ? selected !== null : selected !== scope.device) return false;
+  const state = useConnection.getState();
+  if (!snapshotFor(state, scope)) return false;
+  if (scope.kind === 'client') {
+    const pairing = queries.getQueryState<PairStatus>(keys.pairing);
+    if (pairing?.status !== 'success' || pairing.data?.device_id !== scope.device ||
+        pairing.data.dashboard_epoch !== scope.epoch || !scope.epoch) return false;
+  }
+  return true;
 }
