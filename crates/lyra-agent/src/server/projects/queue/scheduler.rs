@@ -59,6 +59,9 @@ pub(in crate::server) async fn dispatch(local: Arc<App>) {
 }
 
 pub(in crate::server) async fn direct_admission(app: &Arc<App>) -> std::result::Result<tokio::sync::MutexGuard<'_, ()>, String> {
+    if !app.queue_ready.load(Ordering::Acquire) {
+        return Err("Workspace queue unavailable; check catalog recovery and connection".into());
+    }
     let order = app.fifo.clone();
     let ticket = tokio::task::spawn_blocking(move || order.direct()).await
         .map_err(|error| error.to_string())?.map_err(|(_, error)| error)?;
@@ -68,7 +71,7 @@ pub(in crate::server) async fn direct_admission(app: &Arc<App>) -> std::result::
         if app.task.borrow().closed() { return Err("Lyra workspace disconnected or stopped".into()); }
         if !app.other_scope_busy() && !app.task.borrow().busy() {
             let (queued, direct) = ready(app, false).await.map_err(|(_, error)| error)?;
-            if direct == Some(ticket.id) && queued.first().is_none_or(|entry| entry.task.job.fifo > ticket.id) {
+            if !app.task.borrow().closed() && direct == Some(ticket.id) && queued.first().is_none_or(|entry| entry.task.job.fifo > ticket.id) {
                 // Dropping the ticket while retaining admission is atomic
                 // with the reservation made by run_pi.
                 drop(ticket);
@@ -108,13 +111,6 @@ async fn start_next(local: &Arc<App>) -> Result<()> {
         provider.permits(&state) && state.can_begin_delegation(&task.job.model, scope(hint))
     };
     if !can_attempt { return Ok(()); }
-    let available = if provider == Provider::Ollama {
-        tokio::task::spawn_blocking(ollama::running_models).await.ok().flatten().is_some()
-    } else {
-        let store = app.clone();
-        tokio::task::spawn_blocking(move || provider.ready(&store)).await.unwrap_or(false)
-    };
-    if !available { return Ok(()); }
     let (slots, models) = if parallel {
         let active = app.task.borrow().active_context_profiles();
         let waiting = ready.iter().take_while(|entry| {
@@ -131,6 +127,13 @@ async fn start_next(local: &Arc<App>) -> Result<()> {
     // Do not retain unrelated client App references through model loading
     // and context probes: their disconnect must be able to drain promptly.
     drop(ready);
+    let available = if provider == Provider::Ollama {
+        tokio::task::spawn_blocking(ollama::running_models).await.ok().flatten().is_some()
+    } else {
+        let store = app.clone();
+        tokio::task::spawn_blocking(move || provider.ready(&store)).await.unwrap_or(false)
+    };
+    if !available { return Ok(()); }
     let selected = match context_policy::plan_model_context(&app, &task.job.model, requested, slots, models).await {
         Ok(Some(selected)) => selected,
         Ok(None) => return Ok(()),

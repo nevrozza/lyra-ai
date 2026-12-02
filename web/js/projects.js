@@ -23,7 +23,7 @@ export function taskDetailLines(job) {
   const dispatch = job.dispatch;
   if (dispatch) {
     lines.push('Порядок: ' + (dispatch.reason === 'resident_model_preference'
-      ? 'приоритет уже загруженной модели' : 'очередь готовых задач'));
+      ? 'приоритет уже загруженной модели' : dispatch.reason === 'global_fifo' ? 'общая очередь FIFO' : 'очередь готовых задач'));
     if (dispatch.context_tokens != null) lines.push('Контекст: ' + dispatch.context_tokens + ' · ' + dispatch.context_source);
     if (dispatch.context_reason) lines.push(dispatch.context_reason);
   }
@@ -245,9 +245,10 @@ export function createProjects({ onSelection = () => {} } = {}) {
     workingModelNode.title = displayedModel ?? '';
     const jobStatus = get('project-job-status');
     const publicationError = owner?.job?.status === 'running' ? run?.task_save_errors?.[owner.id] : undefined;
-    const status = publicationError ? 'Ошибка сохранения результата' : delegation ? 'В работе' : owner?.job ? taskStatus(owner.job) : '';
+    const waiting = Boolean(chat && sending.has(chat.id) && !delegation);
+    const status = publicationError ? 'Ошибка сохранения результата' : delegation ? 'В работе' : waiting ? 'В очереди' : owner?.job ? taskStatus(owner.job) : '';
     jobStatus.hidden = !status;
-    jobStatus.dataset.state = publicationError ? 'failed' : delegation ? 'running' : owner?.job?.status ?? '';
+    jobStatus.dataset.state = publicationError ? 'failed' : delegation ? 'running' : waiting ? 'queued' : owner?.job?.status ?? '';
     if (jobStatus.textContent !== status) jobStatus.textContent = status;
     const details = taskDetailLines(owner?.job);
     if (publicationError) details.unshift('Модель уже завершила работу. Результат не сохранён: ' + publicationError);
@@ -304,7 +305,7 @@ export function createProjects({ onSelection = () => {} } = {}) {
       : currentTool?.phase === 'generating' ? 'Модель готовит вызов…'
       : activeTools.length ? 'Ожидаем выполнение…' : 'Модель отвечает…';
     const progressText = publicationError ? 'Не удалось сохранить результат. Проверь хранилище; задача не запускается повторно.' : stopping ? 'Останавливаем…' : contextNotice === 'compacting'
-      ? 'Сжимаем историю…' : delegation ? toolStatus : contextPaused ? 'Задача ждёт восстановления контекста…' : outputPaused ? 'Задача ждёт продолжения после лимита генерации…' : interrupted ? 'Задача прервана. Проверь файлы и опиши оставшуюся работу.' : queued ? (owner.job.external ? 'Ждём результат от оркестратора…' : 'Задача в очереди…') : 'Отправляем…';
+      ? 'Сжимаем историю…' : delegation ? toolStatus : contextPaused ? 'Задача ждёт восстановления контекста…' : outputPaused ? 'Задача ждёт продолжения после лимита генерации…' : interrupted ? 'Задача прервана. Проверь файлы и опиши оставшуюся работу.' : queued ? (owner.job.external ? 'Ждём результат от оркестратора…' : 'Задача в очереди…') : waiting ? 'Ожидаем в общей очереди…' : 'Отправляем…';
     const progress = get('project-progress-text');
     const progressLabel = currentTool && !stopping ? progressText + ' · ' + currentTool.name : progressText;
     if (progress.textContent !== progressLabel) progress.textContent = progressLabel;

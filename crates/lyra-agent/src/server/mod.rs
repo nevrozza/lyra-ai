@@ -176,10 +176,10 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
     let quality_file = data.join("delegation-quality.json");
     let shared = Shared::new(&options, &data)?;
     let app = build_app(&options, data.clone(), host, lan_host, None, project_store, native_policy, quality_file, &shared)?;
-    if let Err((_, error)) = app.projects.recover_tasks() {
-        return Err(std::io::Error::other(format!("Could not recover project tasks: {error}")));
+    match app.projects.recover_tasks() {
+        Ok(()) => app.queue_ready.store(true, std::sync::atomic::Ordering::Release),
+        Err((_, error)) => eprintln!("Could not recover project tasks; local queue disabled until restart: {error}"),
     }
-    app.queue_ready.store(true, std::sync::atomic::Ordering::Release);
     let access = Arc::new(paired_host::Access::new(options.clone(), data, app.clone()));
     access.restore().await;
     let router = assets::routes()
