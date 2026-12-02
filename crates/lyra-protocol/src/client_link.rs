@@ -41,8 +41,6 @@ pub enum Request {
     Mcp { message: Value },
     // Initial or additive epoch manifest; the host never interprets these paths locally.
     Projects { projects: Vec<Project> },
-    // Optional display-only metadata, sent only after host capability negotiation.
-    DeviceName { name: String },
     // Fixed provider lifecycle operations, not a command or path surface.
     EngineControl { engine: Engine, action: EngineAction },
     // Identifiers refer to client-owned, already approved projects. A compute
@@ -77,7 +75,6 @@ impl Request {
         match (role, self) {
             (Role::Client, Self::Mcp { message }) => message.is_object(),
             (Role::Client, Self::Projects { projects }) => projects.len() <= 64,
-            (Role::Client, Self::DeviceName { name }) => valid_device_name(name),
             (Role::Client, Self::EngineControl { .. }) => true,
             (Role::Compute, Self::OpenWorkspace { project_id }) =>
                 !project_id.is_empty() && project_id.len() <= 64
@@ -101,6 +98,8 @@ pub enum Outcome {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Message {
     Heartbeat,
+    // Optional one-way display metadata; negotiated in the manifest reply.
+    DeviceName { name: String },
     ComputeStatus { snapshot: Value },
     Request { id: u64, request: Request },
     Reply { id: u64, outcome: Outcome },
@@ -125,7 +124,10 @@ async fn read_frame(reader: &mut (impl AsyncRead + Unpin)) -> io::Result<Envelop
     // Both endpoints send heartbeats even when no application calls are
     // pending. A silent/half-open connection must not keep an epoch alive.
     let first = tokio::time::timeout(IDLE_TIMEOUT, reader.read_u8()).await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Lyra link heartbeat lost"))??;
+        .map_err(|_| {
+            crate::client_connection::connection_log("transport: heartbeat receive deadline expired");
+            io::Error::new(io::ErrorKind::TimedOut, "Lyra link heartbeat lost")
+        })??;
     tokio::time::timeout(FRAME_TIMEOUT, async {
         let mut header = [first, 0, 0, 0];
         reader.read_exact(&mut header[1..]).await?;
@@ -136,7 +138,10 @@ async fn read_frame(reader: &mut (impl AsyncRead + Unpin)) -> io::Result<Envelop
         let envelope: Envelope = serde_json::from_slice(&bytes)?;
         if envelope.version != VERSION { return Err(invalid("Unsupported Lyra link protocol")); }
         Ok(envelope)
-    }).await.map_err(|_| invalid("Incomplete Lyra link frame timed out"))?
+    }).await.map_err(|_| {
+        crate::client_connection::connection_log("transport: frame receive deadline expired");
+        invalid("Incomplete Lyra link frame timed out")
+    })?
 }
 
 struct PendingCall {
@@ -159,6 +164,7 @@ struct Shared {
     replies: mpsc::Sender<Vec<u8>>,
     status_out: watch::Sender<Option<Vec<u8>>>,
     status_in: watch::Sender<Option<(Instant, Value)>>,
+    device_name: watch::Sender<Option<String>>,
 }
 
 impl Shared {
@@ -192,6 +198,23 @@ impl Handle {
     pub fn closed(&self) -> watch::Receiver<bool> { self.0.closed.subscribe() }
 
     pub fn close(&self) { self.0.close(); }
+
+    /// Display metadata is one-way and consumes no RPC capacity or timeout.
+    /// Call only after the remote manifest advertises support.
+    pub fn publish_device_name(&self, name: String) -> io::Result<()> {
+        if self.0.role != Role::Client || !valid_device_name(&name) {
+            return Err(invalid("Invalid client device name"));
+        }
+        let frame = encode(Message::DeviceName { name })?;
+        let state = self.0.state.lock().expect("link state");
+        if state.closed { return Err(disconnected()); }
+        self.0.status_out.send_replace(Some(frame));
+        Ok(())
+    }
+
+    pub fn device_name(&self) -> watch::Receiver<Option<String>> {
+        self.0.device_name.subscribe()
+    }
 
     /// One-way, coalesced, best-effort status publication. Never consumes an
     /// RPC slot or waits for an acknowledgement. Only compute may publish.
@@ -314,8 +337,9 @@ impl Link {
         let (closed, mut closed_rx) = watch::channel(false);
         let (status_out, status_rx) = watch::channel(None);
         let (status_in, _) = watch::channel(None);
+        let (device_name, _) = watch::channel(None);
         let shared = Arc::new(Shared {
-            role, closed, requests: request_tx, replies: reply_tx, status_out, status_in,
+            role, closed, requests: request_tx, replies: reply_tx, status_out, status_in, device_name,
             state: Mutex::new(State { closed: false, next_id: 1, pending: BTreeMap::new(), incoming: 0 }),
         });
         let driver = shared.clone();
@@ -365,6 +389,12 @@ async fn receive(
     loop {
         match read_frame(&mut reader).await?.message {
             Message::Heartbeat => {},
+            Message::DeviceName { name } => {
+                if shared.role != Role::Compute || !valid_device_name(&name) {
+                    return Err(invalid("Invalid device name metadata"));
+                }
+                shared.device_name.send_replace(Some(name));
+            }
             Message::ComputeStatus { snapshot } => {
                 if shared.role != Role::Client || !snapshot.is_object()
                     || serde_json::to_vec(&snapshot)?.len() > MAX_STATUS_FRAME {
@@ -420,6 +450,9 @@ async fn transmit(
             writer.write_all(&(frame.len() as u32).to_be_bytes()).await?;
             writer.write_all(&frame).await?;
             writer.flush().await
-        }).await.map_err(|_| invalid("Lyra link write timed out"))??;
+        }).await.map_err(|_| {
+            crate::client_connection::connection_log("transport: frame write deadline expired");
+            invalid("Lyra link write timed out")
+        })??;
     }
 }

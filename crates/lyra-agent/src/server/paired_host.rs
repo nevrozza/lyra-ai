@@ -429,6 +429,7 @@ async fn serve_epoch(mut link: HostLink, options: &Options, data: &Path, host: A
     let mut background = JoinSet::new();
     background.spawn(super::discover_startup_models(app.clone(), options.model.clone()));
     let mut calls = JoinSet::new();
+    let mut device_name = handle.device_name();
     // The manifest reply is the application readiness checkpoint, not merely
     // the TLS handshake. Queued work has the exact epoch's approved roots.
     if reply.send(Outcome::Ok(project_mapping(&app))).is_ok() {
@@ -441,20 +442,20 @@ async fn serve_epoch(mut link: HostLink, options: &Options, data: &Path, host: A
                 result = calls.join_next(), if !calls.is_empty() => {
                     if result.is_some_and(|result| result.is_err()) { handle.close(); break; }
                 }
+                changed = device_name.changed() => {
+                    if changed.is_ok() {
+                        let name = device_name.borrow_and_update().clone();
+                        if let Some(name) = name {
+                            if let Err(error) = lyra_workspace::storage::write_json(&directory.join("device-name.json"), &name) {
+                                client_connection::connection_log(&format!("host: device metadata persistence failed: {:?}", error.kind()));
+                            }
+                        }
+                    }
+                }
                 incoming = link.recv() => {
                     let Some(incoming) = incoming else { break; };
                     let (request, reply) = incoming.into_parts();
                     match request {
-                        Request::DeviceName { name } => {
-                            let outcome = match lyra_workspace::storage::write_json(&directory.join("device-name.json"), &name) {
-                                Ok(()) => Outcome::Ok(Value::Null),
-                                Err(error) => {
-                                    client_connection::connection_log(&format!("host: device metadata persistence failed: {:?}", error.kind()));
-                                    Outcome::Error("Device name could not be saved".into())
-                                }
-                            };
-                            let _ = reply.send(outcome);
-                        }
                         Request::Mcp { message } => {
                             let app = app.clone();
                             calls.spawn(async move {
