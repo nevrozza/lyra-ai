@@ -12,10 +12,24 @@ command -v cargo >/dev/null || { echo "Install Rust/Cargo first." >&2; exit 1; }
 xcrun --find swiftc >/dev/null
 arch="$(uname -m)"
 case "$arch" in arm64) rust_target=aarch64-apple-darwin;; x86_64) rust_target=x86_64-apple-darwin;; *) echo "Unsupported Mac architecture" >&2; exit 1;; esac
+# The installed app compares the exact source revision with GitHub main.
+# Archive builds explicitly supply their downloaded revision.
+identity="${LYRA_CODESIGN_IDENTITY:--}"
+version="${LYRA_CLIENT_VERSION:-0.1.0}"
+build="${LYRA_CLIENT_BUILD:-1}"
+revision="${LYRA_CLIENT_REVISION:-}"
+if [[ -z "$revision" && -e "$root/.git" ]]; then
+    revision="$(git -C "$root" rev-parse --verify HEAD)"
+    if [[ -n "$(git -C "$root" status --porcelain --untracked-files=no)" ]]; then revision=""; fi
+fi
+[[ -z "$revision" || "$revision" =~ ^[0-9a-f]{40}$ ]] || { echo "Invalid source revision." >&2; exit 1; }
+[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$build" =~ ^[1-9][0-9]*$ ]] || {
+    echo "Use a three-part version and positive build number." >&2; exit 1;
+}
 export MACOSX_DEPLOYMENT_TARGET=13.0
 output="$root/target/macos-client"
 mkdir -p "$output"
-cargo build --release --bin lyra-client --target "$rust_target" --target-dir "$output/rust"
+cargo build --release --locked -p lyra-client --bin lyra-client --target "$rust_target" --target-dir "$output/rust"
 stage="$(mktemp -d "$output/.bundle.XXXXXX")"
 app="$stage/Lyra Client.app"
 destination="$output/Lyra Client.app"
@@ -28,16 +42,24 @@ cleanup() {
 trap cleanup EXIT
 mkdir -p "$app/Contents/MacOS"
 cp "$root/desktop/macos/Info.plist" "$app/Contents/Info.plist"
+plist="$app/Contents/Info.plist"
+plistbuddy=/usr/libexec/PlistBuddy
+"$plistbuddy" -c "Set :CFBundleShortVersionString $version" "$plist"
+"$plistbuddy" -c "Set :CFBundleVersion $build" "$plist"
+plutil -insert LyraSourceRevision -string "$revision" "$plist"
+mkdir -p "$app/Contents/Resources"
+cp "$root/desktop/macos/update-source.sh" "$app/Contents/Resources/update-source.sh"
 cp "$output/rust/$rust_target/release/lyra-client" "$app/Contents/MacOS/lyra-client"
 xcrun swiftc -swift-version 5 -target "$arch-apple-macos13.0" -O \
-    -framework AppKit -framework WebKit "$root/desktop/macos/main.swift" \
+    -framework AppKit -framework WebKit "$root/desktop/macos/main.swift" "$root/desktop/macos/SourceUpdater.swift" \
     -o "$app/Contents/MacOS/LyraClient"
 chmod +x "$app/Contents/MacOS/lyra-client" "$app/Contents/MacOS/LyraClient"
 # Local development signing only by default; optionally use an installed
 # Apple-issued signing identity for more stable macOS privacy attribution.
-identity="${LYRA_CODESIGN_IDENTITY:--}"
-codesign --force --sign "$identity" "$app/Contents/MacOS/lyra-client"
-codesign --force --sign "$identity" "$app"
+sign_flags=(--force --sign "$identity")
+if [[ "$identity" != "-" ]]; then sign_flags+=(--options runtime --timestamp); fi
+codesign "${sign_flags[@]}" "$app/Contents/MacOS/lyra-client"
+codesign "${sign_flags[@]}" "$app"
 codesign --verify --deep --strict "$app"
 if [[ -e "$destination" || -L "$destination" ]]; then
     if [[ -L "$destination" || ! -d "$destination" ]] ||

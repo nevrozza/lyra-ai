@@ -13,9 +13,16 @@ final class ClientApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
     private var ownerURL: URL?
     private var quitting = false
     private var failed = false
+    private var statusItem: NSStatusItem!
+    private var statusLabel: NSMenuItem!
+    private lazy var updater = SourceUpdater { [weak self] stage, revision in
+        self?.prepareUpdate(stage: stage, revision: revision)
+    }
+    private var pendingUpdate: (stage: URL, revision: String)?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         installMenu()
+        installStatusMenu()
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 820, height: 800),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable],
                           backing: .buffered, defer: false)
@@ -27,6 +34,10 @@ final class ClientApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         launch()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+            guard let self = self, !self.quitting else { return }
+            self.updater.check(manual: false)
+        }
     }
 
     private func installMenu() {
@@ -34,6 +45,8 @@ final class ClientApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
         let appItem = NSMenuItem()
         menu.addItem(appItem)
         let appMenu = NSMenu()
+        appMenu.addItem(updateItem())
+        appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Quit Lyra Client", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appItem.submenu = appMenu
         let editItem = NSMenuItem()
@@ -56,6 +69,105 @@ final class ClientApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
         projects.addItem(choose)
         projectsItem.submenu = projects
         NSApp.mainMenu = menu
+    }
+
+    private func updateItem() -> NSMenuItem {
+        let item = NSMenuItem(title: "Check for Updates…", action: #selector(checkUpdates(_:)), keyEquivalent: "")
+        item.target = self
+        return item
+    }
+
+    @objc private func checkUpdates(_ sender: Any?) {
+        guard !quitting else { return }
+        updater.check(manual: true)
+    }
+
+    private func prepareUpdate(stage: URL, revision: String) {
+        guard !quitting else {
+            try? FileManager.default.removeItem(at: stage)
+            return
+        }
+        pendingUpdate = (stage, revision)
+        NSApp.terminate(nil)
+    }
+
+    private func finishUpdate(childStatus: Int32) {
+        guard let update = pendingUpdate else { return }
+        pendingUpdate = nil
+        guard childStatus == 0 else {
+            try? FileManager.default.removeItem(at: update.stage)
+            let alert = NSAlert()
+            alert.messageText = "Update not installed"
+            alert.informativeText = "The local client did not shut down cleanly. The old app is unchanged. Reopen it and check local work."
+            alert.runModal()
+            NSApp.reply(toApplicationShouldTerminate: true)
+            return
+        }
+        do {
+            if let warning = try updater.install(stage: update.stage, revision: update.revision) {
+                let alert = NSAlert()
+                alert.messageText = "Update installed"
+                alert.informativeText = warning
+                alert.runModal()
+            }
+            let config = NSWorkspace.OpenConfiguration()
+            config.createsNewApplicationInstance = true
+            NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: config) { app, error in
+                DispatchQueue.main.async {
+                    if app == nil || error != nil {
+                        let alert = NSAlert()
+                        alert.messageText = "Update installed, but restart failed"
+                        alert.informativeText = "Open Lyra Client manually. If the new version is broken, rebuild and reinstall it."
+                        alert.runModal()
+                    }
+                    NSApp.reply(toApplicationShouldTerminate: true)
+                }
+            }
+        } catch {
+            let alert = NSAlert()
+            alert.messageText = "Could not install update"
+            alert.informativeText = error.localizedDescription
+            alert.runModal()
+            NSApp.reply(toApplicationShouldTerminate: true)
+        }
+    }
+
+    private func installStatusMenu() {
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        if let button = statusItem.button {
+            let icon = NSImage(systemSymbolName: "network", accessibilityDescription: "Lyra Client")
+            icon?.isTemplate = true
+            button.image = icon
+            if icon == nil { button.title = "Lyra" }
+        }
+        let menu = NSMenu()
+        statusLabel = NSMenuItem(title: "Starting local client…", action: nil, keyEquivalent: "")
+        statusLabel.isEnabled = false
+        menu.addItem(statusLabel)
+        let show = NSMenuItem(title: "Open Lyra Client", action: #selector(openWindow(_:)), keyEquivalent: "")
+        show.target = self
+        menu.addItem(show)
+        menu.addItem(.separator())
+        menu.addItem(updateItem())
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "Quit Lyra Client", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        statusItem.menu = menu
+    }
+
+    private func localStatus(_ label: String) {
+        statusLabel.title = label
+        statusItem.button?.toolTip = "Lyra Client — " + label
+    }
+
+    @objc private func openWindow(_ sender: Any?) {
+        guard !quitting else { return }
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        openWindow(nil)
+        return true
     }
 
     @objc private func chooseFolder(_ sender: Any?) {
@@ -169,6 +281,7 @@ final class ClientApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
         }
         startupBytes.removeAll()
         ownerURL = url
+        localStatus("Local MCP running")
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
@@ -188,6 +301,7 @@ final class ClientApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
     private func fail(_ message: String) {
         guard !failed, !quitting else { return }
         failed = true
+        localStatus("Local client stopped")
         startupBytes.removeAll()
         ownerURL = nil
         web?.stopLoading()
@@ -202,19 +316,35 @@ final class ClientApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
         closeInput()
         child = nil
         if quitting {
-            NSApp.reply(toApplicationShouldTerminate: true)
+            if pendingUpdate != nil { finishUpdate(childStatus: status) }
+            else { NSApp.reply(toApplicationShouldTerminate: true) }
         } else {
             fail("The local Rust client stopped (exit code \(status)).")
         }
     }
 
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard child != nil else { return .terminateNow }
+        if updater.building {
+            let alert = NSAlert()
+            alert.messageText = "An update is being built"
+            alert.informativeText = "Finish the build before quitting Lyra Client. The installed version is still running."
+            alert.runModal()
+            return .terminateCancel
+        }
+        guard child != nil else {
+            if pendingUpdate != nil {
+                quitting = true
+                DispatchQueue.main.async { self.finishUpdate(childStatus: 0) }
+                return .terminateLater
+            }
+            return .terminateNow
+        }
         // EOF asks the Rust supervisor to close and join its workspace
         // session before exiting. Keep the parent alive until child exit.
         quitting = true
+        localStatus("Closing local client…")
         web?.stopLoading()
         showStatus("Closing local workspace sessions…")
         closeInput()

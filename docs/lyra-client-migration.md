@@ -1,5 +1,11 @@
 # Lyra Client migration
 
+> **Current status:** the paired client is the supported remote architecture.
+> The SSH transport, old setup UI and CLI entry points have been removed.
+> Earlier sections below document implementation history, not supported SSH
+> setup instructions. For current setup see Simple startup, macOS distribution
+> and updates, and the migration checklist at the end.
+
 This is the migration contract for the separate desktop client. The first
 change extracts the existing workspace and MCP transport seams. It does not
 introduce a network listener or replace the working SSH deployment.
@@ -308,7 +314,7 @@ default Cargo run target. Both binaries share the exact same guarded Node
 implementation, not a second file-tool/sandbox codebase.
 
 ```text
-cargo build --bin lyra-client
+cargo build --locked -p lyra-client --bin lyra-client
 lyra-client pair
 lyra-client add-project /absolute/path/to/project
 lyra-client serve
@@ -487,9 +493,9 @@ silently downloading a replacement or running unprotected Pi.
 Manual CLI examples (replace the address with the actual PC address):
 
 ```powershell
-cargo run --bin lyra-agent -- --paired-listen 192.168.1.10:8789
+cargo run --locked -p lyra-agent --bin lyra-agent -- --paired-listen 192.168.1.10:8789
 # First-time Windows provisioning, only with owner consent:
-cargo run --bin lyra-agent -- --paired-listen 192.168.1.10:8789 --paired-install-runtime
+cargo run --locked -p lyra-agent --bin lyra-agent -- --paired-listen 192.168.1.10:8789 --paired-install-runtime
 # Optional locally configured RustingStrata startup:
 .\Start-Lyra-Compute.cmd -StartRustingStrata
 ```
@@ -699,13 +705,14 @@ existing project form without granting any access. The owner still
 adds the directory through the normal guarded registry. JavaScript
 confirmation dialogs remain explicit native confirmation sheets.
 
-Closing the last window or quitting closes the parent's pipe to ask
-the child to stop and join its sessions. The app waits for the child's
-exit before completing normal termination. Parent death also closes
+Closing the last window keeps the local MCP and connection supervisor
+running. Open the window again through the macOS status menu or Dock.
+Choosing Quit closes the parent's pipe to ask the child to stop and join
+its sessions; the app waits for child exit before normal termination. Parent death also closes
 that pipe; the existing supervisor handles epoch cleanup. Forced OS
-termination is not a guarantee of graceful cleanup. No background
-agent, tray process, auto-start, Pi installation or model engine is
-introduced on the Mac. The native wrapper does not retain child
+termination is not a guarantee of graceful cleanup. No separate login item, launch agent, auto-start, Pi installation or
+model engine is introduced on the Mac. The already-running application
+itself remains active after the window closes. The native wrapper does not retain child
 stderr; use the existing CLI launcher for detailed diagnostics.
 
 The default ad-hoc signature is intended for local development, not
@@ -840,40 +847,189 @@ is authorized by a recovery operation. The host credential store,
 MCP token storage and registry document still fail closed at startup
 when their own data is corrupt. No storage format changes.
 
-## Paired client audit: remote native command boundary
+## Paired client audit: native sandbox boundary
 
-Remote native checks and builds now inspect the readable workspace tree
-after command approval and before launching the OS sandbox. The direct
-remote file API already refuses hardlinked regular files and mount
-crossings; native tools must not bypass those checks simply by reading
-through the mounted tree. Reuse the output-tree inspector, preserving
-its stricter rules for writable output directories.
+Native remote checks and legacy sandboxed builds read the project through
+the OS sandbox, not through individual guarded file RPCs. After the
+owner approves a command, the Node engine now inspects the pinned tree
+before launching the command. The inspection rejects existing hardlinked
+regular files, special files, filesystem crossings and nested Linux bind
+mounts. It checks directory identity against the pinned root, does not
+traverse symlinks, and checks cancellation during the walk. The existing
+Seatbelt/Bubblewrap policy still governs resolved symlink targets, network
+access, scratch space and permitted writes. There is no unrestricted
+fallback or new Windows remote command backend.
 
-The remote read-tree preflight refuses observed hardlinked regular files,
-special files, filesystem crossings, and nested Linux bind mounts.
-It does not traverse symlinks; their resolved destinations are still
-subject to the existing OS sandbox. Inspect at most 100,000 entries
-with a cooperative 15-second inspection budget and periodic cancellation
-checks. An individual blocked filesystem syscall may take longer.
-Large dependency trees (including hardlink-based package installations)
-can therefore refuse native checks; ordinary guarded file operations
-do not incur this full-tree scan. Ordinary local native checks are not
-subjected to the new read-tree preflight. There is no unrestricted
-fallback if the inspection fails.
+The conservative preflight inspects at most 100,000 directory entries
+per command. Large generated trees, repositories with hardlinked package
+stores (for example some pnpm layouts), and projects containing sockets
+or other special files may be refused. Individual guarded file operations
+are unchanged. This check is not an atomic filesystem snapshot against
+independent local writers, nor does it remove the sandbox's existing
+trusted toolchain read permissions. It adds preparation overhead only
+when a remote native command is actually approved; ordinary local native
+checks do not use this new scan.
 
-This is defense in depth, not a race-free guarantee against a separate
-local process modifying the workspace while the command runs. System
-dependency paths already permitted by the platform sandbox remain
-permitted. Use a dedicated project and avoid placing credentials in it.
+Protected Pi history import also opens the actual history entry with
+no-follow flags (and nonblocking open on Unix), verifies that the
+opened handle is a bounded regular file, and checks Unix inode identity
+and link count in addition to the existing Windows handle validation.
+The worker's stage is not a trusted source just because the worker
+has stopped. Existing JSONL validation and history conflict checks
+remain unchanged.
 
-Root validation now uses a single private-path exclusion helper for
-ordinary Lyra data, client data, the existing owner credential directories,
-and nonempty CODEX_HOME / PI_CODING_AGENT_DIR overrides. It checks both
-the configured path and the resolved existing prefix even when the final
-directory does not yet exist. It no longer creates the private data
-directory just to validate a candidate project. Relative overrides are
-resolved against the local process working directory. This is not a
-general secret discovery mechanism. Existing project authorization,
-compute confinement, explicit command approval, and Windows remote
-file-only behavior remain in place. Manual OS-level checks are still
-required.
+These are defense-in-depth changes, not a proof of complete OS
+confinement. Native sandbox compatibility, process cleanup and actual
+Windows AppContainer enforcement still need real-device verification.
+
+## Shared owner UI
+
+The compute and workspace owner pages reuse the same local-only asset
+handlers, token-fragment handling, authenticated HTTP helper and
+single-flight status polling. The owner token remains separate from MCP
+credentials and browser storage is scoped to the respective loopback
+origin. No new network listener or authority is introduced.
+
+An explicit status refresh following an owner action queues a follow-up
+if an earlier poll is still active; periodic polling does not accumulate
+requests. Unchanged project and approval lists retain their DOM nodes.
+If polling fails, stale project/command controls and compute permission
+indicators are cleared or disabled until a fresh status arrives.
+Polling remains every two seconds; this is a UI cleanup, not a change
+to the remote link or task cancellation semantics.
+
+## macOS distribution and updates
+
+The menu-bar item restores the existing window; closing it keeps local MCP
+and the compute connection alive. Quit / Cmd+Q stops both. No login item,
+LaunchAgent or automatic startup is installed.
+
+For a local installer, quit the running client and build on the Mac:
+
+```sh
+bash Build-Lyra-Client-DMG.sh
+```
+
+The generated DMG in `target/macos-client/` contains the app and an
+Applications link. Its name includes version, build, architecture and
+source revision. Drag the app into Applications and eject the DMG.
+Local builds are ad-hoc signed by default. Developer ID signing and
+notarization remain optional for distributing a DMG to other users.
+
+### Updates from GitHub main (like Windows)
+
+The Mac client checks the same repository and branch as the Windows
+archive updater: `nevrozza/lyra-ai` / `main`. The app records its source
+commit when built from a clean Git checkout or the updater's exact
+commit archive. An unknown revision (e.g. a manually downloaded archive
+or modified working copy) is treated as eligible for an update.
+
+On launch or Check for Updates in the menu bar, the client queries the
+GitHub commit API. If the SHA differs, the owner can download and build
+that exact source archive. The build runs locally in a separate private
+staging directory next to the installed application, leaving the
+running MCP server and installed bundle intact. Rust/Cargo and Apple
+developer tools must remain installed on the Mac. The installation
+directory must be writable by the current user; updating directly from
+a mounted DMG is not supported. No administrator escalation is attempted.
+
+After a successful build, confirm Install and Restart. The wrapper
+requests graceful shutdown of the Rust child and only replaces the
+bundle after a clean exit. The old bundle is kept only temporarily
+while replacing the app. A failed replacement attempt restores it
+where possible; if restoration itself fails, the recovery copy is
+left in staging and its path is shown to the owner. After successful
+replacement, the entire current staging directory (including the old
+bundle) is removed. No version history is maintained. If the new app
+fails to launch, reopen it manually or rebuild and reinstall it.
+Failed builds leave the installed bundle untouched and retain only
+their diagnostic build.log under normal cleanup. Existing staging
+directories from older versions are not swept automatically. If
+cleanup fails, the installed app is still usable and the remaining
+directory can be removed manually. Normal Quit is temporarily refused
+while the source build is running. No background installer or login
+item is added.
+
+This is a source-based development update channel, not signed binary
+release distribution. It trusts the fixed GitHub repository's main
+branch, HTTPS and the normal build dependency supply chain, like the
+Windows archive path. It does not independently verify commit signatures.
+The owner explicitly confirms building executable source and restarting.
+It uses local ad-hoc signing for automatic builds; replacing a Developer
+ID-signed build this way may change macOS privacy permission attribution.
+No Apple Developer account, Sparkle, release feed, published binaries,
+separate update server or CI workflow is required. Automatic updates
+preserve project/credential data outside the bundle. Update the compute
+PC to a compatible revision separately. No update action is exposed
+through MCP or the remote link.
+
+## Retirement of the legacy SSH architecture
+
+The old Compute-only HTTP server on 8788, SSH tunnel supervisor, Node
+stdio entry points, guided SSH key enrollment, legacy project negotiation
+and Windows tray mode switching have been removed. Ordinary local Lyra
+continues to use its existing dashboard, MCP and optional read-only LAN
+telemetry. Port 8788 remains reserved so stale old Codex configurations
+cannot accidentally reach the ordinary MCP. All remote work now uses the
+paired listener and the authenticated laptop client.
+
+Protected Pi runtime provisioning remains available in System, with
+installation/selection of a managed generation and explicit removal of
+unused generations. The selected runtime cannot be removed. The paired
+host still refuses to start without a valid protected runtime.
+
+Migration is intentionally not an automatic deletion of user data:
+
+- Stop older Lyra/SSH sessions and revoke Lyra-specific public keys on the
+  workspace device. Consult the old pairing records for current and rotated
+  keys; remove only those entries. Close existing authenticated tunnels.
+  The update does not edit authorized_keys, sshd_config or other OS settings.
+- Replace old Codex MCP configuration with the local Lyra Client settings.
+  Old compute bearer tokens are not accepted by the new transport.
+- If the old Windows Compute-only sign-in entry is configured, remove it
+  using the local Windows startup settings or its exact registry entry.
+  Retired -AtLogon invocations exit without starting an ordinary server.
+  A saved compute startup mode is refused rather than silently downgraded.
+  To explicitly restore ordinary dashboard startup, set the old
+  HKCU\Software\LyraAI\Launcher Mode value to dashboard.
+- Existing legacy catalogs and profiles remain on disk. They are never
+  adopted by the new client/device catalog. Register the actual project
+  directories in Lyra Client and retain historical files separately.
+
+Actual paired startup, native checks and both platform launchers still
+need manual end-to-end verification.
+
+### Post-retirement cleanup
+
+The wire project record is also the durable remote root record; its JSON
+format and immutable numeric project mapping are unchanged. Empty manifests
+are valid while workspace access is blocked. The client uses the same bounded
+workspace frame encoder as the compute session. The in-memory workspace
+policy contains only the pinned root path and native-check permission.
+Native commands are read-only and require one-shot local approval;
+old persistent build-output policies are not imported. The protected
+compute worker and ordinary local command policies remain separate.
+
+### Remote native workspace audit follow-up
+
+The existing pinned-root native preflight runs after one-shot owner
+approval, rejects observed hardlinked files, special files, filesystem
+crossings and nested Linux mounts, and does not traverse symlinks.
+It inspects at most 100,000 entries with a cooperative 15-second
+deadline and periodic cancellation checks. A blocked filesystem syscall
+can exceed that deadline. Large or hardlink-based dependency trees may
+therefore refuse remote native checks. No unrestricted fallback is
+available; Windows remote access remains file-only. This is a preflight,
+not an atomic snapshot against an independent local writer. Existing OS
+sandbox system-dependency allowances are unchanged.
+
+Workspace registration and session admission exclude the configured
+and resolved existing prefixes of private Lyra data and the existing
+owner credential directories, including nonempty CODEX_HOME and
+PI_CODING_AGENT_DIR overrides. Relative overrides resolve against the
+local process working directory. Unresolvable existing aliases fail
+closed, and validation does not create private directories. Ordinary
+local writable-output inspection also rechecks observed directory
+identity type and Linux mounts; its existing protected-metadata and
+symlink restrictions are retained. Actual OS-level behavior still
+requires manual verification.

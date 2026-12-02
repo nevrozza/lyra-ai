@@ -28,7 +28,6 @@
         <button id="project-sidebar-toggle" class="unload mobile-project-toggle" type="button" aria-controls="project-sidebar" aria-expanded="true">Чаты и проекты</button>
         <p id="project-active-agents" class="secondary" role="status" hidden></p>
         <button id="command-pending-link" class="unload command-pending-link" type="button" hidden>Запрос команды</button>
-        <button id="node-command-link" class="unload command-pending-link" type="button" hidden>Команда Node</button>
       </header>
       <div id="command-external-host" class="command-external-host" hidden></div>
       <div class="project-split">
@@ -262,26 +261,19 @@
             <p class="secondary">На ПК запусти <code>Start-Lyra-Compute.cmd</code>, на ноутбуке — Lyra Client. Сопряжение и проекты настраиваются в отдельном клиенте, SSH не нужен.</p>
             <p class="secondary">Перед запуском вычислительного режима останови обычную Lyra.</p>
           </section>
-          <details id="legacy-device-settings" class="model-roles system-resources">
-            <summary class="compact-settings-summary"><span>Старый SSH-режим</span><span class="compact-settings-value">Совместимость</span></summary>
-            <div class="device-settings-row">
-              <div class="settings-info"><strong>SSH-профиль</strong><p id="device-summary" class="secondary">Настройки старого режима</p></div>
-              <button id="device-open" class="unload" type="button" disabled>Настроить SSH</button>
+          <details id="protected-runtime" class="model-roles system-resources">
+            <summary class="compact-settings-summary"><span>Защищённый Pi runtime</span><span id="runtime-summary" class="compact-settings-value">—</span></summary>
+            <p class="secondary">Используется Lyra Compute. Установка выбирает новую версию; удалить можно только невыбранные версии.</p>
+            <div class="device-fields">
+              <label for="runtime-version">Версия Pi</label>
+              <input id="runtime-version" value="latest" spellcheck="false">
+              <button id="runtime-install" type="button" disabled>Установить и выбрать</button>
+              <label for="runtime-list">Установленные версии</label>
+              <select id="runtime-list" disabled></select>
+              <button id="runtime-remove" type="button" disabled>Удалить выбранную</button>
+              <p id="runtime-status" class="secondary" role="status"></p>
             </div>
-            <section id="node-access-panel" class="device-security" aria-label="Доступ через старый SSH Node">
-              <strong>Удалённый доступ к этому устройству</strong>
-              <span id="node-access-status" class="secondary" role="status">Проверяем состояние…</span>
-              <button id="node-access-block" type="button" class="unload node-access-block" disabled>Заблокировать удалённый доступ</button>
-              <button id="node-access-enable" type="button" class="unload" hidden disabled>Разрешить подключения SSH</button>
-              <p class="secondary">Блокировка отзывает сессии Node, отклоняет новые запросы и инициирует остановку команд. Локальная Lyra продолжает работать. После установки или обновления доступ закрыт до явного разрешения.</p>
-              <p id="node-access-feedback" class="secondary" role="status" hidden></p>
-            </section>
           </details>
-          <section id="node-command-panel" class="device-security" hidden aria-label="Удалённые команды на этом устройстве">
-            <strong>Команды на этом устройстве</strong>
-            <div id="node-command-list" class="device-fields"></div>
-            <p id="node-command-feedback" class="secondary" role="status"></p>
-          </section>
           <details id="resource-settings" class="model-roles system-resources">
               <summary class="compact-settings-summary"><span>Управление ресурсами</span><span id="resource-settings-summary" class="compact-settings-value">—</span></summary>
               <form id="resource-settings-form" class="resource-settings-form">
@@ -862,183 +854,6 @@
       <div class="project-controls project-dialog-actions">
         <button id="mcp-json-cancel" class="unload" type="button">Отмена</button>
         <button id="mcp-json-save" type="submit">Сохранить</button>
-      </div>
-    </form>
-  </dialog>
-  <dialog id="device-dialog" class="project-dialog device-dialog" aria-labelledby="device-title">
-    <form id="device-form" class="project-form">
-      <h3 id="device-title">Старый SSH-режим</h3>
-      <p class="secondary">Для новых подключений используй Lyra Client. Этот диалог сохранён для прежних SSH-профилей и отзыва их ключей.</p>
-      <div class="project-filters device-role-switch" role="group" aria-label="Роль этого устройства">
-        <button id="device-role-compute" type="button" aria-pressed="true">Вычислительный ПК</button>
-        <button id="device-role-node" type="button" aria-pressed="false">Ноутбук (Node)</button>
-      </div>
-      <div id="device-compute-fields" class="device-fields">
-      <p class="secondary">ПК выполняет модели, ноутбук хранит проект. Настройки применяются при запуске Compute-only.</p>
-      <p class="secondary">Compute-only: системная песочница Pi, SSH и токен. Удалённый терминал ПК запрещён.</p>
-      <details class="device-fields" id="device-pairing">
-        <summary>Сопряжение и SSH-ключи</summary>
-        <p class="secondary">На ноутбуке открой вкладку Node и скопируй данные его SSH-хоста. Lyra создаст два ключа и отдельный SSH-конфиг на этом ПК, не меняя твой ~/.ssh/config.</p>
-        <div id="device-pair-inputs" class="device-fields">
-          <label for="device-pair-host">IPv4 ноутбука в локальной сети</label>
-          <div class="device-input-action"><input id="device-pair-host" type="text" placeholder="192.168.1.20" spellcheck="false"><input id="device-pair-port" type="number" min="1" max="65535" value="22" aria-label="SSH-порт" style="max-width: 90px"></div>
-          <label for="device-pair-user">SSH-пользователь ноутбука</label>
-          <input id="device-pair-user" type="text" spellcheck="false">
-          <label for="device-pair-exe">Абсолютный путь к Lyra на ноутбуке (macOS/Linux)</label>
-          <input id="device-pair-exe" type="text" spellcheck="false">
-          <label for="device-pair-host-key">Публичный ключ SSH-хоста (Ed25519)</label>
-          <textarea id="device-pair-host-key" rows="3" spellcheck="false" placeholder="ssh-ed25519 AAAA…"></textarea>
-          <label class="pin"><input id="device-pair-trust" type="checkbox"> Я получил этот ключ непосредственно с доверенного ноутбука и проверил его</label>
-          <button id="device-pair-generate" class="unload" type="button" disabled>Создать пару ключей</button>
-        </div>
-        <div id="device-pair-result" class="device-fields" hidden>
-          <p id="device-pair-target"></p>
-          <p class="secondary">Скопируй пакет на ноутбук и вставь во вкладке Node. Только после локального подтверждения Lyra добавит два ограниченных публичных ключа. Приватных ключей в пакете нет.</p>
-          <div class="device-copy-row"><pre id="device-pair-bundle"></pre><button class="unload" type="button" data-device-copy="device-pair-bundle">Копировать пакет</button></div>
-          <details class="device-fields"><summary>Ручная авторизация</summary>
-          <p class="secondary">Если локальный импорт недоступен, добавь две строки ниже в ~/.ssh/authorized_keys, сохранив существующие записи. На SSH-сервере для выбранной учётной записи установи AllowTcpForwarding remote, AllowStreamLocalForwarding no и GatewayPorts no. Не предоставляй обычный shell этим ключам.</p>
-          <div class="device-copy-row"><pre id="device-pair-keys"></pre><button class="unload" type="button" data-device-copy="device-pair-keys">Копировать</button></div>
-          </details>
-          <button id="device-pair-use" class="unload" type="button">Использовать сопряжение</button>
-          <details class="device-fields">
-            <summary>Замена ключей</summary>
-            <p class="secondary">Заменяет только ключи этого ПК. SSH-хост, адрес, пользователь и привязки проектов остаются прежними. Сначала отзови старый пакет на ноутбуке, затем авторизуй новый и явно разреши доступ Node.</p>
-            <div id="device-pair-previous" class="device-fields" hidden>
-              <p class="secondary">Предыдущий пакет для отзыва на ноутбуке:</p>
-              <div class="device-copy-row"><pre id="device-pair-previous-bundle"></pre><button class="unload" type="button" data-device-copy="device-pair-previous-bundle">Копировать старый пакет</button></div>
-            </div>
-            <button id="device-pair-rotate" class="unload" type="button" disabled>Заменить SSH-ключи</button>
-          </details>
-          <p class="secondary">После авторизации ключей на ноутбуке нажми «Проверить» ниже. Приватные ключи остаются на ПК. Существующая пара не заменяется автоматически.</p>
-        </div>
-        <p id="device-pair-status" class="secondary" role="status"></p>
-      </details>
-      <label for="device-alias">SSH-профиль ноутбука (Node)</label>
-      <div class="device-input-action">
-        <input id="device-alias" type="text" maxlength="128" pattern="[a-zA-Z0-9][a-zA-Z0-9._\-]*" placeholder="lyra-mac" required spellcheck="false">
-        <button id="device-probe" class="unload" type="button">Проверить</button>
-      </div>
-      <label for="device-root">Основная рабочая папка ноутбука</label>
-      <input id="device-root" type="text" readonly required placeholder="Определится при проверке">
-      <section class="device-security" aria-label="Разрешённые удалённые проекты">
-        <strong>Проекты ноутбука</strong>
-        <p class="secondary">Выбери дополнительные проекты из списка, разрешённого владельцем Node. Основная папка сохраняет прежнюю привязку. Отключённые проекты сохраняют историю, но недоступны для новых задач.</p>
-        <div id="device-remote-projects" class="device-fields"></div>
-      </section>
-      <div id="device-capabilities" class="device-security" hidden aria-live="polite">
-        <strong id="device-platform"></strong>
-        <span id="device-sandbox"></span>
-        <span id="device-output-dirs"></span>
-        <span class="secondary">Это заявленные разрешения основной папки, а не результат теста песочницы. Для дополнительных проектов действует их собственная политика.</span>
-      </div>
-      <details id="device-tunnel-settings" class="device-fields settings-secondary-actions">
-        <summary>Настройки SSH-туннеля</summary>
-        <label for="device-tunnel-alias">SSH-профиль обратного туннеля</label>
-        <input id="device-tunnel-alias" type="text" maxlength="128" pattern="[a-zA-Z0-9][a-zA-Z0-9._\-]*" placeholder="lyra-mac-tunnel" required spellcheck="false">
-        <label class="pin pin-switch"><input id="device-auto-tunnel" class="visually-hidden" type="checkbox" role="switch"><span class="settings-switch" aria-hidden="true"></span>Автоматический туннель</label>
-        <p class="secondary">Только loopback:8788. Разрыв управляемого туннеля останавливает Compute-only.</p>
-      </details>
-      <section id="device-runtime-installer" class="device-fields device-security" hidden>
-        <strong>Подготовка изолированного Pi</strong>
-        <p class="secondary">Windows: Lyra использует установленный Node.js с npm, скачивает отдельную копию официального Pi без скриптов установки и настраивает права чтения для AppContainer. Обычная установка Pi не изменяется.</p>
-        <label for="device-runtime-version">Версия Pi</label>
-        <input id="device-runtime-version" type="text" value="latest" spellcheck="false" placeholder="latest или точная версия">
-        <div class="model-actions">
-          <button id="device-runtime-install" type="button" class="unload">Подготовить runtime</button>
-        </div>
-        <label for="device-runtime-installed">Установленные версии Pi</label>
-        <select id="device-runtime-installed"></select>
-        <div class="device-input-action">
-          <button id="device-runtime-reuse" type="button" class="unload" disabled>Выбрать версию</button>
-          <button id="device-runtime-remove" type="button" class="unload" disabled>Удалить версию</button>
-        </div>
-        <p class="secondary">Выбор применяется после сохранения профиля. Для отката выбери ранее установленную версию. Runtime из сохранённого профиля удалить нельзя.</p>
-        <p id="device-runtime-warnings" class="secondary" role="status" hidden></p>
-        <p id="device-runtime-status" class="secondary" role="status"></p>
-        <p class="secondary">Для установки нужен доступ к npm registry. Новая версия сохраняется отдельно; после подготовки проверь и сохрани профиль. Установка не доказывает работоспособность песочницы.</p>
-      </section>
-      <details id="device-runtime-settings" class="device-fields settings-secondary-actions" open>
-        <summary>Пути runtime Pi (ручная настройка)</summary>
-        <label for="device-runtime">Доверенный runtime на ПК</label>
-        <input id="device-runtime" type="text" placeholder="C:\LyraRuntime" spellcheck="false" required>
-        <label for="device-entry">Относительный путь к CLI Pi</label>
-        <input id="device-entry" type="text" placeholder="node_modules/…/dist/cli.js" spellcheck="false" required>
-      </details>
-      <label class="pin pin-switch"><input id="device-start-strata" class="visually-hidden" type="checkbox" role="switch"><span class="settings-switch" aria-hidden="true"></span>Запускать RustingStrata</label>
-      <p id="device-binding" class="secondary" hidden></p>
-      <p id="device-status" class="project-feedback" role="status"></p>
-      <div class="project-controls project-dialog-actions">
-        <button id="device-close" class="unload" type="button">Закрыть</button>
-        <button id="device-save" type="submit" disabled>Сохранить профиль</button>
-      </div>
-      <section id="device-launch" class="device-launch" hidden>
-        <h4>Подключение Codex</h4>
-        <p class="secondary">Windows: в трее Lyra выбери Start Compute-only. Для возврата — Return to ordinary dashboard. Переключение может прервать задачи.</p>
-        <details id="device-manual-launch" class="device-fields settings-secondary-actions">
-          <summary>Ручной запуск и туннель</summary>
-          <p class="secondary">Сначала закрой обычную Lyra.</p>
-          <div class="device-copy-row"><code id="device-launch-command">lyra-agent --compute-saved</code><button class="unload" type="button" data-device-copy="device-launch-command">Копировать</button></div>
-          <p id="device-tunnel-note" class="secondary"></p>
-          <div id="device-tunnel-row" class="device-copy-row"><code id="device-tunnel-command"></code><button class="unload" type="button" data-device-copy="device-tunnel-command">Копировать</button></div>
-        </details>
-        <p class="secondary">На ноутбуке добавь в config.toml Codex и передай токен через переменную окружения LYRA_COMPUTE_TOKEN. Не добавляй токен в репозиторий или промпт.</p>
-        <div class="device-copy-row"><pre id="device-codex-config"></pre><button class="unload" type="button" data-device-copy="device-codex-config">Копировать</button></div>
-        <div class="model-actions"><button id="device-reveal" class="unload" type="button">Показать токен доступа</button><button id="device-rotate" class="unload" type="button">Заменить токен</button></div>
-        <div id="device-token-row" class="device-copy-row" hidden><code id="device-token"></code><button class="unload" type="button" data-device-copy="device-token">Копировать</button></div>
-      </section>
-      <details class="settings-secondary-actions">
-        <summary>Первичная настройка SSH и Node</summary>
-        <p class="secondary">На ноутбуке включи SSH только для нужной учётной записи, установи Lyra и авторизуй отдельный ключ ПК. В SSH-конфигурации ПК создай Node-профиль с RemoteCommand, запускающим lyra-agent --node-stdio --node-root с реальным каталогом проекта. Для native checks и записи в каталоги сборки используются --node-native-checks и --node-write-dir на ноутбуке.</p>
-        <p class="secondary">Второй SSH-профиль — для туннеля, без RemoteCommand и дополнительных пробросов. Проверь отпечаток ключа хоста до подключения. Подробные инструкции и ограничения — в README. Автоматическое доверие неизвестным SSH-ключам не используется.</p>
-      </details>
-      </div>
-      <div id="device-node-fields" class="device-fields" hidden>
-        <p class="secondary">Настраивается на самом ноутбуке, владельцем его рабочей папки. Из Compute-only изменить этот профиль нельзя.</p>
-        <details id="device-node-pairing" class="device-fields">
-          <summary>Данные для сопряжения с ПК</summary>
-          <p id="device-node-pair-note" class="secondary"></p>
-          <div class="device-copy-row"><code id="device-node-pair-user"></code><button class="unload" type="button" data-device-copy="device-node-pair-user">Копировать</button></div>
-          <div class="device-copy-row"><code id="device-node-pair-exe"></code><button class="unload" type="button" data-device-copy="device-node-pair-exe">Копировать</button></div>
-          <div class="device-copy-row"><code id="device-node-pair-key"></code><button class="unload" type="button" data-device-copy="device-node-pair-key">Копировать</button></div>
-          <p class="secondary">Перенеси данные на ПК через доверенный канал. Если ключ не найден, проверь Remote Login и публичный файл /etc/ssh/ssh_host_ed25519_key.pub. Приватные ключи не копируй.</p>
-          <label for="device-node-pair-bundle">Пакет публичных ключей с вычислительного ПК</label>
-          <textarea id="device-node-pair-bundle" rows="5" spellcheck="false" placeholder="JSON-пакет сопряжения"></textarea>
-          <p class="secondary">Один ключ разрешит операции Node в сохранённой рабочей папке, второй — SSH-туннель. Для ограничения туннеля настрой sshd: AllowTcpForwarding remote, AllowStreamLocalForwarding no, GatewayPorts no. Lyra не изменяет sshd_config. Импорт сохраняет существующие ключи, но добавляет новое доверенное устройство.</p>
-          <label class="pin"><input id="device-node-pair-confirm" type="checkbox"> Я проверил ПК и разрешаю доступ этим ключам</label>
-          <button id="device-node-pair-authorize" class="unload" type="button" disabled>Авторизовать ключи на ноутбуке</button>
-          <button id="device-node-pair-revoke" class="unload" type="button" disabled>Отозвать ключи из пакета</button>
-          <p class="secondary">Отзыв блокирует весь доступ Node и удаляет только точные записи ключей из пакета. Уже открытый SSH-туннель нужно остановить отдельно. Повторное включение Node — только вручную.</p>
-          <p id="device-node-pair-status" class="secondary" role="status"></p>
-        </details>
-        <label for="device-node-root">Основная рабочая папка на этом устройстве</label>
-        <input id="device-node-root" type="text" spellcheck="false" placeholder="/Users/me/Code/project">
-        <div class="device-security">
-          <strong>Разрешения команд</strong>
-          <label class="pin pin-switch"><input id="device-node-checks" class="visually-hidden" type="checkbox" role="switch"><span class="settings-switch" aria-hidden="true"></span>Нативные проверки (read-only)</label>
-          <span id="device-node-backend" class="secondary"></span>
-          <label for="device-node-approval">Подтверждение команд</label>
-          <select id="device-node-approval"><option value="ask">Спрашивать всегда</option><option value="allow_sandboxed">Разрешать в песочнице</option></select>
-          <p class="secondary">Подтверждение появляется в разделе «Система» на этом устройстве. Без ответа команда отклоняется через 120 секунд.</p>
-          <label for="device-node-outputs">Каталоги сборки с записью (по одному на строку)</label>
-          <textarea id="device-node-outputs" rows="3" placeholder="build&#10;.gradle" spellcheck="false"></textarea>
-          <span class="secondary">Только существующие относительные каталоги для генерируемых файлов. Не указывай исходники и секреты. Без выбранных каталогов команды только читают проект. Ревью всегда read-only, сеть закрыта.</span>
-        </div>
-        <section class="device-security">
-          <strong>Дополнительные проекты</strong>
-          <p class="secondary">У каждого проекта отдельный корень и разрешения сборки. Папки не должны пересекаться. Не заменяй путь существующего проекта: добавь новый проект. Удаление разрешения не удаляет файлы или историю чатов.</p>
-          <div id="device-node-projects" class="device-fields"></div>
-          <button id="device-node-project-add" class="unload" type="button">Добавить проект</button>
-        </section>
-        <p id="device-node-status" class="project-feedback" role="status"></p>
-        <div class="project-controls project-dialog-actions">
-          <button id="device-node-close" class="unload" type="button">Закрыть</button>
-          <button id="device-node-save" type="button" disabled>Сохранить политику Node</button>
-        </div>
-        <section id="device-node-launch" class="device-launch" hidden>
-          <p>В SSH-профиле ПК или forced command укажи абсолютный путь к Lyra с одним аргументом:</p>
-          <div class="device-copy-row"><code id="device-node-command">lyra-agent --node-saved</code><button class="unload" type="button" data-device-copy="device-node-command">Копировать</button></div>
-          <p class="secondary">Сохранение политики отзывает текущие сессии Node. Новые соединения используют обновлённые разрешения. Если изменилась корневая папка, ПК не перенесёт существующие задачи автоматически.</p>
-        </section>
       </div>
     </form>
   </dialog>

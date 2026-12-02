@@ -1,32 +1,9 @@
-[package]
-name = "lyra-agent"
-version = "0.1.0"
-edition = "2024"
-default-run = "lyra-agent"
-
-[dependencies]
-axum = "0.8"
-base64 = "0.22"
-chrono = { version = "0.4", default-features = false, features = ["std"] }
-clap = { version = "4.6", features = ["derive"] }
-icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
-futures-util = { version = "0.3", default-features = false, features = ["std"] }
-getrandom = "0.4"
-rcgen = { version = "0.14", default-features = false, features = ["ring"] }
-ring = "0.17"
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-serde-saphyr = { version = "2", default-features = false, features = ["deserialize"] }
-tempfile = "3"
-tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt", "signal", "sync", "time"] }
-ureq = { version = "2.12", default-features = false, features = ["json"] }
-
-[build-dependencies]
-embed-resource = "3.0.11"
-
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
-
-[target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Security", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_Security_Isolation", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_Threading"] }
+[workspace]
+members = [
+    "crates/lyra-agent",
+    "crates/lyra-client",
+    "crates/lyra-protocol",
+    "crates/lyra-workspace",
+]
+default-members = ["crates/lyra-agent"]
+resolver = "3"

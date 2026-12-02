@@ -6,7 +6,7 @@ Use the main guide's planning, assignment and acceptance rules. This reference a
 
 ## Delegated delivery and exact file paths
 
-Specify the authorized project and intended paths (not a write allowlist). Verify the actual destination, names, contents and observable outcome with evidence proportionate to risk. Expand inspection only when evidence is inadequate or inconsistent. Existing folders require explicit registration; new destinations follow the main guide's folderless bootstrap.
+Specify the authorized project and intended paths (not a write allowlist). Verify the actual destination, names, contents and observable outcome with evidence proportionate to risk. Expand inspection only when evidence is inadequate or inconsistent. Use the main guide's mode-specific project registration: paired clients use the exact Codex directory through register_project; only ordinary local Lyra uses folderless bootstrap.
 
 ## Split work on a single file
 
@@ -14,7 +14,7 @@ If one worker cannot fit the whole file, give successive workers complete slices
 
 ## Plan and submit
 
-Use the main guide's technical specification checklist. Group related multi-chat work with group_name/group_brief; reuse group_id. Each step has a unique key, name, model, role, prompt, factual model_reason and actual after dependencies. Use after for information flow, artifacts and same-file writers, not merely file overlap. Set parallel:true only for independent steps with resource headroom. Inspect parallel_project_tasks and parallel_project_models; RustingStrata serializes its workers. Lyra acquires locks at mutation time; no write_paths allowlist. Include relevant optional skills, not every possible skill.
+Use the main guide's technical specification checklist. Group related multi-chat work with group_name/group_brief; reuse group_id. Each step has a unique key, name, model, role, prompt, factual model_reason and actual after dependencies. Use after for information flow, artifacts and same-file writers, not merely file overlap. In ordinary local mode set parallel:true only for independent steps with resource headroom; compute-only always uses serial steps. Inspect parallel_project_tasks and parallel_project_models; RustingStrata serializes its workers. Lyra acquires locks at mutation time; no write_paths allowlist. Include relevant optional skills, not every possible skill.
 
 ### Calibrated task briefs
 
@@ -70,7 +70,7 @@ Use coherent groups when the full change cannot fit in one worker or reviewer. I
 
 ## External steps
 
-Use `external: true` when a user-authorized external tool must perform a step, such as producing an image for integration. The orchestrator runs the tool after the step's prerequisites succeed. Order its writes relative to any local writers and make its consumers depend on the external step. Save outputs inside the step's primary folder. Call `complete_project_step` with its original ID, outcome, summary, and relative artifact paths on success. Lyra supplies those paths to dependent local tasks.
+Ordinary local Lyra only: use `external: true` when a user-authorized external tool must perform a step, such as producing an image for integration. The orchestrator runs the tool after the step's prerequisites succeed. Order its writes relative to any local writers and make its consumers depend on the external step. Save outputs inside the step's primary folder. Call `complete_project_step` with its original ID, outcome, summary, and relative artifact paths on success. Lyra supplies those paths to dependent local tasks.
 
 ## Follow the queue
 
@@ -83,7 +83,7 @@ The server follows dependencies and automatic review/fix rounds, returning `reas
 - `timeout`: work may still be running; await the same IDs again, omitting already-read completed results. If the MCP transport lost the combined response before IDs arrived, repeat exactly the same batch ID and payload, or recover IDs with a one-off inspection. Never create a second batch as a timeout recovery.
 - `stopped`: the Lyra service is stopping; do not assume success or restart tasks automatically.
 
-User command approvals still happen in the Dashboard. Use [context recovery](models-and-context.md#recover-an-overflow) for paused or interrupted steps; inspect evidence first. Cancel queued/paused work with `cancel_project_task` when authorized; stop running work from its Dashboard chat. Report actual acceptance evidence and remaining blockers.
+User command approvals happen in the ordinary Dashboard or the paired Lyra Client on the workspace device. Use [context recovery](models-and-context.md#recover-an-overflow) for paused or interrupted steps; inspect evidence first. Cancel queued/paused work with `cancel_project_task` when authorized; stop running work from its Dashboard chat. Report actual acceptance evidence and remaining blockers.
 
 ### Intentional user cancellation
 

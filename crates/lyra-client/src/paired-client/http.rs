@@ -1,0 +1,325 @@
+//! Loopback-only UI and authenticated Streamable HTTP MCP adapter.
+//! The owner UI token is separate from the MCP token, and neither is sent
+//! to the compute peer.
+use std::{collections::BTreeMap, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, Path, Request, State},
+    http::{HeaderMap, StatusCode, header},
+    middleware::{self, Next},
+    response::{Html, IntoResponse, Response},
+    routing::{get, post},
+};
+use lyra_protocol::{
+    client_connection::ClientStatus,
+    client_link::{Engine, EngineAction, Handle, Outcome, Request as Rpc},
+    client_store::LocalMcp,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::{connection, node_access, node_approval, projects};
+use lyra_protocol::owner_http;
+
+pub(super) struct StateData {
+    pub(super) owner: owner_http::Owner,
+    pub(super) local_mcp: LocalMcp,
+    pub(super) projects: Arc<projects::Live>,
+    pub(super) control: connection::Controller,
+    // Long-running waits must leave room for task status/cancellation.
+    pub(super) long_calls: Arc<tokio::sync::Semaphore>,
+}
+
+type Shared = Arc<StateData>;
+type ApiError = (StatusCode, String);
+
+fn failed(error: impl ToString) -> ApiError { (StatusCode::BAD_REQUEST, error.to_string()) }
+
+pub(super) fn routes(state: Shared) -> Router {
+    Router::new()
+        .route("/", get(|| async { Html(include_str!("index.html")) }))
+        .route("/app.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("app.js")) }))
+        .route("/owner-ui.js", get(owner_http::script))
+        .route("/style.css", get(owner_http::style))
+        .route("/local/status", get(status))
+        .route("/local/token", post(token))
+        .route("/local/pair", post(pair))
+        .route("/local/forget", post(forget))
+        .route("/local/endpoint", post(relocate))
+        .route("/local/engine", post(engine))
+        .route("/local/access", post(access))
+        .route("/local/projects", post(add_project))
+        .route("/local/projects/{id}/disable", post(disable_project))
+        .route("/local/project-approvals/{id}", post(project_decision))
+        .route("/local/approvals/{id}", post(decide))
+        .route("/local/approvals/{id}/stop", post(stop))
+        .route("/mcp", post(mcp))
+        .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
+        .layer(middleware::from_fn_with_state(state.clone(), local_only))
+        .with_state(state)
+}
+
+async fn local_only(State(state): State<Shared>, request: Request, next: Next) -> Response {
+    match state.owner.check(&request, Some(state.local_mcp.token())) {
+        Ok(()) => owner_http::protect(next.run(request).await),
+        Err(status) => owner_http::rejection(status),
+    }
+}
+
+fn ready_handle(state: &StateData) -> Option<Handle> {
+    state.control.ready.borrow().as_ref().filter(|handle| !*handle.closed().borrow()).cloned()
+}
+
+async fn status(State(state): State<Shared>) -> Result<Json<Value>, ApiError> {
+    let view = state.control.view.borrow().clone();
+    let transport = match &*state.control.status.borrow() {
+        ClientStatus::Connecting => "connecting",
+        ClientStatus::Authenticated(_) if ready_handle(&state).is_some() => "ready",
+        ClientStatus::Authenticated(_) => "syncing",
+        ClientStatus::Reconnecting { .. } => "reconnecting",
+        ClientStatus::Stopped if view.credential_error => "credential_error",
+        ClientStatus::Stopped if view.endpoint.is_none() => "not_paired",
+        ClientStatus::Stopped => "stopped",
+    };
+    let gate = node_access::status();
+    let access = gate.as_ref().is_ok_and(|gate| !gate.blocked);
+    let access_error = gate.err().map(|_| "Cannot read workspace access state; block access explicitly to repair it.");
+    let (approvals, approval_error) = match node_approval::pending() {
+        Ok(approvals) => (approvals, None),
+        Err(_) => (Vec::new(), Some("Cannot read command approvals; inspect local approval storage.")),
+    };
+    let (projects, project_approvals) = state.projects.view();
+    Ok(Json(json!({
+        "transport": transport,
+        "compute_status": ready_handle(&state).and_then(|handle| handle.compute_status()),
+        "endpoint": format!("http://{}/mcp", state.owner.host()),
+        "compute_endpoint": view.endpoint,
+        "pairing_busy": view.busy,
+        "failed_cleanup": view.failed_cleanup,
+        "credential_error": view.credential_error,
+        "access_error": access_error,
+        "access": access && view.endpoint.is_some() && !view.credential_error && !view.failed_cleanup,
+        "projects": projects,
+        "project_approvals": project_approvals,
+        "synced": if ready_handle(&state).is_some() && access { state.control.synced.borrow().clone() } else { BTreeMap::new() },
+        "approvals": approvals,
+        "approval_error": approval_error,
+        "error": view.error,
+    })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Pair { bundle: String }
+
+async fn pair(State(state): State<Shared>, Json(input): Json<Pair>) -> Result<StatusCode, ApiError> {
+    if input.bundle.len() > 8192 { return Err(failed("Pairing bundle too large")); }
+    state.control.submit(connection::Action::Pair(input.bundle)).await.map_err(failed)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Relocate { endpoint: SocketAddr }
+
+async fn relocate(State(state): State<Shared>, Json(input): Json<Relocate>) -> Result<StatusCode, ApiError> {
+    state.control.submit(connection::Action::Relocate(input.endpoint)).await.map_err(failed)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn forget(State(state): State<Shared>) -> Result<StatusCode, ApiError> {
+    state.control.submit(connection::Action::Forget).await.map_err(failed)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EngineRequest { engine: Engine, action: EngineAction }
+
+async fn engine(State(state): State<Shared>, Json(input): Json<EngineRequest>) -> Result<Json<Value>, ApiError> {
+    let handle = ready_handle(&state).ok_or((StatusCode::SERVICE_UNAVAILABLE, "Compute PC is not ready".into()))?;
+    // Only the owner UI can submit this request, not the MCP bearer.
+    // Once submitted, a cancelled browser request must not cancel the
+    // RPC waiter and thereby close the whole connection epoch.
+    let result = tokio::spawn(async move {
+        handle.call(Rpc::EngineControl { engine: input.engine, action: input.action }, Duration::from_secs(60)).await
+    }).await.map_err(|_| (StatusCode::BAD_GATEWAY, "Engine operation outcome unknown".into()))?;
+    match result {
+        Ok(Outcome::Ok(value)) => Ok(Json(value)),
+        Ok(Outcome::Error(message)) => Err((StatusCode::CONFLICT, message)),
+        Err(error) => Err((rpc_status(&error), error.to_string())),
+    }
+}
+
+async fn token(State(state): State<Shared>) -> Json<Value> {
+    Json(json!({"token": state.local_mcp.token().expose()}))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Access { enabled: bool }
+
+async fn access(State(state): State<Shared>, Json(input): Json<Access>) -> Result<StatusCode, ApiError> {
+    state.control.submit(connection::Action::Access(input.enabled)).await.map_err(failed)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AddProject {
+    root: PathBuf,
+    name: Option<String>,
+    #[serde(default)]
+    native_checks: bool,
+}
+
+async fn add_project(State(state): State<Shared>, Json(input): Json<AddProject>) -> Result<Json<Value>, ApiError> {
+    let id = state.projects.add(&input.root, input.name, input.native_checks).map_err(failed)?;
+    Ok(Json(json!({"client_id":id})))
+}
+
+async fn disable_project(State(state): State<Shared>, Path(id): Path<String>) -> Result<StatusCode, ApiError> {
+    state.projects.disable(&id).map_err(failed)?;
+    if let Some(handle) = state.control.handle() { handle.close(); }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectDecision { allow: bool }
+
+async fn project_decision(State(state): State<Shared>, Path(id): Path<String>, Json(input): Json<ProjectDecision>) -> Result<StatusCode, ApiError> {
+    state.projects.decide(&id, input.allow).map_err(failed)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn decide(Path(id): Path<String>, Json(input): Json<node_approval::Decision>) -> Result<StatusCode, ApiError> {
+    node_approval::decide(&id, input).map_err(failed)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn stop(Path(id): Path<String>) -> Result<StatusCode, ApiError> {
+    node_approval::stop(&id).map_err(failed)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn rpc_status(error: &std::io::Error) -> StatusCode {
+    if error.kind() == std::io::ErrorKind::WouldBlock {
+        StatusCode::TOO_MANY_REQUESTS
+    } else { StatusCode::SERVICE_UNAVAILABLE }
+}
+
+fn rpc_failure(error: std::io::Error) -> Response {
+    (rpc_status(&error), error.to_string()).into_response()
+}
+
+async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(message): Json<Value>) -> Response {
+    if headers.get("mcp-protocol-version").is_some_and(|value| {
+        !value.to_str().is_ok_and(lyra_protocol::mcp::version_supported)
+    }) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    // The existing dispatcher ignores valid notifications. Handle them
+    // locally rather than consuming a remote slot or failing initialization
+    // solely because the computer is momentarily offline.
+    if message["jsonrpc"] != "2.0" || !message["method"].is_string()
+        || message.get("id").is_some_and(|id| !id.is_string() && !id.is_number()) {
+        return Json(json!({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid request"}})).into_response();
+    }
+    if message.get("id").is_none() {
+        return StatusCode::ACCEPTED.into_response();
+    }
+    // Serve the same embedded guide as resources/read even offline. The
+    // guide describes the local tool schema; no remote inference needed.
+    if message["method"] == "tools/call" && message["params"]["name"] == "get_orchestrator_skill" {
+        return Json(lyra_protocol::mcp::guide_reply(&message)).into_response();
+    }
+    // Never forward local authority operations to the compute peer.
+    if message["method"] == "tools/call" && message["params"]["name"] == "register_project" {
+        return register_project(&state, &message);
+    }
+    // Codex can discover this local MCP even if the PC has not started yet.
+    // The advertised compute-only schema is shared with the host; actual
+    // calls still require a ready epoch and server-side authorization.
+    if let Some(mut reply) = lyra_protocol::mcp::metadata(&message, true, || {
+        let mut instructions = lyra_protocol::mcp::compute_instructions(
+            "COMPUTE_ONLY: paired workspace client. The compute PC must be connected and ready for delegated work; use inspect for its current capabilities.");
+        instructions.push_str("\nPaired workflow: register_project is the current Codex project directory. Create the intended folder locally if needed. Delegate only after status ready returns its numeric project_id; do not retry denied or unavailable access without owner authorization. Read the local orchestrator guide for the exact workflow.");
+        instructions
+    }) {
+        if message["method"] == "tools/list" {
+            if let Some(tools) = reply["result"]["tools"].as_array_mut() {
+                tools.push(registration_tool());
+            }
+        }
+        return Json(reply).into_response();
+    }
+    let Some(handle) = ready_handle(&state) else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "Compute PC is not ready").into_response();
+    };
+    let long = message["method"] == "tools/call" && match message["params"]["name"].as_str() {
+        Some("run_pi" | "enqueue_and_wait" | "await_project_tasks") => true,
+        Some("get_project_tasks") => message["params"]["arguments"]["wait_seconds"].as_u64().unwrap_or(0) > 0,
+        _ => false,
+    };
+    let permit = if long {
+        match state.long_calls.clone().try_acquire_owned() {
+            Ok(permit) => Some(permit),
+            Err(_) => return (StatusCode::TOO_MANY_REQUESTS,
+                "Two long-running MCP calls already active; use status or cancel before starting another").into_response(),
+        }
+    } else { None };
+    // An HTTP caller disappearing must not drop a submitted link waiter.
+    // Keep draining its reply, with the original bounded deadline; explicit
+    // task cancellation remains a separate MCP tool. Never replay a call.
+    let result = tokio::spawn(async move {
+        let _permit = permit;
+        handle.call(Rpc::Mcp { message }, Duration::from_secs(3600)).await
+    }).await;
+    match result {
+        Err(_) => (StatusCode::BAD_GATEWAY, "Compute request outcome unknown").into_response(),
+        Ok(Ok(Outcome::Ok(Value::Null))) => StatusCode::ACCEPTED.into_response(),
+        Ok(Ok(Outcome::Ok(value))) => Json(value).into_response(),
+        Ok(Ok(Outcome::Error(_))) => (StatusCode::BAD_GATEWAY, "Compute request rejected").into_response(),
+        Ok(Err(error)) => rpc_failure(error),
+    }
+}
+
+fn registration_tool() -> Value {
+    json!({
+        "name":"register_project",
+        "description":"Register an existing absolute directory on this local workspace device. Create a missing directory using your own local Codex tools first. An existing approved project returns its numeric Lyra project_id when synchronized. New directories require owner confirmation in Lyra Client; do not retry denied requests.",
+        "inputSchema":{"type":"object","properties":{
+            "root":{"type":"string","description":"Exact absolute directory of the current Codex project"},
+            "name":{"type":"string","description":"Optional display name for a new project"}
+        },"required":["root"],"additionalProperties":false}
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RegisterProject { root: PathBuf, name: Option<String> }
+
+fn register_project(state: &StateData, message: &Value) -> Response {
+    let Some(id) = message.get("id").filter(|id| id.is_string() || id.is_number()) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if message["jsonrpc"] != "2.0" {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let result = (|| -> Result<Value, String> {
+        let input: RegisterProject = serde_json::from_value(message["params"]["arguments"].clone())
+            .map_err(|error| error.to_string())?;
+        let gate = node_access::status().map_err(|error| error.to_string())?;
+        let synced = if ready_handle(state).is_some() && !gate.blocked {
+            state.control.synced.borrow().clone()
+        } else { BTreeMap::new() };
+        state.projects.request(&input.root, input.name, &synced).map_err(|error| error.to_string())
+    })();
+    let (text, is_error) = match result {
+        Ok(value) => (value.to_string(), false),
+        Err(error) => (error, true),
+    };
+    Json(json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":text}],"isError":is_error}})).into_response()
+}

@@ -5,4 +5,4 @@ cd -- "$(dirname -- "$0")"
 if ! command -v cargo >/dev/null 2>&1; then
     export PATH="$HOME/.cargo/bin:$PATH"
 fi
-exec cargo run --bin lyra-client -- serve "$@"
+exec cargo run --locked -p lyra-client --bin lyra-client -- serve "$@"
