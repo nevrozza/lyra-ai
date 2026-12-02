@@ -1,3 +1,4 @@
+import { requestJson } from './api.js';
 import { renderMarkdown } from './markdown.js';
 import { benchmarkStages, renderBenchmark } from './benchmark-results.js';
 import { createContextSettings } from './context-settings.js';
@@ -33,24 +34,29 @@ export function createModels(session, { requestMetrics }) {
   const ollamaStart = get('ollama-start');
   const ollamaStartControls = get('ollama-start-controls');
   const ollamaStartError = get('ollama-start-error');
-  let startingOllama = false;
-  ollamaStart.addEventListener('click', async () => {
-    if (ollamaStart.disabled) return;
-    startingOllama = true;
+  const ollamaStop = get('ollama-stop');
+  const ollamaEngineStatus = get('ollama-engine-status');
+  const startup = createEngineStartupSettings();
+  let ollamaPending = null;
+  async function changeOllama(action) {
+    if (ollamaPending || (action === 'start' ? ollamaStart.disabled : ollamaStop.disabled)) return;
+    ollamaPending = action;
     ollamaStartError.hidden = true;
     refreshControls();
     try {
-      const response = await fetch('/model/ollama/start', { method: 'POST' });
+      const response = await fetch('/model/ollama/' + action, { method: 'POST' });
       if (!response.ok) throw new Error((await response.text()) || `Ошибка HTTP ${response.status}`);
     } catch (failure) {
       ollamaStartError.textContent = failure.message;
       ollamaStartError.hidden = false;
     } finally {
-      startingOllama = false;
+      ollamaPending = null;
       requestMetrics();
       refreshControls();
     }
-  });
+  }
+  ollamaStart.addEventListener('click', () => changeOllama('start'));
+  ollamaStop.addEventListener('click', () => changeOllama('stop'));
   const pinModel = get('pin-model');
   const piCheckStatus = get('pi-check-status');
   const unloadModel = get('unload-model');
@@ -267,11 +273,23 @@ export function createModels(session, { requestMetrics }) {
 
   function renderControls() {
     const ollamaOnline = Array.isArray(session.metrics?.installed_models);
-    ollamaStartControls.hidden = mode() === 'rustingstrata' || window.location.hostname !== '127.0.0.1' || ollamaOnline || session.closed;
-    ollamaStart.disabled = startingOllama || !session.online;
-    ollamaStart.textContent = startingOllama ? 'Ollama запускается…' : 'Запустить Ollama';
-    if (ollamaOnline) ollamaStartError.hidden = true;
+    const local = window.location.hostname === '127.0.0.1';
+    const managed = session.metrics?.ollama_managed === true;
+    const stopped = session.metrics?.ollama_confirmed_stopped === true;
     const blocked = isBlocked();
+    ollamaStartControls.hidden = mode() !== 'ollama' || !local || session.closed;
+    ollamaEngineStatus.textContent = ollamaPending === 'stop' ? 'Движок останавливается…' :
+      ollamaPending === 'start' ? 'Движок запускается…' : ollamaOnline ?
+        (managed ? 'Движок запущен' : 'Запущен вне Lyra') : managed ?
+        'Запускается / API недоступен' : stopped ? 'Движок остановлен' : 'Статус недоступен';
+    ollamaStart.hidden = ollamaOnline || managed || ollamaPending === 'stop';
+    ollamaStop.hidden = !managed && !ollamaOnline && ollamaPending !== 'stop';
+    ollamaStart.disabled = Boolean(ollamaPending || blocked || !stopped);
+    ollamaStop.disabled = Boolean(ollamaPending || blocked || !managed);
+    ollamaStop.title = managed ? '' : 'Останови внешний процесс Ollama самостоятельно.';
+    ollamaStart.textContent = ollamaPending === 'start' ? 'Запускается…' : 'Запустить';
+    ollamaStop.textContent = ollamaPending === 'stop' ? 'Останавливается…' : 'Остановить';
+    startup.update(local && session.online && !session.closed);
     resources.update(blocked);
     const installed = liveCatalog()?.includes(observedModel);
     const resident = session.metrics?.rustingstrata_residency;
@@ -607,8 +625,11 @@ export function createModels(session, { requestMetrics }) {
     const benchmarking = action === 'benchmark-profile' ||
       (isOperationModel && session.run?.benchmark_running);
     const waiting = session.run?.benchmark_batch?.active && session.run.benchmark_batch.entries.some(entry => entry.model === name && entry.state === 'pending');
-    const delegated = name != null &&
-      Object.values(session.run?.delegations ?? {}).some(task => task.model === name);
+    const delegations = name == null ? [] :
+      Object.values(session.run?.delegations ?? {}).filter(task => task.model === name);
+    const delegated = delegations.length > 0;
+    const resident = session.metrics?.rustingstrata_residency;
+    const loading = isModelLoading({ name, loaded, action, resident, delegations });
     const aiAction = delegated && !session.closed ? 'request' : session.run?.ai_model_actions?.[name];
     const expiry = Date.parse(loaded?.expires_at);
     const remaining = expiry - Date.now();
@@ -623,18 +644,19 @@ export function createModels(session, { requestMetrics }) {
       label = 'Бенчмарк';
     } else if (waiting) {
       label = 'В очереди';
+    } else if (loading) {
+      mode = 'loading';
+      label = 'Загружается';
     } else if (delegated) {
       mode = 'running';
-      label = 'Обработка запроса';
+      label = delegations.some(task => task.phase === 'generating') ? 'Обработка запроса' :
+        delegations.some(task => task.phase === 'awaiting_first_token') ? 'Ожидает первый токен' : 'Подготовка запроса';
     } else if (isStrataModel(name) ? !session.metrics?.rustingstrata_catalog_online || !session.metrics?.rustingstrata_residency : models == null) {
       mode = 'unknown';
       label = session.metrics ? 'Нет связи' : 'Проверяем…';
     } else if (action === 'unload') {
       mode = 'loading';
       label = 'Выгружается';
-    } else if (!loaded && (action === 'pin' || action === 'load')) {
-      mode = 'loading';
-      label = 'Загружается';
     } else if (loaded) {
       mode = 'resident';
       label = 'В памяти';
@@ -716,6 +738,54 @@ export function createModels(session, { requestMetrics }) {
     beginMemorySample: settings.beginSample,
     acceptMemorySample: settings.acceptSample,
   };
+}
+
+
+// Cold Ollama requests load on first inference, while RS prepares its
+// runner before Pi starts. Keep warm requests and startup phases distinct.
+export function isModelLoading({ name, loaded, action, resident, delegations = [] }) {
+  const strata = name?.startsWith('rustingstrata::');
+  return Boolean((!loaded && (action === 'pin' || action === 'load')) ||
+    (strata && resident?.loading && resident.model === name) ||
+    (!loaded && delegations.some(task => strata ?
+      task.phase === 'preparing_provider' : task.phase === 'awaiting_first_token')));
+}
+
+function createEngineStartupSettings() {
+  const panel = get('engine-startup-settings');
+  const summary = get('engine-startup-summary');
+  const feedback = get('engine-startup-feedback');
+  const ollama = get('startup-ollama'), rs = get('startup-rs');
+  let saved, online = false, pending = false;
+  function render() {
+    panel.hidden = !online;
+    ollama.disabled = rs.disabled = !online || pending || !saved;
+    if (saved && !pending) {
+      ollama.checked = saved.ollama;
+      rs.checked = saved.rustingstrata;
+    }
+    summary.textContent = saved ? [saved.ollama && 'Ollama', saved.rustingstrata && 'RS'].filter(Boolean).join(' + ') || 'Нет' : '—';
+  }
+  async function request(next) {
+    if (pending || !online) return;
+    pending = true; feedback.hidden = true; render();
+    try {
+      saved = await requestJson('/local/engine-startup', next);
+    } catch (error) {
+      feedback.textContent = error.message;
+      feedback.hidden = false;
+    } finally { pending = false; render(); }
+  }
+  const save = () => request({ ollama: ollama.checked, rustingstrata: rs.checked });
+  ollama.addEventListener('change', save);
+  rs.addEventListener('change', save);
+  panel.addEventListener('toggle', () => { if (panel.open && !saved) request(); });
+  return { update(next) {
+    if (online === next) return;
+    online = next;
+    if (online) request();
+    render();
+  }};
 }
 
 // Keep selected models separate from the inspected model. Until the user

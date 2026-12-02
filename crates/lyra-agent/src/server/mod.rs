@@ -24,6 +24,7 @@ mod mcp_servers;
 mod models;
 mod node;
 mod ollama_service;
+mod engine_startup;
 mod pi;
 mod projects;
 mod providers;
@@ -73,6 +74,7 @@ struct App {
 }
 
 struct Shared {
+    engine_startup_file: PathBuf,
     device_setup: Mutex<()>,
     metrics: Mutex<telemetry::Cache>,
     catalog_cache: Mutex<runtime::CatalogCache>,
@@ -179,6 +181,8 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
         Ok(()) => app.queue_ready.store(true, std::sync::atomic::Ordering::Release),
         Err((_, error)) => eprintln!("Could not recover project tasks; local queue disabled until restart: {error}"),
     }
+    // Launch configured engines before accepting paired or local work.
+    engine_startup::launch(&app).await;
     let access = Arc::new(paired_host::Access::new(options.clone(), data, app.clone()));
     access.restore().await;
     let router = assets::routes()
@@ -226,6 +230,7 @@ fn dashboard_api_routes() -> axum::Router<Arc<App>> {
         .merge(delegation_quality::routes())
         .merge(models::routes())
         .merge(ollama_service::routes())
+        .merge(engine_startup::routes())
         .merge(rustingstrata::routes())
         .merge(ai_settings::routes())
         .merge(mcp_servers::routes())
@@ -243,6 +248,7 @@ impl Shared {
         agents::install_default(&agents_file)?;
         skills.install_defaults()?;
         Ok(Arc::new(Self {
+            engine_startup_file: data.join("engine-startup.json"),
             device_setup: Mutex::default(),
             metrics: Mutex::default(),
             catalog_cache: Mutex::new(runtime::CatalogCache::load(data.join("model-catalog.json"))),
@@ -307,10 +313,20 @@ fn build_app(
 }
 
 async fn discover_startup_models(app: Arc<App>, preferred: Option<String>) {
-    let Ok(Some(names)) = tokio::task::spawn_blocking(ollama::installed_models).await else {
-        return;
-    };
-    apply_ollama_catalog(app, preferred, names).await;
+    // A managed Ollama may still be opening its API after autostart.
+    for _ in 0..55 {
+        if app.task.borrow().closed() { return; }
+        let store = app.clone();
+        let Ok((names, managed)) = tokio::task::spawn_blocking(move || {
+            (ollama::installed_models(), store.ollama_service.managed_running().unwrap_or(false))
+        }).await else { return; };
+        if let Some(names) = names {
+            apply_ollama_catalog(app, preferred, names).await;
+            return;
+        }
+        if !managed { return; }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
 }
 
 async fn apply_ollama_catalog(app: Arc<App>, preferred: Option<String>, names: Vec<String>) {
