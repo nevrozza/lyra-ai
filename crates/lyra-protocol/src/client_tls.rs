@@ -192,8 +192,22 @@ struct CodeConfirmation { proof: String }
 
 fn share_bytes(value: &str) -> io::Result<Vec<u8>> {
     let bytes = URL_SAFE_NO_PAD.decode(value).map_err(|_| invalid())?;
-    if bytes.len() != 33 { return Err(invalid()); }
+    validate_share(&bytes)?;
     Ok(bytes)
+}
+
+// spake2 0.4.0 decompresses Edwards points without checking subgroup
+// membership. Its fixed masking points belong to the prime-order subgroup;
+// restrict received points to canonical nonidentity members as well.
+fn validate_share(bytes: &[u8]) -> io::Result<()> {
+    use curve25519_dalek::{edwards::CompressedEdwardsY, traits::IsIdentity};
+    if bytes.len() != 33 { return Err(invalid()); }
+    let encoded: [u8; 32] = bytes[1..].try_into().map_err(|_| invalid())?;
+    let point = CompressedEdwardsY(encoded).decompress().ok_or_else(invalid)?;
+    if point.compress().to_bytes() != encoded || point.is_identity() || !point.is_torsion_free() {
+        return Err(invalid());
+    }
+    Ok(())
 }
 
 fn pake_start(code: &str, client_side: bool) -> (spake2::Spake2<spake2::Ed25519Group>, Vec<u8>) {
@@ -244,7 +258,7 @@ pub async fn discover(endpoint: SocketAddr) -> io::Result<Peer> {
 pub async fn enroll_code(
     peer: &Peer, code: &str, persist: impl FnOnce(&Peer, &Token) -> io::Result<()>,
 ) -> io::Result<Link> {
-    let code = normalize_code(code)?;
+    let code = zeroize::Zeroizing::new(normalize_code(code)?);
     timed(async {
         let mut tls = peer.tls().await?;
         let binding = tls.get_ref().1.export_keying_material([0u8; 32], EXPORTER, None).map_err(io::Error::other)?;
@@ -254,7 +268,7 @@ pub async fn enroll_code(
         let AuthReply::CodeChallenge { version: VERSION, share, proof: host_proof } = read(&mut tls).await? else {
             return Err(denied());
         };
-        let key = pake.finish(&share_bytes(&share)?).map_err(|_| denied())?;
+        let key = zeroize::Zeroizing::new(pake.finish(&share_bytes(&share)?).map_err(|_| denied())?);
         verify_proof(&key, &binding, false, &host_proof)?;
         write(&mut tls, &CodeConfirmation { proof: proof(&key, &binding, true) }).await?;
         let AuthReply::Enrolled { version: VERSION, token } = read(&mut tls).await? else {
@@ -482,9 +496,10 @@ impl Host {
                     if state.blocked || state.token.is_some() { return Err(denied()); }
                     state.short_offer.as_mut().ok_or_else(denied)?.begin()?
                 };
+                let code = zeroize::Zeroizing::new(code);
                 let binding = tls.get_ref().1.export_keying_material([0u8; 32], EXPORTER, None).map_err(io::Error::other)?;
                 let (pake, share) = pake_start(&code, false);
-                let key = pake.finish(&share_bytes(&request.token)?).map_err(|_| denied())?;
+                let key = zeroize::Zeroizing::new(pake.finish(&share_bytes(&request.token)?).map_err(|_| denied())?);
                 write(&mut tls, &AuthReply::CodeChallenge { version: VERSION,
                     share: URL_SAFE_NO_PAD.encode(share), proof: proof(&key, &binding, false) }).await?;
                 let confirmation: CodeConfirmation = read(&mut tls).await?;
@@ -624,6 +639,33 @@ mod pairing_proof_tests {
         assert_eq!(Some(server.device_id().to_owned()), host_device);
         drop(client);
         drop(server);
+    }
+
+    #[test]
+    fn reject_invalid_or_non_prime_order_shares() {
+        use curve25519_dalek::{constants::{ED25519_BASEPOINT_POINT, EIGHT_TORSION}, traits::IsIdentity};
+        use spake2::{Ed25519Group, Group};
+        for point in [Ed25519Group::const_m(), Ed25519Group::const_n(), Ed25519Group::const_s()] {
+            assert!(point.is_torsion_free());
+            assert!(!point.is_identity());
+        }
+        let mut encoded = vec![b'A'];
+        encoded.extend_from_slice(ED25519_BASEPOINT_POINT.compress().as_bytes());
+        assert!(validate_share(&encoded).is_ok());
+        for point in EIGHT_TORSION {
+            encoded.truncate(1);
+            encoded.extend_from_slice(point.compress().as_bytes());
+            assert!(validate_share(&encoded).is_err());
+            if !point.is_identity() {
+                encoded.truncate(1);
+                encoded.extend_from_slice((ED25519_BASEPOINT_POINT + point).compress().as_bytes());
+                assert!(validate_share(&encoded).is_err());
+            }
+        }
+        let (_, share) = pake_start("ABC-DEF", true);
+        assert!(validate_share(&share).is_ok());
+        let (_, share) = pake_start("ABC-DEF", false);
+        assert!(validate_share(&share).is_ok());
     }
 
     #[test]

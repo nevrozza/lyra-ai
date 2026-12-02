@@ -170,7 +170,7 @@ pub fn normalize_code(input: &str) -> io::Result<String> {
 
 /// A one-time password, used only inside SPAKE2, never as a wire token.
 pub struct ShortOffer {
-    code: String,
+    code: zeroize::Zeroizing<String>,
     generation: Token,
     expires: Instant,
     attempts: u8,
@@ -182,19 +182,19 @@ impl ShortOffer {
         getrandom::fill(&mut bytes).map_err(|error| io::Error::other(error.to_string()))?;
         for byte in &mut bytes { *byte = CODE_ALPHABET[usize::from(*byte & 31)]; }
         let code = normalize_code(std::str::from_utf8(&bytes).map_err(|_| invalid())?)?;
-        Ok(Self { code, generation: Token::generate()?, expires: Instant::now() + LIFETIME, attempts: CODE_ATTEMPTS })
+        Ok(Self { code: zeroize::Zeroizing::new(code), generation: Token::generate()?, expires: Instant::now() + LIFETIME, attempts: CODE_ATTEMPTS })
     }
 
     pub fn view(&self) -> Option<(String, u64, u8)> {
         let remaining = self.expires.checked_duration_since(Instant::now())?;
         if self.attempts == 0 { return None; }
-        Some((self.code.clone(), remaining.as_secs().saturating_add(1), self.attempts))
+        Some((self.code.as_str().to_owned(), remaining.as_secs().saturating_add(1), self.attempts))
     }
 
     pub fn begin(&mut self) -> io::Result<(String, String)> {
         if self.view().is_none() { return Err(invalid()); }
         self.attempts -= 1;
-        Ok((self.code.clone(), self.generation.expose()))
+        Ok((self.code.as_str().to_owned(), self.generation.expose()))
     }
 
     pub fn consume(&self, generation: &str) -> io::Result<()> {
