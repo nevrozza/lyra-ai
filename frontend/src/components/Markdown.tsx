@@ -3,7 +3,9 @@ import { createElement, memo, type ReactNode } from 'react';
 
 // Keep the existing renderer's safety and parsing limits. React escapes all
 // text; raw model HTML and remote image loading are never enabled.
-const parser = new MarkdownIt({ html: false, breaks: true, linkify: false, typographer: false, maxNesting: 20 });
+// markdown-it supports maxNesting at runtime, but its Options declaration omits it.
+const parserOptions = { html: false, breaks: true, linkify: false, typographer: false, maxNesting: 20 };
+const parser = new MarkdownIt(parserOptions);
 type Token = ReturnType<typeof parser.parse>[number];
 type Node = { tag: string; props: Record<string, unknown>; children: ReactNode[] };
 const tags = new Set(['p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'blockquote', 'ul', 'ol', 'li', 'strong', 'em', 's', 'a', 'table', 'thead', 'tbody', 'tr', 'th', 'td']);
