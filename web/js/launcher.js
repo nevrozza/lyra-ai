@@ -1,8 +1,6 @@
 import { get } from './ui.js';
 import { requestJson } from './api.js';
 
-// Only actual application lifecycle actions belong to the launcher.
-// Remote access is controlled directly by the running Lyra process.
 export function startLauncher() {
   const panel = get('launcher-panel');
   const actions = [...panel.querySelectorAll('[data-launcher-action]')];
@@ -28,17 +26,17 @@ export function startLauncher() {
       if (!panel.hidden) message('Лаунчер недоступен.');
     } finally { reading = false; render(); }
   }
-  async function submit(action) {
+  async function submit(command) {
     if (sending || state?.pending || !state?.settings) return;
     sending = true; render();
     try {
-      const result = await requestJson('/local/launcher', { action });
+      const result = await requestJson('/local/launcher', command);
       accepted = result.id;
       message('Подтверди действие в локальном окне Windows.');
     } catch (e) { message(e.message); }
     finally { sending = false; await refresh(); }
   }
-  for (const button of actions) button.onclick = () => submit(button.dataset.launcherAction);
+  for (const button of actions) button.onclick = () => submit({ action: button.dataset.launcherAction });
   render(); refresh();
   setInterval(refresh, 2000);
 }
