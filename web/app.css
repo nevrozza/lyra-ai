@@ -939,7 +939,7 @@ meter[data-motion-meter]::-moz-meter-bar { background: transparent; }
 .strata-management .strata-engine-settings { margin: 0; }
 .strata-management .strata-import { margin-top: 8px; }
 .strata-management select { width: 100%; min-width: 0; padding: 7px 8px; border: 1px solid var(--line); border-radius: 6px; background: #17191c; color: inherit; font: .78rem var(--mono); }
-.strata-management .strata-files { border-top: 1px solid var(--line); padding-top: 12px; min-width: 0; }
+.strata-management .strata-files { min-width: 0; }
 .strata-management .strata-catalog-header { margin-bottom: 8px; }
 .strata-management .strata-catalog-header code { min-width: 0; font-size: .72rem; }
 .strata-management .strata-path-input > button { flex: 0 0 auto; }
@@ -1499,7 +1499,6 @@ dialog::backdrop { background: #090b0da8; }
 #strata-engine-start:hover:not(:disabled), #strata-settings-save:hover:not(:disabled) { background: #d7f6b6; }
 #strata-engine-stop:not(:disabled) { color: #f0ac9c; }
 .strata-open-link { min-height: 36px; padding: 8px 10px; }
-.strata-management-body h3 { font-size: .88rem; font-weight: 650; margin: 0 0 10px; }
 .strata-management .strata-import { gap: 8px; margin: 0; }
 .strata-management .strata-import label { font-size: .78rem; font-weight: 550; }
 .strata-management .strata-import :is(input, select) { min-height: 35px; padding: 8px 10px; border-radius: var(--radius-control); }
@@ -1507,7 +1506,6 @@ dialog::backdrop { background: #090b0da8; }
 .strata-management .strata-path-input input { flex: 1 1 120px; }
 .strata-management .strata-import > button { justify-self: start; min-height: 34px; }
 #strata-settings-lock { color: #e0bf83; font-size: .75rem; }
-.strata-management .strata-files { padding-top: 16px; border-color: var(--line-subtle); }
 .strata-catalog-header { padding: 9px 10px; border-radius: 9px; background: var(--surface-inset); }
 .strata-catalog-header code { flex: 1 1 120px; }
 .strata-model-list { margin-bottom: 12px; }
@@ -1521,3 +1519,18 @@ dialog::backdrop { background: #090b0da8; }
 .role-profile-heading { display: flex; align-items: baseline; flex-wrap: wrap; justify-content: space-between; gap: 5px 10px; padding: 10px 12px; border-radius: 9px; background: var(--surface-inset); margin-bottom: 10px; }
 .role-profile-heading strong { color: var(--text); font-size: .79rem; font-weight: 600; }
 #model-routing-error { margin: 0 0 10px; }
+
+
+/* Advanced RS controls are independent native disclosures, closed initially. */
+.strata-management > .strata-management-body { gap: 8px; }
+.strata-management #strata-engine-service { margin-bottom: 4px; }
+.strata-disclosure { min-width: 0; border: 1px solid var(--line-subtle); border-radius: 10px; }
+.strata-disclosure > summary { display: flex; align-items: center; gap: 10px; padding: 12px; list-style: none; cursor: pointer; font-size: .83rem; font-weight: 600; }
+.strata-disclosure > summary::-webkit-details-marker { display: none; }
+.strata-disclosure > summary:hover { background: var(--surface-hover); border-radius: 9px; }
+.strata-disclosure > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; border-radius: 9px; }
+.strata-disclosure-value { margin-left: auto; font-size: .74rem; font-weight: 400; text-align: right; overflow-wrap: anywhere; min-width: 0; }
+.strata-disclosure > summary .disclosure-chevron { color: var(--muted); }
+.strata-disclosure[open] > summary { border-bottom: 1px solid var(--line-subtle); }
+.strata-disclosure > :is(form, .strata-files-body) { padding: 12px; min-width: 0; }
+.strata-disclosure-value[data-state="attention"] { color: #e0bf83; }
