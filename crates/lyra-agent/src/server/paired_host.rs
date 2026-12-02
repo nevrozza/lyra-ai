@@ -198,7 +198,10 @@ async fn serve_epoch(mut link: HostLink, options: &Options, data: &Path, host: A
     // A single execution/catalog App owns all mutable provider state at a
     // time. An authenticated peer must not interrupt active local work.
     if !dashboard.begin_remote().await? {
-        let _ = reply.send(Outcome::Error("Client execution is paused or local Lyra is busy; reconnect when enabled and idle".into()));
+        // A manifest error is permanent on the client. A busy/paused
+        // host instead closes the transport, allowing normal backoff.
+        drop(reply);
+        handle.close();
         return Ok(());
     }
     let compute = node::Compute {

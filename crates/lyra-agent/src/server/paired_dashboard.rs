@@ -166,7 +166,7 @@ impl Dashboard {
             if !get && path.starts_with("/commands") {
                 return StatusCode::FORBIDDEN.into_response();
             }
-            if path == "/projects" && !get || path == "/projects/pick-folder" {
+            if (path == "/projects" && !get) || path == "/projects/pick-folder" {
                 return (StatusCode::FORBIDDEN, "Register remote projects in Lyra Client").into_response();
             }
             if get && path.starts_with("/projects/") {

@@ -22,7 +22,7 @@ export function startPairedDevices(api, initial) {
     get('paired-offer').hidden = true;
   }
   function render() {
-    const online = state?.transport === 'authenticated' && !state?.blocked;
+    const online = state?.transport === 'authenticated' && state?.dashboard_scope === 'client' && !state?.blocked;
     get('paired-connection').textContent = !state ? 'Недоступно' : !state.client_enabled ? 'Клиент приостановлен' : online ? 'Подключено' :
       state.transport === 'authenticating' ? 'Авторизация' : 'Ожидает подключения';
     get('paired-endpoint').textContent = state?.endpoint ?? '—';
