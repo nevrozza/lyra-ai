@@ -1033,3 +1033,29 @@ local writable-output inspection also rechecks observed directory
 identity type and Linux mounts; its existing protected-metadata and
 symlink restrictions are retained. Actual OS-level behavior still
 requires manual verification.
+
+## Windows launcher: Local / paired Compute
+
+Start-Lyra.cmd now manages both modes with the same tray, build and
+child-process supervisor. Choose Switch to Lyra Compute in the tray,
+explicitly select a currently assigned private IPv4 address (or loopback
+for testing), and optionally enable configured RustingStrata startup.
+RPC uses 8789 and the owner UI uses loopback 8790. The tray persists the
+selected mode and address for subsequent startup and source updates.
+The legacy SSH registry mode is not interpreted as paired Compute.
+The standalone Start-Lyra-Compute.cmd remains an advanced interactive
+console entry point, with the same Rust server lock preventing overlap.
+
+Mode changes require local confirmation that active work can be
+interrupted. The old child is requested to stop via a local marker,
+its job is closed and its exit verified before starting the new mode.
+A failed new startup remains stopped with the tray available for
+reconfiguration; no automatic unrestricted fallback is allowed.
+Missing protected Pi requires one-shot owner installation approval.
+A saved address that is no longer assigned must be reconfigured.
+The Compute owner URL is delivered via the private per-child readiness
+marker, consumed by the tray and not written to startup logs.
+No MCP, paired RPC or HTTP mode-switch endpoint is introduced. Model
+and engine data paths are unchanged. The Mac client remains separate.
+Manual Windows verification of mode switching, nested AppContainer
+jobs, provisioning, owner UI and update/restart is still required.

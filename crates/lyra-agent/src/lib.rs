@@ -33,7 +33,7 @@ struct Options {
     #[arg(long)]
     benchmark_file: Option<PathBuf>,
     /// Paired compute listener. Bind an explicit private IPv4 address and port.
-    #[arg(long, conflicts_with_all = ["port", "lan_ip", "native_command_sandbox", "benchmark_mcp_seed", "internal_compute_worker", "internal_supervisor_dir"])]
+    #[arg(long, conflicts_with_all = ["port", "lan_ip", "native_command_sandbox", "benchmark_mcp_seed", "internal_compute_worker"])]
     paired_listen: Option<std::net::SocketAddrV4>,
     /// Local owner-only pairing dashboard port (default 8790).
     #[arg(long, requires = "paired_listen")]

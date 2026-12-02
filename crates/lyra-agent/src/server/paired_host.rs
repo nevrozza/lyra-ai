@@ -50,7 +50,7 @@ async fn prepare_runtime(options: &mut Options) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) async fn serve(mut options: Options, data: PathBuf) -> io::Result<()> {
+pub(super) async fn serve(mut options: Options, data: PathBuf, supervisor: Option<super::launcher_control::Supervisor>) -> io::Result<()> {
     // The common server lock is held by our caller throughout this mode.
     let address = options.paired_listen.ok_or_else(|| io::Error::other("Missing paired address"))?;
     if !lyra_protocol::client_pairing::allowed_endpoint(address.into()) {
@@ -76,6 +76,11 @@ pub(super) async fn serve(mut options: Options, data: PathBuf) -> io::Result<()>
     let ui_listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, ui_port)).await?;
     let owner = lyra_protocol::owner_http::Owner::new(ui_listener.local_addr()?)?;
     owner.print_url("Lyra Compute");
+    if let Some(supervisor) = &supervisor {
+        // The owner fragment is only transferred through the private
+        // per-child launcher directory, never a log or remote RPC.
+        supervisor.ready("compute", ui_port, Some(&owner.private_url()))?;
+    }
     let setup = Arc::new(super::paired_host_ui::Setup {
         owner, endpoint, host: host.clone(), store: store.clone(), status: status_rx.clone(),
     });
@@ -121,6 +126,11 @@ pub(super) async fn serve(mut options: Options, data: PathBuf) -> io::Result<()>
                 stop.send_replace(true);
                 service.await?;
                 return result;
+            }
+            result = super::launcher_control::Supervisor::wait(supervisor.as_ref()) => {
+                stop.send_replace(true);
+                result?;
+                return service.await;
             }
             result = &mut interrupt => {
                 stop.send_replace(true);

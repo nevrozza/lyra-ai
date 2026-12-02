@@ -18,11 +18,17 @@ namespace LyraTray
     public sealed class Session : ApplicationContext
     {
         private const int OllamaPort = 11434;
+        private const int ComputePort = 8789, ComputeUiPort = 8790;
         private const string AgentBinary = "lyra-agent";
         private const string LauncherKey = @"Software\LyraAI\Launcher";
         private static readonly Regex ValidModel = new Regex(@"\A[A-Za-z0-9][A-Za-z0-9._:/-]*\z");
 
-        private readonly string root, requestedModel, logs, piDirectory, dashboard;
+        private readonly string root, requestedModel, logs, piDirectory, localData;
+        private bool compute, startStrata, installRuntime, hasReachedReady;
+        private string computeAddress, ownerUrl;
+        private LauncherSignals.ReadyMarker readyMarker;
+        private int DashboardPort { get { return compute ? ComputeUiPort : port; } }
+        private string dashboard { get { return "http://127.0.0.1:" + DashboardPort + "/"; } }
         private readonly int port;
         private readonly string lanSettings;
         private readonly string lanIp;
@@ -37,7 +43,7 @@ namespace LyraTray
         private EventWaitHandle dashboardActivation;
         private Icon trayImage;
         private ContextMenuStrip menu;
-        private ToolStripItem updateItem, quitItem, modeStatus, computeItem, normalItem;
+        private ToolStripItem updateItem, quitItem, modeStatus, computeItem, localItem, normalItem;
         private ToolStripMenuItem lanMenu;
         private LauncherSignals signals;
         private bool switching, checkingUpdate;
@@ -89,17 +95,16 @@ namespace LyraTray
             this.target = target;
             this.revision = revision;
             requestedModel = model;
-            dashboard = "http://127.0.0.1:" + port + "/";
-            var local = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LyraAI");
-            lanSettings = Path.Combine(local, "lan-ip.txt");
+            localData = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LyraAI");
+            lanSettings = Path.Combine(localData, "lan-ip.txt");
             lanIp = File.Exists(lanSettings) ? File.ReadAllText(lanSettings).Trim() : "";
-            logs = Path.Combine(local, "logs");
-            piDirectory = Path.Combine(local, "pi-agent");
+            logs = Path.Combine(localData, "logs");
+            piDirectory = Path.Combine(localData, "pi-agent");
             Directory.CreateDirectory(logs);
             // The old saved SSH mode must not silently launch an ordinary
             // server on sign-in or an unattended restart.
-            if (atLogon || ReadStartupCompute())
-                throw new InvalidOperationException("The saved SSH Compute-only startup is retired. Run Start-Lyra-Compute.cmd for paired compute, or clear the old Launcher Mode registry value before starting the ordinary dashboard.");
+            if (atLogon) throw new InvalidOperationException("Automatic startup is retired.");
+            ReadMode();
 
             job = new ProcessJob();
             http = new HttpClient(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(1) };
@@ -126,9 +131,9 @@ namespace LyraTray
             menu = new ContextMenuStrip();
             modeStatus = menu.Items.Add("Lyra status");
             modeStatus.Enabled = false;
-            computeItem = menu.Items.Add("Remote compute: Start-Lyra-Compute.cmd");
-            computeItem.Enabled = false;
-            normalItem = menu.Items.Add("Restart dashboard", null, async delegate { await RestartDashboardAsync(); });
+            localItem = menu.Items.Add("Switch to Lyra Local", null, async delegate { await ChangeModeAsync(false); });
+            computeItem = menu.Items.Add("Switch to Lyra Compute...", null, async delegate { await ChangeModeAsync(true); });
+            normalItem = menu.Items.Add("Restart current mode", null, async delegate { await RestartDashboardAsync(); });
             menu.Items.Add("Open logs folder", null, delegate {
                 using (Process.Start(new ProcessStartInfo(logs) { UseShellExecute = true })) { }
             });
@@ -166,14 +171,104 @@ namespace LyraTray
             RefreshTray();
         }
 
-        private static bool ReadStartupCompute()
+        private void ReadMode()
         {
             using (var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(LauncherKey))
             {
-                object mode = key == null ? null : key.GetValue("Mode", null, Microsoft.Win32.RegistryValueOptions.DoNotExpandEnvironmentNames);
-                if (mode == null || "dashboard".Equals(mode)) return false;
-                if ("compute".Equals(mode)) return true;
-                throw new InvalidOperationException("Invalid saved Lyra startup mode; no server started.");
+                object mode = key == null ? null : key.GetValue("RunMode", null, Microsoft.Win32.RegistryValueOptions.DoNotExpandEnvironmentNames);
+                if (mode == null)
+                {
+                    object legacy = key == null ? null : key.GetValue("Mode", null, Microsoft.Win32.RegistryValueOptions.DoNotExpandEnvironmentNames);
+                    if (legacy != null && !"dashboard".Equals(legacy))
+                        throw new InvalidOperationException("Retired SSH startup mode. Clear the old Launcher Mode registry value explicitly before starting Lyra.");
+                }
+                else if ("paired".Equals(mode)) compute = true;
+                else if (!"local".Equals(mode)) throw new InvalidOperationException("Invalid saved Lyra run mode; no server started.");
+                computeAddress = key == null ? "" : key.GetValue("PairedAddress", "") as string;
+                startStrata = key != null && object.Equals(key.GetValue("PairedStartStrata", 0), 1);
+            }
+        }
+
+        private void SaveMode(bool nextCompute, string address, bool strata)
+        {
+            using (var key = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(LauncherKey))
+            {
+                if (nextCompute)
+                {
+                    key.SetValue("PairedAddress", address, Microsoft.Win32.RegistryValueKind.String);
+                    key.SetValue("PairedStartStrata", strata ? 1 : 0, Microsoft.Win32.RegistryValueKind.DWord);
+                }
+                key.SetValue("RunMode", nextCompute ? "paired" : "local", Microsoft.Win32.RegistryValueKind.String);
+            }
+        }
+
+        private static string[] ComputeAddresses()
+        {
+            return new[] { "127.0.0.1" }.Concat(NetworkInterface.GetAllNetworkInterfaces()
+                .Where(n => n.OperationalStatus == OperationalStatus.Up)
+                .SelectMany(n => n.GetIPProperties().UnicastAddresses)
+                .Select(a => a.Address.ToString()).Where(IsPrivateIPv4))
+                .Distinct().ToArray();
+        }
+
+        private bool ChooseCompute(out string address, out bool strata)
+        {
+            address = null;
+            strata = false;
+            using (var form = new Form { Text = "Lyra Compute", Width = 430, Height = 245,
+                FormBorderStyle = FormBorderStyle.FixedDialog, StartPosition = FormStartPosition.CenterScreen,
+                MaximizeBox = false, MinimizeBox = false, ShowInTaskbar = true })
+            using (var label = new Label { Left = 15, Top = 15, Width = 380, Height = 55,
+                Text = "Select the private IPv4 address reachable from your laptop. Loopback is for local testing only. RPC: 8789, owner UI: 8790." })
+            using (var choices = new ComboBox { Left = 15, Top = 75, Width = 380, DropDownStyle = ComboBoxStyle.DropDownList })
+            using (var engine = new CheckBox { Left = 15, Top = 112, Width = 380, Text = "Start configured RustingStrata", Checked = startStrata })
+            using (var ok = new Button { Left = 225, Top = 152, Width = 80, Text = "OK", DialogResult = DialogResult.OK, Enabled = false })
+            using (var cancel = new Button { Left = 315, Top = 152, Width = 80, Text = "Cancel", DialogResult = DialogResult.Cancel })
+            {
+                choices.Items.AddRange(ComputeAddresses());
+                choices.SelectedIndexChanged += delegate { ok.Enabled = choices.SelectedIndex >= 0; };
+                if (computeAddress != null && choices.Items.Contains(computeAddress)) choices.SelectedItem = computeAddress;
+                form.Controls.AddRange(new Control[] { label, choices, engine, ok, cancel });
+                form.AcceptButton = ok;
+                form.CancelButton = cancel;
+                if (form.ShowDialog() != DialogResult.OK || choices.SelectedIndex < 0) return false;
+                address = (string)choices.SelectedItem;
+                strata = engine.Checked;
+                return true;
+            }
+        }
+
+        private async Task ChangeModeAsync(bool nextCompute)
+        {
+            if (!CanRestart()) return;
+            string address = computeAddress;
+            bool strata = startStrata;
+            bool install = false;
+            // Disable reentrant tray operations while modal dialogs are open.
+            switching = true;
+            RefreshTray();
+            try
+            {
+                if (nextCompute)
+                {
+                    if (!ChooseCompute(out address, out strata)) return;
+                    if (!File.Exists(Path.Combine(localData, "managed-compute-runtime.json")))
+                    {
+                        if (MessageBox.Show("Prepare the separate protected Pi runtime now? This downloads official Pi and configures AppContainer access.",
+                            "Lyra Compute", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) != DialogResult.OK) return;
+                        install = true;
+                    }
+                }
+                if (MessageBox.Show("Switch Lyra mode? Active tasks will be interrupted and the current server will stop. " +
+                    (nextCompute ? "The protected paired listener will start on the selected address." : "The ordinary local dashboard will start."),
+                    "Lyra AI", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) != DialogResult.OK) return;
+                await ReplaceChildAsync(nextCompute, address, strata, install, true);
+            }
+            catch (Exception error) { MessageBox.Show(error.Message, "Lyra AI", MessageBoxButtons.OK, MessageBoxIcon.Error); }
+            finally
+            {
+                switching = false;
+                RefreshTray();
             }
         }
 
@@ -292,6 +387,8 @@ namespace LyraTray
                     build = null;
                     if (exitCode != 0) throw new InvalidOperationException("Cargo build failed (exit code " + exitCode + "). See " + Log("build"));
                     Console.WriteLine("Build finished.");
+                    // Keep the tray available even if a saved mode fails to start.
+                    EnsureTray();
                     BeginProbe(Stage.WaitingForPort);
                 }
 
@@ -319,12 +416,13 @@ namespace LyraTray
                     StopFollowingLogs();
                     stage = Stage.Ready;
                     timer.Interval = 2000;
-                    bool firstStart = icon == null;
+                    bool firstStart = !hasReachedReady;
+                    hasReachedReady = true;
                     EnsureTray();
                     MarkLauncherReady();
                     Console.WriteLine("Ready: " + dashboard);
                     RefreshTray();
-                    OpenDashboard(installedOnly: firstStart);
+                    OpenDashboard(installedOnly: firstStart && !compute);
                 }
                 if (!openingDashboard && dashboardActivation != null && dashboardActivation.WaitOne(0)) OpenDashboard();
             }
@@ -355,25 +453,29 @@ namespace LyraTray
         {
             if (icon == null) return;
             bool available = !stopped && !quitting && !switching && !checkingUpdate;
+            string mode = compute ? "Lyra Compute" : "Lyra Local";
             string label = switching ? "Switching mode..." :
-                stage == Stage.Offline ? "Stopped (no server)" :
-                (stage == Stage.StartingLyra || stage == Stage.WaitingForPort) ? "Starting dashboard..." : "Ordinary dashboard";
+                stage == Stage.Offline ? mode + " stopped" :
+                stage != Stage.Ready ? "Starting " + mode + "..." : mode;
             modeStatus.Text = label;
-            icon.Text = "Lyra AI: " + label;
-            computeItem.Enabled = false;
+            icon.Text = label;
+            localItem.Enabled = CanRestart() && compute;
+            computeItem.Text = compute ? "Configure Lyra Compute..." : "Switch to Lyra Compute...";
+            computeItem.Enabled = CanRestart();
             normalItem.Enabled = CanRestart();
-            lanMenu.Enabled = available && stage == Stage.Ready;
+            lanMenu.Enabled = available && !compute && stage == Stage.Ready;
             updateItem.Enabled = available && stage == Stage.Ready;
             quitItem.Enabled = available;
         }
 
         private string PortConflict()
         {
-            int serverPort = port;
-            return IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners()
-                .Any(endpoint => endpoint.Port == serverPort)
-                ? "Dashboard port " + serverPort + " is in use. Stop the other server."
-                : null;
+            var busy = IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners();
+            int[] ports = compute ? new[] { ComputePort, ComputeUiPort } : new[] { port };
+            foreach (int candidate in ports)
+                if (busy.Any(endpoint => endpoint.Port == candidate))
+                    return "Lyra port " + candidate + " is in use. Stop the other server.";
+            return null;
         }
 
         private string Executable { get { return Path.Combine(target, "release", AgentBinary + ".exe"); } }
@@ -382,19 +484,35 @@ namespace LyraTray
         {
             if (lyra != null) throw new InvalidOperationException("Previous Lyra process has not been released.");
             signals = new LauncherSignals(startupDirectory);
-            string model = PreferredModel();
-            string modelArgument = string.IsNullOrEmpty(model) ? "" : " --model \"" + model + "\"";
-            string arguments = "--port " + port +
-                (IsPrivateIPv4(lanIp) ? " --lan-ip " + lanIp : "");
-            arguments += modelArgument + " --pi-agent-dir \"" + piDirectory + "\"" +
-                " --startup-log \"" + Path.Combine(startupDirectory, "startup.log") + "\"" +
-                " --internal-supervisor-dir \"" + signals.DirectoryPath + "\"";
-            Console.WriteLine("Starting Lyra dashboard...");
+            readyMarker = null;
+            ownerUrl = null;
+            string arguments;
+            bool provisioning = compute && installRuntime;
+            if (compute)
+            {
+                if (computeAddress == null || !ComputeAddresses().Contains(computeAddress))
+                    throw new InvalidOperationException("Saved Compute address is unavailable. Configure Lyra Compute from the tray.");
+                arguments = "--paired-listen " + computeAddress + ":" + ComputePort + " --paired-ui-port " + ComputeUiPort;
+                if (startStrata) arguments += " --paired-start-rustingstrata";
+                if (provisioning) arguments += " --paired-install-runtime";
+                installRuntime = false; // one explicit authorization only
+            }
+            else
+            {
+                string model = PreferredModel();
+                string modelArgument = string.IsNullOrEmpty(model) ? "" : " --model \"" + model + "\"";
+                arguments = "--port " + port + (IsPrivateIPv4(lanIp) ? " --lan-ip " + lanIp : "");
+                arguments += modelArgument + " --pi-agent-dir \"" + piDirectory + "\"" +
+                    " --startup-log \"" + Path.Combine(startupDirectory, "startup.log") + "\"";
+            }
+            arguments += " --internal-supervisor-dir \"" + signals.DirectoryPath + "\"";
+            Console.WriteLine(compute ? "Starting Lyra Compute..." : "Starting Lyra Local...");
             lyra = job.Start(Executable, arguments, root, Log("lyra"));
             FollowLog("lyra");
             dashboardOpened = false;
             lastDashboardLaunch = 0;
             BeginProbe(Stage.StartingLyra);
+            if (provisioning) deadline = Stopwatch.GetTimestamp() + 600 * Stopwatch.Frequency;
             RefreshTray();
         }
 
@@ -402,8 +520,12 @@ namespace LyraTray
         {
             if (Stopwatch.GetTimestamp() >= deadline)
                 throw new TimeoutException("Lyra startup timed out. Logs: " + logs);
-            var ready = signals.ReadReady(lyra.Id, port);
-            if (ready == null) return false;
+            if (readyMarker == null)
+            {
+                readyMarker = signals.ReadReady(lyra.Id, DashboardPort, compute ? "compute" : "dashboard");
+                if (readyMarker == null) return false;
+                ownerUrl = readyMarker.owner_url;
+            }
             return lyra.Running;
         }
 
@@ -435,6 +557,8 @@ namespace LyraTray
                 lyra = null;
             }
             signals = null;
+            readyMarker = null;
+            ownerUrl = null;
         }
 
         private bool CanRestart()
@@ -446,35 +570,44 @@ namespace LyraTray
         private async Task RestartDashboardAsync()
         {
             if (!CanRestart()) return;
-            if (MessageBox.Show("Restart Lyra? Active work may be interrupted.",
-                "Lyra AI", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) != DialogResult.OK) return;
-            if (!CanRestart()) return;
             switching = true;
             RefreshTray();
-            bool stoppingOld = false;
             try
             {
-                stoppingOld = true;
+                if (MessageBox.Show("Restart Lyra? Active work may be interrupted.",
+                    "Lyra AI", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) != DialogResult.OK) return;
+                await ReplaceChildAsync(compute, computeAddress, startStrata, false, false);
+            }
+            catch (Exception error) { MessageBox.Show(error.Message, "Lyra AI", MessageBoxButtons.OK, MessageBoxIcon.Error); }
+            finally
+            {
+                switching = false;
+                RefreshTray();
+            }
+        }
+
+        private async Task ReplaceChildAsync(bool nextCompute, string address, bool strata, bool install, bool save)
+        {
+            try
+            {
                 await StopChildAsync();
                 stage = Stage.Offline;
+                if (save) SaveMode(nextCompute, address, strata);
+                compute = nextCompute;
+                computeAddress = address;
+                startStrata = strata;
+                installRuntime = install;
                 string blocked = PortConflict();
                 if (blocked != null) throw new InvalidOperationException(blocked);
                 job = new ProcessJob();
                 StartChild();
             }
-            catch (Exception error)
+            catch
             {
-                if (stoppingOld)
-                {
-                    job.Dispose();
-                    stage = Stage.Offline;
-                }
-                MessageBox.Show(error.Message, "Lyra AI", MessageBoxButtons.OK, MessageBoxIcon.Error);
-            }
-            finally
-            {
-                switching = false;
-                RefreshTray();
+                job.Dispose();
+                stage = Stage.Offline;
+                installRuntime = false;
+                throw;
             }
         }
 
@@ -565,7 +698,7 @@ namespace LyraTray
         {
             if (openingDashboard || quitting || switching || checkingUpdate) return;
             if (stage != Stage.Ready) {
-                if (icon != null) icon.ShowBalloonTip(4000, "Lyra AI", "No ordinary dashboard is running. Use the tray menu.", ToolTipIcon.Info);
+                if (icon != null) icon.ShowBalloonTip(4000, "Lyra AI", "No Lyra dashboard is running. Use the tray menu.", ToolTipIcon.Info);
                 return;
             }
             if (lastDashboardLaunch != 0 && Stopwatch.GetTimestamp() - lastDashboardLaunch < 2 * Stopwatch.Frequency) return;
@@ -573,6 +706,14 @@ namespace LyraTray
             RefreshTray();
             try
             {
+                if (compute)
+                {
+                    if (string.IsNullOrEmpty(ownerUrl)) throw new InvalidOperationException("Compute owner URL unavailable.");
+                    using (Process.Start(new ProcessStartInfo(ownerUrl) { UseShellExecute = true })) { }
+                    dashboardOpened = true;
+                    lastDashboardLaunch = Stopwatch.GetTimestamp();
+                    return;
+                }
                 string appName = InstalledDashboard.AppName(dashboard);
                 IntPtr window = await Task.Run(() => InstalledDashboard.FindWindow(appName));
                 if (stopped || quitting || switching || stage != Stage.Ready) return;
@@ -608,7 +749,7 @@ namespace LyraTray
             }
             catch (Exception error)
             {
-                if (!stopped) icon.ShowBalloonTip(5000, "Lyra AI", error.Message, ToolTipIcon.Error);
+                if (!stopped) icon.ShowBalloonTip(5000, "Lyra AI", compute ? "Could not open Compute owner UI." : error.Message, ToolTipIcon.Error);
             }
             finally
             {
