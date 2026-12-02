@@ -83,7 +83,7 @@ pub(super) async fn install(version: String) -> io::Result<Installed> {
 mod windows {
     use super::{Installed, Inventory};
     use std::{env, fs, io::{self, Read}, os::windows::fs::MetadataExt,
-        path::{Component, Path, PathBuf}, process::Stdio, time::Duration};
+        path::{Component, Path, PathBuf, Prefix}, process::Stdio, time::Duration};
     use serde_json::Value;
     use tokio::process::Command;
 
@@ -138,6 +138,36 @@ mod windows {
             .ok_or_else(|| error("Missing Windows SystemRoot"))?;
         if !root.is_absolute() { return Err(error("Invalid Windows SystemRoot")); }
         Ok(root)
+    }
+
+    // Rust canonicalize on Windows returns extended-length paths. npm's
+    // dependency resolver can recurse indefinitely on such prefixes.
+    // Convert only a canonical local drive path at the npm process boundary.
+    // Require round-trip identity; never reinterpret an actual UNC/device path.
+    fn npm_path(path: &Path) -> io::Result<PathBuf> {
+        let canonical = path.canonicalize()?;
+        let mut components = canonical.components();
+        let drive = match components.next() {
+            Some(Component::Prefix(prefix)) => match prefix.kind() {
+                Prefix::VerbatimDisk(drive) | Prefix::Disk(drive) => drive,
+                _ => return Err(error("npm runtime requires a local Windows drive")),
+            },
+            _ => return Err(error("npm runtime requires an absolute Windows path")),
+        };
+        if !matches!(components.next(), Some(Component::RootDir)) {
+            return Err(error("Invalid canonical npm runtime path"));
+        }
+        let mut normal = PathBuf::from(format!("{}:\\", char::from(drive)));
+        for component in components {
+            match component {
+                Component::Normal(part) => normal.push(part),
+                _ => return Err(error("Invalid canonical npm runtime component")),
+            }
+        }
+        if normal.canonicalize()? != canonical {
+            return Err(error("Ordinary npm path does not resolve to the validated location"));
+        }
+        Ok(normal)
     }
 
     fn clean_command(executable: &Path, system: &Path, home: &Path) -> Command {
@@ -215,6 +245,41 @@ mod windows {
             return Err(error(format!("{label} failed ({status}). See local log: {}", log.display())));
         }
         Ok(())
+    }
+
+    // npm's own logs live in the disposable private cache. Preserve a bounded
+    // tail in the existing owner-local installation log before TempDir drops.
+    fn append_npm_debug(log: &Path, scratch: &Path) -> io::Result<()> {
+        use std::io::{Seek, SeekFrom, Write};
+        let directory = scratch.join("cache").join("_logs");
+        plain(&directory, true)?;
+        let mut candidates = Vec::new();
+        for entry in fs::read_dir(&directory)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().is_some_and(|ext| ext == "log")
+                && plain(&path, false).is_ok() {
+                candidates.push(path);
+            }
+        }
+        candidates.sort();
+        let Some(path) = candidates.last() else { return Ok(()); };
+        let mut input = fs::File::open(path)?;
+        const LIMIT: u64 = 64 * 1024;
+        let length = input.metadata()?.len();
+        input.seek(SeekFrom::Start(length.saturating_sub(LIMIT)))?;
+        let mut output = fs::OpenOptions::new().append(true).open(log)?;
+        writeln!(output, "\n--- npm debug log (last 64 KiB) ---")?;
+        io::copy(&mut input.take(LIMIT), &mut output)?;
+        Ok(())
+    }
+
+    async fn run_npm(command: &mut Command, log: &Path, scratch: &Path, timeout: Duration, label: &str) -> io::Result<()> {
+        let result = run(command, log, timeout, label).await;
+        if result.is_err() {
+            let _ = append_npm_debug(log, scratch);
+        }
+        result
     }
 
     fn verify_lock(root: &Path) -> io::Result<()> {
@@ -364,25 +429,32 @@ mod windows {
         fs::write(staged.path().join("package.json"),
             serde_json::to_vec(&serde_json::json!({"name":"lyra-managed-runtime","private":true,"version":"1.0.0",
                 "dependencies":{(PACKAGE):version}}))?)?;
-        let mut npm_command = clean_command(&node, &system, scratch.path());
-        npm_command.arg(&npm).current_dir(staged.path())
-            .arg("--userconfig").arg(&user_config).arg("--globalconfig").arg(&global_config)
-            .arg("--cache").arg(scratch.path().join("cache"))
-            .arg("--prefix").arg(staged.path())
+        let npm_node = npm_path(&node)?;
+        let npm_cli = npm_path(&npm)?;
+        let npm_system = npm_path(&system)?;
+        let npm_home = npm_path(scratch.path())?;
+        let npm_root = npm_path(staged.path())?;
+        let npm_user_config = npm_path(&user_config)?;
+        let npm_global_config = npm_path(&global_config)?;
+        let mut npm_command = clean_command(&npm_node, &npm_system, &npm_home);
+        npm_command.arg(&npm_cli).current_dir(&npm_root)
+            .arg("--userconfig").arg(&npm_user_config).arg("--globalconfig").arg(&npm_global_config)
+            .arg("--cache").arg(npm_home.join("cache"))
+            .arg("--prefix").arg(&npm_root)
             .args(["--registry", REGISTRY, "--strict-ssl=true", "--global=false", "--ignore-scripts", "--no-bin-links", "--no-audit",
                 "--no-fund", "--omit=dev", "--engine-strict", "--loglevel=warn",
                 "--fetch-retries=1", "--fetch-timeout=60000", "install", "--package-lock-only"]);
-        run(&mut npm_command, &log, Duration::from_secs(300), "Resolve official Pi dependencies").await?;
+        run_npm(&mut npm_command, &log, scratch.path(), Duration::from_secs(300), "Resolve official Pi dependencies").await?;
         verify_lock(staged.path())?;
-        let mut install = clean_command(&node, &system, scratch.path());
-        install.arg(&npm).current_dir(staged.path())
-            .arg("--userconfig").arg(&user_config).arg("--globalconfig").arg(&global_config)
-            .arg("--cache").arg(scratch.path().join("cache"))
-            .arg("--prefix").arg(staged.path())
+        let mut install = clean_command(&npm_node, &npm_system, &npm_home);
+        install.arg(&npm_cli).current_dir(&npm_root)
+            .arg("--userconfig").arg(&npm_user_config).arg("--globalconfig").arg(&npm_global_config)
+            .arg("--cache").arg(npm_home.join("cache"))
+            .arg("--prefix").arg(&npm_root)
             .args(["--registry", REGISTRY, "--strict-ssl=true", "--global=false", "--ignore-scripts", "--no-bin-links", "--no-audit",
                 "--no-fund", "--omit=dev", "--engine-strict", "--loglevel=warn",
                 "--fetch-retries=1", "--fetch-timeout=60000", "ci"]);
-        run(&mut install, &log, Duration::from_secs(600), "Install locked Pi runtime").await?;
+        run_npm(&mut install, &log, scratch.path(), Duration::from_secs(600), "Install locked Pi runtime").await?;
         verify_lock(staged.path())?;
 
         let package_dir = PathBuf::from("node_modules").join(PACKAGE);
