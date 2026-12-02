@@ -1,69 +1,103 @@
-// Same dashboard UI, authenticated owner transport on the Compute origin.
-// Authorization never travels in URLs or port-agnostic cookies.
-import { startPairedDevices } from './js/paired-devices.js';
+// Owner-only view pinned to an enrollment, not a disposable connection.
 const nativeFetch = window.fetch.bind(window);
-const fragment = location.hash.slice(1);
-if (/^[A-Za-z0-9_-]{43}$/.test(fragment)) {
-  sessionStorage.setItem('lyra-owner-token', fragment);
-  history.replaceState(null, '', location.pathname + location.search);
+async function status(signal) {
+  const response = await nativeFetch('/local/status', { cache: 'no-store', signal });
+  if (!response.ok) throw new Error('Устройство недоступно.');
+  return response.json();
 }
-const token = sessionStorage.getItem('lyra-owner-token');
-const panel = document.getElementById('paired-devices-panel');
-panel.hidden = false;
-document.getElementById('paired-only-settings').hidden = false;
-document.getElementById('compute-runtime-note').hidden = false;
-
-async function ownerApi(path, body) {
-  if (!token) throw new Error('Открой панель Compute из трея Lyra.');
-  const headers = { Authorization: 'Bearer ' + token };
-  const options = { headers, cache: 'no-store', redirect: 'error' };
-  if (body !== undefined) {
-    options.method = 'POST';
-    headers['Content-Type'] = 'application/json';
-    options.body = JSON.stringify(body);
-  }
-  const response = await nativeFetch(path, options);
-  if (!response.ok) throw new Error(response.status === 401
-    ? 'Ссылка владельца устарела. Открой панель Compute из трея.' : await response.text() || 'Ошибка сервера');
-  return response.status === 204 ? null : response.json();
+function unavailable(message) {
+  const p = document.createElement('p'); p.textContent = message;
+  const a = document.createElement('a'); a.href = '/'; a.textContent = 'Открыть локальную Lyra';
+  document.body.replaceChildren(p, a);
 }
+function validDevice(value) { return typeof value === 'string' && /^[a-f0-9]{64}$/.test(value); }
+const historyPath = path => path === '/projects' || /^\/projects\/\d+\/sessions\/\d+$/.test(path);
 
 try {
-  let state = await ownerApi('/local/status');
-  // During a scope transition no dashboard request may target a catalog.
-  while (!state.dashboard_epoch) {
-    await new Promise(resolve => setTimeout(resolve, 500));
-    state = await ownerApi('/local/status');
+  const url = new URL(location.href);
+  let deviceId = url.searchParams.get('device');
+  if (!validDevice(deviceId)) {
+    const initial = await status();
+    deviceId = initial.device_id;
+    if (!validDevice(deviceId)) throw new Error('Нет сопряжённого клиента.');
+    url.searchParams.set('device', deviceId);
+    history.replaceState(null, '', url);
   }
-  window.lyraDashboard = Object.freeze({ epoch: state.dashboard_epoch, scope: state.dashboard_scope });
-  window.fetch = (input, init) => {
+
+  let epoch, writable = false, readable = true;
+  const picker = document.getElementById('project-device');
+  const banner = document.getElementById('project-device-notice');
+  picker.hidden = false;
+  picker.value = 'client';
+  picker.onchange = () => { if (picker.value === 'local') location.assign('/'); };
+  document.querySelector('.identity').setAttribute('title', 'Проекты сопряжённого клиента');
+
+  function showState(label, online) {
+    picker.options[1].textContent = 'Lyra Client · ' + label;
+    banner.hidden = online;
+    banner.textContent = readable ? 'Клиент не в сети. Сохранённые чаты доступны для чтения; отправка сообщений отключена.' :
+      'Сопряжение изменилось. Выбери другое устройство; эта вкладка не будет переключена на новый клиент автоматически.';
+  }
+  function offline() {
+    epoch = undefined;
+    writable = false;
+    showState(readable ? 'не в сети' : 'недоступен', false);
+  }
+  const scope = {
+    scope: 'client', device: deviceId,
+    get readable() { return readable; },
+    get epoch() { return epoch; },
+    offline,
+    async synchronize(signal, onStatus) {
+      const current = await status(signal);
+      if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+      onStatus?.(current);
+      readable = current.device_id === deviceId;
+      if (!readable || !current.dashboard_epoch) { offline(); return false; }
+      if (epoch !== current.dashboard_epoch) {
+        epoch = current.dashboard_epoch;
+        writable = false;
+      }
+      return true;
+    },
+    activate(expected) {
+      if (!readable || !epoch || epoch !== expected) return false;
+      writable = true;
+      showState('в сети', true);
+      return true;
+    },
+  };
+  window.lyraDashboard = Object.freeze(scope);
+  showState('подключение', false);
+
+  window.fetch = async (input, init) => {
     const request = new Request(input, init);
-    if (new URL(request.url).origin !== location.origin) return nativeFetch(input, init);
+    const url = new URL(request.url);
+    if (url.origin !== location.origin) return nativeFetch(input, init);
+    const scoped = url.pathname === '/dashboard/snapshot' ||
+      ['/projects', '/sessions', '/commands'].some(path => url.pathname === path || url.pathname.startsWith(path + '/'));
+    const read = request.method === 'GET' || request.method === 'HEAD';
+    if (!scoped) {
+      if (read) return nativeFetch(request);
+      return new Response('Глобальные настройки доступны в локальной Lyra', { status: 403 });
+    }
+    const selectedEpoch = epoch;
+    if (!readable) return new Response('Сопряжение изменилось', { status: 403 });
+    if (!read && (!selectedEpoch || !writable)) return new Response('Клиент не в сети. История доступна только для чтения.', { status: 403 });
     const headers = new Headers(request.headers);
-    headers.set('Authorization', 'Bearer ' + token);
-    headers.set('X-Lyra-Dashboard-Epoch', window.lyraDashboard.epoch);
-    return nativeFetch(new Request(request, { headers, cache: 'no-store', redirect: 'error' }));
+    const options = { method: request.method, headers, cache: 'no-store', redirect: 'error', signal: request.signal };
+    if (!selectedEpoch) {
+      if (request.method !== 'GET' || !historyPath(url.pathname)) return new Response('Клиент не в сети', { status: 503 });
+      headers.set('X-Lyra-Dashboard-Device', deviceId);
+      return nativeFetch('/local/client-history' + url.pathname + url.search, options);
+    }
+    headers.set('X-Lyra-Dashboard-Epoch', selectedEpoch);
+    if (!read) {
+      options.body = await request.arrayBuffer();
+      // Never replay a mutation on a replacement epoch.
+      if (epoch !== selectedEpoch || !writable) return new Response('Соединение изменилось; повтори действие вручную.', { status: 409 });
+    }
+    return nativeFetch('/client-api' + url.pathname + url.search, options);
   };
-  startPairedDevices(ownerApi, state);
-  const log = document.getElementById('compute-log-open');
-  const logDialog = document.getElementById('compute-log-dialog');
-  document.querySelector('.startup-link').hidden = true;
-  log.hidden = false;
-  log.onclick = async () => {
-    const output = document.getElementById('compute-log-text');
-    output.textContent = 'Загрузка…';
-    logDialog.showModal();
-    try {
-      const response = await fetch('/startup-log/text');
-      if (!response.ok) throw new Error('Журнал недоступен');
-      output.textContent = await response.text();
-    } catch (e) { output.textContent = e.message; }
-  };
-  document.getElementById('compute-log-close').onclick = () => logDialog.close();
   await import('./app.js');
-} catch (error) {
-  const message = document.getElementById('paired-error');
-  message.hidden = false;
-  message.textContent = error.message;
-  document.getElementById('paired-connection').textContent = 'Недоступно';
-}
+} catch (error) { unavailable(error.message); }

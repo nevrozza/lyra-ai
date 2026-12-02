@@ -40,10 +40,15 @@ pub(super) fn routes(state: Shared) -> Router {
     Router::new()
         .route("/", get(|| async { Html(include_str!("index.html")) }))
         .route("/app.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("app.js")) }))
+        .route("/viewer", get(|| async { Html(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../web/network-dashboard.html"))) }))
+        .route("/viewer.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../web/network-dashboard.js"))) }))
         .route("/owner-ui.js", get(owner_http::script))
-        .route("/style.css", get(owner_http::style))
+        .route("/style.css", get(|| async { ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../web/app.css"))) }))
+        .route("/client.css", get(|| async { ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../web/client.css"))) }))
         .route("/local/status", get(status))
+        .route("/local/viewer", get(viewer_status))
         .route("/local/token", post(token))
+        .route("/local/probe", post(probe))
         .route("/local/pair", post(pair))
         .route("/local/forget", post(forget))
         .route("/local/endpoint", post(relocate))
@@ -95,6 +100,7 @@ async fn status(State(state): State<Shared>) -> Result<Json<Value>, ApiError> {
         "compute_status": ready_handle(&state).and_then(|handle| handle.compute_status()),
         "endpoint": format!("http://{}/mcp", state.owner.host()),
         "compute_endpoint": view.endpoint,
+        "probed_endpoint": view.probed_endpoint,
         "pairing_busy": view.busy,
         "failed_cleanup": view.failed_cleanup,
         "credential_error": view.credential_error,
@@ -111,11 +117,16 @@ async fn status(State(state): State<Shared>) -> Result<Json<Value>, ApiError> {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Pair { bundle: String }
+struct Pair { endpoint: SocketAddr, code: String }
+
+async fn probe(State(state): State<Shared>, Json(input): Json<Relocate>) -> Result<StatusCode, ApiError> {
+    state.control.submit(connection::Action::Probe(input.endpoint)).await.map_err(failed)?;
+    Ok(StatusCode::NO_CONTENT)
+}
 
 async fn pair(State(state): State<Shared>, Json(input): Json<Pair>) -> Result<StatusCode, ApiError> {
-    if input.bundle.len() > 8192 { return Err(failed("Pairing bundle too large")); }
-    state.control.submit(connection::Action::Pair(input.bundle)).await.map_err(failed)?;
+    if input.code.len() > 16 { return Err(failed("Invalid pairing code")); }
+    state.control.submit(connection::Action::Pair { endpoint: input.endpoint, code: input.code }).await.map_err(failed)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -150,6 +161,23 @@ async fn engine(State(state): State<Shared>, Json(input): Json<EngineRequest>) -
         Ok(Outcome::Error(message)) => Err((StatusCode::CONFLICT, message)),
         Err(error) => Err((rpc_status(&error), error.to_string())),
     }
+}
+
+async fn viewer_status(State(state): State<Shared>) -> Result<Json<Value>, ApiError> {
+    let handle = ready_handle(&state).ok_or((StatusCode::SERVICE_UNAVAILABLE, "Compute PC is not connected".into()))?;
+    let status = handle.compute_status().ok_or((StatusCode::SERVICE_UNAVAILABLE, "No fresh compute status".into()))?;
+    if status["viewer_enabled"].as_bool() != Some(true) {
+        return Err((StatusCode::FORBIDDEN, "Network dashboard disabled on the PC".into()));
+    }
+    if *handle.closed().borrow() {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, "Compute PC disconnected".into()));
+    }
+    Ok(Json(json!({
+        "hardware": status["hardware"], "busy": status["busy"], "active_tasks": status["active_tasks"],
+        "ollama_models": status["ollama"]["catalog"]["names"],
+        "rustingstrata_cached_models": status["rustingstrata"]["catalog"]["names"],
+        "client_projects": status["viewer_projects"]
+    })))
 }
 
 async fn token(State(state): State<Shared>) -> Json<Value> {

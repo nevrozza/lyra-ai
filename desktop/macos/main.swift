@@ -19,6 +19,7 @@ final class ClientApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
         self?.prepareUpdate(stage: stage, revision: revision)
     }
     private var pendingUpdate: (stage: URL, revision: String)?
+    private var updateTimer: Timer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         installMenu()
@@ -35,6 +36,12 @@ final class ClientApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
         NSApp.activate(ignoringOtherApps: true)
         launch()
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+            guard let self = self, !self.quitting else { return }
+            self.updater.check(manual: false)
+        }
+        // Closing the window does not quit the menu-bar client. Check again
+        // while it remains running; SourceUpdater deduplicates offered SHAs.
+        updateTimer = Timer.scheduledTimer(withTimeInterval: 15 * 60, repeats: true) { [weak self] _ in
             guard let self = self, !self.quitting else { return }
             self.updater.check(manual: false)
         }
@@ -171,7 +178,7 @@ final class ClientApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
     }
 
     @objc private func chooseFolder(_ sender: Any?) {
-        guard !quitting, !failed, let browser = web, isLocal(browser.url) else { return }
+        guard !quitting, !failed, let browser = web, isLocal(browser.url), browser.url?.path == "/" else { return }
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
@@ -181,12 +188,15 @@ final class ClientApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
         panel.beginSheetModal(for: window) { response in
             guard response == .OK, let path = panel.url?.path,
                   !self.quitting, !self.failed, self.web === browser,
-                  self.isLocal(browser.url) else { return }
+                  self.isLocal(browser.url), browser.url?.path == "/" else { return }
             // Choosing a directory only fills the existing form. The Rust
             // registry still validates it and requires the owner to Add.
             browser.callAsyncJavaScript("""
                 const field = document.getElementById('project-root');
                 if (field) {
+                    document.querySelector('[data-client-tab="projects"]')?.click();
+                    const disclosure = document.getElementById('client-add-project');
+                    if (disclosure) disclosure.open = true;
                     field.value = path;
                     field.focus();
                     field.scrollIntoView({block: 'center'});
@@ -357,16 +367,20 @@ final class ClientApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
             && url.user == nil && url.password == nil
     }
 
+    private func isClientPage(_ url: URL?) -> Bool {
+        guard isLocal(url), let path = url?.path else { return false }
+        return path == "/" || path == "/viewer"
+    }
+
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-        decisionHandler(action.targetFrame?.isMainFrame == true && isLocal(action.request.url)
-                        && action.request.url?.path == "/" ? .allow : .cancel)
+        decisionHandler(action.targetFrame?.isMainFrame == true && isClientPage(action.request.url) ? .allow : .cancel)
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse,
                  decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
-        decisionHandler(response.isForMainFrame && isLocal(response.response.url)
-                        && response.response.url?.path == "/" && response.canShowMIMEType ? .allow : .cancel)
+        decisionHandler(response.isForMainFrame && isClientPage(response.response.url)
+                        && response.canShowMIMEType ? .allow : .cancel)
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {

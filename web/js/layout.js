@@ -19,12 +19,12 @@ function enableColumnResize(handle, grid, pane, property, unit, layout) {
 
   function limits() {
     const style = getComputedStyle(grid);
-    const gap = parseFloat(style.columnGap);
+    const gap = parseFloat(style.columnGap) || 0;
     const separateBenchmark = grid === layout.dashboardLayout && layout.benchmarkResizer.offsetWidth;
     const benchmarkSpace = separateBenchmark ? layout.benchmarkPanel.getBoundingClientRect().width + gap : 0;
     const min = parseFloat(style.getPropertyValue('--column-min')) + benchmarkSpace;
     const max = grid.getBoundingClientRect().width - parseFloat(style.getPropertyValue('--neighbor-min')) - gap;
-    return { min, max, referenceWidth: layout.dashboardLayout.getBoundingClientRect().width };
+    return { min, max: Math.max(min, max), referenceWidth: layout.dashboardLayout.getBoundingClientRect().width };
   }
 
   function resize(size, { min, max, referenceWidth }) {
@@ -99,7 +99,40 @@ function enableColumnResize(handle, grid, pane, property, unit, layout) {
   if (grid === layout.dashboardLayout) observer.observe(layout.benchmarkPanel);
 }
 
+const dashboardViews = new Set(['projects', 'models', 'system', 'tools', 'overview']);
+
+export function showDashboardView(view, { persist = true, scroll = true } = {}) {
+  const shell = document.querySelector('.shell');
+  const nav = get('dashboard-navigation');
+  if (!shell || !nav) return;
+  if (window.lyraDashboard) view = 'projects';
+  if (!dashboardViews.has(view)) view = 'projects';
+  const changed = shell.dataset.view !== view;
+  shell.dataset.view = view;
+  for (const button of nav.querySelectorAll('[data-view]')) {
+    button.setAttribute('aria-pressed', String(button.dataset.view === view));
+  }
+  if (persist && !window.lyraDashboard) {
+    try { localStorage.setItem('lyra.dashboard.view', view); } catch {}
+  }
+  if (changed && scroll) window.scrollTo({ top: 0, behavior: 'auto' });
+}
+
+function initNavigation() {
+  const nav = get('dashboard-navigation');
+  if (window.lyraDashboard) nav.hidden = true;
+  let view = 'projects';
+  try { view = localStorage.getItem('lyra.dashboard.view') || view; } catch {}
+  if (location.hash === '#command-panel') view = 'projects';
+  showDashboardView(view, { persist: false, scroll: false });
+  nav.addEventListener('click', event => {
+    const button = event.target.closest('button[data-view]');
+    if (button) showDashboardView(button.dataset.view);
+  });
+}
+
 export function initLayout() {
+  initNavigation();
   const dashboardLayout = get('dashboard-layout');
   const modelWorkspace = get('model-workspace');
   const benchmarkPanel = get('benchmark-panel');
@@ -130,7 +163,22 @@ export function initLayout() {
     setCollapsed(panel, button, collapsed, false);
     button.addEventListener('click', () => setCollapsed(panel, button, panel.dataset.collapsed !== 'true'));
   }
+  const benchmarkCollapse = get('benchmark-collapse');
+  function setBenchmarkCollapsed(collapsed, persist = true) {
+    benchmarkPanel.dataset.collapsed = String(collapsed);
+    benchmarkCollapse.setAttribute('aria-expanded', String(!collapsed));
+    const label = collapsed ? 'Развернуть бенчмарк' : 'Свернуть бенчмарк';
+    benchmarkCollapse.setAttribute('aria-label', label);
+    benchmarkCollapse.title = label;
+    benchmarkCollapse.textContent = collapsed ? '▸' : '▾';
+    if (persist) try { localStorage.setItem('lyra.panel.benchmark', String(collapsed)); } catch {}
+  }
+  let benchmarkCollapsed = false;
+  try { benchmarkCollapsed = localStorage.getItem('lyra.panel.benchmark') === 'true'; } catch {}
+  setBenchmarkCollapsed(benchmarkCollapsed, false);
+  benchmarkCollapse.addEventListener('click', () => setBenchmarkCollapsed(benchmarkPanel.dataset.collapsed !== 'true'));
   get('layout-reset').addEventListener('click', () => {
+    setBenchmarkCollapsed(false);
     for (const property of ['--workspace-width', '--benchmark-width']) dashboardLayout.style.removeProperty(property);
     try {
       for (const pane of [modelWorkspace, benchmarkPanel]) {

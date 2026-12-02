@@ -2,6 +2,48 @@
 // it into the private Lyra RPC stream, never the network. The OS sandbox
 // (when enabled) is the security boundary, not this JavaScript shim.
 "use strict";
+
+// Node's JS realpath walks each ancestor with lstat, which can fail
+// in a capability-free Windows AppContainer even for accessible files.
+// Retry only a denied drive-root lstat using Node/libuv's native realpath,
+// which opens the target and resolves its actual final path by handle.
+// Never return an unchecked input path or suppress a native error. The OS
+// still enforces the same ACLs. Install before Pi or graceful-fs loads, so
+// both CJS copies and ESM named imports see the same implementation.
+if (process.platform === "win32") {
+    const fs = require("node:fs");
+    const realpath = fs.realpath;
+    const realpathSync = fs.realpathSync;
+    const rootDenied = (error) => error?.code === "EPERM"
+        && error.syscall === "lstat"
+        && typeof error.path === "string"
+        && /^(?:\\\\\?\\)?[a-z]:\\$/i.test(error.path);
+
+    fs.realpathSync = function (file, options) {
+        try {
+            return realpathSync(file, options);
+        } catch (error) {
+            if (!rootDenied(error)) throw error;
+            return realpathSync.native(file, options);
+        }
+    };
+    fs.realpathSync.native = realpathSync.native;
+
+    fs.realpath = function (file, options, callback) {
+        if (typeof options === "function") {
+            callback = options;
+            options = undefined;
+        }
+        // Keep Node's argument validation for invalid callbacks.
+        if (typeof callback !== "function") return realpath(file, options, callback);
+        return realpath(file, options, (error, resolved) => {
+            if (rootDenied(error)) return realpath.native(file, options, callback);
+            callback(error, resolved);
+        });
+    };
+    fs.realpath.native = realpath.native;
+    require("node:module").syncBuiltinESMExports();
+}
 const { PassThrough } = require("node:stream");
 const readline = require("node:readline");
 const input = process.stdin;
@@ -50,7 +92,7 @@ const ENDPOINT = "http://lyra-inference.invalid/v1/chat/completions";
 const NativeRequest = globalThis.Request;
 const NativeResponse = globalThis.Response;
 const NativeStream = globalThis.ReadableStream;
-globalThis.fetch = async function (input, init) {
+async function brokerFetch(input, init) {
     const request = new NativeRequest(input, init);
     if (request.url !== ENDPOINT || request.method !== "POST") {
         throw new Error("Compute-only Pi may request only its local inference broker");
@@ -111,4 +153,13 @@ globalThis.fetch = async function (input, init) {
         status: header.status,
         headers: { "content-type": header.content_type || "application/json" },
     });
-};
+}
+
+// Keep an explicit reference independent of Pi's HTTP dispatcher and SDK
+// initialization. The trusted remote extension passes this exact function
+// to the OpenAI-compatible provider, rather than relying on global fetch.
+// No network fallback; the Rust broker still validates every request.
+Object.defineProperty(globalThis, Symbol.for("lyra.protectedInferenceFetch"), {
+    value: brokerFetch,
+});
+globalThis.fetch = brokerFetch;

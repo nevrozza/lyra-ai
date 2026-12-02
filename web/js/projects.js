@@ -23,7 +23,7 @@ export function taskDetailLines(job) {
   const dispatch = job.dispatch;
   if (dispatch) {
     lines.push('Порядок: ' + (dispatch.reason === 'resident_model_preference'
-      ? 'приоритет уже загруженной модели' : 'очередь готовых задач'));
+      ? 'приоритет уже загруженной модели' : dispatch.reason === 'global_fifo' ? 'общая очередь FIFO' : 'очередь готовых задач'));
     if (dispatch.context_tokens != null) lines.push('Контекст: ' + dispatch.context_tokens + ' · ' + dispatch.context_source);
     if (dispatch.context_reason) lines.push(dispatch.context_reason);
   }
@@ -159,6 +159,18 @@ export function createProjects({ onSelection = () => {} } = {}) {
   const selectedProject = () => catalog?.projects.find(project => project.id === projectId);
   const selectedChat = () => selectedProject()?.sessions.find(chat => chat.id === chatId);
   const available = () => online && catalog != null && !saving && !picking;
+  const historyAvailable = () => online || Boolean(window.lyraDashboard?.readable);
+  const selectionKey = 'lyra.chat-selection.' + (window.lyraDashboard?.device ?? 'local');
+  function savedSelection() {
+    try {
+      const saved = JSON.parse(sessionStorage.getItem(selectionKey));
+      if (saved && Number.isSafeInteger(saved.project)) return saved;
+    } catch {}
+  }
+  function rememberSelection() {
+    if (projectId == null) return;
+    try { sessionStorage.setItem(selectionKey, JSON.stringify({ project: projectId, chat: chatId, archived: archiveView })); } catch {}
+  }
   const agents = () => online ? Object.values(run?.delegations ?? {}) : [];
   const taskChat = chat => chat && (chat.job ? chat
     : selectedProject()?.sessions.find(owner => owner.job?.chat_session_id === chat.id));
@@ -245,9 +257,10 @@ export function createProjects({ onSelection = () => {} } = {}) {
     workingModelNode.title = displayedModel ?? '';
     const jobStatus = get('project-job-status');
     const publicationError = owner?.job?.status === 'running' ? run?.task_save_errors?.[owner.id] : undefined;
-    const status = publicationError ? 'Ошибка сохранения результата' : delegation ? 'В работе' : owner?.job ? taskStatus(owner.job) : '';
+    const waiting = Boolean(chat && sending.has(chat.id) && !delegation);
+    const status = publicationError ? 'Ошибка сохранения результата' : delegation ? 'В работе' : waiting ? 'В очереди' : owner?.job ? taskStatus(owner.job) : '';
     jobStatus.hidden = !status;
-    jobStatus.dataset.state = publicationError ? 'failed' : delegation ? 'running' : owner?.job?.status ?? '';
+    jobStatus.dataset.state = publicationError ? 'failed' : delegation ? 'running' : waiting ? 'queued' : owner?.job?.status ?? '';
     if (jobStatus.textContent !== status) jobStatus.textContent = status;
     const details = taskDetailLines(owner?.job);
     if (publicationError) details.unshift('Модель уже завершила работу. Результат не сохранён: ' + publicationError);
@@ -297,22 +310,29 @@ export function createProjects({ onSelection = () => {} } = {}) {
           : chatCompleted(chat, p) ? 'done' : '');
       }
     }
-    get('project-progress').hidden = !active;
+    get('project-progress').hidden = !active || !online;
     const activeTools = delegation?.[1].live_tools ?? [];
     const currentTool = activeTools.find(tool => tool.phase === 'executing') ?? activeTools.at(-1);
     const toolStatus = currentTool?.phase === 'executing' ? 'Выполняем инструменты…'
       : currentTool?.phase === 'generating' ? 'Модель готовит вызов…'
       : activeTools.length ? 'Ожидаем выполнение…' : 'Модель отвечает…';
     const progressText = publicationError ? 'Не удалось сохранить результат. Проверь хранилище; задача не запускается повторно.' : stopping ? 'Останавливаем…' : contextNotice === 'compacting'
-      ? 'Сжимаем историю…' : delegation ? toolStatus : contextPaused ? 'Задача ждёт восстановления контекста…' : outputPaused ? 'Задача ждёт продолжения после лимита генерации…' : interrupted ? 'Задача прервана. Проверь файлы и опиши оставшуюся работу.' : queued ? (owner.job.external ? 'Ждём результат от оркестратора…' : 'Задача в очереди…') : 'Отправляем…';
+      ? 'Сжимаем историю…' : delegation ? toolStatus : contextPaused ? 'Задача ждёт восстановления контекста…' : outputPaused ? 'Задача ждёт продолжения после лимита генерации…' : interrupted ? 'Задача прервана. Проверь файлы и опиши оставшуюся работу.' : queued ? (owner.job.external ? 'Ждём результат от оркестратора…' : 'Задача в очереди…') : waiting ? 'Ожидаем в общей очереди…' : 'Отправляем…';
     const progress = get('project-progress-text');
     const progressLabel = currentTool && !stopping ? progressText + ' · ' + currentTool.name : progressText;
     if (progress.textContent !== progressLabel) progress.textContent = progressLabel;
     get('project-empty').hidden = Boolean(active || history.length || sending.has(chatId));
-    const agentStatus = running.length ? `Активные агенты · ${running.length}` : '';
+    // Only the current catalog is visible here. A global queue does not
+    // grant the connected device access to tasks of another workspace.
+    const queuedSessions = new Set((catalog?.projects ?? []).filter(p => !p.archived)
+      .flatMap(p => p.sessions.filter(s => !s.archived && s.job?.status === 'queued' && !s.job.external).map(s => s.id)));
+    for (const id of sending.keys()) if (!running.some(agent => agent.project_session_id === id)) queuedSessions.add(id);
+    const queueCount = queuedSessions.size;
+    const agentStatus = [running.length && `В работе · ${running.length}`, queueCount && `В очереди · ${queueCount}`].filter(Boolean).join('   /   ');
     const activeAgents = get('project-active-agents');
-    activeAgents.hidden = !agentStatus;
-    activeAgents.title = running.map(agent => modelLabel(agent.model)).filter(Boolean).join(', ');
+    activeAgents.hidden = !online || !agentStatus;
+    activeAgents.dataset.running = String(running.length > 0);
+    activeAgents.title = 'Текущие проекты. ' + running.map(agent => modelLabel(agent.model)).filter(Boolean).join(', ');
     if (activeAgents.textContent !== agentStatus) activeAgents.textContent = agentStatus;
     get('new-project').disabled = !ready || window.lyraDashboard?.scope === 'client';
     if (window.lyraDashboard?.scope === 'client') {
@@ -344,7 +364,9 @@ export function createProjects({ onSelection = () => {} } = {}) {
     chatModeButton.setAttribute('aria-pressed', String(!working));
     workModeButton.setAttribute('aria-pressed', String(working));
     chatModeButton.disabled = workModeButton.disabled = !ready || composer.hidden || Boolean(active);
-    prompt.placeholder = recoveryPaused ? 'Опиши оставшуюся работу для продолжения…' : working ? 'Задача для Lyra…' : 'Спроси модель…';
+    const offlineClient = Boolean(window.lyraDashboard && !online);
+    prompt.readOnly = offlineClient;
+    prompt.placeholder = offlineClient ? 'Клиент не в сети · только чтение' : recoveryPaused ? 'Опиши оставшуюся работу для продолжения…' : working ? 'Задача для Lyra…' : 'Спроси модель…';
     const model = refreshModels();
     modelSelect.disabled = !online || !model;
     if (modelSelect.disabled) closeModelPopover();
@@ -815,6 +837,7 @@ export function createProjects({ onSelection = () => {} } = {}) {
     projectId = project?.id;
     chatId = chats.find(chat => chat.id === requested)?.id;
     onSelection({ projectId, chatId });
+    rememberSelection();
     const chat = selectedChat();
     if (chat && preferred?.chat === chat.id) {
       collapsedProjects.delete(projectId);
@@ -893,11 +916,11 @@ export function createProjects({ onSelection = () => {} } = {}) {
 
   async function refreshHistory() {
     const requestId = ++historyRequest;
-    if (!chatId || !online) return;
+    if (!chatId || !historyAvailable()) return;
     const path = `/projects/${projectId}/sessions/${chatId}`;
     try {
       const next = await readHistory(path);
-      if (requestId === historyRequest && online && path === `/projects/${projectId}/sessions/${chatId}`) {
+      if (requestId === historyRequest && historyAvailable() && path === `/projects/${projectId}/sessions/${chatId}`) {
         if (JSON.stringify(history) !== JSON.stringify(next)) {
           history = next;
           renderHistory();
@@ -908,7 +931,7 @@ export function createProjects({ onSelection = () => {} } = {}) {
       // into a different chat.
       return next;
     } catch (error) {
-      if (requestId === historyRequest && online && path === `/projects/${projectId}/sessions/${chatId}`
+      if (requestId === historyRequest && historyAvailable() && path === `/projects/${projectId}/sessions/${chatId}`
           && !uncertain.has(chatId)) showChatNotice(chatId, error.message, true);
     }
   }
@@ -919,8 +942,15 @@ export function createProjects({ onSelection = () => {} } = {}) {
     try {
       const next = await readCatalog('/projects');
       if (requestId !== catalogRequest) return;
+      const firstCatalog = !catalog;
       catalog = next;
-      const selection = preferredSelection;
+      const restored = firstCatalog && !preferredSelection ? savedSelection() : undefined;
+      if (restored?.archived) {
+        archiveView = true;
+        get('show-active-projects').setAttribute('aria-pressed', 'false');
+        get('show-archived-projects').setAttribute('aria-pressed', 'true');
+      }
+      const selection = preferredSelection ?? restored;
       preferredSelection = undefined;
       await select(selection);
       if (contextDialog.open && !saving) refreshGroupContext();
@@ -1297,6 +1327,19 @@ export function createProjects({ onSelection = () => {} } = {}) {
 
   return {
     refresh,
+    clearDeviceHistory() {
+      // Invalidate even the first outstanding catalog read on revocation.
+      historyRequest++; catalogRequest++;
+      if (!catalog && projectId == null) return;
+      catalog = undefined; preferredSelection = undefined;
+      projectId = chatId = undefined;
+      history = [];
+      drafts.clear(); chatModels.clear(); sending.clear(); uncertain.clear(); chatNotices.clear();
+      prompt.value = '';
+      showChatNotice(undefined);
+      report();
+      select();
+    },
     async openCommandChat(owner) {
       const preferred = { project: owner.project_id, chat: owner.chat_id };
       let project = catalog?.projects.find(project => project.id === preferred.project);

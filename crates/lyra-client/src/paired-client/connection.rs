@@ -7,7 +7,7 @@ use lyra_protocol::{
     client_connection::{self, ClientStatus},
     client_link::{Handle, Link},
     client_store::{ClientStore, Credentials},
-    client_tls::{self, Pairing},
+    client_tls::{self, Peer},
 };
 use tokio::{sync::{mpsc, oneshot, watch}, task::JoinHandle};
 
@@ -16,13 +16,18 @@ use super::{node_access, projects, workspace};
 #[derive(Clone, Default)]
 pub(super) struct View {
     pub endpoint: Option<SocketAddr>,
+    pub probed_endpoint: Option<SocketAddr>,
     pub busy: bool,
     pub error: Option<String>,
     pub failed_cleanup: bool,
     pub credential_error: bool,
 }
 
-pub(super) enum Action { Pair(String), Relocate(SocketAddr), Forget, Access(bool) }
+pub(super) enum Action {
+    Probe(SocketAddr),
+    Pair { endpoint: SocketAddr, code: String },
+    Relocate(SocketAddr), Forget, Access(bool),
+}
 
 struct Command {
     action: Action,
@@ -58,6 +63,7 @@ pub(super) struct Manager {
     view: watch::Sender<View>,
     commands: mpsc::Receiver<Command>,
     initial: Option<Credentials>,
+    probed: Option<(Peer, std::time::Instant)>,
 }
 
 impl Controller {
@@ -82,7 +88,7 @@ impl Controller {
         });
         let (commands, receiver) = mpsc::channel(1);
         Ok((Self { status: status_rx, ready: ready_rx, synced: synced_rx, view: view_rx, commands },
-            Manager { store, projects, status, ready, synced, view, commands: receiver, initial }))
+            Manager { store, projects, status, ready, synced, view, commands: receiver, initial, probed: None }))
     }
 
     pub(super) async fn submit(&self, action: Action) -> io::Result<()> {
@@ -251,16 +257,32 @@ impl Manager {
 
     async fn apply(&mut self, action: Action, running: &mut Option<Running>) -> io::Result<()> {
         match action {
-            Action::Pair(bundle) => {
+            Action::Probe(endpoint) => {
                 if running.is_some() || self.store.load()?.is_some() {
                     return Err(io::Error::other("Forget the existing compute PC first"));
                 }
-                let pairing = Pairing::parse(bundle.trim())?;
+                self.probed = None;
+                self.view.send_modify(|view| view.probed_endpoint = None);
+                let peer = client_tls::discover(endpoint).await
+                    .map_err(|_| io::Error::other("Lyra PC not found at this address. Check the IP, port and remote access."))?;
+                self.probed = Some((peer, std::time::Instant::now()));
+                self.view.send_modify(|view| view.probed_endpoint = Some(endpoint));
+                Ok(())
+            }
+            Action::Pair { endpoint, code } => {
+                if running.is_some() || self.store.load()?.is_some() {
+                    return Err(io::Error::other("Forget the existing compute PC first"));
+                }
+                let code = lyra_protocol::client_pairing::normalize_code(&code)?;
+                let peer = self.probed.as_ref()
+                    .filter(|(peer, checked)| peer.endpoint() == endpoint && checked.elapsed() < std::time::Duration::from_secs(300))
+                    .map(|(peer, _)| peer)
+                    .ok_or_else(|| io::Error::other("Check the PC address again before entering a pairing code"))?;
                 // Never automatically grant the new PC the previous peer's
                 // project permissions. Owner must enable access explicitly.
                 node_access::set_blocked(true)?;
                 let mut persistence_failed = false;
-                let enrolled = client_tls::enroll(pairing, |peer, token| {
+                let enrolled = client_tls::enroll_code(peer, &code, |peer, token| {
                     let result = self.store.save(peer, token);
                     persistence_failed = result.is_err();
                     result
@@ -272,6 +294,8 @@ impl Manager {
                 }
                 let link = enrolled.map_err(|_| io::Error::other("Pairing failed. Check the code and PC; if it shows paired, revoke there and generate a new code."))?;
                 let credentials = self.store.load()?.ok_or_else(|| io::Error::other("Saved pairing could not be loaded"))?;
+                self.probed = None;
+                self.view.send_modify(|view| view.probed_endpoint = None);
                 *running = Some(self.start(credentials, Some(link)));
                 Ok(())
             }
@@ -292,6 +316,8 @@ impl Manager {
             }
             Action::Relocate(endpoint) => self.relocate(endpoint, running).await,
             Action::Forget => {
+                self.probed = None;
+                self.view.send_modify(|view| view.probed_endpoint = None);
                 node_access::set_blocked(true)?;
                 self.stop_current(running).await?;
                 self.store.clear()

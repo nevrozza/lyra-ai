@@ -144,6 +144,7 @@ pub(super) async fn run_task(app: Arc<App>, mut task: TaskView, delegation: u64,
         }
     }
     app.task.send_modify(Snapshot::projects_changed);
+    app.fifo.wake();
 }
 
 fn fail_dispatch(app: &App, delegation: u64, text: String) -> (Status, JobResult) {

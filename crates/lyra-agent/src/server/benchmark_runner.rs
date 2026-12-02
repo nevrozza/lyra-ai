@@ -13,7 +13,7 @@ pub(super) async fn start_code_mode_comparison(
         let mut result=Vec::new();for name in names {let Some(s)=benchmark::tasks::Scenario::from_id(&name) else{return StatusCode::BAD_REQUEST;};if result.contains(&s){return StatusCode::BAD_REQUEST;}result.push(s);}Some(result)
     }};
     let admission = app.context_admission.lock().await;
-    if app.task.borrow().busy() { return StatusCode::CONFLICT; }
+    if app.other_scope_busy() || app.task.borrow().busy() { return StatusCode::CONFLICT; }
     let store = app.clone();
     let target = model.clone();
     let valid = tokio::task::spawn_blocking(move || {
@@ -71,7 +71,7 @@ pub(super) async fn start_ordered_benchmark_batch(
         return Err((StatusCode::BAD_REQUEST, "Select distinct valid benchmark models".into()));
     }
     let admission = app.context_admission.lock().await;
-    if app.task.borrow().busy() { return Err((StatusCode::CONFLICT, "Lyra is busy".into())); }
+    if app.other_scope_busy() || app.task.borrow().busy() { return Err((StatusCode::CONFLICT, "Lyra is busy".into())); }
     let store = app.clone();
     let names = models.clone();
     tokio::task::spawn_blocking(move || {

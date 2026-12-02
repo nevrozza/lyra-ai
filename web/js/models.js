@@ -282,6 +282,14 @@ export function createModels(session, { requestMetrics }) {
     loadModel.disabled = Boolean(pinModel.disabled || loaded);
     unloadModel.disabled = Boolean(blocked || !installed || engineBlocked || !loaded || (strata() && !resident?.supports_unload));
     unloadModel.title = strata() ? 'Перезапустит весь движок RustingStrata и выгрузит все его модели из памяти.' : '';
+    const memoryView = modelStatus(observedModel, session.metrics?.models);
+    const memoryStatus = get('model-memory-status');
+    memoryStatus.querySelector('.model-dot').dataset.state = memoryView.mode;
+    const memoryLabel = get('model-memory-label');
+    if (memoryLabel.textContent !== memoryView.label) memoryLabel.textContent = memoryView.label;
+    get('model-memory-note').hidden = !strata() || !loaded;
+    loadModel.classList.toggle('memory-primary', !loaded);
+    unloadModel.classList.toggle('memory-primary', Boolean(loaded));
     const benchmarkBlocked = blocked || !installed || engineBlocked;
     scenarioRun.disabled=benchmarkBlocked||benchmarkRecord?.code_mode_benchmark?.scenario!=='agent_suite_v4';
     scenarioRun.title = 'Повтор выбранного сценария при совместимой конфигурации модели';
@@ -846,6 +854,11 @@ function createRoleSettings(session, onSaved, catalogSelector, switchButtons) {
   const button = get('save-model-roles');
   const feedback = get('model-roles-feedback');
   const rolesSummary = get('model-roles-summary');
+  const routingError = get('model-routing-error');
+  function routingMessage(text = '') {
+    routingError.textContent = text;
+    routingError.hidden = !text;
+  }
   let saved;
   let draft;
   let busy = false;
@@ -904,6 +917,7 @@ function createRoleSettings(session, onSaved, catalogSelector, switchButtons) {
     const dirty = Boolean(draft && saved && fields.some(field => draft[field.name] !== saved[field.name]));
     button.disabled = !online || busy || !draft || !dirty;
     const configured = saved ? fields.filter(field => saved[field.name]).length : null;
+    get('model-roles-provider').textContent = mode() === 'both' ? 'Ollama + RS' : mode() === 'rustingstrata' ? 'RustingStrata' : 'Ollama';
     rolesSummary.textContent = dirty ? 'Есть изменения' : configured == null ? '—' :
       configured === 0 ? 'Авто' : configured + ' из ' + fields.length;
     rolesSummary.title = saved ? fields.map(field => field.name + ': ' + (saved[field.name] ? label(saved[field.name]) : 'Авто')).join('\n') : '';
@@ -922,9 +936,10 @@ function createRoleSettings(session, onSaved, catalogSelector, switchButtons) {
       if (!response.ok) throw new Error();
       acceptRoles(await response.json());
       feedback.textContent = '';
+      routingMessage();
     } catch {
       feedback.textContent = 'Не удалось загрузить уровни интеллекта моделей.';
-      get('model-roles').open = true;
+      routingMessage(feedback.textContent);
     } finally {
       busy = false;
       render();
@@ -947,9 +962,10 @@ function createRoleSettings(session, onSaved, catalogSelector, switchButtons) {
         if (!roles.ok) throw new Error('Не удалось загрузить уровни выбранного профиля.');
         acceptRoles(await roles.json());
         feedback.textContent = '';
+        routingMessage();
       } catch (error) {
         feedback.textContent = error.message || 'Не удалось переключить профиль.';
-        get('model-roles').open = true;
+        routingMessage(feedback.textContent);
       } finally {
         busy = false;
         render();

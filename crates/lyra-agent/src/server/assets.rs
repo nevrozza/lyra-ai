@@ -33,6 +33,7 @@ const ASSETS: &[(&str, &str, &str)] = &[
     ("/app.js", JAVASCRIPT, include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../web/app.js"))),
     ("/compute-bootstrap.js", JAVASCRIPT, include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../web/compute-bootstrap.js"))),
     ("/js/paired-devices.js", JAVASCRIPT, include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../web/js/paired-devices.js"))),
+    ("/js/connection-notifications.js", JAVASCRIPT, include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../web/js/connection-notifications.js"))),
     ("/js/launcher.js", JAVASCRIPT, include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../web/js/launcher.js"))),
     ("/js/api.js", JAVASCRIPT, include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../web/js/api.js"))),
     ("/js/devices.js", JAVASCRIPT, include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../web/js/devices.js"))),
@@ -160,7 +161,9 @@ static COMPUTE_HTML: LazyLock<String> = LazyLock::new(|| {
     DASHBOARD_HTML.replace("src=\"/app.js\"", "src=\"/compute-bootstrap.js\"")
 });
 
-pub(super) fn routes() -> Router<Arc<App>> { shared_routes(false) }
+pub(super) async fn client_page() -> Html<&'static str> { Html(COMPUTE_HTML.as_str()) }
+
+pub(super) fn routes() -> Router<Arc<App>> { shared_routes(false).route("/client-dashboard", get(client_page)) }
 
 pub(super) fn shared_routes<S: Clone + Send + Sync + 'static>(compute: bool) -> Router<S> {
     let mut router = Router::new().route("/", get(move || async move {

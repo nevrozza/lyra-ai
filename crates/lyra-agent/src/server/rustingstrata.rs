@@ -559,6 +559,8 @@ async fn catalog_task(
     mutation: bool,
     action: impl FnOnce(&ModelFiles) -> Result<(), HttpError> + Send + 'static,
 ) -> Result<Json<Catalog>, HttpError> {
+    let _admission = if mutation { Some(app.context_admission.lock().await) } else { None };
+    if mutation && app.other_scope_busy() { return Err((StatusCode::CONFLICT, "The other Lyra workspace is busy".into())); }
     let store = app.clone();
     let (before, catalog) = tokio::task::spawn_blocking(move || {
         let models = &store.strata_models;

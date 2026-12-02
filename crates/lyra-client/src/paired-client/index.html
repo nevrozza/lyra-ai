@@ -1,14 +1,88 @@
 <!doctype html>
-<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Lyra Client</title><link rel="stylesheet" href="/style.css"><script src="/owner-ui.js" defer></script><script src="/app.js" defer></script></head>
-<body><main>
-<header><div><h1>Lyra Client</h1><p>Удалённые вычисления · локальные проекты</p></div><span id="connection" class="badge">Подключение…</span></header>
-<p id="error" role="alert" hidden></p>
-<section><h2>Вычислительный ПК</h2><p id="detail">Проверяем состояние соединения.</p><code id="compute-address" hidden></code><div id="pairing"><label for="pairing-bundle">Код сопряжения с ПК</label><textarea id="pairing-bundle" rows="5" autocomplete="off" spellcheck="false" placeholder="Вставь код из Lyra Compute"></textarea><button id="pair" disabled>Подключиться</button></div><div class="buttons" id="paired-actions" hidden><button id="edit-endpoint">Изменить адрес</button><button id="forget">Забыть устройство</button></div><form id="endpoint-form" hidden><label for="new-endpoint">Новый адрес того же ПК</label><input id="new-endpoint" type="text" placeholder="192.168.1.10:8789" maxlength="64" required><p class="hint">Сопряжение и проекты сохранятся, если ПК подтвердит прежний ключ. Текущая сессия будет закрыта.</p><div class="buttons"><button id="save-endpoint" type="submit">Подключиться по новому адресу</button><button id="cancel-endpoint" type="button">Отмена</button></div><p id="endpoint-result" role="status" class="hint"></p></form><div class="row"><label for="access">Разрешить доступ к проектам</label><input id="access" type="checkbox" disabled></div><button id="repair-access" hidden>Заблокировать доступ</button><p class="hint">Файлы остаются на этом устройстве. Отключение доступа завершает текущую удалённую сессию.</p></section>
-<section id="compute-resources"><h2>Ресурсы вычислительного ПК</h2><p id="resource-state" class="hint">Ожидаем данные от ПК.</p><div id="resource-bars"></div><h2>Модели</h2><p id="engine-hint" class="hint">Управление недоступно.</p><div id="engine-actions"><div class="row"><strong>Ollama</strong><div class="buttons"><button data-engine="ollama" data-action="start" disabled>Запустить</button><button data-engine="ollama" data-action="stop" disabled>Остановить</button></div></div><div class="row"><strong>RustingStrata</strong><div class="buttons"><button data-engine="rusting_strata" data-action="start" disabled>Запустить</button><button data-engine="rusting_strata" data-action="stop" disabled>Остановить</button></div></div></div><p id="engine-result" role="status" class="hint"></p><div id="compute-models"></div></section>
-<section><h2>Локальный MCP</h2><code id="endpoint">http://127.0.0.1:8787/mcp</code><p class="hint">В Codex используй HTTP MCP с bearer-токеном из переменной окружения LYRA_CLIENT_TOKEN.</p><button id="show-token">Показать настройки Codex</button><pre id="config" hidden></pre><button id="hide-token" hidden>Скрыть</button></section>
-<section><h2>Проекты</h2><div id="projects"></div>
-<form id="project-form"><label for="project-root">Папка проекта</label><input id="project-root" type="text" placeholder="/Users/me/Code/project" required><label for="project-name">Название (необязательно)</label><input id="project-name" type="text" maxlength="120"><label class="row" for="project-checks">Разрешить проверки с подтверждением<input id="project-checks" type="checkbox"></label><button id="add-project" type="submit">Добавить проект</button></form>
-<p class="hint">Codex может зарегистрировать свою папку через register_project. Новую папку нужно подтвердить один раз. Добавление не останавливает текущую работу; отключение проекта закрывает удалённую сессию.</p>
-<h2>Запросы на доступ к проектам</h2><div id="project-approvals"></div></section>
-<section><h2>Подтверждения команд</h2><div id="approvals"></div><p class="hint">Нативные проверки отключены по умолчанию. При их разрешении каждая команда требует подтверждения владельца.</p></section>
-</main></body></html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#141618">
+  <title>Lyra Client</title>
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/client.css">
+  <script src="/owner-ui.js" defer></script>
+  <script src="/app.js" defer></script>
+</head>
+<body class="lyra-client">
+<main class="shell client-shell" data-client-view="connection">
+  <header class="topbar client-header">
+    <h1 class="identity">Lyra<svg class="identity-star" viewBox="32 11 23 23" aria-hidden="true"><path d="M43.5 11C44.8 18.9 47 21.2 54.4 22.5C47 23.8 44.8 26.1 43.5 34C42.2 26.1 40 23.8 32.6 22.5C40 21.2 42.2 18.9 43.5 11Z" fill="currentColor"/></svg><span class="client-word">Client</span></h1>
+    <nav class="dashboard-navigation client-navigation" aria-label="Разделы Lyra Client">
+      <button type="button" data-client-tab="projects" aria-pressed="false"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v10H3z"/></svg><span>Проекты</span><span id="client-approval-count" class="client-count" hidden></span></button>
+      <button type="button" data-client-tab="system" aria-pressed="false"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h16v6H4zM4 14h16v6H4zM8 8h.01M8 17h.01"/></svg><span>Система</span></button>
+      <button type="button" data-client-tab="connection" aria-pressed="true"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4h18v13H3zM8 21h8m-4-4v4"/></svg><span>Подключение</span></button>
+      <button type="button" data-client-tab="overview" aria-pressed="false"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"/></svg><span>Обзор</span></button>
+    </nav>
+    <div class="topbar-status"><span id="connection" class="runtime-state client-connection-status" data-state="waiting" role="status">Подключение…</span></div>
+  </header>
+  <p id="error" class="device-feedback client-error" role="alert" hidden></p>
+  <div class="client-columns">
+    <div class="client-main">
+      <section class="panel client-connection"><header class="panel-header"><h2>Подключение к ПК</h2></header><div class="panel-body client-panel-body"><div class="device-card client-host">
+          <div class="device-card-heading"><span class="device-card-icon"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4h18v13H3zM8 21h8m-4-4v4"/></svg></span><div class="device-card-identity"><h3>Lyra PC</h3><p id="detail" class="secondary">Проверяем состояние соединения.</p></div></div>
+          <code id="compute-address" class="client-code" hidden></code>
+          <div id="pairing" class="client-pairing">
+            <form id="probe-form" class="device-fields">
+              <div class="client-step"><span>1</span><strong>Адрес компьютера</strong></div>
+              <div class="client-address-inputs">
+                <label>IPv4<input id="pairing-ip" type="text" inputmode="decimal" autocomplete="off" spellcheck="false" maxlength="15" placeholder="192.168.1.10" required></label>
+                <label>Порт<input id="pairing-port" type="number" min="1" max="65535" step="1" value="8789" required></label>
+              </div>
+              <div class="device-actions"><button id="probe" class="unload device-primary" type="submit" disabled>Проверить соединение</button></div>
+              <p id="probe-result" class="secondary client-probe-result" role="status"></p>
+            </form>
+            <form id="pair-form" class="device-fields client-pair-step" hidden>
+              <div class="client-step"><span>2</span><strong>Код сопряжения</strong></div>
+              <p class="secondary">Создай код в разделе «Устройства» на ПК и введи его здесь.</p>
+              <input id="pairing-code" class="device-short-code" type="text" maxlength="7" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="XXX-XXX" aria-label="Код сопряжения" required>
+              <div class="device-actions"><button id="pair" class="unload device-primary" type="submit" disabled>Подключиться</button></div>
+            </form>
+          </div>
+          <div class="device-actions" id="paired-actions" hidden><button id="edit-endpoint" class="unload" type="button">Изменить адрес</button><button id="forget" class="unload device-danger" type="button">Забыть устройство</button></div>
+          <form id="endpoint-form" class="device-fields client-pair-step" hidden>
+            <label for="new-endpoint">Новый адрес того же ПК</label><input id="new-endpoint" type="text" placeholder="192.168.1.10:8789" maxlength="64" required>
+            <p class="secondary">Сопряжение сохранится, если ПК подтвердит прежний ключ. Текущая сессия будет закрыта.</p>
+            <div class="device-actions"><button id="save-endpoint" class="unload device-primary" type="submit">Подключиться</button><button id="cancel-endpoint" class="unload" type="button">Отмена</button></div><p id="endpoint-result" role="status" class="secondary"></p>
+          </form>
+        </div>
+        <div class="device-card">
+          <div class="device-card-heading"><span class="device-card-icon"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l8 3v6c0 5-4 8-8 10-4-2-8-5-8-10V6zM9 12l2 2 4-4"/></svg></span><div class="device-card-identity"><h3>Доступ к файлам</h3><p class="secondary">Только разрешённые папки на этом устройстве.</p></div></div>
+          <label class="pin pin-switch device-toggle" for="access"><span class="device-toggle-copy"><strong>Разрешить доступ к проектам</strong><span class="secondary">Отключение завершает текущую удалённую сессию.</span></span><input id="access" class="visually-hidden" type="checkbox" role="switch" disabled><span class="settings-switch" aria-hidden="true"></span></label>
+          <div class="device-actions"><button id="repair-access" class="unload device-danger" type="button" hidden>Заблокировать доступ</button></div>
+        </div></div></section>
+      <section class="panel client-projects"><header class="panel-header"><h2>Проекты</h2><span id="client-project-count" class="secondary"></span></header><div class="panel-body client-panel-body"><div id="projects" class="client-list"></div>
+        <details id="client-add-project" class="device-certificate client-disclosure">
+          <summary><span>Добавить проект</span><span class="disclosure-chevron" aria-hidden="true"></span></summary>
+          <form id="project-form" class="device-fields">
+            <label for="project-root">Папка проекта</label><input id="project-root" type="text" placeholder="/Users/me/Code/project" required>
+            <label for="project-name">Название <span class="secondary">(необязательно)</span></label><input id="project-name" type="text" maxlength="120">
+            <label class="pin pin-switch device-toggle" for="project-checks"><span class="device-toggle-copy"><strong>Проверки с подтверждением</strong><span class="secondary">Каждая нативная команда требует разрешения.</span></span><input id="project-checks" class="visually-hidden" type="checkbox" role="switch" ><span class="settings-switch" aria-hidden="true"></span></label>
+            <div class="device-actions"><button id="add-project" class="unload device-primary" type="submit" disabled>Добавить проект</button></div>
+          </form>
+        </details>
+        <p class="secondary">Codex также может запросить регистрацию папки. Подтверди её один раз.</p></div></section>
+      <section class="panel client-approvals"><header class="panel-header"><h2>Подтверждения</h2></header><div class="panel-body client-panel-body"><div class="client-subsection"><h3>Доступ к проектам</h3><div id="project-approvals" class="client-list"></div></div>
+        <div class="client-subsection"><h3>Команды</h3><div id="approvals" class="client-list"></div><p class="secondary">Команды выполняются только после разрешения владельца.</p></div></div></section>
+    </div>
+    <aside class="client-sidebar" aria-label="Ресурсы и MCP">
+      <section id="compute-resources" class="panel client-resources"><header class="panel-header"><h2>Ресурсы ПК</h2></header><div class="panel-body client-panel-body"><p id="resource-state" class="secondary">Ожидаем данные от ПК.</p><div id="resource-bars" class="client-resource-bars"></div><div class="device-actions"><a id="open-network-viewer" class="unload" href="/viewer" hidden>Сетевой дашборд <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 5h6v6m0-6-9 9M19 13v5H5V5h6"/></svg></a></div></div></section>
+      <section class="panel client-engines"><header class="panel-header"><h2>Модели</h2></header><div class="panel-body client-panel-body"><p id="engine-hint" class="secondary">Управление недоступно.</p>
+        <div id="engine-actions" class="client-engine-actions">
+          <div class="client-engine-row"><strong>Ollama</strong><div class="device-actions"><button class="unload device-primary" type="button" data-engine="ollama" data-action="start" disabled>Запустить</button><button class="unload" type="button" data-engine="ollama" data-action="stop" disabled>Остановить</button></div></div>
+          <div class="client-engine-row"><strong>RustingStrata</strong><div class="device-actions"><button class="unload device-primary" type="button" data-engine="rusting_strata" data-action="start" disabled>Запустить</button><button class="unload" type="button" data-engine="rusting_strata" data-action="stop" disabled>Остановить</button></div></div>
+        </div><p id="engine-result" role="status" class="secondary"></p><div id="compute-models" class="client-list"></div></div></section>
+      <section class="panel client-mcp"><header class="panel-header"><h2>Локальный MCP</h2></header><div class="panel-body client-panel-body"><code id="endpoint" class="client-code">http://127.0.0.1:8787/mcp</code><p class="secondary">HTTP MCP для Codex. Bearer-токен хранится в переменной LYRA_CLIENT_TOKEN.</p>
+        <div class="device-actions"><button id="show-token" class="unload" type="button" disabled>Показать настройки Codex</button><button id="hide-token" class="unload" type="button" hidden>Скрыть</button></div><pre id="config" class="client-code client-config" hidden></pre></div></section>
+    </aside>
+  </div>
+</main>
+</body>
+</html>

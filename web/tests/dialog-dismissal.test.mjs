@@ -19,11 +19,13 @@ test('dialog padding and nested controls are not backdrop clicks', () => {
   assert.equal(outside(0, 0, {}), false);
 });
 
-test('all application dialogs and popovers opt into native light dismissal', () => {
+test('ordinary dialogs and popovers use light dismissal, except the connection-loss modal', () => {
   const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
   const dialogs = html.match(/<dialog\b[^>]*>/g);
   assert.ok(dialogs.length > 0);
-  assert.ok(dialogs.every(tag => /closedby="any"/.test(tag)));
+  const connectionDialog = dialogs.find(tag => /id="lyra-disconnected-dialog"/.test(tag));
+  assert.match(connectionDialog, /closedby="none"/);
+  assert.ok(dialogs.filter(tag => tag !== connectionDialog).every(tag => /closedby="any"/.test(tag)));
   const popovers = [...html.matchAll(/\bpopover="([^"]*)"/g)];
   assert.ok(popovers.length > 0);
   assert.ok(popovers.every(match => match[1] === 'auto'));

@@ -39,13 +39,7 @@ namespace LyraTray
                 throw new InvalidOperationException("Unexpected local launcher readiness marker.");
             if (marker != null)
             {
-                if (mode == "compute")
-                {
-                    string pattern = @"\Ahttp://127\.0\.0\.1:" + port + @"/#[A-Za-z0-9_-]{43}\z";
-                    if (marker.owner_url == null || !System.Text.RegularExpressions.Regex.IsMatch(marker.owner_url, pattern))
-                        throw new InvalidOperationException("Invalid Compute owner readiness marker.");
-                }
-                else if (marker.owner_url != null)
+                if (marker.owner_url != null)
                     throw new InvalidOperationException("Unexpected owner URL.");
                 // Consume once; keep the ephemeral owner URL only in memory.
                 File.Delete(Path.Combine(directory, "ready"));
@@ -53,11 +47,21 @@ namespace LyraTray
             return marker;
         }
 
-        public void PublishSettings(bool compute, string address, bool strata, string[] addresses)
+        private string publishedSettings;
+        public void PublishSettings(object settings)
         {
-            File.WriteAllText(Path.Combine(directory, "settings.json"), json.Serialize(new {
-                compute = compute, address = address, start_strata = strata, addresses = addresses
-            }), new UTF8Encoding(false));
+            string serialized = json.Serialize(settings);
+            if (serialized == publishedSettings) return;
+            string path = Path.Combine(directory, "settings.json");
+            string temp = path + "." + Guid.NewGuid().ToString("N");
+            try
+            {
+                File.WriteAllText(temp, serialized, new UTF8Encoding(false));
+                if (File.Exists(path)) File.Replace(temp, path, null);
+                else File.Move(temp, path);
+                publishedSettings = serialized;
+            }
+            finally { if (File.Exists(temp)) File.Delete(temp); }
         }
 
         public RequestMarker ReadRequest()
@@ -93,9 +97,6 @@ namespace LyraTray
         public sealed class CommandMarker
         {
             public string action { get; set; }
-            public bool compute { get; set; }
-            public string address { get; set; }
-            public bool start_strata { get; set; }
         }
 
         public void RequestStop()

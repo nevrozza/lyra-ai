@@ -99,7 +99,7 @@ pub(super) async fn run_pi(
     // lock as archive, mode/folder changes and queue reservations. Queued
     // workers already have their reservation and persisted Running state.
     let admission = if reserved.is_none() {
-        Some(app.context_admission.lock().await)
+        Some(projects::queue::direct_admission(&app).await?)
     } else {
         None
     };
@@ -486,6 +486,7 @@ async fn finish_delegation(app: &App, id: u64, succeeded: bool) -> bool {
         stopped = snapshot.delegation_stopping(id);
         snapshot.finish_delegation(id, succeeded && !stopped);
     });
+    app.fifo.wake();
     if app.runtime_profiles.finish(id,succeeded&&!stopped,stopped) {
         app.task.send_modify(crate::run::Snapshot::model_record_changed);
     }

@@ -1,5 +1,7 @@
 # Lyra Client migration
 
+> **Current workflow:** use the [short-code pairing and network viewer](#current-short-code-pairing-and-network-viewer) section below. Earlier rollout notes describing JSON enrollment bundles, separate pairing windows and HTTPS on port 8791 are historical.
+
 > **Current status:** the paired client is the supported remote architecture.
 > The SSH transport, old setup UI and CLI entry points have been removed.
 > Earlier sections below document implementation history, not supported SSH
@@ -470,9 +472,14 @@ Terminal pairing commands remain supported for offline administration.
 
 ## Simple startup for Windows compute and macOS/Linux client
 
-On the Windows PC, start `Start-Lyra.cmd` and choose **Switch to Lyra Compute**
-in the tray. Explicitly select a private IPv4 address (or loopback for testing).
-The RPC port is 8789; the local owner dashboard uses loopback 8790.
+The remote-access refactor supersedes the older mode-switching and separate
+owner-port implementation notes elsewhere in this migration history.
+
+On the Windows PC, start `Start-Lyra.cmd` normally. In the local dashboard
+open Devices and enable remote access with an explicit private IPv4 address
+(or loopback for testing). The default RPC port is 8789; the ordinary owner
+dashboard and local MCP remain on their existing loopback port (default 8787).
+No process or model engine is restarted by this setting.
 The launcher does not install firewall rules, VPN settings, SSH keys,
 or system-wide permission changes.
 
@@ -496,8 +503,6 @@ Manual CLI examples (replace the address with the actual PC address):
 cargo run --locked -p lyra-agent --bin lyra-agent -- --paired-listen 192.168.1.10:8789
 # First-time Windows provisioning, only with owner consent:
 cargo run --locked -p lyra-agent --bin lyra-agent -- --paired-listen 192.168.1.10:8789 --install-pi-runtime
-# Optional locally configured RustingStrata startup:
-cargo run --locked -p lyra-agent --bin lyra-agent -- --paired-listen 192.168.1.10:8789 --paired-start-rustingstrata
 ```
 
 For Local CLI setup, use `cargo run --locked -p lyra-agent -- --install-pi-runtime`.
@@ -926,9 +931,11 @@ commit when built from a clean Git checkout or the updater's exact
 commit archive. An unknown revision (e.g. a manually downloaded archive
 or modified working copy) is treated as eligible for an update.
 
-On launch or Check for Updates in the menu bar, the client queries the
-GitHub commit API. If the SHA differs, the owner can download and build
-that exact source archive. The build runs locally in a separate private
+On launch, every 15 minutes while running, or Check for Updates in the menu
+bar, the client queries the uncached GitHub main reference. If that request
+fails, it tries a bounded public HTTPS Git reference lookup (no credentials).
+If the SHA differs, the owner can download and build that exact source
+archive. The build runs locally in a separate private
 staging directory next to the installed application, leaving the
 running MCP server and installed bundle intact. Rust/Cargo and Apple
 developer tools must remain installed on the Mac. The installation
@@ -945,7 +952,8 @@ replacement, the entire current staging directory (including the old
 bundle) is removed. No version history is maintained. If the new app
 fails to launch, reopen it manually or rebuild and reinstall it.
 Failed builds leave the installed bundle untouched and retain only
-their diagnostic build.log under normal cleanup. Existing staging
+their diagnostic build.log under normal cleanup. The failure dialog shows
+the exit status and a short log tail, with a button to open the full log. Existing staging
 directories from older versions are not swept automatically. If
 cleanup fails, the installed app is still usable and the remaining
 directory can be removed manually. Normal Quit is temporarily refused
@@ -1131,3 +1139,30 @@ engine management, pairing or launcher operations. It is not the full
 owner dashboard. Full remote project interaction and enabling Compute
 itself without host restart require further work. Manual Windows/browser
 verification, including certificate trust and port conflicts, is required.
+
+### Permanent local server and optional remote access (current design)
+
+The local dashboard and MCP are always available. The Devices panel controls
+an independent authenticated listener; its setting is saved in `remote-access.json`.
+Connection and disconnection never switch the local project catalog. The optional
+client project view is explicitly selected and tied to the current connection epoch.
+Provider services, model settings and admission are shared, while project stores,
+workspace permissions and task snapshots remain distinct. Conflicting work across
+scopes uses one host-global FIFO for eligible local and client submissions, including
+direct chats. Persisted jobs retain their admission order after restart/reconnect;
+retries and new workflow steps join the tail. The protected remote execution scope
+remains serial, and only one remote client is supported. Disabling access cancels/drains remote work and closes the optional
+network viewer without stopping the local engines. Runtime isolation and all
+lifecycle behavior still require real-device verification.
+
+
+## Current short-code pairing and network viewer
+
+This section supersedes the older JSON-bundle and separate HTTPS viewer procedures above for the normal owner dashboards. Existing saved device credentials, certificate pins and per-enrollment catalogs are unchanged.
+
+1. On the PC, enable remote access, then create a code in Devices. The code has six symbols (XXX-XXX), expires after five minutes, and allows at most five enrollment attempts. Creating a replacement invalidates the preceding offer; cancelling the code does not revoke a successfully enrolled device.
+2. In Lyra Client, enter the PC's private IPv4 address and port (default 8789). Check the connection, then enter the code. Discovery returns only an untrusted public certificate candidate and cannot generate a code. SPAKE2 with directional HMAC confirmation bound to the TLS exporter authenticates the channel before any permanent device credential is sent or saved. The existing pinned TLS reconnect protocol remains unchanged.
+3. Explicitly grant workspace access in Lyra Client. The pairing code never grants filesystem access by itself.
+4. Optionally enable Network dashboard on the PC and open the viewer from the authenticated local Lyra Client UI. The viewer reads the existing bounded status stream, requires a live ready link and fresh host-authorized telemetry, and exports only resource information and approved client project names. It does not open port 8791 or require browser certificate installation, an IP allowlist or a separate access link. The toggle is reflected on the next telemetry update; disconnected/expired status is rejected.
+
+The SPAKE2 crate is not independently audited according to its documentation. Review the integration and run cross-platform pairing, revocation, reconnect, code expiry and invalid-code tests before releasing. The dependency lock was updated using crates.io index metadata, not generated by a local Cargo invocation.

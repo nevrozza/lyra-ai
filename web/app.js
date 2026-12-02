@@ -1,6 +1,8 @@
 import { createSessions } from './js/sessions.js';
 import { createDevices } from './js/devices.js';
 import { startLauncher } from './js/launcher.js';
+import { startPairedDevices } from './js/paired-devices.js';
+import { requestJson } from './js/api.js';
 import { createCommands } from './js/commands.js';
 import { createSkills } from './js/skills.js';
 import { createMcpServers } from './js/mcp-servers.js';
@@ -10,6 +12,7 @@ import { createModels } from './js/models.js';
 import { initRustingStrataModels } from './js/rustingstrata.js';
 import { createTelemetry } from './js/telemetry.js';
 import { get, initDialogDismissal } from './js/ui.js';
+import { createDashboardNotifications } from './js/connection-notifications.js';
 
 initDialogDismissal();
 
@@ -20,6 +23,10 @@ const connectionLabel = document.createTextNode('Подключение');
 connection.lastChild.replaceWith(connectionLabel);
 let stream;
 let needsResync = true;
+const notifications = createDashboardNotifications({ retry: () => {
+  disconnect();
+  connect();
+} });
 
 const models = createModels(session, {
   requestMetrics: () => telemetry.scheduleMetrics(0),
@@ -88,6 +95,7 @@ function receiveRun(next) {
 
 function showClosed() {
   session.closed = true;
+  notifications.hostUnavailable(true);
   commands.clear();
   telemetry.showClosed();
   connectionState('closed', 'Остановлена');
@@ -97,25 +105,78 @@ function showClosed() {
 
 function connect() {
   if (window.lyraDashboard) {
-    // EventSource cannot attach the owner Authorization header. Keep the
-    // secret out of query strings and use bounded authenticated polling.
+    // Only the explicit client-project view uses epoch-scoped polling.
+    // The permanent local dashboard keeps its ordinary event stream.
     const controller = new AbortController();
     stream = { close: () => controller.abort() };
     (async () => {
-      let previous;
+      let previous, previousEpoch, offlineReadAt = 0, offlineShown = false, previousReadable;
+      const scope = window.lyraDashboard;
+      const enterOffline = hostReachable => {
+        scope.offline();
+        previous = previousEpoch = undefined;
+        needsResync = true;
+        if (!offlineShown || previousReadable !== scope.readable) {
+          offlineShown = true;
+          previousReadable = scope.readable;
+          offlineReadAt = 0;
+          session.run = undefined;
+          session.closed = false;
+          connectionState('waiting', scope.readable ? 'Клиент не в сети' : 'Сопряжение изменилось');
+        }
+        if (hostReachable && scope.readable && Date.now() >= offlineReadAt) {
+          offlineReadAt = Date.now() + 3000;
+          void projects.refresh();
+        } else if (hostReachable && !scope.readable) projects.clearDeviceHistory();
+      };
       while (!controller.signal.aborted) {
+        let hostReachable = false;
+        // Bound each poll so a half-open connection cannot leave the modal
+        // waiting forever. Cancelling a view also cancels its pending read.
+        const poll = new AbortController();
+        const abort = () => poll.abort();
+        controller.signal.addEventListener('abort', abort, { once: true });
+        const deadline = setTimeout(abort, 6000);
         try {
-          const response = await fetch('/dashboard/snapshot', { signal: controller.signal });
-          if (!response.ok) throw new Error('Dashboard unavailable');
-          const body = await response.text();
-          if (body !== previous || !session.online) {
-            previous = body;
-            acceptSnapshot(JSON.parse(body));
+          const connected = await scope.synchronize(poll.signal, status => {
+            if (controller.signal.aborted) return;
+            hostReachable = true;
+            notifications.hostAvailable();
+            notifications.observeDevice(status);
+          });
+          if (controller.signal.aborted) break;
+          if (!connected) {
+            enterOffline(true);
+          } else {
+            const epoch = scope.epoch;
+            if (previousEpoch !== epoch) {
+              needsResync = true;
+              session.run = undefined;
+              connectionState('waiting', 'Подключение клиента');
+            }
+            const response = await fetch('/dashboard/snapshot', { signal: poll.signal });
+            if (!response.ok) throw new Error('Dashboard unavailable');
+            const body = await response.text();
+            if (controller.signal.aborted) break;
+            const next = JSON.parse(body);
+            if (next.closed || !scope.activate(epoch)) throw new Error('Client disconnected');
+            offlineShown = false;
+            if (body !== previous || previousEpoch !== epoch || !session.online) {
+              previous = body;
+              previousEpoch = epoch;
+              acceptSnapshot(next);
+            }
           }
         } catch {
-          if (!controller.signal.aborted && !session.closed) connectionState('waiting', 'Переподключение');
+          if (!controller.signal.aborted) {
+            if (!hostReachable) notifications.hostUnavailable();
+            enterOffline(hostReachable);
+          }
+        } finally {
+          clearTimeout(deadline);
+          controller.signal.removeEventListener('abort', abort);
         }
-        await new Promise(resolve => setTimeout(resolve, 500));
+        if (!controller.signal.aborted) await new Promise(resolve => setTimeout(resolve, 500));
       }
     })();
     return;
@@ -131,6 +192,7 @@ function connect() {
     }
   };
   stream.onerror = () => {
+    notifications.hostUnavailable(session.closed);
     if (!session.closed) connectionState('waiting', 'Переподключение');
   };
   stream.onmessage = event => acceptSnapshot(JSON.parse(event.data));
@@ -146,6 +208,7 @@ function acceptSnapshot(next) {
       window.location.reload();
       return;
     }
+    notifications.hostAvailable();
     const restarted = session.closed;
     session.closed = false;
     if (restarted || !session.online) {
@@ -180,6 +243,6 @@ setInterval(() => {
 }, 1_000);
 
 initLayout();
-startLauncher();
+if (!window.lyraDashboard) { startLauncher(); startPairedDevices(requestJson, notifications.observeDevice); }
 connect();
 telemetry.scheduleMetrics(0);
