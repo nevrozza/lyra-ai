@@ -1,76 +1,60 @@
-//! Explicit owner view of the paired workspace, independent from the
-//! ordinary dashboard. Remote epochs never replace the local App.
-use std::{io, sync::Arc};
-
-use axum::{Json, Router, body::{Body, to_bytes}, extract::Request,
+//! Optional owner view of a connected client's catalog. The ordinary local
+//! dashboard and MCP never switch their App when a client connects.
+use std::{io, sync::{Arc, Weak, Mutex}};
+use axum::{Json, body::{Body, to_bytes}, extract::Request,
     http::{Method, StatusCode}, response::{IntoResponse, Response}};
 use serde_json::{Value, json};
-use tokio::sync::RwLock;
 use tower::ServiceExt;
-use crate::run::Snapshot;
 use super::App;
 
 struct View {
-    app: Arc<App>,
-    router: Router,
+    app: Weak<App>,
     epoch: String,
-}
-
-impl View {
-    fn new(app: Arc<App>) -> io::Result<Self> {
-        let epoch = lyra_protocol::client_pairing::Token::generate()?.expose();
-        let router = super::dashboard_api_routes().with_state(app.clone());
-        Ok(Self { app, router, epoch })
-    }
 }
 
 pub(super) struct Dashboard {
     local: Arc<App>,
-    remote: RwLock<Option<View>>,
+    active: Mutex<Option<View>>,
 }
 
 impl Dashboard {
     pub(super) fn new(local: Arc<App>) -> Self {
-        Self { local, remote: RwLock::new(None) }
+        Self { local, active: Mutex::new(None) }
     }
 
-    pub(super) async fn install_remote(&self, app: Arc<App>) -> io::Result<()> {
-        let view = View::new(app)?;
-        let mut remote = self.remote.write().await;
-        if remote.is_some() { return Err(io::Error::other("Paired workspace already active")); }
-        *remote = Some(view);
+    fn remote_view(&self) -> Option<(Arc<App>, String)> {
+        let active = self.active.lock().expect("client dashboard");
+        let view = active.as_ref()?;
+        let app = view.app.upgrade()?;
+        if app.task.borrow().closed() { return None; }
+        Some((app, view.epoch.clone()))
+    }
+
+    pub(super) fn install_remote(&self, app: &Arc<App>) -> io::Result<()> {
+        if app.compute.is_none() {
+            return Err(io::Error::other("Client view requires a remote scope"));
+        }
+        let mut active = self.active.lock().expect("client dashboard");
+        if active.as_ref().and_then(|view| view.app.upgrade()).is_some() {
+            return Err(io::Error::other("Previous client scope has not drained"));
+        }
+        let epoch = lyra_protocol::client_pairing::Token::generate()?.expose();
+        *active = Some(View { app: Arc::downgrade(app), epoch });
         Ok(())
     }
 
-    pub(super) async fn remove_remote(&self, app: &Arc<App>) -> io::Result<()> {
-        let mut remote = self.remote.write().await;
-        if !remote.as_ref().is_some_and(|view| Arc::ptr_eq(&view.app, app)) {
-            return Err(io::Error::other("Paired workspace changed unexpectedly"));
-        }
-        *remote = None;
-        Ok(())
-    }
-
-    // Also called when the TLS supervisor times out while draining.
-    pub(super) async fn clear_remote(&self) {
-        let mut remote = self.remote.write().await;
-        if let Some(view) = remote.take() {
-            view.app.task.send_modify(Snapshot::close);
-            if let Some(compute) = &view.app.compute { compute.link.close(); }
+    pub(super) fn remove_remote(&self, app: &Arc<App>) {
+        let mut active = self.active.lock().expect("client dashboard");
+        if active.as_ref().is_some_and(|view| view.app.ptr_eq(&Arc::downgrade(app))) {
+            *active = None;
         }
     }
 
-    pub(super) async fn status(&self) -> (Option<String>, bool) {
-        let remote = self.remote.read().await;
-        remote.as_ref().map_or((None, false), |view| {
-            let state = view.app.task.borrow();
-            (Some(view.epoch.clone()), state.busy() || state.active_delegation_count() != 0)
-        })
+    pub(super) fn epoch(&self) -> Option<String> {
+        self.remote_view().map(|(_, epoch)| epoch)
     }
 
-    /// The network viewer never exposes local projects, sessions, paths or
-    /// owner settings. Hardware is process-wide; only remote project names
-    /// from the currently authenticated manifest are included.
+    /// The network viewer never exports local projects, paths or snapshots.
     pub(super) async fn network_overview(&self) -> Option<Value> {
         if self.local.task.borrow().closed() { return None; }
         let metrics = self.local.metrics.lock().await.sample().await;
@@ -85,15 +69,13 @@ impl Dashboard {
             let cache = self.local.catalog_cache.lock().await;
             names(cache.names(super::providers::Provider::RustingStrata))
         };
-        let remote = self.remote.read().await;
-        let projects = remote.as_ref().and_then(|view| {
-            let state = view.app.task.borrow();
+        let projects = self.remote_view().and_then(|(app, _)| {
+            let state = app.task.borrow();
             busy |= state.busy();
             tasks += state.active_delegation_count();
-            view.app.compute.as_ref().map(|compute| {
-                let roots = compute.roots.read().expect("compute roots");
-                roots.values().take(64).map(|root| root.name.chars().take(160).collect::<String>()).collect::<Vec<_>>()
-            })
+            let compute = app.compute.as_ref()?;
+            let roots = compute.roots.read().expect("compute roots");
+            Some(roots.values().take(64).map(|root| root.name.chars().take(160).collect::<String>()).collect::<Vec<_>>())
         });
         Some(json!({
             "hardware": metrics.hardware_summary(), "busy": busy, "active_tasks": tasks,
@@ -109,7 +91,7 @@ impl Dashboard {
         if request.headers().get("x-lyra-dashboard-epoch").and_then(|value| value.to_str().ok()) != Some(view.epoch.as_str()) {
             return (StatusCode::CONFLICT, "Dashboard device changed; refresh without replaying the request").into_response();
         }
-        if view.app.task.borrow().closed() { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
+        if app.task.borrow().closed() { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
         let path = request.uri().path().to_owned();
         let get = request.method() == Method::GET;
         if !get && request.method() != Method::POST { return StatusCode::METHOD_NOT_ALLOWED.into_response(); }
@@ -118,13 +100,13 @@ impl Dashboard {
             return StatusCode::FORBIDDEN.into_response();
         }
         if get && path == "/dashboard/snapshot" {
-            let Ok(mut snapshot) = serde_json::to_value(&*view.app.task.borrow()) else {
+            let Ok(mut snapshot) = serde_json::to_value(&*app.task.borrow()) else {
                 return StatusCode::INTERNAL_SERVER_ERROR.into_response();
             };
             snapshot["ui_revision"] = json!(super::assets::revision());
             return Json(snapshot).into_response();
         }
-        if let Some(compute) = &view.app.compute {
+        if let Some(compute) = &app.compute {
             if !get && path.starts_with("/commands") {
                 return StatusCode::FORBIDDEN.into_response();
             }
@@ -171,7 +153,7 @@ impl Dashboard {
                 request = Request::from_parts(parts, Body::from(bytes));
             }
         }
-        match view.router.clone().oneshot(request).await {
+        match super::dashboard_api_routes().with_state(app).oneshot(request).await {
             Ok(response) => response,
             Err(error) => match error {},
         }
