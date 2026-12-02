@@ -193,12 +193,12 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
         result = tokio::signal::ctrl_c() => result,
         result = launcher_control::Supervisor::wait(supervisor.as_deref()) => result,
     };
+    app.task.send_modify(run::Snapshot::close);
     access.shutdown().await;
     sampler.abort();
     cleanup.abort();
     dispatch.abort();
     model_discovery.abort();
-    app.task.send_modify(run::Snapshot::close);
     shared.shutdown();
     result
 }
@@ -351,5 +351,7 @@ async fn local_only(State(app): State<Arc<App>>, request: Request, next: Next) -
         header::CACHE_CONTROL,
         header::HeaderValue::from_static("no-store"),
     );
+    response.headers_mut().insert(header::X_FRAME_OPTIONS, header::HeaderValue::from_static("DENY"));
+    response.headers_mut().insert(header::X_CONTENT_TYPE_OPTIONS, header::HeaderValue::from_static("nosniff"));
     response
 }
