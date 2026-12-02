@@ -470,7 +470,11 @@ impl Prepared<'_> {
             command.env_remove("LYRA_PI_NATIVE_BUILDS");
             if native_builds { command.env("LYRA_PI_NATIVE_BUILDS", "1"); }
             if native_checks { command.env("LYRA_PI_NATIVE_CHECKS", "1"); }
-            if remote { command.env("LYRA_PI_REMOTE_WORKSPACE", "1"); }
+            command.env_remove("LYRA_PI_BROKER_PROVIDER");
+            if remote {
+                command.env("LYRA_PI_REMOTE_WORKSPACE", "1");
+                command.env("LYRA_PI_BROKER_PROVIDER", provider.id);
+            }
             command.env_remove("LYRA_PI_REVIEW");
             command.env_remove("LYRA_PI_GUARDED_WRITE");
             command.env_remove("LYRA_PI_MCP");
