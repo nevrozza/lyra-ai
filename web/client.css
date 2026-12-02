@@ -1,0 +1,76 @@
+/* Client layout only. Palette, controls, panels, switches, meters and
+   navigation come from the same app.css served by the PC dashboard. */
+.lyra-client { color-scheme: dark; font-size: 15px; }
+.lyra-client .client-shell { max-width: 1260px; padding-inline: clamp(14px, 3vw, 32px); }
+.client-header .identity { align-items: flex-start; }
+.client-word { align-self: center; margin-left: 5px; font-size: .73em; color: var(--muted); font-weight: 450; letter-spacing: -.04em; }
+.client-header .runtime-state { font-size: .79rem; white-space: normal; }
+.client-header .runtime-state[data-state="waiting"] { color: #e0bf83; }
+.client-navigation button { flex-shrink: 0; }
+.client-count { min-width: 17px; padding: 2px 5px; border-radius: 6px; background: #3a3023; color: #e0bf83; font-size: .68rem; text-align: center; }
+.client-error { margin-top: 12px; }
+.client-columns, .client-viewer-grid { display: grid; grid-template-columns: minmax(0, 1fr); align-items: start; gap: 14px; padding-top: 16px; }
+.client-main, .client-sidebar, .client-panel-body { min-width: 0; display: grid; gap: 14px; align-content: start; }
+.client-panel-body { overflow-wrap: anywhere; }
+.client-shell[data-client-view="projects"] .client-sidebar,
+.client-shell[data-client-view="projects"] .client-connection,
+.client-shell[data-client-view="connection"] :is(.client-projects,.client-approvals,.client-resources,.client-engines),
+.client-shell[data-client-view="system"] :is(.client-main,.client-mcp) { display: none; }
+.client-shell[data-client-view="projects"] .client-main,
+.client-shell[data-client-view="system"] .client-sidebar { max-width: 880px; width: 100%; margin-inline: auto; }
+.client-shell[data-client-view="connection"] .client-columns { max-width: 760px; margin-inline: auto; }
+@media (min-width: 980px) {
+  .client-shell[data-client-view="overview"] .client-columns,
+  .client-viewer-grid { grid-template-columns: minmax(0,1.05fr) minmax(0,1fr); }
+  .client-shell[data-client-view="connection"] .client-columns { max-width: none; grid-template-columns: minmax(0,1.15fr) minmax(0,.85fr); }
+  .client-viewer-grid > .client-projects { grid-column: 1 / -1; }
+}
+.client-panel-body .device-card { min-width: 0; }
+.client-panel-body .device-actions > :is(button,a) { max-width: 100%; }
+.client-panel-body .device-actions:not(:has(> :not([hidden]))) { display: none; }
+.client-panel-body :is(input[type="text"], input[type="number"]) { min-width: 0; width: 100%; padding: 10px 11px; border: 1px solid var(--line); border-radius: var(--radius-control); color: var(--text); background: var(--surface-inset); font: .85rem/1.5 var(--mono); }
+.client-panel-body input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.client-panel-body input:disabled { opacity: .6; }
+.client-address-inputs { display: grid; grid-template-columns: minmax(0,1fr) minmax(78px,108px); gap: 10px; }
+.client-address-inputs label { min-width: 0; display: grid; gap: 5px; color: var(--muted); font-size: .76rem; }
+.client-pairing, .client-pair-step { display: grid; gap: 12px; }
+.client-pair-step { border-top: 1px solid var(--line-subtle); padding-top: 14px; }
+.client-step { display: flex; align-items: center; gap: 8px; font-size: .85rem; }
+.client-step > span { display: grid; place-items: center; width: 23px; height: 23px; border-radius: 7px; color: var(--accent); background: var(--surface-selected); font-size: .76rem; }
+.client-panel-body .device-short-code { max-width: 100%; text-align: center; font-size: 1.65rem; letter-spacing: .12em; font-weight: 650; color: var(--accent); }
+.client-probe-result:empty, #endpoint-result:empty, #engine-result:empty { display: none; }
+.client-probe-result[data-state="ready"] { color: var(--accent); }
+.client-probe-result[data-state="error"] { color: #f0ac9c; }
+.client-code { display: block; min-width: 0; margin: 0; padding: 10px 12px; border: 1px solid var(--line-subtle); border-radius: var(--radius-control); background: var(--surface-inset); font: .79rem/1.55 var(--mono); overflow-wrap: anywhere; white-space: pre-wrap; }
+.client-config { max-height: 250px; overflow: auto; }
+.client-disclosure > form { padding: 12px; }
+.client-disclosure .device-toggle { margin-top: 4px; }
+.client-subsection { display: grid; gap: 10px; min-width: 0; }
+.client-subsection + .client-subsection { padding-top: 14px; border-top: 1px solid var(--line-subtle); }
+.client-panel-body h3 { margin: 0; font-size: .86rem; font-weight: 620; }
+.client-list { display: grid; gap: 8px; min-width: 0; }
+.client-item { display: grid; gap: 8px; padding: 12px; border-radius: 10px; border: 1px solid var(--line-subtle); background: var(--surface-inset); min-width: 0; }
+.client-item-title { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; justify-content: space-between; font-size: .86rem; }
+.client-item code { font-size: .76rem; color: var(--muted); overflow-wrap: anywhere; }
+.client-item pre { max-height: 240px; overflow: auto; margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font: .78rem/1.5 var(--mono); }
+.client-resource-bars { display: grid; gap: 10px; min-width: 0; }
+.client-resource-bars:empty { display: none; }
+.client-resource-bars .metric { grid-template-columns: minmax(0,1fr) auto; align-items: baseline; min-width: 0; }
+.client-resource-bars .metric > output { text-align: right; overflow-wrap: anywhere; }
+.client-resource-bars .gpu { grid-template-rows: auto; }
+.client-engine-actions { display: grid; gap: 0; }
+.client-engine-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 0; border-top: 1px solid var(--line-subtle); font-size: .83rem; }
+.client-engine-row > strong { min-width: 0; overflow-wrap: anywhere; }
+.client-provider { display: grid; gap: 8px; min-width: 0; background: var(--surface-inset); border-radius: 10px; padding: 12px; }
+.client-provider .client-item-title { align-items: baseline; }
+.model-catalog, .client-model-list { display: grid; gap: 6px; margin: 0; padding: 0; min-width: 0; }
+.model-catalog { max-height: 180px; overflow: auto; }
+.model-catalog code, .client-model-list li { display: block; font-size: .76rem; padding: 7px 8px; border-radius: 7px; background: var(--panel); overflow-wrap: anywhere; list-style: none; }
+.client-back { display: inline-flex; align-items: center; text-decoration: none; border-radius: var(--radius-control); }
+.client-header .client-back { color: var(--text); }
+@media (max-width: 420px) {
+  .client-address-inputs { grid-template-columns: minmax(0,1fr) minmax(64px,82px); }
+  .client-panel-body .device-actions { align-items: stretch; }
+  .client-panel-body .device-actions > :is(button,a) { flex: 1 1 auto; }
+  .client-header .identity { font-size: 1.35rem; }
+}

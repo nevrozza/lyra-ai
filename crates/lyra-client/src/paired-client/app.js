@@ -3,13 +3,46 @@ function text(tag, value, className) {
   const node = document.createElement(tag); node.textContent = value;
   if (className) node.className = className; return node;
 }
-function action(label, fn) {
-  const button = text("button", label);
+function action(label, fn, kind = "") {
+  const button = text("button", label, "unload" + (kind ? " device-" + kind : ""));
+  button.type = "button";
   button.onclick = async () => { button.disabled = true; try { await fn(); await refresh(); } catch (e) { error(e.message); } finally { button.disabled = false; } };
   return button;
 }
 const states = { not_paired: ["Нет сопряжения", "Укажи адрес ПК и проверь соединение."], connecting: ["Подключение", "Устанавливаем защищённое соединение."], syncing: ["Синхронизация", "Проверяем доступные проекты и runtime."], ready: ["Подключено", "Локальный MCP готов к работе."], reconnecting: ["Переподключение", "Восстанавливаем защищённое соединение."], credential_error: ["Ошибка сопряжения", "Сохранённое сопряжение недоступно. Забудь его на ноутбуке и отзови на ПК."], stopped: ["Остановлено", "Соединение остановлено. Проверь ошибку и перезапусти клиент."] };
 let latest;
+let addingProject = false;
+let selectedView;
+const shell = document.querySelector(".client-shell");
+const views = new Set(["projects", "system", "connection", "overview"]);
+function showView(view, remember = true) {
+  if (!views.has(view)) return;
+  selectedView = view;
+  shell.dataset.clientView = view;
+  for (const button of document.querySelectorAll("[data-client-tab]")) {
+    button.setAttribute("aria-pressed", String(button.dataset.clientTab === view));
+  }
+  if (remember) { try { sessionStorage.setItem("lyra-client-view", view); } catch {} }
+}
+try {
+  const saved = sessionStorage.getItem("lyra-client-view");
+  if (views.has(saved)) showView(saved, false);
+} catch {}
+for (const button of document.querySelectorAll("[data-client-tab]")) button.onclick = () => showView(button.dataset.clientTab);
+function empty(title, detail) {
+  const card = text("div", "", "empty-state empty-state-compact");
+  const mark = text("span", "—", "empty-state-icon");
+  mark.setAttribute("aria-hidden", "true");
+  const copy = text("div", "", "empty-state-copy");
+  copy.append(text("strong", title), text("p", detail));
+  card.append(mark, copy);
+  return card;
+}
+function stateKind(transport) {
+  return transport === "ready" ? "ready" :
+    ["connecting", "syncing", "reconnecting"].includes(transport) ? "waiting" :
+    ["credential_error", "stopped"].includes(transport) ? "error" : "offline";
+}
 let changingAccess = false;
 let pairingAction = false;
 let checkedEndpoint = "", checkedUntil = 0;
@@ -44,6 +77,7 @@ function renderPairing() {
     checkedEndpoint = ""; checkedUntil = 0;
     $("pairing-code").value = "";
     $("probe-result").textContent = "Проверка устарела. Проверь соединение ещё раз.";
+    $("probe-result").dataset.state = "";
   }
   $("pairing-code").disabled = locked || !checked;
   $("pair").disabled = locked || !checked || !/^[A-HJ-NP-Z2-9]{3}-[A-HJ-NP-Z2-9]{3}$/.test(codeInput());
@@ -59,16 +93,16 @@ function renderPairing() {
   if (!changingAccess) $("access").disabled = !paired || busy || damaged || !!latest?.failed_cleanup || !!latest?.access_error;
   $("repair-access").hidden = !latest?.access_error && !latest?.failed_cleanup;
   $("repair-access").disabled = busy || !latest;
+  $("add-project").disabled = !latest || addingProject;
 }
 function gib(bytes) {
   return Number.isFinite(bytes) && bytes >= 0 ? (bytes / 1073741824).toFixed(1) + " ГиБ" : "—";
 }
 function gauge(label, percent, description) {
-  const box = text("div", "", "resource-gauge");
-  const heading = text("div", "", "resource-heading");
-  heading.append(text("strong", label), text("span", description || (Number.isFinite(percent) ? Math.round(percent) + "%" : "—")));
-  box.append(heading);
-  const bar = document.createElement("progress");
+  const box = text("div", "", "metric");
+  box.append(text("span", label), text("output", description || (Number.isFinite(percent) ? Math.round(percent) + "%" : "—")));
+  const bar = document.createElement("meter");
+  bar.min = 0;
   bar.max = 100;
   if (Number.isFinite(percent)) bar.value = Math.max(0, Math.min(100, percent));
   else bar.hidden = true;
@@ -82,16 +116,16 @@ function memoryGauge(label, memory) {
     valid ? gib(memory.used) + " / " + gib(memory.total) : "Нет данных");
 }
 function providerPanel(name, provider, isStrata) {
-  const panel = text("div", "", "provider-panel");
+  const panel = text("div", "", "client-provider");
   const catalog = provider?.catalog;
   const online = Array.isArray(catalog?.names);
-  const title = text("div", "", "resource-heading");
-  title.append(text("strong", name), text("span", online ? "Доступен · " + catalog.total + " моделей" : "Каталог недоступен", "hint"));
+  const title = text("div", "", "client-item-title");
+  title.append(text("strong", name), text("span", online ? "Доступен · " + catalog.total + " моделей" : "Каталог недоступен", "secondary"));
   panel.append(title);
   if (isStrata) {
     const run = provider?.residency;
     const label = run ? (run.loading ? "Загрузка модели" : run.model ? "Загружена: " + run.model : "Нет загруженной модели") : "Состояние модели неизвестно";
-    panel.append(text("p", label + (run?.context_tokens ? " · контекст " + run.context_tokens.toLocaleString("ru-RU") : ""), "hint"));
+    panel.append(text("p", label + (run?.context_tokens ? " · контекст " + run.context_tokens.toLocaleString("ru-RU") : ""), "secondary"));
   } else {
     const loaded = provider?.loaded;
     if (Array.isArray(loaded) && loaded.length) {
@@ -99,15 +133,15 @@ function providerPanel(name, provider, isStrata) {
         const description = "Загружена: " + model.name +
           (Number.isFinite(model.size_vram) ? " · VRAM " + gib(model.size_vram) : "") +
           (Number.isFinite(model.context_length) ? " · контекст " + model.context_length.toLocaleString("ru-RU") : "");
-        panel.append(text("p", description, "hint"));
+        panel.append(text("p", description, "secondary"));
       }
-    } else panel.append(text("p", Array.isArray(loaded) ? "Нет загруженных моделей" : "Состояние моделей неизвестно", "hint"));
+    } else panel.append(text("p", Array.isArray(loaded) ? "Нет загруженных моделей" : "Состояние моделей неизвестно", "secondary"));
   }
   if (online) {
     const list = text("div", "", "model-catalog");
     for (const model of catalog.names) list.append(text("code", model));
-    if (!catalog.names.length) list.append(text("p", "Нет моделей", "hint"));
-    if (catalog.total > catalog.names.length) list.append(text("p", "Показано " + catalog.names.length + " из " + catalog.total, "hint"));
+    if (!catalog.names.length) list.append(text("p", "Нет моделей", "secondary"));
+    if (catalog.total > catalog.names.length) list.append(text("p", "Показано " + catalog.names.length + " из " + catalog.total, "secondary"));
     panel.append(list);
   }
   return panel;
@@ -116,7 +150,7 @@ let engineBusy = false;
 function renderEngineControls(snapshot) {
   const available = !!snapshot?.engine_control && snapshot.busy === false && !engineBusy;
   $("engine-hint").textContent = !snapshot ? "Нет актуальной связи с ПК." :
-    !snapshot.engine_control ? "Разреши управление движками на ПК в Lyra Compute." :
+    !snapshot.engine_control ? "Разреши управление движками в разделе «Устройства» на ПК." :
     snapshot.busy ? "Дождись завершения активной работы Lyra." :
     "Можно остановить только процесс, запущенный самой Lyra.";
   for (const button of document.querySelectorAll("#engine-actions button")) {
@@ -153,21 +187,24 @@ function renderResources(snapshot) {
   bars.replaceChildren(); models.replaceChildren();
   if (!snapshot) {
     $("resource-state").textContent = "Нет актуальных данных от ПК.";
-    models.append(text("p", "Каталог появится после подключения.", "hint"));
+    models.append(empty("ПК не в сети", "Модели появятся после подключения."));
+    bars.append(empty("Нет данных", "Ресурсы будут доступны после подключения к ПК."));
     renderedResources = serialized;
     return;
   }
   const hw = snapshot.hardware || {};
   $("resource-state").textContent = "Данные с ПК · активных исполнений: " + (snapshot.active_tasks ?? "—");
-  bars.append(gauge("CPU", hw.cpu_percent), memoryGauge("RAM", hw.ram));
+  const system = text("div", "", "system-host");
+  system.append(gauge("CPU", hw.cpu_percent), memoryGauge("RAM", hw.ram));
+  bars.append(system);
   for (const gpu of Array.isArray(hw.gpus) ? hw.gpus : []) {
-    const card = text("div", "", "gpu-resource");
+    const card = text("div", "", "gpu");
     card.append(text("strong", gpu.name || "GPU"));
     card.append(gauge("Загрузка GPU", gpu.load, Number.isFinite(gpu.load) ? gpu.load + "%" + (Number.isFinite(gpu.temperature) ? " · " + gpu.temperature + " °C" : "") : "—"));
     card.append(memoryGauge("VRAM", gpu.vram));
     bars.append(card);
   }
-  if (!Array.isArray(hw.gpus) || !hw.gpus.length) bars.append(text("p", "Данные GPU недоступны.", "hint"));
+  if (!Array.isArray(hw.gpus) || !hw.gpus.length) bars.append(text("p", "Данные GPU недоступны.", "secondary"));
   models.append(providerPanel("Ollama", snapshot.ollama, false), providerPanel("RustingStrata", snapshot.rustingstrata, true));
   models.querySelectorAll(".model-catalog").forEach((list, i) => { list.scrollTop = scroll[i] || 0; });
   renderedResources = serialized;
@@ -184,7 +221,12 @@ function renderStatus(state) {
   latest = state;
   const label = states[state.transport] || ["Недоступно", ""];
   $("connection").textContent = label[0];
-  $("connection").dataset.state = state.transport;
+  $("connection").dataset.state = stateKind(state.transport);
+  if (!selectedView) showView(state.compute_endpoint ? "projects" : "connection", false);
+  $("client-project-count").textContent = state.projects.length ? String(state.projects.length) : "";
+  const pending = state.project_approvals.length + state.approvals.filter(request => !request.running).length;
+  $("client-approval-count").textContent = String(pending);
+  $("client-approval-count").hidden = !pending;
   $("detail").textContent = label[1];
   if (!changingAccess) $("access").checked = state.access;
   renderPairing();
@@ -195,59 +237,65 @@ function renderStatus(state) {
   renderList("projects", [state.projects, state.synced], list => {
     list.replaceChildren();
     for (const project of state.projects) {
-      const row = text("div", "", "item");
-      row.append(text("strong", project.name), text("code", project.root), text("small", project.enabled ? (project.native_checks ? "Файлы · проверки с подтверждением" : "Файлы") : "Отключён"));
+      const row = text("div", "", "client-item");
+      const title = text("div", "", "client-item-title");
+      title.append(text("strong", project.name), text("span", project.enabled ? "Разрешён" : "Отключён", "device-status"));
+      title.lastChild.dataset.state = project.enabled ? "ready" : "offline";
+      row.append(title, text("code", project.root), text("p", project.enabled && project.native_checks ? "Файлы · проверки с подтверждением" : "Доступ к файлам", "secondary"));
+      const buttons = text("div", "", "device-actions");
       const id = state.synced[project.id];
       if (project.enabled) {
-        row.append(text("small", project.issue ? "Папка недоступна · " + project.issue : id ? "Lyra project_id: " + id : "Ожидает синхронизации"));
-        if (project.issue) row.append(action("Проверить и включить", () => api("/local/projects", {root:project.root, native_checks:project.native_checks})));
-        row.append(action("Отключить", () => { if (confirm("Отключить проект? Текущая удалённая работа будет остановлена.")) return api("/local/projects/" + project.id + "/disable", {}); }));
+        row.append(text("p", project.issue ? "Папка недоступна · " + project.issue : id ? "Lyra project_id: " + id : "Ожидает синхронизации", "secondary"));
+        if (project.issue) buttons.append(action("Проверить и включить", () => api("/local/projects", {root:project.root, native_checks:project.native_checks}), "primary"));
+        buttons.append(action("Отключить", () => { if (confirm("Отключить проект? Текущая удалённая работа будет остановлена.")) return api("/local/projects/" + project.id + "/disable", {}); }, "danger"));
       } else {
-        row.append(action("Включить", () => api("/local/projects", {root:project.root, native_checks:project.native_checks})));
+        buttons.append(action("Включить", () => api("/local/projects", {root:project.root, native_checks:project.native_checks}), "primary"));
       }
-      list.append(row);
+      row.append(buttons); list.append(row);
     }
-    if (!state.projects.length) list.append(text("p", "Нет добавленных проектов.", "hint"));
+    if (!state.projects.length) list.append(empty("Нет проектов", "Добавь локальную папку или подтверди запрос Codex."));
   });
   renderList("project-approvals", state.project_approvals, requests => {
     requests.replaceChildren();
     for (const request of state.project_approvals) {
-      const row = text("div", "", "item");
-      row.append(text("strong", request.name || "Новый проект"), text("code", request.root), text("small", "Доступ на чтение и изменение файлов только в этой папке; нативные команды не разрешаются."));
-      const buttons = text("div", "", "buttons");
-      buttons.append(action("Разрешить", () => api("/local/project-approvals/" + request.id, {allow:true})), action("Отклонить", () => api("/local/project-approvals/" + request.id, {allow:false})));
+      const row = text("div", "", "client-item");
+      row.append(text("strong", request.name || "Новый проект"), text("code", request.root), text("p", "Доступ на чтение и изменение файлов только в этой папке; нативные команды не разрешаются.", "secondary"));
+      const buttons = text("div", "", "device-actions");
+      buttons.append(action("Разрешить", () => api("/local/project-approvals/" + request.id, {allow:true}), "primary"), action("Отклонить", () => api("/local/project-approvals/" + request.id, {allow:false}), "danger"));
       row.append(buttons); requests.append(row);
     }
-    if (!state.project_approvals.length) requests.append(text("p", "Нет ожидающих запросов.", "hint"));
+    if (!state.project_approvals.length) requests.append(empty("Нет запросов", "Новые запросы на папки появятся здесь."));
   });
   renderList("approvals", [state.approvals, state.approval_error], approvals => {
     approvals.replaceChildren();
     for (const request of state.approvals) {
-      const row = text("div", "", "item");
+      const row = text("div", "", "client-item");
       row.append(text("strong", request.running ? "Выполняется" : "Требуется подтверждение"), text("code", request.workspace), text("pre", request.command));
-      const buttons = text("div", "", "buttons");
+      const buttons = text("div", "", "device-actions");
       if (request.running) {
         if (!request.stopping) buttons.append(action("Остановить", () => api("/local/approvals/" + request.id + "/stop", {})));
       } else {
-        buttons.append(action("Разрешить", () => api("/local/approvals/" + request.id, "allow")), action("Отклонить", () => api("/local/approvals/" + request.id, "deny")));
+        buttons.append(action("Разрешить", () => api("/local/approvals/" + request.id, "allow"), "primary"), action("Отклонить", () => api("/local/approvals/" + request.id, "deny"), "danger"));
       }
       row.append(buttons); approvals.append(row);
     }
-    if (!state.approvals.length) approvals.append(text("p", state.approval_error || "Нет ожидающих запросов.", "hint"));
+    if (!state.approvals.length) approvals.append(empty(state.approval_error ? "Ошибка подтверждений" : "Нет команд", state.approval_error || "Запросы на выполнение команд появятся здесь."));
   });
   error([state.error, state.access_error].filter(Boolean).join(" · "));
 }
 function unavailable() {
   latest = null;
   $("connection").textContent = "Недоступно";
-  $("connection").dataset.state = "";
+  $("connection").dataset.state = "error";
+  $("client-project-count").textContent = "";
+  $("client-approval-count").hidden = true;
   $("detail").textContent = "Нет актуального состояния клиента.";
   $("access").checked = false;
   renderPairing();
   $("open-network-viewer").hidden = true;
   renderResources(null);
   for (const id of ["projects", "project-approvals", "approvals"]) {
-    $(id).replaceChildren(text("p", "Нет актуальных данных.", "hint"));
+    $(id).replaceChildren(text("p", "Нет актуальных данных.", "secondary"));
   }
   renderedLists.clear();
 }
@@ -275,16 +323,19 @@ $("show-token").onclick = async () => {
 $("hide-token").onclick = () => { $("config").textContent = ""; $("config").hidden = true; $("hide-token").hidden = true; };
 $("project-form").onsubmit = async event => {
   event.preventDefault();
+  if (!latest || addingProject) return;
+  addingProject = true;
   $("add-project").disabled = true;
   try {
     await api("/local/projects", {root:$("project-root").value.trim(), name:$("project-name").value.trim() || null, native_checks:$("project-checks").checked});
-    event.target.reset(); await refresh();
+    event.target.reset(); $("client-add-project").open = false; await refresh();
   } catch (e) { error(e.message); }
-  finally { $("add-project").disabled = false; }
+  finally { addingProject = false; renderPairing(); }
 };
 for (const id of ["pairing-ip", "pairing-port"]) $(id).oninput = () => {
   checkedEndpoint = ""; checkedUntil = 0;
   $("pairing-code").value = ""; $("probe-result").textContent = "";
+  $("probe-result").dataset.state = "";
   renderPairing();
 };
 $("probe-form").onsubmit = async event => {
@@ -292,13 +343,15 @@ $("probe-form").onsubmit = async event => {
   if ($("probe").disabled) return;
   const endpoint = requestedEndpoint();
   pairingAction = true; checkedEndpoint = ""; checkedUntil = 0;
-  $("pairing-code").value = ""; $("probe-result").textContent = "Проверяем адрес…"; renderPairing();
+  $("pairing-code").value = ""; $("probe-result").textContent = "Проверяем адрес…";
+  $("probe-result").dataset.state = "waiting"; renderPairing();
   try {
     await api("/local/probe", {endpoint});
     checkedEndpoint = endpoint; checkedUntil = Date.now() + 300000;
     $("probe-result").textContent = "Lyra PC найден. Подтверди его кодом сопряжения.";
+    $("probe-result").dataset.state = "ready";
     await refresh();
-  } catch (e) { $("probe-result").textContent = e.message; }
+  } catch (e) { $("probe-result").textContent = e.message; $("probe-result").dataset.state = "error"; }
   finally { pairingAction = false; renderPairing(); if (!$("pair-form").hidden) $("pairing-code").focus(); }
 };
 $("pairing-code").oninput = () => { $("pairing-code").value = codeInput(); renderPairing(); };
