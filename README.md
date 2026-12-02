@@ -4,11 +4,11 @@
 
 Lyra is a local Pi worker runtime and dashboard for Ollama and RustingStrata. Codex owns planning and final acceptance; by default it submits the full settled dependency graph once, and Lyra autonomously runs queued local tasks, dependencies, guarded file changes, independent review, fixes and repeat review through MCP. Manual checkpoints are for unresolved consequential decisions or actionable blockers, not routine handoffs.
 
-### Paired-client mode (experimental, recommended for new remote setups)
+### Optional paired-client access (experimental)
 
 Use the Windows PC for protected Pi/model execution and the laptop for
 Codex, projects and local MCP, with one authenticated outbound TLS link
-instead of SSH. On Windows run `Start-Lyra.cmd` and enable Compute in the tray; on macOS/Linux
+instead of SSH. On Windows run `Start-Lyra.cmd` and enable remote access in the local dashboard's Devices panel; on macOS/Linux
 run `bash Start-Lyra-Client.sh`, or on macOS build the native window with
 `bash Build-Lyra-Client-App.sh` and open `target/macos-client/Lyra Client.app`.
 On macOS, `bash Build-Lyra-Client-DMG.sh` packages a drag-to-Applications installer.
@@ -18,8 +18,8 @@ Open the local owner interfaces and
 pair using the one-time bundle. Existing managed Windows Pi runtimes
 are reused; first-time installation needs owner consent and installed
 Node.js/npm. See [the paired-client workflow and limitations](docs/lyra-client-migration.md#simple-startup-for-windows-compute-and-macoslinux-client).
-This is the supported remote-work setup. The ordinary local mode remains
-available. The old SSH transport has been retired; see migration notes below.
+This is the supported remote-work setup. Ordinary local Lyra remains active
+with or without a paired client. Toggling remote access does not restart Lyra or its engines. The old SSH transport has been retired; see migration notes below.
 
 The root Cargo.toml is a virtual workspace; all four packages live under `crates/`. `lyra-agent` remains the default package, so ordinary `cargo run --locked` still starts the local agent. Cargo artifacts stay in the shared root `target/` directory.
 
@@ -211,8 +211,8 @@ The model's Runtime statistics tab shows category/complexity counts, explicit so
 
 ## Protected remote execution
 
-Paired mode replaces the retired SSH transport. Stop ordinary Lyra before
-starting Compute; both share the same server lock. The compute PC hosts the
+Paired access replaces the retired SSH transport. Enable or disable the listener
+in the ordinary Lyra dashboard without restarting the server. The compute PC hosts the
 models and protected Pi, while the client owns the project directories,
 approvals and the local MCP endpoint. Each project must be explicitly
 registered on the client. A remote task cannot execute arbitrary commands
@@ -240,14 +240,14 @@ each intended workspace again; keep any historical data needed separately.
 
 ### Prepare the shared Pi runtime
 
-Windows Local and Compute use the same managed Pi and bundled Node executable.
+Local and paired work on Windows use the same managed Pi and bundled Node executable.
 Local runs use the existing local permissions and per-run configuration;
 Compute uses its separate OS sandbox and broker. Local no longer launches
 a global Pi or pi.cmd. Existing managed selections are reused without a download.
 The System → Pi runtime settings can install/select the official package,
 list generations and remove unused versions. The selected generation cannot be removed.
-The tray can provision a missing runtime on startup in either mode after owner
-confirmation; Local can open the dashboard without Pi to install it later.
+The launcher can provision a missing runtime on startup after owner
+confirmation; the local dashboard can open without Pi to install it later.
 CLI users may authorize first-time provisioning with `--install-pi-runtime`
 (the old `--paired-install-runtime` spelling remains an alias).
 No remote MCP tool can install or remove a runtime. On non-Windows Local,
@@ -355,10 +355,9 @@ read-only ACL and absence of unexpected app-container network grants.
 Verify unavailable backends fail closed. No actual Windows/macOS/Linux
 execution or isolation test has been performed for this implementation.
 
-For a custom runtime, start paired Compute with the explicit
+For a custom runtime, start ordinary Lyra with the explicit
 `--paired-runtime` and `--paired-entry` options alongside the locally
-chosen paired listener. The optional `--paired-start-rustingstrata` flag
-starts the configured RustingStrata engine. Never expose the ordinary
+chosen paired listener. Manage RustingStrata in the ordinary local dashboard. Never expose the ordinary
 dashboard or model engine as a substitute for the paired link.
 
 ### Security and verification
