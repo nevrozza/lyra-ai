@@ -323,6 +323,7 @@ struct State {
     revoked: Option<watch::Sender<bool>>,
     blocked: bool,
     engine_control: bool,
+    viewer_enabled: bool,
     next_attempt: Option<Instant>,
 }
 
@@ -340,7 +341,7 @@ impl Host {
     pub fn new(identity: Identity, token: Option<Token>) -> Self {
         Self {
             identity,
-            state: Mutex::new(State { offer: None, short_offer: None, token, revoked: None, blocked: false, engine_control: false, next_attempt: None }),
+            state: Mutex::new(State { offer: None, short_offer: None, token, revoked: None, blocked: false, engine_control: false, viewer_enabled: false, next_attempt: None }),
             slot: Arc::new(Semaphore::new(1)),
         }
     }
@@ -369,6 +370,21 @@ impl Host {
     pub fn engine_control_enabled(&self) -> bool {
         let state = self.state.lock().expect("host auth");
         state.engine_control && !state.blocked && state.token.is_some()
+    }
+
+    pub fn set_viewer_enabled(&self, enabled: bool) {
+        self.state.lock().expect("host auth").viewer_enabled = enabled;
+    }
+
+    pub fn viewer_enabled(&self) -> bool {
+        let state = self.state.lock().expect("host auth");
+        state.viewer_enabled && !state.blocked
+    }
+
+    pub fn viewer_enabled_for(&self, device_id: &str) -> bool {
+        let state = self.state.lock().expect("host auth");
+        state.viewer_enabled && !state.blocked
+            && state.token.as_ref().is_some_and(|token| token.device_id() == device_id)
     }
 
     pub fn engine_control_for(&self, device_id: &str) -> bool {
@@ -423,6 +439,7 @@ impl Host {
         state.short_offer = None;
         state.token = None;
         state.engine_control = false;
+        state.viewer_enabled = false;
         if let Some(revoked) = state.revoked.take() { revoked.send_replace(true); }
         state.blocked = true;
         clear()?;

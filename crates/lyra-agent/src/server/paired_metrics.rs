@@ -48,6 +48,7 @@ async fn snapshot(app: &Arc<App>, host: &Host, device: &str) -> Value {
         "hardware": hardware,
         "active_tasks": active,
         "engine_control": host.engine_control_for(device),
+        "viewer_enabled": host.viewer_enabled_for(device),
         "busy": busy,
         "ollama": {
             "catalog": names(metrics.installed_models()),

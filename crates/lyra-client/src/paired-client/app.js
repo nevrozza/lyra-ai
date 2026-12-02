@@ -183,6 +183,7 @@ function renderStatus(state) {
   $("detail").textContent = label[1];
   if (!changingAccess) $("access").checked = state.access;
   renderPairing();
+  $("open-network-viewer").hidden = state.transport !== "ready" || !state.compute_status?.viewer_enabled;
   renderResources(state.compute_status);
   $("endpoint").textContent = state.endpoint;
 
@@ -238,6 +239,7 @@ function unavailable() {
   $("detail").textContent = "Нет актуального состояния клиента.";
   $("access").checked = false;
   renderPairing();
+  $("open-network-viewer").hidden = true;
   renderResources(null);
   for (const id of ["projects", "project-approvals", "approvals"]) {
     $(id).replaceChildren(text("p", "Нет актуальных данных.", "hint"));

@@ -1,4 +1,4 @@
-import { get, element } from './ui.js';
+import { get } from './ui.js';
 
 function setStatus(node, label, kind = 'offline') {
   if (node.textContent !== label) node.textContent = label;
@@ -319,34 +319,19 @@ export function startPairedDevices(api) {
 function startNetworkDashboard(api) {
   const toggle = get('network-dashboard-enabled');
   const details = get('network-dashboard-details');
-  const link = get('network-dashboard-url');
-  const fingerprint = get('network-dashboard-fingerprint');
   const error = get('network-dashboard-error');
-  const reveal = get('network-dashboard-reveal');
   let state, busy = false, reading, revision = 0, message = '', readError = false;
   function render() {
     const enabled = Boolean(state?.enabled);
-    toggle.disabled = busy || !state || !state.available;
+    toggle.disabled = busy || !state?.available;
     if (!busy) toggle.checked = enabled;
     details.hidden = !enabled;
-    if (link.value !== (state?.url ?? '')) {
-      link.type = 'password';
-      reveal.textContent = 'Показать';
-      link.value = state?.url ?? '';
-    }
-    if (fingerprint.value !== (state?.fingerprint ?? '')) fingerprint.value = state?.fingerprint ?? '';
-    if (!enabled) {
-      link.type = 'password';
-      reveal.textContent = 'Показать';
-      get('network-dashboard-certificate').open = false;
-    }
-    setStatus(get('network-dashboard-state'), busy ? 'Обновление…' : !state ? 'Нет данных' : enabled ? 'Включён' :
-      state.available ? 'Выключен' : 'Недоступен', busy ? 'waiting' : enabled ? 'ready' : 'offline');
-    get('network-dashboard-hint').textContent = state && !state.available ?
-      'Включи удалённые подключения на приватном LAN IPv4.' :
-      'Без доступа к локальным настройкам, терминалу и проектам этого ПК.';
-    for (const id of ['network-dashboard-copy', 'network-dashboard-reveal', 'network-dashboard-cert'])
-      get(id).disabled = busy || !enabled;
+    setStatus(get('network-dashboard-state'), busy ? 'Обновление…' : !state?.available ? 'Недоступен' :
+      !enabled ? 'Выключен' : state.connected ? 'Доступен клиенту' : 'Ожидает клиента',
+      busy || enabled && !state?.connected ? 'waiting' : enabled ? 'ready' : 'offline');
+    get('network-dashboard-hint').textContent = state?.available ?
+      'Только через сопряжённый Lyra Client. Без доступа к локальным настройкам и терминалу.' :
+      'Сначала включи удалённые подключения.';
     feedback(error, message);
   }
   function refresh() {
@@ -369,7 +354,6 @@ function startNetworkDashboard(api) {
   toggle.onchange = async () => {
     const enabled = toggle.checked;
     if (busy || !state?.available) { render(); return; }
-    if (enabled && !confirm('Открыть HTTPS-панель для просмотра ресурсов и разрешённых клиентских проектов? Ссылка с ключом даёт доступ к этим данным.')) { render(); return; }
     revision++; busy = true; message = ''; readError = false; render();
     try { state = await api('/local/network-dashboard', { enabled }); }
     catch (e) { message = e.message; }
@@ -377,24 +361,6 @@ function startNetworkDashboard(api) {
       if (reading) await reading;
       busy = false; await refresh(); render();
     }
-  };
-  get('network-dashboard-copy').onclick = async () => {
-    if (!state?.enabled || busy || !link.value) return;
-    try { await navigator.clipboard.writeText(link.value); }
-    catch { link.type = 'text'; reveal.textContent = 'Скрыть'; link.select(); message = 'Скопируй ссылку вручную.'; render(); }
-  };
-  reveal.onclick = () => {
-    if (!state?.enabled || busy) return;
-    link.type = link.type === 'password' ? 'text' : 'password';
-    reveal.textContent = link.type === 'password' ? 'Показать' : 'Скрыть';
-  };
-  get('network-dashboard-cert').onclick = () => {
-    if (!state?.enabled || busy || !state.certificate_der) return;
-    const bytes = Uint8Array.from(atob(state.certificate_der), value => value.charCodeAt(0));
-    const url = URL.createObjectURL(new Blob([bytes], {type:'application/pkix-cert'}));
-    const a = element('a', '');
-    a.href = url; a.download = 'lyra-network-dashboard.cer';
-    a.click(); setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
   render(); void refresh();
   setInterval(refresh, 2000);

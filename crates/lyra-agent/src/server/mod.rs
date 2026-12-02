@@ -9,7 +9,6 @@ mod compute_worker;
 mod devices;
 mod launcher_control;
 mod managed_runtime;
-mod network_dashboard;
 mod paired_dashboard;
 mod paired_host;
 mod paired_metrics;

@@ -40,9 +40,12 @@ pub(super) fn routes(state: Shared) -> Router {
     Router::new()
         .route("/", get(|| async { Html(include_str!("index.html")) }))
         .route("/app.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("app.js")) }))
+        .route("/viewer", get(|| async { Html(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../web/network-dashboard.html"))) }))
+        .route("/viewer.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../web/network-dashboard.js"))) }))
         .route("/owner-ui.js", get(owner_http::script))
         .route("/style.css", get(owner_http::style))
         .route("/local/status", get(status))
+        .route("/local/viewer", get(viewer_status))
         .route("/local/token", post(token))
         .route("/local/probe", post(probe))
         .route("/local/pair", post(pair))
@@ -155,6 +158,21 @@ async fn engine(State(state): State<Shared>, Json(input): Json<EngineRequest>) -
     match result {
         Ok(Outcome::Ok(value)) => Ok(Json(value)),
         Ok(Outcome::Error(message)) => Err((StatusCode::CONFLICT, message)),
+        Err(error) => Err((rpc_status(&error), error.to_string())),
+    }
+}
+
+async fn viewer_status(State(state): State<Shared>) -> Result<Json<Value>, ApiError> {
+    let handle = ready_handle(&state).ok_or((StatusCode::SERVICE_UNAVAILABLE, "Compute PC is not connected".into()))?;
+    // No browser cancellation may cancel an in-flight link call.
+    let result = tokio::spawn(async move {
+        let result = handle.call(Rpc::ViewerStatus, Duration::from_secs(10)).await;
+        if *handle.closed().borrow() { return Err(std::io::Error::other("Compute PC disconnected")); }
+        result
+    }).await.map_err(|_| (StatusCode::BAD_GATEWAY, "Viewer unavailable".into()))?;
+    match result {
+        Ok(Outcome::Ok(value)) => Ok(Json(value)),
+        Ok(Outcome::Error(message)) => Err((StatusCode::FORBIDDEN, message)),
         Err(error) => Err((rpc_status(&error), error.to_string())),
     }
 }

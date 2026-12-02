@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use tokio::{net::TcpListener, sync::{Mutex, watch}, task::{JoinHandle, JoinSet}};
 use crate::{Options, run::Snapshot};
 use super::{App, compute_worker, mcp, node, projects, remote_workspaces,
-    paired_dashboard::Dashboard, network_dashboard::NetworkDashboard};
+    paired_dashboard::Dashboard};
 
 fn runtime(options: &Options) -> io::Result<compute_worker::Runtime> {
     compute_worker::Runtime::new(
@@ -71,12 +71,10 @@ struct Listening {
     stop: watch::Sender<bool>,
     status: watch::Receiver<HostStatus>,
     task: JoinHandle<io::Result<()>>,
-    network: NetworkDashboard,
 }
 impl Listening {
     async fn stop(self) -> io::Result<()> {
         self.stop.send_replace(true);
-        let _ = self.network.set_enabled(false).await;
         self.task.await.map_err(io::Error::other)?
     }
 }
@@ -145,7 +143,10 @@ impl Access {
     }
 
     async fn stop_locked(state: &mut State) -> io::Result<()> {
-        if let Some((_, host)) = &state.identity { host.cancel_offer(); }
+        if let Some((_, host)) = &state.identity {
+            host.cancel_offer();
+            host.set_viewer_enabled(false);
+        }
         if let Some(running) = state.running.take() { running.stop().await?; }
         Ok(())
     }
@@ -202,8 +203,7 @@ impl Access {
             let (options, data, local, dashboard, host) = (options.clone(), data.clone(), local.clone(), dashboard.clone(), handler_host.clone());
             async move { serve_epoch(link, &options, &data, host, &local, &dashboard).await }
         }));
-        state.running = Some(Listening { endpoint: config.endpoint, stop, status: status_rx, task,
-            network: NetworkDashboard::new(config.endpoint.into(), self.dashboard.clone()) });
+        state.running = Some(Listening { endpoint: config.endpoint, stop, status: status_rx, task });
         Ok(())
     }
 
@@ -260,18 +260,22 @@ impl Access {
 
     pub(super) async fn network_status(&self) -> Value {
         let state = self.state.lock().await;
-        match &state.running {
-            Some(run) if !run.task.is_finished() => run.network.status().await,
-            _ => json!({"available": false, "enabled": false}),
-        }
+        let available = state.running.as_ref().is_some_and(|run| !run.task.is_finished());
+        let enabled = available && state.identity.as_ref().is_some_and(|(_, host)| host.viewer_enabled());
+        let connected = state.identity.as_ref().and_then(|(_, host)| host.paired_device_id())
+            .is_some_and(|device| self.dashboard.epoch_for(&device).is_some());
+        json!({"available": available, "enabled": enabled, "connected": connected})
     }
 
     pub(super) async fn network_toggle(&self, enabled: bool) -> Result<Value, (axum::http::StatusCode, &'static str)> {
         let state = self.state.lock().await;
-        match &state.running {
-            Some(run) if !run.task.is_finished() => run.network.set_enabled(enabled).await,
-            _ => Err((axum::http::StatusCode::CONFLICT, "Enable remote access first")),
+        if !state.running.as_ref().is_some_and(|run| !run.task.is_finished()) {
+            return Err((axum::http::StatusCode::CONFLICT, "Enable remote access first"));
         }
+        let (_, host) = state.identity.as_ref().ok_or((axum::http::StatusCode::CONFLICT, "No host identity"))?;
+        host.set_viewer_enabled(enabled);
+        let connected = host.paired_device_id().is_some_and(|device| self.dashboard.epoch_for(&device).is_some());
+        Ok(json!({"available": true, "enabled": host.viewer_enabled(), "connected": connected}))
     }
 
     pub(super) async fn client_dashboard(&self, request: axum::extract::Request) -> axum::response::Response {
@@ -336,7 +340,7 @@ impl Access {
     }
 }
 
-async fn serve_epoch(mut link: HostLink, options: &Options, data: &Path, host: Arc<Host>, local: &Arc<App>, dashboard: &super::paired_dashboard::Dashboard) -> io::Result<()> {
+async fn serve_epoch(mut link: HostLink, options: &Options, data: &Path, host: Arc<Host>, local: &Arc<App>, dashboard: &Arc<super::paired_dashboard::Dashboard>) -> io::Result<()> {
     let handle = link.handle();
     let incoming = match tokio::time::timeout(Duration::from_secs(30), link.recv()).await {
         Ok(Some(incoming)) => incoming,
@@ -441,6 +445,30 @@ async fn serve_epoch(mut link: HostLink, options: &Options, data: &Path, host: A
                             calls.spawn(async move {
                                 let result = super::paired_engines::execute(app, host, device, handle, engine, action).await;
                                 let _ = reply.send(result);
+                            });
+                        }
+                        Request::ViewerStatus => {
+                            // This request originates only from the already
+                            // authenticated client link. The LAN never gets an
+                            // independent web listener or bearer credential.
+                            let host = host.clone();
+                            let device = device.clone();
+                            let app = app.clone();
+                            let handle = handle.clone();
+                            let dashboard = dashboard.clone();
+                            calls.spawn(async move {
+                                let outcome = if !host.viewer_enabled_for(&device) || app.task.borrow().closed() {
+                                    Outcome::Error("Network dashboard disabled".into())
+                                } else if let Some(value) = dashboard.network_overview().await {
+                                    if host.viewer_enabled_for(&device) && !app.task.borrow().closed() && !*handle.closed().borrow() {
+                                        Outcome::Ok(value)
+                                    } else {
+                                        Outcome::Error("Network dashboard unavailable".into())
+                                    }
+                                } else {
+                                    Outcome::Error("Network dashboard unavailable".into())
+                                };
+                                let _ = reply.send(outcome);
                             });
                         }
                         Request::Projects { projects: offered } => {

@@ -626,7 +626,7 @@
               <section class="device-card" aria-labelledby="device-web-title">
                 <div class="device-card-heading">
                   <span class="device-card-icon"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M7 6.5h.01M10 6.5h.01"/></svg></span>
-                  <div class="device-card-identity"><h3 id="device-web-title">Сетевой дашборд</h3><span class="secondary">HTTPS · только просмотр</span></div>
+                  <div class="device-card-identity"><h3 id="device-web-title">Сетевой дашборд</h3><span class="secondary">Через Lyra Client · только просмотр</span></div>
                   <span id="network-dashboard-state" class="device-status" data-state="offline" role="status">—</span>
                 </div>
                 <label class="pin pin-switch device-toggle" for="network-dashboard-enabled">
@@ -634,21 +634,7 @@
                     <input id="network-dashboard-enabled" class="visually-hidden" type="checkbox" role="switch" disabled><span class="settings-switch" aria-hidden="true"></span>
                   </label>
                 <p id="network-dashboard-hint" class="secondary">Без доступа к локальным настройкам, терминалу и проектам этого ПК.</p>
-                <div id="network-dashboard-details" class="device-fields device-network-details" hidden>
-                  <label for="network-dashboard-url">Приватная ссылка</label>
-                  <input id="network-dashboard-url" readonly autocomplete="off" spellcheck="false" type="password">
-                  <div class="device-actions"><button id="network-dashboard-copy" class="unload device-primary" type="button"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>Копировать ссылку</button><button id="network-dashboard-reveal" class="unload" type="button">Показать</button></div>
-                  <details id="network-dashboard-certificate" class="device-certificate">
-                    <summary><span>Сертификат HTTPS</span><span class="disclosure-chevron" aria-hidden="true"></span></summary>
-                    <div class="device-fields">
-                      <label for="network-dashboard-fingerprint">Отпечаток SHA-256</label>
-                      <textarea id="network-dashboard-fingerprint" rows="2" readonly spellcheck="false"></textarea>
-                      <button id="network-dashboard-cert" class="unload" type="button">Сохранить сертификат (.cer)</button>
-                      <p class="secondary">На другом устройстве проверь отпечаток и установи доверие только к этому сертификату перед открытием приватной ссылки.</p>
-                    </div>
-                  </details>
-                  <p class="secondary">При выключении доступ по ссылке отзывается. При повторном включении ключ и сертификат меняются.</p>
-                </div>
+                <p id="network-dashboard-details" class="secondary" hidden>Открой дашборд в Lyra Client. Отдельная ссылка и сертификат не нужны.</p>
                 <p id="network-dashboard-error" class="device-feedback" role="status" hidden></p>
               </section>
             </div>
