@@ -4,7 +4,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{hash::{DefaultHasher, Hash, Hasher}, sync::LazyLock};
 
-pub(super) const INSTRUCTIONS: &str = "When invoked, delegate substantive work through Lyra saved project chats. Read get_orchestrator_skill once per task (references on demand). Own design, precise assignments, eligible model/context selection and acceptance. Submit the largest settled graph, use independent review when required, and verify actual evidence without redundant work. Respect permissions; report blockers, recover original task IDs and never override user cancellation.";
+pub const INSTRUCTIONS: &str = "When invoked, delegate substantive work through Lyra saved project chats. Read get_orchestrator_skill once per task (references on demand). Own design, precise assignments, eligible model/context selection and acceptance. Submit the largest settled graph, use independent review when required, and verify actual evidence without redundant work. Respect permissions; report blockers, recover original task IDs and never override user cancellation.";
 
 const FILES: &[(&str, &str, &str)] = &[
     ("SKILL.md", "Lyra orchestrator guide", include_str!("../../../.agents/skills/lyra/SKILL.md")),
@@ -20,32 +20,32 @@ static REVISION: LazyLock<String> = LazyLock::new(|| {
 
 fn uri(path: &str) -> String { format!("lyra://orchestrator/{path}") }
 
-pub(super) fn list() -> Value {
+pub fn list() -> Value {
     json!({"resources": FILES.iter().map(|(path, description, _)| json!({
         "uri": uri(path), "name": path, "description": description,
         "mimeType": "text/markdown"
     })).collect::<Vec<_>>()})
 }
 
-pub(super) fn read(requested: &str) -> Option<Value> {
+pub fn read(requested: &str) -> Option<Value> {
     let (_, _, text) = FILES.iter().find(|(path, _, _)| uri(path) == requested)?;
     Some(json!({"contents": [{"uri": requested, "mimeType": "text/markdown", "text": text}]}))
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Request {
+pub struct Request {
     path: Option<String>,
 }
 
-pub(super) fn get(request: Request) -> Result<String, String> {
+pub fn get(request: Request) -> Result<String, String> {
     let path = request.path.as_deref().unwrap_or("SKILL.md");
     let (_, _, text) = FILES.iter().find(|(candidate, _, _)| *candidate == path)
         .ok_or_else(|| "Unknown guide path. Use SKILL.md, references/project-pipelines.md or references/models-and-context.md.".to_owned())?;
     Ok(format!("Lyra orchestrator guide · revision {} · {}\n\n{}", &*REVISION, path, text))
 }
 
-pub(super) fn tool() -> Value {
+pub fn tool() -> Value {
     json!({
         "name": "get_orchestrator_skill",
         "description": "Read the current Lyra orchestrator instructions before delegating a new task, unless already loaded for this task. Default returns SKILL.md; use path to read a linked reference on demand. No model inference, disk access, or project mutation.",

@@ -239,7 +239,7 @@ pub(in crate::server) struct Query {
     wait_seconds: u64,
 }
 
-pub(in crate::server) const MAX_AWAIT_SECONDS: u64 = 3300;
+pub(in crate::server) use lyra_protocol::mcp::MAX_AWAIT_SECONDS;
 
 fn default_await_seconds() -> u64 { MAX_AWAIT_SECONDS }
 
