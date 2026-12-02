@@ -44,6 +44,21 @@ try {
     return nativeFetch(new Request(request, { headers, cache: 'no-store', redirect: 'error' }));
   };
   startPairedDevices(ownerApi, state);
+  const log = document.getElementById('compute-log-open');
+  const logDialog = document.getElementById('compute-log-dialog');
+  document.querySelector('.startup-link').hidden = true;
+  log.hidden = false;
+  log.onclick = async () => {
+    const output = document.getElementById('compute-log-text');
+    output.textContent = 'Загрузка…';
+    logDialog.showModal();
+    try {
+      const response = await fetch('/startup-log/text');
+      if (!response.ok) throw new Error('Журнал недоступен');
+      output.textContent = await response.text();
+    } catch (e) { output.textContent = e.message; }
+  };
+  document.getElementById('compute-log-close').onclick = () => logDialog.close();
   await import('./app.js');
 } catch (error) {
   const message = document.getElementById('paired-error');

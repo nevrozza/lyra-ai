@@ -32,6 +32,7 @@ pub(super) fn routes(state: Shared) -> Router {
         .route("/local/pair", post(pair))
         .route("/local/revoke", post(revoke))
         .route("/local/engine-control", post(engine_control))
+        .route("/local/client-enabled", post(client_enabled))
         .fallback(dashboard)
         .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
         .layer(middleware::from_fn_with_state(state.clone(), local_only))
@@ -72,7 +73,8 @@ async fn status(State(state): State<Shared>) -> Json<Value> {
     };
     let (epoch, scope) = state.dashboard.status().await;
     Json(json!({"endpoint": state.endpoint, "paired": paired, "blocked": blocked, "transport": transport,
-        "engine_control": state.host.engine_control_enabled(), "dashboard_epoch": epoch, "dashboard_scope": scope}))
+        "engine_control": state.host.engine_control_enabled(), "dashboard_epoch": epoch, "dashboard_scope": scope,
+        "client_enabled": state.dashboard.client_enabled()}))
 }
 
 async fn pair(State(state): State<Shared>) -> Result<Json<Value>, (StatusCode, &'static str)> {
@@ -98,5 +100,14 @@ async fn engine_control(State(state): State<Shared>, Json(input): Json<EnginePer
     state.host.set_engine_control(input.enabled).map_err(|_| (
         StatusCode::CONFLICT, "Pair a device before granting engine control"
     ))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClientEnabled { enabled: bool }
+
+async fn client_enabled(State(state): State<Shared>, Json(input): Json<ClientEnabled>) -> Result<StatusCode, (StatusCode, &'static str)> {
+    state.dashboard.set_client_enabled(input.enabled)?;
     Ok(StatusCode::NO_CONTENT)
 }

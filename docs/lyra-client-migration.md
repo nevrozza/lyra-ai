@@ -470,13 +470,11 @@ Terminal pairing commands remain supported for offline administration.
 
 ## Simple startup for Windows compute and macOS/Linux client
 
-On the Windows compute PC, run `Start-Lyra-Compute.cmd` from the repository.
-The launcher selects the sole usable private IPv4 address on an active
-physical adapter, asks the owner to choose when several are available,
-and accepts an explicit `-Address` for unusual networks. The RPC port
-defaults to 8789; the separate local owner UI uses 8790. No wildcard
-listener, firewall rule, VPN configuration, SSH key or system-wide
-permission change is installed by the launcher.
+On the Windows PC, start `Start-Lyra.cmd` and choose **Switch to Lyra Compute**
+in the tray. Explicitly select a private IPv4 address (or loopback for testing).
+The RPC port is 8789; the local owner dashboard uses loopback 8790.
+The launcher does not install firewall rules, VPN settings, SSH keys,
+or system-wide permission changes.
 
 For an existing valid managed Windows runtime, no additional Pi setup
 or npm download occurs. On first startup without a managed selection,
@@ -497,7 +495,7 @@ cargo run --locked -p lyra-agent --bin lyra-agent -- --paired-listen 192.168.1.1
 # First-time Windows provisioning, only with owner consent:
 cargo run --locked -p lyra-agent --bin lyra-agent -- --paired-listen 192.168.1.10:8789 --paired-install-runtime
 # Optional locally configured RustingStrata startup:
-.\Start-Lyra-Compute.cmd -StartRustingStrata
+cargo run --locked -p lyra-agent --bin lyra-agent -- --paired-listen 192.168.1.10:8789 --paired-start-rustingstrata
 ```
 
 The `--paired-runtime` and `--paired-entry` options remain available as
@@ -1043,8 +1041,9 @@ for testing), and optionally enable configured RustingStrata startup.
 RPC uses 8789 and the owner UI uses loopback 8790. The tray persists the
 selected mode and address for subsequent startup and source updates.
 The legacy SSH registry mode is not interpreted as paired Compute.
-The standalone Start-Lyra-Compute.cmd remains an advanced interactive
-console entry point, with the same Rust server lock preventing overlap.
+The dedicated Compute CMD and PowerShell launchers are removed.
+Advanced interactive administration remains available through the
+explicit Cargo commands above.
 
 Mode changes require local confirmation that active work can be
 interrupted. The old child is requested to stop via a local marker,
@@ -1059,3 +1058,39 @@ No MCP, paired RPC or HTTP mode-switch endpoint is introduced. Model
 and engine data paths are unchanged. The Mac client remains separate.
 Manual Windows verification of mode switching, nested AppContainer
 jobs, provisioning, owner UI and update/restart is still required.
+
+### Shared owner dashboard
+
+Compute and Local use the same dashboard assets and model/settings API.
+In Compute, a separate **Devices** panel holds pairing, the listener
+address, client status, permission to control engines, and a temporary
+client execution pause. The Projects header selects the device. While
+the client is active, the local catalog can be previewed; choose **Work
+on this PC** to pause client execution and switch to local projects
+without restarting the host or deleting pairing. Reenable the client to
+allow a new authenticated epoch. Active work prevents this transition.
+The client may reconnect with backoff.
+
+Only one execution App owns the engine, shared settings and queue at a
+time. Before a remote epoch starts, the local App closes admission and
+drains its references. The authenticated remote epoch owns its own
+project catalog and never receives the local dashboard routes or local
+project identifiers through TLS/MCP. On disconnect, the local App is
+rebuilt from disk after remote cleanup. Queued local work can resume.
+Two independent queues never run concurrently. A failed drain stops
+the host rather than opening a second execution scope.
+
+The Compute dashboard uses its existing loopback owner bearer secret
+in Authorization headers, not cookies or query parameters. Every
+dashboard API request carries a separate per-scope epoch; stale
+browser tabs cannot submit old project IDs to a new scope. Remote
+project creation and folder changes remain client-owned, and remote
+native commands still use the protected Node path. Runtime installation
+and deletion remain in Local mode because the running host has pinned
+its protected runtime. Local Codex HTTP MCP remains available in Local
+mode; the paired laptop uses its own MCP as before.
+
+This change does not yet support simultaneous local and remote execution,
+multiple paired clients, or enabling/disabling the listener without a
+host restart. Manual UI, Windows isolation and reconnect verification
+are required.

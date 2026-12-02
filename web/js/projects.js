@@ -315,6 +315,10 @@ export function createProjects({ onSelection = () => {} } = {}) {
     activeAgents.title = running.map(agent => modelLabel(agent.model)).filter(Boolean).join(', ');
     if (activeAgents.textContent !== agentStatus) activeAgents.textContent = agentStatus;
     get('new-project').disabled = !ready || window.lyraDashboard?.scope === 'client';
+    if (window.lyraDashboard?.scope === 'client') {
+      taskParallel.checked = false;
+      taskParallel.disabled = true;
+    }
     for (const button of tree.querySelectorAll('.project-entry-more, .project-entry-add')) button.disabled = !ready;
     updateContextControls();
     for (const button of tree.querySelectorAll('.group-context-entry')) button.disabled = !ready;

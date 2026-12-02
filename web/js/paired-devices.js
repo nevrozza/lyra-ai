@@ -9,7 +9,9 @@ export function startPairedDevices(api, initial) {
   const scope = window.lyraDashboard.scope;
   selector.hidden = false;
   selector.value = scope;
-  selector.querySelector('[value="client"]').disabled = scope !== 'client';
+  const clientOption = selector.querySelector('[value="client"]');
+  clientOption.disabled = scope !== 'client' && !state?.paired;
+  const localButton = get('activate-local-projects');
   function error(message = '') {
     get('paired-error').hidden = !message;
     get('paired-error').textContent = message;
@@ -21,7 +23,7 @@ export function startPairedDevices(api, initial) {
   }
   function render() {
     const online = state?.transport === 'authenticated' && !state?.blocked;
-    get('paired-connection').textContent = !state ? 'Недоступно' : online ? 'Подключено' :
+    get('paired-connection').textContent = !state ? 'Недоступно' : !state.client_enabled ? 'Клиент приостановлен' : online ? 'Подключено' :
       state.transport === 'authenticating' ? 'Авторизация' : 'Ожидает подключения';
     get('paired-endpoint').textContent = state?.endpoint ?? '—';
     get('paired-detail').textContent = state?.blocked ? 'Доступ заблокирован' :
@@ -30,8 +32,14 @@ export function startPairedDevices(api, initial) {
     get('paired-pair').hidden = Boolean(state?.paired);
     get('paired-revoke').hidden = !state || (!state.paired && !state.blocked && !expiry);
     get('paired-revoke').disabled = busy;
+    get('paired-enabled').disabled = busy || !state;
     get('paired-engine').disabled = busy || !state?.paired || state.blocked;
-    if (!busy) get('paired-engine').checked = Boolean(state?.engine_control);
+    localButton.disabled = busy || !state || !state.client_enabled;
+    clientOption.disabled = scope !== 'client' && (!state?.paired || busy);
+    if (!busy) {
+      get('paired-engine').checked = Boolean(state?.engine_control);
+      get('paired-enabled').checked = Boolean(state?.client_enabled);
+    }
     if (state?.paired || state?.blocked) hide();
     if (expiry) {
       const seconds = Math.max(0, Math.ceil((expiry - Date.now()) / 1000));
@@ -70,12 +78,27 @@ export function startPairedDevices(api, initial) {
     if (confirm('Отозвать сопряжение? Активная работа клиента будет остановлена.')) mutate('revoke', {}, hide);
   };
   get('paired-engine').onchange = event => mutate('engine-control', { enabled: event.target.checked });
+  get('paired-enabled').onchange = event => mutate('client-enabled', { enabled: event.target.checked });
+  localButton.onclick = async () => {
+    const message = get('project-device-error');
+    message.hidden = true;
+    if (busy) return;
+    busy = true; render();
+    try { await api('/local/client-enabled', { enabled: false }); }
+    catch (e) { message.textContent = e.message; message.hidden = false; }
+    finally { busy = false; await refresh(); render(); }
+  };
   get('paired-hide').onclick = hide;
   get('paired-copy').onclick = async () => {
     try { await navigator.clipboard.writeText(get('paired-bundle').value); }
     catch { get('paired-bundle').select(); error('Скопируй выделенный код вручную.'); }
   };
   selector.onchange = async () => {
+    if (scope === 'local' && selector.value === 'client') {
+      selector.value = 'local';
+      await mutate('client-enabled', { enabled: true });
+      return;
+    }
     const preview = scope === 'client' && selector.value === 'local';
     inactive.hidden = !preview;
     split.hidden = preview;

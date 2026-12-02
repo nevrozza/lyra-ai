@@ -1,7 +1,7 @@
 //! Owner-only dashboard for a paired host. Exactly one App owns the
 //! mutable engine and project state; an authenticated epoch replaces the
 //! idle local App only after local work has stopped and references drain.
-use std::{io, path::PathBuf, sync::Arc, time::Duration};
+use std::{io, path::PathBuf, sync::{Arc, atomic::{AtomicBool, Ordering}}, time::Duration};
 
 use axum::{Json, Router, body::{Body, to_bytes}, extract::Request,
     http::{Method, StatusCode}, response::{IntoResponse, Response}};
@@ -34,11 +34,12 @@ pub(super) struct Dashboard {
     data: PathBuf,
     host: String,
     active: RwLock<Option<View>>,
+    client_enabled: AtomicBool,
 }
 
 impl Dashboard {
     pub(super) fn new(data: PathBuf, host: String) -> Self {
-        Self { data, host, active: RwLock::new(None) }
+        Self { data, host, active: RwLock::new(None), client_enabled: AtomicBool::new(true) }
     }
 
     pub(super) async fn install_local(&self, options: &Options, engines: &EngineServices) -> io::Result<()> {
@@ -63,7 +64,7 @@ impl Dashboard {
         // paired client may retry a fresh authenticated connection later.
         let Ok(mut active) = self.active.try_write() else { return Ok(false); };
         let Some(view) = active.as_ref() else { return Ok(false); };
-        if view.app.compute.is_some() { return Ok(false); }
+        if !self.client_enabled.load(Ordering::Acquire) || view.app.compute.is_some() { return Ok(false); }
         let Ok(admission) = view.app.context_admission.try_lock() else { return Ok(false); };
         if view.app.task.borrow().busy() || view.app.task.borrow().active_delegation_count() != 0 {
             return Ok(false);
@@ -81,6 +82,30 @@ impl Dashboard {
             while Arc::strong_count(&app) != 1 { tokio::time::sleep(Duration::from_millis(25)).await; }
         }).await.map_err(|_| io::Error::other("Local dashboard cleanup timed out; host stopped"))?;
         Ok(true)
+    }
+
+    pub(super) fn client_enabled(&self) -> bool { self.client_enabled.load(Ordering::Acquire) }
+
+    /// The owner may pause admission without deleting credentials. No
+    /// active local or client work is interrupted by changing the focus.
+    pub(super) fn set_client_enabled(&self, enabled: bool) -> Result<(), (StatusCode, &'static str)> {
+        let active = self.active.try_write().map_err(|_| (StatusCode::CONFLICT, "Wait for the current dashboard operation"))?;
+        let view = active.as_ref().ok_or((StatusCode::CONFLICT, "Device transition in progress"))?;
+        if enabled {
+            self.client_enabled.store(true, Ordering::Release);
+            return Ok(());
+        }
+        let _admission = view.app.context_admission.try_lock()
+            .map_err(|_| (StatusCode::CONFLICT, "Wait for the current execution admission"))?;
+        if view.app.task.borrow().busy() || view.app.task.borrow().active_delegation_count() != 0 {
+            return Err((StatusCode::CONFLICT, "Finish or stop active work before pausing the client"));
+        }
+        self.client_enabled.store(false, Ordering::Release);
+        if let Some(compute) = &view.app.compute {
+            view.app.task.send_modify(Snapshot::close);
+            compute.link.close();
+        }
+        Ok(())
     }
 
     pub(super) async fn install_remote(&self, app: Arc<App>) -> io::Result<()> {
@@ -167,7 +192,8 @@ impl Dashboard {
                     // Owner may manage existing chats/groups, never remove
                     // or rewrite the manifest-owned project identity.
                     "/projects/archive" | "/projects/archive/delete" => {
-                        if payload["project_session_id"].is_null() && payload["group_id"].is_null() {
+                        if payload["project_session_id"].is_null() && payload["group_id"].is_null()
+                            && !(path == "/projects/archive/delete" && payload["archived_chats_only"].as_bool() == Some(true)) {
                             return StatusCode::FORBIDDEN.into_response();
                         }
                         None
