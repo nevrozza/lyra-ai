@@ -181,6 +181,8 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
         Ok(()) => app.queue_ready.store(true, std::sync::atomic::Ordering::Release),
         Err((_, error)) => eprintln!("Could not recover project tasks; local queue disabled until restart: {error}"),
     }
+    // Launch configured engines before accepting paired or local work.
+    engine_startup::launch(&app).await;
     let access = Arc::new(paired_host::Access::new(options.clone(), data, app.clone()));
     access.restore().await;
     let router = assets::routes()
@@ -199,8 +201,6 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
             return Err(error);
         }
     }
-    // Start only explicitly enabled engines; a failed engine must not block Lyra.
-    engine_startup::launch(&app).await;
     let dispatch = tokio::spawn(projects::queue::dispatch(app.clone()));
     let model_discovery = tokio::spawn(discover_startup_models(app.clone(), preferred_model));
     let cleanup = tokio::spawn(models::clean_context_profiles(app.clone()));

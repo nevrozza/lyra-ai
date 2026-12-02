@@ -1488,14 +1488,14 @@ dialog::backdrop { background: #090b0da8; }
 /* RustingStrata management is deliberately available only in the RS profile. */
 .strata-management > .panel-header { gap: 8px; flex-wrap: wrap; }
 .strata-management > .strata-management-body { padding: 18px; border-top: 0; gap: 16px; }
-#strata-engine-service { margin: 0; padding: 12px; border: 0; background: var(--surface-inset); border-radius: 11px; }
+#strata-engine-service, #ollama-engine-service { margin: 0; padding: 12px; border: 0; background: var(--surface-inset); border-radius: 11px; }
 .strata-engine-controls { gap: 8px; align-items: center; }
 .strata-service-identity { flex: 1 1 100%; display: grid; gap: 4px; min-width: 0; }
 .strata-service-identity strong { font-weight: 650; font-size: .94rem; }
 #strata-engine-status { flex: auto; }
-#strata-engine-start:not(:disabled), #strata-settings-save:not(:disabled) { background: var(--accent); color: #1b2816; border-color: transparent; }
-#strata-engine-start:hover:not(:disabled), #strata-settings-save:hover:not(:disabled) { background: #d7f6b6; }
-#strata-engine-stop:not(:disabled) { color: #f0ac9c; }
+#strata-engine-start:not(:disabled), #ollama-start:not(:disabled), #strata-settings-save:not(:disabled) { background: var(--accent); color: #1b2816; border-color: transparent; }
+#strata-engine-start:hover:not(:disabled), #ollama-start:hover:not(:disabled), #strata-settings-save:hover:not(:disabled) { background: #d7f6b6; }
+#strata-engine-stop:not(:disabled), #ollama-stop:not(:disabled) { color: #f0ac9c; }
 .strata-open-link { min-height: 36px; padding: 8px 10px; }
 .strata-management .strata-import { gap: 8px; margin: 0; }
 .strata-management .strata-import label { font-size: .78rem; font-weight: 550; }

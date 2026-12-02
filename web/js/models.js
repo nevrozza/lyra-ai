@@ -273,7 +273,7 @@ export function createModels(session, { requestMetrics }) {
 
   function renderControls() {
     const ollamaOnline = Array.isArray(session.metrics?.installed_models);
-    const local = window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost';
+    const local = window.location.hostname === '127.0.0.1';
     const managed = session.metrics?.ollama_managed === true;
     const stopped = session.metrics?.ollama_confirmed_stopped === true;
     const blocked = isBlocked();
@@ -629,10 +629,7 @@ export function createModels(session, { requestMetrics }) {
       Object.values(session.run?.delegations ?? {}).filter(task => task.model === name);
     const delegated = delegations.length > 0;
     const resident = session.metrics?.rustingstrata_residency;
-    const loading = (!loaded && (action === 'pin' || action === 'load')) ||
-      (isStrataModel(name) && resident?.loading && resident.model === name) ||
-      (!loaded && delegations.some(task => isStrataModel(name) ?
-        task.phase === 'preparing_provider' : task.phase === 'awaiting_first_token'));
+    const loading = isModelLoading({ name, loaded, action, resident, delegations });
     const aiAction = delegated && !session.closed ? 'request' : session.run?.ai_model_actions?.[name];
     const expiry = Date.parse(loaded?.expires_at);
     const remaining = expiry - Date.now();
@@ -743,6 +740,16 @@ export function createModels(session, { requestMetrics }) {
   };
 }
 
+
+// Cold Ollama requests load on first inference, while RS prepares its
+// runner before Pi starts. Keep warm requests and startup phases distinct.
+export function isModelLoading({ name, loaded, action, resident, delegations = [] }) {
+  const strata = name?.startsWith('rustingstrata::');
+  return Boolean((!loaded && (action === 'pin' || action === 'load')) ||
+    (strata && resident?.loading && resident.model === name) ||
+    (!loaded && delegations.some(task => strata ?
+      task.phase === 'preparing_provider' : task.phase === 'awaiting_first_token')));
+}
 
 function createEngineStartupSettings() {
   const panel = get('engine-startup-settings');
