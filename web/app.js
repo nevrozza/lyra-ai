@@ -1,6 +1,8 @@
 import { createSessions } from './js/sessions.js';
 import { createDevices } from './js/devices.js';
 import { startLauncher } from './js/launcher.js';
+import { startPairedDevices } from './js/paired-devices.js';
+import { requestJson } from './js/api.js';
 import { createCommands } from './js/commands.js';
 import { createSkills } from './js/skills.js';
 import { createMcpServers } from './js/mcp-servers.js';
@@ -97,8 +99,8 @@ function showClosed() {
 
 function connect() {
   if (window.lyraDashboard) {
-    // EventSource cannot attach the owner Authorization header. Keep the
-    // secret out of query strings and use bounded authenticated polling.
+    // Only the explicit client-project view uses epoch-scoped polling.
+    // The permanent local dashboard keeps its ordinary event stream.
     const controller = new AbortController();
     stream = { close: () => controller.abort() };
     (async () => {
@@ -180,6 +182,7 @@ setInterval(() => {
 }, 1_000);
 
 initLayout();
-startLauncher();
+if (!window.lyraDashboard) startLauncher();
+startPairedDevices(requestJson);
 connect();
 telemetry.scheduleMetrics(0);
