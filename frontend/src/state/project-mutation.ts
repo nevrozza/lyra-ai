@@ -11,16 +11,16 @@ export function useProjectMutation(scope: Scope) {
   const [error, setError] = useState('');
   const mutation = useMutation({
     mutationKey: key,
-    mutationFn: ({ path, body }: { path: ProjectWrite; body: unknown }) => writeProject<unknown>(scope, path, body),
+    mutationFn: ({ path, body, target }: { path: ProjectWrite; body: unknown; target: Scope }) => writeProject<unknown>(target, path, body),
     retry: false,
     onSettled: (_data, _error, input) => {
       if (input.path === '/projects/pick-folder') return;
-      const catalog = keys.projects(scope);
+      const catalog = keys.projects(input.target);
       queueInvalidation(catalog, { queryKey: catalog });
-      const history = keys.histories(scope);
+      const history = keys.histories(input.target);
       queueInvalidation(history, { queryKey: history });
       if (input.path.startsWith('/projects/groups/')) {
-        const group = [...scopeKey(scope), 'group'];
+        const group = [...scopeKey(input.target), 'group'];
         queueInvalidation(group, { queryKey: group });
       }
     },
@@ -29,7 +29,7 @@ export function useProjectMutation(scope: Scope) {
     if (!canWrite(scope) || queries.isMutating({ mutationKey: key, exact: true })) return undefined;
     setError('');
     try {
-      return await mutation.mutateAsync({ path, body }) as T;
+      return await mutation.mutateAsync({ path, body, target: scope }) as T;
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : String(failure));
       return undefined;

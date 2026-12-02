@@ -78,18 +78,24 @@ export async function sendChat(scope: Scope, next: Omit<ChatRequest, 'request_id
     });
   }
 }
+const stopTokens = new Map<string, symbol>();
 export async function stopChat(scope: Scope, key: string, delegation: [string, { project_session_id: number | null }]) {
   if (chatState(key).stopping || delegation[1].project_session_id == null) return;
+  const token = Symbol('stop');
+  stopTokens.set(key, token);
   patchChat(key, { stopping: true });
   try {
     await writeProject<void>(scope, '/projects/run/stop', {
       delegation_id: Number(delegation[0]), project_session_id: delegation[1].project_session_id,
     });
   } catch (error) {
-    if (!(error instanceof ApiError && error.status === 404) && useChatState.getState().chats[key])
+    if (!(error instanceof ApiError && error.status === 404) && stopTokens.get(key) === token && useChatState.getState().chats[key])
       patchChat(key, { notice: error instanceof Error ? error.message : String(error), error: true });
   } finally {
-    if (useChatState.getState().chats[key]) patchChat(key, { stopping: false });
+    if (stopTokens.get(key) === token) {
+      stopTokens.delete(key);
+      if (useChatState.getState().chats[key]) patchChat(key, { stopping: false });
+    }
   }
 }
 

@@ -28,7 +28,7 @@ export function Projects() {
       </select>
     </header>
     {!scope ? <div className="panel-body secondary">Клиент недоступен или сопряжение изменилось.</div> :
-      <ProjectScope key={scope.kind === 'local' ? 'local' : scope.device} scope={scope}/>}
+      <ProjectScope key={JSON.stringify(scopeKey(scope))} scope={scope}/>}
   </section>;
 }
 

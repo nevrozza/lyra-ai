@@ -55,6 +55,7 @@ export function ChatComposer({ scope, project, chat, owner }: { scope: Scope; pr
   const busy = Boolean(active || ui.pending || queued || owner?.job?.status === 'running');
   const disabled = !writable || busy || action.pending;
   const notice = active?.[1].context_notice ?? run?.chat_context?.[chat.id] ?? (owner ? run?.chat_context?.[owner.id] : undefined);
+  const saveError = owner && run?.task_save_errors?.[owner.id];
   const canSend = !disabled && !recovery && Boolean(model && models.includes(model) && ui.draft.trim());
   const canStop = writable && !ui.stopping && !active?.[1].stopping && !action.pending;
   function submit() {
@@ -77,6 +78,7 @@ export function ChatComposer({ scope, project, chat, owner }: { scope: Scope; pr
   if (project.archived || chat.archived) return null;
   return <form className="react-composer" onSubmit={event => { event.preventDefault(); submit(); }}>
     {notice && <p className="secondary" role="status">{notice === 'full' ? 'Контекст модели заполнен. Увеличь окно контекста или начни новый чат.' : 'Контекст почти заполнен. Старые сообщения могут быть сжаты.'}</p>}
+    {saveError && <p className="settings-feedback" data-error="true" role="alert">Модель завершила работу, но результат не сохранён: {saveError}</p>}
     {ui.notice && <p className="settings-feedback" data-error={String(Boolean(ui.error))} role="status">{ui.notice}</p>}
     {action.error && <p className="settings-feedback" data-error="true" role="alert">{action.error}</p>}
     {ui.pending && !active && <p className="secondary" role="status">Запрос отправлен · ожидаем подтверждение Lyra…</p>}

@@ -6,7 +6,7 @@ import { useUi } from '../state/ui';
 import { useMetrics } from '../state/metrics';
 import { ModelSelect } from '../components/ModelSelect';
 import { useQuery } from '@tanstack/react-query';
-import { readScoped } from '../api/read';
+import { ApiError, readScoped } from '../api/read';
 import { keys } from '../state/query';
 import { Markdown } from '../components/Markdown';
 
@@ -233,7 +233,8 @@ function GroupContext({ scope, project, group, writable, close }: {
   const changed = draft != null && draft.brief !== draft.base;
   const conflict = changed && doc.data != null && draft.revision !== doc.data.brief_revision;
   const value = draft?.brief ?? doc.data?.brief ?? '';
-  const editable = writable && doc.data?.editable && !action.pending;
+  const denied = doc.error instanceof ApiError && [401, 403, 409].includes(doc.error.status);
+  const editable = writable && !denied && doc.data?.editable && !action.pending;
   function dismiss() {
     if (!changed || window.confirm('Закрыть без сохранения общей цели?')) close();
   }
@@ -261,7 +262,7 @@ function GroupContext({ scope, project, group, writable, close }: {
   return <Dialog title={group.name + ' · CONTEXT.md'} busy={action.pending} onClose={dismiss}>
     {doc.isPending && <p className="secondary">Загружаем контекст…</p>}
     {doc.error && <p className="settings-feedback" data-error="true">{doc.error.message}</p>}
-    {doc.data && <form onSubmit={event => void save(event)}>
+    {doc.data && !denied && <form onSubmit={event => void save(event)}>
       <label>Общая цель<textarea readOnly={!editable} value={value} onChange={event => {
         const brief = event.target.value;
         setDraft(current => ({ brief, base: current?.base ?? doc.data!.brief, revision: current?.revision ?? doc.data!.brief_revision }));

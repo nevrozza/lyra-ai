@@ -10,7 +10,7 @@ export const queries = new QueryClient({
       refetchOnWindowFocus: false,
       retry: (count, error) => count < 1 && !(error instanceof ApiError && error.status < 500),
     },
-    mutations: { retry: false },
+    mutations: { retry: false, networkMode: 'always', gcTime: 30_000 },
   },
 });
 export const keys = {
