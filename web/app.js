@@ -95,6 +95,30 @@ function showClosed() {
 }
 
 function connect() {
+  if (window.lyraDashboard) {
+    // EventSource cannot attach the owner Authorization header. Keep the
+    // secret out of query strings and use bounded authenticated polling.
+    const controller = new AbortController();
+    stream = { close: () => controller.abort() };
+    (async () => {
+      let previous;
+      while (!controller.signal.aborted) {
+        try {
+          const response = await fetch('/dashboard/snapshot', { signal: controller.signal });
+          if (!response.ok) throw new Error('Dashboard unavailable');
+          const body = await response.text();
+          if (body !== previous || !session.online) {
+            previous = body;
+            acceptSnapshot(JSON.parse(body));
+          }
+        } catch {
+          if (!controller.signal.aborted && !session.closed) connectionState('waiting', 'Переподключение');
+        }
+        await new Promise(resolve => setTimeout(resolve, 500));
+      }
+    })();
+    return;
+  }
   stream = new EventSource('/events');
   stream.onopen = () => {
     if (!session.closed) {
@@ -108,8 +132,10 @@ function connect() {
   stream.onerror = () => {
     if (!session.closed) connectionState('waiting', 'Переподключение');
   };
-  stream.onmessage = (event) => {
-    const next = JSON.parse(event.data);
+  stream.onmessage = event => acceptSnapshot(JSON.parse(event.data));
+}
+
+function acceptSnapshot(next) {
     if (next.closed) {
       showClosed();
       return;
@@ -127,7 +153,6 @@ function connect() {
     }
     receiveRun(next);
     if (restarted) telemetry.resume();
-  };
 }
 
 function disconnect() {

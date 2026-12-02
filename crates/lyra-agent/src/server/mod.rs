@@ -9,6 +9,7 @@ mod compute_worker;
 mod devices;
 mod launcher_control;
 mod managed_runtime;
+mod paired_dashboard;
 mod paired_host;
 mod paired_metrics;
 mod paired_engines;
@@ -124,22 +125,8 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
         eprintln!("Could not recover project tasks: {error}");
     }
     let router = assets::routes()
-            .merge(runtime::routes())
-            .merge(devices::routes())
-            .merge(resources::routes())
-            .merge(runtime_profiles::routes())
-            .merge(delegation_quality::routes())
-            .merge(models::routes())
-            .merge(ollama_service::routes())
-            .merge(rustingstrata::routes())
-            .merge(ai_settings::routes())
-            .merge(mcp::routes())
-            .merge(mcp_servers::routes())
-            .merge(sessions::routes())
-            .merge(commands::routes())
-            .merge(skills::routes())
-            .merge(agents::routes())
-            .merge(projects::routes())
+        .merge(dashboard_api_routes())
+        .merge(mcp::routes())
     .layer(middleware::from_fn_with_state(app.clone(), local_only))
     .with_state(app.clone());
 
@@ -171,6 +158,26 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
     app.strata_models.shutdown();
     app.ollama_service.shutdown();
     result
+}
+
+// Common owner dashboard API. The paired adapter separately authenticates
+// owner requests and restricts project operations to the active scope.
+fn dashboard_api_routes() -> axum::Router<Arc<App>> {
+    runtime::routes()
+        .merge(devices::routes())
+        .merge(resources::routes())
+        .merge(runtime_profiles::routes())
+        .merge(delegation_quality::routes())
+        .merge(models::routes())
+        .merge(ollama_service::routes())
+        .merge(rustingstrata::routes())
+        .merge(ai_settings::routes())
+        .merge(mcp_servers::routes())
+        .merge(sessions::routes())
+        .merge(commands::routes())
+        .merge(skills::routes())
+        .merge(agents::routes())
+        .merge(projects::routes())
 }
 
 // Only provider process ownership is shared across paired epochs. Never

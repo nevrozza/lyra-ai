@@ -495,6 +495,8 @@ namespace LyraTray
                 arguments = "--paired-listen " + computeAddress + ":" + ComputePort + " --paired-ui-port " + ComputeUiPort;
                 if (startStrata) arguments += " --paired-start-rustingstrata";
                 if (provisioning) arguments += " --paired-install-runtime";
+                arguments += " --pi-agent-dir \"" + piDirectory + "\"" +
+                    " --startup-log \"" + Path.Combine(startupDirectory, "startup.log") + "\"";
                 installRuntime = false; // one explicit authorization only
             }
             else

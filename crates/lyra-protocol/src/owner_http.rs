@@ -29,6 +29,20 @@ impl Owner {
         }
     }
 
+    /// Same owner fragment credential, explicitly supplied in an Authorization
+    /// header for the shared dashboard. No cookies (which are port-agnostic),
+    /// URL query secrets, or authentication by loopback alone.
+    pub fn check_dashboard(&self, request: &Request) -> Result<(), StatusCode> {
+        self.check(request, None)?;
+        if request.method() != Method::GET
+            && !request.headers().get(header::ORIGIN).is_some_and(|origin|
+                origin.as_bytes() == format!("http://{}", self.host).as_bytes()) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        if !authorized(request.headers(), &self.token) { return Err(StatusCode::UNAUTHORIZED); }
+        Ok(())
+    }
+
     pub fn check(&self, request: &Request, mcp: Option<&Token>) -> Result<(), StatusCode> {
         let headers = request.headers();
         let host = headers.get(header::HOST).and_then(|value| value.to_str().ok());

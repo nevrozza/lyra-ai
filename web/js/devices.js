@@ -18,10 +18,10 @@ export function createDevices() {
   function render() {
     const ready = online && loaded && supported && !busy;
     version.disabled = !ready;
-    install.disabled = !ready || !validVersion(version.value.trim());
+    install.disabled = !ready || Boolean(window.lyraDashboard) || !validVersion(version.value.trim());
     list.disabled = !ready;
     const item = runtimes.find(item => id(item) === list.value);
-    remove.disabled = !ready || !item || same(item.root, selected?.root);
+    remove.disabled = !ready || Boolean(window.lyraDashboard) || !item || same(item.root, selected?.root);
     summary.textContent = !loaded ? '—' : !supported ? 'Только Windows' : selected ? 'Pi ' + selected.version : 'Не установлен';
   }
   async function load() {

@@ -19,17 +19,28 @@
         <button id="layout-reset" class="terminal-mode layout-reset" type="button" title="Сбросить ширину и состояние панелей">Сбросить раскладку</button>
         <div id="connection" class="connection" data-state="waiting"><span></span>Подключение</div>
         <a class="startup-link" href="/startup-log">Журнал запуска</a>
+        <button id="compute-log-open" class="terminal-mode" type="button" hidden>Журнал запуска</button>
       </div>
     </header>
 
     <section class="panel project-workspace" aria-labelledby="projects-title">
       <header class="panel-header project-workspace-header">
         <h2 id="projects-title">Проекты</h2>
+        <select id="project-device" aria-label="Устройство проектов" hidden>
+          <option value="local">Этот компьютер</option>
+          <option value="client">Lyra Client</option>
+        </select>
         <button id="project-sidebar-toggle" class="unload mobile-project-toggle" type="button" aria-controls="project-sidebar" aria-expanded="true">Чаты и проекты</button>
         <p id="project-active-agents" class="secondary" role="status" hidden></p>
         <button id="command-pending-link" class="unload command-pending-link" type="button" hidden>Запрос команды</button>
       </header>
       <div id="command-external-host" class="command-external-host" hidden></div>
+      <div id="inactive-project-catalog" class="panel-body" hidden>
+        <p class="secondary">Локальная очередь приостановлена, пока активен клиент. Можно переключить выполнение на этот ПК, сохранив сопряжение.</p>
+        <button id="activate-local-projects" class="unload" type="button">Работать на этом ПК</button>
+        <p id="project-device-error" class="secondary" role="alert" hidden></p>
+        <ul id="inactive-project-list"></ul>
+      </div>
       <div class="project-split">
         <aside id="project-sidebar" class="project-sidebar" aria-label="Проекты и чаты">
           <button id="new-project" class="unload project-new" type="button" disabled>＋ Новый проект</button>
@@ -259,6 +270,7 @@
           <details id="protected-runtime" class="model-roles system-resources">
             <summary class="compact-settings-summary"><span>Защищённый Pi runtime</span><span id="runtime-summary" class="compact-settings-value">—</span></summary>
             <p class="secondary">Используется Lyra Compute. Установка выбирает новую версию; удалить можно только невыбранные версии.</p>
+            <p id="compute-runtime-note" class="secondary" hidden>Изменять установленный runtime можно в Lyra Local, когда Compute остановлен.</p>
             <div class="device-fields">
               <label for="runtime-version">Версия Pi</label>
               <input id="runtime-version" value="latest" spellcheck="false">
@@ -503,6 +515,24 @@
       </div>
 
       <div class="activity">
+        <section id="paired-devices-panel" class="panel collapsible-panel" data-collapse="devices" aria-labelledby="devices-title" hidden>
+          <header class="panel-header"><h2 id="devices-title">Устройства</h2><span id="paired-connection" class="secondary" role="status">Подключение…</span></header>
+          <div class="panel-body paired-devices-body">
+            <div class="paired-device-row"><div><strong>Этот компьютер</strong><p class="secondary">Lyra Compute</p></div><code id="paired-endpoint">—</code></div>
+            <div class="paired-device-row"><div><strong>Lyra Client</strong><p id="paired-detail" class="secondary"></p></div>
+              <button id="paired-revoke" class="unload" type="button" hidden>Отозвать доступ</button></div>
+            <button id="paired-pair" class="unload" type="button" disabled>Подключить устройство</button>
+            <div id="paired-offer" class="device-fields" hidden>
+              <label for="paired-bundle">Одноразовый код</label><textarea id="paired-bundle" rows="5" readonly autocomplete="off" spellcheck="false"></textarea>
+              <div class="model-actions"><button id="paired-copy" class="unload" type="button">Копировать</button><button id="paired-hide" class="unload" type="button">Скрыть</button></div>
+              <p id="paired-expiry" class="secondary"></p>
+            </div>
+            <label class="resource-toggle-row" for="paired-enabled"><span>Разрешить выполнение на клиенте</span><span class="secondary">Без повторного сопряжения</span><input id="paired-enabled" type="checkbox" disabled></label>
+            <label class="resource-toggle-row" for="paired-engine"><span>Управление движками с клиента</span><span class="secondary">Ollama / RS</span><input id="paired-engine" type="checkbox" disabled></label>
+            <p class="secondary">Клиент использует только свои разрешённые проекты и защищённый Pi runtime.</p>
+            <p id="paired-error" class="secondary" role="alert" hidden></p>
+          </div>
+        </section>
         <section class="panel collapsible-panel" data-collapse="sessions-title" aria-labelledby="sessions-title">
           <header class="panel-header"><h2 id="sessions-title">MCP-вызовы оркестратора</h2></header>
           <div class="panel-body sessions-body">
@@ -872,6 +902,10 @@
         </div>
       </dl>
     </div>
+  </dialog>
+  <dialog id="compute-log-dialog">
+    <div class="dialog-heading"><h2>Журнал запуска</h2><button id="compute-log-close" class="unload" type="button">Закрыть</button></div>
+    <pre id="compute-log-text" class="secondary" style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:65vh;overflow:auto"></pre>
   </dialog>
   <template id="model-pin-icon">
     <svg class="list-model-pin" viewBox="0 0 16 16" role="img" aria-label="Закреплена в памяти" hidden>

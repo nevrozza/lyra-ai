@@ -257,7 +257,9 @@ fn storage_error(_: io::Error) -> Error {
 }
 
 async fn get_settings(State(app): State<Arc<App>>) -> Result<(HeaderMap, Json<Config>), Error> {
-    require_local(&app)?;
+    // HTTP adapters enforce owner access. Paired MCP still uses the
+    // separate require_local guard below and cannot read these credentials.
+    if app.lan_host.is_some() { require_local(&app)?; }
     app.mcp_servers.load().await.map(response).map_err(storage_error)
 }
 
@@ -266,7 +268,7 @@ async fn save_settings(
     headers: HeaderMap,
     Json(config): Json<Config>,
 ) -> Result<(HeaderMap, Json<Config>), Error> {
-    require_local(&app)?;
+    if app.lan_host.is_some() { require_local(&app)?; }
     config.validate().map_err(bad_request)?;
     // Keep the revision check, write and notification together when an
     // HTTP client disconnects. The blocking writer also retains its lock.

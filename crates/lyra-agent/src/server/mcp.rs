@@ -32,7 +32,7 @@ pub(super) fn routes() -> Router<Arc<App>> {
     Router::new().route("/mcp", post(handle))
 }
 
-fn validate_compute_call(compute: &super::node::Compute, name: &str, args: &Value) -> Result<(), String> {
+pub(super) fn validate_compute_call(compute: &super::node::Compute, name: &str, args: &Value) -> Result<(), String> {
     if !compute_tool(name) {
         return Err("COMPUTE_ONLY: tool unavailable on the compute server".into());
     }

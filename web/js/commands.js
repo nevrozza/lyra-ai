@@ -220,7 +220,7 @@ export function createCommands({ openChat }) {
 function createNotifications() {
   const button = get('command-notifications');
   const status = get('command-notification-status');
-  if (!navigator.serviceWorker || !window.Notification ||
+  if (window.lyraDashboard || !navigator.serviceWorker || !window.Notification ||
       !window.ServiceWorkerRegistration?.prototype.showNotification) {
     return { update() {} };
   }
