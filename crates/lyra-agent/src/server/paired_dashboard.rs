@@ -86,9 +86,8 @@ impl Dashboard {
 
     pub(super) async fn request(&self, mut request: Request) -> Response {
         // Keep this authenticated remote epoch alive for the complete request.
-        let active = self.remote.read().await;
-        let Some(view) = active.as_ref() else { return StatusCode::SERVICE_UNAVAILABLE.into_response(); };
-        if request.headers().get("x-lyra-dashboard-epoch").and_then(|value| value.to_str().ok()) != Some(view.epoch.as_str()) {
+        let Some((app, epoch)) = self.remote_view() else { return StatusCode::SERVICE_UNAVAILABLE.into_response(); };
+        if request.headers().get("x-lyra-dashboard-epoch").and_then(|value| value.to_str().ok()) != Some(epoch.as_str()) {
             return (StatusCode::CONFLICT, "Dashboard device changed; refresh without replaying the request").into_response();
         }
         if app.task.borrow().closed() { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
