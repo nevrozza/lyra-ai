@@ -104,18 +104,44 @@ function connect() {
     const controller = new AbortController();
     stream = { close: () => controller.abort() };
     (async () => {
-      let previous;
+      let previous, previousEpoch, offlineReadAt = 0;
+      const scope = window.lyraDashboard;
+      const enterOffline = () => {
+        scope.offline();
+        previous = previousEpoch = undefined;
+        needsResync = true;
+        session.run = undefined;
+        session.closed = false;
+        connectionState('waiting', 'Клиент не в сети');
+        if (scope.readable && Date.now() >= offlineReadAt) {
+          offlineReadAt = Date.now() + 3000;
+          void projects.refresh();
+        } else if (!scope.readable) projects.clearDeviceHistory();
+      };
       while (!controller.signal.aborted) {
         try {
-          const response = await fetch('/dashboard/snapshot', { signal: controller.signal });
-          if (!response.ok) throw new Error('Dashboard unavailable');
-          const body = await response.text();
-          if (body !== previous || !session.online) {
-            previous = body;
-            acceptSnapshot(JSON.parse(body));
+          if (!await scope.synchronize(controller.signal)) {
+            enterOffline();
+          } else {
+            const epoch = scope.epoch;
+            if (previousEpoch !== epoch) {
+              needsResync = true;
+              session.run = undefined;
+              connectionState('waiting', 'Подключение клиента');
+            }
+            const response = await fetch('/dashboard/snapshot', { signal: controller.signal });
+            if (!response.ok) throw new Error('Dashboard unavailable');
+            const body = await response.text();
+            const next = JSON.parse(body);
+            if (next.closed || !scope.activate(epoch)) throw new Error('Client disconnected');
+            if (body !== previous || previousEpoch !== epoch || !session.online) {
+              previous = body;
+              previousEpoch = epoch;
+              acceptSnapshot(next);
+            }
           }
         } catch {
-          if (!controller.signal.aborted && !session.closed) connectionState('waiting', 'Переподключение');
+          if (!controller.signal.aborted) enterOffline();
         }
         await new Promise(resolve => setTimeout(resolve, 500));
       }
