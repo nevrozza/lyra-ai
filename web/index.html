@@ -552,41 +552,103 @@
 
       <div class="activity">
         <section id="paired-devices-panel" class="panel collapsible-panel" data-collapse="devices" aria-labelledby="devices-title" hidden>
-          <header class="panel-header"><h2 id="devices-title">Устройства</h2><span id="paired-connection" class="secondary" role="status">Подключение…</span></header>
+          <header class="panel-header"><h2 id="devices-title">Устройства</h2><span id="paired-connection" class="runtime-state" data-state="waiting" role="status">Подключение…</span></header>
           <div class="panel-body paired-devices-body">
-            <div class="device-fields">
-              <label class="resource-toggle-row" for="remote-access-enabled"><span>Разрешить удалённые подключения</span><span class="secondary" id="remote-access-state">—</span><input id="remote-access-enabled" type="checkbox" disabled></label>
-              <label for="remote-access-endpoint">Адрес подключения · IPv4 и порт</label>
-              <input id="remote-access-endpoint" type="text" placeholder="192.168.1.10:8789" autocomplete="off" spellcheck="false" disabled>
-              <p class="secondary">Без перезапуска Lyra или движков. Чтобы изменить адрес, сначала отключи удалённый доступ.</p>
-              <p id="remote-access-error" class="secondary" role="status"></p>
-            </div>
-            <div id="paired-only-settings" class="device-fields" hidden>
-            <label class="resource-toggle-row" for="network-dashboard-enabled"><span>Доступ к дашборду по сети</span><span class="secondary">HTTPS · просмотр</span><input id="network-dashboard-enabled" type="checkbox" disabled></label>
-            <p class="secondary">Отдельная защищённая панель без локальных настроек, терминала и локальных проектов ПК. После выключения ключ отзывается.</p>
-            <div id="network-dashboard-details" class="device-fields" hidden>
-              <label for="network-dashboard-url">Приватная ссылка (с ключом доступа)</label>
-              <input id="network-dashboard-url" readonly autocomplete="off" spellcheck="false" type="password">
-              <div class="model-actions"><button id="network-dashboard-copy" class="unload" type="button">Копировать ссылку</button><button id="network-dashboard-reveal" class="unload" type="button">Показать</button></div>
-              <label for="network-dashboard-fingerprint">SHA-256 сертификата</label>
-              <textarea id="network-dashboard-fingerprint" rows="2" readonly spellcheck="false"></textarea>
-              <button id="network-dashboard-cert" class="unload" type="button">Сохранить публичный сертификат (.cer)</button>
-              <p class="secondary">На другом устройстве проверь отпечаток и установи доверие только к этому сертификату перед открытием приватной ссылки. Сертификат и ключ меняются при повторном включении.</p>
-            </div>
-            <p id="network-dashboard-error" class="secondary" role="status"></p>
-            <div class="paired-device-row"><div><strong>Этот компьютер</strong><p class="secondary">Lyra AI</p></div><code id="paired-endpoint">—</code></div>
-            <div class="paired-device-row"><div><strong>Lyra Client</strong><p id="paired-detail" class="secondary"></p></div>
-              <button id="paired-revoke" class="unload" type="button" hidden>Отозвать доступ</button></div>
-            <a id="client-dashboard-link" href="/client-dashboard" target="_blank" rel="noopener" hidden>Открыть проекты клиента ↗</a>
-            <button id="paired-pair" class="unload" type="button" disabled>Подключить устройство</button>
-            <div id="paired-offer" class="device-fields" hidden>
-              <label for="paired-bundle">Одноразовый код</label><textarea id="paired-bundle" rows="5" readonly autocomplete="off" spellcheck="false"></textarea>
-              <div class="model-actions"><button id="paired-copy" class="unload" type="button">Копировать</button><button id="paired-hide" class="unload" type="button">Скрыть</button></div>
-              <p id="paired-expiry" class="secondary"></p>
-            </div>
-            <label class="resource-toggle-row" for="paired-engine"><span>Управление движками с клиента</span><span class="secondary">Ollama / RS</span><input id="paired-engine" type="checkbox" disabled></label>
-            <p class="secondary">Клиент использует только свои разрешённые проекты и защищённый Pi runtime.</p>
-            <p id="paired-error" class="secondary" role="alert" hidden></p>
+            <section class="device-card" aria-labelledby="device-host-title">
+              <div class="device-card-heading">
+                <span class="device-card-icon"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/></svg></span>
+                <div class="device-card-identity"><h3 id="device-host-title">Этот компьютер</h3><span class="secondary">Lyra · вычислительный узел</span></div>
+                <span id="remote-access-state" class="device-status" data-state="offline">—</span>
+              </div>
+              <label class="pin pin-switch device-toggle" for="remote-access-enabled">
+                    <span class="device-toggle-copy"><strong>Удалённые подключения</strong><span class="secondary">Разрешить подключение Lyra Client по локальной сети</span></span>
+                    <input id="remote-access-enabled" class="visually-hidden" type="checkbox" role="switch" disabled><span class="settings-switch" aria-hidden="true"></span>
+                  </label>
+              <div class="device-fields device-endpoint">
+                <label for="remote-access-endpoint">Адрес подключения</label>
+                <div class="device-address-row">
+                  <input id="remote-access-endpoint" type="text" placeholder="Определяем адрес…" readonly spellcheck="false">
+                  <button id="remote-address-copy" class="unload" type="button" disabled title="Копировать адрес" aria-label="Копировать адрес"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg></button>
+                </div>
+                <p id="remote-access-hint" class="secondary">Определяем локальный IPv4.</p>
+                <details id="remote-address-settings" class="device-certificate device-address-settings">
+                  <summary><span>Настройки подключения</span><span id="remote-address-mode-summary" class="secondary">Авто</span><span class="disclosure-chevron" aria-hidden="true"></span></summary>
+                  <div class="device-fields">
+                    <label for="remote-address-mode">Выбор адреса</label>
+                    <select id="remote-address-mode" disabled><option value="auto">Авто · Ethernet / Wi-Fi</option><option value="manual">Вручную</option></select>
+                    <div id="remote-address-manual" class="device-fields" hidden>
+                      <label for="remote-address-interface">Сетевой интерфейс</label>
+                      <select id="remote-address-interface" disabled><option value="custom">Ввести IPv4 вручную</option></select>
+                      <div id="remote-address-custom-fields" class="device-fields">
+                        <label for="remote-address-custom">IPv4</label>
+                        <input id="remote-address-custom" type="text" placeholder="192.168.1.10" autocomplete="off" spellcheck="false" disabled>
+                      </div>
+                      <label for="remote-address-port">Порт</label>
+                      <input id="remote-address-port" type="number" min="1" max="65535" step="1" value="8789" disabled>
+                    </div>
+                    <p class="secondary">Авто использует порт 8789 и предпочитает Ethernet, затем Wi-Fi. Другие адаптеры можно выбрать вручную.</p>
+                  </div>
+                </details>
+              </div>
+              <p id="remote-access-error" class="device-feedback" role="status" hidden></p>
+            </section>
+            <div id="paired-only-settings" class="device-sections" hidden>
+              <section class="device-card" aria-labelledby="device-client-title">
+                <div class="device-card-heading">
+                  <span class="device-card-icon"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="16" height="12" rx="2"/><path d="m4 16-2 4h20l-2-4M10 18h4"/></svg></span>
+                  <div class="device-card-identity"><h3 id="device-client-title">Lyra Client</h3><span id="paired-detail" class="secondary">Ожидаем данные…</span></div>
+                  <span id="paired-client-state" class="device-status" data-state="offline" role="status">—</span>
+                </div>
+                <p id="paired-client-hint" class="secondary">Подключи ноутбук к Lyra для выполнения задач на этом ПК.</p>
+                <div class="device-actions">
+                  <button id="paired-pair" class="unload device-primary" type="button" disabled><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="4"/><path d="m11 11 9 9m-4-4 3-3m-6 0 3-3"/></svg><span id="paired-pair-label">Подключить устройство</span></button>
+                  <a id="client-dashboard-link" class="unload device-primary" href="/client-dashboard" target="_blank" rel="noopener" hidden>Проекты клиента <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 5h6v6m0-6-9 9M19 13v5a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h5"/></svg></a>
+                  <button id="paired-revoke" class="unload device-danger" type="button" hidden>Отозвать доступ</button>
+                </div>
+                <div id="paired-offer" class="device-fields device-offer" hidden>
+                  <div class="device-offer-heading"><strong>Одноразовый код</strong><span id="paired-expiry" class="device-status" data-state="waiting"></span></div>
+                  <p class="secondary">Вставь код в Lyra Client на ноутбуке. Не передавай его другим людям.</p>
+                  <textarea id="paired-bundle" aria-label="Одноразовый код сопряжения" rows="3" readonly autocomplete="off" spellcheck="false"></textarea>
+                  <div class="device-actions"><button id="paired-copy" class="unload device-primary" type="button"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>Копировать код</button><button id="paired-hide" class="unload" type="button">Скрыть код</button></div>
+                </div>
+                <div id="paired-permissions" class="device-permissions" hidden>
+                  <h4>Разрешения клиента</h4>
+                  <label class="pin pin-switch device-toggle" for="paired-engine">
+                    <span class="device-toggle-copy"><strong>Управление движками</strong><span class="secondary">Запуск и управление Ollama / RS</span></span>
+                    <input id="paired-engine" class="visually-hidden" type="checkbox" role="switch" disabled><span class="settings-switch" aria-hidden="true"></span>
+                  </label>
+                  <p class="secondary">Клиенту доступны только его разрешённые проекты и защищённый Pi Runtime.</p>
+                </div>
+                <p id="paired-error" class="device-feedback" role="alert" hidden></p>
+              </section>
+              <section class="device-card" aria-labelledby="device-web-title">
+                <div class="device-card-heading">
+                  <span class="device-card-icon"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M7 6.5h.01M10 6.5h.01"/></svg></span>
+                  <div class="device-card-identity"><h3 id="device-web-title">Сетевой дашборд</h3><span class="secondary">HTTPS · только просмотр</span></div>
+                  <span id="network-dashboard-state" class="device-status" data-state="offline" role="status">—</span>
+                </div>
+                <label class="pin pin-switch device-toggle" for="network-dashboard-enabled">
+                    <span class="device-toggle-copy"><strong>Доступ из браузера</strong><span class="secondary">Ресурсы и разрешённые клиентские проекты</span></span>
+                    <input id="network-dashboard-enabled" class="visually-hidden" type="checkbox" role="switch" disabled><span class="settings-switch" aria-hidden="true"></span>
+                  </label>
+                <p id="network-dashboard-hint" class="secondary">Без доступа к локальным настройкам, терминалу и проектам этого ПК.</p>
+                <div id="network-dashboard-details" class="device-fields device-network-details" hidden>
+                  <label for="network-dashboard-url">Приватная ссылка</label>
+                  <input id="network-dashboard-url" readonly autocomplete="off" spellcheck="false" type="password">
+                  <div class="device-actions"><button id="network-dashboard-copy" class="unload device-primary" type="button"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>Копировать ссылку</button><button id="network-dashboard-reveal" class="unload" type="button">Показать</button></div>
+                  <details id="network-dashboard-certificate" class="device-certificate">
+                    <summary><span>Сертификат HTTPS</span><span class="disclosure-chevron" aria-hidden="true"></span></summary>
+                    <div class="device-fields">
+                      <label for="network-dashboard-fingerprint">Отпечаток SHA-256</label>
+                      <textarea id="network-dashboard-fingerprint" rows="2" readonly spellcheck="false"></textarea>
+                      <button id="network-dashboard-cert" class="unload" type="button">Сохранить сертификат (.cer)</button>
+                      <p class="secondary">На другом устройстве проверь отпечаток и установи доверие только к этому сертификату перед открытием приватной ссылки.</p>
+                    </div>
+                  </details>
+                  <p class="secondary">При выключении доступ по ссылке отзывается. При повторном включении ключ и сертификат меняются.</p>
+                </div>
+                <p id="network-dashboard-error" class="device-feedback" role="status" hidden></p>
+              </section>
             </div>
           </div>
         </section>
