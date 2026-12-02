@@ -93,3 +93,12 @@ test('recovery targets original task and never retries cancelled or archived wor
   assert.equal(context.recoveryTarget({...project,archived:true},owner,'finish'),null);
   assert.equal(context.recoveryTarget(project,owner,'  '),null);
 });
+
+test('chat progress only claims model output after generation starts', () => {
+  for (const phase of [undefined, 'preparing', 'preparing_provider', 'connecting_workspace', 'preparing_pi', 'starting_pi', 'awaiting_provider', 'awaiting_first_token', 'finishing']) {
+    assert.notEqual(context.delegationProgress(phase), 'Модель отвечает…');
+  }
+  assert.equal(context.delegationProgress('generating'), 'Модель отвечает…');
+  assert.match(context.delegationProgress('connecting_workspace'), /клиента/);
+  assert.match(context.delegationProgress('awaiting_first_token'), /первый токен/);
+});
