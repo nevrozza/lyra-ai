@@ -89,6 +89,20 @@ impl Process {
         }
     }
 
+    // Early transport errors must stop the confined child before its staged
+    // history can be read. No retry or new prompt is sent.
+    pub(super) async fn terminate_protected(&mut self) -> Result<(), String> {
+        if !self.protected { return Err("Expected protected Pi process".into()); }
+        drop(self.stdin.take());
+        let child = self.child.as_mut().expect("Pi child");
+        if child.try_wait().map_err(|error| error.to_string())?.is_some() { return Ok(()); }
+        child.start_kill().map_err(|error| format!("Protected Pi termination failed: {error}"))?;
+        tokio::time::timeout(Duration::from_secs(5), child.wait()).await
+            .map_err(|_| "Protected Pi termination could not be confirmed".to_owned())?
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
     // EOF is not proof of process exit. Bound protected teardown, not generation.
     // The caller may import protected history only after this succeeds.
     pub(super) async fn wait(&mut self) -> Result<ExitStatus, String> {

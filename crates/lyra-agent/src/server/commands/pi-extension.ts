@@ -283,7 +283,12 @@ export default async function (pi) {
         });
         let reportedNearLimit = false;
         pi.on("session_before_compact", (_event, ctx) => ctx.ui.notify("lyra:context-compacting"));
-        pi.on("session_compact", (_event, ctx) => ctx.ui.notify("lyra:context-compacted"));
+        pi.on("session_compact", (_event, ctx) => {
+            // The new native summary supersedes the pre-run fallback.
+            // Do not keep old tool payloads alive or resurrect them later.
+            earlierMessages = [];
+            ctx.ui.notify("lyra:context-compacted");
+        });
         pi.on("session_compact_failed", ({ aborted }, ctx) => {
             if (!aborted) ctx.ui.notify("lyra:context-near-limit");
         });
@@ -295,11 +300,13 @@ export default async function (pi) {
             }
             const promptIndex = messages.findLastIndex(message => message.role === "user" &&
                 message.timestamp === promptTimestamp);
+            const earlierKeys = new Set(earlierMessages.map(message => message.role + ":" + message.timestamp));
             const historyPresent = messages.some(message => message.role === "compactionSummary" ||
-                earlierMessages.some(earlier => earlier.role === message.role &&
-                    earlier.timestamp === message.timestamp));
+                earlierKeys.has(message.role + ":" + message.timestamp));
             if (promptIndex < 0) return { messages };
-            if (!historyPresent) {
+            if (historyPresent) {
+                earlierMessages = [];
+            } else if (earlierMessages.length) {
                 messages = [...messages.slice(0, promptIndex), ...earlierMessages, ...messages.slice(promptIndex)];
             }
             return { messages: conversationContext(messages, promptTimestamp, textOnly) };

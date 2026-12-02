@@ -297,7 +297,8 @@ pub(super) async fn prepare<'a>(
     let config = config.to_path_buf();
     let protected_run = protected_runtime.map(|runtime| {
         let stage = &project_run.as_ref().expect("protected project run").0;
-        compute_worker::Run::new(runtime, stage, project.and_then(|project| project.session_file.as_deref()))
+        let cwd = remote_cwd.as_deref().expect("protected working directory");
+        compute_worker::Run::new(runtime, stage, cwd, project.and_then(|project| project.session_file.as_deref()))
     }).transpose().map_err(|error| format!("Could not stage protected Pi: {error}"))?;
     Ok(Prepared {
         policy: Policy { text_only, reviewing, remote, mcp_enabled, code_mode, native_checks, native_builds },
@@ -433,6 +434,9 @@ impl Prepared<'_> {
                 .as_deref()
                 .map(|path| (path, task))
         });
+        if protected.is_none() && let Some((path, _)) = session {
+            compute_worker::repair_local_history(path, workspace)?;
+        }
         let Policy { text_only, reviewing, remote, mcp_enabled, code_mode, native_checks, native_builds } = policy;
         let spawn = |mut command: Command| {
             command.env("PI_CODING_AGENT_DIR", pi_agent_dir);
