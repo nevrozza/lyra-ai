@@ -341,10 +341,6 @@ async fn execute_native(
     lyra_workspace::command::execute_native(&crate::data_directory(), workspace, script, actions, policy).await
 }
 
-pub(super) fn run_native_check(workspace: &Path, script: &str, policy: &super::sandbox::Policy, cancelled: impl Fn() -> bool) -> io::Result<serde_json::Value> {
-    lyra_workspace::command::run_native_check(&crate::data_directory(), workspace, script, policy, cancelled)
-}
-
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;

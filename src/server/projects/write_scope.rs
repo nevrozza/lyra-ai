@@ -2,8 +2,6 @@
 use std::{io, path::{Path, PathBuf}};
 
 pub(in crate::server) use lyra_workspace::write_scope::{FileVersions, resolve};
-#[cfg(unix)]
-pub(in crate::server) use lyra_workspace::write_scope::mutate_scoped;
 
 pub(in crate::server) fn mutate_with_skills(
     root: &Path,
