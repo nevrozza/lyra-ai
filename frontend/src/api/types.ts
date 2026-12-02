@@ -54,6 +54,14 @@ export interface Snapshot {
   model_action?: string | null;
   operation_model?: string | null;
   benchmark_running?: boolean;
+  benchmark_profile_running?: boolean;
+  benchmark_stop_requested?: boolean;
+  benchmark_stage?: string;
+  benchmark_trial?: [number, number, string];
+  benchmark_batch?: { active: boolean; current: number; entries: { model: string; state: string; error?: string }[] };
+  delegated_model?: string | null;
+  pinned?: boolean;
+  model_error?: string;
 }
 export interface PairStatus {
   device_id?: string | null;
@@ -65,12 +73,15 @@ export interface Metrics {
   cpu_percent: number | null;
   ram: Memory | null;
   gpus: { name: string; load: number | null; vram: Memory | null }[];
-  models: { name: string; context_length?: number }[] | null;
+  models: { name: string; context_length?: number; expires_at?: string; size_vram?: number; context_profile?: boolean }[] | null;
   installed_models: string[] | null;
   inference_models: string[];
   cached_ollama_models?: string[] | null;
   cached_rustingstrata_models?: string[] | null;
   inference_model_labels?: Record<string, string>;
   rustingstrata_catalog_online: boolean;
-  rustingstrata_residency?: { model: string | null; loading: boolean; pinned: boolean } | null;
+  rustingstrata_residency?: { model: string | null; loading: boolean; pinned: boolean; busy: number; supports_unload: boolean; context_tokens?: number } | null;
+  ollama_managed?: boolean;
+  ollama_confirmed_stopped?: boolean;
+  rustingstrata_confirmed_stopped?: boolean;
 }

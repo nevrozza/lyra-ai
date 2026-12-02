@@ -12,7 +12,25 @@ export default defineConfig({
     cors: false,
     fs: { allow: [fileURLToPath(new URL('..', import.meta.url))] },
     proxy: Object.fromEntries(
-      ['^/events$', '^/metrics$', '^/projects(?:/|$)', '^/local/status$', '^/local/client-history/', '^/client-api/', '^/lyra.svg$']
+      ['^/events, '^/projects(?:/|$)', '^/local/status$', '^/local/client-history/', '^/client-api/', '^/lyra.svg$']
+        .map(path => [path, { target, changeOrigin: true, bypass: (req: { method?: string }) => req.method === 'GET' ? undefined : false }])
+    ),
+  },
+  build: { target: 'es2022', sourcemap: false },
+});
+, '^/metrics, '^/projects(?:/|$)', '^/local/status$', '^/local/client-history/', '^/client-api/', '^/lyra.svg$']
+        .map(path => [path, { target, changeOrigin: true, bypass: (req: { method?: string }) => req.method === 'GET' ? undefined : false }])
+    ),
+  },
+  build: { target: 'es2022', sourcemap: false },
+});
+, '^/model/', '^/local/engine-startup, '^/projects(?:/|$)', '^/local/status$', '^/local/client-history/', '^/client-api/', '^/lyra.svg$']
+        .map(path => [path, { target, changeOrigin: true, bypass: (req: { method?: string }) => req.method === 'GET' ? undefined : false }])
+    ),
+  },
+  build: { target: 'es2022', sourcemap: false },
+});
+, '^/projects(?:/|$)', '^/local/status$', '^/local/client-history/', '^/client-api/', '^/lyra.svg$']
         .map(path => [path, { target, changeOrigin: true, bypass: (req: { method?: string }) => req.method === 'GET' ? undefined : false }])
     ),
   },

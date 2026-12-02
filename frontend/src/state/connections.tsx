@@ -28,9 +28,20 @@ function invalidate(scope: Scope, previous: Snapshot | undefined, next: Snapshot
       prefix.every((part, index) => query.queryKey[index] === part) &&
       query.queryKey[prefix.length + 1] === chat });
   }
-  if (scope.kind === 'local' && (!previous || previous.metrics_revision !== next.metrics_revision ||
-      previous.benchmark_revision !== next.benchmark_revision))
-    queueInvalidation(keys.metrics, { queryKey: keys.metrics });
+  if (scope.kind === 'local') {
+    if (!previous || previous.metrics_revision !== next.metrics_revision ||
+        previous.benchmark_revision !== next.benchmark_revision)
+      queueInvalidation(keys.metrics, { queryKey: keys.metrics });
+    if (!previous || previous.benchmark_revision !== next.benchmark_revision) {
+      const prefix = ['global', 'model-record'];
+      queueInvalidation(prefix, { queryKey: prefix });
+      const analysis = ['global', 'benchmark-analysis'];
+      queueInvalidation(analysis, { queryKey: analysis });
+      const estimate = ['global', 'context-estimate'];
+      queueInvalidation(estimate, { queryKey: estimate });
+    }
+    if (!previous) queueInvalidation(['global', 'settings'], { queryKey: ['global', 'settings'] });
+  }
 }
 
 function LocalEvents() {

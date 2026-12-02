@@ -4,6 +4,7 @@ import { useConnection } from '../state/connections';
 import { useMetrics } from '../state/metrics';
 import { useUi } from '../state/ui';
 import { QueryState } from '../components/QueryState';
+import { ModelDetails } from './ModelDetails';
 
 const isRs = (name: string) => name.startsWith('rustingstrata::');
 const sameModel = (left: string, right: string) => left === right || left === right + ':latest' || left + ':latest' === right;
@@ -44,7 +45,8 @@ export function Models() {
       { id: 'rs', title: 'RustingStrata', names: rs, live: data.rustingstrata_catalog_online },
     ].filter(section => provider === 'both' || section.id === provider);
   }, [data, provider]);
-  return <section className="panel react-models">
+  const inspected = sections.some(section => selected && section.names.includes(selected)) ? selected : sections[0]?.names[0] ?? sections.find(section => section.names.length)?.names[0];
+  return <div className="react-model-workspace"><section className="panel react-models">
     <header className="panel-header"><h2>Модели</h2>
       <div className="react-segments">{(['both', 'ollama', 'rs'] as const).map(item =>
         <button type="button" key={item} aria-pressed={provider === item} onClick={() => setProvider(item)}>
@@ -58,7 +60,7 @@ export function Models() {
           <ul className="model-list">{section.names.map(name => {
             const [mode, label] = modelState(name, data, run);
             const displayName = Object.hasOwn(data.inference_model_labels ?? {}, name) ? data.inference_model_labels![name] : (isRs(name) ? name.slice('rustingstrata::'.length) : name);
-            return <li key={name}><button type="button" aria-pressed={name === selected} onClick={() => select(name)}>
+            return <li key={name}><button type="button" aria-pressed={name === inspected} onClick={() => select(name)}>
               <span className="list-model-identity"><span className="list-model-name">{displayName}</span></span>
               <span className="list-model-status"><span className="list-model-state"><span className="model-dot" data-state={mode} aria-hidden="true"/>{label}</span></span>
             </button></li>;
@@ -67,5 +69,7 @@ export function Models() {
         </div>)}
       </QueryState>
     </div>
-  </section>;
+  </section>
+  {data && inspected && <ModelDetails key={inspected} name={inspected} data={data} run={run}/>}
+  </div>;
 }
