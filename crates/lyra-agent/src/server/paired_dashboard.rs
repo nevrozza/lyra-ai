@@ -42,6 +42,9 @@ impl Dashboard {
         Self { data, host, active: RwLock::new(None), client_enabled: AtomicBool::new(true) }
     }
 
+    /// Actual loopback owner authority; never derived from the paired peer.
+    pub(super) fn host(&self) -> &str { &self.host }
+
     pub(super) async fn install_local(&self, options: &Options, engines: &EngineServices) -> io::Result<()> {
         let app = super::build_app(options, self.data.clone(), self.host.clone(), None, None,
             projects::Store::new(self.data.join("projects")), None, self.data.join("delegation-quality.json"), engines)?;
