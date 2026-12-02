@@ -313,8 +313,10 @@ async fn start(
     ExtractState(app): ExtractState<Arc<App>>,
     headers: HeaderMap,
 ) -> Result<Json<View>, HttpError> {
+    let _admission = app.context_admission.lock().await;
+    if app.other_scope_busy() { return Err((StatusCode::CONFLICT, "The other Lyra workspace is busy".into())); }
     let task = app.task.clone();
-    request(app, headers, move |state, settings, data| {
+    request(app.clone(), headers, move |state, settings, data| {
         if task.borrow().closed() {
             return Err((
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -334,7 +336,7 @@ async fn stop(
     let admission = app.context_admission.lock().await;
     let using_engine = {
         let state = app.task.borrow();
-        if state.busy() { return Err((StatusCode::CONFLICT, "Сначала дождись активной операции Lyra.".into())); }
+        if app.other_scope_busy() || state.busy() { return Err((StatusCode::CONFLICT, "Сначала дождись активной операции Lyra.".into())); }
         let active = state.active_context_profiles();
         active
             .iter()
