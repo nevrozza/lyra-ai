@@ -5,7 +5,7 @@ use tokio::{io::{AsyncRead, AsyncReadExt}, sync::watch, time::timeout};
 use super::process_tree;
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(300);
-pub const OUTPUT_LIMIT: usize = 3500;
+const OUTPUT_LIMIT: usize = 3500;
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -201,3 +201,24 @@ impl Tail {
     }
 }
 
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn preserves_exit_code_and_bounds_both_output_streams() {
+        let (_sender, mut actions) = watch::channel(None);
+        let result = execute(
+            &std::env::temp_dir(),
+            "i=0; while [ \"$i\" -lt 4000 ]; do printf é; i=$((i + 1)); done; printf out; printf err >&2; exit 7",
+            &mut actions,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.status, "exited");
+        assert_eq!(result.exit_code, Some(7));
+        assert!(result.output_truncated);
+        assert!(result.stdout.len() <= OUTPUT_LIMIT && result.stdout.ends_with("out"));
+        assert_eq!(result.stderr, "err");
+    }
+}

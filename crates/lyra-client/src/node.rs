@@ -121,8 +121,6 @@ impl Workspace<'_> {
                 #[cfg(not(unix))]
                 {
                 let target = if request["path"].as_str() == Some(".") {
-                    #[cfg(target_os = "linux")]
-                    super::sandbox::reject_nested_mounts(self.root, self.root)?;
                     self.root.to_path_buf()
                 } else {
                     self.root_guard.resolve(relative_path(request)?, true)?

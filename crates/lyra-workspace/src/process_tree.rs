@@ -121,7 +121,8 @@ mod platform {
 }
 
 pub use platform::Tree;
-pub use platform::{SHELL, shell, start};
+pub use platform::SHELL;
+pub(crate) use platform::{shell, start};
 
 pub struct ManagedChild {
     child: Child,

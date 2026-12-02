@@ -178,7 +178,7 @@ fn validate_output_tree(workspace: &Path, root: &Path) -> io::Result<()> {
     Ok(())
 }
 #[cfg(target_os = "linux")]
-pub fn reject_nested_mounts(workspace: &Path, root: &Path) -> io::Result<()> {
+pub(crate) fn reject_nested_mounts(workspace: &Path, root: &Path) -> io::Result<()> {
     // dev() alone does not detect same-filesystem bind mounts. Mountinfo
     // encodes whitespace and backslashes as octal byte escapes.
     use std::os::unix::ffi::OsStringExt;
@@ -209,13 +209,13 @@ pub fn reject_nested_mounts(workspace: &Path, root: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub struct Prepared {
-    pub command: Command,
+pub(crate) struct Prepared {
+    pub(crate) command: Command,
     // Keep scratch alive until the process and its output collection finish.
     _scratch: tempfile::TempDir,
 }
 
-pub fn prepare(data: &Path, workspace: &Path, script: &str, policy: &Policy) -> io::Result<Prepared> {
+pub(crate) fn prepare(data: &Path, workspace: &Path, script: &str, policy: &Policy) -> io::Result<Prepared> {
     policy.backend()?;
     if script.trim().is_empty() || script.len() > 4000 || script.contains('\0') {
         return Err(denied("Expected a nonempty native check command (max 4000 bytes)"));
