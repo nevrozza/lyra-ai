@@ -8,7 +8,7 @@ into the executable/release flow.
 ## Development
 
 Start the existing Lyra on loopback port 8787, then from this directory run
-`npm install` and `npm run dev`. The Vite preview listens on 127.0.0.1:5173.
+`npm ci` and `npm run dev`. The Vite preview listens on 127.0.0.1:5173.
 The preview currently forwards reads only. Production will serve bundled static files
 from Rust, with no Node server or external browser dependencies.
 
@@ -21,7 +21,7 @@ Architecture:
 - No chat history in localStorage. Inactive histories expire from memory.
 - Use coalesced revision-triggered invalidation rather than reloading on tab changes.
 - Preserve model filter, chat selection and scroll across tab mounts; retain at most eight inactive chat histories.
-- Four dependency-free scope/navigation/revision tests passed using Node 22.16.0. Full dependency install/build has not been verified (registry unavailable in the editing environment).
+- The temporary GitHub Actions verification branch generated the npm lockfile and passed all 31 frontend tests, TypeScript checking and the Vite production build.
 
 Migration checklist:
 - [x] Typed transport, isolated cache keys, navigation, connection lifecycle.
@@ -45,10 +45,11 @@ Migration checklist:
 - [x] Client network viewer using only its restricted read endpoint; in-app navigation.
 - [ ] Client shared design parity and integration verification.
 - [x] Opt-in Rust embedding of both production React entries and content-addressed Vite assets.
-- [ ] Reproducible npm lockfile, release integration, typecheck/build and regression tests.
+- [x] Committed npm lockfile, verified locked install, typecheck, production build and 31 frontend regression tests.
+- [ ] Native integration smoke tests, final release integration and manual UI checks.
 - [ ] Remove old dashboard entry/controllers only after parity; final single PR.
 
-Dependency installation and production build must be verified before release.
+Dependency installation and production build have been verified on GitHub Actions; the runtime UI and final native release builds still require verification.
 
 ## Embedded preview (not the final release path)
 
@@ -56,6 +57,7 @@ After installing frontend dependencies, run:
 
 ```sh
 cd frontend
+npm ci
 npm run build
 cd ..
 cargo run --locked -p lyra-agent --features react-ui
@@ -87,6 +89,6 @@ release cutover.
 runs `npm ci` when dependencies or Node/platform change, typechecks/builds
 when inputs change, and verifies output content hashes before reusing a build.
 It does not download Node, automatically generate a lockfile, or enable CI.
-A clean build currently needs a developer with registry access to generate and
-commit the lockfile. Do not remove the legacy UI until this and the real build
-are verified.
+The generated npm lockfile is committed. A fresh build requires npm registry access unless dependencies are already cached. Do not remove the legacy UI until the remaining runtime and packaging checks are addressed.
+
+Verification workflow is isolated in `refactor/react-dashboard-check` and is not included in the eventual PR. See https://github.com/nevrozza/lyra-ai/actions/runs/46995774606 for the verified frontend and native checks.
