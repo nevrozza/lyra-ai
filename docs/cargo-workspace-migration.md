@@ -60,3 +60,10 @@ The temporary workflow was removed. No builds or tests were run.
 
 Stage 3 lockfile resolution succeeded in GitHub Actions run 46775471783.
 The temporary workflow was removed. No builds or tests were run.
+
+Stage 4 lockfile resolution and locked Cargo metadata succeeded in GitHub
+Actions run 46778344032. Cargo.lock was unchanged by regeneration.
+The temporary workflow was removed. All 80 original source-tree files
+were relocated (74 have identical blobs); all 62 inspected compile-time
+include targets exist at their new resolved paths. No builds or tests
+were run.
