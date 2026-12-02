@@ -6,3 +6,60 @@
 #resource-bars{display:grid;gap:12px;margin:12px 0 22px}.resource-heading{display:flex;justify-content:space-between;align-items:baseline;gap:10px;flex-wrap:wrap}.resource-heading span{font-size:13px;color:var(--muted)}.resource-gauge{display:grid;gap:5px}.resource-gauge progress{width:100%;height:8px;accent-color:var(--accent);border:0}.gpu-resource,.provider-panel{display:grid;gap:10px;padding:12px;border:1px solid var(--line);border-radius:10px}.provider-panel{margin:8px 0}.provider-panel p{margin:0}.model-catalog{display:grid;gap:5px;max-height:180px;overflow:auto;padding:6px 0}.model-catalog code{overflow-wrap:anywhere}
 
 #endpoint-form{display:grid;gap:8px;margin:12px 0} #endpoint-form input{min-width:0;width:100%;padding:10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--text);font:inherit}
+
+
+/* The paired client shares the host visual language. Other owner pages
+   using this stylesheet keep their existing light/dark preferences. */
+body.lyra-client {
+  color-scheme: dark;
+  --bg: #141618; --panel: #1c1f22; --text: #e9ebed; --muted: #a2aab2;
+  --line: #34383d; --accent: #c5ed97; --raised: #24282c;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  accent-color: var(--accent);
+}
+.lyra-client .client-shell { max-width: 1200px; margin: 0 auto; padding: 0 clamp(16px,3vw,32px) 28px; display: grid; gap: 14px; align-items: start; grid-template: "header header" auto "error error" auto "connection resources" auto "projects resources" auto "projects mcp" auto "approvals approvals" auto / minmax(0,1.05fr) minmax(0,1fr); }
+.lyra-client .client-header { grid-area: header; margin: 0; padding: 20px 0; border-bottom: 1px solid var(--line); }
+.lyra-client #error { grid-area: error; margin: 0; color: #f0ac9c; border-color: #695044; }
+.lyra-client .client-connection { grid-area: connection; }
+.lyra-client .client-resources { grid-area: resources; }
+.lyra-client .client-projects { grid-area: projects; }
+.lyra-client .client-mcp { grid-area: mcp; }
+.lyra-client .client-approvals { grid-area: approvals; }
+.lyra-client h1 { font-size: 27px; letter-spacing: -.06em; line-height: 1.15; }
+.lyra-client .client-star { display: inline-block; font-size: 13px; vertical-align: top; margin: 1px 5px 0 1px; color: var(--accent); }
+.lyra-client .client-word { color: var(--muted); font-weight: 450; letter-spacing: -.04em; font-size: .78em; }
+.lyra-client h2 { font-size: 16px; font-weight: 650; letter-spacing: -.02em; margin-bottom: 12px; }
+.lyra-client section h2:not(:first-child) { margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--line); }
+.lyra-client section { margin: 0; padding: 18px; border-color: #2b3034; border-radius: 14px; min-width: 0; }
+.lyra-client .badge { display: inline-flex; gap: 8px; align-items: center; border: 0; color: var(--muted); background: var(--raised); border-radius: 8px; }
+.lyra-client .badge::before { content: ''; width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
+.lyra-client .badge[data-state="ready"] { color: var(--accent); }
+.lyra-client .badge[data-state="ready"]::before { background: var(--accent); box-shadow: 0 0 0 3px #c5ed9718; }
+.lyra-client .row, .lyra-client .buttons { flex-wrap: wrap; gap: 9px; }
+.lyra-client button { font: 550 13px/1.35 inherit; font-family: inherit; font-size: 13px; font-weight: 550; min-height: 34px; background: var(--raised); border-color: var(--line); color: var(--text); border-radius: 9px; white-space: normal; }
+.lyra-client button:hover:not(:disabled) { background: #30363b; border-color: #555e67; }
+.lyra-client :is(#pair,#add-project,#save-endpoint):not(:disabled) { background: var(--accent); color: #1b2816; border-color: transparent; }
+.lyra-client :is(button,input,textarea):focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.lyra-client input[type="checkbox"] { flex: 0 0 auto; width: 36px; height: 21px; margin: 0; background: #3a4046; border-color: #535b63; }
+.lyra-client input[type="checkbox"]::before { width: 15px; height: 15px; top: 2px; left: 2px; background: #cbd0d4; }
+.lyra-client input[type="checkbox"]:checked { background: var(--accent); border-color: var(--accent); }
+.lyra-client input[type="checkbox"]:checked::before { left: 17px; background: #263822; }
+.lyra-client .item { border-color: #2b3034; padding-block: 14px; overflow-wrap: anywhere; }
+.lyra-client #project-form, .lyra-client #pairing { gap: 10px; }
+.lyra-client .resource-heading strong { font-size: .84rem; font-weight: 600; }
+.lyra-client .resource-gauge progress { height: 8px; appearance: none; border-radius: 5px; background: var(--raised); }
+.lyra-client progress::-webkit-progress-bar { background: var(--raised); border-radius: 5px; }
+.lyra-client progress::-webkit-progress-value { background: var(--accent); border-radius: 5px; }
+.lyra-client progress::-moz-progress-bar { background: var(--accent); border-radius: 5px; }
+.lyra-client .gpu-resource, .lyra-client .provider-panel { border: 0; background: var(--bg); border-radius: 11px; }
+.lyra-client #resource-bars { margin-bottom: 15px; }
+.lyra-client #endpoint, .lyra-client #compute-address { display: block; padding: 10px; border-radius: 8px; background: var(--bg); }
+.lyra-client .hint { line-height: 1.5; }
+@media (max-width: 800px) {
+  .lyra-client .client-shell { grid-template: "header" "error" "connection" "projects" "approvals" "resources" "mcp" / minmax(0,1fr); }
+}
+@media (max-width: 520px) {
+  .lyra-client .client-header { flex-direction: row; align-items: center; flex-wrap: wrap; gap: 10px; }
+  .lyra-client section { padding: 14px; }
+  .lyra-client .client-shell { gap: 12px; }
+}

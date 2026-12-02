@@ -1367,3 +1367,15 @@ dialog::backdrop { background: #090b0da8; }
 @media (prefers-reduced-motion: reduce) {
   .dashboard-navigation *, .project-workspace *, .resource-toggle-row * { transition-duration: 0s !important; }
 }
+
+/* Keep the model workspace legible when stacked at narrow widths. */
+@media (width < 1180px) {
+  .shell:not([data-view="models"]) .model-benchmark { padding: 0 18px 18px; }
+  .shell:not([data-view="models"]) .benchmark-body { padding: 0; }
+}
+@media (width < 900px) {
+  .shell[data-view="models"] .benchmark-body { padding: 0; }
+}
+.project-workspace-header select { max-width: min(45%, 250px); padding: 7px 10px; font-size: .79rem; border: 1px solid var(--line); border-radius: 8px; background: var(--surface-inset); color: var(--text); }
+#remote-access-error:not(:empty), #network-dashboard-error:not(:empty) { color: #e0bf83; }
+#remote-access-error:empty, #network-dashboard-error:empty { display: none; }

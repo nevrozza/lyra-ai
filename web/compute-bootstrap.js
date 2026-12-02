@@ -18,17 +18,25 @@ try {
     const request = new Request(input, init);
     const url = new URL(request.url);
     if (url.origin !== location.origin) return nativeFetch(input, init);
+    // Shared engine/model data remains readable through the ordinary owner
+    // endpoints. Project, session and command traffic stays in this epoch.
+    const scoped = url.pathname === '/dashboard/snapshot' ||
+      ['/projects', '/sessions', '/commands'].some(path => url.pathname === path || url.pathname.startsWith(path + '/'));
+    if (!scoped) {
+      if (request.method === 'GET' || request.method === 'HEAD') return nativeFetch(request);
+      return new Response('Глобальные настройки доступны в локальной Lyra', { status: 403 });
+    }
     const headers = new Headers(request.headers);
     headers.set('X-Lyra-Dashboard-Epoch', window.lyraDashboard.epoch);
     const options = { method: request.method, headers, cache: 'no-store', redirect: 'error', signal: request.signal };
     if (request.method !== 'GET' && request.method !== 'HEAD') options.body = await request.arrayBuffer();
     return nativeFetch('/client-api' + url.pathname + url.search, options);
   };
-  const banner = document.createElement('p');
-  banner.textContent = 'Проекты подключённого клиента · ';
-  const back = document.createElement('a'); back.href = '/'; back.textContent = 'Локальная Lyra';
-  banner.append(back); document.body.prepend(banner);
-  document.getElementById('compute-runtime-note').hidden = false;
+  const device = document.getElementById('project-device');
+  device.hidden = false;
+  device.value = 'client';
+  device.onchange = () => { if (device.value === 'local') location.assign('/'); };
+  document.querySelector('.identity').setAttribute('title', 'Проекты подключённого клиента');
   await import('./app.js');
   const timer = setInterval(async () => {
     try {

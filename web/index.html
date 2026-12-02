@@ -121,7 +121,7 @@
            <p id="project-archive-notice" class="secondary project-feedback" hidden></p>
           <form id="project-prompt-form" class="project-composer" hidden>
             <label for="project-prompt" class="visually-hidden">Сообщение для Lyra</label>
-            <textarea id="project-prompt" rows="1" placeholder="Спроси модель…" aria-label="Сообщение для Lyra" required></textarea>
+            <textarea id="project-prompt" rows="1" placeholder="Сообщение для Lyra…" aria-label="Сообщение для Lyra" required></textarea>
             <button id="send-project-prompt" type="submit" aria-label="Отправить" title="Отправить (Enter)">
               <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5m-7 7 7-7 7 7"/></svg>
             </button>
@@ -522,8 +522,7 @@
             <div class="device-fields">
               <label class="resource-toggle-row" for="remote-access-enabled"><span>Разрешить удалённые подключения</span><span class="secondary" id="remote-access-state">—</span><input id="remote-access-enabled" type="checkbox" disabled></label>
               <label for="remote-access-endpoint">Адрес подключения · IPv4 и порт</label>
-              <input id="remote-access-endpoint" list="remote-access-addresses" placeholder="192.168.1.10:8789" autocomplete="off" spellcheck="false" disabled>
-              <datalist id="remote-access-addresses"></datalist>
+              <input id="remote-access-endpoint" type="text" placeholder="192.168.1.10:8789" autocomplete="off" spellcheck="false" disabled>
               <p class="secondary">Без перезапуска Lyra или движков. Чтобы изменить адрес, сначала отключи удалённый доступ.</p>
               <p id="remote-access-error" class="secondary" role="status"></p>
             </div>
