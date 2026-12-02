@@ -205,7 +205,7 @@ async fn serve_epoch(mut link: HostLink, options: &Options, data: &Path, host: A
         alias: "paired-client".into(), roots: std::sync::RwLock::new(roots),
         link: handle.clone(), slot: Mutex::default(), pi_runtime: runtime(options)?,
     };
-    let app = super::build_app(options, data.to_path_buf(), "paired-client".into(), None,
+    let app = super::build_app(options, data.to_path_buf(), dashboard.host().to_owned(), None,
         Some(compute), store, None, directory.join("delegation-quality.json"), engines)?;
     let _shutdown = EpochShutdown(&app);
     if let Err((_, error)) = app.projects.recover_tasks() {
