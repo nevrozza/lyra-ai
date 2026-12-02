@@ -43,7 +43,7 @@ async fn settings(State(app):State<Arc<App>>) -> Json<ResourceLimits> { Json(app
 async fn save(State(app):State<Arc<App>>, Json(limits):Json<ResourceLimits>) -> Result<Json<ResourceLimits>,(StatusCode,String)> {
     if !limits.valid() {return Err((StatusCode::BAD_REQUEST,"Resource percentages must be between 10 and 100".into()));}
     let _admission=app.context_admission.lock().await;
-    if app.task.borrow().busy() {return Err((StatusCode::CONFLICT,"Wait for active work before changing memory limits".into()));}
+    if app.other_scope_busy() || app.task.borrow().busy() {return Err((StatusCode::CONFLICT,"Wait for active work before changing memory limits".into()));}
     app.resources.set(limits).map_err(|error|(StatusCode::INTERNAL_SERVER_ERROR,error.to_string()))?;
     app.task.send_modify(crate::run::Snapshot::model_record_changed);
     Ok(Json(limits))

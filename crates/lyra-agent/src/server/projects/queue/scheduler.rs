@@ -106,6 +106,7 @@ async fn start_next(app: &Arc<App>, bypassed_head: &mut Option<u64>) -> Result<b
         }
         let parallel = app.compute.is_none() && task.job.parallel && provider == Provider::Ollama;
         let _admission = app.context_admission.lock().await;
+        if app.other_scope_busy() { return Ok(true); }
         if app.compute.is_some() && app.task.borrow().active_delegation_count() != 0 {
             break;
         }

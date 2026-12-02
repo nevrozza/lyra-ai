@@ -247,7 +247,7 @@ async fn read(State(app):State<Arc<App>>,Query(filter):Query<Filter>)->Result<Js
 async fn reset(State(app):State<Arc<App>>,Json(filter):Json<Filter>)->Result<StatusCode,(StatusCode,String)>{
     if filter.model.as_deref().is_some_and(|m|ModelRef::parse(m).is_err()){return Err((StatusCode::BAD_REQUEST,"Invalid model".into()));}
     let _admission=app.context_admission.lock().await;
-    if app.task.borrow().busy(){return Err((StatusCode::CONFLICT,"Wait for active work before clearing statistics".into()));}
+    if app.other_scope_busy() || app.task.borrow().busy(){return Err((StatusCode::CONFLICT,"Wait for active work before clearing statistics".into()));}
     app.runtime_profiles.reset(filter.model.as_deref()).map_err(|e|(StatusCode::INTERNAL_SERVER_ERROR,e.to_string()))?;
     app.delegation_quality.reset(filter.model.as_deref()).map_err(|e|(StatusCode::INTERNAL_SERVER_ERROR,e.to_string()))?;
     app.task.send_modify(crate::run::Snapshot::model_record_changed);

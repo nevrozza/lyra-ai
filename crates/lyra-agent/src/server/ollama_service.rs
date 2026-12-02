@@ -219,7 +219,7 @@ async fn start(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Status
     }
     // Serialize starting a managed provider with benchmark admission.
     let admission = app.context_admission.lock().await;
-    if app.task.borrow().benchmark_model().is_some() {
+    if app.other_scope_busy() || app.task.borrow().benchmark_model().is_some() {
         return Err((StatusCode::CONFLICT, "Cannot start Ollama during a benchmark".into()));
     }
     let preferred = app.task.borrow().model().map(str::to_owned);

@@ -160,7 +160,9 @@ static COMPUTE_HTML: LazyLock<String> = LazyLock::new(|| {
     DASHBOARD_HTML.replace("src=\"/app.js\"", "src=\"/compute-bootstrap.js\"")
 });
 
-pub(super) fn routes() -> Router<Arc<App>> { shared_routes(false) }
+pub(super) async fn client_page() -> Html<&'static str> { Html(COMPUTE_HTML.as_str()) }
+
+pub(super) fn routes() -> Router<Arc<App>> { shared_routes(false).route("/client-dashboard", get(client_page)) }
 
 pub(super) fn shared_routes<S: Clone + Send + Sync + 'static>(compute: bool) -> Router<S> {
     let mut router = Router::new().route("/", get(move || async move {

@@ -228,7 +228,7 @@ async fn context_estimate(
         .await.ok().flatten().unwrap_or_default();
     let metrics = app.metrics.lock().await.sample().await;
     let record = app.benchmarks.get(&model).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let reclaimable = if app.task.borrow().busy() { 0 } else {
+    let reclaimable = if app.other_scope_busy() || app.task.borrow().busy() { 0 } else {
         context_policy::preview_reclaimable(&app, &metrics, &model, &record)
     };
     let auto = context_policy::auto_context_estimate(&app, &metrics, &model, &record, &estimate, 1, 1, reclaimable);
@@ -277,8 +277,9 @@ pub(super) async fn save_context_preference(
     let provider = ModelRef::parse(&model).map_err(|error| (StatusCode::BAD_REQUEST, error))?.provider;
     let _admission = app.context_admission.lock().await;
     {
+        let other_busy = app.other_scope_busy();
         let snapshot = app.task.borrow();
-        if snapshot.busy() || headers.is_some_and(|headers| !matches_selection(&snapshot, headers)) {
+        if other_busy || snapshot.busy() || headers.is_some_and(|headers| !matches_selection(&snapshot, headers)) {
             return Err((StatusCode::CONFLICT, "Lyra занята или модель изменилась.".into()));
         }
     }
@@ -635,7 +636,7 @@ pub(super) async fn start_model_action(
     ai_action: Option<run::AiAction>,
 ) -> Result<tokio::task::JoinHandle<Result<bool, String>>, (StatusCode, String)> {
     let _admission = app.context_admission.lock().await;
-    if app.task.borrow().busy() {
+    if app.other_scope_busy() || app.task.borrow().busy() {
         return Err((StatusCode::CONFLICT, "Lyra занята или остановлена.".into()));
     }
     let engine = ModelRef::parse(&model).map_err(|error| (StatusCode::BAD_REQUEST, error))?.provider;
@@ -694,7 +695,8 @@ pub(super) async fn clean_context_profiles(app: Arc<App>) {
     let mut seen_orphans = BTreeSet::new();
     loop {
         ticker.tick().await;
-        if app.task.borrow().busy() {
+        let _admission = app.context_admission.lock().await;
+        if app.other_scope_busy() || app.task.borrow().busy() {
             continue;
         }
         let store = app.clone();

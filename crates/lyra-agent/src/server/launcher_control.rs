@@ -85,7 +85,6 @@ impl Supervisor {
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Action {
-    Configure { compute: bool, address: String, start_strata: bool },
     Restart,
     Update,
     Logs,
@@ -128,15 +127,6 @@ fn settings(supervisor: Option<Arc<Supervisor>>) -> Result<Json<Value>, HttpErro
 fn submit(supervisor: Option<Arc<Supervisor>>, action: Action) -> Result<Json<Value>, HttpError> {
     let supervisor = supervisor.ok_or_else(unavailable)?;
     supervisor.check_stop().map_err(failed)?;
-    if let Action::Configure { address, .. } = &action {
-        if address.len() > 15 { return Err((StatusCode::BAD_REQUEST, "Invalid IPv4 address")); }
-    }
-    if let Action::Configure { compute: true, address, .. } = &action {
-        let ip = address.parse::<std::net::Ipv4Addr>().map_err(|_| (StatusCode::BAD_REQUEST, "Invalid private IPv4 address"))?;
-        if ip.to_string() != *address || !(ip.is_private() || ip == std::net::Ipv4Addr::LOCALHOST) {
-            return Err((StatusCode::BAD_REQUEST, "Invalid private IPv4 address"));
-        }
-    }
     let id = lyra_protocol::client_pairing::Token::generate().map_err(failed)?.expose();
     let mut file = tempfile::NamedTempFile::new_in(&supervisor.directory).map_err(failed)?;
     let bytes = serde_json::to_vec(&json!({"id": id, "command": action})).map_err(|_| (StatusCode::BAD_REQUEST, "Invalid launcher command"))?;

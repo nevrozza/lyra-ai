@@ -26,8 +26,9 @@ pub(super) async fn execute(
         return Outcome::Error("Lyra is busy; try again after the current operation".into());
     };
     {
+        let other_busy = app.other_scope_busy();
         let task = app.task.borrow();
-        if task.busy() || task.active_delegation_count() != 0 || task.benchmark_model().is_some() {
+        if other_busy || task.busy() || task.active_delegation_count() != 0 || task.benchmark_model().is_some() {
             return Outcome::Error("Stop or finish active Lyra work before managing engines".into());
         }
     }

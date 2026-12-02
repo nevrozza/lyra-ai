@@ -19,7 +19,6 @@
         <button id="layout-reset" class="terminal-mode layout-reset" type="button" title="Сбросить ширину и состояние панелей">Сбросить раскладку</button>
         <div id="connection" class="connection" data-state="waiting"><span></span>Подключение</div>
         <a class="startup-link" href="/startup-log">Журнал запуска</a>
-        <button id="compute-log-open" class="terminal-mode" type="button" hidden>Журнал запуска</button>
       </div>
     </header>
 
@@ -35,12 +34,6 @@
         <button id="command-pending-link" class="unload command-pending-link" type="button" hidden>Запрос команды</button>
       </header>
       <div id="command-external-host" class="command-external-host" hidden></div>
-      <div id="inactive-project-catalog" class="panel-body" hidden>
-        <p class="secondary">Локальная очередь приостановлена, пока активен клиент. Можно переключить выполнение на этот ПК, сохранив сопряжение.</p>
-        <button id="activate-local-projects" class="unload" type="button">Работать на этом ПК</button>
-        <p id="project-device-error" class="secondary" role="alert" hidden></p>
-        <ul id="inactive-project-list"></ul>
-      </div>
       <div class="project-split">
         <aside id="project-sidebar" class="project-sidebar" aria-label="Проекты и чаты">
           <button id="new-project" class="unload project-new" type="button" disabled>＋ Новый проект</button>
@@ -269,8 +262,7 @@
           <p id="ollama-memory-warning" class="memory-warning system-memory-warning" role="status" hidden></p>
           <details id="protected-runtime" class="model-roles system-resources">
             <summary class="compact-settings-summary"><span>Pi runtime</span><span id="runtime-summary" class="compact-settings-value">—</span></summary>
-            <p class="secondary">Единая установка Pi для Lyra Local и Compute (в Compute — защищённый запуск). Новая версия применяется к следующим задачам; удалить можно только невыбранные версии.</p>
-            <p id="compute-runtime-note" class="secondary" hidden>Изменять установленный runtime можно в Lyra Local, когда Compute остановлен.</p>
+            <p class="secondary">Единая установка Pi. Удалённые задачи используют защищённый запуск. Новая версия применяется к следующим подключениям и локальным задачам; удалить можно только невыбранные версии.</p>
             <div class="device-fields">
               <label for="runtime-version">Версия Pi</label>
               <input id="runtime-version" value="latest" spellcheck="false">
@@ -518,14 +510,13 @@
         <section id="paired-devices-panel" class="panel collapsible-panel" data-collapse="devices" aria-labelledby="devices-title" hidden>
           <header class="panel-header"><h2 id="devices-title">Устройства</h2><span id="paired-connection" class="secondary" role="status">Подключение…</span></header>
           <div class="panel-body paired-devices-body">
-            <div id="launcher-compute-settings" class="device-fields" hidden>
-              <label class="resource-toggle-row" for="launcher-compute"><span>Lyra Compute</span><span class="secondary" id="launcher-mode">—</span><input id="launcher-compute" type="checkbox"></label>
-              <label for="launcher-address">Сетевой интерфейс · IPv4</label>
-              <select id="launcher-address"></select>
-              <label class="resource-toggle-row" for="launcher-strata"><span>Запускать RustingStrata</span><span></span><input id="launcher-strata" type="checkbox"></label>
-              <button id="launcher-apply" class="unload" type="button" disabled>Применить (перезапуск)</button>
-              <p class="secondary">Подтверди изменение режима в локальном окне Windows.</p>
-              <p id="launcher-device-status" class="secondary" role="status"></p>
+            <div class="device-fields">
+              <label class="resource-toggle-row" for="remote-access-enabled"><span>Разрешить удалённые подключения</span><span class="secondary" id="remote-access-state">—</span><input id="remote-access-enabled" type="checkbox" disabled></label>
+              <label for="remote-access-endpoint">Адрес подключения · IPv4 и порт</label>
+              <input id="remote-access-endpoint" list="remote-access-addresses" placeholder="192.168.1.10:8789" autocomplete="off" spellcheck="false" disabled>
+              <datalist id="remote-access-addresses"></datalist>
+              <p class="secondary">Без перезапуска Lyra или движков. Чтобы изменить адрес, сначала отключи удалённый доступ.</p>
+              <p id="remote-access-error" class="secondary" role="status"></p>
             </div>
             <div id="paired-only-settings" class="device-fields" hidden>
             <label class="resource-toggle-row" for="network-dashboard-enabled"><span>Доступ к дашборду по сети</span><span class="secondary">HTTPS · просмотр</span><input id="network-dashboard-enabled" type="checkbox" disabled></label>
@@ -540,16 +531,16 @@
               <p class="secondary">На другом устройстве проверь отпечаток и установи доверие только к этому сертификату перед открытием приватной ссылки. Сертификат и ключ меняются при повторном включении.</p>
             </div>
             <p id="network-dashboard-error" class="secondary" role="status"></p>
-            <div class="paired-device-row"><div><strong>Этот компьютер</strong><p class="secondary">Lyra Compute</p></div><code id="paired-endpoint">—</code></div>
+            <div class="paired-device-row"><div><strong>Этот компьютер</strong><p class="secondary">Lyra AI</p></div><code id="paired-endpoint">—</code></div>
             <div class="paired-device-row"><div><strong>Lyra Client</strong><p id="paired-detail" class="secondary"></p></div>
               <button id="paired-revoke" class="unload" type="button" hidden>Отозвать доступ</button></div>
+            <a id="client-dashboard-link" href="/client-dashboard" target="_blank" rel="noopener" hidden>Открыть проекты клиента ↗</a>
             <button id="paired-pair" class="unload" type="button" disabled>Подключить устройство</button>
             <div id="paired-offer" class="device-fields" hidden>
               <label for="paired-bundle">Одноразовый код</label><textarea id="paired-bundle" rows="5" readonly autocomplete="off" spellcheck="false"></textarea>
               <div class="model-actions"><button id="paired-copy" class="unload" type="button">Копировать</button><button id="paired-hide" class="unload" type="button">Скрыть</button></div>
               <p id="paired-expiry" class="secondary"></p>
             </div>
-            <label class="resource-toggle-row" for="paired-enabled"><span>Разрешить выполнение на клиенте</span><span class="secondary">Без повторного сопряжения</span><input id="paired-enabled" type="checkbox" disabled></label>
             <label class="resource-toggle-row" for="paired-engine"><span>Управление движками с клиента</span><span class="secondary">Ollama / RS</span><input id="paired-engine" type="checkbox" disabled></label>
             <p class="secondary">Клиент использует только свои разрешённые проекты и защищённый Pi runtime.</p>
             <p id="paired-error" class="secondary" role="alert" hidden></p>
@@ -937,10 +928,6 @@
         </div>
       </dl>
     </div>
-  </dialog>
-  <dialog id="compute-log-dialog">
-    <div class="dialog-heading"><h2>Журнал запуска</h2><button id="compute-log-close" class="unload" type="button">Закрыть</button></div>
-    <pre id="compute-log-text" class="secondary" style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:65vh;overflow:auto"></pre>
   </dialog>
   <template id="model-pin-icon">
     <svg class="list-model-pin" viewBox="0 0 16 16" role="img" aria-label="Закреплена в памяти" hidden>

@@ -1,18 +1,18 @@
-//! Experimental paired compute host. Only authenticated TLS RPC reaches the
-//! protected Compute-only dispatcher. Pairing has its own loopback owner UI.
-use std::{io::{self, BufRead, IsTerminal}, path::{Path, PathBuf}, sync::Arc, time::Duration};
-
+//! Optional authenticated LAN listener owned by the normal Lyra process.
+//! The listener and its client epochs never own local App or engine lifetime.
+use std::{io, net::{Ipv4Addr, SocketAddrV4}, path::{Path, PathBuf}, sync::Arc, time::Duration};
 use lyra_protocol::{
     client_connection::{self, HostStatus},
     client_link::{Outcome, Request},
     client_store::HostStore,
     client_tls::{Host, HostLink},
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::{net::TcpListener, sync::{Mutex, mpsc, watch}, task::JoinSet};
-
+use tokio::{net::TcpListener, sync::{Mutex, watch}, task::{JoinHandle, JoinSet}};
 use crate::{Options, run::Snapshot};
-use super::{App, EngineServices, compute_worker, mcp, node, projects, remote_workspaces};
+use super::{App, compute_worker, mcp, node, projects, remote_workspaces,
+    paired_dashboard::Dashboard, network_dashboard::NetworkDashboard};
 
 fn runtime(options: &Options) -> io::Result<compute_worker::Runtime> {
     compute_worker::Runtime::new(
@@ -46,120 +46,237 @@ async fn prepare_runtime(options: &mut Options) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) async fn serve(mut options: Options, data: PathBuf, supervisor: Option<Arc<super::launcher_control::Supervisor>>) -> io::Result<()> {
-    // The common server lock is held by our caller throughout this mode.
-    let address = options.paired_listen.ok_or_else(|| io::Error::other("Missing paired address"))?;
-    if !lyra_protocol::client_pairing::allowed_endpoint(address.into()) {
-        return Err(io::Error::other("Use an explicit private IPv4 or loopback address and nonzero port"));
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Config {
+    pub(super) enabled: bool,
+    pub(super) endpoint: SocketAddrV4,
+}
+impl Default for Config {
+    fn default() -> Self {
+        Self { enabled: false, endpoint: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8789) }
     }
-    prepare_runtime(&mut options).await?;
-    let engines = Arc::new(EngineServices::new(&data));
-    let _shutdown = HostShutdown(engines.clone());
-    if options.paired_start_rustingstrata {
-        let engines = engines.clone();
-        tokio::task::spawn_blocking(move || engines.strata.start_configured())
-            .await.map_err(io::Error::other)??;
-    }
-    let (store, host) = HostStore::open(&data)?;
-    let store = Arc::new(store);
-    let host = Arc::new(host);
-    let listener = TcpListener::bind(address).await?;
-    let endpoint = listener.local_addr()?;
-    let (stop, stop_rx) = watch::channel(false);
-    let (status, mut status_rx) = watch::channel(HostStatus::Listening);
-    let ui_port = options.paired_ui_port.unwrap_or(8790);
-    if ui_port == 0 { return Err(io::Error::other("Use a nonzero owner UI port")); }
-    let ui_listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, ui_port)).await?;
-    let owner = lyra_protocol::owner_http::Owner::new(ui_listener.local_addr()?)?;
-    owner.print_url("Lyra Compute");
-    let dashboard = Arc::new(super::paired_dashboard::Dashboard::new(data.clone(), owner.host().to_owned()));
-    dashboard.install_local(&options, &engines).await?;
-    if let Some(supervisor) = &supervisor {
-        // The owner fragment is only transferred through the private
-        // per-child launcher directory, never a log or remote RPC.
-        supervisor.ready("compute", ui_port, Some(&owner.private_url()))?;
-    }
-    let setup = Arc::new(super::paired_host_ui::Setup {
-        owner, endpoint, host: host.clone(), store: store.clone(), status: status_rx.clone(), dashboard: dashboard.clone(), supervisor: supervisor.clone(),
-        network: super::network_dashboard::NetworkDashboard::new(endpoint, dashboard.clone()),
-    });
-    let ui = async { axum::serve(ui_listener, super::paired_host_ui::routes(setup).into_make_service_with_connect_info::<std::net::SocketAddr>()).await };
-    tokio::pin!(ui);
-    let options = Arc::new(options);
-    let (commands, mut command_rx) = mpsc::channel::<String>(4);
-    // Pairing secrets are shown only on an explicit local terminal action.
-    // Never print them to redirected logs, launch arguments or network replies.
-    let interactive = io::stdin().is_terminal() && io::stdout().is_terminal();
-    if interactive {
-        std::thread::spawn(move || {
-            for line in io::stdin().lock().lines() {
-                let Ok(line) = line else { break; };
-                if commands.blocking_send(line.trim().to_owned()).is_err() { break; }
-            }
-        });
-        println!("Paired compute on {endpoint}. Local commands: pair, revoke, status, quit.");
-    } else {
-        println!("Paired compute on {endpoint}. Pair/revoke requires an interactive local terminal.");
-    }
-
-    let service = client_connection::run_host(listener, host.clone(), store.clone(), stop_rx, status, {
-        let options = options.clone();
-        let data = data.clone();
-        let host = host.clone();
-        let engines = engines.clone();
-        let dashboard = dashboard.clone();
-        move |link| {
-            let options = options.clone();
-            let data = data.clone();
-            let host = host.clone();
-            let engines = engines.clone();
-            let dashboard = dashboard.clone();
-            async move { serve_epoch(link, &options, &data, host, &engines, &dashboard).await }
+}
+impl Config {
+    fn validate(self) -> io::Result<Self> {
+        if !lyra_protocol::client_pairing::allowed_endpoint(self.endpoint.into()) {
+            return Err(io::Error::other("Use an explicit private IPv4 or loopback address and nonzero port"));
         }
-    });
-    tokio::pin!(service);
-    let interrupt = tokio::signal::ctrl_c();
-    tokio::pin!(interrupt);
-    loop {
-        tokio::select! {
-            result = &mut service => return result,
-            result = &mut ui => {
-                stop.send_replace(true);
-                service.await?;
-                return result;
-            }
-            result = super::launcher_control::Supervisor::wait(supervisor.as_deref()) => {
-                stop.send_replace(true);
-                result?;
-                return service.await;
-            }
-            result = &mut interrupt => {
-                stop.send_replace(true);
-                result?;
-                return service.await;
-            }
-            command = command_rx.recv(), if interactive => {
-                match command.as_deref() {
-                    Some("pair") => match host.offer(endpoint) {
-                        Ok(bundle) => println!("{bundle}"),
-                        Err(_) => eprintln!("Cannot generate pairing offer; revoke the existing device or resolve credential storage first."),
-                    },
-                    Some("revoke") => {
-                        if let Err(error) = host.revoke(|| store.clear()) {
-                            eprintln!("Credential revocation could not be persisted: {error}. Access is blocked in this process; repair storage before restart.");
-                        } else { println!("Pairing revoked."); }
-                    }
-                    Some("status") => println!("{:?}", *status_rx.borrow_and_update()),
-                    Some("quit") => { stop.send_replace(true); return service.await; }
-                    Some(_) => println!("Commands: pair, revoke, status, quit."),
-                    None => { stop.send_replace(true); return service.await; }
-                }
-            }
-        }
+        Ok(self)
     }
 }
 
-async fn serve_epoch(mut link: HostLink, options: &Options, data: &Path, host: Arc<Host>, engines: &EngineServices, dashboard: &super::paired_dashboard::Dashboard) -> io::Result<()> {
+struct Listening {
+    endpoint: SocketAddrV4,
+    stop: watch::Sender<bool>,
+    status: watch::Receiver<HostStatus>,
+    task: JoinHandle<io::Result<()>>,
+    network: NetworkDashboard,
+}
+impl Listening {
+    async fn stop(self) -> io::Result<()> {
+        self.stop.send_replace(true);
+        let _ = self.network.set_enabled(false).await;
+        self.task.await.map_err(io::Error::other)?
+    }
+}
+
+#[derive(Default)]
+struct State {
+    config: Config,
+    identity: Option<(Arc<HostStore>, Arc<Host>)>,
+    running: Option<Listening>,
+    error: Option<String>,
+}
+
+pub(super) struct Access {
+    options: Options,
+    data: PathBuf,
+    local: Arc<App>,
+    dashboard: Arc<Dashboard>,
+    state: Mutex<State>,
+}
+impl Access {
+    pub(super) fn new(options: Options, data: PathBuf, local: Arc<App>) -> Self {
+        Self { options, data, dashboard: Arc::new(Dashboard::new(local.clone())), local, state: Mutex::default() }
+    }
+
+    fn path(&self) -> PathBuf { self.data.join("remote-access.json") }
+    fn save(&self, config: Config) -> io::Result<()> {
+        lyra_workspace::storage::write_json(&self.path(), &config)
+    }
+    fn identity(&self, state: &mut State) -> io::Result<(Arc<HostStore>, Arc<Host>)> {
+        if let Some(identity) = &state.identity { return Ok(identity.clone()); }
+        let (store, host) = HostStore::open(&self.data)?;
+        let identity = (Arc::new(store), Arc::new(host));
+        state.identity = Some(identity.clone());
+        Ok(identity)
+    }
+
+    pub(super) async fn restore(&self) {
+        let config = match std::fs::read(self.path()) {
+            Ok(bytes) => serde_json::from_slice::<Config>(&bytes).map_err(io::Error::other)
+                .and_then(Config::validate),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Config::default()),
+            Err(error) => Err(error),
+        };
+        let config = match config {
+            Ok(config) => config,
+            Err(error) => {
+                self.state.lock().await.error = Some(format!("Remote settings unavailable: {error}"));
+                return;
+            }
+        };
+        let config = if !self.path().exists() { self.options.paired_listen.map_or(config, |endpoint| Config { enabled: true, endpoint }) } else { config };
+        {
+            let mut state = self.state.lock().await;
+            state.config = config;
+            // Keep the existing identity (and a failed revocation's blocked
+            // state) for the entire process, even while the port is closed.
+            if self.data.join("client-host").exists() {
+                if let Err(error) = self.identity(&mut state) { state.error = Some(error.to_string()); }
+            }
+        }
+        if config.enabled {
+            if let Err(error) = self.configure(config).await {
+                eprintln!("Remote listener not started (local Lyra remains available): {error}");
+            }
+        }
+    }
+
+    async fn stop_locked(state: &mut State) -> io::Result<()> {
+        if let Some((_, host)) = &state.identity { host.cancel_offer(); }
+        if let Some(running) = state.running.take() { running.stop().await?; }
+        Ok(())
+    }
+
+    pub(super) async fn configure(&self, config: Config) -> io::Result<()> {
+        let config = config.validate()?;
+        let mut state = self.state.lock().await;
+        let result = self.configure_locked(&mut state, config).await;
+        state.error = result.as_ref().err().map(ToString::to_string);
+        result
+    }
+
+    async fn configure_locked(&self, state: &mut State, config: Config) -> io::Result<()> {
+        if !config.enabled {
+            // Close admission even if persistence fails. Report that error
+            // explicitly so the owner can repair settings before restarting.
+            let saved = self.save(config);
+            state.config = config;
+            let stopped = Self::stop_locked(state).await;
+            return stopped.and(saved);
+        }
+        if self.local.task.borrow().closed() { return Err(io::Error::other("Lyra is stopping")); }
+        if state.running.as_ref().is_some_and(|run| run.endpoint == config.endpoint && !run.task.is_finished()) {
+            return Ok(());
+        }
+        // Validate the runtime before changing an existing listener; never
+        // install packages or start/stop an engine as part of this toggle.
+        {
+            let _guard = self.local.device_setup.lock().await;
+            let mut options = self.options.clone();
+            options.install_pi_runtime = false;
+            prepare_runtime(&mut options).await?;
+        }
+        let (store, host) = self.identity(state)?;
+        if host.pairing_status().1 { return Err(io::Error::other("Pairing is blocked; resolve credential storage first")); }
+        let disabled = Config { enabled: false, endpoint: config.endpoint };
+        self.save(disabled)?;
+        state.config = disabled;
+        Self::stop_locked(state).await?;
+        if self.local.other_scope_present() {
+            return Err(io::Error::other("Previous client execution has not drained"));
+        }
+        let listener = TcpListener::bind(config.endpoint).await?;
+        self.save(config)?;
+        state.config = config;
+        let (stop, stop_rx) = watch::channel(false);
+        let (status, status_rx) = watch::channel(HostStatus::Listening);
+        let options = self.options.clone();
+        let data = self.data.clone();
+        let local = self.local.clone();
+        let dashboard = self.dashboard.clone();
+        let handler_host = host.clone();
+        let task = tokio::spawn(client_connection::run_host(listener, host, store, stop_rx, status, move |link| {
+            let (options, data, local, dashboard, host) = (options.clone(), data.clone(), local.clone(), dashboard.clone(), handler_host.clone());
+            async move { serve_epoch(link, &options, &data, host, &local, &dashboard).await }
+        }));
+        state.running = Some(Listening { endpoint: config.endpoint, stop, status: status_rx, task,
+            network: NetworkDashboard::new(config.endpoint.into(), self.dashboard.clone()) });
+        Ok(())
+    }
+
+    pub(super) async fn shutdown(&self) {
+        let mut state = self.state.lock().await;
+        if let Err(error) = Self::stop_locked(&mut state).await { eprintln!("Remote listener cleanup: {error}"); }
+    }
+
+    pub(super) async fn status(&self) -> Value {
+        let mut state = self.state.lock().await;
+        if state.running.as_ref().is_some_and(|run| run.task.is_finished()) {
+            if let Err(error) = Self::stop_locked(&mut state).await { state.error = Some(error.to_string()); }
+        }
+        let (paired, blocked, engine_control) = state.identity.as_ref().map_or((false, false, false), |(_, host)| {
+            let (paired, blocked) = host.pairing_status();
+            (paired, blocked, host.engine_control_enabled())
+        });
+        let transport = state.running.as_ref().map_or("stopped", |run| match &*run.status.borrow() {
+            HostStatus::Listening => "listening",
+            HostStatus::Authenticating => "authenticating",
+            HostStatus::Authenticated { .. } => "authenticated",
+            HostStatus::Stopped => "stopped",
+        });
+        let epoch = self.dashboard.epoch();
+        json!({"enabled": state.running.is_some(), "endpoint": state.config.endpoint,
+            "paired": paired, "blocked": blocked, "engine_control": engine_control,
+            "transport": transport, "dashboard_epoch": epoch, "client_ready": epoch.is_some(),
+            "error": state.error})
+    }
+
+    pub(super) async fn pair(&self) -> io::Result<Value> {
+        let mut state = self.state.lock().await;
+        let endpoint = state.running.as_ref().filter(|run| !run.task.is_finished())
+            .ok_or_else(|| io::Error::other("Enable remote access first"))?.endpoint;
+        let (_, host) = self.identity(&mut state)?;
+        let bundle = host.offer(endpoint.into())?;
+        Ok(json!({"bundle": bundle, "expires_seconds": 300}))
+    }
+
+    pub(super) async fn revoke(&self) -> io::Result<()> {
+        let mut state = self.state.lock().await;
+        let (store, host) = self.identity(&mut state)?;
+        host.revoke(|| store.clear())
+    }
+
+    pub(super) async fn engine_control(&self, enabled: bool) -> io::Result<()> {
+        let mut state = self.state.lock().await;
+        let (_, host) = self.identity(&mut state)?;
+        host.set_engine_control(enabled)
+    }
+
+    pub(super) async fn network_status(&self) -> Value {
+        let state = self.state.lock().await;
+        match &state.running {
+            Some(run) if !run.task.is_finished() => run.network.status().await,
+            _ => json!({"available": false, "enabled": false}),
+        }
+    }
+
+    pub(super) async fn network_toggle(&self, enabled: bool) -> Result<Value, (axum::http::StatusCode, &'static str)> {
+        let state = self.state.lock().await;
+        match &state.running {
+            Some(run) if !run.task.is_finished() => run.network.set_enabled(enabled).await,
+            _ => Err((axum::http::StatusCode::CONFLICT, "Enable remote access first")),
+        }
+    }
+
+    pub(super) async fn client_dashboard(&self, request: axum::extract::Request) -> axum::response::Response {
+        self.dashboard.request(request).await
+    }
+}
+
+async fn serve_epoch(mut link: HostLink, options: &Options, data: &Path, host: Arc<Host>, local: &Arc<App>, dashboard: &super::paired_dashboard::Dashboard) -> io::Result<()> {
     let handle = link.handle();
     let incoming = match tokio::time::timeout(Duration::from_secs(30), link.recv()).await {
         Ok(Some(incoming)) => incoming,
@@ -181,6 +298,13 @@ async fn serve_epoch(mut link: HostLink, options: &Options, data: &Path, host: A
     if device.len() != 64 || !device.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
         return Err(io::Error::other("Invalid authenticated device identity"));
     }
+    // Do not admit a fresh remote scope while a disconnected scope still
+    // has detached workers. Local work itself never prevents connection.
+    if local.other_scope_present() || local.task.borrow().closed() {
+        drop(reply);
+        handle.close();
+        return Ok(());
+    }
     let directory = data.join("paired-projects").join(&device);
     std::fs::create_dir_all(&directory)?;
     let store = projects::Store::new(directory.clone());
@@ -192,31 +316,40 @@ async fn serve_epoch(mut link: HostLink, options: &Options, data: &Path, host: A
             return Ok(());
         }
     };
-    // A single execution/catalog App owns all mutable provider state at a
-    // time. An authenticated peer must not interrupt active local work.
-    if !dashboard.begin_remote().await? {
-        // A manifest error is permanent on the client. A busy/paused
-        // host instead closes the transport, allowing normal backoff.
-        drop(reply);
+    let setup = local.device_setup.lock().await;
+    let mut resolved = options.clone();
+    resolved.install_pi_runtime = false;
+    let prepared = match prepare_runtime(&mut resolved).await {
+        Ok(()) => runtime(&resolved),
+        Err(error) => Err(error),
+    };
+    let pi_runtime = match prepared {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("Protected Pi runtime unavailable: {error}");
+            let _ = reply.send(Outcome::Error("Protected Pi runtime unavailable; check the PC settings".into()));
+            return Ok(());
+        }
+    };
+    if local.task.borrow().closed() {
         handle.close();
         return Ok(());
     }
     let compute = node::Compute {
         alias: "paired-client".into(), roots: std::sync::RwLock::new(roots),
-        link: handle.clone(), slot: Mutex::default(), pi_runtime: runtime(options)?,
+        link: handle.clone(), slot: Mutex::default(), pi_runtime,
     };
-    let app = super::build_app(options, data.to_path_buf(), "paired-client".into(), None,
-        Some(compute), store, None, directory.join("delegation-quality.json"), engines)?;
+    let app = super::build_app(options, data.to_path_buf(), local.host.clone(), None,
+        Some(compute), store, None, directory.join("delegation-quality.json"), &local.shared)?;
+    drop(setup);
     let _shutdown = EpochShutdown(&app);
     if let Err((_, error)) = app.projects.recover_tasks() {
         return Err(io::Error::other(format!("Paired queue recovery failed: {error}")));
     }
-    dashboard.install_remote(app.clone()).await?;
+    dashboard.install_remote(&app)?;
     let mut background = JoinSet::new();
     background.spawn(projects::queue::dispatch(app.clone()));
     background.spawn(super::discover_startup_models(app.clone(), options.model.clone()));
-    background.spawn(super::models::clean_context_profiles(app.clone()));
-    background.spawn(super::runtime_profiles::sample_active(app.clone()));
     let mut calls = JoinSet::new();
     // The manifest reply is the application readiness checkpoint, not merely
     // the TLS handshake. Queued work has the exact epoch's approved roots.
@@ -294,14 +427,14 @@ async fn serve_epoch(mut link: HostLink, options: &Options, data: &Path, host: A
     // the catalog or GPU. Close the snapshot to wake waits and cancel Pi.
     handle.close();
     app.task.send_modify(Snapshot::close);
-    dashboard.remove_remote(&app).await?;
+    dashboard.remove_remote(&app);
     background.abort_all();
     while background.join_next().await.is_some() {}
     while calls.join_next().await.is_some() {}
     drain(&app).await?;
     drop(_shutdown);
     drop(app);
-    dashboard.install_local(options, engines).await
+    Ok(())
 }
 
 fn project_mapping(app: &App) -> Value {
@@ -319,16 +452,9 @@ impl Drop for EpochShutdown<'_> {
     }
 }
 
-// The outer service owns provider lifetime, including failed startup or
-// fatal epoch cleanup. A normal reconnect does not run this guard.
-struct HostShutdown(Arc<EngineServices>);
-impl Drop for HostShutdown {
-    fn drop(&mut self) { self.0.shutdown(); }
-}
-
 async fn drain(app: &Arc<App>) -> io::Result<()> {
     // Existing MCP and queue handlers may spawn work that intentionally
-    // outlives their request. Keep the exclusive host lease until all such
+    // outlives their request. Keep the remote scope registered until all such
     // references are gone. The outer supervisor fails closed on timeout.
     while Arc::strong_count(app) != 1 {
         tokio::time::sleep(Duration::from_millis(25)).await;

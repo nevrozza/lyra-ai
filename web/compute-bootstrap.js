@@ -1,69 +1,40 @@
-// Same dashboard UI, authenticated owner transport on the Compute origin.
-// Authorization never travels in URLs or port-agnostic cookies.
-import { startPairedDevices } from './js/paired-devices.js';
+// Explicit owner-only tab for the current client epoch. Never retarget local requests.
 const nativeFetch = window.fetch.bind(window);
-const fragment = location.hash.slice(1);
-if (/^[A-Za-z0-9_-]{43}$/.test(fragment)) {
-  sessionStorage.setItem('lyra-owner-token', fragment);
-  history.replaceState(null, '', location.pathname + location.search);
+async function status() {
+  const response = await nativeFetch('/local/status', { cache: 'no-store' });
+  if (!response.ok) throw new Error('Устройство недоступно.');
+  return response.json();
 }
-const token = sessionStorage.getItem('lyra-owner-token');
-const panel = document.getElementById('paired-devices-panel');
-panel.hidden = false;
-document.getElementById('paired-only-settings').hidden = false;
-document.getElementById('compute-runtime-note').hidden = false;
-
-async function ownerApi(path, body) {
-  if (!token) throw new Error('Открой панель Compute из трея Lyra.');
-  const headers = { Authorization: 'Bearer ' + token };
-  const options = { headers, cache: 'no-store', redirect: 'error' };
-  if (body !== undefined) {
-    options.method = 'POST';
-    headers['Content-Type'] = 'application/json';
-    options.body = JSON.stringify(body);
-  }
-  const response = await nativeFetch(path, options);
-  if (!response.ok) throw new Error(response.status === 401
-    ? 'Ссылка владельца устарела. Открой панель Compute из трея.' : await response.text() || 'Ошибка сервера');
-  return response.status === 204 ? null : response.json();
+function unavailable(message) {
+  const p = document.createElement('p'); p.textContent = message;
+  const a = document.createElement('a'); a.href = '/'; a.textContent = 'Открыть локальную Lyra';
+  document.body.replaceChildren(p, a);
 }
-
 try {
-  let state = await ownerApi('/local/status');
-  // During a scope transition no dashboard request may target a catalog.
-  while (!state.dashboard_epoch) {
-    await new Promise(resolve => setTimeout(resolve, 500));
-    state = await ownerApi('/local/status');
-  }
-  window.lyraDashboard = Object.freeze({ epoch: state.dashboard_epoch, scope: state.dashboard_scope });
-  window.fetch = (input, init) => {
+  const state = await status();
+  if (!state.dashboard_epoch) throw new Error('Нет подключённого клиента.');
+  window.lyraDashboard = Object.freeze({ epoch: state.dashboard_epoch, scope: 'client' });
+  window.fetch = async (input, init) => {
     const request = new Request(input, init);
-    if (new URL(request.url).origin !== location.origin) return nativeFetch(input, init);
+    const url = new URL(request.url);
+    if (url.origin !== location.origin) return nativeFetch(input, init);
     const headers = new Headers(request.headers);
-    headers.set('Authorization', 'Bearer ' + token);
     headers.set('X-Lyra-Dashboard-Epoch', window.lyraDashboard.epoch);
-    return nativeFetch(new Request(request, { headers, cache: 'no-store', redirect: 'error' }));
+    const options = { method: request.method, headers, cache: 'no-store', redirect: 'error', signal: request.signal };
+    if (request.method !== 'GET' && request.method !== 'HEAD') options.body = await request.arrayBuffer();
+    return nativeFetch('/client-api' + url.pathname + url.search, options);
   };
-  startPairedDevices(ownerApi, state);
-  const log = document.getElementById('compute-log-open');
-  const logDialog = document.getElementById('compute-log-dialog');
-  document.querySelector('.startup-link').hidden = true;
-  log.hidden = false;
-  log.onclick = async () => {
-    const output = document.getElementById('compute-log-text');
-    output.textContent = 'Загрузка…';
-    logDialog.showModal();
-    try {
-      const response = await fetch('/startup-log/text');
-      if (!response.ok) throw new Error('Журнал недоступен');
-      output.textContent = await response.text();
-    } catch (e) { output.textContent = e.message; }
-  };
-  document.getElementById('compute-log-close').onclick = () => logDialog.close();
+  const banner = document.createElement('p');
+  banner.textContent = 'Проекты подключённого клиента · ';
+  const back = document.createElement('a'); back.href = '/'; back.textContent = 'Локальная Lyra';
+  banner.append(back); document.body.prepend(banner);
+  document.getElementById('compute-runtime-note').hidden = false;
   await import('./app.js');
-} catch (error) {
-  const message = document.getElementById('paired-error');
-  message.hidden = false;
-  message.textContent = error.message;
-  document.getElementById('paired-connection').textContent = 'Недоступно';
-}
+  const timer = setInterval(async () => {
+    try {
+      if ((await status()).dashboard_epoch !== window.lyraDashboard.epoch) {
+        clearInterval(timer); location.replace('/');
+      }
+    } catch { /* A transient status failure must not retarget any request. */ }
+  }, 1500);
+} catch (error) { unavailable(error.message); }

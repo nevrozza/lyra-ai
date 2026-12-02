@@ -1,17 +1,11 @@
 import { get, element } from './ui.js';
 
-export function startPairedDevices(api, initial) {
-  let state = initial, busy = false, expiry = 0, polling = false;
-  const selector = get('project-device');
-  const inactive = get('inactive-project-catalog');
-  const split = document.querySelector('.project-split');
-  const sidebarToggle = get('project-sidebar-toggle');
-  const scope = window.lyraDashboard.scope;
-  selector.hidden = false;
-  selector.value = scope;
-  const clientOption = selector.querySelector('[value="client"]');
-  clientOption.disabled = scope !== 'client' && !state?.paired;
-  const localButton = get('activate-local-projects');
+export function startPairedDevices(api) {
+  let state, busy = false, expiry = 0, polling = false, dirty = false;
+  const toggle = get('launcher-compute'), address = get('launcher-address'), apply = get('launcher-apply');
+  get('paired-devices-panel').hidden = false;
+  get('paired-only-settings').hidden = false;
+  get('launcher-compute-settings').hidden = false;
   function error(message = '') {
     get('paired-error').hidden = !message;
     get('paired-error').textContent = message;
@@ -22,25 +16,29 @@ export function startPairedDevices(api, initial) {
     get('paired-offer').hidden = true;
   }
   function render() {
-    const online = state?.transport === 'authenticated' && state?.dashboard_scope === 'client' && !state?.blocked;
-    get('paired-connection').textContent = !state ? 'Недоступно' : !state.client_enabled ? 'Клиент приостановлен' : online ? 'Подключено' :
+    const online = Boolean(state?.dashboard_epoch);
+    get('paired-connection').textContent = !state ? 'Недоступно' : !state.enabled ? 'Доступ выключен' : online ? 'Подключено' :
       state.transport === 'authenticating' ? 'Авторизация' : 'Ожидает подключения';
+    get('launcher-mode').textContent = state?.enabled ? 'Включён' : 'Выключен';
+    get('launcher-device-status').textContent = state?.error ?? '';
+    toggle.disabled = busy || !state;
+    address.disabled = busy || !state;
+    apply.disabled = busy || !state || !dirty || !address.value.trim();
+    if (!busy) {
+      toggle.checked = Boolean(state?.enabled);
+      if (!dirty && state?.endpoint) address.value = state.endpoint;
+      get('paired-engine').checked = Boolean(state?.engine_control);
+    }
     get('paired-endpoint').textContent = state?.endpoint ?? '—';
     get('paired-detail').textContent = state?.blocked ? 'Доступ заблокирован' :
       state?.paired ? (online ? 'Сопряжено · в сети' : 'Сопряжено · вне сети') : 'Устройство не сопряжено';
-    get('paired-pair').disabled = busy || !state || state.paired || state.blocked;
+    get('paired-pair').disabled = busy || !state?.enabled || state.paired || state.blocked;
     get('paired-pair').hidden = Boolean(state?.paired);
     get('paired-revoke').hidden = !state || (!state.paired && !state.blocked && !expiry);
     get('paired-revoke').disabled = busy;
-    get('paired-enabled').disabled = busy || !state;
     get('paired-engine').disabled = busy || !state?.paired || state.blocked;
-    localButton.disabled = busy || !state || !state.client_enabled;
-    clientOption.disabled = scope !== 'client' && (!state?.paired || busy);
-    if (!busy) {
-      get('paired-engine').checked = Boolean(state?.engine_control);
-      get('paired-enabled').checked = Boolean(state?.client_enabled);
-    }
-    if (state?.paired || state?.blocked) hide();
+    get('client-dashboard-link').hidden = !online;
+    if (state?.paired || state?.blocked || !state?.enabled) hide();
     if (expiry) {
       const seconds = Math.max(0, Math.ceil((expiry - Date.now()) / 1000));
       if (!seconds) hide();
@@ -48,18 +46,10 @@ export function startPairedDevices(api, initial) {
     }
   }
   async function refresh() {
-    if (polling) return;
+    if (polling || busy) return;
     polling = true;
-    try {
-      const next = await api('/local/status');
-      if (next.dashboard_epoch && next.dashboard_epoch !== window.lyraDashboard.epoch) {
-        // A new execution scope requires a new page and state. No stale
-        // project/session IDs or request bodies are replayed.
-        location.reload();
-        return;
-      }
-      state = next;
-    } catch (e) { state = null; error(e.message); }
+    try { state = await api('/local/status'); }
+    catch (e) { state = null; error(e.message); }
     finally { polling = false; render(); }
   }
   async function mutate(action, body, done) {
@@ -69,6 +59,18 @@ export function startPairedDevices(api, initial) {
     catch (e) { error(e.message); }
     finally { busy = false; await refresh(); render(); }
   }
+  function configure(enabled) {
+    if (state?.dashboard_epoch && (!enabled || address.value.trim() !== state.endpoint)
+        && !confirm('Отключить текущего клиента? Его активные задачи будут остановлены. Локальная Lyra продолжит работу.')) {
+      render(); return;
+    }
+    mutate('remote-access', { enabled, endpoint: address.value.trim() }, next => {
+      state = next; dirty = false; hide();
+    });
+  }
+  toggle.onchange = () => configure(toggle.checked);
+  address.oninput = () => { dirty = true; render(); };
+  apply.onclick = () => configure(Boolean(state?.enabled));
   get('paired-pair').onclick = () => mutate('pair', {}, offer => {
     get('paired-bundle').value = offer.bundle;
     expiry = Date.now() + offer.expires_seconds * 1000;
@@ -78,46 +80,13 @@ export function startPairedDevices(api, initial) {
     if (confirm('Отозвать сопряжение? Активная работа клиента будет остановлена.')) mutate('revoke', {}, hide);
   };
   get('paired-engine').onchange = event => mutate('engine-control', { enabled: event.target.checked });
-  get('paired-enabled').onchange = event => mutate('client-enabled', { enabled: event.target.checked });
-  localButton.onclick = async () => {
-    const message = get('project-device-error');
-    message.hidden = true;
-    if (busy) return;
-    busy = true; render();
-    try { await api('/local/client-enabled', { enabled: false }); }
-    catch (e) { message.textContent = e.message; message.hidden = false; }
-    finally { busy = false; await refresh(); render(); }
-  };
   get('paired-hide').onclick = hide;
   get('paired-copy').onclick = async () => {
     try { await navigator.clipboard.writeText(get('paired-bundle').value); }
     catch { get('paired-bundle').select(); error('Скопируй выделенный код вручную.'); }
   };
-  selector.onchange = async () => {
-    if (scope === 'local' && selector.value === 'client') {
-      selector.value = 'local';
-      await mutate('client-enabled', { enabled: true });
-      return;
-    }
-    const preview = scope === 'client' && selector.value === 'local';
-    inactive.hidden = !preview;
-    split.hidden = preview;
-    sidebarToggle.hidden = preview;
-    if (!preview) return;
-    const list = get('inactive-project-list');
-    list.replaceChildren(element('li', 'Загрузка…'));
-    try {
-      const response = await fetch('/dashboard/local-projects');
-      if (!response.ok) throw new Error('Не удалось получить локальные проекты.');
-      const catalog = await response.json();
-      if (selector.value !== 'local') return;
-      list.replaceChildren(...(catalog.projects?.length ? catalog.projects.map(project =>
-        element('li', project.name + ' · чатов: ' + project.sessions.length + (project.archived ? ' · архив' : '')))
-        : [element('li', 'Нет локальных проектов')]));
-    } catch (e) { list.replaceChildren(element('li', e.message)); }
-  };
   startNetworkDashboard(api);
-  render();
+  render(); refresh();
   setInterval(refresh, 1500);
   setInterval(render, 1000);
 }
@@ -139,7 +108,7 @@ function startNetworkDashboard(api) {
       link.type = 'password';
       get('network-dashboard-reveal').textContent = 'Показать';
     }
-    if (state && !state.available) error.textContent = 'Для сетевой панели выбери приватный LAN IPv4 вместо loopback.';
+    if (state && !state.available) error.textContent = 'Включи удалённые подключения на приватном LAN IPv4 для сетевой панели.';
   }
   async function refresh() {
     if (reading || busy) return;
