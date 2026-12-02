@@ -28,7 +28,7 @@ export function App() {
       </nav>
       <div className="connection" data-state={online ? 'online' : 'waiting'} role="status"><span/>{online ? 'Подключено' : 'Переподключение'}</div>
     </header>
-    <div className="migration-note secondary">React · промежуточная версия, только чтение</div>
+    <div className="migration-note secondary">React · промежуточная версия (в Vite только чтение)</div>
     <div className={view === 'overview' ? 'react-overview react-content' : 'react-content'}>
       {(view === 'projects' || view === 'overview') && <Projects />}
       {(view === 'models' || view === 'overview') && <Models />}

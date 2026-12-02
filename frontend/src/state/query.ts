@@ -28,10 +28,13 @@ export const keys = {
 // rapid tour of many projects. Active queries are never evicted.
 queries.getQueryCache().subscribe(event => {
   if (event.type !== 'observerRemoved') return;
-  const inactive = queries.getQueryCache().findAll({
-    predicate: query => query.queryKey.includes('history') && query.getObserversCount() === 0,
-  }).sort((a, b) => b.state.dataUpdatedAt - a.state.dataUpdatedAt);
-  for (const query of inactive.slice(8)) queries.removeQueries({ queryKey: query.queryKey, exact: true });
+  const cache = queries.getQueryCache();
+  for (const [type, limit] of [['history', 8], ['model-record', 6], ['context-estimate', 4]] as const) {
+    const inactive = cache.findAll({
+      predicate: query => query.queryKey.includes(type) && query.getObserversCount() === 0,
+    }).sort((a, b) => b.state.dataUpdatedAt - a.state.dataUpdatedAt);
+    for (const query of inactive.slice(limit)) queries.removeQueries({ queryKey: query.queryKey, exact: true });
+  }
 });
 
 interface PendingInvalidation {

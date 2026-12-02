@@ -1,6 +1,7 @@
 import type { Memory } from '../api/types';
 import { useMetrics } from '../state/metrics';
 import { QueryState } from '../components/QueryState';
+import { EngineStartup, ResourceSettings } from './SystemSettings';
 
 const gib = (value: number) => (value / 2 ** 30).toFixed(1);
 function Usage({ name, percent, text }: { name: string; percent: number | null; text?: string }) {
@@ -14,7 +15,7 @@ function MemoryUsage({ name, value }: { name: string; value: Memory | null }) {
 export function System() {
   const metrics = useMetrics();
   const data = metrics.data;
-  return <section className="panel system-panel">
+  return <div className="react-model-side"><section className="panel system-panel">
     <header className="panel-header"><h2>Система</h2></header>
     <div className="panel-body system">
       <QueryState data={data} pending={metrics.isPending} error={metrics.error}>
@@ -28,5 +29,5 @@ export function System() {
         </div>}
       </QueryState>
     </div>
-  </section>;
+  </section><ResourceSettings data={data}/><EngineStartup/></div>;
 }

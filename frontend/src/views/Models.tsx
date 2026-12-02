@@ -5,19 +5,20 @@ import { useMetrics } from '../state/metrics';
 import { useUi } from '../state/ui';
 import { QueryState } from '../components/QueryState';
 import { ModelDetails } from './ModelDetails';
+import { isRs, sameModel } from '../api/model-paths';
+import { useMutationState } from '@tanstack/react-query';
 import { BenchmarkQueue } from './BenchmarkQueue';
 import { EngineControls } from './EngineControls';
 import { RoutingSettings, useRouting } from './RoutingSettings';
 
-const isRs = (name: string) => name.startsWith('rustingstrata::');
-const sameModel = (left: string, right: string) => left === right || left === right + ':latest' || left + ':latest' === right;
-function modelState(name: string, data: Metrics, run?: Snapshot) {
+function modelState(name: string, data: Metrics, run?: Snapshot, pending?: string) {
   const rs = isRs(name);
   const resident = data.rustingstrata_residency;
   const loaded = rs ? resident?.model === name : data.models?.some(model => sameModel(model.name, name));
   const active = Object.values(run?.delegations ?? {}).filter(task => task.model === name);
-  const action = run?.operation_model === name ? run.model_action : null;
+  const action = pending ?? (run?.operation_model === name ? run.model_action : null);
   if (run?.benchmark_running && run.operation_model === name) return ['running', 'Бенчмарк'];
+  if (run?.benchmark_batch?.active && run.benchmark_batch.entries.some(entry => entry.model === name && entry.state === 'pending')) return ['idle', 'В очереди'];
   if (action === 'unload') return ['loading', 'Выгружается'];
   if ((action === 'load' || action === 'pin') && !loaded ||
       (rs && resident?.loading && resident.model === name) ||
@@ -34,9 +35,20 @@ function modelState(name: string, data: Metrics, run?: Snapshot) {
 export function Models() {
   const metrics = useMetrics();
   const run = useConnection(state => state.local);
-  const selected = useUi(state => state.model);
-  const select = useUi(state => state.selectModel);
   const routing = useRouting();
+  const selected = useUi(state => state.inspectedModels[routing.mode]);
+  const select = useUi(state => state.selectModel);
+  const actions = useMutationState({ filters: { mutationKey: ['global','model-mutation','control'], status: 'pending' },
+    select: mutation => mutation.state.variables as { path: string; target?: string; body?: { action?: string; pinned?: boolean } } | undefined });
+  const pendingAction = (name: string) => {
+    const action = actions.find(item => item?.target === name);
+    if (!action) return undefined;
+    if (action.path === '/model/rustingstrata/action') return action.body?.action;
+    if (action.path === '/model/pin') return action.body?.pinned ? 'pin' : 'unpin';
+    if (action.path === '/model/load') return 'load';
+    if (action.path === '/model/unload') return 'unload';
+    return undefined;
+  };
   const provider = routing.mode === 'rustingstrata' ? 'rs' : routing.mode;
   const setProvider = (value: 'both' | 'ollama' | 'rs') => routing.change(value === 'rs' ? 'rustingstrata' : value);
   const data = metrics.data;
@@ -63,9 +75,9 @@ export function Models() {
         {data && sections.map(section => <div key={section.id} className="react-model-section">
           <div className="model-list-section"><span>{section.title}</span><span className="secondary">{section.live ? section.names.length : 'Нет связи · кэш'}</span></div>
           <ul className="model-list">{section.names.map(name => {
-            const [mode, label] = modelState(name, data, run);
+            const [mode, label] = modelState(name, data, run, pendingAction(name));
             const displayName = Object.hasOwn(data.inference_model_labels ?? {}, name) ? data.inference_model_labels![name] : (isRs(name) ? name.slice('rustingstrata::'.length) : name);
-            return <li key={name}><button type="button" aria-pressed={name === inspected} onClick={() => select(name)}>
+            return <li key={name}><button type="button" aria-pressed={name === inspected} onClick={() => select(routing.mode, name)}>
               <span className="list-model-identity"><span className="list-model-name">{displayName}</span></span>
               <span className="list-model-status"><span className="list-model-state"><span className="model-dot" data-state={mode} aria-hidden="true"/>{label}</span></span>
             </button></li>;

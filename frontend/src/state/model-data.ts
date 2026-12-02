@@ -44,7 +44,7 @@ export interface ContextEstimate {
 }
 export function useModelRecord(name: string) {
   const online = useConnection(state => state.online);
-  return useQuery({ queryKey: recordKey(name), enabled: online && Boolean(name),
+  return useQuery({ queryKey: recordKey(name), enabled: online && Boolean(name), gcTime: 180_000,
     queryFn: ({ signal }) => readModel<BenchmarkRecord>(benchmarkPath(name) + '?model=' + encodeURIComponent(name), signal) });
 }
 export function useEstimate(name: string, enabled: boolean) {

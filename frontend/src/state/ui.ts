@@ -17,17 +17,17 @@ interface UiState {
   device: string | null;
   selections: Record<string, Selection | undefined>;
   archived: Record<string, boolean | undefined>;
-  model: string | null;
+  inspectedModels: Partial<Record<'both' | 'ollama' | 'rustingstrata', string>>;
   navigate(view: View): void;
   chooseDevice(device: string | null): void;
   restoreLocation(): void;
   select(scope: string, selection: Selection): void;
   showArchived(scope: string, archived: boolean): void;
-  selectModel(model: string): void;
+  selectModel(mode: 'both' | 'ollama' | 'rustingstrata', model: string): void;
 }
 export const useUi = create<UiState>((set, get) => ({
   ...initial(),
-  selections: {}, archived: {}, model: null,
+  selections: {}, archived: {}, inspectedModels: {},
   navigate(view) {
     if (view === get().view) return;
     set({ view });
@@ -42,5 +42,5 @@ export const useUi = create<UiState>((set, get) => ({
   restoreLocation() { set(initial()); },
   select(scope, selection) { set(state => ({ selections: { ...state.selections, [scope]: selection } })); },
   showArchived(scope, archived) { set(state => ({ archived: { ...state.archived, [scope]: archived } })); },
-  selectModel(model) { set({ model }); },
+  selectModel(mode, model) { set(state => ({ inspectedModels: { ...state.inspectedModels, [mode]: model } })); },
 }));
