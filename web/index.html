@@ -447,8 +447,8 @@
               </div>
               <p id="strata-engine-error" class="secondary model-error" role="alert" hidden></p>
             </div>
-              <section id="strata-engine-settings" class="strata-engine-settings" aria-labelledby="strata-engine-settings-title">
-                <h3 id="strata-engine-settings-title">Конфигурация сервера</h3>
+              <details id="strata-engine-settings" class="strata-engine-settings strata-disclosure">
+                <summary><span>Конфигурация сервера</span><span id="strata-config-summary" class="secondary strata-disclosure-value">—</span><span class="disclosure-chevron" aria-hidden="true"></span></summary>
                 <form id="strata-settings-form" class="strata-import">
                   <label for="strata-executable">Исполняемый файл</label>
                   <div class="strata-path-input">
@@ -474,9 +474,10 @@
                   <p id="strata-settings-lock" class="secondary" hidden>Останови движок, чтобы изменить конфигурацию.</p>
                   <button id="strata-settings-save" class="unload" type="submit" disabled>Сохранить</button>
                 </form>
-              </section>
-              <section class="strata-files" aria-labelledby="strata-files-title">
-              <h3 id="strata-files-title">Подключённые веса</h3>
+              </details>
+              <details id="strata-files" class="strata-files strata-disclosure">
+                <summary><span>Подключённые веса</span><span id="strata-files-summary" class="secondary strata-disclosure-value">—</span><span class="disclosure-chevron" aria-hidden="true"></span></summary>
+                <div class="strata-files-body">
               <div class="strata-catalog-header">
                 <code id="strata-model-directory" class="secondary"></code>
                 <button id="strata-model-refresh" class="unload" type="button">Обновить</button>
@@ -489,7 +490,8 @@
               </form>
               <p id="strata-model-status" class="secondary" role="status"></p>
               <p id="strata-model-error" class="secondary model-error" role="alert" hidden></p>
-              </section>
+                </div>
+              </details>
           </div>
         </section>
         </div>

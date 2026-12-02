@@ -21,6 +21,7 @@ export function initRustingStrataModels(updateInferenceModels = () => {}, setLoc
   const refreshButton = get('strata-model-refresh');
   const status = get('strata-model-status');
   const error = get('strata-model-error');
+  const filesSummary = get('strata-files-summary');
   let catalog;
   let busy = false;
   let refreshPending = false;
@@ -70,6 +71,10 @@ export function initRustingStrataModels(updateInferenceModels = () => {}, setLoc
     const files = (catalog?.models ?? []).filter(model => model.ollama_model && model.file);
     list.replaceChildren(...files.map(modelRow));
     list.hidden = files.length === 0;
+    const warnings = files.some(model => linkStatuses[model.status]);
+    filesSummary.textContent = !error.hidden ? 'Ошибка' : busy ? 'Обновление…' : !catalog ? '—' :
+      String(files.length) + ' · подключено' + (warnings ? ' · есть замечания' : '');
+    filesSummary.dataset.state = !error.hidden || warnings ? 'attention' : '';
   }
 
   function render() {
@@ -100,6 +105,8 @@ export function initRustingStrataModels(updateInferenceModels = () => {}, setLoc
     for (const button of list.querySelectorAll('button')) button.disabled = true;
     error.hidden = true;
     status.textContent = action ? 'Обновляем подключение…' : 'Читаем каталог…';
+    filesSummary.textContent = 'Обновление…';
+    filesSummary.dataset.state = '';
     try {
       catalog = action
         ? await fetchJson(`${endpoint}/${action}`, { model }, 'POST')
@@ -153,6 +160,8 @@ function initEngine(refreshCatalog, updateInferenceModels) {
   const open = get('strata-engine-open');
   const error = get('strata-engine-error');
   const settingsLock = get('strata-settings-lock');
+  const config = get('strata-engine-settings');
+  const configSummary = get('strata-config-summary');
   const executable = get('strata-executable');
   const directory = get('strata-directory-setting');
   const contextTokens = get('strata-context-tokens');
@@ -189,6 +198,8 @@ function initEngine(refreshCatalog, updateInferenceModels) {
     executable.disabled = directory.disabled = contextTokens.disabled = pickDirectory.disabled = pickExecutable.disabled = pending || !view || active;
     save.disabled = pending || !changed || active;
     settingsLock.hidden = !active;
+    configSummary.textContent = !view ? '—' : !configured ? 'Нужен путь' : changed ? 'Не сохранено' : active ? 'Только чтение' : ((view.settings.context_tokens ?? 8192) / 1024) + 'K';
+    configSummary.dataset.state = view && (!configured || changed) ? 'attention' : '';
   }
 
   async function request(action = 'engine', body) {
@@ -205,7 +216,10 @@ function initEngine(refreshCatalog, updateInferenceModels) {
         directory.value = next.settings.directory ?? '';
         contextTokens.value = String(next.settings.context_tokens ?? 8192);
       }
+      const firstRead = !view;
       view = next;
+      // Default closed for configured installations; expose setup if required.
+      if (firstRead && !next.settings.executable && !next.detected_executable) config.open = true;
       executable.placeholder = next.detected_executable ?? 'Полный путь к rustingstrata.exe';
       directory.placeholder = next.directory;
       if (action === 'settings') refreshCatalog();
