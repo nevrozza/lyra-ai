@@ -53,8 +53,8 @@ impl Metrics {
         self.installed_models.as_deref()
     }
 
-    /// Explicit allowlist for unauthenticated LAN telemetry. Never serialize
-    /// the full Metrics/Gpu objects or any provider/catalog metadata here.
+    /// Explicit hardware export for authenticated remote status. Never
+    /// serialize GPU identifiers, paths or provider credentials here.
     pub(crate) fn hardware_summary(&self) -> serde_json::Value {
         serde_json::json!({
             "cpu_percent": self.cpu_percent,

@@ -9,6 +9,7 @@ mod compute_worker;
 mod devices;
 mod launcher_control;
 mod managed_runtime;
+mod network_dashboard;
 mod paired_dashboard;
 mod paired_host;
 mod paired_metrics;
@@ -87,7 +88,7 @@ pub(super) fn run_compute_worker(plan: &std::path::Path) -> std::io::Result<i32>
 }
 
 pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
-    let supervisor = options.internal_supervisor_dir.take().map(launcher_control::Supervisor::new).transpose()?;
+    let supervisor = options.internal_supervisor_dir.take().map(launcher_control::Supervisor::new).transpose()?.map(Arc::new);
     let data = std::path::absolute(crate::data_directory())?;
     std::fs::create_dir_all(&data)?;
     // Normal and compute servers share model state. Prevent concurrent
@@ -103,18 +104,15 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
         Some(sandbox::Policy::local(options.windows_sandbox_codex.clone().zip(options.windows_sandbox_home.clone()))?)
     } else { None };
     std::sync::LazyLock::force(&ai_settings::AI_SETTINGS);
-    if options.lan_ip.is_some_and(|ip| !ip.is_private()) {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "LAN IP must be a private IPv4 address"));
+    if options.lan_ip.is_some() {
+        return Err(std::io::Error::other("Legacy unauthenticated LAN telemetry is retired; use Compute device settings"));
     }
     let port = options.port.unwrap_or(8787);
     if port == 8788 {
         return Err(std::io::Error::other("Port 8788 was reserved for retired SSH compute mode; choose another port"));
     }
-    let listener = TcpListener::bind((
-        if options.lan_ip.is_some() { Ipv4Addr::UNSPECIFIED } else { Ipv4Addr::LOCALHOST },
-        port,
-    )).await?;
-    let lan_host = options.lan_ip.map(|ip| format!("{ip}:{}", listener.local_addr().expect("bound listener").port()));
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
+    let lan_host = None;
     let host = format!("127.0.0.1:{}", listener.local_addr()?.port());
     let project_store = projects::Store::new(data.join("projects"));
     let preferred_model = options.model.clone();
@@ -127,14 +125,12 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
     let router = assets::routes()
         .merge(dashboard_api_routes())
         .merge(mcp::routes())
+        .merge(launcher_control::routes(supervisor.clone()))
     .layer(middleware::from_fn_with_state(app.clone(), local_only))
     .with_state(app.clone());
 
     println!("Dashboard: {}", app.origin);
-    if let Some(host) = &app.lan_host {
-        println!("LAN read-only telemetry (unauthenticated): http://{host}/metrics");
-    }
-    if let Some(supervisor) = &supervisor {
+     if let Some(supervisor) = &supervisor {
         if let Err(error) = supervisor.ready("dashboard", port, None) {
             app.strata_models.shutdown();
             app.ollama_service.shutdown();
@@ -148,7 +144,7 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
     let result = tokio::select! {
         result = axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()) => result,
         result = tokio::signal::ctrl_c() => result,
-        result = launcher_control::Supervisor::wait(supervisor.as_ref()) => result,
+        result = launcher_control::Supervisor::wait(supervisor.as_deref()) => result,
     };
     sampler.abort();
     cleanup.abort();
@@ -279,20 +275,12 @@ async fn apply_ollama_catalog(app: Arc<App>, preferred: Option<String>, names: V
 }
 
 async fn local_only(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
-    // Never use Host/Origin as proof of the caller's location. Legacy LAN
-    // access is telemetry-only; no remote mutations, project data, or MCP.
+    // Never use Host/Origin as proof of the caller's location. The
+    // ordinary dashboard is loopback-only; network viewing has its own router.
     let peer = request.extensions().get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
         .map(|peer| peer.0.ip());
-    let remote_lan = app.lan_host.is_some() && !peer.is_some_and(|ip| ip.is_loopback());
-    if remote_lan {
-        // The listener binds all IPv4 interfaces in LAN mode. Do not treat
-        // public/VPN-routed Internet peers as LAN clients just because Host
-        // matches. Missing peer information is denied as well.
-        let private_peer = matches!(peer, Some(std::net::IpAddr::V4(ip)) if ip.is_private());
-        if !private_peer || request.method() != axum::http::Method::GET
-            || !matches!(request.uri().path(), "/metrics" | "/ram") {
-            return StatusCode::FORBIDDEN.into_response();
-        }
+    if !peer.is_some_and(|ip| ip.is_loopback()) {
+        return StatusCode::FORBIDDEN.into_response();
     }
     // The paired host does not mount this router. Fail closed if that
     // invariant is accidentally violated by future callers.
@@ -300,7 +288,7 @@ async fn local_only(State(app): State<Arc<App>>, request: Request, next: Next) -
         return StatusCode::FORBIDDEN.into_response();
     }
     let host = request.headers().get(header::HOST).and_then(|value| value.to_str().ok());
-    let valid_host = host.is_some_and(|host| host == app.host || app.lan_host.as_deref() == Some(host));
+    let valid_host = host == Some(app.host.as_str());
     let expected_origin = host.map(|host| format!("http://{host}"));
     let origin = request.headers().get(header::ORIGIN);
     let valid_origin = if request.uri().path() == "/mcp" {
@@ -309,7 +297,8 @@ async fn local_only(State(app): State<Arc<App>>, request: Request, next: Next) -
         request.method() != axum::http::Method::POST
             || origin.is_some_and(|value| expected_origin.as_deref().is_some_and(|expected| value == expected))
     };
-    if !valid_host || !valid_origin {
+    if !valid_host || !valid_origin || (request.uri().path().starts_with("/local/launcher")
+        && (host != Some(app.host.as_str()) || origin.is_some_and(|value| expected_origin.as_deref().is_none_or(|expected| value != expected)))) {
         return StatusCode::FORBIDDEN.into_response();
     }
     if request.method() == axum::http::Method::POST
@@ -318,13 +307,7 @@ async fn local_only(State(app): State<Arc<App>>, request: Request, next: Next) -
     {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
-    // LAN never enters the dashboard telemetry handlers, which also
-    // refresh model catalogs and return private application details.
-    let mut response = if remote_lan {
-        runtime::lan_telemetry(&app, request.uri().path()).await
-    } else {
-        next.run(request).await
-    };
+    let mut response = next.run(request).await;
     response.headers_mut().insert(
         header::CACHE_CONTROL,
         header::HeaderValue::from_static("no-store"),

@@ -50,7 +50,7 @@ async fn prepare_runtime(options: &mut Options) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) async fn serve(mut options: Options, data: PathBuf, supervisor: Option<super::launcher_control::Supervisor>) -> io::Result<()> {
+pub(super) async fn serve(mut options: Options, data: PathBuf, supervisor: Option<Arc<super::launcher_control::Supervisor>>) -> io::Result<()> {
     // The common server lock is held by our caller throughout this mode.
     let address = options.paired_listen.ok_or_else(|| io::Error::other("Missing paired address"))?;
     if !lyra_protocol::client_pairing::allowed_endpoint(address.into()) {
@@ -84,9 +84,10 @@ pub(super) async fn serve(mut options: Options, data: PathBuf, supervisor: Optio
         supervisor.ready("compute", ui_port, Some(&owner.private_url()))?;
     }
     let setup = Arc::new(super::paired_host_ui::Setup {
-        owner, endpoint, host: host.clone(), store: store.clone(), status: status_rx.clone(), dashboard: dashboard.clone(),
+        owner, endpoint, host: host.clone(), store: store.clone(), status: status_rx.clone(), dashboard: dashboard.clone(), supervisor: supervisor.clone(),
+        network: super::network_dashboard::NetworkDashboard::new(endpoint, dashboard.clone()),
     });
-    let ui = async { axum::serve(ui_listener, super::paired_host_ui::routes(setup).into_make_service()).await };
+    let ui = async { axum::serve(ui_listener, super::paired_host_ui::routes(setup).into_make_service_with_connect_info::<std::net::SocketAddr>()).await };
     tokio::pin!(ui);
     let options = Arc::new(options);
     let (commands, mut command_rx) = mpsc::channel::<String>(4);
@@ -131,7 +132,7 @@ pub(super) async fn serve(mut options: Options, data: PathBuf, supervisor: Optio
                 service.await?;
                 return result;
             }
-            result = super::launcher_control::Supervisor::wait(supervisor.as_ref()) => {
+            result = super::launcher_control::Supervisor::wait(supervisor.as_deref()) => {
                 stop.send_replace(true);
                 result?;
                 return service.await;

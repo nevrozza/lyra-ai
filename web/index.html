@@ -518,6 +518,28 @@
         <section id="paired-devices-panel" class="panel collapsible-panel" data-collapse="devices" aria-labelledby="devices-title" hidden>
           <header class="panel-header"><h2 id="devices-title">Устройства</h2><span id="paired-connection" class="secondary" role="status">Подключение…</span></header>
           <div class="panel-body paired-devices-body">
+            <div id="launcher-compute-settings" class="device-fields" hidden>
+              <label class="resource-toggle-row" for="launcher-compute"><span>Lyra Compute</span><span class="secondary" id="launcher-mode">—</span><input id="launcher-compute" type="checkbox"></label>
+              <label for="launcher-address">Сетевой интерфейс · IPv4</label>
+              <select id="launcher-address"></select>
+              <label class="resource-toggle-row" for="launcher-strata"><span>Запускать RustingStrata</span><span></span><input id="launcher-strata" type="checkbox"></label>
+              <button id="launcher-apply" class="unload" type="button" disabled>Применить (перезапуск)</button>
+              <p class="secondary">Подтверди изменение режима в локальном окне Windows.</p>
+              <p id="launcher-device-status" class="secondary" role="status"></p>
+            </div>
+            <div id="paired-only-settings" class="device-fields" hidden>
+            <label class="resource-toggle-row" for="network-dashboard-enabled"><span>Доступ к дашборду по сети</span><span class="secondary">HTTPS · просмотр</span><input id="network-dashboard-enabled" type="checkbox" disabled></label>
+            <p class="secondary">Отдельная защищённая панель без локальных настроек, терминала и локальных проектов ПК. После выключения ключ отзывается.</p>
+            <div id="network-dashboard-details" class="device-fields" hidden>
+              <label for="network-dashboard-url">Приватная ссылка (с ключом доступа)</label>
+              <input id="network-dashboard-url" readonly autocomplete="off" spellcheck="false" type="password">
+              <div class="model-actions"><button id="network-dashboard-copy" class="unload" type="button">Копировать ссылку</button><button id="network-dashboard-reveal" class="unload" type="button">Показать</button></div>
+              <label for="network-dashboard-fingerprint">SHA-256 сертификата</label>
+              <textarea id="network-dashboard-fingerprint" rows="2" readonly spellcheck="false"></textarea>
+              <button id="network-dashboard-cert" class="unload" type="button">Сохранить публичный сертификат (.cer)</button>
+              <p class="secondary">На другом устройстве проверь отпечаток и установи доверие только к этому сертификату перед открытием приватной ссылки. Сертификат и ключ меняются при повторном включении.</p>
+            </div>
+            <p id="network-dashboard-error" class="secondary" role="status"></p>
             <div class="paired-device-row"><div><strong>Этот компьютер</strong><p class="secondary">Lyra Compute</p></div><code id="paired-endpoint">—</code></div>
             <div class="paired-device-row"><div><strong>Lyra Client</strong><p id="paired-detail" class="secondary"></p></div>
               <button id="paired-revoke" class="unload" type="button" hidden>Отозвать доступ</button></div>
@@ -531,6 +553,19 @@
             <label class="resource-toggle-row" for="paired-engine"><span>Управление движками с клиента</span><span class="secondary">Ollama / RS</span><input id="paired-engine" type="checkbox" disabled></label>
             <p class="secondary">Клиент использует только свои разрешённые проекты и защищённый Pi runtime.</p>
             <p id="paired-error" class="secondary" role="alert" hidden></p>
+            </div>
+          </div>
+        </section>
+        <section id="launcher-panel" class="panel collapsible-panel" data-collapse="launcher" aria-labelledby="launcher-title" hidden>
+          <header class="panel-header"><h2 id="launcher-title">Приложение</h2><span class="secondary">Локальный доступ</span></header>
+          <div class="panel-body device-fields">
+            <div class="model-actions launcher-actions">
+              <button class="unload" type="button" data-launcher-action="update">Проверить обновления</button>
+              <button class="unload" type="button" data-launcher-action="restart">Перезапустить Lyra</button>
+              <button class="unload" type="button" data-launcher-action="logs">Открыть папку логов</button>
+              <button class="unload" type="button" data-launcher-action="quit">Завершить работу</button>
+            </div>
+            <p id="launcher-status" class="secondary" role="status"></p>
           </div>
         </section>
         <section class="panel collapsible-panel" data-collapse="sessions-title" aria-labelledby="sessions-title">

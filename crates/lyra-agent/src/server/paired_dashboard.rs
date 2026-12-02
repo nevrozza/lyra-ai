@@ -131,6 +131,35 @@ impl Dashboard {
         active.as_ref().map_or((None, None), |view| (Some(view.epoch.clone()), Some(view.scope())))
     }
 
+    /// Deliberately small network view; no App snapshot, local projects,
+    /// chat history, paths, command log, owner settings or mutable routes.
+    pub(super) async fn network_overview(&self) -> Option<Value> {
+        let active = self.active.read().await;
+        let view = active.as_ref()?;
+        if view.app.task.borrow().closed() { return None; }
+        let metrics = view.app.metrics.lock().await.sample().await;
+        let (busy, tasks) = {
+            let state = view.app.task.borrow();
+            (state.busy(), state.active_delegation_count())
+        };
+        let names = |values: Option<&[String]>| values.map(|values| values.iter().take(128)
+            .map(|name| name.chars().take(160).collect::<String>()).collect::<Vec<_>>());
+        let ollama = names(metrics.installed_models());
+        let strata = {
+            let cache = view.app.catalog_cache.lock().await;
+            names(cache.names(super::providers::Provider::RustingStrata))
+        };
+        let projects = view.app.compute.as_ref().map(|compute| {
+            let roots = compute.roots.read().expect("compute roots");
+            roots.values().take(64).map(|root| root.name.chars().take(160).collect::<String>()).collect::<Vec<_>>()
+        });
+        Some(json!({
+            "hardware": metrics.hardware_summary(), "busy": busy, "active_tasks": tasks,
+            "ollama_models": ollama, "rustingstrata_cached_models": strata,
+            "client_projects": projects
+        }))
+    }
+
     pub(super) async fn request(&self, mut request: Request) -> Response {
         // Hold the view for the full request, so a local scope cannot be
         // retired while a handler is still admitting a mutation.

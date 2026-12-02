@@ -22,17 +22,21 @@ pub(super) struct Setup {
     pub(super) store: Arc<HostStore>,
     pub(super) status: watch::Receiver<HostStatus>,
     pub(super) dashboard: Arc<super::paired_dashboard::Dashboard>,
+    pub(super) supervisor: Option<Arc<super::launcher_control::Supervisor>>,
+    pub(super) network: super::network_dashboard::NetworkDashboard,
 }
 
 type Shared = Arc<Setup>;
 
 pub(super) fn routes(state: Shared) -> Router {
     super::assets::shared_routes::<Shared>(true)
+        .merge(super::launcher_control::routes(state.supervisor.clone()))
         .route("/local/status", get(status))
         .route("/local/pair", post(pair))
         .route("/local/revoke", post(revoke))
         .route("/local/engine-control", post(engine_control))
         .route("/local/client-enabled", post(client_enabled))
+        .route("/local/network-dashboard", get(network_status).post(network_toggle))
         .fallback(dashboard)
         .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
         .layer(middleware::from_fn_with_state(state.clone(), local_only))
@@ -40,6 +44,10 @@ pub(super) fn routes(state: Shared) -> Router {
 }
 
 async fn local_only(State(state): State<Shared>, request: Request, next: Next) -> Response {
+    if !request.extensions().get::<axum::extract::ConnectInfo<SocketAddr>>()
+        .is_some_and(|peer| peer.0.ip().is_loopback()) {
+        return owner_http::rejection(StatusCode::FORBIDDEN);
+    }
     match state.owner.check(&request, None) {
         Ok(()) => {
             let mut response = owner_http::protect(next.run(request).await);
@@ -110,4 +118,16 @@ struct ClientEnabled { enabled: bool }
 async fn client_enabled(State(state): State<Shared>, Json(input): Json<ClientEnabled>) -> Result<StatusCode, (StatusCode, &'static str)> {
     state.dashboard.set_client_enabled(input.enabled)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn network_status(State(state): State<Shared>) -> Json<Value> {
+    Json(state.network.status().await)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NetworkToggle { enabled: bool }
+
+async fn network_toggle(State(state): State<Shared>, Json(input): Json<NetworkToggle>) -> Result<Json<Value>, (StatusCode, &'static str)> {
+    state.network.set_enabled(input.enabled).await.map(Json)
 }

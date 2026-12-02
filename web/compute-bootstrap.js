@@ -10,6 +10,7 @@ if (/^[A-Za-z0-9_-]{43}$/.test(fragment)) {
 const token = sessionStorage.getItem('lyra-owner-token');
 const panel = document.getElementById('paired-devices-panel');
 panel.hidden = false;
+document.getElementById('paired-only-settings').hidden = false;
 document.getElementById('compute-runtime-note').hidden = false;
 
 async function ownerApi(path, body) {

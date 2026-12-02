@@ -23,8 +23,8 @@ struct Options {
     /// Local dashboard port (default 8787).
     #[arg(long)]
     port: Option<u16>,
-    /// Additional LAN IPv4 address for read-only telemetry (trusted networks only).
-    #[arg(long)]
+    /// Retired legacy LAN telemetry option. Rejected rather than exposed.
+    #[arg(long, hide = true)]
     lan_ip: Option<std::net::Ipv4Addr>,
     /// Startup log supplied by the Windows launcher.
     #[arg(long)]

@@ -1094,3 +1094,36 @@ This change does not yet support simultaneous local and remote execution,
 multiple paired clients, or enabling/disabling the listener without a
 host restart. Manual UI, Windows isolation and reconnect verification
 are required.
+
+### Owner-local launcher settings and optional network dashboard
+
+The Windows tray and the local web UI share the existing launcher registry
+and a private per-child signaling directory. The Devices panel controls
+Compute mode, the selected private address, and configured RustingStrata
+startup. The Application panel requests restart, update, logs or quit.
+Every browser-initiated launcher action requires native Windows confirmation.
+The Rust routes require a real loopback peer and local Host/Origin checks;
+Compute additionally requires its existing owner bearer. Requests are
+fixed typed actions, not executable paths or shell commands. They are never
+mounted on paired MCP/TLS or the network dashboard.
+
+The old unauthenticated LAN telemetry launcher preference is ignored;
+the legacy --lan-ip CLI is rejected. Local HTTP now binds only loopback.
+
+While Compute is running, the owner can explicitly enable a separate
+HTTPS network viewer on the chosen private IPv4 address, port 8791.
+It starts disabled on every host launch. A new self-signed IP certificate
+and independent random bearer are generated on each enable. Transfer the
+public certificate and private fragment link securely, verify the SHA-256
+fingerprint out of band and trust that certificate on the viewing device
+before using the link. Never accept an unverified certificate. Disabling
+the viewer revokes the token and closes its listener and connections.
+No changes to firewall or VPN settings are made.
+
+The first network viewer exposes only hardware summary, active work count,
+model names (RustingStrata cached) and authorized client project names.
+It has no mutation API, local PC projects, history, file paths, terminal,
+engine management, pairing or launcher operations. It is not the full
+owner dashboard. Full remote project interaction and enabling Compute
+itself without host restart require further work. Manual Windows/browser
+verification, including certificate trust and port conflicts, is required.

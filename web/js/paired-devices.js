@@ -116,7 +116,62 @@ export function startPairedDevices(api, initial) {
         : [element('li', 'Нет локальных проектов')]));
     } catch (e) { list.replaceChildren(element('li', e.message)); }
   };
+  startNetworkDashboard(api);
   render();
   setInterval(refresh, 1500);
   setInterval(render, 1000);
+}
+
+function startNetworkDashboard(api) {
+  const toggle = get('network-dashboard-enabled');
+  const details = get('network-dashboard-details');
+  const link = get('network-dashboard-url');
+  const fingerprint = get('network-dashboard-fingerprint');
+  const error = get('network-dashboard-error');
+  let state, busy = false, reading = false;
+  function render() {
+    toggle.disabled = busy || !state || !state.available;
+    toggle.checked = Boolean(state?.enabled);
+    details.hidden = !state?.enabled;
+    link.value = state?.url ?? '';
+    fingerprint.value = state?.fingerprint ?? '';
+    if (!state?.enabled) {
+      link.type = 'password';
+      get('network-dashboard-reveal').textContent = 'Показать';
+    }
+    if (state && !state.available) error.textContent = 'Для сетевой панели выбери приватный LAN IPv4 вместо loopback.';
+  }
+  async function refresh() {
+    if (reading || busy) return;
+    reading = true;
+    try { state = await api('/local/network-dashboard'); }
+    catch (e) { state = undefined; error.textContent = e.message; }
+    finally { reading = false; render(); }
+  }
+  toggle.onchange = async () => {
+    const enabled = toggle.checked;
+    if (enabled && !confirm('Открыть HTTPS-панель для просмотра ресурсов и разрешённых клиентских проектов? Ссылка с ключом даёт доступ к этим данным.')) { render(); return; }
+    busy = true; render(); error.textContent = '';
+    try { state = await api('/local/network-dashboard', { enabled }); }
+    catch (e) { error.textContent = e.message; }
+    finally { busy = false; await refresh(); render(); }
+  };
+  get('network-dashboard-copy').onclick = async () => {
+    try { await navigator.clipboard.writeText(link.value); }
+    catch { link.type = 'text'; link.select(); error.textContent = 'Скопируй ссылку вручную.'; }
+  };
+  get('network-dashboard-reveal').onclick = () => {
+    link.type = link.type === 'password' ? 'text' : 'password';
+    get('network-dashboard-reveal').textContent = link.type === 'password' ? 'Показать' : 'Скрыть';
+  };
+  get('network-dashboard-cert').onclick = () => {
+    if (!state?.certificate_der) return;
+    const bytes = Uint8Array.from(atob(state.certificate_der), value => value.charCodeAt(0));
+    const url = URL.createObjectURL(new Blob([bytes], {type:'application/pkix-cert'}));
+    const a = element('a', '');
+    a.href = url; a.download = 'lyra-network-dashboard.cer';
+    a.click(); setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+  render(); refresh();
+  setInterval(refresh, 2000);
 }

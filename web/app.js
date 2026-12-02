@@ -1,5 +1,6 @@
 import { createSessions } from './js/sessions.js';
 import { createDevices } from './js/devices.js';
+import { startLauncher } from './js/launcher.js';
 import { createCommands } from './js/commands.js';
 import { createSkills } from './js/skills.js';
 import { createMcpServers } from './js/mcp-servers.js';
@@ -179,5 +180,6 @@ setInterval(() => {
 }, 1_000);
 
 initLayout();
+startLauncher();
 connect();
 telemetry.scheduleMetrics(0);

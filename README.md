@@ -368,6 +368,6 @@ pairing and revocation, project registration, both inference engines,
 file edits and review, approval/denial of native checks, disconnection
 and cancellation, and refusal of unauthorized workspace access and
 desktop commands. Check that the ordinary dashboard remains local and
-LAN telemetry remains read-only. Windows path-based filesystem mutations,
+Optional Compute network dashboard uses a separate owner-enabled HTTPS viewer; legacy unauthenticated LAN telemetry is retired. Windows path-based filesystem mutations,
 concurrent local writers and platform sandbox/toolchain compatibility
 remain important limitations. No real-device verification is implied.
