@@ -48,8 +48,10 @@ try {
     get readable() { return readable; },
     get epoch() { return epoch; },
     offline,
-    async synchronize(signal) {
+    async synchronize(signal, onStatus) {
       const current = await status(signal);
+      if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+      onStatus?.(current);
       readable = current.device_id === deviceId;
       if (!readable || !current.dashboard_epoch) { offline(); return false; }
       if (epoch !== current.dashboard_epoch) {

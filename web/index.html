@@ -1040,6 +1040,22 @@
       </dl>
     </div>
   </dialog>
+  <div id="device-notifications" class="device-notifications" role="status" aria-live="polite" aria-relevant="additions"></div>
+  <template id="device-toast-connected-icon">
+    <span class="device-toast-icon" aria-hidden="true"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5h18v12H3zM2 21h20M8 11l3 3 5-6"/></svg></span>
+  </template>
+  <template id="device-toast-disconnected-icon">
+    <span class="device-toast-icon" aria-hidden="true"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5h18v12H3zM2 21h20M9 9l6 5m0-5-6 5"/></svg></span>
+  </template>
+  <dialog id="lyra-disconnected-dialog" class="lyra-disconnected-dialog" closedby="none" aria-labelledby="lyra-disconnected-title" aria-describedby="lyra-disconnected-detail">
+    <div class="lyra-disconnected-body">
+      <span class="lyra-disconnected-icon" aria-hidden="true"><svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M2 2l20 20M5 8a12 12 0 0 1 17 2M2 10l1-1m4 5a8 8 0 0 1 7-2m3 2 1 1m-8 3a3 3 0 0 1 4 0M12 21h.01"/></svg></span>
+      <h2 id="lyra-disconnected-title">Соединение с Lyra потеряно</h2>
+      <p id="lyra-disconnected-detail" class="secondary">Проверь, что приложение запущено.</p>
+      <div class="lyra-reconnecting"><span class="lyra-reconnecting-dot" aria-hidden="true"></span><span>Автоматическое переподключение…</span></div>
+      <button id="lyra-disconnected-retry" class="unload" type="button" autofocus>Повторить подключение</button>
+    </div>
+  </dialog>
   <template id="model-pin-icon">
     <svg class="list-model-pin" viewBox="0 0 16 16" role="img" aria-label="Закреплена в памяти" hidden>
       <title>Закреплена в памяти</title>

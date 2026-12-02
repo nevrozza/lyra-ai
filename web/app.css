@@ -1594,3 +1594,28 @@ dialog::backdrop { background: #090b0da8; }
 .project-composer textarea[readonly] { cursor: default; }
 
 .device-card .device-fields > .device-short-code { text-align: center; font: 650 1.65rem/1.5 var(--mono); letter-spacing: .12em; color: var(--accent); padding: 14px; }
+
+
+/* Device notifications are non-blocking; a lost host is a modal state. */
+.device-notifications { position: fixed; top: max(86px, env(safe-area-inset-top)); right: max(24px, env(safe-area-inset-right)); z-index: 60; width: min(358px, calc(100vw - 32px)); display: grid; gap: 8px; pointer-events: none; }
+.device-toast { display: grid; grid-template-columns: auto minmax(0,1fr) auto; align-items: start; gap: 12px; padding: 14px; background: var(--surface-raised); color: var(--text); border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 8px 26px #0007; pointer-events: auto; animation: device-toast-in .18s ease-out both; }
+.device-toast-icon { display: grid; place-items: center; width: 38px; height: 38px; border-radius: 10px; background: #2b3a28; color: var(--accent); }
+.device-toast[data-state="disconnected"] .device-toast-icon { background: #3a3023; color: #e0bf83; }
+.device-toast-copy { display: grid; gap: 4px; min-width: 0; }
+.device-toast-copy strong { font-size: .86rem; font-weight: 650; }
+.device-toast-copy p { margin: 0; color: var(--muted); font-size: .77rem; line-height: 1.5; }
+.device-toast-close { display: grid; place-items: center; width: 26px; height: 26px; padding: 4px; background: transparent; color: var(--muted); border: 0; border-radius: 6px; }
+.device-toast-close:hover { background: var(--surface-hover); color: var(--text); }
+.lyra-disconnected-dialog { width: min(430px, calc(100vw - 32px)); max-height: calc(100dvh - 32px); padding: 0; background: var(--surface-raised); color: var(--text); border: 1px solid var(--line); border-radius: 16px; }
+.lyra-disconnected-dialog::backdrop { background: #090b0dc9; }
+.lyra-disconnected-body { display: grid; justify-items: center; text-align: center; gap: 13px; padding: 28px 24px 24px; }
+.lyra-disconnected-icon { display: grid; place-items: center; width: 60px; height: 60px; border-radius: 16px; color: #e0bf83; background: #3a3023; margin-bottom: 4px; }
+.lyra-disconnected-body h2 { margin: 0; font-size: 1.15rem; font-weight: 650; letter-spacing: -.025em; }
+.lyra-disconnected-body p { margin: 0; font-size: .85rem; line-height: 1.6; }
+.lyra-reconnecting { display: flex; align-items: center; justify-content: center; gap: 8px; color: var(--muted); font-size: .76rem; margin: 4px 0; }
+.lyra-reconnecting-dot { width: 8px; height: 8px; flex: none; border-radius: 50%; background: #e0bf83; animation: lyra-reconnecting-pulse 1.6s ease-in-out infinite; }
+#lyra-disconnected-retry { width: 100%; padding: 10px 12px; }
+@keyframes device-toast-in { from { opacity: 0; transform: translateX(12px); } to { opacity: 1; transform: translateX(0); } }
+@keyframes lyra-reconnecting-pulse { 50% { opacity: .35; } }
+@media (max-width: 600px) { .device-notifications { top: 16px; right: 16px; } }
+@media (prefers-reduced-motion: reduce) { .device-toast, .lyra-reconnecting-dot { animation: none; } }
