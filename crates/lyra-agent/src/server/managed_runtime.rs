@@ -69,7 +69,7 @@ pub(super) async fn install(version: String) -> io::Result<Installed> {
     #[cfg(windows)]
     {
         let installed = windows::install(version).await?;
-        crate::storage::write_json_pretty(&selection_path(), &installed)?;
+        lyra_workspace::storage::write_json_pretty(&selection_path(), &installed)?;
         Ok(installed)
     }
     #[cfg(not(windows))]
@@ -328,7 +328,7 @@ mod windows {
             // If the saved profile cannot be resolved, fail closed. Never
             // remove an ancestor, descendant or alias of its runtime.
             let protected = protected.canonicalize().map_err(|e| error(format!("Cannot verify saved runtime path: {e}")))?;
-            if crate::run::paths_overlap(&crate::run::path_key(&canonical), &crate::run::path_key(&protected)) {
+            if lyra_workspace::paths_overlap(&lyra_workspace::path_key(&canonical), &lyra_workspace::path_key(&protected)) {
                 return Err(error("Runtime is referenced by the saved Compute-only profile"));
             }
         }

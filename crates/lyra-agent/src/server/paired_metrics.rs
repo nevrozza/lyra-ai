@@ -3,7 +3,7 @@
 //! lists, paths, provider credentials or the ordinary dashboard response.
 use std::{sync::Arc, time::Duration};
 
-use crate::{client_link::Handle, client_tls::Host};
+use lyra_protocol::{client_link::Handle, client_tls::Host};
 use serde_json::{Value, json};
 use super::{App, providers::Provider, runtime};
 

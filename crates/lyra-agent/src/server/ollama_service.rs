@@ -15,7 +15,8 @@ use axum::{
 };
 use tokio::process::Command;
 
-use super::{App, commands::process_tree::ManagedChild};
+use super::App;
+use lyra_workspace::process_tree::ManagedChild;
 use crate::ollama;
 
 const PORT: u16 = 11434;

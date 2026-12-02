@@ -31,7 +31,7 @@ pub(super) struct Process {
     // Option allows Unix MCP teardown to take ownership of the child.
     child: Option<Child>,
     #[cfg(windows)]
-    _mcp_tree: Option<crate::server::commands::process_tree::Tree>,
+    _mcp_tree: Option<lyra_workspace::process_tree::Tree>,
     #[cfg(unix)]
     mcp_enabled: bool,
     protected: bool,
@@ -45,7 +45,7 @@ pub(super) struct Process {
 impl Process {
     pub(super) fn new(mut child: Child, mcp_enabled: bool, protected: bool, rpc: bool, prompt: &str) -> Result<Self, String> {
         #[cfg(windows)]
-        let mcp_tree = mcp_enabled.then(|| crate::server::commands::process_tree::Tree::attach(&child))
+        let mcp_tree = mcp_enabled.then(|| lyra_workspace::process_tree::Tree::attach(&child))
             .transpose().map_err(|error| format!("Could not supervise Pi MCP subprocesses: {error}"))?;
         let mut stdin = child.stdin.take();
         let input = if rpc {

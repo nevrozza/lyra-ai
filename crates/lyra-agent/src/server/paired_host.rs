@@ -2,7 +2,7 @@
 //! protected Compute-only dispatcher. Pairing has its own loopback owner UI.
 use std::{io::{self, BufRead, IsTerminal}, path::{Path, PathBuf}, sync::Arc, time::Duration};
 
-use lyra_agent::{
+use lyra_protocol::{
     client_connection::{self, HostStatus},
     client_link::{Outcome, Request},
     client_store::HostStore,
@@ -53,7 +53,7 @@ async fn prepare_runtime(options: &mut Options) -> io::Result<()> {
 pub(super) async fn serve(mut options: Options, data: PathBuf) -> io::Result<()> {
     // The common server lock is held by our caller throughout this mode.
     let address = options.paired_listen.ok_or_else(|| io::Error::other("Missing paired address"))?;
-    if !crate::client_pairing::allowed_endpoint(address.into()) {
+    if !lyra_protocol::client_pairing::allowed_endpoint(address.into()) {
         return Err(io::Error::other("Use an explicit private IPv4 or loopback address and nonzero port"));
     }
     prepare_runtime(&mut options).await?;
@@ -74,7 +74,7 @@ pub(super) async fn serve(mut options: Options, data: PathBuf) -> io::Result<()>
     let ui_port = options.paired_ui_port.unwrap_or(8790);
     if ui_port == 0 { return Err(io::Error::other("Use a nonzero owner UI port")); }
     let ui_listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, ui_port)).await?;
-    let owner = super::owner_http::Owner::new(ui_listener.local_addr()?)?;
+    let owner = lyra_protocol::owner_http::Owner::new(ui_listener.local_addr()?)?;
     owner.print_url("Lyra Compute");
     let setup = Arc::new(super::paired_host_ui::Setup {
         owner, endpoint, host: host.clone(), store: store.clone(), status: status_rx.clone(),
