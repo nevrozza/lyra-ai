@@ -38,7 +38,8 @@ Migration checklist:
 - [ ] System: detailed RAM/GPU charts and integration verification.
 - [x] Tools: skill categories, imports, enable/remove, AGENTS.md, scoped MCP journal, local command approvals and modes, MCP JSON editor with revision checks.
 - [x] Shell-level local command and connection notifications; reconnect without navigation.
-- [ ] Tools: structured MCP editor parity and final verification.
+- [x] Structured MCP editor, ordered args, secret fields, tool overrides, reviewed activation, raw JSON support.
+- [ ] Tools: final verification.
 - [x] Separate React Client entry, owner token transport, pairing/probe, registered projects and local approvals, compute resources and engine controls, MCP configuration reveal (source migrated; not yet served by Rust).
 - [x] Client network viewer using only its restricted read endpoint; in-app navigation.
 - [ ] Client shared design parity and integration verification.

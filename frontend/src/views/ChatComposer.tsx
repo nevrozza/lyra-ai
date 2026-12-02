@@ -5,7 +5,7 @@ import { useEffect, useRef } from 'react';
 import { useIsMutating } from '@tanstack/react-query';
 import { chatKey, type Scope } from '../api/scope';
 import type { Chat, Project, Delegation } from '../api/types';
-import { useScopedSnapshot, useWritable } from '../state/connections';
+import { snapshotFor, useConnection, useScopedSnapshot, useWritable } from '../state/connections';
 import { useChat, chatState, patchChat, sendChat, stopChat } from '../state/chat';
 import { useMetrics } from '../state/metrics';
 import { useUi } from '../state/ui';
@@ -26,8 +26,7 @@ function activeChat(delegations: Record<string, Delegation> | undefined, chat: C
 export function LiveChat({ scope, chat, owner, onUpdate }: {
   scope: Scope; chat: Chat; owner?: Chat; onUpdate(): void;
 }) {
-  const run = useScopedSnapshot(scope);
-  const active = activeChat(run?.delegations, chat, owner)?.[1];
+  const active = useConnection(state=>activeChat(snapshotFor(state,scope)?.delegations,chat,owner)?.[1]);
   const callback = useRef(onUpdate);
   callback.current = onUpdate;
   useEffect(() => callback.current(), [active?.thinking, active?.live_tools, active?.phase]);

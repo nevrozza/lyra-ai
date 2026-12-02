@@ -34,3 +34,50 @@ export function safeEndpoint(server:McpServer){
   if(server.url){try{const url=new URL(server.url);return url.origin+url.pathname;}catch{return 'HTTP';}}
   return server.command??'';
 }
+
+export interface ServerFields {
+  transport:'stdio'|'http'|'streamable-http'; enabled:boolean; exposure:Exposure;
+  description:string; timeout:string; command:string; cwd:string; url:string;
+  args:string[]; env:[string,string][]; headers:[string,string][]; tools:[string,Exposure][];
+}
+export function readFields(server:McpServer):ServerFields{
+  return {transport:server.url!=null?(server.type==='http'?'http':'streamable-http'):'stdio',
+    enabled:server.enabled!==false,exposure:server.exposure??'direct',
+    description:server.description??'',timeout:server.timeout==null?'':String(server.timeout),
+    command:server.command??'',cwd:server.cwd??'',url:server.url??'',
+    args:server.args??[],env:Object.entries(server.env??{}),headers:Object.entries(server.headers??{}),tools:Object.entries(server.toolExposure??{})};
+}
+function pairMap<T extends string>(rows:[string,T][],foldCase=false):Record<string,T>{
+  const seen=new Set<string>();
+  for(const [key] of rows){
+    if(!key.trim())throw new Error('Заполни имя или удали пустую строку.');
+    const unique=foldCase?key.toLowerCase():key;
+    if(seen.has(unique))throw new Error('Повторяющееся имя: '+key);
+    seen.add(unique);
+  }
+  return Object.fromEntries(rows);
+}
+export function buildServer(fields:ServerFields):McpServer{
+  const server:McpServer={type:fields.transport,enabled:fields.enabled,exposure:fields.exposure};
+  if(fields.description)server.description=fields.description;
+  if(fields.timeout){
+    const value=Number(fields.timeout);
+    if(!/^\d+$/.test(fields.timeout)||!Number.isInteger(value)||value<1||value>4294967295)throw new Error('Таймаут должен быть положительным целым числом.');
+    server.timeout=value;
+  }
+  if(fields.tools.length)server.toolExposure=pairMap(fields.tools);
+  if(fields.transport==='stdio'){
+    if(!fields.command.trim())throw new Error('Укажи команду запуска.');
+    server.command=fields.command;
+    if(fields.args.length)server.args=fields.args;
+    if(fields.cwd)server.cwd=fields.cwd;
+    if(fields.env.length)server.env=pairMap(fields.env);
+  }else{
+    let url:URL;
+    try{url=new URL(fields.url);}catch{throw new Error('Укажи HTTP(S) URL.');}
+    if(!['http:','https:'].includes(url.protocol)||url.username||url.password||fields.url.includes('#'))throw new Error('Укажи HTTP(S) URL без логина, пароля и фрагмента.');
+    server.url=fields.url;
+    if(fields.headers.length)server.headers=pairMap(fields.headers,true);
+  }
+  return server;
+}
