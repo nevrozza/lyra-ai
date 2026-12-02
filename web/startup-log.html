@@ -11,8 +11,22 @@
 <body>
   <main class="shell">
     <nav class="topbar" aria-label="Навигация"><a href="/">← К панели Lyra</a></nav>
-    <h1 class="startup-log-title">Журнал запуска</h1>
-    <iframe class="startup-log-frame" src="/startup-log/text" title="Вывод запуска" sandbox></iframe>
+    <section class="panel startup-log-panel" aria-labelledby="startup-log-title">
+      <header class="panel-header startup-log-header">
+        <h1 id="startup-log-title">Журнал запуска</h1>
+        <div class="startup-log-actions">
+          <button id="startup-log-refresh" class="unload" type="button" disabled><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2 6M20 4v7h-7"/></svg>Обновить</button>
+          <button id="startup-log-copy" class="unload" type="button" disabled><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>Копировать</button>
+          <a class="unload startup-log-raw" href="/startup-log/text">Открыть текст</a>
+        </div>
+      </header>
+      <div class="panel-body startup-log-body">
+        <div class="startup-log-meta"><span id="startup-log-status" class="runtime-state" data-state="waiting" role="status">Загружаем журнал…</span><span class="secondary">Последние 256 КБ</span></div>
+        <pre id="startup-log-output" class="startup-log-output" tabindex="0" aria-label="Вывод запуска">Ожидаем данные от Lyra…</pre>
+        <noscript><p class="secondary">Для просмотрщика нужен JavaScript. <a href="/startup-log/text">Открыть журнал текстом</a>.</p></noscript>
+      </div>
+    </section>
+    <script type="module" src="/js/startup-log.js"></script>
   </main>
 </body>
 </html>
