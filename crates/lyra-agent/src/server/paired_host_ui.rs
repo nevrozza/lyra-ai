@@ -1,22 +1,16 @@
-//! Owner-local controls for the optional paired listener. Mounted only in
-//! the normal loopback router, behind its real peer/Host/Origin checks.
-//! Neither the authenticated TLS dispatcher nor the read-only network
-//! viewer mounts these routes.
+//! Owner-only remote-access controls on the ordinary loopback dashboard.
+//! The parent local_only middleware verifies the actual peer, Host and Origin.
+//! The authenticated LAN RPC listener never mounts these routes.
 use std::sync::Arc;
-use axum::{
-    Json, Router,
-    extract::{Request, State},
-    http::{StatusCode, Uri},
-    response::{IntoResponse, Response},
-    routing::{any, get, post},
-};
+use axum::{Json, Router, extract::{Request, State}, http::StatusCode,
+    response::{IntoResponse, Response}, routing::{any, get, post}};
 use serde::Deserialize;
 use serde_json::Value;
-
 use super::{App, paired_host::{Access, Config}};
 
 type Shared = Arc<Access>;
-type HttpError = (StatusCode, String);
+type Error = (StatusCode, String);
+fn failed(error: impl ToString) -> Error { (StatusCode::CONFLICT, error.to_string()) }
 
 pub(super) fn routes(state: Shared) -> Router<Arc<App>> {
     Router::new()
@@ -26,39 +20,28 @@ pub(super) fn routes(state: Shared) -> Router<Arc<App>> {
         .route("/local/revoke", post(revoke))
         .route("/local/engine-control", post(engine_control))
         .route("/local/network-dashboard", get(network_status).post(network_toggle))
-        .route("/client-dashboard", get(super::assets::client_page))
-        .route("/client-api/{*path}", any(dashboard))
+        .route("/client-api/{*path}", any(client_dashboard))
         .with_state(state)
 }
 
-async fn dashboard(State(state): State<Shared>, mut request: Request) -> Response {
-    // A client dashboard is an explicit, separate tab. Its epoch header
-    // pins requests to the matching remote catalog, never the local one.
-    let Some(path) = request.uri().path_and_query().map(|value| value.as_str())
-        .and_then(|path| path.strip_prefix("/client-api")) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    if !path.starts_with('/') || path.starts_with("//") {
-        return StatusCode::BAD_REQUEST.into_response();
-    }
-    let Ok(uri) = path.parse::<Uri>() else { return StatusCode::BAD_REQUEST.into_response(); };
-    *request.uri_mut() = uri;
-    state.dashboard.request(request).await
+async fn status(State(access): State<Shared>) -> Json<Value> {
+    Json(access.status().await)
 }
 
-async fn status(State(state): State<Shared>) -> Json<Value> { Json(state.status().await) }
-
-async fn configure(State(state): State<Shared>, Json(config): Json<Config>) -> Result<StatusCode, HttpError> {
-    state.configure(config).await?;
-    Ok(StatusCode::NO_CONTENT)
+async fn configure(State(access): State<Shared>, Json(config): Json<Config>) -> Result<Json<Value>, Error> {
+    // Finish closing/rebinding the listener even if the browser disconnects.
+    tokio::spawn(async move {
+        access.configure(config).await.map_err(failed)?;
+        Ok(Json(access.status().await))
+    }).await.map_err(failed)?
 }
 
-async fn pair(State(state): State<Shared>) -> Result<Json<Value>, HttpError> {
-    state.pair().await.map(Json)
+async fn pair(State(access): State<Shared>) -> Result<Json<Value>, Error> {
+    access.pair().await.map(Json).map_err(failed)
 }
 
-async fn revoke(State(state): State<Shared>) -> Result<StatusCode, HttpError> {
-    state.revoke().await?;
+async fn revoke(State(access): State<Shared>) -> Result<StatusCode, Error> {
+    access.revoke().await.map_err(failed)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -66,15 +49,24 @@ async fn revoke(State(state): State<Shared>) -> Result<StatusCode, HttpError> {
 #[serde(deny_unknown_fields)]
 struct Enabled { enabled: bool }
 
-async fn engine_control(State(state): State<Shared>, Json(input): Json<Enabled>) -> Result<StatusCode, HttpError> {
-    state.engine_control(input.enabled).await?;
+async fn engine_control(State(access): State<Shared>, Json(input): Json<Enabled>) -> Result<StatusCode, Error> {
+    access.engine_control(input.enabled).await.map_err(failed)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn network_status(State(state): State<Shared>) -> Json<Value> {
-    Json(state.network_status().await)
+async fn network_status(State(access): State<Shared>) -> Json<Value> {
+    Json(access.network_status().await)
 }
 
-async fn network_toggle(State(state): State<Shared>, Json(input): Json<Enabled>) -> Result<Json<Value>, HttpError> {
-    state.network_toggle(input.enabled).await.map(Json)
+async fn network_toggle(State(access): State<Shared>, Json(input): Json<Enabled>) -> Result<Json<Value>, (StatusCode, &'static str)> {
+    access.network_toggle(input.enabled).await.map(Json)
+}
+
+async fn client_dashboard(State(access): State<Shared>, mut request: Request) -> Response {
+    let path = request.uri().path_and_query().map(|value| value.as_str()).unwrap_or_default();
+    let Some(uri) = path.strip_prefix("/client-api").and_then(|path| path.parse::<axum::http::Uri>().ok()) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    *request.uri_mut() = uri;
+    access.client_dashboard(request).await
 }
