@@ -51,3 +51,36 @@ proof that every source file is free of defects.
 ## Workspace relocation
 
 The root is now a virtual Cargo workspace. Both executables retain their names and shared target layout. The agent's Windows icon resource, embedded web/default assets, Pi scripts and internal executable re-entry retain their existing purpose. Launcher and updater package selection is explicit. Platform build and runtime behavior still require manual verification.
+
+## Final Cargo workspace migration review
+
+- Four explicit packages, no dependency from either executable to the other.
+  The shared crates do not depend on either executable. The client retains
+  only owner-side registration, workspace access, approval, guarded execution,
+  local MCP and the outbound paired connection; compute dispatch, inference,
+  project history and queue ownership stay in the agent.
+- Direct imports replace temporary re-exports. The agent-only skill resolver
+  remains an adapter; it cannot be selected by a paired workspace RPC.
+  Native remote commands still require the local owner's single-use approval,
+  workspace identity and generation checks, cancellation and OS confinement.
+  No client persistent output roots or unrestricted shell are advertised.
+  Compatibility handling of an advertised build capability remains on the
+  compute side; it grants no additional capability in the current client.
+- The Rust source tree was enumerated directly and checked for old import
+  paths and removed direct dependencies. All 69 inspected compile-time
+  resource/fixture include targets exist. The workspace root contains no
+  old src directory, and launcher package selection and target paths were
+  checked against the new layout. No persistent GitHub Actions workflow
+  remains. Existing wire versions and user storage formats were retained.
+- Cargo generated the lockfile and checked locked metadata in temporary
+  run 46779038083 (success); the workflow was then deleted. The agent no
+  longer directly depends on ring or ICU normalization; both remain in
+  their owning shared crates.
+
+This completes the source-level migration audit, not a compilation,
+platform sandbox validation, dependency security scan or end-to-end test.
+The earlier manual verification table and residual security limitations
+still apply. In particular verify Windows tray/compute startup, the
+macOS bundle and updater, existing data, pairing and revocation,
+read-only review, owner command approval, and task cancellation on real
+platforms. No builds or tests were run at the owner's request.

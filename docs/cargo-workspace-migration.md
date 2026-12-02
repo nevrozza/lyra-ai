@@ -51,9 +51,21 @@ root assets; internal Pi scripts and embedded benchmark fixtures
 remain adjacent to their Rust modules. Existing JS source-reference
 tests and IDE source roots are updated.
 
-Remaining work: dependency cleanup, removal of transitional re-exports
-where useful, and final static review. Keep one root Cargo.lock;
-do not remove --locked. No build/test result is implied.
+Stage 5 removes transitional agent storage, sandbox, remote filesystem and
+owner HTTP modules and the self-crate alias. Callers import the actual
+shared libraries. The agent's skill-resource adapter stays because it owns
+local skill selection and the agent's integration tests. Remove unused
+agent-level ring, ICU normalizer and Windows cryptography feature declarations;
+the corresponding shared crates retain the required dependencies. Shared
+implementation-only operations no longer need public visibility. The client
+always requires one-shot owner approval of native commands; its unused
+legacy automatic approval branch is removed without changing the existing
+mailbox format or the `ask` capability. Existing tests are retained, with
+the command-supervision test moved to the crate it exercises.
+
+The structural migration and static cleanup are complete. Keep one root
+Cargo.lock and --locked. Platform compilation and manual end-to-end
+verification remain necessary. No build/test result is implied.
 
 Stage 2 lockfile resolution succeeded in GitHub Actions run 46772481917.
 The temporary workflow was removed. No builds or tests were run.
@@ -67,3 +79,6 @@ The temporary workflow was removed. All 80 original source-tree files
 were relocated (74 have identical blobs); all 62 inspected compile-time
 include targets exist at their new resolved paths. No builds or tests
 were run.
+
+Stage 5 lockfile resolution succeeded in GitHub Actions run 46779038083.
+The temporary workflow was removed. See final-audit.md for verification limits.
