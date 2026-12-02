@@ -7,7 +7,7 @@ export default defineConfig({
     host: '127.0.0.1', port: 5173, strictPort: true, cors: false,
     fs: { allow: [fileURLToPath(new URL('..', import.meta.url))] },
     proxy: Object.fromEntries(
-      ['^/events$', '^/metrics$', '^/model(?:/|$)', '^/projects(?:/|$)', '^/skills(?:/|$)', '^/commands$', '^/sessions(?:\\?|$)', '^/settings/mcp-servers$', '^/local/engine-startup$', '^/local/status$', '^/local/client-history/', '^/client-api/', '^/lyra.svg$']
+      ['^/events$', '^/metrics$', '^/model(?:/|$)', '^/projects(?:/|$)', '^/skills(?:/|$)', '^/commands$', '^/sessions(?:\\?|$)', '^/settings/mcp-servers$', '^/local/engine-startup$', '^/local/status$', '^/local/launcher$', '^/local/network-dashboard$', '^/devices/runtime(?:/|$)', '^/local/client-history/', '^/client-api/', '^/lyra.svg$']
         .map(path => [path, { target: 'http://127.0.0.1:8787', changeOrigin: true,
           bypass: (req: { method?: string }) => req.method === 'GET' ? undefined : false }])
     ),

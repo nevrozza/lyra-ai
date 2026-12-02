@@ -2,6 +2,7 @@ import type { Memory } from '../api/types';
 import { useMetrics } from '../state/metrics';
 import { QueryState } from '../components/QueryState';
 import { EngineStartup, ResourceSettings } from './SystemSettings';
+import { HostConnection, RuntimeSettings, LauncherSettings } from './OwnerSettings';
 
 const gib = (value: number) => (value / 2 ** 30).toFixed(1);
 function Usage({ name, percent, text }: { name: string; percent: number | null; text?: string }) {
@@ -29,5 +30,5 @@ export function System() {
         </div>}
       </QueryState>
     </div>
-  </section><ResourceSettings data={data}/><EngineStartup/></div>;
+  </section><ResourceSettings data={data}/><EngineStartup/><HostConnection/><RuntimeSettings/><LauncherSettings/></div>;
 }

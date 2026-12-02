@@ -98,12 +98,16 @@ export function usePairing(poll = false) {
     queryKey: keys.pairing,
     // Retain only public-to-owner identity/epoch metadata, never pairing codes.
     queryFn: async ({ signal }) => {
-      const status = await readGlobal<PairStatus>('/local/status', AbortSignal.any([signal, AbortSignal.timeout(6000)]));
+      const status = await readGlobal<PairStatus & { pairing_code?: { code: string; expires_seconds: number } }>('/local/status', AbortSignal.any([signal, AbortSignal.timeout(6000)]));
       return {
         device_id: validDevice(status.device_id) ? status.device_id : null,
         device_name: status.device_name ?? null,
         dashboard_epoch: status.dashboard_epoch ?? null,
         client_ready: typeof status.client_ready === 'boolean' ? status.client_ready : undefined,
+        enabled: status.enabled, endpoint: status.endpoint, paired: status.paired,
+        blocked: status.blocked, engine_control: status.engine_control,
+        transport: status.transport, error: status.error,
+        has_pairing_code: Boolean(status.pairing_code?.code && status.pairing_code.expires_seconds > 0),
       };
     },
     staleTime: 2_000, enabled: poll, refetchInterval: poll ? 2_000 : false, refetchOnMount: false,

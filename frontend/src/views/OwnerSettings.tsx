@@ -1,0 +1,168 @@
+import {useEffect,useState} from 'react';
+import {useMutation,useIsMutating,useQuery} from '@tanstack/react-query';
+import {ownerPage,ownerReady,ownerRequest} from '../api/owner';
+import {useConnection,usePairing} from '../state/connections';
+import {keys,queries,queueInvalidation} from '../state/query';
+import {defaultPort,endpoint,privateIPv4,validHost,validPort,validVersion} from '../state/endpoint';
+import {useUi} from '../state/ui';
+import {Switch} from '../components/Switch';
+import {QueryState} from '../components/QueryState';
+type Offer={code:string;expires_seconds:number;attempts:number};
+type Launcher={settings:{network_addresses?:{name:string;address:string;priority:number}[];addresses?:string[];recommended_address?:string};pending:boolean;result?:{id:string}};
+type Network={available:boolean;enabled:boolean;connected:boolean};
+const key=(name:string)=>['global','owner',name] as const;
+function useOwner<T>(name:string,path:string,interval:number|false=false){
+  const online=useConnection(state=>state.online);
+  return useQuery({queryKey:key(name),enabled:ownerPage()&&online,retry:false,staleTime:5000,refetchInterval:interval,queryFn:({signal})=>ownerRequest<T>(path,undefined,signal)});
+}
+function useOwnerMutation(channel:string){
+  const mutationKey=['global','owner-mutation',channel];
+  const pending=useIsMutating({mutationKey})>0;
+  const [error,setError]=useState('');
+  const mutation=useMutation({mutationKey,retry:false,gcTime:0,mutationFn:({path,body}:{path:string;body:unknown})=>ownerRequest<unknown>(path,body),
+    onSettled:()=>{
+      if(channel==='pairing'){queueInvalidation(keys.pairing,{queryKey:keys.pairing});queueInvalidation(key('network'),{queryKey:key('network')});}
+      else {const prefix=key(channel);queueInvalidation(prefix,{queryKey:prefix});if(channel==='runtime')queueInvalidation(key('runtime-selection'),{queryKey:key('runtime-selection')});}
+    }});
+  async function perform<T=void>(path:string,body:unknown){
+    if(queries.isMutating({mutationKey}))return {ok:false} as const;
+    setError('');
+    try{return {ok:true,data:await mutation.mutateAsync({path,body}) as T} as const;}
+    catch(e){setError(e instanceof Error?e.message:String(e));return {ok:false} as const;}
+    finally{mutation.reset();}
+  }
+  return {pending,error,perform};
+}
+type Preference={mode:'auto'|'manual';host:string;port:string};
+const prefKey='lyra.remote-address.v1';
+function initialPreference(saved?:string):Preference{
+  try{const p=JSON.parse(localStorage.getItem(prefKey)??'null');if(p&&['auto','manual'].includes(p.mode)&&typeof p.host==='string'&&validPort(p.port))return {mode:p.mode,host:p.host,port:String(p.port)};}catch{}
+  const [host,port]=(saved??'').split(':');
+  return validHost(host)&&validPort(port)&&(host!=='127.0.0.1'||Number(port)!==defaultPort)?{mode:'manual',host,port}:{mode:'auto',host:'',port:String(defaultPort)};
+}
+export function HostConnection(){
+  if(!ownerPage())return null;
+  return <HostConnectionPanel/>;
+}
+function HostConnectionPanel(){
+  const pairing=usePairing();
+  const status=pairing.data;
+  const launcher=useOwner<Launcher>('launcher','/local/launcher');
+  const action=useOwnerMutation('pairing');
+  const [preference,setPreference]=useState<Preference>();
+  const [offer,setOffer]=useState<{code:string;attempts:number;expiresAt:number}>();
+  const [now,setNow]=useState(Date.now);
+  const [revealing,setRevealing]=useState(false);
+  const [error,setError]=useState('');
+  const p=preference??initialPreference(status?.endpoint);
+  const settings=launcher.data?.settings;
+  const addresses=(settings?.network_addresses??settings?.addresses?.map(address=>({address,name:'Локальный интерфейс',priority:99}))??[]).filter(item=>privateIPv4(item.address));
+  const recommended=addresses.some(item=>item.address===settings?.recommended_address&&item.priority<2)?settings?.recommended_address??'':'';
+  const enabled=Boolean(status?.enabled);
+  const target=enabled?status?.endpoint??'':p.mode==='auto'?endpoint(recommended,defaultPort):endpoint(p.host,p.port);
+  const ready=ownerReady()&&!pairing.isError&&!!status&&!action.pending&&!revealing;
+  const remaining=offer?Math.max(0,Math.ceil((offer.expiresAt-now)/1000)):0;
+  useEffect(()=>{if(!offer)return;const timer=setInterval(()=>setNow(Date.now()),1000);return()=>clearInterval(timer);},[offer]);
+  useEffect(()=>{if(!status?.enabled||status.paired||status.blocked||!status.has_pairing_code||pairing.isError)setOffer(undefined);},[status?.enabled,status?.paired,status?.blocked,status?.has_pairing_code,pairing.isError]);
+  useEffect(()=>{if(offer&&!remaining)setOffer(undefined);},[offer,remaining]);
+  function update(patch:Partial<Preference>){
+    const value={...p,...patch};setPreference(value);
+    if(validPort(value.port))try{localStorage.setItem(prefKey,JSON.stringify(value));}catch{}
+  }
+  function show(value?:Offer){
+    if(!value?.code||value.expires_seconds<=0)return;
+    const time=Date.now();setNow(time);setOffer({code:value.code,attempts:value.attempts,expiresAt:time+value.expires_seconds*1000});
+  }
+  async function toggle(next:boolean){
+    if(!ready||!target)return;
+    if(!next&&status?.client_ready&&!window.confirm('Отключить клиента? Его активные задачи будут остановлены.'))return;
+    if(next&&status?.paired&&status.endpoint!==target&&!window.confirm('Адрес изменился. Возможно, потребуется обновить адрес в Lyra Client. Продолжить?'))return;
+    setOffer(undefined);await action.perform('/local/remote-access',{enabled:next,endpoint:target});
+  }
+  async function pair(){
+    if(!ready)return;
+    setError('');
+    if(status?.has_pairing_code&&!offer){
+      setRevealing(true);
+      try{const current=await ownerRequest<{pairing_code?:Offer}>('/local/status');show(current.pairing_code);}
+      catch(e){setError(e instanceof Error?e.message:String(e));}finally{setRevealing(false);}
+    }else{
+      const result=await action.perform<Offer>('/local/pair',{});
+      if(result.ok){await pairing.refetch();show(result.data);}
+    }
+  }
+  return <section className="panel"><header className="panel-header"><h2>Подключения</h2><span className="secondary">{status?.client_ready?'Клиент в сети':enabled?'Доступ включён':'Локальный режим'}</span></header>
+    <div className="panel-body react-editor-body">
+      <Switch label="Удалённый доступ" checked={enabled} disabled={!ready||!target} onChange={value=>void toggle(value)}/>
+      <details><summary>Адрес подключения · {p.mode==='auto'?'Авто':'Вручную'}</summary>
+        <div className="react-editor-body"><select value={p.mode} disabled={!ready||enabled} onChange={e=>update({mode:e.target.value==='manual'?'manual':'auto',host:p.host||recommended})}><option value="auto">Авто</option><option value="manual">Вручную</option></select>
+        {p.mode==='manual'&&<><select aria-label="Интерфейс" disabled={!ready||enabled} value={addresses.some(a=>a.address===p.host)||p.host==='127.0.0.1'?p.host:'custom'} onChange={e=>update({host:e.target.value==='custom'?'':e.target.value})}><option value="custom">Ввести IPv4 вручную</option><option value="127.0.0.1">Только этот компьютер</option>{addresses.map(a=><option key={a.address} value={a.address}>{a.name} · {a.address}</option>)}</select>
+        <label>IPv4<input type="text" value={p.host} disabled={!ready||enabled} onChange={e=>update({host:e.target.value})}/></label>
+        <label>Порт<input type="number" min={1} max={65535} value={p.port} disabled={!ready||enabled} onChange={e=>update({port:e.target.value})}/></label></>}
+        </div></details>
+      <div className="react-composer-actions"><code>{target||'Адрес не выбран'}</code><button className="unload" disabled={!target} onClick={()=>void navigator.clipboard.writeText(target).catch(()=>{})}>Копировать</button></div>
+      {!target&&!enabled&&<p className="secondary">Выбери приватный IPv4 и порт вручную, если автоопределение недоступно.</p>}
+      <hr/><strong>{status?.device_name||'Lyra Client'}</strong>
+      <p className="secondary">{status?.blocked?'Сопряжение заблокировано':status?.client_ready?'Подключён':status?.paired?'Сопряжён · не в сети':'Не сопряжён'}</p>
+      <div className="react-composer-actions">
+        {!status?.paired&&!status?.blocked&&<button disabled={!ready||!enabled} onClick={()=>void pair()}>{status?.has_pairing_code?(offer?'Обновить код':'Показать код'):'Создать код'}</button>}
+        {(status?.paired||status?.blocked||status?.has_pairing_code)&&<button className="unload" disabled={!ready} onClick={()=>{const enrolled=status.paired||status.blocked;if(window.confirm(enrolled?'Отозвать сопряжение? Активная работа клиента будет остановлена.':'Отозвать одноразовый код?')){setOffer(undefined);void action.perform(enrolled?'/local/revoke':'/local/pair/cancel',{});}}}>{status.paired||status.blocked?'Отозвать доступ':'Отозвать код'}</button>}
+        {status?.device_id&&<button className="unload" onClick={()=>{useUi.getState().chooseDevice(status.device_id!);useUi.getState().navigate('projects');}}>Проекты клиента</button>}
+      </div>
+      {offer&&remaining>0&&<div className="react-editor-body"><code>{offer.code}</code><p className="secondary">Осталось {remaining} с · попыток: {offer.attempts}</p><div className="react-composer-actions"><button className="unload" onClick={()=>void navigator.clipboard.writeText(offer.code).catch(()=>{})}>Копировать</button><button className="unload" onClick={()=>setOffer(undefined)}>Скрыть</button></div></div>}
+      {status?.paired&&!status.blocked&&<Switch label="Управление движками с клиента" checked={Boolean(status.engine_control)} disabled={!ready} onChange={value=>void action.perform('/local/engine-control',{enabled:value})}/>}
+      <NetworkDashboard/>
+      {(status?.error||action.error||error||pairing.error)&&<p className="settings-feedback" data-error="true">{error||action.error||status?.error||pairing.error?.message}</p>}
+    </div></section>;
+}
+function NetworkDashboard(){
+  const query=useOwner<Network>('network','/local/network-dashboard',2000);
+  const action=useOwnerMutation('network');
+  const state=query.data;
+  return <><Switch label="Дашборд для клиента" checked={Boolean(state?.enabled)} disabled={!ownerReady()||!state?.available||query.isError||action.pending} onChange={value=>void action.perform('/local/network-dashboard',{enabled:value})}/><p className="secondary">Только через сопряжённый клиент, без локальных настроек и терминала.</p>{(query.error||action.error)&&<p className="settings-feedback" data-error="true">{action.error||query.error?.message}</p>}</>;
+}
+type Runtime={root:string;version:string;entry:string};
+type Selection={supported:boolean;selected:Runtime|null};
+type Inventory={runtimes:Runtime[];warnings:string[]};
+const sameRoot=(a:string,b?:string)=>!!b&&a.replaceAll('\\','/').toLowerCase()===b.replaceAll('\\','/').toLowerCase();
+export function RuntimeSettings(){
+  const selection=useOwner<Selection>('runtime-selection','/devices/runtime/selection');
+  const inventory=useOwner<Inventory>('runtime','/devices/runtime');
+  const action=useOwnerMutation('runtime');
+  const [version,setVersion]=useState('latest');
+  const [notice,setNotice]=useState('');
+  if(!ownerPage())return null;
+  const selected=selection.data?.selected;
+  const disabled=!ownerReady()||action.pending||!selection.data?.supported||!inventory.data||selection.isError||inventory.isError;
+  async function install(){
+    if(!window.confirm('Установить и выбрать общий Pi runtime для Lyra?'))return;
+    const result=await action.perform<{runtime?:Runtime}>('/devices/runtime/install',{version:version.trim(),confirmed:true});
+    if(result.ok)setNotice(result.data?.runtime?.version?'Pi '+result.data.runtime.version+' установлен и выбран.':'Установка завершена.');
+  }
+  return <section className="panel"><header className="panel-header"><h2>Pi Runtime</h2><span className="secondary">{selected?'Pi '+selected.version:selection.data?.supported?'Не установлен':'—'}</span></header>
+    <div className="panel-body react-editor-body">
+      <QueryState data={selection.data} pending={selection.isPending} error={selection.error}>
+        {selection.data&&!selection.data.supported?<p className="secondary">Управляемая установка доступна на Windows.</p>:selection.data&&<>
+          <form className="react-composer-actions" onSubmit={e=>{e.preventDefault();if(!disabled&&validVersion(version.trim()))void install();}}><input type="text" aria-label="Версия Pi" value={version} disabled={disabled} onChange={e=>setVersion(e.target.value)}/><button type="submit" disabled={disabled||!validVersion(version.trim())}>Установить</button></form>
+          <QueryState data={inventory.data} pending={inventory.isPending} error={inventory.error}>
+            {[...(inventory.data?.runtimes??[])].sort((a,b)=>Number(sameRoot(b.root,selected?.root))-Number(sameRoot(a.root,selected?.root))).map(runtime=>{const current=sameRoot(runtime.root,selected?.root);const id=runtime.root.split(/[\\/]/).pop()!;return <div key={runtime.root} className="react-batch-entry"><strong>Pi {runtime.version} · {id.slice(-8)}</strong>{current?<span className="secondary">Выбрана</span>:<button className="unload" disabled={disabled} onClick={()=>{if(window.confirm('Удалить Pi '+runtime.version+'?'))void action.perform('/devices/runtime/remove',{id,confirmed:true});}}>Удалить</button>}</div>;})}
+            {inventory.data?.warnings.map(warning=><p className="secondary" key={warning}>{warning}</p>)}
+          </QueryState></>}
+      </QueryState>
+      <button className="unload" disabled={!ownerReady()||action.pending||selection.isFetching||inventory.isFetching} onClick={()=>void Promise.all([selection.refetch(),inventory.refetch()])}>Обновить</button>
+      {action.pending&&<p role="status">Операция Pi Runtime выполняется…</p>}{notice&&<p className="secondary">{notice}</p>}{action.error&&<p className="settings-feedback" data-error="true">{action.error}</p>}
+    </div></section>;
+}
+export function LauncherSettings(){
+  const query=useOwner<Launcher>('launcher','/local/launcher',2000);
+  const action=useOwnerMutation('launcher');
+  const [accepted,setAccepted]=useState<string>();
+  const [notice,setNotice]=useState('');
+  const data=query.data;
+  useEffect(()=>{if(accepted&&data&&!data.pending){setNotice(data.result?.id===accepted?'Запрос обработан в Windows.':'Запрос больше не ожидает подтверждения. Проверь состояние приложения.');setAccepted(undefined);}},[data,accepted]);
+  if(!ownerPage()||!data?.settings)return null;
+  return <section className="panel"><header className="panel-header"><h2>Lyra · Windows</h2></header><div className="panel-body react-editor-body">
+    <div className="react-composer-actions">{([['restart','Перезапустить'],['update','Обновить'],['logs','Логи'],['quit','Выйти']] as const).map(([name,label])=><button key={name} className="unload" disabled={!ownerReady()||query.isError||action.pending||data.pending||!!accepted} onClick={async()=>{const result=await action.perform<{id:string}>('/local/launcher',{action:name});if(result.ok){setAccepted(result.data.id);setNotice('Подтверди действие в локальном окне Windows.');await query.refetch();}}}>{label}</button>)}</div>
+    {(data.pending||accepted)&&<p className="secondary">Подтверди действие в локальном окне Windows.</p>}{notice&&<p className="secondary">{notice}</p>}{action.error&&<p className="settings-feedback" data-error="true">{action.error}</p>}
+  </div></section>;
+}

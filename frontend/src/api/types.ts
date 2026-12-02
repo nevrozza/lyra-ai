@@ -68,6 +68,14 @@ export interface PairStatus {
   device_name?: string | null;
   dashboard_epoch?: string | null;
   client_ready?: boolean;
+  enabled?: boolean;
+  endpoint?: string;
+  paired?: boolean;
+  blocked?: boolean;
+  engine_control?: boolean;
+  transport?: string;
+  error?: string | null;
+  has_pairing_code?: boolean;
 }
 export interface Memory { used: number; total: number }
 export interface Metrics {

@@ -33,7 +33,8 @@ Migration checklist:
 - [x] Model load/pin/unload, descriptions, aliases, context/Auto estimates, Code Mode, basic benchmark results and ordered queues, separate export and analysis, server routing and roles, engine controls and RS import (code migrated; integration unverified).
 - [ ] Models: advanced benchmark scenario/diff/report parity, runtime/quality evidence and final UI polish.
 - [x] Resource budgets and engine autostart settings.
-- [ ] System: detailed RAM/GPU charts, Pi runtime, paired controls and connection UI.
+- [x] Owner-only connection preferences, pairing/revocation, engine permission, network viewer toggle, managed Pi runtime inventory/install/remove, Windows launcher actions.
+- [ ] System: detailed RAM/GPU charts and integration verification.
 - [x] Tools: skill categories, imports, enable/remove, AGENTS.md, scoped MCP journal, local command approvals and modes, MCP JSON editor with revision checks.
 - [x] Shell-level local command and connection notifications; reconnect without navigation.
 - [ ] Tools: structured MCP editor parity and final verification.
