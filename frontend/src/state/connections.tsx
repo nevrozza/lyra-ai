@@ -1,0 +1,117 @@
+import { useEffect, useRef } from 'react';
+import { useQuery } from '@tanstack/react-query';
+import { create } from 'zustand';
+import { readGlobal, readScoped } from '../api/read';
+import { localScope, type Scope, validDevice } from '../api/scope';
+import type { PairStatus, Snapshot } from '../api/types';
+import { changedHistory } from './revisions';
+import { keys, queries } from './query';
+import { useUi } from './ui';
+
+interface ConnectionState {
+  online: boolean;
+  local?: Snapshot;
+}
+export const useConnection = create<ConnectionState>(() => ({ online: false }));
+
+function invalidate(scope: Scope, previous: Snapshot | undefined, next: Snapshot) {
+  if (!previous || previous.projects_revision !== next.projects_revision)
+    void queries.invalidateQueries({ queryKey: keys.projects(scope) });
+  if (!previous) void queries.invalidateQueries({ queryKey: keys.histories(scope) });
+  else for (const chat of changedHistory(previous, next)) {
+    const prefix = keys.histories(scope);
+    void queries.invalidateQueries({ predicate: query =>
+      prefix.every((part, index) => query.queryKey[index] === part) &&
+      query.queryKey[prefix.length + 1] === chat });
+  }
+  if (scope.kind === 'local' && (!previous || previous.metrics_revision !== next.metrics_revision ||
+      previous.benchmark_revision !== next.benchmark_revision))
+    void queries.invalidateQueries({ queryKey: keys.metrics });
+}
+
+function LocalEvents() {
+  useEffect(() => {
+    const source = new EventSource('/events');
+    let previous: Snapshot | undefined;
+    source.onmessage = event => {
+      let next: Snapshot;
+      try { next = JSON.parse(event.data) as Snapshot; } catch { return; }
+      if (next.closed) {
+        useConnection.setState({ online: false, local: undefined });
+        previous = undefined;
+        return;
+      }
+      useConnection.setState({ online: true, local: next });
+      invalidate(localScope, previous, next);
+      previous = next;
+    };
+    source.onerror = () => {
+      previous = undefined;
+      useConnection.setState({ online: false });
+    };
+    return () => source.close();
+  }, []);
+  return null;
+}
+
+export function usePairing() {
+  return useQuery({
+    queryKey: keys.pairing,
+    // Retain only public-to-owner identity/epoch metadata, never pairing codes.
+    queryFn: async ({ signal }) => {
+      const status = await readGlobal<PairStatus>('/local/status', signal);
+      return {
+        device_id: validDevice(status.device_id) ? status.device_id : null,
+        device_name: status.device_name ?? null,
+        dashboard_epoch: status.dashboard_epoch ?? null,
+      };
+    },
+    staleTime: 2_000, refetchInterval: 2_000, refetchOnMount: false,
+  });
+}
+
+export function useProjectScope(): Scope | undefined {
+  const device = useUi(state => state.device);
+  const pairing = usePairing();
+  if (!device) return localScope;
+  if (pairing.isError || pairing.data?.device_id !== device) return undefined;
+  return { kind: 'client', device, epoch: pairing.data.dashboard_epoch };
+}
+
+function ClientEvents() {
+  const device = useUi(state => state.device);
+  const pairing = usePairing();
+  const scope = useProjectScope();
+  const active = scope?.kind === 'client' && scope.epoch ? scope : undefined;
+  const snapshot = useQuery({
+    queryKey: active ? keys.snapshot(active) : ['inactive-client-snapshot'],
+    enabled: Boolean(active),
+    queryFn: ({ signal }) => readScoped<Snapshot>(active!, '/dashboard/snapshot', signal),
+    refetchInterval: 500, staleTime: 0, gcTime: 0, retry: false,
+  });
+  const previous = useRef<{ key: string; snapshot: Snapshot } | undefined>(undefined);
+  useEffect(() => {
+    if (!active || !snapshot.data || snapshot.isError || snapshot.data.closed) {
+      previous.current = undefined;
+      return;
+    }
+    const key = JSON.stringify(keys.scope(active));
+    const before = previous.current?.key === key ? previous.current.snapshot : undefined;
+    invalidate(active, before, snapshot.data);
+    previous.current = { key, snapshot: snapshot.data };
+  }, [active?.device, active?.epoch, snapshot.data, snapshot.isError]);
+  useEffect(() => {
+    // Definitive re-enrollment invalidates the old device's cached content.
+    // A transient status failure hides the data but does not erase the cache.
+    if (device && pairing.isSuccess && pairing.data.device_id !== device) {
+      void queries.cancelQueries({ queryKey: ['client', device] });
+      queries.removeQueries({ queryKey: ['client', device] });
+    }
+  }, [device, pairing.isSuccess, pairing.data?.device_id]);
+  return null;
+}
+
+export function Connections() {
+  // Not mounted inside a tab: switching view never opens another SSE or poll loop.
+  return <><LocalEvents /><ClientEvents /></>;
+}

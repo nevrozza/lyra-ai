@@ -1,0 +1,67 @@
+// Minimal typed projections of the existing Rust API. Extend with each
+// migrated feature; never invent an alternate server-side catalog.
+export interface Catalog { projects: Project[] }
+export interface Project {
+  id: number;
+  name: string;
+  folders: string[];
+  archived?: boolean;
+  sessions: Chat[];
+}
+export interface Chat {
+  id: number;
+  name: string;
+  archived?: boolean;
+  mode: 'chat' | 'work';
+  group?: { id: number; name: string };
+  job?: { status: string };
+}
+export interface Message {
+  role: string;
+  text: string;
+  timestamp?: number;
+  model?: string;
+  thinking?: string;
+  request_id?: string;
+  tool?: { id: string; name: string; target?: string; status: string };
+}
+export interface Delegation {
+  model: string;
+  phase: string;
+  project_session_id: number | null;
+  history_revision: number;
+}
+export interface Snapshot {
+  closed: boolean;
+  ui_revision?: string;
+  projects_revision: number;
+  metrics_revision: number;
+  benchmark_revision: number;
+  sessions_revision: number;
+  commands_revision: number;
+  skills_revision: number;
+  mcp_servers_revision: number;
+  delegations: Record<string, Delegation>;
+  model_action?: string | null;
+  operation_model?: string | null;
+  benchmark_running?: boolean;
+}
+export interface PairStatus {
+  device_id?: string | null;
+  device_name?: string | null;
+  dashboard_epoch?: string | null;
+}
+export interface Memory { used: number; total: number }
+export interface Metrics {
+  cpu_percent: number | null;
+  ram: Memory | null;
+  gpus: { name: string; load: number | null; vram: Memory | null }[];
+  models: { name: string; context_length?: number }[] | null;
+  installed_models: string[] | null;
+  inference_models: string[];
+  cached_ollama_models?: string[] | null;
+  cached_rustingstrata_models?: string[] | null;
+  inference_model_labels?: Record<string, string>;
+  rustingstrata_catalog_online: boolean;
+  rustingstrata_residency?: { model: string | null; loading: boolean; pinned: boolean } | null;
+}

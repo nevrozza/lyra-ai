@@ -1,0 +1,34 @@
+# React dashboard migration (working branch)
+
+This directory is a temporary development entry point, not yet the shipped dashboard.
+The existing Rust routes and dashboard remain intact until feature parity is reached.
+Do not merge the branch until the old dashboard is removed and the new build is wired
+into the executable/release flow.
+
+## Development
+
+Start the existing Lyra on loopback port 8787, then from this directory run
+`npm install` and `npm run dev`. The Vite preview listens on 127.0.0.1:5173.
+The preview currently forwards reads only. Production will serve bundled static files
+from Rust, with no Node server or external browser dependencies.
+
+Architecture:
+- React owns component lifecycle and tab navigation.
+- Zustand owns ephemeral UI selections and connection state.
+- TanStack Query owns server data, per-enrollment/epoch query keys and invalidation.
+- Local events and selected-client snapshots are separate transports; global engine
+  controls stay local. No global fetch monkey patch.
+- No chat history in localStorage. Inactive histories expire from memory.
+- Use revision-triggered invalidation rather than reloading on tab changes.
+
+Migration checklist:
+- [x] Typed transport, isolated cache keys, navigation, connection lifecycle.
+- [ ] Projects: mutations, groups, tasks, streaming, markdown, composer, stop, history.
+- [ ] Models: catalog, load/pin/unload, profiles, context, benchmarks, roles, RS import.
+- [ ] System: telemetry, resource preferences, Pi runtime, startup, paired controls.
+- [ ] Tools: skills, MCP, sessions, commands, approval and notifications.
+- [ ] Client shell and shared design parity.
+- [ ] Reproducible lockfile/build, Rust embedding, release integration, regression tests.
+- [ ] Remove old dashboard entry/controllers only after parity; final single PR.
+
+Dependency installation and production build must be verified before release.
