@@ -28,7 +28,8 @@ Migration checklist:
 - [x] Read-only projects, archive/group tree and saved history with scoped caching.
 - [x] Scoped chat send/stop, request receipts, preserved drafts, mode selection, queued recovery, live status and tool previews (code migrated; integration unverified).
 - [x] Project/chat/group editors, folder selection, archive actions, queued tasks, shared CONTEXT.md editor with revision checks, bounded Markdown and basic saved tool details.
-- [ ] Projects: final parity (thinking controls, detailed tool/diff views, command approval integration, task diagnostic views, navigation polish and integration checks).
+- [x] Thinking preferences, task diagnostics, saved tool diffs, decoded live write previews, collapsible project tree and memoized history.
+- [ ] Projects: final parity, command approval integration and integration checks.
 - [x] Read-only model catalogs and model activity state; basic system telemetry.
 - [x] Model load/pin/unload, descriptions, aliases, context/Auto estimates, Code Mode, basic benchmark results and ordered queues, separate export and analysis, server routing and roles, engine controls and RS import (code migrated; integration unverified).
 - [ ] Models: advanced benchmark scenario/diff/report parity, runtime/quality evidence and final UI polish.

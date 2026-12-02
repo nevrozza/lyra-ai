@@ -1,5 +1,5 @@
 import { useQuery } from '@tanstack/react-query';
-import { Fragment, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, memo, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { readScoped } from '../api/read';
 import type { Catalog, Chat, Message, Project } from '../api/types';
 import { chatKey, scopeKey, type Scope } from '../api/scope';
@@ -12,7 +12,8 @@ import { ProjectActions, ProjectChatActions, ProjectGroupActions } from './Proje
 import { useChat } from '../state/chat';
 import { Markdown } from '../components/Markdown';
 import { TaskDetails, taskStatus } from './TaskDetails';
-import { useScopedSnapshot } from '../state/connections';
+import { snapshotFor } from '../state/connections';
+import { SavedTool } from '../components/ToolDetails';
 
 export function Projects() {
   const pairing = usePairing();
@@ -52,12 +53,15 @@ function ProjectScope({ scope }: { scope: Scope }) {
   const id = scope.kind === 'local' ? 'local' : scope.device;
   const online = useConnection(state => state.online);
   const writable = useWritable(scope);
-  const run = useScopedSnapshot(scope);
+  const errors = useConnection(state => snapshotFor(state,scope)?.chat_errors);
+  const completed = useConnection(state => snapshotFor(state,scope)?.chat_completed);
   const offline = scope.kind === 'client' && !scope.epoch;
   const selected = useUi(state => state.selections[id]);
   const archived = useUi(state => state.archived[id] ?? false);
   const select = useUi(state => state.select);
   const showArchived = useUi(state => state.showArchived);
+  const collapsed = useUi(state => state.collapsedProjects[id]);
+  const toggleProject = useUi(state => state.toggleProject);
   const catalog = useQuery({
     queryKey: keys.projects(scope),
     queryFn: ({ signal }) => readScoped<Catalog>(scope, '/projects', signal),
@@ -77,7 +81,7 @@ function ProjectScope({ scope }: { scope: Scope }) {
       <button className="react-chat-row" type="button"
         aria-pressed={project.id === selectedProjectId && chat.id === selectedChatId}
         onClick={() => select(id, { project: project.id, chat: chat.id })}>
-        <span>{chat.name}</span>{chat.job ? <small className="secondary">{taskStatus(chat.job)}</small> : run?.chat_errors?.includes(chat.id) ? <small className="secondary">Ошибка</small> : run?.chat_completed?.includes(chat.id) ? <small className="secondary">Готово</small> : null}
+        <span>{chat.name}</span>{chat.job ? <small className="secondary">{taskStatus(chat.job)}</small> : errors?.includes(chat.id) ? <small className="secondary">Ошибка</small> : completed?.includes(chat.id) ? <small className="secondary">Готово</small> : null}
       </button>
       <ProjectChatActions scope={scope} project={project} chat={chat} writable={writable}/>
     </div>;
@@ -94,10 +98,11 @@ function ProjectScope({ scope }: { scope: Scope }) {
           </div>
           {projects.map(project => {
             const { ungrouped, groups } = groupChats(visibleChats(project));
-            return <Fragment key={project.id}><div className="react-project-heading"><h3>{project.name}</h3>
+            const isCollapsed = collapsed?.includes(project.id) ?? false;
+            return <Fragment key={project.id}><div className="react-project-heading"><button className="react-project-toggle" type="button" aria-expanded={!isCollapsed} onClick={()=>toggleProject(id,project.id)}><span aria-hidden="true">{isCollapsed?'▸':'▾'}</span><span>{project.name}</span></button>
               <ProjectActions scope={scope} project={project} writable={writable} archiveView={archived}/></div>
-              {ungrouped.map(chat => chatButton(project, chat))}
-              {groups.map(([groupId, group]) => <details key={groupId} open>
+              {!isCollapsed&&ungrouped.map(chat => chatButton(project, chat))}
+              {!isCollapsed&&groups.map(([groupId, group]) => <details key={groupId} open>
                 <summary>{group.name}</summary>
                 <ProjectGroupActions scope={scope} project={project} group={{ id: groupId, name: group.name }} writable={writable} archiveView={archived}/>
                 {group.chats.map(chat => chatButton(project, chat))}
@@ -169,23 +174,17 @@ function History({ scope, project, chat }: { scope: Scope; project: Project; cha
   </article>;
 }
 
-function HistoryMessage({ message }: { message: Message }) {
+const HistoryMessage = memo(function HistoryMessage({ message }: { message: Message }) {
   const [expanded, setExpanded] = useState(false);
-  if (message.tool) return <details className="project-tool" onToggle={event => setExpanded(event.currentTarget.open)}>
-    <summary>{message.tool.name} {message.tool.target ?? ''} · {message.tool.status}</summary>
-    {expanded && <div className="react-editor-body">
-      {message.tool.arguments && <pre className="react-message-text">{message.tool.arguments}</pre>}
-      {message.tool.write_preview && <><pre className="react-message-text">{message.tool.write_preview.text}</pre>{message.tool.write_preview.truncated && <p className="secondary">Предпросмотр сокращён.</p>}</>}
-      {message.tool.result && <pre className="react-message-text">{message.tool.result}</pre>}
-      {message.text && <Markdown source={message.text}/>}
-    </div>}
-  </details>;
+  if (message.tool) return <SavedTool tool={message.tool} text={message.text}/>;
+  const author=message.role==='user'?(message.origin==='orchestrator'?'Оркестратор':message.origin==='lyra'?'Lyra':'Вы'):
+    message.role==='assistant'?message.model||'Модель':message.role;
   return <section className="react-message" data-role={message.role}>
-    <span className="secondary">{message.role === 'user' ? 'Вы' : message.role === 'assistant' ? message.model || 'Модель' : message.role}</span>
+    <span className="secondary">{author}{message.timestamp!=null&&' · '+new Date(message.timestamp).toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit'})}</span>
     {message.thinking && <details className="project-thinking" onToggle={event => setExpanded(event.currentTarget.open)}>
       <summary>Размышления</summary>{expanded && <p className="react-message-text">{message.thinking}</p>}
     </details>}
     {message.text && <Markdown source={message.text}/>}
     {message.usage && <p className="secondary">{message.usage.input_tokens ?? '—'} вход · {message.usage.output_tokens ?? '—'} выход</p>}
   </section>;
-}
+});

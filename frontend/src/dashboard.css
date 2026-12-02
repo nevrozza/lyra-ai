@@ -63,3 +63,7 @@
 .react-command { margin-top:12px; }
 .react-command pre { max-height:240px; overflow:auto; }
 .react-toasts { position:fixed; right:16px; bottom:16px; z-index:50; display:grid; gap:8px; max-width:min(400px,calc(100vw - 32px)); }
+
+.react-project-toggle { display:flex; align-items:center; gap:6px; flex:1; min-width:0; text-align:left; color:var(--text); background:transparent; padding:7px 3px; white-space:normal; overflow-wrap:anywhere; }
+.react-thinking-control { min-width:0; }
+.react-dashboard .tool-output pre { max-height:360px; overflow:auto; white-space:pre; }

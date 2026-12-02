@@ -17,17 +17,19 @@ interface UiState {
   device: string | null;
   selections: Record<string, Selection | undefined>;
   archived: Record<string, boolean | undefined>;
+  collapsedProjects: Record<string, number[] | undefined>;
   inspectedModels: Partial<Record<'both' | 'ollama' | 'rustingstrata', string>>;
   navigate(view: View): void;
   chooseDevice(device: string | null): void;
   restoreLocation(): void;
   select(scope: string, selection: Selection): void;
   showArchived(scope: string, archived: boolean): void;
+  toggleProject(scope:string, project:number):void;
   selectModel(mode: 'both' | 'ollama' | 'rustingstrata', model: string): void;
 }
 export const useUi = create<UiState>((set, get) => ({
   ...initial(),
-  selections: {}, archived: {}, inspectedModels: {},
+  selections: {}, archived: {}, collapsedProjects:{}, inspectedModels: {},
   navigate(view) {
     if (view === get().view) return;
     set({ view });
@@ -42,5 +44,6 @@ export const useUi = create<UiState>((set, get) => ({
   restoreLocation() { set(initial()); },
   select(scope, selection) { set(state => ({ selections: { ...state.selections, [scope]: selection } })); },
   showArchived(scope, archived) { set(state => ({ archived: { ...state.archived, [scope]: archived } })); },
+  toggleProject(scope, project) { set(state=>{ const previous=state.collapsedProjects[scope]??[]; return {collapsedProjects:{...state.collapsedProjects,[scope]:previous.includes(project)?previous.filter(id=>id!==project):[...previous,project]}}; }); },
   selectModel(mode, model) { set(state => ({ inspectedModels: { ...state.inspectedModels, [mode]: model } })); },
 }));

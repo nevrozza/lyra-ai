@@ -1,5 +1,6 @@
 import { ModelSelect } from '../components/ModelSelect';
 import { ThinkingControl } from '../components/ThinkingControl';
+import { LiveToolPreview } from '../components/ToolDetails';
 import { useEffect, useRef } from 'react';
 import { useIsMutating } from '@tanstack/react-query';
 import { chatKey, type Scope } from '../api/scope';
@@ -35,12 +36,7 @@ export function LiveChat({ scope, chat, owner, onUpdate }: {
     <p className="secondary" role="status">{phases[active.phase] ?? 'Выполняем задачу…'} · {active.model}</p>
     {active.thinking && <details className="project-thinking"><summary>Размышления модели</summary>
       <p className="react-message-text">{active.thinking}</p></details>}
-    {active.live_tools?.map(tool => <details key={tool.id} className="project-tool">
-      <summary>{tool.name} {tool.target && '· ' + tool.target} · {tool.phase === 'generating' ? 'Генерация аргументов' : tool.phase === 'queued' ? 'Ожидает выполнения' : 'Выполнение'}</summary>
-      <p className="secondary">{tool.argument_bytes} байт{tool.generation_ms != null && ' · ' + (tool.generation_ms / 1000).toFixed(1) + ' с'}</p>
-      {tool.preview && <pre className="react-message-text">{tool.preview}</pre>}
-      {tool.preview_truncated && <p className="secondary">Предпросмотр сокращён.</p>}
-    </details>)}
+    {active.live_tools?.map(tool => <LiveToolPreview key={tool.id} tool={tool}/>)} 
   </section>;
 }
 export function ChatComposer({ scope, project, chat, owner }: { scope: Scope; project: Project; chat: Chat; owner?: Chat }) {

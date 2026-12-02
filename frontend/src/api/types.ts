@@ -32,7 +32,12 @@ export interface Message {
   request_id?: string;
   origin?: string;
   usage?: { input_tokens?: number; output_tokens?: number };
-  tool?: { id: string; name: string; target?: string; status: string; arguments?: string; result?: string; write_preview?: { text: string; truncated: boolean } };
+  tool?: ToolTrace;
+}
+export interface EditPreview {total:number;replacements:{before:string;after:string;truncated:boolean}[]}
+export interface ToolTrace {
+  id:string;name:string;target?:string;status:string;arguments?:string;result?:string;
+  write_preview?:{text:string;truncated:boolean};edit_preview?:EditPreview;
 }
 export interface Delegation {
   model: string;

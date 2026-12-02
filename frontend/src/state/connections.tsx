@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, replaceEqualDeep } from '@tanstack/react-query';
 import { create } from 'zustand';
 import { readGlobal, readScoped } from '../api/read';
 import { localScope, type Scope, validDevice } from '../api/scope';
@@ -83,6 +83,7 @@ function LocalEvents() {
       }
       const revision = document.querySelector<HTMLMetaElement>('meta[name="lyra-ui-revision"]')?.content;
       const uiChanged = !import.meta.env.DEV && !!revision && !!next.ui_revision && revision !== next.ui_revision;
+      next = replaceEqualDeep(previous, next) as Snapshot;
       useConnection.setState({ online: true, local: next, uiChanged });
       invalidate(localScope, previous, next);
       previous = next;
