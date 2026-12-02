@@ -211,7 +211,7 @@ The model's Runtime statistics tab shows category/complexity counts, explicit so
 
 ## Dashboard workspaces
 
-The dashboard opens in Projects by default. Models, System and Tools are separate views so the current task is not competing with every settings panel. Overview retains the adjustable combined layout. The selected view and benchmark disclosure are saved locally; switching views never stops work. A terminal approval request remains visible in the header and returns to its chat. The paired client uses the same graphite/lime visual language.
+The dashboard opens in Projects by default. Models, System and Tools are separate views so the current task is not competing with every settings panel. Overview retains the adjustable combined layout. The selected view and Overview panel disclosure are saved locally; focused views always expand their panels. Switching views never stops work. Pi Runtime has its own panel in System, and application lifecycle actions remain owner-local. A terminal approval request remains visible in the header and returns to its chat. The paired client uses the same graphite/lime visual language.
 
 ## Global task queue
 
