@@ -298,6 +298,13 @@ async fn serve_epoch(mut link: HostLink, options: &Options, data: &Path, host: A
     if device.len() != 64 || !device.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
         return Err(io::Error::other("Invalid authenticated device identity"));
     }
+    // Do not admit a fresh remote scope while a disconnected scope still
+    // has detached workers. Local work itself never prevents connection.
+    if local.other_scope_present() || local.task.borrow().closed() {
+        drop(reply);
+        handle.close();
+        return Ok(());
+    }
     let directory = data.join("paired-projects").join(&device);
     std::fs::create_dir_all(&directory)?;
     let store = projects::Store::new(directory.clone());
@@ -309,20 +316,28 @@ async fn serve_epoch(mut link: HostLink, options: &Options, data: &Path, host: A
             return Ok(());
         }
     };
-    // Do not admit a fresh remote scope while a disconnected scope still
-    // has detached workers. Local work itself never prevents connection.
-    if local.other_scope_present() {
-        drop(reply);
-        handle.close();
-        return Ok(());
-    }
     let setup = local.device_setup.lock().await;
     let mut resolved = options.clone();
     resolved.install_pi_runtime = false;
-    prepare_runtime(&mut resolved).await?;
+    let prepared = match prepare_runtime(&mut resolved).await {
+        Ok(()) => runtime(&resolved),
+        Err(error) => Err(error),
+    };
+    let pi_runtime = match prepared {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("Protected Pi runtime unavailable: {error}");
+            let _ = reply.send(Outcome::Error("Protected Pi runtime unavailable; check the PC settings".into()));
+            return Ok(());
+        }
+    };
+    if local.task.borrow().closed() {
+        handle.close();
+        return Ok(());
+    }
     let compute = node::Compute {
         alias: "paired-client".into(), roots: std::sync::RwLock::new(roots),
-        link: handle.clone(), slot: Mutex::default(), pi_runtime: runtime(&resolved)?,
+        link: handle.clone(), slot: Mutex::default(), pi_runtime,
     };
     let app = super::build_app(options, data.to_path_buf(), local.host.clone(), None,
         Some(compute), store, None, directory.join("delegation-quality.json"), &local.shared)?;
