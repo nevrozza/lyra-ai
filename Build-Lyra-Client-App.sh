@@ -30,8 +30,9 @@ export MACOSX_DEPLOYMENT_TARGET=13.0
 # Cargo normally ships with its host target. If rustup is managing a
 # different host architecture (e.g. Rosetta), the required target may be
 # absent. Report it before attempting a long release build.
-if command -v rustup >/dev/null 2>&1 && ! rustup target list --installed | grep -Fxq "$rust_target"; then
-    echo "Rust target $rust_target is missing. Run: rustup target add $rust_target" >&2
+target_libdir="$(rustc --print target-libdir --target "$rust_target")"
+if [[ ! -d "$target_libdir" ]]; then
+    echo "Rust target $rust_target is missing. If using rustup, run: rustup target add $rust_target" >&2
     exit 1
 fi
 output="$root/target/macos-client"

@@ -45,7 +45,13 @@ final class SourceUpdater {
         request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.setValue("Lyra-Client", forHTTPHeaderField: "User-Agent")
-        URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = 15
+        configuration.timeoutIntervalForResource = 20
+        configuration.urlCache = nil
+        let session = URLSession(configuration: configuration)
+        session.dataTask(with: request) { [weak self] data, response, error in
+            defer { session.finishTasksAndInvalidate() }
             var revision: String?
             var diagnostic = error?.localizedDescription ?? "Invalid GitHub response"
             if let http = response as? HTTPURLResponse {
@@ -129,7 +135,7 @@ final class SourceUpdater {
         environment["GIT_ASKPASS"] = "/usr/bin/false"
         environment["GIT_ALLOW_PROTOCOL"] = "https"
         process.environment = environment
-        process.currentDirectoryURL = FileManager.default.temporaryDirectory
+        process.currentDirectoryURL = URL(fileURLWithPath: "/", isDirectory: true)
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice

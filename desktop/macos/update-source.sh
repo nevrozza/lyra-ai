@@ -24,7 +24,7 @@ echo "Downloading exact GitHub revision"
 # Same source trust model as the Windows archive updater: the fixed GitHub
 # repository's HTTPS main revision. No release server or signing key needed.
 curl --disable --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
-    --connect-timeout 15 --max-time 180 --max-filesize 104857600 \
+    --connect-timeout 15 --max-time 180 --retry 2 --retry-max-time 180 --max-filesize 104857600 \
     "https://codeload.github.com/nevrozza/lyra-ai/zip/$revision" -o "$stage/source.zip"
 mkdir "$stage/source"
 /usr/bin/ditto -x -k "$stage/source.zip" "$stage/source"
