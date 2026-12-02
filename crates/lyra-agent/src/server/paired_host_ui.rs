@@ -112,7 +112,7 @@ mod tests {
                 .oneshot(request).await.unwrap()
         }
         let response = Router::new().route("/client-api/{*path}", any(proxy))
-            .oneshot(Request::builder()
+            .oneshot(axum::http::Request::builder()
                 .uri("/client-api/projects/42/sessions/7?limit=5")
                 .header("x-lyra-dashboard-epoch", "test")
                 .body(Body::empty()).unwrap()).await.unwrap();
