@@ -5,7 +5,7 @@ import { readGlobal, readScoped } from '../api/read';
 import { localScope, type Scope, validDevice } from '../api/scope';
 import type { PairStatus, Snapshot } from '../api/types';
 import { changedHistory } from './revisions';
-import { keys, queries } from './query';
+import { keys, queries, queueInvalidation } from './query';
 import { useUi } from './ui';
 
 interface ConnectionState {
@@ -16,18 +16,18 @@ export const useConnection = create<ConnectionState>(() => ({ online: false }));
 
 function invalidate(scope: Scope, previous: Snapshot | undefined, next: Snapshot) {
   if (!previous || previous.projects_revision !== next.projects_revision) {
-    void queries.invalidateQueries({ queryKey: keys.projects(scope) });
-    void queries.invalidateQueries({ queryKey: keys.histories(scope) });
+    queueInvalidation(keys.projects(scope), { queryKey: keys.projects(scope) });
+    queueInvalidation(keys.histories(scope), { queryKey: keys.histories(scope) });
   }
   else for (const chat of changedHistory(previous, next)) {
     const prefix = keys.histories(scope);
-    void queries.invalidateQueries({ predicate: query =>
+    queueInvalidation([...prefix, 'session', chat], { predicate: query =>
       prefix.every((part, index) => query.queryKey[index] === part) &&
       query.queryKey[prefix.length + 1] === chat });
   }
   if (scope.kind === 'local' && (!previous || previous.metrics_revision !== next.metrics_revision ||
       previous.benchmark_revision !== next.benchmark_revision))
-    void queries.invalidateQueries({ queryKey: keys.metrics });
+    queueInvalidation(keys.metrics, { queryKey: keys.metrics });
 }
 
 function LocalEvents() {
@@ -80,7 +80,6 @@ export function useProjectScope(): Scope | undefined {
 }
 
 function ClientEvents() {
-  const device = useUi(state => state.device);
   const pairing = usePairing(true);
   const scope = useProjectScope();
   const active = scope?.kind === 'client' && scope.epoch ? scope : undefined;
@@ -94,6 +93,8 @@ function ClientEvents() {
   useEffect(() => {
     if (!active || !snapshot.data || snapshot.isError || snapshot.data.closed) {
       previous.current = undefined;
+      if (active && (snapshot.isError || snapshot.data?.closed))
+        queueInvalidation(keys.pairing, { queryKey: keys.pairing });
       return;
     }
     const key = JSON.stringify(keys.scope(active));
@@ -104,11 +105,13 @@ function ClientEvents() {
   useEffect(() => {
     // Definitive re-enrollment invalidates the old device's cached content.
     // A transient status failure hides the data but does not erase the cache.
-    if (device && pairing.isSuccess && pairing.data.device_id !== device) {
-      void queries.cancelQueries({ queryKey: ['client', device] });
-      queries.removeQueries({ queryKey: ['client', device] });
-    }
-  }, [device, pairing.isSuccess, pairing.data?.device_id]);
+    if (!pairing.isSuccess) return;
+    const enrolled = pairing.data.device_id;
+    const filters = { predicate: (query: { queryKey: readonly unknown[] }) =>
+      query.queryKey[0] === 'client' && query.queryKey[1] !== enrolled };
+    void queries.cancelQueries(filters);
+    queries.removeQueries(filters);
+  }, [pairing.isSuccess, pairing.data?.device_id]);
   return null;
 }
 

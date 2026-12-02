@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useMemo } from 'react';
 import type { Metrics, Snapshot } from '../api/types';
 import { useConnection } from '../state/connections';
 import { useMetrics } from '../state/metrics';
@@ -26,14 +26,14 @@ function modelState(name: string, data: Metrics, run?: Snapshot) {
   if (rs ? !data.rustingstrata_catalog_online : !Array.isArray(data.installed_models)) return ['unknown', 'Нет связи'];
   return ['idle', 'Не загружена'];
 }
-type Provider = 'both' | 'ollama' | 'rs';
 
 export function Models() {
   const metrics = useMetrics();
   const run = useConnection(state => state.local);
   const selected = useUi(state => state.model);
   const select = useUi(state => state.selectModel);
-  const [provider, setProvider] = useState<Provider>('both');
+  const provider = useUi(state => state.provider);
+  const setProvider = useUi(state => state.selectProvider);
   const data = metrics.data;
   const sections = useMemo(() => {
     if (!data) return [];

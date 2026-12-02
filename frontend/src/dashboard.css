@@ -14,7 +14,7 @@
 .react-chat-row:hover:not(:disabled), .react-chat-row[aria-pressed="true"] { background: var(--surface-hover); color: var(--accent); }
 .react-chat { min-width: 0; padding: 18px; }
 .react-chat header { display: grid; gap: 4px; padding-bottom: 12px; border-bottom: 1px solid var(--line); }
-.react-messages { display: grid; gap: 12px; margin-top: 16px; }
+.react-messages { display: grid; gap: 12px; margin-top: 16px; max-height: min(65dvh, 760px); overflow: auto; overscroll-behavior: contain; align-content: start; }
 .react-message { min-width: 0; display: grid; gap: 6px; padding: 10px 12px; border-radius: 10px; background: var(--surface-inset); }
 .react-message[data-role="user"] { margin-left: 12%; background: var(--surface-hover); }
 .react-message-text { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.55; }

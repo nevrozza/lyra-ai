@@ -19,7 +19,9 @@ Architecture:
 - Local events and selected-client snapshots are separate transports; global engine
   controls stay local. No global fetch monkey patch.
 - No chat history in localStorage. Inactive histories expire from memory.
-- Use revision-triggered invalidation rather than reloading on tab changes.
+- Use coalesced revision-triggered invalidation rather than reloading on tab changes.
+- Preserve model filter, chat selection and scroll across tab mounts; retain at most eight inactive chat histories.
+- Four dependency-free scope/navigation/revision tests passed using Node 22.16.0. Full dependency install/build has not been verified (registry unavailable in the editing environment).
 
 Migration checklist:
 - [x] Typed transport, isolated cache keys, navigation, connection lifecycle.

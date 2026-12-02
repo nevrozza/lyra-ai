@@ -1,4 +1,4 @@
-import { QueryClient } from '@tanstack/react-query';
+import { QueryClient, type InvalidateQueryFilters } from '@tanstack/react-query';
 import { scopeKey, type Scope } from '../api/scope';
 import { ApiError } from '../api/read';
 
@@ -32,3 +32,30 @@ queries.getQueryCache().subscribe(event => {
   }).sort((a, b) => b.state.dataUpdatedAt - a.state.dataUpdatedAt);
   for (const query of inactive.slice(8)) queries.removeQueries({ queryKey: query.queryKey, exact: true });
 });
+
+interface PendingInvalidation {
+  dirty: boolean;
+  filters: InvalidateQueryFilters;
+}
+const invalidations = new Map<string, PendingInvalidation>();
+
+// A burst of SSE revisions must not repeatedly cancel a large history read.
+// Coalesce changes; if a newer revision arrived during an in-flight read,
+// perform one trailing read. Inactive tabs are marked stale without fetching.
+export function queueInvalidation(id: readonly unknown[], filters: InvalidateQueryFilters) {
+  const key = JSON.stringify(id);
+  const existing = invalidations.get(key);
+  if (existing) { existing.dirty = true; return; }
+  const job = { dirty: false, filters };
+  invalidations.set(key, job);
+  setTimeout(async () => {
+    try {
+      do {
+        job.dirty = false;
+        const inFlight = queries.isFetching(job.filters) > 0;
+        await queries.invalidateQueries(job.filters, { cancelRefetch: false });
+        if (inFlight) job.dirty = true;
+      } while (job.dirty);
+    } finally { invalidations.delete(key); }
+  }, 100);
+}

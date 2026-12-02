@@ -1,8 +1,8 @@
 import { useQuery } from '@tanstack/react-query';
-import { Fragment, useMemo, useState } from 'react';
+import { Fragment, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { readScoped } from '../api/read';
 import type { Catalog, Chat, Message, Project } from '../api/types';
-import type { Scope } from '../api/scope';
+import { scopeKey, type Scope } from '../api/scope';
 import { useConnection, usePairing, useProjectScope } from '../state/connections';
 import { keys } from '../state/query';
 import { useUi } from '../state/ui';
@@ -91,11 +91,19 @@ function ProjectScope({ scope }: { scope: Scope }) {
           })}
           {!projects.length && <p className="secondary">Нет проектов.</p>}
         </aside>
-        {project && chat ? <History key={project.id + ':' + chat.id} scope={scope} project={project} chat={chat}/> :
+        {project && chat ? <History key={JSON.stringify([...scopeKey(scope), project.id, chat.id])} scope={scope} project={project} chat={chat}/> :
           <div className="react-chat"><p className="secondary">Выберите чат.</p></div>}
       </div>
     </QueryState>
   </>;
+}
+
+// Small in-memory UI preference cache, independent from message data.
+const chatPositions = new Map<string, { top: number; follow: boolean }>();
+function rememberPosition(key: string, top: number, follow: boolean) {
+  chatPositions.delete(key);
+  chatPositions.set(key, { top, follow });
+  if (chatPositions.size > 100) chatPositions.delete(chatPositions.keys().next().value!);
 }
 
 function History({ scope, project, chat }: { scope: Scope; project: Project; chat: Chat }) {
@@ -107,10 +115,28 @@ function History({ scope, project, chat }: { scope: Scope; project: Project; cha
     refetchInterval: scope.kind === 'client' && !scope.epoch ? 3_000 : false,
     gcTime: 120_000,
   });
+  const viewport = useRef<HTMLDivElement>(null);
+  const scrollKey = JSON.stringify([scope.kind === 'local' ? 'local' : scope.device, project.id, chat.id]);
+  const restored = useRef(false);
+  const follow = useRef(chatPositions.get(scrollKey)?.follow ?? true);
+  useLayoutEffect(() => {
+    const node = viewport.current;
+    if (!node || !history.data) return;
+    if (!restored.current) {
+      restored.current = true;
+      const saved = chatPositions.get(scrollKey);
+      node.scrollTop = saved && !saved.follow ? saved.top : node.scrollHeight;
+    } else if (follow.current) node.scrollTop = node.scrollHeight;
+  }, [history.data, scrollKey]);
+
   return <article className="react-chat">
     <header><span className="secondary">{project.name}{chat.group && ' / ' + chat.group.name}</span><h2>{chat.name}</h2></header>
     <QueryState data={history.data} pending={history.isPending} error={history.error}>
-      <div className="react-messages">
+      <div className="react-messages" ref={viewport} onScroll={event => {
+        const node = event.currentTarget;
+        follow.current = node.scrollHeight - node.clientHeight - node.scrollTop < 36;
+        rememberPosition(scrollKey, node.scrollTop, follow.current);
+      }}>
         {history.data?.map((message, index) => <HistoryMessage
           key={message.tool?.id ?? `${message.timestamp ?? ''}:${message.role}:${index}`} message={message}/>)}
         {history.data?.length === 0 && <p className="secondary">История пуста.</p>}
