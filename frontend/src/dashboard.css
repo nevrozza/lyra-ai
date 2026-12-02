@@ -67,3 +67,31 @@
 .react-project-toggle { display:flex; align-items:center; gap:6px; flex:1; min-width:0; text-align:left; color:var(--text); background:transparent; padding:7px 3px; white-space:normal; overflow-wrap:anywhere; }
 .react-thinking-control { min-width:0; }
 .react-dashboard .tool-output pre { max-height:360px; overflow:auto; white-space:pre; }
+
+/* Keep narrow layouts usable without resetting mounted controls or scroll. */
+.react-dashboard .panel-header { flex-wrap:wrap; }
+.react-dashboard .panel-body,.react-content,.react-editor-body { min-width:0; }
+.react-dashboard .react-project-tree { max-height:min(75dvh,900px); overflow:auto; overscroll-behavior:contain; scrollbar-gutter:stable; }
+.react-dashboard .react-messages { scrollbar-gutter:stable; }
+.react-dashboard .react-message { content-visibility:auto; contain-intrinsic-size:auto 90px; }
+.react-dashboard .react-benchmark-table { min-width:440px; }
+.react-dashboard .markdown-table-scroll { max-width:100%; overflow-x:auto; }
+.react-dashboard .react-model-detail h2 { overflow-wrap:anywhere; }
+.react-dashboard .react-editor-body > label:not(.pin-switch) { display:grid; gap:5px; min-width:0; }
+.react-dashboard .react-editor-body input[type="number"], .react-dashboard .react-editor-body input[type="password"] { width:100%; min-width:0; background:var(--surface-inset); color:var(--text); border:1px solid var(--line); padding:8px; border-radius:7px; }
+.react-dashboard .react-editor-body :is(pre,code) { max-width:100%; overflow-wrap:anywhere; }
+.react-dashboard .react-benchmark-table :is(td,th) { vertical-align:top; }
+.react-dashboard .react-benchmark-table :is(td,th) > p { margin-top:4px; }
+.react-dashboard .mcp-dynamic-row { display:flex; flex-wrap:wrap; align-items:center; gap:6px; min-width:0; }
+.react-dashboard .mcp-dynamic-row input { flex:1 1 125px; width:auto; min-width:0; }
+.react-dashboard .runtime-observation { border:1px solid var(--line); border-radius:8px; padding:10px; }
+@media(max-width:720px) {
+  .react-dashboard.shell { padding-inline:12px; }
+  .react-dashboard .topbar { gap:8px; padding-block:12px; }
+  .react-dashboard .dashboard-navigation { order:3; width:100%; overflow-x:auto; }
+  .react-dashboard .react-project-tree { max-height:34dvh; }
+  .react-dashboard .panel-body,.react-dashboard .react-chat { padding:12px; }
+  .react-dashboard .react-message[data-role="user"] { margin-left:5%; }
+  .react-dashboard .react-composer-submit { width:100%; justify-content:flex-end; }
+  .react-dashboard .react-model-workspace { grid-template-columns:minmax(0,1fr); }
+}

@@ -9,7 +9,8 @@ import { useUi } from '../state/ui';
 import { QueryState } from '../components/QueryState';
 import { ChatComposer, LiveChat } from './ChatComposer';
 import { ProjectActions, ProjectChatActions, ProjectGroupActions } from './ProjectActions';
-import { useChat } from '../state/chat';
+import { useChatState } from '../state/chat';
+import { useShallow } from 'zustand/react/shallow';
 import { Markdown } from '../components/Markdown';
 import { TaskDetails, taskStatus } from './TaskDetails';
 import { snapshotFor } from '../state/connections';
@@ -135,7 +136,8 @@ function History({ scope, project, chat }: { scope: Scope; project: Project; cha
     refetchInterval: scope.kind === 'client' && !scope.epoch ? 3_000 : false,
     gcTime: 120_000,
   });
-  const ui = useChat(chatKey(scope, project.id, chat.id));
+  const key = chatKey(scope,project.id,chat.id);
+  const ui = useChatState(useShallow(state=>({pending:state.chats[key]?.pending,started:state.chats[key]?.started})));
   const owner = chat.job ? chat : project.sessions.find(item => item.job?.chat_session_id === chat.id);
   const viewport = useRef<HTMLDivElement>(null);
   const scrollKey = JSON.stringify([scope.kind === 'local' ? 'local' : scope.device, project.id, chat.id]);

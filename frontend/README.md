@@ -72,3 +72,5 @@ Cargo never runs npm implicitly. The installed binaries do not need a frontend
 server or the dist directory.
 
 The embedded dashboard exposes a content revision, and detects updated binaries without automatically reloading the current tab. Old client links never fall back silently to the local workspace.
+
+Performance follow-up: model controls subscribe only to activity metadata, composers only to selected chat control fields and catalog, history does not subscribe to keystrokes, inactive remote snapshot polling is slower, and obsolete online epoch cache entries are purged. Regression tests cover the full history key layout and epoch boundaries.

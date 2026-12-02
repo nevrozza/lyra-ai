@@ -17,3 +17,11 @@ export function matchesHistorySession(key:readonly unknown[],prefix:readonly unk
   // [...scope, 'history', project_id, session_id]
   return key.length===prefix.length+2&&prefix.every((part,index)=>key[index]===part)&&key[prefix.length+1]===chat;
 }
+
+export function obsoleteClientKey(key:readonly unknown[],device:string|null|undefined,epoch:string|null|undefined){
+  if(key[0]!=='client')return false;
+  if(key[1]!==device)return true;
+  // Offline history is a separate guarded read domain. Keep it; online
+  // epochs are never interchangeable, including across reconnect.
+  return key.length>=3&&key[2]!=='offline'&&key[2]!==epoch;
+}

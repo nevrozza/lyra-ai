@@ -3,7 +3,7 @@ import type { Chat, Project } from '../api/types';
 import type { Scope, ProjectWrite } from '../api/scope';
 import { useProjectMutation } from '../state/project-mutation';
 import { useUi } from '../state/ui';
-import { useMetrics } from '../state/metrics';
+import { useModelCatalog } from '../state/metrics';
 import { ModelSelect } from '../components/ModelSelect';
 import { useQuery } from '@tanstack/react-query';
 import { ApiError, readScoped } from '../api/read';
@@ -182,7 +182,7 @@ function GroupEditor({ scope, project, group, close }: { scope: Scope; project: 
   </Dialog>;
 }
 function TaskEditor({ scope, project, group, close }: { scope: Scope; project: Project; group?: Group; close(): void }) {
-  const metrics = useMetrics();
+  const metrics = useModelCatalog();
   const [name, setName] = useState('');
   const [prompt, setPrompt] = useState('');
   const [selected, setModel] = useState('');

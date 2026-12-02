@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { localScope, scopeKey, scopedRead } from '../src/api/scope.ts';
 import { dashboardLocation } from '../src/state/navigation.ts';
-import { changedHistory, matchesHistorySession } from '../src/state/revisions.ts';
+import { changedHistory, matchesHistorySession, obsoleteClientKey } from '../src/state/revisions.ts';
 
 const device = 'a'.repeat(64);
 const remote = { kind: 'client', device, epoch: 'epoch-1' };
@@ -39,4 +39,12 @@ test('history cache invalidates session ID rather than project ID',()=>{
  assert.equal(matchesHistorySession([...prefix,20,10],prefix,20),false);
  assert.equal(matchesHistorySession([...scopeKey(localScope),'history',10,20],prefix,20),false);
  assert.equal(matchesHistorySession([...scopeKey({...remote,epoch:'epoch-2'}),'history',10,20],prefix,20),false);
+});
+
+test('old online epochs are purged without discarding local or current offline data',()=>{
+ assert.equal(obsoleteClientKey([...scopeKey(remote),'history',1,2],device,'epoch-2'),true);
+ assert.equal(obsoleteClientKey([...scopeKey(remote),'history',1,2],device,'epoch-1'),false);
+ assert.equal(obsoleteClientKey([...scopeKey({...remote,epoch:null}),'history',1,2],device,'epoch-2'),false);
+ assert.equal(obsoleteClientKey([...scopeKey({...remote,epoch:null}),'history',1,2],null,null),true);
+ assert.equal(obsoleteClientKey(['local','history',1,2],null,null),false);
 });

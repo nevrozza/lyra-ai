@@ -8,7 +8,7 @@ import { chatKey, type Scope } from '../api/scope';
 import type { Chat, Project, Delegation } from '../api/types';
 import { snapshotFor, useConnection, useWritable } from '../state/connections';
 import { useChat, chatState, patchChat, sendChat, stopChat } from '../state/chat';
-import { useMetrics } from '../state/metrics';
+import { useModelCatalog } from '../state/metrics';
 import { useUi } from '../state/ui';
 import { useProjectMutation } from '../state/project-mutation';
 import { contextLabel } from '../state/task-details';
@@ -50,7 +50,7 @@ export function ChatComposer({ scope, project, chat, owner }: { scope: Scope; pr
       saveError:owner?snapshot?.task_save_errors?.[owner.id]:undefined};
   }));
   const writable = useWritable(scope);
-  const metrics = useMetrics();
+  const metrics = useModelCatalog();
   const action = useProjectMutation(scope);
   const active = run.activeId!==undefined ? [run.activeId,{project_session_id:run.sessionId??null,stopping:run.stopping}] as const : undefined;
   const models = metrics.data?.inference_models ?? [];

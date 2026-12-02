@@ -4,7 +4,7 @@ import { create } from 'zustand';
 import { readGlobal, readScoped } from '../api/read';
 import { localScope, type Scope, validDevice } from '../api/scope';
 import type { PairStatus, Snapshot } from '../api/types';
-import { changedHistory, matchesHistorySession } from './revisions';
+import { changedHistory, matchesHistorySession, obsoleteClientKey } from './revisions';
 import { keys, queries, queueInvalidation } from './query';
 import { useUi } from './ui';
 import { unresolvedClient } from './navigation';
@@ -134,6 +134,7 @@ function ClientEvents() {
   const pairing = usePairing(true);
   const online = useConnection(state => state.online);
   const device = useUi(state => state.device);
+  const view = useUi(state=>state.view);
   useEffect(() => {
     // Preserve the old bare /client-dashboard URL, but pin only once to an
     // authoritative enrollment. Invalid explicit identifiers remain blocked.
@@ -148,7 +149,7 @@ function ClientEvents() {
     queryKey: active ? keys.snapshot(active) : ['inactive-client-snapshot'],
     enabled: online && Boolean(active),
     queryFn: ({ signal }) => readScoped<Snapshot>(active!, '/dashboard/snapshot', AbortSignal.any([signal, AbortSignal.timeout(6000)])),
-    refetchInterval: 500, staleTime: 0, gcTime: 0, retry: false,
+    refetchInterval: view==='projects'||view==='tools'||view==='overview'?500:2000, staleTime: 0, gcTime: 0, retry: false,
   });
   const previous = useRef<{ key: string; snapshot: Snapshot } | undefined>(undefined);
   useEffect(() => {
@@ -170,11 +171,12 @@ function ClientEvents() {
     // A transient status failure hides the data but does not erase the cache.
     if (!pairing.isSuccess) return;
     const enrolled = pairing.data.device_id;
+    const epoch = pairing.data.dashboard_epoch;
     const filters = { predicate: (query: { queryKey: readonly unknown[] }) =>
-      query.queryKey[0] === 'client' && query.queryKey[1] !== enrolled };
+      obsoleteClientKey(query.queryKey,enrolled,epoch) };
     void queries.cancelQueries(filters);
     queries.removeQueries(filters);
-  }, [pairing.isSuccess, pairing.data?.device_id]);
+  }, [pairing.isSuccess, pairing.data?.device_id,pairing.data?.dashboard_epoch]);
   return null;
 }
 
