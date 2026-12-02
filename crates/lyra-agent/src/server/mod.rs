@@ -13,9 +13,7 @@ mod paired_host;
 mod paired_metrics;
 mod paired_engines;
 mod paired_host_ui;
-mod owner_http;
 mod remote_workspaces;
-mod remote_fs;
 mod context_policy;
 mod execution;
 mod mcp;
@@ -24,7 +22,6 @@ mod model_inspection;
 mod mcp_servers;
 mod models;
 mod node;
-mod sandbox;
 mod ollama_service;
 mod pi;
 mod projects;
@@ -51,6 +48,7 @@ use tokio::{
 };
 
 use crate::{Options, benchmark, ollama, ram, run, telemetry};
+use lyra_workspace::sandbox;
 
 struct App {
     host: String,

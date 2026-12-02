@@ -128,7 +128,7 @@ pub enum DelegationScope {
     },
 }
 
-pub use lyra_workspace::{path_key, paths_overlap};
+use lyra_workspace::{path_key, paths_overlap};
 
 impl Snapshot {
     pub fn new(model: Option<String>) -> Self {

@@ -86,13 +86,13 @@ impl Root {
         Ok(parent)
     }
 
-    pub fn mkdir(&self, relative: &Path, check_access: impl Fn() -> io::Result<()>) -> io::Result<()> {
+    pub(crate) fn mkdir(&self, relative: &Path, check_access: impl Fn() -> io::Result<()>) -> io::Result<()> {
         let target = self.resolve(relative, true)?;
         self.ensure_directory(&target, &check_access)?;
         check_access()
     }
 
-    pub fn replace(&self, relative: &Path, content: &[u8], expected: Option<&[u8]>,
+    pub(crate) fn replace(&self, relative: &Path, content: &[u8], expected: Option<&[u8]>,
         limit: u64, check_access: impl Fn() -> io::Result<()>) -> io::Result<()> {
         if content.len() as u64 > limit { return Err(denied("Remote file exceeds guarded write limit")); }
         let target = self.resolve(relative, false)?;

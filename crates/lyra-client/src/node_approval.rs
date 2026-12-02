@@ -1,5 +1,5 @@
-//! Local-owner command approvals across the SSH Node and local dashboard
-//! processes. The mailbox is private owner data, never a remote RPC tool.
+//! Local-owner command approvals for paired workspace sessions.
+//! The mailbox is private owner data, never a remote RPC tool.
 //! A request is single-use, bound to its exact command and policy. Missing
 //! dashboard/decision, invalid response or elapsed deadline denies execution.
 use std::{fs, io::{self, Write}, path::{Path, PathBuf}, time::{Duration, Instant, SystemTime}};
@@ -7,14 +7,6 @@ use serde::{Deserialize, Serialize};
 
 const WAIT: Duration = Duration::from_secs(120);
 const MAX_FILE: u64 = 64 * 1024;
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum Mode {
-    #[default]
-    Ask,
-    AllowSandboxed,
-}
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -125,7 +117,7 @@ impl Drop for Pending {
 }
 
 pub(super) fn begin(workspace: &Path, script: &str, backend: &str, output_dirs: &[PathBuf], review: bool,
-    mode: Mode, check_access: impl Fn() -> io::Result<()>) -> io::Result<Pending> {
+    check_access: impl Fn() -> io::Result<()>) -> io::Result<Pending> {
     check_access()?;
     let dir = directory()?;
     let mut bytes = [0u8; 16];
@@ -134,12 +126,11 @@ pub(super) fn begin(workspace: &Path, script: &str, backend: &str, output_dirs: 
     let pending = Pending { request: path(&dir, &id, "request"), decision: path(&dir, &id, "decision"),
         running: path(&dir, &id, "running"), stop: path(&dir, &id, "stop") };
     let request = Request { id, workspace: workspace.to_string_lossy().into_owned(), command: script.into(),
-        backend: backend.into(), output_dirs: output_dirs.to_vec(), review, approval_required: mode == Mode::Ask, created: now()? };
+        backend: backend.into(), output_dirs: output_dirs.to_vec(), review, approval_required: true, created: now()? };
     publish(&pending.request, &request)?;
     let start = Instant::now();
     loop {
         check_access()?;
-        if mode == Mode::AllowSandboxed { break; }
         if start.elapsed() >= WAIT { return Err(invalid("NODE_APPROVAL_TIMEOUT: command was not approved on the workspace device")); }
         if let Some(decision) = read::<Decision>(&pending.decision)? {
             match decision {

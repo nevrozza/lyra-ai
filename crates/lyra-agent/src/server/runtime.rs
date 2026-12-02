@@ -159,13 +159,13 @@ impl CatalogCache {
         }
         if next == self.aliases { return Ok(()); }
         let path = self.path.with_file_name("model-aliases.json");
-        crate::storage::write_json_pretty(&path, &next)?;
+        lyra_workspace::storage::write_json_pretty(&path, &next)?;
         self.aliases = next;
         Ok(())
     }
 
     fn persist(&self) -> io::Result<()> {
-        crate::storage::write_json(&self.path, &self.data)
+        lyra_workspace::storage::write_json(&self.path, &self.data)
     }
 }
 

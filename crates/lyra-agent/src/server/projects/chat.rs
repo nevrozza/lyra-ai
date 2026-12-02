@@ -65,7 +65,7 @@ impl super::Store {
         }
         project.ensure_active()?;
         chat.ensure_active()?;
-        crate::storage::write_json(&path, &Receipt { revision: revision.into(), reply: None })
+        lyra_workspace::storage::write_json(&path, &Receipt { revision: revision.into(), reply: None })
             .map_err(super::storage)?;
         Ok(None)
     }
@@ -81,7 +81,7 @@ impl super::Store {
         let mut receipt: Receipt = serde_json::from_slice(&fs::read(&path).map_err(super::storage)?)
             .map_err(super::storage)?;
         receipt.reply = Some(reply);
-        crate::storage::write_json(&path, &receipt).map_err(super::storage)
+        lyra_workspace::storage::write_json(&path, &receipt).map_err(super::storage)
     }
 }
 

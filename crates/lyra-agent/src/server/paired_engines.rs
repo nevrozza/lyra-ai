@@ -2,7 +2,7 @@
 //! executable paths, shell commands, model downloads or environment overrides.
 use std::sync::Arc;
 
-use crate::{
+use lyra_protocol::{
     client_link::{Engine, EngineAction, Handle, Outcome},
     client_tls::Host,
 };

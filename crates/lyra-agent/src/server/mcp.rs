@@ -24,7 +24,7 @@ use super::{
 };
 
 use lyra_protocol::orchestrator_skill;
-pub(super) use lyra_protocol::mcp::{compute_instructions, metadata, version_supported};
+use lyra_protocol::mcp::{compute_instructions, metadata, version_supported};
 use lyra_protocol::mcp::{compute_tool, rpc_error};
 #[cfg(test)]
 use lyra_protocol::mcp::tools;

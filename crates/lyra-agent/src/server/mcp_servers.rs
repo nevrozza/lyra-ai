@@ -184,7 +184,7 @@ impl Store {
             // The writer owns the lock until the atomic replacement returns,
             // including when the caller's future is cancelled.
             let _guard = guard;
-            crate::storage::write_json_pretty(&path, &config)?;
+            lyra_workspace::storage::write_json_pretty(&path, &config)?;
             Ok(config)
         })
         .await

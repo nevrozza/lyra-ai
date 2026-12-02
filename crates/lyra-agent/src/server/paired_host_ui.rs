@@ -12,8 +12,8 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::watch;
-use crate::{client_connection::HostStatus, client_store::HostStore, client_tls::Host};
-use super::owner_http::{self, Owner};
+use lyra_protocol::{client_connection::HostStatus, client_store::HostStore, client_tls::Host};
+use lyra_protocol::owner_http::{self, Owner};
 
 pub(super) struct Setup {
     pub(super) owner: Owner,

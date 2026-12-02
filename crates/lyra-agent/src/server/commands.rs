@@ -22,10 +22,8 @@ use super::{
     sessions::{Call, Kind},
 };
 
-pub(super) use lyra_workspace::process_tree;
+use lyra_workspace::process_tree;
 use lyra_workspace::command::execute;
-#[cfg(test)]
-use lyra_workspace::command::OUTPUT_LIMIT;
 
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -34,7 +32,7 @@ pub(super) struct State {
     active: Option<Active>,
     mode: Mode,
     mode_path: PathBuf,
-    native_sandbox: Option<super::sandbox::Policy>,
+    native_sandbox: Option<lyra_workspace::sandbox::Policy>,
 }
 
 impl State {
@@ -52,7 +50,7 @@ impl State {
         }
     }
 
-    pub(super) fn with_native_sandbox(mut self, policy: Option<super::sandbox::Policy>) -> Self {
+    pub(super) fn with_native_sandbox(mut self, policy: Option<lyra_workspace::sandbox::Policy>) -> Self {
         self.native_sandbox = policy;
         self
     }
@@ -190,7 +188,7 @@ impl Drop for Request<'_> {
     }
 }
 
-pub(super) use lyra_workspace::command::ResultBody;
+use lyra_workspace::command::ResultBody;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Purpose {
@@ -336,7 +334,7 @@ async fn execute_native(
     workspace: &Path,
     script: &str,
     actions: &mut watch::Receiver<Option<Action>>,
-    policy: &super::sandbox::Policy,
+    policy: &lyra_workspace::sandbox::Policy,
 ) -> io::Result<ResultBody> {
     lyra_workspace::command::execute_native(&crate::data_directory(), workspace, script, actions, policy).await
 }
@@ -416,22 +414,5 @@ mod tests {
             StatusCode::NO_CONTENT,
         );
         assert!(State::new(mode_path).mode == Mode::Ask);
-    }
-
-    #[tokio::test]
-    async fn preserves_exit_code_and_bounds_both_output_streams() {
-        let (_sender, mut actions) = watch::channel(None);
-        let result = execute(
-            &std::env::temp_dir(),
-            "i=0; while [ \"$i\" -lt 4000 ]; do printf é; i=$((i + 1)); done; printf out; printf err >&2; exit 7",
-            &mut actions,
-        )
-        .await
-        .unwrap();
-        assert_eq!(result.status, "exited");
-        assert_eq!(result.exit_code, Some(7));
-        assert!(result.output_truncated);
-        assert!(result.stdout.len() <= OUTPUT_LIMIT && result.stdout.ends_with("out"));
-        assert_eq!(result.stderr, "err");
     }
 }

@@ -14,7 +14,7 @@ pub(super) struct Tools<'a, 'task> {
     policy: Policy,
     file_versions: projects::write_scope::FileVersions,
     workspace_rebound: bool,
-    background: Option<ScopedIo<commands::ResultBody>>,
+    background: Option<ScopedIo<lyra_workspace::command::ResultBody>>,
 }
 
 impl<'a, 'task> Tools<'a, 'task> {

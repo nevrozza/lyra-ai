@@ -46,7 +46,7 @@ impl Runtime {
         let data = std::path::absolute(crate::data_directory())?;
         fs::create_dir_all(&data)?;
         let data = data.canonicalize()?;
-        if crate::run::paths_overlap(&crate::run::path_key(&root), &crate::run::path_key(&data)) {
+        if lyra_workspace::paths_overlap(&lyra_workspace::path_key(&root), &lyra_workspace::path_key(&data)) {
             return Err(denied("Pi runtime must be separate from Lyra private data"));
         }
         #[cfg(unix)]
@@ -80,7 +80,7 @@ struct Session {
 impl<'a> Run<'a> {
     pub(super) fn new(runtime: &'a Runtime, stage: &Path, history: Option<&Path>) -> io::Result<Self> {
         let stage = stage.canonicalize()?;
-        if crate::run::paths_overlap(&crate::run::path_key(&stage), &crate::run::path_key(&runtime.root)) {
+        if lyra_workspace::paths_overlap(&lyra_workspace::path_key(&stage), &lyra_workspace::path_key(&runtime.root)) {
             return Err(denied("Protected run overlaps trusted Pi runtime"));
         }
         let preload = stage.join("inference.cjs");
@@ -186,7 +186,7 @@ impl<'a> Run<'a> {
             .arg("--").arg(&self.runtime.node).args(original.as_std().get_args());
         // The helper uses a private network namespace AND socket/connect
         // seccomp restrictions, so even pathname Unix sockets are unavailable.
-        super::sandbox::add_seccomp(&mut command)?;
+        lyra_workspace::sandbox::add_seccomp(&mut command)?;
         copy_environment(&mut command, original);
         command.process_group(0);
         Ok(command)

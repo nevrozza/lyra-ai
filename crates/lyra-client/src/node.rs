@@ -8,7 +8,7 @@ use lyra_workspace::write_scope::mutate_scoped;
 #[cfg(not(unix))]
 use lyra_workspace::write_scope::mutate_with_resolver;
 use lyra_protocol::workspace_wire::{VERSION, MAX_FRAME};
-pub(super) use lyra_protocol::workspace_wire::encode_frame;
+use lyra_protocol::workspace_wire::encode_frame;
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
@@ -54,7 +54,7 @@ impl Workspace<'_> {
         let backend = self.native_backend.ok_or_else(|| invalid("Sandbox unavailable"))?;
         let policy = super::sandbox::Policy::default();
         let pending = super::node_approval::begin(self.root, script, backend, policy.output_dirs(),
-            self.mode == Some(true), super::node_approval::Mode::Ask, || {
+            self.mode == Some(true), || {
                 self.admission.check()?;
                 self.root_guard.check()?;
                 if self.disconnected.load(std::sync::atomic::Ordering::Acquire) {
@@ -88,7 +88,7 @@ impl Workspace<'_> {
                 "capabilities": capabilities,
                 "sandbox_backend": self.native_backend,
                 "sandbox_output_dirs": [],
-                "command_approval": super::node_approval::Mode::Ask,
+                "command_approval": "ask",
                 "concurrency": 1,
                 "terminal": false,
             }))
@@ -121,8 +121,6 @@ impl Workspace<'_> {
                 #[cfg(not(unix))]
                 {
                 let target = if request["path"].as_str() == Some(".") {
-                    #[cfg(target_os = "linux")]
-                    super::sandbox::reject_nested_mounts(self.root, self.root)?;
                     self.root.to_path_buf()
                 } else {
                     self.root_guard.resolve(relative_path(request)?, true)?

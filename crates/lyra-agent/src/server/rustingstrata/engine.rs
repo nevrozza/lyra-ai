@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
 use super::{App, HttpError, local_dashboard, storage_error};
-use crate::server::commands::process_tree::ManagedChild;
+use lyra_workspace::process_tree::ManagedChild;
 
 #[derive(Default, Deserialize, Serialize)]
 pub(super) struct Settings {
@@ -55,7 +55,7 @@ impl Settings {
                 "Укажи абсолютный путь к существующей папке моделей.".into(),
             ));
         }
-        crate::storage::write_json(&data.join("rustingstrata.json"), self).map_err(storage_error)
+        lyra_workspace::storage::write_json(&data.join("rustingstrata.json"), self).map_err(storage_error)
     }
 
     pub(super) fn executable_path(&self) -> Option<PathBuf> {

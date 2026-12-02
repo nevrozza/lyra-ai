@@ -190,7 +190,7 @@ impl Store{
             else{return Ok(false);}
         }else{return Ok(false);} // no retroactive or post-reset root recreation
         bound(&mut next);
-        crate::storage::write_json(&self.path,&next)?;*rows=next;Ok(true)
+        lyra_workspace::storage::write_json(&self.path,&next)?;*rows=next;Ok(true)
     }
     pub(super) fn feedback(&self,input:FeedbackInput,source:Source)->io::Result<()>{
         let mut rows=self.rows.lock().map_err(|e|io::Error::other(e.to_string()))?;
@@ -205,7 +205,7 @@ impl Store{
         }
         let f=Some(Feedback{verdict:input.verdict,at_ms:now_ms(),checks:input.checks,check_evidence:evidence});
         match source{Source::Orchestrator=>root.orchestrator=f,Source::User=>root.user=f}
-        crate::storage::write_json(&self.path,&next)?;*rows=next;Ok(())
+        lyra_workspace::storage::write_json(&self.path,&next)?;*rows=next;Ok(())
     }
     pub(super) fn export(&self,model:Option<&str>,strata:Option<bool>,details:bool)->Value{
         let Ok(rows)=self.rows.lock()else{return json!({"models":{},"recent":[]});};
@@ -233,7 +233,7 @@ impl Store{
     pub(super) fn reset(&self,model:Option<&str>)->io::Result<()>{
         let mut rows=self.rows.lock().map_err(|e|io::Error::other(e.to_string()))?;
         let next=rows.iter().filter(|r|model.is_some_and(|m|m!=r.root.model)).cloned().collect::<Vec<_>>();
-        crate::storage::write_json(&self.path,&next)?;*rows=next;Ok(())
+        lyra_workspace::storage::write_json(&self.path,&next)?;*rows=next;Ok(())
     }
 }
 #[derive(Deserialize)]

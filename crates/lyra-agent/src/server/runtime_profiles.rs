@@ -174,7 +174,7 @@ impl Store {
         if p.observations.len()>HISTORY {p.observations.remove(0);}
         data.profiles.push(p);
         if data.profiles.len()>MAX_CONFIGS {data.profiles.remove(0);}
-        if let Err(error)=crate::storage::write_json(&self.path,&data.profiles){eprintln!("Could not save runtime profiles: {error}");}
+        if let Err(error)=lyra_workspace::storage::write_json(&self.path,&data.profiles){eprintln!("Could not save runtime profiles: {error}");}
         true
     }
     #[allow(clippy::too_many_arguments)]
@@ -215,7 +215,7 @@ impl Store {
     fn reset(&self,model:Option<&str>)->io::Result<()> {
         let mut data=self.data.lock().map_err(|e|io::Error::other(e.to_string()))?;
         let next:Vec<_>=data.profiles.iter().filter(|p|model.is_some_and(|m|m!=p.key.model)).cloned().collect();
-        crate::storage::write_json(&self.path,&next)?;
+        lyra_workspace::storage::write_json(&self.path,&next)?;
         data.profiles=next;
         Ok(())
     }

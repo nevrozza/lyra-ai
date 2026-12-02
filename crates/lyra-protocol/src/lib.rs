@@ -1,4 +1,4 @@
-//! Authenticated paired transport, credentials and connection lifecycle.
+//! Shared authenticated transport, wire contracts, MCP metadata and loopback owner UI.
 pub mod client_link;
 pub mod client_pairing;
 pub mod client_tls;

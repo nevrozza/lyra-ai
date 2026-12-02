@@ -1,5 +1,5 @@
 use super::Server;
-use crate::server::commands::process_tree::Tree;
+use lyra_workspace::process_tree::Tree;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, process::Stdio, time::Duration};
 use tokio::{io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader}, process::{Child, Command}};

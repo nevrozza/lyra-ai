@@ -1,15 +1,10 @@
 //! Lyra local agent and paired compute host.
-pub use lyra_protocol::{client_link, client_pairing, client_tls, client_store, client_connection};
-
-// Existing agent and client share the exact same guarded workspace implementation.
-extern crate self as lyra_agent;
 mod benchmark;
 mod context;
 mod ollama;
 mod ram;
 mod run;
 mod server;
-mod storage;
 mod telemetry;
 
 use std::{path::PathBuf, time::Duration};
