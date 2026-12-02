@@ -56,6 +56,23 @@ pub(super) fn reconcile_paired(
     reconcile_binding(&path, store, device, active, binding)
 }
 
+/// Read the durable enrollment catalog without reconciling or creating
+/// any project. Tombstones are useful for owner-side diagnostics only.
+pub(super) fn saved_catalog(directory: &Path, store: &super::projects::Store, device: &str)
+    -> io::Result<super::projects::Catalog>
+{
+    let catalog = store.catalog_summary().map_err(|(_, message)| io::Error::other(message))?;
+    let binding = match fs::read(directory.join("workspace-bindings.json")) {
+        Ok(bytes) => serde_json::from_slice::<Binding>(&bytes)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound && catalog.projects.is_empty() => return Ok(catalog),
+        Err(error) => return Err(error),
+    };
+    if binding.alias != device || catalog.projects.iter().any(|p| !p.folders.is_empty() || !binding.roots.contains_key(&p.id)) {
+        return Err(io::Error::other("Invalid saved client catalog binding"));
+    }
+    Ok(catalog)
+}
+
 // Never adopt a folder-bearing or unmapped project.
 fn reconcile_binding(
     path: &Path,

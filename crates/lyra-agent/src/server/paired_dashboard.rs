@@ -10,6 +10,7 @@ use super::App;
 struct View {
     app: Weak<App>,
     epoch: String,
+    device: String,
 }
 
 pub(super) struct Dashboard {
@@ -30,7 +31,7 @@ impl Dashboard {
         Some((app, view.epoch.clone()))
     }
 
-    pub(super) fn install_remote(&self, app: &Arc<App>) -> io::Result<()> {
+    pub(super) fn install_remote(&self, app: &Arc<App>, device: &str) -> io::Result<()> {
         if app.compute.is_none() {
             return Err(io::Error::other("Client view requires a remote scope"));
         }
@@ -39,7 +40,7 @@ impl Dashboard {
             return Err(io::Error::other("Previous client scope has not drained"));
         }
         let epoch = lyra_protocol::client_pairing::Token::generate()?.expose();
-        *active = Some(View { app: Arc::downgrade(app), epoch });
+        *active = Some(View { app: Arc::downgrade(app), epoch, device: device.to_owned() });
         Ok(())
     }
 
@@ -50,8 +51,11 @@ impl Dashboard {
         }
     }
 
-    pub(super) fn epoch(&self) -> Option<String> {
-        self.remote_view().map(|(_, epoch)| epoch)
+    pub(super) fn epoch_for(&self, device: &str) -> Option<String> {
+        let active = self.active.lock().expect("client dashboard");
+        let view = active.as_ref()?;
+        if view.device != device || view.app.upgrade()?.task.borrow().closed() { return None; }
+        Some(view.epoch.clone())
     }
 
     /// The network viewer never exports local projects, paths or snapshots.
