@@ -16,7 +16,7 @@ export function isHistoryPath(path: string) {
   return path === '/projects' || /^\/projects\/\d+\/sessions\/\d+$/.test(path);
 }
 export function scopedRead(scope: Scope, path: string): { path: string; headers: Record<string, string> } {
-  if (!isHistoryPath(path) && !/^\/projects\/\d+\/groups\/\d+\/context$/.test(path) && path !== '/dashboard/snapshot' && path !== '/sessions' && path !== '/commands')
+  if (!isHistoryPath(path) && !/^\/projects\/\d+\/groups\/\d+\/context$/.test(path) && path !== '/dashboard/snapshot' && !/^\/sessions(?:\?selected=\d+)?$/.test(path) && path !== '/commands')
     throw new Error('Unsupported project-scoped read');
   if (scope.kind === 'local') {
     if (path === '/dashboard/snapshot') throw new Error('Local snapshots use SSE');

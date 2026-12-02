@@ -28,7 +28,19 @@ function invalidate(scope: Scope, previous: Snapshot | undefined, next: Snapshot
       prefix.every((part, index) => query.queryKey[index] === part) &&
       query.queryKey[prefix.length + 1] === chat });
   }
+  for (const [kind, changed] of [['journal', !previous || previous.sessions_revision !== next.sessions_revision], ['commands', !previous || previous.commands_revision !== next.commands_revision]] as const) {
+    if (changed) {
+      const prefix = [...keys.scope(scope), kind];
+      queueInvalidation(prefix, { queryKey: prefix });
+    }
+  }
   if (scope.kind === 'local') {
+    for (const [kind, changed] of [['skills', !previous || previous.skills_revision !== next.skills_revision], ['mcp', !previous || previous.mcp_servers_revision !== next.mcp_servers_revision]] as const) {
+      if (changed) {
+        const prefix = ['global', 'tools', kind];
+        queueInvalidation(prefix, { queryKey: prefix });
+      }
+    }
     if (!previous || previous.metrics_revision !== next.metrics_revision ||
         previous.benchmark_revision !== next.benchmark_revision)
       queueInvalidation(keys.metrics, { queryKey: keys.metrics });

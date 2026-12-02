@@ -5,6 +5,8 @@ import { views, type View } from './state/navigation';
 import { Projects } from './views/Projects';
 import { Models } from './views/Models';
 import { System } from './views/System';
+import { Tools } from './views/Tools';
+import { CommandApproval } from './views/CommandApproval';
 
 const labels: Record<View, string> = {
   projects: 'Проекты', models: 'Модели', system: 'Система', tools: 'Инструменты', overview: 'Обзор',
@@ -28,13 +30,13 @@ export function App() {
       </nav>
       <div className="connection" data-state={online ? 'online' : 'waiting'} role="status"><span/>{online ? 'Подключено' : 'Переподключение'}</div>
     </header>
+    <CommandApproval/>
     <div className="migration-note secondary">React · промежуточная версия (в Vite только чтение)</div>
     <div className={view === 'overview' ? 'react-overview react-content' : 'react-content'}>
       {(view === 'projects' || view === 'overview') && <Projects />}
       {(view === 'models' || view === 'overview') && <Models />}
       {(view === 'system' || view === 'overview') && <System />}
-      {view === 'tools' && <section className="panel"><header className="panel-header"><h2>Инструменты</h2></header>
-        <div className="panel-body secondary">Панель ещё не перенесена.</div></section>}
+      {(view === 'tools' || view === 'overview') && <Tools/>}
     </div>
   </main>;
 }
