@@ -5,7 +5,7 @@ use std::{env, fs, path::{Path, PathBuf}};
 
 fn regular(path: &Path) {
     let meta = fs::symlink_metadata(path).unwrap_or_else(|e|
-        panic!("Missing frontend asset {}: {e}. Run npm install and npm run build in frontend first.", path.display()));
+        panic!("Missing frontend asset {}: {e}. Run npm run prepare:ui in frontend first (requires committed package-lock.json).", path.display()));
     assert!(meta.is_file() && !meta.file_type().is_symlink(), "Invalid frontend asset: {}", path.display());
 }
 

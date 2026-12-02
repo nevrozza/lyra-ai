@@ -10,7 +10,7 @@ echo "Updating Lyra Client to $revision"
 export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 # Do not inherit release signing overrides, developer build flags or alternate
 # Cargo targets from the running app's launch environment.
-unset LYRA_CODESIGN_IDENTITY LYRA_CLIENT_VERSION LYRA_CLIENT_BUILD CARGO_TARGET_DIR
+unset LYRA_CODESIGN_IDENTITY LYRA_CLIENT_VERSION LYRA_CLIENT_BUILD CARGO_TARGET_DIR LYRA_REACT_PREVIEW
 export LYRA_CLIENT_REVISION="$revision"
 command -v cargo >/dev/null || { echo "Install Rust/Cargo first." >&2; exit 1; }
 echo "Checking local build tools"

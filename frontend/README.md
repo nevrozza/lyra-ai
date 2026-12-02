@@ -74,3 +74,19 @@ server or the dist directory.
 The embedded dashboard exposes a content revision, and detects updated binaries without automatically reloading the current tab. Old client links never fall back silently to the local workspace.
 
 Performance follow-up: model controls subscribe only to activity metadata, composers only to selected chat control fields and catalog, history does not subscribe to keystrokes, inactive remote snapshot polling is slower, and obsolete online epoch cache entries are purged. Regression tests cover the full history key layout and epoch boundaries.
+
+## Launchers and incremental builds
+
+The temporary developer environment flag `LYRA_REACT_PREVIEW=1` connects the
+existing Windows tray build job, macOS app/DMG build and standalone client
+launcher to the React build. It does not change ordinary production startup.
+The installed macOS updater ignores this development flag until the final
+release cutover.
+
+`npm run prepare:ui` requires a reviewed, committed `package-lock.json`. It
+runs `npm ci` when dependencies or Node/platform change, typechecks/builds
+when inputs change, and verifies output content hashes before reusing a build.
+It does not download Node, automatically generate a lockfile, or enable CI.
+A clean build currently needs a developer with registry access to generate and
+commit the lockfile. Do not remove the legacy UI until this and the real build
+are verified.
