@@ -43,7 +43,7 @@ export function ResourceSettings({ data }: { data?: Metrics }) {
   const dirty = saved && current && (Object.keys(current) as (keyof Resources)[]).some(key => current[key] !== saved[key]);
   const disabled = !canControlModels() || modelBusy(run) || action.pending;
   const patch = <K extends keyof Resources>(key: K, value: Resources[K]) => setDraft(old => ({ ...old, [key]: value }));
-  return <section className="panel"><header className="panel-header"><h2>Управление ресурсами</h2><span className="secondary">{dirty ? 'Есть изменения' : saved ? `VRAM ${saved.vram_percent}% · RAM ${saved.ram_percent}%` : '—'}</span></header>
+  return <details className="panel compute-resource-settings"><summary className="panel-header"><h2>Управление ресурсами</h2><span className="secondary">{dirty ? 'Есть изменения' : saved ? `VRAM ${saved.vram_percent}% · RAM ${saved.ram_percent}%` : '—'}</span></summary>
     <div className="panel-body react-editor-body">
       <QueryState data={saved} pending={query.isPending} error={query.error}>
         {current && <form className="react-editor-body" onSubmit={async event => { event.preventDefault(); if ((await action.perform<Resources>('/model/resources', current)).ok) { await query.refetch(); setDraft({}); } }}>
@@ -61,5 +61,5 @@ export function ResourceSettings({ data }: { data?: Metrics }) {
       </QueryState>
       {action.error && <p className="settings-feedback" data-error="true">{action.error}</p>}
     </div>
-  </section>;
+  </details>;
 }

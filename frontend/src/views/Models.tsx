@@ -63,7 +63,7 @@ export function Models() {
     ].filter(section => provider === 'both' || section.id === provider);
   }, [data, provider]);
   const inspected = sections.some(section => selected && section.names.includes(selected)) ? selected : sections[0]?.names[0] ?? sections.find(section => section.names.length)?.names[0];
-  return <div className="react-model-workspace"><section className="panel react-models">
+  return <div className="react-model-workspace compute-model-layout"><div className="react-model-side"><section className="panel react-models">
     <header className="panel-header"><h2>Модели</h2>
       <div className="react-segments">{(['both', 'ollama', 'rs'] as const).map(item =>
         <button type="button" key={item} aria-pressed={provider === item} disabled={routing.pending || !routing.editable} onClick={() => void setProvider(item)}>
@@ -87,11 +87,12 @@ export function Models() {
         </div>)}
       </QueryState>
     </div>
-  </section>
-  <div className="react-model-side">
     {data && inspected && <ModelDetails key={inspected} name={inspected} data={data} run={run}/>}
-    {data && <BenchmarkQueue data={data} run={run} mode={routing.mode} names={sections.flatMap(section => section.names)} inspected={inspected ?? undefined}/>}
+  </section>
     {data && <RoutingSettings key={routing.mode} data={data} mode={routing.mode}/>}
     {data && provider !== 'both' && <EngineControls key={provider} provider={provider} data={data} run={run}/>}
+  </div>
+  <div className="react-model-side">
+    {data && <BenchmarkQueue data={data} run={run} mode={routing.mode} names={sections.flatMap(section => section.names)} inspected={inspected ?? undefined}/>}
   </div></div>;
 }

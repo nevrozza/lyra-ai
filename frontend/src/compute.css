@@ -76,3 +76,28 @@
   .compute-dashboard .react-composer { width:calc(100% - 24px); }
   .compute-dashboard .react-chat > header { padding:12px; }
 }
+
+/* Like the previous model workspace: catalog and selected model on the left,
+   independent benchmark panel on the right, detailed results in a dialog. */
+.compute-dashboard .compute-model-layout { grid-template-columns:minmax(0,1.3fr) minmax(320px,1fr); }
+.compute-dashboard .compute-selected-model { border-top:1px solid var(--line-subtle); margin:0 18px; padding-top:6px; }
+.compute-dashboard .compute-selected-model > .panel-header { padding:12px 0; border-bottom:0; }
+.compute-dashboard .compute-selected-model > .panel-body { padding:0 0 18px; }
+.compute-dashboard .react-model-detail .react-composer-actions > .resource-toggle-row { margin-left:auto; }
+.compute-dashboard .react-model-detail .react-composer-actions > .resource-toggle-row label { font-size:.8rem; }
+.compute-dashboard .compute-benchmark[data-collapsed="true"] > .panel-header { border-bottom:0; }
+.compute-dashboard .compute-benchmark .panel-header > .secondary { margin-left:auto; }
+.compute-dashboard .compute-analysis-card { background:var(--surface-inset); border:1px solid var(--line-subtle); border-radius:11px; padding:12px; }
+.compute-dashboard .compute-analysis-card > summary { display:flex; align-items:center; justify-content:space-between; gap:8px; cursor:pointer; font-size:.86rem; }
+.compute-dashboard .compute-analysis-card[open] > summary { margin-bottom:12px; }
+.compute-dashboard .compute-subheading { font-size:.88rem; font-weight:650; margin:0; }
+.compute-dashboard .compute-benchmark-summary { border-top:1px solid var(--line-subtle); padding-top:14px; display:grid; gap:5px; }
+.compute-dashboard .react-benchmark-facts > span { padding:12px; border-radius:11px; }
+.compute-dashboard .react-benchmark-facts strong { font-size:1.04rem; font-variant-numeric:tabular-nums; }
+.compute-dashboard .react-editor:has(.react-benchmark-table),.compute-dashboard .react-editor:has(.compute-benchmark-summary) { width:min(920px,calc(100vw - 32px)); }
+.compute-dashboard .compute-resource-settings > summary { cursor:pointer; list-style:none; }
+.compute-dashboard .compute-resource-settings > summary::after { content:'▸'; color:var(--muted); }
+.compute-dashboard .compute-resource-settings[open] > summary::after { content:'▾'; }
+.compute-dashboard .compute-resource-settings:not([open]) > summary { border-bottom:0; }
+.compute-dashboard .react-editor-body > label.react-role-row { display:grid; grid-template-columns:80px minmax(0,1fr); align-items:center; }
+@media(max-width:850px) { .compute-dashboard .compute-model-layout { grid-template-columns:minmax(0,1fr); } }

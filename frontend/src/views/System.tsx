@@ -17,13 +17,13 @@ export function System() {
   const metrics = useMetrics();
   const data = metrics.data;
   return <div className="compute-system-layout"><div className="react-model-side"><section className="panel system-panel">
-    <header className="panel-header"><h2>Система</h2></header>
+    <header className="panel-header"><h2>Система</h2><span className="metrics-freshness" data-state={metrics.isError?'stale':data?'fresh':'waiting'}>{metrics.isError?'Последние данные':data?'Данные получены':'Ожидаем данные'}</span></header>
     <div className="panel-body system">
       <QueryState data={data} pending={metrics.isPending} error={metrics.error}>
         {data && <div className="react-system-grid">
           <div className="system-host"><div className="gpu-heading"><strong>CPU / RAM</strong></div>
             <Usage name="CPU" percent={data.cpu_percent}/><MemoryUsage name="RAM" value={data.ram}/></div>
-          {data.gpus.map((gpu, index) => <div className="system-host" key={gpu.name + ':' + index}>
+          {data.gpus.map((gpu, index) => <div className="gpu" key={gpu.name + ':' + index}>
             <div className="gpu-heading"><strong>{gpu.name}</strong></div>
             <Usage name="GPU" percent={gpu.load}/><MemoryUsage name="VRAM" value={gpu.vram}/>
           </div>)}

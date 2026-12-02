@@ -4,7 +4,8 @@ import type { Metrics } from '../api/types';
 import type { ModelActivity } from '../state/model-activity';
 import { analysisPath, isRs, type RoutingMode } from '../api/model-paths';
 import { canControlModels, readModel } from '../api/global';
-import { useModelMutation } from '../state/model-data';
+import { useModelMutation, useModelRecord } from '../state/model-data';
+import { BenchmarkResults } from './BenchmarkResults';
 import { modelBusy, modelLive } from './ModelDetails';
 import { benchmarkMemoryBlocked, moveModel, selectedModels } from '../state/benchmark-order';
 import { useConnection } from '../state/connections';
@@ -23,6 +24,8 @@ const stages: Record<string, string> = { preparing: 'Подготовка', chec
 const states: Record<string, string> = { pending: 'В очереди', running: 'Выполняется', finished: 'Завершён', failed: 'Ошибка', stopped: 'Остановлен', skipped: 'Пропущен' };
 export function BenchmarkQueue({ data, run, mode, names, inspected }: { data: Metrics; run?: ModelActivity; mode: RoutingMode; names: string[]; inspected?: string }) {
   const [orders, setOrders] = useState(readOrder);
+  const [collapsed,setCollapsed]=useState(()=>{try{return localStorage.getItem('lyra.compute.benchmark.collapsed')==='true';}catch{return false;}});
+  function toggle(){const next=!collapsed;setCollapsed(next);try{localStorage.setItem('lyra.compute.benchmark.collapsed',String(next));}catch{}}
   const selected = selectedModels(names, inspected, orders[mode]);
   const action = useModelMutation();
   const stop = useModelMutation('benchmark-stop');
@@ -45,10 +48,12 @@ export function BenchmarkQueue({ data, run, mode, names, inspected }: { data: Me
   }
   const batch = run?.benchmark_batch;
   const label = (name: string) => data.inference_model_labels?.[name] ?? name.replace(/^rustingstrata::/, '');
-  return <section className="panel">
-    <header className="panel-header"><h2>Бенчмарк</h2><span className="secondary">{selected.length}/{names.length}</span></header>
-    <div className="panel-body react-editor-body">
-      <details><summary>Порядок моделей</summary>
+  return <section className="panel compute-benchmark" data-collapsed={collapsed}>
+    <header className="panel-header"><h2>Бенчмарк</h2><span className="secondary">{selected.length}/{names.length}</span><button type="button" className="compute-more" aria-expanded={!collapsed} aria-label={collapsed?'Развернуть бенчмарк':'Свернуть бенчмарк'} onClick={toggle}>{collapsed?'▸':'▾'}</button></header>
+    <div className="panel-body react-editor-body" hidden={collapsed}>
+      <Analysis key={mode} mode={mode}/>
+      {inspected&&<p className="benchmark-model-name">{label(inspected)}</p>}
+      <details><summary>Модели для замера · {selected.length}</summary>
         <div className="react-composer-actions">
           <button type="button" className="unload" disabled={blocked} onClick={() => choose([...new Set([...selected, ...names.filter(name => modelLive(name, data))])])}>Выбрать все</button>
           <button type="button" className="unload" disabled={blocked} onClick={() => choose(undefined)}>Только выбранная</button>
@@ -72,10 +77,14 @@ export function BenchmarkQueue({ data, run, mode, names, inspected }: { data: Me
         <progress value={batch.entries.filter(entry => !['pending','running'].includes(entry.state)).length} max={Math.max(1,batch.entries.length)}/>
         {batch.entries.map(entry => <div key={entry.model} className="react-batch-entry"><span>{label(entry.model)}</span><span className="secondary">{states[entry.state] ?? entry.state}</span>{entry.error && <small>{entry.error}</small>}</div>)}
       </div>}
-      <Analysis key={mode} mode={mode}/>
+      {!collapsed&&inspected&&<ModelResults key={inspected} name={inspected} blocked={blocked}/>}
       <div className="react-composer-actions">{mode !== 'rustingstrata' && <Export provider="ollama"/>}{mode !== 'ollama' && <Export provider="rustingstrata"/>}</div>
     </div>
   </section>;
+}
+function ModelResults({name,blocked}:{name:string;blocked:boolean}){
+  const record=useModelRecord(name);
+  return <QueryState data={record.data} pending={record.isPending} error={record.error}>{record.data&&<BenchmarkResults record={record.data} name={name} blocked={blocked}/>}</QueryState>;
 }
 function Export({ provider }: { provider: 'ollama' | 'rustingstrata' }) {
   const [error,setError] = useState('');
@@ -105,7 +114,7 @@ function Analysis({ mode }: { mode: RoutingMode }) {
   const text = draft?.text ?? query.data?.markdown ?? '';
   const revision = draft?.revision ?? query.data?.revision ?? query.data?.current_revision;
   const stale = Boolean(query.data && revision !== query.data.current_revision);
-  return <details onToggle={event=>setOpen(event.currentTarget.open)}><summary>Общий анализ моделей</summary>
+  return <details className="compute-analysis-card" onToggle={event=>setOpen(event.currentTarget.open)}><summary><strong>Общий анализ моделей</strong><span className="secondary">{open?'Свернуть':'Открыть'}</span></summary>
     {open && <QueryState data={query.data} pending={query.isPending} error={query.error}>
       {query.data && <div className="react-editor-body">
         <div className="react-segments"><button type="button" aria-pressed={!preview} onClick={()=>setPreview(false)}>Редактирование</button><button type="button" aria-pressed={preview} onClick={()=>setPreview(true)}>Просмотр</button></div>
