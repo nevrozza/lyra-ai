@@ -277,8 +277,9 @@ pub(super) async fn save_context_preference(
     let provider = ModelRef::parse(&model).map_err(|error| (StatusCode::BAD_REQUEST, error))?.provider;
     let _admission = app.context_admission.lock().await;
     {
+        let other_busy = app.other_scope_busy();
         let snapshot = app.task.borrow();
-        if app.other_scope_busy() || snapshot.busy() || headers.is_some_and(|headers| !matches_selection(&snapshot, headers)) {
+        if other_busy || snapshot.busy() || headers.is_some_and(|headers| !matches_selection(&snapshot, headers)) {
             return Err((StatusCode::CONFLICT, "Lyra занята или модель изменилась.".into()));
         }
     }
