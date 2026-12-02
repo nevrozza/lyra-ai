@@ -1,5 +1,6 @@
 mod agents;
 mod ai_settings;
+#[cfg_attr(feature = "react-ui", path = "assets_react.rs")]
 mod assets;
 mod benchmark_runner;
 mod benchmark_v5;

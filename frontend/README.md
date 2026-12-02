@@ -41,7 +41,29 @@ Migration checklist:
 - [x] Separate React Client entry, owner token transport, pairing/probe, registered projects and local approvals, compute resources and engine controls, MCP configuration reveal (source migrated; not yet served by Rust).
 - [x] Client network viewer using only its restricted read endpoint; in-app navigation.
 - [ ] Client shared design parity and integration verification.
-- [ ] Reproducible lockfile/build, Rust embedding, release integration, regression tests.
+- [x] Opt-in Rust embedding of both production React entries and content-addressed Vite assets.
+- [ ] Reproducible npm lockfile, release integration, typecheck/build and regression tests.
 - [ ] Remove old dashboard entry/controllers only after parity; final single PR.
 
 Dependency installation and production build must be verified before release.
+
+## Embedded preview (not the final release path)
+
+After installing frontend dependencies, run:
+
+```sh
+cd frontend
+npm run build
+cd ..
+cargo run --locked -p lyra-agent --features react-ui
+# Or for the standalone client:
+cargo run --locked -p lyra-client --features react-ui -- serve
+```
+
+The feature selects the React entry instead of the previous dashboard, including
+the legacy `/client-dashboard?device=...` link and the client's `/viewer` entry.
+Both applications embed only the explicitly generated files in their executable.
+The ordinary Cargo build remains unchanged until migration parity and build
+verification are complete. Rebuild the frontend before compiling after edits.
+Cargo never runs npm implicitly. The installed binaries do not need a frontend
+server or the dist directory.
