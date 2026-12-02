@@ -207,6 +207,10 @@ impl Live {
         Ok(Self { data, local: Mutex::new(Local { registry, pending: Vec::new(), unavailable }), updates })
     }
 
+    pub(super) fn has_enabled_projects(&self) -> bool {
+        self.local.lock().expect("local projects").registry.entries.iter().any(|entry| entry.enabled)
+    }
+
     pub(super) fn subscribe(&self) -> watch::Receiver<Arc<Vec<Approved>>> { self.updates.subscribe() }
 
     pub(super) fn view(&self) -> (Value, Value) {
@@ -247,8 +251,17 @@ impl Live {
     }
 
     /// Called only by the authenticated local MCP adapter, never by the
-    /// compute peer. Codex may create the directory locally before this call.
-    pub(super) fn request(&self, root: &Path, name: Option<String>, synced: &BTreeMap<String, u64>) -> io::Result<Value> {
+    /// compute peer. A missing, explicitly requested directory can be created
+    /// exclusively and registered without a separate confirmation.
+    pub(super) fn request(&self, root: &Path, name: Option<String>, create: bool, synced: &BTreeMap<String, u64>) -> io::Result<Value> {
+        if create {
+            match fs::symlink_metadata(root) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound =>
+                    return self.create_project(root, name),
+                Err(error) => return Err(error),
+                Ok(_) => {}, // Existing folders still use the owner approval path.
+            }
+        }
         let root = node::validate_root(root)?;
         let guard = remote_fs::Root::capture(&root)?;
         let identity = guard.identity()?;
@@ -282,6 +295,34 @@ impl Live {
         let id = random.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
         local.pending.push(Pending { id: id.clone(), root, name, guard, expires: Instant::now() + APPROVAL_LIFETIME, denied: false });
         Ok(json!({"status":"approval_required","request_id":id,"message":"Approve this exact directory in Lyra Client, then call register_project again."}))
+    }
+
+    fn create_project(&self, root: &Path, name: Option<String>) -> io::Result<Value> {
+        if !root.is_absolute() || root.components().any(|part| matches!(part, std::path::Component::ParentDir)) {
+            return Err(invalid("Use an absolute project path without parent traversal"));
+        }
+        if name.as_ref().is_some_and(|name| name.trim().is_empty() || name.chars().count() > 120 || name.chars().any(char::is_control)) {
+            return Err(invalid("Invalid project name"));
+        }
+        let parent = root.parent().ok_or_else(|| invalid("Missing project parent"))?.canonicalize()?;
+        let child = Path::new(root.file_name().ok_or_else(|| invalid("Missing project directory name"))?);
+        let target = parent.join(child);
+        node::validate_root_location(&target)?;
+        if target.to_str().is_none() {
+            return Err(invalid("Project path must be UTF-8"));
+        }
+        let mut local = self.local.lock().expect("local projects");
+        if local.registry.entries.len() >= MAX_PROJECTS {
+            return Err(invalid("Client project registry is full"));
+        }
+        if local.registry.entries.iter().any(|entry| overlap(&entry.root, &target)) {
+            return Err(invalid("Choose a non-overlapping dedicated project directory"));
+        }
+        let parent = remote_fs::Root::capture(&parent)?;
+        let guard = parent.create_child_exclusive(child)?;
+        let id = self.register(&mut local, &target, name, false, &guard)?;
+        // A newly registered project never has a compute-side numeric ID yet.
+        Ok(Self::registered(id, &BTreeMap::new()))
     }
 
     /// Preserve pinned identities for all surviving entries. Do not

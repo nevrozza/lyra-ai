@@ -92,9 +92,15 @@ function renderPairing() {
   $("cancel-endpoint").disabled = busy;
   $("new-endpoint").disabled = busy;
   if (!paired) $("endpoint-form").hidden = true;
-  if (!changingAccess) $("access").disabled = !paired || busy || damaged || !!latest?.failed_cleanup || !!latest?.access_error;
-  $("repair-access").hidden = !latest?.access_error && !latest?.failed_cleanup;
+  const restore = paired && !latest?.access && !damaged && !latest?.failed_cleanup && !latest?.access_error;
+  $("restore-access").hidden = !restore;
+  $("restore-access").disabled = busy || !restore;
+  $("repair-access").hidden = !latest?.access_error;
   $("repair-access").disabled = busy || !latest;
+  $("access-state").textContent = latest?.failed_cleanup ? "Доступ заблокирован после ошибки завершения. Проверь локальные задачи и перезапусти клиент." :
+    latest?.access_error ? "Состояние доступа повреждено." :
+    restore ? "Сохранённый доступ заблокирован. Восстанови его только для доверенного ПК." :
+    "Доступ ограничен зарегистрированными проектами. Отдельный проект можно отключить в списке.";
   $("show-token").disabled = !latest;
   $("add-project").disabled = !latest || addingProject;
 }
@@ -239,7 +245,6 @@ function renderStatus(state) {
   $("client-approval-count").textContent = String(pending);
   $("client-approval-count").hidden = !pending;
   $("detail").textContent = label[1];
-  if (!changingAccess) $("access").checked = state.access;
   renderPairing();
   $("open-network-viewer").hidden = state.transport !== "ready" || !state.compute_status?.viewer_enabled;
   renderResources(state.compute_status);
@@ -264,7 +269,7 @@ function renderStatus(state) {
       }
       row.append(buttons); list.append(row);
     }
-    if (!state.projects.length) list.append(empty("Нет проектов", "Добавь локальную папку или подтверди запрос Codex."));
+    if (!state.projects.length) list.append(empty("Нет проектов", "Создай проект через Codex или добавь существующую папку."));
   });
   renderList("project-approvals", state.project_approvals, requests => {
     requests.replaceChildren();
@@ -301,7 +306,6 @@ function unavailable() {
   $("client-project-count").textContent = "";
   $("client-approval-count").hidden = true;
   $("detail").textContent = "Нет актуального состояния клиента.";
-  $("access").checked = false;
   renderPairing();
   $("open-network-viewer").hidden = true;
   $("config").textContent = "";
@@ -314,9 +318,10 @@ function unavailable() {
   renderedLists.clear();
 }
 const refresh = statusPoll(renderStatus, unavailable);
-$("access").onchange = async () => {
-  changingAccess = true; $("access").disabled = true;
-  try { await api("/local/access", { enabled: $("access").checked }); }
+$("restore-access").onclick = async () => {
+  if ($("restore-access").disabled || !confirm("Разрешить этому сопряжённому ПК доступ к включённым проектам?")) return;
+  changingAccess = true; renderPairing();
+  try { await api("/local/access", { enabled: true }); }
   catch (e) { error(e.message); }
   finally { changingAccess = false; await refresh(); renderPairing(); }
 };

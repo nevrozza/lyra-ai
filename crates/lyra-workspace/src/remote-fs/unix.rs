@@ -86,6 +86,17 @@ impl Root {
         Ok(parent)
     }
 
+    pub(super) fn mkdir_exclusive(&self, child: &Path) -> io::Result<Root> {
+        let component = name(child.as_os_str())?;
+        // Never accept EEXIST. An existing directory requires an explicit
+        // owner registration, even if it appeared concurrently.
+        if unsafe { libc::mkdirat(self.handle.as_raw_fd(), component.as_ptr(), 0o700) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let handle = open_entry(self, &self.handle, &component, true)?;
+        Ok(Root { path: self.path.join(child), handle })
+    }
+
     pub(crate) fn mkdir(&self, relative: &Path, check_access: impl Fn() -> io::Result<()>) -> io::Result<()> {
         let target = self.resolve(relative, true)?;
         self.ensure_directory(&target, &check_access)?;

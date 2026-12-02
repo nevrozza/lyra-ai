@@ -55,8 +55,8 @@
         </div>
         <div class="device-card">
           <div class="device-card-heading"><span class="device-card-icon"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l8 3v6c0 5-4 8-8 10-4-2-8-5-8-10V6zM9 12l2 2 4-4"/></svg></span><div class="device-card-identity"><h3>Доступ к файлам</h3><p class="secondary">Только разрешённые папки на этом устройстве.</p></div></div>
-          <label class="pin pin-switch device-toggle" for="access"><span class="device-toggle-copy"><strong>Разрешить доступ к проектам</strong><span class="secondary">Отключение завершает текущую удалённую сессию.</span></span><input id="access" class="visually-hidden" type="checkbox" role="switch" disabled><span class="settings-switch" aria-hidden="true"></span></label>
-          <div class="device-actions"><button id="repair-access" class="unload device-danger" type="button" hidden>Заблокировать доступ</button></div>
+          <p id="access-state" class="secondary">Доступ ограничен зарегистрированными проектами.</p>
+          <div class="device-actions"><button id="restore-access" class="unload device-primary" type="button" hidden>Восстановить доступ к проектам</button><button id="repair-access" class="unload device-danger" type="button" hidden>Сбросить повреждённое состояние доступа</button></div>
         </div></div></section>
       <section class="panel client-projects"><header class="panel-header"><h2>Проекты</h2><span id="client-project-count" class="secondary"></span></header><div class="panel-body client-panel-body"><div id="projects" class="client-list"></div>
         <details id="client-add-project" class="device-certificate client-disclosure">
@@ -68,7 +68,7 @@
             <div class="device-actions"><button id="add-project" class="unload device-primary" type="submit" disabled>Добавить проект</button></div>
           </form>
         </details>
-        <p class="secondary">Codex также может запросить регистрацию папки. Подтверди её один раз.</p></div></section>
+        <p class="secondary">Codex может создать и зарегистрировать новую папку сам. Для существующей папки потребуется подтверждение.</p></div></section>
       <section class="panel client-approvals"><header class="panel-header"><h2>Подтверждения</h2></header><div class="panel-body client-panel-body"><div class="client-subsection"><h3>Доступ к проектам</h3><div id="project-approvals" class="client-list"></div></div>
         <div class="client-subsection"><h3>Команды</h3><div id="approvals" class="client-list"></div><p class="secondary">Команды выполняются только после разрешения владельца.</p></div></div></section>
     </div>

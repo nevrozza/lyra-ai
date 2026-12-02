@@ -66,6 +66,28 @@ impl Root {
         Ok(())
     }
 
+    /// Create exactly one new child in a locally authorized parent. Never
+    /// turn an existing directory into an implicitly authorized project.
+    pub fn create_child_exclusive(&self, child: &Path) -> io::Result<Self> {
+        let mut components = child.components();
+        if !matches!(components.next(), Some(std::path::Component::Normal(_))) || components.next().is_some() {
+            return Err(denied("Expected one new directory name"));
+        }
+        self.check()?;
+        let target = self.resolve(child, true)?;
+        #[cfg(unix)]
+        let created = self.mkdir_exclusive(child)?;
+        #[cfg(not(unix))]
+        let created = {
+            fs::create_dir(&target)?;
+            Self::capture(&target)?
+        };
+        self.check()?;
+        if created.path != target { return Err(denied("Created directory path changed")); }
+        created.check()?;
+        Ok(created)
+    }
+
     /// Check existing components, including the final file. Missing suffixes
     /// are permitted only for the existing guarded creation path. This is a
     /// preflight, not a race-free mutation API against arbitrary local writers.
@@ -279,3 +301,24 @@ fn same_identity(a: &fs::File, b: &fs::File) -> io::Result<bool> {
     { let _ = (a, b); Err(denied("Remote filesystem identity unavailable on this OS")) }
 }
 
+
+#[cfg(test)]
+mod exclusive_creation_tests {
+    use super::*;
+
+    #[test]
+    fn new_child_is_exclusive_and_cannot_escape_parent() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().canonicalize().unwrap();
+        let parent = Root::capture(&directory).unwrap();
+        let child = parent.create_child_exclusive(Path::new("new-project")).unwrap();
+        child.check().unwrap();
+        assert_eq!(child.path, directory.join("new-project"));
+        assert_eq!(fs::read_dir(&child.path).unwrap().count(), 0);
+        fs::write(child.path.join("keep.txt"), "keep").unwrap();
+        assert!(parent.create_child_exclusive(Path::new("new-project")).is_err());
+        assert_eq!(fs::read_to_string(child.path.join("keep.txt")).unwrap(), "keep");
+        assert!(parent.create_child_exclusive(Path::new("../escape")).is_err());
+        assert!(parent.create_child_exclusive(Path::new("two/levels")).is_err());
+    }
+}

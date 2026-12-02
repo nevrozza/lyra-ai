@@ -234,7 +234,14 @@ pub(super) fn validate_root(root: &Path) -> io::Result<std::path::PathBuf> {
     let root = root.canonicalize()?;
     if !root.is_dir() { return Err(invalid("Node root must be an existing directory")); }
 
-    let root_key = lyra_workspace::path_key(&root);
+    validate_root_location(&root)?;
+    Ok(root)
+}
+
+/// Validate a prospective canonical location before creating a directory.
+pub(super) fn validate_root_location(root: &Path) -> io::Result<()> {
+    if !root.is_absolute() { return Err(invalid("Node root must be absolute")); }
+    let root_key = lyra_workspace::path_key(root);
     reject_private_overlap(&root_key, &crate::data_directory())?;
     reject_private_overlap(&root_key, &crate::agent_data_directory())?;
     reject_private_overlap(&root_key, &crate::client_data_directory()?)?;
@@ -257,7 +264,7 @@ pub(super) fn validate_root(root: &Path) -> io::Result<std::path::PathBuf> {
             reject_private_overlap(&root_key, Path::new(&path))?;
         }
     }
-    Ok(root)
+    Ok(())
 }
 
 /// Run one logical workspace session on an already authenticated transport.
