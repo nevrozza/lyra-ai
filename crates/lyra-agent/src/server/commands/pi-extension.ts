@@ -309,6 +309,10 @@ export default async function (pi) {
             } else if (earlierMessages.length) {
                 messages = [...messages.slice(0, promptIndex), ...earlierMessages, ...messages.slice(promptIndex)];
             }
+            // A previous process may have died between a tool call and its
+            // result being persisted. Represent that as an unknown outcome in
+            // model context only; never execute or fabricate a successful result.
+            if (!textOnly) messages = interruptedToolContext(messages, promptTimestamp);
             return { messages: conversationContext(messages, promptTimestamp, textOnly) };
         });
     }
@@ -316,6 +320,41 @@ export default async function (pi) {
         // Finish the original agent run. No completion-check message or extra generation.
         ctx.shutdown();
     });
+}
+
+// Only repair earlier turns, not the current in-flight tool batch. Pi's
+// session tree remains unchanged; actual recorded tool results win.
+function interruptedToolContext(messages, promptTimestamp) {
+    const promptIndex = messages.findLastIndex(message => message.role === "user" &&
+        message.timestamp === promptTimestamp);
+    if (promptIndex < 1) return messages;
+    let repaired;
+    for (let i = 0; i < promptIndex; i++) {
+        const message = messages[i];
+        if (message.role !== "assistant" || !Array.isArray(message.content)) continue;
+        const calls = message.content.filter(block => block.type === "toolCall" &&
+            typeof block.id === "string" && typeof block.name === "string");
+        if (!calls.length) continue;
+        let end = i + 1;
+        const results = new Set();
+        while (end < promptIndex && messages[end].role === "toolResult") {
+            results.add(messages[end].toolCallId);
+            end++;
+        }
+        const missing = calls.filter(call => !results.has(call.id));
+        if (missing.length) {
+            if (!repaired) repaired = messages.slice();
+            // Index against the original list; account for already inserted results.
+            const offset = repaired.length - messages.length;
+            repaired.splice(end + offset, 0, ...missing.map(call => ({
+                role: "toolResult", toolCallId: call.id, toolName: call.name,
+                content: [{ type: "text", text: "Previous execution was interrupted before a result was saved. Its side effects are unknown. Do not repeat this call automatically; inspect current workspace state before any new mutation." }],
+                isError: true, timestamp: message.timestamp,
+            })));
+        }
+        i = end - 1;
+    }
+    return repaired ?? messages;
 }
 
 function conversationContext(messages, promptTimestamp, textOnly) {
