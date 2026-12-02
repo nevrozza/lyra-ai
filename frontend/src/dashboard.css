@@ -59,3 +59,7 @@
 .react-batch-entry small { flex-basis:100%; }
 .react-role-row { display:grid; grid-template-columns:80px minmax(0,1fr); align-items:center; gap:8px; }
 @media(max-width:850px) { .react-model-workspace { grid-template-columns:minmax(0,1fr); } }
+
+.react-command { margin-top:12px; }
+.react-command pre { max-height:240px; overflow:auto; }
+.react-toasts { position:fixed; right:16px; bottom:16px; z-index:50; display:grid; gap:8px; max-width:min(400px,calc(100vw - 32px)); }

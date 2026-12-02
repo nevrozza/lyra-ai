@@ -6,7 +6,9 @@ import { Projects } from './views/Projects';
 import { Models } from './views/Models';
 import { System } from './views/System';
 import { Tools } from './views/Tools';
-import { CommandApproval } from './views/CommandApproval';
+import { CommandApproval, CommandNotifications } from './views/CommandApproval';
+
+import { ConnectionNotifications } from './components/ConnectionNotifications';
 
 const labels: Record<View, string> = {
   projects: 'Проекты', models: 'Модели', system: 'Система', tools: 'Инструменты', overview: 'Обзор',
@@ -22,6 +24,8 @@ export function App() {
   }, []);
   return <main className="shell react-dashboard">
     <Connections />
+    <ConnectionNotifications/>
+    <CommandNotifications/>
     <header className="topbar">
       <h1 className="identity">Lyra<svg className="identity-star" viewBox="32 11 23 23" aria-hidden="true"><path d="M43.5 11C44.8 18.9 47 21.2 54.4 22.5C47 23.8 44.8 26.1 43.5 34C42.2 26.1 40 23.8 32.6 22.5C40 21.2 42.2 18.9 43.5 11Z" fill="currentColor"/></svg></h1>
       <nav className="dashboard-navigation" aria-label="Разделы Lyra">

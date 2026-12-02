@@ -20,6 +20,7 @@ export function useToolMutation(name:string) {
     setError('');
     try{return {ok:true,...await mutation.mutateAsync({path,body,etag})} as {ok:true;data:T;etag:string|null};}
     catch(e){setError(e instanceof Error?e.message:String(e));return {ok:false} as const;}
+    finally { mutation.reset(); }
   }
   return {pending,error,perform};
 }

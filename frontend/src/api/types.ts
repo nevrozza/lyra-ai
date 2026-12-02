@@ -67,6 +67,7 @@ export interface PairStatus {
   device_id?: string | null;
   device_name?: string | null;
   dashboard_epoch?: string | null;
+  client_ready?: boolean;
 }
 export interface Memory { used: number; total: number }
 export interface Metrics {

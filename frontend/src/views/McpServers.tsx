@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { toolRequest,toolWritable } from '../api/tools';
 import { ApiError } from '../api/read';
@@ -21,6 +21,7 @@ export function McpServers(){
   const [filter,setFilter]=useState<'all'|'enabled'|'disabled'>('all');
   const config=query.data?.data,etag=query.data?.etag;
   const denied=query.error instanceof ApiError&&[401,403].includes(query.error.status);
+  useEffect(()=>{if(denied||!online)setEditor(undefined);},[denied,online]);
   const writable=toolWritable()&&!denied&&!query.isError&&!query.isFetching&&!query.isStale&&!action.pending&&!!config&&!!etag;
   function edit(name?:string,raw=false){
     if(!writable||!config||!etag)return;

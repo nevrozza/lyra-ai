@@ -52,19 +52,28 @@ function invalidate(scope: Scope, previous: Snapshot | undefined, next: Snapshot
       const estimate = ['global', 'context-estimate'];
       queueInvalidation(estimate, { queryKey: estimate });
     }
-    if (!previous) queueInvalidation(['global', 'settings'], { queryKey: ['global', 'settings'] });
+    if (!previous) {
+      queueInvalidation(['global', 'settings'], { queryKey: ['global', 'settings'] });
+      queueInvalidation(['global', 'roles'], { queryKey: ['global', 'roles'] });
+      queueInvalidation(['global', 'tools'], { queryKey: ['global', 'tools'] });
+    }
   }
 }
 
 function LocalEvents() {
   useEffect(() => {
-    const source = new EventSource('/events');
+    let source: EventSource;
     let previous: Snapshot | undefined;
+    function connect() {
+      source?.close();
+      previous = undefined;
+      useConnection.setState({ online: false, local: undefined, client: undefined });
+      source = new EventSource('/events');
     source.onmessage = event => {
       let next: Snapshot;
       try { next = JSON.parse(event.data) as Snapshot; } catch { return; }
       if (next.closed) {
-        useConnection.setState({ online: false, local: undefined });
+        useConnection.setState({ online: false, local: next });
         previous = undefined;
         return;
       }
@@ -76,7 +85,10 @@ function LocalEvents() {
       previous = undefined;
       useConnection.setState({ online: false });
     };
-    return () => source.close();
+    }
+    connect();
+    window.addEventListener('lyra-reconnect', connect);
+    return () => { source.close(); window.removeEventListener('lyra-reconnect', connect); };
   }, []);
   return null;
 }
@@ -91,6 +103,7 @@ export function usePairing(poll = false) {
         device_id: validDevice(status.device_id) ? status.device_id : null,
         device_name: status.device_name ?? null,
         dashboard_epoch: status.dashboard_epoch ?? null,
+        client_ready: typeof status.client_ready === 'boolean' ? status.client_ready : undefined,
       };
     },
     staleTime: 2_000, enabled: poll, refetchInterval: poll ? 2_000 : false, refetchOnMount: false,
@@ -102,7 +115,7 @@ export function useProjectScope(): Scope | undefined {
   const pairing = usePairing();
   if (!device) return localScope;
   if (pairing.isError || pairing.data?.device_id !== device) return undefined;
-  return { kind: 'client', device, epoch: pairing.data.dashboard_epoch };
+  return { kind: 'client', device, epoch: pairing.data.dashboard_epoch ?? null };
 }
 
 function ClientEvents() {
