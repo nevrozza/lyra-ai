@@ -39,15 +39,15 @@ struct Options {
     #[arg(long, requires = "paired_listen")]
     paired_ui_port: Option<u16>,
     /// Explicit trusted protected Pi runtime; omit to reuse the managed selection.
-    #[arg(long, requires_all = ["paired_listen", "paired_entry"], conflicts_with = "paired_install_runtime")]
+    #[arg(long, requires_all = ["paired_listen", "paired_entry"], conflicts_with = "install_pi_runtime")]
     paired_runtime: Option<PathBuf>,
     /// Relative Pi CLI entry within the protected runtime.
-    #[arg(long, requires_all = ["paired_listen", "paired_runtime"], conflicts_with = "paired_install_runtime")]
+    #[arg(long, requires_all = ["paired_listen", "paired_runtime"], conflicts_with = "install_pi_runtime")]
     paired_entry: Option<PathBuf>,
-    /// Owner authorizes installing official Pi into a dedicated protected runtime
-    /// on Windows only if no managed runtime has been selected yet.
-    #[arg(long, requires = "paired_listen", conflicts_with_all = ["paired_runtime", "paired_entry"])]
-    paired_install_runtime: bool,
+    /// Owner authorizes first-time installation of the shared managed Windows Pi.
+    /// Existing valid selections are reused in both Local and Compute.
+    #[arg(long, alias = "paired-install-runtime", conflicts_with_all = ["paired_runtime", "paired_entry", "internal_compute_worker", "benchmark_mcp_seed"])]
+    install_pi_runtime: bool,
     /// Start locally configured RustingStrata for paired compute.
     #[arg(long, requires = "paired_listen")]
     paired_start_rustingstrata: bool,

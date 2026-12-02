@@ -25,6 +25,15 @@ pub(super) struct Runtime {
 }
 
 impl Runtime {
+    /// Owner-local launch: same validated binaries as Compute, without the
+    /// protected-run preload or AppContainer environment and permissions.
+    #[cfg(windows)]
+    pub(super) fn local_command(&self) -> Command {
+        let mut command = Command::new(&self.node);
+        command.arg(&self.entry);
+        command
+    }
+
     pub(super) fn backend(&self) -> &'static str {
         if cfg!(windows) { "appcontainer" }
         else if cfg!(target_os = "macos") { "seatbelt" }

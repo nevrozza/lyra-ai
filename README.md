@@ -238,13 +238,21 @@ copy old compute-projects into paired-projects or reuse their project IDs:
 the new catalog is bound to the authenticated client identity. Register
 each intended workspace again; keep any historical data needed separately.
 
-### Prepare the protected Pi runtime
+### Prepare the shared Pi runtime
 
-On Windows the ordinary dashboard's protected-runtime settings can install
-and select the official Pi package, list installed managed versions and
-remove unused generations. The selected generation cannot be removed.
-The Windows tray can also provision a missing runtime when switching to Compute after local
-owner confirmation. No remote MCP tool can install or remove a runtime.
+Windows Local and Compute use the same managed Pi and bundled Node executable.
+Local runs use the existing local permissions and per-run configuration;
+Compute uses its separate OS sandbox and broker. Local no longer launches
+a global Pi or pi.cmd. Existing managed selections are reused without a download.
+The System → Pi runtime settings can install/select the official package,
+list generations and remove unused versions. The selected generation cannot be removed.
+The tray can provision a missing runtime on startup in either mode after owner
+confirmation; Local can open the dashboard without Pi to install it later.
+CLI users may authorize first-time provisioning with `--install-pi-runtime`
+(the old `--paired-install-runtime` spelling remains an alias).
+No remote MCP tool can install or remove a runtime. On non-Windows Local,
+the existing PATH-based Pi launch is unchanged; explicit custom Compute
+runtime paths remain supported.
 The installer uses the trusted installed Node.js/npm and official npm
 registry, checks the lockfile/integrity fields and disables lifecycle
 scripts. Managed runtime trees are separate from private application data.

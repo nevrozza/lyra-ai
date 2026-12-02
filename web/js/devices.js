@@ -1,7 +1,7 @@
 import { requestJson } from './api.js';
 import { get } from './ui.js';
 
-// Only owner-local management of installed protected Pi runtimes.
+// Only owner-local management of the shared managed Pi runtime.
 export function createDevices() {
   const panel = get('protected-runtime');
   const summary = get('runtime-summary');
@@ -62,7 +62,7 @@ export function createDevices() {
   list.addEventListener('change', render);
   panel.addEventListener('toggle', () => { if (panel.open) load(); });
   install.addEventListener('click', () => {
-    if (!install.disabled && confirm('Установить и выбрать защищённый Pi runtime?'))
+    if (!install.disabled && confirm('Установить и выбрать Pi runtime для Local и Compute?'))
       mutate('install', {version: version.value.trim(), confirmed: true});
   });
   remove.addEventListener('click', () => {

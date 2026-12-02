@@ -240,7 +240,7 @@ namespace LyraTray
                     }
                     if (!File.Exists(Path.Combine(localData, "managed-compute-runtime.json")))
                     {
-                        if (MessageBox.Show("Prepare the separate protected Pi runtime now? This downloads official Pi and configures AppContainer access.",
+                        if (MessageBox.Show("Prepare the shared Pi runtime now? Local and Compute use the same official Pi installation; Compute remains protected.",
                             "Lyra Compute", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) != DialogResult.OK) return;
                         install = true;
                     }
@@ -531,17 +531,36 @@ namespace LyraTray
             readyMarker = null;
             ownerUrl = null;
             string arguments;
-            bool provisioning = compute && installRuntime;
+            // First launch of either mode may provision the same managed runtime.
+            // Keep the timer and tray actions from reentering during confirmation.
+            if (!installRuntime && !File.Exists(Path.Combine(localData, "managed-compute-runtime.json")))
+            {
+                bool wasSwitching = switching;
+                switching = true;
+                RefreshTray();
+                try
+                {
+                    installRuntime = MessageBox.Show("Install the shared Pi runtime? This downloads official Pi and prepares it for Local and protected Compute. " +
+                        (compute ? "Compute requires it." : "You can also install it later in System settings."),
+                        "Lyra AI", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes;
+                }
+                finally
+                {
+                    switching = wasSwitching;
+                    RefreshTray();
+                }
+                if (compute && !installRuntime)
+                    throw new InvalidOperationException("Compute requires an installed Pi runtime.");
+            }
+            bool provisioning = installRuntime;
             if (compute)
             {
                 if (computeAddress == null || !ComputeAddresses().Contains(computeAddress))
                     throw new InvalidOperationException("Saved Compute address is unavailable. Configure Lyra Compute from the tray.");
                 arguments = "--paired-listen " + computeAddress + ":" + ComputePort + " --paired-ui-port " + ComputeUiPort;
                 if (startStrata) arguments += " --paired-start-rustingstrata";
-                if (provisioning) arguments += " --paired-install-runtime";
                 arguments += " --pi-agent-dir \"" + piDirectory + "\"" +
                     " --startup-log \"" + Path.Combine(startupDirectory, "startup.log") + "\"";
-                installRuntime = false; // one explicit authorization only
             }
             else
             {
@@ -551,6 +570,8 @@ namespace LyraTray
                 arguments += modelArgument + " --pi-agent-dir \"" + piDirectory + "\"" +
                     " --startup-log \"" + Path.Combine(startupDirectory, "startup.log") + "\"";
             }
+            if (provisioning) arguments += " --install-pi-runtime";
+            installRuntime = false; // one explicit authorization only
             arguments += " --internal-supervisor-dir \"" + signals.DirectoryPath + "\"";
             Console.WriteLine(compute ? "Starting Lyra Compute..." : "Starting Lyra Local...");
             lyra = job.Start(Executable, arguments, root, Log("lyra"));
@@ -558,7 +579,7 @@ namespace LyraTray
             dashboardOpened = false;
             lastDashboardLaunch = 0;
             BeginProbe(Stage.StartingLyra);
-            if (provisioning) deadline = Stopwatch.GetTimestamp() + 600 * Stopwatch.Frequency;
+            if (provisioning) deadline = Stopwatch.GetTimestamp() + 1200 * Stopwatch.Frequency;
             RefreshTray();
         }
 
