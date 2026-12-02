@@ -21,6 +21,8 @@ Node.js/npm. See [the paired-client workflow and limitations](docs/lyra-client-m
 This is the supported remote-work setup. The ordinary local mode remains
 available. The old SSH transport has been retired; see migration notes below.
 
+Cargo workspace packages: `lyra-agent` (local/compute application), `lyra-client` (standalone owner-side client), `lyra-protocol` (shared TLS/RPC/MCP contracts) and `lyra-workspace` (guarded filesystem and native command primitives). The standalone client has no dependency on the agent package. Use `cargo build --locked -p lyra-client` for the Rust client; the launchers and macOS app build select the package explicitly.
+
 For contributors: `src/server/execution.rs` owns the shared saved-chat and queued Pi execution path (model/context admission, cancellation, runtime observations and outcome). MCP dispatch lives in `mcp.rs`, dashboard chat HTTP handlers in `projects/chat.rs`, and durable queue scheduling in `projects/queue.rs`. Both interactive transports preserve their existing response envelope through `tool_output.rs`; the queue consumes the typed execution outcome directly. Within Pi, `pi/prepare.rs` owns per-run staging and launch capabilities, `pi/dispatch.rs` handles extension tool requests, `pi/process.rs` owns subprocess I/O and teardown, and `pi/outcome.rs` records generation evidence. The main `pi.rs` connects those components without owning their internal state.
 
 ## Connect Codex

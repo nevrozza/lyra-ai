@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, fs, io::{self, Read}, path::{Path, PathBuf}, sy
 use tokio::sync::watch;
 use serde_json::{Value, json};
 
-use lyra_agent::client_link::Project;
+use lyra_protocol::client_link::Project;
 use serde::{Deserialize, Serialize};
 
 use super::{workspace_policy::WorkspaceProfile, node, remote_fs, remote_workspaces};
@@ -40,7 +40,7 @@ fn invalid(message: impl Into<String>) -> io::Error {
 }
 
 fn overlap(a: &Path, b: &Path) -> bool {
-    crate::run::paths_overlap(&crate::run::path_key(a), &crate::run::path_key(b))
+    lyra_workspace::paths_overlap(&lyra_workspace::path_key(a), &lyra_workspace::path_key(b))
 }
 
 fn path(data: &Path) -> PathBuf { data.join("client-projects.json") }
@@ -106,8 +106,8 @@ impl Registry {
         let guard = remote_fs::Root::capture(&root)?;
         let identity = guard.identity()?;
         if native_checks {
-            crate::server::sandbox::backend()?;
-            crate::server::sandbox::Policy::new(&root, Vec::new())?;
+            lyra_workspace::sandbox::backend()?;
+            lyra_workspace::sandbox::Policy::new(&root, Vec::new())?;
         }
         if let Some(entry) = self.entries.iter_mut().find(|entry| entry.root == root) {
             if entry.identity != identity { return Err(invalid("Registered directory was replaced; old project cannot be rebound")); }
@@ -149,8 +149,8 @@ impl Registry {
         let guard = remote_fs::Root::capture(&root)?;
         if guard.identity()? != entry.identity { return Err(invalid("Registered workspace directory was replaced")); }
         if entry.native_checks {
-            crate::server::sandbox::backend()?;
-            crate::server::sandbox::Policy::new(&root, Vec::new())?;
+            lyra_workspace::sandbox::backend()?;
+            lyra_workspace::sandbox::Policy::new(&root, Vec::new())?;
         }
         Ok(Approved {
             project: Project {

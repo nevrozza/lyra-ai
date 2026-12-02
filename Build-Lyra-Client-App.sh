@@ -29,7 +29,7 @@ fi
 export MACOSX_DEPLOYMENT_TARGET=13.0
 output="$root/target/macos-client"
 mkdir -p "$output"
-cargo build --release --bin lyra-client --target "$rust_target" --target-dir "$output/rust"
+cargo build --release --locked -p lyra-client --bin lyra-client --target "$rust_target" --target-dir "$output/rust"
 stage="$(mktemp -d "$output/.bundle.XXXXXX")"
 app="$stage/Lyra Client.app"
 destination="$output/Lyra Client.app"

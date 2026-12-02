@@ -314,7 +314,7 @@ default Cargo run target. Both binaries share the exact same guarded Node
 implementation, not a second file-tool/sandbox codebase.
 
 ```text
-cargo build --bin lyra-client
+cargo build --locked -p lyra-client --bin lyra-client
 lyra-client pair
 lyra-client add-project /absolute/path/to/project
 lyra-client serve

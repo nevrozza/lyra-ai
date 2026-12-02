@@ -3,7 +3,7 @@
 //! enrollment persistence or detach a supervisor during teardown.
 use std::{collections::BTreeMap, io, net::SocketAddr, sync::Arc};
 
-use lyra_agent::{
+use lyra_protocol::{
     client_connection::{self, ClientStatus},
     client_link::{Handle, Link},
     client_store::{ClientStore, Credentials},

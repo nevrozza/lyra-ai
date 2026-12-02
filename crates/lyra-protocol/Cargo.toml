@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
+axum = "0.8"
 base64 = "0.22"
 getrandom = "0.4"
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }

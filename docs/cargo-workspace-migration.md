@@ -20,18 +20,31 @@ the client does not receive additional RPC operations. Tests of shared primitive
 move with them, while the tests involving agent scheduling and skill selection
 remain in the agent. Existing paths and on-disk formats are unchanged.
 
-Remaining coupling before the standalone client can become an independent package:
+Stage 3 separates the standalone `lyra-client` package. Both executables
+depend only on the two shared crates; the client no longer links the
+agent's inference, queue, benchmark, or application modules.
 
-- node.rs combines compute-side handles with client workspace execution.
-- node access/approval and root validation still use application data paths.
-- the ordinary local shell helper is shared code, not a paired RPC operation.
-- paired-client/http.rs uses MCP metadata, guide and instructions from the server.
-- remote_workspaces.rs combines manifest validation with compute project bindings.
+- `lyra-protocol` contains static MCP metadata, schema, allowlist, embedded
+  orchestrator guide, manifest validation, shared workspace frame limits,
+  and the loopback owner HTTP guard/assets. Compute-side dispatch and
+  project binding remain in the agent.
+- `lyra-client` owns registration, access-generation and approval state,
+  project identity checks and guarded workspace execution. The compute
+  agent owns remote handles and cannot execute client workspace operations
+  locally. The ordinary local mode keeps its existing APIs.
+- The data-directory rules are shared so project exclusion and each
+  executable's startup still resolve the same existing directories.
+- Shell and Windows client launchers and the macOS bundle build select
+  `-p lyra-client` explicitly. Target output and bundle binary names
+  are unchanged. The source updater validates the new package layout.
 
-Prefer moving existing implementations and passing explicit owner data roots;
-do not duplicate or weaken authorization. Keep one root Cargo.lock. Before
-merging the migration, resolve it with actual Cargo; do not remove --locked.
-No build/test result is implied by this source-only migration.
+The remaining structural step is moving the root agent into
+`crates/lyra-agent`, followed by path cleanup, dependency review and
+static audit. Keep one root Cargo.lock; do not remove --locked.
+No build/test result is implied by these source-only changes.
 
 Stage 2 lockfile resolution succeeded in GitHub Actions run 46772481917.
+The temporary workflow was removed. No builds or tests were run.
+
+Stage 3 lockfile resolution succeeded in GitHub Actions run 46775471783.
 The temporary workflow was removed. No builds or tests were run.

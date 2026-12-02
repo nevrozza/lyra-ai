@@ -2,7 +2,7 @@
 //! Node engine. No new filesystem operations or unrestricted terminal.
 use std::{collections::BTreeMap, io, sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc}, time::Duration};
 
-use lyra_agent::client_link::{Handle, Link, Outcome, Reply, Request};
+use lyra_protocol::client_link::{Handle, Link, Outcome, Reply, Request};
 use serde_json::{Value, json};
 use tokio::{sync::{mpsc as async_mpsc, watch}, task::JoinHandle};
 
