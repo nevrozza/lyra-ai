@@ -10,7 +10,7 @@ function feedback(node, message = '') {
   node.hidden = !message;
 }
 
-export function startPairedDevices(api) {
+export function startPairedDevices(api, onStatus = () => {}) {
   let state, busy = false, reading, revision = 0;
   let offer, offerSource, offerVisible = true, accessError = '', clientError = '';
   const toggle = get('remote-access-enabled');
@@ -224,6 +224,7 @@ export function startPairedDevices(api) {
         const next = await api('/local/status');
         if (ticket !== revision) return;
         state = next;
+        onStatus(next);
         if (accessErrorKind === 'read') { accessError = ''; accessErrorKind = ''; }
       } catch (e) {
         if (ticket !== revision) return;

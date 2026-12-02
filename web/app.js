@@ -12,6 +12,7 @@ import { createModels } from './js/models.js';
 import { initRustingStrataModels } from './js/rustingstrata.js';
 import { createTelemetry } from './js/telemetry.js';
 import { get, initDialogDismissal } from './js/ui.js';
+import { createDashboardNotifications } from './js/connection-notifications.js';
 
 initDialogDismissal();
 
@@ -22,6 +23,10 @@ const connectionLabel = document.createTextNode('Подключение');
 connection.lastChild.replaceWith(connectionLabel);
 let stream;
 let needsResync = true;
+const notifications = createDashboardNotifications({ retry: () => {
+  disconnect();
+  connect();
+} });
 
 const models = createModels(session, {
   requestMetrics: () => telemetry.scheduleMetrics(0),
@@ -90,6 +95,7 @@ function receiveRun(next) {
 
 function showClosed() {
   session.closed = true;
+  notifications.hostUnavailable(true);
   commands.clear();
   telemetry.showClosed();
   connectionState('closed', 'Остановлена');
@@ -106,7 +112,7 @@ function connect() {
     (async () => {
       let previous, previousEpoch, offlineReadAt = 0, offlineShown = false, previousReadable;
       const scope = window.lyraDashboard;
-      const enterOffline = () => {
+      const enterOffline = hostReachable => {
         scope.offline();
         previous = previousEpoch = undefined;
         needsResync = true;
@@ -118,15 +124,29 @@ function connect() {
           session.closed = false;
           connectionState('waiting', scope.readable ? 'Клиент не в сети' : 'Сопряжение изменилось');
         }
-        if (scope.readable && Date.now() >= offlineReadAt) {
+        if (hostReachable && scope.readable && Date.now() >= offlineReadAt) {
           offlineReadAt = Date.now() + 3000;
           void projects.refresh();
-        } else if (!scope.readable) projects.clearDeviceHistory();
+        } else if (hostReachable && !scope.readable) projects.clearDeviceHistory();
       };
       while (!controller.signal.aborted) {
+        let hostReachable = false;
+        // Bound each poll so a half-open connection cannot leave the modal
+        // waiting forever. Cancelling a view also cancels its pending read.
+        const poll = new AbortController();
+        const abort = () => poll.abort();
+        controller.signal.addEventListener('abort', abort, { once: true });
+        const deadline = setTimeout(abort, 6000);
         try {
-          if (!await scope.synchronize(controller.signal)) {
-            enterOffline();
+          const connected = await scope.synchronize(poll.signal, status => {
+            if (controller.signal.aborted) return;
+            hostReachable = true;
+            notifications.hostAvailable();
+            notifications.observeDevice(status);
+          });
+          if (controller.signal.aborted) break;
+          if (!connected) {
+            enterOffline(true);
           } else {
             const epoch = scope.epoch;
             if (previousEpoch !== epoch) {
@@ -134,9 +154,10 @@ function connect() {
               session.run = undefined;
               connectionState('waiting', 'Подключение клиента');
             }
-            const response = await fetch('/dashboard/snapshot', { signal: controller.signal });
+            const response = await fetch('/dashboard/snapshot', { signal: poll.signal });
             if (!response.ok) throw new Error('Dashboard unavailable');
             const body = await response.text();
+            if (controller.signal.aborted) break;
             const next = JSON.parse(body);
             if (next.closed || !scope.activate(epoch)) throw new Error('Client disconnected');
             offlineShown = false;
@@ -147,9 +168,15 @@ function connect() {
             }
           }
         } catch {
-          if (!controller.signal.aborted) enterOffline();
+          if (!controller.signal.aborted) {
+            if (!hostReachable) notifications.hostUnavailable();
+            enterOffline(hostReachable);
+          }
+        } finally {
+          clearTimeout(deadline);
+          controller.signal.removeEventListener('abort', abort);
         }
-        await new Promise(resolve => setTimeout(resolve, 500));
+        if (!controller.signal.aborted) await new Promise(resolve => setTimeout(resolve, 500));
       }
     })();
     return;
@@ -165,6 +192,7 @@ function connect() {
     }
   };
   stream.onerror = () => {
+    notifications.hostUnavailable(session.closed);
     if (!session.closed) connectionState('waiting', 'Переподключение');
   };
   stream.onmessage = event => acceptSnapshot(JSON.parse(event.data));
@@ -180,6 +208,7 @@ function acceptSnapshot(next) {
       window.location.reload();
       return;
     }
+    notifications.hostAvailable();
     const restarted = session.closed;
     session.closed = false;
     if (restarted || !session.online) {
@@ -214,6 +243,6 @@ setInterval(() => {
 }, 1_000);
 
 initLayout();
-if (!window.lyraDashboard) { startLauncher(); startPairedDevices(requestJson); }
+if (!window.lyraDashboard) { startLauncher(); startPairedDevices(requestJson, notifications.observeDevice); }
 connect();
 telemetry.scheduleMetrics(0);
