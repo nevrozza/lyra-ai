@@ -105,6 +105,12 @@ impl Dashboard {
             snapshot["ui_revision"] = json!(super::assets::revision());
             return Json(snapshot).into_response();
         }
+        // The client view is for its projects and associated session/command
+        // history only. Global owner controls always use the local App.
+        if !(path == "/projects" || path.starts_with("/projects/")
+            || (get && (path == "/sessions" || path.starts_with("/sessions/") || path == "/commands"))) {
+            return StatusCode::FORBIDDEN.into_response();
+        }
         if let Some(compute) = &app.compute {
             if !get && path.starts_with("/commands") {
                 return StatusCode::FORBIDDEN.into_response();
