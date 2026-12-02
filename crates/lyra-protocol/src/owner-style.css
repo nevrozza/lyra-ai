@@ -36,7 +36,7 @@ body.lyra-client {
 .lyra-client .badge[data-state="ready"] { color: var(--accent); }
 .lyra-client .badge[data-state="ready"]::before { background: var(--accent); box-shadow: 0 0 0 3px #c5ed9718; }
 .lyra-client .row, .lyra-client .buttons { flex-wrap: wrap; gap: 9px; }
-.lyra-client button { font: 550 13px/1.35 inherit; font-family: inherit; font-size: 13px; font-weight: 550; min-height: 34px; background: var(--raised); border-color: var(--line); color: var(--text); border-radius: 9px; white-space: normal; }
+.lyra-client button { font-family: inherit; line-height: 1.35; font-size: 13px; font-weight: 550; min-height: 34px; background: var(--raised); border-color: var(--line); color: var(--text); border-radius: 9px; white-space: normal; }
 .lyra-client button:hover:not(:disabled) { background: #30363b; border-color: #555e67; }
 .lyra-client :is(#pair,#add-project,#save-endpoint):not(:disabled) { background: var(--accent); color: #1b2816; border-color: transparent; }
 .lyra-client :is(button,input,textarea):focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
@@ -63,3 +63,10 @@ body.lyra-client {
   .lyra-client section { padding: 14px; }
   .lyra-client .client-shell { gap: 12px; }
 }
+
+/* Independent stacks avoid empty vertical space when one panel expands. */
+.lyra-client .client-shell { display: block; }
+.lyra-client #error:not([hidden]) { margin-top: 14px; }
+.lyra-client .client-columns { display: grid; grid-template-columns: minmax(0,1.05fr) minmax(0,1fr); align-items: start; gap: 14px; margin-top: 16px; }
+.lyra-client .client-main, .lyra-client .client-sidebar { display: grid; gap: 14px; min-width: 0; align-content: start; }
+@media (max-width: 800px) { .lyra-client .client-columns { grid-template-columns: minmax(0,1fr); } }

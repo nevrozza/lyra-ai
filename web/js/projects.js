@@ -310,10 +310,17 @@ export function createProjects({ onSelection = () => {} } = {}) {
     const progressLabel = currentTool && !stopping ? progressText + ' · ' + currentTool.name : progressText;
     if (progress.textContent !== progressLabel) progress.textContent = progressLabel;
     get('project-empty').hidden = Boolean(active || history.length || sending.has(chatId));
-    const agentStatus = running.length ? `Активные агенты · ${running.length}` : '';
+    // Only the current catalog is visible here. A global queue does not
+    // grant the connected device access to tasks of another workspace.
+    const queuedSessions = new Set((catalog?.projects ?? []).filter(p => !p.archived)
+      .flatMap(p => p.sessions.filter(s => !s.archived && s.job?.status === 'queued' && !s.job.external).map(s => s.id)));
+    for (const id of sending.keys()) if (!running.some(agent => agent.project_session_id === id)) queuedSessions.add(id);
+    const queueCount = queuedSessions.size;
+    const agentStatus = [running.length && `В работе · ${running.length}`, queueCount && `В очереди · ${queueCount}`].filter(Boolean).join('   /   ');
     const activeAgents = get('project-active-agents');
-    activeAgents.hidden = !agentStatus;
-    activeAgents.title = running.map(agent => modelLabel(agent.model)).filter(Boolean).join(', ');
+    activeAgents.hidden = !online || !agentStatus;
+    activeAgents.dataset.running = String(running.length > 0);
+    activeAgents.title = 'Текущие проекты. ' + running.map(agent => modelLabel(agent.model)).filter(Boolean).join(', ');
     if (activeAgents.textContent !== agentStatus) activeAgents.textContent = agentStatus;
     get('new-project').disabled = !ready || window.lyraDashboard?.scope === 'client';
     if (window.lyraDashboard?.scope === 'client') {

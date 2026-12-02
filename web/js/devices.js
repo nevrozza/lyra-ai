@@ -4,12 +4,12 @@ import { get } from './ui.js';
 // Only owner-local management of the shared managed Pi runtime.
 export function createDevices() {
   const panel = get('protected-runtime');
-  const summary = get('runtime-summary');
+  const summary = get('pi-runtime-summary');
   const version = get('runtime-version');
   const install = get('runtime-install');
   const list = get('runtime-list');
   const remove = get('runtime-remove');
-  const status = get('runtime-status');
+  const status = get('pi-runtime-status');
   let online = false, busy = false, loaded = false, supported = false, selected;
   let runtimes = [];
   const id = item => item.root.split(/[\\/]/).pop();
@@ -62,7 +62,7 @@ export function createDevices() {
   list.addEventListener('change', render);
   panel.addEventListener('toggle', () => { if (panel.open) load(); });
   install.addEventListener('click', () => {
-    if (!install.disabled && confirm('Установить и выбрать Pi runtime для Local и Compute?'))
+    if (!install.disabled && confirm('Установить и выбрать общий Pi runtime для Lyra?'))
       mutate('install', {version: version.value.trim(), confirmed: true});
   });
   remove.addEventListener('click', () => {

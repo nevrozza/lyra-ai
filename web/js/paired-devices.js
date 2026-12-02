@@ -33,7 +33,7 @@ export function startPairedDevices(api) {
     device.value = 'local';
     if (!busy) {
       toggle.checked = Boolean(state?.enabled);
-      if (!dirty && state?.endpoint) address.value = state.endpoint;
+      if ((!dirty || state?.enabled) && state?.endpoint) { address.value = state.endpoint; dirty = false; }
       get('paired-engine').checked = Boolean(state?.engine_control);
       toggle.disabled = !state || (!state.enabled && !address.value.trim());
     }

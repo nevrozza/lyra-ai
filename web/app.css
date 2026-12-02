@@ -1379,3 +1379,20 @@ dialog::backdrop { background: #090b0da8; }
 .project-workspace-header select { max-width: min(45%, 250px); padding: 7px 10px; font-size: .79rem; border: 1px solid var(--line); border-radius: 8px; background: var(--surface-inset); color: var(--text); }
 #remote-access-error:not(:empty), #network-dashboard-error:not(:empty) { color: #e0bf83; }
 #remote-access-error:empty, #network-dashboard-error:empty { display: none; }
+
+/* State remains readable without relying on color alone. */
+#project-active-agents {
+  display: inline-flex; align-items: center; gap: 7px;
+  color: var(--muted); font-variant-numeric: tabular-nums; white-space: normal;
+}
+#project-active-agents::before { content: ''; width: 7px; height: 7px; flex: none; border-radius: 50%; background: #e0bf83; }
+#project-active-agents[data-running="true"]::before { background: var(--accent); }
+.project-empty { display: grid; justify-items: center; gap: 14px; }
+.project-empty::before {
+  content: ''; width: 48px; height: 48px; border-radius: 14px;
+  border: 1px solid var(--line); background: var(--surface-raised) center / 24px no-repeat url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23c5ed97' stroke-width='1.5' stroke-linejoin='round'%3E%3Cpath d='M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v10H3z'/%3E%3C/svg%3E");
+}
+.dashboard-navigation button:focus-visible { outline-offset: -2px; }
+@media (max-width: 720px) {
+  #project-active-agents { margin-left: 0; font-size: .72rem; }
+}

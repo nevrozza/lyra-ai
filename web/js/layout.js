@@ -19,12 +19,12 @@ function enableColumnResize(handle, grid, pane, property, unit, layout) {
 
   function limits() {
     const style = getComputedStyle(grid);
-    const gap = parseFloat(style.columnGap);
+    const gap = parseFloat(style.columnGap) || 0;
     const separateBenchmark = grid === layout.dashboardLayout && layout.benchmarkResizer.offsetWidth;
     const benchmarkSpace = separateBenchmark ? layout.benchmarkPanel.getBoundingClientRect().width + gap : 0;
     const min = parseFloat(style.getPropertyValue('--column-min')) + benchmarkSpace;
     const max = grid.getBoundingClientRect().width - parseFloat(style.getPropertyValue('--neighbor-min')) - gap;
-    return { min, max, referenceWidth: layout.dashboardLayout.getBoundingClientRect().width };
+    return { min, max: Math.max(min, max), referenceWidth: layout.dashboardLayout.getBoundingClientRect().width };
   }
 
   function resize(size, { min, max, referenceWidth }) {
@@ -115,7 +115,7 @@ export function showDashboardView(view, { persist = true, scroll = true } = {}) 
   if (persist && !window.lyraDashboard) {
     try { localStorage.setItem('lyra.dashboard.view', view); } catch {}
   }
-  if (changed && scroll) window.scrollTo({ top: 0, behavior: 'instant' });
+  if (changed && scroll) window.scrollTo({ top: 0, behavior: 'auto' });
 }
 
 function initNavigation() {

@@ -269,7 +269,7 @@
           <p id="no-gpu" class="secondary gpu-empty">Ожидаем данные GPU…</p>
           <p id="ollama-memory-warning" class="memory-warning system-memory-warning" role="status" hidden></p>
           <details id="protected-runtime" class="model-roles system-resources">
-            <summary class="compact-settings-summary"><span>Pi runtime</span><span id="runtime-summary" class="compact-settings-value">—</span></summary>
+            <summary class="compact-settings-summary"><span>Pi runtime</span><span id="pi-runtime-summary" class="compact-settings-value">—</span></summary>
             <p class="secondary">Единая установка Pi. Удалённые задачи используют защищённый запуск. Новая версия применяется к следующим подключениям и локальным задачам; удалить можно только невыбранные версии.</p>
             <div class="device-fields">
               <label for="runtime-version">Версия Pi</label>
@@ -278,7 +278,7 @@
               <label for="runtime-list">Установленные версии</label>
               <select id="runtime-list" disabled></select>
               <button id="runtime-remove" type="button" disabled>Удалить выбранную</button>
-              <p id="runtime-status" class="secondary" role="status"></p>
+              <p id="pi-runtime-status" class="secondary" role="status"></p>
             </div>
           </details>
           <details id="resource-settings" class="model-roles system-resources">
