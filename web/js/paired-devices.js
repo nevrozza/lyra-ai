@@ -12,7 +12,7 @@ function feedback(node, message = '') {
 
 export function startPairedDevices(api) {
   let state, busy = false, reading, revision = 0;
-  let offer, offerVisible = false, accessError = '', clientError = '';
+  let offer, offerVisible = true, accessError = '', clientError = '';
   const toggle = get('remote-access-enabled');
   const address = get('remote-access-endpoint');
   const addressMode = get('remote-address-mode');
@@ -159,6 +159,13 @@ export function startPairedDevices(api) {
       toggle.checked = enabled;
       engine.checked = Boolean(state?.engine_control);
     }
+    const remoteOffer = state?.pairing_code;
+    if (remoteOffer?.code && remoteOffer.expires_seconds > 0) {
+      if (offer?.source !== remoteOffer) {
+        if (offer?.code !== remoteOffer.code) offerVisible = true;
+        offer = { source: remoteOffer, code: remoteOffer.code, expiresAt: Date.now() + remoteOffer.expires_seconds * 1000, attempts: remoteOffer.attempts };
+      }
+    } else if (!busy) clearOffer();
     const remaining = offer ? Math.max(0, Math.ceil((offer.expiresAt - Date.now()) / 1000)) : 0;
     if (offer && (!remaining || paired || blocked || !enabled)) clearOffer();
     setStatus(get('paired-connection'), busy ? 'Обновление…' : !available ? 'Недоступно' :
@@ -183,11 +190,11 @@ export function startPairedDevices(api) {
       online ? 'Задачи клиента выполняются на этом ПК.' :
       authenticating ? 'Проверяем подключение и готовим рабочую сессию.' :
       paired ? (enabled ? 'Клиент сможет подключиться снова без нового кода.' : 'Сопряжение сохранено. Включи удалённый доступ для подключения.') :
-      enabled ? (offer ? 'Открой Lyra Client и вставь одноразовый код.' : 'Создай одноразовый код для подключения ноутбука.') :
+      enabled ? (offer ? 'Открой Lyra Client, проверь адрес и введи код.' : 'Создай одноразовый код для подключения ноутбука.') :
       'Сначала включи удалённые подключения на этом ПК.';
-    pair.hidden = paired || blocked || Boolean(offer && offerVisible);
+    pair.hidden = paired || blocked;
     pair.disabled = busy || !enabled || paired || blocked;
-    get('paired-pair-label').textContent = offer ? 'Показать код' : 'Подключить устройство';
+    get('paired-pair-label').textContent = offer ? (offerVisible ? 'Обновить код' : 'Показать код') : 'Создать код';
     revoke.hidden = !available || (!paired && !blocked && !offer);
     revoke.disabled = busy;
     revoke.textContent = offer && !paired && !blocked ? 'Отозвать код' : 'Отозвать доступ';
@@ -198,6 +205,8 @@ export function startPairedDevices(api) {
     if (state?.device_id) clientLink.href = clientUrl();
     offerPanel.hidden = !offer || !offerVisible;
     if (offer) {
+      bundle.value = offerVisible ? offer.code : '';
+      get('paired-attempts').textContent = 'Осталось попыток: ' + offer.attempts;
       get('paired-expiry').textContent = Math.floor(remaining / 60) + ':' + String(remaining % 60).padStart(2, '0');
       get('paired-copy').disabled = busy;
       get('paired-hide').disabled = busy;
@@ -278,10 +287,9 @@ export function startPairedDevices(api) {
   addressSettings.addEventListener('toggle', () => { if (addressSettings.open) void refreshAddresses(); });
   pair.onclick = () => {
     if (pair.disabled) return;
-    if (offer) { offerVisible = true; bundle.value = offer.bundle; render(); return; }
+    if (offer && !offerVisible) { offerVisible = true; render(); return; }
     void mutate('pair', {}, next => {
-      offer = { bundle: next.bundle, expiresAt: Date.now() + next.expires_seconds * 1000 };
-      bundle.value = offer.bundle;
+      state = { ...state, pairing_code: next };
       offerVisible = true;
     });
   };
@@ -290,7 +298,9 @@ export function startPairedDevices(api) {
     const message = offer && !state?.paired && !state?.blocked ?
       'Отозвать одноразовый код подключения?' :
       'Отозвать сопряжение? Активная работа клиента будет остановлена.';
-    if (confirm(message)) void mutate('revoke', {}, clearOffer);
+    if (confirm(message)) void mutate('revoke', {}, () => {
+      state = { ...state, pairing_code: null }; clearOffer();
+    });
   };
   engine.onchange = event => void mutate('engine-control', { enabled: event.target.checked });
   get('paired-hide').onclick = () => { offerVisible = false; bundle.value = ''; render(); };

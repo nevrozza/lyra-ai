@@ -1593,3 +1593,5 @@ dialog::backdrop { background: #090b0da8; }
 /* A disconnected client remains a readable project source. */
 .project-device-notice { margin: 10px 14px 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: 9px; background: var(--surface-inset); color: #e0bf83; font-size: .79rem; }
 .project-composer textarea[readonly] { cursor: default; }
+
+.device-card .device-fields > .device-short-code { text-align: center; font: 650 1.65rem/1.5 var(--mono); letter-spacing: .12em; color: var(--accent); padding: 14px; }

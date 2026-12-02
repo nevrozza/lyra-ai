@@ -229,19 +229,21 @@ impl Access {
         });
         let device = state.identity.as_ref().and_then(|(_, host)| host.paired_device_id());
         let epoch = device.as_deref().and_then(|id| self.dashboard.epoch_for(id));
+        let code = state.identity.as_ref().and_then(|(_, host)| host.code_status())
+            .map(|(code, expires_seconds, attempts)| json!({"code": code, "expires_seconds": expires_seconds, "attempts": attempts}));
         json!({"enabled": state.running.is_some(), "endpoint": state.config.endpoint,
             "paired": paired, "blocked": blocked, "engine_control": engine_control,
-            "transport": transport, "dashboard_epoch": epoch, "device_id": device, "client_ready": epoch.is_some(),
+            "transport": transport, "dashboard_epoch": epoch, "device_id": device, "client_ready": epoch.is_some(), "pairing_code": code,
             "error": state.error})
     }
 
     pub(super) async fn pair(&self) -> io::Result<Value> {
         let mut state = self.state.lock().await;
-        let endpoint = state.running.as_ref().filter(|run| !run.task.is_finished())
-            .ok_or_else(|| io::Error::other("Enable remote access first"))?.endpoint;
+        state.running.as_ref().filter(|run| !run.task.is_finished())
+            .ok_or_else(|| io::Error::other("Enable remote access first"))?;
         let (_, host) = self.identity(&mut state)?;
-        let bundle = host.offer(endpoint.into())?;
-        Ok(json!({"bundle": bundle, "expires_seconds": 300}))
+        let (code, expires_seconds, attempts) = host.offer_code()?;
+        Ok(json!({"code": code, "expires_seconds": expires_seconds, "attempts": attempts}))
     }
 
     pub(super) async fn revoke(&self) -> io::Result<()> {

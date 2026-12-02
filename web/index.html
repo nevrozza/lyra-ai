@@ -602,14 +602,15 @@
                 </div>
                 <p id="paired-client-hint" class="secondary">Подключи ноутбук к Lyra для выполнения задач на этом ПК.</p>
                 <div class="device-actions">
-                  <button id="paired-pair" class="unload device-primary" type="button" disabled><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="4"/><path d="m11 11 9 9m-4-4 3-3m-6 0 3-3"/></svg><span id="paired-pair-label">Подключить устройство</span></button>
+                  <button id="paired-pair" class="unload device-primary" type="button" disabled><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="4"/><path d="m11 11 9 9m-4-4 3-3m-6 0 3-3"/></svg><span id="paired-pair-label">Создать код</span></button>
                   <a id="client-dashboard-link" class="unload device-primary" href="/client-dashboard" target="_blank" rel="noopener" hidden>Проекты клиента <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 5h6v6m0-6-9 9M19 13v5a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h5"/></svg></a>
                   <button id="paired-revoke" class="unload device-danger" type="button" hidden>Отозвать доступ</button>
                 </div>
                 <div id="paired-offer" class="device-fields device-offer" hidden>
                   <div class="device-offer-heading"><strong>Одноразовый код</strong><span id="paired-expiry" class="device-status" data-state="waiting"></span></div>
-                  <p class="secondary">Вставь код в Lyra Client на ноутбуке. Не передавай его другим людям.</p>
-                  <textarea id="paired-bundle" aria-label="Одноразовый код сопряжения" rows="3" readonly autocomplete="off" spellcheck="false"></textarea>
+                  <p class="secondary">На клиенте проверь IP и порт этого ПК, затем введи код.</p>
+                  <input id="paired-bundle" class="device-short-code" aria-label="Одноразовый код сопряжения" type="text" readonly autocomplete="off" spellcheck="false">
+                  <p id="paired-attempts" class="secondary"></p>
                   <div class="device-actions"><button id="paired-copy" class="unload device-primary" type="button"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>Копировать код</button><button id="paired-hide" class="unload" type="button">Скрыть код</button></div>
                 </div>
                 <div id="paired-permissions" class="device-permissions" hidden>

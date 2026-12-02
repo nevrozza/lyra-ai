@@ -70,3 +70,8 @@ body.lyra-client {
 .lyra-client .client-columns { display: grid; grid-template-columns: minmax(0,1.05fr) minmax(0,1fr); align-items: start; gap: 14px; margin-top: 16px; }
 .lyra-client .client-main, .lyra-client .client-sidebar { display: grid; gap: 14px; min-width: 0; align-content: start; }
 @media (max-width: 800px) { .lyra-client .client-columns { grid-template-columns: minmax(0,1fr); } }
+
+.lyra-client .client-pairing { display: grid; gap: 12px; }
+.lyra-client .client-address-inputs { display: grid; grid-template-columns: minmax(0,1fr) minmax(75px, 105px); gap: 8px; }
+.lyra-client .client-pairing-code { text-align: center; font-size: 1.4rem; letter-spacing: .16em; font-family: ui-monospace, monospace; }
+.lyra-client #probe-result { min-height: 1em; }

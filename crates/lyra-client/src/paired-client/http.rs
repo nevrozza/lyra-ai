@@ -44,6 +44,7 @@ pub(super) fn routes(state: Shared) -> Router {
         .route("/style.css", get(owner_http::style))
         .route("/local/status", get(status))
         .route("/local/token", post(token))
+        .route("/local/probe", post(probe))
         .route("/local/pair", post(pair))
         .route("/local/forget", post(forget))
         .route("/local/endpoint", post(relocate))
@@ -95,6 +96,7 @@ async fn status(State(state): State<Shared>) -> Result<Json<Value>, ApiError> {
         "compute_status": ready_handle(&state).and_then(|handle| handle.compute_status()),
         "endpoint": format!("http://{}/mcp", state.owner.host()),
         "compute_endpoint": view.endpoint,
+        "probed_endpoint": view.probed_endpoint,
         "pairing_busy": view.busy,
         "failed_cleanup": view.failed_cleanup,
         "credential_error": view.credential_error,
@@ -111,11 +113,16 @@ async fn status(State(state): State<Shared>) -> Result<Json<Value>, ApiError> {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Pair { bundle: String }
+struct Pair { endpoint: SocketAddr, code: String }
+
+async fn probe(State(state): State<Shared>, Json(input): Json<Relocate>) -> Result<StatusCode, ApiError> {
+    state.control.submit(connection::Action::Probe(input.endpoint)).await.map_err(failed)?;
+    Ok(StatusCode::NO_CONTENT)
+}
 
 async fn pair(State(state): State<Shared>, Json(input): Json<Pair>) -> Result<StatusCode, ApiError> {
-    if input.bundle.len() > 8192 { return Err(failed("Pairing bundle too large")); }
-    state.control.submit(connection::Action::Pair(input.bundle)).await.map_err(failed)?;
+    if input.code.len() > 16 { return Err(failed("Invalid pairing code")); }
+    state.control.submit(connection::Action::Pair { endpoint: input.endpoint, code: input.code }).await.map_err(failed)?;
     Ok(StatusCode::NO_CONTENT)
 }
 

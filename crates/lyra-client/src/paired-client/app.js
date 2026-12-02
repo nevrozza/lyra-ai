@@ -8,10 +8,25 @@ function action(label, fn) {
   button.onclick = async () => { button.disabled = true; try { await fn(); await refresh(); } catch (e) { error(e.message); } finally { button.disabled = false; } };
   return button;
 }
-const states = { not_paired: ["Нет сопряжения", "Создай код в разделе «Устройства» Lyra на ПК и вставь сюда."], connecting: ["Подключение", "Устанавливаем защищённое соединение."], syncing: ["Синхронизация", "Проверяем доступные проекты и runtime."], ready: ["Подключено", "Локальный MCP готов к работе."], reconnecting: ["Переподключение", "Восстанавливаем защищённое соединение."], credential_error: ["Ошибка сопряжения", "Сохранённое сопряжение недоступно. Забудь его на ноутбуке и отзови на ПК."], stopped: ["Остановлено", "Соединение остановлено. Проверь ошибку и перезапусти клиент."] };
+const states = { not_paired: ["Нет сопряжения", "Укажи адрес ПК и проверь соединение."], connecting: ["Подключение", "Устанавливаем защищённое соединение."], syncing: ["Синхронизация", "Проверяем доступные проекты и runtime."], ready: ["Подключено", "Локальный MCP готов к работе."], reconnecting: ["Переподключение", "Восстанавливаем защищённое соединение."], credential_error: ["Ошибка сопряжения", "Сохранённое сопряжение недоступно. Забудь его на ноутбуке и отзови на ПК."], stopped: ["Остановлено", "Соединение остановлено. Проверь ошибку и перезапусти клиент."] };
 let latest;
 let changingAccess = false;
 let pairingAction = false;
+let checkedEndpoint = "", checkedUntil = 0;
+function requestedEndpoint() {
+  const ip = $("pairing-ip").value.trim();
+  const parts = ip.split(".");
+  const port = Number($("pairing-port").value);
+  if (parts.length !== 4 || parts.some(p => !/^(0|[1-9][0-9]{0,2})$/.test(p) || Number(p) > 255) ||
+      !Number.isInteger(port) || port < 1 || port > 65535) return "";
+  const [a,b] = parts.map(Number);
+  if (!(ip === "127.0.0.1" || a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168))) return "";
+  return ip + ":" + port;
+}
+function codeInput() {
+  const raw = $("pairing-code").value.toUpperCase().replace(/[^A-HJ-NP-Z2-9]/g, "").slice(0, 6);
+  return raw.length > 3 ? raw.slice(0, 3) + "-" + raw.slice(3) : raw;
+}
 function renderPairing() {
   const paired = !!latest?.compute_endpoint;
   const damaged = !!latest?.credential_error;
@@ -19,7 +34,14 @@ function renderPairing() {
   $("pairing").hidden = paired || damaged;
   $("compute-address").hidden = !paired;
   $("compute-address").textContent = latest?.compute_endpoint || "";
-  $("pair").disabled = !latest || busy || !!latest.failed_cleanup || damaged || !$("pairing-bundle").value.trim();
+  const address = requestedEndpoint();
+  const checked = Boolean(address && address === checkedEndpoint && Date.now() < checkedUntil && latest?.probed_endpoint === address);
+  const locked = !latest || busy || !!latest?.failed_cleanup || damaged || paired;
+  $("probe").disabled = locked || !address;
+  $("pairing-ip").disabled = $("pairing-port").disabled = locked;
+  $("pair-form").hidden = !checked;
+  $("pairing-code").disabled = locked || !checked;
+  $("pair").disabled = locked || !checked || !/^[A-HJ-NP-Z2-9]{3}-[A-HJ-NP-Z2-9]{3}$/.test(codeInput());
   $("paired-actions").hidden = !paired && !damaged;
   $("forget").textContent = damaged ? "Сбросить сопряжение" : "Забыть устройство";
   $("forget").disabled = busy || !!latest?.failed_cleanup;
@@ -253,12 +275,33 @@ $("project-form").onsubmit = async event => {
   } catch (e) { error(e.message); }
   finally { $("add-project").disabled = false; }
 };
-$("pairing-bundle").oninput = renderPairing;
-$("pair").onclick = async () => {
+for (const id of ["pairing-ip", "pairing-port"]) $(id).oninput = () => {
+  checkedEndpoint = ""; checkedUntil = 0;
+  $("pairing-code").value = ""; $("probe-result").textContent = "";
+  renderPairing();
+};
+$("probe-form").onsubmit = async event => {
+  event.preventDefault();
+  if ($("probe").disabled) return;
+  const endpoint = requestedEndpoint();
+  pairingAction = true; checkedEndpoint = ""; checkedUntil = 0;
+  $("pairing-code").value = ""; $("probe-result").textContent = "Проверяем адрес…"; renderPairing();
+  try {
+    await api("/local/probe", {endpoint});
+    checkedEndpoint = endpoint; checkedUntil = Date.now() + 300000;
+    $("probe-result").textContent = "Lyra PC найден. Подтверди его кодом сопряжения.";
+    await refresh();
+  } catch (e) { $("probe-result").textContent = e.message; }
+  finally { pairingAction = false; renderPairing(); if (!$("pair-form").hidden) $("pairing-code").focus(); }
+};
+$("pairing-code").oninput = () => { $("pairing-code").value = codeInput(); renderPairing(); };
+$("pair-form").onsubmit = async event => {
+  event.preventDefault();
+  if ($("pair").disabled) return;
+  const endpoint = requestedEndpoint(), code = codeInput();
   pairingAction = true; renderPairing();
-  const bundle = $("pairing-bundle").value.trim();
-  $("pairing-bundle").value = "";
-  try { await api("/local/pair", {bundle}); await refresh(); }
+  $("pairing-code").value = "";
+  try { await api("/local/pair", {endpoint, code}); checkedEndpoint = ""; checkedUntil = 0; await refresh(); }
   catch(e) { error(e.message); }
   finally { pairingAction = false; renderPairing(); }
 };
