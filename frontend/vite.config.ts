@@ -12,5 +12,8 @@ export default defineConfig({
           bypass: (req: { method?: string }) => req.method === 'GET' ? undefined : false }])
     ),
   },
-  build: { target: 'es2022', sourcemap: false },
+  build: { target: 'es2022', sourcemap: false, rollupOptions: { input: {
+    dashboard: fileURLToPath(new URL('./index.html', import.meta.url)),
+    client: fileURLToPath(new URL('./client.html', import.meta.url)),
+  } } },
 });

@@ -1,0 +1,10 @@
+import {createRoot} from 'react-dom/client';
+import {QueryClientProvider} from '@tanstack/react-query';
+import {initializeOwner} from './api';
+import {clientQueries} from './state';
+import {ClientApp} from './ClientApp';
+import '../../../web/app.css';
+import '../../../web/client.css';
+import '../dashboard.css';
+initializeOwner();
+createRoot(document.getElementById('root')!).render(<QueryClientProvider client={clientQueries}><ClientApp/></QueryClientProvider>);
