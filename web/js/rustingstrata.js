@@ -59,6 +59,7 @@ export function initRustingStrataModels(updateInferenceModels = () => {}, setLoc
   function modelAction(label, action, model) {
     const button = element('button', label);
     button.type = 'button';
+    button.className = 'unload strata-file-action' + (action === 'disconnect' ? ' strata-file-disconnect' : '');
     button.disabled = busy;
     button.setAttribute('aria-label', `${label} ${model}`);
     button.addEventListener('click', () => request(action, model));
@@ -122,11 +123,13 @@ export function initRustingStrataModels(updateInferenceModels = () => {}, setLoc
   }
 
   function showCatalog() {
-    const selected = selector.value !== 'ollama';
-    get('strata-models').hidden = !selected;
-    get('strata-engine-service').hidden = !selected;
-    engine.setVisible(selected);
-    if (selected) request();
+    const showSettings = selector.value === 'rustingstrata';
+    get('strata-models').hidden = !showSettings;
+    get('strata-engine-service').hidden = !showSettings;
+    engine.setVisible(showSettings);
+    // Both mode still needs the file catalog for model identity/labels.
+    // Only the engine management UI and its polling are RS-exclusive.
+    if (selector.value !== 'ollama') request();
   }
 
   selector.addEventListener('change', showCatalog);
@@ -149,7 +152,7 @@ function initEngine(refreshCatalog, updateInferenceModels) {
   const stop = get('strata-engine-stop');
   const open = get('strata-engine-open');
   const error = get('strata-engine-error');
-  const settings = get('strata-models');
+  const settingsLock = get('strata-settings-lock');
   const executable = get('strata-executable');
   const directory = get('strata-directory-setting');
   const contextTokens = get('strata-context-tokens');
@@ -185,6 +188,7 @@ function initEngine(refreshCatalog, updateInferenceModels) {
     else open.removeAttribute('href');
     executable.disabled = directory.disabled = contextTokens.disabled = pickDirectory.disabled = pickExecutable.disabled = pending || !view || active;
     save.disabled = pending || !changed || active;
+    settingsLock.hidden = !active;
   }
 
   async function request(action = 'engine', body) {
@@ -201,7 +205,6 @@ function initEngine(refreshCatalog, updateInferenceModels) {
         directory.value = next.settings.directory ?? '';
         contextTokens.value = String(next.settings.context_tokens ?? 8192);
       }
-      if (!view && !next.settings.executable && !next.detected_executable) settings.open = true;
       view = next;
       executable.placeholder = next.detected_executable ?? 'Полный путь к rustingstrata.exe';
       directory.placeholder = next.directory;

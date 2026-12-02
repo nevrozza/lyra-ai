@@ -282,6 +282,14 @@ export function createModels(session, { requestMetrics }) {
     loadModel.disabled = Boolean(pinModel.disabled || loaded);
     unloadModel.disabled = Boolean(blocked || !installed || engineBlocked || !loaded || (strata() && !resident?.supports_unload));
     unloadModel.title = strata() ? 'Перезапустит весь движок RustingStrata и выгрузит все его модели из памяти.' : '';
+    const memoryView = modelStatus(observedModel, session.metrics?.models);
+    const memoryStatus = get('model-memory-status');
+    memoryStatus.querySelector('.model-dot').dataset.state = memoryView.mode;
+    const memoryLabel = get('model-memory-label');
+    if (memoryLabel.textContent !== memoryView.label) memoryLabel.textContent = memoryView.label;
+    get('model-memory-note').hidden = !strata() || !loaded;
+    loadModel.classList.toggle('memory-primary', !loaded);
+    unloadModel.classList.toggle('memory-primary', Boolean(loaded));
     const benchmarkBlocked = blocked || !installed || engineBlocked;
     scenarioRun.disabled=benchmarkBlocked||benchmarkRecord?.code_mode_benchmark?.scenario!=='agent_suite_v4';
     scenarioRun.title = 'Повтор выбранного сценария при совместимой конфигурации модели';
@@ -924,7 +932,6 @@ function createRoleSettings(session, onSaved, catalogSelector, switchButtons) {
       feedback.textContent = '';
     } catch {
       feedback.textContent = 'Не удалось загрузить уровни интеллекта моделей.';
-      get('model-roles').open = true;
     } finally {
       busy = false;
       render();
@@ -949,8 +956,7 @@ function createRoleSettings(session, onSaved, catalogSelector, switchButtons) {
         feedback.textContent = '';
       } catch (error) {
         feedback.textContent = error.message || 'Не удалось переключить профиль.';
-        get('model-roles').open = true;
-      } finally {
+        } finally {
         busy = false;
         render();
       }
