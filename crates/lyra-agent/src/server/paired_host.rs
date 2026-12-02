@@ -227,10 +227,11 @@ impl Access {
             HostStatus::Authenticated { .. } => "authenticated",
             HostStatus::Stopped => "stopped",
         });
-        let epoch = self.dashboard.epoch();
+        let device = state.identity.as_ref().and_then(|(_, host)| host.paired_device_id());
+        let epoch = device.as_deref().and_then(|id| self.dashboard.epoch_for(id));
         json!({"enabled": state.running.is_some(), "endpoint": state.config.endpoint,
             "paired": paired, "blocked": blocked, "engine_control": engine_control,
-            "transport": transport, "dashboard_epoch": epoch, "client_ready": epoch.is_some(),
+            "transport": transport, "dashboard_epoch": epoch, "device_id": device, "client_ready": epoch.is_some(),
             "error": state.error})
     }
 
@@ -273,6 +274,63 @@ impl Access {
 
     pub(super) async fn client_dashboard(&self, request: axum::extract::Request) -> axum::response::Response {
         self.dashboard.request(request).await
+    }
+
+    /// Local owner can inspect the currently enrolled device's saved catalog
+    /// without constructing a compute App, recovering jobs or opening a link.
+    pub(super) async fn client_history(&self, request: axum::extract::Request) -> axum::response::Response {
+        use axum::{http::{Method, StatusCode}, response::IntoResponse};
+        if request.method() != Method::GET { return StatusCode::METHOD_NOT_ALLOWED.into_response(); }
+        let Some(requested) = request.headers().get("x-lyra-dashboard-device").and_then(|value| value.to_str().ok()) else {
+            return StatusCode::FORBIDDEN.into_response();
+        };
+        let device = {
+            let state = self.state.lock().await;
+            state.identity.as_ref().and_then(|(_, host)| host.paired_device_id())
+        };
+        let Some(device) = device.filter(|device| device == requested) else {
+            return (StatusCode::FORBIDDEN, "Client enrollment changed").into_response();
+        };
+        let path = request.uri().path().to_owned();
+        let data = self.data.clone();
+        let local = self.local.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            use axum::{Json, response::IntoResponse};
+            let directory = data.join("paired-projects").join(&device);
+            let store = projects::Store::new(directory.clone());
+            let catalog = match remote_workspaces::saved_catalog(&directory, &store, &device) {
+                Ok(catalog) => catalog,
+                Err(error) => {
+                    eprintln!("Saved client history unavailable: {error}");
+                    return (StatusCode::SERVICE_UNAVAILABLE, "Saved client history unavailable").into_response();
+                }
+            };
+            if path == "/local/client-history/projects" { return Json(catalog).into_response(); }
+            let parts: Vec<_> = path.split('/').collect();
+            // The sole history route accepts only exact numeric project/chat IDs.
+            if let ["", "local", "client-history", "projects", project, "sessions", chat] = parts.as_slice() {
+                if let (Ok(project_id), Ok(project_session_id)) = (project.parse::<u64>(), chat.parse::<u64>()) {
+                    if catalog.projects.iter().any(|p| p.id == project_id && p.sessions.iter().any(|s| s.id == project_session_id)) {
+                        return match store.history(projects::SessionKey { project_id, project_session_id }, &local.benchmarks, true) {
+                            Ok(messages) => Json(messages).into_response(),
+                            Err(error) => error.into_response(),
+                        };
+                    }
+                    return StatusCode::NOT_FOUND.into_response();
+                }
+            }
+            StatusCode::FORBIDDEN.into_response()
+        }).await;
+        // A revocation/re-enrollment during the disk read must not publish
+        // a response to an old tab under the new enrollment.
+        let current = {
+            let state = self.state.lock().await;
+            state.identity.as_ref().and_then(|(_, host)| host.paired_device_id())
+        };
+        if current.as_deref() != Some(requested) {
+            return (StatusCode::FORBIDDEN, "Client enrollment changed").into_response();
+        }
+        result.unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
     }
 }
 
@@ -346,7 +404,7 @@ async fn serve_epoch(mut link: HostLink, options: &Options, data: &Path, host: A
     if let Err((_, error)) = app.projects.recover_tasks() {
         return Err(io::Error::other(format!("Paired queue recovery failed: {error}")));
     }
-    dashboard.install_remote(&app)?;
+    dashboard.install_remote(&app, &device)?;
     let mut background = JoinSet::new();
     background.spawn(super::discover_startup_models(app.clone(), options.model.clone()));
     let mut calls = JoinSet::new();

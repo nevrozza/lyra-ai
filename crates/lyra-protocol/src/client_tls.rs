@@ -267,6 +267,13 @@ impl Host {
         (state.token.is_some(), state.blocked)
     }
 
+    /// Non-secret stable enrollment identifier for owner-local history routing.
+    pub fn paired_device_id(&self) -> Option<String> {
+        let state = self.state.lock().expect("host auth");
+        if state.blocked { return None; }
+        state.token.as_ref().map(|token| token.device_id())
+    }
+
     /// Separate, process-lifetime permission, granted only by the PC owner.
     pub fn set_engine_control(&self, enabled: bool) -> io::Result<()> {
         let mut state = self.state.lock().expect("host auth");

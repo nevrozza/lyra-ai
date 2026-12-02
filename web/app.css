@@ -1589,3 +1589,7 @@ dialog::backdrop { background: #090b0da8; }
 .device-address-settings > summary > .secondary { margin-left: auto; font-weight: 400; }
 .device-address-settings .device-fields > select { min-width: 0; width: 100%; padding: 8px 10px; border: 1px solid var(--line); border-radius: var(--radius-control); background: var(--surface-inset); color: var(--text); font: .78rem/1.5 var(--mono); }
 .device-address-settings input[type="number"] { max-width: 130px; }
+
+/* A disconnected client remains a readable project source. */
+.project-device-notice { margin: 10px 14px 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: 9px; background: var(--surface-inset); color: #e0bf83; font-size: .79rem; }
+.project-composer textarea[readonly] { cursor: default; }

@@ -133,8 +133,12 @@ export function startPairedDevices(api) {
   const offerPanel = get('paired-offer');
   get('paired-devices-panel').hidden = false;
   get('paired-only-settings').hidden = false;
+  function clientUrl() {
+    return state?.device_id ? '/client-dashboard?device=' + encodeURIComponent(state.device_id) : '';
+  }
   device.onchange = () => {
-    if (device.value === 'client' && state?.dashboard_epoch) location.assign('/client-dashboard');
+    const url = clientUrl();
+    if (device.value === 'client' && url) location.assign(url);
     else device.value = 'local';
   };
 
@@ -164,7 +168,8 @@ export function startPairedDevices(api) {
     const endpoint = renderAddress(enabled);
     toggle.disabled = busy || !available || (!enabled && !endpoint);
     feedback(remoteError, accessError || state?.error || '');
-    device.hidden = !online;
+    device.hidden = !state?.device_id;
+    device.options[1].textContent = online ? 'Lyra Client · в сети' : 'Lyra Client · не в сети';
     device.value = 'local';
 
     const clientLabel = !available ? 'Нет данных' : blocked ? 'Заблокирован' : online ? 'В сети' :
@@ -188,7 +193,9 @@ export function startPairedDevices(api) {
     revoke.textContent = offer && !paired && !blocked ? 'Отозвать код' : 'Отозвать доступ';
     permissions.hidden = !paired || blocked;
     engine.disabled = busy || !paired || blocked;
-    get('client-dashboard-link').hidden = !online;
+    const clientLink = get('client-dashboard-link');
+    clientLink.hidden = !state?.device_id;
+    if (state?.device_id) clientLink.href = clientUrl();
     offerPanel.hidden = !offer || !offerVisible;
     if (offer) {
       get('paired-expiry').textContent = Math.floor(remaining / 60) + ':' + String(remaining % 60).padStart(2, '0');
