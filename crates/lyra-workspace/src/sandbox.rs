@@ -156,6 +156,15 @@ fn validate_output_tree(workspace: &Path, root: &Path) -> io::Result<()> {
     #[cfg(not(unix))]
     let _ = workspace;
     while let Some(dir) = pending.pop() {
+        let directory = fs::symlink_metadata(&dir)?;
+        if !directory.is_dir() || directory.file_type().is_symlink() {
+            return Err(denied("Output directory changed during inspection"));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if directory.dev() != device { return Err(denied("Output mount crossing refused")); }
+        }
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
             entries += 1;
@@ -175,6 +184,8 @@ fn validate_output_tree(workspace: &Path, root: &Path) -> io::Result<()> {
             else if !metadata.is_file() { return Err(denied("Output tree contains special files")); }
         }
     }
+    #[cfg(target_os = "linux")]
+    reject_nested_mounts(workspace, root)?;
     Ok(())
 }
 #[cfg(target_os = "linux")]

@@ -1009,3 +1009,27 @@ policy contains only the pinned root path and native-check permission.
 Native commands are read-only and require one-shot local approval;
 old persistent build-output policies are not imported. The protected
 compute worker and ordinary local command policies remain separate.
+
+### Remote native workspace audit follow-up
+
+The existing pinned-root native preflight runs after one-shot owner
+approval, rejects observed hardlinked files, special files, filesystem
+crossings and nested Linux mounts, and does not traverse symlinks.
+It inspects at most 100,000 entries with a cooperative 15-second
+deadline and periodic cancellation checks. A blocked filesystem syscall
+can exceed that deadline. Large or hardlink-based dependency trees may
+therefore refuse remote native checks. No unrestricted fallback is
+available; Windows remote access remains file-only. This is a preflight,
+not an atomic snapshot against an independent local writer. Existing OS
+sandbox system-dependency allowances are unchanged.
+
+Workspace registration and session admission exclude the configured
+and resolved existing prefixes of private Lyra data and the existing
+owner credential directories, including nonempty CODEX_HOME and
+PI_CODING_AGENT_DIR overrides. Relative overrides resolve against the
+local process working directory. Unresolvable existing aliases fail
+closed, and validation does not create private directories. Ordinary
+local writable-output inspection also rechecks observed directory
+identity type and Linux mounts; its existing protected-metadata and
+symlink restrictions are retained. Actual OS-level behavior still
+requires manual verification.

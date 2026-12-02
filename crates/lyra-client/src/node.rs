@@ -195,28 +195,14 @@ impl Workspace<'_> {
     }
 }
 
-pub(super) fn validate_root(root: &Path) -> io::Result<std::path::PathBuf> {
-    if !root.is_absolute() { return Err(invalid("Node root must be an absolute directory")); }
-    let root = root.canonicalize()?;
-    if !root.is_dir() { return Err(invalid("Node root must be an existing directory")); }
-
-    let directory = crate::data_directory();
-    fs::create_dir_all(&directory)?;
-    let directory = directory.canonicalize()?;
-    let root_key = lyra_workspace::path_key(&root);
-    let data_key = lyra_workspace::path_key(&directory);
-    if lyra_workspace::paths_overlap(&root_key, &data_key) {
-        return Err(invalid("Node workspace must not overlap Lyra's private data directory"));
+// Check the configured location and its resolved existing prefix, even
+// when the private directory has not yet been created.
+fn reject_private_overlap(root_key: &Path, private: &Path) -> io::Result<()> {
+    let private = std::path::absolute(private)?;
+    if lyra_workspace::paths_overlap(root_key, &lyra_workspace::path_key(&private)) {
+        return Err(invalid("Node workspace overlaps private owner data"));
     }
-    let agent_data = crate::agent_data_directory();
-    if lyra_workspace::paths_overlap(&root_key, &lyra_workspace::path_key(&agent_data))
-        || agent_data.canonicalize().is_ok_and(|path| lyra_workspace::paths_overlap(&root_key, &lyra_workspace::path_key(&path))) {
-        return Err(invalid("Node workspace must not overlap the ordinary Lyra data directory"));
-    }
-    let client_data = crate::client_data_directory()?;
-    // Check both the lexical name and the resolved existing ancestor, so
-    // an absent client directory under a symlinked parent is also excluded.
-    let mut existing = client_data.as_path();
+    let mut existing = private.as_path();
     let mut suffix = Vec::new();
     let resolved = loop {
         match existing.canonicalize() {
@@ -225,35 +211,50 @@ pub(super) fn validate_root(root: &Path) -> io::Result<std::path::PathBuf> {
                 break path;
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                suffix.push(existing.file_name().ok_or_else(|| invalid("Missing client data ancestor"))?.to_os_string());
-                existing = existing.parent().ok_or_else(|| invalid("Missing client data ancestor"))?;
+                // A dangling alias is not a missing directory: fail closed.
+                match fs::symlink_metadata(existing) {
+                    Ok(_) => return Err(invalid("Cannot resolve private owner data path")),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {},
+                    Err(error) => return Err(error),
+                }
+                suffix.push(existing.file_name().ok_or_else(|| invalid("Missing private data ancestor"))?.to_os_string());
+                existing = existing.parent().ok_or_else(|| invalid("Missing private data ancestor"))?;
             }
             Err(error) => return Err(error),
         }
     };
-    if [&client_data, &resolved].iter().any(|path| lyra_workspace::paths_overlap(&root_key, &lyra_workspace::path_key(path))) {
-        return Err(invalid("Workspace must not overlap Lyra Client private data"));
+    if lyra_workspace::paths_overlap(root_key, &lyra_workspace::path_key(&resolved)) {
+        return Err(invalid("Node workspace overlaps redirected private owner data"));
     }
-    // XDG_DATA_HOME may be outside HOME. Do not rely on the Lyra data
-    // overlap check alone to reject a broad home or credential directory.
+    Ok(())
+}
+
+pub(super) fn validate_root(root: &Path) -> io::Result<std::path::PathBuf> {
+    if !root.is_absolute() { return Err(invalid("Node root must be an absolute directory")); }
+    let root = root.canonicalize()?;
+    if !root.is_dir() { return Err(invalid("Node root must be an existing directory")); }
+
+    let root_key = lyra_workspace::path_key(&root);
+    reject_private_overlap(&root_key, &crate::data_directory())?;
+    reject_private_overlap(&root_key, &crate::agent_data_directory())?;
+    reject_private_overlap(&root_key, &crate::client_data_directory()?)?;
+
+    // Reject a broad home or its ancestor without rejecting ordinary projects
+    // inside the home. Credential directories are excluded separately.
     let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-        .map(std::path::PathBuf::from).ok_or_else(|| invalid("Missing owner home directory"))?
-        .canonicalize()?;
-    if lyra_workspace::path_key(&home).starts_with(&root_key) {
+        .map(std::path::PathBuf::from).ok_or_else(|| invalid("Missing owner home directory"))?;
+    let home = std::path::absolute(home)?;
+    let resolved_home = home.canonicalize()?;
+    if [&home, &resolved_home].iter().any(|path| lyra_workspace::path_key(path).starts_with(&root_key)) {
         return Err(invalid("Choose a dedicated project, not the owner home or its ancestor"));
     }
     for name in [".ssh", ".gnupg", ".aws", ".codex", ".pi"] {
-        let private = home.join(name);
-        let lexical = lyra_workspace::path_key(&private);
-        if lyra_workspace::paths_overlap(&root_key, &lexical) {
-            return Err(invalid("Node workspace overlaps an owner credential directory"));
-        }
-        match private.canonicalize() {
-            Ok(path) if lyra_workspace::paths_overlap(&root_key, &lyra_workspace::path_key(&path)) =>
-                return Err(invalid("Node workspace overlaps a redirected owner credential directory")),
-            Ok(_) => {},
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {},
-            Err(error) => return Err(error),
+        reject_private_overlap(&root_key, &home.join(name))?;
+        reject_private_overlap(&root_key, &resolved_home.join(name))?;
+    }
+    for name in ["CODEX_HOME", "PI_CODING_AGENT_DIR"] {
+        if let Some(path) = std::env::var_os(name).filter(|path| !path.is_empty()) {
+            reject_private_overlap(&root_key, Path::new(&path))?;
         }
     }
     Ok(root)

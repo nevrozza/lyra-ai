@@ -105,6 +105,15 @@ impl Root {
     pub fn check_native_tree(&self, cancelled: &impl Fn() -> bool) -> io::Result<()> {
         use std::os::unix::fs::MetadataExt;
         const MAX_ENTRIES: usize = 100_000;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let check_budget = || -> io::Result<()> {
+            if cancelled() { return Err(denied("NODE_CANCELLED: native tree inspection stopped")); }
+            if std::time::Instant::now() >= deadline {
+                return Err(denied("Native workspace inspection exceeded its time budget"));
+            }
+            Ok(())
+        };
+        check_budget()?;
         self.check()?;
         #[cfg(target_os = "linux")]
         crate::sandbox::reject_nested_mounts(&self.path, &self.path)?;
@@ -112,7 +121,7 @@ impl Root {
         let mut pending = vec![self.path.clone()];
         let mut count = 0usize;
         while let Some(dir) = pending.pop() {
-            if cancelled() { return Err(denied("NODE_CANCELLED: native tree inspection stopped")); }
+            check_budget()?;
             // Walk only directories still reachable from the pinned root.
             let handle = self.open_relative(&dir, true)?;
             check_handle(&handle, &self.handle)?;
@@ -124,9 +133,7 @@ impl Root {
             for entry in fs::read_dir(&dir)? {
                 count += 1;
                 if count > MAX_ENTRIES { return Err(denied("Native workspace exceeds inspection budget (100000 entries)")); }
-                if count % 128 == 0 && cancelled() {
-                    return Err(denied("NODE_CANCELLED: native tree inspection stopped"));
-                }
+                if count % 128 == 0 { check_budget()?; }
                 let entry = entry?;
                 let meta = fs::symlink_metadata(entry.path())?;
                 if meta.dev() != device { return Err(denied("Native workspace crosses a filesystem")); }
@@ -140,8 +147,7 @@ impl Root {
         #[cfg(target_os = "linux")]
         crate::sandbox::reject_nested_mounts(&self.path, &self.path)?;
         self.check()?;
-        if cancelled() { return Err(denied("NODE_CANCELLED: native tree inspection stopped")); }
-        Ok(())
+        check_budget()
     }
 
     #[cfg(not(unix))]
