@@ -36,24 +36,10 @@ type ApiError = (StatusCode, String);
 
 fn failed(error: impl ToString) -> ApiError { (StatusCode::BAD_REQUEST, error.to_string()) }
 
-#[cfg(not(feature = "react-ui"))]
-fn static_routes() -> Router<Shared> {
-    Router::new()
-        .route("/", get(|| async { Html(include_str!("index.html")) }))
-        .route("/app.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("app.js")) }))
-        .route("/viewer", get(|| async { Html(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../web/network-dashboard.html"))) }))
-        .route("/viewer.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../web/network-dashboard.js"))) }))
-        .route("/owner-ui.js", get(owner_http::script))
-        .route("/style.css", get(|| async { ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../web/app.css"))) }))
-        .route("/client.css", get(|| async { ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../web/client.css"))) }))
-}
-
-#[cfg(feature = "react-ui")]
 mod react_assets {
     include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../frontend/embedded-routes.rs"));
 }
 
-#[cfg(feature = "react-ui")]
 fn static_routes() -> Router<Shared> {
     react_assets::routes()
         .route("/", get(|| async { Html(react_assets::CLIENT_HTML) }))

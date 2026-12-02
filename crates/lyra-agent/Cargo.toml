@@ -5,10 +5,6 @@ edition = "2024"
 default-run = "lyra-agent"
 publish = false
 
-[features]
-# Transitional migration switch; becomes unconditional after parity verification.
-react-ui = []
-
 [dependencies]
 lyra-protocol = { path = "../lyra-protocol" }
 lyra-workspace = { path = "../lyra-workspace" }

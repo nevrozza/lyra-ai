@@ -51,7 +51,7 @@ pub fn embed() {
     }
     assert!(script_count >= 2 && css_count >= 1, "Incomplete multi-entry frontend build");
     let generated = format!(
-        "pub const DASHBOARD_HTML: &str = include_str!({});\npub const CLIENT_HTML: &str = include_str!({});\npub const ASSETS: &[(&str, &str, &[u8])] = &[\n{}];\n",
+        "#[allow(dead_code)]\npub const DASHBOARD_HTML: &str = include_str!({});\n#[allow(dead_code)]\npub const CLIENT_HTML: &str = include_str!({});\npub const ASSETS: &[(&str, &str, &[u8])] = &[\n{}];\n",
         literal(&index), literal(&client), entries);
     fs::write(PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("embedded-ui.rs"), generated)
         .expect("Write embedded frontend asset table");
