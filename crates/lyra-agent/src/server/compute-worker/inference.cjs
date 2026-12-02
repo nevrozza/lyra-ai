@@ -154,3 +154,17 @@ globalThis.fetch = async function (input, init) {
         headers: { "content-type": header.content_type || "application/json" },
     });
 };
+
+// Pi initializes its HTTP dispatcher after this preload. Its npm undici
+// install() replaces fetch AND the Web API constructors, discarding the
+// broker and causing DNS requests to the deliberately invalid hostname.
+// Patch Pi's own dependency before it is imported, preserving the matched
+// native Request/Response/ReadableStream constructors used by the broker.
+// Direct imports of undici.fetch also use the same endpoint-restricted RPC.
+const brokerFetch = globalThis.fetch;
+const piRequire = require("node:module").createRequire(process.argv[1]);
+const undici = piRequire("undici");
+undici.fetch = brokerFetch;
+if (typeof undici.install === "function") {
+    undici.install = function () {};
+}
