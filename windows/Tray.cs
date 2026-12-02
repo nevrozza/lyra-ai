@@ -246,7 +246,7 @@ namespace LyraTray
                     }
                 }
                 if (MessageBox.Show("Switch Lyra mode? Active tasks will be interrupted and the current server will stop. " +
-                    (nextCompute ? "The protected paired listener will start on the selected address." : "The ordinary local dashboard will start."),
+                    (nextCompute ? "The protected paired listener will start on " + address + ":8789." : "The ordinary local dashboard will start."),
                     "Lyra AI", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) != DialogResult.OK) return;
                 await ReplaceChildAsync(nextCompute, address, strata, install, true);
             }
@@ -424,6 +424,24 @@ namespace LyraTray
             }
         }
 
+        private bool ConfirmDashboardAction(string message)
+        {
+            // Modal dialogs run a nested UI message loop. Disable competing
+            // tray operations until the owner has made the decision.
+            switching = true;
+            RefreshTray();
+            try
+            {
+                return MessageBox.Show(message, "Lyra AI", MessageBoxButtons.OKCancel,
+                    MessageBoxIcon.Warning) == DialogResult.OK;
+            }
+            finally
+            {
+                switching = false;
+                RefreshTray();
+            }
+        }
+
         private async void ProcessDashboardRequest()
         {
             var current = signals;
@@ -444,18 +462,17 @@ namespace LyraTray
                         await RestartDashboardAsync();
                         break;
                     case "update":
-                        if (MessageBox.Show("Check for updates and restart if available? Active work may be interrupted.",
-                            "Lyra AI", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) == DialogResult.OK)
+                        if (ConfirmDashboardAction("Check for updates and restart if available? Active work may be interrupted.")
+                            && signals == current && CanRestart())
                             await UpdateAndRestartAsync();
                         break;
                     case "logs":
-                        if (MessageBox.Show("Open the Lyra logs folder?", "Lyra AI",
-                            MessageBoxButtons.OKCancel, MessageBoxIcon.Question) == DialogResult.OK)
+                        if (ConfirmDashboardAction("Open the Lyra logs folder?") && signals == current && CanRestart())
                             using (Process.Start(new ProcessStartInfo(logs) { UseShellExecute = true })) { }
                         break;
                     case "quit":
-                        if (MessageBox.Show("Quit Lyra? Active work may be interrupted.", "Lyra AI",
-                            MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) == DialogResult.OK)
+                        if (ConfirmDashboardAction("Quit Lyra? Active work may be interrupted.")
+                            && signals == current && CanRestart())
                             await QuitAsync();
                         break;
                     default: throw new InvalidDataException("Unknown dashboard launcher action.");
@@ -490,7 +507,7 @@ namespace LyraTray
             computeItem.Text = compute ? "Configure Lyra Compute..." : "Switch to Lyra Compute...";
             computeItem.Enabled = CanRestart();
             normalItem.Enabled = CanRestart();
-             updateItem.Enabled = available && stage == Stage.Ready;
+            updateItem.Enabled = available && stage == Stage.Ready;
             quitItem.Enabled = available;
         }
 

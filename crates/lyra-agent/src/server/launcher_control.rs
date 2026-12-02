@@ -1,5 +1,5 @@
 //! Owner-local launcher lifecycle and fixed command signaling. Each child
-//! has a fresh private directory. No shell, path, or remote MCP command. 
+//! has a fresh private directory. No shell, path, or remote MCP command.
 use std::{fs, io::{self, Read, Write}, path::PathBuf, sync::Arc, time::Duration};
 use axum::{Json, Router, http::StatusCode, routing::get};
 use serde::{Deserialize, Serialize};
@@ -128,6 +128,9 @@ fn settings(supervisor: Option<Arc<Supervisor>>) -> Result<Json<Value>, HttpErro
 fn submit(supervisor: Option<Arc<Supervisor>>, action: Action) -> Result<Json<Value>, HttpError> {
     let supervisor = supervisor.ok_or_else(unavailable)?;
     supervisor.check_stop().map_err(failed)?;
+    if let Action::Configure { address, .. } = &action {
+        if address.len() > 15 { return Err((StatusCode::BAD_REQUEST, "Invalid IPv4 address")); }
+    }
     if let Action::Configure { compute: true, address, .. } = &action {
         let ip = address.parse::<std::net::Ipv4Addr>().map_err(|_| (StatusCode::BAD_REQUEST, "Invalid private IPv4 address"))?;
         if ip.to_string() != *address || !(ip.is_private() || ip == std::net::Ipv4Addr::LOCALHOST) {

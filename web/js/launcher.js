@@ -35,6 +35,7 @@ export function startLauncher() {
     }));
     address.value = candidates.includes(settings.address) ? settings.address : '';
     get('launcher-mode').textContent = settings.compute ? 'Compute' : 'Local';
+    if (!window.lyraDashboard) get('paired-connection').textContent = 'Compute выключен';
   }
   async function refresh() {
     if (reading || sending) return;

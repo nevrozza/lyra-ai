@@ -275,8 +275,8 @@ async fn apply_ollama_catalog(app: Arc<App>, preferred: Option<String>, names: V
 }
 
 async fn local_only(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
-    // Never use Host/Origin as proof of the caller's location. Legacy LAN
-    // access is telemetry-only; no remote mutations, project data, or MCP.
+    // Never use Host/Origin as proof of the caller's location. The
+    // ordinary dashboard is loopback-only; network viewing has its own router.
     let peer = request.extensions().get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
         .map(|peer| peer.0.ip());
     if !peer.is_some_and(|ip| ip.is_loopback()) {
@@ -288,7 +288,7 @@ async fn local_only(State(app): State<Arc<App>>, request: Request, next: Next) -
         return StatusCode::FORBIDDEN.into_response();
     }
     let host = request.headers().get(header::HOST).and_then(|value| value.to_str().ok());
-    let valid_host = host.is_some_and(|host| host == app.host || app.lan_host.as_deref() == Some(host));
+    let valid_host = host == Some(app.host.as_str());
     let expected_origin = host.map(|host| format!("http://{host}"));
     let origin = request.headers().get(header::ORIGIN);
     let valid_origin = if request.uri().path() == "/mcp" {
