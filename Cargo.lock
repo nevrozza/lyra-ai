@@ -716,9 +716,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "lyra-client"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "clap",
+ "getrandom 0.4.3",
+ "libc",
+ "lyra-protocol",
+ "lyra-workspace",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "lyra-protocol"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "base64",
  "getrandom 0.4.3",
  "libc",
