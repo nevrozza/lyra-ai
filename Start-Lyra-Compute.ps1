@@ -70,7 +70,7 @@ $cargo = Get-Command cargo.exe -CommandType Application -ErrorAction SilentlyCon
 $cargoPath = if ($cargo) { $cargo.Source } else { Join-Path $env:USERPROFILE '.cargo\bin\cargo.exe' }
 if (-not (Test-Path -LiteralPath $cargoPath -PathType Leaf)) { throw 'Rust/Cargo is not installed or is not in PATH.' }
 
-$launch = @('run', '--bin', 'lyra-agent', '--', '--paired-listen', "${Address}:$Port", '--paired-ui-port', "$UiPort")
+$launch = @('run', '--locked', '-p', 'lyra-agent', '--bin', 'lyra-agent', '--', '--paired-listen', "${Address}:$Port", '--paired-ui-port', "$UiPort")
 if ($InstallRuntime) { $launch += '--paired-install-runtime' }
 if ($StartRustingStrata) { $launch += '--paired-start-rustingstrata' }
 

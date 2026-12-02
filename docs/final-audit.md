@@ -47,3 +47,7 @@ The Windows launcher's `--locked` requirement stays unchanged.
 No application builds or tests were run. The temporary dependency-resolution workflow is not part of the final tree. Repository-wide code
 search was unavailable; inspection of known modules and call sites is not
 proof that every source file is free of defects.
+
+## Workspace relocation
+
+The root is now a virtual Cargo workspace. Both executables retain their names and shared target layout. The agent's Windows icon resource, embedded web/default assets, Pi scripts and internal executable re-entry retain their existing purpose. Launcher and updater package selection is explicit. Platform build and runtime behavior still require manual verification.

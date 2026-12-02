@@ -38,13 +38,32 @@ agent's inference, queue, benchmark, or application modules.
   `-p lyra-client` explicitly. Target output and bundle binary names
   are unchanged. The source updater validates the new package layout.
 
-The remaining structural step is moving the root agent into
-`crates/lyra-agent`, followed by path cleanup, dependency review and
-static audit. Keep one root Cargo.lock; do not remove --locked.
-No build/test result is implied by these source-only changes.
+Stage 4 relocates the agent into `crates/lyra-agent`. The root manifest
+is virtual and all four packages are explicit workspace members.
+The agent remains the default member; binary names and root target
+paths are unchanged. Windows tray and compute startup select
+`-p lyra-agent` explicitly. Windows archive validation accepts both
+the current workspace and existing pre-workspace fallback archives.
+The Windows resource build script and RC file travel with the agent;
+the common icon, web assets, defaults and settings remain at the root.
+Compile-time includes use the agent manifest directory for these
+root assets; internal Pi scripts and embedded benchmark fixtures
+remain adjacent to their Rust modules. Existing JS source-reference
+tests and IDE source roots are updated.
+
+Remaining work: dependency cleanup, removal of transitional re-exports
+where useful, and final static review. Keep one root Cargo.lock;
+do not remove --locked. No build/test result is implied.
 
 Stage 2 lockfile resolution succeeded in GitHub Actions run 46772481917.
 The temporary workflow was removed. No builds or tests were run.
 
 Stage 3 lockfile resolution succeeded in GitHub Actions run 46775471783.
 The temporary workflow was removed. No builds or tests were run.
+
+Stage 4 lockfile resolution and locked Cargo metadata succeeded in GitHub
+Actions run 46778344032. Cargo.lock was unchanged by regeneration.
+The temporary workflow was removed. All 80 original source-tree files
+were relocated (74 have identical blobs); all 62 inspected compile-time
+include targets exist at their new resolved paths. No builds or tests
+were run.

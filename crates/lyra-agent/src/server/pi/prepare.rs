@@ -12,7 +12,7 @@ use super::{BenchmarkRun, Role, Task};
 const WORK_HANDOFF_RULE: &str = "\n\n# Work result\nVerify material claims with actual checks; distinguish source inspection, tests/builds and runtime/rendering. Report results and denied/skipped/unavailable checks. Before ending call finish_task directly with completed or blocked and summarize changes/findings, checks and unmet criteria. Completed means assignment finished, not review pass; unfinished or essential unverified work is blocked. Return the requested handoff/verdict; update finish_task after further tools.\n";
 
 const COMMAND_EXTENSION: &str = include_str!("../commands/pi-extension.ts");
-const CODE_MODE_SKILL: &str = include_str!("../../../defaults/skills/lyra-code-mode/SKILL.md");
+const CODE_MODE_SKILL: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../defaults/skills/lyra-code-mode/SKILL.md"));
 const CODE_MODE_GUIDANCE: &str = include_str!("../commands/codemode-guidance.ts");
 
 pub(super) fn append_code_mode_skill(instructions: &mut String, enabled: bool) {
@@ -273,7 +273,7 @@ pub(super) async fn prepare<'a>(
             None => String::new(),
         };
         if let Some(bench)=benchmark_run {
-            instructions.push_str(include_str!("../../../defaults/AGENTS.md"));
+            instructions.push_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../defaults/AGENTS.md")));
             instructions.push_str("\n\nIsolated synthetic benchmark: only advertised fixture tools and supplied files are available, no shell, user projects or user skills. Hidden checks run separately after the task. Do not claim unavailable checks.\n");
             let role=match bench.scenario {Some(Scenario::Review)=>Role::Review,Some(Scenario::Fix)=>Role::Fix,_=>Role::Implement};
             if bench.scenario.is_some(){instructions.push_str(role.instructions(true).map_err(|e|e.to_string())?);}

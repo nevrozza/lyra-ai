@@ -493,9 +493,9 @@ silently downloading a replacement or running unprotected Pi.
 Manual CLI examples (replace the address with the actual PC address):
 
 ```powershell
-cargo run --bin lyra-agent -- --paired-listen 192.168.1.10:8789
+cargo run --locked -p lyra-agent --bin lyra-agent -- --paired-listen 192.168.1.10:8789
 # First-time Windows provisioning, only with owner consent:
-cargo run --bin lyra-agent -- --paired-listen 192.168.1.10:8789 --paired-install-runtime
+cargo run --locked -p lyra-agent --bin lyra-agent -- --paired-listen 192.168.1.10:8789 --paired-install-runtime
 # Optional locally configured RustingStrata startup:
 .\Start-Lyra-Compute.cmd -StartRustingStrata
 ```

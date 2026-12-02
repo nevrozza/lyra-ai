@@ -21,9 +21,11 @@ Node.js/npm. See [the paired-client workflow and limitations](docs/lyra-client-m
 This is the supported remote-work setup. The ordinary local mode remains
 available. The old SSH transport has been retired; see migration notes below.
 
+The root Cargo.toml is a virtual workspace; all four packages live under `crates/`. `lyra-agent` remains the default package, so ordinary `cargo run --locked` still starts the local agent. Cargo artifacts stay in the shared root `target/` directory.
+
 Cargo workspace packages: `lyra-agent` (local/compute application), `lyra-client` (standalone owner-side client), `lyra-protocol` (shared TLS/RPC/MCP contracts) and `lyra-workspace` (guarded filesystem and native command primitives). The standalone client has no dependency on the agent package. Use `cargo build --locked -p lyra-client` for the Rust client; the launchers and macOS app build select the package explicitly.
 
-For contributors: `src/server/execution.rs` owns the shared saved-chat and queued Pi execution path (model/context admission, cancellation, runtime observations and outcome). MCP dispatch lives in `mcp.rs`, dashboard chat HTTP handlers in `projects/chat.rs`, and durable queue scheduling in `projects/queue.rs`. Both interactive transports preserve their existing response envelope through `tool_output.rs`; the queue consumes the typed execution outcome directly. Within Pi, `pi/prepare.rs` owns per-run staging and launch capabilities, `pi/dispatch.rs` handles extension tool requests, `pi/process.rs` owns subprocess I/O and teardown, and `pi/outcome.rs` records generation evidence. The main `pi.rs` connects those components without owning their internal state.
+For contributors: `crates/lyra-agent/src/server/execution.rs` owns the shared saved-chat and queued Pi execution path (model/context admission, cancellation, runtime observations and outcome). MCP dispatch lives in `mcp.rs`, dashboard chat HTTP handlers in `projects/chat.rs`, and durable queue scheduling in `projects/queue.rs`. Both interactive transports preserve their existing response envelope through `tool_output.rs`; the queue consumes the typed execution outcome directly. Within Pi, `pi/prepare.rs` owns per-run staging and launch capabilities, `pi/dispatch.rs` handles extension tool requests, `pi/process.rs` owns subprocess I/O and teardown, and `pi/outcome.rs` records generation evidence. The main `pi.rs` connects those components without owning their internal state.
 
 ## Connect Codex
 
@@ -75,7 +77,7 @@ The MCP timeout defaults to 60 seconds in Codex. Lyra's new waits default to 330
 
 See [Codex MCP configuration](https://learn.chatgpt.com/docs/extend/mcp?surface=cli#other-configuration-options). Lyra defaults to loopback. Optional LAN mode exposes only unauthenticated read-only `/metrics` (CPU, RAM, GPU names, load, VRAM and temperature) and `/ram` (physical memory) to actual private IPv4 non-loopback peers. Model catalogs, aliases, GPU identifiers, driver details, process names, dashboard, project data, MCP and all mutations remain loopback-only. For laptop work use the authenticated paired mode above.
 
-Benchmark execution has a dedicated `src/server/benchmark_runner.rs` coordinator shared by the dashboard and MCP. Admission, runner isolation and cleanup use the same checks; the original measurement and cleanup errors are retained when both fail. An empty or interrupted RustingStrata context profile no longer replaces an earlier measured profile. A failed run without any new context points is reported as failed instead of continuing with stale evidence. Measurement protocols and separate benchmark stores remain unchanged.
+Benchmark execution has a dedicated `crates/lyra-agent/src/server/benchmark_runner.rs` coordinator shared by the dashboard and MCP. Admission, runner isolation and cleanup use the same checks; the original measurement and cleanup errors are retained when both fail. An empty or interrupted RustingStrata context profile no longer replaces an earlier measured profile. A failed run without any new context points is reported as failed instead of continuing with stale evidence. Measurement protocols and separate benchmark stores remain unchanged.
 
 ## Automatic context sizing
 

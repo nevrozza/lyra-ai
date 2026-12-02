@@ -17,17 +17,17 @@ use serde::{Deserialize, Serialize};
 use super::App;
 
 const MANIFEST: &str = "SKILL.md";
-pub(super) const IMPLEMENT: &str = include_str!("../../defaults/skills/lyra-implement/SKILL.md");
-pub(super) const FIX: &str = include_str!("../../defaults/skills/lyra-fix/SKILL.md");
-pub(super) const REVIEW: &str = include_str!("../../defaults/skills/lyra-review/SKILL.md");
+pub(super) const IMPLEMENT: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../defaults/skills/lyra-implement/SKILL.md"));
+pub(super) const FIX: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../defaults/skills/lyra-fix/SKILL.md"));
+pub(super) const REVIEW: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../defaults/skills/lyra-review/SKILL.md"));
 const BUILT_IN_SKILLS: &[(&str, &str)] = &[
     (
         "ast-index",
-        include_str!("../../defaults/skills/ast-index/SKILL.md"),
+        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../defaults/skills/ast-index/SKILL.md")),
     ),
     (
         "post-code-review",
-        include_str!("../../defaults/skills/post-code-review/SKILL.md"),
+        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../defaults/skills/post-code-review/SKILL.md")),
     ),
     ("lyra-implement", IMPLEMENT),
     ("lyra-fix", FIX),
