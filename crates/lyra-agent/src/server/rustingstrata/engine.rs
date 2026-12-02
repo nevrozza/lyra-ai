@@ -335,8 +335,9 @@ async fn stop(
     local_dashboard(&app, &headers)?;
     let admission = app.context_admission.lock().await;
     let using_engine = {
+        let other_busy = app.other_scope_busy();
         let state = app.task.borrow();
-        if app.other_scope_busy() || state.busy() { return Err((StatusCode::CONFLICT, "Сначала дождись активной операции Lyra.".into())); }
+        if other_busy || state.busy() { return Err((StatusCode::CONFLICT, "Сначала дождись активной операции Lyra.".into())); }
         let active = state.active_context_profiles();
         active
             .iter()
