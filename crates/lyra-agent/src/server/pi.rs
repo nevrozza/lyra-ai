@@ -227,13 +227,37 @@ async fn run_inner(
             Some(compute.connect(project.expect("validated remote project").project.id, task.as_ref().is_some_and(|task| matches!(task.role, Some(Role::Review)))).await.map_err(|error| format!("Remote workspace unavailable; verify the laptop owner has enabled Node access and the project is still authorized: {error}"))?)
         }
     } else { None };
-    let mut prepared = prepare::prepare(model, config, context_tokens, task.as_ref(),
-        protected_runtime, &mut remote_session, benchmark_run).await?;
+    let result = run_session(workspace, model, prompt, config, context_tokens,
+        task.as_ref(), protected_runtime, remote_root, &mut remote_session, benchmark_run).await;
+    // Pi preparation, startup and RPC errors must not discard an otherwise
+    // healthy remote workspace session. Keep the remote slot until the client
+    // acknowledges close. Cancellation or an uncertain workspace request still
+    // drops the session fail-closed, invalidating the entire link epoch.
+    if let Some(session) = remote_session.take() {
+        if let Err(error) = session.close().await {
+            return Err(match result {
+                Err(original) => format!("{original}; remote session cleanup failed: {error}"),
+                Ok(_) => format!("Remote session cleanup failed: {error}"),
+            });
+        }
+    }
+    result
+}
+
+async fn run_session(
+    workspace: &Path, model: &str, prompt: &str, config: &Path,
+    context_tokens: Option<u32>, task: Option<&Task<'_>>,
+    protected_runtime: Option<&super::compute_worker::Runtime>,
+    remote_root: Option<lyra_protocol::workspace_manifest::RemoteRoot>,
+    remote_session: &mut Option<super::node::Session>, benchmark_run: Option<BenchmarkRun<'_>>,
+) -> Result<Reply, String> {
+    let mut prepared = prepare::prepare(model, config, context_tokens, task,
+        protected_runtime, remote_session, benchmark_run).await?;
     let prepare::Policy { text_only, mcp_enabled, .. } = prepared.policy;
-    let trace = task.as_ref().map(|task| task.trace);
+    let trace = task.map(|task| task.trace);
     let commands = trace;
     let context_window = prepared.context_window;
-    let child = prepared.spawn(workspace, task.as_ref(), benchmark_run)
+    let child = prepared.spawn(workspace, task, benchmark_run)
         .map_err(|error| format!("Could not start Pi: {error}"))?;
     let mut process = Process::new(child, mcp_enabled, prepared.protected_run.is_some(),
         commands.is_some() || benchmark_run.is_some(), prompt)?;
@@ -250,17 +274,17 @@ async fn run_inner(
     );
     let work_mode = commands.is_some() && !text_only;
     let mut outcome = outcome::State::new(
-        task.as_ref().map(|task| task.context_description.to_owned()).unwrap_or_default(),
+        task.map(|task| task.context_description.to_owned()).unwrap_or_default(),
         context_window,
     );
     let mut ready = commands.is_none() && benchmark_run.is_none();
     let mut legacy_rpc = false;
-    let mut tools = dispatch::Tools::new(workspace, task.as_ref(), prepared.policy);
+    let mut tools = dispatch::Tools::new(workspace, task, prepared.policy);
     let mut first_thinking_delta = true;
     let mut history_dirty = false;
     let mut tool_stream = tool_stream::Stream::default();
     let publish_tools = |stream: &tool_stream::Stream| {
-        if let Some(task) = &task {
+        if let Some(task) = task {
             let tools = stream.live();
             task.trace.app().task.send_if_modified(|snapshot| snapshot.set_chat_tools(task.delegation, tools));
         }
@@ -276,7 +300,7 @@ async fn run_inner(
             )
         {
             history_dirty = false;
-            if let Some(task) = &task {
+            if let Some(task) = task {
                 task.trace.app().task.send_if_modified(|snapshot| {
                     snapshot.chat_history_changed(task.delegation)
                 });
@@ -296,12 +320,12 @@ async fn run_inner(
                 rpc_send(process.stdin(), response).await?;
             }
             Some("auto_compaction_start") => {
-                report_context(task.as_ref(), ContextNotice::Compacting)
+                report_context(task, ContextNotice::Compacting)
             }
             Some("auto_compaction_end") if event["result"].is_object() => {
-                report_context(task.as_ref(), ContextNotice::Compacted);
+                report_context(task, ContextNotice::Compacted);
             }
-            Some("auto_compaction_end") => report_context(task.as_ref(), ContextNotice::NearLimit),
+            Some("auto_compaction_end") => report_context(task, ContextNotice::NearLimit),
             Some("extension_ui_request") if commands.is_some() || benchmark_run.is_some() => {
                 let stdin = process.stdin();
                 match event["method"].as_str() {
@@ -341,13 +365,13 @@ async fn run_inner(
                         }
                     }
                     Some("notify") if event["message"] == "lyra:context-near-limit" => {
-                        report_context(task.as_ref(), ContextNotice::NearLimit);
+                        report_context(task, ContextNotice::NearLimit);
                     }
                     Some("notify") if event["message"] == "lyra:context-compacting" => {
-                        report_context(task.as_ref(), ContextNotice::Compacting);
+                        report_context(task, ContextNotice::Compacting);
                     }
                     Some("notify") if event["message"] == "lyra:context-compacted" => {
-                        report_context(task.as_ref(), ContextNotice::Compacted);
+                        report_context(task, ContextNotice::Compacted);
                     }
                     Some("notify")
                         if !ready
@@ -365,7 +389,7 @@ async fn run_inner(
                         ready = true;
                     }
                     Some("input") if ready => {
-                        tools.handle(&event, stdin, &mut remote_session, &mut outcome, &mut tool_stream, &log).await?;
+                        tools.handle(&event, stdin, remote_session, &mut outcome, &mut tool_stream, &log).await?;
                     }
                     _ => {}
                 }
@@ -404,7 +428,7 @@ async fn run_inner(
                 if let Some(delta) = update["delta"].as_str() {
                     match update["type"].as_str() {
                         Some("thinking_delta") if !delta.is_empty() => {
-                            if let Some(task) = &task {
+                            if let Some(task) = task {
                                 task.trace.app().task.send_if_modified(|snapshot| {
                                     snapshot.append_chat_thinking(
                                         task.delegation,
@@ -450,7 +474,7 @@ async fn run_inner(
                 log(Kind::Tool, name, &detail, Some(status));
             }
             Some("message_end") if event["message"]["role"] == "assistant" => {
-                if let Some(task) = &task {
+                if let Some(task) = task {
                     task.trace.app().task.send_if_modified(|snapshot| {
                         snapshot.clear_chat_thinking(task.delegation)
                     });
@@ -475,7 +499,7 @@ async fn run_inner(
     // history, never give Pi a writable handle to the persistent catalog.
     if ready && let Some(run) = &prepared.protected_run {
         if run.commit_history().map_err(|error| format!("Could not persist protected Pi history: {error}"))?
-            && let Some(task) = &task
+            && let Some(task) = task
         {
             task.trace.app().task.send_if_modified(|snapshot| snapshot.chat_history_changed(task.delegation));
         }
