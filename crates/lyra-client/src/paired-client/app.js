@@ -83,7 +83,7 @@ function renderPairing() {
   $("pair").disabled = locked || !checked || !/^[A-HJ-NP-Z2-9]{3}-[A-HJ-NP-Z2-9]{3}$/.test(codeInput());
   $("paired-actions").hidden = !paired && !damaged;
   $("forget").textContent = damaged ? "Сбросить сопряжение" : "Забыть устройство";
-  $("forget").disabled = busy || !!latest?.failed_cleanup;
+  $("forget").disabled = !latest || busy || !!latest?.failed_cleanup;
   $("edit-endpoint").hidden = !paired;
   $("edit-endpoint").disabled = busy || damaged || !!latest?.failed_cleanup;
   $("save-endpoint").disabled = busy || !paired || !!latest?.failed_cleanup;
@@ -93,6 +93,7 @@ function renderPairing() {
   if (!changingAccess) $("access").disabled = !paired || busy || damaged || !!latest?.failed_cleanup || !!latest?.access_error;
   $("repair-access").hidden = !latest?.access_error && !latest?.failed_cleanup;
   $("repair-access").disabled = busy || !latest;
+  $("show-token").disabled = !latest;
   $("add-project").disabled = !latest || addingProject;
 }
 function gib(bytes) {
@@ -177,17 +178,27 @@ for (const button of document.querySelectorAll("#engine-actions button")) {
     }
   };
 }
-let renderedResources;
+let renderedResources, renderedModels;
 function renderResources(snapshot) {
   renderEngineControls(snapshot);
-  const serialized = JSON.stringify(snapshot ?? null);
+  // A changing CPU sample must not rebuild model lists or reset their focus.
+  const providers = snapshot ? [snapshot.ollama, snapshot.rustingstrata] : null;
+  const modelsKey = JSON.stringify(providers);
+  const models = $("compute-models");
+  if (renderedModels !== modelsKey) {
+    const scroll = Array.from(models.querySelectorAll(".model-catalog"), list => list.scrollTop);
+    models.replaceChildren();
+    if (snapshot) models.append(providerPanel("Ollama", snapshot.ollama, false), providerPanel("RustingStrata", snapshot.rustingstrata, true));
+    else models.append(empty("ПК не в сети", "Модели появятся после подключения."));
+    models.querySelectorAll(".model-catalog").forEach((list, i) => { list.scrollTop = scroll[i] || 0; });
+    renderedModels = modelsKey;
+  }
+  const serialized = JSON.stringify(snapshot ? [snapshot.hardware, snapshot.active_tasks] : null);
   if (serialized === renderedResources) return;
-  const bars = $("resource-bars"), models = $("compute-models");
-  const scroll = Array.from(models.querySelectorAll(".model-catalog"), list => list.scrollTop);
-  bars.replaceChildren(); models.replaceChildren();
+  const bars = $("resource-bars");
+  bars.replaceChildren();
   if (!snapshot) {
     $("resource-state").textContent = "Нет актуальных данных от ПК.";
-    models.append(empty("ПК не в сети", "Модели появятся после подключения."));
     bars.append(empty("Нет данных", "Ресурсы будут доступны после подключения к ПК."));
     renderedResources = serialized;
     return;
@@ -205,8 +216,6 @@ function renderResources(snapshot) {
     bars.append(card);
   }
   if (!Array.isArray(hw.gpus) || !hw.gpus.length) bars.append(text("p", "Данные GPU недоступны.", "secondary"));
-  models.append(providerPanel("Ollama", snapshot.ollama, false), providerPanel("RustingStrata", snapshot.rustingstrata, true));
-  models.querySelectorAll(".model-catalog").forEach((list, i) => { list.scrollTop = scroll[i] || 0; });
   renderedResources = serialized;
 }
 // Keep row identity, focus and in-flight buttons while status is unchanged.
@@ -293,6 +302,9 @@ function unavailable() {
   $("access").checked = false;
   renderPairing();
   $("open-network-viewer").hidden = true;
+  $("config").textContent = "";
+  $("config").hidden = true;
+  $("hide-token").hidden = true;
   renderResources(null);
   for (const id of ["projects", "project-approvals", "approvals"]) {
     $(id).replaceChildren(text("p", "Нет актуальных данных.", "secondary"));

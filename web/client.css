@@ -74,3 +74,10 @@
   .client-panel-body .device-actions > :is(button,a) { flex: 1 1 auto; }
   .client-header .identity { font-size: 1.35rem; }
 }
+
+/* Grid tracks must shrink with the native window, including long paths and model names. */
+.client-panel-body .metric { grid-template-columns: minmax(0, 1fr) minmax(0, auto); }
+.client-panel-body .metric output { text-align: right; overflow-wrap: anywhere; min-width: 0; }
+.client-panel-body .system-host, .client-panel-body .gpu { grid-template-rows: auto; }
+.client-header .client-navigation { max-width: 100%; }
+.client-panel-body .device-actions > :is(button,a) { overflow-wrap: anywhere; }
