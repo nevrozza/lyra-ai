@@ -338,6 +338,7 @@
           </header>
           <div class="panel-body">
             <span id="ollama" class="visually-hidden" role="status">Ollama</span>
+            <p id="model-routing-error" class="secondary model-error" role="alert" hidden></p>
             <div id="model-list-message" class="empty-state empty-state-compact" data-state="loading"><span class="empty-state-icon"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7l8-4 8 4v10l-8 4-8-4zM4 7l8 4 8-4m-8 4v10"/></svg></span><div class="empty-state-copy"><strong id="model-list-message-title">Загружаем модели</strong><p id="model-list-message-text">Ожидаем данные Ollama.</p></div></div>
             <ul id="model-list" class="model-list" aria-label="Установленные модели" hidden></ul>
             <div id="ollama-start-controls" class="model-service-start" hidden>
@@ -388,14 +389,12 @@
               </details>
               <p id="context-memory-warning" class="memory-warning" role="status" hidden></p>
               <div class="model-code-mode-setting">
-                <div class="model-switch-row">
+                <label class="pin pin-switch model-switch-row code-mode-switch">
                   <span class="model-switch-title">Code Mode</span>
-                  <label class="pin pin-switch code-mode-switch">
-                    <input id="model-code-mode" class="visually-hidden" type="checkbox" role="switch" aria-label="Code Mode" aria-describedby="code-mode-note code-mode-feedback" disabled>
-                    <span class="settings-switch" aria-hidden="true"></span>
-                    <span id="code-mode-note" class="model-switch-tooltip" role="tooltip"><strong>Как работает Code Mode</strong><span>Группирует и фильтрует вызовы инструментов в локальном Work, уменьшая объём данных в контексте. Обычные инструменты остаются доступны. Применяется со следующего запуска.</span></span>
-                  </label>
-                </div>
+                  <input id="model-code-mode" class="visually-hidden" type="checkbox" role="switch" aria-label="Code Mode" aria-describedby="code-mode-note code-mode-feedback" disabled>
+                  <span class="settings-switch" aria-hidden="true"></span>
+                  <span id="code-mode-note" class="model-switch-tooltip" role="tooltip"><strong>Как работает Code Mode</strong><span>Группирует и фильтрует вызовы инструментов в локальном Work, уменьшая объём данных в контексте. Обычные инструменты остаются доступны. Применяется со следующего запуска.</span></span>
+                </label>
                 <p id="code-mode-feedback" class="secondary" role="status"></p>
               </div>
               <section class="model-memory" aria-labelledby="model-memory-title">
@@ -414,7 +413,8 @@
         <section id="model-roles" class="panel model-roles-panel collapsible-panel" data-collapse="model-roles" aria-labelledby="model-roles-title">
           <header class="panel-header"><h2 id="model-roles-title">Уровни интеллекта</h2><span id="model-roles-summary" class="compact-settings-value">—</span></header>
           <div class="panel-body model-roles-body">
-            <p class="secondary">Модели для ролей Low, Medium и High в выбранном профиле движков. Авто выбирает модель автоматически.</p>
+            <div class="role-profile-heading"><span class="secondary">Профиль движков</span><strong id="model-roles-provider">Оба</strong></div>
+            <p class="secondary">Модели для ролей Low, Medium и High. Авто выбирает модель автоматически.</p>
               <form id="model-roles-form">
                 <div class="model-role-row">
                   <label for="role-low"><strong>Low</strong><small id="role-low-hint">Простые правки</small></label>

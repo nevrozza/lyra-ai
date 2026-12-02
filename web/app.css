@@ -1460,7 +1460,7 @@ dialog::backdrop { background: #090b0da8; }
 .model-switch-title { font-size: .83rem; font-weight: 550; color: var(--text); }
 .model-code-mode-setting { margin-top: 14px; padding: 3px 0; gap: 3px; }
 .model-code-mode-setting .pin { justify-self: auto; min-height: 34px; }
-.code-mode-switch { position: relative; display: inline-flex; align-items: center; justify-content: flex-end; padding: 6px 0 6px 8px; }
+.code-mode-switch { position: relative; display: flex; align-items: center; justify-content: space-between; padding: 6px 0; }
 .model-switch-tooltip { position: absolute; z-index: 20; inset-inline-end: 0; bottom: calc(100% + 6px); width: min(270px, 76vw); max-width: calc(100cqw - 16px); padding: 12px; display: grid; gap: 5px; background: var(--surface-raised); color: var(--text); border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 8px 26px #0007; font-size: .76rem; line-height: 1.5; font-weight: 400; visibility: hidden; opacity: 0; pointer-events: none; }
 .model-switch-tooltip strong { font-weight: 600; }
 .code-mode-switch:is(:hover, :focus-within) .model-switch-tooltip { visibility: visible; opacity: 1; }
@@ -1517,3 +1517,7 @@ dialog::backdrop { background: #090b0da8; }
 .strata-model-list .strata-file-disconnect { color: #f0ac9c; }
 .strata-management .strata-files .strata-import { margin-top: 12px; }
 @media (max-width: 720px) { .strata-management > .strata-management-body { padding: 14px; } }
+
+.role-profile-heading { display: flex; align-items: baseline; flex-wrap: wrap; justify-content: space-between; gap: 5px 10px; padding: 10px 12px; border-radius: 9px; background: var(--surface-inset); margin-bottom: 10px; }
+.role-profile-heading strong { color: var(--text); font-size: .79rem; font-weight: 600; }
+#model-routing-error { margin: 0 0 10px; }

@@ -854,6 +854,11 @@ function createRoleSettings(session, onSaved, catalogSelector, switchButtons) {
   const button = get('save-model-roles');
   const feedback = get('model-roles-feedback');
   const rolesSummary = get('model-roles-summary');
+  const routingError = get('model-routing-error');
+  function routingMessage(text = '') {
+    routingError.textContent = text;
+    routingError.hidden = !text;
+  }
   let saved;
   let draft;
   let busy = false;
@@ -912,6 +917,7 @@ function createRoleSettings(session, onSaved, catalogSelector, switchButtons) {
     const dirty = Boolean(draft && saved && fields.some(field => draft[field.name] !== saved[field.name]));
     button.disabled = !online || busy || !draft || !dirty;
     const configured = saved ? fields.filter(field => saved[field.name]).length : null;
+    get('model-roles-provider').textContent = mode() === 'both' ? 'Ollama + RS' : mode() === 'rustingstrata' ? 'RustingStrata' : 'Ollama';
     rolesSummary.textContent = dirty ? 'Есть изменения' : configured == null ? '—' :
       configured === 0 ? 'Авто' : configured + ' из ' + fields.length;
     rolesSummary.title = saved ? fields.map(field => field.name + ': ' + (saved[field.name] ? label(saved[field.name]) : 'Авто')).join('\n') : '';
@@ -930,8 +936,10 @@ function createRoleSettings(session, onSaved, catalogSelector, switchButtons) {
       if (!response.ok) throw new Error();
       acceptRoles(await response.json());
       feedback.textContent = '';
+      routingMessage();
     } catch {
       feedback.textContent = 'Не удалось загрузить уровни интеллекта моделей.';
+      routingMessage(feedback.textContent);
     } finally {
       busy = false;
       render();
@@ -954,9 +962,11 @@ function createRoleSettings(session, onSaved, catalogSelector, switchButtons) {
         if (!roles.ok) throw new Error('Не удалось загрузить уровни выбранного профиля.');
         acceptRoles(await roles.json());
         feedback.textContent = '';
+        routingMessage();
       } catch (error) {
         feedback.textContent = error.message || 'Не удалось переключить профиль.';
-        } finally {
+        routingMessage(feedback.textContent);
+      } finally {
         busy = false;
         render();
       }
