@@ -257,7 +257,8 @@ export function startPairedDevices(api) {
   addressMode.onchange = () => {
     const mode = addressMode.value;
     editPreference(mode === 'manual' && !preference?.host ?
-      { mode, host: recommendedAddress, port: defaultPort } : { mode });
+      { mode, host: recommendedAddress, port: defaultPort } :
+      { mode, port: validPort(preference?.port) ? preference.port : defaultPort });
   };
   addressInterface.onchange = () => editPreference({ host: addressInterface.value === 'custom' ? '' : addressInterface.value });
   customAddress.oninput = () => editPreference({ host: customAddress.value });

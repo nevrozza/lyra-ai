@@ -178,7 +178,7 @@ namespace LyraTray
         private static int NetworkPriority(NetworkInterface network)
         {
             if (Regex.IsMatch(network.Name + " " + network.Description,
-                @"vpn|wireguard|amnezia|wintun|tailscale|zerotier|virtual|hyper-v|vmware|virtualbox|veth|docker|wsl|tap[- ]|tun[- ]",
+                @"vpn|wireguard|amnezia|wintun|tailscale|zerotier|virtual|hyper-v|vmware|virtualbox|veth|docker|wsl|tap[- ]|tun[- ]|radmin|hamachi|fortinet|anyconnect|globalprotect|loopback|npcap|bluetooth",
                 RegexOptions.IgnoreCase)) return 2;
             switch (network.NetworkInterfaceType)
             {
@@ -200,13 +200,13 @@ namespace LyraTray
                 .Where(n => n.OperationalStatus == OperationalStatus.Up)
                 .SelectMany(n => n.GetIPProperties().UnicastAddresses.Select(a => new {
                     address = a.Address.ToString(),
-                    name = n.Name.Length > 80 ? n.Name.Substring(0, 80) : n.Name,
+                    name = n.Name.Length > 40 ? n.Name.Substring(0, 40) : n.Name,
                     priority = NetworkPriority(n)
                 }))
                 .Where(a => IsPrivateIPv4(a.address))
                 .OrderBy(a => a.priority).ThenBy(a => a.name, StringComparer.OrdinalIgnoreCase)
                 .ThenBy(a => a.address, StringComparer.Ordinal)
-                .GroupBy(a => a.address).Select(group => group.First()).Take(32).ToArray();
+                .GroupBy(a => a.address).Select(group => group.First()).Take(24).ToArray();
             var recommended = candidates.FirstOrDefault(a => a.priority < 2);
             return new {
                 addresses = new[] { "127.0.0.1" }.Concat(candidates.Select(a => a.address)).ToArray(),
