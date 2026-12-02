@@ -8,11 +8,16 @@ const TOAST_DURATION = 5000;
 export function createConnectionMonitor({ showLoss, hideLoss, showDevice, schedule = setTimeout, cancel = clearTimeout }) {
   let knownDevice, lossTimer, lost = false, stopped = false;
   function hostUnavailable(isStopped = false) {
+    const newlyStopped = isStopped && !stopped;
     if (isStopped) stopped = true;
-    if (lost || stopped) {
+    if (lost) {
+      if (newlyStopped) showLoss(true);
+      return;
+    }
+    if (stopped) {
       cancel(lossTimer); lossTimer = undefined;
       lost = true;
-      showLoss(stopped);
+      showLoss(true);
       return;
     }
     if (lossTimer !== undefined) return;

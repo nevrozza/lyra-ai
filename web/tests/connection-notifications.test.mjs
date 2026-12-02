@@ -48,6 +48,9 @@ test('host errors alone never disconnect a device and recovery cancels a transie
   monitor.hostUnavailable();
   flush();
   assert.deepEqual(events, ['lost']);
+  monitor.hostUnavailable();
+  monitor.hostUnavailable();
+  assert.deepEqual(events, ['lost']);
   monitor.hostAvailable();
   monitor.observeDevice(online);
   assert.deepEqual(events, ['lost', 'restored']);
@@ -61,4 +64,25 @@ test('explicit stop opens immediately and successful connection closes it', () =
   assert.deepEqual(events, ['stopped']);
   monitor.hostAvailable();
   assert.deepEqual(events, ['stopped', 'restored']);
+});
+
+test('replacement enrollment reports departure and arrival without repeated notifications', () => {
+  const { monitor, events } = fixture();
+  monitor.observeDevice(online);
+  const replacement = { client_ready: true, device_id: 'b' };
+  monitor.observeDevice(replacement);
+  monitor.observeDevice(replacement);
+  assert.deepEqual(events, ['disconnected', 'connected']);
+});
+
+test('a later explicit shutdown updates an already visible lost dialog exactly once', () => {
+  const { monitor, events, flush } = fixture();
+  monitor.hostUnavailable();
+  flush();
+  monitor.hostUnavailable(true);
+  monitor.hostUnavailable(true);
+  monitor.hostUnavailable();
+  assert.deepEqual(events, ['lost', 'stopped']);
+  monitor.hostAvailable();
+  assert.deepEqual(events, ['lost', 'stopped', 'restored']);
 });
