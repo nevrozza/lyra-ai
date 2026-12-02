@@ -66,12 +66,14 @@ impl Store {
     fn open(base: &Path, name: &str) -> io::Result<Self> {
         if !base.is_absolute() { return Err(invalid()); }
         let dir = base.join(name);
-        let mut builder = fs::DirBuilder::new();
+        let builder = fs::DirBuilder::new();
         #[cfg(unix)]
-        {
+        let builder = {
             use std::os::unix::fs::DirBuilderExt;
+            let mut builder = builder;
             builder.mode(0o700);
-        }
+            builder
+        };
         match builder.create(&dir) {
             Ok(()) => {},
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {},
