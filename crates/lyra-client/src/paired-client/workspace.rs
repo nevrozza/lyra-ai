@@ -38,7 +38,7 @@ impl Session {
         if self.pending.is_some() {
             return Err(io::Error::other("Concurrent workspace requests are forbidden"));
         }
-        let frame = node::encode_frame(&message)?;
+        let frame = lyra_protocol::workspace_wire::encode_frame(&message)?;
         self.input.as_ref().ok_or_else(|| io::Error::other("Workspace session closed"))?
             .try_send(Ok(frame)).map_err(|_| io::Error::other("Workspace worker unavailable"))?;
         self.pending = Some(reply);

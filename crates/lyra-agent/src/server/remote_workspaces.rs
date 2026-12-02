@@ -3,7 +3,7 @@
 use std::{collections::BTreeMap, fs, io, path::Path};
 use serde::{Deserialize, Serialize};
 
-pub(super) use lyra_protocol::workspace_manifest::{RemoteRoot, validate};
+use lyra_protocol::workspace_manifest::{RemoteRoot, validate};
 
 /// A durable project ID -> remote root mapping. Removed roots remain as
 /// tombstones, so old chats can never be silently assigned a new directory.

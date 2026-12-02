@@ -160,7 +160,7 @@ async fn serve_epoch(mut link: HostLink, options: &Options, data: &Path, host: A
         return Ok(());
     };
     let active = offered;
-    if remote_workspaces::validate(&active).is_err() {
+    if lyra_protocol::workspace_manifest::validate(&active).is_err() {
         let _ = reply.send(Outcome::Error("Invalid client project manifest".into()));
         return Ok(());
     }
@@ -235,7 +235,7 @@ async fn serve_epoch(mut link: HostLink, options: &Options, data: &Path, host: A
                             // binding requires closing the epoch first.
                             let additive = compute.roots.read().expect("compute roots")
                                 .values().all(|old| active.contains(old));
-                            if !additive || remote_workspaces::validate(&active).is_err() {
+                            if !additive || lyra_protocol::workspace_manifest::validate(&active).is_err() {
                                 let _ = reply.send(Outcome::Error("Project changes require a fresh connection".into()));
                                 handle.close();
                                 break;

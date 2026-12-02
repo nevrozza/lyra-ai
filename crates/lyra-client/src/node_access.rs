@@ -1,5 +1,5 @@
-//! Persistent laptop-owner access gate, shared by local dashboard and SSH
-//! Node processes. A session captures one generation before reading policy.
+//! Persistent workspace-owner access gate shared by local UI and paired sessions.
+//! A session captures one generation before reading policy.
 //! Every revocation rotates it, so reopening access cannot revive old sessions.
 use std::{fs, io::{self, Read}, path::PathBuf};
 use serde::{Deserialize, Serialize};
@@ -98,15 +98,6 @@ pub(super) fn set_blocked(blocked: bool) -> io::Result<State> {
     })
 }
 
-/// Block new admissions and invalidate every old generation before
-/// modifying local SSH authorization. A failed operation stays blocked.
-pub(super) fn block_and_change<T>(change: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
-    locked(|| {
-        write(&new_state(true)?)?;
-        change()
-    })
-}
-
 /// Before changing the saved policy, permanently invalidate all admitted
 /// sessions. Admission takes the same lock before reading its profile; a
 /// session that read the older profile cannot capture the newer generation.
@@ -122,10 +113,6 @@ pub(super) fn change_policy<T>(change: impl FnOnce() -> io::Result<T>) -> io::Re
 pub(super) struct Admission { generation: String }
 
 impl Admission {
-    pub(super) fn capture() -> io::Result<Self> {
-        Self::capture_optional()?.ok_or_else(|| invalid("NODE_ACCESS_BLOCKED: remote access disabled by workspace owner"))
-    }
-
     /// The paired link is allowed to exist with no workspace grant.
     /// Read the blocked flag and generation together, not via two reads.
     pub(super) fn capture_optional() -> io::Result<Option<Self>> {

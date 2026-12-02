@@ -11,14 +11,14 @@ fn invalid(message: impl Into<String>) -> io::Error {
 
 pub(super) struct Compute {
     pub(super) alias: String,
-    pub(super) roots: std::sync::RwLock<std::collections::BTreeMap<u64, super::remote_workspaces::RemoteRoot>>,
+    pub(super) roots: std::sync::RwLock<std::collections::BTreeMap<u64, lyra_protocol::workspace_manifest::RemoteRoot>>,
     pub(super) link: Handle,
     pub(super) slot: tokio::sync::Mutex<()>,
     pub(super) pi_runtime: super::compute_worker::Runtime,
 }
 
 impl Compute {
-    pub(super) fn root(&self, id: u64) -> Option<super::remote_workspaces::RemoteRoot> {
+    pub(super) fn root(&self, id: u64) -> Option<lyra_protocol::workspace_manifest::RemoteRoot> {
         self.roots.read().expect("compute roots").get(&id).cloned()
     }
 
