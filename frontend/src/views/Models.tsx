@@ -1,0 +1,71 @@
+import { useMemo, useState } from 'react';
+import type { Metrics, Snapshot } from '../api/types';
+import { useConnection } from '../state/connections';
+import { useMetrics } from '../state/metrics';
+import { useUi } from '../state/ui';
+import { QueryState } from '../components/QueryState';
+
+const isRs = (name: string) => name.startsWith('rustingstrata::');
+const sameModel = (left: string, right: string) => left === right || left === right + ':latest' || left + ':latest' === right;
+function modelState(name: string, data: Metrics, run?: Snapshot) {
+  const rs = isRs(name);
+  const resident = data.rustingstrata_residency;
+  const loaded = rs ? resident?.model === name : data.models?.some(model => sameModel(model.name, name));
+  const active = Object.values(run?.delegations ?? {}).filter(task => task.model === name);
+  const action = run?.operation_model === name ? run.model_action : null;
+  if (run?.benchmark_running && run.operation_model === name) return ['running', 'Бенчмарк'];
+  if (action === 'unload') return ['loading', 'Выгружается'];
+  if ((action === 'load' || action === 'pin') && !loaded ||
+      (rs && resident?.loading && resident.model === name) ||
+      (!loaded && active.some(task => task.phase === (rs ? 'preparing_provider' : 'awaiting_first_token'))))
+    return ['loading', 'Загружается'];
+  if (active.some(task => task.phase === 'generating')) return ['running', 'Обработка запроса'];
+  if (active.some(task => task.phase === 'awaiting_first_token')) return ['running', 'Ожидает первый токен'];
+  if (active.length) return ['running', 'Подготовка запроса'];
+  if (loaded) return ['resident', 'В памяти'];
+  if (rs ? !data.rustingstrata_catalog_online : !Array.isArray(data.installed_models)) return ['unknown', 'Нет связи'];
+  return ['idle', 'Не загружена'];
+}
+type Provider = 'both' | 'ollama' | 'rs';
+
+export function Models() {
+  const metrics = useMetrics();
+  const run = useConnection(state => state.local);
+  const selected = useUi(state => state.model);
+  const select = useUi(state => state.selectModel);
+  const [provider, setProvider] = useState<Provider>('both');
+  const data = metrics.data;
+  const sections = useMemo(() => {
+    if (!data) return [];
+    const ollama = data.installed_models ?? data.cached_ollama_models ?? [];
+    const rs = data.rustingstrata_catalog_online ? data.inference_models.filter(isRs) : data.cached_rustingstrata_models ?? [];
+    return [
+      { id: 'ollama', title: 'Ollama', names: ollama, live: data.installed_models !== null },
+      { id: 'rs', title: 'RustingStrata', names: rs, live: data.rustingstrata_catalog_online },
+    ].filter(section => provider === 'both' || section.id === provider);
+  }, [data, provider]);
+  return <section className="panel react-models">
+    <header className="panel-header"><h2>Модели</h2>
+      <div className="react-segments">{(['both', 'ollama', 'rs'] as const).map(item =>
+        <button type="button" key={item} aria-pressed={provider === item} onClick={() => setProvider(item)}>
+          {item === 'both' ? 'Оба' : item === 'rs' ? 'RS' : 'Ollama'}
+        </button>)}</div>
+    </header>
+    <div className="panel-body">
+      <QueryState data={data} pending={metrics.isPending} error={metrics.error}>
+        {data && sections.map(section => <div key={section.id} className="react-model-section">
+          <div className="model-list-section"><span>{section.title}</span><span className="secondary">{section.live ? section.names.length : 'Нет связи · кэш'}</span></div>
+          <ul className="model-list">{section.names.map(name => {
+            const [mode, label] = modelState(name, data, run);
+            const displayName = Object.hasOwn(data.inference_model_labels ?? {}, name) ? data.inference_model_labels![name] : (isRs(name) ? name.slice('rustingstrata::'.length) : name);
+            return <li key={name}><button type="button" aria-pressed={name === selected} onClick={() => select(name)}>
+              <span className="list-model-identity"><span className="list-model-name">{displayName}</span></span>
+              <span className="list-model-status"><span className="list-model-state"><span className="model-dot" data-state={mode} aria-hidden="true"/>{label}</span></span>
+            </button></li>;
+          })}</ul>
+          {!section.names.length && <p className="secondary">Нет моделей.</p>}
+        </div>)}
+      </QueryState>
+    </div>
+  </section>;
+}

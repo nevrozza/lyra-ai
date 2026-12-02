@@ -1,0 +1,29 @@
+.react-dashboard { max-width: 1440px; }
+.react-dashboard .topbar { flex-wrap: wrap; }
+.react-content { display: grid; gap: 16px; padding-top: 16px; align-items: start; }
+.react-overview { grid-template-columns: minmax(0, 1fr) minmax(0, .7fr); }
+.react-overview .react-projects { grid-column: 1 / -1; }
+.migration-note { padding-top: 10px; }
+.react-dashboard select { min-width: 0; max-width: 100%; color: var(--text); background: var(--surface-inset); border: 1px solid var(--line); padding: 8px; border-radius: 7px; }
+.react-project-grid { display: grid; grid-template-columns: minmax(180px, 250px) minmax(0, 1fr); min-height: 360px; }
+.react-project-tree { display: grid; align-content: start; gap: 4px; padding: 12px; border-right: 1px solid var(--line); min-width: 0; }
+.react-project-tree h3 { margin: 12px 0 4px; font-size: .9rem; overflow-wrap: anywhere; }
+.react-project-tree details { padding-left: 8px; }
+.react-project-tree summary { font-size: .83rem; color: var(--muted); padding: 6px 0; overflow-wrap: anywhere; }
+.react-chat-row { display: flex; justify-content: space-between; gap: 8px; width: 100%; text-align: left; padding: 8px; background: transparent; color: var(--text); font-size: .83rem; font-weight: 500; white-space: normal; overflow-wrap: anywhere; }
+.react-chat-row:hover:not(:disabled), .react-chat-row[aria-pressed="true"] { background: var(--surface-hover); color: var(--accent); }
+.react-chat { min-width: 0; padding: 18px; }
+.react-chat header { display: grid; gap: 4px; padding-bottom: 12px; border-bottom: 1px solid var(--line); }
+.react-messages { display: grid; gap: 12px; margin-top: 16px; }
+.react-message { min-width: 0; display: grid; gap: 6px; padding: 10px 12px; border-radius: 10px; background: var(--surface-inset); }
+.react-message[data-role="user"] { margin-left: 12%; background: var(--surface-hover); }
+.react-message-text { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.55; }
+.react-segments { display: flex; flex-wrap: wrap; gap: 4px; }
+.react-segments button { padding: 6px 10px; background: var(--surface-inset); color: var(--muted); font-size: .8rem; }
+.react-segments button[aria-pressed="true"] { color: var(--accent); background: var(--surface-hover); }
+.react-model-section + .react-model-section { margin-top: 16px; }
+.react-system-grid { display: grid; gap: 12px; }
+@media (max-width: 720px) {
+  .react-overview, .react-project-grid { grid-template-columns: minmax(0, 1fr); }
+  .react-project-tree { border-right: 0; border-bottom: 1px solid var(--line); }
+}

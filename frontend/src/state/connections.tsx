@@ -15,9 +15,10 @@ interface ConnectionState {
 export const useConnection = create<ConnectionState>(() => ({ online: false }));
 
 function invalidate(scope: Scope, previous: Snapshot | undefined, next: Snapshot) {
-  if (!previous || previous.projects_revision !== next.projects_revision)
+  if (!previous || previous.projects_revision !== next.projects_revision) {
     void queries.invalidateQueries({ queryKey: keys.projects(scope) });
-  if (!previous) void queries.invalidateQueries({ queryKey: keys.histories(scope) });
+    void queries.invalidateQueries({ queryKey: keys.histories(scope) });
+  }
   else for (const chat of changedHistory(previous, next)) {
     const prefix = keys.histories(scope);
     void queries.invalidateQueries({ predicate: query =>
@@ -54,7 +55,7 @@ function LocalEvents() {
   return null;
 }
 
-export function usePairing() {
+export function usePairing(poll = false) {
   return useQuery({
     queryKey: keys.pairing,
     // Retain only public-to-owner identity/epoch metadata, never pairing codes.
@@ -66,7 +67,7 @@ export function usePairing() {
         dashboard_epoch: status.dashboard_epoch ?? null,
       };
     },
-    staleTime: 2_000, refetchInterval: 2_000, refetchOnMount: false,
+    staleTime: 2_000, enabled: poll, refetchInterval: poll ? 2_000 : false, refetchOnMount: false,
   });
 }
 
@@ -80,7 +81,7 @@ export function useProjectScope(): Scope | undefined {
 
 function ClientEvents() {
   const device = useUi(state => state.device);
-  const pairing = usePairing();
+  const pairing = usePairing(true);
   const scope = useProjectScope();
   const active = scope?.kind === 'client' && scope.epoch ? scope : undefined;
   const snapshot = useQuery({
