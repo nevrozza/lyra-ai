@@ -18,10 +18,12 @@ use crate::{
     server::{execution, pi, providers::{ModelRef, Provider, resolve_model}},
 };
 
+mod fifo;
 mod scheduler;
 mod worker;
 mod workflow;
-pub(in crate::server) use scheduler::dispatch;
+pub(in crate::server) use fifo::Order;
+pub(in crate::server) use scheduler::{dispatch, direct_admission};
 use crate::server::delegation_quality as quality;
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq)]
@@ -68,6 +70,9 @@ impl Status {
 
 #[derive(Clone, Deserialize, Serialize)]
 pub(in crate::server) struct Job {
+    // Host-issued admission order, not a client timestamp or catalog ID.
+    #[serde(default)]
+    fifo: u64,
     model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     model_reason: Option<String>,
@@ -814,6 +819,7 @@ pub(in crate::server) async fn cancel(app: Arc<App>, key: SessionKey, by_user: b
 
 impl Store {
     fn retry_task(&self, input: Retry) -> Result<TaskView> {
+        let mut order = self.fifo.lock();
         if input.prompt.trim().is_empty() || input.prompt.len() > 32_000 {
             return Err(invalid(
                 "Укажите краткое состояние и оставшуюся работу до 32000 байт.",
@@ -868,6 +874,7 @@ impl Store {
                 .ok_or_else(|| invalid("Исходный запрос задачи недоступен."))?;
             prompt.context_tokens = input.context_tokens.or_else(|| previous.and_then(NonZeroU32::new));
             prompt.retry_prompt = Some(format!("{}\n\n{}",input.prompt,&evidence[..evidence.floor_char_boundary(2500)]));
+            job.fifo = self.fifo.stamp(&mut order)?;
             job.status = Status::Queued;
             job.result = None;
             job.dispatch = None;
@@ -1089,6 +1096,7 @@ impl Store {
         mut result: JobResult,
         candidates: &[workflow::Candidate],
     ) -> Result<Option<quality::Event>> {
+        let mut order = self.fifo.lock();
         self.change_if(|catalog| {
             let project = catalog
                 .projects
@@ -1134,7 +1142,9 @@ impl Store {
             let folder = session.folder.clone();
             let group = session.group.clone();
             let mut ids = Vec::with_capacity(next.len());
+            let fifo = if next.is_empty() { 0 } else { self.fifo.stamp(&mut order)? };
             for mut step in next {
+                step.job.fifo = fifo;
                 catalog.next_id += 1;
                 step.job.after = step.after.into_iter().map(|index| ids[index]).collect();
                 ids.push(catalog.next_id);
@@ -1167,6 +1177,7 @@ impl Store {
     }
 
     fn enqueue_with_revision(&self, input: Enqueue, origin: MessageOrigin, revision: Option<String>) -> Result<Vec<TaskView>> {
+        let mut order = self.fifo.lock();
         self.change_if(|catalog| {
             let project = catalog.projects.iter_mut().find(|project| project.id == input.project_id)
                 .ok_or_else(|| missing("Project"))?;
@@ -1175,6 +1186,7 @@ impl Store {
             if let Some(existing) = existing_batch(project, &input, origin, revision.as_deref())? {
                 return Ok((existing, false));
             }
+            let fifo = self.fifo.stamp(&mut order)?;
             // A multi-step batch or automatic workflow is one group by default.
             let group_name = if input.group_id.is_none() && input.group_name.is_none()
                 && (input.group_brief.is_some() || input.tasks.len() > 1 || input.tasks.iter().any(|task| task.follow_up.is_some()))
@@ -1232,6 +1244,7 @@ impl Store {
                     archived: false,
                     mode: super::ChatMode::Work,
                     job: Some(Job {
+                        fifo,
                         model: new.model,
                         model_reason: new.model_reason,
                         quality:new.quality,
@@ -1442,7 +1455,7 @@ impl Store {
                 tasks.push(TaskView::from_session(project.id, session).expect("queued job"));
             }
         }
-        tasks.sort_by_key(|task| task.project_session_id);
+        tasks.sort_by_key(|task| (task.job.fifo, task.project_session_id));
         Ok(tasks)
     }
 
@@ -1561,7 +1574,6 @@ impl Project {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::scheduler::preferred_ready_index;
 
     #[test]
     fn folderless_queue_reserves_the_internal_workspace() {
@@ -1898,36 +1910,6 @@ mod tests {
         assert!(store.set_job(&key, &[Status::Interrupted], Status::Cancelled, None).unwrap());
         assert!(store.retry_task(retry(true)).is_err());
         assert!(store.block_failed_dependencies().unwrap());
-    }
-
-    #[test]
-    fn warm_dispatch_is_bounded_to_independent_serial_batch_steps() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::new(dir.path().join("data"));
-        let project = store.save(super::super::SaveProject {
-            id: None, name: "Project".into(), folders: Some(vec![dir.path().to_path_buf()]),
-        }).unwrap();
-        store.enqueue(serde_json::from_value(json!({
-            "project_id":project.id, "batch_id":"batch",
-            "tasks":[
-                {"name":"A","model":"cold","prompt":"A"},
-                {"name":"B","model":"warm","prompt":"B"},
-                {"name":"C","model":"warm","prompt":"C"}
-            ]
-        })).unwrap(), MessageOrigin::Orchestrator).unwrap();
-        let mut ready=store.ready_tasks().unwrap();
-        assert_eq!(ready.len(),3);
-        let warm=|task:&TaskView|task.job.model=="warm";
-        assert_eq!(preferred_ready_index(&ready,None,warm),Some(1));
-        assert_eq!(preferred_ready_index(&ready,Some(ready[0].project_session_id),warm),None);
-        ready[1].job.parallel=true;
-        assert_eq!(preferred_ready_index(&ready,None,warm),None);
-        ready[1].job.parallel=false;
-        ready[1].job.role=Some(pi::Role::Review);
-        assert_eq!(preferred_ready_index(&ready,None,warm),None);
-        ready[1].job.role=None;
-        ready[1].job.batch_id=Some("other".into());
-        assert_eq!(preferred_ready_index(&ready,None,warm),None);
     }
 
     #[test]

@@ -348,12 +348,12 @@ async fn serve_epoch(mut link: HostLink, options: &Options, data: &Path, host: A
     }
     dashboard.install_remote(&app)?;
     let mut background = JoinSet::new();
-    background.spawn(projects::queue::dispatch(app.clone()));
     background.spawn(super::discover_startup_models(app.clone(), options.model.clone()));
     let mut calls = JoinSet::new();
     // The manifest reply is the application readiness checkpoint, not merely
     // the TLS handshake. Queued work has the exact epoch's approved roots.
     if reply.send(Outcome::Ok(project_mapping(&app))).is_ok() {
+        app.queue_ready.store(true, std::sync::atomic::Ordering::Release);
         background.spawn(super::paired_metrics::publish(app.clone(), handle.clone(), host.clone(), device.clone()));
         loop {
             tokio::select! {

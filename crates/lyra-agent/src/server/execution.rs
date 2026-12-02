@@ -99,13 +99,10 @@ pub(super) async fn run_pi(
     // lock as archive, mode/folder changes and queue reservations. Queued
     // workers already have their reservation and persisted Running state.
     let admission = if reserved.is_none() {
-        Some(app.context_admission.lock().await)
+        Some(projects::queue::direct_admission(&app).await?)
     } else {
         None
     };
-    if admission.is_some() && app.other_scope_busy() {
-        return Err("The other Lyra workspace is executing; wait for its work or enqueue this task".into());
-    }
     let session_id = Some(owner_id);
     let requested_workspace = request.workspace;
     let chat_session_id = request.chat_session_id.unwrap_or(owner_id);

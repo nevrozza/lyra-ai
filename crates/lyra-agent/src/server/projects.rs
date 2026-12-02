@@ -38,6 +38,7 @@ type Result<T> = std::result::Result<T, HttpError>;
 
 pub(super) struct Store {
     directory: PathBuf,
+    fifo: Arc<queue::Order>,
     lock: Mutex<()>,
     cache: lyra_workspace::storage::JsonCache<Catalog>,
     // One recent history checkpoint per view. Dashboard previews and compact
@@ -474,10 +475,16 @@ impl Store {
     pub(super) fn new(directory: PathBuf) -> Self {
         Self {
             directory,
+            fifo: Arc::new(queue::Order::default()),
             lock: Mutex::new(()),
             cache: Default::default(),
             history_cache: Default::default(),
         }
+    }
+
+    pub(super) fn with_fifo(mut self, fifo: Arc<queue::Order>) -> Self {
+        self.fifo = fifo;
+        self
     }
 
     // Paired catalogs contain only owner-bound, folderless projects.

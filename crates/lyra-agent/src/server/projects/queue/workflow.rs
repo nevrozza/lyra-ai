@@ -482,6 +482,7 @@ Return one JSON verdict. Use {"status":"pass","summary":"change made or confirme
         NextStep {
             name,
             job: Job {
+                fifo: 0, // Assigned when the workflow step is persisted.
                 model: model.to_owned(),
                 model_reason: Some(match stage { Stage::Review=>"Review model specified by workflow configuration",Stage::LegacyFix|Stage::BatchFix=>"Correction model proposed by reviewer",Stage::Launch=>"Startup verification model configured by orchestrator",Stage::Implementation=>"Configured implementation model" }.into()),
                 quality:None,
