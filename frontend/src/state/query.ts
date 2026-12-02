@@ -29,7 +29,7 @@ export const keys = {
 queries.getQueryCache().subscribe(event => {
   if (event.type !== 'observerRemoved') return;
   const cache = queries.getQueryCache();
-  for (const [type, limit] of [['history', 8], ['model-record', 6], ['context-estimate', 4]] as const) {
+  for (const [type, limit] of [['history', 8], ['model-record', 6], ['context-estimate', 4], ['model-evidence', 4]] as const) {
     const inactive = cache.findAll({
       predicate: query => query.queryKey.includes(type) && query.getObserversCount() === 0,
     }).sort((a, b) => b.state.dataUpdatedAt - a.state.dataUpdatedAt);

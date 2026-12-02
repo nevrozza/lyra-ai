@@ -47,6 +47,8 @@ function invalidate(scope: Scope, previous: Snapshot | undefined, next: Snapshot
         previous.benchmark_revision !== next.benchmark_revision)
       queueInvalidation(keys.metrics, { queryKey: keys.metrics });
     if (!previous || previous.benchmark_revision !== next.benchmark_revision) {
+      const evidence = ['global','model-evidence'];
+      queueInvalidation(evidence, {queryKey:evidence});
       const prefix = ['global', 'model-record'];
       queueInvalidation(prefix, { queryKey: prefix });
       const analysis = ['global', 'benchmark-analysis'];

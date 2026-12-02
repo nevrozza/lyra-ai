@@ -57,6 +57,7 @@ interface EstimateMemory {
   source?: string; total_bytes_excluding_unknown_kv?: number; best_gpu_vram_available_bytes?: number;
   required_ram_bytes?: number; ram_available_bytes?: number; kv_included?: boolean;
   vram_shortfall_bytes?: number; ram_shortfall_bytes?: number; runtime_rejected?: boolean;
+  runtime_adjusted?:boolean;speed_approved?:boolean;
 }
 export interface ContextEstimate {
   auto_context_tokens?: number | null; auto_context_source?: string; auto_context_reason?: string;
@@ -102,6 +103,7 @@ export function useModelMutation(channel = 'control') {
         /\/rustingstrata\/(connect|disconnect)$/.test(path) ? 'rs-catalog' : null;
       if (name) queueInvalidation(settingsKey(name), { queryKey: settingsKey(name) });
       if (name === 'roles') queueInvalidation(['global', 'roles'], { queryKey: ['global', 'roles'] });
+      if (path.startsWith('/model/runtime-profiles')||path.startsWith('/model/delegation-quality')) queueInvalidation(['global','model-evidence'],{queryKey:['global','model-evidence']});
       if (path === '/model/resources') queueInvalidation(['global', 'context-estimate'], { queryKey: ['global', 'context-estimate'] });
       if (path === '/model/rustingstrata/settings') queueInvalidation(settingsKey('rs-catalog'), { queryKey: settingsKey('rs-catalog') });
       if (path.endsWith('/analysis')) queueInvalidation(['global', 'benchmark-analysis'], { queryKey: ['global', 'benchmark-analysis'] });

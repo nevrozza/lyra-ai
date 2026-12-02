@@ -32,7 +32,8 @@ Migration checklist:
 - [ ] Projects: final parity, command approval integration and integration checks.
 - [x] Read-only model catalogs and model activity state; basic system telemetry.
 - [x] Model load/pin/unload, descriptions, aliases, context/Auto estimates, Code Mode, basic benchmark results and ordered queues, separate export and analysis, server routing and roles, engine controls and RS import (code migrated; integration unverified).
-- [ ] Models: advanced benchmark scenario/diff/report parity, runtime/quality evidence and final UI polish.
+- [x] Detailed V5, Code Mode verification, scenario reruns and long-context tables; lazy runtime profiles, Auto forecasts and separate quality feedback.
+- [ ] Models: final UI polish and integration verification.
 - [x] Resource budgets and engine autostart settings.
 - [x] Owner-only connection preferences, pairing/revocation, engine permission, network viewer toggle, managed Pi runtime inventory/install/remove, Windows launcher actions.
 - [ ] System: detailed RAM/GPU charts and integration verification.

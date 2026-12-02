@@ -5,6 +5,7 @@ import type { Metrics, Snapshot } from '../api/types';
 import { useEstimate, useModelMutation, useModelRecord } from '../state/model-data';
 import { QueryState } from '../components/QueryState';
 import { BenchmarkResults } from './BenchmarkResults';
+import { RuntimeEvidence } from './RuntimeEvidence';
 
 const presets = [2048, 4096, 8192, 16384, 32768, 65536, 131072];
 const mem = (n?: number) => n == null ? '—' : (n / 2 ** 30).toFixed(2) + ' GiB';
@@ -88,6 +89,7 @@ export function ModelDetails({ name, data, run }: { name: string; data: Metrics;
               if ((await action.perform(rs ? modelPrefix(name) + '/preferences' : '/model/description', rs ? { model: name, description } : { description }, name)).ok) setDescription(undefined);
             }}>Сохранить описание</button></details>
           <BenchmarkResults record={saved} estimate={estimate.data} name={name} blocked={blocked||engineBlocked}/>
+          <RuntimeEvidence name={name} blocked={busy||!canControlModels()}/>
         </>}
       </QueryState>
     </div>
