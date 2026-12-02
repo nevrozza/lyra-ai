@@ -1,16 +1,16 @@
 import { create } from 'zustand';
 import { validDevice } from '../api/scope';
-import { dashboardLocation, isView, type View } from './navigation';
+import { dashboardLocation, isView, initialDevice, type View } from './navigation';
 
 type Selection = { project: number; chat: number };
 function initial() {
   const params = new URLSearchParams(window.location.search);
-  const device = params.get('device') ?? params.get('client');
+  const device = initialDevice(window.location.pathname, params);
   let view: unknown = params.get('view');
   if (!isView(view)) {
     try { view = localStorage.getItem('lyra.dashboard.view'); } catch { /* optional storage */ }
   }
-  return { view: isView(view) ? view : 'projects' as const, device: validDevice(device) ? device : null };
+  return { view: isView(view) ? view : 'projects' as const, device };
 }
 interface UiState {
   view: View;

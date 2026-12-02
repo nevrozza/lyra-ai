@@ -17,6 +17,7 @@ export function App() {
   const view = useUi(state => state.view);
   const navigate = useUi(state => state.navigate);
   const online = useConnection(state => state.online);
+  const uiChanged = useConnection(state => state.uiChanged);
   useEffect(() => {
     const restore = () => useUi.getState().restoreLocation();
     window.addEventListener('popstate', restore);
@@ -35,7 +36,8 @@ export function App() {
       <div className="connection" data-state={online ? 'online' : 'waiting'} role="status"><span/>{online ? 'Подключено' : 'Переподключение'}</div>
     </header>
     <CommandApproval/>
-    <div className="migration-note secondary">React · промежуточная версия (в Vite только чтение)</div>
+    {import.meta.env.DEV && <div className="migration-note secondary">React · Vite, только чтение</div>}
+    {uiChanged && <section className="panel"><div className="panel-body react-composer-actions"><span>Lyra обновилась. Перезагрузи интерфейс после завершения текущей работы.</span><button className="unload" onClick={()=>{if(window.confirm('Обновить интерфейс? Несохранённые черновики могут быть потеряны.'))location.reload();}}>Обновить интерфейс</button></div></section>}
     <div className={view === 'overview' ? 'react-overview react-content' : 'react-content'}>
       {(view === 'projects' || view === 'overview') && <Projects />}
       {(view === 'models' || view === 'overview') && <Models />}

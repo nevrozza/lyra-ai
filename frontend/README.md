@@ -67,3 +67,5 @@ The ordinary Cargo build remains unchanged until migration parity and build
 verification are complete. Rebuild the frontend before compiling after edits.
 Cargo never runs npm implicitly. The installed binaries do not need a frontend
 server or the dist directory.
+
+The embedded dashboard exposes a content revision, and detects updated binaries without automatically reloading the current tab. Old client links never fall back silently to the local workspace.

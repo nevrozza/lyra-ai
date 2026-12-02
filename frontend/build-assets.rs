@@ -22,6 +22,7 @@ pub fn embed() {
     let client = dist.join("client.html");
     regular(&index);
     regular(&client);
+    assert!(fs::read_to_string(&index).expect("Read frontend index").contains("__LYRA_UI_REVISION__"), "Frontend index is missing its UI revision marker");
     let assets = dist.join("ui-assets");
     let metadata = fs::symlink_metadata(&assets).expect("Missing compiled frontend assets; run npm run build in frontend");
     assert!(metadata.is_dir() && !metadata.file_type().is_symlink(), "Invalid frontend asset directory");

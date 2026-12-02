@@ -7,9 +7,11 @@ import type { PairStatus, Snapshot } from '../api/types';
 import { changedHistory } from './revisions';
 import { keys, queries, queueInvalidation } from './query';
 import { useUi } from './ui';
+import { unresolvedClient } from './navigation';
 
 interface ConnectionState {
   online: boolean;
+  uiChanged?: boolean;
   local?: Snapshot;
   client?: { device: string; epoch: string; snapshot: Snapshot };
 }
@@ -77,13 +79,15 @@ function LocalEvents() {
         previous = undefined;
         return;
       }
-      useConnection.setState({ online: true, local: next });
+      const revision = document.querySelector<HTMLMetaElement>('meta[name="lyra-ui-revision"]')?.content;
+      const uiChanged = !import.meta.env.DEV && !!revision && !!next.ui_revision && revision !== next.ui_revision;
+      useConnection.setState({ online: true, local: next, uiChanged });
       invalidate(localScope, previous, next);
       previous = next;
     };
     source.onerror = () => {
       previous = undefined;
-      useConnection.setState({ online: false });
+      useConnection.setState({ online: false, client: undefined });
     };
     }
     connect();
@@ -124,20 +128,30 @@ export function useProjectScope(): Scope | undefined {
 
 function ClientEvents() {
   const pairing = usePairing(true);
+  const online = useConnection(state => state.online);
+  const device = useUi(state => state.device);
+  useEffect(() => {
+    // Preserve the old bare /client-dashboard URL, but pin only once to an
+    // authoritative enrollment. Invalid explicit identifiers remain blocked.
+    const params = new URLSearchParams(location.search);
+    if (device === unresolvedClient && location.pathname === '/client-dashboard' &&
+        !params.has('device') && !params.has('client') && pairing.isSuccess && pairing.data.device_id)
+      useUi.getState().chooseDevice(pairing.data.device_id);
+  }, [device, pairing.isSuccess, pairing.data?.device_id]);
   const scope = useProjectScope();
   const active = scope?.kind === 'client' && scope.epoch ? scope : undefined;
   const snapshot = useQuery({
     queryKey: active ? keys.snapshot(active) : ['inactive-client-snapshot'],
-    enabled: Boolean(active),
+    enabled: online && Boolean(active),
     queryFn: ({ signal }) => readScoped<Snapshot>(active!, '/dashboard/snapshot', AbortSignal.any([signal, AbortSignal.timeout(6000)])),
     refetchInterval: 500, staleTime: 0, gcTime: 0, retry: false,
   });
   const previous = useRef<{ key: string; snapshot: Snapshot } | undefined>(undefined);
   useEffect(() => {
-    if (!active || !snapshot.data || snapshot.isError || snapshot.data.closed) {
+    if (!online || !active || !snapshot.data || snapshot.isError || snapshot.data.closed) {
       useConnection.setState({ client: undefined });
       previous.current = undefined;
-      if (active && (snapshot.isError || snapshot.data?.closed))
+      if (online && active && (snapshot.isError || snapshot.data?.closed))
         queueInvalidation(keys.pairing, { queryKey: keys.pairing });
       return;
     }
@@ -146,7 +160,7 @@ function ClientEvents() {
     const before = previous.current?.key === key ? previous.current.snapshot : undefined;
     invalidate(active, before, snapshot.data);
     previous.current = { key, snapshot: snapshot.data };
-  }, [active?.device, active?.epoch, snapshot.data, snapshot.isError]);
+  }, [online, active?.device, active?.epoch, snapshot.data, snapshot.isError, snapshot.dataUpdatedAt]);
   useEffect(() => {
     // Definitive re-enrollment invalidates the old device's cached content.
     // A transient status failure hides the data but does not erase the cache.

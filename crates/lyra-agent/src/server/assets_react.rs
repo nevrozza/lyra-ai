@@ -12,13 +12,14 @@ static UI_REVISION: LazyLock<String> = LazyLock::new(|| {
     format!("{:016x}", hash.finish())
 });
 
+static DASHBOARD_HTML: LazyLock<String> = LazyLock::new(|| embedded::DASHBOARD_HTML.replace("__LYRA_UI_REVISION__", revision()));
 pub(super) fn revision() -> &'static str { &UI_REVISION }
-pub(super) async fn client_page() -> Html<&'static str> { Html(embedded::DASHBOARD_HTML) }
+pub(super) async fn client_page() -> Html<&'static str> { Html(DASHBOARD_HTML.as_str()) }
 pub(super) fn routes() -> Router<Arc<App>> { shared_routes(false).route("/client-dashboard", get(client_page)) }
 
 pub(super) fn shared_routes<S: Clone + Send + Sync + 'static>(_compute: bool) -> Router<S> {
     embedded::routes()
-        .route("/", get(|| async { Html(embedded::DASHBOARD_HTML) }))
+        .route("/", get(|| async { Html(DASHBOARD_HTML.as_str()) }))
         .route("/lyra.svg", get(|| async { ([(header::CONTENT_TYPE, "image/svg+xml")], include_str!("../../../../assets/lyra.svg")) }))
         .route("/lyra.webmanifest", get(|| async { ([(header::CONTENT_TYPE, "application/manifest+json")], include_str!("../../../../web/lyra.webmanifest")) }))
         .route("/service-worker.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("../../../../web/service-worker.js")) }))
