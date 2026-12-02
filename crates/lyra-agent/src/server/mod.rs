@@ -104,7 +104,9 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
         if !managed_runtime::supported() {
             return Err(std::io::Error::other("Managed Pi installation is Windows-only"));
         }
-        managed_runtime::ensure_selected(true).await?;
+        if let Some(installed) = managed_runtime::ensure_selected(true).await? {
+            println!("Using managed Pi {} in Local mode", installed.version);
+        }
     }
     let native_policy = if options.native_command_sandbox {
         Some(sandbox::Policy::local(options.windows_sandbox_codex.clone().zip(options.windows_sandbox_home.clone()))?)
