@@ -14,11 +14,8 @@ mod paired_metrics;
 mod paired_engines;
 mod paired_host_ui;
 mod owner_http;
-mod paired_client;
 mod remote_workspaces;
 mod remote_fs;
-mod node_approval;
-mod node_access;
 mod context_policy;
 mod execution;
 mod mcp;
@@ -27,7 +24,6 @@ mod model_inspection;
 mod mcp_servers;
 mod models;
 mod node;
-mod workspace_policy;
 mod sandbox;
 mod ollama_service;
 mod pi;
@@ -85,10 +81,6 @@ struct App {
     command_slot: Mutex<()>,
     strata_models: Arc<rustingstrata::Models>,
     ollama_service: Arc<ollama_service::Service>,
-}
-
-pub(super) fn standalone_client_main() -> std::io::Result<()> {
-    paired_client::main()
 }
 
 pub(super) fn run_compute_worker(plan: &std::path::Path) -> std::io::Result<i32> {

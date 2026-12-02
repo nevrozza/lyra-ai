@@ -9,3 +9,4 @@ pub mod mcp;
 pub mod orchestrator_skill;
 pub mod owner_http;
 pub mod workspace_manifest;
+pub mod workspace_wire;

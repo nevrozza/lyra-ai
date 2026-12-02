@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/lyra-protocol", "crates/lyra-workspace"]
+members = ["crates/lyra-protocol", "crates/lyra-workspace", "crates/lyra-client"]
 default-members = ["."]
 resolver = "3"
 

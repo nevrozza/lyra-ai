@@ -2,6 +2,7 @@
 use std::path::{Path, PathBuf};
 
 pub mod command;
+pub mod data_paths;
 pub mod process_tree;
 pub mod remote_fs;
 pub mod sandbox;

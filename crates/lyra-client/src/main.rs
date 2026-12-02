@@ -3,13 +3,26 @@
 use std::{fs, io::{self, BufRead, IsTerminal, Read}, path::PathBuf, sync::Arc, time::Duration};
 
 use clap::{Parser, Subcommand};
-use lyra_agent::{
+use lyra_protocol::{
     client_store::{ClientStore, LocalMcp},
     client_tls::{self, Pairing},
 };
 use tokio::{net::TcpListener, sync::watch};
 
-use super::{node, node_access, node_approval, remote_fs, remote_workspaces, workspace_policy};
+use lyra_workspace::{remote_fs, sandbox, storage, data_paths::{agent_data_directory, client_data_directory}};
+use lyra_protocol::{owner_http, workspace_manifest as remote_workspaces};
+
+mod node;
+mod node_access;
+mod node_approval;
+mod workspace_policy;
+
+static CLIENT_DATA: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+fn data_directory() -> PathBuf {
+    CLIENT_DATA.get().expect("client data initialized before serving").clone()
+}
+
 #[path = "paired-client/projects.rs"]
 mod projects;
 #[path = "paired-client/workspace.rs"]
@@ -89,7 +102,7 @@ fn private_data() -> io::Result<PathBuf> {
     base.canonicalize()
 }
 
-pub(super) fn main() -> io::Result<()> {
+fn main() -> io::Result<()> {
     let args = Args::parse();
     let data = private_data()?;
     crate::CLIENT_DATA.set(data.clone()).map_err(|_| io::Error::other("Client data already initialized"))?;
@@ -156,7 +169,7 @@ async fn serve(data: PathBuf, store: ClientStore, port: u16, desktop: bool) -> i
     let local_mcp = LocalMcp::open(&data)?;
     let projects = Arc::new(projects::Live::open(data)?);
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
-    let owner = super::owner_http::Owner::new(listener.local_addr()?)?;
+    let owner = owner_http::Owner::new(listener.local_addr()?)?;
     let (control, supervisor) = connection::Controller::new(store, projects.clone())?;
     let (stop, stop_rx) = watch::channel(false);
     let state = Arc::new(http::StateData {

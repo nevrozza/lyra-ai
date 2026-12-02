@@ -11,7 +11,7 @@ use axum::{
     response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
-use lyra_agent::{
+use lyra_protocol::{
     client_connection::ClientStatus,
     client_link::{Engine, EngineAction, Handle, Outcome, Request as Rpc},
     client_store::LocalMcp,
@@ -20,7 +20,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{connection, node_access, node_approval, projects};
-use crate::server::owner_http;
+use lyra_protocol::owner_http;
 
 pub(super) struct StateData {
     pub(super) owner: owner_http::Owner,
@@ -216,7 +216,7 @@ fn rpc_failure(error: std::io::Error) -> Response {
 
 async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(message): Json<Value>) -> Response {
     if headers.get("mcp-protocol-version").is_some_and(|value| {
-        !value.to_str().is_ok_and(crate::server::mcp::version_supported)
+        !value.to_str().is_ok_and(lyra_protocol::mcp::version_supported)
     }) {
         return StatusCode::BAD_REQUEST.into_response();
     }
@@ -233,7 +233,7 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(message): Jso
     // Serve the same embedded guide as resources/read even offline. The
     // guide describes the local tool schema; no remote inference needed.
     if message["method"] == "tools/call" && message["params"]["name"] == "get_orchestrator_skill" {
-        return Json(crate::server::mcp::guide_reply(&message)).into_response();
+        return Json(lyra_protocol::mcp::guide_reply(&message)).into_response();
     }
     // Never forward local authority operations to the compute peer.
     if message["method"] == "tools/call" && message["params"]["name"] == "register_project" {
@@ -242,8 +242,8 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(message): Jso
     // Codex can discover this local MCP even if the PC has not started yet.
     // The advertised compute-only schema is shared with the host; actual
     // calls still require a ready epoch and server-side authorization.
-    if let Some(mut reply) = crate::server::mcp::metadata(&message, true, || {
-        let mut instructions = crate::server::mcp::compute_instructions(
+    if let Some(mut reply) = lyra_protocol::mcp::metadata(&message, true, || {
+        let mut instructions = lyra_protocol::mcp::compute_instructions(
             "COMPUTE_ONLY: paired workspace client. The compute PC must be connected and ready for delegated work; use inspect for its current capabilities.");
         instructions.push_str("\nPaired workflow: register_project is the current Codex project directory. Create the intended folder locally if needed. Delegate only after status ready returns its numeric project_id; do not retry denied or unavailable access without owner authorization. Read the local orchestrator guide for the exact workflow.");
         instructions
