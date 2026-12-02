@@ -166,6 +166,7 @@ async fn serve(data: PathBuf, store: ClientStore, port: u16, desktop: bool) -> i
         return Err(io::Error::other("Desktop mode requires macOS and private parent pipes"));
     }
     if port == 0 { return Err(io::Error::other("Use a nonzero loopback port")); }
+    lyra_protocol::client_connection::init_connection_log(&data);
     let local_mcp = LocalMcp::open(&data)?;
     let projects = Arc::new(projects::Live::open(data)?);
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;

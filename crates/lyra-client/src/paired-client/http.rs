@@ -52,6 +52,7 @@ pub(super) fn routes(state: Shared) -> Router {
         .route("/local/pair", post(pair))
         .route("/local/forget", post(forget))
         .route("/local/endpoint", post(relocate))
+        .route("/local/reconnect", post(reconnect))
         .route("/local/engine", post(engine))
         .route("/local/access", post(access))
         .route("/local/projects", post(add_project))
@@ -136,6 +137,11 @@ struct Relocate { endpoint: SocketAddr }
 
 async fn relocate(State(state): State<Shared>, Json(input): Json<Relocate>) -> Result<StatusCode, ApiError> {
     state.control.submit(connection::Action::Relocate(input.endpoint)).await.map_err(failed)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn reconnect(State(state): State<Shared>) -> Result<StatusCode, ApiError> {
+    state.control.submit(connection::Action::Reconnect).await.map_err(failed)?;
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -41,6 +41,8 @@ pub enum Request {
     Mcp { message: Value },
     // Initial or additive epoch manifest; the host never interprets these paths locally.
     Projects { projects: Vec<Project> },
+    // Optional display-only metadata, sent only after host capability negotiation.
+    DeviceName { name: String },
     // Fixed provider lifecycle operations, not a command or path surface.
     EngineControl { engine: Engine, action: EngineAction },
     // Identifiers refer to client-owned, already approved projects. A compute
@@ -66,11 +68,16 @@ pub enum Engine { Ollama, RustingStrata }
 #[serde(rename_all = "snake_case")]
 pub enum EngineAction { Start, Stop }
 
+pub fn valid_device_name(name: &str) -> bool {
+    !name.trim().is_empty() && name.len() <= 256 && !name.chars().any(char::is_control)
+}
+
 impl Request {
     fn allowed_from(&self, role: Role) -> bool {
         match (role, self) {
             (Role::Client, Self::Mcp { message }) => message.is_object(),
             (Role::Client, Self::Projects { projects }) => projects.len() <= 64,
+            (Role::Client, Self::DeviceName { name }) => valid_device_name(name),
             (Role::Client, Self::EngineControl { .. }) => true,
             (Role::Compute, Self::OpenWorkspace { project_id }) =>
                 !project_id.is_empty() && project_id.len() <= 64
@@ -155,10 +162,13 @@ struct Shared {
 }
 
 impl Shared {
-    fn close(&self) {
+    fn close(&self) { self.close_with_reason("local close"); }
+
+    fn close_with_reason(&self, reason: &str) {
         let mut state = self.state.lock().expect("link state");
         if !state.closed {
             state.closed = true;
+            crate::client_connection::connection_log(&format!("{:?}: link closed: {reason}", self.role));
             state.pending.clear();
             self.status_in.send_replace(None);
             self.closed.send_replace(true);
@@ -171,7 +181,7 @@ impl Shared {
 struct UncertainCall(Option<Arc<Shared>>);
 impl Drop for UncertainCall {
     fn drop(&mut self) {
-        if let Some(shared) = self.0.take() { shared.close(); }
+        if let Some(shared) = self.0.take() { shared.close_with_reason("submitted RPC cancelled or timed out"); }
     }
 }
 
@@ -237,8 +247,11 @@ impl Handle {
         };
         let mut guard = UncertainCall(Some(shared.clone()));
         let outcome = tokio::time::timeout(timeout, receiver).await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut,
-                "Lyra link request timed out; inspect actual state before retrying"))?
+            .map_err(|_| {
+                shared.close_with_reason("RPC response timeout");
+                io::Error::new(io::ErrorKind::TimedOut,
+                    "Lyra link request timed out; inspect actual state before retrying")
+            })?
             .map_err(|_| disconnected())?;
         guard.0 = None;
         Ok(outcome)
@@ -280,7 +293,7 @@ impl Reply {
 
 impl Drop for Reply {
     fn drop(&mut self) {
-        if let Some(shared) = self.shared.take() { shared.close(); }
+        if let Some(shared) = self.shared.take() { shared.close_with_reason("incoming RPC dropped without reply"); }
     }
 }
 
@@ -307,14 +320,17 @@ impl Link {
         });
         let driver = shared.clone();
         tokio::spawn(async move {
-            let result = tokio::select! {
-                result = receive(reader, driver.clone(), incoming_tx) => result,
-                result = transmit(writer, request_rx, reply_rx, status_rx) => result,
-                _ = wait_closed(&mut closed_rx) => Ok(()),
+            let (stage, result) = tokio::select! {
+                result = receive(reader, driver.clone(), incoming_tx) => ("read", result),
+                result = transmit(writer, request_rx, reply_rx, status_rx) => ("write", result),
+                _ = wait_closed(&mut closed_rx) => ("local shutdown", Ok(())),
             };
-            // Do not log request/response contents or credentials.
-            if let Err(error) = result { eprintln!("Lyra link closed: {:?}", error.kind()); }
-            driver.close();
+            // Error kinds only: never record peer-supplied payloads.
+            if let Err(error) = result {
+                driver.close_with_reason(&format!("{stage}: {:?}", error.kind()));
+            } else {
+                driver.close_with_reason(stage);
+            }
         });
         Self { handle: Handle(shared), incoming }
     }

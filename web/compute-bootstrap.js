@@ -24,7 +24,7 @@ try {
     history.replaceState(null, '', url);
   }
 
-  let epoch, writable = false, readable = true;
+  let epoch, writable = false, readable = true, deviceName = 'Lyra Client';
   const picker = document.getElementById('project-device');
   const banner = document.getElementById('project-device-notice');
   picker.hidden = false;
@@ -33,7 +33,7 @@ try {
   document.querySelector('.identity').setAttribute('title', 'Проекты сопряжённого клиента');
 
   function showState(label, online) {
-    picker.options[1].textContent = 'Lyra Client · ' + label;
+    picker.options[1].textContent = deviceName + ' · ' + label;
     banner.hidden = online;
     banner.textContent = readable ? 'Клиент не в сети. Сохранённые чаты доступны для чтения; отправка сообщений отключена.' :
       'Сопряжение изменилось. Выбери другое устройство; эта вкладка не будет переключена на новый клиент автоматически.';
@@ -53,6 +53,7 @@ try {
       if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
       onStatus?.(current);
       readable = current.device_id === deviceId;
+      if (readable) deviceName = current.device_name || 'Lyra Client';
       if (!readable || !current.dashboard_epoch) { offline(); return false; }
       if (epoch !== current.dashboard_epoch) {
         epoch = current.dashboard_epoch;

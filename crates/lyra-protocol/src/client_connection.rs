@@ -11,6 +11,31 @@ use crate::{
     client_tls::{self, Host, HostLink},
 };
 
+// Bounded local diagnostic journal. Only call with locally generated event
+// labels and error kinds; never include wire payloads, endpoints or secrets.
+static LOG_PATH: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+static LOG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub fn init_connection_log(data: &std::path::Path) {
+    let _ = LOG_PATH.set(data.join("connection.log"));
+}
+
+pub fn connection_log(event: &str) {
+    use std::io::Write;
+    eprintln!("Lyra connection: {event}");
+    let Some(path) = LOG_PATH.get() else { return; };
+    let Ok(_guard) = LOG_LOCK.lock() else { return; };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    if std::fs::metadata(path).is_ok_and(|meta| meta.len() >= 512 * 1024) {
+        let old = path.with_extension("log.1");
+        let _ = std::fs::remove_file(&old);
+        if std::fs::rename(path, old).is_err() { return; }
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(file, "{}.{:03} {event}", now.as_secs(), now.subsec_millis());
+    }
+}
+
 const MIN_RETRY: Duration = Duration::from_secs(2);
 const MAX_RETRY: Duration = Duration::from_secs(60);
 const STABLE: Duration = Duration::from_secs(120);
@@ -41,16 +66,26 @@ async fn drive(
     tokio::pin!(handler);
     let result = tokio::select! {
         biased;
-        _ = stopped(stop) => None,
-        _ = closed.wait_for(|value| *value) => None,
-        result = &mut handler => Some(result),
+        _ = stopped(stop) => { connection_log("supervisor: stop requested"); None },
+        _ = closed.wait_for(|value| *value) => { connection_log("supervisor: transport closed; draining epoch"); None },
+        result = &mut handler => { connection_log("supervisor: application handler ended"); Some(result) },
     };
     handle.close();
-    match result {
+    let result = match result {
         Some(result) => result,
-        None => tokio::time::timeout(CLEANUP_TIMEOUT, &mut handler).await
-            .map_err(|_| io::Error::other("Lyra link cleanup timed out; supervision stopped"))?,
+        None => match tokio::time::timeout(CLEANUP_TIMEOUT, &mut handler).await {
+            Ok(result) => result,
+            Err(_) => {
+                connection_log("supervisor: cleanup timed out; stopped for safety");
+                return Err(io::Error::other("Lyra link cleanup timed out; supervision stopped"));
+            }
+        },
+    };
+    match &result {
+        Ok(()) => connection_log("supervisor: epoch drained"),
+        Err(error) => connection_log(&format!("supervisor: handler failed: {:?}", error.kind())),
     }
+    result
 }
 
 /// The status is transport-only: Authenticated does not imply the compute
@@ -120,16 +155,18 @@ where
             Ok(link) => {
                 let started = tokio::time::Instant::now();
                 let handle = link.handle();
+                connection_log("client: authenticated");
                 status.send_replace(ClientStatus::Authenticated(handle.clone()));
                 drive(handle, stop, handler(link)).await?;
                 if started.elapsed() >= STABLE { retry = MIN_RETRY; attempt = 0; }
             }
             Err(error) => {
                 // No token, certificate, endpoint or peer-supplied error text.
-                eprintln!("Lyra client authentication failed: {:?}", error.kind());
+                connection_log(&format!("client: authentication failed: {:?}", error.kind()));
             }
         }
         attempt = attempt.saturating_add(1);
+        connection_log(&format!("client: retry {attempt} in {}s", retry.as_secs()));
         status.send_replace(ClientStatus::Reconnecting { attempt, delay: retry });
         if !delay(stop, retry).await { return Ok(()); }
         retry = (retry * 2).min(MAX_RETRY);
@@ -177,12 +214,13 @@ where
             match link {
                 Ok(link) => {
                     let handle = link.handle();
+                    connection_log("host: authenticated");
                     status.send_replace(HostStatus::Authenticated { device_id: link.device_id().to_owned() });
                     drive(handle, &mut stop, handler(link)).await?;
                 }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {},
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => { connection_log("host: authentication busy"); },
                 Err(error) => {
-                    eprintln!("Lyra host authentication failed: {:?}", error.kind());
+                    connection_log(&format!("host: authentication failed: {:?}", error.kind()));
                     if !delay(&mut stop, Duration::from_secs(1)).await { return Ok(()); }
                 }
             }

@@ -90,3 +90,13 @@ test('CPU changes do not replace the model list; unavailable state clears sensit
   assert.equal(get('show-token').disabled, true);
   assert.equal(get('add-project').disabled, true);
 });
+
+test('manual reconnect is available only for a safe saved pairing', () => {
+  const {ctx,get} = fixture();
+  ctx.renderStatus(state());
+  assert.equal(get('reconnect').disabled, true);
+  ctx.renderStatus(state({transport:'reconnecting',compute_endpoint:'192.168.1.10:8789'}));
+  assert.equal(get('reconnect').disabled, false);
+  ctx.renderStatus(state({transport:'stopped',compute_endpoint:'192.168.1.10:8789',failed_cleanup:true}));
+  assert.equal(get('reconnect').disabled, true);
+});

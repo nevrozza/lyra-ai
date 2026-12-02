@@ -92,6 +92,7 @@ pub(super) async fn serve(
         return Ok(());
     }
     synced.send_replace(mapping);
+    lyra_protocol::client_connection::connection_log("client: project manifest synchronized");
     ready.send_replace(Some(handle.clone()));
     let _ready = Ready(&ready, &synced);
     let mut incoming_projects = updates.clone();
@@ -192,6 +193,22 @@ pub(super) async fn serve(
     Ok(())
 }
 
+fn device_name() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    let name = std::process::Command::new("/usr/sbin/scutil").args(["--get", "ComputerName"])
+        .output().ok().filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok());
+    #[cfg(not(target_os = "macos"))]
+    let name: Option<String> = None;
+    name.or_else(|| std::env::var("COMPUTERNAME").ok())
+        .or_else(|| std::env::var("HOSTNAME").ok())
+        .or_else(|| std::process::Command::new("hostname").output().ok()
+            .filter(|output| output.status.success())
+            .and_then(|output| String::from_utf8(output.stdout).ok()))
+        .map(|name| name.trim().to_owned())
+        .filter(|name| lyra_protocol::client_link::valid_device_name(name))
+}
+
 async fn publish(handle: &Handle, approved: &[Approved]) -> io::Result<BTreeMap<String, u64>> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "Compute PC rejected or returned an invalid project manifest");
     for project in approved {
@@ -207,6 +224,15 @@ async fn publish(handle: &Handle, approved: &[Approved]) -> io::Result<BTreeMap<
         }
     };
     let Outcome::Ok(value) = reply else { return Err(invalid()); };
+    // Older hosts do not advertise this extension and never receive the new
+    // request variant. Metadata cannot change workspace authorization.
+    if value["device_name_supported"].as_bool() == Some(true) {
+        if let Some(name) = device_name() {
+            if let Err(error) = handle.call(Request::DeviceName { name }, Duration::from_secs(10)).await {
+                lyra_protocol::client_connection::connection_log(&format!("client: device metadata failed: {:?}", error.kind()));
+            }
+        }
+    }
     let rows = value["projects"].as_array().ok_or_else(invalid)?;
     if rows.len() != projects.len() { return Err(invalid()); }
     let mut mapping = BTreeMap::new();

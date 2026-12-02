@@ -26,7 +26,7 @@ pub(super) struct View {
 pub(super) enum Action {
     Probe(SocketAddr),
     Pair { endpoint: SocketAddr, code: String },
-    Relocate(SocketAddr), Forget, Access(bool),
+    Relocate(SocketAddr), Reconnect, Forget, Access(bool),
 }
 
 struct Command {
@@ -312,6 +312,14 @@ impl Manager {
                     self.view.send_modify(|view| view.failed_cleanup = true);
                     return Err(error);
                 }
+                Ok(())
+            }
+            Action::Reconnect => {
+                let credentials = self.store.load()?.ok_or_else(|| io::Error::other("Pair a compute PC first"))?;
+                client_connection::connection_log("client: manual reconnect requested");
+                self.stop_current(running).await?;
+                self.status.send_replace(ClientStatus::Connecting);
+                *running = Some(self.start(credentials, None));
                 Ok(())
             }
             Action::Relocate(endpoint) => self.relocate(endpoint, running).await,

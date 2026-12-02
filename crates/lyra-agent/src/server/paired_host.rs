@@ -96,6 +96,7 @@ pub(super) struct Access {
 }
 impl Access {
     pub(super) fn new(options: Options, data: PathBuf, local: Arc<App>) -> Self {
+        client_connection::init_connection_log(&data);
         Self { options, data, dashboard: Arc::new(Dashboard::new()), local, state: Mutex::default() }
     }
 
@@ -228,12 +229,17 @@ impl Access {
             HostStatus::Stopped => "stopped",
         });
         let device = state.identity.as_ref().and_then(|(_, host)| host.paired_device_id());
+        let device_name = device.as_deref().and_then(|id| {
+            let path = self.data.join("paired-projects").join(id).join("device-name.json");
+            let name: String = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+            lyra_protocol::client_link::valid_device_name(&name).then_some(name)
+        });
         let epoch = device.as_deref().and_then(|id| self.dashboard.epoch_for(id));
         let code = state.identity.as_ref().and_then(|(_, host)| host.code_status())
             .map(|(code, expires_seconds, attempts)| json!({"code": code, "expires_seconds": expires_seconds, "attempts": attempts}));
         json!({"enabled": state.running.is_some(), "endpoint": state.config.endpoint,
             "paired": paired, "blocked": blocked, "engine_control": engine_control,
-            "transport": transport, "dashboard_epoch": epoch, "device_id": device, "client_ready": epoch.is_some(), "pairing_code": code,
+            "transport": transport, "dashboard_epoch": epoch, "device_id": device, "device_name": device_name, "client_ready": epoch.is_some(), "pairing_code": code,
             "error": state.error})
     }
 
@@ -349,7 +355,10 @@ async fn serve_epoch(mut link: HostLink, options: &Options, data: &Path, host: A
     let handle = link.handle();
     let incoming = match tokio::time::timeout(Duration::from_secs(30), link.recv()).await {
         Ok(Some(incoming)) => incoming,
-        _ => return Ok(()),
+        _ => {
+            client_connection::connection_log("host: initial project manifest missing or timed out");
+            return Ok(());
+        }
     };
     let (request, reply) = incoming.into_parts();
     let Request::Projects { projects: offered } = request else {
@@ -416,6 +425,7 @@ async fn serve_epoch(mut link: HostLink, options: &Options, data: &Path, host: A
         return Err(io::Error::other(format!("Paired queue recovery failed: {error}")));
     }
     dashboard.install_remote(&app, &device)?;
+    client_connection::connection_log("host: project manifest synchronized");
     let mut background = JoinSet::new();
     background.spawn(super::discover_startup_models(app.clone(), options.model.clone()));
     let mut calls = JoinSet::new();
@@ -435,6 +445,16 @@ async fn serve_epoch(mut link: HostLink, options: &Options, data: &Path, host: A
                     let Some(incoming) = incoming else { break; };
                     let (request, reply) = incoming.into_parts();
                     match request {
+                        Request::DeviceName { name } => {
+                            let outcome = match lyra_workspace::storage::write_json(&directory.join("device-name.json"), &name) {
+                                Ok(()) => Outcome::Ok(Value::Null),
+                                Err(error) => {
+                                    client_connection::connection_log(&format!("host: device metadata persistence failed: {:?}", error.kind()));
+                                    Outcome::Error("Device name could not be saved".into())
+                                }
+                            };
+                            let _ = reply.send(outcome);
+                        }
                         Request::Mcp { message } => {
                             let app = app.clone();
                             calls.spawn(async move {
@@ -511,7 +531,7 @@ async fn serve_epoch(mut link: HostLink, options: &Options, data: &Path, host: A
 fn project_mapping(app: &App) -> Value {
     let compute = app.compute.as_ref().expect("paired compute");
     let roots = compute.roots.read().expect("compute roots");
-    json!({"projects": roots.iter().map(|(id, root)| json!({"project_id": id, "client_id": root.id})).collect::<Vec<_>>()})
+    json!({"device_name_supported": true, "projects": roots.iter().map(|(id, root)| json!({"project_id": id, "client_id": root.id})).collect::<Vec<_>>()})
 }
 
 // Close admission even if the supervisor drops the epoch before normal
