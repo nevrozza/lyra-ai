@@ -103,6 +103,9 @@ pub(super) async fn run_pi(
     } else {
         None
     };
+    if admission.is_some() && app.other_scope_busy() {
+        return Err("The other Lyra workspace is executing; wait for its work or enqueue this task".into());
+    }
     let session_id = Some(owner_id);
     let requested_workspace = request.workspace;
     let chat_session_id = request.chat_session_id.unwrap_or(owner_id);
