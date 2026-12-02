@@ -43,8 +43,6 @@ pub enum Request {
     Projects { projects: Vec<Project> },
     // Fixed provider lifecycle operations, not a command or path surface.
     EngineControl { engine: Engine, action: EngineAction },
-    // Read-only viewer, separately enabled by the compute owner.
-    ViewerStatus,
     // Identifiers refer to client-owned, already approved projects. A compute
     // peer cannot submit a path or change local workspace authorization.
     OpenWorkspace { project_id: String },
@@ -73,7 +71,7 @@ impl Request {
         match (role, self) {
             (Role::Client, Self::Mcp { message }) => message.is_object(),
             (Role::Client, Self::Projects { projects }) => projects.len() <= 64,
-            (Role::Client, Self::EngineControl { .. } | Self::ViewerStatus) => true,
+            (Role::Client, Self::EngineControl { .. }) => true,
             (Role::Compute, Self::OpenWorkspace { project_id }) =>
                 !project_id.is_empty() && project_id.len() <= 64
                     && project_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),

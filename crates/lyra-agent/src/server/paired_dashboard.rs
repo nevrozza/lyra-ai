@@ -14,13 +14,12 @@ struct View {
 }
 
 pub(super) struct Dashboard {
-    local: Arc<App>,
     active: Mutex<Option<View>>,
 }
 
 impl Dashboard {
-    pub(super) fn new(local: Arc<App>) -> Self {
-        Self { local, active: Mutex::new(None) }
+    pub(super) fn new() -> Self {
+        Self { active: Mutex::new(None) }
     }
 
     fn remote_view(&self) -> Option<(Arc<App>, String)> {
@@ -56,36 +55,6 @@ impl Dashboard {
         let view = active.as_ref()?;
         if view.device != device || view.app.upgrade()?.task.borrow().closed() { return None; }
         Some(view.epoch.clone())
-    }
-
-    /// The network viewer never exports local projects, paths or snapshots.
-    pub(super) async fn network_overview(&self) -> Option<Value> {
-        if self.local.task.borrow().closed() { return None; }
-        let metrics = self.local.metrics.lock().await.sample().await;
-        let (mut busy, mut tasks) = {
-            let state = self.local.task.borrow();
-            (state.busy(), state.active_delegation_count())
-        };
-        let names = |values: Option<&[String]>| values.map(|values| values.iter().take(128)
-            .map(|name| name.chars().take(160).collect::<String>()).collect::<Vec<_>>());
-        let ollama = names(metrics.installed_models());
-        let strata = {
-            let cache = self.local.catalog_cache.lock().await;
-            names(cache.names(super::providers::Provider::RustingStrata))
-        };
-        let projects = self.remote_view().and_then(|(app, _)| {
-            let state = app.task.borrow();
-            busy |= state.busy();
-            tasks += state.active_delegation_count();
-            let compute = app.compute.as_ref()?;
-            let roots = compute.roots.read().expect("compute roots");
-            Some(roots.values().take(64).map(|root| root.name.chars().take(160).collect::<String>()).collect::<Vec<_>>())
-        });
-        Some(json!({
-            "hardware": metrics.hardware_summary(), "busy": busy, "active_tasks": tasks,
-            "ollama_models": ollama, "rustingstrata_cached_models": strata,
-            "client_projects": projects
-        }))
     }
 
     pub(super) async fn request(&self, mut request: Request) -> Response {

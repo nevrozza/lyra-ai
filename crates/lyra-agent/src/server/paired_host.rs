@@ -96,7 +96,7 @@ pub(super) struct Access {
 }
 impl Access {
     pub(super) fn new(options: Options, data: PathBuf, local: Arc<App>) -> Self {
-        Self { options, data, dashboard: Arc::new(Dashboard::new(local.clone())), local, state: Mutex::default() }
+        Self { options, data, dashboard: Arc::new(Dashboard::new()), local, state: Mutex::default() }
     }
 
     fn path(&self) -> PathBuf { self.data.join("remote-access.json") }
@@ -246,6 +246,11 @@ impl Access {
         Ok(json!({"code": code, "expires_seconds": expires_seconds, "attempts": attempts}))
     }
 
+    pub(super) async fn cancel_pairing_code(&self) {
+        let state = self.state.lock().await;
+        if let Some((_, host)) = &state.identity { host.cancel_offer(); }
+    }
+
     pub(super) async fn revoke(&self) -> io::Result<()> {
         let mut state = self.state.lock().await;
         let (store, host) = self.identity(&mut state)?;
@@ -340,7 +345,7 @@ impl Access {
     }
 }
 
-async fn serve_epoch(mut link: HostLink, options: &Options, data: &Path, host: Arc<Host>, local: &Arc<App>, dashboard: &Arc<super::paired_dashboard::Dashboard>) -> io::Result<()> {
+async fn serve_epoch(mut link: HostLink, options: &Options, data: &Path, host: Arc<Host>, local: &Arc<App>, dashboard: &super::paired_dashboard::Dashboard) -> io::Result<()> {
     let handle = link.handle();
     let incoming = match tokio::time::timeout(Duration::from_secs(30), link.recv()).await {
         Ok(Some(incoming)) => incoming,
@@ -445,30 +450,6 @@ async fn serve_epoch(mut link: HostLink, options: &Options, data: &Path, host: A
                             calls.spawn(async move {
                                 let result = super::paired_engines::execute(app, host, device, handle, engine, action).await;
                                 let _ = reply.send(result);
-                            });
-                        }
-                        Request::ViewerStatus => {
-                            // This request originates only from the already
-                            // authenticated client link. The LAN never gets an
-                            // independent web listener or bearer credential.
-                            let host = host.clone();
-                            let device = device.clone();
-                            let app = app.clone();
-                            let handle = handle.clone();
-                            let dashboard = dashboard.clone();
-                            calls.spawn(async move {
-                                let outcome = if !host.viewer_enabled_for(&device) || app.task.borrow().closed() {
-                                    Outcome::Error("Network dashboard disabled".into())
-                                } else if let Some(value) = dashboard.network_overview().await {
-                                    if host.viewer_enabled_for(&device) && !app.task.borrow().closed() && !*handle.closed().borrow() {
-                                        Outcome::Ok(value)
-                                    } else {
-                                        Outcome::Error("Network dashboard unavailable".into())
-                                    }
-                                } else {
-                                    Outcome::Error("Network dashboard unavailable".into())
-                                };
-                                let _ = reply.send(outcome);
                             });
                         }
                         Request::Projects { projects: offered } => {

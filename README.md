@@ -15,7 +15,7 @@ On macOS, `bash Build-Lyra-Client-DMG.sh` packages a drag-to-Applications instal
 The menu-bar item restores the window; closing it keeps local MCP running until Quit.
 The Mac client checks GitHub main on startup and rebuilds an approved update locally, like the Windows launcher; see [the update workflow](docs/lyra-client-migration.md#macos-distribution-and-updates).
 Open the local owner interfaces and
-pair using the one-time bundle. Existing managed Windows Pi runtimes
+pair using the PC-generated short code after checking the PC's IP and port. Existing managed Windows Pi runtimes
 are reused; first-time installation needs owner consent and installed
 Node.js/npm. See [the paired-client workflow and limitations](docs/lyra-client-migration.md#simple-startup-for-windows-compute-and-macoslinux-client).
 This is the supported remote-work setup. Ordinary local Lyra remains active
@@ -383,6 +383,6 @@ pairing and revocation, project registration, both inference engines,
 file edits and review, approval/denial of native checks, disconnection
 and cancellation, and refusal of unauthorized workspace access and
 desktop commands. Check that the ordinary dashboard remains local and
-Optional Compute network dashboard uses a separate owner-enabled HTTPS viewer; legacy unauthenticated LAN telemetry is retired. Windows path-based filesystem mutations,
+The optional network dashboard is available through the authenticated Lyra Client only. It does not open a separate LAN HTTP(S) port or issue browser viewer keys. Windows path-based filesystem mutations,
 concurrent local writers and platform sandbox/toolchain compatibility
 remain important limitations. No real-device verification is implied.

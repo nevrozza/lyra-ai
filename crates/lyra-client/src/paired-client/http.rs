@@ -164,17 +164,19 @@ async fn engine(State(state): State<Shared>, Json(input): Json<EngineRequest>) -
 
 async fn viewer_status(State(state): State<Shared>) -> Result<Json<Value>, ApiError> {
     let handle = ready_handle(&state).ok_or((StatusCode::SERVICE_UNAVAILABLE, "Compute PC is not connected".into()))?;
-    // No browser cancellation may cancel an in-flight link call.
-    let result = tokio::spawn(async move {
-        let result = handle.call(Rpc::ViewerStatus, Duration::from_secs(10)).await;
-        if *handle.closed().borrow() { return Err(std::io::Error::other("Compute PC disconnected")); }
-        result
-    }).await.map_err(|_| (StatusCode::BAD_GATEWAY, "Viewer unavailable".into()))?;
-    match result {
-        Ok(Outcome::Ok(value)) => Ok(Json(value)),
-        Ok(Outcome::Error(message)) => Err((StatusCode::FORBIDDEN, message)),
-        Err(error) => Err((rpc_status(&error), error.to_string())),
+    let status = handle.compute_status().ok_or((StatusCode::SERVICE_UNAVAILABLE, "No fresh compute status".into()))?;
+    if status["viewer_enabled"].as_bool() != Some(true) {
+        return Err((StatusCode::FORBIDDEN, "Network dashboard disabled on the PC".into()));
     }
+    if *handle.closed().borrow() {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, "Compute PC disconnected".into()));
+    }
+    Ok(Json(json!({
+        "hardware": status["hardware"], "busy": status["busy"], "active_tasks": status["active_tasks"],
+        "ollama_models": status["ollama"]["catalog"]["names"],
+        "rustingstrata_cached_models": status["rustingstrata"]["catalog"]["names"],
+        "client_projects": status["viewer_projects"]
+    })))
 }
 
 async fn token(State(state): State<Shared>) -> Json<Value> {

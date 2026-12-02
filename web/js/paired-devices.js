@@ -12,7 +12,7 @@ function feedback(node, message = '') {
 
 export function startPairedDevices(api) {
   let state, busy = false, reading, revision = 0;
-  let offer, offerVisible = true, accessError = '', clientError = '';
+  let offer, offerSource, offerVisible = true, accessError = '', clientError = '';
   const toggle = get('remote-access-enabled');
   const address = get('remote-access-endpoint');
   const addressMode = get('remote-address-mode');
@@ -161,11 +161,12 @@ export function startPairedDevices(api) {
     }
     const remoteOffer = state?.pairing_code;
     if (remoteOffer?.code && remoteOffer.expires_seconds > 0) {
-      if (offer?.source !== remoteOffer) {
+      if (offerSource !== remoteOffer) {
+        offerSource = remoteOffer;
         if (offer?.code !== remoteOffer.code) offerVisible = true;
-        offer = { source: remoteOffer, code: remoteOffer.code, expiresAt: Date.now() + remoteOffer.expires_seconds * 1000, attempts: remoteOffer.attempts };
+        offer = { code: remoteOffer.code, expiresAt: Date.now() + remoteOffer.expires_seconds * 1000, attempts: remoteOffer.attempts };
       }
-    } else if (!busy) clearOffer();
+    } else if (!busy) { offerSource = undefined; clearOffer(); }
     const remaining = offer ? Math.max(0, Math.ceil((offer.expiresAt - Date.now()) / 1000)) : 0;
     if (offer && (!remaining || paired || blocked || !enabled)) clearOffer();
     setStatus(get('paired-connection'), busy ? 'Обновление…' : !available ? 'Недоступно' :
@@ -298,8 +299,8 @@ export function startPairedDevices(api) {
     const message = offer && !state?.paired && !state?.blocked ?
       'Отозвать одноразовый код подключения?' :
       'Отозвать сопряжение? Активная работа клиента будет остановлена.';
-    if (confirm(message)) void mutate('revoke', {}, () => {
-      state = { ...state, pairing_code: null }; clearOffer();
+    if (confirm(message)) void mutate(offer && !state?.paired && !state?.blocked ? 'pair/cancel' : 'revoke', {}, () => {
+      state = { ...state, pairing_code: null }; offerSource = undefined; clearOffer();
     });
   };
   engine.onchange = event => void mutate('engine-control', { enabled: event.target.checked });
