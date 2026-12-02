@@ -299,6 +299,12 @@ impl Host {
         Ok(bundle)
     }
 
+    /// Turning the listener off invalidates a one-time offer without
+    /// revoking a previously enrolled device or changing its permissions.
+    pub fn cancel_offer(&self) {
+        self.state.lock().expect("host auth").offer = None;
+    }
+
     /// Revoke in memory even if disk clearing fails. The owner must resolve
     /// a persistence failure before restarting, or the old token could reload.
     pub fn revoke(&self, clear: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
