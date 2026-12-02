@@ -26,7 +26,8 @@ fn local_setup(app: &App) -> Result<(), (StatusCode, String)> {
 }
 
 async fn runtime_selection(State(app): State<Arc<App>>) -> ApiResult<Value> {
-    local_setup(&app)?;
+    // Read-only inventory is also available on the authenticated owner
+    // dashboard. The paired MCP dispatcher does not mount these routes.
     let _guard = app.device_setup.lock().await;
     Ok(Json(json!({"supported":super::managed_runtime::supported(),
         "selected":super::managed_runtime::selected().map_err(failed)?})))
@@ -53,7 +54,6 @@ async fn install_runtime(State(app): State<Arc<App>>, Json(request): Json<Instal
 }
 
 async fn runtime_inventory(State(app): State<Arc<App>>) -> ApiResult<super::managed_runtime::Inventory> {
-    local_setup(&app)?;
     let _guard = app.device_setup.lock().await;
     tokio::task::spawn_blocking(super::managed_runtime::inventory)
         .await.map_err(failed)?.map(Json).map_err(bad)

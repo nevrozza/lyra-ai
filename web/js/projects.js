@@ -314,7 +314,7 @@ export function createProjects({ onSelection = () => {} } = {}) {
     activeAgents.hidden = !agentStatus;
     activeAgents.title = running.map(agent => modelLabel(agent.model)).filter(Boolean).join(', ');
     if (activeAgents.textContent !== agentStatus) activeAgents.textContent = agentStatus;
-    get('new-project').disabled = !ready;
+    get('new-project').disabled = !ready || window.lyraDashboard?.scope === 'client';
     for (const button of tree.querySelectorAll('.project-entry-more, .project-entry-add')) button.disabled = !ready;
     updateContextControls();
     for (const button of tree.querySelectorAll('.group-context-entry')) button.disabled = !ready;
@@ -637,13 +637,15 @@ export function createProjects({ onSelection = () => {} } = {}) {
         }
         if (group) add('Настройки группы', () => openGroupForm(project, group));
         else if (chat) add('Настройки чата', () => openChatForm(chat, project), busy);
-        else add('Настройки проекта', () => openProjectForm(project));
+        else if (window.lyraDashboard?.scope !== 'client') add('Настройки проекта', () => openProjectForm(project));
       }
       if (!project.archived || (!chat && !group)) {
-        add(archived ? 'Восстановить' : 'Архивировать', () => archive(project, chat, group, !archived), !archived && busy);
+        if (window.lyraDashboard?.scope !== 'client' || chat || group || archivedChatsOnly)
+          add(archived ? 'Восстановить' : 'Архивировать', () => archive(project, chat, group, !archived), !archived && busy);
       }
       if (project.archived || archived) {
-        add('Удалить навсегда', () => deleteArchived(project, chat, group), busy, true);
+        if (window.lyraDashboard?.scope !== 'client' || chat || group)
+          add('Удалить навсегда', () => deleteArchived(project, chat, group), busy, true);
       }
     }
     if (!entryMenu.childElementCount) add('Сначала восстановите проект', () => {}, true);

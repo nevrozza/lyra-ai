@@ -6,7 +6,7 @@ use axum::{
     extract::{DefaultBodyLimit, Request, State},
     http::{StatusCode, header},
     middleware::{self, Next},
-    response::{Html, Response},
+    response::{IntoResponse, Response},
     routing::{get, post},
 };
 use serde::Deserialize;
@@ -21,30 +21,45 @@ pub(super) struct Setup {
     pub(super) host: Arc<Host>,
     pub(super) store: Arc<HostStore>,
     pub(super) status: watch::Receiver<HostStatus>,
+    pub(super) dashboard: Arc<super::paired_dashboard::Dashboard>,
 }
 
 type Shared = Arc<Setup>;
 
 pub(super) fn routes(state: Shared) -> Router {
-    Router::new()
-        .route("/", get(|| async { Html(include_str!("paired-host/index.html")) }))
-        .route("/app.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("paired-host/app.js")) }))
-        .route("/owner-ui.js", get(owner_http::script))
-        .route("/style.css", get(owner_http::style))
+    super::assets::shared_routes::<Shared>(true)
         .route("/local/status", get(status))
         .route("/local/pair", post(pair))
         .route("/local/revoke", post(revoke))
         .route("/local/engine-control", post(engine_control))
-        .layer(DefaultBodyLimit::max(8192))
+        .fallback(dashboard)
+        .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
         .layer(middleware::from_fn_with_state(state.clone(), local_only))
         .with_state(state)
 }
 
 async fn local_only(State(state): State<Shared>, request: Request, next: Next) -> Response {
     match state.owner.check(&request, None) {
-        Ok(()) => owner_http::protect(next.run(request).await),
+        Ok(()) => {
+            let mut response = owner_http::protect(next.run(request).await);
+            // Shared dashboard uses SVG/data images, manifest and browser
+            // layout styles; scripts and network requests stay same-origin.
+            response.headers_mut().insert(header::CONTENT_SECURITY_POLICY, header::HeaderValue::from_static(
+                "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; manifest-src 'self'; worker-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"));
+            response
+        }
         Err(status) => owner_http::rejection(status),
     }
+}
+
+async fn dashboard(State(state): State<Shared>, request: Request) -> Response {
+    if request.uri().path().starts_with("/local/") {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if let Err(status) = state.owner.check_dashboard(&request) {
+        return owner_http::rejection(status);
+    }
+    state.dashboard.request(request).await
 }
 
 async fn status(State(state): State<Shared>) -> Json<Value> {
@@ -55,7 +70,9 @@ async fn status(State(state): State<Shared>) -> Json<Value> {
         HostStatus::Authenticated { .. } => "authenticated",
         HostStatus::Stopped => "stopped",
     };
-    Json(json!({"endpoint": state.endpoint, "paired": paired, "blocked": blocked, "transport": transport, "engine_control": state.host.engine_control_enabled()}))
+    let (epoch, scope) = state.dashboard.status().await;
+    Json(json!({"endpoint": state.endpoint, "paired": paired, "blocked": blocked, "transport": transport,
+        "engine_control": state.host.engine_control_enabled(), "dashboard_epoch": epoch, "dashboard_scope": scope}))
 }
 
 async fn pair(State(state): State<Shared>) -> Result<Json<Value>, (StatusCode, &'static str)> {

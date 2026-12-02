@@ -308,9 +308,17 @@ pub(super) fn set_group_context(app: &App, input: group_context::UpdateBrief) ->
 }
 
 async fn list(State(app): State<Arc<App>>) -> Result<Json<Catalog>> {
-    work(app, |app| app.projects.catalog_summary())
-        .await
-        .map(Json)
+    work(app, |app| {
+        let mut catalog = app.projects.catalog_summary()?;
+        if let Some(compute) = &app.compute {
+            let roots = compute.roots.read().expect("compute roots");
+            catalog.projects.retain(|project| roots.contains_key(&project.id));
+            for project in &mut catalog.projects {
+                project.name.clone_from(&roots[&project.id].name);
+            }
+        }
+        Ok(catalog)
+    }).await.map(Json)
 }
 
 async fn save(

@@ -76,13 +76,15 @@ pub(super) async fn serve(mut options: Options, data: PathBuf, supervisor: Optio
     let ui_listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, ui_port)).await?;
     let owner = lyra_protocol::owner_http::Owner::new(ui_listener.local_addr()?)?;
     owner.print_url("Lyra Compute");
+    let dashboard = Arc::new(super::paired_dashboard::Dashboard::new(data.clone(), owner.host().to_owned()));
+    dashboard.install_local(&options, &engines).await?;
     if let Some(supervisor) = &supervisor {
         // The owner fragment is only transferred through the private
         // per-child launcher directory, never a log or remote RPC.
         supervisor.ready("compute", ui_port, Some(&owner.private_url()))?;
     }
     let setup = Arc::new(super::paired_host_ui::Setup {
-        owner, endpoint, host: host.clone(), store: store.clone(), status: status_rx.clone(),
+        owner, endpoint, host: host.clone(), store: store.clone(), status: status_rx.clone(), dashboard: dashboard.clone(),
     });
     let ui = async { axum::serve(ui_listener, super::paired_host_ui::routes(setup).into_make_service()).await };
     tokio::pin!(ui);
@@ -108,12 +110,14 @@ pub(super) async fn serve(mut options: Options, data: PathBuf, supervisor: Optio
         let data = data.clone();
         let host = host.clone();
         let engines = engines.clone();
+        let dashboard = dashboard.clone();
         move |link| {
             let options = options.clone();
             let data = data.clone();
             let host = host.clone();
             let engines = engines.clone();
-            async move { serve_epoch(link, &options, &data, host, &engines).await }
+            let dashboard = dashboard.clone();
+            async move { serve_epoch(link, &options, &data, host, &engines, &dashboard).await }
         }
     });
     tokio::pin!(service);
@@ -158,7 +162,7 @@ pub(super) async fn serve(mut options: Options, data: PathBuf, supervisor: Optio
     }
 }
 
-async fn serve_epoch(mut link: HostLink, options: &Options, data: &Path, host: Arc<Host>, engines: &EngineServices) -> io::Result<()> {
+async fn serve_epoch(mut link: HostLink, options: &Options, data: &Path, host: Arc<Host>, engines: &EngineServices, dashboard: &super::paired_dashboard::Dashboard) -> io::Result<()> {
     let handle = link.handle();
     let incoming = match tokio::time::timeout(Duration::from_secs(30), link.recv()).await {
         Ok(Some(incoming)) => incoming,
@@ -191,6 +195,12 @@ async fn serve_epoch(mut link: HostLink, options: &Options, data: &Path, host: A
             return Ok(());
         }
     };
+    // A single execution/catalog App owns all mutable provider state at a
+    // time. An authenticated peer must not interrupt active local work.
+    if !dashboard.begin_remote().await? {
+        let _ = reply.send(Outcome::Error("Local Lyra work is active; reconnect when idle".into()));
+        return Ok(());
+    }
     let compute = node::Compute {
         alias: "paired-client".into(), roots: std::sync::RwLock::new(roots),
         link: handle.clone(), slot: Mutex::default(), pi_runtime: runtime(options)?,
@@ -201,6 +211,7 @@ async fn serve_epoch(mut link: HostLink, options: &Options, data: &Path, host: A
     if let Err((_, error)) = app.projects.recover_tasks() {
         return Err(io::Error::other(format!("Paired queue recovery failed: {error}")));
     }
+    dashboard.install_remote(app.clone()).await?;
     let mut background = JoinSet::new();
     background.spawn(projects::queue::dispatch(app.clone()));
     background.spawn(super::discover_startup_models(app.clone(), options.model.clone()));
@@ -283,10 +294,14 @@ async fn serve_epoch(mut link: HostLink, options: &Options, data: &Path, host: A
     // the catalog or GPU. Close the snapshot to wake waits and cancel Pi.
     handle.close();
     app.task.send_modify(Snapshot::close);
+    dashboard.remove_remote(&app).await?;
     background.abort_all();
     while background.join_next().await.is_some() {}
     while calls.join_next().await.is_some() {}
-    drain(&app).await
+    drain(&app).await?;
+    drop(_shutdown);
+    drop(app);
+    dashboard.install_local(options, engines).await
 }
 
 fn project_mapping(app: &App) -> Value {

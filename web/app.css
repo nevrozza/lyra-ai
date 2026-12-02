@@ -1141,3 +1141,12 @@ details[open] > .compact-settings-summary::before { transform: rotate(45deg); }
 .device-security { display: grid; gap: 7px; padding: 12px; border: 1px solid color-mix(in srgb, currentColor 16%, transparent); border-radius: 10px; overflow-wrap: anywhere; min-width: 0; }
 .device-security > p { margin: 0; }
 
+/* Device settings are a separate panel, not a hardware grid cell. */
+.paired-devices-body { display: grid; gap: 12px; min-width: 0; }
+.paired-device-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; padding: 10px 0; border-bottom: 1px solid var(--line); }
+.paired-device-row > div { min-width: 0; }
+.paired-device-row code, .paired-devices-body p { overflow-wrap: anywhere; }
+#paired-bundle { width: 100%; resize: vertical; font: .78rem var(--mono); background: var(--surface-inset); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 8px; }
+#project-device { max-width: 45%; min-width: 0; }
+#inactive-project-list { display: grid; gap: 8px; padding-inline-start: 20px; }
+#paired-error { color: #e2a8a0; }
