@@ -87,7 +87,7 @@ pub(super) fn run_compute_worker(plan: &std::path::Path) -> std::io::Result<i32>
 }
 
 pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
-    let supervisor = options.internal_supervisor_dir.take().map(launcher_control::Supervisor::new).transpose()?;
+    let supervisor = options.internal_supervisor_dir.take().map(launcher_control::Supervisor::new).transpose()?.map(Arc::new);
     let data = std::path::absolute(crate::data_directory())?;
     std::fs::create_dir_all(&data)?;
     // Normal and compute servers share model state. Prevent concurrent
@@ -103,8 +103,8 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
         Some(sandbox::Policy::local(options.windows_sandbox_codex.clone().zip(options.windows_sandbox_home.clone()))?)
     } else { None };
     std::sync::LazyLock::force(&ai_settings::AI_SETTINGS);
-    if options.lan_ip.is_some_and(|ip| !ip.is_private()) {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "LAN IP must be a private IPv4 address"));
+    if options.lan_ip.is_some() {
+        return Err(std::io::Error::other("Legacy unauthenticated LAN telemetry is retired; use Compute device settings"));
     }
     let port = options.port.unwrap_or(8787);
     if port == 8788 {
@@ -127,6 +127,7 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
     let router = assets::routes()
         .merge(dashboard_api_routes())
         .merge(mcp::routes())
+        .merge(launcher_control::routes(supervisor.clone()))
     .layer(middleware::from_fn_with_state(app.clone(), local_only))
     .with_state(app.clone());
 
@@ -148,7 +149,7 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
     let result = tokio::select! {
         result = axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()) => result,
         result = tokio::signal::ctrl_c() => result,
-        result = launcher_control::Supervisor::wait(supervisor.as_ref()) => result,
+        result = launcher_control::Supervisor::wait(supervisor.as_deref()) => result,
     };
     sampler.abort();
     cleanup.abort();
@@ -283,7 +284,10 @@ async fn local_only(State(app): State<Arc<App>>, request: Request, next: Next) -
     // access is telemetry-only; no remote mutations, project data, or MCP.
     let peer = request.extensions().get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
         .map(|peer| peer.0.ip());
-    let remote_lan = app.lan_host.is_some() && !peer.is_some_and(|ip| ip.is_loopback());
+    if !peer.is_some_and(|ip| ip.is_loopback()) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let remote_lan = false;
     if remote_lan {
         // The listener binds all IPv4 interfaces in LAN mode. Do not treat
         // public/VPN-routed Internet peers as LAN clients just because Host
@@ -309,7 +313,8 @@ async fn local_only(State(app): State<Arc<App>>, request: Request, next: Next) -
         request.method() != axum::http::Method::POST
             || origin.is_some_and(|value| expected_origin.as_deref().is_some_and(|expected| value == expected))
     };
-    if !valid_host || !valid_origin {
+    if !valid_host || !valid_origin || (request.uri().path().starts_with("/local/launcher")
+        && (host != Some(app.host.as_str()) || origin.is_some_and(|value| expected_origin.as_deref().is_none_or(|expected| value != expected)))) {
         return StatusCode::FORBIDDEN.into_response();
     }
     if request.method() == axum::http::Method::POST

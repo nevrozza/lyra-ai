@@ -1150,3 +1150,6 @@ details[open] > .compact-settings-summary::before { transform: rotate(45deg); }
 #project-device { max-width: 45%; min-width: 0; }
 #inactive-project-list { display: grid; gap: 8px; padding-inline-start: 20px; }
 #paired-error { color: #e2a8a0; }
+.launcher-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.launcher-actions button { min-width: 0; white-space: normal; }
+#launcher-compute-settings { padding-bottom: 12px; border-bottom: 1px solid var(--line); }

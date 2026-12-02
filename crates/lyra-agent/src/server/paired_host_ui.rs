@@ -22,12 +22,14 @@ pub(super) struct Setup {
     pub(super) store: Arc<HostStore>,
     pub(super) status: watch::Receiver<HostStatus>,
     pub(super) dashboard: Arc<super::paired_dashboard::Dashboard>,
+    pub(super) supervisor: Option<Arc<super::launcher_control::Supervisor>>,
 }
 
 type Shared = Arc<Setup>;
 
 pub(super) fn routes(state: Shared) -> Router {
     super::assets::shared_routes::<Shared>(true)
+        .merge(super::launcher_control::routes(state.supervisor.clone()))
         .route("/local/status", get(status))
         .route("/local/pair", post(pair))
         .route("/local/revoke", post(revoke))
@@ -40,6 +42,10 @@ pub(super) fn routes(state: Shared) -> Router {
 }
 
 async fn local_only(State(state): State<Shared>, request: Request, next: Next) -> Response {
+    if !request.extensions().get::<axum::extract::ConnectInfo<SocketAddr>>()
+        .is_some_and(|peer| peer.0.ip().is_loopback()) {
+        return owner_http::rejection(StatusCode::FORBIDDEN);
+    }
     match state.owner.check(&request, None) {
         Ok(()) => {
             let mut response = owner_http::protect(next.run(request).await);

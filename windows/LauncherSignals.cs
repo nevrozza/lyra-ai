@@ -53,6 +53,51 @@ namespace LyraTray
             return marker;
         }
 
+        public void PublishSettings(bool compute, string address, bool strata, string[] addresses)
+        {
+            File.WriteAllText(Path.Combine(directory, "settings.json"), json.Serialize(new {
+                compute = compute, address = address, start_strata = strata, addresses = addresses
+            }), new UTF8Encoding(false));
+        }
+
+        public RequestMarker ReadRequest()
+        {
+            var marker = Read<RequestMarker>("request.json");
+            if (marker != null && (marker.id == null ||
+                !System.Text.RegularExpressions.Regex.IsMatch(marker.id, @"\A[A-Za-z0-9_-]{43}\z") ||
+                marker.command == null))
+                throw new InvalidDataException("Invalid dashboard request marker.");
+            return marker;
+        }
+
+        public void FinishRequest(string id, string status)
+        {
+            string path = Path.Combine(directory, "result.json");
+            string temp = path + "." + Guid.NewGuid().ToString("N");
+            try
+            {
+                File.WriteAllText(temp, json.Serialize(new { id = id, status = status }), new UTF8Encoding(false));
+                if (File.Exists(path)) File.Replace(temp, path, null);
+                else File.Move(temp, path);
+                File.Delete(Path.Combine(directory, "request.json"));
+            }
+            finally { if (File.Exists(temp)) File.Delete(temp); }
+        }
+
+        public sealed class RequestMarker
+        {
+            public string id { get; set; }
+            public CommandMarker command { get; set; }
+        }
+
+        public sealed class CommandMarker
+        {
+            public string action { get; set; }
+            public bool compute { get; set; }
+            public string address { get; set; }
+            public bool start_strata { get; set; }
+        }
+
         public void RequestStop()
         {
             File.WriteAllText(Path.Combine(directory, "stop"), "");
