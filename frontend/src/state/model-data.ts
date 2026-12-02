@@ -17,10 +17,30 @@ export interface BenchmarkRecord {
   memory_profile?: { points: MemoryPoint[]; stopped_reason?: string };
   provider_profile?: { points: ProviderPoint[]; stopped_reason?: string };
   provider_performance?: ProviderSample;
-  fixed_comparison?: { protocol?: string; status?: string; summary?: { warm_observed_decode_tokens_per_second?: { median?: number }; load_ready_ms?: { mean?: number } }; measured_at_unix?: number };
-  code_mode_benchmark?: { scenario?: string; recommendation?: string; expected_pairs?: number; stopped_reason?: string; trials?: { off?: Trial; on?: Trial }[]; review_samples?: Trial[]; long_context_profile?: { passed?: boolean; fill_verified?: boolean; target_percent?: number }[] };
+  fixed_comparison?: FixedComparison;
+  code_mode_benchmark?: AgentReport;
 }
-export interface Trial { passed?: boolean; [key: string]: unknown }
+export interface Aggregate {mean?:number;median?:number;min?:number;max?:number;samples?:number}
+export interface FixedComparison {
+  protocol?:string;status?:string;summary?:Record<string,Aggregate|undefined>;measured_at_unix?:number;
+  expected_repeats?:number;error?:string;samples?:{cold?:{reasoning_seen?:boolean};warm?:{reasoning_seen?:boolean}}[];
+}
+export interface Trial {
+  passed?:boolean;elapsed_ms?:number;observed_context_tokens?:number;checks_passed?:number;checks_total?:number;
+  error?:string;failure_kind?:string;answer_preview?:string;answer_format?:string;
+  usage?:Record<string,number|undefined>;memory?:{gpu_peak_delta_bytes?:number;ram_peak_delta_bytes?:number};
+}
+export interface LongPoint extends Trial {
+  target_percent:number;actual_percent?:number;fill_verified?:boolean;input_tokens?:number;
+  prefill_tokens_per_second?:number;generation_tokens_per_second?:number;prefill_ms?:number;generation_ms?:number;attempts?:number;
+}
+export interface AgentReport {
+  scenario?:string;recommendation?:string;expected_pairs?:number;stopped_reason?:string;context_tokens?:number;context_source?:string;
+  measured_at_unix?:number;environment?:{benchmark_protocol?:string;thinking?:unknown;prompt_revision?:string};
+  off?:Trial;on?:Trial;trials?:{scenario:string;repeat:number;off?:Trial;on?:Trial}[];
+  review_samples?:Trial[];long_context_profile?:LongPoint[];long_context?:Trial;long_context_skip_reason?:string;
+  scenario_recommendations?:Record<string,string>;
+}
 export interface MemoryPoint {
   context_tokens: number; measured_context_tokens?: number; generated_tokens?: number;
   generated_tokens_per_second?: number; prompt_tokens_per_second?: number;

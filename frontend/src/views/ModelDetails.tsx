@@ -87,7 +87,7 @@ export function ModelDetails({ name, data, run }: { name: string; data: Metrics;
             <button type="button" disabled={!canControlModels() || !installed || action.pending || description == null || description === (saved.description ?? '')} onClick={async () => {
               if ((await action.perform(rs ? modelPrefix(name) + '/preferences' : '/model/description', rs ? { model: name, description } : { description }, name)).ok) setDescription(undefined);
             }}>Сохранить описание</button></details>
-          <BenchmarkResults record={saved} estimate={estimate.data}/>
+          <BenchmarkResults record={saved} estimate={estimate.data} name={name} blocked={blocked||engineBlocked}/>
         </>}
       </QueryState>
     </div>
