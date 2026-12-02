@@ -14,7 +14,14 @@ export interface Chat {
   archived?: boolean;
   mode: 'chat' | 'work';
   group?: { id: number; name: string };
-  job?: { status: string; model?: string; chat_session_id?: number; external?: boolean };
+  job?: Job;
+}
+export interface Job {
+  status: string; model?: string; chat_session_id?: number; external?: boolean;
+  model_reason?: string; after?: number[]; artifacts?: string[];
+  dispatch?: {reason:string; context_tokens?:number|null; context_source?:string; context_reason?:string};
+  diagnostics?: {stop_reason?:string; truncated?:boolean; work?:{confirmation?:string;confirmed_mutations?:number;context?:{last_input?:number;observed?:number;elapsed_ms?:number}}};
+  result?: {text:string;stop_reason?:string;truncated:boolean};
 }
 export interface Message {
   role: string;
@@ -41,6 +48,8 @@ export interface Snapshot {
   closed: boolean;
   model?: string | null;
   chat_context?: Record<string, string>;
+  chat_errors?: number[];
+  chat_completed?: number[];
   task_save_errors?: Record<string, string>;
   ui_revision?: string;
   projects_revision: number;

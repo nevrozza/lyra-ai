@@ -1,5 +1,7 @@
 import { ModelSelect } from '../components/ModelSelect';
+import { ThinkingControl } from '../components/ThinkingControl';
 import { useEffect, useRef } from 'react';
+import { useIsMutating } from '@tanstack/react-query';
 import { chatKey, type Scope } from '../api/scope';
 import type { Chat, Project, Delegation } from '../api/types';
 import { useScopedSnapshot, useWritable } from '../state/connections';
@@ -7,6 +9,7 @@ import { useChat, chatState, patchChat, sendChat, stopChat } from '../state/chat
 import { useMetrics } from '../state/metrics';
 import { useUi } from '../state/ui';
 import { useProjectMutation } from '../state/project-mutation';
+import { contextLabel } from '../state/task-details';
 
 const phases: Record<string, string> = {
   preparing: 'Подготавливаем задачу…', preparing_provider: 'Подготавливаем движок и модель…',
@@ -56,7 +59,8 @@ export function ChatComposer({ scope, project, chat, owner }: { scope: Scope; pr
   const disabled = !writable || busy || action.pending;
   const notice = active?.[1].context_notice ?? run?.chat_context?.[chat.id] ?? (owner ? run?.chat_context?.[owner.id] : undefined);
   const saveError = owner && run?.task_save_errors?.[owner.id];
-  const canSend = !disabled && !recovery && Boolean(model && models.includes(model) && ui.draft.trim());
+  const thinkingPending = useIsMutating({mutationKey:['global','model-mutation','thinking']}) > 0;
+  const canSend = !thinkingPending && !disabled && !recovery && Boolean(model && models.includes(model) && ui.draft.trim());
   const canStop = writable && !ui.stopping && !active?.[1].stopping && !action.pending;
   function submit() {
     if (!canSend) return;
@@ -77,7 +81,7 @@ export function ChatComposer({ scope, project, chat, owner }: { scope: Scope; pr
   }
   if (project.archived || chat.archived) return null;
   return <form className="react-composer" onSubmit={event => { event.preventDefault(); submit(); }}>
-    {notice && <p className="secondary" role="status">{notice === 'full' ? 'Контекст модели заполнен. Увеличь окно контекста или начни новый чат.' : 'Контекст почти заполнен. Старые сообщения могут быть сжаты.'}</p>}
+    {notice && <p className="secondary" role="status">{contextLabel(notice)}</p>}
     {saveError && <p className="settings-feedback" data-error="true" role="alert">Модель завершила работу, но результат не сохранён: {saveError}</p>}
     {ui.notice && <p className="settings-feedback" data-error={String(Boolean(ui.error))} role="status">{ui.notice}</p>}
     {action.error && <p className="settings-feedback" data-error="true" role="alert">{action.error}</p>}
@@ -97,6 +101,7 @@ export function ChatComposer({ scope, project, chat, owner }: { scope: Scope; pr
         {mode === 'chat' ? 'Chat' : 'Work'}</button>)}</div>
       <ModelSelect models={models} labels={metrics.data?.inference_model_labels} value={model}
         disabled={disabled || recovery} onChange={value => patchChat(key, { model: value })}/>
+      <ThinkingControl model={model} disabled={disabled || recovery || !models.includes(model)}/>
       <div className="react-composer-submit">
         {recovery && !active && <button type="button" disabled={disabled || !ui.draft.trim()} onClick={() => void retry()}>Продолжить в новом чате</button>}
         {active ? <button type="button" disabled={!canStop} onClick={() => void stopChat(scope, key, active)}>{ui.stopping || active[1].stopping ? 'Останавливаем…' : 'Остановить'}</button> :

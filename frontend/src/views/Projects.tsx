@@ -11,6 +11,8 @@ import { ChatComposer, LiveChat } from './ChatComposer';
 import { ProjectActions, ProjectChatActions, ProjectGroupActions } from './ProjectActions';
 import { useChat } from '../state/chat';
 import { Markdown } from '../components/Markdown';
+import { TaskDetails, taskStatus } from './TaskDetails';
+import { useScopedSnapshot } from '../state/connections';
 
 export function Projects() {
   const pairing = usePairing();
@@ -50,6 +52,7 @@ function ProjectScope({ scope }: { scope: Scope }) {
   const id = scope.kind === 'local' ? 'local' : scope.device;
   const online = useConnection(state => state.online);
   const writable = useWritable(scope);
+  const run = useScopedSnapshot(scope);
   const offline = scope.kind === 'client' && !scope.epoch;
   const selected = useUi(state => state.selections[id]);
   const archived = useUi(state => state.archived[id] ?? false);
@@ -74,7 +77,7 @@ function ProjectScope({ scope }: { scope: Scope }) {
       <button className="react-chat-row" type="button"
         aria-pressed={project.id === selectedProjectId && chat.id === selectedChatId}
         onClick={() => select(id, { project: project.id, chat: chat.id })}>
-        <span>{chat.name}</span>{chat.job && <small className="secondary">{chat.job.status}</small>}
+        <span>{chat.name}</span>{chat.job ? <small className="secondary">{taskStatus(chat.job)}</small> : run?.chat_errors?.includes(chat.id) ? <small className="secondary">Ошибка</small> : run?.chat_completed?.includes(chat.id) ? <small className="secondary">Готово</small> : null}
       </button>
       <ProjectChatActions scope={scope} project={project} chat={chat} writable={writable}/>
     </div>;
@@ -145,6 +148,7 @@ function History({ scope, project, chat }: { scope: Scope; project: Project; cha
 
   return <article className="react-chat">
     <header><span className="secondary">{project.name}{chat.group && ' / ' + chat.group.name}</span><h2>{chat.name}</h2></header>
+    {owner?.job && <TaskDetails job={owner.job}/>}
     <QueryState data={history.data} pending={history.isPending} error={history.error}>
       <div className="react-messages" ref={viewport} onScroll={event => {
         const node = event.currentTarget;

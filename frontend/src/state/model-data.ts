@@ -69,6 +69,8 @@ export function useModelMutation(channel = 'control') {
       if (input.target) {
         queueInvalidation(recordKey(input.target), { queryKey: recordKey(input.target) });
         queueInvalidation(estimateKey(input.target), { queryKey: estimateKey(input.target) });
+        const thinking = ['global','thinking',input.target];
+        queueInvalidation(thinking, { queryKey: thinking });
       }
       // Only refresh settings that actually relate to the changed endpoint.
       const path = input.path;

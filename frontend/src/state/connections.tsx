@@ -51,6 +51,8 @@ function invalidate(scope: Scope, previous: Snapshot | undefined, next: Snapshot
       queueInvalidation(prefix, { queryKey: prefix });
       const analysis = ['global', 'benchmark-analysis'];
       queueInvalidation(analysis, { queryKey: analysis });
+      const thinking = ['global','thinking'];
+      queueInvalidation(thinking, { queryKey: thinking });
       const estimate = ['global', 'context-estimate'];
       queueInvalidation(estimate, { queryKey: estimate });
     }

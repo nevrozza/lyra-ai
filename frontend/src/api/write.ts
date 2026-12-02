@@ -14,5 +14,6 @@ export async function writeProject<T>(scope: Scope, path: ProjectWrite, body: un
   });
   if (!response.ok) throw new ApiError(response.status, (await response.text()) || `HTTP ${response.status}`);
   if (response.status === 204) return undefined as T;
-  return response.json() as Promise<T>;
+  const text = await response.text();
+  return (text ? JSON.parse(text) : undefined) as T;
 }

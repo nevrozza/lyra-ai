@@ -8,7 +8,7 @@ export const analysisPath = (mode: RoutingMode) => mode === 'both' ? '/model/ben
 
 const writes = new Set([
   '/model/load', '/model/unload', '/model/pin', '/model/select', '/model/display-name',
-  '/model/description', '/model/context', '/model/code-mode', '/model/routing', '/model/intelligence',
+  '/model/description', '/model/thinking', '/model/context', '/model/code-mode', '/model/routing', '/model/intelligence',
   '/model/benchmark/ordered', '/model/benchmark/ordered/stop', '/model/benchmark/stop', '/model/benchmark/scenarios',
   '/model/benchmark/analysis', '/model/benchmark/both/analysis',
   '/model/rustingstrata/action', '/model/rustingstrata/preferences', '/model/rustingstrata/context',
