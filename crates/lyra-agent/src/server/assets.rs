@@ -34,6 +34,7 @@ const ASSETS: &[(&str, &str, &str)] = &[
     ("/compute-bootstrap.js", JAVASCRIPT, include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../web/compute-bootstrap.js"))),
     ("/js/paired-devices.js", JAVASCRIPT, include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../web/js/paired-devices.js"))),
     ("/js/launcher.js", JAVASCRIPT, include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../web/js/launcher.js"))),
+    ("/js/startup-log.js", JAVASCRIPT, include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../web/js/startup-log.js"))),
     ("/js/api.js", JAVASCRIPT, include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../web/js/api.js"))),
     ("/js/devices.js", JAVASCRIPT, include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../web/js/devices.js"))),
     (
