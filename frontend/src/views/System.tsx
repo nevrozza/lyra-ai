@@ -16,7 +16,7 @@ function MemoryUsage({ name, value }: { name: string; value: Memory | null }) {
 export function System() {
   const metrics = useMetrics();
   const data = metrics.data;
-  return <div className="react-model-side"><section className="panel system-panel">
+  return <div className="compute-system-layout"><div className="react-model-side"><section className="panel system-panel">
     <header className="panel-header"><h2>Система</h2></header>
     <div className="panel-body system">
       <QueryState data={data} pending={metrics.isPending} error={metrics.error}>
@@ -30,5 +30,5 @@ export function System() {
         </div>}
       </QueryState>
     </div>
-  </section><ResourceSettings data={data}/><EngineStartup/><HostConnection/><RuntimeSettings/><LauncherSettings/></div>;
+  </section><ResourceSettings data={data}/><EngineStartup/></div><div className="react-model-side"><HostConnection/><RuntimeSettings/><LauncherSettings/></div></div>;
 }

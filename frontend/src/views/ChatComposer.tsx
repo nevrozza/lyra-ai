@@ -33,7 +33,7 @@ export function LiveChat({ scope, chat, owner, onUpdate }: {
   useEffect(() => callback.current(), [active?.thinking, active?.live_tools, active?.phase]);
   if (!active) return null;
   return <section className="react-live-chat" aria-label="Выполнение задачи">
-    <p className="secondary" role="status">{phases[active.phase] ?? 'Выполняем задачу…'} · {active.model}</p>
+    <p className="secondary compute-live-status" role="status"><span className="project-spinner" aria-hidden="true"/>{phases[active.phase] ?? 'Выполняем задачу…'} · {active.model}</p>
     {active.thinking && <details className="project-thinking"><summary>Размышления модели</summary>
       <p className="react-message-text">{active.thinking}</p></details>}
     {active.live_tools?.map(tool => <LiveToolPreview key={tool.id} tool={tool}/>)} 
@@ -87,7 +87,7 @@ export function ChatComposer({ scope, project, chat, owner }: { scope: Scope; pr
     {ui.notice && <p className="settings-feedback" data-error={String(Boolean(ui.error))} role="status">{ui.notice}</p>}
     {action.error && <p className="settings-feedback" data-error="true" role="alert">{action.error}</p>}
     {ui.pending && !active && <p className="secondary" role="status">Запрос отправлен · ожидаем подтверждение Lyra…</p>}
-    <textarea aria-label="Сообщение" value={ui.draft} readOnly={!writable} rows={3}
+    <div className="compute-composer-box"><textarea aria-label="Сообщение" value={ui.draft} readOnly={!writable} rows={3}
       placeholder={!writable ? 'Только чтение' : recovery ? 'Опиши оставшуюся работу…' : chat.mode === 'work' ? 'Задача для Lyra…' : 'Спроси модель…'}
       onChange={event => patchChat(key, { draft: event.target.value })}
       onKeyDown={event => {
@@ -95,7 +95,7 @@ export function ChatComposer({ scope, project, chat, owner }: { scope: Scope; pr
             !event.nativeEvent.isComposing && event.keyCode !== 229) {
           event.preventDefault(); if (!event.repeat) submit();
         }
-      }}/>
+      }}/>{!active&&!queued&&!recovery&&<button type="submit" className="compute-send" aria-label="Отправить" title="Отправить (Enter)" disabled={!canSend}><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M12 19V5m-7 7 7-7 7 7"/></svg></button>}</div>
     <div className="react-composer-actions">
       <div className="react-segments">{(['chat', 'work'] as const).map(mode => <button key={mode} type="button" disabled={disabled || recovery}
         aria-pressed={chat.mode === mode} onClick={() => { if (mode !== chat.mode) void action.perform('/projects/sessions/mode', { project_id: project.id, project_session_id: chat.id, mode }); }}>
@@ -108,7 +108,7 @@ export function ChatComposer({ scope, project, chat, owner }: { scope: Scope; pr
         {active ? <button type="button" disabled={!canStop} onClick={() => void stopChat(scope, key, [active[0],active[1]])}>{ui.stopping || active[1].stopping ? 'Останавливаем…' : 'Остановить'}</button> :
           (queued || recovery) && owner ? <button type="button" className="unload" disabled={!canStop || Boolean(ui.pending)}
             onClick={() => void action.perform('/projects/tasks/cancel', { project_id: project.id, project_session_id: owner.id })}>Отменить задачу</button> :
-            <button type="submit" disabled={!canSend}>Отправить</button>}
+            null}
       </div>
     </div>
   </form>;
