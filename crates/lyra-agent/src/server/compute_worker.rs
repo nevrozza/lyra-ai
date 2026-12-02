@@ -112,7 +112,14 @@ impl<'a> Run<'a> {
 
     pub(super) fn command(&self) -> Command {
         let mut command = Command::new(&self.runtime.node);
-        command.env_clear().arg(NODE_OLD_SPACE_MIB).arg("--require").arg(&self.preload).arg(&self.runtime.entry);
+        command.env_clear().arg(NODE_OLD_SPACE_MIB);
+        // AppContainer can open the staged preload and trusted runtime files,
+        // but need not have metadata access to every ancestor (e.g. C:\\).
+        // Avoid Node's loader realpath walk for both --require and the CLI.
+        // Keep OS confinement and the existing filesystem ACLs unchanged.
+        #[cfg(windows)]
+        command.args(["--preserve-symlinks", "--preserve-symlinks-main"]);
+        command.arg("--require").arg(&self.preload).arg(&self.runtime.entry);
         let home = self.stage.join("home");
         let tmp = home.join("tmp");
         command.env("HOME", &home).env("USERPROFILE", &home)
