@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build a local macOS app bundle. No model runtime, npm, or system install.
+# Build a local macOS app bundle. No model runtime or system install.
 set -euo pipefail
 if [[ "$(uname -s)" != Darwin ]]; then
     echo "Build this app on macOS." >&2
@@ -37,6 +37,7 @@ if [[ ! -d "$target_libdir" ]]; then
 fi
 output="$root/target/macos-client"
 mkdir -p "$output"
+bash frontend/prepare.sh
 cargo build --release --locked -p lyra-client --bin lyra-client --target "$rust_target" --target-dir "$output/rust"
 stage="$(mktemp -d "$output/.bundle.XXXXXX")"
 app="$stage/Lyra Client.app"

@@ -111,8 +111,11 @@ namespace LyraTray
             try
             {
                 Console.WriteLine("Building Lyra in release mode...");
-                build = job.Start(cargo, "build --release --locked -p " + AgentBinary + " --bin " + AgentBinary +
-                    " --target-dir \"" + target + "\"", root, Log("build"));
+                var powershell = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), @"WindowsPowerShell\v1.0\powershell.exe");
+                var script = Path.Combine(root, "frontend", "build.ps1");
+                if (!File.Exists(script)) throw new InvalidOperationException("Missing Lyra frontend build script.");
+                build = job.Start(powershell, "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"" + script +
+                    "\" -Cargo \"" + cargo + "\" -Target \"" + target + "\"", root, Log("build"));
                 FollowLog("build");
                 timer.Start();
             }
@@ -330,7 +333,7 @@ namespace LyraTray
                     uint exitCode = build.ExitCode;
                     build.Dispose();
                     build = null;
-                    if (exitCode != 0) throw new InvalidOperationException("Cargo build failed (exit code " + exitCode + "). See " + Log("build"));
+                    if (exitCode != 0) throw new InvalidOperationException("Lyra build failed (exit code " + exitCode + "). See " + Log("build"));
                     Console.WriteLine("Build finished.");
                     // Keep the tray available even if a saved mode fails to start.
                     EnsureTray();

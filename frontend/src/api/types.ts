@@ -1,0 +1,111 @@
+// Minimal typed projections of the existing Rust API. Extend with each
+// migrated feature; never invent an alternate server-side catalog.
+export interface Catalog { projects: Project[] }
+export interface Project {
+  id: number;
+  name: string;
+  folders: string[];
+  archived?: boolean;
+  sessions: Chat[];
+}
+export interface Chat {
+  id: number;
+  name: string;
+  archived?: boolean;
+  mode: 'chat' | 'work';
+  group?: { id: number; name: string };
+  job?: Job;
+}
+export interface Job {
+  status: string; model?: string; chat_session_id?: number; external?: boolean;
+  model_reason?: string; after?: number[]; artifacts?: string[];
+  dispatch?: {reason:string; context_tokens?:number|null; context_source?:string; context_reason?:string};
+  diagnostics?: {stop_reason?:string; truncated?:boolean; work?:{confirmation?:string;confirmed_mutations?:number;context?:{last_input?:number;observed?:number;elapsed_ms?:number}}};
+  result?: {text:string;stop_reason?:string;truncated:boolean};
+}
+export interface Message {
+  role: string;
+  text: string;
+  timestamp?: number;
+  model?: string;
+  thinking?: string;
+  request_id?: string;
+  origin?: string;
+  usage?: { input_tokens?: number; output_tokens?: number };
+  tool?: ToolTrace;
+}
+export interface EditPreview {total:number;replacements:{before:string;after:string;truncated:boolean}[]}
+export interface ToolTrace {
+  id:string;name:string;target?:string;status:string;arguments?:string;result?:string;
+  write_preview?:{text:string;truncated:boolean};edit_preview?:EditPreview;
+}
+export interface Delegation {
+  model: string;
+  phase: string;
+  project_session_id: number | null;
+  history_revision: number;
+  stopping?: boolean;
+  thinking?: string;
+  context_notice?: string;
+  live_tools?: { id: string; name: string; target: string; phase: string; preview?: string; preview_truncated?: boolean; argument_bytes: number; generation_ms?: number }[];
+}
+export interface Snapshot {
+  closed: boolean;
+  model?: string | null;
+  chat_context?: Record<string, string>;
+  chat_errors?: number[];
+  chat_completed?: number[];
+  task_save_errors?: Record<string, string>;
+  ui_revision?: string;
+  projects_revision: number;
+  metrics_revision: number;
+  benchmark_revision: number;
+  sessions_revision: number;
+  commands_revision: number;
+  skills_revision: number;
+  mcp_servers_revision: number;
+  delegations: Record<string, Delegation>;
+  model_action?: string | null;
+  operation_model?: string | null;
+  benchmark_running?: boolean;
+  benchmark_profile_running?: boolean;
+  benchmark_stop_requested?: boolean;
+  benchmark_stage?: string;
+  benchmark_trial?: [number, number, string];
+  benchmark_batch?: { active: boolean; current: number; entries: { model: string; state: string; error?: string }[] };
+  delegated_model?: string | null;
+  pinned?: boolean;
+  model_error?: string;
+}
+export interface PairStatus {
+  device_id?: string | null;
+  device_name?: string | null;
+  dashboard_epoch?: string | null;
+  client_ready?: boolean;
+  enabled?: boolean;
+  endpoint?: string;
+  paired?: boolean;
+  blocked?: boolean;
+  engine_control?: boolean;
+  transport?: string;
+  error?: string | null;
+  has_pairing_code?: boolean;
+}
+export interface Memory { used: number; total: number }
+export interface Metrics {
+  cpu_percent: number | null;
+  ram: Memory | null;
+  gpus: { name: string; load: number | null; vram: Memory | null }[];
+  models: { name: string; context_length?: number; expires_at?: string; size_vram?: number; context_profile?: boolean }[] | null;
+  installed_models: string[] | null;
+  inference_models: string[];
+  cached_ollama_models?: string[] | null;
+  cached_rustingstrata_models?: string[] | null;
+  inference_model_labels?: Record<string, string>;
+  model_aliases?: Record<string, string>;
+  rustingstrata_catalog_online: boolean;
+  rustingstrata_residency?: { model: string | null; loading: boolean; pinned: boolean; busy: number; supports_unload: boolean; context_tokens?: number } | null;
+  ollama_managed?: boolean;
+  ollama_confirmed_stopped?: boolean;
+  rustingstrata_confirmed_stopped?: boolean;
+}
