@@ -34,7 +34,8 @@ Migration checklist:
 - [ ] Models: advanced benchmark scenario/diff/report parity, runtime/quality evidence and final UI polish.
 - [x] Resource budgets and engine autostart settings.
 - [ ] System: detailed RAM/GPU charts, Pi runtime, paired controls and connection UI.
-- [ ] Tools: skills, MCP, sessions, commands, approval and notifications.
+- [x] Tools: skill categories, imports, enable/remove, AGENTS.md, scoped MCP journal, local command approvals and modes, MCP JSON editor with revision checks.
+- [ ] Tools: structured MCP editor parity, browser notifications and final verification.
 - [ ] Client shell and shared design parity.
 - [ ] Reproducible lockfile/build, Rust embedding, release integration, regression tests.
 - [ ] Remove old dashboard entry/controllers only after parity; final single PR.

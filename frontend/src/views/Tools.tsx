@@ -1,3 +1,5 @@
 import { Journal } from './Journal';
 import { CommandSettings } from './CommandApproval';
-export function Tools(){return <div className="react-model-side"><CommandSettings/><Journal/></div>;}
+import { Skills } from './Skills';
+import { McpServers } from './McpServers';
+export function Tools(){return <div className="react-model-side"><CommandSettings/><Skills/><McpServers/><Journal/></div>;}
