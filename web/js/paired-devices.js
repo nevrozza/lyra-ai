@@ -1,18 +1,11 @@
 import { get, element } from './ui.js';
 
 export function startPairedDevices(api) {
-  let state, busy = false, expiry = 0, polling = false, dirtyAddress = false;
-  const selector = get('project-device');
-  const remoteView = window.lyraDashboard?.scope === 'client';
-  const clientOption = selector.querySelector('[value="client"]');
-  const toggle = get('remote-access-enabled');
-  const endpoint = get('remote-access-endpoint');
-  const accessError = get('remote-access-error');
+  let state, busy = false, expiry = 0, polling = false, dirty = false;
+  const toggle = get('launcher-compute'), address = get('launcher-address'), apply = get('launcher-apply');
   get('paired-devices-panel').hidden = false;
   get('paired-only-settings').hidden = false;
-  selector.hidden = false;
-  selector.value = remoteView ? 'client' : 'local';
-
+  get('launcher-compute-settings').hidden = false;
   function error(message = '') {
     get('paired-error').hidden = !message;
     get('paired-error').textContent = message;
@@ -23,26 +16,29 @@ export function startPairedDevices(api) {
     get('paired-offer').hidden = true;
   }
   function render() {
-    const enabled = Boolean(state?.enabled);
-    const online = enabled && state?.client_ready && !state?.blocked;
-    toggle.checked = enabled;
+    const online = Boolean(state?.dashboard_epoch);
+    get('paired-connection').textContent = !state ? 'Недоступно' : !state.enabled ? 'Доступ выключен' : online ? 'Подключено' :
+      state.transport === 'authenticating' ? 'Авторизация' : 'Ожидает подключения';
+    get('launcher-mode').textContent = state?.enabled ? 'Включён' : 'Выключен';
+    get('launcher-device-status').textContent = state?.error ?? '';
     toggle.disabled = busy || !state;
-    endpoint.disabled = busy || !state || enabled;
-    if (!dirtyAddress || enabled) endpoint.value = state?.endpoint ?? '';
-    get('remote-access-state').textContent = enabled ? 'Включено' : 'Выключено';
-    get('paired-connection').textContent = !state ? 'Недоступно' : !enabled ? 'Удалённый доступ выключен' : online ? 'Подключено' :
-      state.transport === 'authenticating' || state.transport === 'authenticated' ? 'Подключение клиента' : 'Ожидает подключения';
+    address.disabled = busy || !state;
+    apply.disabled = busy || !state || !dirty || !address.value.trim();
+    if (!busy) {
+      toggle.checked = Boolean(state?.enabled);
+      if (!dirty && state?.endpoint) address.value = state.endpoint;
+      get('paired-engine').checked = Boolean(state?.engine_control);
+    }
     get('paired-endpoint').textContent = state?.endpoint ?? '—';
     get('paired-detail').textContent = state?.blocked ? 'Доступ заблокирован' :
       state?.paired ? (online ? 'Сопряжено · в сети' : 'Сопряжено · вне сети') : 'Устройство не сопряжено';
-    get('paired-pair').disabled = busy || !enabled || state?.paired || state?.blocked;
+    get('paired-pair').disabled = busy || !state?.enabled || state.paired || state.blocked;
     get('paired-pair').hidden = Boolean(state?.paired);
     get('paired-revoke').hidden = !state || (!state.paired && !state.blocked && !expiry);
     get('paired-revoke').disabled = busy;
     get('paired-engine').disabled = busy || !state?.paired || state.blocked;
-    clientOption.disabled = !remoteView && !online;
-    if (!busy) get('paired-engine').checked = Boolean(state?.engine_control);
-    if (!enabled || state?.paired || state?.blocked) hide();
+    get('client-dashboard-link').hidden = !online;
+    if (state?.paired || state?.blocked || !state?.enabled) hide();
     if (expiry) {
       const seconds = Math.max(0, Math.ceil((expiry - Date.now()) / 1000));
       if (!seconds) hide();
@@ -52,15 +48,8 @@ export function startPairedDevices(api) {
   async function refresh() {
     if (polling || busy) return;
     polling = true;
-    try {
-      const next = await api('/local/status');
-      if (remoteView && next.dashboard_epoch !== window.lyraDashboard.epoch) {
-        location.replace('/');
-        return;
-      }
-      state = next;
-      accessError.textContent = next.error ?? '';
-    } catch (e) { state = null; error(e.message); }
+    try { state = await api('/local/status'); }
+    catch (e) { state = null; error(e.message); }
     finally { polling = false; render(); }
   }
   async function mutate(action, body, done) {
@@ -70,27 +59,18 @@ export function startPairedDevices(api) {
     catch (e) { error(e.message); }
     finally { busy = false; await refresh(); render(); }
   }
-  endpoint.oninput = () => { dirtyAddress = true; };
-  toggle.onchange = async () => {
-    const enabled = toggle.checked;
-    const value = enabled ? endpoint.value.trim() : state?.endpoint;
-    if (!value) { error('Укажи IPv4 и порт.'); render(); return; }
-    if (!enabled && state?.client_ready && !confirm('Отключить удалённые подключения? Задачи клиента будут остановлены, локальные задачи продолжатся.')) {
+  function configure(enabled) {
+    if (state?.dashboard_epoch && (!enabled || address.value.trim() !== state.endpoint)
+        && !confirm('Отключить текущего клиента? Его активные задачи будут остановлены. Локальная Lyra продолжит работу.')) {
       render(); return;
     }
-    await mutate('remote-access', { enabled, endpoint: value }, next => {
-      dirtyAddress = false; state = next; hide();
+    mutate('remote-access', { enabled, endpoint: address.value.trim() }, next => {
+      state = next; dirty = false; hide();
     });
-  };
-  // Windows supplies actual interface suggestions. Manual IPv4 input also
-  // works without a tray or on another supported host platform.
-  api('/local/launcher').then(result => {
-    const addresses = result?.settings?.addresses ?? [];
-    get('remote-access-addresses').replaceChildren(...addresses.map(ip => {
-      const option = element('option', ip === '127.0.0.1' ? 'Только этот ПК' : ip);
-      option.value = ip + ':8789'; return option;
-    }));
-  }).catch(() => {});
+  }
+  toggle.onchange = () => configure(toggle.checked);
+  address.oninput = () => { dirty = true; render(); };
+  apply.onclick = () => configure(Boolean(state?.enabled));
   get('paired-pair').onclick = () => mutate('pair', {}, offer => {
     get('paired-bundle').value = offer.bundle;
     expiry = Date.now() + offer.expires_seconds * 1000;
@@ -105,12 +85,7 @@ export function startPairedDevices(api) {
     try { await navigator.clipboard.writeText(get('paired-bundle').value); }
     catch { get('paired-bundle').select(); error('Скопируй выделенный код вручную.'); }
   };
-  selector.onchange = () => {
-    if (selector.value === 'client' && !remoteView && state?.client_ready) location.assign('/client-dashboard');
-    else if (selector.value === 'local' && remoteView) location.assign('/');
-    else selector.value = remoteView ? 'client' : 'local';
-  };
-  if (!remoteView) startNetworkDashboard(api);
+  startNetworkDashboard(api);
   render(); refresh();
   setInterval(refresh, 1500);
   setInterval(render, 1000);
