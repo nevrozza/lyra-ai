@@ -434,8 +434,7 @@ impl Prepared<'_> {
                 .map(|path| (path, task))
         });
         let Policy { text_only, reviewing, remote, mcp_enabled, code_mode, native_checks, native_builds } = policy;
-        let spawn = |program: &str| {
-            let mut command = protected.map(|run| run.command()).unwrap_or_else(|| Command::new(program));
+        let spawn = |mut command: Command| {
             command.env("PI_CODING_AGENT_DIR", pi_agent_dir);
             command.env("LYRA_PI_TOKEN_LIMIT", provider.token_limit);
             command.env_remove("LYRA_THINKING_EFFORT");
@@ -559,16 +558,16 @@ impl Prepared<'_> {
                 .kill_on_drop(true)
                 .spawn()
         };
-        let result = spawn("pi");
-        if protected.is_some() { return result; }
-        #[cfg(windows)]
-        if result
-            .as_ref()
-            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
-        {
-            // The npm installation uses a CMD shim. Task text always travels via stdin.
-            return spawn("pi.cmd");
+        if let Some(run) = protected {
+            return spawn(run.command());
         }
-        result
+        #[cfg(windows)]
+        {
+            spawn(crate::server::managed_runtime::local_command()?)
+        }
+        #[cfg(not(windows))]
+        {
+            spawn(Command::new("pi"))
+        }
     }
 }

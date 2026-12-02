@@ -476,8 +476,10 @@ The RPC port is 8789; the local owner dashboard uses loopback 8790.
 The launcher does not install firewall rules, VPN settings, SSH keys,
 or system-wide permission changes.
 
+Both Windows Local and Compute use the same selected managed Pi and Node.
 For an existing valid managed Windows runtime, no additional Pi setup
-or npm download occurs. On first startup without a managed selection,
+or npm download occurs. Local never falls back to global Pi; a dashboard
+without a runtime can still be used to install one. On first startup without a managed selection,
 the launcher asks for explicit owner consent and then invokes the
 existing official npm runtime installer. The installer uses installed
 Node.js/npm, checks the registry dependency lock, disables lifecycle
@@ -493,11 +495,13 @@ Manual CLI examples (replace the address with the actual PC address):
 ```powershell
 cargo run --locked -p lyra-agent --bin lyra-agent -- --paired-listen 192.168.1.10:8789
 # First-time Windows provisioning, only with owner consent:
-cargo run --locked -p lyra-agent --bin lyra-agent -- --paired-listen 192.168.1.10:8789 --paired-install-runtime
+cargo run --locked -p lyra-agent --bin lyra-agent -- --paired-listen 192.168.1.10:8789 --install-pi-runtime
 # Optional locally configured RustingStrata startup:
 cargo run --locked -p lyra-agent --bin lyra-agent -- --paired-listen 192.168.1.10:8789 --paired-start-rustingstrata
 ```
 
+For Local CLI setup, use `cargo run --locked -p lyra-agent -- --install-pi-runtime`.
+The previous `--paired-install-runtime` option is retained as an alias.
 The `--paired-runtime` and `--paired-entry` options remain available as
 a pair for custom installations; on non-Windows compute hosts they
 are still required. Do not mix explicit paths with installation

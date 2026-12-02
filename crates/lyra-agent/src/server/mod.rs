@@ -100,6 +100,12 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
     if options.paired_listen.is_some() {
         return paired_host::serve(options, data, supervisor).await;
     }
+    if options.install_pi_runtime {
+        if !managed_runtime::supported() {
+            return Err(std::io::Error::other("Managed Pi installation is Windows-only"));
+        }
+        managed_runtime::ensure_selected(true).await?;
+    }
     let native_policy = if options.native_command_sandbox {
         Some(sandbox::Policy::local(options.windows_sandbox_codex.clone().zip(options.windows_sandbox_home.clone()))?)
     } else { None };

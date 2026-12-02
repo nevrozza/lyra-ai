@@ -32,18 +32,14 @@ async fn prepare_runtime(options: &mut Options) -> io::Result<()> {
         (None, None) => {},
         _ => return Err(io::Error::other("Supply both protected runtime and relative Pi entry")),
     }
-    let selected = match super::managed_runtime::selected()? {
+    let selected = match super::managed_runtime::ensure_selected(options.install_pi_runtime).await? {
         Some(selected) => selected,
-        None if options.paired_install_runtime && super::managed_runtime::supported() => {
-            println!("Preparing the official Pi runtime using the existing protected installer...");
-            super::managed_runtime::install("latest".to_owned()).await?
-        }
         None if super::managed_runtime::supported() => {
-            return Err(io::Error::other("No managed Pi runtime. Start with --paired-install-runtime to authorize initial installation, or supply explicit runtime paths."));
+            return Err(io::Error::other("No managed Pi runtime. Start with --install-pi-runtime to authorize initial installation, or supply explicit runtime paths."));
         }
         None => return Err(io::Error::other("Managed Pi preparation is Windows-only; supply --paired-runtime and --paired-entry on this platform.")),
     };
-    println!("Using managed protected Pi {}", selected.version);
+    println!("Using managed Pi {} in protected Compute mode", selected.version);
     options.paired_runtime = Some(selected.root);
     options.paired_entry = Some(selected.entry);
     runtime(options)?;

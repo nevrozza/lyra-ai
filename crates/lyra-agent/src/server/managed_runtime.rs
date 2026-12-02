@@ -1,4 +1,4 @@
-//! Explicit local-owner provisioning of a separate Windows compute runtime.
+//! Explicit local-owner provisioning of the shared Windows Pi runtime.
 //! Nothing here is callable through Compute-only MCP. The installed Node/npm
 //! and the selected official npm package are trusted installation inputs.
 use std::{io, path::{Path, PathBuf}};
@@ -34,7 +34,44 @@ pub(super) fn remove(id: &str, protected_root: Option<&Path>) -> io::Result<()> 
     { let _ = (id, protected_root); Err(io::Error::other("Managed runtime removal is Windows-only")) }
 }
 
+// Keep the existing filename and generation directory for seamless upgrades.
 fn selection_path() -> PathBuf { crate::data_directory().join("managed-compute-runtime.json") }
+
+/// Only explicit owner authorization may provision a missing selection.
+pub(super) async fn ensure_selected(authorized: bool) -> io::Result<Option<Installed>> {
+    match selected()? {
+        Some(installed) => Ok(Some(installed)),
+        None if authorized && supported() => {
+            println!("Preparing the official shared Pi runtime...");
+            install("latest".to_owned()).await.map(Some)
+        }
+        None => Ok(None),
+    }
+}
+
+/// Windows Local must not fall back to a globally installed or PATH-provided Pi.
+#[cfg(windows)]
+pub(super) fn local_command() -> io::Result<tokio::process::Command> {
+    let installed = selected()?.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound,
+        "Pi runtime is not installed. Open System → Pi runtime in Lyra Local or start with --install-pi-runtime."))?;
+    let runtime = super::compute_worker::Runtime::new(installed.root, installed.entry)?;
+    Ok(runtime.local_command())
+}
+
+/// The guarded local file tools must not write the shared executable tree
+/// or its selection, even if an owner registers a broad project folder.
+#[cfg(windows)]
+pub(super) fn guard_agent_mutation(target: &Path) -> io::Result<()> {
+    let data = crate::data_directory().canonicalize()?;
+    let parent = data.parent().ok_or_else(|| io::Error::other("Missing Lyra data parent"))?;
+    let target = lyra_workspace::path_key(target);
+    let runtime = lyra_workspace::path_key(&parent.join("LyraAI-runtime"));
+    let selection = lyra_workspace::path_key(&data.join("managed-compute-runtime.json"));
+    if target.starts_with(&runtime) || target.starts_with(&selection) {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Pi runtime files and selection are owner-managed"));
+    }
+    Ok(())
+}
 
 /// Strict startup variant: a damaged selection must not silently trigger
 /// another download or a fallback to an unrestricted Pi executable.

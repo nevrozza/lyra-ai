@@ -136,6 +136,8 @@ impl<'a, 'task> Tools<'a, 'task> {
                     app.projects.guarded_mutation(
                         project, skills, &mut self.file_versions, request,
                         |path| {
+                            #[cfg(windows)]
+                            crate::server::managed_runtime::guard_agent_mutation(path)?;
                             let mut result = Err("FILE_LOCKED: delegation unavailable".to_owned());
                             app.task.send_if_modified(|snapshot| {
                                 result = snapshot.claim_file(task.delegation, path);
