@@ -19,6 +19,8 @@ function invalidate(scope: Scope, previous: Snapshot | undefined, next: Snapshot
   if (!previous || previous.projects_revision !== next.projects_revision) {
     queueInvalidation(keys.projects(scope), { queryKey: keys.projects(scope) });
     queueInvalidation(keys.histories(scope), { queryKey: keys.histories(scope) });
+    const groups = [...keys.scope(scope), 'group'];
+    queueInvalidation(groups, { queryKey: groups });
   }
   else for (const chat of changedHistory(previous, next)) {
     const prefix = keys.histories(scope);
@@ -61,7 +63,7 @@ export function usePairing(poll = false) {
     queryKey: keys.pairing,
     // Retain only public-to-owner identity/epoch metadata, never pairing codes.
     queryFn: async ({ signal }) => {
-      const status = await readGlobal<PairStatus>('/local/status', signal);
+      const status = await readGlobal<PairStatus>('/local/status', AbortSignal.any([signal, AbortSignal.timeout(6000)]));
       return {
         device_id: validDevice(status.device_id) ? status.device_id : null,
         device_name: status.device_name ?? null,
@@ -87,7 +89,7 @@ function ClientEvents() {
   const snapshot = useQuery({
     queryKey: active ? keys.snapshot(active) : ['inactive-client-snapshot'],
     enabled: Boolean(active),
-    queryFn: ({ signal }) => readScoped<Snapshot>(active!, '/dashboard/snapshot', signal),
+    queryFn: ({ signal }) => readScoped<Snapshot>(active!, '/dashboard/snapshot', AbortSignal.any([signal, AbortSignal.timeout(6000)])),
     refetchInterval: 500, staleTime: 0, gcTime: 0, retry: false,
   });
   const previous = useRef<{ key: string; snapshot: Snapshot } | undefined>(undefined);

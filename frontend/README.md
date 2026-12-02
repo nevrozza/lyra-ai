@@ -27,7 +27,8 @@ Migration checklist:
 - [x] Typed transport, isolated cache keys, navigation, connection lifecycle.
 - [x] Read-only projects, archive/group tree and saved history with scoped caching.
 - [x] Scoped chat send/stop, request receipts, preserved drafts, mode selection, queued recovery, live status and tool previews (code migrated; integration unverified).
-- [ ] Projects: complete project/group/task editor parity, markdown, tool previews, full history rendering.
+- [x] Project/chat/group editors, folder selection, archive actions, queued tasks, shared CONTEXT.md editor with revision checks, bounded Markdown and basic saved tool details.
+- [ ] Projects: final parity (thinking controls, detailed tool/diff views, command approval integration, task diagnostic views, navigation polish and integration checks).
 - [x] Read-only model catalogs and model activity state; basic system telemetry.
 - [ ] Models: load/pin/unload, profiles, context, benchmarks, roles, RS import.
 - [ ] System: telemetry, resource preferences, Pi runtime, startup, paired controls.

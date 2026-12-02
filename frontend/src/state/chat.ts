@@ -27,10 +27,13 @@ export function patchChat(key: string, patch: Partial<ChatUi>) {
   useChatState.setState(state => ({ chats: { ...state.chats, [key]: { ...(state.chats[key] ?? empty), ...patch } } }));
 }
 export function clearRevokedChats(device: string | null | undefined) {
-  useChatState.setState(state => ({ chats: Object.fromEntries(Object.entries(state.chats).filter(([key]) => {
-    const owner = JSON.parse(key)[0];
-    return owner === 'local' || owner === device;
-  })) }));
+  useChatState.setState(state => {
+    const retained = Object.entries(state.chats).filter(([key]) => {
+      const owner = JSON.parse(key)[0];
+      return owner === 'local' || owner === device;
+    });
+    return retained.length === Object.keys(state.chats).length ? state : { chats: Object.fromEntries(retained) };
+  });
 }
 export async function sendChat(scope: Scope, next: Omit<ChatRequest, 'request_id'>) {
   const key = chatKey(scope, next.project_id, next.project_session_id);
@@ -56,7 +59,7 @@ export async function sendChat(scope: Scope, next: Omit<ChatRequest, 'request_id
     // Refresh the original scope even if another tab is now visible. Never
     // insert the response into a new epoch or a different device.
     let saved: Message[] | undefined;
-    if (chatState(key).pending === payload) {
+    if (restore && !ambiguous && chatState(key).pending === payload) {
       try {
         saved = await readScoped<Message[]>(scope, `/projects/${next.project_id}/sessions/${next.project_session_id}`, AbortSignal.timeout(6000));
       } catch { /* authoritative refresh may be unavailable */ }

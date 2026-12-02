@@ -5,6 +5,10 @@ import { useProjectMutation } from '../state/project-mutation';
 import { useUi } from '../state/ui';
 import { useMetrics } from '../state/metrics';
 import { ModelSelect } from '../components/ModelSelect';
+import { useQuery } from '@tanstack/react-query';
+import { readScoped } from '../api/read';
+import { keys } from '../state/query';
+import { Markdown } from '../components/Markdown';
 
 type Group = { id: number; name: string };
 type Action = ReturnType<typeof useProjectMutation>;
@@ -12,7 +16,7 @@ function selectChat(scope: Scope, project: number, chat: number) {
   const owner = scope.kind === 'local' ? null : scope.device;
   if (useUi.getState().device === owner) useUi.getState().select(owner ?? 'local', { project, chat });
 }
-function Dialog({ title, busy, onClose, children }: { title: string; busy: boolean; onClose(): void; children: ReactNode }) {
+export function Dialog({ title, busy, onClose, children }: { title: string; busy: boolean; onClose(): void; children: ReactNode }) {
   const ref = useRef<HTMLDialogElement>(null);
   useEffect(() => { ref.current?.showModal(); }, []);
   return <dialog className="react-editor" ref={ref} onCancel={event => { event.preventDefault(); if (!busy) onClose(); }}>
@@ -30,8 +34,8 @@ function EditorFooter({ action, valid, onClose }: { action: Action; valid: boole
   return <footer><button type="button" className="unload" disabled={action.pending} onClick={onClose}>Отмена</button>
     <button type="submit" disabled={action.pending || !valid}>Сохранить</button></footer>;
 }
-type Props = { scope: Scope; project?: Project; writable: boolean };
-export function ProjectActions({ scope, project, writable }: Props) {
+type Props = { scope: Scope; project?: Project; writable: boolean; archiveView?: boolean };
+export function ProjectActions({ scope, project, writable, archiveView = false }: Props) {
   const [editor, setEditor] = useState<'project' | 'chat' | 'task' | 'group'>();
   const action = useProjectMutation(scope);
   const disabled = !writable || action.pending;
@@ -42,14 +46,24 @@ export function ProjectActions({ scope, project, writable }: Props) {
   return <>
     {!project ? <button type="button" className="unload project-new" disabled={disabled} onClick={() => setEditor('project')}>＋ Новый проект</button> :
       <Menu>
-        {!project.archived && <>
+        {!project.archived && !archiveView && <>
           <button type="button" disabled={disabled} onClick={() => setEditor('chat')}>Новый чат</button>
           <button type="button" disabled={disabled} onClick={() => setEditor('group')}>Новая группа</button>
           <button type="button" disabled={disabled} onClick={() => setEditor('task')}>Новая задача</button>
           {scope.kind === 'local' && <button type="button" disabled={disabled} onClick={() => setEditor('project')}>Настройки проекта</button>}
         </>}
-        {scope.kind === 'local' && <button type="button" disabled={disabled} onClick={() => void archive()}>{project.archived ? 'Восстановить' : 'Архивировать'}</button>}
-        {project.sessions.some(chat => chat.archived) && !project.archived && <button type="button" disabled={disabled} onClick={() => void action.perform('/projects/archive/restore-chats', { project_id: project.id })}>Восстановить чаты</button>}
+        {scope.kind === 'local' && (!archiveView || project.archived) && <button type="button" disabled={disabled} onClick={() => void archive()}>{project.archived ? 'Восстановить' : 'Архивировать'}</button>}
+        {archiveView && project.sessions.some(chat => chat.archived) && !project.archived && <>
+          <button type="button" disabled={disabled} onClick={() => void action.perform('/projects/archive/restore-chats', { project_id: project.id })}>Восстановить все чаты</button>
+          <button type="button" disabled={disabled} onClick={() => {
+            if (window.confirm('Удалить все архивные чаты этого проекта навсегда?'))
+              void action.perform('/projects/archive/delete', { project_id: project.id, archived_chats_only: true });
+          }}>Удалить архивные чаты</button>
+        </>}
+        {scope.kind === 'local' && project.archived && <button type="button" disabled={disabled} onClick={() => {
+          if (window.confirm('Удалить архивный проект и его историю навсегда?'))
+            void action.perform('/projects/archive/delete', { project_id: project.id });
+        }}>Удалить проект</button>}
         <ErrorText action={action}/>
       </Menu>}
     {editor === 'project' && <ProjectEditor scope={scope} project={project} close={() => setEditor(undefined)}/>}
@@ -75,19 +89,32 @@ export function ProjectChatActions({ scope, project, chat, writable }: { scope: 
     {editing && <ChatEditor scope={scope} project={project} chat={chat} close={() => setEditing(false)}/>}
   </>;
 }
-export function ProjectGroupActions({ scope, project, group, writable }: { scope: Scope; project: Project; group: Group; writable: boolean }) {
-  const [editor, setEditor] = useState<'chat' | 'task' | 'rename'>();
+export function ProjectGroupActions({ scope, project, group, writable, archiveView }: { scope: Scope; project: Project; group: Group; writable: boolean; archiveView: boolean }) {
+  const [editor, setEditor] = useState<'chat' | 'task' | 'rename' | 'context'>();
   const action = useProjectMutation(scope);
   const disabled = !writable || action.pending || Boolean(project.archived);
   return <>
-    <div className="react-segments">
-      <button type="button" disabled={disabled} onClick={() => setEditor('chat')}>＋ Чат</button>
-      <button type="button" disabled={disabled} onClick={() => setEditor('task')}>＋ Задача</button>
-      <button type="button" disabled={disabled} onClick={() => setEditor('rename')}>Имя</button>
-    </div>
+    <Menu>
+      <button type="button" disabled={scope.kind === 'client' && !scope.epoch} onClick={() => setEditor('context')}>Общий контекст</button>
+      {!archiveView && !project.archived && <>
+        <button type="button" disabled={disabled} onClick={() => setEditor('chat')}>Новый чат</button>
+        <button type="button" disabled={disabled} onClick={() => setEditor('task')}>Новая задача</button>
+        <button type="button" disabled={disabled} onClick={() => setEditor('rename')}>Настройки группы</button>
+      </>}
+      {!project.archived && <button type="button" disabled={disabled} onClick={() => {
+        if (window.confirm(archiveView ? 'Восстановить группу?' : 'Архивировать группу?'))
+          void action.perform('/projects/archive', { project_id: project.id, group_id: group.id, archived: !archiveView });
+      }}>{archiveView ? 'Восстановить' : 'Архивировать'}</button>}
+      {archiveView && <button type="button" disabled={!writable || action.pending} onClick={() => {
+        if (window.confirm('Удалить архивную группу навсегда?'))
+          void action.perform('/projects/archive/delete', { project_id: project.id, group_id: group.id });
+      }}>Удалить архивную группу</button>}
+      <ErrorText action={action}/>
+    </Menu>
     {editor === 'chat' && <ChatEditor scope={scope} project={project} group={group} close={() => setEditor(undefined)}/>}
     {editor === 'task' && <TaskEditor scope={scope} project={project} group={group} close={() => setEditor(undefined)}/>}
     {editor === 'rename' && <GroupEditor scope={scope} project={project} group={group} close={() => setEditor(undefined)}/>}
+    {editor === 'context' && <GroupContext scope={scope} project={project} group={group} writable={writable && !archiveView && !project.archived} close={() => setEditor(undefined)}/>}
   </>;
 }
 function ProjectEditor({ scope, project, close }: { scope: Scope; project?: Project; close(): void }) {
@@ -182,5 +209,71 @@ function TaskEditor({ scope, project, group, close }: { scope: Scope; project: P
       <label><span><input type="checkbox" checked={parallel} onChange={event => setParallel(event.target.checked)}/> Параллельное выполнение</span></label>
       <ErrorText action={action}/><EditorFooter action={action} valid={valid} onClose={close}/>
     </form>
+  </Dialog>;
+}
+
+interface GroupDocument {
+  name: string;
+  brief: string;
+  brief_revision: number;
+  markdown: string;
+  editable: boolean;
+}
+function GroupContext({ scope, project, group, writable, close }: {
+  scope: Scope; project: Project; group: Group; writable: boolean; close(): void;
+}) {
+  const key = keys.group(scope, project.id, group.id);
+  const doc = useQuery({
+    queryKey: key,
+    queryFn: ({ signal }) => readScoped<GroupDocument>(scope, `/projects/${project.id}/groups/${group.id}/context`, signal),
+    staleTime: 0,
+  });
+  const action = useProjectMutation(scope);
+  const [draft, setDraft] = useState<{ brief: string; base: string; revision: number }>();
+  const changed = draft != null && draft.brief !== draft.base;
+  const conflict = changed && doc.data != null && draft.revision !== doc.data.brief_revision;
+  const value = draft?.brief ?? doc.data?.brief ?? '';
+  const editable = writable && doc.data?.editable && !action.pending;
+  function dismiss() {
+    if (!changed || window.confirm('Закрыть без сохранения общей цели?')) close();
+  }
+  async function save(event: FormEvent) {
+    event.preventDefault();
+    if (!draft || !changed || conflict || !editable) return;
+    const updated = await action.perform<GroupDocument>('/projects/groups/context', {
+      project_id: project.id, group_id: group.id, brief: draft.brief, brief_revision: draft.revision,
+    });
+    if (updated) {
+      // Invalidation reads the authoritative revision from the same scope.
+      setDraft(undefined);
+    }
+  }
+  async function reload() {
+    if (changed && !window.confirm('Сбросить черновик общей цели?')) return;
+    setDraft(undefined); await doc.refetch();
+  }
+  function download() {
+    if (!doc.data) return;
+    const url = URL.createObjectURL(new Blob([doc.data.markdown], { type: 'text/markdown;charset=utf-8' }));
+    const anchor = document.createElement('a'); anchor.href = url; anchor.download = 'CONTEXT.md'; anchor.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+  return <Dialog title={group.name + ' · CONTEXT.md'} busy={action.pending} onClose={dismiss}>
+    {doc.isPending && <p className="secondary">Загружаем контекст…</p>}
+    {doc.error && <p className="settings-feedback" data-error="true">{doc.error.message}</p>}
+    {doc.data && <form onSubmit={event => void save(event)}>
+      <label>Общая цель<textarea readOnly={!editable} value={value} onChange={event => {
+        const brief = event.target.value;
+        setDraft(current => ({ brief, base: current?.base ?? doc.data!.brief, revision: current?.revision ?? doc.data!.brief_revision }));
+      }}/></label>
+      {conflict && <p className="settings-feedback" data-error="true">Общая цель изменилась в другом окне. Скопируй черновик и обнови контекст.</p>}
+      <Markdown source={doc.data.markdown}/>
+      <footer>
+        <button type="button" className="unload" disabled={action.pending} onClick={() => void reload()}>Обновить</button>
+        <button type="button" className="unload" onClick={download}>Скачать MD</button>
+        <button type="submit" disabled={!editable || !changed || Boolean(conflict)}>Сохранить</button>
+      </footer>
+    </form>}
+    <ErrorText action={action}/><button type="button" className="unload" disabled={action.pending} onClick={dismiss}>Закрыть</button>
   </Dialog>;
 }

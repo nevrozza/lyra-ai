@@ -10,6 +10,7 @@ import { QueryState } from '../components/QueryState';
 import { ChatComposer, LiveChat } from './ChatComposer';
 import { ProjectActions, ProjectChatActions, ProjectGroupActions } from './ProjectActions';
 import { useChat } from '../state/chat';
+import { Markdown } from '../components/Markdown';
 
 export function Projects() {
   const pairing = usePairing();
@@ -91,11 +92,11 @@ function ProjectScope({ scope }: { scope: Scope }) {
           {projects.map(project => {
             const { ungrouped, groups } = groupChats(visibleChats(project));
             return <Fragment key={project.id}><div className="react-project-heading"><h3>{project.name}</h3>
-              <ProjectActions scope={scope} project={project} writable={writable}/></div>
+              <ProjectActions scope={scope} project={project} writable={writable} archiveView={archived}/></div>
               {ungrouped.map(chat => chatButton(project, chat))}
               {groups.map(([groupId, group]) => <details key={groupId} open>
                 <summary>{group.name}</summary>
-                <ProjectGroupActions scope={scope} project={project} group={{ id: groupId, name: group.name }} writable={writable}/>
+                <ProjectGroupActions scope={scope} project={project} group={{ id: groupId, name: group.name }} writable={writable} archiveView={archived}/>
                 {group.chats.map(chat => chatButton(project, chat))}
               </details>)}
             </Fragment>;
@@ -168,13 +169,19 @@ function HistoryMessage({ message }: { message: Message }) {
   const [expanded, setExpanded] = useState(false);
   if (message.tool) return <details className="project-tool" onToggle={event => setExpanded(event.currentTarget.open)}>
     <summary>{message.tool.name} {message.tool.target ?? ''} · {message.tool.status}</summary>
-    {expanded && <p className="react-message-text">{message.text}</p>}
+    {expanded && <div className="react-editor-body">
+      {message.tool.arguments && <pre className="react-message-text">{message.tool.arguments}</pre>}
+      {message.tool.write_preview && <><pre className="react-message-text">{message.tool.write_preview.text}</pre>{message.tool.write_preview.truncated && <p className="secondary">Предпросмотр сокращён.</p>}</>}
+      {message.tool.result && <pre className="react-message-text">{message.tool.result}</pre>}
+      {message.text && <Markdown source={message.text}/>}
+    </div>}
   </details>;
   return <section className="react-message" data-role={message.role}>
     <span className="secondary">{message.role === 'user' ? 'Вы' : message.role === 'assistant' ? message.model || 'Модель' : message.role}</span>
     {message.thinking && <details className="project-thinking" onToggle={event => setExpanded(event.currentTarget.open)}>
       <summary>Размышления</summary>{expanded && <p className="react-message-text">{message.thinking}</p>}
     </details>}
-    {message.text && <p className="react-message-text">{message.text}</p>}
+    {message.text && <Markdown source={message.text}/>}
+    {message.usage && <p className="secondary">{message.usage.input_tokens ?? '—'} вход · {message.usage.output_tokens ?? '—'} выход</p>}
   </section>;
 }
