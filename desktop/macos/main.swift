@@ -19,6 +19,7 @@ final class ClientApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
         self?.prepareUpdate(stage: stage, revision: revision)
     }
     private var pendingUpdate: (stage: URL, revision: String)?
+    private var updateTimer: Timer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         installMenu()
@@ -35,6 +36,12 @@ final class ClientApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
         NSApp.activate(ignoringOtherApps: true)
         launch()
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+            guard let self = self, !self.quitting else { return }
+            self.updater.check(manual: false)
+        }
+        // Closing the window does not quit the menu-bar client. Check again
+        // while it remains running; SourceUpdater deduplicates offered SHAs.
+        updateTimer = Timer.scheduledTimer(withTimeInterval: 15 * 60, repeats: true) { [weak self] _ in
             guard let self = self, !self.quitting else { return }
             self.updater.check(manual: false)
         }

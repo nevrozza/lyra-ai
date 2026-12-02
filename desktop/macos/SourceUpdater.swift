@@ -8,6 +8,7 @@ final class SourceUpdater {
     private let current = Bundle.main.object(forInfoDictionaryKey: "LyraSourceRevision") as? String ?? ""
     private let prepared: (URL, String) -> Void
     private var checking = false
+    private var manualCheckRequested = false
     private var builder: Process?
     private var presentingResult = false
     private var lastOffered: String?
@@ -26,44 +27,134 @@ final class SourceUpdater {
     }
 
     func check(manual: Bool) {
-        guard !checking, !building else { return }
+        if checking {
+            // A manual check arriving during the silent startup check still
+            // deserves an explicit result, rather than doing nothing.
+            manualCheckRequested = manualCheckRequested || manual
+            return
+        }
+        guard !building else {
+            if manual && !presentingResult { alert("Update in progress", "The update is being built. The installed client remains running.") }
+            return
+        }
         checking = true
-        var request = URLRequest(url: URL(string: "https://api.github.com/repos/nevrozza/lyra-ai/commits/main")!)
+        manualCheckRequested = manual
+        var request = URLRequest(url: URL(string: "https://api.github.com/repos/nevrozza/lyra-ai/git/ref/heads/main")!)
         request.timeoutInterval = 15
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.setValue("Lyra-Client", forHTTPHeaderField: "User-Agent")
-        URLSession.shared.dataTask(with: request) { [weak self] data, response, _ in
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = 15
+        configuration.timeoutIntervalForResource = 20
+        configuration.urlCache = nil
+        let session = URLSession(configuration: configuration)
+        session.dataTask(with: request) { [weak self] data, response, error in
+            defer { session.finishTasksAndInvalidate() }
             var revision: String?
-            if let http = response as? HTTPURLResponse, http.statusCode == 200,
-               http.url?.scheme == "https", http.url?.host == "api.github.com",
-               let data = data, data.count <= 1024 * 1024,
-               let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-               let sha = json["sha"] as? String, Self.valid(sha) {
-                revision = sha
+            var diagnostic = error?.localizedDescription ?? "Invalid GitHub response"
+            if let http = response as? HTTPURLResponse {
+                diagnostic = "GitHub API HTTP " + String(http.statusCode)
+                if http.statusCode == 200,
+                   http.url?.scheme == "https", http.url?.host == "api.github.com",
+                   let data = data, data.count <= 64 * 1024,
+                   let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                   json["ref"] as? String == "refs/heads/main",
+                   let object = json["object"] as? [String: Any],
+                   object["type"] as? String == "commit",
+                   let sha = object["sha"] as? String, Self.valid(sha) {
+                    revision = sha
+                }
+            }
+            // The public GitHub API has a shared unauthenticated rate limit.
+            // Git's HTTPS ref lookup uses a different endpoint and does not
+            // require a personal access token or a local checkout.
+            if revision == nil {
+                do { revision = try Self.gitRevision() }
+                catch { diagnostic += "\nGit fallback: " + error.localizedDescription }
             }
             DispatchQueue.main.async {
                 guard let self = self else { return }
+                let interactive = self.manualCheckRequested
+                self.manualCheckRequested = false
                 defer { self.checking = false }
                 guard let revision = revision else {
-                    if manual { self.alert("Update check failed", "GitHub is unavailable. The installed client is unchanged.") }
+                    if interactive { self.alert("Update check failed", diagnostic + "\nThe installed client is unchanged.") }
                     return
                 }
                 if revision == self.current {
-                    if manual { self.alert("Lyra Client is up to date", "Installed revision: " + String(revision.prefix(12))) }
+                    if interactive { self.alert("Lyra Client is up to date", "Installed revision: " + String(revision.prefix(12))) }
                     return
                 }
-                if !manual && self.lastOffered == revision { return }
+                if !interactive && self.lastOffered == revision { return }
                 self.lastOffered = revision
                 NSApp.activate(ignoringOtherApps: true)
                 let confirm = NSAlert()
                 confirm.messageText = "New Lyra Client revision available"
-                confirm.informativeText = "GitHub main: " + String(revision.prefix(12))
+                let installedRevision = Self.valid(self.current) ? String(self.current.prefix(12)) : "local build"
+                confirm.informativeText = "Installed: " + installedRevision + "\nGitHub main: " + String(revision.prefix(12))
                     + "\nDownload and compile the source on this Mac? The installed version stays in use until the build succeeds. Rust and Apple developer tools are required."
                 confirm.addButton(withTitle: "Build Update")
                 confirm.addButton(withTitle: "Later")
                 if confirm.runModal() == .alertFirstButtonReturn { self.build(revision) }
             }
         }.resume()
+    }
+
+    private static func gitRevision() throws -> String {
+        // Avoid triggering the Apple developer-tools installer on a Mac
+        // without CLT: the fallback cannot build an update there anyway.
+        let tools = Process()
+        tools.executableURL = URL(fileURLWithPath: "/usr/bin/xcode-select")
+        tools.arguments = ["-p"]
+        tools.standardOutput = FileHandle.nullDevice
+        tools.standardError = FileHandle.nullDevice
+        try tools.run()
+        tools.waitUntilExit()
+        guard tools.terminationStatus == 0 else {
+            throw NSError(domain: "LyraUpdate", code: 2, userInfo: [NSLocalizedDescriptionKey: "Apple Command Line Tools are missing (run xcode-select --install)."])
+        }
+        let process = Process()
+        let output = Pipe()
+        let completed = DispatchSemaphore(value: 0)
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        process.arguments = ["-c", "http.lowSpeedLimit=1", "-c", "http.lowSpeedTime=10",
+                             "-c", "credential.helper=", "-c", "http.sslVerify=true",
+                             "ls-remote", "--exit-code", "--refs",
+                             "https://github.com/nevrozza/lyra-ai.git", "refs/heads/main"]
+        var environment = ProcessInfo.processInfo.environment
+        // Do not let a local repo, credential prompt, URL rewrite or TLS
+        // override alter the fixed public update source.
+        for key in Array(environment.keys) where key.hasPrefix("GIT_") {
+            environment.removeValue(forKey: key)
+        }
+        environment["GIT_CONFIG_NOSYSTEM"] = "1"
+        environment["GIT_CONFIG_GLOBAL"] = "/dev/null"
+        environment["GIT_TERMINAL_PROMPT"] = "0"
+        environment["GIT_ASKPASS"] = "/usr/bin/false"
+        environment["GIT_ALLOW_PROTOCOL"] = "https"
+        process.environment = environment
+        process.currentDirectoryURL = URL(fileURLWithPath: "/", isDirectory: true)
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = output
+        process.standardError = FileHandle.nullDevice
+        process.terminationHandler = { _ in completed.signal() }
+        try process.run()
+        guard completed.wait(timeout: .now() + 20) == .success else {
+            if process.isRunning { process.terminate() }
+            throw NSError(domain: "LyraUpdate", code: 3, userInfo: [NSLocalizedDescriptionKey: "Git reference lookup timed out."])
+        }
+        guard process.terminationStatus == 0 else {
+            throw NSError(domain: "LyraUpdate", code: 4, userInfo: [NSLocalizedDescriptionKey: "Git reference lookup failed (exit code " + String(process.terminationStatus) + ")."])
+        }
+        let bytes = output.fileHandleForReading.readDataToEndOfFile()
+        let line = String(data: bytes, encoding: .utf8)?.trimmingCharacters(in: .newlines) ?? ""
+        let fields = line.split(separator: "\t", omittingEmptySubsequences: false)
+        guard fields.count == 2, fields[1] == "refs/heads/main", Self.valid(String(fields[0])) else {
+            throw NSError(domain: "LyraUpdate", code: 5, userInfo: [NSLocalizedDescriptionKey: "Unexpected Git reference response."])
+        }
+        return String(fields[0])
     }
 
     private static func valid(_ sha: String) -> Bool {
@@ -78,6 +169,10 @@ final class SourceUpdater {
         let stage = parent.appendingPathComponent(".lyra-update-" + UUID().uuidString, isDirectory: true)
         let fm = FileManager.default
         do {
+            guard fm.isWritableFile(atPath: parent.path) else {
+                alert("Lyra Client cannot update here", "Move Lyra Client.app from the DMG or read-only location into a writable Applications directory, then reopen it and check for updates.")
+                return
+            }
             guard installed.pathExtension == "app",
                   !((try installed.resourceValues(forKeys: [.isSymbolicLinkKey])).isSymbolicLink ?? true),
                   let script = Bundle.main.url(forResource: "update-source", withExtension: "sh")
@@ -104,7 +199,7 @@ final class SourceUpdater {
                     defer { self.presentingResult = false }
                     let candidate = stage.appendingPathComponent("Lyra Client.app")
                     if finished.terminationStatus != 0 || !Self.matches(candidate, revision: revision) {
-                        self.alert("Update build failed", "The installed app is unchanged. Build log: " + log.path)
+                        self.buildFailure(log: log, status: finished.terminationStatus)
                         // Keep only the diagnostic log on failure, not a
                         // partially built application or source checkout.
                         try? fm.removeItem(at: candidate)
@@ -131,6 +226,31 @@ final class SourceUpdater {
             try? fm.removeItem(at: stage)
             alert("Could not start update", "Install the app in a writable Applications directory and make sure Rust and Apple developer tools are installed. " + error.localizedDescription)
         }
+    }
+
+    private func buildFailure(log: URL, status: Int32) {
+        var tail = ""
+        if let file = try? FileHandle(forReadingFrom: log) {
+            defer { try? file.close() }
+            if let end = try? file.seekToEnd() {
+                try? file.seek(toOffset: end > 8192 ? end - 8192 : 0)
+                if let bytes = try? file.read(upToCount: 8192) {
+                    tail = String(decoding: bytes, as: UTF8.self)
+                        .split(separator: "\n").suffix(10).joined(separator: "\n")
+                    tail = String(tail.suffix(1400))
+                }
+            }
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        let failure = NSAlert()
+        failure.messageText = "Update build failed"
+        failure.informativeText = "The installed app is unchanged. "
+            + (status == 0 ? "The built bundle did not pass validation." : "Build exit code: " + String(status))
+            + (tail.isEmpty ? "" : "\n\n" + tail)
+            + "\n\nBuild log: " + log.path
+        failure.addButton(withTitle: "Open Build Log")
+        failure.addButton(withTitle: "Close")
+        if failure.runModal() == .alertFirstButtonReturn { NSWorkspace.shared.open(log) }
     }
 
     private static func matches(_ app: URL, revision: String) -> Bool {
