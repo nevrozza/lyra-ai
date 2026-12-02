@@ -10,7 +10,7 @@ use axum::{Json, Router, extract::State, http::StatusCode, routing::get};
 use super::App;
 
 type HttpError = (StatusCode, String);
-const DEFAULT_AGENTS: &str = include_str!("../../defaults/AGENTS.md");
+const DEFAULT_AGENTS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../defaults/AGENTS.md"));
 
 pub(super) fn install_default(path: &Path) -> io::Result<()> {
     write_agents(path, DEFAULT_AGENTS)

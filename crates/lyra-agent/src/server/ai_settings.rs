@@ -30,7 +30,7 @@ pub(super) struct ProjectModels {
 }
 
 pub(super) static AI_SETTINGS: LazyLock<AiSettings> = LazyLock::new(|| {
-    let settings: AiSettings = serde_saphyr::from_str(include_str!("../../ai-settings.yaml"))
+    let settings: AiSettings = serde_saphyr::from_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../ai-settings.yaml")))
         .expect("Некорректный ai-settings.yaml");
     assert!(
         (1..=16).contains(&settings.parallel_project_tasks)

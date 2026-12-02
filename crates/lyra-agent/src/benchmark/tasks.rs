@@ -65,11 +65,11 @@ pub(crate) fn environment(think:Option<&crate::ollama::Think>)->Value{
         include_str!("../server/commands/benchmark-tools.ts"),
         include_str!("../server/commands/provider-request.ts"),
         include_str!("../server/commands/codemode-guidance.ts"),
-        include_str!("../../defaults/skills/lyra-code-mode/SKILL.md"),
-        include_str!("../../defaults/AGENTS.md"),
-        include_str!("../../defaults/skills/lyra-implement/SKILL.md"),
-        include_str!("../../defaults/skills/lyra-fix/SKILL.md"),
-        include_str!("../../defaults/skills/lyra-review/SKILL.md"),
+        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../defaults/skills/lyra-code-mode/SKILL.md")),
+        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../defaults/AGENTS.md")),
+        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../defaults/skills/lyra-implement/SKILL.md")),
+        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../defaults/skills/lyra-fix/SKILL.md")),
+        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../defaults/skills/lyra-review/SKILL.md")),
     ];
     json!({
         "thinking": think,
