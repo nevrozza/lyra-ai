@@ -172,13 +172,62 @@ namespace LyraTray
             }
         }
 
-        private static string[] ComputeAddresses()
+        // Prefer normal LAN interfaces. Windows does not expose a universal
+        // physical/VPN flag, so suspicious adapter names and non-LAN types
+        // remain available only for explicit owner selection.
+        private static int NetworkPriority(NetworkInterface network)
         {
-            return new[] { "127.0.0.1" }.Concat(NetworkInterface.GetAllNetworkInterfaces()
+            if (Regex.IsMatch(network.Name + " " + network.Description,
+                @"vpn|wireguard|amnezia|wintun|tailscale|zerotier|virtual|hyper-v|vmware|virtualbox|veth|docker|wsl|tap[- ]|tun[- ]",
+                RegexOptions.IgnoreCase)) return 2;
+            switch (network.NetworkInterfaceType)
+            {
+                case NetworkInterfaceType.Ethernet:
+                case NetworkInterfaceType.FastEthernetFx:
+                case NetworkInterfaceType.FastEthernetT:
+                case NetworkInterfaceType.GigabitEthernet:
+                    return 0;
+                case NetworkInterfaceType.Wireless80211:
+                    return 1;
+                default:
+                    return 2;
+            }
+        }
+
+        private static object ComputeAddresses()
+        {
+            var candidates = NetworkInterface.GetAllNetworkInterfaces()
                 .Where(n => n.OperationalStatus == OperationalStatus.Up)
-                .SelectMany(n => n.GetIPProperties().UnicastAddresses)
-                .Select(a => a.Address.ToString()).Where(IsPrivateIPv4))
-                .Distinct().ToArray();
+                .SelectMany(n => n.GetIPProperties().UnicastAddresses.Select(a => new {
+                    address = a.Address.ToString(),
+                    name = n.Name.Length > 80 ? n.Name.Substring(0, 80) : n.Name,
+                    priority = NetworkPriority(n)
+                }))
+                .Where(a => IsPrivateIPv4(a.address))
+                .OrderBy(a => a.priority).ThenBy(a => a.name, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(a => a.address, StringComparer.Ordinal)
+                .GroupBy(a => a.address).Select(group => group.First()).Take(32).ToArray();
+            var recommended = candidates.FirstOrDefault(a => a.priority < 2);
+            return new {
+                addresses = new[] { "127.0.0.1" }.Concat(candidates.Select(a => a.address)).ToArray(),
+                network_addresses = candidates,
+                recommended_address = recommended == null ? null : recommended.address
+            };
+        }
+
+        private DateTime nextNetworkRefresh = DateTime.MinValue;
+        private void RefreshNetworkAddresses(bool force = false)
+        {
+            if (signals == null || (!force && DateTime.UtcNow < nextNetworkRefresh)) return;
+            nextNetworkRefresh = DateTime.UtcNow.AddSeconds(5);
+            try { signals.PublishSettings(ComputeAddresses()); }
+            catch (Exception error)
+            {
+                Console.WriteLine("Local network inventory unavailable: " + error.GetType().Name);
+                // Don't keep recommending an address from a failed enumeration.
+                try { signals.PublishSettings(new { addresses = new[] { "127.0.0.1" }, network_addresses = new object[0], recommended_address = (string)null }); }
+                catch (Exception) { /* Retry on the next tick. */ }
+            }
         }
 
         private void EnsureTray()
@@ -321,8 +370,11 @@ namespace LyraTray
                     OpenDashboard(installedOnly: firstStart);
                 }
                 if (!openingDashboard && dashboardActivation != null && dashboardActivation.WaitOne(0)) OpenDashboard();
-                if (stage == Stage.Ready && CanRestart() && !handlingDashboardRequest)
-                    ProcessDashboardRequest();
+                if (stage == Stage.Ready)
+                {
+                    RefreshNetworkAddresses();
+                    if (CanRestart() && !handlingDashboardRequest) ProcessDashboardRequest();
+                }
             }
             catch (Exception error)
             {
@@ -444,7 +496,7 @@ namespace LyraTray
         {
             if (lyra != null) throw new InvalidOperationException("Previous Lyra process has not been released.");
             signals = new LauncherSignals(startupDirectory);
-            signals.PublishSettings(ComputeAddresses());
+            RefreshNetworkAddresses(true);
             readyMarker = null;
             string arguments;
             // First launch of either mode may provision the same managed runtime.

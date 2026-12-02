@@ -47,11 +47,21 @@ namespace LyraTray
             return marker;
         }
 
-        public void PublishSettings(string[] addresses)
+        private string publishedSettings;
+        public void PublishSettings(object settings)
         {
-            File.WriteAllText(Path.Combine(directory, "settings.json"), json.Serialize(new {
-                addresses = addresses
-            }), new UTF8Encoding(false));
+            string serialized = json.Serialize(settings);
+            if (serialized == publishedSettings) return;
+            string path = Path.Combine(directory, "settings.json");
+            string temp = path + "." + Guid.NewGuid().ToString("N");
+            try
+            {
+                File.WriteAllText(temp, serialized, new UTF8Encoding(false));
+                if (File.Exists(path)) File.Replace(temp, path, null);
+                else File.Move(temp, path);
+                publishedSettings = serialized;
+            }
+            finally { if (File.Exists(temp)) File.Delete(temp); }
         }
 
         public RequestMarker ReadRequest()

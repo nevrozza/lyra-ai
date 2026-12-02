@@ -566,8 +566,29 @@
                   </label>
               <div class="device-fields device-endpoint">
                 <label for="remote-access-endpoint">Адрес подключения</label>
-                <input id="remote-access-endpoint" type="text" placeholder="192.168.1.10:8789" autocomplete="off" spellcheck="false" disabled>
-                <p id="remote-access-hint" class="secondary">Приватный IPv4 и порт. Перезапуск Lyra не нужен.</p>
+                <div class="device-address-row">
+                  <input id="remote-access-endpoint" type="text" placeholder="Определяем адрес…" readonly spellcheck="false">
+                  <button id="remote-address-copy" class="unload" type="button" disabled title="Копировать адрес" aria-label="Копировать адрес"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg></button>
+                </div>
+                <p id="remote-access-hint" class="secondary">Определяем локальный IPv4.</p>
+                <details id="remote-address-settings" class="device-certificate device-address-settings">
+                  <summary><span>Настройки подключения</span><span id="remote-address-mode-summary" class="secondary">Авто</span><span class="disclosure-chevron" aria-hidden="true"></span></summary>
+                  <div class="device-fields">
+                    <label for="remote-address-mode">Выбор адреса</label>
+                    <select id="remote-address-mode" disabled><option value="auto">Авто · Ethernet / Wi-Fi</option><option value="manual">Вручную</option></select>
+                    <div id="remote-address-manual" class="device-fields" hidden>
+                      <label for="remote-address-interface">Сетевой интерфейс</label>
+                      <select id="remote-address-interface" disabled><option value="custom">Ввести IPv4 вручную</option></select>
+                      <div id="remote-address-custom-fields" class="device-fields">
+                        <label for="remote-address-custom">IPv4</label>
+                        <input id="remote-address-custom" type="text" placeholder="192.168.1.10" autocomplete="off" spellcheck="false" disabled>
+                      </div>
+                      <label for="remote-address-port">Порт</label>
+                      <input id="remote-address-port" type="number" min="1" max="65535" step="1" value="8789" disabled>
+                    </div>
+                    <p class="secondary">Авто использует порт 8789 и предпочитает Ethernet, затем Wi-Fi. Другие адаптеры можно выбрать вручную.</p>
+                  </div>
+                </details>
               </div>
               <p id="remote-access-error" class="device-feedback" role="status" hidden></p>
             </section>

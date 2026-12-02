@@ -11,10 +11,117 @@ function feedback(node, message = '') {
 }
 
 export function startPairedDevices(api) {
-  let state, busy = false, reading, dirty = false, revision = 0;
+  let state, busy = false, reading, revision = 0;
   let offer, offerVisible = false, accessError = '', clientError = '';
   const toggle = get('remote-access-enabled');
   const address = get('remote-access-endpoint');
+  const addressMode = get('remote-address-mode');
+  const addressInterface = get('remote-address-interface');
+  const customAddress = get('remote-address-custom');
+  const addressPort = get('remote-address-port');
+  const addressSettings = get('remote-address-settings');
+  const addressCopy = get('remote-address-copy');
+  const preferenceKey = 'lyra.remote-address.v1';
+  const defaultPort = 8789;
+  let preference, networkAddresses = [], recommendedAddress = '', networkLoaded = false, networkReading = false, optionsKey;
+  function privateIPv4(value) {
+    const parts = value.split('.');
+    if (parts.length !== 4 || parts.some(part => !/^(0|[1-9]\d{0,2})$/.test(part) || Number(part) > 255)) return false;
+    const [a,b] = parts.map(Number);
+    return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+  }
+  function validHost(value) { return value === '127.0.0.1' || privateIPv4(value); }
+  function validPort(value) { return /^\d+$/.test(String(value)) && Number(value) >= 1 && Number(value) <= 65535; }
+  function readPreference() {
+    try {
+      const saved = JSON.parse(localStorage.getItem(preferenceKey));
+      if (saved && ['auto','manual'].includes(saved.mode) &&
+          typeof saved.host === 'string' && validPort(saved.port)) {
+        return { mode: saved.mode, host: saved.host, port: Number(saved.port) };
+      }
+    } catch {}
+  }
+  function initPreference() {
+    if (preference || !state) return;
+    preference = readPreference();
+    if (preference) return;
+    const [host, port] = (state.endpoint || '').split(':');
+    // Preserve an existing explicit/legacy bind, including a nondefault port.
+    // Fresh installations use Auto, not the server's loopback placeholder.
+    preference = validHost(host) && validPort(port) && (host !== '127.0.0.1' || Number(port) !== defaultPort) ?
+      { mode: 'manual', host, port: Number(port) } : { mode: 'auto', host: '', port: defaultPort };
+  }
+  function savePreference() {
+    try { localStorage.setItem(preferenceKey, JSON.stringify(preference)); } catch {}
+  }
+  function selectedEndpoint() {
+    if (!preference) return '';
+    const host = preference.mode === 'auto' ? recommendedAddress : preference.host;
+    const port = preference.mode === 'auto' ? defaultPort : preference.port;
+    return validHost(host) && validPort(port) ? host + ':' + Number(port) : '';
+  }
+  function renderAddress(enabled) {
+    initPreference();
+    const mode = preference?.mode ?? 'auto';
+    const host = preference?.host ?? '';
+    const manual = mode === 'manual';
+    const locked = busy || !state || enabled;
+    addressMode.value = mode;
+    addressMode.disabled = locked;
+    const options = [...networkAddresses, { address: '127.0.0.1', name: 'Только этот компьютер' }];
+    const key = JSON.stringify(options);
+    if (key !== optionsKey) {
+      optionsKey = key;
+      addressInterface.replaceChildren(new Option('Ввести IPv4 вручную', 'custom'),
+        ...options.map(item => new Option(item.name + ' · ' + item.address, item.address)));
+    }
+    const listed = options.some(item => item.address === host);
+    addressInterface.value = listed ? host : 'custom';
+    addressInterface.disabled = locked || !manual;
+    customAddress.disabled = locked || !manual;
+    if (customAddress.value !== host) customAddress.value = host;
+    addressPort.disabled = locked || !manual;
+    if (addressPort.value !== String(preference?.port ?? defaultPort)) addressPort.value = String(preference?.port ?? defaultPort);
+    get('remote-address-manual').hidden = !manual;
+    get('remote-address-custom-fields').hidden = listed;
+    get('remote-address-mode-summary').textContent = manual ? 'Вручную' : 'Авто';
+    const endpoint = enabled ? state?.endpoint ?? '' : selectedEndpoint();
+    address.value = endpoint;
+    address.placeholder = !networkLoaded && !manual ? 'Определяем адрес…' : 'Адрес не выбран';
+    addressCopy.disabled = busy || !endpoint;
+    get('remote-access-hint').textContent = enabled ?
+      'Чтобы изменить адрес, сначала отключи удалённый доступ.' :
+      manual ? (endpoint ? 'Используется выбранный интерфейс и порт.' : 'Укажи приватный IPv4 и корректный порт.') :
+      recommendedAddress ? 'Локальный IPv4 определён автоматически.' :
+      networkLoaded ? 'Не найден подходящий Ethernet / Wi-Fi. Выбери интерфейс вручную.' : 'Определяем локальный IPv4…';
+    return endpoint;
+  }
+  async function refreshAddresses() {
+    if (networkReading) return;
+    networkReading = true;
+    try {
+      const response = await api('/local/launcher');
+      const settings = response?.settings;
+      networkAddresses = (Array.isArray(settings?.network_addresses) ? settings.network_addresses : [])
+        .filter(item => typeof item?.address === 'string' && privateIPv4(item.address) && typeof item.name === 'string');
+      // Older launchers expose only addresses, without reliable ranking.
+      if (!Array.isArray(settings?.network_addresses) && Array.isArray(settings?.addresses)) {
+        networkAddresses = settings.addresses.filter(ip => typeof ip === 'string' && privateIPv4(ip))
+          .map(ip => ({ address: ip, name: 'Локальный интерфейс' }));
+      }
+      recommendedAddress = networkAddresses.some(item => item.address === settings?.recommended_address && item.priority < 2) ?
+        settings.recommended_address : '';
+    } catch {
+      networkAddresses = []; recommendedAddress = '';
+    } finally { networkLoaded = true; networkReading = false; render(); }
+  }
+  function editPreference(change) {
+    if (!preference || busy || !state || state.enabled) return;
+    Object.assign(preference, change);
+    if (validPort(preference.port)) savePreference();
+    if (accessErrorKind === 'action') { accessError = ''; accessErrorKind = ''; }
+    render();
+  }
   const device = get('project-device');
   const remoteError = get('remote-access-error');
   const pairError = get('paired-error');
@@ -46,7 +153,6 @@ export function startPairedDevices(api) {
     const available = Boolean(state);
     if (!busy) {
       toggle.checked = enabled;
-      if ((!dirty || enabled) && state?.endpoint) { address.value = state.endpoint; dirty = false; }
       engine.checked = Boolean(state?.engine_control);
     }
     const remaining = offer ? Math.max(0, Math.ceil((offer.expiresAt - Date.now()) / 1000)) : 0;
@@ -55,11 +161,8 @@ export function startPairedDevices(api) {
       online ? 'Клиент в сети' : enabled ? 'Доступ включён' : 'Локальный режим',
       busy ? 'waiting' : !available ? 'error' : online ? 'ready' : enabled ? 'waiting' : 'offline');
     setStatus(get('remote-access-state'), !available ? 'Нет связи' : enabled ? 'Включён' : 'Выключен', enabled ? 'ready' : 'offline');
-    toggle.disabled = busy || !available || (!enabled && !address.value.trim());
-    address.disabled = busy || !available || enabled;
-    get('remote-access-hint').textContent = enabled ?
-      'Чтобы изменить адрес, сначала отключи удалённый доступ.' :
-      'Приватный IPv4 и порт. Перезапуск Lyra не нужен.';
+    const endpoint = renderAddress(enabled);
+    toggle.disabled = busy || !available || (!enabled && !endpoint);
     feedback(remoteError, accessError || state?.error || '');
     device.hidden = !online;
     device.value = 'local';
@@ -140,13 +243,31 @@ export function startPairedDevices(api) {
         !confirm('Отключить текущего клиента? Его активные задачи будут остановлены. Локальная Lyra продолжит работу.')) {
       render(); return;
     }
-    const endpoint = enabled ? address.value.trim() : state.endpoint;
+    const endpoint = enabled ? selectedEndpoint() : state.endpoint;
+    if (!endpoint) { render(); return; }
+    if (enabled && state.paired && endpoint !== state.endpoint &&
+        !confirm('Адрес изменился. Возможно, потребуется обновить адрес подключения в Lyra Client. Продолжить?')) {
+      render(); return;
+    }
     void mutate('remote-access', { enabled, endpoint }, next => {
-      state = next; dirty = false; clearOffer();
+      state = next; savePreference(); clearOffer();
     });
   }
   toggle.onchange = () => configure(toggle.checked);
-  address.oninput = () => { dirty = true; if (accessErrorKind === 'action') { accessError = ''; accessErrorKind = ''; } render(); };
+  addressMode.onchange = () => {
+    const mode = addressMode.value;
+    editPreference(mode === 'manual' && !preference?.host ?
+      { mode, host: recommendedAddress, port: defaultPort } : { mode });
+  };
+  addressInterface.onchange = () => editPreference({ host: addressInterface.value === 'custom' ? '' : addressInterface.value });
+  customAddress.oninput = () => editPreference({ host: customAddress.value });
+  addressPort.oninput = () => editPreference({ port: addressPort.value });
+  addressCopy.onclick = async () => {
+    if (!address.value) return;
+    try { await navigator.clipboard.writeText(address.value); }
+    catch { address.select(); }
+  };
+  addressSettings.addEventListener('toggle', () => { if (addressSettings.open) void refreshAddresses(); });
   pair.onclick = () => {
     if (pair.disabled) return;
     if (offer) { offerVisible = true; bundle.value = offer.bundle; render(); return; }
@@ -171,9 +292,10 @@ export function startPairedDevices(api) {
     catch { bundle.select(); clientError = 'Скопируй выделенный код вручную.'; render(); }
   };
   startNetworkDashboard(api);
-  render(); void refresh();
+  render(); void refresh(); void refreshAddresses();
   setInterval(refresh, 1500);
   setInterval(render, 1000);
+  setInterval(refreshAddresses, 5000);
 }
 
 function startNetworkDashboard(api) {

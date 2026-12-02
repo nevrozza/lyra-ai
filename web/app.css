@@ -1579,3 +1579,13 @@ dialog::backdrop { background: #090b0da8; }
   .device-card { padding: 11px; }
   .device-card-heading > .device-status { margin-left: 50px; }
 }
+
+
+/* The endpoint is an output; manual bind controls are advanced settings. */
+.device-address-row { display: flex; align-items: stretch; gap: 7px; min-width: 0; }
+.device-address-row > input { flex: 1 1 0; min-width: 0; padding: 9px 10px; border: 1px solid var(--line); border-radius: var(--radius-control); background: var(--surface-inset); color: var(--text); font: .78rem/1.5 var(--mono); }
+.device-address-row > button { display: inline-grid; place-items: center; flex: 0 0 auto; width: 36px; padding: 7px; }
+.device-address-settings { margin-top: 4px; }
+.device-address-settings > summary > .secondary { margin-left: auto; font-weight: 400; }
+.device-address-settings .device-fields > select { min-width: 0; width: 100%; padding: 8px 10px; border: 1px solid var(--line); border-radius: var(--radius-control); background: var(--surface-inset); color: var(--text); font: .78rem/1.5 var(--mono); }
+.device-address-settings input[type="number"] { max-width: 130px; }
