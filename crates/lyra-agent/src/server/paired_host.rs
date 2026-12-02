@@ -354,6 +354,7 @@ async fn serve_epoch(mut link: HostLink, options: &Options, data: &Path, host: A
     // the TLS handshake. Queued work has the exact epoch's approved roots.
     if reply.send(Outcome::Ok(project_mapping(&app))).is_ok() {
         app.queue_ready.store(true, std::sync::atomic::Ordering::Release);
+        app.fifo.wake();
         background.spawn(super::paired_metrics::publish(app.clone(), handle.clone(), host.clone(), device.clone()));
         loop {
             tokio::select! {
@@ -427,6 +428,7 @@ async fn serve_epoch(mut link: HostLink, options: &Options, data: &Path, host: A
     // the catalog or GPU. Close the snapshot to wake waits and cancel Pi.
     handle.close();
     app.task.send_modify(Snapshot::close);
+    app.fifo.wake();
     dashboard.remove_remote(&app);
     background.abort_all();
     while background.join_next().await.is_some() {}

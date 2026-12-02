@@ -486,6 +486,7 @@ async fn finish_delegation(app: &App, id: u64, succeeded: bool) -> bool {
         stopped = snapshot.delegation_stopping(id);
         snapshot.finish_delegation(id, succeeded && !stopped);
     });
+    app.fifo.wake();
     if app.runtime_profiles.finish(id,succeeded&&!stopped,stopped) {
         app.task.send_modify(crate::run::Snapshot::model_record_changed);
     }

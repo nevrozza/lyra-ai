@@ -51,7 +51,10 @@ pub(in crate::server) async fn dispatch(local: Arc<App>) {
         if let Err((_, error)) = start_next(&local).await {
             eprintln!("Could not dispatch project task: {error}");
         }
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        tokio::select! {
+            _ = local.fifo.changed() => {},
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {},
+        }
     }
 }
 
@@ -89,13 +92,6 @@ async fn start_next(local: &Arc<App>) -> Result<()> {
     // revoked workspaces are not eligible in the first place.
     if app.task.borrow().closed() || app.other_scope_busy() { return Ok(()); }
     let provider = ModelRef::parse(&task.job.model).map_err(invalid)?.provider;
-    let available = if provider == Provider::Ollama {
-        tokio::task::spawn_blocking(ollama::running_models).await.ok().flatten().is_some()
-    } else {
-        let store = app.clone();
-        tokio::task::spawn_blocking(move || provider.ready(&store)).await.unwrap_or(false)
-    };
-    if !available { return Ok(()); }
     let parallel = app.compute.is_none() && task.job.parallel && provider == Provider::Ollama;
     if app.compute.is_some() && app.task.borrow().active_delegation_count() != 0 { return Ok(()); }
     let requested = task.job.input.as_ref().and_then(|input| input.context_tokens).map(NonZeroU32::get);
@@ -112,6 +108,13 @@ async fn start_next(local: &Arc<App>) -> Result<()> {
         provider.permits(&state) && state.can_begin_delegation(&task.job.model, scope(hint))
     };
     if !can_attempt { return Ok(()); }
+    let available = if provider == Provider::Ollama {
+        tokio::task::spawn_blocking(ollama::running_models).await.ok().flatten().is_some()
+    } else {
+        let store = app.clone();
+        tokio::task::spawn_blocking(move || provider.ready(&store)).await.unwrap_or(false)
+    };
+    if !available { return Ok(()); }
     let (slots, models) = if parallel {
         let active = app.task.borrow().active_context_profiles();
         let waiting = ready.iter().take_while(|entry| {
@@ -125,6 +128,9 @@ async fn start_next(local: &Arc<App>) -> Result<()> {
         let models = names.into_iter().collect::<BTreeSet<_>>().len();
         (slots.min(AI_SETTINGS.parallel_project_tasks), models.min(AI_SETTINGS.parallel_project_models))
     } else { (1, 1) };
+    // Do not retain unrelated client App references through model loading
+    // and context probes: their disconnect must be able to drain promptly.
+    drop(ready);
     let selected = match context_policy::plan_model_context(&app, &task.job.model, requested, slots, models).await {
         Ok(Some(selected)) => selected,
         Ok(None) => return Ok(()),
@@ -166,5 +172,66 @@ async fn start_next(local: &Arc<App>) -> Result<()> {
     }
     app.task.send_modify(Snapshot::projects_changed);
     tokio::spawn(super::worker::run_task(app.clone(), task, delegation, selected));
+    local.fifo.wake();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::{Shared, build_app, projects::{Store, SaveProject, MessageOrigin}};
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn global_head_ignores_catalog_ids_and_preserves_direct_waiter_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let mut options = <crate::Options as clap::Parser>::parse_from(["lyra-agent"]);
+        options.benchmark_file = Some(data.join("benchmarks.json"));
+        let shared = Shared::new(&options, data).unwrap();
+        let scope = |name: &str| {
+            let folder = data.join(name);
+            let app = build_app(&options, data.to_path_buf(), "127.0.0.1:8787".into(),
+                None, None, Store::new(folder.clone()), None, folder.join("quality.json"), &shared).unwrap();
+            app.queue_ready.store(true, Ordering::Release);
+            app
+        };
+        // Two separate catalogs simulate the local and laptop ID domains,
+        // without needing TLS, Windows Pi, or a running model in this test.
+        let local = scope("local");
+        let client = scope("client");
+        let add_project = |app: &App| app.projects.save(SaveProject {
+            id: None, name: "Project".into(), folders: Some(vec![]),
+        }).unwrap().id;
+        let local_project = add_project(&local);
+        let remote_project = add_project(&client);
+        let enqueue = |app: &App, project_id, name: &str| {
+            app.projects.enqueue(serde_json::from_value(json!({
+                "project_id": project_id,
+                "tasks": [{"name": name, "model": "local", "prompt": "work"}]
+            })).unwrap(), MessageOrigin::Orchestrator).unwrap().remove(0)
+        };
+        let a = enqueue(&local, local_project, "A");
+        let b = enqueue(&client, remote_project, "B");
+        let c = enqueue(&local, local_project, "C");
+        let direct = shared.fifo.direct().unwrap();
+        let d = enqueue(&client, remote_project, "D");
+        assert_eq!(a.project_session_id, b.project_session_id);
+        assert!(a.job.fifo < b.job.fifo && b.job.fifo < c.job.fifo
+            && c.job.fifo < direct.id && direct.id < d.job.fifo);
+        let (tasks, first_direct) = ready(&local, false).await.unwrap();
+        assert_eq!(tasks.iter().map(|entry| entry.task.name.as_str()).collect::<Vec<_>>(), ["A", "B", "C", "D"]);
+        assert_eq!(first_direct, Some(direct.id));
+        assert!(Arc::ptr_eq(&tasks[1].app, &client));
+        drop(tasks);
+        for (app, task) in [(&local, &a), (&client, &b), (&local, &c)] {
+            assert!(app.projects.set_job(&task.key(), &[Status::Queued], Status::Completed, None).unwrap());
+        }
+        let (tasks, first_direct) = ready(&local, false).await.unwrap();
+        assert!(first_direct.unwrap() < tasks[0].task.job.fifo);
+        drop(direct);
+        assert_eq!(ready(&local, false).await.unwrap().1, None);
+        client.task.send_modify(Snapshot::close);
+        assert!(ready(&local, false).await.unwrap().0.is_empty());
+    }
 }

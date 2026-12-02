@@ -634,6 +634,7 @@ pub(in crate::server) async fn complete_external(
     work(app, move |app| {
         let result = app.projects.complete_external(input)?;
         app.task.send_modify(Snapshot::projects_changed);
+        app.fifo.wake();
         Ok(result)
     })
     .await
@@ -811,6 +812,7 @@ pub(in crate::server) async fn cancel(app: Arc<App>, key: SessionKey, by_user: b
             ));
         }
         app.task.send_modify(Snapshot::projects_changed);
+        app.fifo.wake();
         Ok(())
     })
     .await

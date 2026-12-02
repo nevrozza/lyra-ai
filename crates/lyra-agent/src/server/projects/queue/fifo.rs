@@ -8,6 +8,7 @@ use super::Result;
 pub(in crate::server) struct Order {
     path: Option<PathBuf>,
     state: Mutex<State>,
+    changed: tokio::sync::Notify,
 }
 
 #[derive(Default)]
@@ -23,8 +24,12 @@ impl Order {
             Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
             Err(error) => return Err(error),
         };
-        Ok(Self { path: Some(path), state: Mutex::new(State { last, direct: BTreeSet::new() }) })
+        Ok(Self { path: Some(path), state: Mutex::new(State { last, direct: BTreeSet::new() }), changed: Default::default() })
     }
+
+    pub(in crate::server) fn wake(&self) { self.changed.notify_one(); }
+
+    pub(super) async fn changed(&self) { self.changed.notified().await; }
 
     pub(super) fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().expect("FIFO order")
@@ -39,6 +44,7 @@ impl Order {
             lyra_workspace::storage::write_json(path, &next).map_err(super::super::storage)?;
         }
         state.last = next;
+        self.wake();
         Ok(next)
     }
 
@@ -65,6 +71,7 @@ pub(super) struct Ticket {
 impl Drop for Ticket {
     fn drop(&mut self) {
         self.order.lock().direct.remove(&self.id);
+        self.order.wake();
     }
 }
 

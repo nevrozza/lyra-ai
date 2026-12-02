@@ -117,6 +117,17 @@ impl App {
             .any(|app| !std::ptr::eq(self, app.as_ref()))
     }
 
+    // Only aggregate physical activity across authorization domains.
+    // Never export another scope's task IDs, names, prompts or history.
+    fn global_activity(&self) -> (usize, bool) {
+        self.shared.scopes.lock().expect("scope registry").iter()
+            .filter_map(Weak::upgrade)
+            .fold((0usize, false), |(count, busy), app| {
+                let state = app.task.borrow();
+                (count.saturating_add(state.active_delegation_count()), busy || state.busy())
+            })
+    }
+
     fn any_parallel(&self) -> bool {
         self.shared.scopes.lock().expect("scope registry").iter()
             .filter_map(Weak::upgrade)
