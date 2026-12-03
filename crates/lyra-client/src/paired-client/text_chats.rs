@@ -45,7 +45,7 @@ struct Data{chats:Vec<Chat>}
 struct State{data:Data,active:BTreeMap<String,Arc<AtomicBool>>,storage_failed:bool}
 pub(super) struct Chats{path:PathBuf,state:Mutex<State>}
 struct Run{project:String,chat:String,request:String,model:String,sequence:u64,previous_completed:bool,messages:Vec<Value>,stop:Arc<AtomicBool>}
-enum Adapter{Api(Reservation),Compute(Handle,lyra_workspace::pi_runtime::Runtime),Webui(Arc<super::webui_session::Reservation>)}
+enum Adapter{Api(Reservation),Compatible(Reservation,lyra_workspace::pi_runtime::Runtime),Compute(Handle,lyra_workspace::pi_runtime::Runtime),Webui(Arc<super::webui_session::Reservation>)}
 fn text_node(id:&str)->bool{task_queue::node_id(id)||super::webui_session::webui_node(id)}
 
 fn save(path:&Path,data:&Data)->io::Result<()>{
@@ -208,7 +208,11 @@ impl Chats{
     }
     pub(super) fn start(self:&Arc<Self>,input:ChatSend,reservation:Reservation,admission:Admission,context:super::http::ConversationContext)->io::Result<Value>{
         if !reservation.models.contains(&input.model){return Err(invalid("Select an exact discovered API model"))}
-        self.start_adapter(input,Adapter::Api(reservation),admission,context)
+        let adapter=if reservation.profile.protocol==super::api_catalog::Protocol::Compatible{
+            let runtime=super::client_runtime::selected(&crate::data_directory())?;
+            Adapter::Compatible(reservation,runtime)
+        }else{Adapter::Api(reservation)};
+        self.start_adapter(input,adapter,admission,context)
     }
     pub(super) fn start_compute(self:&Arc<Self>,input:ChatSend,handle:Handle,admission:Admission,context:super::http::ConversationContext)->io::Result<Value>{
         if !handle.compute_status().is_some_and(|s|s["client_pi"]==true){return Err(invalid("Update selected Compute for Client-owned Pi"))}
@@ -231,6 +235,11 @@ impl Chats{
                     run.sequence,run.previous_completed,&run.messages,check,&run.stop,|out|{
                         if admission.revoked(){run.stop.store(true,Ordering::Release);}else{this.publish(&run,out);}
                     }).await
+            }else if let Adapter::Compatible(reservation,runtime)=&adapter{
+                let guard=admission.clone();let check=Arc::new(move||guard.check());
+                super::pi_runner::run_api_chat(runtime,reservation.profile.clone(),&run.project,&run.model,&run.messages,check,&run.stop,|out|{
+                    if admission.revoked(){run.stop.store(true,Ordering::Release);}else{this.publish(&run,out);}
+                }).await
             }else{
                 let worker=this.clone();let active=run.clone();let guard=admission.clone();
                 // Retain the API reservation until final persistence.

@@ -375,10 +375,10 @@ pub(super) fn with_api_workspace<T>(
 pub(super) fn with_pi_workspace<T>(
     root:&Path,pinned:super::remote_fs::Root,admission:&super::node_access::Admission,
     lease:Arc<ProjectLease>,stop:&std::sync::atomic::AtomicBool,review:bool,
-    compute:&lyra_protocol::client_link::Handle,native_checks:bool,
+    compute:Option<&lyra_protocol::client_link::Handle>,native_checks:bool,
     run:impl FnOnce(&mut Workspace<'_>)->io::Result<T>,
 )->io::Result<T>{
-    with_local_workspace(root,pinned,admission,lease,stop,review,Some(compute),native_checks,run)
+    with_local_workspace(root,pinned,admission,lease,stop,review,compute,native_checks&&compute.is_some(),run)
 }
 fn with_local_workspace<T>(
     root:&Path,pinned:super::remote_fs::Root,admission:&super::node_access::Admission,

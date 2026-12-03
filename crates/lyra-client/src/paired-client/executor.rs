@@ -147,7 +147,7 @@ pub(super) async fn execute_api(
         prompt.push_str("\n\nReturn a concise handoff: completed work, exact changed paths, actual checks, remaining blockers. Do not claim tests ran; this adapter has no native command capability.");
         let mut last_publish:Option<std::time::Instant>=None;
         let mut last_tools=Vec::new();
-        let messages=[json!({"role":"user","content":prompt})];
+        let messages=[json!({"role":"user","content":&prompt})];
         let stop=std::sync::atomic::AtomicBool::new(false);
         let publish=|part:&super::api_stream::Output|{
                 if last_tools!=part.tool_activity||last_publish.is_none_or(|last|last.elapsed()>=Duration::from_millis(150)){
@@ -157,6 +157,10 @@ pub(super) async fn execute_api(
                 }
             };
         let output=match &reservation{
+            ExternalReservation::Api(r) if r.profile.protocol==super::api_catalog::Protocol::Compatible=>{
+                let runtime=super::client_runtime::selected(&crate::data_directory())?;
+                access.run_pi_target(&runtime,super::pi_broker::Target::Compatible(r.profile.clone()),&scope.project_id,&work.assignment.model,&prompt,&stop,publish)
+            },
             ExternalReservation::Api(r)=>access.run(&r.profile,&work.assignment.model,&messages,Options::default(),&stop,publish),
             ExternalReservation::Webui(r)=>access.run_webui(r,&work.assignment.model,&messages,&stop,publish),
         }?;

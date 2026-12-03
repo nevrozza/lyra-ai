@@ -355,6 +355,17 @@ fn chat_instructions(messages:&[Value],continuing:bool)->io::Result<(String,Stri
     Ok((instructions,prompt))
 }
 
+/// External egress is limited to the currently authorized visible chat
+/// context. Do not copy native reasoning history across different nodes.
+pub(super) async fn run_api_chat(runtime:&Runtime,profile:super::api_catalog::Profile,project:&str,model:&str,messages:&[Value],
+    check:Check,stop:&AtomicBool,publish:impl FnMut(&Output))->io::Result<Output>{
+    if profile.protocol!=super::api_catalog::Protocol::Compatible{return Err(invalid("Expected compatible API profile"))}
+    let context_tokens=profile.pi_context_tokens;
+    let (instructions,prompt)=chat_instructions(messages,false)?;
+    run_text(TextRun{runtime,target:Target::Compatible(profile),project,model,context_tokens,
+        instructions:&instructions,prompt:&prompt,history:None,check,stop},publish).await
+}
+
 /// The existing durable Client conversation remains the UI source of truth.
 /// Native Pi history lives on this Client, independent of the selected
 /// Compute. A gap (other adapter, failed turn, interruption) starts a new

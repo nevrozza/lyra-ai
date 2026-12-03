@@ -63,6 +63,7 @@ pub(super) fn routes(state: Shared) -> Router {
         .route("/local/client-queue/cancel",post(cancel_client_assignment))
         .route("/local/client-queue/abandon-api",post(abandon_api_assignment))
         .route("/local/api-connections",post(add_api_connection))
+        .route("/local/api-connections/pi-context",post(set_api_pi_context))
         .route("/local/api-connections/probe",post(probe_api_connection))
         .route("/local/api-connections/remove",post(remove_api_connection))
         .route("/local/api-chat",post(api_chat))
@@ -142,7 +143,8 @@ fn execution_nodes(state: &StateData) -> Value {
             .filter_map(|p|p["id"].as_str()).collect::<Vec<_>>();
         let ready=api["models"].as_array().is_some_and(|m|!m.is_empty());
         let busy=api["chat_active"]==true||api["assignment_active"]==true||api["probing"]==true;
-        let enabled=gate&&ready&&!project_ids.is_empty();
+        let uses_pi=api["protocol"]=="compatible";
+        let enabled=gate&&ready&&!project_ids.is_empty()&&(!uses_pi||pi_ready);
         let mut schedule=reservations.get(id).cloned().unwrap_or_else(||json!({"queued":0,"reserved":false,"assignment":null}));
         schedule["api_busy"]=json!(busy);
         schedule["available_now"]=json!(enabled&&!busy&&schedule["reserved"]==false&&schedule["queued"]==0);
@@ -150,7 +152,7 @@ fn execution_nodes(state: &StateData) -> Value {
             "id":id,"kind":"api","name":api["name"],"protocol":api["protocol"],
             "status":if ready{"ready"}else{"unverified"},"execution_enabled":enabled,
             "inspection_available":true,"providers":[api["protocol"]],"workspace_mode":"guarded_api",
-            "models":api["models"],"project_ids":project_ids,"schedule":schedule,
+            "models":api["models"],"project_ids":project_ids,"schedule":schedule,"client_pi":uses_pi,"runtime_ready":!uses_pi||pi_ready,"pi_context_tokens":api["pi_context_tokens"],
             "parallel":{"ollama_max_tasks":0,"ollama_max_models":0,"rustingstrata_max_tasks":0,"requires_resource_admission":false,"api_max_tasks":1},
             "native_checks":false,"follow_up_supported":false,"context_override_supported":false
         }));
@@ -343,6 +345,13 @@ async fn webui_session_action(State(state):State<Shared>,Json(input):Json<WebuiA
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApiPiContext{id:String,tokens:u32}
+async fn set_api_pi_context(State(state):State<Shared>,Json(input):Json<ApiPiContext>)->Result<StatusCode,ApiError>{
+    state.api_catalog.set_pi_context(&input.id,input.tokens).map_err(failed)?;
+    Ok(StatusCode::NO_CONTENT)
+}
 async fn add_api_connection(State(state):State<Shared>,Json(input):Json<api_catalog::Add>)->Result<StatusCode,ApiError>{
     state.api_catalog.add(input).map_err(failed)?;Ok(StatusCode::NO_CONTENT)
 }
@@ -979,6 +988,7 @@ pub(super) async fn run_queue(state:Shared)->std::io::Result<()>{
                         .filter_map(|p|p["id"].as_str().map(str::to_owned)).collect::<BTreeSet<_>>();
                     if projects.is_empty(){continue}
                     let Some(reservation)=state.api_catalog.reserve(node) else{continue};
+                    if reservation.profile.protocol==api_catalog::Protocol::Compatible&&super::client_runtime::selected(&crate::data_directory()).is_err(){continue}
                     if let Some(work)=state.queue.claim_api(node,&projects,&reservation.models,|project,shared|
                         super::workspace_locks::project_lease(project,shared).is_ok())?{
                         workers.spawn(executor::execute_api(state.queue.clone(),state.projects.clone(),executor::ExternalReservation::Api(reservation),work));

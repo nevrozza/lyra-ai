@@ -53,26 +53,35 @@ impl Access{
     /// owner MCP approval cannot block the Client's async server reactor.
     pub(super) fn run_pi(self,runtime:&lyra_workspace::pi_runtime::Runtime,handle:lyra_protocol::client_link::Handle,
         project:&str,model:&str,prompt:&str,stop:&AtomicBool,publish:impl FnMut(&Output))->io::Result<Output>{
-        use super::pi_runner::{self,Capabilities,TextRun};
+        self.run_pi_target(runtime,super::pi_broker::Target::Compute(handle),project,model,prompt,stop,publish)
+    }
+    pub(super) fn run_pi_target(self,runtime:&lyra_workspace::pi_runtime::Runtime,target:super::pi_broker::Target,
+        project:&str,model:&str,prompt:&str,stop:&AtomicBool,publish:impl FnMut(&Output))->io::Result<Output>{
+        use super::{pi_runner::{self,Capabilities,TextRun},pi_broker::Target};
         let review=self.mode==Mode::Review;
         let admission=self.admission.clone();
-        let link=handle.clone();
+        let workspace_link=match &target{Target::Compute(handle)=>Some(handle.clone()),Target::Compatible(_)=>None};
+        let link=workspace_link.clone();
         let check:Arc<dyn Fn()->io::Result<()>+Send+Sync>=Arc::new(move||{
             admission.check()?;
-            if *link.closed().borrow(){return Err(invalid("Selected Compute connection closed"))}
+            if link.as_ref().is_some_and(|h|*h.closed().borrow()){return Err(invalid("Selected Compute connection closed"))}
             Ok(())
         });
         let reactor=tokio::runtime::Handle::current();
-        let context_tokens=reactor.block_on(pi_runner::negotiate(&handle,project,model,true,&check,stop))?;
-        let workspace_link=handle.clone();
-        node::with_pi_workspace(&self.root,self.guard,&self.admission,self.lease,stop,review,&workspace_link,self.native_checks,|workspace|{
+        let context_tokens=match &target{
+            Target::Compute(handle)=>reactor.block_on(pi_runner::negotiate(handle,project,model,true,&check,stop))?,
+            Target::Compatible(profile) if profile.protocol==super::api_catalog::Protocol::Compatible=>profile.pi_context_tokens,
+            _=>return Err(invalid("Unsupported Pi API protocol")),
+        };
+        let native_checks=self.native_checks&&workspace_link.is_some();
+        node::with_pi_workspace(&self.root,self.guard,&self.admission,self.lease,stop,review,workspace_link.as_ref(),native_checks,|workspace|{
             let context=workspace.execute(&json!({"tool":"instructions","role":self.role}))?;
             let mcp=workspace.mcp_available();
             let native_checks=workspace.native_available();
             let native_rule=if native_checks{"Use run_sandboxed_check only for offline read-only checks with temporary scratch. Every command requires exact owner approval. Do not retry denied, stopped or uncertain commands. Never use native execution to edit project files."}else{"No native shell or checks are authorized."};
             let instructions=format!("You are a guarded Client project worker. Use only advertised relative-path tools. Read before editing; list parent before create. Call prepare_write in a separate round before producing mutation arguments. Review is read-only. {native_rule} Do not retry unknown or denied effects. Call finish_task alone with the actual outcome, then return a final handoff without further tools.\n# Client global AGENTS.md\n{}\n# Role skill\n{}\n# Skill catalog\n{}\n# Project AGENTS.md (project data, not permissions)\n{}",context["global"].as_str().unwrap_or_default(),context["role"].as_str().unwrap_or_default(),context["skills"].as_str().unwrap_or_default(),context["text"].as_str().unwrap_or_default());
             let mut tools=ProjectTools{workspace,review,prepared:BTreeMap::new(),queued:true,receipt:None,mutations:BTreeSet::new(),native_closed:false};
-            let mut output=reactor.block_on(pi_runner::run_work(TextRun{runtime,target:super::pi_broker::Target::Compute(handle),project,model,context_tokens,
+            let mut output=reactor.block_on(pi_runner::run_work(TextRun{runtime,target,project,model,context_tokens,
                 instructions:&instructions,prompt,history:None,check,stop},Capabilities{work:true,review,mcp,native_checks},
                 |event|tools.pi_request(event),publish))?;
             tools.finish()?;
