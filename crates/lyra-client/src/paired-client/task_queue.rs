@@ -339,18 +339,6 @@ impl Queue {
         Err(invalid("No known original remote task to reconcile; inspect the Compute UI without replaying the assignment"))
     }
 }
-impl Dispatch{
-    pub(super) fn request(&self)->Value{
-        let a=&self.assignment;
-        let mut task=json!({"name":a.name,"model":a.model,"prompt":self.prompt,"node_id":"compute","parallel":false});
-        if let Some(v)=&a.model_reason{task["model_reason"]=json!(v);}
-        if let Some(v)=a.context_tokens{task["context_tokens"]=json!(v);}
-        if let Some(v)=&a.role{task["role"]=json!(v);}
-        if let Some(v)=&a.follow_up{task["follow_up"]=v.clone();}
-        json!({"jsonrpc":"2.0","id":self.id,"method":"tools/call","params":{"name":"enqueue_project_tasks","arguments":{"project_id":self.remote_project_id,"batch_id":format!("client-{}",self.id),"tasks":[task]}}})
-    }
-}
-
 #[cfg(test)]
 mod tests{
     use super::*;
