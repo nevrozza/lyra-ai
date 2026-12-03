@@ -6,13 +6,14 @@ import {projectBatches,projectQueueSummary} from './project-queue';
 const labels:Record<string,string>={queued:'В очереди',running:'Выполняется',completed:'Готово',attention:'Требует внимания',unknown:'Исход неизвестен',failed:'Ошибка',cancelled:'Отменено',blocked:'Заблокировано'};
 export function ClientTaskQueue({status,projectId,orphan=false}:{status?:Status;projectId:string;orphan?:boolean}){
  const action=useClientAction('client-queue');
- const batches=projectBatches(status?.client_queue??[],projectId);
+ // Linked receipts are shown directly in their conversations, not in a second queue.
+ const batches=projectBatches(status?.client_queue??[],projectId).map(b=>({...b,tasks:b.tasks.filter(t=>orphan||!t.chat_id)})).filter(b=>b.tasks.length>0);
  const tasks=batches.flatMap(b=>b.tasks);
  const {active,waiting,attention,total}=projectQueueSummary(batches);
  if(!total)return null;
  const summary=[active?active+' в работе':'',waiting?waiting+' ожидают':'',attention?attention+' требуют внимания':''].filter(Boolean).join(' · ')||total+' в истории';
  return <details className="panel client-workspace-disclosure client-project-queue">
-  <summary><span>{orphan?'Очередь недоступного проекта':'Очередь проекта'}</span><span className="secondary" data-attention={attention>0}>{summary}</span></summary>
+  <summary><span>{orphan?'Восстановление недоступного проекта':'Исполнения без чата'}</span><span className="secondary" data-attention={attention>0}>{summary}</span></summary>
   <div className="panel-body react-editor-body client-queue-list">
    {orphan&&<code className="secondary">{projectId}</code>}
    {tasks.some(t=>t.status==='unknown')&&<p className="settings-feedback" data-error="true">Неизвестный результат блокирует новые назначения. Для Compute сверяй исходную задачу через reconcile_client_task. Для API проверь файлы и явно закрой неопределённое задание. Не повторяй запись файлов.</p>}

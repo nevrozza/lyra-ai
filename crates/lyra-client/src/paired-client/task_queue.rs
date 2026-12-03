@@ -47,7 +47,7 @@ impl BatchInput{
         if !project_id(&self.client_project_id)||!key(&self.batch_id)||self.tasks.is_empty()||self.tasks.len()>16 {return Err(invalid("Invalid client project, batch ID or task count"))}
         let mut keys=BTreeSet::new();
         for t in &self.tasks {
-            if !key(&t.key)||!node_id(&t.node_id)||t.name.trim().is_empty()||t.name.len()>480||t.model.trim().is_empty()||t.model.len()>512||t.prompt.trim().is_empty()||t.prompt.len()>24000||t.after.len()>16
+            if !key(&t.key)||!node_id(&t.node_id)||!chat_name(&t.name)||t.model.trim().is_empty()||t.model.len()>512||t.prompt.trim().is_empty()||t.prompt.len()>24000||t.prompt.contains('\0')||t.after.len()>16
                 ||t.model_reason.as_ref().is_some_and(|r|r.trim().is_empty()||r.len()>1000)
                 ||t.role.as_deref().is_some_and(|r|!matches!(r,"implement"|"fix"|"review"))
                 ||t.follow_up.as_ref().is_some_and(|f|!f.is_object()||!f["launch"].is_null()||f.to_string().len()>32000) {
@@ -79,10 +79,10 @@ const MAX_CHAT_TURNS:usize=64;
 const CHAT_PREFIX:&str="client-chat-";
 #[derive(Clone,Debug,Deserialize,Serialize)]
 #[serde(deny_unknown_fields)]
-struct LocalChat{id:String,project:String,name:String,turns:Vec<LocalTurn>}
+struct LocalChat{id:String,project:String,name:String,#[serde(default)] group_id:Option<String>,turns:Vec<LocalTurn>}
 #[derive(Clone,Debug,Deserialize,Serialize)]
 #[serde(deny_unknown_fields)]
-struct LocalTurn{request_id:String,batch_id:String,prompt:String}
+struct LocalTurn{request_id:String,batch_id:String,prompt:String,#[serde(default)] sequence:u64,#[serde(default)] task_index:usize}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ChatSend{
@@ -94,32 +94,40 @@ fn chat_prompt(prompt:&str)->bool{!prompt.trim().is_empty()&&prompt.len()<=12000
 fn turn_batch<'a>(data:&'a Data,chat:&LocalChat,turn:&LocalTurn)->io::Result<&'a Batch>{
     let b=data.batches.iter().find(|b|b.input.client_project_id==chat.project&&b.input.batch_id==turn.batch_id)
         .ok_or_else(||invalid("Missing saved chat assignment"))?;
-    if b.tasks.len()!=1||b.input.tasks.len()!=1||b.input.parallel||b.input.tasks[0].key!="turn"||b.input.tasks[0].role.as_deref()!=Some("implement"){
-        return Err(invalid("Invalid saved chat assignment"))
+    if b.tasks.get(turn.task_index).is_none()||b.input.tasks.get(turn.task_index).is_none(){return Err(invalid("Missing conversation execution receipt"))}
+    if turn.batch_id.starts_with(CHAT_PREFIX){
+        if b.tasks.len()!=1||turn.task_index!=0||b.input.parallel||b.input.tasks[0].key!="turn"||b.input.tasks[0].role.as_deref()!=Some("implement"){return Err(invalid("Invalid saved chat assignment"))}
+    }else if chat.group_id.as_deref()!=Some(turn.batch_id.as_str())||b.input.tasks[turn.task_index].prompt!=turn.prompt{
+        return Err(invalid("Invalid delegated conversation binding"))
     }
     Ok(b)
 }
-fn handoff(b:&Batch)->Option<&str>{
-    let result=b.tasks.first()?.result.as_ref()?;
-    if external_node(&b.input.tasks[0].node_id){return result["text"].as_str()}
-    let root=*b.tasks[0].remote_task_ids.first()?;
+fn handoff(b:&Batch,index:usize)->Option<&str>{
+    let result=b.tasks.get(index)?.result.as_ref()?;
+    if external_node(&b.input.tasks.get(index)?.node_id){return result["text"].as_str()}
+    let root=*b.tasks.get(index)?.remote_task_ids.first()?;
     result["tasks"].as_array()?.iter().find(|r|r["project_session_id"].as_u64()==Some(root))?["result"]["text"].as_str()
 }
 fn turn_view(data:&Data,c:&LocalChat,t:&LocalTurn)->io::Result<Value>{
     let b=turn_batch(data,c,t)?;
-    let task=&b.tasks[0];let a=&b.input.tasks[0];
-    Ok(json!({"request_id":t.request_id,"batch_id":t.batch_id,"prompt":t.prompt,"task_id":task.id,
-        "node_id":a.node_id,"model":a.model,"status":task.phase,"text":handoff(b),"error":task.error,
+    let task=&b.tasks[t.task_index];let a=&b.input.tasks[t.task_index];
+    Ok(json!({"request_id":t.request_id,"batch_id":t.batch_id,"prompt":t.prompt,"task_id":task.id,"sequence":t.sequence,"mode":"work",
+        "node_id":a.node_id,"model":a.model,"status":task.phase,"text":handoff(b,t.task_index),"error":task.error,"after":a.after,
         "reasoning":task.result.as_ref().filter(|_|external_node(&a.node_id)).and_then(|r|r["reasoning"].as_str()),
         "result_omitted":task.result.as_ref().is_some_and(|r|r["reason"]=="result_omitted")}))
 }
 fn chat_view(data:&Data,project:&str,selected:Option<&str>)->io::Result<Value>{
-    let chats=data.chats.iter().filter(|c|c.project==project).map(|c|json!({"id":c.id,"name":c.name,"mode":"work","turn_count":c.turns.len()})).collect::<Vec<_>>();
+    let chats=data.chats.iter().filter(|c|c.project==project).map(|c|{
+        let status=c.turns.last().map(|t|turn_batch(data,c,t).map(|b|b.tasks[t.task_index].phase)).transpose()?;
+        Ok(json!({"id":c.id,"name":c.name,"group_id":c.group_id,"mode":"work","turn_count":c.turns.len(),"sequence":c.turns.last().map(|t|t.sequence).unwrap_or(0),"status":status}))
+    }).collect::<io::Result<Vec<_>>>()?;
+    let groups=data.batches.iter().filter(|b|b.input.client_project_id==project&&data.chats.iter().any(|c|c.project==project&&c.group_id.as_deref()==Some(b.input.batch_id.as_str())))
+        .map(|b|json!({"id":b.input.batch_id,"name":b.input.batch_id,"parallel":b.input.parallel})).collect::<Vec<_>>();
     let turns=if let Some(id)=selected{
         let c=data.chats.iter().find(|c|c.project==project&&c.id==id).ok_or_else(||invalid("Unknown local chat"))?;
         c.turns.iter().map(|t|turn_view(data,c,t)).collect::<io::Result<Vec<_>>>()?
     }else{Vec::new()};
-    Ok(json!({"project_id":project,"chat_id":selected,"chats":chats,"turns":turns}))
+    Ok(json!({"project_id":project,"chat_id":selected,"groups":groups,"chats":chats,"turns":turns}))
 }
 fn effective_prompt(data:&Data,c:&LocalChat,prompt:&str)->io::Result<String>{
     // Only confirmed results enter context. History is data, never a new
@@ -127,8 +135,8 @@ fn effective_prompt(data:&Data,c:&LocalChat,prompt:&str)->io::Result<String>{
     let mut history=Vec::new();let mut bytes=0;
     for t in c.turns.iter().rev(){
         let b=turn_batch(data,c,t)?;
-        if b.tasks[0].phase!=Phase::Completed{continue}
-        let Some(text)=handoff(b) else{continue};
+        if b.tasks[t.task_index].phase!=Phase::Completed{continue}
+        let Some(text)=handoff(b,t.task_index) else{continue};
         let item=json!({"user":t.prompt,"assistant":text}).to_string();
         if bytes+item.len()+2>10000{break}
         bytes+=item.len()+2;history.push(item);
@@ -146,9 +154,12 @@ pub(super) struct Dispatch {pub id:String,pub client_project_id:String,pub assig
 #[derive(Clone)]
 pub(super) struct ApiDispatch{pub id:String,pub client_project_id:String,pub assignment:Assignment,pub prompt:String}
 
-fn view(batch:&Batch,details:bool)->Value{
-    json!({"client_project_id":batch.input.client_project_id,"batch_id":batch.input.batch_id,"parallel":batch.input.parallel,"tasks":batch.tasks.iter().zip(&batch.input.tasks).map(|(t,a)|{
+fn view(data:&Data,batch:&Batch,details:bool)->Value{
+    json!({"client_project_id":batch.input.client_project_id,"batch_id":batch.input.batch_id,"parallel":batch.input.parallel,"tasks":batch.tasks.iter().zip(&batch.input.tasks).enumerate().map(|(index,(t,a))|{
         let mut row=json!({"id":t.id,"key":a.key,"name":a.name,"node_id":a.node_id,"model":a.model,"after":a.after,"status":t.phase,"remote_project_id":t.remote_project_id,"remote_task_ids":t.remote_task_ids,"error":t.error});
+        if let Some(chat)=data.chats.iter().find(|c|c.project==batch.input.client_project_id&&c.turns.iter().any(|turn|turn.batch_id==batch.input.batch_id&&turn.task_index==index)){
+            row["chat_id"]=json!(chat.id);row["group_id"]=json!(chat.group_id);
+        }
         if details {row["result"]=json!(t.result);}
         row
     }).collect::<Vec<_>>()})
@@ -229,7 +240,7 @@ impl Queue {
             if !project_id(&c.id)||!project_id(&c.project)||!chat_name(&c.name)||!chat_ids.insert(&c.id)||c.turns.len()>MAX_CHAT_TURNS{return Err(invalid("Invalid saved local chat"))}
             let mut requests=BTreeSet::new();
             for t in &c.turns{
-                if !key(&t.request_id)||!chat_prompt(&t.prompt)||!t.batch_id.starts_with(CHAT_PREFIX)||!requests.insert(&t.request_id)||!linked.insert((&c.project,&t.batch_id)){return Err(invalid("Invalid saved local chat turn"))}
+                if !key(&t.request_id)||!(if t.batch_id.starts_with(CHAT_PREFIX){chat_prompt(&t.prompt)}else{!t.prompt.trim().is_empty()&&t.prompt.len()<=24000&&!t.prompt.contains('\0')})||!requests.insert(&t.request_id)||!linked.insert((&c.project,&t.batch_id,t.task_index)){return Err(invalid("Invalid saved local chat turn"))}
                 turn_batch(&data,c,t)?;
             }
         }
@@ -252,12 +263,22 @@ impl Queue {
         self.change(|d|{
             if let Some(b)=d.batches.iter().find(|b|b.input.client_project_id==input.client_project_id&&b.input.batch_id==input.batch_id){
                 if b.input!=input{return Err(invalid("batch_id already belongs to a different graph"))}
-                return Ok((view(b,true),false))
+                return Ok((view(d,b,true),false))
             }
             if input.parallel&&!allowed(&input.client_project_id){return Err(invalid("Parallel execution disabled by the project owner; submit a serial graph instead"))}
             if d.batches.len()>=MAX_BATCHES{return Err(invalid("Client queue capacity reached"))}
             let tasks=input.tasks.iter().map(|_|Ok(Task{id:random_id()?,phase:Phase::Queued,remote_project_id:None,remote_task_ids:vec![],result:None,error:None})).collect::<io::Result<Vec<_>>>()?;
-            let b=Batch{input,tasks};let result=view(&b,true);d.batches.push(b);Ok((result,true))
+            if d.chats.len()+input.tasks.len()>MAX_CHATS{return Err(invalid("Conversation capacity reached"))}
+            let b=Batch{input,tasks};
+            // Each delegated execution has an ordinary visible conversation.
+            // Group, dependency graph and first messages are committed together.
+            for (index,(assignment,task)) in b.input.tasks.iter().zip(&b.tasks).enumerate(){
+                let id=random_id()?;
+                if d.chats.iter().any(|c|c.id==id){return Err(invalid("Conversation identity collision"))}
+                d.chats.push(LocalChat{id,project:b.input.client_project_id.clone(),name:assignment.name.clone(),group_id:Some(b.input.batch_id.clone()),
+                    turns:vec![LocalTurn{request_id:task.id.clone(),batch_id:b.input.batch_id.clone(),prompt:assignment.prompt.clone(),sequence:1,task_index:index}]});
+            }
+            let result=view(d,&b,true);d.batches.push(b);Ok((result,true))
         })
     }
     pub(super) fn read_chat(&self,project:&str,chat:Option<&str>)->io::Result<Value>{
@@ -298,26 +319,31 @@ impl Queue {
                 return Ok((chat_view(d,project,Some(id))?,false))
             }
             if d.chats.len()>=MAX_CHATS{return Err(invalid("Local conversation capacity reached"))}
-            d.chats.push(LocalChat{id:id.into(),project:project.into(),name:name.into(),turns:vec![]});
+            d.chats.push(LocalChat{id:id.into(),project:project.into(),name:name.into(),group_id:None,turns:vec![]});
             Ok((chat_view(d,project,Some(id))?,true))
         })
     }
+    #[cfg(test)]
     pub(super) fn send_chat(&self,input:ChatSend,authorized:Result<(),String>)->io::Result<Value>{
+        self.send_chat_with_context(input,authorized,None)
+    }
+    pub(super) fn send_chat_with_context(&self,input:ChatSend,authorized:Result<(),String>,context:Option<super::http::ConversationContext>)->io::Result<Value>{
         if !key(&input.request_id)||!chat_prompt(&input.prompt)||!node_id(&input.node_id)||input.model.trim().is_empty()||input.model.len()>512{return Err(invalid("Invalid local chat request"))}
         self.change(|d|{
             let index=d.chats.iter().position(|c|c.project==input.project_id&&c.id==input.chat_id).ok_or_else(||invalid("Unknown local chat"))?;
             let c=&d.chats[index];
             if let Some(t)=c.turns.iter().find(|t|t.request_id==input.request_id){
                 let b=turn_batch(d,c,t)?;
-                if t.prompt!=input.prompt||b.input.tasks[0].node_id!=input.node_id||b.input.tasks[0].model!=input.model{return Err(invalid("Request ID already belongs to a different message"))}
+                if t.prompt!=input.prompt||b.input.tasks[t.task_index].node_id!=input.node_id||b.input.tasks[t.task_index].model!=input.model{return Err(invalid("Request ID already belongs to a different message"))}
                 return Ok((chat_view(d,&input.project_id,Some(&input.chat_id))?,false))
             }
             authorized.map_err(invalid)?;
             for t in &c.turns{
-                if matches!(turn_batch(d,c,t)?.tasks[0].phase,Phase::Queued|Phase::Running|Phase::Unknown|Phase::Attention){return Err(invalid("Finish or reconcile the previous chat assignment first"))}
+                if matches!(turn_batch(d,c,t)?.tasks[t.task_index].phase,Phase::Queued|Phase::Running|Phase::Unknown|Phase::Attention){return Err(invalid("Finish or reconcile the previous chat assignment first"))}
             }
             if c.turns.len()>=MAX_CHAT_TURNS||d.batches.len()>=MAX_BATCHES{return Err(invalid("Local chat or queue capacity reached"))}
-            let prompt=effective_prompt(d,c,&input.prompt)?;
+            let sequence=context.as_ref().map(|c|c.sequence).unwrap_or(0);
+            let prompt=if let Some(context)=context{context.work_prompt(&input.prompt)?}else{effective_prompt(d,c,&input.prompt)?};
             let batch_id=format!("{CHAT_PREFIX}{}",random_id()?);
             if d.batches.iter().any(|b|b.input.client_project_id==input.project_id&&b.input.batch_id==batch_id){return Err(invalid("Chat batch identity collision"))}
             let batch=BatchInput{client_project_id:input.project_id.clone(),batch_id:batch_id.clone(),parallel:false,tasks:vec![Assignment{
@@ -326,7 +352,7 @@ impl Queue {
             batch.validate()?;
             let task=Task{id:random_id()?,phase:Phase::Queued,remote_project_id:None,remote_task_ids:vec![],result:None,error:None};
             d.batches.push(Batch{input:batch,tasks:vec![task]});
-            d.chats[index].turns.push(LocalTurn{request_id:input.request_id,batch_id,prompt:input.prompt});
+            d.chats[index].turns.push(LocalTurn{request_id:input.request_id,batch_id,prompt:input.prompt,sequence,task_index:0});
             // One durable transaction: no chat entry without its queue receipt
             // and no admitted assignment without its originating message.
             Ok((chat_view(d,&input.project_id,Some(&input.chat_id))?,true))
@@ -343,7 +369,7 @@ impl Queue {
     }
     pub(super) fn snapshot(&self,project:Option<&str>,batch:Option<&str>,details:bool)->Value{
         let d=self.data.lock().expect("client queue");
-        json!(d.batches.iter().filter(|b|project.is_none_or(|p|b.input.client_project_id==p)&&batch.is_none_or(|id|b.input.batch_id==id)).map(|b|view(b,details)).collect::<Vec<_>>())
+        json!(d.batches.iter().filter(|b|project.is_none_or(|p|b.input.client_project_id==p)&&batch.is_none_or(|id|b.input.batch_id==id)).map(|b|view(&d,b,details)).collect::<Vec<_>>())
     }
     // Compact planning evidence only: no prompts, handoff bodies or paths.
     // The orchestrator owns assignment decisions; this is a point-in-time
@@ -376,7 +402,7 @@ impl Queue {
     }
     pub(super) fn recent(&self)->Value{
         let d=self.data.lock().expect("client queue");
-        json!(d.batches.iter().rev().enumerate().filter(|(index,b)|*index<12||b.tasks.iter().any(|t|matches!(t.phase,Phase::Queued|Phase::Running|Phase::Unknown|Phase::Attention))).map(|(_,b)|view(b,false)).collect::<Vec<_>>())
+        json!(d.batches.iter().rev().enumerate().filter(|(index,b)|*index<12||b.tasks.iter().any(|t|matches!(t.phase,Phase::Queued|Phase::Running|Phase::Unknown|Phase::Attention))).map(|(_,b)|view(&d,b,false)).collect::<Vec<_>>())
     }
     // Only admitted, explicitly parallel graph assignments share a project.
     // Unknown/paused work blocks new admissions until reconciled.
@@ -453,7 +479,7 @@ impl Queue {
                     if b.tasks[i].phase!=Phase::Queued{continue}
                     let a=&b.input.tasks[i];
                     let deps=a.after.iter().map(|key|b.input.tasks.iter().position(|t|&t.key==key).expect("validated dependencies")).collect::<Vec<_>>();
-                    if a.node_id!=node||deps.iter().any(|&j|b.tasks[j].phase!=Phase::Completed){continue}
+                    if a.node_id!=node||deps.iter().any(|&j|b.tasks[j].phase!=Phase::Completed){if !b.input.parallel{break}else{continue}}
                     // A legacy session can own the OS lease even without a
                     // Client receipt. Leave the assignment queued, not unknown.
                     if !available(&b.input.client_project_id,b.input.parallel,&a.model){break}
@@ -737,6 +763,26 @@ mod tests{
         assert!(q.claim(&pc,&BTreeMap::from([(p,7)])).unwrap().is_none());
         q.abandon_api(&work.id,|_|true).unwrap();
         let view=q.snapshot(None,None,false);assert_eq!(view[0]["tasks"][0]["status"],"failed");assert_eq!(view[0]["tasks"][1]["status"],"blocked");
+    }
+    #[test]fn delegated_graph_has_visible_group_and_exact_chat_receipts(){
+        let dir=tempfile::tempdir().unwrap();let q=Queue::open(dir.path()).unwrap();let batch=input();
+        let p=batch.client_project_id.clone();let node=batch.tasks[0].node_id.clone();
+        let first=q.enqueue(batch.clone()).unwrap();
+        let catalog=q.read_chat(&p,None).unwrap();
+        assert_eq!(catalog["groups"],json!([{"id":"test","name":"test","parallel":false}]));
+        assert_eq!(catalog["chats"].as_array().unwrap().len(),2);
+        let id1=first["tasks"][0]["chat_id"].as_str().unwrap();
+        let id2=first["tasks"][1]["chat_id"].as_str().unwrap();
+        assert_ne!(id1,id2);assert_eq!(q.enqueue(batch).unwrap(),first);
+        let map=BTreeMap::from([(p.clone(),7)]);
+        let work=q.claim(&node,&map).unwrap().unwrap();
+        assert_eq!(q.read_chat(&p,Some(id1)).unwrap()["turns"][0]["status"],"running");
+        assert_eq!(q.read_chat(&p,Some(id2)).unwrap()["turns"][0]["status"],"queued");
+        q.record(&work.id,json!({"project_id":7,"task_ids":[11],"reason":"completed","tasks":[{"project_session_id":11,"status":"completed","result":{"text":"first done"}}]})).unwrap();
+        assert_eq!(q.read_chat(&p,Some(id1)).unwrap()["turns"][0]["text"],"first done");
+        assert!(q.read_chat(&p,Some(id2)).unwrap()["turns"][0]["text"].is_null());
+        drop(q);let q=Queue::open(dir.path()).unwrap();
+        assert_eq!(q.read_chat(&p,Some(id2)).unwrap()["turns"][0]["prompt"],"Review");
     }
     #[test]fn hub_queue_dependencies_and_replay(){
         let dir=tempfile::tempdir().unwrap();let q=Queue::open(dir.path()).unwrap();let batch=input();let mapping=BTreeMap::from([(batch.client_project_id.clone(),7)]);let node=batch.tasks[0].node_id.clone();

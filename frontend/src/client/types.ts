@@ -5,7 +5,7 @@ export interface CommandApproval {id:string;workspace:string;command:string;back
 export interface Provider {catalog?:{names:string[];total:number}|null;managed?:boolean|null;loaded?:{name:string;size_vram?:number;context_length?:number}[]|null;residency?:{model:string|null;loading:boolean;context_tokens?:number}|null}
 export interface Compute {text_stream?:boolean;inference_model_labels?:Record<string,string>;hardware?:{cpu_percent?:number|null;ram?:Memory|null;gpus?:{name:string;load?:number|null;temperature?:number|null;vram?:Memory|null}[]};active_tasks:number;busy:boolean;engine_control:boolean;viewer_enabled:boolean;ollama?:Provider;rustingstrata?:Provider}
 export interface ComputeSlot {slot:number;compute_endpoint?:string|null;node_id?:string|null;probed_endpoint?:string|null;pairing_busy:boolean;failed_cleanup:boolean;credential_error:boolean;error?:string|null;online:boolean;compute_status?:Compute|null}
-export interface ClientAssignment {id:string;key:string;name:string;node_id:string;model:string;after:string[];status:string;remote_project_id?:number|null;remote_task_ids:number[];error?:string|null}
+export interface ClientAssignment {chat_id?:string;group_id?:string|null;id:string;key:string;name:string;node_id:string;model:string;after:string[];status:string;remote_project_id?:number|null;remote_task_ids:number[];error?:string|null}
 export interface ClientBatch {client_project_id:string;batch_id:string;parallel?:boolean;tasks:ClientAssignment[]}
 export type ApiProtocol='compatible'|'openai';
 export interface ApiConnection {protocol?:ApiProtocol;id:string;name:string;base_url:string;has_key:boolean;models:string[]|null;probing:boolean;execution_enabled:false;chat_active?:boolean;assignment_active?:boolean}
