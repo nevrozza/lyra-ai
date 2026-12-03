@@ -1209,3 +1209,7 @@ is cooperative: the UI shows stopping until the local network worker
 exits (bounded read/overall timeout); remote billing or termination is
 not guaranteed. No tools, project data, or MCP exposure. The provider
 must support the standard streamed chat-completions shape.
+
+### Native OpenAI Responses API
+
+Choose OpenAI for the official https://api.openai.com/v1 endpoint (key required), or OpenAI-compatible for other servers. Existing profiles default to compatible; the Client never silently switches protocol. Native chat uses POST /responses, stream:true and store:false. Completed output items, including encrypted reasoning items, are retained in bounded Client memory and replayed in order for stateless continuation. Opaque items are excluded from UI serialization. Reasoning effort and summary requests are optional per turn; model-specific support is not inferred and rejected settings are not retried. Usage and summaries are displayed only when returned. Tool calls, project access and durable chat history are not enabled yet. No real OpenAI account was used in automated tests.
