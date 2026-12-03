@@ -218,6 +218,14 @@ impl Queue {
     }
     // Only admitted, explicitly parallel graph assignments share a project.
     // Unknown/paused work blocks new admissions until reconciled.
+    pub(super) fn admit_api_direct<T>(&self,node:&str,project:&str,acquire:impl FnOnce()->io::Result<T>)->io::Result<T>{
+        let data=self.data.lock().map_err(|_|invalid("Queue unavailable"))?;
+        if data.batches.iter().any(|b|b.tasks.iter().zip(&b.input.tasks).any(|(t,a)|
+            matches!(t.phase,Phase::Running|Phase::Unknown|Phase::Attention)&&(a.node_id==node||b.input.client_project_id==project))){
+            return Err(invalid("Project or API connection reserved by a Client assignment"))
+        }
+        let result=acquire();drop(data);result
+    }
     pub(super) fn admit_workspace<T>(&self,node:&str,project:&str,acquire:impl FnOnce(bool)->io::Result<T>)->io::Result<T>{
         let data=self.data.lock().map_err(|_|invalid("Queue unavailable"))?;
         let mut own_parallel=false;
@@ -320,11 +328,12 @@ impl Queue {
             Err(invalid("Unknown API assignment"))
         })
     }
-    pub(super) fn abandon_api(&self,id:&str)->io::Result<()>{
+    pub(super) fn abandon_api(&self,id:&str,not_active:impl FnOnce(&str)->bool)->io::Result<()>{
         self.change(|d|{
             for b in &mut d.batches{for (t,a) in b.tasks.iter_mut().zip(&b.input.tasks){
                 if t.id!=id{continue}
                 if !api_node(&a.node_id)||t.phase!=Phase::Unknown{return Err(invalid("Only uncertain API assignments may be abandoned after owner inspection"))}
+                if !not_active(&a.node_id){return Err(invalid("API worker still active"))}
                 t.phase=Phase::Failed;t.error=Some("Owner inspected the project and abandoned the uncertain assignment; changes were not rolled back".into());
                 return Ok(((),true))
             }}
@@ -384,6 +393,35 @@ impl Queue {
 mod tests{
     use super::*;
     fn input()->BatchInput{serde_json::from_value(json!({"client_project_id":"a".repeat(32),"batch_id":"test","tasks":[{"key":"a","node_id":format!("pc:{}","b".repeat(64)),"name":"A","model":"test","prompt":"Implement"},{"key":"b","node_id":format!("pc:{}","b".repeat(64)),"name":"B","model":"test","prompt":"Review","after":["a"]}]})).unwrap()}
+    #[test]fn hub_queue_api_and_compute_share_graph_without_numeric_api_receipts(){
+        let d=tempfile::tempdir().unwrap();let q=Queue::open(d.path()).unwrap();
+        let mut batch=input();batch.parallel=true;
+        let api=format!("api:{}","c".repeat(32));let pc=batch.tasks[0].node_id.clone();
+        batch.tasks[1].node_id=api.clone();batch.tasks[1].after.clear();
+        let project=batch.client_project_id.clone();
+        let mapping=BTreeMap::from([(project.clone(),7)]);let projects=BTreeSet::from([project.clone()]);
+        q.enqueue(batch).unwrap();
+        let a=q.claim(&pc,&mapping).unwrap().unwrap();
+        let b=q.claim_api(&api,&projects,&["test".into()],|_,shared|shared).unwrap().unwrap();
+        assert_ne!(a.id,b.id);assert!(q.admit_api_direct(&api,&project,||Ok(())).is_err());
+        assert!(q.claim_api(&api,&projects,&["test".into()],|_,_|true).unwrap().is_none());
+        q.record_api(&b.id,&api,true,json!({"text":"API handoff"}),None).unwrap();
+        let view=q.snapshot(None,None,true);
+        assert!(view[0]["tasks"][1]["remote_project_id"].is_null());assert_eq!(view[0]["tasks"][1]["remote_task_ids"],json!([]));
+        assert_eq!(view[0]["tasks"][1]["status"],"completed");
+    }
+    #[test]fn hub_queue_api_restart_requires_owner_abandon_and_blocks_dependants(){
+        let d=tempfile::tempdir().unwrap();let q=Queue::open(d.path()).unwrap();let mut batch=input();
+        let api=format!("api:{}","c".repeat(32));batch.tasks[0].node_id=api.clone();
+        let p=batch.client_project_id.clone();let pc=batch.tasks[1].node_id.clone();
+        q.enqueue(batch).unwrap();let projects=BTreeSet::from([p.clone()]);
+        let work=q.claim_api(&api,&projects,&["test".into()],|_,_|true).unwrap().unwrap();drop(q);
+        let q=Queue::open(d.path()).unwrap();
+        assert!(q.recovery(&work.id).is_err());
+        assert!(q.claim(&pc,&BTreeMap::from([(p,7)])).unwrap().is_none());
+        q.abandon_api(&work.id,|_|true).unwrap();
+        let view=q.snapshot(None,None,false);assert_eq!(view[0]["tasks"][0]["status"],"failed");assert_eq!(view[0]["tasks"][1]["status"],"blocked");
+    }
     #[test]fn hub_queue_dependencies_and_replay(){
         let dir=tempfile::tempdir().unwrap();let q=Queue::open(dir.path()).unwrap();let batch=input();let mapping=BTreeMap::from([(batch.client_project_id.clone(),7)]);let node=batch.tasks[0].node_id.clone();
         let first=q.enqueue(batch.clone()).unwrap();assert_eq!(first,q.enqueue(batch.clone()).unwrap());
