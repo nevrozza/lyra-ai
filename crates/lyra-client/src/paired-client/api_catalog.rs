@@ -179,6 +179,57 @@ mod tests{
             else{assert_eq!(result.unwrap(),vec!["model-a"]);}
         }
     }
+    #[tokio::test]
+    async fn hub_api_chat_streams_confirmed_history_without_duplicate_submission(){
+        use std::{io::{BufRead,BufReader,Write},net::TcpListener,thread};
+        let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint=listener.local_addr().unwrap();
+        let server=thread::spawn(move||{
+            for i in 0..2{
+                let (mut socket,_)=listener.accept().unwrap();
+                socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut reader=BufReader::new(&socket);let mut line=String::new();
+                reader.read_line(&mut line).unwrap();
+                assert!(line.starts_with("POST /api/chat/completions HTTP/1.1"));
+                let mut size=0usize;let mut authorized=false;
+                loop{
+                    line.clear();if reader.read_line(&mut line).unwrap()==0||line.trim().is_empty(){break}
+                    if let Some((name,value))=line.split_once(':'){
+                        if name.eq_ignore_ascii_case("content-length"){size=value.trim().parse().unwrap();}
+                        if name.eq_ignore_ascii_case("authorization"){authorized=value.trim()=="Bearer test-secret";}
+                    }
+                }
+                assert!(authorized&&size>0&&size<10000);
+                let mut bytes=vec![0;size];reader.read_exact(&mut bytes).unwrap();drop(reader);
+                let body:Value=serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(body["model"],"model-a");assert_eq!(body["stream"],true);assert!(body.get("tools").is_none());
+                assert_eq!(body["messages"].as_array().unwrap().len(),if i==0{1}else{3});
+                if i==1{assert_eq!(body["messages"][1]["content"],"answer");}
+                let wire="data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"answer\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{wire}",wire.len()).unwrap();
+            }
+        });
+        let dir=tempfile::tempdir().unwrap();
+        let c=Catalog::open(&dir.path().canonicalize().unwrap()).unwrap();
+        c.add(Add{name:"Test".into(),base_url:format!("http://{endpoint}/api"),api_key:"test-secret".into()}).unwrap();
+        let id=c.view()[0]["id"].as_str().unwrap().to_owned();
+        c.state.lock().unwrap().models.insert(parse_id(&id).unwrap().to_owned(),vec!["model-a".into()]);
+        for i in 0..2{
+            let request_id=format!("request-{i}");
+            c.chat_start(&id,"model-a".into(),"question".into(),request_id.clone()).unwrap();
+            c.chat_start(&id,"model-a".into(),"question".into(),request_id.clone()).unwrap();
+            tokio::time::timeout(Duration::from_secs(8),async{
+                loop{
+                    let view=c.chat_view(&id).unwrap();
+                    let t=&view["turns"][i];
+                    if t["status"]!="running"{assert_eq!(t["status"],"completed","{t}");assert_eq!(t["output"]["text"],"answer");break}
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.unwrap();
+        }
+        assert_eq!(c.chat_view(&id).unwrap()["turns"].as_array().unwrap().len(),2);
+        server.join().unwrap();c.chat_clear(&id).unwrap();assert_eq!(c.chat_view(&id).unwrap()["turns"],json!([]));
+    }
     #[test]fn hub_api_secret_store_and_redaction(){
         let d=tempfile::tempdir().unwrap();
         let dir=d.path().canonicalize().unwrap();
