@@ -34,7 +34,7 @@ export function ConnectionNotifications(){
     setToasts(old=>[...old,...events].slice(-2));
   },[pairing.isSuccess,pairing.data]);
   return <>
-    <div className="device-notifications react-toasts" aria-live="polite">{toasts.map(toast=><DeviceToast key={toast.id} toast={toast} close={()=>setToasts(old=>old.filter(item=>item.id!==toast.id))}/>)}</div>
+    <div className="device-notifications" aria-live="polite">{toasts.map(toast=><DeviceToast key={toast.id} toast={toast} close={()=>setToasts(old=>old.filter(item=>item.id!==toast.id))}/>)}</div>
     <dialog ref={dialog} className="lyra-disconnected-dialog" aria-labelledby="lyra-disconnected-title" aria-describedby="lyra-disconnected-detail" onCancel={event=>event.preventDefault()}>
       <div className="lyra-disconnected-body"><span className="lyra-disconnected-icon" aria-hidden="true"><svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="M2 2l20 20M5 8a12 12 0 0 1 17 2M2 10l1-1m4 5a8 8 0 0 1 7-2m3 2 1 1m-8 3a3 3 0 0 1 4 0M12 21h.01"/></svg></span>
       <h2 id="lyra-disconnected-title">{closed?'Lyra остановлена':'Соединение с Lyra потеряно'}</h2>
