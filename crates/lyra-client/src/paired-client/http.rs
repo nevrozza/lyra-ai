@@ -107,20 +107,18 @@ fn all_controllers(state: &StateData) -> impl Iterator<Item=&connection::Control
     std::iter::once(&state.control).chain(state.additional.iter())
 }
 
-fn execution_nodes(state: &StateData, primary_ready: bool) -> Value {
-    let mut nodes = hub::nodes(&state.control.view.borrow(),primary_ready);
-    if let Some(row)=nodes.as_array_mut().and_then(|rows|rows.first_mut()) {
-        let view=state.control.view.borrow();
-        row["inspection_available"]=json!(state.control.ready_handle().is_some() && !view.busy && !view.failed_cleanup);
-        row["execution_enabled"]=json!(primary_ready && !view.busy && !view.failed_cleanup);
-        row["project_ids"]=json!(state.control.synced.borrow().keys().collect::<Vec<_>>());
-    }
-    for (index,control) in state.additional.iter().enumerate() {
+fn execution_nodes(state: &StateData, _legacy_ready: bool) -> Value {
+    let gate=node_access::status().is_ok_and(|gate|!gate.blocked);
+    let mut nodes=json!([]);
+    for (slot,control) in all_controllers(state).enumerate(){
         let before=nodes.as_array().map_or(0,Vec::len);
-        hub::append_additional(&mut nodes,index+1,&control.view.borrow(),control.ready_handle().is_some(),
-            node_access::status().is_ok_and(|gate|!gate.blocked)&&!control.synced.borrow().is_empty());
+        let view=control.view.borrow().clone();
+        let ready=control.ready_handle().is_some();
+        let synced=control.synced.borrow().clone();
+        let project_ids=synced.keys().filter(|project|view.node_id.as_deref().is_some_and(|node|state.projects.worker_allowed(project,node))).collect::<Vec<_>>();
+        hub::append_additional(&mut nodes,slot,&view,ready,gate&&!project_ids.is_empty());
         if let Some(row)=nodes.as_array_mut().and_then(|rows|rows.get_mut(before)){
-            row["project_ids"]=json!(control.synced.borrow().keys().collect::<Vec<_>>());
+            row["project_ids"]=json!(project_ids);
         }
     }
     let (reservations,_)=state.queue.scheduling_snapshot();
@@ -176,7 +174,7 @@ async fn submit_pairing(state: Shared, slot: usize, action: connection::Action) 
     tokio::spawn(async move {
         let _lock=state.pairing_lock.lock().await;
         let control=controller(&state,slot).ok_or_else(||failed("Unknown compute slot"))?;
-        if matches!(&action,connection::Action::Pair{..}|connection::Action::Access(true))
+        if matches!(&action,connection::Action::Pair{..})
             && all_controllers(&state).any(|c|c.view.borrow().failed_cleanup) {
             return Err(failed("A workspace supervisor failed; inspect local work and restart the client before granting access"));
         }
@@ -401,8 +399,8 @@ struct WorkerGrant {client_project_id:String,node_id:String,enabled:bool}
 
 async fn set_worker_grant(State(state):State<Shared>,Json(input):Json<WorkerGrant>)->Result<StatusCode,ApiError>{
     let _lock=state.pairing_lock.lock().await;
-    if input.enabled&&!state.additional.iter().any(|c|{let v=c.view.borrow();!v.busy&&!v.failed_cleanup&&v.node_id.as_deref()==Some(input.node_id.as_str())}){
-        return Err(failed("Select a paired additional Compute node"))
+    if input.enabled&&!all_controllers(&state).any(|c|{let v=c.view.borrow();!v.busy&&!v.failed_cleanup&&v.node_id.as_deref()==Some(input.node_id.as_str())}){
+        return Err(failed("Select a paired Compute node"))
     }
     state.projects.set_worker_grant(Some(&input.client_project_id),&input.node_id,input.enabled).map_err(failed)?;
     Ok(StatusCode::NO_CONTENT)
@@ -584,7 +582,17 @@ async fn token(State(state): State<Shared>) -> Json<Value> {
 struct Access { enabled: bool }
 
 async fn access(State(state): State<Shared>, Json(input): Json<Access>) -> Result<StatusCode, ApiError> {
-    submit_pairing(state,0,connection::Action::Access(input.enabled)).await?;
+    let _lock=state.pairing_lock.lock().await;
+    if input.enabled&&all_controllers(&state).any(|c|c.view.borrow().failed_cleanup){
+        return Err(failed("Inspect workspace cleanup and restart Client before resuming execution"))
+    }
+    let result=node_access::set_blocked(!input.enabled);
+    // The global gate is not owned by a Compute slot. Reconnect every link
+    // to publish the correct manifest; even failed persistence is uncertain.
+    for control in all_controllers(&state){
+        if let Some(handle)=control.handle(){handle.close();}
+    }
+    result.map_err(failed)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -816,13 +824,12 @@ async fn client_queue_call(state:&Shared,message:&Value)->Response{
                 let input:task_queue::BatchInput=serde_json::from_value(args).map_err(|e|e.to_string())?;
                 let (local,_)=state.projects.view();
                 if !local.as_array().into_iter().flatten().any(|p|p["id"]==input.client_project_id&&p["enabled"]==true&&p["issue"].is_null()){return Err("Register and approve the local project first".into())}
-                let primary=state.control.view.borrow().node_id.clone();
                 if input.tasks.iter().any(|t|if task_queue::api_node(&t.node_id){
                     state.projects.api_access(&input.client_project_id,&t.node_id).is_err()||!state.api_catalog.accepts_model(&t.node_id,&t.model)
                 }else{!all_controllers(state).any(|control|{
                     let v=control.view.borrow();
                     !v.busy&&!v.failed_cleanup&&v.node_id.as_deref()==Some(t.node_id.as_str())&&
-                    (primary.as_deref()==Some(t.node_id.as_str())||state.projects.worker_allowed(&input.client_project_id,&t.node_id))
+                    state.projects.worker_allowed(&input.client_project_id,&t.node_id)
                 })}){
                     return Err("Each assignment must select an authorized node; API models must be exact discovered IDs".into())
                 }
@@ -861,7 +868,7 @@ fn queue_handle(state:&StateData,node:&str,project:&str,remote:u64)->Option<Hand
     let selected=all_controllers(state).find(|c|c.view.borrow().node_id.as_deref()==Some(node))?;
     let view=selected.view.borrow().clone();
     if view.busy||view.failed_cleanup||view.node_id.as_deref()!=Some(node)||!node_access::status().is_ok_and(|gate|!gate.blocked)||selected.synced.borrow().get(project)!=Some(&remote){return None}
-    if !std::ptr::eq(selected,&state.control)&&!state.projects.worker_allowed(project,node){return None}
+    if !state.projects.worker_allowed(project,node){return None}
     state.projects.check_approved(project).ok()?;
     selected.ready_handle()
 }
