@@ -166,9 +166,9 @@ function ProjectScope({ scope,view,header,sidebarOpen,onSelect }: { scope: Scope
           {!projects.length && <p className="secondary">{archived?'Архив пуст.':'Рабочих проектов пока нет.'}</p>}
           <div className="project-filters lyra-project-archive"><button type="button" aria-pressed={!archived} onClick={()=>showArchived(id,false)}>Рабочие</button><button type="button" aria-pressed={archived} onClick={()=>showArchived(id,true)}>Архив</button></div>
         </aside>
-        <div className="lyra-project-resizer" role="separator" aria-label="Ширина списка проектов" aria-orientation="vertical" aria-valuemin={180} aria-valuemax={420} aria-valuenow={sidebarWidth} tabIndex={0}
+        <div className="lyra-project-resizer lyra-layout-divider" title="Перетащить для изменения ширины; двойной щелчок — сброс" role="separator" aria-label="Ширина списка проектов" aria-orientation="vertical" aria-valuemin={180} aria-valuemax={420} aria-valuenow={sidebarWidth} tabIndex={0}
           onPointerDown={e=>{if(e.button!==0||!e.isPrimary)return;e.preventDefault();e.currentTarget.setPointerCapture(e.pointerId);}}
-          onPointerMove={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId)){const parent=e.currentTarget.parentElement;if(parent)resize(e.clientX-parent.getBoundingClientRect().left);}}}
+          onPointerMove={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId)){const parent=e.currentTarget.parentElement;if(parent)resize(e.clientX-parent.getBoundingClientRect().left-8);}}}
           onKeyDown={e=>{if(['ArrowLeft','ArrowRight','Home','End'].includes(e.key)){e.preventDefault();resize(e.key==='Home'?180:e.key==='End'?420:sidebarWidth+(e.key==='ArrowLeft'?-10:10));}}} onDoubleClick={()=>resize(260)}/>
         {project && chat ? <History key={JSON.stringify([...scopeKey(scope), project.id, chat.id])} scope={scope} project={project} chat={chat} visible={showChat} floating={floating} onFloat={docked&&hasChat?openMini:undefined}/> :
           <div className="react-chat"><p className="secondary">Выберите чат.</p></div>}
