@@ -226,7 +226,7 @@ fn parse_with_tools(reader:impl Read,protocol:Protocol,tools:bool,stop:&AtomicBo
     // EOF alone is not success. Some compatible servers end immediately
     // after a finish_reason rather than sending [DONE].
     if !data.is_empty(){return Err(invalid("Truncated API stream event"))}
-    if !done&&(protocol==Protocol::Openai||out.finish_reason.is_none()){return Err(invalid("API stream ended without a terminal marker"))}
+    if out.finish_reason.is_none()||(!done&&protocol==Protocol::Openai){return Err(invalid("API stream ended without a confirmed finish reason"))}
     if protocol==Protocol::Compatible{
         if out.finish_reason.as_deref()==Some("tool_calls"){
             if out.pending.is_empty(){return Err(invalid("Missing terminal tool calls"))}
@@ -240,12 +240,11 @@ fn parse_with_tools(reader:impl Read,protocol:Protocol,tools:bool,stop:&AtomicBo
         }else if !out.pending.is_empty(){
             // Partial arguments are never dispatched or silently discarded.
             return Err(invalid("Tool calls without a successful terminal marker"))
-        }else if out.finish_reason.as_deref()==Some("stop")||out.finish_reason.is_none(){
+        }else if out.finish_reason.as_deref()==Some("stop"){
             out.items=vec![json!({"role":"assistant","content":out.text})];
         }
     }
     if out.calls.len()>MAX_CALLS||out.calls.iter().map(|c|&c.id).collect::<BTreeSet<_>>().len()!=out.calls.len(){return Err(invalid("Duplicate or too many tool calls"))}
-    if out.finish_reason.is_none(){out.finish_reason=Some("stop".into());}
     Ok(out)
 }
 
@@ -302,6 +301,11 @@ mod tests{
     fn parse_protocol(reader:impl Read,protocol:Protocol,stop:&AtomicBool,publish:impl FnMut(&Output))->io::Result<Output>{parse_with_tools(reader,protocol,false,stop,publish)}
     fn payload(protocol:Protocol,model:&str,messages:&[Value],options:Options)->(&'static str,Value){payload_with_tools(protocol,model,messages,options,&[])}
     fn parse(reader:impl Read,stop:&AtomicBool,publish:impl FnMut(&Output))->io::Result<Output>{parse_protocol(reader,Protocol::Compatible,stop,publish)}
+    #[test]fn hub_api_done_marker_alone_does_not_confirm_completion(){
+        let event=json!({"choices":[{"index":0,"delta":{"content":"partial"}}]});
+        let wire=format!("data: {event}\n\ndata: [DONE]\n\n");
+        assert!(parse(wire.as_bytes(),&AtomicBool::new(false),|_|{}).is_err());
+    }
     #[test]fn hub_api_stream_reasoning_text_usage_and_terminal(){
         let wire=concat!(
             ": heartbeat\r\n\r\n",

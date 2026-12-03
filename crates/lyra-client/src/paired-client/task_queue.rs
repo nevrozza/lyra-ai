@@ -99,7 +99,7 @@ fn turn_view(data:&Data,c:&LocalChat,t:&LocalTurn)->io::Result<Value>{
         "result_omitted":task.result.as_ref().is_some_and(|r|r["reason"]=="result_omitted")}))
 }
 fn chat_view(data:&Data,project:&str,selected:Option<&str>)->io::Result<Value>{
-    let chats=data.chats.iter().filter(|c|c.project==project).map(|c|json!({"id":c.id,"name":c.name,"turn_count":c.turns.len()})).collect::<Vec<_>>();
+    let chats=data.chats.iter().filter(|c|c.project==project).map(|c|json!({"id":c.id,"name":c.name,"mode":"work","turn_count":c.turns.len()})).collect::<Vec<_>>();
     let turns=if let Some(id)=selected{
         let c=data.chats.iter().find(|c|c.project==project&&c.id==id).ok_or_else(||invalid("Unknown local chat"))?;
         c.turns.iter().map(|t|turn_view(data,c,t)).collect::<io::Result<Vec<_>>>()?
