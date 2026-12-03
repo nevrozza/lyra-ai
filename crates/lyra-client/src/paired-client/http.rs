@@ -27,6 +27,7 @@ pub(super) struct StateData {
     pub(super) projects: Arc<projects::Live>,
     pub(super) controllers: Vec<connection::Controller>,
     pub(super) queue: Arc<task_queue::Queue>,
+    pub(super) text_chats: Arc<super::text_chats::Chats>,
     pub(super) api_catalog: Arc<api_catalog::Catalog>,
     pub(super) webui_session: Arc<super::webui_session::Session>,
     pub(super) pairing_lock: tokio::sync::Mutex<()>,
@@ -353,12 +354,17 @@ async fn set_node_duties(State(state): State<Shared>, Json(input): Json<NodeDuti
 }
 
 
+#[derive(Clone,Copy,Default,Deserialize)]
+#[serde(rename_all="snake_case")]
+enum ChatMode{#[default] Work,Chat}
 #[derive(Deserialize)]
 #[serde(tag="action",rename_all="snake_case",deny_unknown_fields)]
 enum ProjectChatAction{
-    Read{project_id:String,chat_id:Option<String>},
-    Create{project_id:String,chat_id:String,name:String},
+    Read{project_id:String,chat_id:Option<String>,#[serde(default)] mode:ChatMode},
+    Create{project_id:String,chat_id:String,name:String,#[serde(default)] mode:ChatMode},
     Send{input:task_queue::ChatSend},
+    SendText{input:task_queue::ChatSend},
+    StopText{project_id:String,chat_id:String,request_id:String},
 }
 fn chat_target(state:&StateData,input:&task_queue::ChatSend)->Result<(),String>{
     if !node_access::status().is_ok_and(|gate|!gate.blocked){return Err("Project execution is paused".into())}
@@ -384,16 +390,34 @@ async fn project_chat(State(state):State<Shared>,Json(action):Json<ProjectChatAc
     // Read/create are local owner operations, independent of all node links,
     // the workspace gate and the existence of the project's current disk.
     let project=match &action{
-        ProjectChatAction::Read{project_id,..}|ProjectChatAction::Create{project_id,..}=>project_id,
-        ProjectChatAction::Send{input}=>&input.project_id,
+        ProjectChatAction::Read{project_id,..}|ProjectChatAction::Create{project_id,..}|ProjectChatAction::StopText{project_id,..}=>project_id,
+        ProjectChatAction::Send{input}|ProjectChatAction::SendText{input}=>&input.project_id,
     };
     let (local,_)=state.projects.view();
     if !local.as_array().into_iter().flatten().any(|p|p["id"].as_str()==Some(project.as_str())){
         return Err((StatusCode::NOT_FOUND,"Unknown local project".into()))
     }
+    let project=project.clone();
     let result=match action{
-        ProjectChatAction::Read{project_id,chat_id}=>state.queue.read_chat(&project_id,chat_id.as_deref()),
-        ProjectChatAction::Create{project_id,chat_id,name}=>state.queue.create_chat(&project_id,&chat_id,&name),
+        ProjectChatAction::Read{project_id,chat_id,mode}=>match mode{
+            ChatMode::Work=>state.queue.read_chat(&project_id,chat_id.as_deref()),
+            ChatMode::Chat=>state.text_chats.read(&project_id,chat_id.as_deref()),
+        },
+        ProjectChatAction::Create{project_id,chat_id,name,mode}=>match mode{
+            ChatMode::Work=>state.queue.create_chat(&project_id,&chat_id,&name),
+            ChatMode::Chat=>state.text_chats.create(&project_id,&chat_id,&name),
+        },
+        ProjectChatAction::StopText{project_id,chat_id,request_id}=>state.text_chats.stop(&project_id,&chat_id,&request_id),
+        ProjectChatAction::SendText{input}=>{
+            // A duplicate accepted request is readable even when its node
+            // has gone offline or its project grant has been revoked.
+            if let Some(view)=state.text_chats.existing(&input).map_err(failed)?{Ok(view)}
+            else{
+                let (admission,_,_)=state.projects.api_access(&input.project_id,&input.node_id).map_err(failed)?;
+                let reservation=state.api_catalog.reserve(&input.node_id).ok_or_else(||failed("Selected API is busy or unavailable"))?;
+                state.text_chats.start(input,reservation,admission)
+            }
+        },
         ProjectChatAction::Send{input}=>{
             // Never take a catalog/registry lock while holding the queue.
             // A queued task is reauthorized at dispatch by the same scheduler.
@@ -401,7 +425,14 @@ async fn project_chat(State(state):State<Shared>,Json(action):Json<ProjectChatAc
             state.queue.send_chat(input,authorized)
         }
     };
-    result.map(Json).map_err(failed)
+    let mut result=result.map_err(failed)?;
+    // Both modes have a single project catalog; read the chosen mode only.
+    let work=state.queue.read_chat(&project,None).map_err(failed)?;
+    let text=state.text_chats.read(&project,None).map_err(failed)?;
+    let mut rows=work["chats"].as_array().cloned().unwrap_or_default();
+    rows.extend(text["chats"].as_array().into_iter().flatten().cloned());
+    result["chats"]=json!(rows);
+    Ok(Json(result))
 }
 async fn node_viewer_status(State(state):State<Shared>,Path(node_id):Path<String>)->Result<Json<Value>,ApiError>{
     let handle=all_controllers(&state).find(|control|{
