@@ -242,6 +242,7 @@ async fn status(State(state): State<Shared>) -> Result<Json<Value>, ApiError> {
         "compute_status": compute_status,
         "execution_nodes": execution_nodes(&state,handle.is_some() && access),
         "compute_slots": state.additional.iter().enumerate().map(|(index,control)|slot_view(index+1,control)).collect::<Vec<_>>(),
+        "compute_nodes": all_controllers(&state).enumerate().map(|(slot,control)|slot_view(slot,control)).collect::<Vec<_>>(),
         "chat_epoch": chat_epoch,
         "endpoint": format!("http://{}/mcp", state.owner.host()),
         "compute_endpoint": view.endpoint,
