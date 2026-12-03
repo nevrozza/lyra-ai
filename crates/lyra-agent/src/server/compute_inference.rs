@@ -15,7 +15,6 @@ const CHUNK: usize = 16 * 1024;
 // another provider request until that blocking connection actually exits.
 static UPSTREAM_SLOT: Semaphore = Semaphore::const_new(1);
 
-pub(super) const PRELOAD: &str = include_str!("compute-worker/inference.cjs");
 pub(super) const BASE_URL: &str = "http://lyra-inference.invalid/v1";
 pub(super) const TOKEN: &str = "lyra-compute-broker";
 

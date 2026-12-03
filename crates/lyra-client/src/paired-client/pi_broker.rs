@@ -10,7 +10,7 @@ use super::compute_text;
 
 // Reuse the already exercised preload rather than maintaining a second
 // fetch implementation. It must still be launched inside an OS sandbox.
-pub(super) const PRELOAD:&str=include_str!("../../../lyra-agent/src/server/compute-worker/inference.cjs");
+pub(super) use lyra_workspace::pi_runtime::PRELOAD;
 pub(super) const BASE_URL:&str="http://lyra-inference.invalid/v1";
 pub(super) const TOKEN:&str="lyra-client-broker";
 
