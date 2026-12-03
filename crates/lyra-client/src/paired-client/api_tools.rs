@@ -7,8 +7,8 @@ use super::{api_catalog::{Profile,Protocol},api_stream::{self,Output,Options,MAX
 
 pub(super) const MAX_CALLS:usize=8;
 pub(super) const MAX_ARGUMENTS:usize=48*1024;
-const MAX_ROUNDS:usize=6;
-const MAX_TOTAL_CALLS:usize=24;
+const MAX_ROUNDS:usize=24;
+const MAX_TOTAL_CALLS:usize=96;
 const MAX_RESULT:usize=48*1024;
 const MAX_INPUT:usize=2*1024*1024;
 fn invalid(s:&str)->io::Error{io::Error::other(s)}
