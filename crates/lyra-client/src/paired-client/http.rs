@@ -12,8 +12,7 @@ use axum::{
     routing::{get, post},
 };
 use lyra_protocol::{
-    client_connection::ClientStatus,
-    client_link::{ClientChat, Engine, EngineAction, Handle, Outcome, Request as Rpc},
+    client_link::{Engine, EngineAction, Handle, Outcome, Request as Rpc},
     client_store::LocalMcp,
 };
 use serde::Deserialize;
@@ -26,8 +25,7 @@ pub(super) struct StateData {
     pub(super) owner: owner_http::Owner,
     pub(super) local_mcp: LocalMcp,
     pub(super) projects: Arc<projects::Live>,
-    pub(super) control: connection::Controller,
-    pub(super) additional: Vec<connection::Controller>,
+    pub(super) controllers: Vec<connection::Controller>,
     pub(super) queue: Arc<task_queue::Queue>,
     pub(super) api_catalog: Arc<api_catalog::Catalog>,
     pub(super) webui_session: Arc<super::webui_session::Session>,
@@ -54,7 +52,6 @@ fn static_routes() -> Router<Shared> {
 pub(super) fn routes(state: Shared) -> Router {
     static_routes()
         .route("/local/status", get(status))
-        .route("/local/chat", post(client_chat))
         .route("/local/project-chat",post(project_chat))
         .route("/local/node-duties", post(set_node_duties))
         .route("/local/worker-grant",post(set_worker_grant))
@@ -68,15 +65,9 @@ pub(super) fn routes(state: Shared) -> Router {
         .route("/local/webui-session",post(webui_session_action))
         .route("/local/webui-chat",post(webui_chat))
         .route("/local/api-project-grant",post(set_api_project_grant))
-        .route("/local/viewer", get(viewer_status))
         .route("/local/viewer/{node_id}",get(node_viewer_status))
         .route("/local/token", post(token))
-        .route("/local/probe", post(probe))
-        .route("/local/pair", post(pair))
         .route("/local/compute-slots/{slot}", post(additional_action))
-        .route("/local/forget", post(forget))
-        .route("/local/endpoint", post(relocate))
-        .route("/local/reconnect", post(reconnect))
         .route("/local/engine", post(engine))
         .route("/local/access", post(access))
         .route("/local/projects", post(add_project))
@@ -97,15 +88,8 @@ async fn local_only(State(state): State<Shared>, request: Request, next: Next) -
     }
 }
 
-fn ready_handle(state: &StateData) -> Option<Handle> { state.control.ready_handle() }
-
-fn controller(state: &StateData, slot: usize) -> Option<&connection::Controller> {
-    if slot == 0 { Some(&state.control) } else { state.additional.get(slot-1) }
-}
-
-fn all_controllers(state: &StateData) -> impl Iterator<Item=&connection::Controller> {
-    std::iter::once(&state.control).chain(state.additional.iter())
-}
+fn controller(state:&StateData,slot:usize)->Option<&connection::Controller>{state.controllers.get(slot)}
+fn all_controllers(state:&StateData)->impl Iterator<Item=&connection::Controller>{state.controllers.iter()}
 
 fn execution_nodes(state: &StateData) -> Value {
     let gate=node_access::status().is_ok_and(|gate|!gate.blocked);
@@ -216,16 +200,6 @@ async fn additional_action(State(state): State<Shared>, Path(slot):Path<usize>, 
 }
 
 async fn status(State(state): State<Shared>) -> Result<Json<Value>, ApiError> {
-    let view = state.control.view.borrow().clone();
-    let transport = match &*state.control.status.borrow() {
-        ClientStatus::Connecting => "connecting",
-        ClientStatus::Authenticated(_) if ready_handle(&state).is_some() => "ready",
-        ClientStatus::Authenticated(_) => "syncing",
-        ClientStatus::Reconnecting { .. } => "reconnecting",
-        ClientStatus::Stopped if view.credential_error => "credential_error",
-        ClientStatus::Stopped if view.endpoint.is_none() => "not_paired",
-        ClientStatus::Stopped => "stopped",
-    };
     let gate = node_access::status();
     let access = gate.as_ref().is_ok_and(|gate| !gate.blocked);
     let access_error = gate.err().map(|_| "Cannot read workspace access state; block access explicitly to repair it.");
@@ -234,34 +208,19 @@ async fn status(State(state): State<Shared>) -> Result<Json<Value>, ApiError> {
         Err(_) => (Vec::new(), Some("Cannot read command approvals; inspect local approval storage.")),
     };
     let (projects, project_approvals) = state.projects.view();
-    let handle = ready_handle(&state);
-    let compute_status = handle.as_ref().and_then(Handle::compute_status);
-    let chat_epoch = handle.as_ref().filter(|_| access && compute_status.as_ref().is_some_and(|value| value["client_chats"] == true)).map(|handle| handle.local_epoch().to_string());
     Ok(Json(json!({
-        "transport": transport,
-        "compute_status": compute_status,
         "execution_nodes": execution_nodes(&state),
-        "compute_slots": state.additional.iter().enumerate().map(|(index,control)|slot_view(index+1,control)).collect::<Vec<_>>(),
         "compute_nodes": all_controllers(&state).enumerate().map(|(slot,control)|slot_view(slot,control)).collect::<Vec<_>>(),
-        "chat_epoch": chat_epoch,
         "endpoint": format!("http://{}/mcp", state.owner.host()),
-        "compute_endpoint": view.endpoint,
-        "probed_endpoint": view.probed_endpoint,
-        "pairing_busy": view.busy,
-        "failed_cleanup": view.failed_cleanup,
-        "credential_error": view.credential_error,
         "access_error": access_error,
-        "access": access && view.endpoint.is_some() && !view.credential_error && !view.failed_cleanup,
         "workspace_access":access,
         "projects": projects,
         "client_queue": state.queue.recent(),
         "api_connections": state.api_catalog.view(),
         "webui_session":state.webui_session.view(),
         "project_approvals": project_approvals,
-        "synced": if ready_handle(&state).is_some() && access { state.control.synced.borrow().clone() } else { BTreeMap::new() },
         "approvals": approvals,
         "approval_error": approval_error,
-        "error": view.error,
     })))
 }
 
@@ -336,50 +295,13 @@ async fn probe_api_connection(State(state):State<Shared>,Json(input):Json<ApiCon
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Pair { endpoint: SocketAddr, code: String }
-
-async fn probe(State(state): State<Shared>, Json(input): Json<Relocate>) -> Result<StatusCode, ApiError> {
-    submit_pairing(state,0,connection::Action::Probe(input.endpoint)).await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-async fn pair(State(state): State<Shared>, Json(input): Json<Pair>) -> Result<StatusCode, ApiError> {
-    if input.code.len() > 16 { return Err(failed("Invalid pairing code")); }
-    submit_pairing(state,0,connection::Action::Pair { endpoint: input.endpoint, code: input.code }).await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Relocate { endpoint: SocketAddr }
-
-async fn relocate(State(state): State<Shared>, Json(input): Json<Relocate>) -> Result<StatusCode, ApiError> {
-    state.control.submit(connection::Action::Relocate(input.endpoint)).await.map_err(failed)?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-async fn reconnect(State(state): State<Shared>) -> Result<StatusCode, ApiError> {
-    state.control.submit(connection::Action::Reconnect).await.map_err(failed)?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-async fn forget(State(state): State<Shared>) -> Result<StatusCode, ApiError> {
-    submit_pairing(state,0,connection::Action::Forget).await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct EngineRequest { engine: Engine, action: EngineAction, #[serde(default)] node_id:Option<String> }
+struct EngineRequest { engine: Engine, action: EngineAction, node_id:String }
 
 async fn engine(State(state): State<Shared>, Json(input): Json<EngineRequest>) -> Result<Json<Value>, ApiError> {
-    let handle = match input.node_id.as_deref(){
-        Some(id)=>all_controllers(&state).find(|control|{
-            let view=control.view.borrow();
-            view.node_id.as_deref()==Some(id)&&!view.busy&&!view.failed_cleanup
-        }).and_then(|control|control.ready_handle()),
-        None=>ready_handle(&state), // old owner clients
-    }.ok_or((StatusCode::SERVICE_UNAVAILABLE,"Selected Compute node is not ready".into()))?;
+    let handle=all_controllers(&state).find(|control|{
+        let view=control.view.borrow();
+        view.node_id.as_deref()==Some(input.node_id.as_str())&&!view.busy&&!view.failed_cleanup
+    }).and_then(|control|control.ready_handle()).ok_or((StatusCode::SERVICE_UNAVAILABLE,"Selected Compute node is not ready".into()))?;
     // Only the owner UI can submit this request, not the MCP bearer.
     // Once submitted, a cancelled browser request must not cancel the
     // RPC waiter and thereby close the whole connection epoch.
@@ -430,9 +352,6 @@ async fn set_node_duties(State(state): State<Shared>, Json(input): Json<NodeDuti
     Ok(Json(json!({"duties":duties})))
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ChatInput { epoch: String, action: ClientChat }
 
 #[derive(Deserialize)]
 #[serde(tag="action",rename_all="snake_case",deny_unknown_fields)]
@@ -483,70 +402,6 @@ async fn project_chat(State(state):State<Shared>,Json(action):Json<ProjectChatAc
         }
     };
     result.map(Json).map_err(failed)
-}
-async fn client_chat(State(state): State<Shared>, Json(input): Json<ChatInput>) -> Result<Json<Value>, ApiError> {
-    let handle = ready_handle(&state).ok_or((StatusCode::SERVICE_UNAVAILABLE, "Compute PC is not ready".into()))?;
-    if input.epoch != handle.local_epoch().to_string() {
-        return Err((StatusCode::CONFLICT, "Connection changed; refresh without replaying the action".into()));
-    }
-    if !node_access::status().is_ok_and(|gate| !gate.blocked) {
-        return Err((StatusCode::FORBIDDEN, "Workspace access disabled".into()));
-    }
-    if !handle.compute_status().is_some_and(|value| value["client_chats"] == true) {
-        return Err((StatusCode::SERVICE_UNAVAILABLE, "Update Lyra Compute to use client chats".into()));
-    }
-    if matches!(&input.action, ClientChat::SetNodeDuties { .. }) {
-        return Err((StatusCode::CONFLICT, "Node duties are now owned by Lyra Client; refresh the UI".into()));
-    }
-    if !input.action.valid() {
-        return Err((StatusCode::BAD_REQUEST, "Invalid chat action".into()));
-    }
-    let reading = matches!(&input.action, ClientChat::Read { .. });
-    let long = matches!(&input.action, ClientChat::Send { .. });
-    let permit = if long {
-        Some(state.long_calls.clone().try_acquire_owned().map_err(|_| (StatusCode::TOO_MANY_REQUESTS, "Too many active tasks".into()))?)
-    } else { None };
-    // Never cancel an admitted link waiter when the browser changes view.
-    let result = tokio::spawn(async move {
-        let _permit = permit;
-        handle.call(Rpc::ClientChat { action: input.action }, Duration::from_secs(if long { 3600 } else { 60 })).await
-    }).await.map_err(|_| (StatusCode::BAD_GATEWAY, "Chat operation outcome unknown".into()))?;
-    match result {
-        Ok(Outcome::Ok(value)) => {
-            if ready_handle(&state).is_none_or(|current| current.local_epoch().to_string() != input.epoch)
-                || !node_access::status().is_ok_and(|gate| !gate.blocked) {
-                return Err((StatusCode::CONFLICT, "Connection or workspace access changed".into()));
-            }
-            let status = value["status"].as_u64().and_then(|n| u16::try_from(n).ok()).and_then(|n| StatusCode::from_u16(n).ok())
-                .ok_or((StatusCode::BAD_GATEWAY, "Invalid chat response".into()))?;
-            if !status.is_success() {
-                return Err((status, value["error"].as_str().unwrap_or("Chat request rejected").to_owned()));
-            }
-            let mut data = value["data"].clone();
-            if reading {
-                let view = state.control.view.borrow().clone();
-                let synced = state.control.synced.borrow().clone();
-                if view.busy { return Err((StatusCode::CONFLICT,"Connection changed".into())); }
-                if let Some(node) = view.node_id.as_deref() {
-                    hub::import_legacy(&state.projects,node,&synced,&data).map_err(failed)?;
-                }
-                let (local,_) = state.projects.view();
-                let nodes = execution_nodes(&state);
-                let catalog = hub::catalog(&local,&nodes,&synced,Some(&data));
-                // Only synchronized rows with actual host chats enter the
-                // legacy chat screen; offline projects are in the local list.
-                data["projects"] = json!(catalog["projects"].as_array().into_iter().flatten().filter(|p| p["id"].is_u64()).collect::<Vec<_>>());
-                data["execution_nodes"] = nodes;
-            }
-            Ok(Json(data))
-        }
-        Ok(Outcome::Error(message)) => Err((StatusCode::BAD_GATEWAY, message)),
-        Err(error) => Err((rpc_status(&error), error.to_string())),
-    }
-}
-
-async fn viewer_status(State(state): State<Shared>) -> Result<Json<Value>, ApiError> {
-    viewer_snapshot(ready_handle(&state))
 }
 async fn node_viewer_status(State(state):State<Shared>,Path(node_id):Path<String>)->Result<Json<Value>,ApiError>{
     let handle=all_controllers(&state).find(|control|{
@@ -612,7 +467,7 @@ async fn add_project(State(state): State<Shared>, Json(input): Json<AddProject>)
 
 async fn disable_project(State(state): State<Shared>, Path(id): Path<String>) -> Result<StatusCode, ApiError> {
     state.projects.disable(&id).map_err(failed)?;
-    if let Some(handle) = state.control.handle() { handle.close(); }
+    for control in all_controllers(&state){if let Some(handle)=control.handle(){handle.close();}}
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -677,25 +532,27 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(mut message):
         return client_queue_call(&state,&message).await;
     }
     if message["method"] == "tools/call" && message["params"]["name"] == "list_projects" {
-        return list_client_projects(&state,&message).await;
+        return list_client_projects(&state,&message);
     }
     // Codex can discover this local MCP even if the PC has not started yet.
     // The advertised compute-only schema is shared with the host; actual
     // calls still require a ready epoch and server-side authorization.
     if let Some(mut reply) = lyra_protocol::mcp::metadata(&message, true, || {
-        let mut instructions = lyra_protocol::mcp::compute_instructions(
-            "CLIENT_HUB: this client owns project registration, node identity and duties. list_execution_nodes and list_projects work offline. Use inspect(node_id) for each adapter's capabilities. API inspect returns its exact discovered catalog and limitations; no GPU or Auto evidence.");
-        instructions= instructions.replace("external or parallel steps","external or parallel steps within a single Compute host call");
-        instructions.push_str("\nThe orchestrator owns cross-node scheduling: inspect project policy, live node schedule and model evidence; explicitly assign independent branches to distinct eligible nodes and submit one Client graph with parallel:true and real after dependencies. A ready connection is not necessarily idle. Client enforces admission, FIFO and file safety; it never chooses a substitute model or node.\nPaired workflow: register_project is the current Codex project directory. Use register_project with create:true to create a missing project directory without a separate approval (existing parent required). Existing unregistered folders require owner approval. Registering a folder does not authorize any node, including the first Compute. The owner must grant each intended node explicitly. For new client graphs use the stable client_project_id and project_ids on execution_nodes. For existing task inspection, await, cancellation or retry use node_id and client_project_id together to reach the original authorized node; numeric project_id alone retains primary-PC compatibility. Do not retry denied or unavailable access without owner authorization. Read the local orchestrator guide for the exact workflow.");
+        let mut instructions = String::from("CLIENT_HUB: Client owns projects, conversations, grants and task graphs. list_projects and list_execution_nodes work offline. Use inspect with exact node_id. API inspection reports discovered models, not GPU or Auto evidence. Use relative paths and guarded workspace tools. Native checks require owner permission; denied or uncertain operations must not be replayed.");
+        instructions.push_str("\nThe orchestrator owns cross-node scheduling: inspect project policy, live node schedule and model evidence; explicitly assign independent branches to distinct eligible nodes and submit one Client graph with parallel:true and real after dependencies. A ready connection is not necessarily idle. Client enforces admission, FIFO and file safety; it never chooses a substitute model or node.\nPaired workflow: register_project is the current Codex project directory. Use register_project with create:true to create a missing project directory without a separate approval (existing parent required). Existing unregistered folders require owner approval. Registering a folder does not authorize any node, including the first Compute. The owner must grant each intended node explicitly. For new client graphs use the stable client_project_id and project_ids on execution_nodes. For existing task inspection, await, cancellation or retry use node_id and client_project_id together to reach the original authorized node; Unscoped numeric project IDs are not accepted. Do not retry denied or unavailable access without owner authorization. Read the local orchestrator guide for the exact workflow.");
         instructions
     }) {
         if message["method"] == "tools/list" {
             if let Some(tools) = reply["result"]["tools"].as_array_mut() {
+                tools.retain(|tool|tool["name"].as_str().is_some_and(hub::forwarded_tool)||matches!(tool["name"].as_str(),Some("list_projects"|"get_orchestrator_skill")));
                 if let Some(inspect) = tools.iter_mut().find(|tool| tool["name"] == "inspect") {
                     inspect["description"] = json!("Inspect one execution node's own model catalog, Auto/routing evidence, context, benchmarks, hardware and concurrency. Select node_id from list_execution_nodes. No routing preferences are centralized or changed.");
-                    inspect["inputSchema"]["properties"]["node_id"] = json!({"type":"string","description":"Exact client execution node ID. Omit only to inspect the primary Compute adapter; use explicit IDs for other PCs."});
+                    inspect["inputSchema"]["properties"]["node_id"] = json!({"type":"string","description":"Exact client execution node ID (required)."});
+                    let schema=&mut inspect["inputSchema"];
+                    if !schema["required"].is_array(){schema["required"]=json!([]);}
+                    schema["required"].as_array_mut().expect("required array").push(json!("node_id"));
                 }
-                for tool in tools.iter_mut(){hub::advertise_task_scope(tool);}
+                for tool in tools.iter_mut(){hub::advertise_task_scope(tool);if tool["name"]=="list_projects"{tool["description"]=json!("List Client-owned projects and eligible execution nodes, including offline. Use stable client_project_id for all submissions.");}}
                 tools.extend(queue_tools());
                 tools.push(registration_tool());
                 tools.push(json!({"name":"list_execution_nodes","description":"List client-owned execution nodes and their current availability, independent of any compute connection. Only ready nodes with execution_enabled:true can run work; inspection_available indicates a live inspect connection even when project access is disabled. Check project_ids for synchronized project grants and schedule for durable reservations, queued counts and last observed Compute busy state. available_now is a snapshot, not a guarantee. Ungranted PCs and external APIs are inspection-only. API targets have separate explicit project data grants, exact models and one active request; no native commands.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true}}));
@@ -710,19 +567,14 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(mut message):
             return tool_reply(&message["id"],row.cloned().ok_or_else(||"Unknown API connection".into()));
         }
     }
-    // Existing task recovery may address the original node explicitly.
-    // New graph submissions still use the Client queue, and unscoped legacy
-    // calls retain their primary-PC behavior.
-    let scope=match hub::task_scope(&message){
-        Ok(scope)=>scope,Err(error)=>return tool_reply(&message["id"],Err(error)),
-    };
-    let selected = if let Some((node,_))=&scope{
-        all_controllers(&state).find(|control|control.view.borrow().node_id.as_deref()==Some(node.as_str()))
-    }else if message["method"] == "tools/call" && message["params"]["name"] == "inspect" {
-        if let Some(id) = message["params"]["arguments"].get("node_id") {
-            all_controllers(&state).find(|control| control.view.borrow().node_id.as_deref()==id.as_str() && id.is_string())
-        } else { Some(&state.control) }
-    } else { Some(&state.control) };
+    // Never dispatch an unrecognized host operation or guess a node.
+    if message["method"]!="tools/call"||!message["params"]["name"].as_str().is_some_and(hub::forwarded_tool){
+        return tool_reply(&message["id"],Err("Use the Client queue and explicitly scoped execution-node tools".into()));
+    }
+    let scope=match hub::task_scope(&message){Ok(scope)=>scope,Err(error)=>return tool_reply(&message["id"],Err(error))};
+    let node=scope.as_ref().map(|(node,_)|node.as_str()).or_else(||message["params"]["arguments"]["node_id"].as_str());
+    let Some(node)=node else{return tool_reply(&message["id"],Err("Explicit node_id is required".into()))};
+    let selected=all_controllers(&state).find(|control|control.view.borrow().node_id.as_deref()==Some(node));
     let Some(selected)=selected else { return tool_reply(&message["id"],Err("Unknown execution node; refresh list_execution_nodes".into())); };
     let view = selected.view.borrow().clone();
     let (handle,receipt_scope)=if let Some((node,project))=scope{
@@ -744,7 +596,7 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(mut message):
         return tool_reply(&message["id"],Err(error));
     }
     let long = message["method"] == "tools/call" && match message["params"]["name"].as_str() {
-        Some("run_pi" | "enqueue_and_wait" | "await_project_tasks") => true,
+        Some("await_project_tasks") => true,
         Some("get_project_tasks") => message["params"]["arguments"]["wait_seconds"].as_u64().unwrap_or(0) > 0,
         _ => false,
     };
@@ -918,37 +770,11 @@ fn tool_reply(id: &Value, result: Result<Value,String>) -> Response {
     Json(json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":text}],"isError":is_error}})).into_response()
 }
 
-async fn list_client_projects(state: &StateData, message: &Value) -> Response {
-    let id = &message["id"];
-    let gate = node_access::status().is_ok_and(|gate| !gate.blocked);
-    let view = state.control.view.borrow().clone();
-    let handle = ready_handle(state).filter(|_| gate && !view.busy && !view.failed_cleanup);
-    let synced = if handle.is_some() { state.control.synced.borrow().clone() } else { BTreeMap::new() };
-    let mut remote = None;
-    if let Some(handle) = handle {
-        let epoch = handle.local_epoch();
-        // Keep the existing host protocol for chat IDs/history. If the host
-        // is not available, return local registered projects without IDs.
-        let request = message.clone();
-        if let Ok(Ok(Outcome::Ok(reply))) = tokio::spawn(async move { handle.call(Rpc::Mcp { message: request },Duration::from_secs(10)).await }).await {
-            if ready_handle(state).is_some_and(|current| current.local_epoch()==epoch)
-                && node_access::status().is_ok_and(|gate| !gate.blocked) {
-                if let Some(value) = reply["result"]["content"][0]["text"].as_str().and_then(|text| serde_json::from_str::<Value>(text).ok()).filter(|value| value["projects"].is_array()) {
-                    if let Some(node) = view.node_id.as_deref() {
-                        if let Err(error) = hub::import_legacy(&state.projects,node,&synced,&value) {
-                            return tool_reply(id,Err(format!("Could not migrate project duties: {error}")));
-                        }
-                    }
-                    remote = Some(value);
-                }
-            }
-        }
-    }
-    let (local,_) = state.projects.view();
-    let current = state.control.view.borrow().clone();
-    if current.node_id != view.node_id || current.busy { remote = None; }
-    let nodes = execution_nodes(state);
-    let mut catalog=hub::catalog(&local,&nodes,&synced,remote.as_ref());
+fn list_client_projects(state:&StateData,message:&Value)->Response{
+    let id=&message["id"];
+    let (local,_)=state.projects.view();
+    let nodes=execution_nodes(state);
+    let mut catalog=hub::catalog(&local,&nodes);
     let (_,projects)=state.queue.scheduling_snapshot();
     for row in catalog["projects"].as_array_mut().into_iter().flatten(){
         let schedule=projects.get(row["client_project_id"].as_str().unwrap_or_default()).cloned().unwrap_or_else(||json!({"queued":0,"running":0,"unresolved":0,"serial_reservation":false,"active":[]}));
@@ -960,7 +786,7 @@ async fn list_client_projects(state: &StateData, message: &Value) -> Response {
 fn registration_tool() -> Value {
     json!({
         "name":"register_project",
-        "description":"Register the exact user-authorized directory on this local workspace device. Set create:true to create and register a new missing directory under an existing parent without separate approval. Existing unregistered directories require owner approval. No native command permission is granted automatically. Return numeric project_id when synchronized; do not retry denied requests.",
+        "description":"Register the exact user-authorized directory on this local workspace device. Set create:true to create and register a new missing directory under an existing parent without separate approval. Existing unregistered directories require owner approval. No native command permission is granted automatically. Return stable client_project_id; node access is a separate explicit grant. Do not retry denied requests.",
         "inputSchema":{"type":"object","properties":{
             "root":{"type":"string","description":"Exact absolute directory of the current Codex project"},
             "name":{"type":"string","description":"Optional display name for a new project"},
@@ -983,16 +809,10 @@ fn register_project(state: &StateData, message: &Value) -> Response {
     let result = (|| -> Result<Value, String> {
         let input: RegisterProject = serde_json::from_value(message["params"]["arguments"].clone())
             .map_err(|error| error.to_string())?;
-        let gate = node_access::status().map_err(|error| error.to_string())?;
         if input.create && all_controllers(state).any(|c|c.view.borrow().failed_cleanup) {
             return Err("Resolve the previous workspace cleanup before creating a project".into());
         }
-        // Local folder registration is independent of the compute connection.
-        // The existing access gate still controls publishing the manifest.
-        let synced = if ready_handle(state).is_some() && !gate.blocked {
-            state.control.synced.borrow().clone()
-        } else { BTreeMap::new() };
-        state.projects.request(&input.root, input.name, input.create, &synced).map_err(|error| error.to_string())
+        state.projects.request(&input.root,input.name,input.create).map_err(|error|error.to_string())
     })();
     let (text, is_error) = match result {
         Ok(value) => (value.to_string(), false),
