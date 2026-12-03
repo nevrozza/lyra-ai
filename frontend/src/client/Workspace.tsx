@@ -48,19 +48,19 @@ function Monitor({status}:{status?:Status}){
   </div>
  </details>;
 }
-export function ClientWorkspace({status,compact,visible,onManage}:{status?:Status;compact:boolean;visible:boolean;onManage():void}){
+export function ClientWorkspace({status,compact,visible,showQueue,onManage}:{status?:Status;compact:boolean;visible:boolean;showQueue:boolean;onManage():void}){
  const epoch=status?.transport==='ready'&&status.access?status.chat_epoch:undefined;
  const approvals=Boolean(status?.project_approvals.length||status?.approvals.length||status?.approval_error);
  const permissions=<ClientApprovals status={status} visible={visible&&approvals} compact={compact}/>;
  return <div className="client-workspace" data-compact={compact}>
   {compact&&<Monitor status={status}/>}
-  {epoch?<Chats key={epoch} epoch={epoch} status={status!} compact={compact} visible={visible} permissions={permissions} onManage={onManage}/>:<><section className="panel client-empty"><div className="panel-body"><h3>Рабочее пространство</h3><p className="secondary">{status?.transport==='ready'&&!status.access?'Доступ к рабочим папкам отключён.':status?.transport==='ready'&&status.compute_status&&!status.compute_status.client_chats?'Обнови Lyra Compute для просмотра чатов.':'Ожидаем подключение и синхронизацию с Compute.'}</p>{!compact&&<button className="unload" onClick={onManage}>Управление проектами</button>}</div></section>{permissions}</>}
-  {compact&&<><ClientTaskQueue status={status}/><details className="panel client-workspace-disclosure"><summary><span>Проекты на клиенте</span><span className="secondary">{status?.projects.length??'—'}</span></summary><ClientProjects status={status}/></details></>}
+  {epoch?<Chats key={epoch} epoch={epoch} status={status!} compact={compact} visible={visible} permissions={permissions} showQueue={showQueue&&!compact} onManage={onManage}/>:<><section className="panel client-empty"><div className="panel-body"><h3>Рабочее пространство</h3><p className="secondary">{status?.transport==='ready'&&!status.access?'Доступ к рабочим папкам отключён.':status?.transport==='ready'&&status.compute_status&&!status.compute_status.client_chats?'Обнови Lyra Compute для просмотра чатов.':'Ожидаем подключение и синхронизацию с Compute.'}</p>{!compact&&<button className="unload" onClick={onManage}>Управление проектами</button>}</div></section>{permissions}</>}
+  {compact&&<details className="panel client-workspace-disclosure"><summary><span>Проекты на клиенте</span><span className="secondary">{status?.projects.length??'—'}</span></summary><ClientProjects status={status}/></details>}
  </div>;
 }
 interface Draft {text:string;model?:string;pending?:ChatRequest;uncertain?:ChatRequest;notice?:string;stopping?:boolean}
 const emptyDraft:Draft={text:''};
-function Chats({epoch,status,compact,visible,permissions,onManage}:{epoch:string;status:Status;compact:boolean;visible:boolean;permissions:ReactNode;onManage():void}){
+function Chats({epoch,status,compact,visible,permissions,showQueue,onManage}:{epoch:string;status:Status;compact:boolean;visible:boolean;permissions:ReactNode;showQueue:boolean;onManage():void}){
  const [selected,setSelected]=useState<Selection|null>(null);
  const [tree,setTree]=useState(()=>!compact);
  const [archive,setArchive]=useState(false);
@@ -116,7 +116,7 @@ function Chats({epoch,status,compact,visible,permissions,onManage}:{epoch:string
   patch(key,{stopping:true});try{await call(epoch,{action:'stop',project_id:project.id,session_id:active[1].project_session_id,delegation_id:Number(active[0])});}
   catch(error){patch(key,{notice:error instanceof Error?error.message:String(error)});}finally{patch(key,{stopping:false});await refresh();}
  }
- return <section className="panel client-chats">
+ return <><section className="panel client-chats">
   <header className="panel-header client-chats-header"><button className="unload client-tree-toggle" aria-expanded={tree} onClick={()=>setTree(old=>!old)}><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg> Чаты</button><span className="secondary client-current-chat" title={chat?.name}>{chat?.name??'Выбери чат'}</span></header>
   {query.isError&&<p className="settings-feedback client-chat-error" data-error="true" role="alert">{query.error.message}</p>}
   {query.isPending&&!data&&<p className="secondary client-chat-error">Загружаем чаты…</p>}
@@ -154,5 +154,5 @@ function Chats({epoch,status,compact,visible,permissions,onManage}:{epoch:string
    </article>
   </div>
   {localDutyProject&&!!nodes.length&&<ClientNodeDuties key={localDutyProject.id} project={localDutyProject} status={status} onClose={()=>setEditingDuties(undefined)}/>}
- </section>;
+ </section>{showQueue&&project?.client_project_id&&<ClientTaskQueue key={project.client_project_id} status={status} projectId={project.client_project_id}/>}</>;
 }
