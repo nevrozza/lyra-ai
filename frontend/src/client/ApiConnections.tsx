@@ -2,20 +2,23 @@ import {useState} from 'react';
 import {useClientAction} from './state';
 import {confirmAction} from '../components/confirm';
 import type {Status} from './types';
+import {ApiChat} from './ApiChat';
 
 export function ApiConnections({status}:{status?:Status}){
  const action=useClientAction('api-connections');
  const [name,setName]=useState(''),[base,setBase]=useState(''),[key,setKey]=useState('');
  const profiles=status?.api_connections??[];
+ const [chatId,setChatId]=useState<string>();
  const disabled=!status||action.pending;
  return <details className="panel client-workspace-disclosure">
   <summary><span>Внешние API</span><span className="secondary">{profiles.length} подключений</span></summary>
   <div className="panel-body react-editor-body">
-   <p className="secondary">OpenAI-compatible API. Запрос списка моделей выполняется на Client. Исполнение задач и передача файлов пока недоступны.</p>
+   <p className="secondary">OpenAI-compatible API. Список моделей и текстовый чат работают на Client. Исполнение проектных задач и передача файлов пока недоступны.</p>
    {profiles.map(p=><div className="client-item" key={p.id}>
-    <div className="client-item-title"><strong>{p.name}</strong><span className="secondary">{p.probing?'Проверка…':p.models===null?'Не проверено':p.models.length+' моделей'}</span></div>
+    <div className="client-item-title"><strong>{p.name}</strong><span className="secondary">{p.chat_active?'Генерация…':p.probing?'Проверка…':p.models===null?'Не проверено':p.models.length+' моделей'}</span></div>
     <code>{p.base_url}</code><p className="secondary">{p.has_key?'Ключ сохранён локально':'Без API-ключа'}</p>
-    <div className="react-composer-actions"><button disabled={disabled||p.probing} onClick={()=>void action.perform('/local/api-connections/probe',{id:p.id})}>Получить модели</button><button className="unload" disabled={disabled||p.probing} onClick={async()=>{if(await confirmAction('Удалить подключение и сохранённый ключ?'))void action.perform('/local/api-connections/remove',{id:p.id});}}>Удалить</button></div>
+    <div className="react-composer-actions"><button disabled={disabled||p.probing} onClick={()=>void action.perform('/local/api-connections/probe',{id:p.id})}>Получить модели</button><button disabled={disabled||(!p.models?.length&&!p.chat_active&&chatId!==p.id)} onClick={()=>setChatId(old=>old===p.id?undefined:p.id)}>{chatId===p.id?'Скрыть чат':'Чат'}</button><button className="unload" disabled={disabled||p.probing||p.chat_active} onClick={async()=>{if(await confirmAction('Удалить подключение и сохранённый ключ?'))void action.perform('/local/api-connections/remove',{id:p.id});}}>Удалить</button></div>
+    {chatId===p.id&&<ApiChat key={p.id} connection={p}/>}
     {p.models!==null&&<details><summary>Модели ({p.models.length})</summary><div className="react-editor-body">{p.models.map(id=><code key={id}>{id}</code>)}</div></details>}
    </div>)}
    <details><summary>Добавить API</summary><form className="react-editor-body" onSubmit={async e=>{e.preventDefault();if(disabled||!name.trim()||!base.trim())return;const payload={name:name.trim(),base_url:base.trim(),api_key:key};setKey('');if((await action.perform('/local/api-connections',payload)).ok){setName('');setBase('');}}}>
