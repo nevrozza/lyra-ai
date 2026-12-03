@@ -60,6 +60,7 @@ fn valid_node_id(id: &str) -> bool {
 
 fn valid_api_id(id:&str)->bool{id.strip_prefix("api:").is_some_and(|s|s.len()==32&&s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)))}
 
+fn valid_external_id(id:&str)->bool{valid_api_id(id)||super::webui_session::webui_node(id)}
 fn validate_duties(id: &str, text: &str) -> io::Result<()> {
     if !valid_node_id(id) || text.len() > 8000 || text.contains('\0') {
         return Err(invalid("Invalid node identity or duties"));
@@ -112,7 +113,7 @@ impl Registry {
         remote_workspaces::validate(&roots)?;
         for (index, entry) in self.entries.iter().enumerate() {
             if entry.worker_nodes.len()>8||entry.worker_nodes.iter().any(|id|!valid_node_id(id)){return Err(invalid("Invalid Compute worker grants"));}
-            if entry.api_grants.len()>8||entry.api_grants.iter().any(|id|!valid_api_id(id)){return Err(invalid("Invalid external API grants"))}
+            if entry.api_grants.iter().filter(|id|valid_api_id(id)).count()>8||entry.api_grants.iter().filter(|id|super::webui_session::webui_node(id)).count()>1||entry.api_grants.iter().any(|id|!valid_external_id(id)){return Err(invalid("Invalid external API grants"))}
             if entry.node_duties.len() > MAX_DUTY_NODES { return Err(invalid("Too many saved node duties")); }
             for (id,text) in &entry.node_duties { validate_duties(id,text)?; }
             if !entry.root.is_absolute() || entry.root.to_str().is_none() || entry.identity.is_empty()
@@ -280,13 +281,29 @@ impl Live {
         Ok((admission,root,guard))
     }
 
+    /// Text-only external authorization; never issue a filesystem capability.
+    pub(super) fn webui_access(&self,project:&str,node:&str)->io::Result<super::node_access::Admission>{
+        let local=self.local.lock().expect("local projects");
+        if !super::webui_session::webui_node(node)||!local.registry.entries.iter().any(|e|e.id==project&&e.enabled&&e.api_grants.contains(node)){
+            return Err(invalid("Open WebUI session is not authorized for this project"))
+        }
+        let admission=super::node_access::Admission::capture_optional()?.ok_or_else(||invalid("Workspace access is disabled"))?;
+        self.check_approved(project)?;
+        admission.check()?;Ok(admission)
+    }
     pub(super) fn set_api_grant(&self,project:Option<&str>,api:&str,enabled:bool)->io::Result<()>{
-        if !valid_api_id(api)||enabled&&project.is_none(){return Err(invalid("Invalid external API grant"))}
+        if !valid_external_id(api)||enabled&&project.is_none(){return Err(invalid("Invalid external API grant"))}
         let mut local=self.local.lock().expect("local projects");
         let mut next=local.registry.clone();
         if let Some(id)=project{
             let entry=next.entries.iter_mut().find(|p|p.id==id&&p.enabled).ok_or_else(||invalid("Unknown or disabled project"))?;
-            if enabled{self.check_approved(id)?;entry.api_grants.insert(api.into());}
+            if enabled{
+                self.check_approved(id)?;
+                // At most one native session grant per project. A fresh
+                // sign-in never inherits authorization from an old session.
+                if super::webui_session::webui_node(api){entry.api_grants.retain(|id|!super::webui_session::webui_node(id));}
+                entry.api_grants.insert(api.into());
+            }
             else{entry.api_grants.remove(api);}
         }else{for entry in &mut next.entries{entry.api_grants.remove(api);}}
         if next.entries.iter().zip(&local.registry.entries).all(|(a,b)|a.api_grants==b.api_grants){return Ok(())}
