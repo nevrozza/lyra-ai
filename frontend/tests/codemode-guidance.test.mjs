@@ -27,7 +27,7 @@ test('hook preserves evidence and stops recommending more retries',()=>{
 });
 test('read batching example returns only matching lines',async()=>{
     const skill=readFileSync(new URL('../../defaults/skills/lyra-code-mode/SKILL.md',import.meta.url),'utf8');
-    const script=skill.match(/```js\n([^]*?)\n```/)[1];
+    const script=skill.match(/```js\r?\n([^]*?)\r?\n```/)[1];
     const output=[];
     const fn=vm.runInNewContext('(async function(){'+script+'})',{tools:{read:async({path})=>path==='a.txt'?'ignore\nTODO first':'TODO second\nignore'},text:item=>output.push(item)});
     await fn();
