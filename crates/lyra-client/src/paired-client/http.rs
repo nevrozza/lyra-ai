@@ -100,7 +100,7 @@ fn execution_nodes(state: &StateData) -> Value {
         let ready=control.ready_handle().is_some();
         let synced=control.synced.borrow().clone();
         let project_ids=synced.keys().filter(|project|view.node_id.as_deref().is_some_and(|node|state.projects.worker_allowed(project,node))).collect::<Vec<_>>();
-        hub::append_additional(&mut nodes,slot,&view,ready,gate&&!project_ids.is_empty());
+        hub::append_node(&mut nodes,slot,&view,ready,gate&&!project_ids.is_empty());
         if let Some(row)=nodes.as_array_mut().and_then(|rows|rows.get_mut(before)){
             row["project_ids"]=json!(project_ids);
         }
