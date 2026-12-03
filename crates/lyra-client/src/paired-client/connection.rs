@@ -11,7 +11,7 @@ use lyra_protocol::{
 };
 use tokio::{sync::{mpsc, oneshot, watch}, task::JoinHandle};
 
-use super::{node_access, projects, workspace};
+use super::{node_access, projects, task_queue, workspace};
 
 #[derive(Clone, Default)]
 pub(super) struct View {
@@ -59,6 +59,7 @@ impl Running {
 pub(super) struct Manager {
     store: ClientStore,
     projects: Arc<projects::Live>,
+    queue: Arc<task_queue::Queue>,
     status: watch::Sender<ClientStatus>,
     ready: watch::Sender<Option<Handle>>,
     synced: watch::Sender<BTreeMap<String, u64>>,
@@ -70,11 +71,11 @@ pub(super) struct Manager {
 }
 
 impl Controller {
-    pub(super) fn new(store: ClientStore, projects: Arc<projects::Live>) -> io::Result<(Self, Manager)> {
-        Self::with_workspace(store,projects,true)
+    pub(super) fn new(store: ClientStore, projects: Arc<projects::Live>, queue: Arc<task_queue::Queue>) -> io::Result<(Self, Manager)> {
+        Self::with_workspace(store,projects,queue,true)
     }
 
-    pub(super) fn with_workspace(store: ClientStore, projects: Arc<projects::Live>, allow_workspace: bool) -> io::Result<(Self, Manager)> {
+    pub(super) fn with_workspace(store: ClientStore, projects: Arc<projects::Live>, queue: Arc<task_queue::Queue>, allow_workspace: bool) -> io::Result<(Self, Manager)> {
         let (initial, credential_error) = match store.load() {
             Ok(saved) => (saved, false),
             Err(error) => {
@@ -96,7 +97,7 @@ impl Controller {
         });
         let (commands, receiver) = mpsc::channel(1);
         Ok((Self { status: status_rx, ready: ready_rx, synced: synced_rx, view: view_rx, commands },
-            Manager { store, projects, status, ready, synced, view, commands: receiver, initial, probed: None, allow_workspace }))
+            Manager { store, projects, queue, status, ready, synced, view, commands: receiver, initial, probed: None, allow_workspace }))
     }
 
     pub(super) async fn submit(&self, action: Action) -> io::Result<()> {
@@ -116,6 +117,7 @@ impl Manager {
     fn start(&self, credentials: Credentials, initial: Option<Link>) -> Running {
         let (stop, stop_rx) = watch::channel(false);
         let projects = self.projects.clone();
+        let queue = self.queue.clone();
         let status = self.status.clone();
         let ready = self.ready.clone();
         let synced = self.synced.clone();
@@ -123,7 +125,7 @@ impl Manager {
         let node_id=format!("pc:{}",credentials.peer.fingerprint());
         let task = tokio::spawn(async move {
             client_connection::run_client(&credentials, initial, stop_rx, status, move |link| {
-                workspace::serve(link, projects.clone(), ready.clone(), synced.clone(), allow_workspace,node_id.clone())
+                workspace::serve(link, projects.clone(), queue.clone(), ready.clone(), synced.clone(), allow_workspace,node_id.clone())
             }).await
         });
         Running { stop, task }
