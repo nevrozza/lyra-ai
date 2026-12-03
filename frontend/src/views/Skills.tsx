@@ -1,9 +1,7 @@
 import { CollapsiblePanel } from '../components/PanelCollapse';
 import { useState,useRef,useEffect,type ReactNode } from 'react';
 import { useUi } from '../state/ui';
-import { useConnection } from '../state/connections';
-import { useTool,useToolMutation } from '../state/tools';
-import { toolWritable } from '../api/tools';
+import { useTool,useToolMutation,toolWritable } from '../client/agent-tools';
 import { QueryState } from '../components/QueryState';
 import { Switch } from '../components/Switch';
 import { Dialog } from '../components/Dialog';
@@ -16,12 +14,12 @@ function fileData(file:File):Promise<string>{
 export function Skills(){
   const query=useTool<Skill[]>('skills','/skills');
   const action=useToolMutation('skills');
-  const running=useConnection(state=>Boolean(state.local?.delegated_model||Object.keys(state.local?.delegations??{}).length));
+  // Client owns packages; no Compute connection is required.
   const [importing,setImporting]=useState(false);
   const disabled=!toolWritable()||action.pending||query.isError;
   const skills=query.data?.data??[];
   const groups=[{id:'custom',name:'Кастомные скиллы',items:skills.filter(s=>!s.builtin&&!s.role_template)},{id:'builtin',name:'Встроенные скиллы',items:skills.filter(s=>s.builtin&&!s.role_template)},{id:'role',name:'Ролевые скиллы',items:skills.filter(s=>s.role_template)}];
-  function rows(items:Skill[],name:string){return <ul className="settings-list" aria-label={name}>{items.map(skill=><li className="settings-row" data-enabled={skill.enabled} key={skill.name}><div className="settings-info"><strong>{skill.name}</strong>{skill.description&&<p>{skill.description}</p>}{!!skill.package_files&&<small className="secondary">{skill.package_files} файлов</small>}</div><div className="settings-actions"><Switch label="Включён" checked={skill.enabled} disabled={disabled} onChange={enabled=>void action.perform('/skills/enabled',{name:skill.name,enabled})}/>{!skill.builtin&&<button className="unload" disabled={disabled||running} onClick={()=>{if(window.confirm('Удалить скилл '+skill.name+'?'))void action.perform('/skills/remove',{name:skill.name});}}>Удалить</button>}</div></li>)}</ul>;}
+  function rows(items:Skill[],name:string){return <ul className="settings-list" aria-label={name}>{items.map(skill=><li className="settings-row" data-enabled={skill.enabled} key={skill.name}><div className="settings-info"><strong>{skill.name}</strong>{skill.description&&<p>{skill.description}</p>}{!!skill.package_files&&<small className="secondary">{skill.package_files} файлов</small>}</div><div className="settings-actions"><Switch label="Включён" checked={skill.enabled} disabled={disabled} onChange={enabled=>void action.perform('/skills/enabled',{name:skill.name,enabled})}/>{!skill.builtin&&<button className="unload" disabled={disabled} onClick={()=>{if(window.confirm('Удалить скилл '+skill.name+'?'))void action.perform('/skills/remove',{name:skill.name});}}>Удалить</button>}</div></li>)}</ul>;}
   return <CollapsiblePanel name="skills-title" title="Скиллы" className="tool-panel" bodyClass="skills-body" actions={<button className="unload settings-add" disabled={disabled} onClick={()=>setImporting(true)}>＋ Добавить</button>}>
     <QueryState data={query.data} pending={query.isPending} error={query.error}>
       {groups.filter(group=>group.id!=='role'||group.items.length).map(group=>{
@@ -31,6 +29,7 @@ export function Skills(){
         <SkillGroup key={group.id} name={group.id} heading={heading} initialOpen={group.id==='builtin'}>{rows(group.items,group.name)}{!group.items.length&&<p className="secondary">Нет встроенных скиллов.</p>}{group.id==='role'&&<p className="secondary skill-role-note">При отключении расширенные инструкции не загружаются. Базовая роль сохраняется.</p>}</SkillGroup>;
       })}
     </QueryState>
+    <p className="secondary">Настройки хранятся на Client. В Work агент получает каталог, выбранную роль и может читать текстовые ресурсы включённых скиллов. Копирование бинарных ресурсов и выполнение скриптов пока недоступны.</p>
     {action.error&&<p className="settings-feedback" data-error="true">{action.error}</p>}
     <Agents/>{importing&&<SkillImport close={()=>setImporting(false)}/>}
   </CollapsiblePanel>;
@@ -74,7 +73,7 @@ function SkillImport({close}:{close():void}){
     <input type="file" multiple hidden ref={node=>{if(node){node.setAttribute('webkitdirectory','');}directory.current=node;}} onChange={e=>{choose(e.target.files);e.target.value='';}}/>
     <p className="secondary">Для скилла с ресурсами выбери всю папку с SKILL.md. Lyra сохранит её структуру, включая шрифты, изображения и скрипты.</p><div className="skill-import-controls"><button className="unload" disabled={busy} onClick={()=>input.current?.click()}>Выбрать SKILL.md</button>
     <button className="unload" disabled={busy} onClick={()=>directory.current?.click()}>Загрузить папку</button>
-    <button className="unload" disabled={busy||!toolWritable()} onClick={async()=>{const result=await action.perform<string|null>('/projects/pick-folder');if(result.ok&&result.data){setFolder(result.data);setEntries([]);}}}>Папка на компьютере Lyra…</button></div><p className="secondary">Прямой импорт с диска подходит для больших пакетов. Загрузка через браузер — до 16 МБ. Отдельный SKILL.md не включает зависимости.</p>
+    </div><label>Или абсолютный путь к папке на Client<input value={folder} disabled={busy} placeholder="/Users/me/skills/my-skill" onChange={e=>{setFolder(e.target.value);setEntries([]);}}/></label><p className="secondary">Прямой импорт с диска подходит для больших пакетов. Загрузка через браузер — до 16 МБ. Отдельный SKILL.md не включает зависимости.</p>
     <p className="secondary">{folder|| (entries.length?entries.length+' файлов · '+(entries.reduce((sum,entry)=>sum+entry.file.size,0)/1024/1024).toFixed(2)+' МБ':'Выбери скилл')}</p>
     {(error||action.error)&&<p className="settings-feedback" data-error="true">{error||action.error}</p>}
     <footer><button className="unload" disabled={busy} onClick={close}>Отмена</button><button disabled={busy||!toolWritable()||(!folder&&!entries.length)} onClick={()=>void install()}>{busy?'Загрузка…':'Установить'}</button></footer>
@@ -88,7 +87,7 @@ function Agents(){
   const [preview,setPreview]=useState(false);
   const saved=query.data?.data;
   const value=draft??saved??'';
-  return <><div className="agents-card settings-row"><div className="agents-card-identity"><span className="empty-state-icon"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8zM14 2v6h6M8 13h8m-8 4h8"/></svg></span><div className="settings-info"><strong>AGENTS.md</strong><p>Общие инструкции для агентов</p>{saved!==undefined&&<p>{saved.split('\n').length} строк</p>}</div></div><button className="unload" disabled={!toolWritable()} onClick={()=>{setDraft(undefined);setPreview(false);setOpen(true);}}>Открыть</button></div>
+  return <><div className="agents-card settings-row"><div className="agents-card-identity"><span className="empty-state-icon"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8zM14 2v6h6M8 13h8m-8 4h8"/></svg></span><div className="settings-info"><strong>AGENTS.md</strong><p>Общие инструкции для агентов. Передаются выбранной модели; не сохраняй здесь секреты.</p>{saved!==undefined&&<p>{saved.split('\n').length} строк</p>}</div></div><button className="unload" disabled={!toolWritable()} onClick={()=>{setDraft(undefined);setPreview(false);setOpen(true);}}>Открыть</button></div>
     {open&&<Dialog title="AGENTS.md" className="agents-dialog" busy={action.pending} onClose={()=>{if(draft===undefined||draft===saved||window.confirm('Закрыть без сохранения?'))setOpen(false);}}>
       <QueryState data={saved} pending={query.isPending} error={query.error}>
         {saved!==undefined&&<><div className="agents-tabs"><button type="button" className="unload" aria-pressed={!preview} onClick={()=>setPreview(false)}>Редактор</button><button type="button" className="unload" aria-pressed={preview} onClick={()=>setPreview(true)}>Предпросмотр</button></div>

@@ -2,6 +2,8 @@
 use std::path::{Path, PathBuf};
 
 pub mod command;
+pub mod skills;
+pub mod mcp_settings;
 pub mod data_paths;
 pub mod process_tree;
 pub mod remote_fs;

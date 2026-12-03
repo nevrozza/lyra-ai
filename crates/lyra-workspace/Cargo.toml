@@ -6,11 +6,13 @@ publish = false
 
 [dependencies]
 base64 = "0.22"
+http = "1"
+serde-saphyr = { version = "2", default-features = false, features = ["deserialize"] }
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
-tokio = { version = "1", features = ["io-util", "macros", "process", "rt", "time", "sync"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "process", "rt", "time", "sync"] }
 
 [target.'cfg(unix)'.dependencies]
 getrandom = "0.4"

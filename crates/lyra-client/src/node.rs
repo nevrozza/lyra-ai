@@ -47,6 +47,7 @@ pub(super) struct Workspace<'a> {
     disconnected: &'a std::sync::atomic::AtomicBool,
     admission: &'a super::node_access::Admission,
     mode: Option<bool>, // Some(true) = review, immutable after negotiation
+    agent_context:Option<super::agent_settings::RunContext>,
 }
 
 impl Workspace<'_> {
@@ -86,7 +87,7 @@ impl Workspace<'_> {
         self.check()?;
         match request["tool"].as_str() {
             Some("hello") => {
-                let mut capabilities = vec!["read", "write", "edit", "mkdir", "ls", "instructions", "status", "set_session_mode", "prepare_write"];
+                let mut capabilities = vec!["read", "write", "edit", "mkdir", "ls", "instructions", "status", "set_session_mode", "prepare_write", "load_skill"];
                 if self.native_backend.is_some() { capabilities.push("run_sandboxed_check"); }
                 Ok(json!({
                 "protocol": VERSION,
@@ -147,14 +148,26 @@ impl Workspace<'_> {
                 }
             }
             Some("instructions") => {
+                let review=self.mode==Some(true);
+                let role=match (review,request["role"].as_str()){
+                    (true,None|Some("review"))=>"review",
+                    (false,None|Some("implement"))=>"implement",
+                    (false,Some("fix"))=>"fix",
+                    _=>return Err(invalid("Role is incompatible with workspace session mode")),
+                };
+                if self.agent_context.is_none(){
+                    self.agent_context=Some(super::agent_settings::current()?.context(role)?);
+                }
+                let context=self.agent_context.as_ref().expect("agent context");
                 let bytes = match self.root_guard.read(Path::new("AGENTS.md"), 48 * 1024) {
                     Ok((_, bytes)) => bytes,
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(json!({"text": ""})),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
                     Err(error) => return Err(error),
                 };
                 let text = String::from_utf8(bytes).map_err(|_| invalid("Remote AGENTS.md is not UTF-8"))?;
-                Ok(json!({"text": text}))
+                Ok(json!({"text":text,"global":context.global,"role":context.role,"skills":context.catalog}))
             }
+            Some("load_skill")=>self.agent_context.as_ref().ok_or_else(||invalid("Initialize agent instructions before using skills"))?.load(request),
             Some("read") => {
                 relative_path(request)?;
                 self.versions.read_scoped(&self.root_guard, &request.to_string())
@@ -313,7 +326,7 @@ pub(super) fn with_api_workspace<T>(
     if validate_root(root)?!=root{return Err(invalid("Saved workspace path changed"))}
     let root_guard=pinned.duplicate(root)?;
     let mut workspace=Workspace{root,root_guard,versions:FileVersions::default(),claims:FileClaims::new(lease.clone()),lease,
-        native_backend:None,disconnected:stop,admission,mode:Some(review)};
+        native_backend:None,disconnected:stop,admission,mode:Some(review),agent_context:None};
     workspace.check()?;
     run(&mut workspace)
 }
@@ -340,7 +353,7 @@ pub(super) fn serve_workspace(
     let root_guard = pinned.duplicate(&root)?;
     let mut workspace = Workspace { root: &root, root_guard, versions: FileVersions::default(), claims:FileClaims::new(lease.clone()), lease,
         native_backend: backend, disconnected,
-        admission: &admission, mode: None };
+        admission: &admission, mode: None, agent_context:None };
     let mut last_id = None;
     loop {
         admission.check()?;

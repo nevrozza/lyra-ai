@@ -210,7 +210,7 @@ impl Chats{
         self.start_adapter(input,Adapter::Api(reservation),admission,context)
     }
     pub(super) fn start_compute(self:&Arc<Self>,input:ChatSend,handle:Handle,admission:Admission,context:super::http::ConversationContext)->io::Result<Value>{
-        if !handle.compute_status().is_some_and(|s|s["text_stream"]==true){return Err(invalid("Update selected Compute to support text streaming"))}
+        if !handle.compute_status().is_some_and(|s|s["text_stream"]==true&&s["text_system"]==true){return Err(invalid("Update selected Compute to support Client-owned system instructions"))}
         self.start_adapter(input,Adapter::Compute(handle),admission,context)
     }
     pub(super) fn start_webui(self:&Arc<Self>,input:ChatSend,reservation:super::webui_session::Reservation,admission:Admission,context:super::http::ConversationContext)->io::Result<Value>{

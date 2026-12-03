@@ -41,6 +41,7 @@ impl Compute {
             return Err(invalid("Paired workspace identity or capability mismatch"));
         }
         session.prepare_write = has_capability(&hello, "prepare_write");
+        session.client_skills = has_capability(&hello,"load_skill");
         session.native_checks = matches!(hello["sandbox_backend"].as_str(), Some("seatbelt" | "bubblewrap-seccomp"))
             && has_capability(&hello, "run_sandboxed_check");
         session.request(json!({"tool":"set_session_mode","mode":if review { "review" } else { "work" }})).await?;
@@ -57,7 +58,7 @@ impl Compute {
 
 /// Deny by default. Checks execute only on the owner-authorized Node.
 pub(super) fn permitted_tool(tool: &str, review: bool, native_checks: bool, native_builds: bool) -> bool {
-    matches!(tool, "read" | "ls") || (native_checks && tool == "run_sandboxed_check")
+    matches!(tool, "read" | "ls" | "load_skill") || (native_checks && tool == "run_sandboxed_check")
         || (!review && (matches!(tool, "write" | "edit" | "mkdir" | "prepare_write") || (native_builds && tool == "run_sandboxed_build")))
 }
 
@@ -92,6 +93,7 @@ pub(super) struct Session {
     usable: bool,
     pub(super) native_checks: bool,
     pub(super) prepare_write: bool,
+    pub(super) client_skills: bool,
     pub(super) output_dirs: Vec<String>,
 }
 
@@ -108,7 +110,7 @@ impl Session {
         };
         Ok(Self {
             transport: PairedSession { link, id, closed: false },
-            next_id: 1, usable: true, native_checks: false, prepare_write: false, output_dirs: Vec::new(),
+            next_id: 1, usable: true, native_checks: false, prepare_write: false, client_skills:false, output_dirs: Vec::new(),
         })
     }
 
