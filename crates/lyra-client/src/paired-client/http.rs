@@ -239,7 +239,7 @@ async fn status(State(state): State<Shared>) -> Result<Json<Value>, ApiError> {
 #[serde(tag="action",rename_all="snake_case",deny_unknown_fields)]
 enum ApiChat{
     Read{id:String},
-    Start{id:String,model:String,prompt:String,request_id:String},
+    Start{id:String,model:String,prompt:String,request_id:String,#[serde(default)] options:super::api_stream::Options},
     Stop{id:String,request_id:String},
     Clear{id:String},
 }
@@ -247,7 +247,7 @@ async fn api_chat(State(state):State<Shared>,Json(input):Json<ApiChat>)->Result<
     let catalog=&state.api_catalog;
     let value=match input{
         ApiChat::Read{id}=>catalog.chat_view(&id),
-        ApiChat::Start{id,model,prompt,request_id}=>catalog.chat_start(&id,model,prompt,request_id),
+        ApiChat::Start{id,model,prompt,request_id,options}=>catalog.chat_start(&id,model,prompt,request_id,options),
         ApiChat::Stop{id,request_id}=>catalog.chat_stop(&id,&request_id).and_then(|_|catalog.chat_view(&id)),
         ApiChat::Clear{id}=>catalog.chat_clear(&id).and_then(|_|catalog.chat_view(&id)),
     }.map_err(failed)?;
