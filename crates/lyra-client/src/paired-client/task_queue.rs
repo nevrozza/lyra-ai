@@ -68,6 +68,45 @@ fn view(batch:&Batch,details:bool)->Value{
         row
     }).collect::<Vec<_>>()})
 }
+// Dependencies reference earlier keys, so a single forward pass propagates
+// terminal failures transitively, even when every execution node is offline.
+fn block_dependants(data:&mut Data)->bool{
+    let mut changed=false;
+    for batch in &mut data.batches{
+        for i in 0..batch.tasks.len(){
+            if batch.tasks[i].phase!=Phase::Queued{continue}
+            let failed=batch.input.tasks[i].after.iter().any(|key|{
+                let j=batch.input.tasks.iter().position(|a|&a.key==key).expect("validated dependencies");
+                matches!(batch.tasks[j].phase,Phase::Failed|Phase::Cancelled|Phase::Blocked)
+            });
+            if failed{
+                batch.tasks[i].phase=Phase::Blocked;
+                batch.tasks[i].error=Some("A prerequisite did not complete".into());
+                changed=true;
+            }
+        }
+    }
+    changed
+}
+
+// Await replies may include automatic review/fix children, but must contain
+// the exact root receipt, without duplicate or unrelated task identities.
+fn outcome_rows(outcome:&Value,root:u64)->io::Result<&Vec<Value>>{
+    let rows=outcome["tasks"].as_array().ok_or_else(||invalid("Missing remote task results"))?;
+    let mut ids=BTreeSet::new();
+    for row in rows{
+        let id=row["project_session_id"].as_u64().filter(|id|*id!=0).ok_or_else(||invalid("Invalid remote result identity"))?;
+        if !ids.insert(id)||(id!=root&&row["workflow_root_id"].as_u64()!=Some(root)){
+            return Err(invalid("Duplicate or unrelated remote result"));
+        }
+        if !matches!(row["status"].as_str(),Some("queued"|"running"|"context_full"|"output_limit"|"interrupted"|"completed"|"failed"|"cancelled"|"blocked")){
+            return Err(invalid("Unrecognized remote task status"));
+        }
+    }
+    if !ids.contains(&root){return Err(invalid("Missing original remote task result"))}
+    Ok(rows)
+}
+
 fn save(path:&Path,data:&Data)->io::Result<()>{
     if serde_json::to_vec(data)?.len()>MAX_BYTES{return Err(invalid("Client queue storage is full"))}
     crate::storage::write_json(path,data)?;
@@ -99,13 +138,14 @@ impl Queue {
                 if t.phase==Phase::Running {t.phase=Phase::Unknown;t.error=Some("Client stopped during execution; inspect the original remote task before continuing".into());recovered=true;}
             }
         }
+        if block_dependants(&mut data){recovered=true;}
         if recovered{save(&path,&data)?;}
         Ok(Self{path,data:Mutex::new(data),revision:watch::channel(0).0})
     }
     fn change<T>(&self,f:impl FnOnce(&mut Data)->io::Result<(T,bool)>)->io::Result<T>{
         let mut lock=self.data.lock().map_err(|_|invalid("Queue unavailable"))?;
         let mut next=lock.clone();let (result,changed)=f(&mut next)?;
-        if changed{save(&self.path,&next)?;*lock=next;self.revision.send_modify(|n|*n=n.wrapping_add(1));}
+        if changed{block_dependants(&mut next);save(&self.path,&next)?;*lock=next;self.revision.send_modify(|n|*n=n.wrapping_add(1));}
         Ok(result)
     }
     pub(super) fn subscribe(&self)->watch::Receiver<u64>{self.revision.subscribe()}
@@ -142,7 +182,6 @@ impl Queue {
                     }
                 }
             }
-            let mut changed=false;
             for b in &mut d.batches{
                 if reserved_projects.contains(&b.input.client_project_id){continue}
                 let Some(&remote)=synced.get(&b.input.client_project_id) else {continue};
@@ -150,9 +189,6 @@ impl Queue {
                     if b.tasks[i].phase!=Phase::Queued{continue}
                     let a=&b.input.tasks[i];
                     let deps=a.after.iter().map(|key|b.input.tasks.iter().position(|t|&t.key==key).expect("validated dependencies")).collect::<Vec<_>>();
-                    if deps.iter().any(|&j|matches!(b.tasks[j].phase,Phase::Failed|Phase::Cancelled|Phase::Blocked)){
-                        b.tasks[i].phase=Phase::Blocked;b.tasks[i].error=Some("A prerequisite did not complete".into());changed=true;continue
-                    }
                     if a.node_id!=node||deps.iter().any(|&j|b.tasks[j].phase!=Phase::Completed){continue}
                     let mut prompt=a.prompt.clone();
                     // Carry bounded prerequisite handoffs across adapters;
@@ -168,7 +204,7 @@ impl Queue {
                     return Ok((Some(Dispatch{id:t.id.clone(),client_project_id:b.input.client_project_id.clone(),assignment:a.clone(),remote_project_id:remote,prompt}),true))
                 }
             }
-            Ok((None,changed))
+            Ok((None,false))
         })
     }
     pub(super) fn record(&self,id:&str,outcome:Value)->io::Result<bool>{
@@ -177,13 +213,18 @@ impl Queue {
             if !matches!(t.phase,Phase::Running|Phase::Unknown|Phase::Attention){return Err(invalid("Task is not awaiting a remote outcome"))}
             let ids=outcome["task_ids"].as_array().ok_or_else(||invalid("Missing remote task IDs"))?.iter().map(|id|id.as_u64().filter(|id|*id!=0).ok_or_else(||invalid("Invalid remote task ID"))).collect::<io::Result<Vec<_>>>()?;
             if ids.len()!=1||t.remote_project_id!=outcome["project_id"].as_u64()||(!t.remote_task_ids.is_empty()&&t.remote_task_ids!=ids){return Err(invalid("Remote task identity changed"))}
+            let rows=outcome_rows(&outcome,ids[0])?;
             t.remote_task_ids=ids;
             let phase=match outcome["reason"].as_str(){
-                Some("completed") if outcome["tasks"].as_array().is_some_and(|rows|!rows.is_empty()&&rows.iter().any(|r|r["project_session_id"].as_u64()==t.remote_task_ids.first().copied())&&rows.iter().all(|r|r["status"]=="completed"))=>Phase::Completed,
-                Some("attention_required") if outcome["tasks"].as_array().is_some_and(|rows|rows.iter().any(|r|r["status"]=="running"||!r["publication_error"].is_null()))=>Phase::Unknown,
-                Some("attention_required") if outcome["tasks"].as_array().is_some_and(|rows|rows.iter().any(|r|r["status"]=="failed"))=>Phase::Failed,
-                Some("attention_required") if outcome["tasks"].as_array().is_some_and(|rows|rows.iter().any(|r|r["status"]=="cancelled"))=>Phase::Cancelled,
-                Some("attention_required") if outcome["tasks"].as_array().is_some_and(|rows|rows.iter().any(|r|r["status"]=="blocked"))=>Phase::Blocked,
+                // Never release a reservation if a remote child can still
+                // mutate the project or if its result was not published.
+                _ if rows.iter().any(|r|!r["publication_error"].is_null())=>Phase::Unknown,
+                Some("completed") if rows.iter().all(|r|r["status"]=="completed")=>Phase::Completed,
+                Some("attention_required") if rows.iter().any(|r|matches!(r["status"].as_str(),Some("running"|"queued")))=>Phase::Unknown,
+                Some("attention_required") if rows.iter().any(|r|matches!(r["status"].as_str(),Some("context_full"|"output_limit"|"interrupted")))=>Phase::Attention,
+                Some("attention_required") if rows.iter().any(|r|r["status"]=="failed")=>Phase::Failed,
+                Some("attention_required") if rows.iter().any(|r|r["status"]=="cancelled")=>Phase::Cancelled,
+                Some("attention_required") if rows.iter().any(|r|r["status"]=="blocked")=>Phase::Blocked,
                 Some("attention_required")=>Phase::Attention,
                 Some("timeout") if t.phase==Phase::Running=>Phase::Running,
                 _=>Phase::Unknown,
@@ -256,7 +297,41 @@ mod tests{
         let dir=tempfile::tempdir().unwrap();let q=Queue::open(dir.path()).unwrap();let batch=input();let mapping=BTreeMap::from([(batch.client_project_id.clone(),7)]);let node=batch.tasks[0].node_id.clone();
         q.enqueue(batch).unwrap();let a=q.claim(&node,&mapping).unwrap().unwrap();
         q.record(&a.id,json!({"project_id":7,"task_ids":[11],"reason":"attention_required","tasks":[{"project_session_id":11,"status":"failed"}]})).unwrap();
-        assert!(q.claim(&node,&mapping).unwrap().is_none());let rows=q.snapshot(None,None,false);assert_eq!(rows[0]["tasks"][0]["status"],"failed");assert_eq!(rows[0]["tasks"][1]["status"],"blocked");
+        let rows=q.snapshot(None,None,false);assert_eq!(rows[0]["tasks"][0]["status"],"failed");assert_eq!(rows[0]["tasks"][1]["status"],"blocked");assert!(q.claim(&node,&mapping).unwrap().is_none());
+    }
+    #[test]fn hub_queue_cancel_propagates_offline_and_persists(){
+        let dir=tempfile::tempdir().unwrap();
+        let q=Queue::open(dir.path()).unwrap();
+        let mut batch=input();
+        batch.tasks[1].node_id=format!("pc:{}","c".repeat(64));
+        let mut third=batch.tasks[1].clone();third.key="c".into();third.after=vec!["b".into()];
+        batch.tasks.push(third);
+        let mut independent=batch.tasks[1].clone();independent.key="d".into();independent.after.clear();batch.tasks.push(independent);
+        let first=q.enqueue(batch).unwrap();
+        q.cancel(first["tasks"][0]["id"].as_str().unwrap()).unwrap();
+        let assert_states=|q:&Queue|{
+            let rows=q.snapshot(None,None,false);
+            let tasks=rows[0]["tasks"].as_array().unwrap();
+            assert_eq!(tasks.iter().map(|t|t["status"].as_str().unwrap()).collect::<Vec<_>>(),vec!["cancelled","blocked","blocked","queued"]);
+        };
+        assert_states(&q);drop(q);assert_states(&Queue::open(dir.path()).unwrap());
+    }
+    #[test]fn hub_queue_validates_remote_workflow_and_reserves_live_children(){
+        let dir=tempfile::tempdir().unwrap();
+        let q=Queue::open(dir.path()).unwrap();
+        let batch=input();let mapping=BTreeMap::from([(batch.client_project_id.clone(),7)]);let node=batch.tasks[0].node_id.clone();
+        q.enqueue(batch).unwrap();let a=q.claim(&node,&mapping).unwrap().unwrap();
+        let result=|rows:Value,reason:&str|json!({"project_id":7,"task_ids":[11],"reason":reason,"tasks":rows});
+        assert!(q.record(&a.id,result(json!([{"project_session_id":12,"status":"failed"}]),"attention_required")).is_err());
+        assert!(q.record(&a.id,result(json!([{"project_session_id":11,"status":"completed"},{"project_session_id":12,"status":"completed"}]),"completed")).is_err());
+        assert!(q.record(&a.id,result(json!([{"project_session_id":11,"status":"completed"},{"project_session_id":11,"status":"completed"}]),"completed")).is_err());
+        let rows=json!([{"project_session_id":11,"status":"completed"},{"project_session_id":12,"workflow_root_id":11,"status":"failed"},{"project_session_id":13,"workflow_root_id":11,"status":"running"}]);
+        assert!(q.record(&a.id,result(rows,"attention_required")).unwrap());
+        assert_eq!(q.snapshot(None,None,false)[0]["tasks"][0]["status"],"unknown");
+        assert!(q.claim(&node,&mapping).unwrap().is_none());
+        let rows=json!([{"project_session_id":11,"status":"completed"},{"project_session_id":12,"workflow_root_id":11,"status":"failed"},{"project_session_id":13,"workflow_root_id":11,"status":"completed"}]);
+        assert!(q.record(&a.id,result(rows,"attention_required")).unwrap());
+        assert_eq!(q.snapshot(None,None,false)[0]["tasks"][1]["status"],"blocked");
     }
     #[test]fn hub_queue_rejects_forward_dependencies_and_changed_batch(){
         let dir=tempfile::tempdir().unwrap();let q=Queue::open(dir.path()).unwrap();let mut b=input();q.enqueue(b.clone()).unwrap();b.tasks[0].prompt="Different".into();assert!(q.enqueue(b.clone()).is_err());b.batch_id="new".into();b.tasks[0].after=vec!["b".into()];assert!(q.enqueue(b).is_err());
