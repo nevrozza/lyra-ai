@@ -26,6 +26,7 @@ pub(super) struct Output{
     #[serde(skip)] pub items:Vec<Value>,
     #[serde(skip)] pub calls:Vec<Call>,
     #[serde(skip)] pending:BTreeMap<usize,Pending>,
+    #[serde(skip)] raw_finish_reason:Option<String>,
 }
 #[derive(Clone,Default)]
 struct Pending{id:String,name:String,arguments:String}
@@ -35,6 +36,25 @@ fn append(target:&mut String,delta:&str)->io::Result<()>{
 }
 fn cancelled(stop:&AtomicBool)->io::Result<()>{
     if stop.load(Ordering::Acquire){Err(invalid("Generation stopped locally"))}else{Ok(())}
+}
+/// Some compatible providers send an additional choice-shaped usage or
+/// empty terminal chunk after finish_reason. Accept only inert trailers:
+/// never append text, reasoning or tool fragments after the first terminal.
+fn terminal_trailer(choice:&Value,reason:&str)->bool{
+    let Some(fields)=choice.as_object() else{return false};
+    if !fields.keys().all(|key|matches!(key.as_str(),"index"|"delta"|"finish_reason"|"logprobs")){return false}
+    if !choice["finish_reason"].is_null()&&choice["finish_reason"].as_str()!=Some(reason){return false}
+    match &choice["delta"]{
+        Value::Null=>true,
+        Value::Object(delta)=>delta.iter().all(|(key,value)|match key.as_str(){
+            "content"|"reasoning_content"|"reasoning"|"refusal"=>value.is_null()||value.as_str()==Some(""),
+            "role"=>value.is_null()||value.as_str()==Some("assistant"),
+            "tool_calls"=>value.is_null()||value.as_array().is_some_and(Vec::is_empty),
+            "function_call"=>value.is_null(),
+            _=>false,
+        }),
+        _=>false,
+    }
 }
 fn event(data:&str,out:&mut Output,tools:bool)->io::Result<bool>{
     if data.trim()=="[DONE]"{return Ok(true)}
@@ -50,8 +70,11 @@ fn event(data:&str,out:&mut Output,tools:bool)->io::Result<bool>{
     let choices=v["choices"].as_array().ok_or_else(||invalid("Invalid API stream choices"))?;
     if choices.is_empty(){return Ok(false)}
     if choices.len()!=1||choices[0]["index"].as_u64()!=Some(0){return Err(invalid("Expected one streamed choice"))}
-    if out.finish_reason.is_some(){return Err(invalid("Choice received after terminal marker"))}
     let choice=&choices[0];
+    if out.finish_reason.is_some(){
+        if out.raw_finish_reason.as_deref().is_some_and(|reason|terminal_trailer(choice,reason)){return Ok(false)}
+        return Err(invalid("Nonempty choice or conflicting finish reason received after terminal marker"))
+    }
     let delta=&choice["delta"];
     if !delta["function_call"].is_null(){return Err(invalid("Legacy function_call is unsupported"))}
     if !delta["tool_calls"].is_null(){
@@ -80,7 +103,7 @@ fn event(data:&str,out:&mut Output,tools:bool)->io::Result<bool>{
         append(&mut out.reasoning,text)?;
     }
     if let Some(reason)=choice["finish_reason"].as_str(){
-        if out.finish_reason.is_some(){return Err(invalid("Duplicate terminal API choice"))}
+        out.raw_finish_reason=Some(reason.to_owned());
         out.finish_reason=Some(match reason{"stop"=>"stop","length"=>"length","content_filter"=>"content_filter","tool_calls" if tools=>"tool_calls","tool_calls"|"function_call"=>return Err(invalid("Provider requested an unsupported tool call")),_=>"other"}.into());
     }
     Ok(false)
@@ -359,6 +382,44 @@ mod tests{
         let wire=format!("data: {created}\n\ndata: {incomplete}\n\n");
         let out=parse_with_tools(wire.as_bytes(),Protocol::Openai,true,&stop,|_|{}).unwrap();
         assert!(out.calls.is_empty());assert_ne!(out.finish_reason.as_deref(),Some("tool_calls"));
+    }
+    #[test]fn hub_api_stream_accepts_inert_post_terminal_usage_trailers(){
+        let events=[
+            json!({"choices":[{"index":0,"delta":{"reasoning_content":"think"}}]}),
+            json!({"choices":[{"index":0,"delta":{"content":"LYRA_OK"},"finish_reason":"stop"}]}),
+            json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+            json!({"choices":[{"index":0,"delta":{"content":"","reasoning_content":null,"tool_calls":[]},"finish_reason":null}],"usage":{"prompt_tokens":42,"completion_tokens":19,"total_tokens":61}}),
+        ];
+        let wire=events.iter().map(|v|format!("data: {v}\n\n")).collect::<String>()+"data: [DONE]\n\n";
+        let out=parse(wire.as_bytes(),&AtomicBool::new(false),|_|{}).unwrap();
+        assert_eq!(out.text,"LYRA_OK");assert_eq!(out.reasoning,"think");assert_eq!(out.finish_reason.as_deref(),Some("stop"));
+        assert_eq!(out.usage.unwrap()["total_tokens"],61);
+    }
+    #[test]fn hub_api_stream_rejects_late_payload_and_conflicting_terminal(){
+        let terminal=json!({"choices":[{"index":0,"delta":{"content":"done"},"finish_reason":"stop"}]});
+        for late in [
+            json!({"index":0,"delta":{"content":"late"}}),
+            json!({"index":0,"delta":{"reasoning_content":"late"}}),
+            json!({"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{}"}}]}}),
+            json!({"index":0,"delta":{"function_call":{}}}),
+            json!({"index":0,"delta":{"audio":{}}}),
+            json!({"index":0,"delta":{},"finish_reason":"length"}),
+            json!({"index":0,"delta":{},"finish_reason":"tool_calls"}),
+            json!({"index":0,"delta":{},"message":{"content":"late"}}),
+        ]{
+            let wire=format!("data: {terminal}\n\ndata: {}\n\ndata: [DONE]\n\n",json!({"choices":[late]}));
+            assert!(parse_with_tools(wire.as_bytes(),Protocol::Compatible,true,&AtomicBool::new(false),|_|{}).is_err());
+        }
+    }
+    #[test]fn hub_api_stream_tool_terminal_trailer_never_changes_arguments(){
+        let first=json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},"finish_reason":"tool_calls"}]});
+        let empty=json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"total_tokens":10}});
+        let wire=format!("data: {first}\n\ndata: {empty}\n\ndata: [DONE]\n\n");
+        let out=parse_with_tools(wire.as_bytes(),Protocol::Compatible,true,&AtomicBool::new(false),|_|{}).unwrap();
+        assert_eq!(out.calls.len(),1);assert_eq!(out.calls[0].arguments,"{}");
+        let late=json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"x"}}]}}]});
+        let wire=format!("data: {first}\n\ndata: {late}\n\ndata: [DONE]\n\n");
+        assert!(parse_with_tools(wire.as_bytes(),Protocol::Compatible,true,&AtomicBool::new(false),|_|{}).is_err());
     }
     #[test]fn hub_api_stream_truncation_tools_and_cancellation(){
         let stop=AtomicBool::new(false);
