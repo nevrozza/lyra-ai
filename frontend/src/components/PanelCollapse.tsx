@@ -1,15 +1,24 @@
-import {useEffect,useRef,useState,useId,type ReactNode} from 'react';
+import {useId,type ReactNode} from 'react';
 import {useUi} from '../state/ui';
-export function usePanelCollapse(name:string){
-  const key='lyra.panel.'+name;
-  const [collapsed,setCollapsed]=useState(()=>{try{return localStorage.getItem(key)==='true';}catch{return false;}});
-  const revision=useUi(state=>state.layoutRevision),seen=useRef(revision),id=useId();
-  useEffect(()=>{if(seen.current!==revision){seen.current=revision;setCollapsed(false);}},[revision]);
-  function toggle(){const next=!collapsed;setCollapsed(next);try{localStorage.setItem(key,String(next));}catch{}}
-  return {collapsed,id,toggle};
+
+export function usePanelCollapse(name:string,defaultCollapsed=false){
+  const collapsed=useUi(state=>state.panelStates[name]??defaultCollapsed);
+  const setPanelState=useUi(state=>state.setPanelState);
+  const id=useId();
+  return {collapsed,id,toggle:()=>setPanelState(name,!(useUi.getState().panelStates[name]??defaultCollapsed)),setCollapsed:(next:boolean)=>setPanelState(name,next)};
+}
+export function Chevron({className=''}:{className?:string}){
+  return <svg className={'lyra-disclosure-chevron '+className} width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>;
 }
 export function CollapseButton({state,title}:{state:ReturnType<typeof usePanelCollapse>;title:string}){
-  return <button type="button" className="terminal-mode panel-collapse" aria-label={(state.collapsed?'Развернуть ':'Свернуть ')+title} title={(state.collapsed?'Развернуть ':'Свернуть ')+title} aria-expanded={!state.collapsed} aria-controls={state.id} onClick={state.toggle}>{state.collapsed?'▸':'▾'}</button>;
+  return <button type="button" className="terminal-mode panel-collapse" aria-label={(state.collapsed?'Развернуть ':'Свернуть ')+title} title={(state.collapsed?'Развернуть ':'Свернуть ')+title} aria-expanded={!state.collapsed} aria-controls={state.id} onClick={state.toggle}><Chevron/></button>;
+}
+export function PersistentDetails({name,className='',children}:{name:string;className?:string;children:ReactNode}){
+  const state=usePanelCollapse(name,true);
+  return <details className={className+' lyra-persistent-details'} open={!state.collapsed} onToggle={event=>{
+    const collapsed=!event.currentTarget.open;
+    if(collapsed!==state.collapsed)state.setCollapsed(collapsed);
+  }}>{children}</details>;
 }
 export function CollapsiblePanel({name,title,actions,children,bodyClass='',className=''}:{name:string;title:string;actions?:ReactNode;children:ReactNode;bodyClass?:string;className?:string}){
   const state=usePanelCollapse(name);

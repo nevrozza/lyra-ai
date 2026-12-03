@@ -6,6 +6,7 @@ import type { ModelActivity } from '../state/model-activity';
 import { useEstimate, useModelMutation, useModelRecord } from '../state/model-data';
 import { QueryState } from '../components/QueryState';
 import { Switch } from '../components/Switch';
+import { usePanelCollapse } from '../components/PanelCollapse';
 
 const presets = [2048, 4096, 8192, 16384, 32768, 65536, 131072];
 const mem = (n?: number) => n == null ? '—' : (n / 2 ** 30).toFixed(2) + ' GiB';
@@ -27,7 +28,7 @@ export function ModelDetails({ name, data, run }: { name: string; data: Metrics;
   const record = useModelRecord(name);
   const action = useModelMutation();
   const [context, setContext] = useState<number | null | undefined>();
-  const [contextOpen, setContextOpen] = useState(false);
+  const contextDisclosure=usePanelCollapse('model-context',true),contextOpen=!contextDisclosure.collapsed;
   const [description, setDescription] = useState<string>();
   const [alias, setAlias] = useState<string>();
   const [editingName,setEditingName]=useState(false);
@@ -77,7 +78,7 @@ export function ModelDetails({ name, data, run }: { name: string; data: Metrics;
         <div className="description-actions"><button type="submit" className="unload" disabled={!canControlModels()||!installed||action.pending||description==null||description===(saved.description??'')}>Сохранить</button><button type="button" className="unload" onClick={()=>{setDescription(undefined);setEditingDescription(false);}}>Отмена</button></div>
       </form>:<button type="button" className="model-description-text" data-empty={!saved.description} aria-label="Редактировать описание модели" title="Нажмите, чтобы редактировать описание" disabled={!canControlModels()||!installed||action.pending} onClick={()=>{setDescription(saved.description??'');setEditingDescription(true);}}>{saved.description||'Добавить описание…'} <span className="lyra-edit-mark" aria-hidden="true">✎</span></button>}</>}
       {loaded&&<dl className="facts"><div><dt>Контекст</dt><dd>{loaded.context_length??'—'}</dd></div><div><dt>{rs?'VRAM раннера':'VRAM раннера по Ollama'}</dt><dd>{mem(loaded.size_vram)}</dd></div></dl>}
-      {saved&&<><details className="context-settings-details" onToggle={event=>setContextOpen(event.currentTarget.open)}>
+      {saved&&<><details className="context-settings-details lyra-persistent-details" open={contextOpen} onToggle={event=>{if(event.currentTarget.open!==contextOpen)contextDisclosure.setCollapsed(!event.currentTarget.open);}}>
         <summary><span>Размер контекста</span><span className="context-summary-value" data-unavailable={saved.context_tokens==null&&!!estimate.data?.auto_context_reason&&!estimate.data?.auto_context_tokens}>{saved.context_tokens==null&&estimate.data?.auto_context_reason&&!estimate.data.auto_context_tokens?'Авто недоступен':contextLabel(saved.context_tokens??null)}</span></summary>
         <form className="context-settings" onSubmit={event=>{event.preventDefault();void saveContext();}}>
           <label htmlFor="compute-context-size">Размер контекста</label><output htmlFor="compute-context-size">{contextLabel(tokens)}</output>
