@@ -98,6 +98,38 @@ pub(super) async fn reconcile<F:Fn()->Option<Handle>+Sync>(queue:&Queue,id:&str,
     Ok(outcome)
 }
 
+/// API execution is local to the Client, so the durable assignment ID is
+/// the receipt. A lost worker is uncertain; a joined worker cannot mutate
+/// after it exits. No provider retry or substitute model is attempted.
+pub(super) async fn execute_api(
+    queue:std::sync::Arc<Queue>,projects:std::sync::Arc<super::projects::Live>,
+    reservation:super::api_catalog::Reservation,work:super::task_queue::ApiDispatch,
+)->io::Result<()>{
+    use super::{api_workspace::{Access,Scope,Mode},api_stream::Options};
+    let id=work.id.clone();let node=work.assignment.node_id.clone();
+    let queue_for_worker=queue.clone();
+    let result=tokio::task::spawn_blocking(move||{
+        let mode=if work.assignment.role.as_deref()==Some("review"){Mode::Review}else{Mode::Work};
+        let scope=Scope{project_id:work.client_project_id,mode};
+        let access=Access::acquire_assignment(&projects,&queue_for_worker,&work.assignment.node_id,&scope)?;
+        let mut prompt=work.prompt;
+        prompt.push_str("\n\nReturn a concise handoff: completed work, exact changed paths, actual checks, remaining blockers. Do not claim tests ran; this adapter has no native command capability.");
+        let output=access.run(&reservation.profile,&work.assignment.model,&[json!({"role":"user","content":prompt})],
+            Options::default(),&std::sync::atomic::AtomicBool::new(false),|_|{})?;
+        Ok::<_,io::Error>(output)
+        // The reservation and workspace lease outlive the actual worker.
+    }).await;
+    match result{
+        Ok(Ok(output))=>{
+            let completed=output.finish_reason.as_deref()==Some("stop");
+            let handoff=json!({"adapter":"api","assignment_id":id,"text":output.text,"usage":output.usage,"finish_reason":output.finish_reason});
+            queue.record_api(&id,&node,completed,handoff,(!completed).then(||"API response incomplete; inspect changes before any new assignment".into()))
+        },
+        Ok(Err(error))=>queue.record_api(&id,&node,false,json!({"adapter":"api","assignment_id":id,"reason":"execution_failed"}),Some(format!("{error}; inspect project state, changes are not rolled back"))),
+        Err(_)=>queue.unknown(&id,"API worker terminated unexpectedly; inspect local files before owner resolution. Do not replay."),
+    }
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
