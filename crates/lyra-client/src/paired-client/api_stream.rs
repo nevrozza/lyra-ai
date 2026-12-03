@@ -21,6 +21,7 @@ pub(super) struct Output{
     pub reasoning:String,
     pub usage:Option<Value>,
     pub finish_reason:Option<String>,
+    #[serde(skip_serializing_if="Option::is_none")] pub worker_receipt:Option<Value>,
     // Opaque reasoning and native message items stay on the Client, never UI JSON.
     #[serde(skip)] pub items:Vec<Value>,
     #[serde(skip)] pub calls:Vec<Call>,

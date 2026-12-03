@@ -40,6 +40,7 @@ pub(super) trait Toolset{
     fn check(&self)->io::Result<()>{Ok(())}
     fn finish(&mut self)->io::Result<()>{self.check()}
     fn definitions(&self)->Vec<Tool>;
+    fn validate_round(&self,_:&[Call])->io::Result<()>{Ok(())}
     // Validation MUST be free of side effects. All calls in a round are
     // validated before the first one can execute.
     fn validate(&self,name:&str,args:&Value)->io::Result<()>;
@@ -121,6 +122,7 @@ fn run(
         }
         // Validate the entire round before any side effect. Never rerun an
         // earlier call even when the provider repeats an ID in a later round.
+        tools.validate_round(&current.calls)?;
         let mut validated=Vec::new();
         for call in &current.calls{
             if !names.contains(call.name.as_str())||!seen.insert(call.id.clone()){

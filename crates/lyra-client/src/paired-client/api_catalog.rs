@@ -45,9 +45,27 @@ fn validate(p:&Profile)->io::Result<()>{
     Ok(())
 }
 #[derive(Default)]
-struct Runtime{data:Data,models:BTreeMap<String,Vec<String>>,probing:BTreeSet<String>,chats:BTreeMap<String,Arc<Chat>>}
+struct Runtime{data:Data,models:BTreeMap<String,Vec<String>>,probing:BTreeSet<String>,chats:BTreeMap<String,Arc<Chat>>,assignments:BTreeSet<String>}
 pub(super) struct Catalog{store:ExternalApiStore,state:Mutex<Runtime>}
+/// Exclusive connection reservation shared by queued and interactive work.
+pub(super) struct Reservation{catalog:Arc<Catalog>,id:String,pub profile:Profile,pub models:Vec<String>}
+impl Drop for Reservation{
+    fn drop(&mut self){self.catalog.state.lock().expect("API catalog").assignments.remove(&self.id);}
+}
 impl Catalog{
+    pub(super) fn reserve(self:&Arc<Self>,id:&str)->Option<Reservation>{
+        let id=parse_id(id).ok()?.to_owned();
+        let mut s=self.state.lock().expect("API catalog");
+        if s.assignments.contains(&id)||s.chats.get(&id).is_some_and(|c|c.active())||s.probing.contains(&id){return None}
+        let profile=s.data.profiles.iter().find(|p|p.id==id)?.clone();
+        let models=s.models.get(&id)?.clone();
+        if models.is_empty(){return None}
+        s.assignments.insert(id.clone());
+        Some(Reservation{catalog:self.clone(),id,profile,models})
+    }
+    pub(super) fn accepts_model(&self,id:&str,model:&str)->bool{
+        parse_id(id).is_ok_and(|id|self.state.lock().expect("API catalog").models.get(id).is_some_and(|m|m.iter().any(|m|m==model)))
+    }
     pub(super) fn open(path:&Path)->io::Result<Self>{
         let store=ExternalApiStore::open(path)?;
         let data=store.read::<Data>()?.unwrap_or_default();
@@ -58,7 +76,7 @@ impl Catalog{
     }
     pub(super) fn view(&self)->Value{
         let s=self.state.lock().expect("API catalog");
-        json!(s.data.profiles.iter().map(|p|json!({"id":format!("api:{}",p.id),"name":p.name,"base_url":p.base_url,"protocol":p.protocol,"has_key":!p.api_key.is_empty(),"models":s.models.get(&p.id),"probing":s.probing.contains(&p.id),"execution_enabled":false,"chat_active":s.chats.get(&p.id).is_some_and(|c|c.active())})).collect::<Vec<_>>())
+        json!(s.data.profiles.iter().map(|p|json!({"id":format!("api:{}",p.id),"name":p.name,"base_url":p.base_url,"protocol":p.protocol,"has_key":!p.api_key.is_empty(),"models":s.models.get(&p.id),"probing":s.probing.contains(&p.id),"execution_enabled":false,"assignment_active":s.assignments.contains(&p.id),"chat_active":s.chats.get(&p.id).is_some_and(|c|c.active())})).collect::<Vec<_>>())
     }
     pub(super) fn add(&self,input:Add)->io::Result<()>{
         let mut random=[0u8;16];getrandom::fill(&mut random).map_err(|_|invalid("Cannot generate API connection ID"))?;
@@ -77,7 +95,7 @@ impl Catalog{
     }
     pub(super) fn remove(&self,id:&str)->io::Result<()>{
         let id=parse_id(id)?;let mut s=self.state.lock().expect("API catalog");
-        if s.chats.get(id).is_some_and(|c|c.active()){return Err(invalid("Stop and wait for the API generation before removing the connection"))}
+        if s.assignments.contains(id)||s.chats.get(id).is_some_and(|c|c.active()){return Err(invalid("Stop and wait for the API generation before removing the connection"))}
         let mut next=s.data.clone();next.profiles.retain(|p|p.id!=id);
         if next.profiles.len()==s.data.profiles.len(){return Err(invalid("Unknown API connection"))}
         self.store.write(&next)?;s.data=next;s.models.remove(id);s.chats.remove(id);Ok(())
@@ -92,6 +110,7 @@ impl Catalog{
         let id=parse_id(id)?;let mut s=self.state.lock().expect("API catalog");
         let profile=s.data.profiles.iter().find(|p|p.id==id).cloned().ok_or_else(||invalid("Unknown API connection"))?;
         if !s.models.get(id).is_some_and(|models|models.contains(&model)){return Err(invalid("Discover and select a model from this API connection first"))}
+        if s.assignments.contains(id){return Err(invalid("API connection is reserved by a queued assignment"))}
         s.chats.entry(id.to_owned()).or_default().start(profile,model,prompt,request_id,options,scope,authorize)
     }
     pub(super) fn chat_stop(&self,id:&str,request_id:&str)->io::Result<()>{
@@ -108,6 +127,7 @@ impl Catalog{
         let profile={
             let mut s=self.state.lock().expect("API catalog");
             let p=s.data.profiles.iter().find(|p|p.id==id).cloned().ok_or_else(||invalid("Unknown API connection"))?;
+            if s.assignments.contains(&id){return Err(invalid("API connection is reserved by a queued assignment"))}
             if !s.probing.insert(id.clone()){return Err(invalid("API discovery already running"))}
             p
         };

@@ -25,7 +25,7 @@ export function ApiChat({connection,status}:{connection:ApiConnection;status?:St
  const chat=query.isError?undefined:query.data;
  const turns=chat?.turns??[],last=turns.at(-1);
  const model=chat?.model??(connection.models?.includes(selected)?selected:connection.models?.[0]??'');
- const busy=active(last)||!!connection.chat_active;
+ const busy=active(last)||!!connection.chat_active||!!connection.assignment_active;
  const grants=(status?.projects??[]).filter(p=>p.enabled&&!p.issue&&p.api_grants?.includes(connection.id));
  const scope=turns.length?chat?.scope??null:project?{project_id:project,mode}:null;
  const authorized=!scope||!!status?.workspace_access&&grants.some(p=>p.id===scope.project_id);
