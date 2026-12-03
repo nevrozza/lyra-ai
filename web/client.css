@@ -230,3 +230,19 @@
  .client-queue-stats{grid-template-columns:repeat(2,minmax(0,1fr));}
 }
 @media(max-width:420px){.client-node-types{grid-template-columns:minmax(0,1fr);}.client-main-nav button svg{display:none;}}
+
+.client-api-chat{min-width:0;display:grid;gap:12px;border:1px solid var(--line);border-radius:10px;padding:12px;}
+.client-api-chat-heading{display:flex;align-items:center;gap:10px;justify-content:space-between;padding-bottom:8px;border-bottom:1px solid var(--line-subtle);}
+.client-api-chat-heading strong{font-size:.9rem;}
+.client-api-messages{margin:0;max-height:52dvh;min-height:100px;overflow:auto;align-content:start;}
+.client-api-turn{display:grid;gap:10px;min-width:0;}
+.client-api-turn .react-message{min-width:0;overflow-wrap:anywhere;padding:10px;}
+.client-api-turn .react-message[data-role="user"]{margin-left:8%;}
+.client-api-turn .react-message-text{white-space:pre-wrap;}
+.client-api-composer{border-top:1px solid var(--line-subtle);padding-top:10px;}
+.client-api-composer textarea{min-height:75px;}
+.client-api-options{min-width:0;}
+.client-api-options>summary{font-size:.8rem;color:var(--muted);overflow-wrap:anywhere;cursor:pointer;padding:7px 0;}
+.client-api-options>div{padding:10px 0;}
+.client-api-options .secondary{font-size:.75rem;}
+.client-api-composer>.react-composer-actions{justify-content:flex-end;}
