@@ -46,7 +46,7 @@ impl BatchInput{
 }
 #[derive(Clone,Copy,Debug,Deserialize,Serialize,PartialEq,Eq)]
 #[serde(rename_all="snake_case")]
-enum Phase {Queued,Running,Completed,Attention,Unknown,Cancelled,Blocked}
+enum Phase {Queued,Running,Completed,Attention,Unknown,Failed,Cancelled,Blocked}
 #[derive(Clone,Debug,Deserialize,Serialize)]
 struct Task {
     id:String,phase:Phase,remote_project_id:Option<u64>,remote_task_ids:Vec<u64>,
@@ -141,7 +141,7 @@ impl Queue {
                     if b.tasks[i].phase!=Phase::Queued{continue}
                     let a=&b.input.tasks[i];
                     let deps=a.after.iter().map(|key|b.input.tasks.iter().position(|t|&t.key==key).expect("validated dependencies")).collect::<Vec<_>>();
-                    if deps.iter().any(|&j|matches!(b.tasks[j].phase,Phase::Cancelled|Phase::Blocked)){
+                    if deps.iter().any(|&j|matches!(b.tasks[j].phase,Phase::Failed|Phase::Cancelled|Phase::Blocked)){
                         b.tasks[i].phase=Phase::Blocked;b.tasks[i].error=Some("A prerequisite did not complete".into());changed=true;continue
                     }
                     if a.node_id!=node||deps.iter().any(|&j|b.tasks[j].phase!=Phase::Completed){continue}
@@ -172,6 +172,9 @@ impl Queue {
             let phase=match outcome["reason"].as_str(){
                 Some("completed") if outcome["tasks"].as_array().is_some_and(|rows|!rows.is_empty()&&rows.iter().any(|r|r["project_session_id"].as_u64()==t.remote_task_ids.first().copied())&&rows.iter().all(|r|r["status"]=="completed"))=>Phase::Completed,
                 Some("attention_required") if outcome["tasks"].as_array().is_some_and(|rows|rows.iter().any(|r|r["status"]=="running"||!r["publication_error"].is_null()))=>Phase::Unknown,
+                Some("attention_required") if outcome["tasks"].as_array().is_some_and(|rows|rows.iter().any(|r|r["status"]=="failed"))=>Phase::Failed,
+                Some("attention_required") if outcome["tasks"].as_array().is_some_and(|rows|rows.iter().any(|r|r["status"]=="cancelled"))=>Phase::Cancelled,
+                Some("attention_required") if outcome["tasks"].as_array().is_some_and(|rows|rows.iter().any(|r|r["status"]=="blocked"))=>Phase::Blocked,
                 Some("attention_required")=>Phase::Attention,
                 Some("timeout") if t.phase==Phase::Running=>Phase::Running,
                 _=>Phase::Unknown,
@@ -226,6 +229,12 @@ mod tests{
         assert!(q.record(&a.id,json!({"project_id":7,"task_ids":[11],"reason":"completed","tasks":[{"project_session_id":11,"status":"completed","result":{"text":"done"}}]})).unwrap());
         let b=q.claim(&node,&mapping).unwrap().unwrap();assert_eq!(b.assignment.key,"b");assert!(b.prompt.contains("done"));assert_ne!(a.id,b.id);
         drop(q);let recovered=Queue::open(dir.path()).unwrap();assert_eq!(recovered.snapshot(None,None,false)[0]["tasks"][1]["status"],"unknown");assert!(recovered.claim(&node,&mapping).unwrap().is_none());
+    }
+    #[test]fn hub_queue_failure_blocks_dependants(){
+        let dir=tempfile::tempdir().unwrap();let q=Queue::open(dir.path()).unwrap();let batch=input();let mapping=BTreeMap::from([(batch.client_project_id.clone(),7)]);let node=batch.tasks[0].node_id.clone();
+        q.enqueue(batch).unwrap();let a=q.claim(&node,&mapping).unwrap().unwrap();
+        q.record(&a.id,json!({"project_id":7,"task_ids":[11],"reason":"attention_required","tasks":[{"project_session_id":11,"status":"failed"}]})).unwrap();
+        assert!(q.claim(&node,&mapping).unwrap().is_none());let rows=q.snapshot(None,None,false);assert_eq!(rows[0]["tasks"][0]["status"],"failed");assert_eq!(rows[0]["tasks"][1]["status"],"blocked");
     }
     #[test]fn hub_queue_rejects_forward_dependencies_and_changed_batch(){
         let dir=tempfile::tempdir().unwrap();let q=Queue::open(dir.path()).unwrap();let mut b=input();q.enqueue(b.clone()).unwrap();b.tasks[0].prompt="Different".into();assert!(q.enqueue(b.clone()).is_err());b.batch_id="new".into();b.tasks[0].after=vec!["b".into()];assert!(q.enqueue(b).is_err());

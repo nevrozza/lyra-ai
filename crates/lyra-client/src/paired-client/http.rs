@@ -539,7 +539,7 @@ struct QueueTask {task_id:String}
 fn queue_done(rows:&Value)->bool{
     rows.as_array().is_none_or(|b|b.is_empty()||b.iter().any(|batch|{
         let tasks=batch["tasks"].as_array().expect("queue task list");
-        tasks.iter().any(|t|matches!(t["status"].as_str(),Some("attention"|"unknown"|"cancelled"|"blocked")))||tasks.iter().all(|t|t["status"]=="completed")
+        tasks.iter().any(|t|matches!(t["status"].as_str(),Some("attention"|"unknown"|"failed"|"cancelled"|"blocked")))||tasks.iter().all(|t|t["status"]=="completed")
     }))
 }
 

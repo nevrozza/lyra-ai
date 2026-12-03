@@ -1,7 +1,7 @@
 import type {Status} from './types';
 import {useClientAction} from './state';
 import {confirmAction} from '../components/confirm';
-const labels:Record<string,string>={queued:'В очереди',running:'Выполняется',completed:'Готово',attention:'Требует внимания',unknown:'Исход неизвестен',cancelled:'Отменено',blocked:'Заблокировано'};
+const labels:Record<string,string>={queued:'В очереди',running:'Выполняется',completed:'Готово',attention:'Требует внимания',unknown:'Исход неизвестен',failed:'Ошибка',cancelled:'Отменено',blocked:'Заблокировано'};
 export function ClientTaskQueue({status}:{status?:Status}){
  const action=useClientAction('client-queue');
  const batches=status?.client_queue??[];
