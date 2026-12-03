@@ -44,11 +44,11 @@ struct Active{
     id:u64,stop:Arc<AtomicBool>,chunks:mpsc::Receiver<Value>,worker:JoinHandle<io::Result<()>>,
 }
 pub(super) struct Broker{
-    handle:Handle,project:String,model:String,check:Check,last_id:u64,active:Option<Active>,
+    handle:Handle,project:String,model:String,context_tokens:u32,work:bool,check:Check,last_id:u64,active:Option<Active>,
 }
 impl Broker{
-    pub(super) fn new(handle:Handle,project:String,model:String,check:Check)->Self{
-        Self{handle,project,model,check,last_id:0,active:None}
+    pub(super) fn new(handle:Handle,project:String,model:String,context_tokens:u32,work:bool,check:Check)->Self{
+        Self{handle,project,model,context_tokens,work,check,last_id:0,active:None}
     }
 
     /// Same private stdio record format as the existing Pi preload. The
@@ -75,12 +75,12 @@ impl Broker{
         (self.check)()?;
         let body=completion_body(body,&self.model)?;
         let handle=self.handle.clone();let project=self.project.clone();let model=self.model.clone();
-        let check=self.check.clone();
+        let check=self.check.clone();let context_tokens=self.context_tokens;let work=self.work;
         let stop=Arc::new(AtomicBool::new(false));let cancelled=stop.clone();
         let (tx,chunks)=mpsc::channel(4);
         let (accepted,ready)=oneshot::channel();
         let worker=tokio::task::spawn_blocking(move||{
-            let result=compute_text::inference_stream(handle,&project,&model,body,&*check,&cancelled,|reader|{
+            let result=compute_text::inference_stream(handle,&project,&model,context_tokens,work,body,&*check,&cancelled,|reader|{
                 // Acceptance is not an engine HTTP response: any later
                 // provider failure is returned as a stream error to Pi.
                 if accepted.send(()).is_err(){return Ok(())}
@@ -194,9 +194,9 @@ mod tests{
         let mut host=Link::start(Role::Compute,host);
         let worker=tokio::spawn(async move{
             let (request,reply)=host.recv().await.unwrap().into_parts();
-            let Request::InferenceStart{stream_id,project_id,model,body}=request else{panic!("expected inference start")};
+            let Request::InferenceStart{stream_id,project_id,model,context_tokens,work,body}=request else{panic!("expected inference start")};
             assert_eq!(project_id,"a".repeat(32));assert_eq!(model,"ollama::example");
-            assert_eq!(body["messages"][0]["content"],"Question");
+            assert_eq!(body["messages"][0]["content"],"Question");assert_eq!(context_tokens,8192);assert!(!work);
             reply.send(Outcome::Ok(json!({"started":true}))).unwrap();
             let (request,reply)=host.recv().await.unwrap().into_parts();
             assert!(matches!(request,Request::TextPoll{stream_id:ref id} if id==&stream_id));
@@ -206,7 +206,7 @@ mod tests{
             reply.send(Outcome::Ok(json!({"done":true}))).unwrap();
             let _=host.recv().await;
         });
-        let mut broker=Broker::new(client.handle(),"a".repeat(32),"ollama::example".into(),Arc::new(||Ok(())));
+        let mut broker=Broker::new(client.handle(),"a".repeat(32),"ollama::example".into(),8192,false,Arc::new(||Ok(())));
         let start=broker.handle(&json!({"type":"lyra_inference_request","id":1,"operation":"start",
             "body":{"model":"ollama::example","stream":true,"messages":[{"role":"user","content":"Question"}]}})).await.unwrap();
         assert_eq!(start["ok"],true);

@@ -144,7 +144,7 @@ pub(super) async fn run_text(spec:TextRun<'_>,mut publish:impl FnMut(&Output))->
     if spec.prompt.trim().is_empty()||spec.prompt.len()>128*1024{return Err(invalid("Invalid Client Pi prompt"))}
     let prepared=Prepared::new(spec.model,spec.context_tokens,spec.instructions)?;
     let (run,mut process)=prepared.spawn(spec.runtime,spec.history)?;
-    let mut broker=Broker::new(spec.handle,spec.project.into(),spec.model.into(),spec.check.clone());
+    let mut broker=Broker::new(spec.handle,spec.project.into(),spec.model.into(),spec.context_tokens,false,spec.check.clone());
     let mut out=Output::default();
     let result:io::Result<()> = async{
         let legacy=tokio::select!{

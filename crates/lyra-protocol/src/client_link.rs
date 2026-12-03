@@ -47,7 +47,8 @@ pub enum Request {
     // Stateless text inference, no project session or workspace tools.
     TextStart { stream_id:String, project_id:String, model:String, messages:Vec<TextMessage> },
     // Client-owned agent completion; shares text stream admission and cleanup.
-    InferenceStart { stream_id:String, project_id:String, model:String, body:Value },
+    InferencePlan { project_id:String, model:String, work:bool },
+    InferenceStart { stream_id:String, project_id:String, model:String, context_tokens:u32, work:bool, body:Value },
     TextPoll { stream_id:String },
     TextStop { stream_id:String },
     // Identifiers refer to client-owned, already approved projects. A compute
@@ -115,7 +116,8 @@ impl Request {
             (Role::Client, Self::Projects { projects }) => projects.len() <= 64,
             (Role::Client, Self::EngineControl { .. }) => true,
             (Role::Client, Self::TextStart{stream_id,project_id,model,messages})=>valid_text_request(stream_id,project_id,model,messages),
-            (Role::Client, Self::InferenceStart{stream_id,project_id,model,body})=>valid_inference_request(stream_id,project_id,model,body),
+            (Role::Client, Self::InferencePlan{project_id,model,..})=>text_id(project_id)&&!model.trim().is_empty()&&model.len()<=512&&!model.chars().any(char::is_control),
+            (Role::Client, Self::InferenceStart{stream_id,project_id,model,context_tokens,body,..})=>(256..=1<<20).contains(context_tokens)&&valid_inference_request(stream_id,project_id,model,body),
             (Role::Client, Self::TextPoll{stream_id}|Self::TextStop{stream_id})=>text_id(stream_id),
             (Role::Compute, Self::OpenWorkspace { project_id }) =>
                 !project_id.is_empty() && project_id.len() <= 64
@@ -517,9 +519,14 @@ mod text_stream_tests{
     #[test]fn agent_inference_is_client_only_and_rejects_provider_overrides(){
         let stream="a".repeat(32);let project="b".repeat(32);
         let mut body=serde_json::json!({"messages":[{"role":"user","content":"Question"},{"role":"assistant","tool_calls":[{"id":"call","type":"function","function":{"name":"read","arguments":"{}"}}]},{"role":"tool","tool_call_id":"call","content":"result"}],"tools":[{"type":"function","function":{"name":"read","parameters":{"type":"object"}}}]});
-        let request=Request::InferenceStart{stream_id:stream.clone(),project_id:project.clone(),model:"example".into(),body:body.clone()};
+        let request=Request::InferenceStart{stream_id:stream.clone(),project_id:project.clone(),model:"example".into(),context_tokens:8192,work:true,body:body.clone()};
         assert!(request.allowed_from(Role::Client));
         assert!(!request.allowed_from(Role::Compute));
+        let plan=Request::InferencePlan{project_id:project.clone(),model:"example".into(),work:true};
+        assert!(plan.allowed_from(Role::Client));
+        assert!(!plan.allowed_from(Role::Compute));
+        let invalid=Request::InferenceStart{stream_id:stream.clone(),project_id:project.clone(),model:"example".into(),context_tokens:0,work:true,body:body.clone()};
+        assert!(!invalid.allowed_from(Role::Client));
         for key in ["model","base_url","api_key","max_tokens","chat_template_kwargs","stream"]{
             body[key]=serde_json::json!("override");
             assert!(!valid_inference_request(&stream,&project,"example",&body));

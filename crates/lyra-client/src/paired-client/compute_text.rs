@@ -84,10 +84,10 @@ fn run_stream(handle:Handle,project:&str,model:&str,messages:&[Value],check:&dyn
 
 /// Raw SSE bridge for the client agent. Preserve tool-call deltas and usage
 /// exactly; Pi, not Compute, will own the completion and tool loop.
-pub(super) fn inference_stream<T>(handle:Handle,project:&str,model:&str,body:Value,check:&dyn Fn()->io::Result<()>,stop:&AtomicBool,consume:impl FnOnce(&mut dyn Read)->io::Result<T>)->io::Result<T>{
+pub(super) fn inference_stream<T>(handle:Handle,project:&str,model:&str,context_tokens:u32,work:bool,body:Value,check:&dyn Fn()->io::Result<()>,stop:&AtomicBool,consume:impl FnOnce(&mut dyn Read)->io::Result<T>)->io::Result<T>{
     let stream=id()?;
     if !lyra_protocol::client_link::valid_inference_request(&stream,project,model,&body){return Err(invalid("Invalid client inference request"))}
-    let request=Request::InferenceStart{stream_id:stream.clone(),project_id:project.into(),model:model.into(),body};
+    let request=Request::InferenceStart{stream_id:stream.clone(),project_id:project.into(),model:model.into(),context_tokens,work,body};
     with_stream(handle,stream,request,check,stop,|reader|consume(reader))
 }
 fn with_stream<T>(handle:Handle,stream:String,request:Request,check:&dyn Fn()->io::Result<()>,stop:&AtomicBool,consume:impl FnOnce(&mut Reader<'_>)->io::Result<T>)->io::Result<T>{

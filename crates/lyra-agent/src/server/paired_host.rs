@@ -462,9 +462,20 @@ async fn serve_epoch(mut link: HostLink, options: &Options, data: &Path, host: A
                             else{super::paired_text::Stream::start(app.clone(),stream_id,project_id,model,messages,&mut calls).map(|stream|{text_stream=Some(stream);json!({"started":true})})};
                             let _=reply.send(super::paired_text::response(result));
                         }
-                        Request::InferenceStart{stream_id,project_id,model,body}=>{
+                        Request::InferencePlan{project_id,model,work}=>{
+                            if text_stream.is_some(){
+                                let _=reply.send(Outcome::Error("Finish the current inference stream first".into()));
+                            }else{
+                                let app=app.clone();
+                                calls.spawn(async move{
+                                    let result=super::paired_text::plan(app,project_id,model,work).await;
+                                    let _=reply.send(super::paired_text::response(result));
+                                });
+                            }
+                        }
+                        Request::InferenceStart{stream_id,project_id,model,context_tokens,work,body}=>{
                             let result=if text_stream.is_some(){Err("Finish the current inference stream first".into())}
-                            else{super::paired_text::Stream::start_inference(app.clone(),stream_id,project_id,model,body,&mut calls).map(|stream|{text_stream=Some(stream);json!({"started":true})})};
+                            else{super::paired_text::Stream::start_inference(app.clone(),stream_id,project_id,model,context_tokens,work,body,&mut calls).map(|stream|{text_stream=Some(stream);json!({"started":true})})};
                             let _=reply.send(super::paired_text::response(result));
                         }
                         Request::TextPoll{stream_id}=>{

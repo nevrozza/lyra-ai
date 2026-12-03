@@ -13,25 +13,26 @@ pub(super) struct Stream{
 impl Stream{
     pub(super) fn start(app:Arc<App>,id:String,project:String,model:String,messages:Vec<TextMessage>,workers:&mut tokio::task::JoinSet<()>)->Result<Self,String>{
         if !valid_text_request(&id,&project,&model,&messages){return Err("Invalid text request".into())}
-        Self::start_body(app,id,project,model,json!({"messages":messages}),workers)
+        Self::start_body(app,id,project,model,json!({"messages":messages}),None,false,workers)
     }
-    pub(super) fn start_inference(app:Arc<App>,id:String,project:String,model:String,body:Value,workers:&mut tokio::task::JoinSet<()>)->Result<Self,String>{
+    pub(super) fn start_inference(app:Arc<App>,id:String,project:String,model:String,context_tokens:u32,work:bool,body:Value,workers:&mut tokio::task::JoinSet<()>)->Result<Self,String>{
         if !valid_inference_request(&id,&project,&model,&body){return Err("Invalid client inference request".into())}
         // Validate function schemas, roles and media before reserving an engine.
         let mut checked=body.clone();
         checked["model"]=json!(model);
         checked["stream"]=json!(true);
         validate_body(&checked,&model)?;
-        Self::start_body(app,id,project,model,body,workers)
+        if !work && (body.get("tools").is_some()||body["messages"].as_array().is_some_and(|messages|messages.iter().any(|m|matches!(m["role"].as_str(),Some("tool"|"function"))||m.get("tool_calls").is_some()))){return Err("Text-only inference cannot use tools".into())}
+        Self::start_body(app,id,project,model,body,Some(context_tokens),work,workers)
     }
-    fn start_body(app:Arc<App>,id:String,project:String,model:String,body:Value,workers:&mut tokio::task::JoinSet<()>)->Result<Self,String>{
+    fn start_body(app:Arc<App>,id:String,project:String,model:String,body:Value,expected:Option<u32>,work:bool,workers:&mut tokio::task::JoinSet<()>)->Result<Self,String>{
         if !app.compute.as_ref().is_some_and(|c|c.roots.read().expect("compute roots").values().any(|r|r.id==project)){
             return Err("Project is not granted on this connection".into())
         }
         let (tx,rx)=mpsc::channel(4);
         let (stop,mut cancelled)=watch::channel(false);
         workers.spawn(async move{
-            let result=run(app,model,body,&tx,&mut cancelled).await;
+            let result=run(app,model,body,expected,work,&tx,&mut cancelled).await;
             // Terminal is published only after releasing the real engine
             // worker and its resource reservation.
             let terminal=match result{
@@ -65,27 +66,46 @@ impl Drop for Admission{
     }
 }
 async fn stopped(stop:&mut watch::Receiver<bool>){let _=stop.wait_for(|v|*v).await;}
-async fn run(app:Arc<App>,requested:String,mut body:Value,tx:&mpsc::Sender<Value>,stop:&mut watch::Receiver<bool>)->Result<(),String>{
+// Plan against the same FIFO and admission lock used for actual generation.
+// A plan is advisory, never a resource lease. Every subsequent round must
+// independently pass admission with the exact same effective context.
+pub(super) async fn plan(app:Arc<App>,project:String,model:String,work:bool)->Result<Value,String>{
+    if !app.compute.as_ref().is_some_and(|c|c.roots.read().expect("compute roots").values().any(|r|r.id==project)){
+        return Err("Project is not granted on this connection".into())
+    }
+    let _admission=projects::queue::direct_admission(&app).await?;
+    let (engine,manual,_)=settings(&app,&model,work).await?;
+    let selection=plan_context(&app,engine,&model,manual,1,1).await?.ok_or("No safe context available")?;
+    let tokens=selection.tokens.ok_or(selection.reason)?;
+    Ok(json!({"context_tokens":tokens,"source":selection.source,"reason":selection.reason}))
+}
+async fn settings(app:&Arc<App>,requested:&str,work:bool)->Result<(Provider,Option<u32>,Option<crate::ollama::Think>),String>{
+    let store=app.clone();let model=requested.to_owned();
+    tokio::task::spawn_blocking(move||{
+        let engine=ModelRef::parse(&model)?.provider;
+        if !engine.catalog(&store)?.contains(&model){return Err("Select an exact installed model".to_owned())}
+        let worker=engine.pi(Some(&store))?;
+        let (tokens,think,_)=engine.dispatch_settings(&store,&worker,&model,None,!work,true)?;
+        Ok((engine,tokens,think))
+    }).await.map_err(|_|"Model selection failed".to_owned())?
+}
+async fn run(app:Arc<App>,requested:String,mut body:Value,expected:Option<u32>,work:bool,tx:&mpsc::Sender<Value>,stop:&mut watch::Receiver<bool>)->Result<(),String>{
     let lock=tokio::select!{
         result=projects::queue::direct_admission(&app)=>result?,
         _=stopped(stop)=>return Ok(()),
     };
-    let store=app.clone();let model=requested.clone();
-    let (engine,manual,think)=tokio::task::spawn_blocking(move||{
-        let engine=ModelRef::parse(&model)?.provider;
-        if !engine.catalog(&store)?.contains(&model){return Err("Select an exact installed model".to_owned())}
-        let worker=engine.pi(Some(&store))?;
-        let (tokens,think,_)=engine.dispatch_settings(&store,&worker,&model,None,true,true)?;
-        Ok::<_,String>((engine,tokens,think))
-    }).await.map_err(|_|"Model selection failed".to_owned())??;
+    let (engine,manual,think)=settings(&app,&requested,work).await?;
     if *stop.borrow()||app.task.borrow().closed(){return Ok(())}
     let selection=plan_context(&app,engine,&requested,manual,1,1).await?
         .ok_or("No safe context available")?;
     let tokens=selection.tokens.ok_or(selection.reason)?;
+    if expected.is_some_and(|expected|expected!=tokens){
+        return Err(format!("Compute context changed to {tokens}; start a new Client Pi turn to negotiate context. No completion was submitted."));
+    }
     if *stop.borrow()||app.task.borrow().closed(){return Ok(())}
     let mut id=None;
     app.task.send_if_modified(|s|{
-        id=s.begin_delegation(&requested,DelegationScope::Project{session_id:None,work:false});
+        id=s.begin_delegation(&requested,DelegationScope::Project{session_id:None,work});
         if let Some(id)=id{
             s.set_delegation_context_tokens(id,Some(tokens));
             s.set_context_selection(id,tokens,selection.source,selection.reason);
