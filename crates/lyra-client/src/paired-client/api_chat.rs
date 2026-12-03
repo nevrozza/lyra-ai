@@ -45,7 +45,7 @@ impl Chat{
         }
         let mut state=self.state.lock().expect("API chat");
         if let Some(turn)=state.turns.iter().find(|t|t.request_id==id){
-            if state.model.as_deref()!=Some(&model)||turn.prompt!=prompt{return Err(invalid("Request ID already belongs to a different message"))}
+            if state.model.as_deref()!=Some(model.as_str())||turn.prompt!=prompt{return Err(invalid("Request ID already belongs to a different message"))}
             return Ok(state.view())
         }
         if state.stop.is_some(){return Err(invalid("This API connection already has a running generation"))}
