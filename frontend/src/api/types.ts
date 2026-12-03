@@ -49,6 +49,7 @@ export interface Delegation {
   history_revision: number;
   stopping?: boolean;
   thinking?: string;
+  live_text?: string;
   context_notice?: string;
   live_tools?: { id: string; name: string; target: string; phase: string; preview?: string; preview_truncated?: boolean; argument_bytes: number; generation_ms?: number }[];
 }

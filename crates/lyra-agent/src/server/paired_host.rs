@@ -463,6 +463,13 @@ async fn serve_epoch(mut link: HostLink, options: &Options, data: &Path, host: A
                                 let _ = reply.send(Outcome::Ok(result));
                             });
                         }
+                        Request::ClientChat { action } => {
+                            let app = app.clone();
+                            calls.spawn(async move {
+                                let result = super::paired_chat::execute(app, action).await;
+                                let _ = reply.send(result);
+                            });
+                        }
                         Request::EngineControl { engine, action } => {
                             let app = app.clone();
                             let host = host.clone();

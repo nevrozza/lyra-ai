@@ -12,6 +12,7 @@ use tokio::{
 };
 
 const VERSION: u16 = 1;
+static NEXT_LOCAL_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 // Existing Node frames are bounded to 32 MiB. Allow room for the link envelope.
 const MAX_FRAME: usize = 32 * 1024 * 1024 + 64 * 1024;
 const MAX_CALLS: usize = 4;
@@ -39,6 +40,8 @@ pub enum Role { Client, Compute }
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
     Mcp { message: Value },
+    // Owner chat UI only. Fixed operations, never an arbitrary HTTP proxy.
+    ClientChat { action: ClientChat },
     // Initial or additive epoch manifest; the host never interprets these paths locally.
     Projects { projects: Vec<Project> },
     // Fixed provider lifecycle operations, not a command or path surface.
@@ -48,6 +51,31 @@ pub enum Request {
     OpenWorkspace { project_id: String },
     Workspace { session_id: u64, message: Value },
     CloseWorkspace { session_id: u64 },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ClientChat {
+    Read { project_id: Option<u64>, session_id: Option<u64> },
+    Create { project_id: u64, name: String, mode: String },
+    Send { project_id: u64, session_id: u64, model: String, mode: String, prompt: String, request_id: String },
+    Stop { project_id: u64, session_id: u64, delegation_id: u64 },
+}
+impl ClientChat {
+    pub fn valid(&self) -> bool {
+        let mode_ok = |mode: &str| matches!(mode, "chat" | "work");
+        match self {
+            Self::Read { project_id, session_id } => match (project_id, session_id) {
+                (None,None) => true, (Some(p),Some(s)) => *p != 0 && *s != 0, _ => false,
+            },
+            Self::Create { project_id, name, mode } => *project_id != 0 && !name.trim().is_empty() && name.len() <= 480 && mode_ok(mode),
+            Self::Send { project_id, session_id, model, mode, prompt, request_id } =>
+                *project_id != 0 && *session_id != 0 && !model.trim().is_empty() && model.len() <= 512
+                && mode_ok(mode) && !prompt.trim().is_empty() && prompt.len() <= 1024 * 1024
+                && (1..=80).contains(&request_id.len()) && request_id.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
+            Self::Stop { project_id, session_id, delegation_id } => *project_id != 0 && *session_id != 0 && *delegation_id != 0,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -74,6 +102,7 @@ impl Request {
     fn allowed_from(&self, role: Role) -> bool {
         match (role, self) {
             (Role::Client, Self::Mcp { message }) => message.is_object(),
+            (Role::Client, Self::ClientChat { action }) => action.valid(),
             (Role::Client, Self::Projects { projects }) => projects.len() <= 64,
             (Role::Client, Self::EngineControl { .. }) => true,
             (Role::Compute, Self::OpenWorkspace { project_id }) =>
@@ -158,6 +187,7 @@ struct State {
 
 struct Shared {
     role: Role,
+    local_epoch: u64,
     state: Mutex<State>,
     closed: watch::Sender<bool>,
     requests: mpsc::Sender<Vec<u8>>,
@@ -196,6 +226,8 @@ pub struct Handle(Arc<Shared>);
 
 impl Handle {
     pub fn closed(&self) -> watch::Receiver<bool> { self.0.closed.subscribe() }
+
+    pub fn local_epoch(&self) -> u64 { self.0.local_epoch }
 
     pub fn close(&self) { self.0.close(); }
 
@@ -339,7 +371,8 @@ impl Link {
         let (status_in, _) = watch::channel(None);
         let (device_name, _) = watch::channel(None);
         let shared = Arc::new(Shared {
-            role, closed, requests: request_tx, replies: reply_tx, status_out, status_in, device_name,
+            role, local_epoch: NEXT_LOCAL_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            closed, requests: request_tx, replies: reply_tx, status_out, status_in, device_name,
             state: Mutex::new(State { closed: false, next_id: 1, pending: BTreeMap::new(), incoming: 0 }),
         });
         let driver = shared.clone();
@@ -454,5 +487,27 @@ async fn transmit(
             crate::client_connection::connection_log("transport: frame write deadline expired");
             invalid("Lyra link write timed out")
         })??;
+    }
+}
+
+#[cfg(test)]
+mod client_chat_tests {
+    use super::*;
+    #[test]
+    fn chat_operations_are_client_only_and_require_scoped_ids() {
+        let read = Request::ClientChat { action: ClientChat::Read { project_id: Some(1), session_id: Some(2) } };
+        assert!(read.allowed_from(Role::Client));
+        assert!(!read.allowed_from(Role::Compute));
+        assert!(!ClientChat::Read { project_id: Some(1), session_id: None }.valid());
+        assert!(!ClientChat::Stop { project_id: 0, session_id: 2, delegation_id: 3 }.valid());
+        let invalid = serde_json::from_value::<ClientChat>(serde_json::json!({"action":"read","project_id":1,"session_id":2,"path":"/shutdown"}));
+        assert!(invalid.is_err());
+    }
+    #[test]
+    fn chat_submission_requires_stable_receipt_id_and_valid_mode() {
+        let send = |mode: &str, request_id: &str| ClientChat::Send { project_id: 1, session_id: 2, model: "model".into(), mode: mode.into(), prompt: "hello".into(), request_id: request_id.into() };
+        assert!(send("work","safe-id").valid());
+        assert!(!send("work","../bad").valid());
+        assert!(!send("unknown","safe-id").valid());
     }
 }

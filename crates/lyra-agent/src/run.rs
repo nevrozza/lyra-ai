@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::{benchmark, ollama::ModelAction};
 
 pub(crate) const CHAT_THINKING_LIMIT: usize = 24_000;
+const CHAT_TEXT_LIMIT: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -119,6 +120,8 @@ struct Delegation {
     context_notice: Option<ContextNotice>,
     #[serde(skip_serializing_if = "String::is_empty")]
     thinking: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    live_text: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     live_tools: Vec<LiveTool>,
     history_revision: u64,
@@ -334,6 +337,7 @@ impl Snapshot {
                 stopping: false,
                 context_notice: None,
                 thinking: String::new(),
+                live_text: String::new(),
                 live_tools: Vec::new(),
                 history_revision: 0,
                 exclusive,
@@ -466,6 +470,22 @@ impl Snapshot {
         };
         if active.live_tools == tools { return false; }
         active.live_tools = tools;
+        true
+    }
+
+    // A bounded preview only; the validated session remains authoritative.
+    pub(crate) fn append_chat_text(&mut self, id: u64, delta: &str) -> bool {
+        let Some(active) = self.delegations.get_mut(&id).filter(|active| active.project_session_id.is_some()) else { return false; };
+        let end = delta.floor_char_boundary(CHAT_TEXT_LIMIT.saturating_sub(active.live_text.len()));
+        if end == 0 { return false; }
+        active.live_text.push_str(&delta[..end]);
+        true
+    }
+
+    pub(crate) fn clear_chat_text(&mut self, id: u64) -> bool {
+        let Some(active) = self.delegations.get_mut(&id) else { return false; };
+        if active.live_text.is_empty() { return false; }
+        active.live_text.clear();
         true
     }
 
