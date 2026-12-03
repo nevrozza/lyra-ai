@@ -3,7 +3,6 @@ import {useQuery} from '@tanstack/react-query';
 import {clientRequest} from './api';
 import {clientQueries} from './state';
 import {ClientProjects,ClientApprovals} from './Projects';
-import {Gauge,MemoryGauge} from './Resources';
 import type {Status} from './types';
 import type {Chat,Project,Message,Delegation,ExecutionNode} from '../api/types';
 import {ClientNodeDuties} from './NodeDuties';
@@ -18,7 +17,6 @@ import {confirmAction} from '../components/confirm';
 import {groupHistory} from '../state/history-layout';
 import {requestFor,outcomeUnknown,type ChatRequest} from '../state/chat-request';
 import {ApiError} from '../api/read';
-import {modelLabel} from '../state/model-label';
 
 type Selection={project:number;chat:number};
 interface ChatView {projects:Project[];execution_nodes?:ExecutionNode[];delegations:Record<string,Delegation>;history:Message[]|null;project_id:number|null;session_id:number|null}
@@ -28,34 +26,12 @@ const activeFor=(project:Project,chat:Chat,delegations:Record<string,Delegation>
  const owner=chat.job?chat:project.sessions.find(item=>item.job?.chat_session_id===chat.id);
  return {owner,active:Object.entries(delegations).find(([,task])=>task.project_session_id===chat.id||task.project_session_id===owner?.id)};
 };
-function Monitor({status}:{status?:Status}){
- const online=(status?.compute_nodes??[]).filter(n=>n.online&&n.compute_status);
- const [open,setOpen]=useState(()=>{try{return localStorage.getItem('lyra.client.monitor')==='true';}catch{return false;}});
- const pct=(n?:number|null)=>n==null?'—':Math.round(n)+'%';
- return <details className="panel client-workspace-disclosure" open={open} onToggle={event=>{const next=event.currentTarget.open;setOpen(next);try{localStorage.setItem('lyra.client.monitor',String(next));}catch{}}}>
-  <summary><span>Мониторинг</span><span className="secondary">{online.length?online.length+' ПК · '+online.reduce((sum,n)=>sum+(n.compute_status?.active_tasks??0),0)+' задач':'Нет связи с ПК'}</span></summary>
-  <div className="client-monitor-body">
-   {!online.length&&<p className="secondary">Нет актуальных метрик.</p>}
-   {online.map(node=>{
-    const compute=node.compute_status!,hw=compute.hardware;
-    const loaded=[...(compute.ollama?.loaded??[]).map(model=>model.name),...(compute.rustingstrata?.residency?.model?[compute.rustingstrata.residency.model]:[])];
-    return <section className="client-monitor-node" key={node.slot}>
-     <strong>Compute · {node.slot+1}</strong><Gauge name="CPU" value={hw?.cpu_percent}/><MemoryGauge name="RAM" memory={hw?.ram}/>
-     {hw?.gpus?.map((gpu,i)=><div className="client-monitor-gpu" key={gpu.name+i}><strong>{gpu.name}</strong><Gauge name="GPU" value={gpu.load} detail={pct(gpu.load)+(gpu.temperature==null?'':' · '+gpu.temperature+' °C')}/><MemoryGauge name="VRAM" memory={gpu.vram}/></div>)}
-     {loaded.length>0&&<div className="client-loaded"><strong>Модели в памяти</strong>{loaded.map((name,i)=><span key={i}>{modelLabel(name,compute.inference_model_labels)}</span>)}</div>}
-     {compute.rustingstrata?.residency?.loading&&<span className="secondary">RustingStrata загружает модель…</span>}
-    </section>;
-   })}
-  </div>
- </details>;
-}
 export function ClientWorkspace({status,compact,visible,showQueue,onManage}:{status?:Status;compact:boolean;visible:boolean;showQueue:boolean;onManage():void}){
  const epoch=status?.transport==='ready'&&status.access?status.chat_epoch:undefined;
  const [legacyOpen,setLegacyOpen]=useState(false);
  const approvals=Boolean(status?.project_approvals.length||status?.approvals.length||status?.approval_error);
  const permissions=<ClientApprovals status={status} visible={visible&&approvals} compact={compact}/>;
  return <div className="client-workspace" data-compact={compact}>
-  {compact&&<Monitor status={status}/>}
   <LocalProjectChats status={status} compact={compact} visible={visible} showQueue={showQueue&&!compact} onManage={onManage}/>
   {permissions}
   <details className="panel client-workspace-disclosure" onToggle={e=>setLegacyOpen(e.currentTarget.open)}><summary><span>Старые чаты Compute</span><span className="secondary">Совместимость</span></summary>{legacyOpen&&(epoch?<Chats key={epoch} epoch={epoch} status={status!} compact={compact} visible={visible} permissions={null} showQueue={false} onManage={onManage}/>:<div className="panel-body secondary">Для старой истории подключи исходный Compute. Новые чаты и проекты хранятся на Client.</div>)}</details>
