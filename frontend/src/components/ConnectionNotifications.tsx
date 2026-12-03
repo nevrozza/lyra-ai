@@ -35,10 +35,12 @@ export function ConnectionNotifications(){
   },[pairing.isSuccess,pairing.data]);
   return <>
     <div className="device-notifications react-toasts" aria-live="polite">{toasts.map(toast=><DeviceToast key={toast.id} toast={toast} close={()=>setToasts(old=>old.filter(item=>item.id!==toast.id))}/>)}</div>
-    <dialog ref={dialog} className="react-editor" onCancel={event=>event.preventDefault()}>
-      <h2>{closed?'Lyra остановлена':'Соединение с Lyra потеряно'}</h2>
-      <p className="secondary">Проверь, что Lyra запущена. Дашборд подключится автоматически, не сбрасывая открытый чат.</p>
-      <button onClick={()=>window.dispatchEvent(new Event('lyra-reconnect'))}>Повторить подключение</button>
+    <dialog ref={dialog} className="lyra-disconnected-dialog" aria-labelledby="lyra-disconnected-title" aria-describedby="lyra-disconnected-detail" onCancel={event=>event.preventDefault()}>
+      <div className="lyra-disconnected-body"><span className="lyra-disconnected-icon" aria-hidden="true"><svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="M2 2l20 20M5 8a12 12 0 0 1 17 2M2 10l1-1m4 5a8 8 0 0 1 7-2m3 2 1 1m-8 3a3 3 0 0 1 4 0M12 21h.01"/></svg></span>
+      <h2 id="lyra-disconnected-title">{closed?'Lyra остановлена':'Соединение с Lyra потеряно'}</h2>
+      <p id="lyra-disconnected-detail" className="secondary">Проверь, что приложение запущено. Открытый чат сохранится.</p>
+      <div className="lyra-reconnecting"><span className="lyra-reconnecting-dot" aria-hidden="true"/><span>Автоматическое переподключение…</span></div>
+      <button type="button" className="unload" autoFocus onClick={()=>window.dispatchEvent(new Event('lyra-reconnect'))}>Повторить подключение</button></div>
     </dialog>
   </>;
 }
@@ -46,7 +48,7 @@ function DeviceToast({toast,close}:{toast:Toast;close():void}){
   const callback=useRef(close);callback.current=close;
   useEffect(()=>{const timer=setTimeout(()=>callback.current(),5000);return()=>clearTimeout(timer);},[]);
   return <div className="device-toast" data-state={toast.connected?'connected':'disconnected'}>
-    <div className="device-toast-copy"><strong>{toast.connected?'Устройство подключено':'Устройство отключено'}</strong><p>{toast.name} · {toast.connected?'готово к работе':'не в сети'}</p></div>
+    <span className="device-toast-icon" aria-hidden="true"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round"><path d={toast.connected?'M3 5h18v12H3zM2 21h20M8 11l3 3 5-6':'M3 5h18v12H3zM2 21h20M9 9l6 5m0-5-6 5'}/></svg></span><div className="device-toast-copy"><strong>{toast.connected?'Устройство подключено':'Устройство отключено'}</strong><p>{toast.name} · {toast.connected?'готово к работе':'не в сети'}</p></div>
     <button className="device-toast-close unload" aria-label="Закрыть уведомление" onClick={close}>×</button>
   </div>;
 }

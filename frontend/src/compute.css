@@ -20,8 +20,6 @@
 .compute-dashboard .react-chat-row small { font-size:.69rem; flex:none; }
 .compute-dashboard .compute-group { position:relative; margin-left:12px; min-width:0; }
 .compute-dashboard .compute-group > details { padding:0; }
-.compute-dashboard .compute-group summary { padding:8px 30px 8px 5px; color:var(--text); font-weight:550; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-.compute-dashboard .compute-group-actions { position:absolute; top:3px; right:0; }
 .compute-dashboard .compute-group-chats { border-left:2px solid #3e474b; padding-left:5px; margin:0 0 6px 6px; }
 .compute-dashboard .compute-group-chats .react-chat-entry { margin-left:0; }
 .compute-more { display:inline-grid; place-items:center; width:28px; height:28px; padding:0; background:transparent; color:var(--muted); font-size:1.15rem; line-height:1; }
@@ -63,9 +61,6 @@
 .compute-system-layout,.compute-tools-layout { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,.9fr); gap:16px; align-items:start; min-width:0; }
 .compute-dashboard .react-system-grid { grid-template-columns:repeat(auto-fit,minmax(min(100%,200px),1fr)); gap:12px; }
 .compute-dashboard .react-system-grid meter { grid-column:1/-1; width:100%; }
-.compute-dashboard .react-overview { grid-template-columns:minmax(0,1.1fr) minmax(0,1fr); }
-.compute-dashboard .react-overview .react-model-workspace { grid-column:1/-1; }
-.compute-dashboard .react-overview :is(.compute-system-layout,.compute-tools-layout) { grid-template-columns:minmax(0,1fr); }
 @media(max-width:1100px) { .compute-dashboard .topbar { flex-wrap:wrap; } }
 @media(max-width:850px) { .compute-system-layout,.compute-tools-layout,.compute-dashboard .react-overview { grid-template-columns:minmax(0,1fr); } }
 @media(max-width:720px) {
@@ -79,7 +74,6 @@
 
 /* Like the previous model workspace: catalog and selected model on the left,
    independent benchmark panel on the right, detailed results in a dialog. */
-.compute-dashboard .compute-model-layout { grid-template-columns:minmax(0,1.3fr) minmax(320px,1fr); }
 .compute-dashboard .compute-selected-model { border-top:1px solid var(--line-subtle); margin:0 18px; padding-top:6px; }
 .compute-dashboard .compute-selected-model > .panel-header { padding:12px 0; border-bottom:0; }
 .compute-dashboard .compute-selected-model > .panel-body { padding:0 0 18px; }
@@ -87,20 +81,11 @@
 .compute-dashboard .react-model-detail .react-composer-actions > .resource-toggle-row label { font-size:.8rem; }
 .compute-dashboard .compute-benchmark[data-collapsed="true"] > .panel-header { border-bottom:0; }
 .compute-dashboard .compute-benchmark .panel-header > .secondary { margin-left:auto; }
-.compute-dashboard .compute-analysis-card { background:var(--surface-inset); border:1px solid var(--line-subtle); border-radius:11px; padding:12px; }
-.compute-dashboard .compute-analysis-card > summary { display:flex; align-items:center; justify-content:space-between; gap:8px; cursor:pointer; font-size:.86rem; }
-.compute-dashboard .compute-analysis-card[open] > summary { margin-bottom:12px; }
 .compute-dashboard .compute-subheading { font-size:.88rem; font-weight:650; margin:0; }
 .compute-dashboard .compute-benchmark-summary { border-top:1px solid var(--line-subtle); padding-top:14px; display:grid; gap:5px; }
 .compute-dashboard .react-benchmark-facts > span { padding:12px; border-radius:11px; }
 .compute-dashboard .react-benchmark-facts strong { font-size:1.04rem; font-variant-numeric:tabular-nums; }
 .compute-dashboard .react-editor:has(.react-benchmark-table),.compute-dashboard .react-editor:has(.compute-benchmark-summary) { width:min(920px,calc(100vw - 32px)); }
-.compute-dashboard .compute-resource-settings > summary { cursor:pointer; list-style:none; }
-.compute-dashboard .compute-resource-settings > summary::after { content:'▸'; color:var(--muted); }
-.compute-dashboard .compute-resource-settings[open] > summary::after { content:'▾'; }
-.compute-dashboard .compute-resource-settings:not([open]) > summary { border-bottom:0; }
-.compute-dashboard .react-editor-body > label.react-role-row { display:grid; grid-template-columns:80px minmax(0,1fr); align-items:center; }
-@media(max-width:850px) { .compute-dashboard .compute-model-layout { grid-template-columns:minmax(0,1fr); } }
 
 .compute-dashboard .compute-model-layout { grid-template-columns:minmax(0,1fr) 12px minmax(320px,calc((100% - 12px) * var(--benchmark-share,.43))); gap:0; }
 .compute-benchmark-resizer { align-self:stretch; position:relative; cursor:col-resize; touch-action:none; }
@@ -119,7 +104,6 @@
 .compute-dashboard .compute-alias-form,.compute-dashboard .compute-description-form { margin-top:8px; }
 .compute-dashboard .compute-description-form textarea { width:100%; }
 .compute-dashboard .compute-selected-model .model-code-mode-setting { margin-top:12px; }
-.compute-dashboard .compute-runtime-evidence { margin-top:12px; }
 .compute-dashboard .compute-compact-popover { min-width:0; flex:0 0 auto; }
 .compute-dashboard .compute-compact-popover.compute-model-picker { flex:0 1 auto; }
 .compute-dashboard .compute-compact-popover > button { display:flex; align-items:center; gap:5px; max-width:100%; padding:6px 5px; }
@@ -197,7 +181,6 @@
 
 /* Match the original project action menu and form dimensions. */
 .compute-dashboard .react-project-action {display:flex;align-items:center;gap:2px;flex:none;}
-.compute-dashboard .compute-group summary {padding-right:60px;}
 .compute-dashboard .project-action-menu.react-project-action-menu {width:auto;min-width:156px;border-radius:8px;background:#23272c;border-color:#474f56;}
 .compute-dashboard .project-action-menu button.project-delete-action:not(:disabled) {color:#f0ac9c;}
 .compute-dashboard .react-editor.project-dialog {width:min(510px,calc(100vw - 26px));padding:20px;}
