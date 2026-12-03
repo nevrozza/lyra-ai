@@ -8,6 +8,7 @@ import type {Status} from './types';
 import type {Chat,Project,Message,Delegation,ExecutionNode} from '../api/types';
 import {ClientNodeDuties} from './NodeDuties';
 import {ClientTaskQueue} from './ClientTaskQueue';
+import {LocalProjectChats} from './LocalProjectChats';
 import {Activity,HistoryMessage} from '../components/ChatHistory';
 import {HistoryDisclosureContext} from '../components/MessageMeta';
 import {LiveChatView} from '../components/LiveChatView';
@@ -50,11 +51,14 @@ function Monitor({status}:{status?:Status}){
 }
 export function ClientWorkspace({status,compact,visible,showQueue,onManage}:{status?:Status;compact:boolean;visible:boolean;showQueue:boolean;onManage():void}){
  const epoch=status?.transport==='ready'&&status.access?status.chat_epoch:undefined;
+ const [legacyOpen,setLegacyOpen]=useState(false);
  const approvals=Boolean(status?.project_approvals.length||status?.approvals.length||status?.approval_error);
  const permissions=<ClientApprovals status={status} visible={visible&&approvals} compact={compact}/>;
  return <div className="client-workspace" data-compact={compact}>
   {compact&&<Monitor status={status}/>}
-  {epoch?<Chats key={epoch} epoch={epoch} status={status!} compact={compact} visible={visible} permissions={permissions} showQueue={showQueue&&!compact} onManage={onManage}/>:<><section className="panel client-empty"><div className="panel-body"><h3>Рабочее пространство</h3><p className="secondary">{status?.transport==='ready'&&!status.access?'Доступ к рабочим папкам отключён.':status?.transport==='ready'&&status.compute_status&&!status.compute_status.client_chats?'Обнови Lyra Compute для просмотра чатов.':'Ожидаем подключение и синхронизацию с Compute.'}</p>{!compact&&<button className="unload" onClick={onManage}>Управление проектами</button>}</div></section>{permissions}</>}
+  <LocalProjectChats status={status} compact={compact} visible={visible} showQueue={showQueue&&!compact} onManage={onManage}/>
+  {permissions}
+  <details className="panel client-workspace-disclosure" onToggle={e=>setLegacyOpen(e.currentTarget.open)}><summary><span>Старые чаты Compute</span><span className="secondary">Совместимость</span></summary>{legacyOpen&&(epoch?<Chats key={epoch} epoch={epoch} status={status!} compact={compact} visible={visible} permissions={null} showQueue={false} onManage={onManage}/>:<div className="panel-body secondary">Для старой истории подключи исходный Compute. Новые чаты и проекты хранятся на Client.</div>)}</details>
   {compact&&<details className="panel client-workspace-disclosure"><summary><span>Проекты на клиенте</span><span className="secondary">{status?.projects.length??'—'}</span></summary><ClientProjects status={status}/></details>}
  </div>;
 }
