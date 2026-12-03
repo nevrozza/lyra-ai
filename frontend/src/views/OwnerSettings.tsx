@@ -1,3 +1,4 @@
+import { CollapsiblePanel } from '../components/PanelCollapse';
 import {useEffect,useState,type ReactNode} from 'react';
 import {useMutation,useIsMutating,useQuery} from '@tanstack/react-query';
 import {ownerPage,ownerReady,ownerRequest} from '../api/owner';
@@ -95,8 +96,7 @@ function HostConnectionPanel(){
       if(result.ok){await pairing.refetch();show(result.data);}
     }
   }
-  return <section className="panel"><header className="panel-header"><h2>Подключения</h2><span className="secondary">{status?.client_ready?'Клиент в сети':enabled?'Доступ включён':'Локальный режим'}</span></header>
-    <div className="panel-body paired-devices-body"><section className="device-card"><DeviceHeading kind="pc" title="Этот компьютер" subtitle="Lyra · вычислительный узел" status={enabled?'Доступ включён':'Локально'} online={enabled}/>
+  return <CollapsiblePanel name="devices" title="Устройства" bodyClass="paired-devices-body" actions={<span className="secondary">{status?.client_ready?'Клиент в сети':enabled?'Доступ включён':'Локальный режим'}</span>}><section className="device-card"><DeviceHeading kind="pc" title="Этот компьютер" subtitle="Lyra · вычислительный узел" status={enabled?'Доступ включён':'Локально'} online={enabled}/>
       <Switch label="Удалённые подключения" checked={enabled} disabled={!ready||!target} onChange={value=>void toggle(value)}/>
       <div className="device-fields device-endpoint"><label htmlFor="compute-remote-address">Адрес подключения</label><div className="device-address-row"><input id="compute-remote-address" type="text" readOnly value={target} placeholder="Адрес не выбран" spellCheck={false}/><button type="button" className="unload" aria-label="Копировать адрес" disabled={!target} onClick={()=>void navigator.clipboard.writeText(target).catch(()=>{})}>Копировать</button></div>
       <details className="device-certificate device-address-settings"><summary>Настройки подключения · {p.mode==='auto'?'Авто':'Вручную'}</summary>
@@ -116,7 +116,7 @@ function HostConnectionPanel(){
       {status?.paired&&!status.blocked&&<Switch label="Управление движками с клиента" checked={Boolean(status.engine_control)} disabled={!ready} onChange={value=>void action.perform('/local/engine-control',{enabled:value})}/>}
       </section><NetworkDashboard/>
       {(status?.error||action.error||error||pairing.error)&&<p className="settings-feedback" data-error="true">{error||action.error||status?.error||pairing.error?.message}</p>}
-    </div></section>;
+    </CollapsiblePanel>;
 }
 function NetworkDashboard(){
   const query=useOwner<Network>('network','/local/network-dashboard',2000);
@@ -142,19 +142,21 @@ export function RuntimeSettings(){
     const result=await action.perform<{runtime?:Runtime}>('/devices/runtime/install',{version:version.trim(),confirmed:true});
     if(result.ok)setNotice(result.data?.runtime?.version?'Pi '+result.data.runtime.version+' установлен и выбран.':'Установка завершена.');
   }
-  return <section className="panel"><header className="panel-header"><h2>Pi Runtime</h2><span className="secondary">{selected?'Pi '+selected.version:selection.data?.supported?'Не установлен':'—'}</span></header>
-    <div className="panel-body react-editor-body">
-      <QueryState data={selection.data} pending={selection.isPending} error={selection.error}>
-        {selection.data&&!selection.data.supported?<p className="secondary">Управляемая установка доступна на Windows.</p>:selection.data&&<>
-          <form className="react-composer-actions" onSubmit={e=>{e.preventDefault();if(!disabled&&validVersion(version.trim()))void install();}}><input type="text" aria-label="Версия Pi" value={version} disabled={disabled} onChange={e=>setVersion(e.target.value)}/><button type="submit" disabled={disabled||!validVersion(version.trim())}>Установить</button></form>
-          <QueryState data={inventory.data} pending={inventory.isPending} error={inventory.error}>
-            {[...(inventory.data?.runtimes??[])].sort((a,b)=>Number(sameRoot(b.root,selected?.root))-Number(sameRoot(a.root,selected?.root))).map(runtime=>{const current=sameRoot(runtime.root,selected?.root);const id=runtime.root.split(/[\\/]/).pop()!;return <div key={runtime.root} className="react-batch-entry"><strong>Pi {runtime.version} · {id.slice(-8)}</strong>{current?<span className="secondary">Выбрана</span>:<button className="unload" disabled={disabled} onClick={()=>{if(window.confirm('Удалить Pi '+runtime.version+'?'))void action.perform('/devices/runtime/remove',{id,confirmed:true});}}>Удалить</button>}</div>;})}
-            {inventory.data?.warnings.map(warning=><p className="secondary" key={warning}>{warning}</p>)}
-          </QueryState></>}
-      </QueryState>
-      <button className="unload" disabled={!ownerReady()||action.pending||selection.isFetching||inventory.isFetching} onClick={()=>void Promise.all([selection.refetch(),inventory.refetch()])}>Обновить</button>
-      {action.pending&&<p role="status">Операция Pi Runtime выполняется…</p>}{notice&&<p className="secondary">{notice}</p>}{action.error&&<p className="settings-feedback" data-error="true">{action.error}</p>}
-    </div></section>;
+  const refresh=<button type="button" className="terminal-mode runtime-refresh" aria-label="Обновить список установленных версий" title="Обновить список установленных версий" disabled={!ownerReady()||action.pending||selection.isFetching||inventory.isFetching} onClick={()=>void Promise.all([selection.refetch(),inventory.refetch()])}><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2 6M20 4v7h-7"/></svg></button>;
+  return <CollapsiblePanel name="pi-runtime" title="Pi Runtime" className="runtime-panel" bodyClass="runtime-panel-body" actions={refresh}>
+    <div className="runtime-current"><span className="runtime-current-icon"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="m7 9 3 3-3 3m6 0h4"/></svg></span><div className="runtime-current-info"><span className="secondary">Выбранная версия</span><strong>{selected?'Pi '+selected.version:selection.data?.supported?'Не установлен':'—'}</strong><p className="secondary">{selected?'Защищённый Pi Runtime':selection.isError?'Не удалось получить данные':'Выбери версию для установки.'}</p></div><span className="runtime-state" role="status" data-state={action.pending?'waiting':selected?'ready':'waiting'}>{action.pending?'Операция…':selected?'Готов':'Ожидание'}</span></div>
+    <QueryState data={selection.data} pending={selection.isPending} error={selection.error}>
+      {selection.data&&!selection.data.supported?<p className="secondary">Управляемая установка доступна на Windows.</p>:selection.data&&<>
+        <form className="runtime-install-form" onSubmit={e=>{e.preventDefault();if(!disabled&&validVersion(version.trim()))void install();}}><label htmlFor="compute-pi-version">Установить версию</label><div className="runtime-install-controls"><input id="compute-pi-version" type="text" aria-label="Версия Pi" spellCheck={false} autoComplete="off" maxLength={32} value={version} disabled={disabled} onChange={e=>setVersion(e.target.value)}/><button type="submit" disabled={disabled||!validVersion(version.trim())}>Установить</button></div><p className="secondary">Укажи latest или точную версию (например, 1.2.3). После установки версия станет выбранной.</p></form>
+        <div className="runtime-inventory"><div className="runtime-inventory-heading"><h3>Установленные версии</h3><span className="secondary">{inventory.data?.runtimes.length??'—'}</span></div>
+        <QueryState data={inventory.data} pending={inventory.isPending} error={inventory.error}>
+          <ul className="runtime-list" aria-label="Установленные версии Pi">{[...(inventory.data?.runtimes??[])].sort((a,b)=>Number(sameRoot(b.root,selected?.root))-Number(sameRoot(a.root,selected?.root))).map(runtime=>{const current=sameRoot(runtime.root,selected?.root);const id=runtime.root.split(/[\\/]/).pop()!;return <li key={runtime.root} className="runtime-version-row"><div className="runtime-version-info"><strong>Pi {runtime.version}</strong><span className="secondary">{id}</span></div>{current?<span className="runtime-state" data-state="ready">Выбрана</span>:<button className="unload" disabled={disabled} onClick={()=>{if(window.confirm('Удалить Pi '+runtime.version+'?'))void action.perform('/devices/runtime/remove',{id,confirmed:true});}}>Удалить</button>}</li>;})}</ul>
+          {inventory.data&&!inventory.data.runtimes.length&&<p className="secondary">Нет установленных версий.</p>}{inventory.data?.warnings.map(warning=><p className="secondary" key={warning}>{warning}</p>)}
+        </QueryState></div></>}
+    </QueryState>
+    {action.pending&&<p className="runtime-feedback secondary" role="status">Операция Pi Runtime выполняется…</p>}{notice&&<p className="secondary">{notice}</p>}{action.error&&<p className="settings-feedback" data-error="true">{action.error}</p>}
+    <p className="secondary runtime-footnote">Одна установка для локальных и клиентских задач. Выбранная версия защищена от удаления. Для активных удалённых сессий новая версия применяется при следующем подключении.</p>
+  </CollapsiblePanel>;
 }
 export function LauncherSettings(){
   const query=useOwner<Launcher>('launcher','/local/launcher',2000);
@@ -164,9 +166,9 @@ export function LauncherSettings(){
   const data=query.data;
   useEffect(()=>{if(accepted&&data&&!data.pending){setNotice(data.result?.id===accepted?'Запрос обработан в Windows.':'Запрос больше не ожидает подтверждения. Проверь состояние приложения.');setAccepted(undefined);}},[data,accepted]);
   if(!ownerPage()||!data?.settings)return null;
-  return <section className="panel"><header className="panel-header"><h2>Приложение</h2></header><div className="panel-body launcher-body">
-    <div className="launcher-identity"><span className="launcher-mark" aria-hidden="true">L✦</span><div><strong>Lyra</strong><p className="secondary">Управление приложением на этом ПК</p></div></div>
+  return <CollapsiblePanel name="launcher" title="Приложение" bodyClass="launcher-body">
+    <div className="launcher-identity"><span className="launcher-mark" aria-hidden="true">L<svg width="14" height="14" viewBox="32 11 23 23"><path d="M43.5 11C44.8 18.9 47 21.2 54.4 22.5C47 23.8 44.8 26.1 43.5 34C42.2 26.1 40 23.8 32.6 22.5C40 21.2 42.2 18.9 43.5 11Z" fill="currentColor"/></svg></span><div><strong>Lyra</strong><p className="secondary">Управление приложением на этом ПК</p></div></div>
     <div className="launcher-rows">{([['update','Проверить','Обновления','Проверить новую версию. При наличии обновления Lyra может перезапуститься.','M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4'],['restart','Перезапустить','Перезапуск','Перезапустить приложение и его рабочий сервер.','M20 11a8 8 0 1 0-2 6M20 4v7h-7'],['logs','Открыть','Журналы','Открыть папку логов в проводнике Windows.','M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v10H3z'],['quit','Выйти','Завершение работы','Остановить Lyra. Активные задачи могут прерваться.','M12 3v9M6 6a9 9 0 1 0 12 0']] as const).map(([name,label,title,description,path])=><div key={name} className={'launcher-row'+(name==='quit'?' launcher-danger':'')}><span className="launcher-row-icon"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={path}/></svg></span><div className="launcher-row-copy"><strong>{title}</strong><p className="secondary">{description}</p></div><button className="unload" disabled={!ownerReady()||query.isError||action.pending||data.pending||!!accepted} onClick={async()=>{const result=await action.perform<{id:string}>('/local/launcher',{action:name});if(result.ok){setAccepted(result.data.id);setNotice('Подтверди действие в локальном окне Windows.');await query.refetch();}}}>{label}</button></div>)}</div>
     {(data.pending||accepted)&&<p className="secondary">Подтверди действие в локальном окне Windows.</p>}{notice&&<p className="secondary">{notice}</p>}{action.error&&<p className="settings-feedback" data-error="true">{action.error}</p>}
-  </div></section>;
+  </CollapsiblePanel>;
 }
