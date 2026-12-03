@@ -62,6 +62,7 @@ pub(super) fn routes(state: Shared) -> Router {
         .route("/local/api-connections/probe",post(probe_api_connection))
         .route("/local/api-connections/remove",post(remove_api_connection))
         .route("/local/api-chat",post(api_chat))
+        .route("/local/api-project-grant",post(set_api_project_grant))
         .route("/local/viewer", get(viewer_status))
         .route("/local/token", post(token))
         .route("/local/probe", post(probe))
@@ -239,7 +240,7 @@ async fn status(State(state): State<Shared>) -> Result<Json<Value>, ApiError> {
 #[serde(tag="action",rename_all="snake_case",deny_unknown_fields)]
 enum ApiChat{
     Read{id:String},
-    Start{id:String,model:String,prompt:String,request_id:String,#[serde(default)] options:super::api_stream::Options},
+    Start{id:String,model:String,prompt:String,request_id:String,#[serde(default)] options:super::api_stream::Options,#[serde(default)] scope:Option<super::api_workspace::Scope>},
     Stop{id:String,request_id:String},
     Clear{id:String},
 }
@@ -247,11 +248,19 @@ async fn api_chat(State(state):State<Shared>,Json(input):Json<ApiChat>)->Result<
     let catalog=&state.api_catalog;
     let value=match input{
         ApiChat::Read{id}=>catalog.chat_view(&id),
-        ApiChat::Start{id,model,prompt,request_id,options}=>catalog.chat_start(&id,model,prompt,request_id,options),
+        ApiChat::Start{id,model,prompt,request_id,options,scope}=>catalog.chat_start(&id,model,prompt,request_id,options,scope,|scope|super::api_workspace::Access::acquire(&state.projects,&state.queue,&id,scope)),
         ApiChat::Stop{id,request_id}=>catalog.chat_stop(&id,&request_id).and_then(|_|catalog.chat_view(&id)),
         ApiChat::Clear{id}=>catalog.chat_clear(&id).and_then(|_|catalog.chat_view(&id)),
     }.map_err(failed)?;
     Ok(Json(value))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApiProjectGrant{client_project_id:String,api_id:String,enabled:bool}
+async fn set_api_project_grant(State(state):State<Shared>,Json(input):Json<ApiProjectGrant>)->Result<StatusCode,ApiError>{
+    if input.enabled&&!state.api_catalog.contains(&input.api_id){return Err(failed("Unknown external API connection"))}
+    state.projects.set_api_grant(Some(&input.client_project_id),&input.api_id,input.enabled).map_err(failed)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 async fn add_api_connection(State(state):State<Shared>,Json(input):Json<api_catalog::Add>)->Result<StatusCode,ApiError>{
     state.api_catalog.add(input).map_err(failed)?;Ok(StatusCode::NO_CONTENT)
@@ -260,7 +269,8 @@ async fn add_api_connection(State(state):State<Shared>,Json(input):Json<api_cata
 #[serde(deny_unknown_fields)]
 struct ApiConnectionId{id:String}
 async fn remove_api_connection(State(state):State<Shared>,Json(input):Json<ApiConnectionId>)->Result<StatusCode,ApiError>{
-    state.api_catalog.remove(&input.id).map_err(failed)?;Ok(StatusCode::NO_CONTENT)
+    state.api_catalog.remove(&input.id).map_err(failed)?;
+    state.projects.set_api_grant(None,&input.id,false).map_err(failed)?;Ok(StatusCode::NO_CONTENT)
 }
 async fn probe_api_connection(State(state):State<Shared>,Json(input):Json<ApiConnectionId>)->Result<StatusCode,ApiError>{
     state.api_catalog.clone().probe(input.id).await.map_err(failed)?;Ok(StatusCode::NO_CONTENT)

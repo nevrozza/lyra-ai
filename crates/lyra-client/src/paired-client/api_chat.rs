@@ -1,8 +1,8 @@
-//! Owner-entered chat only, independent of projects and Compute.
+//! Owner-entered chat; optional explicit guarded project capability.
 use std::{io,sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}}};
 use serde::Serialize;
 use serde_json::{Value,json};
-use super::{api_catalog::{Profile,Protocol},api_stream::{Output,Options,MAX_OUTPUT,MAX_ITEMS},api_tools};
+use super::{api_catalog::{Profile,Protocol},api_stream::{Output,Options,MAX_OUTPUT,MAX_ITEMS},api_tools,api_workspace::{Access,Scope},node_access::Admission};
 
 const MAX_TURNS:usize=24;
 const MAX_PROMPT:usize=32*1024;
@@ -13,12 +13,12 @@ struct Turn{
     request_id:String,prompt:String,options:Options,status:&'static str,output:Output,error:Option<String>,
 }
 #[derive(Default)]
-struct State{model:Option<String>,turns:Vec<Turn>,stop:Option<Arc<AtomicBool>>}
+struct State{model:Option<String>,scope:Option<Scope>,admission:Option<Admission>,turns:Vec<Turn>,stop:Option<Arc<AtomicBool>>}
 #[derive(Default)]
 pub(super) struct Chat{state:Mutex<State>}
 impl State{
     fn view(&self)->Value{
-        let mut v=json!({"model":self.model,"turns":self.turns});
+        let mut v=json!({"model":self.model,"scope":self.scope,"turns":self.turns});
         if self.stop.as_ref().is_some_and(|s|s.load(Ordering::Acquire)){
             if let Some(last)=v["turns"].as_array_mut().and_then(|a|a.last_mut()){last["status"]=json!("stopping");}
         }
@@ -39,18 +39,20 @@ impl Chat{
         if let Some(stop)=&state.stop{stop.store(true,Ordering::Release);}
         Ok(())
     }
-    pub(super) fn start(self:&Arc<Self>,profile:Profile,model:String,prompt:String,id:String,options:Options)->io::Result<Value>{
+    pub(super) fn start(self:&Arc<Self>,profile:Profile,model:String,prompt:String,id:String,options:Options,scope:Option<Scope>,authorize:impl FnOnce(&Scope)->io::Result<Access>)->io::Result<Value>{
         if prompt.trim().is_empty()||prompt.len()>MAX_PROMPT||id.is_empty()||id.len()>80||!id.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'){
             return Err(invalid("Invalid API chat message or request ID"))
         }
         if profile.protocol==Protocol::Compatible&&options!=Options::default(){return Err(invalid("Reasoning options require a native OpenAI connection"))}
         let mut state=self.state.lock().expect("API chat");
         if let Some(turn)=state.turns.iter().find(|t|t.request_id==id){
-            if state.model.as_deref()!=Some(model.as_str())||turn.prompt!=prompt||turn.options!=options{return Err(invalid("Request ID already belongs to a different message"))}
+            if state.model.as_deref()!=Some(model.as_str())||turn.prompt!=prompt||turn.options!=options||state.scope!=scope{return Err(invalid("Request ID already belongs to a different message"))}
             return Ok(state.view())
         }
         if state.stop.is_some(){return Err(invalid("This API connection already has a running generation"))}
         if state.model.as_ref().is_some_and(|m|m!=&model){return Err(invalid("Clear this conversation before changing models"))}
+        if !state.turns.is_empty()&&state.scope!=scope{return Err(invalid("Clear this conversation before changing project or mode"))}
+        if let Some(admission)=&state.admission{admission.check().map_err(|_|invalid("Project authorization changed; clear this conversation before continuing"))?;}
         let used=state.turns.iter().map(|t|t.prompt.len()+t.output.text.len()+t.output.reasoning.len()+serde_json::to_vec(&t.output.items).map_or(MAX_ITEMS,|v|v.len())).sum::<usize>();
         if state.turns.len()>=MAX_TURNS||used+prompt.len()+2*MAX_OUTPUT+MAX_ITEMS>MAX_HISTORY{return Err(invalid("Conversation limit reached; clear the conversation to continue"))}
         let mut messages=Vec::new();
@@ -63,7 +65,10 @@ impl Chat{
             }
         }
         messages.push(json!({"role":"user","content":prompt}));
+        let access=scope.as_ref().map(authorize).transpose()?;
         let stop=Arc::new(AtomicBool::new(false));
+        state.admission=access.as_ref().map(|a|a.admission.clone());
+        state.scope=scope;
         state.model=Some(model.clone());
         state.turns.push(Turn{request_id:id.clone(),prompt,options,status:"running",output:Output::default(),error:None});
         state.stop=Some(stop.clone());
@@ -73,12 +78,16 @@ impl Chat{
         tokio::spawn(async move{
             let worker=this.clone();let flag=stop.clone();let key=id.clone();
             let result=tokio::task::spawn_blocking(move||{
-                api_tools::generate(&profile,&model,&messages,options,&flag,&mut api_tools::NoTools,|output|{
+                let publish=|output:&Output|{
                     let mut state=worker.state.lock().expect("API chat");
                     if let Some(t)=state.turns.last_mut().filter(|t|t.request_id==key){
                         t.output=output.clone();
                     }
-                })
+                };
+                match access{
+                    Some(access)=>access.run(&profile,&model,&messages,options,&flag,publish),
+                    None=>api_tools::generate(&profile,&model,&messages,options,&flag,&mut api_tools::NoTools,publish),
+                }
             }).await.unwrap_or_else(|_|Err(invalid("API generation worker failed")));
             let mut state=this.state.lock().expect("API chat");
             let cancelled=stop.load(Ordering::Acquire);

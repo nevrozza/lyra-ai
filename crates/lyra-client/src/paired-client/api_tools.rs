@@ -7,8 +7,8 @@ use super::{api_catalog::{Profile,Protocol},api_stream::{self,Output,Options,MAX
 
 pub(super) const MAX_CALLS:usize=8;
 pub(super) const MAX_ARGUMENTS:usize=48*1024;
-const MAX_ROUNDS:usize=6;
-const MAX_TOTAL_CALLS:usize=24;
+const MAX_ROUNDS:usize=24;
+const MAX_TOTAL_CALLS:usize=96;
 const MAX_RESULT:usize=48*1024;
 const MAX_INPUT:usize=2*1024*1024;
 fn invalid(s:&str)->io::Error{io::Error::other(s)}
@@ -37,6 +37,8 @@ impl Call{
     }
 }
 pub(super) trait Toolset{
+    fn check(&self)->io::Result<()>{Ok(())}
+    fn finish(&mut self)->io::Result<()>{self.check()}
     fn definitions(&self)->Vec<Tool>;
     // Validation MUST be free of side effects. All calls in a round are
     // validated before the first one can execute.
@@ -91,6 +93,7 @@ fn run(
     let mut seen=BTreeSet::new();
     for i in 0..MAX_ROUNDS{
         check_stop(stop)?;
+        tools.check()?;
         check_history(&input,&result.items)?;
         let current=round(&input,&definitions,&mut |part|{
             // Publish only bounded text and summary; never partial arguments,
@@ -99,6 +102,7 @@ fn run(
             if append(&mut view.text,&part.text).is_ok()&&append(&mut view.reasoning,&part.reasoning).is_ok(){publish(&view);}
         })?;
         check_stop(stop)?;
+        tools.check()?;
         append(&mut result.text,&current.text)?;
         append(&mut result.reasoning,&current.reasoning)?;
         result.usage=if i==0{current.usage.clone()}else{total_usage(result.usage.as_ref(),current.usage.as_ref())};
@@ -108,6 +112,7 @@ fn run(
         result.items.extend(current.items.iter().cloned());
         if !calling{
             check_history(&input,&result.items)?;
+            tools.finish()?;
             publish(&result);
             return Ok(result)
         }
@@ -132,8 +137,10 @@ fn run(
             check_stop(stop)?;
             // Errors are not automatically retried. The tool adapter must
             // distinguish a normal tool-level rejection from uncertain effects.
+            tools.check()?;
             let value=tools.execute(&call.name,args)?;
             check_stop(stop)?;
+            tools.check()?;
             let serialized=serde_json::to_string(&value)?;
             if serialized.len()>MAX_RESULT{return Err(invalid("Tool result limit reached"))}
             let item=result_item(protocol,&call.id,&serialized);
