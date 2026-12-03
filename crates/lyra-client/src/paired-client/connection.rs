@@ -120,9 +120,10 @@ impl Manager {
         let ready = self.ready.clone();
         let synced = self.synced.clone();
         let allow_workspace = self.allow_workspace;
+        let node_id=format!("pc:{}",credentials.peer.fingerprint());
         let task = tokio::spawn(async move {
             client_connection::run_client(&credentials, initial, stop_rx, status, move |link| {
-                workspace::serve(link, projects.subscribe(), ready.clone(), synced.clone(), allow_workspace)
+                workspace::serve(link, projects.clone(), ready.clone(), synced.clone(), allow_workspace,node_id.clone())
             }).await
         });
         Running { stop, task }
@@ -325,9 +326,6 @@ impl Manager {
             }
             Action::Access(enabled) => {
                 if !self.allow_workspace { return Err(io::Error::other("Additional connections are inspection-only")); }
-                if enabled && (running.is_none() || self.store.load()?.is_none()) {
-                    return Err(io::Error::other("Pair a compute PC before granting workspace access"));
-                }
                 let result = node_access::set_blocked(!enabled);
                 // Even a failed write must close the current epoch; its
                 // permission outcome may be uncertain.
@@ -352,6 +350,7 @@ impl Manager {
                 self.probed = None;
                 self.view.send_modify(|view| { view.probed_endpoint = None; view.probed_node_id = None; });
                 if self.allow_workspace { node_access::set_blocked(true)?; }
+                if let Some(saved)=self.store.load().ok().flatten(){self.projects.set_worker_grant(None,&format!("pc:{}",saved.peer.fingerprint()),false)?;}
                 self.stop_current(running).await?;
                 self.store.clear()
             }

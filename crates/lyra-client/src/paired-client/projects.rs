@@ -1,6 +1,6 @@
 //! Owner-selected local project registry for the standalone client. The
 //! compute peer can only select a previously approved stable identifier.
-use std::{collections::BTreeMap, fs, io::{self, Read}, path::{Path, PathBuf}, sync::{Arc, Mutex}, time::{Duration, Instant}};
+use std::{collections::{BTreeMap,BTreeSet}, fs, io::{self, Read}, path::{Path, PathBuf}, sync::{Arc, Mutex}, time::{Duration, Instant}};
 use tokio::sync::watch;
 use serde_json::{Value, json};
 
@@ -25,6 +25,8 @@ struct Entry {
     // Empty values are intentional clears, not missing legacy settings.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     node_duties: BTreeMap<String,String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    worker_nodes: BTreeSet<String>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -37,6 +39,7 @@ pub(super) struct Approved {
     pub(super) project: Project,
     pub(super) profile: WorkspaceProfile,
     pub(super) guard: remote_fs::Root,
+    pub(super) worker_nodes: BTreeSet<String>,
 }
 
 fn invalid(message: impl Into<String>) -> io::Error {
@@ -98,6 +101,7 @@ impl Registry {
         }).collect();
         remote_workspaces::validate(&roots)?;
         for (index, entry) in self.entries.iter().enumerate() {
+            if entry.worker_nodes.len()>7||entry.worker_nodes.iter().any(|id|!valid_node_id(id)){return Err(invalid("Invalid additional worker grants"));}
             if entry.node_duties.len() > MAX_DUTY_NODES { return Err(invalid("Too many saved node duties")); }
             for (id,text) in &entry.node_duties { validate_duties(id,text)?; }
             if !entry.root.is_absolute() || entry.root.to_str().is_none() || entry.identity.is_empty()
@@ -141,7 +145,7 @@ impl Registry {
             getrandom::fill(&mut random).map_err(|error| invalid(error.to_string()))?;
             let id = random.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
             let name = name.unwrap_or_else(|| root.file_name().unwrap_or_default().to_string_lossy().into_owned());
-            self.entries.push(Entry { id: id.clone(), name, root, identity, enabled: true, native_checks, node_duties: BTreeMap::new() });
+            self.entries.push(Entry { id: id.clone(), name, root, identity, enabled: true, native_checks, node_duties: BTreeMap::new(),worker_nodes:BTreeSet::new() });
             Ok(id)
         }
     }
@@ -151,13 +155,14 @@ impl Registry {
             .ok_or_else(|| invalid("Unknown client project ID"))?;
         // Keep the old binding as a tombstone; never reassign its ID.
         entry.enabled = false;
+        entry.worker_nodes.clear();
         self.save(data)
     }
 
     pub(super) fn view(&self) -> serde_json::Value {
         serde_json::Value::Array(self.entries.iter().map(|entry| serde_json::json!({
             "id": entry.id, "name": entry.name, "root": entry.root,
-            "enabled": entry.enabled, "native_checks": entry.native_checks, "node_duties": entry.node_duties,
+            "enabled": entry.enabled, "native_checks": entry.native_checks, "node_duties": entry.node_duties,"worker_nodes":entry.worker_nodes,
         })).collect())
     }
 
@@ -177,6 +182,7 @@ impl Registry {
             },
             profile: WorkspaceProfile { root, native_checks: entry.native_checks },
             guard,
+            worker_nodes:entry.worker_nodes.clone(),
         })
     }
 }
@@ -235,7 +241,43 @@ impl Live {
         self.local.lock().expect("local projects").registry.entries.iter().any(|entry| entry.enabled)
     }
 
-    pub(super) fn subscribe(&self) -> watch::Receiver<Arc<Vec<Approved>>> { self.updates.subscribe() }
+    // Capture policy and its revocation generation under the same registry
+    // lock as owner grant changes; no new epoch can see the old grant with
+    // the newly rotated generation.
+    pub(super) fn epoch(&self)->io::Result<(Option<super::node_access::Admission>,watch::Receiver<Arc<Vec<Approved>>>)>{
+        let _local=self.local.lock().expect("local projects");
+        Ok((super::node_access::Admission::capture_optional()?,self.updates.subscribe()))
+    }
+
+    pub(super) fn worker_allowed(&self,project:&str,node:&str)->bool{
+        self.updates.borrow().iter().any(|p|p.project.id==project&&p.worker_nodes.contains(node))
+    }
+
+    pub(super) fn set_worker_grant(&self,project:Option<&str>,node:&str,enabled:bool)->io::Result<()>{
+        if !valid_node_id(node)||enabled&&project.is_none(){return Err(invalid("Invalid worker grant"))}
+        let mut local=self.local.lock().expect("local projects");
+        let mut next=local.registry.clone();
+        if let Some(id)=project{
+            let entry=next.entries.iter_mut().find(|p|p.id==id&&p.enabled).ok_or_else(||invalid("Unknown or disabled project"))?;
+            if enabled{
+                self.check_approved(id)?;
+                entry.worker_nodes.insert(node.into());
+            }else{entry.worker_nodes.remove(node);}
+        }else{for entry in &mut next.entries{entry.worker_nodes.remove(node);}}
+        let mut approved=Vec::new();
+        let mut unavailable=local.unavailable.clone();
+        for old in self.updates.borrow().iter(){
+            let entry=next.entries.iter().find(|p|p.id==old.project.id).expect("approved project");
+            match old.guard.duplicate(&old.profile.root){
+                Ok(guard)=>approved.push(Approved{project:old.project.clone(),profile:old.profile.clone(),guard,worker_nodes:entry.worker_nodes.clone()}),
+                Err(error)=>{unavailable.insert(old.project.id.clone(),error.to_string());}
+            }
+        }
+        super::node_access::change_policy(||next.save(&self.data))?;
+        local.registry=next;local.unavailable=unavailable;
+        self.updates.send_replace(Arc::new(approved));
+        Ok(())
+    }
 
     pub(super) fn view(&self) -> (Value, Value) {
         let mut local = self.local.lock().expect("local projects");
@@ -392,7 +434,7 @@ impl Live {
     fn surviving(&self, excluding: &str) -> io::Result<Vec<Approved>> {
         self.updates.borrow().iter().filter(|entry| entry.project.id != excluding).map(|entry| {
             Ok(Approved { project: entry.project.clone(), profile: entry.profile.clone(),
-                guard: entry.guard.duplicate(&entry.profile.root)? })
+                guard: entry.guard.duplicate(&entry.profile.root)?,worker_nodes:entry.worker_nodes.clone() })
         }).collect()
     }
 
@@ -450,6 +492,7 @@ impl Live {
         let entry = next.entries.iter_mut().find(|entry| entry.id == id)
             .ok_or_else(|| invalid("Unknown client project ID"))?;
         entry.enabled = false;
+        entry.worker_nodes.clear();
         let root = entry.root.clone();
         // Revocation must succeed even if some OTHER approved root has
         // disappeared. Exclude all now-invalid roots, never recapture.
@@ -457,7 +500,7 @@ impl Live {
         let mut unavailable = local.unavailable.clone();
         for old in self.updates.borrow().iter().filter(|old| old.project.id != id) {
             match old.guard.duplicate(&old.profile.root) {
-                Ok(guard) => approved.push(Approved { project: old.project.clone(), profile: old.profile.clone(), guard }),
+                Ok(guard) => approved.push(Approved { project: old.project.clone(), profile: old.profile.clone(), guard,worker_nodes:old.worker_nodes.clone() }),
                 Err(error) => { unavailable.insert(old.project.id.clone(), error.to_string()); }
             }
         }

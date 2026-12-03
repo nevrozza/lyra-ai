@@ -20,6 +20,9 @@ struct Session {
 impl Session {
     fn start(id: u64, approved: &Approved, admission: node_access::Admission) -> io::Result<Self> {
         admission.check()?;
+        // Acquire before acknowledging OpenWorkspace. Hold in the worker
+        // until it exits, including cancellation or transport loss.
+        let lease=node::project_lease(&approved.project.id)?;
         let guard = approved.guard.duplicate(&approved.profile.root)?;
         let profile = approved.profile.clone();
         let disconnected = Arc::new(AtomicBool::new(false));
@@ -27,6 +30,7 @@ impl Session {
         let (input, receiver) = mpsc::sync_channel(1);
         let (output, responses) = async_mpsc::channel(1);
         let worker = tokio::task::spawn_blocking(move || {
+            let _lease=lease;
             node::serve_workspace(profile, admission, receiver, &flag, guard, |frame| {
                 output.try_send(frame.to_vec()).map_err(|_| io::Error::other("Workspace reply channel closed or full"))
             })
@@ -74,18 +78,17 @@ impl Drop for Ready<'_> {
 /// force a new epoch. Never transfer a Node session across reconnects.
 pub(super) async fn serve(
     mut link: Link,
-    mut updates: watch::Receiver<Arc<Vec<Approved>>>,
+    projects: Arc<super::projects::Live>,
     ready: watch::Sender<Option<Handle>>,
     synced: watch::Sender<BTreeMap<String, u64>>,
-    allow_workspace: bool,
+    primary: bool,
+    node_id: String,
 ) -> io::Result<()> {
-    let handle = link.handle();
-    // An auxiliary connection NEVER publishes roots or creates a workspace
-    // session, even when the primary connection's global gate is open.
-    let admission = if allow_workspace { node_access::Admission::capture_optional()? } else { None };
-    let approved = updates.borrow_and_update().clone();
-    let initial = if admission.is_some() { approved.as_slice() } else { &[] };
-    let mapping = match publish(&handle, initial, true).await {
+    let handle=link.handle();
+    let (admission,mut updates)=projects.epoch()?;
+    let approved=updates.borrow_and_update().clone();
+    let initial=approved.iter().filter(|p|admission.is_some()&&(primary||p.worker_nodes.contains(&node_id))).collect::<Vec<_>>();
+    let mapping = match publish(&handle, &initial, true).await {
         Ok(mapping) => mapping,
         Err(error) if error.kind() == io::ErrorKind::InvalidData => return Err(error),
         Err(_) => return Ok(()),
@@ -99,7 +102,7 @@ pub(super) async fn serve(
     ready.send_replace(Some(handle.clone()));
     let _ready = Ready(&ready, &synced);
     let mut incoming_projects = updates.clone();
-    let sync = sync_additions(&handle, &mut updates, &synced, admission.as_ref());
+    let sync = sync_additions(&handle, &mut updates, &synced, admission.as_ref(),primary,&node_id);
     tokio::pin!(sync);
     let mut session: Option<Session> = None;
     let mut next_id = 1u64;
@@ -110,8 +113,8 @@ pub(super) async fn serve(
             let has_session = session.is_some();
             tokio::select! {
                 biased;
-                _ = revocation.tick(), if admission.is_some() => {
-                    if admission.as_ref().is_some_and(|admission| admission.revoked()) {
+                _ = revocation.tick() => {
+                    if admission.as_ref().map_or_else(||node_access::status().is_ok_and(|s|!s.blocked),|a|a.revoked()) {
                         break;
                     }
                 }
@@ -130,10 +133,13 @@ pub(super) async fn serve(
                                 continue;
                             };
                             let approved = incoming_projects.borrow_and_update().clone();
-                            let Some(project) = approved.iter().find(|project| project.project.id == project_id) else {
+                            let Some(project) = approved.iter().find(|project| project.project.id == project_id && (primary||project.worker_nodes.contains(&node_id))) else {
                                 reply.send(Outcome::Error("Project not approved on this client".into()))?;
                                 continue;
                             };
+                            if admission.revoked() || !synced.borrow().contains_key(&project_id) {
+                                reply.send(Outcome::Error("Project grant revoked or not synchronized".into()))?;continue;
+                            }
                             let id = next_id;
                             next_id = next_id.checked_add(1).ok_or_else(|| io::Error::other("Workspace session ID exhausted"))?;
                             match Session::start(id, project, admission.clone()) {
@@ -212,7 +218,7 @@ fn device_name() -> Option<String> {
         .filter(|name| lyra_protocol::client_link::valid_device_name(name))
 }
 
-async fn publish(handle: &Handle, approved: &[Approved], announce_name: bool) -> io::Result<BTreeMap<String, u64>> {
+async fn publish(handle: &Handle, approved: &[&Approved], announce_name: bool) -> io::Result<BTreeMap<String, u64>> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "Compute PC rejected or returned an invalid project manifest");
     for project in approved {
         project.guard.check().map_err(|error| io::Error::new(io::ErrorKind::InvalidData, format!("Approved project changed: {error}")))?;
@@ -257,12 +263,14 @@ async fn sync_additions(
     updates: &mut watch::Receiver<Arc<Vec<Approved>>>,
     synced: &watch::Sender<BTreeMap<String, u64>>,
     admission: Option<&node_access::Admission>,
+    primary:bool,node_id:&str,
 ) -> io::Result<()> {
     while updates.changed().await.is_ok() {
         let approved = updates.borrow_and_update().clone();
         let Some(admission) = admission else { continue; };
         if admission.revoked() { return Ok(()); }
-        let mapping = publish(handle, &approved, false).await?;
+        let selected=approved.iter().filter(|p|primary||p.worker_nodes.contains(node_id)).collect::<Vec<_>>();
+        let mapping = publish(handle, &selected, false).await?;
         if admission.revoked() { return Ok(()); }
         // An existing numeric project ID must remain immutable.
         if synced.borrow().iter().any(|(local, remote)| mapping.get(local) != Some(remote)) {
