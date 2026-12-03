@@ -1,4 +1,5 @@
 import {useEffect,useState} from 'react';
+import { ResizableColumns } from '../components/ResizableColumns';
 import {useConnection} from '../state/connections';
 import {useSetting} from '../state/model-data';
 import type { CSSProperties } from 'react';
@@ -51,4 +52,4 @@ export function SystemHardware() {
       <EngineStartup/><ResourceSettings data={data}/>
   </CollapsiblePanel>;
 }
-export function System(){return <div className="compute-system-layout"><div className="react-model-side"><SystemHardware/><RuntimeSettings/></div><div className="react-model-side"><HostConnection/><LauncherSettings/></div></div>;}
+export function System(){return <ResizableColumns name="system" className="compute-system-layout" label="Ширина системных панелей" left={<><SystemHardware/><RuntimeSettings/></>} right={<><HostConnection/><LauncherSettings/></>}/>;}
