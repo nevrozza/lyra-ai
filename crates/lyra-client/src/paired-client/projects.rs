@@ -30,6 +30,8 @@ struct Entry {
     node_duties: BTreeMap<String,String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     worker_nodes: BTreeSet<String>,
+    #[serde(default, skip_serializing_if="BTreeSet::is_empty")]
+    api_grants:BTreeSet<String>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -54,6 +56,8 @@ fn invalid(message: impl Into<String>) -> io::Error {
 fn valid_node_id(id: &str) -> bool {
     id.strip_prefix("pc:").is_some_and(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
 }
+
+fn valid_api_id(id:&str)->bool{id.strip_prefix("api:").is_some_and(|s|s.len()==32&&s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)))}
 
 fn validate_duties(id: &str, text: &str) -> io::Result<()> {
     if !valid_node_id(id) || text.len() > 8000 || text.contains('\0') {
@@ -107,6 +111,7 @@ impl Registry {
         remote_workspaces::validate(&roots)?;
         for (index, entry) in self.entries.iter().enumerate() {
             if entry.worker_nodes.len()>7||entry.worker_nodes.iter().any(|id|!valid_node_id(id)){return Err(invalid("Invalid additional worker grants"));}
+            if entry.api_grants.len()>8||entry.api_grants.iter().any(|id|!valid_api_id(id)){return Err(invalid("Invalid external API grants"))}
             if entry.node_duties.len() > MAX_DUTY_NODES { return Err(invalid("Too many saved node duties")); }
             for (id,text) in &entry.node_duties { validate_duties(id,text)?; }
             if !entry.root.is_absolute() || entry.root.to_str().is_none() || entry.identity.is_empty()
@@ -150,7 +155,7 @@ impl Registry {
             getrandom::fill(&mut random).map_err(|error| invalid(error.to_string()))?;
             let id = random.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
             let name = name.unwrap_or_else(|| root.file_name().unwrap_or_default().to_string_lossy().into_owned());
-            self.entries.push(Entry { id: id.clone(), name, root, identity, enabled: true, native_checks, parallel_allowed:true, node_duties: BTreeMap::new(),worker_nodes:BTreeSet::new() });
+            self.entries.push(Entry { id: id.clone(), name, root, identity, enabled: true, native_checks, parallel_allowed:true, node_duties: BTreeMap::new(),worker_nodes:BTreeSet::new(),api_grants:BTreeSet::new() });
             Ok(id)
         }
     }
@@ -161,13 +166,14 @@ impl Registry {
         // Keep the old binding as a tombstone; never reassign its ID.
         entry.enabled = false;
         entry.worker_nodes.clear();
+        entry.api_grants.clear();
         self.save(data)
     }
 
     pub(super) fn view(&self) -> serde_json::Value {
         serde_json::Value::Array(self.entries.iter().map(|entry| serde_json::json!({
             "id": entry.id, "name": entry.name, "root": entry.root,
-            "enabled": entry.enabled, "native_checks": entry.native_checks, "parallel_allowed":entry.parallel_allowed, "node_duties": entry.node_duties,"worker_nodes":entry.worker_nodes,
+            "enabled": entry.enabled, "native_checks": entry.native_checks, "parallel_allowed":entry.parallel_allowed, "node_duties": entry.node_duties,"worker_nodes":entry.worker_nodes,"api_grants":entry.api_grants,
         })).collect())
     }
 
@@ -252,6 +258,39 @@ impl Live {
     pub(super) fn epoch(&self)->io::Result<(Option<super::node_access::Admission>,watch::Receiver<Arc<Vec<Approved>>>)>{
         let _local=self.local.lock().expect("local projects");
         Ok((super::node_access::Admission::capture_optional()?,self.updates.subscribe()))
+    }
+
+    /// API data egress is a distinct owner grant, never inherited from a PC
+    /// pairing. Capture it and the revocation epoch under the registry lock.
+    pub(super) fn api_access(&self,project:&str,api:&str)->io::Result<(super::node_access::Admission,PathBuf,remote_fs::Root)>{
+        let local=self.local.lock().expect("local projects");
+        if !valid_api_id(api)||!local.registry.entries.iter().any(|e|e.id==project&&e.enabled&&e.api_grants.contains(api)){
+            return Err(invalid("External API is not authorized for this project"))
+        }
+        let admission=super::node_access::Admission::capture_optional()?.ok_or_else(||invalid("Workspace access is disabled"))?;
+        let approved=self.updates.borrow();
+        let entry=approved.iter().find(|p|p.project.id==project).ok_or_else(||invalid("Project not approved"))?;
+        let root=entry.profile.root.clone();
+        let guard=entry.guard.duplicate(&root)?;
+        admission.check()?;
+        Ok((admission,root,guard))
+    }
+
+    pub(super) fn set_api_grant(&self,project:Option<&str>,api:&str,enabled:bool)->io::Result<()>{
+        if !valid_api_id(api)||enabled&&project.is_none(){return Err(invalid("Invalid external API grant"))}
+        let mut local=self.local.lock().expect("local projects");
+        let mut next=local.registry.clone();
+        if let Some(id)=project{
+            let entry=next.entries.iter_mut().find(|p|p.id==id&&p.enabled).ok_or_else(||invalid("Unknown or disabled project"))?;
+            if enabled{self.check_approved(id)?;entry.api_grants.insert(api.into());}
+            else{entry.api_grants.remove(api);}
+        }else{for entry in &mut next.entries{entry.api_grants.remove(api);}}
+        if next.entries.iter().zip(&local.registry.entries).all(|(a,b)|a.api_grants==b.api_grants){return Ok(())}
+        // Rotate before persisting, so previously captured sessions cannot
+        // resume after revoke/regrant. No new Compute permissions are added.
+        super::node_access::change_policy(||next.save(&self.data))?;
+        local.registry=next;
+        Ok(())
     }
 
     pub(super) fn worker_allowed(&self,project:&str,node:&str)->bool{
@@ -514,6 +553,7 @@ impl Live {
             .ok_or_else(|| invalid("Unknown client project ID"))?;
         entry.enabled = false;
         entry.worker_nodes.clear();
+        entry.api_grants.clear();
         let root = entry.root.clone();
         // Revocation must succeed even if some OTHER approved root has
         // disappeared. Exclude all now-invalid roots, never recapture.
@@ -541,7 +581,7 @@ mod hub_policy_tests {
     #[test]
     fn legacy_entry_without_duties_loads() {
         let entry:Entry=serde_json::from_value(json!({"id":"a","name":"Project","root":"/tmp/project","identity":"test","enabled":true,"native_checks":false})).unwrap();
-        assert!(entry.node_duties.is_empty());assert!(entry.parallel_allowed);
+        assert!(entry.node_duties.is_empty());assert!(entry.parallel_allowed);assert!(entry.api_grants.is_empty());
     }
     #[test]
     fn node_duties_identity_and_size_validation() {
