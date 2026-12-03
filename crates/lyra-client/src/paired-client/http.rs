@@ -290,7 +290,7 @@ async fn set_api_project_grant(State(state):State<Shared>,Json(input):Json<ApiPr
 }
 #[derive(Deserialize)]
 #[serde(tag="action",rename_all="snake_case",deny_unknown_fields)]
-enum WebuiAction{Start{origin:String},Cancel,Probe,Revoke,Forget}
+enum WebuiAction{Start{origin:String},Cancel,Probe,Revoke,Forget,Diagnose{model:String,mode:super::webui_session::ProbeMode},StopDiagnostic}
 async fn webui_session_action(State(state):State<Shared>,Json(input):Json<WebuiAction>)->Result<StatusCode,ApiError>{
     match input{
         WebuiAction::Start{origin}=>state.webui_session.start(&origin),
@@ -298,6 +298,8 @@ async fn webui_session_action(State(state):State<Shared>,Json(input):Json<WebuiA
         WebuiAction::Probe=>state.webui_session.clone().probe(false).await,
         WebuiAction::Revoke=>state.webui_session.clone().probe(true).await,
         WebuiAction::Forget=>state.webui_session.forget(),
+        WebuiAction::Diagnose{model,mode}=>state.webui_session.diagnose(model,mode),
+        WebuiAction::StopDiagnostic=>state.webui_session.stop_diagnostic(),
     }.map_err(failed)?;
     Ok(StatusCode::NO_CONTENT)
 }
