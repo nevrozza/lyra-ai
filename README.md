@@ -13,7 +13,7 @@ run `bash Start-Lyra-Client.sh`, or on macOS build the native window with
 `bash Build-Lyra-Client-App.sh` and open `target/macos-client/Lyra Client.app`.
 On macOS, `bash Build-Lyra-Client-DMG.sh` packages a drag-to-Applications installer.
 The menu-bar item restores the window; closing it keeps local MCP running until Quit.
-The Mac client checks GitHub main on startup and rebuilds an approved update locally, like the Windows launcher; see [the update workflow](docs/lyra-client-migration.md#macos-distribution-and-updates).
+The Mac client checks GitHub main and builds available updates before starting its local MCP server, like the Windows launcher. While running, updates are checked only from Check for Updates in the menu bar; see [the update workflow](docs/lyra-client-migration.md#macos-distribution-and-updates).
 Open the local owner interfaces and
 pair using the PC-generated short code after checking the PC's IP and port. Existing managed Windows Pi runtimes
 are reused; first-time installation needs owner consent and installed

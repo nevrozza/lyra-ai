@@ -3,7 +3,7 @@ import WebKit
 
 // The Rust child remains the only owner of pairing, project authorization,
 // MCP and the network link. No native command bridge is exposed to web content.
-final class ClientApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate {
+final class ClientApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate, NSMenuItemValidation {
     private var window: NSWindow!
     private var web: WKWebView?
     private var child: Process?
@@ -19,7 +19,7 @@ final class ClientApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
         self?.prepareUpdate(stage: stage, revision: revision)
     }
     private var pendingUpdate: (stage: URL, revision: String)?
-    private var updateTimer: Timer?
+    private var startupInProgress = true
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         installMenu()
@@ -31,20 +31,21 @@ final class ClientApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
         window.minSize = NSSize(width: 440, height: 400)
         window.isReleasedWhenClosed = false
         window.center()
-        showStatus("Starting Lyra Client…")
+        showStatus("Checking for updates…\nAn available update is built before starting Lyra Client.")
+        localStatus("Checking for updates…")
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        // Do not admit MCP work until the single launch-time update attempt
+        // has settled. No timer, wake check or window-reopen check.
+        updater.checkAtStartup { [weak self] in self?.startInstalledClient() }
+    }
+
+    private func startInstalledClient() {
+        guard startupInProgress, !quitting else { return }
+        startupInProgress = false
+        localStatus("Starting local client…")
+        showStatus("Starting Lyra Client…")
         launch()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
-            guard let self = self, !self.quitting else { return }
-            self.updater.check(manual: false)
-        }
-        // Closing the window does not quit the menu-bar client. Check again
-        // while it remains running; SourceUpdater deduplicates offered SHAs.
-        updateTimer = Timer.scheduledTimer(withTimeInterval: 15 * 60, repeats: true) { [weak self] _ in
-            guard let self = self, !self.quitting else { return }
-            self.updater.check(manual: false)
-        }
     }
 
     private func installMenu() {
@@ -85,8 +86,15 @@ final class ClientApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
     }
 
     @objc private func checkUpdates(_ sender: Any?) {
-        guard !quitting else { return }
-        updater.check(manual: true)
+        guard !quitting, !startupInProgress else { return }
+        updater.checkManually()
+    }
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(checkUpdates(_:)) {
+            return !quitting && !startupInProgress
+        }
+        return true
     }
 
     private func prepareUpdate(stage: URL, revision: String) {
@@ -135,7 +143,16 @@ final class ClientApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
             alert.messageText = "Could not install update"
             alert.informativeText = error.localizedDescription
             alert.runModal()
-            NSApp.reply(toApplicationShouldTerminate: true)
+            if startupInProgress {
+                // The replacement transaction attempts to restore the old
+                // bundle. If it is usable, continue this launch; otherwise
+                // launch() reports the missing executable without running it.
+                quitting = false
+                NSApp.reply(toApplicationShouldTerminate: false)
+                startInstalledClient()
+            } else {
+                NSApp.reply(toApplicationShouldTerminate: true)
+            }
         }
     }
 
@@ -349,6 +366,7 @@ final class ClientApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
                 DispatchQueue.main.async { self.finishUpdate(childStatus: 0) }
                 return .terminateLater
             }
+            quitting = true
             return .terminateNow
         }
         // EOF asks the Rust supervisor to close and join its workspace

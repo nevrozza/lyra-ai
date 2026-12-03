@@ -931,18 +931,24 @@ commit when built from a clean Git checkout or the updater's exact
 commit archive. An unknown revision (e.g. a manually downloaded archive
 or modified working copy) is treated as eligible for an update.
 
-On launch, every 15 minutes while running, or Check for Updates in the menu
-bar, the client queries the uncached GitHub main reference. If that request
-fails, it tries a bounded public HTTPS Git reference lookup (no credentials).
-If the SHA differs, the owner can download and build that exact source
-archive. The build runs locally in a separate private
-staging directory next to the installed application, leaving the
-running MCP server and installed bundle intact. Rust/Cargo and Apple
+Once per launch, before starting the local MCP server, the client queries
+the uncached GitHub main reference. If that request fails, it tries a
+bounded public HTTPS Git reference lookup (no credentials).
+If the SHA differs, the exact source archive is automatically downloaded,
+built and installed before starting the client. The build runs locally in
+a separate private staging directory next to the installed application.
+Failed checks or builds fall back to the installed version, with diagnostics
+in the system log and, for failed builds, the staging build.log.
+There is no periodic background update check, including while the window
+is closed. Check for Updates in the menu bar or application menu runs a
+manual check and offers to build the update while the existing client runs. Rust/Cargo and Apple
 developer tools must remain installed on the Mac. The installation
 directory must be writable by the current user; updating directly from
 a mounted DMG is not supported. No administrator escalation is attempted.
 
-After a successful build, confirm Install and Restart. The wrapper
+A successful startup build is installed and the new application is opened
+automatically, without starting the old Rust child. For a manually requested
+update, confirm Install and Restart after a successful build. The wrapper
 requests graceful shutdown of the Rust child and only replaces the
 bundle after a clean exit. The old bundle is kept only temporarily
 while replacing the app. A failed replacement attempt restores it
@@ -952,7 +958,7 @@ replacement, the entire current staging directory (including the old
 bundle) is removed. No version history is maintained. If the new app
 fails to launch, reopen it manually or rebuild and reinstall it.
 Failed builds leave the installed bundle untouched and retain only
-their diagnostic build.log under normal cleanup. The failure dialog shows
+their diagnostic build.log under normal cleanup. For manual updates the failure dialog shows
 the exit status and a short log tail, with a button to open the full log. Existing staging
 directories from older versions are not swept automatically. If
 cleanup fails, the installed app is still usable and the remaining
@@ -964,7 +970,9 @@ This is a source-based development update channel, not signed binary
 release distribution. It trusts the fixed GitHub repository's main
 branch, HTTPS and the normal build dependency supply chain, like the
 Windows archive path. It does not independently verify commit signatures.
-The owner explicitly confirms building executable source and restarting.
+Launching the installed client authorizes the startup source update, like
+Windows. Manual updates during a running session require explicit owner
+confirmation before building and restarting.
 It uses local ad-hoc signing for automatic builds; replacing a Developer
 ID-signed build this way may change macOS privacy permission attribution.
 No Apple Developer account, Sparkle, release feed, published binaries,
