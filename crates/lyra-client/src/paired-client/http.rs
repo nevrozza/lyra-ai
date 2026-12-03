@@ -378,6 +378,10 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(mut message):
     }) {
         if message["method"] == "tools/list" {
             if let Some(tools) = reply["result"]["tools"].as_array_mut() {
+                if let Some(inspect) = tools.iter_mut().find(|tool| tool["name"] == "inspect") {
+                    inspect["description"] = json!("Inspect one execution node's own model catalog, Auto/routing evidence, context, benchmarks, hardware and concurrency. Select node_id from list_execution_nodes. No routing preferences are centralized or changed.");
+                    inspect["inputSchema"]["properties"]["node_id"] = json!({"type":"string","description":"Exact client execution node ID. Omit only for the current single-PC compatibility adapter."});
+                }
                 tools.push(registration_tool());
                 tools.push(json!({"name":"list_execution_nodes","description":"List client-owned execution nodes and their current availability, independent of any compute connection. Only ready nodes can run work.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true}}));
             }

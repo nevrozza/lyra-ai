@@ -67,3 +67,7 @@ Compare relevant scenario capability counts and verified elapsed time under the 
 ## Real delegation quality (descriptive only)
 
 Optionally label queued steps `quality:{category,complexity}` based on actual task. Compare category/complexity and sample counts in delegation_quality, not pooled success rates. Technical failures and missing review are excluded from the local review denominator; local review, orchestrator and user assessments are separate. After actual acceptance/rejection use record_delegation_feedback on original root ID, with only observed checks and evidence; use not_comparable for changed requirements/non-attributable evidence. Never impersonate user approval or invoke inference just for statistics. Data is bounded, descriptive, not calibrated probabilities or stable model identity; no automatic role/routing changes.
+
+## Node-local routing evidence
+
+In Lyra Client use `list_execution_nodes`, then `inspect` with the exact node_id to retrieve that node's live model and routing evidence. `inspect` without node_id is a single-PC compatibility path, not aggregated evidence. Compute retains ownership of its Auto settings, intelligence assignments, resource limits and benchmark records. A model identity is the pair (node_id, model ID); never assume equal memory fit or throughput across machines. The client owns project-specific duties and assignment routing, not per-machine settings.

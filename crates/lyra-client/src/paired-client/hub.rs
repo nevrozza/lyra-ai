@@ -21,6 +21,16 @@ pub(super) fn nodes(view: &connection::View, ready: bool) -> Value {
 pub(super) fn route_compute(message: &mut Value, node_id: Option<&str>) -> Result<(),String> {
     if message["method"] != "tools/call" { return Ok(()); }
     let name = message["params"]["name"].as_str().unwrap_or("");
+    if name == "inspect" {
+        if let Some(args) = message["params"]["arguments"].as_object_mut() {
+            if let Some(id) = args.remove("node_id") {
+                if id.as_str().is_none_or(|id| Some(id) != node_id) {
+                    return Err("Execution node unavailable; refresh list_execution_nodes".into());
+                }
+            }
+        }
+        return Ok(());
+    }
     let batch = match name {
         "enqueue_project_tasks" => &mut message["params"]["arguments"],
         "enqueue_and_wait" => &mut message["params"]["arguments"]["batch"],
@@ -95,6 +105,13 @@ mod tests {
         assert_eq!(result["projects"][0]["id"],7);
         assert_eq!(result["projects"][0]["node_duties"]["pc:one"],"client");
         assert_eq!(result["projects"].as_array().unwrap().len(),1);
+    }
+    #[test]
+    fn inspect_targets_node_without_modifying_local_routing_options() {
+        let mut request=json!({"method":"tools/call","params":{"name":"inspect","arguments":{"node_id":"pc:one","model":"rustingstrata::test","details":true}}});
+        assert!(route_compute(&mut request.clone(),Some("pc:two")).is_err());
+        assert!(route_compute(&mut request,Some("pc:one")).is_ok());
+        assert_eq!(request["params"]["arguments"],json!({"model":"rustingstrata::test","details":true}));
     }
     #[test]
     fn reject_other_node_instead_of_dispatching_to_pc() {
