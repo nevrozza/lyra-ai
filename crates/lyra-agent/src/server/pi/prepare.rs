@@ -13,9 +13,9 @@ const WORK_HANDOFF_RULE: &str = "\n\n# Work result\nVerify material claims with 
 
 const FILE_WORK_RULE: &str = "\n## Guarded file workflow (mandatory)\nBefore generating ANY edit or replacement content, read the current file in this run. For targeted edit read the relevant lines; whole-file write needs one complete current read, not a clipped or paginated excerpt. Prefer small targeted edits; never reconstruct a large existing file just to change a few lines. For a new file, inspect its parent/listing first. When prepare_write is advertised, call it with the path and create/edit/replace intent AFTER the read (or listing for create), BEFORE generating the write/edit payload; wait for success. Do not combine preflight and mutation in one tool-call batch. FILE_LOCKED: do independent work or report the dependency, never spin or bypass. READ_REQUIRED: read before generating again. FILE_CHANGED: reread the actual current version and reconcile a minimal patch, preserving other contributors; never resend an old replacement. A successful preflight is not a guarantee against external editors. Do not bypass guarded tools via shell.\n";
 
-const COMMAND_EXTENSION: &str = include_str!("../commands/pi-extension.ts");
+const COMMAND_EXTENSION: &str = lyra_workspace::pi_runtime::COMMAND_EXTENSION;
 const CODE_MODE_SKILL: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../defaults/skills/lyra-code-mode/SKILL.md"));
-const CODE_MODE_GUIDANCE: &str = include_str!("../commands/codemode-guidance.ts");
+const CODE_MODE_GUIDANCE: &str = lyra_workspace::pi_runtime::CODE_MODE_GUIDANCE;
 
 pub(super) fn append_code_mode_skill(instructions: &mut String, enabled: bool) {
     if enabled {
@@ -282,7 +282,7 @@ pub(super) async fn prepare<'a>(
         .map(|dir| dir.0.join("commands.ts"));
     if let Some(path) = &extension {
         let source = if benchmark_run.is_some(){include_str!("../commands/benchmark-tools.ts")}else{COMMAND_EXTENSION};
-        let provider_request = include_str!("../commands/provider-request.ts");
+        let provider_request = lyra_workspace::pi_runtime::PROVIDER_REQUEST;
         let source = format!("{source}\n{provider_request}\n{CODE_MODE_GUIDANCE}");
         tokio::fs::write(path, source)
             .await

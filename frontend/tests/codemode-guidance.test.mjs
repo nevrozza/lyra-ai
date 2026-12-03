@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import test from 'node:test';
-const source=readFileSync(new URL('../../crates/lyra-agent/src/server/commands/codemode-guidance.ts', import.meta.url),'utf8');
+const source=readFileSync(new URL('../../crates/lyra-workspace/src/pi-runtime/codemode-guidance.ts', import.meta.url),'utf8');
 const context=vm.createContext({});
 vm.runInContext(source,context);
 const failure=text=>({toolName:'codemode',isError:true,content:[{type:'text',text:'Script failed'},{type:'text',text:'Script error:\n'+text}]});
