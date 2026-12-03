@@ -75,8 +75,8 @@ fn selection(data:&Path)->io::Result<Option<Selection>>{
     Ok(Some(serde_json::from_slice(&bytes)?))
 }
 
-/// Only the local CLI can change the selection, under the Client process
-/// lock. Failed validation never replaces a previously selected generation.
+/// Only the local owner installer or CLI can change the selection, under
+/// the Client process lock. Failed validation never replaces the previous selection.
 pub(super) fn select(data:&Path,generation:String,entry:PathBuf)->io::Result<()>{
     let selection=Selection{generation,entry};
     resolve(data,&selection)?;
@@ -94,6 +94,58 @@ pub(super) fn status(data:&Path)->io::Result<Value>{
 pub(super) fn selected(data:&Path)->io::Result<Runtime>{
     let selection=selection(data)?.ok_or_else(||invalid("No local Client Pi runtime selected"))?;
     resolve(data,&selection)
+}
+
+#[derive(Clone,Default,Serialize)]
+struct InstallState{
+    busy:bool,
+    phase:Option<&'static str>,
+    requested_version:Option<String>,
+    error:Option<String>,
+}
+static INSTALL:std::sync::Mutex<InstallState>=std::sync::Mutex::new(InstallState{busy:false,phase:None,requested_version:None,error:None});
+
+pub(super) fn owner_status(data:&Path)->Value{
+    let mut value=status(data).unwrap_or_else(|error|json!({"selected":false,"error":error.to_string()}));
+    value["install_supported"]=json!(cfg!(unix));
+    value["install"]=json!(INSTALL.lock().unwrap_or_else(|e|e.into_inner()).clone());
+    #[cfg(unix)]
+    {
+        // Do not repeatedly traverse PATH on every UI status poll. These
+        // suggestions are revalidated when the owner starts an install.
+        static CANDIDATES:std::sync::OnceLock<Vec<PathBuf>>=std::sync::OnceLock::new();
+        value["node_roots"]=json!(CANDIDATES.get_or_init(super::runtime_install::candidates));
+    }
+    #[cfg(not(unix))]
+    {value["node_roots"]=json!([]);}
+    value
+}
+
+#[cfg(unix)]
+pub(super) fn start_install(data:PathBuf,node_root:PathBuf,version:String)->io::Result<()>{
+    let mut state=INSTALL.lock().map_err(|_|invalid("Pi installer state unavailable"))?;
+    if state.busy{return Err(invalid("Pi installation already in progress"))}
+    *state=InstallState{busy:true,phase:Some("validating"),requested_version:Some(version.clone()),error:None};
+    drop(state);
+    // Detached from the HTTP request, not from the owning Client process.
+    // Use a dedicated blocking worker and reactor for installation and the
+    // OS-confined smoke checks. Existing sessions keep their own generation.
+    tokio::spawn(async move{
+        let result=tokio::task::spawn_blocking(move||{
+            let reactor=tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+            reactor.block_on(super::runtime_install::install_with_progress(&data,&node_root,&version,|phase|{
+                INSTALL.lock().unwrap_or_else(|e|e.into_inner()).phase=Some(phase);
+            }))
+        }).await;
+        let mut state=INSTALL.lock().unwrap_or_else(|e|e.into_inner());
+        state.busy=false;
+        match result{
+            Ok(Ok(()))=>state.phase=Some("completed"),
+            Ok(Err(error))=>{state.phase=Some("failed");state.error=Some(error.to_string());}
+            Err(_)=>{state.phase=Some("failed");state.error=Some("Pi installer worker terminated".into());}
+        }
+    });
+    Ok(())
 }
 
 #[cfg(test)]

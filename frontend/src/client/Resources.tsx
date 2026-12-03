@@ -30,6 +30,41 @@ export function ClientSystemSettings({status}:{status?:Status}){
   {action.error&&<p className="settings-feedback" data-error="true">{action.error}</p>}
  </div></section>;
 }
+const piPhases:Record<string,string>={validating:'Проверка Node.js',resolving:'Разрешение зависимостей',installing:'Установка пакетов',verifying:'Проверка файлов',checking:'Проверка Pi в песочнице',publishing:'Активация версии',completed:'Установка завершена',failed:'Ошибка установки'};
+export function ClientPiRuntime({status}:{status?:Status}){
+ const runtime=status?.pi_runtime;
+ const action=useClientAction('pi-runtime');
+ const [nodeRoot,setNodeRoot]=useState('');
+ const [version,setVersion]=useState('latest');
+ const [custom,setCustom]=useState(false);
+ const roots=runtime?.node_roots??[];
+ const root=custom?nodeRoot:nodeRoot||roots[0]||'';
+ const busy=action.pending||!!runtime?.install?.busy;
+ const supported=runtime?.install_supported===true;
+ async function install(){
+  if(!root.trim()||!version.trim()||busy)return;
+  if(!await confirmAction('Установить официальный Pi из npm с выбранной доверенной дистрибуцией Node.js? Текущие сессии сохранят свою версию.'))return;
+  await action.perform('/local/pi-runtime/install',{node_root:root.trim(),version:version.trim()});
+ }
+ return <section className="panel"><header className="panel-header"><h2>Pi Runtime</h2><span className="secondary">{runtime?.selected?'Готов':runtime?'Не установлен':'—'}</span></header>
+  <div className="panel-body react-editor-body">
+   <p className="secondary">Агентный цикл для Chat и Work выполняется на этом устройстве. Compute предоставляет только инференс.</p>
+   {runtime?.generation&&<div className="client-item-title"><span>Активная версия</span><code>{runtime.generation}</code></div>}
+   {runtime?.sandbox&&<div className="client-item-title"><span>Песочница</span><code>{runtime.sandbox}</code></div>}
+   {runtime?.error&&<p className="settings-feedback" data-error="true">{runtime.error}</p>}
+   {runtime&&!supported&&<p className="secondary">Автоматическая установка для этой платформы ещё недоступна.</p>}
+   {supported&&<>
+    {roots.length>0&&<label>Node.js<select disabled={busy} value={custom?'custom':root} onChange={e=>{setCustom(e.target.value==='custom');setNodeRoot(e.target.value==='custom'?'':e.target.value);}}>{roots.map(path=><option key={path} value={path}>{path}</option>)}<option value="custom">Другая дистрибуция…</option></select></label>}
+    {(custom||!roots.length)&&<label>Каталог доверенной дистрибуции Node.js<input disabled={busy} value={nodeRoot} onChange={e=>setNodeRoot(e.target.value)} placeholder="/absolute/path/to/node" /></label>}
+    <p className="secondary">Нужен установленный Node.js с npm, вне папок проектов. Предпочтительна официальная standalone-дистрибуция.</p>
+    <label>Версия Pi<input disabled={busy} value={version} onChange={e=>setVersion(e.target.value)} placeholder="latest или 1.2.3"/></label>
+    <button className="unload" disabled={!status||busy||!root.trim()||!version.trim()} onClick={()=>void install()}>{busy?'Устанавливается…':runtime?.selected?'Обновить Pi':'Установить Pi'}</button>
+   </>}
+   {runtime?.install?.phase&&<p role="status" className="secondary">{piPhases[runtime.install.phase]??runtime.install.phase}{runtime.install.busy?'…':''}</p>}
+   {(action.error||runtime?.install?.error)&&<p className="settings-feedback" data-error="true">{action.error||runtime?.install?.error}</p>}
+  </div>
+ </section>;
+}
 export function ClientMcp({status}:{status?:Status}){
   const [config,setConfig]=useState('');
   const [error,setError]=useState('');

@@ -130,15 +130,51 @@ async fn smoke(runtime:&Runtime)->io::Result<()>{
     Ok(())
 }
 pub(super) async fn install(data:&Path,node_root:&Path,version:&str)->io::Result<()>{
-    if unsafe{libc::geteuid()}==0{return Err(invalid("Install Client Pi as the non-root owner"))}
-    if version!="latest"&&!version_ok(version){return Err(invalid("Use latest or an exact stable Pi version"))}
+    install_with_progress(data,node_root,version,|_|{}).await
+}
+pub(super) fn validate_source(node_root:&Path)->io::Result<(PathBuf,PathBuf,PathBuf)>{
     if !node_root.is_absolute(){return Err(invalid("Use an absolute trusted Node distribution root"))}
-    let node_root=node_root.canonicalize()?;
-    let node=node_root.join("bin/node").canonicalize()?;
-    let npm=node_root.join("lib/node_modules/npm/bin/npm-cli.js").canonicalize()?;
-    if !node.starts_with(&node_root)||!npm.starts_with(&node_root)||!node.is_file()||!npm.is_file(){
+    let root=node_root.canonicalize()?;
+    let node=root.join("bin/node").canonicalize()?;
+    let npm=root.join("lib/node_modules/npm/bin/npm-cli.js").canonicalize()?;
+    if !node.starts_with(&root)||!npm.starts_with(&root)||!node.is_file()||!npm.is_file(){
         return Err(invalid("Node/npm must be contained in the trusted distribution root"));
     }
+    let uid=unsafe{libc::geteuid()};
+    for path in [&node,&npm]{
+        for ancestor in path.ancestors(){
+            let meta=fs::metadata(ancestor)?;
+            if (meta.uid()!=0&&meta.uid()!=uid)||meta.mode()&0o022!=0{
+                return Err(invalid("Node distribution path is writable by other users; choose a trusted private or system installation"));
+            }
+        }
+    }
+    Ok((root,node,npm))
+}
+pub(super) fn candidates()->Vec<PathBuf>{
+    // These are suggestions only; never execute a binary discovered in PATH
+    // until the local owner confirms the resolved distribution.
+    let mut roots=vec![PathBuf::from("/opt/homebrew/opt/node"),PathBuf::from("/usr/local"),PathBuf::from("/usr")];
+    if let Some(path)=std::env::var_os("PATH"){
+        for bin in std::env::split_paths(&path).take(64){
+            if bin.file_name().is_some_and(|name|name=="bin"){
+                if let Some(root)=bin.parent(){roots.push(root.to_path_buf());}
+            }
+        }
+    }
+    let mut result=Vec::new();
+    for root in roots{
+        if let Ok((root,_,_))=validate_source(&root){
+            if !result.contains(&root){result.push(root);}
+        }
+    }
+    result
+}
+pub(super) async fn install_with_progress(data:&Path,node_root:&Path,version:&str,progress:impl Fn(&'static str))->io::Result<()>{
+    if unsafe{libc::geteuid()}==0{return Err(invalid("Install Client Pi as the non-root owner"))}
+    if version!="latest"&&!version_ok(version){return Err(invalid("Use latest or an exact stable Pi version"))}
+    progress("validating");
+    let (_,node,npm)=validate_source(node_root)?;
     let data=data.canonicalize()?;
     let base=private_base(&data)?;
     let scratch=tempfile::Builder::new().prefix("pi-install-").tempdir_in(&data)?;
@@ -148,10 +184,12 @@ pub(super) async fn install(data:&Path,node_root:&Path,version:&str)->io::Result
     fs::write(staged.path().join("package.json"),serde_json::to_vec(&json!({
         "name":"lyra-client-managed-pi","version":"1.0.0","private":true,"dependencies":{(PACKAGE):version}
     }))?)?;
+    progress("resolving");
     let mut resolve=npm_command(&node,&npm,scratch.path(),staged.path())?;
     run(resolve.args(["install","--package-lock-only"]),Duration::from_secs(300),"Resolve official Pi dependencies").await?;
     let lock=read_json(&staged.path().join("package-lock.json"))?;
     let installed=verify_lock(&lock,version)?;
+    progress("installing");
     let mut install=npm_command(&node,&npm,scratch.path(),staged.path())?;
     run(install.arg("ci"),Duration::from_secs(600),"Install locked Pi dependencies").await?;
     if read_json(&staged.path().join("package-lock.json"))?!=lock{
@@ -164,9 +202,11 @@ pub(super) async fn install(data:&Path,node_root:&Path,version:&str)->io::Result
     output.sync_all()?;
     drop(output);
     fs::set_permissions(&target,fs::Permissions::from_mode(0o700))?;
+    progress("verifying");
     check_tree(staged.path())?;
     let entry=inspect(staged.path(),&installed)?;
     let runtime=Runtime::new(staged.path().to_path_buf(),entry.clone(),&data)?;
+    progress("checking");
     smoke(&runtime).await?;
     super::pi_runner::probe(&runtime).await?;
     let mut random=[0u8;16];getrandom::fill(&mut random).map_err(|e|invalid(e.to_string()))?;
@@ -177,6 +217,7 @@ pub(super) async fn install(data:&Path,node_root:&Path,version:&str)->io::Result
     fs::rename(staged.path(),&destination)?;
     // A failed selection leaves the old selection untouched. The published
     // generation is not used until explicit selection succeeds.
+    progress("publishing");
     super::client_runtime::select(&data,generation,entry)?;
     println!("Installed and selected Client Pi {installed}");
     Ok(())

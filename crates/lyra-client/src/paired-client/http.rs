@@ -55,6 +55,7 @@ pub(super) fn routes(state: Shared) -> Router {
     static_routes()
         .merge(super::agent_settings::routes())
         .route("/local/status", get(status))
+        .route("/local/pi-runtime/install",post(install_client_pi))
         .route("/local/project-chat",post(project_chat))
         .route("/local/node-duties", post(set_node_duties))
         .route("/local/worker-grant",post(set_worker_grant))
@@ -246,6 +247,7 @@ async fn status(State(state): State<Shared>) -> Result<Json<Value>, ApiError> {
     };
     let (projects, project_approvals) = state.projects.view();
     Ok(Json(json!({
+        "pi_runtime":super::client_runtime::owner_status(&crate::data_directory()),
         "execution_nodes": execution_nodes(&state),
         "compute_nodes": all_controllers(&state).enumerate().map(|(slot,control)|slot_view(slot,control)).collect::<Vec<_>>(),
         "endpoint": format!("http://{}/mcp", state.owner.host()),
@@ -259,6 +261,30 @@ async fn status(State(state): State<Shared>) -> Result<Json<Value>, ApiError> {
         "approvals": approvals,
         "approval_error": approval_error,
     })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InstallClientPi{node_root:PathBuf,version:String}
+async fn install_client_pi(State(state):State<Shared>,Json(input):Json<InstallClientPi>)->Result<StatusCode,ApiError>{
+    #[cfg(not(unix))]
+    {
+        let _=(state,input.node_root,input.version);
+        Err((StatusCode::NOT_IMPLEMENTED,"Client Pi installer is not available on this platform".into()))
+    }
+    #[cfg(unix)]
+    {
+        // This is a separate owner-only /local/ operation, never a tool
+        // available to the MCP token, Compute peer, or project agent.
+        let (root,_,_)=super::runtime_install::validate_source(&input.node_root).map_err(failed)?;
+        let (projects,_)=state.projects.view();
+        if projects.as_array().into_iter().flatten().filter_map(|p|p["root"].as_str())
+            .any(|p|lyra_workspace::paths_overlap(&lyra_workspace::path_key(std::path::Path::new(p)),&lyra_workspace::path_key(&root))){
+            return Err(failed("Node distribution must be outside all registered project directories"))
+        }
+        super::client_runtime::start_install(crate::data_directory(),root,input.version).map_err(failed)?;
+        Ok(StatusCode::ACCEPTED)
+    }
 }
 
 #[derive(Deserialize)]
