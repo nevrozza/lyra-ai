@@ -13,7 +13,7 @@ export function initializeOwner(){
   }catch{ownerToken=fragment||null;if(fragment)history.replaceState(null,'',location.pathname+location.search);}
 }
 const readPaths=new Set(['/local/status','/local/viewer']);
-const writePaths=new Set(['/local/token','/local/probe','/local/pair','/local/forget','/local/endpoint','/local/reconnect','/local/engine','/local/access','/local/projects','/local/chat','/local/project-chat','/local/node-duties','/local/worker-grant','/local/project-parallel','/local/client-queue/cancel','/local/client-queue/abandon-api','/local/api-connections','/local/api-connections/probe','/local/api-connections/remove','/local/api-chat','/local/webui-session','/local/webui-chat','/local/api-project-grant']);
+const writePaths=new Set(['/local/token','/local/probe','/local/pair','/local/forget','/local/endpoint','/local/reconnect','/local/engine','/local/access','/local/projects','/local/chat','/local/project-chat','/local/chat-archive','/local/node-duties','/local/worker-grant','/local/project-parallel','/local/client-queue/cancel','/local/client-queue/abandon-api','/local/api-connections','/local/api-connections/probe','/local/api-connections/remove','/local/api-chat','/local/webui-session','/local/webui-chat','/local/api-project-grant']);
 export function clientPathAllowed(path:string,post:boolean){
   return post?writePaths.has(path)||/^\/local\/(?:compute-slots\/[0-7]|projects\/[A-Za-z0-9_-]+\/disable|project-approvals\/[A-Za-z0-9_-]+|approvals\/[A-Za-z0-9_-]+(?:\/stop)?)$/.test(path):readPaths.has(path)||/^\/local\/viewer\/pc:[a-f0-9]{64}$/.test(path);
 }
