@@ -40,10 +40,24 @@ impl Chat{
         Ok(())
     }
     pub(super) fn start(self:&Arc<Self>,profile:Profile,model:String,prompt:String,id:String,options:Options,scope:Option<Scope>,authorize:impl FnOnce(&Scope)->io::Result<Access>)->io::Result<Value>{
+        let protocol=profile.protocol;
+        self.start_with(protocol,model,prompt,id,options,scope,authorize,move |model,messages,options,access,flag,publish|{
+            match access{
+                Some(access)=>access.run(&profile,model,messages,options,flag,publish),
+                None=>api_tools::generate(&profile,model,messages,options,flag,&mut api_tools::NoTools,publish),
+            }
+        })
+    }
+    /// The chat owns history, deduplication and cancellation; transports own
+    /// credentials and network requests. Authorization remains synchronous.
+    pub(super) fn start_with(self:&Arc<Self>,protocol:Protocol,model:String,prompt:String,id:String,options:Options,scope:Option<Scope>,
+        authorize:impl FnOnce(&Scope)->io::Result<Access>,
+        generate:impl FnOnce(&str,&[Value],Options,Option<Access>,&AtomicBool,&mut dyn FnMut(&Output))->io::Result<Output>+Send+'static,
+    )->io::Result<Value>{
         if prompt.trim().is_empty()||prompt.len()>MAX_PROMPT||id.is_empty()||id.len()>80||!id.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'){
             return Err(invalid("Invalid API chat message or request ID"))
         }
-        if profile.protocol==Protocol::Compatible&&options!=Options::default(){return Err(invalid("Reasoning options require a native OpenAI connection"))}
+        if protocol==Protocol::Compatible&&options!=Options::default(){return Err(invalid("Reasoning options require a native OpenAI connection"))}
         let mut state=self.state.lock().expect("API chat");
         if let Some(turn)=state.turns.iter().find(|t|t.request_id==id){
             if state.model.as_deref()!=Some(model.as_str())||turn.prompt!=prompt||turn.options!=options||state.scope!=scope{return Err(invalid("Request ID already belongs to a different message"))}
@@ -78,16 +92,13 @@ impl Chat{
         tokio::spawn(async move{
             let worker=this.clone();let flag=stop.clone();let key=id.clone();
             let result=tokio::task::spawn_blocking(move||{
-                let publish=|output:&Output|{
+                let mut publish=|output:&Output|{
                     let mut state=worker.state.lock().expect("API chat");
                     if let Some(t)=state.turns.last_mut().filter(|t|t.request_id==key){
                         t.output=output.clone();
                     }
                 };
-                match access{
-                    Some(access)=>access.run(&profile,&model,&messages,options,&flag,publish),
-                    None=>api_tools::generate(&profile,&model,&messages,options,&flag,&mut api_tools::NoTools,publish),
-                }
+                generate(&model,&messages,options,access,&flag,&mut publish)
             }).await.unwrap_or_else(|_|Err(invalid("API generation worker failed")));
             let mut state=this.state.lock().expect("API chat");
             let cancelled=stop.load(Ordering::Acquire);
