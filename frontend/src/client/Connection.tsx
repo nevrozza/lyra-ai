@@ -3,6 +3,7 @@ import {useState,useEffect} from 'react';
 import {endpoint,defaultPort} from '../state/endpoint';
 import {useClientAction} from './state';
 import type {Status} from './types';
+import {AdditionalComputers} from './AdditionalComputers';
 function pairingCode(value:string){const code=value.toUpperCase().replace(/[^A-HJ-NP-Z2-9]/g,'').slice(0,6);return code.length>3?code.slice(0,3)+'-'+code.slice(3):code;}
 export function ClientConnection({status}:{status?:Status}){
   const action=useClientAction('pairing');
@@ -22,9 +23,9 @@ export function ClientConnection({status}:{status?:Status}){
     const result=await action.perform('/local/probe',{endpoint:address});
     if(result.ok){const time=Date.now();setNow(time);setChecked({endpoint:address,until:time+300000});}
   }
-  return <section className="panel"><header className="panel-header"><h2>Вычислительные ноды</h2></header><div className="panel-body react-editor-body">
-    <p className="secondary">Lyra Client хранит проекты и управляет подключениями исполнителей. Пока доступна одна Compute-нода.</p>
-    {status?.execution_nodes?.map(node=><div key={node.id} className="client-item"><div className="client-item-title"><strong>{node.name}</strong><span className="secondary">{node.status==='ready'?'Подключена':'Не в сети'}</span></div><code>{node.endpoint}</code><span className="secondary">{node.providers.join(' · ')}</span></div>)}
+  return <><section className="panel"><header className="panel-header"><h2>Основной Compute</h2></header><div className="panel-body react-editor-body">
+    <p className="secondary">Текущий исполнитель проектов и задач. Настройки моделей и движков хранятся на самом ПК.</p>
+    {status?.execution_nodes?.filter(node=>node.slot===0||node.slot===undefined).map(node=><div key={node.id} className="client-item"><div className="client-item-title"><strong>{node.name}</strong><span className="secondary">{node.status==='ready'?'Подключена':'Не в сети'}</span></div><code>{node.endpoint}</code><span className="secondary">{node.providers.join(' · ')}</span></div>)}
     {!paired&&!status?.credential_error&&<>
       <div className="lyra-pairing-steps" aria-label="Этапы сопряжения"><span data-active={!verified}>1 · Проверка адреса</span><span data-active={verified}>2 · Код сопряжения</span></div>
       <form className="react-editor-body" onSubmit={e=>{e.preventDefault();if(!locked&&address)void probe();}}>
@@ -50,5 +51,5 @@ export function ClientConnection({status}:{status?:Status}){
     {paired&&!status?.access&&!status?.credential_error&&!status?.access_error&&!status?.failed_cleanup&&<button disabled={locked} onClick={async()=>{if(await confirmAction('Разрешить доверенному ПК доступ к включённым проектам?'))void action.perform('/local/access',{enabled:true});}}>Восстановить доступ</button>}
     {status?.access_error&&<button className="unload" disabled={!status||action.pending} onClick={()=>void action.perform('/local/access',{enabled:false})}>Сбросить повреждённое состояние доступа</button>}
     {action.error&&<p className="settings-feedback" data-error="true">{action.error}</p>}
-  </div></section>;
+  </div></section><AdditionalComputers status={status}/></>;
 }

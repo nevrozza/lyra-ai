@@ -9,7 +9,7 @@ export function Gauge({name,value,detail}:{name:string;value?:number|null;detail
   return <div className="metric"><span>{name}</span><output>{detail??(value==null?'—':Math.round(value)+'%')}</output>{value!=null&&<meter min={0} max={100} value={Math.max(0,Math.min(100,value))} aria-label={name}/>}</div>;
 }
 export function MemoryGauge({name,memory}:{name:string;memory?:Memory|null}){return <Gauge name={name} value={memory&&memory.total>0?memory.used/memory.total*100:null} detail={memory?gib(memory.used)+' / '+gib(memory.total):'Нет данных'}/>;}
-const ProviderPanel=memo(function ProviderPanel({name,provider,rs}:{name:string;provider?:Provider;rs:boolean}){
+export const ProviderPanel=memo(function ProviderPanel({name,provider,rs}:{name:string;provider?:Provider;rs:boolean}){
   return <div className="client-provider"><strong>{name}</strong><p className="secondary">{provider?.catalog?'Доступен · '+provider.catalog.total+' моделей':'Каталог недоступен'}</p>
     {rs?<p className="secondary">{provider?.residency?.loading?'Загружается':provider?.residency?.model?'Загружена: '+provider.residency.model:provider?.residency?'Нет загруженной модели':'Состояние неизвестно'}</p>:<>{provider?.loaded?.map(model=><p className="secondary" key={model.name}>Загружена: {model.name} · VRAM {gib(model.size_vram)} · контекст {model.context_length??'—'}</p>)}{!provider?.loaded?.length&&<p className="secondary">{provider?.loaded?'Нет загруженных моделей':'Состояние неизвестно'}</p>}</>}
     {provider?.catalog&&<div className="model-catalog">{provider.catalog.names.map(model=><code key={model}>{model}</code>)}{provider.catalog.total>provider.catalog.names.length&&<p className="secondary">Показано {provider.catalog.names.length} из {provider.catalog.total}</p>}</div>}

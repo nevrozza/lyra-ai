@@ -77,9 +77,12 @@ pub(super) async fn serve(
     mut updates: watch::Receiver<Arc<Vec<Approved>>>,
     ready: watch::Sender<Option<Handle>>,
     synced: watch::Sender<BTreeMap<String, u64>>,
+    allow_workspace: bool,
 ) -> io::Result<()> {
     let handle = link.handle();
-    let admission = node_access::Admission::capture_optional()?;
+    // An auxiliary connection NEVER publishes roots or creates a workspace
+    // session, even when the primary connection's global gate is open.
+    let admission = if allow_workspace { node_access::Admission::capture_optional()? } else { None };
     let approved = updates.borrow_and_update().clone();
     let initial = if admission.is_some() { approved.as_slice() } else { &[] };
     let mapping = match publish(&handle, initial, true).await {

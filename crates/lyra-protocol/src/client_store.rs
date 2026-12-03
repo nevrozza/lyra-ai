@@ -281,6 +281,16 @@ impl ClientStore {
         Ok(Self { store: Store::open(base, "client-peer")? })
     }
 
+    /// Separate pinned credentials per additional compute connection. Slot
+    /// zero retains the legacy on-disk store for upgrades.
+    pub fn open_slot(base: &Path, slot: u8) -> io::Result<Self> {
+        match slot {
+            0 => Self::open(base),
+            1..=7 => Ok(Self { store: Store::open(base, &format!("client-peer-{slot}"))? }),
+            _ => Err(io::Error::new(io::ErrorKind::InvalidInput,"Invalid compute connection slot")),
+        }
+    }
+
     pub fn load(&self) -> io::Result<Option<Credentials>> {
         let Some(record) = self.store.read::<ClientRecord>()? else { return Ok(None); };
         if record.version != VERSION { return Err(invalid()); }
