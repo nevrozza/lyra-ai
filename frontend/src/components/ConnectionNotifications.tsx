@@ -18,6 +18,8 @@ export function ConnectionNotifications(){
   },[online,closed]);
   useEffect(()=>{
     const node=dialog.current;if(!node)return;
+    // Only react to outage transitions. Dismissing the native dialog leaves
+    // lost=true until a successful reconnect, so retries do not reopen it.
     if(lost&&!node.open)node.showModal();
     else if(!lost&&node.open)node.close();
   },[lost]);
@@ -35,8 +37,8 @@ export function ConnectionNotifications(){
   },[pairing.isSuccess,pairing.data]);
   return <>
     <div className="device-notifications" aria-live="polite">{toasts.map(toast=><DeviceToast key={toast.id} toast={toast} close={()=>setToasts(old=>old.filter(item=>item.id!==toast.id))}/>)}</div>
-    <dialog ref={dialog} className="lyra-disconnected-dialog" aria-labelledby="lyra-disconnected-title" aria-describedby="lyra-disconnected-detail" onCancel={event=>event.preventDefault()}>
-      <div className="lyra-disconnected-body"><span className="lyra-disconnected-icon" aria-hidden="true"><svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="M2 2l20 20M5 8a12 12 0 0 1 17 2M2 10l1-1m4 5a8 8 0 0 1 7-2m3 2 1 1m-8 3a3 3 0 0 1 4 0M12 21h.01"/></svg></span>
+    <dialog ref={dialog} className="lyra-disconnected-dialog" aria-labelledby="lyra-disconnected-title" aria-describedby="lyra-disconnected-detail">
+      <div className="lyra-disconnected-body"><button type="button" className="device-toast-close lyra-disconnected-close unload" aria-label="Закрыть диалог" title="Закрыть" onClick={()=>dialog.current?.close()}>×</button><span className="lyra-disconnected-icon" aria-hidden="true"><svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="M2 2l20 20M5 8a12 12 0 0 1 17 2M2 10l1-1m4 5a8 8 0 0 1 7-2m3 2 1 1m-8 3a3 3 0 0 1 4 0M12 21h.01"/></svg></span>
       <h2 id="lyra-disconnected-title">{closed?'Lyra остановлена':'Соединение с Lyra потеряно'}</h2>
       <p id="lyra-disconnected-detail" className="secondary">Проверь, что приложение запущено. Открытый чат сохранится.</p>
       <div className="lyra-reconnecting"><span className="lyra-reconnecting-dot" aria-hidden="true"/><span>Автоматическое переподключение…</span></div>
