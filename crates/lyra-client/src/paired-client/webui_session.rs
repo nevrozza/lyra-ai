@@ -1,5 +1,5 @@
 //! Native Open WebUI session API. No browser cookie access, password capture,
-//! Tether relay, or execution authority. The browser performs normal SSO.
+//! Tether relay, or workspace execution authority. The browser performs normal SSO.
 use std::{io::{self,Read,Write},net::{TcpListener,TcpStream},path::Path,sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}},time::{Duration,Instant,SystemTime,UNIX_EPOCH}};
 use base64::{Engine as _,engine::general_purpose::URL_SAFE_NO_PAD};
 use sha2::{Sha256,Digest};
@@ -44,7 +44,16 @@ impl Credentials{
 #[derive(Clone,Deserialize,Serialize)]
 #[serde(deny_unknown_fields)]
 struct Record{origin:String,credentials:Credentials,refresh_request:Option<String>}
+pub(super) fn webui_node(id:&str)->bool{
+    id.strip_prefix("webui:").is_some_and(|s|s.len()==32&&s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)))
+}
 impl Record{
+    // Bind grants to both the server and this exact authenticated session.
+    // Never expose the session UUID or derive authority from a display name.
+    fn node_id(&self)->String{
+        let hash=Sha256::digest(format!("{}\n{}",self.origin,self.credentials.session_id).as_bytes());
+        format!("webui:{}",hash[..16].iter().map(|b|format!("{b:02x}")).collect::<String>())
+    }
     fn validate(&self)->io::Result<()>{
         if origin(&self.origin)?!=self.origin||self.refresh_request.as_ref().is_some_and(|id|!valid_uuid(id)){return Err(invalid("Invalid saved native session"))}
         self.credentials.validate()
@@ -208,9 +217,37 @@ fn update_diagnostic(d:&mut Diagnostic,out:&Output,start:Instant){
 }
 struct Pending{origin:String,url:Option<String>,stop:Arc<AtomicBool>}
 #[derive(Default)]
-struct State{record:Option<Record>,pending:Option<Pending>,busy:bool,models:Option<Vec<String>>,error:Option<String>,diagnostic:Option<Diagnostic>,diagnostic_stop:Option<Arc<AtomicBool>>,chat:Arc<Chat>}
+struct State{record:Option<Record>,pending:Option<Pending>,busy:bool,project_active:bool,models:Option<Vec<String>>,error:Option<String>,diagnostic:Option<Diagnostic>,diagnostic_stop:Option<Arc<AtomicBool>>,chat:Arc<Chat>}
 pub(super) struct Session{store:WebuiSessionStore,state:Mutex<State>}
+pub(super) struct Reservation{session:Arc<Session>,record:Record}
+impl Drop for Reservation{
+    fn drop(&mut self){
+        let mut s=self.session.state.lock().expect("native session");
+        s.project_active=false;s.busy=false;
+    }
+}
+impl Reservation{
+    pub(super) fn generate(&self,model:&str,messages:&[Value],admission:&super::node_access::Admission,stop:&AtomicBool,publish:impl FnMut(&Output))->io::Result<Output>{
+        admission.check()?;
+        if stop.load(Ordering::Acquire){return Err(invalid("Generation stopped locally"))}
+        let record=self.session.refresh(self.record.clone())?;
+        admission.check()?;
+        if stop.load(Ordering::Acquire){return Err(invalid("Generation stopped locally"))}
+        chat_request(&record,model,messages,stop,publish)
+    }
+}
 impl Session{
+    pub(super) fn contains(&self,id:&str)->bool{
+        self.state.lock().expect("native session").record.as_ref().is_some_and(|r|r.node_id()==id)
+    }
+    pub(super) fn reserve(self:&Arc<Self>,id:&str,model:&str)->io::Result<Reservation>{
+        let mut s=self.state.lock().expect("native session");
+        if s.busy||s.chat.active()||s.pending.is_some(){return Err(invalid("Native session is busy"))}
+        let record=s.record.clone().filter(|r|r.node_id()==id&&r.credentials.refresh_expires_at>now()).ok_or_else(||invalid("Selected native session is unavailable or expired"))?;
+        if !s.models.as_ref().is_some_and(|m|m.iter().any(|name|name==model)){return Err(invalid("Discover and select an exact model first"))}
+        s.busy=true;s.project_active=true;s.error=None;
+        Ok(Reservation{session:self.clone(),record})
+    }
     pub(super) fn open(path:&Path)->io::Result<Self>{
         let store=WebuiSessionStore::open(path)?;
         let record=store.read::<Option<Record>>()?.flatten();
@@ -220,6 +257,7 @@ impl Session{
     pub(super) fn view(&self)->Value{
         let s=self.state.lock().expect("native session");
         json!({"origin":s.record.as_ref().map(|r|&r.origin).or_else(||s.pending.as_ref().map(|p|&p.origin)),
+            "node_id":s.record.as_ref().map(Record::node_id),"project_active":s.project_active,
             "signed_in":s.record.is_some(),"access_expires_at":s.record.as_ref().map(|r|r.credentials.expires_at),
             "refresh_expires_at":s.record.as_ref().map(|r|r.credentials.refresh_expires_at),
             "login_pending":s.pending.is_some(),"login_url":s.pending.as_ref().and_then(|p|p.url.as_ref()),
