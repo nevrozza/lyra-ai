@@ -27,7 +27,8 @@ impl Prepared{
         let cwd=root.join("empty");
         let config=root.join("config");
         fs::create_dir(&cwd)?;fs::create_dir(&config)?;
-        let mut spec=json!({"baseUrl":pi_broker::BASE_URL,"api":"openai-completions",
+        let api=if provider=="lyra-responses"{"openai-responses"}else{"openai-completions"};
+        let mut spec=json!({"baseUrl":pi_broker::BASE_URL,"api":api,
             "apiKey":pi_broker::TOKEN,"models":[{"id":model,"name":model,"contextWindow":context_tokens}]});
         if provider=="rustingstrata"{
             spec["compat"]=json!({"supportsDeveloperRole":false,"supportsStore":false});
@@ -359,10 +360,9 @@ fn chat_instructions(messages:&[Value],continuing:bool)->io::Result<(String,Stri
 /// context. Do not copy native reasoning history across different nodes.
 pub(super) async fn run_api_chat(runtime:&Runtime,profile:super::api_catalog::Profile,project:&str,model:&str,messages:&[Value],
     check:Check,stop:&AtomicBool,publish:impl FnMut(&Output))->io::Result<Output>{
-    if profile.protocol!=super::api_catalog::Protocol::Compatible{return Err(invalid("Expected compatible API profile"))}
     let context_tokens=profile.pi_context_tokens;
     let (instructions,prompt)=chat_instructions(messages,false)?;
-    run_text(TextRun{runtime,target:Target::Compatible(profile),project,model,context_tokens,
+    run_text(TextRun{runtime,target:Target::Api(profile),project,model,context_tokens,
         instructions:&instructions,prompt:&prompt,history:None,check,stop},publish).await
 }
 

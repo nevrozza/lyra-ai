@@ -136,7 +136,7 @@ pub(super) async fn execute_api(
     queue:std::sync::Arc<Queue>,projects:std::sync::Arc<super::projects::Live>,
     reservation:ExternalReservation,work:super::task_queue::ApiDispatch,
 )->io::Result<()>{
-    use super::{api_workspace::{Access,Scope,Mode},api_stream::Options};
+    use super::api_workspace::{Access,Scope,Mode};
     let id=work.id.clone();let node=work.assignment.node_id.clone();
     let queue_for_worker=queue.clone();
     let result=tokio::task::spawn_blocking(move||{
@@ -157,11 +157,10 @@ pub(super) async fn execute_api(
                 }
             };
         let output=match &reservation{
-            ExternalReservation::Api(r) if r.profile.protocol==super::api_catalog::Protocol::Compatible=>{
+            ExternalReservation::Api(r)=>{
                 let runtime=super::client_runtime::selected(&crate::data_directory())?;
-                access.run_pi_target(&runtime,super::pi_broker::Target::Compatible(r.profile.clone()),&scope.project_id,&work.assignment.model,&prompt,&stop,publish)
+                access.run_pi_target(&runtime,super::pi_broker::Target::Api(r.profile.clone()),&scope.project_id,&work.assignment.model,&prompt,&stop,publish)
             },
-            ExternalReservation::Api(r)=>access.run(&r.profile,&work.assignment.model,&messages,Options::default(),&stop,publish),
             ExternalReservation::Webui(r)=>access.run_webui(r,&work.assignment.model,&messages,&stop,publish),
         }?;
         Ok::<_,io::Error>(output)

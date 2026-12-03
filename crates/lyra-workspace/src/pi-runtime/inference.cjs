@@ -99,7 +99,9 @@ function send(operation, data = {}) {
     return { id, promise };
 }
 
-const ENDPOINT = "http://lyra-inference.invalid/v1/chat/completions";
+const ENDPOINT = process.env.LYRA_PI_BROKER_PROVIDER === "lyra-responses"
+    ? "http://lyra-inference.invalid/v1/responses"
+    : "http://lyra-inference.invalid/v1/chat/completions";
 const NativeRequest = globalThis.Request;
 const NativeResponse = globalThis.Response;
 const NativeStream = globalThis.ReadableStream;

@@ -143,8 +143,8 @@ fn execution_nodes(state: &StateData) -> Value {
             .filter_map(|p|p["id"].as_str()).collect::<Vec<_>>();
         let ready=api["models"].as_array().is_some_and(|m|!m.is_empty());
         let busy=api["chat_active"]==true||api["assignment_active"]==true||api["probing"]==true;
-        let uses_pi=api["protocol"]=="compatible";
-        let enabled=gate&&ready&&!project_ids.is_empty()&&(!uses_pi||pi_ready);
+        let uses_pi=true;
+        let enabled=gate&&ready&&!project_ids.is_empty()&&pi_ready;
         let mut schedule=reservations.get(id).cloned().unwrap_or_else(||json!({"queued":0,"reserved":false,"assignment":null}));
         schedule["api_busy"]=json!(busy);
         schedule["available_now"]=json!(enabled&&!busy&&schedule["reserved"]==false&&schedule["queued"]==0);
@@ -988,7 +988,7 @@ pub(super) async fn run_queue(state:Shared)->std::io::Result<()>{
                         .filter_map(|p|p["id"].as_str().map(str::to_owned)).collect::<BTreeSet<_>>();
                     if projects.is_empty(){continue}
                     let Some(reservation)=state.api_catalog.reserve(node) else{continue};
-                    if reservation.profile.protocol==api_catalog::Protocol::Compatible&&super::client_runtime::selected(&crate::data_directory()).is_err(){continue}
+                    if super::client_runtime::selected(&crate::data_directory()).is_err(){continue}
                     if let Some(work)=state.queue.claim_api(node,&projects,&reservation.models,|project,shared|
                         super::workspace_locks::project_lease(project,shared).is_ok())?{
                         workers.spawn(executor::execute_api(state.queue.clone(),state.projects.clone(),executor::ExternalReservation::Api(reservation),work));

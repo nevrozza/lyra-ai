@@ -103,7 +103,7 @@ impl Catalog{
             return Err(invalid("Stop and wait for the API connection before editing Pi context"))
         }
         let mut next=s.data.clone();
-        let p=next.profiles.iter_mut().find(|p|p.id==id&&p.protocol==Protocol::Compatible).ok_or_else(||invalid("Unknown compatible API connection"))?;
+        let p=next.profiles.iter_mut().find(|p|p.id==id).ok_or_else(||invalid("Unknown API connection"))?;
         p.pi_context_tokens=tokens;self.store.write(&next)?;s.data=next;Ok(())
     }
     pub(super) fn remove(&self,id:&str)->io::Result<()>{
