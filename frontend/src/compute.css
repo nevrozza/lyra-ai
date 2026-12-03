@@ -290,3 +290,8 @@
 .lyra-context-explanation{border-inline-start:2px solid var(--line);padding-inline-start:10px;margin-block:8px;overflow-wrap:anywhere;}
 .lyra-context-explanation p{margin:4px 0;}
 .lyra-task-facts{display:flex;flex-wrap:wrap;gap:8px;align-items:baseline;}
+
+.lyra-draft-label{font-size:.72rem;white-space:nowrap;}
+.lyra-queue-engine{display:block;font-size:.7rem;}
+.benchmark-choice-row[data-selected=true]{background:var(--surface-raised);border-radius:8px;}
+.benchmark-choice-row[data-dragged=true]{opacity:.5;}
