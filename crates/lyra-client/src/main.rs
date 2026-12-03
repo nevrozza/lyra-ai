@@ -33,6 +33,8 @@ mod http;
 mod connection;
 #[path = "paired-client/hub.rs"]
 mod hub;
+#[path = "paired-client/task_queue.rs"]
+mod task_queue;
 
 #[derive(Parser)]
 #[command(name = "lyra-client", about = "Local Lyra workspace and MCP client")]
@@ -185,8 +187,9 @@ async fn serve(data: PathBuf, store: ClientStore, port: u16, desktop: bool) -> i
         supervisors.spawn(manager.run(stop_rx.clone()));
         additional.push(controller);
     }
+    let queue = task_queue::Queue::open(&data)?;
     let state = Arc::new(http::StateData {
-        owner, local_mcp, projects, control, additional,
+        owner, local_mcp, projects, control, additional, queue,
         pairing_lock: tokio::sync::Mutex::new(()),
         long_calls: Arc::new(tokio::sync::Semaphore::new(2)),
     });
@@ -209,6 +212,7 @@ async fn serve(data: PathBuf, store: ClientStore, port: u16, desktop: bool) -> i
         println!("Local MCP: http://{}/mcp", state.owner.host());
         None
     };
+    let queue_runner = http::run_queue(state.clone());
     let server = async { axum::serve(listener, http::routes(state).into_make_service()).await };
     let manager = supervisor.run(stop_rx);
     tokio::pin!(manager);
@@ -222,6 +226,7 @@ async fn serve(data: PathBuf, store: ClientStore, port: u16, desktop: bool) -> i
                 _ => Err(io::Error::other("Additional compute supervisor stopped")),
             }
         },
+        result = queue_runner => result,
         result = server => result,
         result = tokio::signal::ctrl_c() => result,
         _ = async {
