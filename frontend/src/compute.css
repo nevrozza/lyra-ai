@@ -161,3 +161,10 @@
 .compute-dashboard .benchmark-detail-tabs button,.compute-dashboard .benchmark-subtabs button { flex:1; white-space:normal; }
 .compute-dashboard .benchmark-analysis-card { min-width:0; }
 .compute-dashboard .system-memory-warning { white-space:pre-wrap; }
+
+.compute-dashboard .collapsible-panel[data-collapsed="true"] > .panel-header { border-bottom:0; }
+.compute-dashboard .collapsible-panel > [hidden] { display:none!important; }
+.compute-dashboard .collapsible-panel > .panel-header > .panel-collapse { margin-left:auto; }
+.compute-dashboard .strata-model-list > li { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:8px 0; border-bottom:1px solid var(--line-subtle); }
+.compute-dashboard .strata-model-list .list-model-identity { min-width:0; overflow-wrap:anywhere; }
+.compute-dashboard .strata-model-controls { display:flex; flex-wrap:wrap; gap:5px; }
