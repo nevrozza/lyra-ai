@@ -27,3 +27,13 @@ test('Chat capability is specific to each node, without changing Work availabili
  assert.deepEqual(targets.filter(n=>n.textStream).map(n=>n.id),['pc:b','api:c']);
  assert.deepEqual(targets[1].models,['rustingstrata::example']);
 });
+
+test('native WebUI grants are exact-session Chat capabilities, never Work targets',()=>{
+ const status={workspace_access:true,projects:[{id:'p',enabled:true,api_grants:['webui:current']},{id:'other',enabled:true,api_grants:['webui:old']}],execution_nodes:[{id:'webui:current',name:'Open WebUI',kind:'webui',chat_enabled:true,execution_enabled:false,project_ids:['p','other']}],webui_session:{node_id:'webui:current',models:['native-model']}};
+ const targets=projectTargets(status,'p');
+ assert.deepEqual(targets.map(n=>[n.kind,n.models]),[['webui',['native-model']]]);
+ assert.equal(targets.filter(n=>n.kind!=='webui').length,0);
+ assert.deepEqual(projectTargets(status,'other'),[]);
+ status.webui_session.node_id='webui:replacement';
+ assert.deepEqual(projectTargets(status,'p'),[]);
+});
