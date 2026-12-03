@@ -2,11 +2,13 @@ import {useState} from 'react';
 import {useClientAction} from './state';
 import {confirmAction} from '../components/confirm';
 import type {Status} from './types';
+import {ApiChat} from './ApiChat';
 
 export function WebuiSession({status}:{status?:Status}){
  const action=useClientAction('webui-session');
  const [origin,setOrigin]=useState(''),[selected,setSelected]=useState('');
  const [mode,setMode]=useState<'json'|'stream'>('stream');
+ const [showChat,setShowChat]=useState(false);
  const s=status?.webui_session;
  const disabled=!s||action.pending||s.busy;
  const model=s?.models?.includes(selected)?selected:s?.models?.[0]??'';
@@ -14,7 +16,7 @@ export function WebuiSession({status}:{status?:Status}){
  const labels:Record<string,string>={running:'Выполняется',stopping:'Останавливается',passed:'Тест пройден',unexpected_text:'Ответ получен, но отличается от ожидаемого',incomplete:'Неполный ответ',failed:'Ошибка',cancelled:'Остановлено локально'};
  return <section className="client-item react-editor-body">
   <div className="client-item-title"><strong>Open WebUI · вход через браузер</strong><span className="secondary">{s?.signed_in?'Сессия сохранена':s?.login_pending?'Ожидает входа':'Не подключено'}</span></div>
-  <p className="secondary">Нативный вход по протоколу Tether: браузер, SSO и PKCE. Без копирования пароля, cookies или API-ключа. Авторизация, каталог и тестовые запросы. Проектные данные и задания пока не отправляются.</p>
+  <p className="secondary">Нативный вход по протоколу Tether: браузер, SSO и PKCE. Без копирования пароля, cookies или API-ключа. Авторизация, каталог, диагностика и текстовый чат. Проектные данные и задания пока не отправляются.</p>
   {s?.origin&&<code>{s.origin}</code>}
   {!s?.signed_in&&!s?.login_pending&&<form className="react-editor-body" onSubmit={e=>{e.preventDefault();if(!disabled&&origin.trim())void action.perform('/local/webui-session',{action:'start',origin:origin.trim()});}}>
    <label>Адрес сервера<input value={origin} onChange={e=>setOrigin(e.target.value)} placeholder="https://ai.aero.ru" maxLength={1024}/></label>
@@ -31,6 +33,8 @@ export function WebuiSession({status}:{status?:Status}){
     <button className="unload" disabled={disabled} onClick={async()=>{if(await confirmAction('Отозвать сессию на сервере и удалить локальные токены?'))void action.perform('/local/webui-session',{action:'revoke'});}}>Выйти</button>
     <button className="unload" disabled={disabled} onClick={async()=>{if(await confirmAction('Удалить токены только локально? Сессию на сервере нужно отдельно отозвать в настройках аккаунта.'))void action.perform('/local/webui-session',{action:'forget'});}}>Забыть локально</button>
    </div>
+   <button disabled={!s.models?.length&&!s.chat_active&&!showChat} onClick={()=>setShowChat(old=>!old)}>{showChat?'Скрыть чат':'Открыть чат'}</button>
+   {showChat&&<ApiChat key={s.origin??'webui'} webui connection={{id:'webui-native',name:'Open WebUI',base_url:s.origin??'',protocol:'compatible',has_key:false,models:s.models,probing:false,execution_enabled:false,chat_active:s.chat_active,assignment_active:s.busy&&!s.chat_active}}/>}
    {!!s.models?.length&&<div className="client-item react-editor-body">
     <strong>Диагностика генерации</strong>
     <p className="secondary">Один запрос с фиксированным тестовым сообщением LYRA_OK. Без файлов, истории и инструментов. Запрос может расходовать лимит аккаунта.</p>

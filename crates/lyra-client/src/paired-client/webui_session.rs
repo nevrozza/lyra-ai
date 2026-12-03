@@ -7,7 +7,7 @@ use serde::{Deserialize,Serialize};
 use serde_json::{Value,json};
 use url::Url;
 use lyra_protocol::client_store::WebuiSessionStore;
-use super::{api_catalog::Protocol,api_stream::{self,Output}};
+use super::{api_catalog::Protocol,api_stream::{self,Output,Options},api_chat::Chat};
 
 const AUTH:&str="/api/v1/auths/sessions";
 const MAX_RESPONSE:u64=1024*1024;
@@ -183,6 +183,12 @@ fn parse_json_completion(value:Value)->io::Result<Output>{
     if !matches!(reason,"stop"|"length"|"content_filter"){return Err(invalid("Unsupported completion finish reason"))}
     let mut out=Output::default();out.text=text.into();out.reasoning=reasoning.into();out.finish_reason=Some(reason.into());out.usage=safe_usage(&value["usage"]);Ok(out)
 }
+fn chat_request(record:&Record,model:&str,messages:&[Value],stop:&AtomicBool,publish:impl FnMut(&Output))->io::Result<Output>{
+    // Only the ordinary documented completion endpoint. No implicit
+    // passthrough, project context, client tools or remote chat registration.
+    api_stream::send_stream(&format!("{}/api/chat/completions",record.origin),&record.credentials.token,Protocol::Compatible,
+        json!({"model":model,"messages":messages,"stream":true}),false,stop,publish)
+}
 fn diagnostic_request(record:&Record,model:&str,mode:ProbeMode,stop:&AtomicBool,publish:impl FnMut(&Output))->io::Result<Output>{
     let payload=probe_payload(model,mode);
     match mode{
@@ -202,7 +208,7 @@ fn update_diagnostic(d:&mut Diagnostic,out:&Output,start:Instant){
 }
 struct Pending{origin:String,url:Option<String>,stop:Arc<AtomicBool>}
 #[derive(Default)]
-struct State{record:Option<Record>,pending:Option<Pending>,busy:bool,models:Option<Vec<String>>,error:Option<String>,diagnostic:Option<Diagnostic>,diagnostic_stop:Option<Arc<AtomicBool>>}
+struct State{record:Option<Record>,pending:Option<Pending>,busy:bool,models:Option<Vec<String>>,error:Option<String>,diagnostic:Option<Diagnostic>,diagnostic_stop:Option<Arc<AtomicBool>>,chat:Arc<Chat>}
 pub(super) struct Session{store:WebuiSessionStore,state:Mutex<State>}
 impl Session{
     pub(super) fn open(path:&Path)->io::Result<Self>{
@@ -217,14 +223,14 @@ impl Session{
             "signed_in":s.record.is_some(),"access_expires_at":s.record.as_ref().map(|r|r.credentials.expires_at),
             "refresh_expires_at":s.record.as_ref().map(|r|r.credentials.refresh_expires_at),
             "login_pending":s.pending.is_some(),"login_url":s.pending.as_ref().and_then(|p|p.url.as_ref()),
-            "busy":s.busy,"models":s.models,"error":s.error,"diagnostic":s.diagnostic,"execution_enabled":false})
+            "busy":s.busy||s.chat.active(),"chat_active":s.chat.active(),"models":s.models,"error":s.error,"diagnostic":s.diagnostic,"execution_enabled":false})
     }
     pub(super) fn start(self:&Arc<Self>,raw:&str)->io::Result<()>{
         let server=origin(raw.trim())?;
         let stop=Arc::new(AtomicBool::new(false));
         {
             let mut s=self.state.lock().expect("native session");
-            if s.busy||s.pending.is_some()||s.record.is_some(){return Err(invalid("Finish or remove the current native session first"))}
+            if s.busy||s.chat.active()||s.pending.is_some()||s.record.is_some(){return Err(invalid("Finish or remove the current native session first"))}
             s.error=None;s.models=None;s.pending=Some(Pending{origin:server.clone(),url:None,stop:stop.clone()});
         }
         let this=self.clone();
@@ -292,7 +298,7 @@ impl Session{
     pub(super) async fn probe(self:Arc<Self>,revoke:bool)->io::Result<()>{
         let record={
             let mut s=self.state.lock().expect("native session");
-            if s.busy||s.pending.is_some(){return Err(invalid("Native session is busy"))}
+            if s.busy||s.chat.active()||s.pending.is_some(){return Err(invalid("Native session is busy"))}
             let r=s.record.clone().ok_or_else(||invalid("Sign in first"))?;
             s.busy=true;s.error=None;s.models=None;s.diagnostic=None;r
         };
@@ -316,7 +322,7 @@ impl Session{
             s.busy=false;
             match result{
                 Ok(Some(models))=>{s.models=Some(models);Ok(())},
-                Ok(None)=>{s.record=None;Ok(())},
+                Ok(None)=>{s.record=None;s.chat=Arc::new(Chat::default());Ok(())},
                 Err(error)=>{s.error=Some(error.to_string());Err(error)},
             }
         }).await.map_err(|_|invalid("Native session worker failed"))?
@@ -325,7 +331,7 @@ impl Session{
         let stop=Arc::new(AtomicBool::new(false));
         let record={
             let mut s=self.state.lock().expect("native session");
-            if s.busy||s.pending.is_some(){return Err(invalid("Native session is busy"))}
+            if s.busy||s.chat.active()||s.pending.is_some(){return Err(invalid("Native session is busy"))}
             let record=s.record.clone().ok_or_else(||invalid("Sign in first"))?;
             if !s.models.as_ref().is_some_and(|m|m.contains(&model)){return Err(invalid("Discover and select an exact model first"))}
             s.busy=true;s.error=None;s.diagnostic_stop=Some(stop.clone());
@@ -367,9 +373,36 @@ impl Session{
         if let Some(d)=s.diagnostic.as_mut(){d.status="stopping";}
         Ok(())
     }
+    pub(super) fn chat_view(&self)->Value{
+        self.state.lock().expect("native session").chat.view()
+    }
+    pub(super) fn chat_stop(&self,id:&str)->io::Result<()>{
+        self.state.lock().expect("native session").chat.stop(id)
+    }
+    pub(super) fn chat_clear(&self)->io::Result<()>{
+        let s=self.state.lock().expect("native session");
+        if s.busy||s.pending.is_some(){return Err(invalid("Native session is busy"))}
+        s.chat.clear()
+    }
+    pub(super) fn chat_start(self:&Arc<Self>,model:String,prompt:String,id:String)->io::Result<Value>{
+        let s=self.state.lock().expect("native session");
+        if s.busy||s.pending.is_some(){return Err(invalid("Native session is busy"))}
+        let record=s.record.clone().ok_or_else(||invalid("Sign in first"))?;
+        if !s.models.as_ref().is_some_and(|m|m.contains(&model)){return Err(invalid("Discover and select an exact model first"))}
+        let this=self.clone();
+        // Lock order: session -> chat. The worker refreshes without holding
+        // the chat lock. Active chat prevents probe, revoke or account changes.
+        s.chat.start_with(Protocol::Compatible,model,prompt,id,Options::default(),None,
+            |_|Err(invalid("Native session has no project authority")),
+            move |model,messages,_,_,stop,publish|{
+                if stop.load(Ordering::Acquire){return Err(invalid("Generation stopped locally"))}
+                let record=this.refresh(record)?;
+                chat_request(&record,model,messages,stop,publish)
+            })
+    }
     pub(super) fn forget(&self)->io::Result<()>{
         let mut s=self.state.lock().expect("native session");
-        if s.busy||s.pending.is_some(){return Err(invalid("Native session is busy"))}
+        if s.busy||s.chat.active()||s.pending.is_some(){return Err(invalid("Native session is busy"))}
         self.store.write(&Option::<Record>::None)?;
         *s=State::default();
         Ok(())
@@ -450,6 +483,63 @@ mod tests{
             assert_eq!(out.text,"LYRA_OK");assert_eq!(out.finish_reason.as_deref(),Some("stop"));
             assert_eq!(observed,mode==ProbeMode::Stream);server.join().unwrap();
         }
+    }
+    #[tokio::test]
+    async fn hub_webui_native_chat_shares_confirmed_history_and_never_replays(){
+        use std::io::{BufRead,BufReader};
+        let d=tempfile::tempdir().unwrap();
+        let session=Arc::new(Session::open(&d.path().canonicalize().unwrap()).unwrap());
+        let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr=listener.local_addr().unwrap();
+        let server=std::thread::spawn(move||{
+            for i in 0..2{
+                let (mut socket,_)=listener.accept().unwrap();
+                socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut reader=BufReader::new(&socket);let mut line=String::new();
+                reader.read_line(&mut line).unwrap();
+                assert!(line.starts_with("POST /api/chat/completions HTTP/1.1"));
+                let mut size=0usize;let mut authorized=false;
+                loop{
+                    line.clear();if reader.read_line(&mut line).unwrap()==0||line.trim().is_empty(){break}
+                    if let Some((name,value))=line.split_once(':'){
+                        if name.eq_ignore_ascii_case("content-length"){size=value.trim().parse().unwrap();}
+                        if name.eq_ignore_ascii_case("authorization"){authorized=value.trim()=="Bearer access-test";}
+                    }
+                }
+                assert!(authorized&&size>0&&size<4096);
+                let mut body=vec![0;size];reader.read_exact(&mut body).unwrap();drop(reader);
+                let payload:Value=serde_json::from_slice(&body).unwrap();
+                assert_eq!(payload["model"],"model-a");assert_eq!(payload["stream"],true);
+                assert!(payload.get("tools").is_none());assert!(payload.get("chat_id").is_none());
+                let expected=if i==0{json!([{"role":"user","content":"First"}])}
+                else{json!([{"role":"user","content":"First"},{"role":"assistant","content":"Reply"},{"role":"user","content":"Next"}])};
+                assert_eq!(payload["messages"],expected);
+                let wire="data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Reply\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{wire}",wire.len()).unwrap();
+            }
+        });
+        // Only the internal test can construct a plain HTTP mock record.
+        {
+            let mut s=session.state.lock().unwrap();
+            s.record=Some(Record{origin:format!("http://{addr}"),credentials:Credentials{session_id:uuid().unwrap(),token:"access-test".into(),token_type:"Bearer".into(),expires_at:now()+900,refresh_token:"not-sent".into(),refresh_expires_at:now()+3600},refresh_request:None});
+            s.models=Some(vec!["model-a".into()]);
+        }
+        assert!(session.chat_start("unknown".into(),"No".into(),"bad".into()).is_err());
+        for (id,prompt) in [("one","First"),("two","Next")]{
+            session.chat_start("model-a".into(),prompt.into(),id.into()).unwrap();
+            // The identical request must not start another HTTP request.
+            session.chat_start("model-a".into(),prompt.into(),id.into()).unwrap();
+            let deadline=Instant::now()+Duration::from_secs(10);
+            while session.view()["chat_active"]==true{
+                assert!(Instant::now()<deadline);tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let view=session.chat_view();
+            assert_eq!(view["turns"].as_array().unwrap().last().unwrap()["status"],"completed");
+            assert!(session.chat_start("model-a".into(),"different".into(),id.into()).is_err());
+        }
+        server.join().unwrap();
+        assert_eq!(session.chat_view()["turns"].as_array().unwrap().len(),2);
+        session.forget().unwrap();assert_eq!(session.chat_view()["turns"],json!([]));
     }
     #[test]fn hub_webui_session_store_redacts_tokens(){
         let d=tempfile::tempdir().unwrap();let path=d.path().canonicalize().unwrap();
