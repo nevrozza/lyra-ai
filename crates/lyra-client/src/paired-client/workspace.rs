@@ -6,7 +6,7 @@ use lyra_protocol::client_link::{Handle, Link, Outcome, Reply, Request};
 use serde_json::{Value, json};
 use tokio::{sync::{mpsc as async_mpsc, watch}, task::JoinHandle};
 
-use super::{node, node_access, projects::Approved};
+use super::{node, node_access, projects::Approved, task_queue};
 
 struct Session {
     id: u64,
@@ -18,11 +18,11 @@ struct Session {
 }
 
 impl Session {
-    fn start(id: u64, approved: &Approved, admission: node_access::Admission) -> io::Result<Self> {
+    fn start(id: u64, approved: &Approved, admission: node_access::Admission, queue: &task_queue::Queue, node_id: &str) -> io::Result<Self> {
         admission.check()?;
         // Acquire before acknowledging OpenWorkspace. Hold in the worker
         // until it exits, including cancellation or transport loss.
-        let lease=node::project_lease(&approved.project.id)?;
+        let lease=queue.admit_workspace(node_id,&approved.project.id,||node::project_lease(&approved.project.id))?;
         let guard = approved.guard.duplicate(&approved.profile.root)?;
         let profile = approved.profile.clone();
         let disconnected = Arc::new(AtomicBool::new(false));
@@ -79,6 +79,7 @@ impl Drop for Ready<'_> {
 pub(super) async fn serve(
     mut link: Link,
     projects: Arc<super::projects::Live>,
+    queue: Arc<task_queue::Queue>,
     ready: watch::Sender<Option<Handle>>,
     synced: watch::Sender<BTreeMap<String, u64>>,
     primary: bool,
@@ -143,11 +144,12 @@ pub(super) async fn serve(
                             }
                             let id = next_id;
                             next_id = next_id.checked_add(1).ok_or_else(|| io::Error::other("Workspace session ID exhausted"))?;
-                            match Session::start(id, project, admission.clone()) {
+                            match Session::start(id, project, admission.clone(), &queue, &node_id) {
                                 Ok(open) => {
                                     session = Some(open);
                                     reply.send(Outcome::Ok(json!({"session_id": id})))?;
                                 }
+                                Err(error) if error.kind()==io::ErrorKind::WouldBlock => reply.send(Outcome::Error("Project reserved by another execution node; inspect and reconcile the existing Client assignment".into()))?,
                                 Err(_) => reply.send(Outcome::Error("Local workspace unavailable or revoked".into()))?,
                             }
                         }
