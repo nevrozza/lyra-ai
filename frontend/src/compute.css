@@ -282,3 +282,11 @@
 .lyra-ram-meter .lyra-limit-marker{position:absolute;top:-2px;bottom:-2px;width:2px;background:var(--text);border-radius:1px;pointer-events:none;}
 .compute-dashboard .compute-composer-box textarea{overflow-y:auto;}
 @media(prefers-reduced-motion:reduce){.compute-dashboard .compute-history-message .compute-message-actions{transition:none;}}
+
+.lyra-phase-history{list-style:none;padding:0;margin:10px 0;display:grid;gap:6px;}
+.lyra-phase-history li{display:flex;align-items:baseline;gap:8px;justify-content:space-between;border-inline-start:2px solid var(--line);padding-inline-start:8px;color:var(--muted);}
+.lyra-phase-history li[data-current=true]{border-color:var(--accent);color:var(--text);}
+.lyra-phase-history output{white-space:nowrap;font-variant-numeric:tabular-nums;}
+.lyra-context-explanation{border-inline-start:2px solid var(--line);padding-inline-start:10px;margin-block:8px;overflow-wrap:anywhere;}
+.lyra-context-explanation p{margin:4px 0;}
+.lyra-task-facts{display:flex;flex-wrap:wrap;gap:8px;align-items:baseline;}

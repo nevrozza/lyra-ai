@@ -9,7 +9,9 @@ export const TaskDetails=memo(function TaskDetails({job}:{job:Job}){
   return <details className="project-task-details" onToggle={e=>setOpen(e.currentTarget.open)}>
     <summary>Детали задачи</summary>
     {open&&<div className="react-editor-body">
-      <pre>{[taskStatus(job)+(job.model?' · '+job.model:''),...taskDetailLines(job)].join('\n')}</pre>
+      <div className="lyra-task-facts"><strong>{taskStatus(job)}</strong>{job.model&&<span>{job.model.replace(/^rustingstrata::/,'')}</span>}</div>
+      {job.model_reason&&<div className="lyra-context-explanation"><strong>Почему эта модель</strong><p>{job.model_reason}</p></div>}
+      {taskDetailLines(job).filter(line=>!line.startsWith('Выбор модели: ')).map((line,i)=><p className="secondary" key={i}>{line}</p>)}
       {!!job.after?.length&&<p className="secondary">Зависимости: {job.after.join(', ')}</p>}
       {!!job.artifacts?.length&&<p className="secondary">Артефакты: {job.artifacts.join(', ')}</p>}
       {job.result?.text&&<Markdown source={job.result.text}/>}
