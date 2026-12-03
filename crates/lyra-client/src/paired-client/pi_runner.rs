@@ -6,7 +6,7 @@ use std::{fs,io,path::{Path,PathBuf},sync::{Arc,atomic::{AtomicBool,Ordering}},t
 use lyra_protocol::client_link::{Handle,Request,Outcome};
 use lyra_workspace::{pi_runtime::{Runtime,Run,COMMAND_EXTENSION,PROVIDER_REQUEST,CODE_MODE_GUIDANCE},pi_process::{Process,rpc_send}};
 use serde_json::{Value,json};
-use super::{api_stream::{Output,MAX_OUTPUT},pi_broker::{self,Broker}};
+use super::{api_stream::{Output,MAX_OUTPUT},pi_broker::{self,Broker,Target}};
 type Check=Arc<dyn Fn()->io::Result<()>+Send+Sync>;
 fn invalid(message:impl Into<String>)->io::Error{io::Error::other(message.into())}
 
@@ -17,12 +17,11 @@ struct Prepared{
 #[derive(Clone,Copy,Default)]
 pub(super) struct Capabilities{pub work:bool,pub review:bool,pub mcp:bool,pub native_checks:bool}
 impl Prepared{
-    fn new(model:&str,context_tokens:u32,instructions:&str)->io::Result<Self>{
+    fn new(provider:&'static str,model:&str,context_tokens:u32,instructions:&str)->io::Result<Self>{
         if model.trim().is_empty()||model.len()>512||model.chars().any(char::is_control)
             ||context_tokens<1024||instructions.len()>128*1024{
             return Err(invalid("Invalid local Pi session configuration"));
         }
-        let provider=if model.starts_with("rustingstrata::"){"rustingstrata"}else{"ollama"};
         let stage=tempfile::Builder::new().prefix("lyra-pi-project-").tempdir()?;
         let root=stage.path().canonicalize()?;
         let cwd=root.join("empty");
@@ -97,7 +96,7 @@ async fn wait_ready(process:&mut Process)->io::Result<bool>{
 /// initialize inside the real sandbox. No model request or tool is sent.
 #[cfg_attr(not(unix),allow(dead_code))]
 pub(super) async fn probe(runtime:&Runtime)->io::Result<()>{
-    let prepared=Prepared::new("lyra-probe",4096,"Protected local Pi startup check.")?;
+    let prepared=Prepared::new("ollama","lyra-probe",4096,"Protected local Pi startup check.")?;
     let (_run,mut process)=prepared.spawn(runtime,None,Capabilities::default())?;
     let result=tokio::time::timeout(Duration::from_secs(90),wait_ready(&mut process)).await;
     process.terminate_protected().await.map_err(invalid)?;
@@ -106,7 +105,7 @@ pub(super) async fn probe(runtime:&Runtime)->io::Result<()>{
 }
 
 pub(super) struct TextRun<'a>{
-    pub runtime:&'a Runtime,pub handle:Handle,pub project:&'a str,pub model:&'a str,
+    pub runtime:&'a Runtime,pub target:Target,pub project:&'a str,pub model:&'a str,
     pub context_tokens:u32,pub instructions:&'a str,pub prompt:&'a str,pub history:Option<&'a Path>,
     pub check:Check,pub stop:&'a AtomicBool,
 }
@@ -155,9 +154,9 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
     (spec.check)()?;
     if spec.stop.load(Ordering::Acquire){return Err(invalid("Client Pi stopped locally"))}
     if spec.prompt.trim().is_empty()||spec.prompt.len()>128*1024{return Err(invalid("Invalid Client Pi prompt"))}
-    let prepared=Prepared::new(spec.model,spec.context_tokens,spec.instructions)?;
+    let prepared=Prepared::new(spec.target.provider(spec.model),spec.model,spec.context_tokens,spec.instructions)?;
     let (run,mut process)=prepared.spawn(spec.runtime,spec.history,cap)?;
-    let mut broker=Broker::new(spec.handle,spec.project.into(),spec.model.into(),spec.context_tokens,cap.work,spec.check.clone());
+    let mut broker=Broker::new(spec.target,spec.project.into(),spec.model.into(),spec.context_tokens,cap.work,spec.check.clone());
     let mut out=Output::default();
     let result:io::Result<()> = async{
         let legacy=tokio::select!{
@@ -382,7 +381,7 @@ pub(super) async fn run_chat(runtime:&Runtime,handle:Handle,project:&str,chat:&s
         }
     }
     let (instructions,prompt)=chat_instructions(messages,continuing)?;
-    let out=run_text(TextRun{runtime,handle,project,model,context_tokens,instructions:&instructions,prompt:&prompt,
+    let out=run_text(TextRun{runtime,target:Target::Compute(handle),project,model,context_tokens,instructions:&instructions,prompt:&prompt,
         history:Some(&history),check:check.clone(),stop},publish).await?;
     check()?;
     if !stop.load(Ordering::Acquire)&&out.finish_reason.as_deref()==Some("stop"){

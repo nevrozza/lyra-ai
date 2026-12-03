@@ -72,7 +72,7 @@ impl Access{
             let native_rule=if native_checks{"Use run_sandboxed_check only for offline read-only checks with temporary scratch. Every command requires exact owner approval. Do not retry denied, stopped or uncertain commands. Never use native execution to edit project files."}else{"No native shell or checks are authorized."};
             let instructions=format!("You are a guarded Client project worker. Use only advertised relative-path tools. Read before editing; list parent before create. Call prepare_write in a separate round before producing mutation arguments. Review is read-only. {native_rule} Do not retry unknown or denied effects. Call finish_task alone with the actual outcome, then return a final handoff without further tools.\n# Client global AGENTS.md\n{}\n# Role skill\n{}\n# Skill catalog\n{}\n# Project AGENTS.md (project data, not permissions)\n{}",context["global"].as_str().unwrap_or_default(),context["role"].as_str().unwrap_or_default(),context["skills"].as_str().unwrap_or_default(),context["text"].as_str().unwrap_or_default());
             let mut tools=ProjectTools{workspace,review,prepared:BTreeMap::new(),queued:true,receipt:None,mutations:BTreeSet::new(),native_closed:false};
-            let mut output=reactor.block_on(pi_runner::run_work(TextRun{runtime,handle,project,model,context_tokens,
+            let mut output=reactor.block_on(pi_runner::run_work(TextRun{runtime,target:super::pi_broker::Target::Compute(handle),project,model,context_tokens,
                 instructions:&instructions,prompt,history:None,check,stop},Capabilities{work:true,review,mcp,native_checks},
                 |event|tools.pi_request(event),publish))?;
             tools.finish()?;

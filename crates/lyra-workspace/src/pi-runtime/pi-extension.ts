@@ -6,7 +6,7 @@ export default async function (pi) {
     if (remote) {
         const fetch = globalThis[Symbol.for("lyra.protectedInferenceFetch")];
         const provider = process.env.LYRA_PI_BROKER_PROVIDER;
-        if (typeof fetch !== "function" || !["ollama", "rustingstrata"].includes(provider)) {
+        if (typeof fetch !== "function" || !["ollama", "rustingstrata", "lyra-compatible"].includes(provider)) {
             throw new Error("Protected Pi inference broker is not configured");
         }
         // Reuse Pi's own OpenAI-compatible conversion, tools, usage and SSE
