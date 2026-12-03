@@ -7,7 +7,7 @@ use super::{connection, projects};
 pub(super) fn nodes(view: &connection::View, ready: bool) -> Value {
     match (&view.node_id,view.endpoint) {
         (Some(id),Some(endpoint)) => json!([{
-            "id":id,"kind":"computer","name":"Lyra Compute","endpoint":endpoint,
+            "id":id,"kind":"computer","name":"Lyra Compute · 1","endpoint":endpoint,
             "execution_enabled":true,"slot":0,
             "status":if ready && !view.busy && !view.failed_cleanup {"ready"} else {"offline"},
             "providers":["ollama","rustingstrata"],"workspace_mode":"paired",
