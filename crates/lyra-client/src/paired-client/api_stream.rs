@@ -321,6 +321,37 @@ mod tests{
         let partial=run(json!({"type":"response.incomplete","response":{"id":"resp_1","status":"incomplete","output":[],"incomplete_details":{"reason":"max_output_tokens"}}})).unwrap();
         assert_eq!(partial.finish_reason.as_deref(),Some("length"));
     }
+    #[test]fn hub_api_compatible_tool_fragments_require_complete_terminal(){
+        let events=[
+            json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{\"key\":\""}}]}}]}),
+            json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"value\"}"}}]}}]}),
+            json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]})
+        ];
+        let wire=events.iter().map(|v|format!("data: {v}\n\n")).collect::<String>();
+        let stop=AtomicBool::new(false);
+        let out=parse_with_tools(wire.as_bytes(),Protocol::Compatible,true,&stop,|_|{}).unwrap();
+        assert_eq!(out.calls.len(),1);assert_eq!(out.calls[0].arguments,r#"{"key":"value"}"#);
+        assert_eq!(out.items[0]["tool_calls"][0]["id"],"call_1");
+        assert!(parse_with_tools(wire.as_bytes(),Protocol::Compatible,false,&stop,|_|{}).is_err());
+        let truncated=format!("data: {}\n\ndata: [DONE]\n\n",events[0]);
+        assert!(parse_with_tools(truncated.as_bytes(),Protocol::Compatible,true,&stop,|_|{}).is_err());
+    }
+    #[test]fn hub_api_responses_tools_only_from_completed_output(){
+        let created=json!({"type":"response.created","response":{"id":"resp_1"}});
+        let added=json!({"type":"response.output_item.added","item":{"type":"function_call","call_id":"call_1","name":"lookup","arguments":""}});
+        let item=json!({"type":"function_call","call_id":"call_1","name":"lookup","arguments":"{\"key\":\"value\"}","status":"completed"});
+        let terminal=json!({"type":"response.completed","response":{"id":"resp_1","status":"completed","output":[item]}});
+        let wire=format!("data: {created}\n\ndata: {added}\n\ndata: {terminal}\n\n");
+        let stop=AtomicBool::new(false);
+        let out=parse_with_tools(wire.as_bytes(),Protocol::Openai,true,&stop,|_|{}).unwrap();
+        assert_eq!(out.finish_reason.as_deref(),Some("tool_calls"));assert_eq!(out.calls[0].id,"call_1");assert_eq!(out.items[0],item);
+        let truncated=format!("data: {created}\n\ndata: {added}\n\n");
+        assert!(parse_with_tools(truncated.as_bytes(),Protocol::Openai,true,&stop,|_|{}).is_err());
+        let incomplete=json!({"type":"response.incomplete","response":{"id":"resp_1","status":"incomplete","output":[item]}});
+        let wire=format!("data: {created}\n\ndata: {incomplete}\n\n");
+        let out=parse_with_tools(wire.as_bytes(),Protocol::Openai,true,&stop,|_|{}).unwrap();
+        assert!(out.calls.is_empty());assert_ne!(out.finish_reason.as_deref(),Some("tool_calls"));
+    }
     #[test]fn hub_api_stream_truncation_tools_and_cancellation(){
         let stop=AtomicBool::new(false);
         let wire=b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"}}]}\n\n";
