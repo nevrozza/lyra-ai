@@ -2,7 +2,7 @@
 use std::{io,sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}}};
 use serde::Serialize;
 use serde_json::{Value,json};
-use super::{api_catalog::{Profile,Protocol},api_stream::{self,Output,Options,MAX_OUTPUT,MAX_ITEMS}};
+use super::{api_catalog::{Profile,Protocol},api_stream::{Output,Options,MAX_OUTPUT,MAX_ITEMS},api_tools};
 
 const MAX_TURNS:usize=24;
 const MAX_PROMPT:usize=32*1024;
@@ -52,15 +52,14 @@ impl Chat{
         if state.stop.is_some(){return Err(invalid("This API connection already has a running generation"))}
         if state.model.as_ref().is_some_and(|m|m!=&model){return Err(invalid("Clear this conversation before changing models"))}
         let used=state.turns.iter().map(|t|t.prompt.len()+t.output.text.len()+t.output.reasoning.len()+serde_json::to_vec(&t.output.items).map_or(MAX_ITEMS,|v|v.len())).sum::<usize>();
-        if state.turns.len()>=MAX_TURNS||used+prompt.len()+2*MAX_OUTPUT+(if profile.protocol==Protocol::Openai{MAX_ITEMS}else{0})>MAX_HISTORY{return Err(invalid("Conversation limit reached; clear the conversation to continue"))}
+        if state.turns.len()>=MAX_TURNS||used+prompt.len()+2*MAX_OUTPUT+MAX_ITEMS>MAX_HISTORY{return Err(invalid("Conversation limit reached; clear the conversation to continue"))}
         let mut messages=Vec::new();
         // Failed, stopped and truncated turns remain visible but are never
         // silently replayed or included as confirmed assistant history.
         for t in &state.turns{
             if t.status=="completed"{
                 messages.push(json!({"role":"user","content":t.prompt}));
-                if profile.protocol==Protocol::Openai{messages.extend(t.output.items.iter().cloned());}
-                else{messages.push(json!({"role":"assistant","content":t.output.text}));}
+                messages.extend(t.output.items.iter().cloned());
             }
         }
         messages.push(json!({"role":"user","content":prompt}));
@@ -74,7 +73,7 @@ impl Chat{
         tokio::spawn(async move{
             let worker=this.clone();let flag=stop.clone();let key=id.clone();
             let result=tokio::task::spawn_blocking(move||{
-                api_stream::generate(&profile,&model,&messages,options,&flag,|output|{
+                api_tools::generate(&profile,&model,&messages,options,&flag,&mut api_tools::NoTools,|output|{
                     let mut state=worker.state.lock().expect("API chat");
                     if let Some(t)=state.turns.last_mut().filter(|t|t.request_id==key){
                         t.output=output.clone();
