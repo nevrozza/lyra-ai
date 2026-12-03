@@ -1,5 +1,6 @@
+import type { CSSProperties } from 'react';
 import type { Memory } from '../api/types';
-import { useMetrics } from '../state/metrics';
+import { useMetrics, useMetricHistory } from '../state/metrics';
 import { QueryState } from '../components/QueryState';
 import { EngineStartup, ResourceSettings } from './SystemSettings';
 import { HostConnection, RuntimeSettings, LauncherSettings } from './OwnerSettings';
@@ -13,6 +14,12 @@ function MemoryUsage({ name, value }: { name: string; value: Memory | null }) {
   return <Usage name={name} percent={value && value.total > 0 ? 100 * value.used / value.total : null}
     text={value ? gib(value.used) + ' / ' + gib(value.total) + ' GiB' : '—'}/>;
 }
+function HistoryBars(){
+  const samples=useMetricHistory(state=>state.samples);
+  return <div className="metric-history-panel" aria-label="История нагрузки за последние замеры">
+    {(['ram','gpu'] as const).map(kind=><div className="compute-history-cell" key={kind}><span className="secondary">{kind==='ram'?'История RAM':'История GPU (макс.)'}</span><div className="metric-history" aria-hidden="true">{samples.map((sample,i)=><span key={i} data-missing={sample[kind]==null} style={{'--history-height':Math.min(100,Math.max(0,sample[kind]??0))+'%'} as CSSProperties}/>)}</div></div>)}
+  </div>;
+}
 export function System() {
   const metrics = useMetrics();
   const data = metrics.data;
@@ -24,9 +31,10 @@ export function System() {
           <div className="system-host"><div className="gpu-heading"><strong>CPU / RAM</strong></div>
             <Usage name="CPU" percent={data.cpu_percent}/><MemoryUsage name="RAM" value={data.ram}/></div>
           {data.gpus.map((gpu, index) => <div className="gpu" key={gpu.name + ':' + index}>
-            <div className="gpu-heading"><strong>{gpu.name}</strong></div>
+            <div className="gpu-heading"><strong>{gpu.name}</strong><output aria-label="Температура GPU">{gpu.temperature==null?'—':gpu.temperature+' °C'}</output></div>
             <Usage name="GPU" percent={gpu.load}/><MemoryUsage name="VRAM" value={gpu.vram}/>
           </div>)}
+          <HistoryBars/>
         </div>}
       </QueryState>
     </div>

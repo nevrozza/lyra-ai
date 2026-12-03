@@ -4,7 +4,7 @@ import type { Metrics } from '../api/types';
 import type { ModelActivity } from '../state/model-activity';
 import { analysisPath, isRs, type RoutingMode } from '../api/model-paths';
 import { canControlModels, readModel } from '../api/global';
-import { useModelMutation, useModelRecord } from '../state/model-data';
+import { useEstimate, useModelMutation, useModelRecord } from '../state/model-data';
 import { BenchmarkResults } from './BenchmarkResults';
 import { modelBusy, modelLive } from './ModelDetails';
 import { benchmarkMemoryBlocked, moveModel, selectedModels } from '../state/benchmark-order';
@@ -84,7 +84,8 @@ export function BenchmarkQueue({ data, run, mode, names, inspected }: { data: Me
 }
 function ModelResults({name,blocked}:{name:string;blocked:boolean}){
   const record=useModelRecord(name);
-  return <QueryState data={record.data} pending={record.isPending} error={record.error}>{record.data&&<BenchmarkResults record={record.data} name={name} blocked={blocked}/>}</QueryState>;
+  const estimate=useEstimate(name,false);
+  return <QueryState data={record.data} pending={record.isPending} error={record.error}>{record.data&&<BenchmarkResults record={record.data} estimate={estimate.data} name={name} blocked={blocked}/>}</QueryState>;
 }
 function Export({ provider }: { provider: 'ollama' | 'rustingstrata' }) {
   const [error,setError] = useState('');

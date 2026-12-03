@@ -12,6 +12,7 @@ import { useModelCatalog } from '../state/metrics';
 import { useUi } from '../state/ui';
 import { useProjectMutation } from '../state/project-mutation';
 import { contextLabel } from '../state/task-details';
+import { TerminalControl } from './CommandApproval';
 
 const phases: Record<string, string> = {
   preparing: 'Подготавливаем задачу…', preparing_provider: 'Подготавливаем движок и модель…',
@@ -103,6 +104,7 @@ export function ChatComposer({ scope, project, chat, owner }: { scope: Scope; pr
       <ModelSelect models={models} labels={metrics.data?.inference_model_labels} value={model}
         disabled={disabled || recovery} onChange={value => patchChat(key, { model: value })}/>
       <ThinkingControl model={model} disabled={disabled || recovery || !models.includes(model)}/>
+      {scope.kind==='local'&&<TerminalControl/>}
       <div className="react-composer-submit">
         {recovery && !active && <button type="button" disabled={disabled || !ui.draft.trim()} onClick={() => void retry()}>Продолжить в новом чате</button>}
         {active ? <button type="button" disabled={!canStop} onClick={() => void stopChat(scope, key, [active[0],active[1]])}>{ui.stopping || active[1].stopping ? 'Останавливаем…' : 'Остановить'}</button> :

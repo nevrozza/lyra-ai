@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, useId } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { readScoped } from '../api/read';
 import { localScope,scopeKey,type Scope } from '../api/scope';
@@ -11,8 +11,9 @@ type Mode='ask'|'allow_all';
 interface Command {id:number;owner?:{project_id:number;chat_id:number};workspace:string;command:string;shell:string;approval_reason?:string;running:boolean;stopping:boolean}
 interface CommandState {mode:Mode;command:Command|null}
 export function useCommands(scope:Scope) {
-  const snapshot=useScopedSnapshot(scope);
-  return useQuery({queryKey:[...scopeKey(scope),'commands'],enabled:!!snapshot,queryFn:({signal})=>readScoped<CommandState>(scope,'/commands',signal),retry:false});
+  const online=useConnection(state=>state.online && !!state.local);
+  const remote=useConnection(state=>state.online&&scope.kind==='client'&&state.client?.device===scope.device&&state.client?.epoch===scope.epoch);
+  return useQuery({queryKey:[...scopeKey(scope),'commands'],enabled:scope.kind==='local'?online:remote,queryFn:({signal})=>readScoped<CommandState>(scope,'/commands',signal),retry:false});
 }
 export function CommandApproval(){
   const query=useCommands(localScope);
@@ -110,4 +111,21 @@ function CommandNotificationSettings(){
   if(!permission||import.meta.env.DEV||!('serviceWorker' in navigator))return null;
   return permission==='default'?<button className="unload" onClick={async()=>{try{await registration();setPermission(await Notification.requestPermission());}catch{/* optional */}}}>Включить уведомления о командах</button>:
     <p className="secondary">{permission==='granted'?'Уведомления о командах включены.':'Уведомления заблокированы браузером.'}</p>;
+}
+
+export function TerminalControl(){
+  const query=useCommands(localScope);
+  const action=useToolMutation('commands');
+  const id=useId();
+  const popover=useRef<HTMLDivElement>(null);
+  const mode=query.data?.mode;
+  const disabled=!toolWritable()||query.isError||query.isFetching||query.isStale||action.pending||!mode;
+  return <div className="compute-terminal-control"><button type="button" className="terminal-mode" popoverTarget={id} disabled={!mode}
+    onClick={event=>{const box=event.currentTarget.getBoundingClientRect();if(popover.current){popover.current.style.left=Math.max(8,Math.min(box.left,innerWidth-278))+'px';popover.current.style.top=Math.max(8,box.top-128)+'px';}}} title="Терминал · глобальные разрешения Lyra">
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="m7 9 3 3-3 3m6 0h4"/></svg>
+    <span>{mode==='allow_all'?'Разрешать всегда':mode==='ask'?'Спрашивать всегда':'Терминал'}</span><span aria-hidden="true">⌄</span>
+  </button><div id={id} ref={popover} popover="auto" className="terminal-popover compute-terminal-popover"><p className="secondary">Терминал · для всей Lyra</p>
+    <div className="terminal-options">{(['ask','allow_all'] as const).map(next=><button type="button" key={next} aria-pressed={mode===next} disabled={disabled} onClick={async()=>{if(mode===next)return;if(next==='allow_all'&&!window.confirm('Разрешать команды терминала без обычного подтверждения? Отдельные обязательные проверки песочницы сохраняются.'))return;if((await action.perform('/commands/mode',next)).ok){await query.refetch();popover.current?.hidePopover();}}}><span>{next==='ask'?'Спрашивать всегда':'Разрешать всегда'}</span><span className="terminal-check" aria-hidden="true">✓</span></button>)}</div>
+    {action.error&&<p className="settings-feedback" data-error="true">{action.error}</p>}
+  </div></div>;
 }
