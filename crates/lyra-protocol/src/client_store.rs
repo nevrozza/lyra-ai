@@ -344,6 +344,15 @@ struct LocalRecord {
     token: String,
 }
 
+/// Owner-only external provider registry. Same OS-specific credential
+/// protection and atomic writes as device credentials; never shared with peers.
+pub struct ExternalApiStore { store: Store }
+impl ExternalApiStore {
+    pub fn open(base:&Path)->io::Result<Self>{Ok(Self{store:Store::open(base,"external-api")?})}
+    pub fn read<T:DeserializeOwned>(&self)->io::Result<Option<T>>{self.store.read()}
+    pub fn write(&self,value:&impl Serialize)->io::Result<()>{self.store.write(value)}
+}
+
 /// Independent local MCP credential. Never sent to the compute peer.
 pub struct LocalMcp {
     _store: Store,
