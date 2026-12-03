@@ -1,5 +1,5 @@
 import { useQuery } from '@tanstack/react-query';
-import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { readScoped } from '../api/read';
 import type { Catalog, Chat, Message, Project } from '../api/types';
 import { chatKey, scopeKey, type Scope } from '../api/scope';
@@ -99,16 +99,17 @@ function ProjectScope({ scope,sidebarOpen,onSelect }: { scope: Scope;sidebarOpen
       <ProjectChatActions scope={scope} project={project} chat={chat} writable={writable}/>
     </div>;
   const selectedProjectId = project?.id, selectedChatId = chat?.id;
+  const [sidebarWidth,setSidebarWidth]=useState(()=>{try{const n=Number(localStorage.getItem('lyra.layout.project-sidebar'));return n>=180&&n<=420?n:260;}catch{return 260;}});
+  const revision=useUi(state=>state.layoutRevision),seen=useRef(revision);
+  useEffect(()=>{if(seen.current!==revision){seen.current=revision;setSidebarWidth(260);}},[revision]);
+  function resize(value:number){const next=Math.round(Math.max(180,Math.min(420,value)));setSidebarWidth(next);try{localStorage.setItem('lyra.layout.project-sidebar',String(next));}catch{}}
   return <>
     {offline && <p className="project-device-notice secondary" role="status">Клиент не в сети. Сохранённая история доступна для чтения.</p>}
     <QueryState data={catalog.data} pending={catalog.isPending} error={catalog.error}>
-      <div className="react-project-grid" onPointerDown={event=>{if(sidebarOpen&&matchMedia('(max-width: 720px)').matches&&event.target instanceof Element&&event.target.closest('.react-chat')&&!event.target.closest('dialog, :popover-open'))onSelect();}}>
+      <div className="react-project-grid" style={{'--project-sidebar-width':sidebarWidth+'px'} as CSSProperties} onPointerDown={event=>{if(sidebarOpen&&matchMedia('(max-width: 720px)').matches&&event.target instanceof Element&&event.target.closest('.react-chat')&&!event.target.closest('dialog, :popover-open'))onSelect();}}>
         <aside id="compute-project-sidebar" data-mobile-open={sidebarOpen} className="react-project-tree" aria-label="Проекты и чаты">
           {scope.kind === 'local' && !archived && <ProjectActions scope={scope} writable={writable}/>}
-          <div className="project-filters">
-            <button type="button" aria-pressed={!archived} onClick={() => showArchived(id, false)}>Рабочие</button>
-            <button type="button" aria-pressed={archived} onClick={() => showArchived(id, true)}>Архив</button>
-          </div>
+
           {projects.map(project => {
             const { ungrouped, groups } = groupChats(visibleChats(project));
             const isCollapsed = collapsed?.includes(project.id) ?? false;
@@ -126,7 +127,12 @@ function ProjectScope({ scope,sidebarOpen,onSelect }: { scope: Scope;sidebarOpen
             </Fragment>;
           })}
           {!projects.length && <p className="secondary">{archived?'Архив пуст.':'Рабочих проектов пока нет.'}</p>}
+          <div className="project-filters lyra-project-archive"><button type="button" aria-pressed={!archived} onClick={()=>showArchived(id,false)}>Рабочие</button><button type="button" aria-pressed={archived} onClick={()=>showArchived(id,true)}>Архив</button></div>
         </aside>
+        <div className="lyra-project-resizer" role="separator" aria-label="Ширина списка проектов" aria-orientation="vertical" aria-valuemin={180} aria-valuemax={420} aria-valuenow={sidebarWidth} tabIndex={0}
+          onPointerDown={e=>{if(e.button!==0||!e.isPrimary)return;e.preventDefault();e.currentTarget.setPointerCapture(e.pointerId);}}
+          onPointerMove={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId)){const parent=e.currentTarget.parentElement;if(parent)resize(e.clientX-parent.getBoundingClientRect().left);}}}
+          onKeyDown={e=>{if(['ArrowLeft','ArrowRight','Home','End'].includes(e.key)){e.preventDefault();resize(e.key==='Home'?180:e.key==='End'?420:sidebarWidth+(e.key==='ArrowLeft'?-10:10));}}} onDoubleClick={()=>resize(260)}/>
         {project && chat ? <History key={JSON.stringify([...scopeKey(scope), project.id, chat.id])} scope={scope} project={project} chat={chat}/> :
           <div className="react-chat"><p className="secondary">Выберите чат.</p></div>}
       </div>
@@ -238,7 +244,7 @@ function ProjectHeader({scope,project,chat,owner,modeRef}:{scope:Scope;project:P
   const model=useConnection(state=>Object.values(snapshotFor(state,scope)?.delegations??{}).find(task=>task.project_session_id===chat.id||(owner&&task.project_session_id===owner.id))?.model);
   const paths=[...new Set([...(chat.folder?[chat.folder]:[]),...project.folders])];
   return <header className="project-selection"><div className="project-heading"><h3>{chat.name}</h3>
-    <div className="project-header-meta"><span>{project.name}{chat.group&&' / '+chat.group.name}</span>
+    <div className="project-header-meta"><span>{project.name}{chat.group&&' / '+chat.group.name}</span><span className="lyra-workspace-location" title="Где находятся файлы проекта">{scope.kind==='local'?'Файлы: Compute':'Файлы: Lyra Client'}</span>
       {owner?.job&&<span className="project-job-status">{taskStatus(owner.job)}</span>}
       {(model||owner?.job?.model)&&<span className="project-working-model" data-active={!!model}><span className="project-working-dot" aria-hidden="true"/>{(model||owner?.job?.model)?.replace(/^rustingstrata::/,'')}</span>}
       {!!(paths.length||owner?.job?.after?.length)&&<CompactPopover label="Рабочие папки и зависимости" width={340} className="compute-workspace-button" button={<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>}>

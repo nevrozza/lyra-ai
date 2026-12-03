@@ -32,13 +32,17 @@ export function LiveChat({ scope, chat, owner, onUpdate }: {
   const activeId=useConnection(state=>activeChat(snapshotFor(state,scope)?.delegations,chat,owner)?.[0]);
   const active = useConnection(state=>activeChat(snapshotFor(state,scope)?.delegations,chat,owner)?.[1]);
   const callback = useRef(onUpdate);
+  const [clock,setClock]=useState(Date.now);
+  const [observed,setObserved]=useState<{id:string|undefined;phase:string|undefined;since:number}>({id:undefined,phase:undefined,since:Date.now()});
+  useEffect(()=>{if(activeId===undefined)return;const start=Date.now();setObserved({id:activeId,phase:active?.phase,since:start});setClock(start);const timer=setInterval(()=>setClock(Date.now()),1000);return()=>clearInterval(timer);},[activeId,active?.phase]);
   callback.current = onUpdate;
   useEffect(() => callback.current(), [active?.thinking, active?.live_tools, active?.phase]);
   if (!active) return null;
   return <section className="react-live-chat" aria-label="Выполнение задачи">
-    <p className="secondary compute-live-status" role="status"><span className="project-spinner" aria-hidden="true"/>{phases[active.phase] ?? 'Выполняем задачу…'} · {active.model}</p>
+    <p className="secondary compute-live-status" role="status"><span className="project-spinner" aria-hidden="true"/>{phases[active.phase] ?? 'Выполняем задачу…'} · {active.model.replace(/^rustingstrata::/,'')}{observed.id===activeId&&observed.phase===active.phase&&<span className="lyra-elapsed"> · {Math.max(0,Math.floor((clock-observed.since)/1000))} с на этапе</span>}</p>
+    <details className="lyra-phase-details"><summary>Состояние выполнения</summary><p className="secondary">{active.phase==='awaiting_first_token'?'Движок принял запрос. Модель может загружаться или обрабатывать контекст.':active.phase==='awaiting_provider'?'Pi запущен, ожидается запрос к движку.':phases[active.phase]??active.phase}</p><p className="secondary">Движок: {active.model.startsWith('rustingstrata::')?'RustingStrata':'Ollama'} · файлы: {scope.kind==='local'?'Compute':'Lyra Client'}</p></details>
     {active.thinking?.trim()&&<LiveThinking key={activeId} model={active.model} text={active.thinking}/>}
-    {!!active.live_tools?.length&&<div className="project-live-tools" aria-label="Текущие вызовы инструментов">{active.live_tools.map(tool => <LiveToolPreview key={activeId+':'+tool.id} tool={tool}/>)}</div>}
+    {!!active.live_tools?.length&&<details className="lyra-live-tools" open={active.live_tools.length===1}><summary>Вызовы инструментов · {active.live_tools.length}</summary><div className="project-live-tools" aria-label="Текущие вызовы инструментов">{active.live_tools.map(tool => <LiveToolPreview key={activeId+':'+tool.id} tool={tool}/>)}</div></details>}
   </section>;
 }
 const LiveThinking=memo(function LiveThinking({model,text}:{model:string;text:string}){

@@ -1,24 +1,33 @@
-import {useEffect,useRef,useState,type CSSProperties} from 'react';
+import {useMetrics} from '../state/metrics';
+import {useModelActivity} from '../state/use-model-activity';
+import {useConnection,usePairing} from '../state/connections';
 import {useUi} from '../state/ui';
 import {SystemHardware} from './System';
-import {HostConnection,RuntimeSettings,LauncherSettings} from './OwnerSettings';
-import {Models} from './Models';
 import {Journal} from './Journal';
-import {Skills} from './Skills';
-import {McpServers} from './McpServers';
-const storage='lyra.layout.model-workspace.width',defaultWidth=60;
+import {loadedModel} from './ModelDetails';
+import type {View} from '../state/navigation';
+
 export function Overview(){
- const [width,setWidth]=useState(()=>{try{const n=Number(localStorage.getItem(storage));return n>=35&&n<=75?n:defaultWidth;}catch{return defaultWidth;}});
- const revision=useUi(state=>state.layoutRevision),seen=useRef(revision),grid=useRef<HTMLDivElement>(null);
- useEffect(()=>{if(seen.current!==revision){seen.current=revision;setWidth(defaultWidth);}},[revision]);
- function resize(value:number){const next=Math.max(35,Math.min(75,value));setWidth(next);try{localStorage.setItem(storage,String(next));}catch{}}
- return <div className="compute-overview-grid" ref={grid} style={{'--overview-share':width+'%'} as CSSProperties}>
- <div className="compute-overview-left"><SystemHardware/><RuntimeSettings/></div>
- <div className="compute-overview-activity"><HostConnection/><LauncherSettings/><Journal/><McpServers/><Skills/></div>
- <div className="compute-overview-resizer" role="separator" aria-label="Ширина области моделей" aria-orientation="vertical" aria-valuemin={35} aria-valuemax={75} aria-valuenow={Math.round(width)} tabIndex={0}
- onPointerDown={e=>{if(e.button!==0||!e.isPrimary)return;e.preventDefault();e.currentTarget.focus({preventScroll:true});e.currentTarget.setPointerCapture(e.pointerId);}}
- onPointerMove={e=>{if(!e.currentTarget.hasPointerCapture(e.pointerId))return;const bounds=grid.current?.getBoundingClientRect();if(bounds)resize((bounds.right-e.clientX)/bounds.width*100);}}
- onKeyDown={e=>{if(['ArrowLeft','ArrowRight','Home','End'].includes(e.key)){e.preventDefault();resize(e.key==='Home'?35:e.key==='End'?75:width+(e.key==='ArrowLeft'?2:-2));}}} onDoubleClick={()=>resize(defaultWidth)}/>
- <div className="compute-overview-models"><Models/></div>
+ const metrics=useMetrics(),data=metrics.data;
+ const run=useModelActivity(),pairing=usePairing();
+ const online=useConnection(state=>state.online);
+ const navigate=useUi(state=>state.navigate);
+ const names=data?[...new Set([...(data.installed_models??data.cached_ollama_models??[]),...data.inference_models])].filter(name=>loadedModel(name,data)): [];
+ const go=(view:View,label:string)=><button type="button" className="unload" onClick={()=>navigate(view)}>{label} →</button>;
+ return <div className="lyra-overview-summary">
+   <div><SystemHardware/>{go('system','Настройки системы')}</div>
+   <div className="react-model-side">
+     <section className="panel"><header className="panel-header"><h2>Модели и бенчмарки</h2>{go('models','Открыть')}</header><div className="panel-body react-editor-body">
+       <div className="lyra-engine-summary"><span>Ollama</span><strong>{!data?'—':data.installed_models!==null?'В сети':'Недоступен'}</strong></div>
+       <div className="lyra-engine-summary"><span>RustingStrata</span><strong>{!data?'—':data.rustingstrata_catalog_online?'В сети':'Недоступен'}</strong></div>
+       <div className="lyra-engine-summary"><span>Модели в памяти</span><strong>{data?names.length:'—'}</strong></div>
+       {names.map(name=><p className="secondary" key={name}>{data?.inference_model_labels?.[name]??name.replace(/^rustingstrata::/,'')}</p>)}
+       <div className="lyra-engine-summary"><span>Бенчмарк</span><strong>{!run?'—':run.benchmark_running?'Выполняется':'Не запущен'}</strong></div>
+       {run?.benchmark_batch?.active&&<progress value={run.benchmark_batch.entries.filter(e=>!['pending','running'].includes(e.state)).length} max={Math.max(1,run.benchmark_batch.entries.length)}/>}
+       {metrics.isError&&<p className="secondary">Последние доступные данные</p>}
+     </div></section>
+     <section className="panel"><header className="panel-header"><h2>Устройства</h2>{go('system','Подключения')}</header><div className="panel-body react-editor-body"><div className="lyra-engine-summary"><span>Compute</span><strong>{online?'В сети':'Нет связи'}</strong></div><div className="lyra-engine-summary"><span>{pairing.data?.device_name||'Lyra Client'}</span><strong>{pairing.isError?'—':pairing.data?.client_ready?'В сети':'Не подключён'}</strong></div></div></section>
+   </div>
+   <div className="react-model-side"><Journal/>{go('tools','MCP и скиллы')}</div>
  </div>;
 }
