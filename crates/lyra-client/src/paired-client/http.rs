@@ -54,6 +54,7 @@ pub(super) fn routes(state: Shared) -> Router {
         .route("/local/status", get(status))
         .route("/local/chat", post(client_chat))
         .route("/local/node-duties", post(set_node_duties))
+        .route("/local/client-queue/cancel",post(cancel_client_assignment))
         .route("/local/viewer", get(viewer_status))
         .route("/local/token", post(token))
         .route("/local/probe", post(probe))
@@ -194,7 +195,7 @@ async fn status(State(state): State<Shared>) -> Result<Json<Value>, ApiError> {
         "access_error": access_error,
         "access": access && view.endpoint.is_some() && !view.credential_error && !view.failed_cleanup,
         "projects": projects,
-        "client_queue": state.queue.snapshot(None,None,false),
+        "client_queue": state.queue.recent(),
         "project_approvals": project_approvals,
         "synced": if ready_handle(&state).is_some() && access { state.control.synced.borrow().clone() } else { BTreeMap::new() },
         "approvals": approvals,
@@ -511,6 +512,11 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(mut message):
     }
 }
 
+async fn cancel_client_assignment(State(state):State<Shared>,Json(input):Json<QueueTask>)->Result<StatusCode,ApiError>{
+    state.queue.cancel(&input.task_id).map_err(failed)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 fn queue_tools()->Vec<Value>{
     let string=json!({"type":"string"});
     let scope=json!({"type":"object","properties":{"client_project_id":string,"batch_id":string},"required":["client_project_id","batch_id"],"additionalProperties":false});
@@ -571,7 +577,13 @@ async fn client_queue_call(state:&Shared,message:&Value)->Response{
             },
             "reconcile_client_task"=>{
                 let input:QueueTask=serde_json::from_value(args).map_err(|e|e.to_string())?;
-                let (project,node,remote,ids)=state.queue.recovery(&input.task_id).map_err(|e|e.to_string())?;
+                let (project,node,remote,mut ids)=state.queue.recovery(&input.task_id).map_err(|e|e.to_string())?;
+                let handle=queue_handle(state,&node,&project,remote).ok_or("Original node and project mapping unavailable")?;
+                if ids.is_empty(){
+                    let lookup=json!({"jsonrpc":"2.0","id":input.task_id,"method":"tools/call","params":{"name":"get_project_tasks","arguments":{"project_id":remote,"batch_id":format!("client-{}",input.task_id)}}});
+                    let rows=remote_queue_call(handle.clone(),lookup).await?;
+                    ids=original_ids(&rows,remote)?;
+                }
                 let handle=queue_handle(state,&node,&project,remote).ok_or("Original node and project mapping unavailable")?;
                 let outcome=remote_queue_call(handle,await_request(&input.task_id,remote,&ids,1)).await?;
                 state.queue.record(&input.task_id,outcome.clone()).map_err(|e|e.to_string())?;Ok(outcome)
@@ -587,6 +599,11 @@ fn queue_handle(state:&StateData,node:&str,project:&str,remote:u64)->Option<Hand
     if view.busy||view.failed_cleanup||view.node_id.as_deref()!=Some(node)||!node_access::status().is_ok_and(|gate|!gate.blocked)||state.control.synced.borrow().get(project)!=Some(&remote){return None}
     state.projects.check_approved(project).ok()?;
     ready_handle(state)
+}
+fn original_ids(rows:&Value,project:u64)->Result<Vec<u64>,String>{
+    let rows=rows.as_array().ok_or("Invalid remote task list")?;
+    if rows.len()!=1||rows[0]["project_id"].as_u64()!=Some(project){return Err("Original single-task submission not found or ambiguous; do not replay".into())}
+    Ok(vec![rows[0]["project_session_id"].as_u64().filter(|id|*id!=0).ok_or("Invalid original task ID")?])
 }
 fn await_request(id:&str,project:u64,ids:&[u64],seconds:u64)->Value{
     json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"await_project_tasks","arguments":{"project_id":project,"task_ids":ids,"timeout_seconds":seconds}}})
@@ -611,7 +628,10 @@ pub(super) async fn run_queue(state:Shared)->std::io::Result<()>{
         let result=async{
             let handle=queue_handle(&state,&node,&work.client_project_id,work.remote_project_id).ok_or("Node or project authorization changed before dispatch")?;
             let epoch=handle.local_epoch();
-            let mut outcome=remote_queue_call(handle,work.request()).await?;
+            let rows=remote_queue_call(handle,work.request()).await?;
+            let ids=original_ids(&rows,work.remote_project_id)?;
+            // Persist the receipt immediately, before the first long wait.
+            let mut outcome=json!({"project_id":work.remote_project_id,"task_ids":ids,"reason":"timeout","tasks":rows});
             loop{
                 if state.queue.record(&work.id,outcome.clone()).map_err(|e|e.to_string())?{return Ok::<(),String>(())}
                 let ids=outcome["task_ids"].as_array().ok_or("Missing remote IDs")?.iter().filter_map(Value::as_u64).collect::<Vec<_>>();

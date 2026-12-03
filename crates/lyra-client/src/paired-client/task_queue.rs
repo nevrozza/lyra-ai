@@ -125,6 +125,10 @@ impl Queue {
         let d=self.data.lock().expect("client queue");
         json!(d.batches.iter().filter(|b|project.is_none_or(|p|b.input.client_project_id==p)&&batch.is_none_or(|id|b.input.batch_id==id)).map(|b|view(b,details)).collect::<Vec<_>>())
     }
+    pub(super) fn recent(&self)->Value{
+        let d=self.data.lock().expect("client queue");
+        json!(d.batches.iter().rev().enumerate().filter(|(index,b)|*index<12||b.tasks.iter().any(|t|matches!(t.phase,Phase::Queued|Phase::Running|Phase::Unknown|Phase::Attention))).map(|(_,b)|view(b,false)).collect::<Vec<_>>())
+    }
     pub(super) fn claim(&self,node:&str,synced:&BTreeMap<String,u64>)->io::Result<Option<Dispatch>>{
         self.change(|d|{
             // Until per-project cross-node admissions exist, one client
@@ -167,6 +171,7 @@ impl Queue {
             t.remote_task_ids=ids;
             let phase=match outcome["reason"].as_str(){
                 Some("completed") if outcome["tasks"].as_array().is_some_and(|rows|!rows.is_empty()&&rows.iter().any(|r|r["project_session_id"].as_u64()==t.remote_task_ids.first().copied())&&rows.iter().all(|r|r["status"]=="completed"))=>Phase::Completed,
+                Some("attention_required") if outcome["tasks"].as_array().is_some_and(|rows|rows.iter().any(|r|r["status"]=="running"||!r["publication_error"].is_null()))=>Phase::Unknown,
                 Some("attention_required")=>Phase::Attention,
                 Some("timeout") if t.phase==Phase::Running=>Phase::Running,
                 _=>Phase::Unknown,
@@ -193,7 +198,7 @@ impl Queue {
     pub(super) fn recovery(&self,id:&str)->io::Result<(String,String,u64,Vec<u64>)>{
         let d=self.data.lock().map_err(|_|invalid("Queue unavailable"))?;
         for b in &d.batches{for (t,a) in b.tasks.iter().zip(&b.input.tasks){
-            if t.id==id&&matches!(t.phase,Phase::Unknown|Phase::Attention)&&!t.remote_task_ids.is_empty(){return Ok((b.input.client_project_id.clone(),a.node_id.clone(),t.remote_project_id.ok_or_else(||invalid("Missing remote project"))?,t.remote_task_ids.clone()))}
+            if t.id==id&&matches!(t.phase,Phase::Unknown|Phase::Attention){return Ok((b.input.client_project_id.clone(),a.node_id.clone(),t.remote_project_id.ok_or_else(||invalid("Missing remote project"))?,t.remote_task_ids.clone()))}
         }}
         Err(invalid("No known original remote task to reconcile; inspect the Compute UI without replaying the assignment"))
     }
@@ -206,7 +211,7 @@ impl Dispatch{
         if let Some(v)=a.context_tokens{task["context_tokens"]=json!(v);}
         if let Some(v)=&a.role{task["role"]=json!(v);}
         if let Some(v)=&a.follow_up{task["follow_up"]=v.clone();}
-        json!({"jsonrpc":"2.0","id":self.id,"method":"tools/call","params":{"name":"enqueue_and_wait","arguments":{"batch":{"project_id":self.remote_project_id,"batch_id":format!("client-{}",self.id),"tasks":[task]},"timeout_seconds":45}}})
+        json!({"jsonrpc":"2.0","id":self.id,"method":"tools/call","params":{"name":"enqueue_project_tasks","arguments":{"project_id":self.remote_project_id,"batch_id":format!("client-{}",self.id),"tasks":[task]}}})
     }
 }
 

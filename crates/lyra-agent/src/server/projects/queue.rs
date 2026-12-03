@@ -253,6 +253,7 @@ pub(in crate::server) struct Query {
     project_id: u64,
     group_id: Option<u64>,
     task_ids: Option<Vec<u64>>,
+    batch_id: Option<String>,
     #[serde(default)]
     wait_seconds: u64,
 }
@@ -655,6 +656,7 @@ pub(in crate::server) async fn complete_external(
 }
 
 pub(in crate::server) async fn query(app: Arc<App>, input: Query) -> Result<Vec<TaskView>> {
+    if input.batch_id.as_deref().is_some_and(|id|!super::is_session_id(id)) {return Err(invalid("Invalid batch ID"))}
     let mut state = app.task.subscribe();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(input.wait_seconds.min(25));
     let input = Arc::new(input);
@@ -1314,6 +1316,7 @@ impl Store {
         let mut tasks = project
             .sessions
             .iter()
+            .filter(|session|query.batch_id.as_ref().is_none_or(|id|session.job.as_ref().is_some_and(|job|job.batch_id.as_ref()==Some(id)&&job.origin.as_str()==MessageOrigin::Orchestrator.as_str())))
             .filter(|session| query.group_id.is_none_or(|id| session.group.as_ref().is_some_and(|group| group.id == id)))
             .filter(|session| {
                 query.task_ids.as_ref().is_none_or(|ids| {
