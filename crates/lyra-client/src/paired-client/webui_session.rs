@@ -562,6 +562,23 @@ mod tests{
         },|_|{}).unwrap();
         assert_eq!(rounds,2);assert_eq!(out.text,"LYRA_OK");
     }
+    #[test]fn hub_webui_tool_probe_uses_strict_sse_decoder_for_both_rounds(){
+        let stop=AtomicBool::new(false);
+        let mut rounds=0;
+        let result=tool_probe("exact",&stop,|body,emit|{
+            rounds+=1;
+            let event=if rounds==1{
+                json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_sse","type":"function","function":{"name":TOOL_PROBE_NAME,"arguments":"{}"}}]},"finish_reason":"tool_calls"}]})
+            }else{
+                assert_eq!(body["messages"][2]["tool_call_id"],"call_sse");
+                let tool_result:Value=serde_json::from_str(body["messages"][2]["content"].as_str().unwrap()).unwrap();
+                json!({"choices":[{"index":0,"delta":{"content":tool_result["value"]},"finish_reason":"stop"}]})
+            };
+            let wire=format!("data: {event}\n\ndata: [DONE]\n\n");
+            api_stream::parse_with_tools(wire.as_bytes(),Protocol::Compatible,true,&stop,emit)
+        },|_|{}).unwrap();
+        assert_eq!(rounds,2);assert_eq!(result.text,"LYRA_OK");
+    }
     #[test]fn hub_webui_tool_probe_rejects_text_only_wrong_calls_and_fake_results(){
         use super::super::api_tools::Call;
         for scenario in 0..5{
