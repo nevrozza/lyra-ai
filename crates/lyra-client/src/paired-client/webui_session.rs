@@ -7,6 +7,7 @@ use serde::{Deserialize,Serialize};
 use serde_json::{Value,json};
 use url::Url;
 use lyra_protocol::client_store::WebuiSessionStore;
+use super::{api_catalog::Protocol,api_stream::{self,Output}};
 
 const AUTH:&str="/api/v1/auths/sessions";
 const MAX_RESPONSE:u64=1024*1024;
@@ -143,9 +144,62 @@ fn wait_callback(listener:TcpListener,host:&str,state:&str,stop:&AtomicBool)->io
     }
     Err(invalid("Sign-in cancelled or expired"))
 }
+const PROBE_PROMPT:&str="Reply with exactly LYRA_OK. Do not call tools.";
+#[derive(Clone,Copy,Debug,Deserialize,Serialize,PartialEq,Eq)]
+#[serde(rename_all="snake_case")]
+pub(super) enum ProbeMode{Json,Stream}
+#[derive(Clone,Serialize)]
+struct Diagnostic{
+    model:String,mode:ProbeMode,status:&'static str,elapsed_ms:u64,
+    first_text_ms:Option<u64>,text:String,reasoning_chars:usize,usage:Option<Value>,finish_reason:Option<String>,error:Option<String>,
+}
+fn elapsed(start:Instant)->u64{start.elapsed().as_millis().min(u64::MAX as u128) as u64}
+fn probe_payload(model:&str,mode:ProbeMode)->Value{
+    // No chat/session IDs, features, tools, files, upstream route, or
+    // user/project context. This is the ordinary workspace completion API.
+    json!({"model":model,"messages":[{"role":"user","content":PROBE_PROMPT}],"stream":mode==ProbeMode::Stream,"max_tokens":128})
+}
+fn safe_usage(v:&Value)->Option<Value>{
+    let mut usage=serde_json::Map::new();
+    for key in ["prompt_tokens","completion_tokens","total_tokens"]{
+        if let Some(n)=v[key].as_u64(){usage.insert(key.into(),json!(n));}
+    }
+    (!usage.is_empty()).then_some(Value::Object(usage))
+}
+fn parse_json_completion(value:Value)->io::Result<Output>{
+    if !value["error"].is_null(){return Err(invalid("Open WebUI reported a generation error"))}
+    let choices=value["choices"].as_array().filter(|a|a.len()==1).ok_or_else(||invalid("Expected one completion choice"))?;
+    let choice=&choices[0];let message=&choice["message"];
+    if message["role"]!="assistant"||!message["function_call"].is_null()||!message["tool_calls"].is_null()&&!message["tool_calls"].as_array().is_some_and(|a|a.is_empty()){
+        return Err(invalid("Unexpected assistant message or tool call; tools are disabled"))
+    }
+    let text=message["content"].as_str().ok_or_else(||invalid("Expected text completion"))?;
+    let reasoning=message["reasoning_content"].as_str().or_else(||message["reasoning"].as_str()).unwrap_or_default();
+    if text.len()>128*1024||reasoning.len()>128*1024{return Err(invalid("Completion exceeds diagnostic limit"))}
+    let reason=choice["finish_reason"].as_str().ok_or_else(||invalid("Missing completion finish reason"))?;
+    if !matches!(reason,"stop"|"length"|"content_filter"){return Err(invalid("Unsupported completion finish reason"))}
+    let mut out=Output::default();out.text=text.into();out.reasoning=reasoning.into();out.finish_reason=Some(reason.into());out.usage=safe_usage(&value["usage"]);Ok(out)
+}
+fn diagnostic_request(record:&Record,model:&str,mode:ProbeMode,stop:&AtomicBool,publish:impl FnMut(&Output))->io::Result<Output>{
+    let payload=probe_payload(model,mode);
+    match mode{
+        ProbeMode::Stream=>api_stream::send_stream(&format!("{}/api/chat/completions",record.origin),&record.credentials.token,Protocol::Compatible,payload,false,stop,publish),
+        ProbeMode::Json=>{
+            if stop.load(Ordering::Acquire){return Err(invalid("Diagnostic cancelled"))}
+            let value=request(&record.origin,"POST","/api/chat/completions",Some(payload),Some(&record.credentials.token))?;
+            if stop.load(Ordering::Acquire){return Err(invalid("Diagnostic cancelled"))}
+            parse_json_completion(value)
+        }
+    }
+}
+fn update_diagnostic(d:&mut Diagnostic,out:&Output,start:Instant){
+    if d.first_text_ms.is_none()&&!out.text.is_empty()&&d.mode==ProbeMode::Stream{d.first_text_ms=Some(elapsed(start));}
+    let end=out.text.floor_char_boundary(out.text.len().min(4096));
+    d.text=out.text[..end].to_owned();d.reasoning_chars=out.reasoning.chars().count();d.usage=out.usage.clone();d.finish_reason=out.finish_reason.clone();d.elapsed_ms=elapsed(start);
+}
 struct Pending{origin:String,url:Option<String>,stop:Arc<AtomicBool>}
 #[derive(Default)]
-struct State{record:Option<Record>,pending:Option<Pending>,busy:bool,models:Option<Vec<String>>,error:Option<String>}
+struct State{record:Option<Record>,pending:Option<Pending>,busy:bool,models:Option<Vec<String>>,error:Option<String>,diagnostic:Option<Diagnostic>,diagnostic_stop:Option<Arc<AtomicBool>>}
 pub(super) struct Session{store:WebuiSessionStore,state:Mutex<State>}
 impl Session{
     pub(super) fn open(path:&Path)->io::Result<Self>{
@@ -160,7 +214,7 @@ impl Session{
             "signed_in":s.record.is_some(),"access_expires_at":s.record.as_ref().map(|r|r.credentials.expires_at),
             "refresh_expires_at":s.record.as_ref().map(|r|r.credentials.refresh_expires_at),
             "login_pending":s.pending.is_some(),"login_url":s.pending.as_ref().and_then(|p|p.url.as_ref()),
-            "busy":s.busy,"models":s.models,"error":s.error,"execution_enabled":false})
+            "busy":s.busy,"models":s.models,"error":s.error,"diagnostic":s.diagnostic,"execution_enabled":false})
     }
     pub(super) fn start(self:&Arc<Self>,raw:&str)->io::Result<()>{
         let server=origin(raw.trim())?;
@@ -237,7 +291,7 @@ impl Session{
             let mut s=self.state.lock().expect("native session");
             if s.busy||s.pending.is_some(){return Err(invalid("Native session is busy"))}
             let r=s.record.clone().ok_or_else(||invalid("Sign in first"))?;
-            s.busy=true;s.error=None;s.models=None;r
+            s.busy=true;s.error=None;s.models=None;s.diagnostic=None;r
         };
         let this=self.clone();
         tokio::spawn(async move{
@@ -263,6 +317,52 @@ impl Session{
                 Err(error)=>{s.error=Some(error.to_string());Err(error)},
             }
         }).await.map_err(|_|invalid("Native session worker failed"))?
+    }
+    pub(super) fn diagnose(self:&Arc<Self>,model:String,mode:ProbeMode)->io::Result<()>{
+        let stop=Arc::new(AtomicBool::new(false));
+        let record={
+            let mut s=self.state.lock().expect("native session");
+            if s.busy||s.pending.is_some(){return Err(invalid("Native session is busy"))}
+            let record=s.record.clone().ok_or_else(||invalid("Sign in first"))?;
+            if !s.models.as_ref().is_some_and(|m|m.contains(&model)){return Err(invalid("Discover and select an exact model first"))}
+            s.busy=true;s.error=None;s.diagnostic_stop=Some(stop.clone());
+            s.diagnostic=Some(Diagnostic{model:model.clone(),mode,status:"running",elapsed_ms:0,first_text_ms:None,text:String::new(),reasoning_chars:0,usage:None,finish_reason:None,error:None});
+            record
+        };
+        let this=self.clone();
+        tokio::spawn(async move{
+            let start=Instant::now();
+            let worker=this.clone();let flag=stop.clone();
+            let result=tokio::task::spawn_blocking(move||{
+                let record=worker.refresh(record)?;
+                diagnostic_request(&record,&model,mode,&flag,|out|{
+                    if let Some(d)=worker.state.lock().expect("native session").diagnostic.as_mut(){update_diagnostic(d,out,start);}
+                })
+            }).await.unwrap_or_else(|_|Err(invalid("Diagnostic worker failed")));
+            let mut s=this.state.lock().expect("native session");
+            s.busy=false;s.diagnostic_stop=None;
+            if let Some(d)=s.diagnostic.as_mut(){
+                d.elapsed_ms=elapsed(start);
+                match result{
+                    Ok(out)=>{
+                        update_diagnostic(d,&out,start);
+                        d.status=if stop.load(Ordering::Acquire){"cancelled"}else if out.finish_reason.as_deref()!=Some("stop")||out.text.trim().is_empty(){"incomplete"}else if out.text.trim()=="LYRA_OK"{"passed"}else{"unexpected_text"};
+                    },
+                    Err(e)=>{
+                        d.status=if stop.load(Ordering::Acquire){"cancelled"}else{"failed"};
+                        if d.status=="failed"{d.error=Some(e.to_string());}
+                    },
+                }
+            }
+        });
+        Ok(())
+    }
+    pub(super) fn stop_diagnostic(&self)->io::Result<()>{
+        let mut s=self.state.lock().expect("native session");
+        let stop=s.diagnostic_stop.as_ref().ok_or_else(||invalid("No active diagnostic"))?;
+        stop.store(true,Ordering::Release);
+        if let Some(d)=s.diagnostic.as_mut(){d.status="stopping";}
+        Ok(())
     }
     pub(super) fn forget(&self)->io::Result<()>{
         let mut s=self.state.lock().expect("native session");
@@ -299,6 +399,18 @@ mod tests{
         });
         let code=wait_callback(listener,&host,"correct",&AtomicBool::new(false)).unwrap();
         assert_eq!(code,"one-time");client.join().unwrap();
+    }
+    #[test]fn hub_webui_diagnostic_payload_and_json_validation(){
+        for mode in [ProbeMode::Json,ProbeMode::Stream]{
+            let value=probe_payload("model-a",mode);
+            assert_eq!(value["messages"][0]["content"],PROBE_PROMPT);
+            assert_eq!(value["stream"],mode==ProbeMode::Stream);
+            for field in ["chat_id","session_id","tools","tool_ids","files","features","parent_id"]{assert!(value.get(field).is_none());}
+        }
+        let good=json!({"choices":[{"message":{"role":"assistant","content":"LYRA_OK","reasoning_content":"think"},"finish_reason":"stop"}],"usage":{"total_tokens":12,"private":"not exposed"}});
+        let out=parse_json_completion(good.clone()).unwrap();assert_eq!(out.text,"LYRA_OK");assert_eq!(out.reasoning,"think");assert!(out.usage.unwrap().get("private").is_none());
+        let mut bad=good.clone();bad["choices"][0]["message"]["tool_calls"]=json!([{"id":"call"}]);assert!(parse_json_completion(bad).is_err());
+        let mut bad=good.clone();bad["choices"][0]["finish_reason"]=Value::Null;assert!(parse_json_completion(bad).is_err());
     }
     #[test]fn hub_webui_session_store_redacts_tokens(){
         let d=tempfile::tempdir().unwrap();let path=d.path().canonicalize().unwrap();
