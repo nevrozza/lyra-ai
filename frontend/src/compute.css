@@ -90,7 +90,7 @@
 .compute-dashboard .react-chat > .project-thinking { margin:8px 22px 0; }
 .compute-dialog-header { display:flex; align-items:center; justify-content:space-between; gap:12px; padding-bottom:14px; }
 .compute-dashboard .react-editor { background:#21262a; border-radius:15px; }
-.compute-system-layout,.compute-tools-layout { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,.9fr); gap:16px; align-items:start; min-width:0; }
+.compute-system-layout,.compute-tools-layout { display:grid; grid-template-columns:minmax(0,var(--split-left,1fr)) 16px minmax(0,var(--split-right,.9fr)); gap:0; align-items:start; min-width:0; }
 .compute-dashboard .system {grid-template-columns:minmax(0,1fr);}
 .compute-dashboard .react-system-grid { grid-column:1/-1; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; align-items:stretch; min-width:0; }
 .compute-dashboard .compute-gpus {display:grid;min-width:0;gap:12px;}
@@ -99,7 +99,7 @@
 @container hardware (max-width:480px){.compute-dashboard .react-system-grid{grid-template-columns:minmax(0,1fr);}}
 .compute-dashboard .react-system-grid meter { grid-column:1/-1; width:100%; }
 @media(max-width:1100px) { .compute-dashboard .topbar { flex-wrap:wrap; } }
-@media(max-width:850px) { .compute-system-layout,.compute-tools-layout,.compute-dashboard .react-overview { grid-template-columns:minmax(0,1fr); } }
+@media(max-width:850px) { .compute-system-layout,.compute-tools-layout,.compute-dashboard .react-overview { grid-template-columns:minmax(0,1fr); } .compute-system-layout,.compute-tools-layout{gap:16px;} .lyra-split-divider{display:none;} }
 @media(max-width:720px) {
   .compute-dashboard .react-project-grid { grid-template-columns:minmax(0,1fr); height:auto!important; min-height:0; }
   .compute-dashboard .react-project-tree { max-height:30dvh; border-radius:0; border-bottom:1px solid var(--line); }
