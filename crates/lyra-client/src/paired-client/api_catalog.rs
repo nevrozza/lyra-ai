@@ -124,6 +124,38 @@ mod tests{
         assert_eq!(models(br#"{"data":[{"id":"b"},{"id":"a"},{"id":"a"}]}"#).unwrap(),vec!["a","b"]);
         assert!(models(br#"{"data":[{"id":""}]}"#).is_err());
     }
+    #[test]fn hub_api_discovery_uses_saved_base_and_never_redirects(){
+        use std::{io::{BufRead,BufReader,Write},net::TcpListener,thread};
+        for redirect in [false,true]{
+            let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+            let endpoint=listener.local_addr().unwrap();
+            let destination=TcpListener::bind("127.0.0.1:0").unwrap();
+            destination.set_nonblocking(true).unwrap();
+            let dest=destination.local_addr().unwrap();
+            let server=thread::spawn(move||{
+                let (mut socket,_)=listener.accept().unwrap();
+                socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut reader=BufReader::new(&socket);let mut line=String::new();
+                reader.read_line(&mut line).unwrap();
+                assert!(line.starts_with("GET /api/models HTTP/1.1"));
+                let mut authorized=false;
+                loop{line.clear();if reader.read_line(&mut line).unwrap()==0||line.trim().is_empty(){break}if line.trim().eq_ignore_ascii_case("Authorization: Bearer test-secret"){authorized=true;}}
+                assert!(authorized);
+                drop(reader);
+                if redirect{
+                    write!(socket,"HTTP/1.1 302 Found\r\nLocation: http://{dest}/other\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                }else{
+                    let body=r#"{"data":[{"id":"model-a"}]}"#;
+                    write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+                }
+            });
+            let p=Profile{id:"a".repeat(32),name:"Test".into(),base_url:format!("http://{endpoint}/api"),api_key:"test-secret".into()};
+            let result=discover(&p);
+            server.join().unwrap();
+            if redirect{assert!(result.is_err());assert!(destination.accept().is_err());}
+            else{assert_eq!(result.unwrap(),vec!["model-a"]);}
+        }
+    }
     #[test]fn hub_api_secret_store_and_redaction(){
         let d=tempfile::tempdir().unwrap();
         let dir=d.path().canonicalize().unwrap();
