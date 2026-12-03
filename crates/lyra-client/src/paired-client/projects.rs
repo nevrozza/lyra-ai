@@ -264,6 +264,7 @@ impl Live {
                 entry.worker_nodes.insert(node.into());
             }else{entry.worker_nodes.remove(node);}
         }else{for entry in &mut next.entries{entry.worker_nodes.remove(node);}}
+        if next.entries.iter().zip(&local.registry.entries).all(|(a,b)|a.worker_nodes==b.worker_nodes){return Ok(())}
         let mut approved=Vec::new();
         let mut unavailable=local.unavailable.clone();
         for old in self.updates.borrow().iter(){

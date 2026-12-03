@@ -88,6 +88,7 @@ pub(super) async fn serve(
     let (admission,mut updates)=projects.epoch()?;
     let approved=updates.borrow_and_update().clone();
     let initial=approved.iter().filter(|p|admission.is_some()&&(primary||p.worker_nodes.contains(&node_id))).collect::<Vec<_>>();
+    if admission.as_ref().is_some_and(|a|a.revoked()){handle.close();return Ok(())}
     let mapping = match publish(&handle, &initial, true).await {
         Ok(mapping) => mapping,
         Err(error) if error.kind() == io::ErrorKind::InvalidData => return Err(error),

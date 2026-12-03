@@ -128,6 +128,10 @@ async fn submit_pairing(state: Shared, slot: usize, action: connection::Action) 
     tokio::spawn(async move {
         let _lock=state.pairing_lock.lock().await;
         let control=controller(&state,slot).ok_or_else(||failed("Unknown compute slot"))?;
+        if matches!(&action,connection::Action::Pair{..}|connection::Action::Access(true))
+            && all_controllers(&state).any(|c|c.view.borrow().failed_cleanup) {
+            return Err(failed("A workspace supervisor failed; inspect local work and restart the client before granting access"));
+        }
         if matches!(&action,connection::Action::Pair{..}) {
             let view=control.view.borrow().clone();
             let id=view.probed_node_id.as_deref().ok_or_else(||failed("Check compute address first"))?;
