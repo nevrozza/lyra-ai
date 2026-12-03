@@ -30,6 +30,7 @@ pub(super) struct StateData {
     pub(super) additional: Vec<connection::Controller>,
     pub(super) queue: Arc<task_queue::Queue>,
     pub(super) api_catalog: Arc<api_catalog::Catalog>,
+    pub(super) webui_session: Arc<super::webui_session::Session>,
     pub(super) pairing_lock: tokio::sync::Mutex<()>,
     // Long-running waits must leave room for task status/cancellation.
     pub(super) long_calls: Arc<tokio::sync::Semaphore>,
@@ -63,6 +64,7 @@ pub(super) fn routes(state: Shared) -> Router {
         .route("/local/api-connections/probe",post(probe_api_connection))
         .route("/local/api-connections/remove",post(remove_api_connection))
         .route("/local/api-chat",post(api_chat))
+        .route("/local/webui-session",post(webui_session_action))
         .route("/local/api-project-grant",post(set_api_project_grant))
         .route("/local/viewer", get(viewer_status))
         .route("/local/token", post(token))
@@ -251,6 +253,7 @@ async fn status(State(state): State<Shared>) -> Result<Json<Value>, ApiError> {
         "projects": projects,
         "client_queue": state.queue.recent(),
         "api_connections": state.api_catalog.view(),
+        "webui_session":state.webui_session.view(),
         "project_approvals": project_approvals,
         "synced": if ready_handle(&state).is_some() && access { state.control.synced.borrow().clone() } else { BTreeMap::new() },
         "approvals": approvals,
@@ -285,6 +288,20 @@ async fn set_api_project_grant(State(state):State<Shared>,Json(input):Json<ApiPr
     state.projects.set_api_grant(Some(&input.client_project_id),&input.api_id,input.enabled).map_err(failed)?;
     Ok(StatusCode::NO_CONTENT)
 }
+#[derive(Deserialize)]
+#[serde(tag="action",rename_all="snake_case",deny_unknown_fields)]
+enum WebuiAction{Start{origin:String},Cancel,Probe,Revoke,Forget}
+async fn webui_session_action(State(state):State<Shared>,Json(input):Json<WebuiAction>)->Result<StatusCode,ApiError>{
+    match input{
+        WebuiAction::Start{origin}=>state.webui_session.start(&origin),
+        WebuiAction::Cancel=>state.webui_session.cancel(),
+        WebuiAction::Probe=>state.webui_session.clone().probe(false).await,
+        WebuiAction::Revoke=>state.webui_session.clone().probe(true).await,
+        WebuiAction::Forget=>state.webui_session.forget(),
+    }.map_err(failed)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn add_api_connection(State(state):State<Shared>,Json(input):Json<api_catalog::Add>)->Result<StatusCode,ApiError>{
     state.api_catalog.add(input).map_err(failed)?;Ok(StatusCode::NO_CONTENT)
 }
