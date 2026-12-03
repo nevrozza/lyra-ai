@@ -178,6 +178,35 @@ impl Queue {
         let d=self.data.lock().expect("client queue");
         json!(d.batches.iter().filter(|b|project.is_none_or(|p|b.input.client_project_id==p)&&batch.is_none_or(|id|b.input.batch_id==id)).map(|b|view(b,details)).collect::<Vec<_>>())
     }
+    // Compact planning evidence only: no prompts, handoff bodies or paths.
+    // The orchestrator owns assignment decisions; this is a point-in-time
+    // snapshot of durable reservations, not a promise of resource admission.
+    pub(super) fn scheduling_snapshot(&self)->(BTreeMap<String,Value>,BTreeMap<String,Value>){
+        let data=self.data.lock().expect("client queue");
+        let mut nodes:BTreeMap<String,Value>=BTreeMap::new();
+        let mut projects:BTreeMap<String,Value>=BTreeMap::new();
+        for b in &data.batches{
+            for (t,a) in b.tasks.iter().zip(&b.input.tasks){
+                if !matches!(t.phase,Phase::Queued|Phase::Running|Phase::Unknown|Phase::Attention){continue}
+                let project=projects.entry(b.input.client_project_id.clone()).or_insert_with(||json!({"queued":0,"running":0,"unresolved":0,"serial_reservation":false,"active":[]}));
+                let node=nodes.entry(a.node_id.clone()).or_insert_with(||json!({"queued":0,"reserved":false,"assignment":null}));
+                if t.phase==Phase::Queued{
+                    project["queued"]=json!(project["queued"].as_u64().unwrap_or(0)+1);
+                    node["queued"]=json!(node["queued"].as_u64().unwrap_or(0)+1);
+                    continue
+                }
+                let unresolved=matches!(t.phase,Phase::Unknown|Phase::Attention);
+                let counter=if unresolved{"unresolved"}else{"running"};
+                project[counter]=json!(project[counter].as_u64().unwrap_or(0)+1);
+                if unresolved||!b.input.parallel{project["serial_reservation"]=json!(true);}
+                let assignment=json!({"task_id":t.id,"client_project_id":b.input.client_project_id,"batch_id":b.input.batch_id,"key":a.key,"node_id":a.node_id,"status":t.phase,"parallel":b.input.parallel});
+                project["active"].as_array_mut().expect("active list").push(assignment.clone());
+                node["reserved"]=json!(true);
+                node["assignment"]=assignment;
+            }
+        }
+        (nodes,projects)
+    }
     pub(super) fn recent(&self)->Value{
         let d=self.data.lock().expect("client queue");
         json!(d.batches.iter().rev().enumerate().filter(|(index,b)|*index<12||b.tasks.iter().any(|t|matches!(t.phase,Phase::Queued|Phase::Running|Phase::Unknown|Phase::Attention))).map(|(_,b)|view(b,false)).collect::<Vec<_>>())
@@ -346,6 +375,22 @@ mod tests{
         q.unknown(&first.id,"lost").unwrap();
         assert!(q.claim(&node_a,&BTreeMap::from([(project_b.clone(),8)])).unwrap().is_none());
         assert!(q.claim(&node_b,&BTreeMap::from([(project_a,12)])).unwrap().is_none());
+    }
+    #[test]fn hub_queue_scheduling_snapshot_tracks_active_and_waiting_assignments(){
+        let dir=tempfile::tempdir().unwrap();let q=Queue::open(dir.path()).unwrap();let mut b=input();b.parallel=true;
+        let p=b.client_project_id.clone();let a=b.tasks[0].node_id.clone();let c=format!("pc:{}","c".repeat(64));b.tasks[1].node_id=c.clone();
+        q.enqueue(b).unwrap();
+        let map=BTreeMap::from([(p.clone(),7)]);
+        let first=q.claim(&a,&map).unwrap().unwrap();
+        let (nodes,projects)=q.scheduling_snapshot();
+        assert_eq!(nodes[&a]["reserved"],true);assert_eq!(nodes[&c]["reserved"],false);
+        assert_eq!(nodes[&c]["queued"],1);assert_eq!(projects[&p]["running"],1);assert_eq!(projects[&p]["serial_reservation"],false);
+        assert_eq!(nodes[&a]["assignment"]["task_id"],first.id);
+        assert!(nodes[&a]["assignment"].get("prompt").is_none());
+        q.unknown(&first.id,"lost").unwrap();
+        let (_,projects)=q.scheduling_snapshot();assert_eq!(projects[&p]["unresolved"],1);assert_eq!(projects[&p]["serial_reservation"],true);
+        q.record(&first.id,json!({"project_id":7,"task_ids":[11],"reason":"completed","tasks":[{"project_session_id":11,"status":"completed"}]})).unwrap();
+        let (nodes,projects)=q.scheduling_snapshot();assert!(!nodes.contains_key(&a));assert_eq!(projects[&p]["queued"],1);
     }
     #[test]fn hub_queue_owner_policy_and_exclusive_recovery(){
         let dir=tempfile::tempdir().unwrap();let q=Queue::open(dir.path()).unwrap();let mut b=input();b.parallel=true;
