@@ -19,10 +19,15 @@ pub(super) struct Access{
 }
 impl Access{
     pub(super) fn acquire(projects:&projects::Live,queue:&task_queue::Queue,api:&str,scope:&Scope)->io::Result<Self>{
+        Self::acquire_mode(projects,queue,api,scope,false)
+    }
+    pub(super) fn acquire_assignment(projects:&projects::Live,queue:&task_queue::Queue,api:&str,scope:&Scope)->io::Result<Self>{
+        Self::acquire_mode(projects,queue,api,scope,true)
+    }
+    fn acquire_mode(projects:&projects::Live,queue:&task_queue::Queue,api:&str,scope:&Scope,queued:bool)->io::Result<Self>{
         let (admission,root,guard)=projects.api_access(&scope.project_id,api)?;
-        // Direct chats are exclusive. Future queued assignments can opt in
-        // to the existing shared lease through their durable reservation.
-        let lease=queue.admit_workspace(api,&scope.project_id,|_|workspace_locks::project_lease(&scope.project_id,false))?;
+        // Only a durable admitted graph assignment may share the project.
+        let lease=queue.admit_workspace(api,&scope.project_id,|shared|workspace_locks::project_lease(&scope.project_id,queued&&shared))?;
         admission.check()?;
         Ok(Self{admission,root,guard,lease,mode:scope.mode})
     }
