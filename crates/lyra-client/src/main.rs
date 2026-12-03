@@ -51,6 +51,8 @@ mod api_workspace;
 mod api_chat;
 #[path = "paired-client/text_chats.rs"]
 mod text_chats;
+#[path = "paired-client/compute_text.rs"]
+mod compute_text;
 #[path = "paired-client/workspace_locks.rs"]
 mod workspace_locks;
 
