@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import type { Metrics } from '../api/types';
 import type { ModelActivity } from '../state/model-activity';
@@ -8,6 +8,7 @@ import { useEstimate, useModelMutation, useModelRecord } from '../state/model-da
 import { BenchmarkResults } from './BenchmarkResults';
 import { modelBusy, modelLive } from './ModelDetails';
 import { benchmarkMemoryBlocked, moveModel, selectedModels } from '../state/benchmark-order';
+import { useUi } from '../state/ui';
 import { useConnection } from '../state/connections';
 import { Markdown } from '../components/Markdown';
 import { QueryState } from '../components/QueryState';
@@ -25,6 +26,8 @@ const states: Record<string, string> = { pending: 'В очереди', running: 
 export function BenchmarkQueue({ data, run, mode, names, inspected }: { data: Metrics; run?: ModelActivity; mode: RoutingMode; names: string[]; inspected?: string }) {
   const [orders, setOrders] = useState(readOrder);
   const [collapsed,setCollapsed]=useState(()=>{try{return localStorage.getItem('lyra.compute.benchmark.collapsed')==='true';}catch{return false;}});
+  const revision=useUi(state=>state.layoutRevision);
+  useEffect(()=>{if(revision)setCollapsed(false);},[revision]);
   function toggle(){const next=!collapsed;setCollapsed(next);try{localStorage.setItem('lyra.compute.benchmark.collapsed',String(next));}catch{}}
   const selected = selectedModels(names, inspected, orders[mode]);
   const action = useModelMutation();

@@ -13,13 +13,14 @@ import { ConnectionNotifications } from './components/ConnectionNotifications';
 const labels: Record<View, string> = {
   projects: 'Проекты', models: 'Модели', system: 'Система', tools: 'Инструменты', overview: 'Обзор',
 };
-function NavIcon({view}:{view:View|'log'}){
-  const paths:Record<View|'log',ReactNode>={
+function NavIcon({view}:{view:View|'log'|'reset'}){
+  const paths:Record<View|'log'|'reset',ReactNode>={
     projects:<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v10H3z"/>,
     models:<path d="m12 3 9 5-9 5-9-5 9-5ZM3 12l9 5 9-5M3 16l9 5 9-5"/>,
     system:<><rect x="4" y="4" width="16" height="16" rx="3"/><rect x="9" y="9" width="6" height="6" rx="1"/><path d="M9 2v2m6-2v2M9 20v2m6-2v2M2 9h2m-2 6h2m16-6h2m-2 6h2"/></>,
     tools:<><rect x="3" y="4" width="18" height="16" rx="3"/><path d="m7 9 3 3-3 3m6 0h4"/></>,
     overview:<>{[3,14].flatMap(x=>[3,14].map(y=><rect key={x+':'+y} x={x} y={y} width="7" height="7" rx="1.5"/>))}</>,
+    reset:<path d="M3 12a9 9 0 1 1 3 6.7M3 12V5m0 7h7"/>,
     log:<><rect x="5" y="3" width="14" height="18" rx="2"/><path d="M9 8h6m-6 4h6m-6 4h4"/></>
   };
   return <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{paths[view]}</svg>;
@@ -29,6 +30,7 @@ export function App() {
   const navigate = useUi(state => state.navigate);
   const online = useConnection(state => state.online);
   const uiChanged = useConnection(state => state.uiChanged);
+  const resetLayout=useUi(state=>state.resetLayout);
   useEffect(() => {
     const restore = () => useUi.getState().restoreLocation();
     window.addEventListener('popstate', restore);
@@ -44,7 +46,7 @@ export function App() {
         {views.map(item => <button key={item} type="button" aria-pressed={item === view}
           onClick={() => navigate(item)}><NavIcon view={item}/><span>{labels[item]}</span></button>)}
       </nav>
-      <div className="topbar-status"><div className="connection" data-state={online ? 'online' : 'waiting'} role="status"><span/>{online ? 'Подключено' : 'Переподключение'}</div><a className="startup-link" href="/startup-log" title="Журнал запуска" aria-label="Журнал запуска"><NavIcon view="log"/></a></div>
+      <div className="topbar-status"><div className="connection" data-state={online ? 'online' : 'waiting'} role="status"><span/>{online ? 'Подключено' : 'Переподключение'}</div><button type="button" className="terminal-mode layout-reset" aria-label="Сбросить раскладку" title="Сбросить ширину и состояние панелей" onClick={resetLayout}><NavIcon view="reset"/></button><a className="startup-link" href="/startup-log" title="Журнал запуска" aria-label="Журнал запуска"><NavIcon view="log"/></a></div>
     </header>
     <CommandApproval/>
     {import.meta.env.DEV && <div className="migration-note secondary">React · Vite, только чтение</div>}

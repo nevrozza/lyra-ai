@@ -1,16 +1,16 @@
-import { useMemo, useRef, useState, type CSSProperties } from 'react';
+import { useMemo, useRef, useState, useEffect, type CSSProperties } from 'react';
 import type { Metrics } from '../api/types';
 import type { ModelActivity } from '../state/model-activity';
 import { useModelActivity } from '../state/use-model-activity';
 import { useMetrics } from '../state/metrics';
 import { useUi } from '../state/ui';
 import { QueryState } from '../components/QueryState';
-import { ModelDetails } from './ModelDetails';
+import { ModelDetails, loadedModel } from './ModelDetails';
 import { isRs, sameModel } from '../api/model-paths';
 import { useMutationState } from '@tanstack/react-query';
 import { BenchmarkQueue } from './BenchmarkQueue';
 import { EngineControls } from './EngineControls';
-import { RoutingSettings, useRouting } from './RoutingSettings';
+import { RoutingSettings, useRouting, useRoles } from './RoutingSettings';
 
 function modelState(name: string, data: Metrics, run?: ModelActivity, pending?: string) {
   const rs = isRs(name);
@@ -36,6 +36,8 @@ function modelState(name: string, data: Metrics, run?: ModelActivity, pending?: 
 function useBenchmarkWidth(){
   const [width,setWidth]=useState(()=>{try{const saved=Number(localStorage.getItem('lyra.compute.benchmark.width'));return saved>=30&&saved<=65?saved:43;}catch{return 43;}});
   const ref=useRef<HTMLDivElement>(null);
+  const revision=useUi(state=>state.layoutRevision);
+  useEffect(()=>{if(revision)setWidth(43);},[revision]);
   function change(value:number){const next=Math.max(30,Math.min(65,value));setWidth(next);try{localStorage.setItem('lyra.compute.benchmark.width',String(next));}catch{}}
   return {ref,width,change};
 }
@@ -44,6 +46,7 @@ export function Models() {
   const metrics = useMetrics();
   const run = useModelActivity();
   const routing = useRouting();
+  const roles=useRoles(routing.mode);
   const selected = useUi(state => state.inspectedModels[routing.mode]);
   const select = useUi(state => state.selectModel);
   const actions = useMutationState({ filters: { mutationKey: ['global','model-mutation','control'], status: 'pending' },
@@ -86,8 +89,8 @@ export function Models() {
             const [mode, label] = modelState(name, data, run, pendingAction(name));
             const displayName = Object.hasOwn(data.inference_model_labels ?? {}, name) ? data.inference_model_labels![name] : (isRs(name) ? name.slice('rustingstrata::'.length) : name);
             return <li key={name}><button type="button" aria-pressed={name === inspected} onClick={() => select(routing.mode, name)}>
-              <span className="list-model-identity"><span className="list-model-name">{displayName}</span></span>
-              <span className="list-model-status"><span className="list-model-state"><span className="model-dot" data-state={mode} aria-hidden="true"/>{label}</span></span>
+              <span className="list-model-identity"><span className="list-model-name">{displayName}</span>{roles.data&&(['low','medium','high'] as const).some(role=>roles.data?.[role]===name)&&<span className="list-model-roles">{(['low','medium','high'] as const).filter(role=>roles.data?.[role]===name).map(role=>role[0].toUpperCase()+role.slice(1)).join(' · ')}</span>}</span>
+              <span className="list-model-status"><span className="list-model-state"><span className="model-dot" data-state={mode} aria-hidden="true"/>{label}{loadedModel(name,data)?.pinned&&<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" aria-label="Закреплена"><path d="m8 3 8 0-1 6 4 4H5l4-4-1-6m4 10v8"/></svg>}</span>{loadedModel(name,data)?.context_length!=null&&<span className="list-model-detail">{loadedModel(name,data)?.context_length?.toLocaleString('ru-RU')} токенов</span>}</span>
             </button></li>;
           })}</ul>
           {!section.names.length && <p className="secondary">Нет моделей.</p>}

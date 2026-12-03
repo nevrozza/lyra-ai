@@ -14,6 +14,8 @@ function initial() {
 }
 interface UiState {
   view: View;
+  layoutRevision:number;
+  resetLayout():void;
   device: string | null;
   selections: Record<string, Selection | undefined>;
   archived: Record<string, boolean | undefined>;
@@ -29,6 +31,11 @@ interface UiState {
 }
 export const useUi = create<UiState>((set, get) => ({
   ...initial(),
+  layoutRevision:0,
+  resetLayout(){
+    try{for(const key of Object.keys(localStorage))if(key.startsWith('lyra.panel.')||key.startsWith('lyra.layout.')||key==='lyra.compute.benchmark.width'||key==='lyra.compute.benchmark.collapsed')localStorage.removeItem(key);}catch{}
+    set(state=>({layoutRevision:state.layoutRevision+1}));
+  },
   selections: {}, archived: {}, collapsedProjects:{}, inspectedModels: {},
   navigate(view) {
     if (view === get().view) return;

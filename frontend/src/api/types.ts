@@ -13,6 +13,7 @@ export interface Chat {
   name: string;
   archived?: boolean;
   mode: 'chat' | 'work';
+  folder?:string;
   group?: { id: number; name: string };
   job?: Job;
 }
