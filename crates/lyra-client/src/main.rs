@@ -35,6 +35,8 @@ mod connection;
 mod hub;
 #[path = "paired-client/task_queue.rs"]
 mod task_queue;
+#[path = "paired-client/workspace_locks.rs"]
+mod workspace_locks;
 
 #[derive(Parser)]
 #[command(name = "lyra-client", about = "Local Lyra workspace and MCP client")]
