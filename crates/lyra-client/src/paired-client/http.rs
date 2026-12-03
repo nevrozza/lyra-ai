@@ -93,6 +93,11 @@ fn all_controllers(state: &StateData) -> impl Iterator<Item=&connection::Control
 
 fn execution_nodes(state: &StateData, primary_ready: bool) -> Value {
     let mut nodes = hub::nodes(&state.control.view.borrow(),primary_ready);
+    if let Some(row)=nodes.as_array_mut().and_then(|rows|rows.first_mut()) {
+        let view=state.control.view.borrow();
+        row["inspection_available"]=json!(state.control.ready_handle().is_some() && !view.busy && !view.failed_cleanup);
+        row["execution_enabled"]=json!(primary_ready && !view.busy && !view.failed_cleanup);
+    }
     for (index,control) in state.additional.iter().enumerate() {
         hub::append_additional(&mut nodes,index+1,&control.view.borrow(),control.ready_handle().is_some());
     }
@@ -449,10 +454,10 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(mut message):
             if let Some(tools) = reply["result"]["tools"].as_array_mut() {
                 if let Some(inspect) = tools.iter_mut().find(|tool| tool["name"] == "inspect") {
                     inspect["description"] = json!("Inspect one execution node's own model catalog, Auto/routing evidence, context, benchmarks, hardware and concurrency. Select node_id from list_execution_nodes. No routing preferences are centralized or changed.");
-                    inspect["inputSchema"]["properties"]["node_id"] = json!({"type":"string","description":"Exact client execution node ID. Omit only for the current single-PC compatibility adapter."});
+                    inspect["inputSchema"]["properties"]["node_id"] = json!({"type":"string","description":"Exact client execution node ID. Omit only to inspect the primary Compute adapter; use explicit IDs for other PCs."});
                 }
                 tools.push(registration_tool());
-                tools.push(json!({"name":"list_execution_nodes","description":"List client-owned execution nodes and their current availability, independent of any compute connection. Only ready nodes with execution_enabled:true can run work. Additional inspection-only PCs expose their own settings but receive no project files.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true}}));
+                tools.push(json!({"name":"list_execution_nodes","description":"List client-owned execution nodes and their current availability, independent of any compute connection. Only ready nodes with execution_enabled:true can run work; inspection_available indicates a live inspect connection even when project access is disabled. Additional inspection-only PCs expose their own settings but receive no project files.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true}}));
             }
         }
         return Json(reply).into_response();

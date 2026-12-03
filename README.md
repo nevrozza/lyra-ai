@@ -13,7 +13,7 @@ run `bash Start-Lyra-Client.sh`, or on macOS build the native window with
 `bash Build-Lyra-Client-App.sh` and open `target/macos-client/Lyra Client.app`.
 On macOS, `bash Build-Lyra-Client-DMG.sh` packages a drag-to-Applications installer.
 The menu-bar item restores the window; closing it keeps local MCP running until Quit.
-Lyra Client owns the workspace registry, per-project node duties and execution-node identity. Its MCP can discover registered projects and the paired PC even while that PC is offline. The existing Compute adapter still owns its task execution and chat storage; multi-PC dispatch and API/Open WebUI adapters are subsequent migration steps.
+Lyra Client owns the workspace registry, per-project node duties and execution-node identity. Its MCP can discover registered projects and paired PCs even while they are offline. Up to seven additional PCs can be paired independently and inspected by their stable node IDs; those connections publish no project roots and allow no task execution yet. The primary Compute adapter still owns task execution and chat storage; multi-PC dispatch and API/Open WebUI adapters are subsequent migration steps.
 
 The Mac client checks GitHub main and builds available updates before starting its local MCP server, like the Windows launcher. While running, updates are checked only from Check for Updates in the menu bar; see [the update workflow](docs/lyra-client-migration.md#macos-distribution-and-updates).
 Open the local owner interfaces and

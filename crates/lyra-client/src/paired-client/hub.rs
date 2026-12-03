@@ -23,6 +23,7 @@ pub(super) fn append_additional(nodes: &mut Value, slot: usize, view: &connectio
         row["slot"] = json!(slot);
         row["name"] = json!(format!("Lyra Compute · {}",slot+1));
         row["execution_enabled"] = json!(false);
+        row["inspection_available"] = json!(ready && !view.busy && !view.failed_cleanup);
         row["workspace_mode"] = json!("inspection_only");
         row["parallel"] = json!({"ollama_max_tasks":0,"ollama_max_models":0,"rustingstrata_max_tasks":0,"requires_resource_admission":true});
         if let Some(rows) = nodes.as_array_mut() { rows.push(row.clone()); }
