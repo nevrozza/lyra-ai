@@ -603,6 +603,43 @@ mod hub_policy_tests {
         assert!(entry.node_duties.is_empty());assert!(entry.parallel_allowed);assert!(entry.api_grants.is_empty());
     }
     #[test]
+    fn hub_migrates_legacy_compute_grants_once_and_never_regrants(){
+        let dir=tempfile::tempdir().unwrap();
+        let data=dir.path().canonicalize().unwrap();
+        let old=format!("pc:{}","a".repeat(64));
+        let other=format!("pc:{}","b".repeat(64));
+        let replacement=format!("pc:{}","c".repeat(64));
+        let entry=|id:&str,name:&str,enabled:bool|->Entry{
+            serde_json::from_value(json!({"id":id,"name":name,"root":data.join(name),"identity":"test","enabled":enabled,"native_checks":false})).unwrap()
+        };
+        let mut registry=Registry::default();
+        registry.entries.push(entry(&"1".repeat(32),"active",true));
+        registry.entries.push(entry(&"2".repeat(32),"disabled",false));
+        registry.entries[0].worker_nodes.insert(other.clone());
+        registry.save(&data).unwrap();
+        let mut registry=Registry::load(&data).unwrap();
+        registry.migrate_compute_grants(&data,Some(&old)).unwrap();
+        assert_eq!(registry.entries[0].worker_nodes,BTreeSet::from([old.clone(),other.clone()]));
+        assert!(registry.entries[1].worker_nodes.is_empty());
+        registry.forget_worker(&data,&old).unwrap();
+        let mut registry=Registry::load(&data).unwrap();
+        registry.migrate_compute_grants(&data,Some(&replacement)).unwrap();
+        assert_eq!(registry.entries[0].worker_nodes,BTreeSet::from([other]));
+        assert!(registry.entries[1].worker_nodes.is_empty());
+        assert!(registry.explicit_compute_grants);
+    }
+    #[test]
+    fn hub_migration_without_saved_pin_never_grants_new_pairing(){
+        let dir=tempfile::tempdir().unwrap();
+        let data=dir.path().canonicalize().unwrap();
+        let mut registry=Registry::default();
+        registry.entries.push(serde_json::from_value(json!({"id":"1".repeat(32),"name":"project","root":data.join("project"),"identity":"test","enabled":true,"native_checks":false})).unwrap());
+        registry.migrate_compute_grants(&data,None).unwrap();
+        let mut registry=Registry::load(&data).unwrap();
+        registry.migrate_compute_grants(&data,Some(&format!("pc:{}","a".repeat(64)))).unwrap();
+        assert!(registry.entries[0].worker_nodes.is_empty());
+    }
+    #[test]
     fn node_duties_identity_and_size_validation() {
         let node=format!("pc:{}", "a".repeat(64));
         assert!(validate_duties(&node,"").is_ok());
