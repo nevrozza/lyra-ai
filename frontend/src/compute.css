@@ -260,3 +260,14 @@
 @media(max-width:720px){.lyra-overview-summary{grid-template-columns:minmax(0,1fr);}}
 .compute-dashboard .compute-history-message .compute-message-actions{opacity:.55;transition:opacity .15s;}
 .compute-dashboard .compute-history-message:is(:hover,:focus-within) .compute-message-actions{opacity:1;}
+
+.lyra-benchmark-comparison{border:1px solid var(--line);border-radius:8px;padding:10px;min-width:0;}
+.lyra-benchmark-comparison summary{cursor:pointer;}
+.lyra-benchmark-comparison .react-editor-body{padding-top:10px;}
+.lyra-comparison-engine{display:block;font-weight:400;font-size:.72rem;}
+.lyra-benchmark-comparison td meter{display:block;width:60px;height:7px;}
+.benchmark-choice-row[draggable=true]{cursor:grab;}
+.benchmark-choice-row[draggable=true]:active{cursor:grabbing;}
+.lyra-trial-progress{display:grid;gap:4px;}
+.model-list li[data-resident=true]>button{border-inline-start:2px solid var(--accent);}
+.lyra-edit-mark{margin-inline-start:5px;color:var(--muted);}

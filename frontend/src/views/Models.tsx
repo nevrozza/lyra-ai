@@ -89,9 +89,9 @@ export function Models() {
           <ul className="model-list">{section.names.map(name => {
             const [mode, label] = modelState(name, data, run, pendingAction(name));
             const displayName = Object.hasOwn(data.inference_model_labels ?? {}, name) ? data.inference_model_labels![name] : (isRs(name) ? name.slice('rustingstrata::'.length) : name);
-            return <li key={name}><button type="button" aria-pressed={name === inspected} onClick={() => select(routing.mode, name)}>
+            return <li key={name} data-resident={Boolean(loadedModel(name,data))}><button type="button" aria-pressed={name === inspected} onClick={() => select(routing.mode, name)}>
               <span className="list-model-identity"><span className="list-model-name">{displayName}</span>{roles.data&&(['low','medium','high'] as const).some(role=>roles.data?.[role]===name)&&<span className="list-model-roles">{(['low','medium','high'] as const).filter(role=>roles.data?.[role]===name).map(role=>role[0].toUpperCase()+role.slice(1)).join(' · ')}</span>}</span>
-              <span className="list-model-status"><span className="list-model-state"><span className="model-dot" data-state={mode} aria-hidden="true"/>{label}{loadedModel(name,data)?.pinned&&<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" aria-label="Закреплена"><path d="m8 3 8 0-1 6 4 4H5l4-4-1-6m4 10v8"/></svg>}</span>{loadedModel(name,data)?.context_length!=null&&<span className="list-model-detail">{loadedModel(name,data)?.context_length?.toLocaleString('ru-RU')} токенов</span>}</span>
+              <span className="list-model-status"><span className="list-model-state"><span className="model-dot" data-state={mode} aria-hidden="true"/>{label}{loadedModel(name,data)?.pinned&&<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" aria-label="Закреплена"><path d="m8 3 8 0-1 6 4 4H5l4-4-1-6m4 10v8"/></svg>}</span>{loadedModel(name,data)?.context_length!=null&&<span className="list-model-detail">{loadedModel(name,data)?.context_length?.toLocaleString('ru-RU')} токенов</span>}{loadedModel(name,data)?.size_vram!=null&&<span className="list-model-detail">{(loadedModel(name,data)!.size_vram!/2**30).toFixed(1)} GiB VRAM</span>}</span>
             </button></li>;
           })}</ul>
           {!section.names.length && <p className="secondary">Нет моделей.</p>}
@@ -101,6 +101,7 @@ export function Models() {
     {data && inspected && <ModelDetails key={inspected} name={inspected} data={data} run={run}/>}
   </section>
     {data && <RoutingSettings key={routing.mode} data={data} mode={routing.mode}/>}
+    {data && provider==='both'&&<section className="panel"><header className="panel-header"><h2>Движки</h2></header><div className="panel-body react-editor-body"><div className="lyra-engine-summary"><span>Ollama</span><strong>{data.installed_models!==null?'В сети':'Недоступен'}</strong></div><div className="lyra-engine-summary"><span>RustingStrata</span><strong>{data.rustingstrata_catalog_online?'В сети':'Недоступен'}</strong></div></div></section>}
     {data && provider !== 'both' && <EngineControls key={provider} provider={provider} data={data} run={run}/>}
   </div>
   <div className="compute-benchmark-resizer" role="separator" aria-label="Ширина бенчмарка" aria-orientation="vertical" aria-valuemin={30} aria-valuemax={65} aria-valuenow={Math.round(layout.width)} tabIndex={0}
