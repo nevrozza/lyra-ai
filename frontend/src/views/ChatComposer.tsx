@@ -1,7 +1,7 @@
 import { ModelSelect } from '../components/ModelSelect';
 import { ThinkingControl } from '../components/ThinkingControl';
 import { LiveToolPreview } from '../components/ToolDetails';
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState, memo } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { useIsMutating } from '@tanstack/react-query';
 import { chatKey, type Scope } from '../api/scope';
@@ -28,6 +28,7 @@ function activeChat(delegations: Record<string, Delegation> | undefined, chat: C
 export function LiveChat({ scope, chat, owner, onUpdate }: {
   scope: Scope; chat: Chat; owner?: Chat; onUpdate(): void;
 }) {
+  const activeId=useConnection(state=>activeChat(snapshotFor(state,scope)?.delegations,chat,owner)?.[0]);
   const active = useConnection(state=>activeChat(snapshotFor(state,scope)?.delegations,chat,owner)?.[1]);
   const callback = useRef(onUpdate);
   callback.current = onUpdate;
@@ -35,11 +36,14 @@ export function LiveChat({ scope, chat, owner, onUpdate }: {
   if (!active) return null;
   return <section className="react-live-chat" aria-label="Выполнение задачи">
     <p className="secondary compute-live-status" role="status"><span className="project-spinner" aria-hidden="true"/>{phases[active.phase] ?? 'Выполняем задачу…'} · {active.model}</p>
-    {active.thinking && <details className="project-thinking"><summary>Размышления модели</summary>
-      <p className="react-message-text">{active.thinking}</p></details>}
-    {active.live_tools?.map(tool => <LiveToolPreview key={tool.id} tool={tool}/>)} 
+    {active.thinking?.trim()&&<LiveThinking key={activeId} model={active.model} text={active.thinking}/>}
+    {!!active.live_tools?.length&&<div className="project-live-tools" aria-label="Текущие вызовы инструментов">{active.live_tools.map(tool => <LiveToolPreview key={activeId+':'+tool.id} tool={tool}/>)}</div>}
   </section>;
 }
+const LiveThinking=memo(function LiveThinking({model,text}:{model:string;text:string}){
+  const [open,setOpen]=useState(false);
+  return <details className="project-thinking" open={open} onToggle={e=>setOpen(e.currentTarget.open)}><summary>Размышления · {model.replace(/^rustingstrata::/,'')}</summary>{open&&<p>{text}</p>}</details>;
+});
 export function ChatComposer({ scope, project, chat, owner }: { scope: Scope; project: Project; chat: Chat; owner?: Chat }) {
   const key = chatKey(scope, project.id, chat.id);
   const ui = useChat(key);

@@ -37,7 +37,7 @@ export interface Message {
 }
 export interface EditPreview {total:number;replacements:{before:string;after:string;truncated:boolean}[]}
 export interface ToolTrace {
-  id:string;name:string;target?:string;status:string;arguments?:string;result?:string;
+  id:string;name:string;target?:string;status:string;arguments?:string;result?:string;finished_at?:number;
   write_preview?:{text:string;truncated:boolean};edit_preview?:EditPreview;
 }
 export interface Delegation {

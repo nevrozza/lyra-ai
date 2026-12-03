@@ -179,3 +179,18 @@
    shell uses data-section; keep the restored controls visible in both views. */
 .compute-dashboard .collapsible-panel > .panel-header > .panel-collapse,
 .compute-dashboard .model-roles-panel > .panel-header > .panel-collapse { display:inline-flex; }
+
+/* Saved history uses the original activity/tool structures, without DOM rebuilding. */
+.compute-dashboard .compute-history-message { position:relative; }
+.compute-dashboard .compute-message-author { color:var(--text); font-size:.8rem; font-weight:600; }
+.compute-dashboard .compute-history-message > .project-message-time { font-size:.68rem; color:var(--muted); justify-self:end; opacity:.7; }
+.compute-dashboard .compute-message-actions { display:flex; justify-content:flex-start; }
+.compute-dashboard .compute-history-message[data-role="user"] .compute-message-actions { justify-content:flex-end; }
+.compute-dashboard .compute-activity { gap:0; }
+.compute-dashboard .project-tool-body > pre { max-width:100%; }
+.compute-dashboard .react-live-chat { display:grid; gap:7px; }
+
+.compute-dashboard .compute-chat-empty { display:grid; justify-items:center; align-content:center; gap:9px; flex:1; text-align:center; min-height:100px; }
+.compute-dashboard .react-chat > .project-task-details,.compute-dashboard .compute-archive-notice { width:min(calc(100% - 44px),var(--reading-width)); margin:0 auto 8px; flex:none; }
+.compute-dashboard .project-task-details > .react-editor-body { max-height:35dvh; overflow:auto; }
+.compute-dashboard .project-live-tools { display:grid; gap:6px; }

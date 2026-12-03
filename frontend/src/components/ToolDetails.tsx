@@ -1,46 +1,52 @@
-import {memo,useMemo,useState} from 'react';
-import type {Delegation,ToolTrace} from '../api/types';
-import {livePreview,savedPreview} from '../state/tool-preview';
-import {Markdown} from './Markdown';
-function Copy({text}:{text:string}){
-  const [state,setState]=useState('Копировать');
-  return <button type="button" className="unload" onClick={async()=>{try{await navigator.clipboard.writeText(text);setState('Скопировано');}catch{setState('Не удалось скопировать');}}}>{state}</button>;
+import {memo,useMemo,useState,useRef,useLayoutEffect} from 'react';
+import type {Delegation,Message} from '../api/types';
+import {livePreview,savedPreview,codeLanguage,toolFields,toolSuccess} from '../state/tool-preview';
+import {CopyAction,MessageTime,MessageUsage,useHistoryDisclosure} from './MessageMeta';
+function Output({label,text,clipped=false,error=false}:{label:string;text:string;clipped?:boolean;error?:boolean}){
+  return <div className="tool-output" data-error={error}><h4>{label}</h4><CopyAction text={text}/><pre dir="ltr"><code>{text||'(пусто)'}</code></pre>{clipped&&<p className="tool-code-note">Показана только часть содержимого.</p>}</div>;
 }
-function Output({label,text,clipped=false}:{label:string;text:string;clipped?:boolean}){
-  return <div className="tool-output"><div className="tool-code-header"><strong>{label}</strong><Copy text={text}/></div><pre dir="ltr"><code>{text||'(пусто)'}</code></pre>
-    {clipped&&<p className="tool-code-note">Показана только часть содержимого.</p>}</div>;
+function CodeBlock({target,text,clipped=false,live=false}:{target:string;text:string;clipped?:boolean;live?:boolean}){
+  const ref=useRef<HTMLPreElement>(null),follow=useRef(true);
+  useLayoutEffect(()=>{if(live&&follow.current&&ref.current)ref.current.scrollTop=ref.current.scrollHeight;},[text,live]);
+  return <div className="tool-code-block"><div className="tool-code-header"><span className="tool-code-filename" title={target}>{target||'Файл'}</span><span className="tool-code-language">{codeLanguage(target)}</span><CopyAction text={text} label="Копировать код"/></div>
+    <pre ref={ref} dir="ltr" onScroll={e=>{const el=e.currentTarget;follow.current=el.scrollHeight-el.scrollTop-el.clientHeight<24;}}><code>{text}</code></pre>{clipped&&<p className="tool-code-note">Показана только часть содержимого.</p>}</div>;
 }
-export const SavedTool=memo(function SavedTool({tool,text}:{tool:ToolTrace;text:string}){
-  const [open,setOpen]=useState(false),[technical,setTechnical]=useState(false);
+const statuses:Record<string,[string,string]>={pending:['…','Ожидает результата'],ok:['✓','Готово'],error:['×','Ошибка'],cancelled:['–','Остановлено'],unknown:['?','Неизвестно']};
+export const SavedTool=memo(function SavedTool({message}:{message:Message}){
+  const tool=message.tool!;
+  const [open,setOpen]=useHistoryDisclosure('tool:'+tool.id,false),[technical,setTechnical]=useHistoryDisclosure('technical:'+tool.id,false);
   const view=useMemo(()=>open?savedPreview(tool):undefined,[tool,open]);
-  return <details className="project-tool" onToggle={event=>setOpen(event.currentTarget.open)}>
-    <summary>{tool.name} {tool.target??''} · {tool.status==='ok'?'Готово':tool.status==='error'?'Ошибка':tool.status==='pending'?'Ожидает результата':tool.status}</summary>
-    {view&&<div className="react-editor-body">
-      {view.text!==undefined&&<Output label={view.target||'Содержимое файла'} text={view.text} clipped={view.truncated}/>}
-      {view.edit&&<><p>Замен: {view.edit.total}</p>{view.edit.replacements.map((replacement,index)=><div className="tool-diff" key={index}><h4>Замена {index+1}</h4>
-        <div className="tool-diff-part" data-side="before"><Output label="Было" text={replacement.before}/></div>
-        <div className="tool-diff-part" data-side="after"><Output label="Стало" text={replacement.after}/></div>
-        {replacement.truncated&&<p className="tool-code-note">Показана часть замены.</p>}</div>)}
-        {view.edit.total>view.edit.replacements.length&&<p className="secondary">Остальные замены не вошли в предпросмотр.</p>}</>}
-      {typeof view.args?.command==='string'&&<Output label="Команда" text={view.args.command}/>}
-      {typeof view.args?.summary==='string'&&<Markdown source={view.args.summary}/>}
-      {view.output!==undefined&&<Output label={tool.status==='error'?'Ошибка':tool.name==='read'?(view.target||'Чтение файла'):'Результат'} text={view.output} clipped={view.outputClipped}/>}
-      {text&&<Markdown source={text}/>}
-      <details onToggle={event=>setTechnical(event.currentTarget.open)}><summary>Технические детали</summary>
-        {technical&&<Output label="Аргументы (сохранённый предпросмотр)" text={tool.arguments??'{}'}/>}
-      </details>
+  const [mark,status]=statuses[tool.status]??statuses.unknown;
+  const elapsed=tool.finished_at!=null&&message.timestamp!=null?tool.finished_at-message.timestamp:NaN;
+  const fields=view?toolFields(tool,view.args):[];
+  const success=view?toolSuccess(tool,view.output):undefined;
+  const readCode=tool.name==='read'&&tool.status==='ok'&&view?.output!=null&&!['[изображение]','[нетекстовый результат]'].includes(view.output);
+  const command=view&&['run_command','start_background_command','bash'].includes(tool.name)?typeof view.args?.command==='string'?view.args.command:view.target:undefined;
+  return <details className="project-tool" data-status={tool.status} open={open} onToggle={event=>setOpen(event.currentTarget.open)}>
+    <summary><span className="project-tool-label"><span className="project-tool-name">{tool.name}</span>{tool.target&&<span className="project-tool-target" title={tool.target}>{tool.target}</span>}</span>{Number.isFinite(elapsed)&&elapsed>=0&&<span className="project-tool-duration" title="От записи вызова до результата">{elapsed<1000?elapsed+' мс':(elapsed/1000).toFixed(1)+' с'}</span>}<span className="project-tool-indicator" role="img" aria-label={status} title={status}>{mark}</span></summary>
+    {view&&<div className="project-tool-body"><MessageTime message={message}/><MessageUsage message={message}/>
+      {view.target&&['mkdir','copy_skill_resource','ls'].includes(tool.name)&&<p className="tool-path">{view.target}</p>}
+      {!!fields.length&&<dl className="tool-fields">{fields.map(([label,value],i)=><div key={i} style={{display:'contents'}}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>}
+      {view.text!==undefined?<CodeBlock target={view.target} text={view.text} clipped={view.truncated}/>:readCode?<CodeBlock target={view.target} text={view.output!} clipped={view.outputClipped}/>:view.edit&&<><p className="tool-inline-status">Замен: {view.edit.total}</p>{view.edit.replacements.map((replacement,index)=><div className="tool-diff" key={index}><h4>Замена {index+1}{!replacement.truncated&&' · +'+replacement.after.split('\n').length+' −'+replacement.before.split('\n').length}</h4>{(['before','after'] as const).map(side=><div key={side} className="tool-diff-part" data-side={side}><span>{side==='before'?'Было':'Стало'}</span><pre><code>{replacement[side]}</code></pre></div>)}{replacement.truncated&&<p className="tool-code-note">Показана часть замены.</p>}</div>)}{view.edit.total>view.edit.replacements.length&&<p className="tool-inline-status">Остальные замены не вошли в предпросмотр.</p>}</>}
+      {command&&<Output label="Команда" text={command}/>}
+      {typeof view.args?.summary==='string'&&<Output label="Отчёт" text={view.args.summary}/>}
+      {tool.status==='error'?<Output label="Ошибка" text={view.output??message.text??''} clipped={view.outputClipped} error/>:success?<p className="tool-inline-status" data-success="true">{success}</p>:!readCode&&view.output!=null&&<Output label={tool.name==='ls'?'Содержимое каталога':['find','grep'].includes(tool.name)?'Совпадения':command?'Вывод команды':'Результат'} text={view.output} clipped={view.outputClipped}/>}
+      {tool.status==='pending'&&<p className="tool-inline-status">Ожидает результата…</p>}
+      {message.text&&message.text!==view.output&&<p className="react-message-text">{message.text}</p>}
+      <details className="tool-technical" open={technical} onToggle={e=>setTechnical(e.currentTarget.open)}><summary>Технические детали</summary>{technical&&<div className="tool-technical-content"><Output label="Аргументы (сохранённый предпросмотр)" text={tool.arguments??'{}'}/>{tool.write_preview&&<Output label="Содержимое (предпросмотр)" text={tool.write_preview.text} clipped={tool.write_preview.truncated}/>}{tool.result!=null&&<Output label="Результат (предпросмотр)" text={tool.result}/>}</div>}</details>
     </div>}
   </details>;
 });
 type Tool=NonNullable<Delegation['live_tools']>[number];
+const size=(n:number)=>n>=1024?(n/1024).toFixed(1)+' КиБ':n+' Б';
 export const LiveToolPreview=memo(function LiveToolPreview({tool}:{tool:Tool}){
   const [open,setOpen]=useState(true);
-  const view=useMemo(()=>open?livePreview(tool):undefined,[tool,open]);
-  return <details className="live-tool" open={open} onToggle={event=>setOpen(event.currentTarget.open)} data-phase={tool.phase}>
-    <summary>{tool.name}{(view?.target||tool.target)&&' · '+(view?.target||tool.target)} · {tool.phase==='generating'?(tool.name==='write'?'Генерация содержимого':'Генерация аргументов'):tool.phase==='queued'?'Ожидает выполнения':'Выполнение'}</summary>
-    {open&&<div className="live-tool-body">
-      <p className="secondary">{tool.argument_bytes} Б{tool.generation_ms!=null&&' · '+(tool.generation_ms/1000).toFixed(1)+' с'}{tool.phase==='generating'&&(tool.generation_ms??0)>=250&&' · '+Math.round(tool.argument_bytes*1000/tool.generation_ms!)+' Б/с'}</p>
-      {view&&tool.phase!=='executing'&&(view.text||tool.name==='write')&&<Output label={view.label} text={view.text} clipped={tool.preview_truncated}/>}
-    </div>}
+  const view=useMemo(()=>livePreview(tool),[tool]);
+  const elapsed=tool.generation_ms;
+  const show=tool.phase!=='executing'&&(tool.name==='write'||tool.name==='edit'||Boolean(view.text));
+  const title=tool.name+(view.target?' · '+view.target:'');
+  return <details className="live-tool" open={open} onToggle={e=>setOpen(e.currentTarget.open)} data-phase={tool.phase}>
+    <summary><span className="live-tool-icon" aria-hidden="true"/><span className="live-tool-title"><span className="live-tool-name" title={title}>{title}</span><span className="live-tool-state">{tool.phase==='generating'?(tool.name==='write'?'Генерация содержимого':'Генерация аргументов'):tool.phase==='queued'?'Аргументы готовы · ожидает выполнения':'Выполнение инструмента'}</span></span><span className="live-tool-metrics"><span>{[tool.argument_bytes>0?size(tool.argument_bytes):'',elapsed!=null?(elapsed/1000).toFixed(1)+' с':''].filter(Boolean).join(' · ')}</span>{tool.phase==='generating'&&elapsed!=null&&elapsed>=250&&tool.argument_bytes>0&&<span>{size(Math.round(tool.argument_bytes*1000/elapsed))}/с</span>}</span>{show&&<span className="disclosure-chevron" aria-hidden="true"/>}</summary>
+    {open&&show&&<div className="live-tool-body">{tool.name==='write'?<CodeBlock target={view.target} text={view.text} clipped={tool.preview_truncated} live/>:<Output label={tool.name==='edit'&&!view.text?'Ожидаем содержимое замены…':view.label} text={view.text} clipped={tool.preview_truncated}/>}</div>}
   </details>;
 });
