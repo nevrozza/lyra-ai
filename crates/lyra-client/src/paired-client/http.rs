@@ -1,7 +1,7 @@
 //! Loopback-only UI and authenticated Streamable HTTP MCP adapter.
 //! The owner UI token is separate from the MCP token, and neither is sent
 //! to the compute peer.
-use std::{collections::{BTreeMap,BTreeSet}, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use std::{collections::BTreeSet, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
 use axum::{
     Json, Router,
