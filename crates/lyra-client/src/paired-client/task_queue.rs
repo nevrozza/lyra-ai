@@ -104,7 +104,7 @@ fn turn_batch<'a>(data:&'a Data,chat:&LocalChat,turn:&LocalTurn)->io::Result<&'a
 }
 fn handoff(b:&Batch,index:usize)->Option<&str>{
     let result=b.tasks.get(index)?.result.as_ref()?;
-    if external_node(&b.input.tasks.get(index)?.node_id){return result["text"].as_str()}
+    if b.tasks.get(index)?.remote_project_id.is_none(){return result["text"].as_str()}
     let root=*b.tasks.get(index)?.remote_task_ids.first()?;
     result["tasks"].as_array()?.iter().find(|r|r["project_session_id"].as_u64()==Some(root))?["result"]["text"].as_str()
 }
@@ -113,7 +113,7 @@ fn turn_view(data:&Data,c:&LocalChat,t:&LocalTurn)->io::Result<Value>{
     let task=&b.tasks[t.task_index];let a=&b.input.tasks[t.task_index];
     Ok(json!({"request_id":t.request_id,"batch_id":t.batch_id,"prompt":t.prompt,"task_id":task.id,"sequence":t.sequence,"mode":"work",
         "node_id":a.node_id,"model":a.model,"status":task.phase,"text":handoff(b,t.task_index),"error":task.error,"after":a.after,
-        "reasoning":task.result.as_ref().filter(|_|external_node(&a.node_id)).and_then(|r|r["reasoning"].as_str()),
+        "reasoning":task.result.as_ref().filter(|_|task.remote_project_id.is_none()).and_then(|r|r["reasoning"].as_str()),
         "result_omitted":task.result.as_ref().is_some_and(|r|r["reason"]=="result_omitted")}))
 }
 fn chat_view(data:&Data,project:&str,selected:Option<&str>)->io::Result<Value>{
@@ -231,7 +231,7 @@ impl Queue {
             if b.tasks.len()!=b.input.tasks.len()||!batches.insert((b.input.client_project_id.clone(),b.input.batch_id.clone())){return Err(invalid("Invalid saved batch"))}
             for t in &mut b.tasks {
                 if !project_id(&t.id)||!ids.insert(t.id.clone())||t.remote_task_ids.len()>16{return Err(invalid("Invalid saved task"))}
-                if t.phase==Phase::Running {t.phase=Phase::Unknown;t.error=Some("Client stopped during execution; inspect the original remote task before continuing".into());recovered=true;}
+                if t.phase==Phase::Running {t.phase=Phase::Unknown;t.error=Some(if t.remote_project_id.is_some(){"Client stopped during execution; inspect the original remote task before continuing"}else{"Client stopped during local execution; inspect project files before resolving this assignment. Never replay automatically."}.into());recovered=true;}
             }
         }
         if data.chats.len()>MAX_CHATS{return Err(invalid("Too many saved local chats"))}
@@ -298,10 +298,10 @@ impl Queue {
     // Volatile, bounded display-only snapshots. Never a durable handoff or
     // dependency result. Always acquire the queue lock before the live lock.
     pub(super) fn publish_api_progress(&self,id:&str,node:&str,text:&str,reasoning:&str,tools:&[ToolActivity]){
-        if !external_node(node)||(text.is_empty()&&reasoning.is_empty()&&tools.is_empty()){return}
+        if !node_id(node)||(text.is_empty()&&reasoning.is_empty()&&tools.is_empty()){return}
         let Ok(data)=self.data.lock() else{return};
         if !data.batches.iter().any(|b|b.tasks.iter().zip(&b.input.tasks).any(|(t,a)|
-            t.id==id&&t.phase==Phase::Running&&a.node_id==node)){return}
+            t.id==id&&t.phase==Phase::Running&&a.node_id==node&&t.remote_project_id.is_none())){return}
         let Ok(mut live)=self.live.lock() else{return};
         if live.len()>=MAX_LIVE_ASSIGNMENTS&&!live.contains_key(id){return}
         let (text,t)=bounded_preview(text,MAX_LIVE_TEXT);
@@ -453,6 +453,12 @@ impl Queue {
         Ok(self.claim_target(node,|project|synced.get(project).copied().filter(|n|*n!=0).map(Some),|project,shared,_|available(project,shared))?
             .map(|(work,remote)|Dispatch{id:work.id,client_project_id:work.client_project_id,assignment:work.assignment,remote_project_id:remote.expect("Compute mapping"),prompt:work.prompt}))
     }
+    /// Compute runs are now locally owned: the project manifest is an
+    /// inference authorization, not a remote execution receipt.
+    pub(super) fn claim_pi(&self,node:&str,projects:&BTreeSet<String>,models:&[String],mut available:impl FnMut(&str,bool)->bool)->io::Result<Option<ApiDispatch>>{
+        if !node_id(node)||external_node(node){return Err(invalid("Invalid Compute target"))}
+        Ok(self.claim_target(node,|project|projects.contains(project).then_some(None),|project,shared,model|models.iter().any(|m|m==model)&&available(project,shared))?.map(|(work,_)|work))
+    }
     pub(super) fn claim_api(&self,node:&str,projects:&BTreeSet<String>,models:&[String],mut available:impl FnMut(&str,bool)->bool)->io::Result<Option<ApiDispatch>>{
         if !external_node(node){return Err(invalid("Invalid API target"))}
         Ok(self.claim_target(node,|project|projects.contains(project).then_some(None),|project,shared,model|models.iter().any(|m|m==model)&&available(project,shared))?.map(|(work,_)|work))
@@ -503,14 +509,14 @@ impl Queue {
     /// API assignments have a Client-owned receipt (the assignment ID),
     /// never a manufactured Compute project/session ID.
     pub(super) fn record_api(&self,id:&str,node:&str,completed:bool,handoff:Value,error:Option<String>)->io::Result<()>{
-        if !external_node(node){return Err(invalid("Invalid API receipt"))}
+        if !node_id(node){return Err(invalid("Invalid Client receipt"))}
         self.change(|d|{
             for b in &mut d.batches{for (t,a) in b.tasks.iter_mut().zip(&b.input.tasks){
                 if t.id!=id{continue}
-                if a.node_id!=node||t.phase!=Phase::Running||t.remote_project_id.is_some()||!t.remote_task_ids.is_empty(){return Err(invalid("API receipt identity changed"))}
+                if a.node_id!=node||t.phase!=Phase::Running||t.remote_project_id.is_some()||!t.remote_task_ids.is_empty(){return Err(invalid("Client receipt identity changed"))}
                 t.phase=if completed{Phase::Completed}else{Phase::Failed};
                 t.error=error;
-                t.result=Some(if handoff.to_string().len()<=65536{handoff}else{json!({"reason":"result_omitted","message":"API handoff exceeds the durable result limit"})});
+                t.result=Some(if handoff.to_string().len()<=65536{handoff}else{json!({"reason":"result_omitted","message":"Client handoff exceeds the durable result limit"})});
                 return Ok(((),true))
             }}
             Err(invalid("Unknown API assignment"))
@@ -520,8 +526,8 @@ impl Queue {
         self.change(|d|{
             for b in &mut d.batches{for (t,a) in b.tasks.iter_mut().zip(&b.input.tasks){
                 if t.id!=id{continue}
-                if !external_node(&a.node_id)||t.phase!=Phase::Unknown{return Err(invalid("Only uncertain API assignments may be abandoned after owner inspection"))}
-                if !not_active(&a.node_id){return Err(invalid("API worker still active"))}
+                if t.remote_project_id.is_some()||!t.remote_task_ids.is_empty()||t.phase!=Phase::Unknown{return Err(invalid("Only uncertain Client-owned assignments may be abandoned after owner inspection"))}
+                if !not_active(&a.node_id){return Err(invalid("Client worker still active"))}
                 t.phase=Phase::Failed;t.error=Some("Owner inspected the project and abandoned the uncertain assignment; changes were not rolled back".into());
                 return Ok(((),true))
             }}
@@ -602,7 +608,7 @@ impl Queue {
     pub(super) fn recovery(&self,id:&str)->io::Result<(String,String,u64,Vec<u64>)>{
         let d=self.data.lock().map_err(|_|invalid("Queue unavailable"))?;
         for b in &d.batches{for (t,a) in b.tasks.iter().zip(&b.input.tasks){
-            if t.id==id&&matches!(t.phase,Phase::Unknown|Phase::Attention){if external_node(&a.node_id){return Err(invalid("API assignment has no remote recovery receipt; owner must inspect files and abandon the uncertain assignment in Client, never replay automatically"))}return Ok((b.input.client_project_id.clone(),a.node_id.clone(),t.remote_project_id.ok_or_else(||invalid("Missing remote project"))?,t.remote_task_ids.clone()))}
+            if t.id==id&&matches!(t.phase,Phase::Unknown|Phase::Attention){if t.remote_project_id.is_none(){return Err(invalid("Client-owned assignment has no remote recovery receipt; owner must inspect files and abandon the uncertain assignment in Client, never replay automatically"))}return Ok((b.input.client_project_id.clone(),a.node_id.clone(),t.remote_project_id.ok_or_else(||invalid("Missing remote project"))?,t.remote_task_ids.clone()))}
         }}
         Err(invalid("No known original remote task to reconcile; inspect the Compute UI without replaying the assignment"))
     }
@@ -611,6 +617,24 @@ impl Queue {
 mod tests{
     use super::*;
     fn input()->BatchInput{serde_json::from_value(json!({"client_project_id":"a".repeat(32),"batch_id":"test","tasks":[{"key":"a","node_id":format!("pc:{}","b".repeat(64)),"name":"A","model":"test","prompt":"Implement"},{"key":"b","node_id":format!("pc:{}","b".repeat(64)),"name":"B","model":"test","prompt":"Review","after":["a"]}]})).unwrap()}
+    #[test]fn compute_pi_uses_local_receipts_and_unblocks_dependencies(){
+        let dir=tempfile::tempdir().unwrap();
+        let q=Queue::open(dir.path()).unwrap();
+        let input=input();let project=input.client_project_id.clone();let node=input.tasks[0].node_id.clone();
+        q.enqueue(input).unwrap();
+        let projects=BTreeSet::from([project.clone()]);
+        assert!(q.claim_pi(&node,&projects,&["wrong".into()],|_,_|true).unwrap().is_none());
+        let work=q.claim_pi(&node,&projects,&["test".into()],|_,_|true).unwrap().unwrap();
+        q.publish_api_progress(&work.id,&node,"partial","",&[]);
+        q.record_api(&work.id,&node,true,json!({"adapter":"pi","text":"confirmed"}),None).unwrap();
+        let next=q.claim_pi(&node,&projects,&["test".into()],|_,_|true).unwrap().unwrap();
+        assert!(next.prompt.contains("confirmed"));
+        drop(q);
+        let q=Queue::open(dir.path()).unwrap();
+        assert!(q.recovery(&next.id).is_err());
+        assert!(q.claim_pi(&node,&projects,&["test".into()],|_,_|true).unwrap().is_none());
+        q.abandon_api(&next.id,|_|true).unwrap();
+    }
     #[test]fn hub_local_chat_persists_offline_and_switches_executor_without_replaying(){
         let dir=tempfile::tempdir().unwrap();
         let p="a".repeat(32);let c="b".repeat(32);

@@ -508,7 +508,10 @@ fn chat_target(state:&StateData,input:&task_queue::ChatSend)->Result<(),String>{
         if !state.api_catalog.accepts_model(&input.node_id,&input.model){return Err("Discover the exact API model first".into())}
         return Ok(())
     }
-    compute_chat_handle(state,input).map(|_|())
+    let handle=compute_chat_handle(state,input)?;
+    if !handle.compute_status().is_some_and(|s|s["client_pi"]==true){return Err("Update selected Compute for Client-owned Pi".into())}
+    super::client_runtime::selected(&crate::data_directory()).map_err(|e|e.to_string())?;
+    Ok(())
 }
 fn compute_chat_handle(state:&StateData,input:&task_queue::ChatSend)->Result<Handle,String>{
     let control=all_controllers(state).find(|c|c.view.borrow().node_id.as_deref()==Some(input.node_id.as_str()))
@@ -913,10 +916,19 @@ pub(super) async fn run_queue(state:Shared)->std::io::Result<()>{
                     let view=control.view.borrow().clone();
                     let Some(node)=view.node_id else{continue};
                     if view.busy||view.failed_cleanup||control.ready_handle().is_none()||state.text_chats.node_active(&node){continue}
-                    let mut synced=control.synced.borrow().clone();
-                    synced.retain(|project,remote|queue_handle(&state,&node,project,*remote).is_some());
-                    if let Some(work)=state.queue.claim_available(&node,&synced,|project,shared|super::workspace_locks::project_lease(project,shared).is_ok())?{
-                        workers.spawn(dispatch_assignment(state.clone(),node,work));
+                    let Some(handle)=control.ready_handle() else{continue};
+                    let Some(status)=handle.compute_status().filter(|s|s["client_pi"]==true) else{continue};
+                    let Ok(runtime)=super::client_runtime::selected(&crate::data_directory()) else{continue};
+                    let synced=control.synced.borrow().clone();
+                    let projects=synced.iter().filter(|(project,remote)|queue_handle(&state,&node,project,**remote).is_some())
+                        .map(|(project,_)|project.clone()).collect::<BTreeSet<_>>();
+                    let mut models=Vec::new();
+                    for name in status["ollama"]["catalog"]["names"].as_array().into_iter().flatten().filter_map(Value::as_str){models.push(name.to_owned());}
+                    for name in status["rustingstrata"]["catalog"]["names"].as_array().into_iter().flatten().filter_map(Value::as_str){
+                        models.push(if name.starts_with("rustingstrata::"){name.to_owned()}else{format!("rustingstrata::{name}")});
+                    }
+                    if let Some(work)=state.queue.claim_pi(&node,&projects,&models,|project,shared|super::workspace_locks::project_lease(project,shared).is_ok())?{
+                        workers.spawn(executor::execute_pi(state.queue.clone(),state.projects.clone(),runtime,handle,work));
                     }
                 }
                 let (local,_)=state.projects.view();
@@ -947,10 +959,6 @@ pub(super) async fn run_queue(state:Shared)->std::io::Result<()>{
             }
         }
     }
-}
-
-async fn dispatch_assignment(state:Shared,node:String,work:task_queue::Dispatch)->std::io::Result<()>{
-    executor::execute(&state.queue,&work,||queue_handle(&state,&node,&work.client_project_id,work.remote_project_id)).await
 }
 
 fn tool_reply(id: &Value, result: Result<Value,String>) -> Response {

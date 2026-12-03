@@ -103,6 +103,35 @@ pub(super) async fn reconcile<F:Fn()->Option<Handle>+Sync>(queue:&Queue,id:&str,
 /// the receipt. A lost worker is uncertain; a joined worker cannot mutate
 /// after it exits. No provider retry or substitute model is attempted.
 pub(super) enum ExternalReservation{Api(super::api_catalog::Reservation),Webui(super::webui_session::Reservation)}
+pub(super) async fn execute_pi(
+    queue:std::sync::Arc<Queue>,projects:std::sync::Arc<super::projects::Live>,
+    runtime:lyra_workspace::pi_runtime::Runtime,handle:Handle,work:super::task_queue::ApiDispatch,
+)->io::Result<()>{
+    use super::api_workspace::{Access,Scope,Mode};
+    let id=work.id.clone();let node=work.assignment.node_id.clone();
+    let queue_for_worker=queue.clone();
+    let result=tokio::task::spawn_blocking(move||{
+        // Never silently ignore old remote-only assignment options.
+        if work.assignment.context_tokens.is_some()||work.assignment.follow_up.is_some(){
+            return Err(io::Error::other("Client Pi currently uses Compute context settings and explicit graph dependencies; remove per-task context_tokens/follow_up"));
+        }
+        let mode=if work.assignment.role.as_deref()==Some("review"){Mode::Review}else{Mode::Work};
+        let scope=Scope{project_id:work.client_project_id,mode};
+        let access=Access::acquire_compute(&projects,&queue_for_worker,&work.assignment.node_id,&scope)?.with_role(work.assignment.role.as_deref());
+        let stop=std::sync::atomic::AtomicBool::new(false);
+        let mut prompt=work.prompt;
+        prompt.push_str("\n\nReturn the final handoff with changed paths, actual checks and unresolved requirements. Do not claim native checks ran; this Client Pi adapter currently exposes no native commands.");
+        let mut last_publish:Option<std::time::Instant>=None;let mut last_tools=Vec::new();
+        access.run_pi(&runtime,handle,&scope.project_id,&work.assignment.model,&prompt,&stop,|part|{
+            if last_tools!=part.tool_activity||last_publish.is_none_or(|last|last.elapsed()>=Duration::from_millis(150)){
+                queue_for_worker.publish_api_progress(&work.id,&work.assignment.node_id,&part.text,&part.reasoning,&part.tool_activity);
+                last_tools.clone_from(&part.tool_activity);last_publish=Some(std::time::Instant::now());
+            }
+        })
+    }).await;
+    finish_local(&queue,&id,&node,"pi",result)
+}
+
 pub(super) async fn execute_api(
     queue:std::sync::Arc<Queue>,projects:std::sync::Arc<super::projects::Live>,
     reservation:ExternalReservation,work:super::task_queue::ApiDispatch,
@@ -134,23 +163,27 @@ pub(super) async fn execute_api(
         Ok::<_,io::Error>(output)
         // The reservation and workspace lease outlive the actual worker.
     }).await;
+    finish_local(&queue,&id,&node,"api",result)
+}
+
+fn finish_local(queue:&Queue,id:&str,node:&str,adapter:&str,result:Result<io::Result<super::api_stream::Output>,tokio::task::JoinError>)->io::Result<()>{
     let recorded=match result{
         Ok(Ok(output))=>{
             let completed=output.finish_reason.as_deref()==Some("stop")&&output.worker_receipt.as_ref().is_some_and(|r|r["status"]=="completed")&&!output.text.trim().is_empty();
             let end=output.text.floor_char_boundary(output.text.len().min(24000));
-            let mut handoff=json!({"adapter":"api","assignment_id":id,"text":&output.text[..end],"truncated":end<output.text.len(),"worker_receipt":output.worker_receipt,"usage":output.usage,"finish_reason":output.finish_reason});
+            let mut handoff=json!({"adapter":adapter,"assignment_id":id,"text":&output.text[..end],"truncated":end<output.text.len(),"worker_receipt":output.worker_receipt,"usage":output.usage,"finish_reason":output.finish_reason});
             // Reasoning is optional and must not displace a valid handoff.
             if !output.reasoning.is_empty(){
                 let end=output.reasoning.floor_char_boundary(output.reasoning.len().min(8000));
                 handoff["reasoning"]=json!(&output.reasoning[..end]);
                 if handoff.to_string().len()>65536{handoff.as_object_mut().expect("handoff object").remove("reasoning");}
             }
-            queue.record_api(&id,&node,completed,handoff,(!completed).then(||"API response incomplete; inspect changes before any new assignment".into()))
+            queue.record_api(id,node,completed,handoff,(!completed).then(||"Client response incomplete; inspect changes before any new assignment".into()))
         },
-        Ok(Err(error))=>queue.record_api(&id,&node,false,json!({"adapter":"api","assignment_id":id,"reason":"execution_failed"}),Some(format!("{error}; inspect project state, changes are not rolled back"))),
-        Err(_)=>queue.unknown(&id,"API worker terminated unexpectedly; inspect local files before owner resolution. Do not replay."),
+        Ok(Err(error))=>queue.record_api(id,node,false,json!({"adapter":adapter,"assignment_id":id,"reason":"execution_failed"}),Some(format!("{error}; inspect project state, changes are not rolled back"))),
+        Err(_)=>queue.unknown(id,"Client worker terminated unexpectedly; inspect local files before owner resolution. Do not replay."),
     };
-    queue.clear_progress(&id);
+    queue.clear_progress(id);
     recorded
 }
 

@@ -198,8 +198,17 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
                 }
                 Some("extension_error")=>return Err(invalid("Client Pi extension failed")),
                 Some("tool_execution_start") if !cap.work=>return Err(invalid("Client Pi tool boundary failed")),
+                Some("tool_execution_start")=>{
+                    use lyra_protocol::work_activity::{ToolActivity,ToolPhase,push_recent};
+                    if let Some(item)=event["toolName"].as_str().and_then(|name|ToolActivity::new(name,ToolPhase::Executing)){push_recent(&mut out.tool_activity,item);publish(&out);}
+                }
+                Some("tool_execution_end")=>{
+                    if let Some(item)=out.tool_activity.iter_mut().rev().find(|item|item.phase()==lyra_protocol::work_activity::ToolPhase::Executing){item.mark_returned();publish(&out);}
+                }
                 Some("response") if event["id"]=="task"&&event["success"]==false=>return Err(invalid("Pi rejected the prompt")),
-                Some("message_start") if event["message"]["role"]=="assistant"=>{out=Output::default();publish(&out);}
+                Some("message_start") if event["message"]["role"]=="assistant"=>{
+                    let activity=std::mem::take(&mut out.tool_activity);out=Output::default();out.tool_activity=activity;publish(&out);
+                }
                 Some("message_update")=>{
                     let update=&event["assistantMessageEvent"];
                     if let Some(delta)=update["delta"].as_str(){
