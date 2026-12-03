@@ -12,7 +12,7 @@ const MAX_ARGS:usize=8*1024;
 const MAX_CALLS:usize=8;
 fn invalid(s:&str)->io::Error{io::Error::other(s)}
 #[derive(Clone)]
-struct Verified{revision:String,tools:Vec<Value>}
+struct Verified{revision:String,tools:Vec<Value>,summary:Value}
 #[derive(Default)]
 struct State{epoch:u64,servers:BTreeMap<String,Verified>}
 #[derive(Default)]
@@ -57,9 +57,13 @@ impl Broker{
         let direct=tools.iter().filter(|tool|exposed(&server,tool["name"].as_str().unwrap_or_default())).cloned().collect::<Vec<_>>();
         let mut state=self.state.lock().expect("MCP catalog lock");
         if state.epoch!=epoch{return Err(invalid("MCP configuration changed during verification"))}
-        state.servers.insert(name.to_owned(),Verified{revision:revision.into(),tools:direct.clone()});
-        Ok(json!({"name":name,"tools":tools.iter().map(|tool|json!({"name":tool["name"],"exposed":exposed(&server,tool["name"].as_str().unwrap_or_default())})).collect::<Vec<_>>(),
-            "exposed":direct.len(),"note":"Verified on Client; calls require separate owner approval. Retest after configuration changes or restart."}))
+        let summary=json!({"name":name,"tools":tools.iter().map(|tool|json!({"name":tool["name"],"exposed":exposed(&server,tool["name"].as_str().unwrap_or_default())})).collect::<Vec<_>>(),
+            "exposed":direct.len(),"note":"Verified on Client; calls require separate owner approval. Retest after configuration changes or restart."});
+        state.servers.insert(name.to_owned(),Verified{revision:revision.into(),tools:direct,summary:summary.clone()});
+        Ok(summary)
+    }
+    pub(super) fn view(&self,revision:&str)->Vec<Value>{
+        self.state.lock().expect("MCP catalog lock").servers.values().filter(|v|v.revision==revision).map(|v|v.summary.clone()).collect()
     }
     pub(super) fn snapshot(&self,store:&Store)->io::Result<Run>{
         let revision=mcp_settings::revision(&load(store)?);
@@ -137,7 +141,7 @@ impl Run{
         };
         check()?;
         let result=mcp_transport::invoke(&server,expected,args,&||pending.stopped()||authorize().is_err(),&check)?;
-        check()?;
+        check().map_err(|_|invalid("MCP_CALL_UNCERTAIN: call returned after cancellation or permission change; inspect external state, do not replay"))?;
         Ok(json!({"server":name,"name":tool,"result":result}))
     }
 }

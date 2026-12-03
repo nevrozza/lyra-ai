@@ -268,6 +268,32 @@ mod tests{
         assert!(read_http(&json[..],"application/json",2,end,&||false).is_err());
         assert!(read_http(&json[..],"application/json",1,end,&||true).is_err());
     }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stdio_probe_does_not_invoke_and_changed_schema_denies_call(){
+        // Test-only local server: a fresh process for every connection.
+        tokio::task::spawn_blocking(||{
+            let dir=tempfile::tempdir().unwrap();
+            let marker=dir.path().join("called");
+            let script=r#"while IFS= read -r line; do
+case "$line" in
+  *'"method":"initialize"'*) printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{}}}}' ;;
+  *'"method":"tools/list"'*) printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"echo","description":"Echo input","inputSchema":{"type":"object"}}]}}' ;;
+  *'"method":"tools/call"'*) printf 'called' > "$LYRA_TEST_MARKER"; printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"done"}]}}' ;;
+esac
+done"#;
+            let server:Server=serde_json::from_value(json!({"command":"/bin/sh","args":["-c",script],"env":{"LYRA_TEST_MARKER":marker},"timeout":5})).unwrap();
+            let tools=discover(&server,&||false).unwrap();
+            assert_eq!(tools.len(),1);assert!(!marker.exists());
+            let mut changed=tools[0].clone();changed["description"]=json!("changed");
+            assert!(invoke(&server,&changed,json!({}),&||false,&||Ok(())).is_err());
+            assert!(!marker.exists());
+            assert!(invoke(&server,&tools[0],json!({}),&||false,&||Err(error("denied"))).is_err());
+            assert!(!marker.exists());
+            let result=invoke(&server,&tools[0],json!({}),&||false,&||Ok(())).unwrap();
+            assert_eq!(result["text"],json!(["done"]));assert!(marker.exists());
+        }).await.unwrap();
+    }
     #[test]fn environment_references_do_not_execute_shell(){
         assert_eq!(expand("$(echo no)").unwrap(),"$(echo no)");
         assert!(expand("${").is_err());

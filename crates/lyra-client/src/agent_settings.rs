@@ -87,6 +87,7 @@ pub(super) fn routes()->Router<Arc<StateData>>{
         .route("/local/skills/agents",get(agents).post(set_agents))
         .route("/local/settings/mcp-servers",get(mcp).post(set_mcp).layer(DefaultBodyLimit::max(64*1024)))
         .route("/local/settings/mcp-servers/probe",post(probe_mcp).layer(DefaultBodyLimit::max(4096)))
+        .route("/local/settings/mcp-servers/status",get(mcp_status))
 }
 async fn list(State(state):State<Arc<StateData>>)->Result<Json<Vec<Skill>>,Error>{
     tokio::task::spawn_blocking(move||state.agent_settings.skills.list().map(Json).map_err(failed)).await.map_err(failed)?
@@ -127,6 +128,11 @@ async fn set_mcp(State(state):State<Arc<StateData>>,headers:HeaderMap,Json(confi
         state.agent_settings.mcp_runtime.invalidate();
         result
     }).await.map_err(failed)?
+}
+async fn mcp_status(State(state):State<Arc<StateData>>)->Result<Json<Value>,Error>{
+    let config=state.agent_settings.mcp.load().await.map_err(mcp_settings::storage_error)?;
+    let revision=mcp_settings::revision(&config);
+    Ok(Json(json!({"revision":revision,"servers":state.agent_settings.mcp_runtime.view(&revision)})))
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

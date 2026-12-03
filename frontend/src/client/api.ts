@@ -12,7 +12,7 @@ export function initializeOwner(){
     ownerToken=sessionStorage.getItem(tokenKey);
   }catch{ownerToken=fragment||null;if(fragment)history.replaceState(null,'',location.pathname+location.search);}
 }
-const readPaths=new Set(['/local/status','/local/skills','/local/skills/agents','/local/settings/mcp-servers']);
+const readPaths=new Set(['/local/status','/local/skills','/local/skills/agents','/local/settings/mcp-servers','/local/settings/mcp-servers/status']);
 const writePaths=new Set(['/local/settings/mcp-servers/probe','/local/skills','/local/skills/agents','/local/skills/enabled','/local/skills/remove','/local/skills/upload','/local/settings/mcp-servers','/local/token','/local/engine','/local/access','/local/projects','/local/project-chat','/local/node-duties','/local/worker-grant','/local/project-parallel','/local/client-queue/cancel','/local/client-queue/abandon-api','/local/api-connections','/local/api-connections/probe','/local/api-connections/remove','/local/api-chat','/local/webui-session','/local/webui-chat','/local/api-project-grant']);
 export function clientPathAllowed(path:string,post:boolean){
   return post?writePaths.has(path)||/^\/local\/(?:compute-slots\/[0-7]|projects\/[A-Za-z0-9_-]+\/disable|project-approvals\/[A-Za-z0-9_-]+|approvals\/[A-Za-z0-9_-]+(?:\/stop)?)$/.test(path):readPaths.has(path)||/^\/local\/viewer\/pc:[a-f0-9]{64}$/.test(path);
