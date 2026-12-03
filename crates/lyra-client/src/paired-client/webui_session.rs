@@ -1,6 +1,6 @@
 //! Native Open WebUI session API. No browser cookie access, password capture,
 //! Tether relay, or execution authority. The browser performs normal SSO.
-use std::{io::{self,Read,Write,BufRead,BufReader},net::{TcpListener,TcpStream},path::Path,sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}},time::{Duration,Instant,SystemTime,UNIX_EPOCH}};
+use std::{io::{self,Read,Write},net::{TcpListener,TcpStream},path::Path,sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}},time::{Duration,Instant,SystemTime,UNIX_EPOCH}};
 use base64::{Engine as _,engine::general_purpose::URL_SAFE_NO_PAD};
 use sha2::{Sha256,Digest};
 use serde::{Deserialize,Serialize};
@@ -86,27 +86,37 @@ fn callback_code(target:&str,state:&str)->io::Result<String>{
     code.filter(|s|!s.is_empty()&&s.len()<=8192&&!s.chars().any(|c|c.is_control()||c.is_whitespace())).ok_or_else(||invalid("Invalid sign-in code"))
 }
 fn read_callback(stream:&mut TcpStream,host:&str,state:&str)->io::Result<String>{
-    stream.set_read_timeout(Some(Duration::from_secs(1)))?;
+    stream.set_read_timeout(Some(Duration::from_millis(300)))?;
     stream.set_write_timeout(Some(Duration::from_secs(1)))?;
-    let mut reader=BufReader::new(&mut *stream);
-    let mut line=String::new();
-    if reader.by_ref().take(16385).read_line(&mut line)?==0||line.len()>16384||!line.ends_with("\r\n"){return Err(invalid("Invalid callback request line"))}
-    let parts=line.trim_end_matches("\r\n").split(' ').collect::<Vec<_>>();
-    if parts.len()!=3||parts[0]!="GET"||!matches!(parts[2],"HTTP/1.1"|"HTTP/1.0"){return Err(invalid("Invalid callback method"))}
-    let code=callback_code(parts[1],state)?;
-    let mut found=false;let mut total=0usize;
-    loop{
-        line.clear();
-        let n=reader.by_ref().take(8193).read_line(&mut line)?;
-        total+=n;
-        if n==0||total>8192||!line.ends_with("\r\n"){return Err(invalid("Invalid callback headers"))}
-        if line=="\r\n"{break}
-        if let Some((name,value))=line.split_once(':'){
-            if name.eq_ignore_ascii_case("host"){
-                if found||value.trim()!=host{return Err(invalid("Invalid callback host"))}
-                found=true;
-            }
+    let deadline=Instant::now()+Duration::from_secs(3);
+    let mut bytes=Vec::new();
+    let mut chunk=[0u8;1024];
+    // Absolute per-connection deadline and allocation bound, even if a
+    // local peer drip-feeds the request. No request/body logging.
+    while !bytes.ends_with(b"\r\n\r\n"){
+        if bytes.len()>=24576||Instant::now()>=deadline{return Err(invalid("Invalid or slow callback request"))}
+        match stream.read(&mut chunk){
+            Ok(0)=>return Err(invalid("Incomplete callback request")),
+            Ok(n)=>bytes.extend_from_slice(&chunk[..n]),
+            Err(e) if matches!(e.kind(),io::ErrorKind::WouldBlock|io::ErrorKind::TimedOut)=>continue,
+            Err(_)=>return Err(invalid("Cannot read callback")),
         }
+    }
+    if bytes.len()>24576{return Err(invalid("Oversized callback request"))}
+    let request=std::str::from_utf8(&bytes).map_err(|_|invalid("Invalid callback request"))?;
+    let mut lines=request.strip_suffix("\r\n\r\n").ok_or_else(||invalid("Invalid callback request"))?.split("\r\n");
+    let line=lines.next().ok_or_else(||invalid("Missing callback request line"))?;
+    let parts=line.split(' ').collect::<Vec<_>>();
+    if line.len()>16384||parts.len()!=3||parts[0]!="GET"||!matches!(parts[2],"HTTP/1.1"|"HTTP/1.0"){return Err(invalid("Invalid callback method"))}
+    let code=callback_code(parts[1],state)?;
+    let mut found=false;
+    for line in lines{
+        let (name,value)=line.split_once(':').ok_or_else(||invalid("Invalid callback header"))?;
+        if name.eq_ignore_ascii_case("host"){
+            if found||value.trim()!=host{return Err(invalid("Invalid callback host"))}
+            found=true;
+        }
+        if name.eq_ignore_ascii_case("transfer-encoding")||name.eq_ignore_ascii_case("content-length")&&value.trim()!="0"{return Err(invalid("Callback must not have a body"))}
     }
     if !found{return Err(invalid("Missing callback host"))}
     Ok(code)
@@ -272,6 +282,22 @@ mod tests{
         for bad in ["/callback?state=wrong&code=x","/callback?state=abc&code=x&code=y","/other?state=abc&code=x","/callback?state=abc","/callback?state=abc&code=x%0A"]{assert!(callback_code(bad,"abc").is_err());}
         assert_eq!(origin("https://ai.aero.ru/").unwrap(),"https://ai.aero.ru");
         for bad in ["http://example.org","https://example.org/api","https://a:b@example.org","https://example.org?x=y"]{assert!(origin(bad).is_err());}
+    }
+    #[test]fn hub_webui_callback_uses_loopback_host_and_state(){
+        let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr=listener.local_addr().unwrap();
+        let host=addr.to_string();
+        let client=std::thread::spawn(move||{
+            for (host,state) in [("attacker.example".to_owned(),"correct"),(addr.to_string(),"wrong"),(addr.to_string(),"correct")]{
+                let mut stream=TcpStream::connect(addr).unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                write!(stream,"GET /callback?code=one-time&state={state} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").unwrap();
+                let mut response=String::new();stream.read_to_string(&mut response).unwrap();
+                assert!(!response.contains("one-time"));
+            }
+        });
+        let code=wait_callback(listener,&host,"correct",&AtomicBool::new(false)).unwrap();
+        assert_eq!(code,"one-time");client.join().unwrap();
     }
     #[test]fn hub_webui_session_store_redacts_tokens(){
         let d=tempfile::tempdir().unwrap();let path=d.path().canonicalize().unwrap();
