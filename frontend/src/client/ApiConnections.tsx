@@ -1,0 +1,30 @@
+import {useState} from 'react';
+import {useClientAction} from './state';
+import {confirmAction} from '../components/confirm';
+import type {Status} from './types';
+
+export function ApiConnections({status}:{status?:Status}){
+ const action=useClientAction('api-connections');
+ const [name,setName]=useState(''),[base,setBase]=useState(''),[key,setKey]=useState('');
+ const profiles=status?.api_connections??[];
+ const disabled=!status||action.pending;
+ return <details className="panel client-workspace-disclosure">
+  <summary><span>Внешние API</span><span className="secondary">{profiles.length} подключений</span></summary>
+  <div className="panel-body react-editor-body">
+   <p className="secondary">OpenAI-compatible API. Запрос списка моделей выполняется на Client. Исполнение задач и передача файлов пока недоступны.</p>
+   {profiles.map(p=><div className="client-item" key={p.id}>
+    <div className="client-item-title"><strong>{p.name}</strong><span className="secondary">{p.probing?'Проверка…':p.models===null?'Не проверено':p.models.length+' моделей'}</span></div>
+    <code>{p.base_url}</code><p className="secondary">{p.has_key?'Ключ сохранён локально':'Без API-ключа'}</p>
+    <div className="react-composer-actions"><button disabled={disabled||p.probing} onClick={()=>void action.perform('/local/api-connections/probe',{id:p.id})}>Получить модели</button><button className="unload" disabled={disabled||p.probing} onClick={async()=>{if(await confirmAction('Удалить подключение и сохранённый ключ?'))void action.perform('/local/api-connections/remove',{id:p.id});}}>Удалить</button></div>
+    {p.models!==null&&<details><summary>Модели ({p.models.length})</summary><div className="react-editor-body">{p.models.map(id=><code key={id}>{id}</code>)}</div></details>}
+   </div>)}
+   <details><summary>Добавить API</summary><form className="react-editor-body" onSubmit={async e=>{e.preventDefault();if(disabled||!name.trim()||!base.trim())return;const payload={name:name.trim(),base_url:base.trim(),api_key:key};setKey('');if((await action.perform('/local/api-connections',payload)).ok){setName('');setBase('');}}}>
+    <label>Название<input value={name} onChange={e=>setName(e.target.value)} maxLength={120}/></label>
+    <label>Base URL<input value={base} onChange={e=>setBase(e.target.value)} placeholder="https://api.example.com/v1" maxLength={1024}/></label>
+    <label>API-ключ (если требуется)<input type="password" autoComplete="new-password" value={key} onChange={e=>setKey(e.target.value)} maxLength={2048}/></label>
+    <button disabled={disabled||!name.trim()||!base.trim()} type="submit">Добавить</button>
+   </form></details>
+   {action.error&&<p className="settings-feedback" data-error="true">{action.error}</p>}
+  </div>
+ </details>;
+}
