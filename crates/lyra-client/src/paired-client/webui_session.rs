@@ -484,6 +484,63 @@ mod tests{
             assert_eq!(observed,mode==ProbeMode::Stream);server.join().unwrap();
         }
     }
+    #[tokio::test]
+    async fn hub_webui_native_chat_shares_confirmed_history_and_never_replays(){
+        use std::io::{BufRead,BufReader};
+        let d=tempfile::tempdir().unwrap();
+        let session=Arc::new(Session::open(&d.path().canonicalize().unwrap()).unwrap());
+        let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr=listener.local_addr().unwrap();
+        let server=std::thread::spawn(move||{
+            for i in 0..2{
+                let (mut socket,_)=listener.accept().unwrap();
+                socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut reader=BufReader::new(&socket);let mut line=String::new();
+                reader.read_line(&mut line).unwrap();
+                assert!(line.starts_with("POST /api/chat/completions HTTP/1.1"));
+                let mut size=0usize;let mut authorized=false;
+                loop{
+                    line.clear();if reader.read_line(&mut line).unwrap()==0||line.trim().is_empty(){break}
+                    if let Some((name,value))=line.split_once(':'){
+                        if name.eq_ignore_ascii_case("content-length"){size=value.trim().parse().unwrap();}
+                        if name.eq_ignore_ascii_case("authorization"){authorized=value.trim()=="Bearer access-test";}
+                    }
+                }
+                assert!(authorized&&size>0&&size<4096);
+                let mut body=vec![0;size];reader.read_exact(&mut body).unwrap();drop(reader);
+                let payload:Value=serde_json::from_slice(&body).unwrap();
+                assert_eq!(payload["model"],"model-a");assert_eq!(payload["stream"],true);
+                assert!(payload.get("tools").is_none());assert!(payload.get("chat_id").is_none());
+                let expected=if i==0{json!([{"role":"user","content":"First"}])}
+                else{json!([{"role":"user","content":"First"},{"role":"assistant","content":"Reply"},{"role":"user","content":"Next"}])};
+                assert_eq!(payload["messages"],expected);
+                let wire="data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Reply\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{wire}",wire.len()).unwrap();
+            }
+        });
+        // Only the internal test can construct a plain HTTP mock record.
+        {
+            let mut s=session.state.lock().unwrap();
+            s.record=Some(Record{origin:format!("http://{addr}"),credentials:Credentials{session_id:uuid().unwrap(),token:"access-test".into(),token_type:"Bearer".into(),expires_at:now()+900,refresh_token:"not-sent".into(),refresh_expires_at:now()+3600},refresh_request:None});
+            s.models=Some(vec!["model-a".into()]);
+        }
+        assert!(session.chat_start("unknown".into(),"No".into(),"bad".into()).is_err());
+        for (id,prompt) in [("one","First"),("two","Next")]{
+            session.chat_start("model-a".into(),prompt.into(),id.into()).unwrap();
+            // The identical request must not start another HTTP request.
+            session.chat_start("model-a".into(),prompt.into(),id.into()).unwrap();
+            let deadline=Instant::now()+Duration::from_secs(10);
+            while session.view()["chat_active"]==true{
+                assert!(Instant::now()<deadline);tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let view=session.chat_view();
+            assert_eq!(view["turns"].as_array().unwrap().last().unwrap()["status"],"completed");
+            assert!(session.chat_start("model-a".into(),"different".into(),id.into()).is_err());
+        }
+        server.join().unwrap();
+        assert_eq!(session.chat_view()["turns"].as_array().unwrap().len(),2);
+        session.forget().unwrap();assert_eq!(session.chat_view()["turns"],json!([]));
+    }
     #[test]fn hub_webui_session_store_redacts_tokens(){
         let d=tempfile::tempdir().unwrap();let path=d.path().canonicalize().unwrap();
         let session=Session::open(&path).unwrap();
