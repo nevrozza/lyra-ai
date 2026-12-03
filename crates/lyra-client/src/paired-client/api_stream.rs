@@ -249,7 +249,7 @@ pub(super) fn parse_with_tools(reader:impl Read,protocol:Protocol,tools:bool,sto
     Ok(out)
 }
 
-fn payload_with_tools(protocol:Protocol,model:&str,messages:&[Value],options:Options,tools:&[Tool])->(&'static str,Value){
+pub(super) fn payload_with_tools(protocol:Protocol,model:&str,messages:&[Value],options:Options,tools:&[Tool])->(&'static str,Value){
     let (path,mut body)=match protocol{
         Protocol::Compatible=>("chat/completions",json!({"model":model,"messages":messages,"stream":true})),
         Protocol::Openai=>{

@@ -24,7 +24,8 @@ fn invalid(s:impl Into<String>)->io::Error { io::Error::other(s.into()) }
 fn key(s:&str)->bool { (1..=80).contains(&s.len())&&s.bytes().all(|b|b.is_ascii_alphanumeric()||b"._-".contains(&b)) }
 fn project_id(s:&str)->bool { s.len()==32&&s.bytes().all(|b|b.is_ascii_hexdigit()&&!b.is_ascii_uppercase()) }
 pub(super) fn api_node(s:&str)->bool {s.strip_prefix("api:").is_some_and(project_id)}
-pub(super) fn node_id(s:&str)->bool { api_node(s)||s.strip_prefix("pc:").is_some_and(|id|id.len()==64&&id.bytes().all(|b|b.is_ascii_hexdigit()&&!b.is_ascii_uppercase())) }
+fn external_node(s:&str)->bool {api_node(s)||super::webui_session::webui_node(s)}
+pub(super) fn node_id(s:&str)->bool { external_node(s)||s.strip_prefix("pc:").is_some_and(|id|id.len()==64&&id.bytes().all(|b|b.is_ascii_hexdigit()&&!b.is_ascii_uppercase())) }
 fn random_id()->io::Result<String>{ let mut bytes=[0u8;16];getrandom::fill(&mut bytes).map_err(|e|invalid(e.to_string()))?;Ok(bytes.iter().map(|b|format!("{b:02x}")).collect()) }
 
 #[derive(Clone,Debug,Deserialize,Serialize,PartialEq)]
@@ -52,7 +53,7 @@ impl BatchInput{
                 ||t.follow_up.as_ref().is_some_and(|f|!f.is_object()||!f["launch"].is_null()||f.to_string().len()>32000) {
                 return Err(invalid("Invalid client task; use a bounded assignment and supported Compute options"));
             }
-            if api_node(&t.node_id)&&(t.context_tokens.is_some()||t.follow_up.is_some()){return Err(invalid("API assignments require explicit graph review dependencies; Compute context_tokens and follow_up are unsupported"))}
+            if external_node(&t.node_id)&&(t.context_tokens.is_some()||t.follow_up.is_some()){return Err(invalid("API assignments require explicit graph review dependencies; Compute context_tokens and follow_up are unsupported"))}
             if t.after.iter().any(|id|!keys.contains(id))||!keys.insert(t.key.clone()){
                 return Err(invalid("Task keys must be unique and dependencies must reference earlier tasks"));
             }
@@ -100,7 +101,7 @@ fn turn_batch<'a>(data:&'a Data,chat:&LocalChat,turn:&LocalTurn)->io::Result<&'a
 }
 fn handoff(b:&Batch)->Option<&str>{
     let result=b.tasks.first()?.result.as_ref()?;
-    if api_node(&b.input.tasks[0].node_id){return result["text"].as_str()}
+    if external_node(&b.input.tasks[0].node_id){return result["text"].as_str()}
     let root=*b.tasks[0].remote_task_ids.first()?;
     result["tasks"].as_array()?.iter().find(|r|r["project_session_id"].as_u64()==Some(root))?["result"]["text"].as_str()
 }
@@ -109,7 +110,7 @@ fn turn_view(data:&Data,c:&LocalChat,t:&LocalTurn)->io::Result<Value>{
     let task=&b.tasks[0];let a=&b.input.tasks[0];
     Ok(json!({"request_id":t.request_id,"batch_id":t.batch_id,"prompt":t.prompt,"task_id":task.id,
         "node_id":a.node_id,"model":a.model,"status":task.phase,"text":handoff(b),"error":task.error,
-        "reasoning":task.result.as_ref().filter(|_|api_node(&a.node_id)).and_then(|r|r["reasoning"].as_str()),
+        "reasoning":task.result.as_ref().filter(|_|external_node(&a.node_id)).and_then(|r|r["reasoning"].as_str()),
         "result_omitted":task.result.as_ref().is_some_and(|r|r["reason"]=="result_omitted")}))
 }
 fn chat_view(data:&Data,project:&str,selected:Option<&str>)->io::Result<Value>{
@@ -276,7 +277,7 @@ impl Queue {
     // Volatile, bounded display-only snapshots. Never a durable handoff or
     // dependency result. Always acquire the queue lock before the live lock.
     pub(super) fn publish_api_progress(&self,id:&str,node:&str,text:&str,reasoning:&str,tools:&[ToolActivity]){
-        if !api_node(node)||(text.is_empty()&&reasoning.is_empty()&&tools.is_empty()){return}
+        if !external_node(node)||(text.is_empty()&&reasoning.is_empty()&&tools.is_empty()){return}
         let Ok(data)=self.data.lock() else{return};
         if !data.batches.iter().any(|b|b.tasks.iter().zip(&b.input.tasks).any(|(t,a)|
             t.id==id&&t.phase==Phase::Running&&a.node_id==node)){return}
@@ -422,12 +423,12 @@ impl Queue {
         self.claim_available(node,synced,|_,_|true)
     }
     pub(super) fn claim_available(&self,node:&str,synced:&BTreeMap<String,u64>,mut available:impl FnMut(&str,bool)->bool)->io::Result<Option<Dispatch>>{
-        if api_node(node){return Err(invalid("Use API claim for external targets"))}
+        if external_node(node){return Err(invalid("Use API claim for external targets"))}
         Ok(self.claim_target(node,|project|synced.get(project).copied().filter(|n|*n!=0).map(Some),|project,shared,_|available(project,shared))?
             .map(|(work,remote)|Dispatch{id:work.id,client_project_id:work.client_project_id,assignment:work.assignment,remote_project_id:remote.expect("Compute mapping"),prompt:work.prompt}))
     }
     pub(super) fn claim_api(&self,node:&str,projects:&BTreeSet<String>,models:&[String],mut available:impl FnMut(&str,bool)->bool)->io::Result<Option<ApiDispatch>>{
-        if !api_node(node){return Err(invalid("Invalid API target"))}
+        if !external_node(node){return Err(invalid("Invalid API target"))}
         Ok(self.claim_target(node,|project|projects.contains(project).then_some(None),|project,shared,model|models.iter().any(|m|m==model)&&available(project,shared))?.map(|(work,_)|work))
     }
     fn claim_target(&self,node:&str,mut mapping:impl FnMut(&str)->Option<Option<u64>>,mut available:impl FnMut(&str,bool,&str)->bool)->io::Result<Option<(ApiDispatch,Option<u64>)>>{
@@ -476,7 +477,7 @@ impl Queue {
     /// API assignments have a Client-owned receipt (the assignment ID),
     /// never a manufactured Compute project/session ID.
     pub(super) fn record_api(&self,id:&str,node:&str,completed:bool,handoff:Value,error:Option<String>)->io::Result<()>{
-        if !api_node(node){return Err(invalid("Invalid API receipt"))}
+        if !external_node(node){return Err(invalid("Invalid API receipt"))}
         self.change(|d|{
             for b in &mut d.batches{for (t,a) in b.tasks.iter_mut().zip(&b.input.tasks){
                 if t.id!=id{continue}
@@ -493,7 +494,7 @@ impl Queue {
         self.change(|d|{
             for b in &mut d.batches{for (t,a) in b.tasks.iter_mut().zip(&b.input.tasks){
                 if t.id!=id{continue}
-                if !api_node(&a.node_id)||t.phase!=Phase::Unknown{return Err(invalid("Only uncertain API assignments may be abandoned after owner inspection"))}
+                if !external_node(&a.node_id)||t.phase!=Phase::Unknown{return Err(invalid("Only uncertain API assignments may be abandoned after owner inspection"))}
                 if !not_active(&a.node_id){return Err(invalid("API worker still active"))}
                 t.phase=Phase::Failed;t.error=Some("Owner inspected the project and abandoned the uncertain assignment; changes were not rolled back".into());
                 return Ok(((),true))
@@ -575,7 +576,7 @@ impl Queue {
     pub(super) fn recovery(&self,id:&str)->io::Result<(String,String,u64,Vec<u64>)>{
         let d=self.data.lock().map_err(|_|invalid("Queue unavailable"))?;
         for b in &d.batches{for (t,a) in b.tasks.iter().zip(&b.input.tasks){
-            if t.id==id&&matches!(t.phase,Phase::Unknown|Phase::Attention){if api_node(&a.node_id){return Err(invalid("API assignment has no remote recovery receipt; owner must inspect files and abandon the uncertain assignment in Client, never replay automatically"))}return Ok((b.input.client_project_id.clone(),a.node_id.clone(),t.remote_project_id.ok_or_else(||invalid("Missing remote project"))?,t.remote_task_ids.clone()))}
+            if t.id==id&&matches!(t.phase,Phase::Unknown|Phase::Attention){if external_node(&a.node_id){return Err(invalid("API assignment has no remote recovery receipt; owner must inspect files and abandon the uncertain assignment in Client, never replay automatically"))}return Ok((b.input.client_project_id.clone(),a.node_id.clone(),t.remote_project_id.ok_or_else(||invalid("Missing remote project"))?,t.remote_task_ids.clone()))}
         }}
         Err(invalid("No known original remote task to reconcile; inspect the Compute UI without replaying the assignment"))
     }
@@ -655,6 +656,21 @@ mod tests{
         assert_eq!(result["turns"][0]["text"],"confirmed");
         assert_eq!(result["turns"][0]["reasoning"],"final reasoning");
         assert!(result["turns"][0]["progress"].is_null());
+    }
+    #[test]fn native_work_uses_local_receipts_and_verified_models(){
+        let dir=tempfile::tempdir().unwrap();
+        let p="a".repeat(32);let c="b".repeat(32);let node=format!("webui:{}","d".repeat(32));
+        let queue=Queue::open(dir.path()).unwrap();
+        queue.create_chat(&p,&c,"Native").unwrap();
+        queue.send_chat(ChatSend{project_id:p.clone(),chat_id:c.clone(),request_id:"one".into(),node_id:node.clone(),model:"exact".into(),prompt:"Work".into()},Ok(())).unwrap();
+        let granted=BTreeSet::from([p.clone()]);
+        assert!(queue.claim_api(&node,&granted,&["other".into()],|_,_|true).unwrap().is_none());
+        let work=queue.claim_api(&node,&granted,&["exact".into()],|_,_|true).unwrap().unwrap();
+        assert!(queue.claim_available(&node,&BTreeMap::new(),|_,_|true).is_err());
+        queue.publish_api_progress(&work.id,&node,"draft","",&[]);
+        assert_eq!(queue.read_chat(&p,Some(&c)).unwrap()["turns"][0]["progress"]["text"],"draft");
+        queue.record_api(&work.id,&node,true,json!({"text":"confirmed"}),None).unwrap();
+        assert_eq!(queue.read_chat(&p,Some(&c)).unwrap()["turns"][0]["text"],"confirmed");
     }
     #[test]fn hub_compute_preview_does_not_change_receipt_or_replay(){
         let dir=tempfile::tempdir().unwrap();

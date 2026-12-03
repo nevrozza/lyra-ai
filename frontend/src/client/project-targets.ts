@@ -1,13 +1,15 @@
 import type {Status} from './types';
 export interface ProjectTarget{id:string;name:string;kind:'compute'|'api'|'webui';textStream:boolean;models:string[];labels?:Record<string,string>}
-export function projectTargets(status:Status|undefined,projectId:string):ProjectTarget[]{
+export function projectTargets(status:Status|undefined,projectId:string,mode:"chat"|"work"="chat"):ProjectTarget[]{
  const project=status?.projects.find(p=>p.id===projectId);
  if(!status?.workspace_access||!project?.enabled||project.issue)return [];
  const result:ProjectTarget[]=[];
  for(const n of status.execution_nodes??[]){
   if(n.kind==='webui'){
    const session=status.webui_session;
-   if(n.chat_enabled&&session?.node_id===n.id&&session.models?.length&&project.api_grants?.includes(n.id)&&n.project_ids?.includes(projectId))result.push({id:n.id,name:n.name,kind:'webui',textStream:true,models:session.models});
+   if(session?.node_id!==n.id||!project.api_grants?.includes(n.id))continue;
+   if(mode==='chat'&&n.chat_enabled&&session.models?.length&&(n.chat_project_ids??n.project_ids)?.includes(projectId))result.push({id:n.id,name:n.name,kind:'webui',textStream:true,models:session.models});
+   if(mode==='work'&&n.execution_enabled&&session.work_models?.length&&project.webui_work_grant===n.id&&n.project_ids?.includes(projectId))result.push({id:n.id,name:n.name,kind:'webui',textStream:true,models:session.work_models});
    continue;
   }
   if(!n.execution_enabled)continue;

@@ -151,11 +151,18 @@ fn execution_nodes(state: &StateData) -> Value {
             .filter_map(|p|p["id"].as_str()).collect::<Vec<_>>();
         let ready=webui["models"].as_array().is_some_and(|m|!m.is_empty())&&webui["refresh_expires_at"].as_u64().is_some_and(|expiry|expiry>std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs());
         let enabled=gate&&ready&&!project_ids.is_empty();
+        let work_projects=projects.as_array().into_iter().flatten().filter(|p|p["enabled"]==true&&p["issue"].is_null()&&p["webui_work_grant"]==id&&p["api_grants"].as_array().is_some_and(|g|g.iter().any(|v|v==id)))
+            .filter_map(|p|p["id"].as_str()).collect::<Vec<_>>();
+        let work_enabled=gate&&ready&&!work_projects.is_empty()&&webui["work_models"].as_array().is_some_and(|m|!m.is_empty());
+        let mut schedule=reservations.get(id).cloned().unwrap_or_else(||json!({"queued":0,"reserved":false,"assignment":null}));
+        schedule["api_busy"]=webui["busy"].clone();
+        schedule["available_now"]=json!(work_enabled&&webui["busy"]==false&&schedule["reserved"]==false&&schedule["queued"]==0);
+        schedule["text_available_now"]=json!(enabled&&webui["busy"]==false);
         nodes.as_array_mut().expect("node catalog").push(json!({
             "id":id,"kind":"webui","name":"Open WebUI","endpoint":webui["origin"],"status":if ready{"ready"}else{"unverified"},
-            "execution_enabled":false,"chat_enabled":enabled,"text_stream":true,"inspection_available":true,
-            "providers":["open_webui"],"workspace_mode":"text_only","models":webui["models"],"project_ids":project_ids,
-            "schedule":{"queued":0,"reserved":webui["busy"],"assignment":null,"available_now":false,"text_available_now":enabled&&webui["busy"]==false},
+            "execution_enabled":work_enabled,"chat_enabled":enabled,"text_stream":true,"inspection_available":true,
+            "providers":["open_webui"],"workspace_mode":"guarded_api","models":webui["work_models"],"chat_models":webui["models"],"project_ids":work_projects,"chat_project_ids":project_ids,
+            "schedule":schedule,
             "parallel":{"ollama_max_tasks":0,"ollama_max_models":0,"rustingstrata_max_tasks":0,"requires_resource_admission":false,"api_max_tasks":1},
             "native_checks":false,"follow_up_supported":false,"context_override_supported":false
         }));
@@ -264,10 +271,11 @@ async fn api_chat(State(state):State<Shared>,Json(input):Json<ApiChat>)->Result<
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ApiProjectGrant{client_project_id:String,api_id:String,enabled:bool}
+struct ApiProjectGrant{client_project_id:String,api_id:String,enabled:bool,#[serde(default)] work:bool}
 async fn set_api_project_grant(State(state):State<Shared>,Json(input):Json<ApiProjectGrant>)->Result<StatusCode,ApiError>{
     if input.enabled&&!state.api_catalog.contains(&input.api_id)&&!state.webui_session.contains(&input.api_id){return Err(failed("Unknown external connection"))}
-    state.projects.set_api_grant(Some(&input.client_project_id),&input.api_id,input.enabled).map_err(failed)?;
+    if input.work{state.projects.set_webui_work_grant(&input.client_project_id,&input.api_id,input.enabled).map_err(failed)?;}
+    else{state.projects.set_api_grant(Some(&input.client_project_id),&input.api_id,input.enabled).map_err(failed)?;}
     Ok(StatusCode::NO_CONTENT)
 }
 #[derive(Deserialize)]
@@ -388,7 +396,11 @@ enum ProjectChatAction{
 fn chat_target(state:&StateData,input:&task_queue::ChatSend)->Result<(),String>{
     if !node_access::status().is_ok_and(|gate|!gate.blocked){return Err("Project execution is paused".into())}
     state.projects.check_approved(&input.project_id).map_err(|e|e.to_string())?;
-    if super::webui_session::webui_node(&input.node_id){return Err("Open WebUI currently supports Chat only".into())}
+    if super::webui_session::webui_node(&input.node_id){
+        state.projects.webui_work_access(&input.project_id,&input.node_id).map_err(|e|e.to_string())?;
+        if !state.webui_session.accepts_work_model(&input.node_id,&input.model){return Err("Run the native tool-calling diagnostic for this exact model first".into())}
+        return Ok(())
+    }
     if task_queue::api_node(&input.node_id){
         state.projects.api_access(&input.project_id,&input.node_id).map_err(|e|e.to_string())?;
         if !state.api_catalog.accepts_model(&input.node_id,&input.model){return Err("Discover the exact API model first".into())}
@@ -622,7 +634,7 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(mut message):
                 for tool in tools.iter_mut(){hub::advertise_task_scope(tool);if tool["name"]=="list_projects"{tool["description"]=json!("List Client-owned projects and eligible execution nodes, including offline. Use stable client_project_id for all submissions.");}}
                 tools.extend(queue_tools());
                 tools.push(registration_tool());
-                tools.push(json!({"name":"list_execution_nodes","description":"List client-owned execution nodes and their current availability, independent of any compute connection. Only ready nodes with execution_enabled:true can run work; inspection_available indicates a live inspect connection even when project access is disabled. Check project_ids for synchronized project grants and schedule for durable reservations, queued counts and last observed Compute busy state. available_now is a snapshot, not a guarantee. Ungranted PCs and external APIs are inspection-only. API targets have separate explicit project data grants, exact models and one active request; no native commands. Open WebUI is currently Chat-only: chat_enabled is not Work eligibility; never assign it to enqueue_client_tasks.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true}}));
+                tools.push(json!({"name":"list_execution_nodes","description":"List client-owned execution nodes and their current availability, independent of any compute connection. Only ready nodes with execution_enabled:true can run work; inspection_available indicates a live inspect connection even when project access is disabled. Check project_ids for synchronized project grants and schedule for durable reservations, queued counts and last observed Compute busy state. available_now is a snapshot, not a guarantee. Ungranted PCs and external APIs are inspection-only. API targets have separate explicit project data grants, exact models and one active request; no native commands. Open WebUI Work requires a distinct project Work grant and a confirmed exact model in models; chat_enabled and chat_models are not Work eligibility.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true}}));
             }
         }
         return Json(reply).into_response();
@@ -698,8 +710,10 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(mut message):
 async fn abandon_api_assignment(State(state):State<Shared>,Json(input):Json<QueueTask>)->Result<StatusCode,ApiError>{
     // Snapshot outside the queue lock: catalog/chat admission can lock the
     // queue while holding its own state lock.
-    let active=state.api_catalog.view().as_array().into_iter().flatten().filter(|row|row["assignment_active"]==true)
+    let mut active=state.api_catalog.view().as_array().into_iter().flatten().filter(|row|row["assignment_active"]==true)
         .filter_map(|row|row["id"].as_str().map(str::to_owned)).collect::<BTreeSet<_>>();
+    let webui=state.webui_session.view();
+    if webui["project_active"]==true{if let Some(id)=webui["node_id"].as_str(){active.insert(id.into());}}
     state.queue.abandon_api(&input.task_id,|node|!active.contains(node)).map_err(failed)?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -743,8 +757,9 @@ async fn client_queue_call(state:&Shared,message:&Value)->Response{
                 let input:task_queue::BatchInput=serde_json::from_value(args).map_err(|e|e.to_string())?;
                 let (local,_)=state.projects.view();
                 if !local.as_array().into_iter().flatten().any(|p|p["id"]==input.client_project_id&&p["enabled"]==true&&p["issue"].is_null()){return Err("Register and approve the local project first".into())}
-                if input.tasks.iter().any(|t|super::webui_session::webui_node(&t.node_id)){return Err("Open WebUI supports Chat only; select a Work-capable node".into())}
-                if input.tasks.iter().any(|t|if task_queue::api_node(&t.node_id){
+                if input.tasks.iter().any(|t|if super::webui_session::webui_node(&t.node_id){
+                    state.projects.webui_work_access(&input.client_project_id,&t.node_id).is_err()||!state.webui_session.accepts_work_model(&t.node_id,&t.model)
+                }else if task_queue::api_node(&t.node_id){
                     state.projects.api_access(&input.client_project_id,&t.node_id).is_err()||!state.api_catalog.accepts_model(&t.node_id,&t.model)
                 }else{!all_controllers(state).any(|control|{
                     let v=control.view.borrow();
@@ -821,7 +836,19 @@ pub(super) async fn run_queue(state:Shared)->std::io::Result<()>{
                     let Some(reservation)=state.api_catalog.reserve(node) else{continue};
                     if let Some(work)=state.queue.claim_api(node,&projects,&reservation.models,|project,shared|
                         super::workspace_locks::project_lease(project,shared).is_ok())?{
-                        workers.spawn(executor::execute_api(state.queue.clone(),state.projects.clone(),reservation,work));
+                        workers.spawn(executor::execute_api(state.queue.clone(),state.projects.clone(),executor::ExternalReservation::Api(reservation),work));
+                    }
+                }
+                let webui=state.webui_session.view();
+                if let Some(node)=webui["node_id"].as_str(){
+                    let projects=local.as_array().into_iter().flatten().filter(|p|p["enabled"]==true&&p["issue"].is_null()&&p["webui_work_grant"]==node&&p["api_grants"].as_array().is_some_and(|g|g.iter().any(|id|id==node)))
+                        .filter_map(|p|p["id"].as_str().map(str::to_owned)).collect::<BTreeSet<_>>();
+                    if !projects.is_empty(){
+                        if let Some(reservation)=state.webui_session.reserve_work(node){
+                            if let Some(work)=state.queue.claim_api(node,&projects,&reservation.work_models,|project,shared|super::workspace_locks::project_lease(project,shared).is_ok())?{
+                                workers.spawn(executor::execute_api(state.queue.clone(),state.projects.clone(),executor::ExternalReservation::Webui(reservation),work));
+                            }
+                        }
                     }
                 }
             }

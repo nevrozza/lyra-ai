@@ -16,7 +16,7 @@ export function WebuiSession({status,onClose}:{status?:Status;onClose?():void}){
  const d=s?.diagnostic;
  const labels:Record<string,string>={running:'Выполняется',stopping:'Останавливается',passed:'Тест пройден',unexpected_text:'Ответ получен, но отличается от ожидаемого',incomplete:'Неполный ответ',failed:'Ошибка',cancelled:'Остановлено локально'};
  return <NodeCard name="Open WebUI" type="Вход через браузер · Tether" state={s?.chat_active||s?.project_active?'Генерация…':s?.busy?'Проверка…':s?.signed_in?'Сессия сохранена':s?.login_pending?'Ожидает входа':'Новое подключение'} address={s?.origin} expanded={!s?.signed_in}>
-  <p className="secondary">Нативный вход по протоколу Tether: браузер, SSO и PKCE. Без копирования пароля, cookies или API-ключа. После разрешения в настройках проекта нода доступна в общем режиме Chat. Work и файловые инструменты пока не поддерживаются.</p>
+  <p className="secondary">Нативный вход по протоколу Tether: браузер, SSO и PKCE. Без копирования пароля, cookies или API-ключа. После разрешения в настройках проекта нода доступна в общем режиме Chat. Для Work нужна успешная проверка tool calling конкретной модели и отдельное разрешение проекта.</p>
   {!s?.signed_in&&!s?.login_pending&&<form className="react-editor-body" onSubmit={e=>{e.preventDefault();if(!disabled&&origin.trim())void action.perform('/local/webui-session',{action:'start',origin:origin.trim()});}}>
    <label>Адрес сервера<input value={origin} onChange={e=>setOrigin(e.target.value)} placeholder="https://ai.aero.ru" maxLength={1024}/></label>
    <button type="submit" disabled={disabled||!origin.trim()}>Начать вход</button>
@@ -34,9 +34,10 @@ export function WebuiSession({status,onClose}:{status?:Status;onClose?():void}){
    </div>
    <button disabled={!s.models?.length&&!s.chat_active&&!showChat} onClick={()=>setShowChat(old=>!old)}>{showChat?'Скрыть чат':'Открыть чат'}</button>
    {showChat&&<ApiChat key={s.origin??'webui'} webui connection={{id:'webui-native',name:'Open WebUI',base_url:s.origin??'',protocol:'compatible',has_key:false,models:s.models,probing:false,execution_enabled:false,chat_active:s.chat_active,assignment_active:s.busy&&!s.chat_active}}/>}
+   {!!s.work_models?.length&&<p className="secondary">Проверены для Work: {s.work_models.join(", ")}</p>}
    {!!s.models?.length&&<div className="client-item react-editor-body">
     <strong>Диагностика генерации</strong>
-    <p className="secondary">{mode==='tools'?'Два запроса: модель должна вызвать безопасный тестовый инструмент Client и вернуть его случайный результат. Без файлов и истории проекта. Успех не включает Work автоматически.':'Один запрос с фиксированным тестовым сообщением LYRA_OK. Без файлов, истории и инструментов.'} Проверка может расходовать лимит аккаунта.</p>
+    <p className="secondary">{mode==='tools'?'Два запроса: модель должна вызвать безопасный тестовый инструмент Client и вернуть его случайный результат. Без файлов и истории проекта. Успех разрешает выбор этой модели в Work только при отдельном разрешении проекта. После перезапуска Client или проверки каталога повтори диагностику.':'Один запрос с фиксированным тестовым сообщением LYRA_OK. Без файлов, истории и инструментов.'} Проверка может расходовать лимит аккаунта.</p>
     <label>Модель<select value={model} disabled={disabled} onChange={e=>setSelected(e.target.value)}>{s.models.map(m=><option key={m} value={m}>{m}</option>)}</select></label>
     <label>Режим<select value={mode} disabled={disabled} onChange={e=>setMode(e.target.value as 'json'|'stream'|'tools')}><option value="stream">Streaming (SSE)</option><option value="json">Обычный ответ (JSON)</option><option value="tools">Вызов инструмента (Work)</option></select></label>
     <button disabled={disabled||!model} onClick={()=>void action.perform('/local/webui-session',{action:'diagnose',model,mode})}>{mode==='tools'?'Проверить tool calling':'Проверить генерацию'}</button>

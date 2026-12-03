@@ -39,7 +39,7 @@ export function LocalProjectChats({status,visible,compact,showQueue,onManage}:{s
  const draftKey=id+'/'+mode+'/'+(chatId??'');
  const draft=drafts[draftKey]??empty;
  const patch=(change:Partial<Draft>)=>setDrafts(old=>({...old,[draftKey]:{...(old[draftKey]??empty),...change}}));
- const targets=projectTargets(status,id).filter(n=>mode==='work'?n.kind!=='webui':n.textStream);
+ const targets=projectTargets(status,id,mode).filter(n=>mode==='work'||n.textStream);
  const node=targets.find(n=>n.id===draft.node);
  const model=draft.model===undefined?node?.models[0]??'':node?.models.includes(draft.model)?draft.model:'';
  const busy=turns.some(blocked),active=mode==='chat'?turns.find(t=>t.status==='running'||t.status==='stopping'):undefined;
