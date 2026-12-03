@@ -1,8 +1,8 @@
-//! Text-only streaming transport. No tools or automatic retries.
-use std::{io::{self,BufRead,BufReader,Read},sync::atomic::{AtomicBool,Ordering},time::Duration};
+//! Protocol-specific streaming transport. No automatic retries or tool execution.
+use std::{collections::{BTreeMap,BTreeSet},io::{self,BufRead,BufReader,Read},sync::atomic::{AtomicBool,Ordering},time::Duration};
 use serde::{Deserialize,Serialize};
 use serde_json::{Value,json};
-use super::api_catalog::{Profile,Protocol};
+use super::{api_catalog::{Profile,Protocol},api_tools::{Tool,Call,MAX_CALLS,MAX_ARGUMENTS}};
 
 const MAX_WIRE:u64=8*1024*1024;
 const MAX_EVENT:usize=1024*1024;
@@ -23,7 +23,11 @@ pub(super) struct Output{
     pub finish_reason:Option<String>,
     // Opaque reasoning and native message items stay on the Client, never UI JSON.
     #[serde(skip)] pub items:Vec<Value>,
+    #[serde(skip)] pub calls:Vec<Call>,
+    #[serde(skip)] pending:BTreeMap<usize,Pending>,
 }
+#[derive(Clone,Default)]
+struct Pending{id:String,name:String,arguments:String}
 fn append(target:&mut String,delta:&str)->io::Result<()>{
     if target.len().saturating_add(delta.len())>MAX_OUTPUT{return Err(invalid("API output limit reached"))}
     target.push_str(delta);Ok(())
@@ -31,7 +35,7 @@ fn append(target:&mut String,delta:&str)->io::Result<()>{
 fn cancelled(stop:&AtomicBool)->io::Result<()>{
     if stop.load(Ordering::Acquire){Err(invalid("Generation stopped locally"))}else{Ok(())}
 }
-fn event(data:&str,out:&mut Output)->io::Result<bool>{
+fn event(data:&str,out:&mut Output,tools:bool)->io::Result<bool>{
     if data.trim()=="[DONE]"{return Ok(true)}
     let v:Value=serde_json::from_str(data).map_err(|_|invalid("Invalid API stream event"))?;
     if !v["error"].is_null(){return Err(invalid("Provider reported an inference error"))}
@@ -47,8 +51,27 @@ fn event(data:&str,out:&mut Output)->io::Result<bool>{
     if choices.len()!=1||choices[0]["index"].as_u64()!=Some(0){return Err(invalid("Expected one streamed choice"))}
     let choice=&choices[0];
     let delta=&choice["delta"];
-    if !delta["tool_calls"].is_null()&&!delta["tool_calls"].as_array().is_some_and(Vec::is_empty)||!delta["function_call"].is_null(){
-        return Err(invalid("Provider requested an unsupported tool call"))
+    if !delta["function_call"].is_null(){return Err(invalid("Legacy function_call is unsupported"))}
+    if !delta["tool_calls"].is_null(){
+        let calls=delta["tool_calls"].as_array().ok_or_else(||invalid("Invalid tool call delta"))?;
+        if !calls.is_empty()&&!tools{return Err(invalid("Tools are not enabled"))}
+        for call in calls{
+            let i=call["index"].as_u64().filter(|i|*i<MAX_CALLS as u64).ok_or_else(||invalid("Invalid tool call index"))? as usize;
+            if !call["type"].is_null()&&call["type"]!="function"{return Err(invalid("Unsupported tool call type"))}
+            let pending=out.pending.entry(i).or_default();
+            if let Some(id)=call["id"].as_str(){
+                if id.is_empty()||id.len()>256||(!pending.id.is_empty()&&pending.id!=id){return Err(invalid("Invalid or changed tool call ID"))}
+                pending.id=id.into();
+            }
+            if let Some(name)=call["function"]["name"].as_str(){
+                if name.is_empty()||name.len()>64||(!pending.name.is_empty()&&pending.name!=name){return Err(invalid("Invalid or changed function name"))}
+                pending.name=name.into();
+            }
+            if let Some(args)=call["function"]["arguments"].as_str(){
+                if pending.arguments.len()+args.len()>MAX_ARGUMENTS{return Err(invalid("Tool arguments exceed limit"))}
+                pending.arguments.push_str(args);
+            }
+        }
     }
     if let Some(text)=delta["content"].as_str(){append(&mut out.text,text)?;}
     if let Some(text)=delta["reasoning_content"].as_str().or_else(||delta["reasoning"].as_str()){
@@ -56,11 +79,11 @@ fn event(data:&str,out:&mut Output)->io::Result<bool>{
     }
     if let Some(reason)=choice["finish_reason"].as_str(){
         if out.finish_reason.is_some(){return Err(invalid("Duplicate terminal API choice"))}
-        out.finish_reason=Some(match reason{"stop"=>"stop","length"=>"length","content_filter"=>"content_filter","tool_calls"|"function_call"=>return Err(invalid("Provider requested an unsupported tool call")),_=>"other"}.into());
+        out.finish_reason=Some(match reason{"stop"=>"stop","length"=>"length","content_filter"=>"content_filter","tool_calls" if tools=>"tool_calls","tool_calls"|"function_call"=>return Err(invalid("Provider requested an unsupported tool call")),_=>"other"}.into());
     }
     Ok(false)
 }
-fn responses_event(data:&str,out:&mut Output,response_id:&mut Option<String>)->io::Result<bool>{
+fn responses_event(data:&str,out:&mut Output,response_id:&mut Option<String>,tools:bool)->io::Result<bool>{
     let v:Value=serde_json::from_str(data).map_err(|_|invalid("Invalid Responses API stream event"))?;
     let kind=v["type"].as_str().ok_or_else(||invalid("Missing Responses event type"))?;
     match kind{
@@ -75,7 +98,7 @@ fn responses_event(data:&str,out:&mut Output,response_id:&mut Option<String>)->i
             append(&mut out.reasoning,v["delta"].as_str().ok_or_else(||invalid("Invalid summary delta"))?)?;
         },
         "response.output_item.added"|"response.output_item.done"=>{
-            if !matches!(v["item"]["type"].as_str(),Some("message"|"reasoning")){
+            if !matches!(v["item"]["type"].as_str(),Some("message"|"reasoning"))&&!(tools&&v["item"]["type"]=="function_call"){
                 return Err(invalid("Unsupported Responses output item; tools are not enabled"))
             }
         },
@@ -97,6 +120,13 @@ fn responses_event(data:&str,out:&mut Output,response_id:&mut Option<String>)->i
                                 Some("refusal")=>{refusal=true;append(&mut final_text,part["refusal"].as_str().ok_or_else(||invalid("Invalid refusal"))?)?;},
                                 _=>return Err(invalid("Unsupported Responses message content")),
                             }
+                        }
+                    },
+                    Some("function_call") if tools=>{
+                        // Only the verified terminal response authorizes a call.
+                        if status=="completed"{
+                            if !item["status"].is_null()&&item["status"]!="completed"{return Err(invalid("Unfinished function call"))}
+                            out.calls.push(Call::from_fields(item["call_id"].as_str().unwrap_or_default(),item["name"].as_str().unwrap_or_default(),item["arguments"].as_str().unwrap_or_default())?);
                         }
                     },
                     Some("reasoning")=>{
@@ -123,7 +153,10 @@ fn responses_event(data:&str,out:&mut Output,response_id:&mut Option<String>)->i
                 if !safe.is_empty(){out.usage=Some(Value::Object(safe));}
             }
             out.finish_reason=Some(if status=="completed"&&!refusal{"stop"}else if refusal{"refusal"}else{match response["incomplete_details"]["reason"].as_str(){Some("max_output_tokens")=>"length",Some("content_filter")=>"content_filter",_=>"incomplete"}}.into());
-            if out.finish_reason.as_deref()==Some("stop"){out.items=items.clone();}
+            if out.finish_reason.as_deref()==Some("stop"){
+                out.items=items.clone();
+                if !out.calls.is_empty(){out.finish_reason=Some("tool_calls".into());}
+            }else{out.calls.clear();}
             return Ok(true)
         },
         "error"|"response.failed"=>return Err(invalid("Responses API reported an inference error")),
@@ -132,7 +165,7 @@ fn responses_event(data:&str,out:&mut Output,response_id:&mut Option<String>)->i
     }
     Ok(false)
 }
-fn parse_protocol(reader:impl Read,protocol:Protocol,stop:&AtomicBool,mut publish:impl FnMut(&Output))->io::Result<Output>{
+fn parse_with_tools(reader:impl Read,protocol:Protocol,tools:bool,stop:&AtomicBool,mut publish:impl FnMut(&Output))->io::Result<Output>{
     let mut reader=BufReader::new(reader.take(MAX_WIRE+1));
     let mut out=Output::default();
     let mut data=String::new();
@@ -153,7 +186,7 @@ fn parse_protocol(reader:impl Read,protocol:Protocol,stop:&AtomicBool,mut publis
         let line=std::str::from_utf8(&line).map_err(|_|invalid("Invalid UTF-8 in API stream"))?.trim_end_matches(['\r','\n']);
         if line.is_empty(){
             if !data.is_empty(){
-                done=match protocol{Protocol::Compatible=>event(&data,&mut out)?,Protocol::Openai=>responses_event(&data,&mut out,&mut response_id)?};
+                done=match protocol{Protocol::Compatible=>event(&data,&mut out,tools)?,Protocol::Openai=>responses_event(&data,&mut out,&mut response_id,tools)?};
                 publish(&out);
                 data.clear();
                 if done{break}
@@ -169,12 +202,30 @@ fn parse_protocol(reader:impl Read,protocol:Protocol,stop:&AtomicBool,mut publis
     // after a finish_reason rather than sending [DONE].
     if !data.is_empty(){return Err(invalid("Truncated API stream event"))}
     if !done&&(protocol==Protocol::Openai||out.finish_reason.is_none()){return Err(invalid("API stream ended without a terminal marker"))}
+    if protocol==Protocol::Compatible{
+        if out.finish_reason.as_deref()==Some("tool_calls"){
+            if out.pending.is_empty(){return Err(invalid("Missing terminal tool calls"))}
+            for (expected,(index,pending)) in std::mem::take(&mut out.pending).into_iter().enumerate(){
+                if index!=expected{return Err(invalid("Missing tool call index"))}
+                out.calls.push(Call::from_fields(&pending.id,&pending.name,&pending.arguments)?);
+            }
+            let mut msg=json!({"role":"assistant","content":if out.text.is_empty(){Value::Null}else{json!(out.text)},"tool_calls":out.calls.iter().map(|c|json!({"id":c.id,"type":"function","function":{"name":c.name,"arguments":c.arguments}})).collect::<Vec<_>>()});
+            if !out.reasoning.is_empty(){msg["reasoning_content"]=json!(out.reasoning);}
+            out.items=vec![msg];
+        }else if !out.pending.is_empty(){
+            // Partial arguments are never dispatched or silently discarded.
+            return Err(invalid("Tool calls without a successful terminal marker"))
+        }else if out.finish_reason.as_deref()==Some("stop")||out.finish_reason.is_none(){
+            out.items=vec![json!({"role":"assistant","content":out.text})];
+        }
+    }
+    if out.calls.len()>MAX_CALLS||out.calls.iter().map(|c|&c.id).collect::<BTreeSet<_>>().len()!=out.calls.len(){return Err(invalid("Duplicate or too many tool calls"))}
     if out.finish_reason.is_none(){out.finish_reason=Some("stop".into());}
     Ok(out)
 }
 
-fn payload(protocol:Protocol,model:&str,messages:&[Value],options:Options)->(&'static str,Value){
-    match protocol{
+fn payload_with_tools(protocol:Protocol,model:&str,messages:&[Value],options:Options,tools:&[Tool])->(&'static str,Value){
+    let (path,mut body)=match protocol{
         Protocol::Compatible=>("chat/completions",json!({"model":model,"messages":messages,"stream":true})),
         Protocol::Openai=>{
             let mut body=json!({"model":model,"input":messages,"stream":true,"store":false,"include":["reasoning.encrypted_content"]});
@@ -186,14 +237,20 @@ fn payload(protocol:Protocol,model:&str,messages:&[Value],options:Options)->(&'s
             }
             ("responses",body)
         },
+    };
+    if !tools.is_empty(){
+        body["tools"]=json!(tools.iter().map(|t|t.schema(protocol)).collect::<Vec<_>>());
+        body["tool_choice"]=json!("auto");
+        if protocol==Protocol::Openai{body["parallel_tool_calls"]=json!(false);}
     }
+    (path,body)
 }
-pub(super) fn generate(p:&Profile,model:&str,messages:&[Value],options:Options,stop:&AtomicBool,publish:impl FnMut(&Output))->io::Result<Output>{
+pub(super) fn generate_round(p:&Profile,model:&str,messages:&[Value],options:Options,tools:&[Tool],stop:&AtomicBool,publish:impl FnMut(&Output))->io::Result<Output>{
     cancelled(stop)?;
     let agent=ureq::AgentBuilder::new().try_proxy_from_env(false).redirects(0)
         .timeout_connect(Duration::from_secs(8)).timeout_read(Duration::from_secs(30))
         .timeout_write(Duration::from_secs(15)).timeout(Duration::from_secs(300)).build();
-    let (path,body)=payload(p.protocol,model,messages,options);
+    let (path,body)=payload_with_tools(p.protocol,model,messages,options,tools);
     let mut req=agent.post(&format!("{}/{path}",p.base_url)).set("Accept","text/event-stream");
     if !p.api_key.is_empty(){req=req.set("Authorization",&format!("Bearer {}",p.api_key));}
     let res=match req.send_json(body){
@@ -205,12 +262,14 @@ pub(super) fn generate(p:&Profile,model:&str,messages:&[Value],options:Options,s
     if !res.header("Content-Type").is_some_and(|s|s.split(';').next().is_some_and(|t|t.trim().eq_ignore_ascii_case("text/event-stream"))){
         return Err(invalid("Provider did not return an SSE stream; no automatic fallback"))
     }
-    parse_protocol(res.into_reader(),p.protocol,stop,publish)
+    parse_with_tools(res.into_reader(),p.protocol,!tools.is_empty(),stop,publish)
 }
 
 #[cfg(test)]
 mod tests{
     use super::*;
+    fn parse_protocol(reader:impl Read,protocol:Protocol,stop:&AtomicBool,publish:impl FnMut(&Output))->io::Result<Output>{parse_with_tools(reader,protocol,false,stop,publish)}
+    fn payload(protocol:Protocol,model:&str,messages:&[Value],options:Options)->(&'static str,Value){payload_with_tools(protocol,model,messages,options,&[])}
     fn parse(reader:impl Read,stop:&AtomicBool,publish:impl FnMut(&Output))->io::Result<Output>{parse_protocol(reader,Protocol::Compatible,stop,publish)}
     #[test]fn hub_api_stream_reasoning_text_usage_and_terminal(){
         let wire=concat!(
