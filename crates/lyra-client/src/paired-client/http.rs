@@ -29,6 +29,7 @@ pub(super) struct StateData {
     pub(super) control: connection::Controller,
     pub(super) additional: Vec<connection::Controller>,
     pub(super) queue: Arc<task_queue::Queue>,
+    pub(super) chat_archive: Arc<super::chat_archive::Archive>,
     pub(super) api_catalog: Arc<api_catalog::Catalog>,
     pub(super) webui_session: Arc<super::webui_session::Session>,
     pub(super) pairing_lock: tokio::sync::Mutex<()>,
@@ -56,6 +57,7 @@ pub(super) fn routes(state: Shared) -> Router {
         .route("/local/status", get(status))
         .route("/local/chat", post(client_chat))
         .route("/local/project-chat",post(project_chat))
+        .route("/local/chat-archive",post(chat_archive))
         .route("/local/node-duties", post(set_node_duties))
         .route("/local/worker-grant",post(set_worker_grant))
         .route("/local/project-parallel",post(set_project_parallel))
@@ -483,6 +485,60 @@ async fn project_chat(State(state):State<Shared>,Json(action):Json<ProjectChatAc
         }
     };
     result.map(Json).map_err(failed)
+}
+#[derive(Deserialize)]
+#[serde(tag="action",rename_all="snake_case",deny_unknown_fields)]
+enum ArchiveAction{
+    List{project_id:String},
+    Read{project_id:String,archive_id:String},
+    Catalog{project_id:String,node_id:String},
+    Import{project_id:String,node_id:String,remote_project_id:String,session_id:String},
+}
+async fn archive_remote(state:&StateData,project:&str,node:&str,session:Option<(u64,u64)>)->Result<(u64,Value),ApiError>{
+    let control=all_controllers(state).find(|c|c.view.borrow().node_id.as_deref()==Some(node)).ok_or_else(||failed("Unknown Compute identity"))?;
+    let remote=control.synced.borrow().get(project).copied().ok_or_else(||failed("Project is not synchronized to this node"))?;
+    if session.is_some_and(|(p,_)|p!=remote){return Err(failed("Source project mapping changed; refresh the archive catalog"))}
+    let handle=queue_handle(state,node,project,remote).ok_or_else(||failed("Source node is not ready or authorized"))?;
+    let admission=node_access::Admission::capture_optional().map_err(failed)?.ok_or_else(||failed("Project execution is paused"))?;
+    if !handle.compute_status().is_some_and(|s|s["client_chats"]==true){return Err(failed("Update Compute to access saved chats"))}
+    let epoch=handle.local_epoch();
+    let action=match session{Some((p,s))=>ClientChat::Read{project_id:Some(p),session_id:Some(s)},None=>ClientChat::Read{project_id:None,session_id:None}};
+    // The old protocol already supports read-only history. No new host
+    // mutation, task creation or replay is needed for importing it.
+    let result=tokio::spawn(async move{handle.call(Rpc::ClientChat{action},Duration::from_secs(60)).await})
+        .await.map_err(|_|failed("Source history request failed"))?.map_err(failed)?;
+    admission.check().map_err(failed)?;
+    if queue_handle(state,node,project,remote).is_none_or(|h|h.local_epoch()!=epoch){return Err(failed("Source connection or grant changed; refresh before importing"))}
+    let Outcome::Ok(value)=result else{return Err(failed("Source history request rejected"))};
+    if value["status"].as_u64()!=Some(200){return Err(failed(value["error"].as_str().unwrap_or("Source history unavailable")))}
+    Ok((remote,value["data"].clone()))
+}
+async fn chat_archive(State(state):State<Shared>,Json(action):Json<ArchiveAction>)->Result<Json<Value>,ApiError>{
+    let project=match &action{
+        ArchiveAction::List{project_id}|ArchiveAction::Read{project_id,..}|ArchiveAction::Catalog{project_id,..}|ArchiveAction::Import{project_id,..}=>project_id,
+    };
+    let (local,_)=state.projects.view();
+    if !local.as_array().into_iter().flatten().any(|p|p["id"].as_str()==Some(project.as_str())){return Err(failed("Unknown local project"))}
+    let result=match action{
+        ArchiveAction::List{project_id}=>state.chat_archive.list(&project_id).map_err(failed)?,
+        ArchiveAction::Read{project_id,archive_id}=>state.chat_archive.read(&project_id,&archive_id).map_err(failed)?,
+        ArchiveAction::Catalog{project_id,node_id}=>{
+            let (remote,data)=archive_remote(&state,&project_id,&node_id,None).await?;
+            let sessions=data["projects"].as_array().and_then(|rows|rows.iter().find(|p|p["id"].as_u64()==Some(remote))).and_then(|p|p["sessions"].as_array()).ok_or_else(||failed("Invalid source catalog"))?;
+            let rows=sessions.iter().filter_map(|s|Some(json!({"session_id":s["id"].as_u64()?.to_string(),"name":s["name"].as_str()?,"mode":s["mode"],"archived":s["archived"]==true,"job_status":s["job"]["status"]}))).collect::<Vec<_>>();
+            json!({"remote_project_id":remote.to_string(),"sessions":rows})
+        }
+        ArchiveAction::Import{project_id,node_id,remote_project_id,session_id}=>{
+            let p=remote_project_id.parse::<u64>().ok().filter(|n|*n!=0).ok_or_else(||failed("Invalid source project ID"))?;
+            let s=session_id.parse::<u64>().ok().filter(|n|*n!=0).ok_or_else(||failed("Invalid source session ID"))?;
+            let (_,data)=archive_remote(&state,&project_id,&node_id,Some((p,s))).await?;
+            let source=super::chat_archive::Source{project:project_id,node:node_id,remote_project:p,session:s};
+            let (session,history)=super::chat_archive::extract(&source,&data).map_err(failed)?;
+            let archive=state.chat_archive.clone();
+            tokio::task::spawn_blocking(move||archive.import(source,session,history)).await.map_err(|_|failed("Archive persistence outcome unknown; inspect local archive"))?.map_err(failed)?
+        }
+    };
+    Ok(Json(result))
 }
 async fn client_chat(State(state): State<Shared>, Json(input): Json<ChatInput>) -> Result<Json<Value>, ApiError> {
     let handle = ready_handle(&state).ok_or((StatusCode::SERVICE_UNAVAILABLE, "Compute PC is not ready".into()))?;
