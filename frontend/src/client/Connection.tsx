@@ -28,7 +28,7 @@ export function ClientConnection({status,openViewer}:{status?:Status;openViewer(
    {(webuiAdded||adding==='webui')&&<WebuiSession key="webui" status={status} onClose={adding==='webui'?close:undefined}/>}
    {used.filter(slot=>slot.slot!==slotId).map(slot=><ComputerSlot key={slot.slot} slot={slot} openViewer={slot.node_id?()=>openViewer(slot.node_id!):undefined}/>)}
    {apis.map(connection=><ApiNode key={connection.id} connection={connection} status={status}/>)}
-   {!total&&!adding&&<section className="panel client-empty"><div className="panel-body"><h3>Добавь первую ноду</h3><p className="secondary">Подключи свой компьютер или внешний API.</p><button onClick={()=>setAdding('choose')}>Добавить ноду</button></div></section>}
+   {!total&&!adding&&<section className="panel client-empty"><div className="panel-body"><h3>Добавь первую ноду</h3><p className="secondary">Подключи свой компьютер или внешний API.</p></div></section>}
   </>}
  </section>;
 }
