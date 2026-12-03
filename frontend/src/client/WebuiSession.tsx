@@ -15,8 +15,8 @@ export function WebuiSession({status,onClose}:{status?:Status;onClose?():void}){
  const model=s?.models?.includes(selected)?selected:s?.models?.[0]??'';
  const d=s?.diagnostic;
  const labels:Record<string,string>={running:'Выполняется',stopping:'Останавливается',passed:'Тест пройден',unexpected_text:'Ответ получен, но отличается от ожидаемого',incomplete:'Неполный ответ',failed:'Ошибка',cancelled:'Остановлено локально'};
- return <NodeCard name="Open WebUI" type="Вход через браузер · Tether" state={s?.chat_active?'Генерация…':s?.busy?'Проверка…':s?.signed_in?'Сессия сохранена':s?.login_pending?'Ожидает входа':'Новое подключение'} address={s?.origin} expanded={!s?.signed_in}>
-  <p className="secondary">Нативный вход по протоколу Tether: браузер, SSO и PKCE. Без копирования пароля, cookies или API-ключа. Авторизация, каталог, диагностика и текстовый чат. Проектные данные и задания пока не отправляются.</p>
+ return <NodeCard name="Open WebUI" type="Вход через браузер · Tether" state={s?.chat_active||s?.project_active?'Генерация…':s?.busy?'Проверка…':s?.signed_in?'Сессия сохранена':s?.login_pending?'Ожидает входа':'Новое подключение'} address={s?.origin} expanded={!s?.signed_in}>
+  <p className="secondary">Нативный вход по протоколу Tether: браузер, SSO и PKCE. Без копирования пароля, cookies или API-ключа. После разрешения в настройках проекта нода доступна в общем режиме Chat. Work и файловые инструменты пока не поддерживаются.</p>
   {!s?.signed_in&&!s?.login_pending&&<form className="react-editor-body" onSubmit={e=>{e.preventDefault();if(!disabled&&origin.trim())void action.perform('/local/webui-session',{action:'start',origin:origin.trim()});}}>
    <label>Адрес сервера<input value={origin} onChange={e=>setOrigin(e.target.value)} placeholder="https://ai.aero.ru" maxLength={1024}/></label>
    <button type="submit" disabled={disabled||!origin.trim()}>Начать вход</button>

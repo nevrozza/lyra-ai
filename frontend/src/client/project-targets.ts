@@ -1,10 +1,15 @@
 import type {Status} from './types';
-export interface ProjectTarget{id:string;name:string;kind:'compute'|'api';textStream:boolean;models:string[];labels?:Record<string,string>}
+export interface ProjectTarget{id:string;name:string;kind:'compute'|'api'|'webui';textStream:boolean;models:string[];labels?:Record<string,string>}
 export function projectTargets(status:Status|undefined,projectId:string):ProjectTarget[]{
  const project=status?.projects.find(p=>p.id===projectId);
  if(!status?.workspace_access||!project?.enabled||project.issue)return [];
  const result:ProjectTarget[]=[];
  for(const n of status.execution_nodes??[]){
+  if(n.kind==='webui'){
+   const session=status.webui_session;
+   if(n.chat_enabled&&session?.node_id===n.id&&session.models?.length&&project.api_grants?.includes(n.id)&&n.project_ids?.includes(projectId))result.push({id:n.id,name:n.name,kind:'webui',textStream:true,models:session.models});
+   continue;
+  }
   if(!n.execution_enabled)continue;
   if(n.kind==='computer'){
    const slot=status.compute_nodes?.find(c=>c.node_id===n.id&&c.online&&!c.pairing_busy&&!c.failed_cleanup);

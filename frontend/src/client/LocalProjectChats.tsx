@@ -36,7 +36,7 @@ export function LocalProjectChats({status,visible,compact,showQueue,onManage}:{s
  const draftKey=id+'/'+mode+'/'+(chatId??'');
  const draft=drafts[draftKey]??empty;
  const patch=(change:Partial<Draft>)=>setDrafts(old=>({...old,[draftKey]:{...(old[draftKey]??empty),...change}}));
- const targets=projectTargets(status,id).filter(n=>mode==='work'||n.textStream);
+ const targets=projectTargets(status,id).filter(n=>mode==='work'?n.kind!=='webui':n.textStream);
  const node=targets.find(n=>n.id===draft.node);
  const model=draft.model===undefined?node?.models[0]??'':node?.models.includes(draft.model)?draft.model:'';
  const busy=turns.some(blocked),active=mode==='chat'?turns.find(t=>t.status==='running'||t.status==='stopping'):undefined;
@@ -70,7 +70,7 @@ export function LocalProjectChats({status,visible,compact,showQueue,onManage}:{s
   lock.current=true;setPending(true);
   const request_id=draft.request?.id??uuid();
   try{
-   if(node.kind==='api'&&!draft.request&&!await confirmAction(mode==='chat'?'Отправить сообщение и недавний текст диалога выбранному внешнему API? Файлы проекта не передаются автоматически.':'Отправить запрос, недавнюю историю и необходимые данные проекта внешнему API? В режиме Work нода может изменять файлы.'))return;
+   if(node.kind!=='compute'&&!draft.request&&!await confirmAction(mode==='chat'?'Отправить сообщение и недавний текст диалога выбранному внешнему API? Файлы проекта не передаются автоматически.':'Отправить запрос, недавнюю историю и необходимые данные проекта внешнему API? В режиме Work нода может изменять файлы.'))return;
    follow.current=true;patch({request:{id:request_id,fingerprint},error:undefined});
    const result=await clientRequest<ChatView>('/local/project-chat',{action:mode==='chat'?'send_text':'send',input:{...fields,request_id}});
    clientQueries.setQueryData(key,result);patch({text:'',request:undefined,error:undefined});
@@ -130,7 +130,7 @@ export function LocalProjectChats({status,visible,compact,showQueue,onManage}:{s
      <textarea aria-label="Сообщение" rows={3} disabled={pending} value={draft.text} maxLength={4000} placeholder="Что нужно сделать?" onChange={e=>patch({text:e.target.value})} onKeyDown={e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.ctrlKey&&!e.altKey&&!e.metaKey&&!e.nativeEvent.isComposing){e.preventDefault();if(!e.repeat)void send();}}}/>
      <div className="react-composer-actions">
       <select aria-label="Нода" value={node?.id??''} disabled={!targets.length||pending||busy} onChange={e=>patch({node:e.target.value,model:undefined})}><option value="">{draft.node&&!node?'Выбранная нода недоступна':targets.length?'Выбери ноду':'Нет нод'}</option>{targets.map(n=><option key={n.id} value={n.id}>{n.name}</option>)}</select>
-      {node?.kind==='api'?<select aria-label="Модель" value={model} disabled={pending||busy} onChange={e=>patch({model:e.target.value})}>{node.models.map(m=><option key={m} value={m}>{m}</option>)}</select>:<ModelSelect models={node?.models??[]} labels={node?.labels} value={model} disabled={!node||pending||busy} onChange={v=>patch({model:v})}/>}
+      {node&&node.kind!=='compute'?<select aria-label="Модель" value={model} disabled={pending||busy} onChange={e=>patch({model:e.target.value})}>{node.models.map(m=><option key={m} value={m}>{m}</option>)}</select>:<ModelSelect models={node?.models??[]} labels={node?.labels} value={model} disabled={!node||pending||busy} onChange={v=>patch({model:v})}/>}
       {active?<button type="button" className="unload" disabled={pending||active.status==='stopping'} onClick={()=>void stop()}>{active.status==='stopping'?'Останавливается…':'Остановить'}</button>:<button type="submit" disabled={!writable||!draft.text.trim()}>Отправить</button>}
      </div>
     </form>}
