@@ -96,8 +96,7 @@ function HostConnectionPanel(){
       if(result.ok){await pairing.refetch();show(result.data);}
     }
   }
-  return <section className="panel"><header className="panel-header"><h2>Подключения</h2><span className="secondary">{status?.client_ready?'Клиент в сети':enabled?'Доступ включён':'Локальный режим'}</span></header>
-    <div className="panel-body paired-devices-body"><section className="device-card"><DeviceHeading kind="pc" title="Этот компьютер" subtitle="Lyra · вычислительный узел" status={enabled?'Доступ включён':'Локально'} online={enabled}/>
+  return <CollapsiblePanel name="devices" title="Устройства" bodyClass="paired-devices-body" actions={<span className="secondary">{status?.client_ready?'Клиент в сети':enabled?'Доступ включён':'Локальный режим'}</span>}><section className="device-card"><DeviceHeading kind="pc" title="Этот компьютер" subtitle="Lyra · вычислительный узел" status={enabled?'Доступ включён':'Локально'} online={enabled}/>
       <Switch label="Удалённые подключения" checked={enabled} disabled={!ready||!target} onChange={value=>void toggle(value)}/>
       <div className="device-fields device-endpoint"><label htmlFor="compute-remote-address">Адрес подключения</label><div className="device-address-row"><input id="compute-remote-address" type="text" readOnly value={target} placeholder="Адрес не выбран" spellCheck={false}/><button type="button" className="unload" aria-label="Копировать адрес" disabled={!target} onClick={()=>void navigator.clipboard.writeText(target).catch(()=>{})}>Копировать</button></div>
       <details className="device-certificate device-address-settings"><summary>Настройки подключения · {p.mode==='auto'?'Авто':'Вручную'}</summary>
@@ -117,7 +116,7 @@ function HostConnectionPanel(){
       {status?.paired&&!status.blocked&&<Switch label="Управление движками с клиента" checked={Boolean(status.engine_control)} disabled={!ready} onChange={value=>void action.perform('/local/engine-control',{enabled:value})}/>}
       </section><NetworkDashboard/>
       {(status?.error||action.error||error||pairing.error)&&<p className="settings-feedback" data-error="true">{error||action.error||status?.error||pairing.error?.message}</p>}
-    </div></section>;
+    </CollapsiblePanel>;
 }
 function NetworkDashboard(){
   const query=useOwner<Network>('network','/local/network-dashboard',2000);
@@ -167,9 +166,9 @@ export function LauncherSettings(){
   const data=query.data;
   useEffect(()=>{if(accepted&&data&&!data.pending){setNotice(data.result?.id===accepted?'Запрос обработан в Windows.':'Запрос больше не ожидает подтверждения. Проверь состояние приложения.');setAccepted(undefined);}},[data,accepted]);
   if(!ownerPage()||!data?.settings)return null;
-  return <section className="panel"><header className="panel-header"><h2>Приложение</h2></header><div className="panel-body launcher-body">
-    <div className="launcher-identity"><span className="launcher-mark" aria-hidden="true">L✦</span><div><strong>Lyra</strong><p className="secondary">Управление приложением на этом ПК</p></div></div>
+  return <CollapsiblePanel name="launcher" title="Приложение" bodyClass="launcher-body">
+    <div className="launcher-identity"><span className="launcher-mark" aria-hidden="true">L<svg width="14" height="14" viewBox="32 11 23 23"><path d="M43.5 11C44.8 18.9 47 21.2 54.4 22.5C47 23.8 44.8 26.1 43.5 34C42.2 26.1 40 23.8 32.6 22.5C40 21.2 42.2 18.9 43.5 11Z" fill="currentColor"/></svg></span><div><strong>Lyra</strong><p className="secondary">Управление приложением на этом ПК</p></div></div>
     <div className="launcher-rows">{([['update','Проверить','Обновления','Проверить новую версию. При наличии обновления Lyra может перезапуститься.','M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4'],['restart','Перезапустить','Перезапуск','Перезапустить приложение и его рабочий сервер.','M20 11a8 8 0 1 0-2 6M20 4v7h-7'],['logs','Открыть','Журналы','Открыть папку логов в проводнике Windows.','M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v10H3z'],['quit','Выйти','Завершение работы','Остановить Lyra. Активные задачи могут прерваться.','M12 3v9M6 6a9 9 0 1 0 12 0']] as const).map(([name,label,title,description,path])=><div key={name} className={'launcher-row'+(name==='quit'?' launcher-danger':'')}><span className="launcher-row-icon"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={path}/></svg></span><div className="launcher-row-copy"><strong>{title}</strong><p className="secondary">{description}</p></div><button className="unload" disabled={!ownerReady()||query.isError||action.pending||data.pending||!!accepted} onClick={async()=>{const result=await action.perform<{id:string}>('/local/launcher',{action:name});if(result.ok){setAccepted(result.data.id);setNotice('Подтверди действие в локальном окне Windows.');await query.refetch();}}}>{label}</button></div>)}</div>
     {(data.pending||accepted)&&<p className="secondary">Подтверди действие в локальном окне Windows.</p>}{notice&&<p className="secondary">{notice}</p>}{action.error&&<p className="settings-feedback" data-error="true">{action.error}</p>}
-  </div></section>;
+  </CollapsiblePanel>;
 }

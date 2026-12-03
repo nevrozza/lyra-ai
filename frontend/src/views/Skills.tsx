@@ -1,5 +1,6 @@
 import { CollapsiblePanel } from '../components/PanelCollapse';
-import { useState,useRef,type ReactNode } from 'react';
+import { useState,useRef,useEffect,type ReactNode } from 'react';
+import { useUi } from '../state/ui';
 import { useConnection } from '../state/connections';
 import { useTool,useToolMutation } from '../state/tools';
 import { toolWritable } from '../api/tools';
@@ -37,6 +38,8 @@ export function Skills(){
 function SkillGroup({name,heading,children,initialOpen}:{name:string;heading:ReactNode;children:ReactNode;initialOpen:boolean}){
   const key='lyra.panel.skill-group-'+name;
   const [open,setOpen]=useState(()=>{try{const saved=localStorage.getItem(key);return saved===null?initialOpen:saved==='true';}catch{return initialOpen;}});
+  const revision=useUi(state=>state.layoutRevision),seen=useRef(revision);
+  useEffect(()=>{if(seen.current!==revision){seen.current=revision;setOpen(initialOpen);}},[revision,initialOpen]);
   return <details className="skill-group skill-group-disclosure" open={open} onToggle={event=>{const next=event.currentTarget.open;setOpen(next);try{localStorage.setItem(key,String(next));}catch{}}}><summary className="skill-group-heading">{heading}</summary>{children}</details>;
 }
 function SkillImport({close}:{close():void}){
