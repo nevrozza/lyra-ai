@@ -5,12 +5,16 @@ import type {Status} from './types';
 
 export function WebuiSession({status}:{status?:Status}){
  const action=useClientAction('webui-session');
- const [origin,setOrigin]=useState('');
+ const [origin,setOrigin]=useState(''),[selected,setSelected]=useState('');
+ const [mode,setMode]=useState<'json'|'stream'>('stream');
  const s=status?.webui_session;
  const disabled=!s||action.pending||s.busy;
+ const model=s?.models?.includes(selected)?selected:s?.models?.[0]??'';
+ const d=s?.diagnostic;
+ const labels:Record<string,string>={running:'Выполняется',stopping:'Останавливается',passed:'Тест пройден',unexpected_text:'Ответ получен, но отличается от ожидаемого',incomplete:'Неполный ответ',failed:'Ошибка',cancelled:'Остановлено локально'};
  return <section className="client-item react-editor-body">
   <div className="client-item-title"><strong>Open WebUI · вход через браузер</strong><span className="secondary">{s?.signed_in?'Сессия сохранена':s?.login_pending?'Ожидает входа':'Не подключено'}</span></div>
-  <p className="secondary">Нативный вход по протоколу Tether: браузер, SSO и PKCE. Без копирования пароля, cookies или API-ключа. Пока только авторизация и проверка каталога; задачи не отправляются.</p>
+  <p className="secondary">Нативный вход по протоколу Tether: браузер, SSO и PKCE. Без копирования пароля, cookies или API-ключа. Авторизация, каталог и тестовые запросы. Проектные данные и задания пока не отправляются.</p>
   {s?.origin&&<code>{s.origin}</code>}
   {!s?.signed_in&&!s?.login_pending&&<form className="react-editor-body" onSubmit={e=>{e.preventDefault();if(!disabled&&origin.trim())void action.perform('/local/webui-session',{action:'start',origin:origin.trim()});}}>
    <label>Адрес сервера<input value={origin} onChange={e=>setOrigin(e.target.value)} placeholder="https://ai.aero.ru" maxLength={1024}/></label>
@@ -27,6 +31,22 @@ export function WebuiSession({status}:{status?:Status}){
     <button className="unload" disabled={disabled} onClick={async()=>{if(await confirmAction('Отозвать сессию на сервере и удалить локальные токены?'))void action.perform('/local/webui-session',{action:'revoke'});}}>Выйти</button>
     <button className="unload" disabled={disabled} onClick={async()=>{if(await confirmAction('Удалить токены только локально? Сессию на сервере нужно отдельно отозвать в настройках аккаунта.'))void action.perform('/local/webui-session',{action:'forget'});}}>Забыть локально</button>
    </div>
+   {!!s.models?.length&&<div className="client-item react-editor-body">
+    <strong>Диагностика генерации</strong>
+    <p className="secondary">Один запрос с фиксированным тестовым сообщением LYRA_OK. Без файлов, истории и инструментов. Запрос может расходовать лимит аккаунта.</p>
+    <label>Модель<select value={model} disabled={disabled} onChange={e=>setSelected(e.target.value)}>{s.models.map(m=><option key={m} value={m}>{m}</option>)}</select></label>
+    <label>Режим<select value={mode} disabled={disabled} onChange={e=>setMode(e.target.value as 'json'|'stream')}><option value="stream">Streaming (SSE)</option><option value="json">Обычный ответ (JSON)</option></select></label>
+    <button disabled={disabled||!model} onClick={()=>void action.perform('/local/webui-session',{action:'diagnose',model,mode})}>Проверить генерацию</button>
+    {d&&<div className="react-editor-body">
+     <strong>{labels[d.status]??d.status}</strong><span className="secondary">{d.model} · {d.mode} · {(d.elapsed_ms/1000).toFixed(2)} с{d.first_text_ms!=null?' · первый текст '+(d.first_text_ms/1000).toFixed(2)+' с':''}</span>
+     {d.text&&<pre className="react-message-text">{d.text}</pre>}
+     {d.reasoning_chars>0&&<span className="secondary">Получено символов reasoning: {d.reasoning_chars}</span>}
+     {d.usage&&<span className="secondary">Токены: {d.usage.prompt_tokens??'—'} вход · {d.usage.completion_tokens??'—'} выход · {d.usage.total_tokens??'—'} всего</span>}
+     {d.finish_reason&&<span className="secondary">Завершение: {d.finish_reason}</span>}
+     {d.error&&<p className="settings-feedback" data-error="true">{d.error}</p>}
+     {(d.status==='running'||d.status==='stopping')&&<button className="unload" disabled={action.pending||d.status==='stopping'} onClick={()=>void action.perform('/local/webui-session',{action:'stop_diagnostic'})}>Остановить</button>}
+    </div>}
+   </div>}
    {s.models!==null&&<details><summary>Доступные модели ({s.models.length})</summary><div className="react-editor-body">{s.models.map(m=><code key={m}>{m}</code>)}</div></details>}
   </>}
   {(s?.error||action.error)&&<p className="settings-feedback" data-error="true">{s?.error||action.error}</p>}

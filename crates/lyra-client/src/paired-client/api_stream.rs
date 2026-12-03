@@ -248,13 +248,19 @@ fn payload_with_tools(protocol:Protocol,model:&str,messages:&[Value],options:Opt
     (path,body)
 }
 pub(super) fn generate_round(p:&Profile,model:&str,messages:&[Value],options:Options,tools:&[Tool],stop:&AtomicBool,publish:impl FnMut(&Output))->io::Result<Output>{
+    let (path,body)=payload_with_tools(p.protocol,model,messages,options,tools);
+    send_stream(&format!("{}/{path}",p.base_url),&p.api_key,p.protocol,body,!tools.is_empty(),stop,publish)
+}
+
+/// Shared streaming HTTP transport. Callers must supply their own validated
+/// endpoint, credential and explicit tool capability; no redirects or retry.
+pub(super) fn send_stream(url:&str,token:&str,protocol:Protocol,body:Value,tools:bool,stop:&AtomicBool,publish:impl FnMut(&Output))->io::Result<Output>{
     cancelled(stop)?;
     let agent=ureq::AgentBuilder::new().try_proxy_from_env(false).redirects(0)
         .timeout_connect(Duration::from_secs(8)).timeout_read(Duration::from_secs(30))
         .timeout_write(Duration::from_secs(15)).timeout(Duration::from_secs(300)).build();
-    let (path,body)=payload_with_tools(p.protocol,model,messages,options,tools);
-    let mut req=agent.post(&format!("{}/{path}",p.base_url)).set("Accept","text/event-stream");
-    if !p.api_key.is_empty(){req=req.set("Authorization",&format!("Bearer {}",p.api_key));}
+    let mut req=agent.post(url).set("Accept","text/event-stream");
+    if !token.is_empty(){req=req.set("Authorization",&format!("Bearer {token}"));}
     let res=match req.send_json(body){
         Ok(res) if res.status()==200=>res,
         Ok(res)=>return Err(io::Error::other(format!("API generation returned HTTP {}",res.status()))),
@@ -264,7 +270,7 @@ pub(super) fn generate_round(p:&Profile,model:&str,messages:&[Value],options:Opt
     if !res.header("Content-Type").is_some_and(|s|s.split(';').next().is_some_and(|t|t.trim().eq_ignore_ascii_case("text/event-stream"))){
         return Err(invalid("Provider did not return an SSE stream; no automatic fallback"))
     }
-    parse_with_tools(res.into_reader(),p.protocol,!tools.is_empty(),stop,publish)
+    parse_with_tools(res.into_reader(),protocol,tools,stop,publish)
 }
 
 #[cfg(test)]
