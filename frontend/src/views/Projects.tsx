@@ -19,7 +19,7 @@ import { CompactPopover } from '../components/CompactPopover';
 import { groupHistory, activityOpen } from '../state/history-layout';
 import { CopyAction, MessageTime, MessageUsage, HistoryDisclosureContext, useHistoryDisclosure } from '../components/MessageMeta';
 import { SavedTool } from '../components/ToolDetails';
-import { nextMiniChat, type MiniChatState } from '../state/mini-chat';
+import { nextMiniChat, defaultMiniChatSize, parseMiniChatSize, resizeMiniChat, type MiniChatSize, type MiniChatState } from '../state/mini-chat';
 import type { View } from '../state/navigation';
 
 export function Projects() {
@@ -104,6 +104,8 @@ function ProjectScope({ scope,view,header,sidebarOpen,onSelect }: { scope: Scope
   const visible = docked||floating;
   const showChat = visible&&!minimized;
   const section = useRef<HTMLElement>(null);
+  const [miniSize,setMiniSize]=useState<MiniChatSize>(()=>{try{return parseMiniChatSize(localStorage.getItem('lyra.layout.mini-chat-size'));}catch{return defaultMiniChatSize;}});
+  function commitMiniSize(size:MiniChatSize){setMiniSize(size);try{localStorage.setItem('lyra.layout.mini-chat-size',JSON.stringify(size));}catch{}}
   const navigate = useUi(state=>state.navigate);
   useLayoutEffect(()=>{
     const node=section.current;
@@ -128,10 +130,11 @@ function ProjectScope({ scope,view,header,sidebarOpen,onSelect }: { scope: Scope
   const selectedProjectId = project?.id, selectedChatId = chat?.id;
   const [sidebarWidth,setSidebarWidth]=useState(()=>{try{const n=Number(localStorage.getItem('lyra.layout.project-sidebar'));return n>=180&&n<=420?n:260;}catch{return 260;}});
   const revision=useUi(state=>state.layoutRevision),seen=useRef(revision);
-  useEffect(()=>{if(seen.current!==revision){seen.current=revision;setSidebarWidth(260);}},[revision]);
+  useEffect(()=>{if(seen.current!==revision){seen.current=revision;setSidebarWidth(260);setMiniSize(defaultMiniChatSize);}},[revision]);
   function resize(value:number){const next=Math.round(Math.max(180,Math.min(420,value)));setSidebarWidth(next);try{localStorage.setItem('lyra.layout.project-sidebar',String(next));}catch{}}
-  return <section ref={section} className="panel react-projects" hidden={!visible} popover={floating?'manual':undefined} data-mini-chat={floating?presentation.mode:undefined} aria-label={floating?'Мини-чат Lyra':undefined}>
+  return <section ref={section} className="panel react-projects" hidden={!visible} popover={floating?'manual':undefined} data-mini-chat={floating?presentation.mode:undefined} style={floating?{'--mini-chat-width':miniSize.width+'px','--mini-chat-height':miniSize.height+'px'} as CSSProperties:undefined} aria-label={floating?'Мини-чат Lyra':undefined}>
     {floating ? <div className="lyra-mini-chat-bar">
+      {!minimized&&<MiniChatResizeHandle onResize={setMiniSize} onCommit={commitMiniSize}/>}
       <div className="lyra-mini-chat-title"><strong title={chat?.name}>{minimized?chat?.name:'Мини-чат'}</strong><span className="secondary" role="status">{active?'В работе':'Чат открыт'}</span></div>
       <button type="button" className="unload lyra-mini-chat-action" aria-label={minimized?'Развернуть мини-чат':'Свернуть мини-чат'} title={minimized?'Развернуть':'Свернуть'} onClick={()=>changeMini(minimized?'open':'minimized')}>{minimized?'▴':'−'}</button>
       <button type="button" className="unload lyra-mini-chat-action" aria-label="Вернуться к проектам" title="Открыть полный чат" onClick={()=>navigate('projects')}>↗</button>
@@ -173,6 +176,44 @@ function ProjectScope({ scope,view,header,sidebarOpen,onSelect }: { scope: Scope
     </QueryState>
     </ReactActivity>
   </section>;
+}
+
+function MiniChatResizeHandle({onResize,onCommit}:{onResize:(size:MiniChatSize)=>void;onCommit:(size:MiniChatSize)=>void}){
+  const drag=useRef<{pointer:number;x:number;y:number;start:MiniChatSize;latest:MiniChatSize|null}|null>(null);
+  function bounds(button:HTMLButtonElement){
+    const rect=button.closest('.react-projects')?.getBoundingClientRect();
+    return rect?{size:{width:rect.width,height:rect.height},available:{width:rect.right-16,height:rect.bottom-16}}:null;
+  }
+  return <button type="button" className="lyra-mini-chat-resize" aria-label="Изменить размер мини-чата стрелками; Home — сбросить" title="Потяни за угол, чтобы изменить размер. Двойной щелчок — сброс."
+    onPointerDown={event=>{
+      if(event.button!==0||!event.isPrimary)return;
+      const b=bounds(event.currentTarget);if(!b)return;
+      event.preventDefault();
+      drag.current={pointer:event.pointerId,x:event.clientX,y:event.clientY,start:b.size,latest:null};
+      event.currentTarget.setPointerCapture(event.pointerId);
+    }}
+    onPointerMove={event=>{
+      const d=drag.current,b=bounds(event.currentTarget);
+      if(!d||d.pointer!==event.pointerId||!b||!event.currentTarget.hasPointerCapture(event.pointerId))return;
+      if(!d.latest&&event.clientX===d.x&&event.clientY===d.y)return;
+      d.latest=resizeMiniChat(d.start,event.clientX-d.x,event.clientY-d.y,b.available);
+      onResize(d.latest);
+    }}
+    onLostPointerCapture={event=>{
+      const d=drag.current;if(!d||d.pointer!==event.pointerId)return;
+      drag.current=null;if(d.latest)onCommit(d.latest);
+    }}
+    onDoubleClick={()=>onCommit(defaultMiniChatSize)}
+    onKeyDown={event=>{
+      const b=bounds(event.currentTarget);if(!b)return;
+      if(event.key==='Home'){event.preventDefault();onCommit(defaultMiniChatSize);return;}
+      if(!['ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].includes(event.key))return;
+      event.preventDefault();
+      const step=event.shiftKey?40:10;
+      onCommit(resizeMiniChat(b.size,event.key==='ArrowLeft'?-step:event.key==='ArrowRight'?step:0,event.key==='ArrowUp'?-step:event.key==='ArrowDown'?step:0,b.available));
+    }}>
+    <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" aria-hidden="true"><path d="M3 11 11 3M3 6l3-3M3 15 15 3"/></svg>
+  </button>;
 }
 
 // Small in-memory UI preference cache, independent from message data.
