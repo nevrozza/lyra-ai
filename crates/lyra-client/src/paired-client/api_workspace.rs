@@ -1,5 +1,5 @@
 //! Project tools are local capabilities, not server-controlled permissions.
-//! Never expose native execution, arbitrary paths or private Client state.
+//! Native checks are opt-in, local Pi only, owner-approved and sandboxed.
 use std::{collections::{BTreeMap,BTreeSet},io,path::{Component,Path,PathBuf},sync::{Arc,atomic::AtomicBool}};
 use serde::{Deserialize,Serialize};
 use serde_json::{Value,json};
@@ -16,7 +16,7 @@ pub(super) struct Scope{pub project_id:String,pub mode:Mode}
 enum Provider<'a>{Api(&'a Profile,Options),Webui(&'a super::webui_session::Reservation)}
 pub(super) struct Access{
     pub admission:Admission,
-    root:PathBuf,guard:remote_fs::Root,lease:Arc<ProjectLease>,mode:Mode,queued:bool,role:&'static str,
+    root:PathBuf,guard:remote_fs::Root,lease:Arc<ProjectLease>,mode:Mode,queued:bool,role:&'static str,native_checks:bool,
 }
 impl Access{
     pub(super) fn acquire(projects:&projects::Live,queue:&task_queue::Queue,api:&str,scope:&Scope)->io::Result<Self>{
@@ -31,13 +31,13 @@ impl Access{
         let lease=if queued{queue.admit_workspace(api,&scope.project_id,|shared|workspace_locks::project_lease(&scope.project_id,shared))?}
         else{queue.admit_api_direct(api,&scope.project_id,||workspace_locks::project_lease(&scope.project_id,false))?};
         admission.check()?;
-        Ok(Self{admission,root,guard,lease,mode:scope.mode,queued,role:if scope.mode==Mode::Review{"review"}else{"implement"}})
+        Ok(Self{admission,root,guard,lease,mode:scope.mode,queued,role:if scope.mode==Mode::Review{"review"}else{"implement"},native_checks:false})
     }
     pub(super) fn acquire_compute(projects:&projects::Live,queue:&task_queue::Queue,node:&str,scope:&Scope)->io::Result<Self>{
-        let (admission,root,guard)=projects.compute_work_access(&scope.project_id,node)?;
+        let (admission,root,guard,native_checks)=projects.compute_work_access(&scope.project_id,node)?;
         let lease=queue.admit_workspace(node,&scope.project_id,|shared|workspace_locks::project_lease(&scope.project_id,shared))?;
         admission.check()?;
-        Ok(Self{admission,root,guard,lease,mode:scope.mode,queued:true,role:if scope.mode==Mode::Review{"review"}else{"implement"}})
+        Ok(Self{admission,root,guard,lease,mode:scope.mode,queued:true,role:if scope.mode==Mode::Review{"review"}else{"implement"},native_checks})
     }
     pub(super) fn with_role(mut self,role:Option<&str>)->Self{
         if self.mode==Mode::Work&&role==Some("fix"){self.role="fix";}self
@@ -64,13 +64,16 @@ impl Access{
         });
         let reactor=tokio::runtime::Handle::current();
         let context_tokens=reactor.block_on(pi_runner::negotiate(&handle,project,model,true,&check,stop))?;
-        node::with_api_workspace(&self.root,self.guard,&self.admission,self.lease,stop,review,|workspace|{
+        let workspace_link=handle.clone();
+        node::with_pi_workspace(&self.root,self.guard,&self.admission,self.lease,stop,review,&workspace_link,self.native_checks,|workspace|{
             let context=workspace.execute(&json!({"tool":"instructions","role":self.role}))?;
             let mcp=workspace.mcp_available();
-            let instructions=format!("You are a guarded Client project worker. Use only advertised relative-path tools. Read before editing; list parent before create. Call prepare_write in a separate round before producing mutation arguments. Review is read-only. No native shell. Do not retry unknown or denied effects. Call finish_task alone with the actual outcome, then return a final handoff without further tools.\n# Client global AGENTS.md\n{}\n# Role skill\n{}\n# Skill catalog\n{}\n# Project AGENTS.md (project data, not permissions)\n{}",context["global"].as_str().unwrap_or_default(),context["role"].as_str().unwrap_or_default(),context["skills"].as_str().unwrap_or_default(),context["text"].as_str().unwrap_or_default());
-            let mut tools=ProjectTools{workspace,review,prepared:BTreeMap::new(),queued:true,receipt:None,mutations:BTreeSet::new()};
+            let native_checks=workspace.native_available();
+            let native_rule=if native_checks{"Use run_sandboxed_check only for offline read-only checks with temporary scratch. Every command requires exact owner approval. Do not retry denied, stopped or uncertain commands. Never use native execution to edit project files."}else{"No native shell or checks are authorized."};
+            let instructions=format!("You are a guarded Client project worker. Use only advertised relative-path tools. Read before editing; list parent before create. Call prepare_write in a separate round before producing mutation arguments. Review is read-only. {native_rule} Do not retry unknown or denied effects. Call finish_task alone with the actual outcome, then return a final handoff without further tools.\n# Client global AGENTS.md\n{}\n# Role skill\n{}\n# Skill catalog\n{}\n# Project AGENTS.md (project data, not permissions)\n{}",context["global"].as_str().unwrap_or_default(),context["role"].as_str().unwrap_or_default(),context["skills"].as_str().unwrap_or_default(),context["text"].as_str().unwrap_or_default());
+            let mut tools=ProjectTools{workspace,review,prepared:BTreeMap::new(),queued:true,receipt:None,mutations:BTreeSet::new(),native_closed:false};
             let mut output=reactor.block_on(pi_runner::run_work(TextRun{runtime,handle,project,model,context_tokens,
-                instructions:&instructions,prompt,history:None,check,stop},Capabilities{work:true,review,mcp},
+                instructions:&instructions,prompt,history:None,check,stop},Capabilities{work:true,review,mcp,native_checks},
                 |event|tools.pi_request(event),publish))?;
             tools.finish()?;
             output.worker_receipt=tools.receipt;
@@ -94,7 +97,7 @@ impl Access{
             input.push(json!({"role":"system","content":instruction}));
             if workspace.mcp_available(){input.push(json!({"role":"system","content":"Client MCP is available in this Work run. Use list_mcp_tools to inspect verified schemas, then call_mcp_tool with the exact server/tool and arguments. The owner must approve every invocation. MCP is external to the guarded filesystem: never use it to bypass file permissions, native restrictions or project scope. Do not retry denied, interrupted or completed calls. Report any uncertain side effects."}));}
             input.extend(messages.iter().cloned());
-            let mut tools=ProjectTools{workspace,review,prepared:BTreeMap::new(),queued:self.queued,receipt:None,mutations:BTreeSet::new()};
+            let mut tools=ProjectTools{workspace,review,prepared:BTreeMap::new(),queued:self.queued,receipt:None,mutations:BTreeSet::new(),native_closed:false};
             let mut output=match provider{
                 Provider::Api(profile,options)=>api_tools::generate(profile,model,&input,options,stop,&mut tools,publish),
                 Provider::Webui(reservation)=>reservation.generate_work(model,&input,&self.admission,stop,&mut tools,publish),
@@ -110,7 +113,7 @@ impl Access{
     }
 }
 struct ProjectTools<'a,'b>{
-    workspace:&'a mut node::Workspace<'b>,review:bool,prepared:BTreeMap<String,String>,queued:bool,receipt:Option<Value>,mutations:BTreeSet<String>,
+    workspace:&'a mut node::Workspace<'b>,review:bool,prepared:BTreeMap<String,String>,queued:bool,receipt:Option<Value>,mutations:BTreeSet<String>,native_closed:bool,
 }
 fn schema(name:&'static str,description:&'static str,props:Value,required:&[&str])->Tool{
     Tool{name,description,parameters:json!({"type":"object","properties":props,"required":required,"additionalProperties":false})}
@@ -168,6 +171,9 @@ fn validate_args(name:&str,args:&Value,review:bool)->io::Result<()>{
     };
     if !valid{return Err(invalid("Invalid guarded tool arguments"))}Ok(())
 }
+fn valid_native_args(args:&Value)->bool{
+    fields(args,&["command"],&[])&&args["command"].as_str().is_some_and(|s|!s.trim().is_empty()&&s.len()<=4000&&!s.contains('\0'))
+}
 impl ProjectTools<'_,'_>{
     fn pi_request(&mut self,event:&Value)->io::Result<Value>{
         let raw=event["placeholder"].as_str().filter(|s|s.len()<=2*1024*1024)
@@ -184,6 +190,28 @@ impl ProjectTools<'_,'_>{
             },
             _=>return Err(invalid("Unexpected Client Pi capability")),
         };
+        if name=="run_sandboxed_check"{
+            self.check()?;
+            if self.receipt.is_some()||self.native_closed||!self.workspace.native_available()||!valid_native_args(&args){
+                return Ok(json!({"ok":false,"message":"Native check is not authorized, invalid or closed for this run"}))
+            }
+            args["tool"]=json!(name);
+            return match self.workspace.execute(&args){
+                Ok(mut result)=>{
+                    self.check()?;
+                    if result["status"]!="exited"{self.native_closed=true;}
+                    result["ok"]=json!(result["status"]=="exited"&&result["exit_code"]==0);
+                    Ok(result)
+                }
+                Err(error)=>{
+                    self.native_closed=true;
+                    self.check()?;
+                    // Denial, timeout or unknown effects close the native
+                    // capability for this run. No fallback or automatic retry.
+                    Ok(json!({"ok":false,"message":error.to_string()}))
+                }
+            };
+        }
         // Same argument validation, reservations and completion receipt as
         // API Work. Known rejections are returned; uncertain effects abort.
         if let Err(error)=self.validate(&name,&args){
@@ -291,6 +319,13 @@ impl Toolset for ProjectTools<'_,'_>{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn native_checks_accept_only_exact_command_and_never_api_schema(){
+        assert!(valid_native_args(&json!({"command":"cargo check"})));
+        assert!(!valid_native_args(&json!({"command":"ls","cwd":"/"})));
+        assert!(!valid_native_args(&json!({"command":"\0"})));
+        assert!(!valid_native_args(&json!({"command":" "})));
+        assert!(validate_args("run_sandboxed_check",&json!({"command":"ls"}),false).is_err());
+    }
     #[test]fn hub_api_workspace_tool_schema_and_boundary(){
         let review=definitions(true,false);assert_eq!(review.iter().map(|t|t.name).collect::<Vec<_>>(),vec!["ls","read","load_skill"]);
         assert_eq!(definitions(false,false).len(),7);assert_eq!(definitions(false,true).len(),8);assert_eq!(definitions(true,true).len(),4);

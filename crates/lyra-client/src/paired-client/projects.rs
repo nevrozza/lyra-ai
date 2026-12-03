@@ -268,7 +268,7 @@ impl Live {
         Ok((super::node_access::Admission::capture_optional()?,self.updates.subscribe()))
     }
 
-    pub(super) fn compute_work_access(&self,project:&str,node:&str)->io::Result<(super::node_access::Admission,PathBuf,remote_fs::Root)>{
+    pub(super) fn compute_work_access(&self,project:&str,node:&str)->io::Result<(super::node_access::Admission,PathBuf,remote_fs::Root,bool)>{
         let local=self.local.lock().expect("local projects");
         if !valid_node_id(node)||!local.registry.entries.iter().any(|e|e.id==project&&e.enabled&&e.worker_nodes.contains(node)){
             return Err(invalid("Compute is not authorized for this project"))
@@ -279,7 +279,7 @@ impl Live {
         let root=entry.profile.root.clone();
         let guard=entry.guard.duplicate(&root)?;
         admission.check()?;
-        Ok((admission,root,guard))
+        Ok((admission,root,guard,entry.profile.native_checks))
     }
 
     /// API data egress is a distinct owner grant, never inherited from a PC

@@ -44,6 +44,7 @@ pub(super) struct Workspace<'a> {
     lease: Arc<ProjectLease>,
     claims: FileClaims,
     native_backend: Option<&'static str>,
+    compute: Option<&'a lyra_protocol::client_link::Handle>,
     disconnected: &'a std::sync::atomic::AtomicBool,
     admission: &'a super::node_access::Admission,
     mode: Option<bool>, // Some(true) = review, immutable after negotiation
@@ -53,7 +54,9 @@ pub(super) struct Workspace<'a> {
 
 impl Workspace<'_> {
     pub(super) fn mcp_available(&self)->bool{self.mode==Some(false)&&self.mcp_run.as_ref().is_some_and(|run|run.available())}
+    pub(super) fn native_available(&self)->bool{self.native_backend.is_some()}
     pub(super) fn check(&self)->io::Result<()> {
+        check_compute(self.compute)?;
         self.admission.check()?;
         self.root_guard.check()?;
         if self.disconnected.load(std::sync::atomic::Ordering::Acquire){return Err(invalid("Workspace session stopped"))}
@@ -67,6 +70,7 @@ impl Workspace<'_> {
         let policy = super::sandbox::Policy::default();
         let pending = super::node_approval::begin(self.root, script, backend, policy.output_dirs(),
             self.mode == Some(true), || {
+                check_compute(self.compute)?;
                 self.admission.check()?;
                 self.root_guard.check()?;
                 if self.disconnected.load(std::sync::atomic::Ordering::Acquire) {
@@ -74,15 +78,22 @@ impl Workspace<'_> {
                 }
                 Ok(())
             })?;
+        // Capture only the immutable cancellation inputs, not the workspace's
+        // mutable tool/MCP state. Native supervision runs on its own thread
+        // because local Pi can call this while driving an async runtime.
+        let admission=self.admission;let guard=&self.root_guard;
+        let disconnected=self.disconnected;let compute=self.compute;
         let cancelled = || {
-            pending.stopped() || self.admission.revoked() || self.root_guard.check().is_err() || self.disconnected.load(std::sync::atomic::Ordering::Acquire)
+            pending.stopped() || check_compute(compute).is_err() || admission.revoked() || guard.check().is_err() || disconnected.load(std::sync::atomic::Ordering::Acquire)
         };
         // Native reads bypass the per-file RPC guards. Inspect the tree
         // after owner approval, close to actual execution, and remain
         // cancellable throughout preparation.
         let _native=self.lease.native.try_write().map_err(|_|invalid("WORKSPACE_BUSY: another guarded operation is active; continue independent work before retrying the check"))?;
         self.root_guard.check_native_tree(&cancelled)?;
-        lyra_workspace::command::run_native_check(&crate::data_directory(), self.root, script, &policy, cancelled)
+        let root=self.root;
+        std::thread::scope(|scope|scope.spawn(||lyra_workspace::command::run_native_check(&crate::data_directory(),root,script,&policy,cancelled))
+            .join().map_err(|_|io::Error::other("Native command supervisor failed"))?)
     }
 
     pub(super) fn execute(&mut self, request: &Value) -> io::Result<Value> {
@@ -227,7 +238,9 @@ impl Workspace<'_> {
                 let result={
                     let admission = self.admission;
                     let disconnected = self.disconnected;
+                    let compute=self.compute;
                     mutate_scoped(&self.root_guard, &mut self.versions, &request.to_string(), || {
+                        check_compute(compute)?;
                         admission.check()?;
                         if disconnected.load(std::sync::atomic::Ordering::Acquire) {
                             return Err(invalid("NODE_DISCONNECTED: remote mutation cancelled"));
@@ -240,6 +253,7 @@ impl Workspace<'_> {
                     mutate_with_resolver(
                         self.root, &[], |_, _| Err(invalid("Remote skill copying is not available")), &mut self.versions, &request.to_string(),
                         |_| {
+                            check_compute(self.compute)?;
                             self.admission.check()?;
                             if self.disconnected.load(std::sync::atomic::Ordering::Acquire) {
                                 return Err(invalid("NODE_DISCONNECTED: remote mutation cancelled"));
@@ -334,6 +348,13 @@ pub(super) fn validate_root_location(root: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn check_compute(compute:Option<&lyra_protocol::client_link::Handle>)->io::Result<()>{
+    if compute.is_some_and(|handle|*handle.closed().borrow()){
+        return Err(invalid("NODE_DISCONNECTED: selected inference connection closed"))
+    }
+    Ok(())
+}
+
 /// Run one logical workspace session on an already authenticated transport.
 /// The adapter must supply a bounded queue and set disconnected on loss of
 /// the logical session (even while a command is waiting for approval).
@@ -346,11 +367,34 @@ pub(super) fn with_api_workspace<T>(
     lease:Arc<ProjectLease>, stop:&std::sync::atomic::AtomicBool, review:bool,
     run:impl FnOnce(&mut Workspace<'_>)->io::Result<T>,
 )->io::Result<T>{
-    admission.check()?;
+    with_local_workspace(root,pinned,admission,lease,stop,review,None,false,run)
+}
+
+/// Local Pi only. The project owner's existing native_checks flag is
+/// captured with the pinned workspace grant. A peer cannot set it.
+pub(super) fn with_pi_workspace<T>(
+    root:&Path,pinned:super::remote_fs::Root,admission:&super::node_access::Admission,
+    lease:Arc<ProjectLease>,stop:&std::sync::atomic::AtomicBool,review:bool,
+    compute:&lyra_protocol::client_link::Handle,native_checks:bool,
+    run:impl FnOnce(&mut Workspace<'_>)->io::Result<T>,
+)->io::Result<T>{
+    with_local_workspace(root,pinned,admission,lease,stop,review,Some(compute),native_checks,run)
+}
+fn with_local_workspace<T>(
+    root:&Path,pinned:super::remote_fs::Root,admission:&super::node_access::Admission,
+    lease:Arc<ProjectLease>,stop:&std::sync::atomic::AtomicBool,review:bool,
+    compute:Option<&lyra_protocol::client_link::Handle>,native_checks:bool,
+    run:impl FnOnce(&mut Workspace<'_>)->io::Result<T>,
+)->io::Result<T>{
+    admission.check()?;check_compute(compute)?;
     if validate_root(root)?!=root{return Err(invalid("Saved workspace path changed"))}
+    let native_backend=if native_checks{
+        super::sandbox::Policy::new(root,Vec::new())?;
+        Some(super::sandbox::backend()?)
+    }else{None};
     let root_guard=pinned.duplicate(root)?;
     let mut workspace=Workspace{root,root_guard,versions:FileVersions::default(),claims:FileClaims::new(lease.clone()),lease,
-        native_backend:None,disconnected:stop,admission,mode:Some(review),agent_context:None,mcp_run:None};
+        native_backend,compute,disconnected:stop,admission,mode:Some(review),agent_context:None,mcp_run:None};
     workspace.check()?;
     run(&mut workspace)
 }
@@ -376,7 +420,7 @@ pub(super) fn serve_workspace(
     admission.check()?;
     let root_guard = pinned.duplicate(&root)?;
     let mut workspace = Workspace { root: &root, root_guard, versions: FileVersions::default(), claims:FileClaims::new(lease.clone()), lease,
-        native_backend: backend, disconnected,
+        native_backend: backend, compute:None, disconnected,
         admission: &admission, mode: None, agent_context:None,mcp_run:None };
     let mut last_id = None;
     loop {

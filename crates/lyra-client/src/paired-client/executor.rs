@@ -120,7 +120,7 @@ pub(super) async fn execute_pi(
         let access=Access::acquire_compute(&projects,&queue_for_worker,&work.assignment.node_id,&scope)?.with_role(work.assignment.role.as_deref());
         let stop=std::sync::atomic::AtomicBool::new(false);
         let mut prompt=work.prompt;
-        prompt.push_str("\n\nReturn the final handoff with changed paths, actual checks and unresolved requirements. Do not claim native checks ran; this Client Pi adapter currently exposes no native commands.");
+        prompt.push_str("\n\nReturn the final handoff with changed paths, actual checks and unresolved requirements. Report only checks actually performed using authorized tools.");
         let mut last_publish:Option<std::time::Instant>=None;let mut last_tools=Vec::new();
         access.run_pi(&runtime,handle,&scope.project_id,&work.assignment.model,&prompt,&stop,|part|{
             if last_tools!=part.tool_activity||last_publish.is_none_or(|last|last.elapsed()>=Duration::from_millis(150)){

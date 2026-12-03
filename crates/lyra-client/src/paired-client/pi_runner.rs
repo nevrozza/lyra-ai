@@ -15,7 +15,7 @@ struct Prepared{
     provider:&'static str,model:String,
 }
 #[derive(Clone,Copy,Default)]
-pub(super) struct Capabilities{pub work:bool,pub review:bool,pub mcp:bool}
+pub(super) struct Capabilities{pub work:bool,pub review:bool,pub mcp:bool,pub native_checks:bool}
 impl Prepared{
     fn new(model:&str,context_tokens:u32,instructions:&str)->io::Result<Self>{
         if model.trim().is_empty()||model.len()>512||model.chars().any(char::is_control)
@@ -54,6 +54,8 @@ impl Prepared{
             .env("LYRA_PI_REVIEW",if cap.review{"1"}else{"0"})
             .env("LYRA_PI_CLIENT_SKILLS",if cap.work{"1"}else{"0"})
             .env("LYRA_PI_CLIENT_MCP",if cap.mcp&&!cap.review{"1"}else{"0"})
+            .env("LYRA_PI_NATIVE_CHECKS",if cap.work&&cap.native_checks{"1"}else{"0"})
+            .env("LYRA_PI_NATIVE_BUILDS","0")
             .env("LYRA_PI_PREPARE_WRITE",if cap.work&&!cap.review{"1"}else{"0"})
             .env("LYRA_MESSAGE_ORIGIN","user")
             .env("LYRA_CHAT_MODEL",&self.model)
