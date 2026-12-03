@@ -579,6 +579,39 @@ mod tests{
         assert_eq!(session.chat_view()["turns"].as_array().unwrap().len(),2);
         session.forget().unwrap();assert_eq!(session.chat_view()["turns"],json!([]));
     }
+    #[tokio::test]
+    async fn hub_webui_project_reservation_is_session_bound_and_exclusive(){
+        let d=tempfile::tempdir().unwrap();
+        let session=Arc::new(Session::open(&d.path().canonicalize().unwrap()).unwrap());
+        let record=Record{origin:"https://example.com".into(),credentials:Credentials{session_id:uuid().unwrap(),token:"access-test".into(),token_type:"Bearer".into(),expires_at:now()+900,refresh_token:"refresh-test".into(),refresh_expires_at:now()+3600},refresh_request:None};
+        let id=record.node_id();
+        assert!(webui_node(&id));
+        assert!(!id.contains(&record.credentials.session_id));
+        let mut rotated=record.clone();rotated.credentials.token="rotated".into();
+        assert_eq!(rotated.node_id(),id);
+        let mut changed=record.clone();changed.credentials.session_id=uuid().unwrap();
+        assert_ne!(changed.node_id(),id);
+        let mut other_origin=record.clone();other_origin.origin="https://another.example.com".into();
+        assert_ne!(other_origin.node_id(),id);
+        {
+            let mut s=session.state.lock().unwrap();
+            s.record=Some(record);s.models=Some(vec!["exact".into()]);
+        }
+        assert!(session.reserve(&changed.node_id(),"exact").is_err());
+        assert!(session.reserve(&id,"unknown").is_err());
+        let reservation=session.reserve(&id,"exact").unwrap();
+        assert_eq!(session.view()["project_active"],true);
+        assert!(session.reserve(&id,"exact").is_err());
+        assert!(session.diagnose("exact".into(),ProbeMode::Stream).is_err());
+        assert!(session.chat_start("exact".into(),"No".into(),"one".into()).is_err());
+        assert!(session.clone().probe(true).await.is_err());
+        assert!(session.forget().is_err());
+        drop(reservation);
+        assert_eq!(session.view()["busy"],false);
+        session.forget().unwrap();
+        assert!(!session.contains(&id));
+        assert!(session.reserve(&id,"exact").is_err());
+    }
     #[test]fn hub_webui_session_store_redacts_tokens(){
         let d=tempfile::tempdir().unwrap();let path=d.path().canonicalize().unwrap();
         let session=Session::open(&path).unwrap();
