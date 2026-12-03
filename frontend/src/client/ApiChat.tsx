@@ -13,27 +13,28 @@ type Scope={project_id:string;mode:'review'|'work'};
 interface Chat {model:string|null;scope?:Scope|null;turns:Turn[]}
 const labels:Record<string,string>={running:'Генерация',stopping:'Останавливается',completed:'Готово',cancelled:'Остановлено локально',incomplete:'Неполный ответ',failed:'Ошибка'};
 const active=(turn?:Turn)=>turn?.status==='running'||turn?.status==='stopping';
-export function ApiChat({connection,status}:{connection:ApiConnection;status?:Status}){
+export function ApiChat({connection,status,webui=false}:{connection:ApiConnection;status?:Status;webui?:boolean}){
  const [draft,setDraft]=useState(''),[selected,setSelected]=useState(''),[error,setError]=useState(''),[pending,setPending]=useState(false);
  const [effort,setEffort]=useState(''),[summary,setSummary]=useState(false);
  const native=connection.protocol==='openai';
  const [project,setProject]=useState(''),[mode,setMode]=useState<'review'|'work'>('review');
  const lock=useRef(false);
- const key=['client-owner','api-chat',connection.id];
- const read=(signal?:AbortSignal)=>clientRequest<Chat>('/local/api-chat',{action:'read',id:connection.id},signal);
+ const key=['client-owner',webui?'webui-chat':'api-chat',connection.id];
+ const path=webui?'/local/webui-chat':'/local/api-chat';
+ const read=(signal?:AbortSignal)=>clientRequest<Chat>(path,webui?{action:'read'}:{action:'read',id:connection.id},signal);
  const query=useQuery({queryKey:key,queryFn:({signal})=>read(signal),refetchInterval:q=>active(q.state.data?.turns.at(-1))?600:2000,staleTime:0,retry:false,gcTime:0});
  const chat=query.isError?undefined:query.data;
  const turns=chat?.turns??[],last=turns.at(-1);
  const model=chat?.model??(connection.models?.includes(selected)?selected:connection.models?.[0]??'');
  const busy=active(last)||!!connection.chat_active||!!connection.assignment_active;
  const grants=(status?.projects??[]).filter(p=>p.enabled&&!p.issue&&p.api_grants?.includes(connection.id));
- const scope=turns.length?chat?.scope??null:project?{project_id:project,mode}:null;
+ const scope=webui?null:turns.length?chat?.scope??null:project?{project_id:project,mode}:null;
  const authorized=!scope||!!status?.workspace_access&&grants.some(p=>p.id===scope.project_id);
  async function perform(action:Record<string,unknown>){
   if(lock.current)return false;lock.current=true;setPending(true);setError('');
   try{
    await clientQueries.cancelQueries({queryKey:key,exact:true});
-   const result=await clientRequest<Chat>('/local/api-chat',{...action,id:connection.id});
+   const result=await clientRequest<Chat>(path,webui?action:{...action,id:connection.id});
    clientQueries.setQueryData(key,result);return true;
   }catch(e){setError((e instanceof Error?e.message:String(e))+' · Проверь состояние чата перед повторной отправкой.');return false;}
   finally{lock.current=false;setPending(false);void query.refetch();void clientQueries.invalidateQueries({queryKey:['client-owner','status']});}
@@ -41,16 +42,16 @@ export function ApiChat({connection,status}:{connection:ApiConnection;status?:St
  async function send(){
   if(!chat||pending||busy||!authorized||!model||!draft.trim()||!connection.models?.includes(model))return;
   const prompt=draft;
-  if(await perform({action:'start',model,prompt,request_id:crypto.randomUUID(),scope,...(native?{options:{effort:effort||null,summary}}:{})}))setDraft(old=>old===prompt?'':old);
+  if(await perform({action:'start',model,prompt,request_id:crypto.randomUUID(),...(!webui?{scope}:{}),...(native?{options:{effort:effort||null,summary}}:{})}))setDraft(old=>old===prompt?'':old);
  }
  return <div className="client-item react-editor-body">
-  <p className="secondary">Сообщения отправляются на {connection.base_url}. Проектные инструменты доступны только при явном разрешении владельца. История хранится в памяти Client до перезапуска или очистки.</p>
+  <p className="secondary">Сообщения отправляются на {connection.base_url}. {webui?'Только текстовый чат; проектные инструменты недоступны.':'Проектные инструменты доступны только при явном разрешении владельца.'} История хранится в памяти Client до перезапуска или очистки.</p>
   <label>Модель<select value={model} disabled={pending||busy||!!chat?.model} onChange={e=>setSelected(e.target.value)}>
    {!model&&<option value="">Сначала получи список моделей</option>}
    {model&&!connection.models?.includes(model)&&<option value={model}>{model} (нет в текущем каталоге)</option>}
    {connection.models?.map(m=><option key={m} value={m}>{m}</option>)}
   </select></label>
-  <label>Проект<select value={scope?.project_id??''} disabled={pending||busy||!!turns.length} onChange={e=>setProject(e.target.value)}><option value="">Без проекта</option>{scope&&!grants.some(p=>p.id===scope.project_id)&&<option value={scope.project_id}>Доступ отозван</option>}{grants.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select></label>
+  {!webui&&<label>Проект<select value={scope?.project_id??''} disabled={pending||busy||!!turns.length} onChange={e=>setProject(e.target.value)}><option value="">Без проекта</option>{scope&&!grants.some(p=>p.id===scope.project_id)&&<option value={scope.project_id}>Доступ отозван</option>}{grants.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select></label>}
   {scope&&<><label>Режим<select value={scope.mode} disabled={pending||busy||!!turns.length} onChange={e=>setMode(e.target.value as 'review'|'work')}><option value="review">Review — только чтение</option><option value="work">Work — изменение файлов</option></select></label><p className="secondary">Данные проекта могут быть отправлены провайдеру. Работа с проектом эксклюзивна. Без терминала. Изменения файлов не откатываются при остановке или ошибке.</p></>}
   {!authorized&&<p className="settings-feedback" data-error="true">Доступ к проекту недоступен. Проверь разрешения и очисти чат перед продолжением.</p>}
   {turns.map(t=><div key={t.request_id} className="client-item react-editor-body">
