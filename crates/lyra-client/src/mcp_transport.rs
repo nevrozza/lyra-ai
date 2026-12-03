@@ -1,0 +1,301 @@
+//! Native, bounded MCP transport on the Client. No credentials in worker RPC,
+//! no automatic tool-call retry, no dependency on a second Node.js runtime.
+use std::{collections::{BTreeMap,BTreeSet},io::{self,BufRead,Read},process::Stdio,time::{Duration,Instant}};
+use lyra_workspace::{mcp_settings::Server,process_tree::Tree};
+use serde_json::{Value,json};
+use tokio::{io::{AsyncBufReadExt,AsyncReadExt,AsyncWriteExt,BufReader},process::{Child,Command},runtime::Handle};
+const VERSION:&str="2025-03-26";
+const MAX_RESPONSE:usize=1024*1024;
+const MAX_TOOLS:usize=128;
+const MAX_CATALOG:usize=128*1024;
+fn error(s:&str)->io::Error{io::Error::other(s)}
+fn remaining(deadline:Instant,cancelled:&dyn Fn()->bool)->io::Result<Duration>{
+    let left=deadline.saturating_duration_since(Instant::now());
+    if cancelled(){return Err(error("MCP operation cancelled"))}
+    if left.is_zero(){return Err(error("MCP operation timed out"))}
+    Ok(left)
+}
+fn expand(value:&str)->io::Result<String>{
+    let mut result=String::new();let mut rest=value;
+    while let Some(index)=rest.find("${"){
+        result.push_str(&rest[..index]);let tail=&rest[index+2..];
+        let end=tail.find('}').ok_or_else(||error("Invalid MCP environment reference"))?;
+        let name=&tail[..end];
+        if name.is_empty(){return Err(error("Invalid MCP environment reference"))}
+        result.push_str(&std::env::var(name).map_err(|_|error("MCP environment variable unavailable"))?);
+        rest=&tail[end+1..];
+    }
+    result.push_str(rest);Ok(result)
+}
+fn expanded(values:&BTreeMap<String,String>)->io::Result<BTreeMap<String,String>>{
+    values.iter().map(|(k,v)|Ok((k.clone(),expand(v)?))).collect()
+}
+fn response(message:Value,id:u64)->io::Result<Option<Value>>{
+    if message["jsonrpc"]!="2.0"||message.get("method").is_some()||message["id"].as_u64()!=Some(id){return Ok(None)}
+    if message.get("error").is_some(){return Err(error("MCP server rejected the request"))}
+    let result=message.get("result").filter(|v|v.is_object()).cloned().ok_or_else(||error("Invalid MCP result"))?;
+    Ok(Some(result))
+}
+struct Local{
+    _tree:Tree,_child:Child,input:tokio::process::ChildStdin,output:BufReader<tokio::process::ChildStdout>,
+}
+impl Local{
+    async fn start(server:&Server)->io::Result<Self>{
+        let program=server.command.as_deref().ok_or_else(||error("Missing MCP command"))?;
+        let env=expanded(&server.env)?;
+        let spawn=|program:&str|{
+            let mut cmd=Command::new(program);
+            cmd.args(&server.args).envs(&env).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
+            if let Some(cwd)=&server.cwd{cmd.current_dir(cwd);}
+            #[cfg(unix)] cmd.process_group(0);
+            cmd.spawn()
+        };
+        let child=spawn(program);
+        #[cfg(windows)]
+        let child=if child.as_ref().is_err_and(|e|e.kind()==io::ErrorKind::NotFound)&&std::path::Path::new(program).extension().is_none(){
+            spawn(&format!("{program}.cmd"))
+        }else{child};
+        let mut child=child.map_err(|_|error("Cannot start MCP server; check command and working directory"))?;
+        let tree=Tree::attach(&child).map_err(|_|error("Cannot supervise MCP server process"))?;
+        let input=child.stdin.take().ok_or_else(||error("Missing MCP stdin"))?;
+        let output=BufReader::new(child.stdout.take().ok_or_else(||error("Missing MCP stdout"))?);
+        Ok(Self{_tree:tree,_child:child,input,output})
+    }
+    async fn send(&mut self,body:Value)->io::Result<()>{
+        self.input.write_all(format!("{body}\n").as_bytes()).await.map_err(|_|error("MCP server input closed"))
+    }
+    async fn exchange(&mut self,body:Value,id:Option<u64>)->io::Result<Value>{
+        self.send(body).await?;
+        let Some(id)=id else{return Ok(json!({}))};
+        let mut total=0usize;
+        for _ in 0..256{
+            let mut line=Vec::new();
+            let count=AsyncReadExt::take(&mut self.output,(MAX_RESPONSE-total+1) as u64).read_until(b'\n',&mut line).await.map_err(|_|error("Cannot read MCP response"))?;
+            total+=count;
+            if count==0||total>MAX_RESPONSE{return Err(error("MCP response closed or exceeded limit"))}
+            let Ok(message)=serde_json::from_slice::<Value>(&line) else{continue};
+            if message["jsonrpc"]=="2.0"&&message.get("method").is_some(){
+                // No server-initiated sampling, elicitation, filesystem roots or tools.
+                if let Some(request_id)=message.get("id"){
+                    let reply=if message["method"]=="ping"{json!({"jsonrpc":"2.0","id":request_id,"result":{}})}
+                        else{json!({"jsonrpc":"2.0","id":request_id,"error":{"code":-32601,"message":"Unsupported Client request"}})};
+                    self.send(reply).await?;
+                }
+                continue
+            }
+            if let Some(value)=response(message,id)?{return Ok(value)}
+        }
+        Err(error("Too many MCP messages without response"))
+    }
+}
+struct Http{
+    agent:ureq::Agent,url:String,headers:BTreeMap<String,String>,session:Option<String>,version:String,
+}
+impl Http{
+    fn new(server:&Server)->io::Result<Self>{
+        let headers=expanded(&server.headers)?;
+        for (key,value) in &headers{
+            if matches!(key.to_ascii_lowercase().as_str(),"host"|"content-length"|"transfer-encoding"|"connection"|"upgrade"|"proxy-authorization"|"mcp-session-id"|"mcp-protocol-version")||value.contains(['\r','\n','\0']){
+                return Err(error("Unsafe configured MCP HTTP header"))
+            }
+        }
+        let agent=ureq::AgentBuilder::new().try_proxy_from_env(false).redirects(0)
+            .timeout_connect(Duration::from_secs(8)).timeout_read(Duration::from_secs(15)).timeout_write(Duration::from_secs(15)).build();
+        Ok(Self{agent,url:server.url.clone().ok_or_else(||error("Missing MCP URL"))?,headers,session:None,version:VERSION.into()})
+    }
+    fn request(&self,method:&str,timeout:Duration)->ureq::Request{
+        let mut req=self.agent.request(method,&self.url).timeout(timeout);
+        for (key,value) in &self.headers{req=req.set(key,value);}
+        req=req.set("Accept","application/json, text/event-stream").set("Content-Type","application/json").set("MCP-Protocol-Version",&self.version);
+        if let Some(session)=&self.session{req=req.set("Mcp-Session-Id",session);}
+        req
+    }
+    fn exchange(&mut self,body:Value,id:Option<u64>,deadline:Instant,cancelled:&dyn Fn()->bool)->io::Result<Value>{
+        let res=self.request("POST",remaining(deadline,cancelled)?).send_json(body.clone()).map_err(|_|error("MCP HTTP request failed (status, connection or timeout)"))?;
+        if !(200..300).contains(&res.status()){return Err(error("MCP HTTP response status rejected"))}
+        if body["method"]=="initialize"{
+            if let Some(session)=res.header("Mcp-Session-Id"){
+                if session.is_empty()||session.len()>512||!session.bytes().all(|b|(33..=126).contains(&b)){return Err(error("Invalid MCP session identifier"))}
+                self.session=Some(session.to_owned());
+            }
+        }
+        let Some(id)=id else{return Ok(json!({}))};
+        let media=res.header("Content-Type").unwrap_or("").split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+        read_http(res.into_reader(),&media,id,deadline,cancelled)
+    }
+}
+impl Drop for Http{
+    fn drop(&mut self){
+        if self.session.is_some(){let _=self.request("DELETE",Duration::from_secs(1)).call();}
+    }
+}
+fn read_http(reader:impl Read,media:&str,id:u64,deadline:Instant,cancelled:&dyn Fn()->bool)->io::Result<Value>{
+    let mut reader=std::io::BufReader::new(reader.take((MAX_RESPONSE+1) as u64));
+    if media=="application/json"{
+        let mut bytes=Vec::new();reader.read_to_end(&mut bytes).map_err(|_|error("Cannot read MCP HTTP response"))?;
+        remaining(deadline,cancelled)?;
+        if bytes.len()>MAX_RESPONSE{return Err(error("MCP response exceeds limit"))}
+        let message=serde_json::from_slice(&bytes).map_err(|_|error("Invalid MCP JSON response"))?;
+        return response(message,id)?.ok_or_else(||error("Uncorrelated MCP response"))
+    }
+    if media!="text/event-stream"{return Err(error("Unsupported MCP HTTP response media type"))}
+    let mut data=String::new();let mut total=0usize;
+    loop{
+        remaining(deadline,cancelled)?;
+        let mut line=String::new();
+        let size=reader.read_line(&mut line).map_err(|_|error("Cannot read MCP SSE response"))?;
+        total+=size;
+        if total>MAX_RESPONSE{return Err(error("MCP response exceeds limit"))}
+        if size==0{return Err(error("MCP SSE closed without correlated result"))}
+        let line=line.trim_end_matches(['\r','\n']);
+        if line.is_empty(){
+            if !data.is_empty(){
+                let message=serde_json::from_str::<Value>(&data).map_err(|_|error("Invalid MCP SSE event"))?;
+                data.clear();
+                if message.get("method").is_some()&&message.get("id").is_some(){return Err(error("Unsupported server-initiated MCP HTTP request"))}
+                if let Some(value)=response(message,id)?{return Ok(value)}
+            }
+        }else if let Some(payload)=line.strip_prefix("data:"){
+            if !data.is_empty(){data.push('\n');}
+            data.push_str(payload.strip_prefix(' ').unwrap_or(payload));
+        }
+    }
+}
+enum Transport{Local(Local),Http(Http)}
+struct Connection{transport:Transport,next:u64}
+impl Connection{
+    fn open(server:&Server,deadline:Instant,cancelled:&dyn Fn()->bool)->io::Result<Self>{
+        remaining(deadline,cancelled)?;
+        let transport=if server.url.is_some(){Transport::Http(Http::new(server)?)}else{Transport::Local(Handle::current().block_on(Local::start(server))?)};
+        let mut connection=Self{transport,next:1};
+        let init=connection.rpc("initialize",json!({"protocolVersion":VERSION,"capabilities":{},"clientInfo":{"name":"lyra-client","version":"1"}}),deadline,cancelled)?;
+        let version=init["protocolVersion"].as_str().filter(|v|matches!(*v,"2024-11-05"|"2025-03-26"|"2025-06-18"|"2025-11-25")).ok_or_else(||error("Unsupported MCP protocol version"))?;
+        if init["capabilities"].get("tools").is_none(){return Err(error("MCP server does not advertise tools"))}
+        if let Transport::Http(http)=&mut connection.transport{http.version=version.to_owned();}
+        connection.exchange(json!({"jsonrpc":"2.0","method":"notifications/initialized"}),None,deadline,cancelled)?;
+        Ok(connection)
+    }
+    fn exchange(&mut self,body:Value,id:Option<u64>,deadline:Instant,cancelled:&dyn Fn()->bool)->io::Result<Value>{
+        let timeout=remaining(deadline,cancelled)?;
+        let result=match &mut self.transport{
+            Transport::Local(local)=>Handle::current().block_on(async{
+                tokio::select!{
+                    result=tokio::time::timeout(timeout,local.exchange(body,id))=>result.map_err(|_|error("MCP operation timed out"))?,
+                    _=async{while !cancelled(){tokio::time::sleep(Duration::from_millis(100)).await;}}=>Err(error("MCP operation cancelled")),
+                }
+            }),
+            Transport::Http(http)=>http.exchange(body,id,deadline,cancelled),
+        }?;
+        remaining(deadline,cancelled)?;Ok(result)
+    }
+    fn rpc(&mut self,method:&str,params:Value,deadline:Instant,cancelled:&dyn Fn()->bool)->io::Result<Value>{
+        let id=self.next;self.next=self.next.checked_add(1).ok_or_else(||error("MCP request ID exhausted"))?;
+        self.exchange(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}),Some(id),deadline,cancelled)
+    }
+    fn tools(&mut self,deadline:Instant,cancelled:&dyn Fn()->bool)->io::Result<Vec<Value>>{
+        let mut tools=Vec::new();let mut names=BTreeSet::new();let mut cursors=BTreeSet::new();let mut cursor=None::<String>;
+        let mut bytes=0usize;
+        for _ in 0..16{
+            let params=cursor.as_ref().map_or_else(||json!({}),|c|json!({"cursor":c}));
+            let result=self.rpc("tools/list",params,deadline,cancelled)?;
+            let page=result["tools"].as_array().ok_or_else(||error("Invalid MCP tool list"))?;
+            for tool in page{
+                let name=tool["name"].as_str().filter(|n|!n.is_empty()&&n.len()<=128&&n.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'-'|b'.'))).ok_or_else(||error("Invalid MCP tool name"))?;
+                if !names.insert(name.to_owned()){return Err(error("Duplicate MCP tool name"))}
+                let schema=tool.get("inputSchema").filter(|v|v.is_object()&&v["type"]=="object").ok_or_else(||error("Invalid MCP input schema"))?;
+                let desc=tool.get("description").and_then(Value::as_str).unwrap_or("");
+                if desc.len()>4096||serde_json::to_vec(schema)?.len()>16*1024{return Err(error("MCP tool metadata exceeds limit"))}
+                let item=json!({"name":name,"description":desc,"inputSchema":schema});
+                bytes+=serde_json::to_vec(&item)?.len();
+                tools.push(item);
+                if tools.len()>MAX_TOOLS||bytes>MAX_CATALOG{return Err(error("MCP catalog exceeds limit"))}
+            }
+            match result.get("nextCursor"){
+                None|Some(Value::Null)=>return Ok(tools),
+                Some(value)=>{
+                    let next=value.as_str().filter(|c|!c.is_empty()&&c.len()<=2048).ok_or_else(||error("Invalid MCP pagination cursor"))?;
+                    if !cursors.insert(next.to_owned()){return Err(error("Repeated MCP pagination cursor"))}
+                    cursor=Some(next.to_owned());
+                }
+            }
+        }
+        Err(error("MCP pagination limit exceeded"))
+    }
+}
+fn deadline(server:&Server)->Instant{
+    // Client runtime uses seconds, bounded to 60s for the entire session.
+    Instant::now()+Duration::from_secs(u64::from(server.timeout.unwrap_or(30).clamp(1,60)))
+}
+pub(super) fn discover(server:&Server,cancelled:&dyn Fn()->bool)->io::Result<Vec<Value>>{
+    let end=deadline(server);let mut connection=Connection::open(server,end,cancelled)?;
+    connection.tools(end,cancelled)
+}
+pub(super) fn invoke(server:&Server,expected:&Value,args:Value,cancelled:&dyn Fn()->bool,authorize:&dyn Fn()->io::Result<()>)->io::Result<Value>{
+    let end=deadline(server);let mut connection=Connection::open(server,end,cancelled)?;
+    let tools=connection.tools(end,cancelled)?;
+    if !tools.iter().any(|tool|tool==expected){return Err(error("MCP tool changed since owner verification; test again"))}
+    // Check the exact saved configuration and approval immediately before the
+    // side-effecting request, after all potentially slow discovery.
+    authorize()?;remaining(end,cancelled)?;
+    let result=connection.rpc("tools/call",json!({"name":expected["name"],"arguments":args}),end,cancelled)
+        .map_err(|_|error("MCP_CALL_UNCERTAIN: tool may have executed; do not retry automatically"))?;
+    // Only bounded text and structured JSON are returned. Never forward raw
+    // media/resources, session tokens or transport errors to the model.
+    let mut text=Vec::new();let mut omitted=false;
+    if let Some(items)=result["content"].as_array(){
+        for item in items{
+            if item["type"]=="text"{
+                if let Some(value)=item["text"].as_str(){text.push(value);}
+                else{omitted=true;}
+            }else{omitted=true;}
+        }
+    }
+    let result=json!({"is_error":result["isError"]==true,"text":text,"structured":result.get("structuredContent"),"non_text_omitted":omitted});
+    if serde_json::to_vec(&result)?.len()>24*1024{
+        return Ok(json!({"is_error":result["is_error"],"result_omitted":true,"note":"MCP call returned but result exceeded limit; do not replay"}))
+    }
+    Ok(result)
+}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]fn sse_and_json_require_correlated_result(){
+        let end=Instant::now()+Duration::from_secs(2);
+        let sse=b"data: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}\n\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[]}}\n\n";
+        assert_eq!(read_http(&sse[..],"text/event-stream",1,end,&||false).unwrap(),json!({"tools":[]}));
+        assert!(read_http(&sse[..],"text/event-stream",3,end,&||false).is_err());
+        let json=b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}";
+        assert!(read_http(&json[..],"application/json",2,end,&||false).is_err());
+        assert!(read_http(&json[..],"application/json",1,end,&||true).is_err());
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stdio_probe_does_not_invoke_and_changed_schema_denies_call(){
+        // Test-only local server: a fresh process for every connection.
+        tokio::task::spawn_blocking(||{
+            let dir=tempfile::tempdir().unwrap();
+            let marker=dir.path().join("called");
+            let script=r#"while IFS= read -r line; do
+case "$line" in
+  *'"method":"initialize"'*) printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{}}}}' ;;
+  *'"method":"tools/list"'*) printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"echo","description":"Echo input","inputSchema":{"type":"object"}}]}}' ;;
+  *'"method":"tools/call"'*) printf 'called' > "$LYRA_TEST_MARKER"; printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"done"}]}}' ;;
+esac
+done"#;
+            let server:Server=serde_json::from_value(json!({"command":"/bin/sh","args":["-c",script],"env":{"LYRA_TEST_MARKER":marker},"timeout":5})).unwrap();
+            let tools=discover(&server,&||false).unwrap();
+            assert_eq!(tools.len(),1);assert!(!marker.exists());
+            let mut changed=tools[0].clone();changed["description"]=json!("changed");
+            assert!(invoke(&server,&changed,json!({}),&||false,&||Ok(())).is_err());
+            assert!(!marker.exists());
+            assert!(invoke(&server,&tools[0],json!({}),&||false,&||Err(error("denied"))).is_err());
+            assert!(!marker.exists());
+            let result=invoke(&server,&tools[0],json!({}),&||false,&||Ok(())).unwrap();
+            assert_eq!(result["text"],json!(["done"]));assert!(marker.exists());
+        }).await.unwrap();
+    }
+    #[test]fn environment_references_do_not_execute_shell(){
+        assert_eq!(expand("$(echo no)").unwrap(),"$(echo no)");
+        assert!(expand("${").is_err());
+    }
+}

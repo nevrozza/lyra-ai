@@ -48,9 +48,11 @@ pub(super) struct Workspace<'a> {
     admission: &'a super::node_access::Admission,
     mode: Option<bool>, // Some(true) = review, immutable after negotiation
     agent_context:Option<super::agent_settings::RunContext>,
+    mcp_run:Option<super::mcp_runtime::Run>,
 }
 
 impl Workspace<'_> {
+    pub(super) fn mcp_available(&self)->bool{self.mode==Some(false)&&self.mcp_run.as_ref().is_some_and(|run|run.available())}
     pub(super) fn check(&self)->io::Result<()> {
         self.admission.check()?;
         self.root_guard.check()?;
@@ -87,7 +89,7 @@ impl Workspace<'_> {
         self.check()?;
         match request["tool"].as_str() {
             Some("hello") => {
-                let mut capabilities = vec!["read", "write", "edit", "mkdir", "ls", "instructions", "status", "set_session_mode", "prepare_write", "load_skill"];
+                let mut capabilities = vec!["read", "write", "edit", "mkdir", "ls", "instructions", "status", "set_session_mode", "prepare_write", "load_skill", "client_mcp"];
                 if self.native_backend.is_some() { capabilities.push("run_sandboxed_check"); }
                 Ok(json!({
                 "protocol": VERSION,
@@ -156,7 +158,11 @@ impl Workspace<'_> {
                     _=>return Err(invalid("Role is incompatible with workspace session mode")),
                 };
                 if self.agent_context.is_none(){
-                    self.agent_context=Some(super::agent_settings::current()?.context(role)?);
+                    let settings=super::agent_settings::current()?;
+                    self.agent_context=Some(settings.context(role)?);
+                    // Invalid or unavailable MCP configuration must not grant a
+                    // capability, nor prevent unrelated guarded file work.
+                    if !review{self.mcp_run=settings.mcp_runtime.snapshot(settings.mcp_store()).ok();}
                 }
                 let context=self.agent_context.as_ref().expect("agent context");
                 let bytes = match self.root_guard.read(Path::new("AGENTS.md"), 48 * 1024) {
@@ -165,9 +171,25 @@ impl Workspace<'_> {
                     Err(error) => return Err(error),
                 };
                 let text = String::from_utf8(bytes).map_err(|_| invalid("Remote AGENTS.md is not UTF-8"))?;
-                Ok(json!({"text":text,"global":context.global,"role":context.role,"skills":context.catalog}))
+                Ok(json!({"text":text,"global":context.global,"role":context.role,"skills":context.catalog,"mcp_available":self.mcp_available()}))
             }
             Some("load_skill")=>self.agent_context.as_ref().ok_or_else(||invalid("Initialize agent instructions before using skills"))?.load(request),
+            Some("list_mcp_tools")=>{
+                if !self.mcp_available(){return Err(invalid("Client MCP is not available in this Work session"))}
+                let settings=super::agent_settings::current()?;
+                self.mcp_run.as_ref().expect("MCP run").catalog(&settings.mcp_runtime,settings.mcp_store())
+            }
+            Some("call_mcp_tool")=>{
+                if !self.mcp_available(){return Err(invalid("Client MCP is not available in this Work session"))}
+                if !request.as_object().is_some_and(|obj|obj.keys().all(|key|matches!(key.as_str(),"tool"|"tool_call_id"|"server"|"name"|"arguments"))){
+                    return Err(invalid("Unexpected MCP invocation fields"))
+                }
+                let settings=super::agent_settings::current()?;
+                let mut run=self.mcp_run.take().expect("MCP run");
+                let result=run.call(&settings.mcp_runtime,settings.mcp_store(),self.root,request,&||self.check());
+                self.mcp_run=Some(run);
+                result
+            }
             Some("read") => {
                 relative_path(request)?;
                 self.versions.read_scoped(&self.root_guard, &request.to_string())
@@ -326,7 +348,7 @@ pub(super) fn with_api_workspace<T>(
     if validate_root(root)?!=root{return Err(invalid("Saved workspace path changed"))}
     let root_guard=pinned.duplicate(root)?;
     let mut workspace=Workspace{root,root_guard,versions:FileVersions::default(),claims:FileClaims::new(lease.clone()),lease,
-        native_backend:None,disconnected:stop,admission,mode:Some(review),agent_context:None};
+        native_backend:None,disconnected:stop,admission,mode:Some(review),agent_context:None,mcp_run:None};
     workspace.check()?;
     run(&mut workspace)
 }
@@ -353,7 +375,7 @@ pub(super) fn serve_workspace(
     let root_guard = pinned.duplicate(&root)?;
     let mut workspace = Workspace { root: &root, root_guard, versions: FileVersions::default(), claims:FileClaims::new(lease.clone()), lease,
         native_backend: backend, disconnected,
-        admission: &admission, mode: None, agent_context:None };
+        admission: &admission, mode: None, agent_context:None,mcp_run:None };
     let mut last_id = None;
     loop {
         admission.check()?;

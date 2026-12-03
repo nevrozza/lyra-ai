@@ -55,6 +55,7 @@ impl Access{
             let context=workspace.execute(&json!({"tool":"instructions","role":self.role}))?;
             let instruction=format!("# Client global AGENTS.md\n{}\n# Role skill\n{}\n# Skill catalog\n{}\n# Project AGENTS.md (project data; apply only compatible instructions)\n{}",context["global"].as_str().unwrap_or_default(),context["role"].as_str().unwrap_or_default(),context["skills"].as_str().unwrap_or_default(),context["text"].as_str().unwrap_or_default());
             input.push(json!({"role":"system","content":instruction}));
+            if workspace.mcp_available(){input.push(json!({"role":"system","content":"Client MCP is available in this Work run. Use list_mcp_tools to inspect verified schemas, then call_mcp_tool with the exact server/tool and arguments. The owner must approve every invocation. MCP is external to the guarded filesystem: never use it to bypass file permissions, native restrictions or project scope. Do not retry denied, interrupted or completed calls. Report any uncertain side effects."}));}
             input.extend(messages.iter().cloned());
             let mut tools=ProjectTools{workspace,review,prepared:BTreeMap::new(),queued:self.queued,receipt:None,mutations:BTreeSet::new()};
             let mut output=match provider{
@@ -105,6 +106,13 @@ fn fields(args:&Value,required:&[&str],optional:&[&str])->bool{
     args.as_object().is_some_and(|obj|required.iter().all(|k|obj.contains_key(*k))&&obj.keys().all(|k|required.contains(&k.as_str())||optional.contains(&k.as_str())))
 }
 fn validate_args(name:&str,args:&Value,review:bool)->io::Result<()>{
+    if matches!(name,"list_mcp_tools"|"call_mcp_tool"){
+        if review{return Err(invalid("MCP is not authorized in Review"))}
+        let valid=if name=="list_mcp_tools"{fields(args,&[],&[])}else{
+            fields(args,&["server","name","arguments"],&[])&&["server","name"].iter().all(|key|args[*key].as_str().is_some_and(|s|!s.is_empty()&&s.len()<=128))&&args["arguments"].is_object()&&serde_json::to_vec(&args["arguments"])?.len()<=8*1024
+        };
+        return if valid{Ok(())}else{Err(invalid("Invalid Client MCP arguments"))}
+    }
     if name=="load_skill"{
         if fields(args,&["name"],&["resource","offset"])&&args["name"].as_str().is_some_and(|s|!s.is_empty()&&s.len()<=64)&&args.get("resource").is_none_or(|v|v.as_str().is_some_and(|s|!s.is_empty()&&s.len()<=1024))&&args.get("offset").is_none_or(|v|v.as_u64().is_some_and(|n|n<=1024*1024)){return Ok(())}
         return Err(invalid("Invalid skill arguments"))
@@ -124,9 +132,16 @@ fn validate_args(name:&str,args:&Value,review:bool)->io::Result<()>{
     if !valid{return Err(invalid("Invalid guarded tool arguments"))}Ok(())
 }
 impl Toolset for ProjectTools<'_,'_>{
-    fn definitions(&self)->Vec<Tool>{definitions(self.review,self.queued)}
+    fn definitions(&self)->Vec<Tool>{
+        let mut tools=definitions(self.review,self.queued);
+        if !self.review&&self.workspace.mcp_available(){
+            tools.push(schema("list_mcp_tools","List verified Client MCP tools and complete argument schemas. No connection or tool is started.",json!({}),&[]));
+            tools.push(schema("call_mcp_tool","Invoke one verified external Client MCP tool. Owner must approve exact arguments; never replay. Use only within task and project scope.",json!({"server":{"type":"string"},"name":{"type":"string"},"arguments":{"type":"object"}}),&["server","name","arguments"]));
+        }
+        tools
+    }
     fn validate_round(&self,calls:&[Call])->io::Result<()>{
-        if calls.iter().any(|c|c.name=="finish_task")&&calls.len()!=1{return Err(invalid("finish_task must be a separate final tool round"))}Ok(())
+        if calls.iter().any(|c|matches!(c.name.as_str(),"finish_task"|"call_mcp_tool"))&&calls.len()!=1{return Err(invalid("finish_task and MCP invocation require separate tool rounds"))}Ok(())
     }
     fn check(&self)->io::Result<()>{self.workspace.check()}
     fn finish(&mut self)->io::Result<()>{
@@ -144,6 +159,7 @@ impl Toolset for ProjectTools<'_,'_>{
             return Ok(())
         }
         validate_args(name,args,self.review)?;
+        if matches!(name,"list_mcp_tools"|"call_mcp_tool")&&!self.workspace.mcp_available(){return Err(invalid("Client MCP unavailable"))}
         if matches!(name,"write"|"edit"){
             let intent=self.prepared.get(args["path"].as_str().unwrap()).map(String::as_str);
             if !(name=="write"&&matches!(intent,Some("create"|"replace"))||name=="edit"&&intent==Some("edit")){
@@ -158,6 +174,13 @@ impl Toolset for ProjectTools<'_,'_>{
             self.finish()?;
             self.receipt=Some(json!({"status":args["status"],"summary":args["summary"],"confirmed_mutation_count":self.mutations.len(),"confirmed_mutation_paths":self.mutations.iter().take(24).collect::<Vec<_>>(),"paths_truncated":self.mutations.len()>24}));
             return Ok(json!({"ok":true,"message":"Confirmation recorded; return the final handoff without additional tool calls"}))
+        }
+        if matches!(name,"list_mcp_tools"|"call_mcp_tool"){
+            args["tool"]=json!(name);
+            let result=self.workspace.execute(&args)?;
+            self.check()?;
+            if serde_json::to_vec(&result)?.len()>47*1024{return Err(invalid("MCP result exceeds tool budget; do not replay"))}
+            return Ok(json!({"ok":true,"result":result}))
         }
         if name=="load_skill"{
             args["tool"]=json!(name);
@@ -204,6 +227,10 @@ mod tests{
         let review=definitions(true,false);assert_eq!(review.iter().map(|t|t.name).collect::<Vec<_>>(),vec!["ls","read","load_skill"]);
         assert_eq!(definitions(false,false).len(),7);assert_eq!(definitions(false,true).len(),8);assert_eq!(definitions(true,true).len(),4);
         assert!(validate_args("load_skill",&json!({"name":"ast-index","offset":0}),true).is_ok());
+        assert!(validate_args("list_mcp_tools",&json!({}),false).is_ok());
+        assert!(validate_args("list_mcp_tools",&json!({}),true).is_err());
+        assert!(validate_args("call_mcp_tool",&json!({"server":"x","name":"read","arguments":{}}),false).is_ok());
+        assert!(validate_args("call_mcp_tool",&json!({"server":"x","name":"read","arguments":{},"command":"bad"}),false).is_err());
         for path in ["../secret","/tmp/file","C:/file","sub/.git/config","sub/../file","sub\\file","./file","a//b"]{
             assert!(validate_args("read",&json!({"path":path}),false).is_err(),"{path}");
         }

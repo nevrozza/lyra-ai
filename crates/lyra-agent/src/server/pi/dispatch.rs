@@ -73,7 +73,7 @@ impl<'a, 'task> Tools<'a, 'task> {
                 let result = if event["title"] == "lyra:remote-file" && !text_only {
                     let request: Value = serde_json::from_str(raw).map_err(|error| error.to_string())?;
                     let tool = request["tool"].as_str().unwrap_or_default();
-                    if !node::permitted_tool(tool, reviewing, native_checks, native_builds) || (tool=="prepare_write"&&!remote_session.as_ref().is_some_and(|s|s.prepare_write)) || (tool=="load_skill"&&!remote_session.as_ref().is_some_and(|s|s.client_skills)) {
+                    if !node::permitted_tool(tool, reviewing, native_checks, native_builds) || (tool=="prepare_write"&&!remote_session.as_ref().is_some_and(|s|s.prepare_write)) || (tool=="load_skill"&&!remote_session.as_ref().is_some_and(|s|s.client_skills)) || (matches!(tool,"list_mcp_tools"|"call_mcp_tool")&&!remote_session.as_ref().is_some_and(|s|s.client_mcp)) {
                         json!({"ok":false,"message":"COMPUTE_ONLY: remote capability denied"})
                     } else {
                         let session = remote_session.as_mut().ok_or("Remote session unavailable")?;

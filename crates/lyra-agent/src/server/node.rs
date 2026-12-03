@@ -42,6 +42,7 @@ impl Compute {
         }
         session.prepare_write = has_capability(&hello, "prepare_write");
         session.client_skills = has_capability(&hello,"load_skill");
+        session.client_mcp = !review&&has_capability(&hello,"client_mcp");
         session.native_checks = matches!(hello["sandbox_backend"].as_str(), Some("seatbelt" | "bubblewrap-seccomp"))
             && has_capability(&hello, "run_sandboxed_check");
         session.request(json!({"tool":"set_session_mode","mode":if review { "review" } else { "work" }})).await?;
@@ -59,7 +60,7 @@ impl Compute {
 /// Deny by default. Checks execute only on the owner-authorized Node.
 pub(super) fn permitted_tool(tool: &str, review: bool, native_checks: bool, native_builds: bool) -> bool {
     matches!(tool, "read" | "ls" | "load_skill") || (native_checks && tool == "run_sandboxed_check")
-        || (!review && (matches!(tool, "write" | "edit" | "mkdir" | "prepare_write") || (native_builds && tool == "run_sandboxed_build")))
+        || (!review && (matches!(tool, "write" | "edit" | "mkdir" | "prepare_write" | "list_mcp_tools" | "call_mcp_tool") || (native_builds && tool == "run_sandboxed_build")))
 }
 
 fn has_capability(hello: &Value, capability: &str) -> bool {
@@ -94,6 +95,7 @@ pub(super) struct Session {
     pub(super) native_checks: bool,
     pub(super) prepare_write: bool,
     pub(super) client_skills: bool,
+    pub(super) client_mcp:bool,
     pub(super) output_dirs: Vec<String>,
 }
 
@@ -110,7 +112,7 @@ impl Session {
         };
         Ok(Self {
             transport: PairedSession { link, id, closed: false },
-            next_id: 1, usable: true, native_checks: false, prepare_write: false, client_skills:false, output_dirs: Vec::new(),
+            next_id: 1, usable: true, native_checks: false, prepare_write: false, client_skills:false, client_mcp:false, output_dirs: Vec::new(),
         })
     }
 
@@ -118,7 +120,7 @@ impl Session {
         if !self.usable { return Err(invalid("Node connection is no longer usable")); }
         let id = self.next_id;
         self.next_id = id.checked_add(1).ok_or_else(|| invalid("Node request ID exhausted"))?;
-        let deadline = if (request["tool"] == "run_sandboxed_check" && self.native_checks) || (request["tool"] == "run_sandboxed_build" && !self.output_dirs.is_empty()) {
+        let deadline = if (request["tool"] == "run_sandboxed_check" && self.native_checks) || (request["tool"] == "run_sandboxed_build" && !self.output_dirs.is_empty()) || (request["tool"]=="call_mcp_tool"&&self.client_mcp) {
             Duration::from_secs(460)
         } else { RPC_TIMEOUT };
         let envelope = json!({"version": VERSION, "id": id, "request": request});

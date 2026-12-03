@@ -52,7 +52,7 @@ export function McpServerForm({server,name,disabled,save,cancel,review}:{server:
     <label>Транспорт<select value={fields.transport} disabled={busy} onChange={event=>patch('transport',event.target.value as ServerFields['transport'])}>
       <option value="stdio">stdio · локальный</option><option value="streamable-http">Streamable HTTP</option><option value="http">HTTP</option></select></label>
     <Switch label="Включён" checked={fields.enabled} disabled={busy} onChange={value=>patch('enabled',value)}/>
-    <label>Таймаут<input type="number" min={1} max={4294967295} value={fields.timeout} disabled={busy} onChange={event=>patch('timeout',event.target.value)} placeholder="По умолчанию"/></label>
+    <label>Таймаут (сек., лимит исполнения Client — 60)<input type="number" min={1} max={4294967295} value={fields.timeout} disabled={busy} onChange={event=>patch('timeout',event.target.value)} placeholder="По умолчанию"/></label>
     {fields.transport==='stdio'?<>
       <label>Команда запуска<input type="text" value={fields.command} disabled={busy} onChange={event=>patch('command',event.target.value)} autoComplete="off"/></label>
       <label>Рабочая папка<input type="text" value={fields.cwd} disabled={busy} onChange={event=>patch('cwd',event.target.value)}/></label>

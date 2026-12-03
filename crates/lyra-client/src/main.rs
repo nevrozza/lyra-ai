@@ -17,6 +17,8 @@ mod node_access;
 mod node_approval;
 mod workspace_policy;
 mod agent_settings;
+mod mcp_transport;
+mod mcp_runtime;
 
 static CLIENT_DATA: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 

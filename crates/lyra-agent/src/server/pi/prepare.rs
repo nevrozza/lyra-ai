@@ -77,6 +77,7 @@ pub(super) struct Prepared<'a> {
     remote_cwd: Option<PathBuf>,
     remote_preflight: bool,
     client_skills:bool,
+    client_mcp:bool,
     // Keep staging alive until the child and protected history import finish.
     _command_directory: Option<TemporaryDirectory>,
     _project_run: Option<TemporaryDirectory>,
@@ -94,6 +95,7 @@ pub(super) async fn prepare<'a>(
     let native_checks = remote_session.as_ref().is_some_and(|session| session.native_checks);
     let remote_preflight = !text_only&&!reviewing&&remote_session.as_ref().is_some_and(|session|session.prepare_write);
     let client_skills = !text_only&&remote_session.as_ref().is_some_and(|session|session.client_skills);
+    let mut client_mcp=false;
     let output_dirs = remote_session.as_ref().map(|session| session.output_dirs.clone()).unwrap_or_default();
     let native_builds = native_checks && !output_dirs.is_empty()
         && !text_only && !reviewing;
@@ -181,7 +183,7 @@ pub(super) async fn prepare<'a>(
     {
         project_instructions = directory.0.join("AGENTS.md");
         if remote {
-            let mut instructions = String::from("Compute-only worker. All file tools operate on the pinned remote workspace. Use relative paths; . is the root for ls. Never attempt desktop access, unrestricted shell commands, MCP tools or Code Mode. Report verification limits honestly.\n");
+            let mut instructions = String::from("Compute-only worker. All file tools operate on the pinned remote workspace. Use relative paths; . is the root for ls. Never attempt desktop access, unrestricted shell commands, unadvertised tools or Code Mode. Report verification limits honestly.\n");
             if !text_only&&!reviewing { instructions.push_str(FILE_WORK_RULE); }
             if native_checks {
                 instructions.push_str("\nUse run_sandboxed_check for focused native offline checks against the real workspace. The OS sandbox allows reading sources but writing only private temporary space; use guarded file tools for actual changes. HOME/TMPDIR are private; Linux exposes the workspace at /workspace. Toolchains or caches outside permitted roots may be unavailable. The Node owner may need to approve each exact command on the laptop (up to 120 seconds). If approval is denied, expires, or a command is stopped, report it as blocked; do not retry the same or equivalent command without new owner authorization. Report checks blocked by these restrictions.\n");
@@ -203,6 +205,10 @@ pub(super) async fn prepare<'a>(
                 }
                 if let Some(role)=value["role"].as_str(){
                     instructions.push_str("\n# Client role skill\n");instructions.push_str(role);
+                }
+                client_mcp=!text_only&&!reviewing&&session.client_mcp&&value["mcp_available"]==true;
+                if client_mcp{
+                    instructions.push_str("\n# Client MCP\nUse list_mcp_tools to inspect verified schemas, then call_mcp_tool with exact server, name and arguments. Every call requires owner approval (up to 120 seconds). MCP is external to the project filesystem; never use it to bypass file permissions, native restrictions or project scope. Do not retry denied, interrupted or completed calls. Report uncertain side effects.\n");
                 }
                 if client_skills{
                     instructions.push_str("\n# Client skills\n");
@@ -322,7 +328,7 @@ pub(super) async fn prepare<'a>(
     Ok(Prepared {
         policy: Policy { text_only, reviewing, remote, mcp_enabled, code_mode, native_checks, native_builds },
         engine: model_ref.provider, backend, context_window, inference, protected_run,
-        provider, config, extension, agents_file, remote_cwd, remote_preflight, client_skills,
+        provider, config, extension, agents_file, remote_cwd, remote_preflight, client_skills, client_mcp,
         _command_directory: command_directory, _project_run: project_run,
     })
 }
@@ -493,6 +499,8 @@ impl Prepared<'_> {
             command.env_remove("LYRA_PI_NATIVE_CHECKS");
             command.env_remove("LYRA_PI_PREPARE_WRITE");
             command.env_remove("LYRA_PI_CLIENT_SKILLS");
+            command.env_remove("LYRA_PI_CLIENT_MCP");
+            if self.client_mcp{command.env("LYRA_PI_CLIENT_MCP","1");}
             if self.client_skills{command.env("LYRA_PI_CLIENT_SKILLS","1");}
             if self.remote_preflight { command.env("LYRA_PI_PREPARE_WRITE","1"); }
             command.env_remove("LYRA_PI_NATIVE_BUILDS");
@@ -546,6 +554,7 @@ impl Prepared<'_> {
                 let mut tools = tools.to_owned();
                 if self.remote_preflight { tools.push_str(",prepare_write"); }
                 if self.client_skills{tools.push_str(",load_skill");}
+                if self.client_mcp{tools.push_str(",list_mcp_tools,call_mcp_tool");}
                 if remote && native_checks { tools.push_str(",run_sandboxed_check"); }
                 if remote && native_builds && !reviewing { tools.push_str(",run_sandboxed_build"); }
                 if code_mode { tools.push_str(",codemode"); }
