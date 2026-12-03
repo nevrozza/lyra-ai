@@ -11,7 +11,7 @@ use lyra_protocol::{
 };
 use tokio::{sync::{mpsc, oneshot, watch}, task::JoinHandle};
 
-use super::{projects, task_queue, workspace};
+use super::{node_access, projects, task_queue, workspace};
 
 #[derive(Clone, Default)]
 pub(super) struct View {
@@ -162,13 +162,13 @@ impl Manager {
                 command = self.commands.recv() => {
                     let Some(command) = command else { break; };
                     let view = self.view.borrow().clone();
-                    // Blocking remains available after supervisor failure.
+                    // The owner can still block access through the global gate.
                     // Never restart or forget while cleanup is uncertain.
-                    if view.failed_cleanup && !matches!(&command.action, Action::Access(false)) {
+                    if view.failed_cleanup {
                         let _ = command.reply.send(Err(io::Error::other("Connection supervisor stopped; restart the client after checking local work")));
                         continue;
                     }
-                    if view.credential_error && !matches!(&command.action, Action::Forget | Action::Access(false)) {
+                    if view.credential_error && !matches!(&command.action, Action::Forget) {
                         let _ = command.reply.send(Err(io::Error::other("Forget the unreadable saved pairing first")));
                         continue;
                     }
