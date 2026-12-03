@@ -477,8 +477,8 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(mut message):
     // calls still require a ready epoch and server-side authorization.
     if let Some(mut reply) = lyra_protocol::mcp::metadata(&message, true, || {
         let mut instructions = lyra_protocol::mcp::compute_instructions(
-            "CLIENT_HUB: this client owns project registration, node identity and duties. list_execution_nodes and list_projects work offline. The current Compute adapter must be ready for inference; use inspect for its capabilities.");
-        instructions.push_str("\nPaired workflow: register_project is the current Codex project directory. Use register_project with create:true to create a missing project directory without a separate approval (existing parent required). Existing unregistered folders require owner approval. For new client graphs use the stable client_project_id and project_ids on execution_nodes. Legacy host calls require a ready primary numeric project_id; do not retry denied or unavailable access without owner authorization. Read the local orchestrator guide for the exact workflow.");
+            "CLIENT_HUB: this client owns project registration, node identity and duties. list_execution_nodes and list_projects work offline. Use inspect(node_id) for each ready adapter's capabilities.");
+        instructions.push_str("\nPaired workflow: register_project is the current Codex project directory. Use register_project with create:true to create a missing project directory without a separate approval (existing parent required). Existing unregistered folders require owner approval. For new client graphs use the stable client_project_id and project_ids on execution_nodes. For existing task inspection, await, cancellation or retry use node_id and client_project_id together to reach the original authorized node; numeric project_id alone retains primary-PC compatibility. Do not retry denied or unavailable access without owner authorization. Read the local orchestrator guide for the exact workflow.");
         instructions
     }) {
         if message["method"] == "tools/list" {
@@ -487,6 +487,7 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(mut message):
                     inspect["description"] = json!("Inspect one execution node's own model catalog, Auto/routing evidence, context, benchmarks, hardware and concurrency. Select node_id from list_execution_nodes. No routing preferences are centralized or changed.");
                     inspect["inputSchema"]["properties"]["node_id"] = json!({"type":"string","description":"Exact client execution node ID. Omit only to inspect the primary Compute adapter; use explicit IDs for other PCs."});
                 }
+                for tool in tools.iter_mut(){hub::advertise_task_scope(tool);}
                 tools.extend(queue_tools());
                 tools.push(registration_tool());
                 tools.push(json!({"name":"list_execution_nodes","description":"List client-owned execution nodes and their current availability, independent of any compute connection. Only ready nodes with execution_enabled:true can run work; inspection_available indicates a live inspect connection even when project access is disabled. Check project_ids for synchronized project grants. Ungranted PCs are inspection-only.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true}}));
@@ -494,17 +495,35 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(mut message):
         }
         return Json(reply).into_response();
     }
-    // Inspect is the only RPC routed to an auxiliary peer. All mutation,
-    // task and chat operations still use the primary project adapter.
-    let selected = if message["method"] == "tools/call" && message["params"]["name"] == "inspect" {
+    // Existing task recovery may address the original node explicitly.
+    // New graph submissions still use the Client queue, and unscoped legacy
+    // calls retain their primary-PC behavior.
+    let scope=match hub::task_scope(&message){
+        Ok(scope)=>scope,Err(error)=>return tool_reply(&message["id"],Err(error)),
+    };
+    let selected = if let Some((node,_))=&scope{
+        all_controllers(&state).find(|control|control.view.borrow().node_id.as_deref()==Some(node.as_str()))
+    }else if message["method"] == "tools/call" && message["params"]["name"] == "inspect" {
         if let Some(id) = message["params"]["arguments"].get("node_id") {
             all_controllers(&state).find(|control| control.view.borrow().node_id.as_deref()==id.as_str() && id.is_string())
         } else { Some(&state.control) }
     } else { Some(&state.control) };
     let Some(selected)=selected else { return tool_reply(&message["id"],Err("Unknown execution node; refresh list_execution_nodes".into())); };
     let view = selected.view.borrow().clone();
-    let Some(handle) = selected.ready_handle().filter(|_| !view.busy && !view.failed_cleanup && view.node_id.is_some()) else {
-        return (StatusCode::SERVICE_UNAVAILABLE, "Compute PC is not ready").into_response();
+    let (handle,receipt_scope)=if let Some((node,project))=scope{
+        let remote=match hub::map_task_scope(&mut message,&project,&selected.synced.borrow()){
+            Ok(remote)=>remote,Err(error)=>return tool_reply(&message["id"],Err(error)),
+        };
+        let Some(handle)=queue_handle(&state,&node,&project,remote) else{
+            return tool_reply(&message["id"],Err("Original node or project authorization unavailable; refresh execution_nodes".into()));
+        };
+        let epoch=handle.local_epoch();
+        (handle,Some((node,project,remote,epoch)))
+    }else{
+        let Some(handle)=selected.ready_handle().filter(|_|!view.busy&&!view.failed_cleanup&&view.node_id.is_some()) else{
+            return (StatusCode::SERVICE_UNAVAILABLE,"Compute PC is not ready").into_response();
+        };
+        (handle,None)
     };
     if let Err(error) = hub::route_compute(&mut message,view.node_id.as_deref()) {
         return tool_reply(&message["id"],Err(error));
@@ -528,6 +547,11 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(mut message):
         let _permit = permit;
         handle.call(Rpc::Mcp { message }, Duration::from_secs(3600)).await
     }).await;
+    if let Some((node,project,remote,epoch))=receipt_scope{
+        if queue_handle(&state,&node,&project,remote).is_none_or(|current|current.local_epoch()!=epoch){
+            return (StatusCode::CONFLICT,"Original node connection or authorization changed; inspect the original task before any further mutation").into_response();
+        }
+    }
     match result {
         Err(_) => (StatusCode::BAD_GATEWAY, "Compute request outcome unknown").into_response(),
         Ok(Ok(Outcome::Ok(Value::Null))) => StatusCode::ACCEPTED.into_response(),
@@ -608,13 +632,17 @@ async fn client_queue_call(state:&Shared,message:&Value)->Response{
                 let input:QueueTask=serde_json::from_value(args).map_err(|e|e.to_string())?;
                 let (project,node,remote,mut ids)=state.queue.recovery(&input.task_id).map_err(|e|e.to_string())?;
                 let handle=queue_handle(state,&node,&project,remote).ok_or("Original node and project mapping unavailable")?;
+                let epoch=handle.local_epoch();
                 if ids.is_empty(){
                     let lookup=json!({"jsonrpc":"2.0","id":input.task_id,"method":"tools/call","params":{"name":"get_project_tasks","arguments":{"project_id":remote,"batch_id":format!("client-{}",input.task_id)}}});
                     let rows=remote_queue_call(handle.clone(),lookup).await?;
                     ids=original_ids(&rows,remote)?;
                 }
-                let handle=queue_handle(state,&node,&project,remote).ok_or("Original node and project mapping unavailable")?;
+                let handle=queue_handle(state,&node,&project,remote).filter(|h|h.local_epoch()==epoch).ok_or("Original node connection or project mapping changed")?;
                 let outcome=remote_queue_call(handle,await_request(&input.task_id,remote,&ids,1)).await?;
+                if queue_handle(state,&node,&project,remote).is_none_or(|h|h.local_epoch()!=epoch){
+                    return Err("Original node connection or project authorization changed; reconcile again without replaying work".into());
+                }
                 state.queue.record(&input.task_id,outcome.clone()).map_err(|e|e.to_string())?;Ok(outcome)
             },
             _=>Err("Unknown client queue operation".into()),
