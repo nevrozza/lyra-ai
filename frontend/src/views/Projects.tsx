@@ -179,7 +179,7 @@ function ProjectScope({ scope,view,header,sidebarOpen,onSelect }: { scope: Scope
 }
 
 function MiniChatResizeHandle({onResize,onCommit}:{onResize:(size:MiniChatSize)=>void;onCommit:(size:MiniChatSize)=>void}){
-  const drag=useRef<{pointer:number;x:number;y:number;start:MiniChatSize;latest:MiniChatSize}|null>(null);
+  const drag=useRef<{pointer:number;x:number;y:number;start:MiniChatSize;latest:MiniChatSize|null}|null>(null);
   function bounds(button:HTMLButtonElement){
     const rect=button.closest('.react-projects')?.getBoundingClientRect();
     return rect?{size:{width:rect.width,height:rect.height},available:{width:rect.right-16,height:rect.bottom-16}}:null;
@@ -189,18 +189,19 @@ function MiniChatResizeHandle({onResize,onCommit}:{onResize:(size:MiniChatSize)=
       if(event.button!==0||!event.isPrimary)return;
       const b=bounds(event.currentTarget);if(!b)return;
       event.preventDefault();
-      drag.current={pointer:event.pointerId,x:event.clientX,y:event.clientY,start:b.size,latest:b.size};
+      drag.current={pointer:event.pointerId,x:event.clientX,y:event.clientY,start:b.size,latest:null};
       event.currentTarget.setPointerCapture(event.pointerId);
     }}
     onPointerMove={event=>{
       const d=drag.current,b=bounds(event.currentTarget);
       if(!d||d.pointer!==event.pointerId||!b||!event.currentTarget.hasPointerCapture(event.pointerId))return;
+      if(!d.latest&&event.clientX===d.x&&event.clientY===d.y)return;
       d.latest=resizeMiniChat(d.start,event.clientX-d.x,event.clientY-d.y,b.available);
       onResize(d.latest);
     }}
     onLostPointerCapture={event=>{
       const d=drag.current;if(!d||d.pointer!==event.pointerId)return;
-      drag.current=null;onCommit(d.latest);
+      drag.current=null;if(d.latest)onCommit(d.latest);
     }}
     onDoubleClick={()=>onCommit(defaultMiniChatSize)}
     onKeyDown={event=>{
