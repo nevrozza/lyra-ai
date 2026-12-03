@@ -758,7 +758,7 @@ impl Snapshot {
 
 #[cfg(test)]
 mod tests {
-    use super::{DelegationScope, Snapshot};
+    use super::{DelegationScope, RunPhase, Snapshot};
 
     #[test]
     fn chat_history_revisions_are_scoped_to_the_delegation() {
