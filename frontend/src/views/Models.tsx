@@ -37,7 +37,8 @@ function useBenchmarkWidth(){
   const [width,setWidth]=useState(()=>{try{const saved=Number(localStorage.getItem('lyra.compute.benchmark.width'));return saved>=30&&saved<=65?saved:43;}catch{return 43;}});
   const ref=useRef<HTMLDivElement>(null);
   const revision=useUi(state=>state.layoutRevision);
-  useEffect(()=>{if(revision)setWidth(43);},[revision]);
+  const seenReset=useRef(revision);
+  useEffect(()=>{if(seenReset.current!==revision){seenReset.current=revision;setWidth(43);}},[revision]);
   function change(value:number){const next=Math.max(30,Math.min(65,value));setWidth(next);try{localStorage.setItem('lyra.compute.benchmark.width',String(next));}catch{}}
   return {ref,width,change};
 }

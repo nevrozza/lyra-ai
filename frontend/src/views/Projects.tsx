@@ -25,7 +25,8 @@ export function Projects() {
   const availableDevice = pairing.data?.device_id;
   const [sidebarOpen,setSidebarOpen]=useState(()=>!matchMedia('(max-width: 720px)').matches);
   const revision=useUi(state=>state.layoutRevision);
-  useLayoutEffect(()=>{if(revision)setSidebarOpen(!matchMedia('(max-width: 720px)').matches);},[revision]);
+  const seenReset=useRef(revision);
+  useLayoutEffect(()=>{if(seenReset.current!==revision){seenReset.current=revision;setSidebarOpen(!matchMedia('(max-width: 720px)').matches);}},[revision]);
   const activeCount=useConnection(state=>scope?Object.keys(snapshotFor(state,scope)?.delegations??{}).length:0);
   return <section className="panel react-projects">
     <header className="panel-header"><h2>Проекты</h2>

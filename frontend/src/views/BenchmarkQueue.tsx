@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useRef, useEffect } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import type { Metrics } from '../api/types';
 import type { ModelActivity } from '../state/model-activity';
@@ -27,7 +27,8 @@ export function BenchmarkQueue({ data, run, mode, names, inspected }: { data: Me
   const [orders, setOrders] = useState(readOrder);
   const [collapsed,setCollapsed]=useState(()=>{try{return localStorage.getItem('lyra.compute.benchmark.collapsed')==='true';}catch{return false;}});
   const revision=useUi(state=>state.layoutRevision);
-  useEffect(()=>{if(revision)setCollapsed(false);},[revision]);
+  const seenReset=useRef(revision);
+  useEffect(()=>{if(seenReset.current!==revision){seenReset.current=revision;setCollapsed(false);}},[revision]);
   function toggle(){const next=!collapsed;setCollapsed(next);try{localStorage.setItem('lyra.compute.benchmark.collapsed',String(next));}catch{}}
   const selected = selectedModels(names, inspected, orders[mode]);
   const action = useModelMutation();

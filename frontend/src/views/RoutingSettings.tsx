@@ -1,4 +1,4 @@
-import { useState, useId, useEffect } from 'react';
+import { useState, useId, useRef, useEffect } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import type { Metrics } from '../api/types';
 import { isRs, type RoutingMode } from '../api/model-paths';
@@ -32,7 +32,8 @@ export function RoutingSettings({data,mode}: { data: Metrics; mode: RoutingMode 
   const id=useId();
   const [collapsed,setCollapsed]=useState(()=>{try{return localStorage.getItem('lyra.panel.model-roles')==='true';}catch{return false;}});
   const revision=useUi(state=>state.layoutRevision);
-  useEffect(()=>{if(revision)setCollapsed(false);},[revision]);
+  const seenReset=useRef(revision);
+  useEffect(()=>{if(seenReset.current!==revision){seenReset.current=revision;setCollapsed(false);}},[revision]);
   function toggle(){const next=!collapsed;setCollapsed(next);try{localStorage.setItem('lyra.panel.model-roles',String(next));}catch{}}
   const action = useModelMutation('routing');
   const [draft,setDraft] = useState<Partial<Roles>>({});
