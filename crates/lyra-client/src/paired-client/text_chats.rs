@@ -240,6 +240,51 @@ mod tests{
         assert_eq!(c.read(&p,Some(&id)).unwrap()["turns"][1]["status"],"cancelled");
         let (_,third)=c.begin(input("three",'c',"first","Again")).unwrap();assert_eq!(third.unwrap().messages.len(),3);
     }
+    #[test]fn hub_text_chat_uses_streaming_adapter_without_project_tools(){
+        use std::{io::{BufRead,BufReader,Write},net::TcpListener,thread,time::Duration};
+        let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint=listener.local_addr().unwrap();
+        let server=thread::spawn(move||{
+            let (mut socket,_)=listener.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut reader=BufReader::new(&socket);let mut line=String::new();
+            reader.read_line(&mut line).unwrap();
+            assert!(line.starts_with("POST /api/chat/completions HTTP/1.1"));
+            let mut size=0usize;let mut authorized=false;
+            loop{
+                line.clear();if reader.read_line(&mut line).unwrap()==0||line.trim().is_empty(){break}
+                if let Some((name,value))=line.split_once(':'){
+                    if name.eq_ignore_ascii_case("content-length"){size=value.trim().parse().unwrap();}
+                    if name.eq_ignore_ascii_case("authorization"){authorized=value.trim()=="Bearer test-secret";}
+                }
+            }
+            assert!(authorized&&size>0&&size<10000);
+            let mut bytes=vec![0;size];reader.read_exact(&mut bytes).unwrap();drop(reader);
+            let body:Value=serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["model"],"exact-model");assert_eq!(body["stream"],true);
+            assert!(body.get("tools").is_none());
+            assert_eq!(body["messages"],json!([{"role":"user","content":"Only text"}]));
+            let wire=concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Part \"}}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"two\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n");
+            write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{wire}",wire.len()).unwrap();
+        });
+        let dir=tempfile::tempdir().unwrap();
+        let c=Chats::open(dir.path()).unwrap();let p="a".repeat(32);let id="b".repeat(32);
+        c.create(&p,&id,"Streaming").unwrap();
+        let (_,run)=c.begin(input("one",'c',"exact-model","Only text")).unwrap();let run=run.unwrap();
+        let profile:super::super::api_catalog::Profile=serde_json::from_value(json!({"id":"c".repeat(32),"name":"Mock","base_url":format!("http://{endpoint}/api"),"api_key":"test-secret","protocol":"compatible"})).unwrap();
+        let mut saw_partial=false;
+        let result=api_stream::generate_round(&profile,&run.model,&run.messages,Default::default(),&[],&run.stop,|out|{
+            c.publish(&run,out);
+            if out.text=="Part "{saw_partial=true;assert_eq!(c.read(&p,Some(&id)).unwrap()["turns"][0]["text"],"Part ");}
+        });
+        assert!(saw_partial);c.finish(&run,result,false).unwrap();
+        assert_eq!(c.read(&p,Some(&id)).unwrap()["turns"][0]["text"],"Part two");
+        assert_eq!(c.read(&p,Some(&id)).unwrap()["turns"][0]["status"],"completed");
+        server.join().unwrap();
+    }
     #[test]fn hub_text_chat_restart_never_replays_running_receipt(){
         let dir=tempfile::tempdir().unwrap();let p="a".repeat(32);let id="b".repeat(32);
         let c=Chats::open(dir.path()).unwrap();c.create(&p,&id,"Offline").unwrap();
