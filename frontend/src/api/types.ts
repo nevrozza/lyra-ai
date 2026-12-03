@@ -97,7 +97,7 @@ export interface Metrics {
   cpu_percent: number | null;
   ram: Memory | null;
   gpus: { name: string; load: number | null; vram: Memory | null; temperature?: number | null }[];
-  models: { name: string; context_length?: number; expires_at?: string; size_vram?: number; context_profile?: boolean }[] | null;
+  models: { name: string; context_length?: number; expires_at?: string; size?:number; size_vram?: number; context_profile?: boolean }[] | null;
   installed_models: string[] | null;
   inference_models: string[];
   cached_ollama_models?: string[] | null;

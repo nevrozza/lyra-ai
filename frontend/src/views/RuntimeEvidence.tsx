@@ -27,7 +27,7 @@ export const RuntimeEvidence=memo(function RuntimeEvidence({name,blocked}:{name:
     {open&&<EvidenceBody name={name} blocked={blocked}/>}
   </details>;
 });
-function EvidenceBody({name,blocked}:{name:string;blocked:boolean}){
+export function EvidenceBody({name,blocked}:{name:string;blocked:boolean}){
   const runtime=useEvidence<Profile[]>(name,'runtime-profiles',true);
   const quality=useEvidence<Quality>(name,'delegation-quality',true);
   const estimate=useEstimate(name,true);

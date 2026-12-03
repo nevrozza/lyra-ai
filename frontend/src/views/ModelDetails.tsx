@@ -6,7 +6,6 @@ import type { ModelActivity } from '../state/model-activity';
 import { useEstimate, useModelMutation, useModelRecord } from '../state/model-data';
 import { QueryState } from '../components/QueryState';
 import { Switch } from '../components/Switch';
-import { RuntimeEvidence } from './RuntimeEvidence';
 
 const presets = [2048, 4096, 8192, 16384, 32768, 65536, 131072];
 const mem = (n?: number) => n == null ? '—' : (n / 2 ** 30).toFixed(2) + ' GiB';
@@ -99,6 +98,5 @@ export function ModelDetails({ name, data, run }: { name: string; data: Metrics;
     </section>
     {run?.operation_model===name&&run.model_error&&<p className="settings-feedback" data-error="true">{run.model_error}</p>}
     {action.error&&<p className="settings-feedback" data-error="true" role="alert">{action.error}</p>}
-    {saved&&<div className="compute-runtime-evidence"><RuntimeEvidence name={name} blocked={busy||!canControlModels()}/></div>}
   </section>;
 }
