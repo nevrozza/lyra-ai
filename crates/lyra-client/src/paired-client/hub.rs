@@ -8,11 +8,24 @@ pub(super) fn nodes(view: &connection::View, ready: bool) -> Value {
     match (&view.node_id,view.endpoint) {
         (Some(id),Some(endpoint)) => json!([{
             "id":id,"kind":"computer","name":"Lyra Compute","endpoint":endpoint,
+            "execution_enabled":true,"slot":0,
             "status":if ready && !view.busy && !view.failed_cleanup {"ready"} else {"offline"},
             "providers":["ollama","rustingstrata"],"workspace_mode":"paired",
             "parallel":{"ollama_max_tasks":1,"ollama_max_models":1,"rustingstrata_max_tasks":1,"requires_resource_admission":true}
         }]),
         _ => json!([])
+    }
+}
+
+pub(super) fn append_additional(nodes: &mut Value, slot: usize, view: &connection::View, ready: bool) {
+    let mut extra = self::nodes(view,ready);
+    if let Some(row) = extra.as_array_mut().and_then(|rows| rows.first_mut()) {
+        row["slot"] = json!(slot);
+        row["name"] = json!(format!("Lyra Compute · {}",slot+1));
+        row["execution_enabled"] = json!(false);
+        row["workspace_mode"] = json!("inspection_only");
+        row["parallel"] = json!({"ollama_max_tasks":0,"ollama_max_models":0,"rustingstrata_max_tasks":0,"requires_resource_admission":true});
+        if let Some(rows) = nodes.as_array_mut() { rows.push(row.clone()); }
     }
 }
 
@@ -75,7 +88,7 @@ pub(super) fn catalog(local: &Value, nodes: &Value, synced: &BTreeMap<String,u64
         row["node_duties"] = project["node_duties"].clone();
         row["status"] = json!(if matched.is_some() {"ready"} else {"registered"});
         if let Some(sessions) = row["sessions"].as_array_mut() {
-            if let Some(node) = nodes.as_array().and_then(|a| a.first()).and_then(|n| n["id"].as_str()) {
+            if let Some(node) = nodes.as_array().and_then(|a| a.iter().find(|n| n["execution_enabled"] == true)).and_then(|n| n["id"].as_str()) {
                 for session in sessions {
                     if session["job"]["node_id"] == "compute" { session["job"]["node_id"] = json!(node); }
                 }
@@ -105,6 +118,15 @@ mod tests {
         assert_eq!(result["projects"][0]["id"],7);
         assert_eq!(result["projects"][0]["node_duties"]["pc:one"],"client");
         assert_eq!(result["projects"].as_array().unwrap().len(),1);
+    }
+    #[test]
+    fn additional_nodes_advertise_inspection_not_execution() {
+        let view=connection::View { node_id:Some("pc:two".into()), endpoint:Some("192.168.1.11:8788".parse().unwrap()), ..Default::default() };
+        let mut rows=json!([]);
+        append_additional(&mut rows,1,&view,true);
+        assert_eq!(rows[0]["status"],"ready");
+        assert_eq!(rows[0]["execution_enabled"],false);
+        assert_eq!(rows[0]["parallel"]["ollama_max_tasks"],0);
     }
     #[test]
     fn inspect_targets_node_without_modifying_local_routing_options() {

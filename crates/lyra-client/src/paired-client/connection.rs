@@ -18,6 +18,7 @@ pub(super) struct View {
     pub endpoint: Option<SocketAddr>,
     pub node_id: Option<String>,
     pub probed_endpoint: Option<SocketAddr>,
+    pub probed_node_id: Option<String>,
     pub busy: bool,
     pub error: Option<String>,
     pub failed_cleanup: bool,
@@ -65,10 +66,15 @@ pub(super) struct Manager {
     commands: mpsc::Receiver<Command>,
     initial: Option<Credentials>,
     probed: Option<(Peer, std::time::Instant)>,
+    allow_workspace: bool,
 }
 
 impl Controller {
     pub(super) fn new(store: ClientStore, projects: Arc<projects::Live>) -> io::Result<(Self, Manager)> {
+        Self::with_workspace(store,projects,true)
+    }
+
+    pub(super) fn with_workspace(store: ClientStore, projects: Arc<projects::Live>, allow_workspace: bool) -> io::Result<(Self, Manager)> {
         let (initial, credential_error) = match store.load() {
             Ok(saved) => (saved, false),
             Err(error) => {
@@ -90,7 +96,7 @@ impl Controller {
         });
         let (commands, receiver) = mpsc::channel(1);
         Ok((Self { status: status_rx, ready: ready_rx, synced: synced_rx, view: view_rx, commands },
-            Manager { store, projects, status, ready, synced, view, commands: receiver, initial, probed: None }))
+            Manager { store, projects, status, ready, synced, view, commands: receiver, initial, probed: None, allow_workspace }))
     }
 
     pub(super) async fn submit(&self, action: Action) -> io::Result<()> {
@@ -101,6 +107,9 @@ impl Controller {
     }
 
     pub(super) fn handle(&self) -> Option<Handle> { self.status.borrow().handle() }
+    pub(super) fn ready_handle(&self) -> Option<Handle> {
+        self.ready.borrow().as_ref().filter(|handle| !*handle.closed().borrow()).cloned()
+    }
 }
 
 impl Manager {
@@ -110,9 +119,10 @@ impl Manager {
         let status = self.status.clone();
         let ready = self.ready.clone();
         let synced = self.synced.clone();
+        let allow_workspace = self.allow_workspace;
         let task = tokio::spawn(async move {
             client_connection::run_client(&credentials, initial, stop_rx, status, move |link| {
-                workspace::serve(link, projects.subscribe(), ready.clone(), synced.clone())
+                workspace::serve(link, projects.subscribe(), ready.clone(), synced.clone(), allow_workspace)
             }).await
         });
         Running { stop, task }
@@ -141,10 +151,12 @@ impl Manager {
                     // A cleanup failure may leave blocking work alive. Revoke
                     // its generation and require fresh owner authorization on
                     // restart, in addition to latching this process stopped.
-                    let error = match node_access::set_blocked(true) {
-                        Ok(_) => error,
-                        Err(block_error) => format!("{error}; could not persist workspace block: {block_error}"),
-                    };
+                    let error = if self.allow_workspace {
+                        match node_access::set_blocked(true) {
+                            Ok(_) => error,
+                            Err(block_error) => format!("{error}; could not persist workspace block: {block_error}"),
+                        }
+                    } else { error };
                     self.view.send_modify(|view| {
                         view.error = Some(error);
                         view.failed_cleanup = true;
@@ -169,7 +181,7 @@ impl Manager {
                     if endpoint.is_err() && running.is_some() {
                         // Do not continue a live connection with a now
                         // unreadable record, even if it worked at startup.
-                        let _ = node_access::set_blocked(true);
+                        if self.allow_workspace { let _ = node_access::set_blocked(true); }
                         if let Err(error) = self.stop_current(&mut running).await {
                             eprintln!("Credential recovery cleanup failed: {:?}", error.kind());
                         }
@@ -210,8 +222,10 @@ impl Manager {
                 self.view.send_modify(|view| view.failed_cleanup = true);
                 // Failed teardown is not a reason to preserve the old
                 // workspace grant for a future client process.
-                if let Err(block_error) = node_access::set_blocked(true) {
-                    return Err(io::Error::other(format!("{error}; could not persist workspace block: {block_error}")));
+                if self.allow_workspace {
+                    if let Err(block_error) = node_access::set_blocked(true) {
+                        return Err(io::Error::other(format!("{error}; could not persist workspace block: {block_error}")));
+                    }
                 }
                 return Err(error);
             }
@@ -266,11 +280,12 @@ impl Manager {
                     return Err(io::Error::other("Forget the existing compute PC first"));
                 }
                 self.probed = None;
-                self.view.send_modify(|view| view.probed_endpoint = None);
+                self.view.send_modify(|view| { view.probed_endpoint = None; view.probed_node_id = None; });
                 let peer = client_tls::discover(endpoint).await
                     .map_err(|_| io::Error::other("Lyra PC not found at this address. Check the IP, port and remote access."))?;
+                let id = format!("pc:{}",peer.fingerprint());
                 self.probed = Some((peer, std::time::Instant::now()));
-                self.view.send_modify(|view| view.probed_endpoint = Some(endpoint));
+                self.view.send_modify(|view| { view.probed_endpoint = Some(endpoint); view.probed_node_id = Some(id); });
                 Ok(())
             }
             Action::Pair { endpoint, code } => {
@@ -284,7 +299,7 @@ impl Manager {
                     .ok_or_else(|| io::Error::other("Check the PC address again before entering a pairing code"))?;
                 // Pairing grants new projects by default, but never silently
                 // transfer existing enabled workspace grants to a new PC.
-                node_access::set_blocked(true)?;
+                if self.allow_workspace { node_access::set_blocked(true)?; }
                 let mut persistence_failed = false;
                 let enrolled = client_tls::enroll_code(peer, &code, |peer, token| {
                     let result = self.store.save(peer, token);
@@ -299,8 +314,8 @@ impl Manager {
                 let link = enrolled.map_err(|_| io::Error::other("Pairing failed. Check the code and PC; if it shows paired, revoke there and generate a new code."))?;
                 let credentials = self.store.load()?.ok_or_else(|| io::Error::other("Saved pairing could not be loaded"))?;
                 self.probed = None;
-                self.view.send_modify(|view| view.probed_endpoint = None);
-                let access = if self.projects.has_enabled_projects() {
+                self.view.send_modify(|view| { view.probed_endpoint = None; view.probed_node_id = None; });
+                let access = if !self.allow_workspace || self.projects.has_enabled_projects() {
                     Ok(())
                 } else {
                     node_access::set_blocked(false).map(|_| ())
@@ -309,6 +324,7 @@ impl Manager {
                 access
             }
             Action::Access(enabled) => {
+                if !self.allow_workspace { return Err(io::Error::other("Additional connections are inspection-only")); }
                 if enabled && (running.is_none() || self.store.load()?.is_none()) {
                     return Err(io::Error::other("Pair a compute PC before granting workspace access"));
                 }
@@ -334,8 +350,8 @@ impl Manager {
             Action::Relocate(endpoint) => self.relocate(endpoint, running).await,
             Action::Forget => {
                 self.probed = None;
-                self.view.send_modify(|view| view.probed_endpoint = None);
-                node_access::set_blocked(true)?;
+                self.view.send_modify(|view| { view.probed_endpoint = None; view.probed_node_id = None; });
+                if self.allow_workspace { node_access::set_blocked(true)?; }
                 self.stop_current(running).await?;
                 self.store.clear()
             }

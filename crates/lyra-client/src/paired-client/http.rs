@@ -27,6 +27,8 @@ pub(super) struct StateData {
     pub(super) local_mcp: LocalMcp,
     pub(super) projects: Arc<projects::Live>,
     pub(super) control: connection::Controller,
+    pub(super) additional: Vec<connection::Controller>,
+    pub(super) pairing_lock: tokio::sync::Mutex<()>,
     // Long-running waits must leave room for task status/cancellation.
     pub(super) long_calls: Arc<tokio::sync::Semaphore>,
 }
@@ -55,6 +57,7 @@ pub(super) fn routes(state: Shared) -> Router {
         .route("/local/token", post(token))
         .route("/local/probe", post(probe))
         .route("/local/pair", post(pair))
+        .route("/local/compute-slots/{slot}", post(additional_action))
         .route("/local/forget", post(forget))
         .route("/local/endpoint", post(relocate))
         .route("/local/reconnect", post(reconnect))
@@ -78,8 +81,74 @@ async fn local_only(State(state): State<Shared>, request: Request, next: Next) -
     }
 }
 
-fn ready_handle(state: &StateData) -> Option<Handle> {
-    state.control.ready.borrow().as_ref().filter(|handle| !*handle.closed().borrow()).cloned()
+fn ready_handle(state: &StateData) -> Option<Handle> { state.control.ready_handle() }
+
+fn controller(state: &StateData, slot: usize) -> Option<&connection::Controller> {
+    if slot == 0 { Some(&state.control) } else { state.additional.get(slot-1) }
+}
+
+fn all_controllers(state: &StateData) -> impl Iterator<Item=&connection::Controller> {
+    std::iter::once(&state.control).chain(state.additional.iter())
+}
+
+fn execution_nodes(state: &StateData, primary_ready: bool) -> Value {
+    let mut nodes = hub::nodes(&state.control.view.borrow(),primary_ready);
+    for (index,control) in state.additional.iter().enumerate() {
+        hub::append_additional(&mut nodes,index+1,&control.view.borrow(),control.ready_handle().is_some());
+    }
+    nodes
+}
+
+fn slot_view(slot: usize, control: &connection::Controller) -> Value {
+    let view=control.view.borrow().clone();
+    json!({"slot":slot,"compute_endpoint":view.endpoint,"node_id":view.node_id,
+        "probed_endpoint":view.probed_endpoint,"pairing_busy":view.busy,"failed_cleanup":view.failed_cleanup,
+        "credential_error":view.credential_error,"error":view.error,
+        "online":control.ready_handle().is_some() && !view.busy && !view.failed_cleanup,
+        "compute_status":control.ready_handle().and_then(|h|h.compute_status())})
+}
+
+// Keep probe/pair operations serialized across slots. A cancelled HTTP
+// request must not release this lock while the owner actor is enrolling.
+async fn submit_pairing(state: Shared, slot: usize, action: connection::Action) -> Result<(),ApiError> {
+    tokio::spawn(async move {
+        let _lock=state.pairing_lock.lock().await;
+        let control=controller(&state,slot).ok_or_else(||failed("Unknown compute slot"))?;
+        if matches!(&action,connection::Action::Pair{..}) {
+            let view=control.view.borrow().clone();
+            let id=view.probed_node_id.as_deref().ok_or_else(||failed("Check compute address first"))?;
+            if all_controllers(&state).enumerate().any(|(index,other)|index!=slot && other.view.borrow().node_id.as_deref()==Some(id)) {
+                return Err(failed("This compute identity is already paired in another slot"));
+            }
+        }
+        control.submit(action).await.map_err(failed)
+    }).await.map_err(|_|failed("Pairing operation outcome unknown"))?
+}
+
+#[derive(Deserialize)]
+#[serde(tag="action",rename_all="snake_case",deny_unknown_fields)]
+enum SlotAction {
+    Probe {endpoint:SocketAddr},
+    Pair {endpoint:SocketAddr,code:String},
+    Relocate {endpoint:SocketAddr},
+    Reconnect,
+    Forget,
+}
+
+async fn additional_action(State(state): State<Shared>, Path(slot):Path<usize>, Json(input):Json<SlotAction>) -> Result<StatusCode,ApiError> {
+    if slot==0 || controller(&state,slot).is_none() { return Err(failed("Unknown additional compute slot")); }
+    let action=match input {
+        SlotAction::Probe{endpoint}=>connection::Action::Probe(endpoint),
+        SlotAction::Pair{endpoint,code}=>{
+            if code.len()>16 { return Err(failed("Invalid pairing code")); }
+            connection::Action::Pair{endpoint,code}
+        },
+        SlotAction::Relocate{endpoint}=>connection::Action::Relocate(endpoint),
+        SlotAction::Reconnect=>connection::Action::Reconnect,
+        SlotAction::Forget=>connection::Action::Forget,
+    };
+    submit_pairing(state,slot,action).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn status(State(state): State<Shared>) -> Result<Json<Value>, ApiError> {
@@ -107,7 +176,8 @@ async fn status(State(state): State<Shared>) -> Result<Json<Value>, ApiError> {
     Ok(Json(json!({
         "transport": transport,
         "compute_status": compute_status,
-        "execution_nodes": hub::nodes(&view,handle.is_some() && access),
+        "execution_nodes": execution_nodes(&state,handle.is_some() && access),
+        "compute_slots": state.additional.iter().enumerate().map(|(index,control)|slot_view(index+1,control)).collect::<Vec<_>>(),
         "chat_epoch": chat_epoch,
         "endpoint": format!("http://{}/mcp", state.owner.host()),
         "compute_endpoint": view.endpoint,
@@ -131,13 +201,13 @@ async fn status(State(state): State<Shared>) -> Result<Json<Value>, ApiError> {
 struct Pair { endpoint: SocketAddr, code: String }
 
 async fn probe(State(state): State<Shared>, Json(input): Json<Relocate>) -> Result<StatusCode, ApiError> {
-    state.control.submit(connection::Action::Probe(input.endpoint)).await.map_err(failed)?;
+    submit_pairing(state,0,connection::Action::Probe(input.endpoint)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn pair(State(state): State<Shared>, Json(input): Json<Pair>) -> Result<StatusCode, ApiError> {
     if input.code.len() > 16 { return Err(failed("Invalid pairing code")); }
-    state.control.submit(connection::Action::Pair { endpoint: input.endpoint, code: input.code }).await.map_err(failed)?;
+    submit_pairing(state,0,connection::Action::Pair { endpoint: input.endpoint, code: input.code }).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -156,7 +226,7 @@ async fn reconnect(State(state): State<Shared>) -> Result<StatusCode, ApiError> 
 }
 
 async fn forget(State(state): State<Shared>) -> Result<StatusCode, ApiError> {
-    state.control.submit(connection::Action::Forget).await.map_err(failed)?;
+    submit_pairing(state,0,connection::Action::Forget).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -184,8 +254,7 @@ async fn engine(State(state): State<Shared>, Json(input): Json<EngineRequest>) -
 struct NodeDutiesInput { client_project_id: String, node_id: String, duties: String }
 
 async fn set_node_duties(State(state): State<Shared>, Json(input): Json<NodeDutiesInput>) -> Result<Json<Value>, ApiError> {
-    let view = state.control.view.borrow().clone();
-    if view.busy || view.node_id.as_deref() != Some(input.node_id.as_str()) {
+    if !all_controllers(&state).any(|control| {let view=control.view.borrow(); !view.busy && view.node_id.as_deref()==Some(input.node_id.as_str())}) {
         return Err((StatusCode::CONFLICT,"Execution node changed; refresh the client".into()));
     }
     let duties = state.projects.set_node_duties(&input.client_project_id,&input.node_id,&input.duties).map_err(failed)?;
@@ -243,7 +312,7 @@ async fn client_chat(State(state): State<Shared>, Json(input): Json<ChatInput>) 
                     hub::import_legacy(&state.projects,node,&synced,&data).map_err(failed)?;
                 }
                 let (local,_) = state.projects.view();
-                let nodes = hub::nodes(&view,true);
+                let nodes = execution_nodes(&state,true);
                 let catalog = hub::catalog(&local,&nodes,&synced,Some(&data));
                 // Only synchronized rows with actual host chats enter the
                 // legacy chat screen; offline projects are in the local list.
@@ -362,7 +431,7 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(mut message):
         return register_project(&state, &message);
     }
     if message["method"] == "tools/call" && message["params"]["name"] == "list_execution_nodes" {
-        return tool_reply(&message["id"],Ok(json!({"execution_nodes":hub::nodes(&state.control.view.borrow(),ready_handle(&state).is_some() && node_access::status().is_ok_and(|gate| !gate.blocked))})));
+        return tool_reply(&message["id"],Ok(json!({"execution_nodes":execution_nodes(&state,ready_handle(&state).is_some() && node_access::status().is_ok_and(|gate| !gate.blocked))})));
     }
     if message["method"] == "tools/call" && message["params"]["name"] == "list_projects" {
         return list_client_projects(&state,&message).await;
@@ -383,13 +452,21 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(mut message):
                     inspect["inputSchema"]["properties"]["node_id"] = json!({"type":"string","description":"Exact client execution node ID. Omit only for the current single-PC compatibility adapter."});
                 }
                 tools.push(registration_tool());
-                tools.push(json!({"name":"list_execution_nodes","description":"List client-owned execution nodes and their current availability, independent of any compute connection. Only ready nodes can run work.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true}}));
+                tools.push(json!({"name":"list_execution_nodes","description":"List client-owned execution nodes and their current availability, independent of any compute connection. Only ready nodes with execution_enabled:true can run work. Additional inspection-only PCs expose their own settings but receive no project files.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true}}));
             }
         }
         return Json(reply).into_response();
     }
-    let view = state.control.view.borrow().clone();
-    let Some(handle) = ready_handle(&state).filter(|_| !view.busy && !view.failed_cleanup && view.node_id.is_some()) else {
+    // Inspect is the only RPC routed to an auxiliary peer. All mutation,
+    // task and chat operations still use the primary project adapter.
+    let selected = if message["method"] == "tools/call" && message["params"]["name"] == "inspect" {
+        if let Some(id) = message["params"]["arguments"].get("node_id") {
+            all_controllers(&state).find(|control| control.view.borrow().node_id.as_deref()==id.as_str() && id.is_string())
+        } else { Some(&state.control) }
+    } else { Some(&state.control) };
+    let Some(selected)=selected else { return tool_reply(&message["id"],Err("Unknown execution node; refresh list_execution_nodes".into())); };
+    let view = selected.view.borrow().clone();
+    let Some(handle) = selected.ready_handle().filter(|_| !view.busy && !view.failed_cleanup && view.node_id.is_some()) else {
         return (StatusCode::SERVICE_UNAVAILABLE, "Compute PC is not ready").into_response();
     };
     if let Err(error) = hub::route_compute(&mut message,view.node_id.as_deref()) {
@@ -457,7 +534,7 @@ async fn list_client_projects(state: &StateData, message: &Value) -> Response {
     let (local,_) = state.projects.view();
     let current = state.control.view.borrow().clone();
     if current.node_id != view.node_id || current.busy { remote = None; }
-    let nodes = hub::nodes(&current,remote.is_some());
+    let nodes = execution_nodes(state,remote.is_some() && current.node_id==view.node_id);
     tool_reply(id,Ok(hub::catalog(&local,&nodes,&synced,remote.as_ref())))
 }
 

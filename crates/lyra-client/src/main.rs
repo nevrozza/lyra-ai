@@ -170,13 +170,24 @@ async fn serve(data: PathBuf, store: ClientStore, port: u16, desktop: bool) -> i
     if port == 0 { return Err(io::Error::other("Use a nonzero loopback port")); }
     lyra_protocol::client_connection::init_connection_log(&data);
     let local_mcp = LocalMcp::open(&data)?;
-    let projects = Arc::new(projects::Live::open(data)?);
+    let projects = Arc::new(projects::Live::open(data.clone())?);
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
     let owner = owner_http::Owner::new(listener.local_addr()?)?;
     let (control, supervisor) = connection::Controller::new(store, projects.clone())?;
     let (stop, stop_rx) = watch::channel(false);
+    let mut additional = Vec::new();
+    let mut supervisors = tokio::task::JoinSet::new();
+    // Each slot has a separate credential store and supervisor. Until the
+    // client-wide task scheduler exists, only the legacy primary can work.
+    for slot in 1..=7 {
+        let (controller, manager) = connection::Controller::with_workspace(
+            ClientStore::open_slot(&data,slot)?, projects.clone(), false)?;
+        supervisors.spawn(manager.run(stop_rx.clone()));
+        additional.push(controller);
+    }
     let state = Arc::new(http::StateData {
-        owner, local_mcp, projects, control,
+        owner, local_mcp, projects, control, additional,
+        pairing_lock: tokio::sync::Mutex::new(()),
         long_calls: Arc::new(tokio::sync::Semaphore::new(2)),
     });
     let parent = if desktop {
@@ -201,8 +212,16 @@ async fn serve(data: PathBuf, store: ClientStore, port: u16, desktop: bool) -> i
     let server = async { axum::serve(listener, http::routes(state).into_make_service()).await };
     let manager = supervisor.run(stop_rx);
     tokio::pin!(manager);
+    let mut primary_done = false;
     let result = tokio::select! {
-        result = &mut manager => return result,
+        result = &mut manager => { primary_done = true; result },
+        result = supervisors.join_next(), if !supervisors.is_empty() => {
+            match result {
+                Some(Ok(Err(error))) => Err(error),
+                Some(Err(error)) => Err(io::Error::other(error)),
+                _ => Err(io::Error::other("Additional compute supervisor stopped")),
+            }
+        },
         result = server => result,
         result = tokio::signal::ctrl_c() => result,
         _ = async {
@@ -213,6 +232,10 @@ async fn serve(data: PathBuf, store: ClientStore, port: u16, desktop: bool) -> i
         } => Ok(()),
     };
     stop.send_replace(true);
-    manager.await?;
+    let primary_result = if primary_done { Ok(()) } else { manager.await };
+    while let Some(joined) = supervisors.join_next().await {
+        if let Ok(Err(error)) = joined { eprintln!("Additional compute shutdown: {:?}",error.kind()); }
+    }
+    primary_result?;
     result
 }
