@@ -7,6 +7,7 @@ import { useConnection, usePairing, useProjectScope, useWritable } from '../stat
 import { keys } from '../state/query';
 import { useUi } from '../state/ui';
 import { QueryState } from '../components/QueryState';
+import { Chevron } from '../components/PanelCollapse';
 import { ChatComposer, LiveChat } from './ChatComposer';
 import { ProjectActions, ProjectChatActions, ProjectGroupActions, GroupContextEntry } from './ProjectActions';
 import { useCommandHost } from '../state/command-host';
@@ -151,12 +152,12 @@ function ProjectScope({ scope,view,header,sidebarOpen,onSelect }: { scope: Scope
             const { ungrouped, groups } = groupChats(visibleChats(project));
             const isCollapsed = collapsed?.includes(project.id) ?? false;
             const chats=visibleChats(project);
-            return <Fragment key={project.id}><div className="react-project-heading"><button className="react-project-toggle" type="button" aria-expanded={!isCollapsed} onClick={()=>toggleProject(id,project.id)}><span className="compute-tree-label"><TreeIcon kind="project"/>{project.name}</span><span className="project-group-chevron" aria-hidden="true">▸</span><TreeStatus scope={scope} project={project} chats={chats}/></button>
+            return <Fragment key={project.id}><div className="react-project-heading"><button className="react-project-toggle" type="button" aria-expanded={!isCollapsed} onClick={()=>toggleProject(id,project.id)}><span className="compute-tree-label"><TreeIcon kind="project"/>{project.name}</span><Chevron className="project-group-chevron"/><TreeStatus scope={scope} project={project} chats={chats}/></button>
               <ProjectActions scope={scope} project={project} writable={writable} archiveView={archived}/></div>
               <div className="project-tree-branch" data-collapsed={isCollapsed} inert={isCollapsed} aria-hidden={isCollapsed}><div>
               {ungrouped.map(chat => chatButton(project, chat))}
               {groups.map(([groupId, group])=>{const groupKey=project.id+'/'+groupId,closed=collapsedGroups?.includes(groupKey)??false;return <div className="compute-group" key={groupId}>
-                <div className="compute-group-heading"><button className="react-project-toggle" type="button" aria-expanded={!closed} title={group.name} onClick={()=>toggleGroup(id,groupKey)}><span className="compute-tree-label"><TreeIcon kind="group"/>{group.name}</span><span className="project-group-chevron" aria-hidden="true">▸</span><TreeStatus scope={scope} project={project} chats={group.chats}/></button>
+                <div className="compute-group-heading"><button className="react-project-toggle" type="button" aria-expanded={!closed} title={group.name} onClick={()=>toggleGroup(id,groupKey)}><span className="compute-tree-label"><TreeIcon kind="group"/>{group.name}</span><Chevron className="project-group-chevron"/><TreeStatus scope={scope} project={project} chats={group.chats}/></button>
                 <ProjectGroupActions scope={scope} project={project} group={{id:groupId,name:group.name}} writable={writable} archiveView={archived}/></div>
                 <div className="project-tree-branch" data-collapsed={closed} inert={closed} aria-hidden={closed}><div className="compute-group-chats"><GroupContextEntry scope={scope} project={project} group={{id:groupId,name:group.name}} writable={writable&&!archived&&!project.archived}/>{group.chats.map(chat=>chatButton(project,chat))}</div></div>
               </div>})}

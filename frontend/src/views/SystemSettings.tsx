@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { Switch } from '../components/Switch';
+import { PersistentDetails } from '../components/PanelCollapse';
 import { QueryState } from '../components/QueryState';
 import { useConnection } from '../state/connections';
 import { canControlModels, ownerControls, readModel } from '../api/global';
@@ -19,7 +20,7 @@ export function EngineStartup() {
     if (!saved) return;
     if ((await action.perform<Startup>('/local/engine-startup', { ...saved, [engine]: value })).ok) await query.refetch();
   }
-  return <details className="model-roles system-resources">
+  return <PersistentDetails name="engine-startup" className="model-roles system-resources">
     <summary className="compact-settings-summary"><span>Запуск вместе с Lyra</span><span className="compact-settings-value">{saved?[...(saved.ollama?['Ollama']:[]),...(saved.rustingstrata?['RS']:[])].join(' · ')||'Нет':'—'}</span></summary>
     <div className="resource-settings-form">
       <QueryState data={saved} pending={query.isPending} error={query.error}>
@@ -29,7 +30,7 @@ export function EngineStartup() {
       <p className="secondary">Применяется при следующем запуске Lyra. Запускаются только движки, без загрузки моделей.</p>
       {action.error && <p className="settings-feedback" data-error="true">{action.error}</p>}
     </div>
-  </details>;
+  </PersistentDetails>;
 }
 
 type Resources = { vram_percent: number; ram_percent: number; hybrid: boolean; collect_runtime: boolean; apply_runtime: boolean };
@@ -57,7 +58,7 @@ export function ResourceSettings({ data }: { data?: Metrics }) {
   const dirty = saved && current && (Object.keys(current) as (keyof Resources)[]).some(key => current[key] !== saved[key]);
   const disabled = !canControlModels() || modelBusy(run) || action.pending;
   const patch = <K extends keyof Resources>(key: K, value: Resources[K]) => setDraft(old => ({ ...old, [key]: value }));
-  return <details className="model-roles system-resources"><summary className="compact-settings-summary"><span>Управление ресурсами</span><span className="compact-settings-value">{dirty ? 'Есть изменения' : saved ? `VRAM ${saved.vram_percent}% · RAM ${saved.ram_percent}%` : '—'}</span></summary>
+  return <PersistentDetails name="resource-settings" className="model-roles system-resources"><summary className="compact-settings-summary"><span>Управление ресурсами</span><span className="compact-settings-value">{dirty ? 'Есть изменения' : saved ? `VRAM ${saved.vram_percent}% · RAM ${saved.ram_percent}%` : '—'}</span></summary>
     <div className="resource-settings-form">
       <QueryState data={saved} pending={query.isPending} error={query.error}>
         {current && <form className="react-editor-body" onSubmit={async event => { event.preventDefault(); if ((await action.perform<Resources>('/model/resources', current)).ok) { await query.refetch(); setDraft({}); } }}>
@@ -71,11 +72,11 @@ export function ResourceSettings({ data }: { data?: Metrics }) {
           <Switch label="Учитывать статистику в Auto" checked={current.apply_runtime} disabled={disabled} onChange={value => patch('apply_runtime',value)} help="Уточняет потребности в памяти по наблюдениям, не меняет одобрение скорости."/>
           <div className="model-actions"><button className="unload" type="submit" disabled={disabled || !dirty}>Применить</button>
             <button type="button" className="unload" disabled={action.pending || query.isFetching} onClick={async()=>{if(dirty&&!window.confirm('Сбросить несохранённые изменения?'))return;await query.refetch();setDraft({});}}>Обновить</button></div>
-          <details className="settings-secondary-actions"><summary>Статистика всех моделей</summary><div className="model-actions"><button type="button" className="unload" disabled={!online||exporting} onClick={()=>void exportAll()}>Экспорт статистики</button><button type="button" className="unload" disabled={disabled} onClick={()=>void resetAll()}>Очистить всю статистику</button></div></details>
+          <PersistentDetails name="resource-statistics" className="settings-secondary-actions"><summary>Статистика всех моделей</summary><div className="model-actions"><button type="button" className="unload" disabled={!online||exporting} onClick={()=>void exportAll()}>Экспорт статистики</button><button type="button" className="unload" disabled={disabled} onClick={()=>void resetAll()}>Очистить всю статистику</button></div></PersistentDetails>
           {feedback&&<p className="secondary" role="status">{feedback}</p>}
         </form>}
       </QueryState>
       {action.error && <p className="settings-feedback" data-error="true">{action.error}</p>}
     </div>
-  </details>;
+  </PersistentDetails>;
 }
