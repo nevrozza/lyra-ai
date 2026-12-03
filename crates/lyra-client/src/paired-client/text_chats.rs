@@ -44,7 +44,7 @@ struct Chat{id:String,project:String,name:String,turns:Vec<Turn>}
 struct Data{chats:Vec<Chat>}
 struct State{data:Data,active:BTreeMap<String,Arc<AtomicBool>>,storage_failed:bool}
 pub(super) struct Chats{path:PathBuf,state:Mutex<State>}
-struct Run{project:String,chat:String,request:String,model:String,sequence:u64,messages:Vec<Value>,stop:Arc<AtomicBool>}
+struct Run{project:String,chat:String,request:String,model:String,sequence:u64,previous_completed:bool,messages:Vec<Value>,stop:Arc<AtomicBool>}
 enum Adapter{Api(Reservation),Compute(Handle,lyra_workspace::pi_runtime::Runtime),Webui(Arc<super::webui_session::Reservation>)}
 fn text_node(id:&str)->bool{task_queue::node_id(id)||super::webui_session::webui_node(id)}
 
@@ -159,6 +159,7 @@ impl Chats{
         if c.turns.len()>=MAX_TURNS{return Err(invalid("Conversation limit reached; create a new chat"))}
         if busy_node(&s,&input.node_id){return Err(invalid("Selected node already has an active text generation"))}
         let sequence=context.as_ref().map(|c|c.sequence).unwrap_or(0);
+        let previous_completed=context.as_ref().is_some_and(|c|c.previous_completed);
         let messages=if let Some(context)=context{context.text_messages(&input.prompt)?}else{history(c,&input.prompt)?};
         let mut next=s.data.clone();
         chat_mut(&mut next,&input.project_id,&input.chat_id)?.turns.push(Turn{request_id:input.request_id.clone(),node_id:input.node_id,model:input.model.clone(),prompt:input.prompt,status:Phase::Running,sequence,text:String::new(),reasoning:String::new(),usage:None,finish_reason:None,error:None});
@@ -168,7 +169,7 @@ impl Chats{
         let stop=Arc::new(AtomicBool::new(false));
         s.active.insert(input.chat_id.clone(),stop.clone());
         let initial=view(&s,&input.project_id,Some(&input.chat_id))?;
-        Ok((initial,Some(Run{project:input.project_id,chat:input.chat_id,request:input.request_id,model:input.model,sequence,messages,stop})))
+        Ok((initial,Some(Run{project:input.project_id,chat:input.chat_id,request:input.request_id,model:input.model,sequence,previous_completed,messages,stop})))
     }
     fn publish(&self,run:&Run,out:&Output){
         let mut s=self.state.lock().expect("text chats");
@@ -227,7 +228,7 @@ impl Chats{
                 let guard=admission.clone();
                 let check=Arc::new(move||guard.check());
                 super::pi_runner::run_chat(runtime,handle.clone(),&run.project,&run.chat,&run.model,
-                    run.sequence,&run.messages,check,&run.stop,|out|{
+                    run.sequence,run.previous_completed,&run.messages,check,&run.stop,|out|{
                         if admission.revoked(){run.stop.store(true,Ordering::Release);}else{this.publish(&run,out);}
                     }).await
             }else{

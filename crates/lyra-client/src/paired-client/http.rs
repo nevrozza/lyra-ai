@@ -395,7 +395,7 @@ enum ProjectChatAction{
     SendText{input:task_queue::ChatSend},
     StopText{project_id:String,chat_id:String,request_id:String},
 }
-pub(super) struct ConversationContext{pub sequence:u64,pairs:Vec<(String,String)>,global:Option<String>}
+pub(super) struct ConversationContext{pub sequence:u64,pub previous_completed:bool,pairs:Vec<(String,String)>,global:Option<String>}
 impl ConversationContext{
     fn from_turns(turns:&[Value],input:&task_queue::ChatSend,mode:&str)->std::io::Result<Self>{
         let mut duplicate=false;
@@ -417,7 +417,8 @@ impl ConversationContext{
             let text=t["text"].as_str().filter(|s|!s.is_empty())?;
             Some((t["prompt"].as_str()?.to_owned(),text.to_owned()))
         }).collect();
-        Ok(Self{sequence,pairs,global:None})
+        let previous_completed=turns.iter().any(|t|t["sequence"].as_u64()==sequence.checked_sub(1)&&t["status"]=="completed");
+        Ok(Self{sequence,previous_completed,pairs,global:None})
     }
     pub(super) fn text_messages(&self,prompt:&str)->std::io::Result<Vec<Value>>{
         let user=json!({"role":"user","content":prompt});
@@ -1016,6 +1017,7 @@ mod conversation_mode_tests{
         let mut turns=vec![json!({"request_id":"one","sequence":1,"mode":"chat","status":"completed","prompt":"first","text":"answer"}),json!({"request_id":"two","sequence":2,"mode":"work","status":"completed","prompt":"change","text":"handoff"}),json!({"request_id":"three","sequence":3,"mode":"chat","status":"failed","prompt":"failed","text":"partial"})];
         let context=ConversationContext::from_turns(&turns,&input("new"),"work").unwrap();
         assert_eq!(context.sequence,4);
+        assert!(!context.previous_completed);
         let messages=context.text_messages("next").unwrap();
         assert_eq!(messages.len(),5);
         assert_eq!(messages[3]["content"],"handoff");
