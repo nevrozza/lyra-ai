@@ -346,6 +346,14 @@ struct LocalRecord {
 
 /// Owner-only external provider registry. Same OS-specific credential
 /// protection and atomic writes as device credentials; never shared with peers.
+/// Separate native Open WebUI session credentials; never accessible via MCP.
+pub struct WebuiSessionStore { store: Store }
+impl WebuiSessionStore {
+    pub fn open(base:&Path)->io::Result<Self>{Ok(Self{store:Store::open(base,"webui-session")?})}
+    pub fn read<T:DeserializeOwned>(&self)->io::Result<Option<T>>{self.store.read()}
+    pub fn write(&self,value:&impl Serialize)->io::Result<()>{self.store.write(value)}
+}
+
 pub struct ExternalApiStore { store: Store }
 impl ExternalApiStore {
     pub fn open(base:&Path)->io::Result<Self>{Ok(Self{store:Store::open(base,"external-api")?})}
