@@ -102,9 +102,10 @@ pub(super) async fn reconcile<F:Fn()->Option<Handle>+Sync>(queue:&Queue,id:&str,
 /// API execution is local to the Client, so the durable assignment ID is
 /// the receipt. A lost worker is uncertain; a joined worker cannot mutate
 /// after it exits. No provider retry or substitute model is attempted.
+pub(super) enum ExternalReservation{Api(super::api_catalog::Reservation),Webui(super::webui_session::Reservation)}
 pub(super) async fn execute_api(
     queue:std::sync::Arc<Queue>,projects:std::sync::Arc<super::projects::Live>,
-    reservation:super::api_catalog::Reservation,work:super::task_queue::ApiDispatch,
+    reservation:ExternalReservation,work:super::task_queue::ApiDispatch,
 )->io::Result<()>{
     use super::{api_workspace::{Access,Scope,Mode},api_stream::Options};
     let id=work.id.clone();let node=work.assignment.node_id.clone();
@@ -117,14 +118,19 @@ pub(super) async fn execute_api(
         prompt.push_str("\n\nReturn a concise handoff: completed work, exact changed paths, actual checks, remaining blockers. Do not claim tests ran; this adapter has no native command capability.");
         let mut last_publish:Option<std::time::Instant>=None;
         let mut last_tools=Vec::new();
-        let output=access.run(&reservation.profile,&work.assignment.model,&[json!({"role":"user","content":prompt})],
-            Options::default(),&std::sync::atomic::AtomicBool::new(false),|part|{
+        let messages=[json!({"role":"user","content":prompt})];
+        let stop=std::sync::atomic::AtomicBool::new(false);
+        let publish=|part:&super::api_stream::Output|{
                 if last_tools!=part.tool_activity||last_publish.is_none_or(|last|last.elapsed()>=Duration::from_millis(150)){
                     queue_for_worker.publish_api_progress(&work.id,&work.assignment.node_id,&part.text,&part.reasoning,&part.tool_activity);
                     last_tools.clone_from(&part.tool_activity);
                     last_publish=Some(std::time::Instant::now());
                 }
-            })?;
+            };
+        let output=match &reservation{
+            ExternalReservation::Api(r)=>access.run(&r.profile,&work.assignment.model,&messages,Options::default(),&stop,publish),
+            ExternalReservation::Webui(r)=>access.run_webui(r,&work.assignment.model,&messages,&stop,publish),
+        }?;
         Ok::<_,io::Error>(output)
         // The reservation and workspace lease outlive the actual worker.
     }).await;

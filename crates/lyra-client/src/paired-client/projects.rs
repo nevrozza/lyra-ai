@@ -32,6 +32,8 @@ struct Entry {
     worker_nodes: BTreeSet<String>,
     #[serde(default, skip_serializing_if="BTreeSet::is_empty")]
     api_grants:BTreeSet<String>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    webui_work_grant:Option<String>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -114,6 +116,7 @@ impl Registry {
         for (index, entry) in self.entries.iter().enumerate() {
             if entry.worker_nodes.len()>8||entry.worker_nodes.iter().any(|id|!valid_node_id(id)){return Err(invalid("Invalid Compute worker grants"));}
             if entry.api_grants.iter().filter(|id|valid_api_id(id)).count()>8||entry.api_grants.iter().filter(|id|super::webui_session::webui_node(id)).count()>1||entry.api_grants.iter().any(|id|!valid_external_id(id)){return Err(invalid("Invalid external API grants"))}
+            if entry.webui_work_grant.as_ref().is_some_and(|id|!super::webui_session::webui_node(id)||!entry.api_grants.contains(id)){return Err(invalid("Invalid native Work grant"))}
             if entry.node_duties.len() > MAX_DUTY_NODES { return Err(invalid("Too many saved node duties")); }
             for (id,text) in &entry.node_duties { validate_duties(id,text)?; }
             if !entry.root.is_absolute() || entry.root.to_str().is_none() || entry.identity.is_empty()
@@ -164,7 +167,7 @@ impl Registry {
             getrandom::fill(&mut random).map_err(|error| invalid(error.to_string()))?;
             let id = random.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
             let name = name.unwrap_or_else(|| root.file_name().unwrap_or_default().to_string_lossy().into_owned());
-            self.entries.push(Entry { id: id.clone(), name, root, identity, enabled: true, native_checks, parallel_allowed:true, node_duties: BTreeMap::new(),worker_nodes:BTreeSet::new(),api_grants:BTreeSet::new() });
+            self.entries.push(Entry { id: id.clone(), name, root, identity, enabled: true, native_checks, parallel_allowed:true, node_duties: BTreeMap::new(),worker_nodes:BTreeSet::new(),api_grants:BTreeSet::new(),webui_work_grant:None });
             Ok(id)
         }
     }
@@ -175,14 +178,14 @@ impl Registry {
         // Keep the old binding as a tombstone; never reassign its ID.
         entry.enabled = false;
         entry.worker_nodes.clear();
-        entry.api_grants.clear();
+        entry.api_grants.clear();entry.webui_work_grant=None;
         self.save(data)
     }
 
     pub(super) fn view(&self) -> serde_json::Value {
         serde_json::Value::Array(self.entries.iter().map(|entry| serde_json::json!({
             "id": entry.id, "name": entry.name, "root": entry.root,
-            "enabled": entry.enabled, "native_checks": entry.native_checks, "parallel_allowed":entry.parallel_allowed, "node_duties": entry.node_duties,"worker_nodes":entry.worker_nodes,"api_grants":entry.api_grants,
+            "enabled": entry.enabled, "native_checks": entry.native_checks, "parallel_allowed":entry.parallel_allowed, "node_duties": entry.node_duties,"worker_nodes":entry.worker_nodes,"api_grants":entry.api_grants,"webui_work_grant":entry.webui_work_grant,
         })).collect())
     }
 
@@ -268,8 +271,15 @@ impl Live {
     /// API data egress is a distinct owner grant, never inherited from a PC
     /// pairing. Capture it and the revocation epoch under the registry lock.
     pub(super) fn api_access(&self,project:&str,api:&str)->io::Result<(super::node_access::Admission,PathBuf,remote_fs::Root)>{
+        self.external_access(project,api,false)
+    }
+    pub(super) fn webui_work_access(&self,project:&str,node:&str)->io::Result<(super::node_access::Admission,PathBuf,remote_fs::Root)>{
+        self.external_access(project,node,true)
+    }
+    fn external_access(&self,project:&str,api:&str,webui:bool)->io::Result<(super::node_access::Admission,PathBuf,remote_fs::Root)>{
         let local=self.local.lock().expect("local projects");
-        if !valid_api_id(api)||!local.registry.entries.iter().any(|e|e.id==project&&e.enabled&&e.api_grants.contains(api)){
+        let kind=if webui{super::webui_session::webui_node(api)}else{valid_api_id(api)};
+        if !kind||!local.registry.entries.iter().any(|e|e.id==project&&e.enabled&&e.api_grants.contains(api)&&(!webui||e.webui_work_grant.as_deref()==Some(api))){
             return Err(invalid("External API is not authorized for this project"))
         }
         let admission=super::node_access::Admission::capture_optional()?.ok_or_else(||invalid("Workspace access is disabled"))?;
@@ -306,12 +316,30 @@ impl Live {
             }
             else{entry.api_grants.remove(api);}
         }else{for entry in &mut next.entries{entry.api_grants.remove(api);}}
-        if next.entries.iter().zip(&local.registry.entries).all(|(a,b)|a.api_grants==b.api_grants){return Ok(())}
+        for entry in &mut next.entries{
+            if entry.webui_work_grant.as_ref().is_some_and(|id|!entry.api_grants.contains(id)){entry.webui_work_grant=None;}
+        }
+        if next.entries.iter().zip(&local.registry.entries).all(|(a,b)|a.api_grants==b.api_grants&&a.webui_work_grant==b.webui_work_grant){return Ok(())}
         // Rotate before persisting, so previously captured sessions cannot
         // resume after revoke/regrant. No new Compute permissions are added.
         super::node_access::change_policy(||next.save(&self.data))?;
         local.registry=next;
         Ok(())
+    }
+
+    pub(super) fn set_webui_work_grant(&self,project:&str,node:&str,enabled:bool)->io::Result<()>{
+        if !super::webui_session::webui_node(node){return Err(invalid("Invalid native session identity"))}
+        let mut local=self.local.lock().expect("local projects");
+        let mut next=local.registry.clone();
+        let entry=next.entries.iter_mut().find(|e|e.id==project&&e.enabled).ok_or_else(||invalid("Unknown or disabled project"))?;
+        if enabled{
+            if !entry.api_grants.contains(node){return Err(invalid("Authorize Chat for this session first"))}
+            self.check_approved(project)?;
+            if entry.webui_work_grant.as_deref()==Some(node){return Ok(())}
+            entry.webui_work_grant=Some(node.into());
+        }else if entry.webui_work_grant.as_deref()==Some(node){entry.webui_work_grant=None;}else{return Ok(())}
+        super::node_access::change_policy(||next.save(&self.data))?;
+        local.registry=next;Ok(())
     }
 
     pub(super) fn worker_allowed(&self,project:&str,node:&str)->bool{
@@ -550,7 +578,7 @@ impl Live {
             .ok_or_else(|| invalid("Unknown client project ID"))?;
         entry.enabled = false;
         entry.worker_nodes.clear();
-        entry.api_grants.clear();
+        entry.api_grants.clear();entry.webui_work_grant=None;
         let root = entry.root.clone();
         // Revocation must succeed even if some OTHER approved root has
         // disappeared. Exclude all now-invalid roots, never recapture.
@@ -578,7 +606,7 @@ mod hub_policy_tests {
     #[test]
     fn legacy_entry_without_duties_loads() {
         let entry:Entry=serde_json::from_value(json!({"id":"a","name":"Project","root":"/tmp/project","identity":"test","enabled":true,"native_checks":false})).unwrap();
-        assert!(entry.node_duties.is_empty());assert!(entry.parallel_allowed);assert!(entry.api_grants.is_empty());
+        assert!(entry.node_duties.is_empty());assert!(entry.parallel_allowed);assert!(entry.api_grants.is_empty());assert!(entry.webui_work_grant.is_none());
     }
     #[test]
     fn node_duties_identity_and_size_validation() {

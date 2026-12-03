@@ -1,5 +1,5 @@
 import type { Memory,ExecutionNode } from '../api/types';
-export interface Project {id:string;name:string;root:string;enabled:boolean;native_checks:boolean;parallel_allowed?:boolean;worker_nodes?:string[];api_grants?:string[];node_duties?:Record<string,string>;issue?:string}
+export interface Project {id:string;name:string;root:string;enabled:boolean;native_checks:boolean;parallel_allowed?:boolean;worker_nodes?:string[];api_grants?:string[];webui_work_grant?:string|null;node_duties?:Record<string,string>;issue?:string}
 export interface ProjectApproval {id:string;root:string;name?:string}
 export interface CommandApproval {id:string;workspace:string;command:string;backend?:string;review?:boolean;running:boolean;stopping:boolean}
 export interface Provider {catalog?:{names:string[];total:number}|null;managed?:boolean|null;loaded?:{name:string;size_vram?:number;context_length?:number}[]|null;residency?:{model:string|null;loading:boolean;context_tokens?:number}|null}
@@ -10,5 +10,5 @@ export interface ClientBatch {client_project_id:string;batch_id:string;parallel?
 export type ApiProtocol='compatible'|'openai';
 export interface ApiConnection {protocol?:ApiProtocol;id:string;name:string;base_url:string;has_key:boolean;models:string[]|null;probing:boolean;execution_enabled:false;chat_active?:boolean;assignment_active?:boolean}
 export interface WebuiDiagnostic {model:string;mode:'json'|'stream'|'tools';status:string;elapsed_ms:number;first_text_ms:number|null;text:string;reasoning_chars:number;usage:{prompt_tokens?:number;completion_tokens?:number;total_tokens?:number}|null;finish_reason:string|null;error:string|null}
-export interface WebuiSession {node_id?:string|null;project_active?:boolean;chat_active?:boolean;diagnostic?:WebuiDiagnostic|null;origin:string|null;signed_in:boolean;access_expires_at:number|null;refresh_expires_at:number|null;login_pending:boolean;login_url:string|null;busy:boolean;models:string[]|null;error:string|null;execution_enabled:false}
+export interface WebuiSession {work_models?:string[];node_id?:string|null;project_active?:boolean;chat_active?:boolean;diagnostic?:WebuiDiagnostic|null;origin:string|null;signed_in:boolean;access_expires_at:number|null;refresh_expires_at:number|null;login_pending:boolean;login_url:string|null;busy:boolean;models:string[]|null;error:string|null;execution_enabled:boolean}
 export interface Status {webui_session?:WebuiSession;api_connections?:ApiConnection[];workspace_access?:boolean;client_queue?:ClientBatch[];execution_nodes?:ExecutionNode[];compute_nodes?:ComputeSlot[];endpoint:string;access_error?:string|null;projects:Project[];project_approvals:ProjectApproval[];approvals:CommandApproval[];approval_error?:string|null;error?:string|null}

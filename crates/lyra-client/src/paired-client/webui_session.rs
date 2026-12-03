@@ -1,5 +1,5 @@
 //! Native Open WebUI session API. No browser cookie access, password capture,
-//! Tether relay, or workspace execution authority. The browser performs normal SSO.
+//! Tether relay, or implicit workspace authority. The browser performs normal SSO.
 use std::{io::{self,Read,Write},net::{TcpListener,TcpStream},path::Path,sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}},time::{Duration,Instant,SystemTime,UNIX_EPOCH}};
 use base64::{Engine as _,engine::general_purpose::URL_SAFE_NO_PAD};
 use sha2::{Sha256,Digest};
@@ -263,9 +263,9 @@ fn update_diagnostic(d:&mut Diagnostic,out:&Output,start:Instant){
 }
 struct Pending{origin:String,url:Option<String>,stop:Arc<AtomicBool>}
 #[derive(Default)]
-struct State{record:Option<Record>,pending:Option<Pending>,busy:bool,project_active:bool,models:Option<Vec<String>>,error:Option<String>,diagnostic:Option<Diagnostic>,diagnostic_stop:Option<Arc<AtomicBool>>,chat:Arc<Chat>}
+struct State{work_models:std::collections::BTreeSet<String>,record:Option<Record>,pending:Option<Pending>,busy:bool,project_active:bool,models:Option<Vec<String>>,error:Option<String>,diagnostic:Option<Diagnostic>,diagnostic_stop:Option<Arc<AtomicBool>>,chat:Arc<Chat>}
 pub(super) struct Session{store:WebuiSessionStore,state:Mutex<State>}
-pub(super) struct Reservation{session:Arc<Session>,record:Record}
+pub(super) struct Reservation{session:Arc<Session>,record:Record,pub work_models:Vec<String>}
 impl Drop for Reservation{
     fn drop(&mut self){
         let mut s=self.session.state.lock().expect("native session");
@@ -281,6 +281,21 @@ impl Reservation{
         if stop.load(Ordering::Acquire){return Err(invalid("Generation stopped locally"))}
         chat_request(&record,model,messages,stop,publish)
     }
+    pub(super) fn generate_work(&self,model:&str,messages:&[Value],stop:&AtomicBool,tools:&mut impl super::api_tools::Toolset,publish:impl FnMut(&Output))->io::Result<Output>{
+        if !self.work_models.iter().any(|m|m==model){return Err(invalid("Model has no confirmed native tool roundtrip"))}
+        let mut record=self.record.clone();
+        let result=super::api_tools::run(Protocol::Compatible,messages,tools,stop,|input,defs,emit|{
+            record=self.session.refresh(record.clone())?;
+            let (_,body)=api_stream::payload_with_tools(Protocol::Compatible,model,input,Options::default(),defs);
+            api_stream::send_stream(&format!("{}/api/chat/completions",record.origin),&record.credentials.token,Protocol::Compatible,body,!defs.is_empty(),stop,emit)
+        },publish);
+        // Any failed generation requires a new compatibility check. Never
+        // retry automatically or release a failed assignment as successful.
+        if result.as_ref().is_err()||result.as_ref().is_ok_and(|out|out.finish_reason.as_deref()!=Some("stop")){
+            self.session.state.lock().expect("native session").work_models.remove(model);
+        }
+        result
+    }
 }
 impl Session{
     pub(super) fn contains(&self,id:&str)->bool{
@@ -292,7 +307,21 @@ impl Session{
         let record=s.record.clone().filter(|r|r.node_id()==id&&r.credentials.refresh_expires_at>now()).ok_or_else(||invalid("Selected native session is unavailable or expired"))?;
         if !s.models.as_ref().is_some_and(|m|m.iter().any(|name|name==model)){return Err(invalid("Discover and select an exact model first"))}
         s.busy=true;s.project_active=true;s.error=None;
-        Ok(Reservation{session:self.clone(),record})
+        Ok(Reservation{session:self.clone(),record,work_models:Vec::new()})
+    }
+    pub(super) fn accepts_work_model(&self,id:&str,model:&str)->bool{
+        let s=self.state.lock().expect("native session");
+        s.record.as_ref().is_some_and(|r|r.node_id()==id&&r.credentials.refresh_expires_at>now())
+            &&s.models.as_ref().is_some_and(|m|m.iter().any(|name|name==model))&&s.work_models.contains(model)
+    }
+    pub(super) fn reserve_work(self:&Arc<Self>,id:&str)->Option<Reservation>{
+        let mut s=self.state.lock().expect("native session");
+        if s.busy||s.chat.active()||s.pending.is_some(){return None}
+        let record=s.record.clone().filter(|r|r.node_id()==id&&r.credentials.refresh_expires_at>now())?;
+        let work_models=s.models.as_ref()?.iter().filter(|m|s.work_models.contains(*m)).cloned().collect::<Vec<_>>();
+        if work_models.is_empty(){return None}
+        s.busy=true;s.project_active=true;s.error=None;
+        Some(Reservation{session:self.clone(),record,work_models})
     }
     pub(super) fn open(path:&Path)->io::Result<Self>{
         let store=WebuiSessionStore::open(path)?;
@@ -307,7 +336,7 @@ impl Session{
             "signed_in":s.record.is_some(),"access_expires_at":s.record.as_ref().map(|r|r.credentials.expires_at),
             "refresh_expires_at":s.record.as_ref().map(|r|r.credentials.refresh_expires_at),
             "login_pending":s.pending.is_some(),"login_url":s.pending.as_ref().and_then(|p|p.url.as_ref()),
-            "busy":s.busy||s.chat.active(),"chat_active":s.chat.active(),"models":s.models,"error":s.error,"diagnostic":s.diagnostic,"execution_enabled":false})
+            "busy":s.busy||s.chat.active(),"chat_active":s.chat.active(),"models":s.models,"work_models":s.work_models,"error":s.error,"diagnostic":s.diagnostic,"execution_enabled":!s.work_models.is_empty()})
     }
     pub(super) fn start(self:&Arc<Self>,raw:&str)->io::Result<()>{
         let server=origin(raw.trim())?;
@@ -315,7 +344,7 @@ impl Session{
         {
             let mut s=self.state.lock().expect("native session");
             if s.busy||s.chat.active()||s.pending.is_some()||s.record.is_some(){return Err(invalid("Finish or remove the current native session first"))}
-            s.error=None;s.models=None;s.pending=Some(Pending{origin:server.clone(),url:None,stop:stop.clone()});
+            s.error=None;s.models=None;s.work_models.clear();s.pending=Some(Pending{origin:server.clone(),url:None,stop:stop.clone()});
         }
         let this=self.clone();
         tokio::spawn(async move{
@@ -384,7 +413,7 @@ impl Session{
             let mut s=self.state.lock().expect("native session");
             if s.busy||s.chat.active()||s.pending.is_some(){return Err(invalid("Native session is busy"))}
             let r=s.record.clone().ok_or_else(||invalid("Sign in first"))?;
-            s.busy=true;s.error=None;s.models=None;s.diagnostic=None;r
+            s.busy=true;s.error=None;s.models=None;s.work_models.clear();s.diagnostic=None;r
         };
         let this=self.clone();
         tokio::spawn(async move{
@@ -418,6 +447,7 @@ impl Session{
             if s.busy||s.chat.active()||s.pending.is_some(){return Err(invalid("Native session is busy"))}
             let record=s.record.clone().ok_or_else(||invalid("Sign in first"))?;
             if !s.models.as_ref().is_some_and(|m|m.contains(&model)){return Err(invalid("Discover and select an exact model first"))}
+            if mode==ProbeMode::Tools{s.work_models.remove(&model);}
             s.busy=true;s.error=None;s.diagnostic_stop=Some(stop.clone());
             s.diagnostic=Some(Diagnostic{model:model.clone(),mode,status:"running",elapsed_ms:0,first_text_ms:None,text:String::new(),reasoning_chars:0,usage:None,finish_reason:None,error:None});
             record
@@ -446,6 +476,9 @@ impl Session{
                         if d.status=="failed"{d.error=Some(e.to_string());}
                     },
                 }
+            }
+            if let Some(model)=s.diagnostic.as_ref().filter(|d|d.mode==ProbeMode::Tools&&d.status=="passed").map(|d|d.model.clone()){
+                s.work_models.insert(model);
             }
         });
         Ok(())
@@ -709,6 +742,16 @@ mod tests{
             let mut s=session.state.lock().unwrap();
             s.record=Some(record);s.models=Some(vec!["exact".into()]);
         }
+        assert!(session.reserve_work(&id).is_none());
+        assert!(!session.accepts_work_model(&id,"exact"));
+        session.state.lock().unwrap().work_models.insert("exact".into());
+        assert!(session.accepts_work_model(&id,"exact"));
+        assert!(!session.accepts_work_model(&changed.node_id(),"exact"));
+        assert!(!session.accepts_work_model(&id,"unknown"));
+        let work=session.reserve_work(&id).unwrap();
+        assert_eq!(work.work_models,vec!["exact".to_owned()]);
+        assert!(session.reserve(&id,"exact").is_err());
+        drop(work);
         assert!(session.reserve(&changed.node_id(),"exact").is_err());
         assert!(session.reserve(&id,"unknown").is_err());
         let reservation=session.reserve(&id,"exact").unwrap();

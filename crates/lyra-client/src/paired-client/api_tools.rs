@@ -82,7 +82,7 @@ fn total_usage(prior:Option<&Value>,current:Option<&Value>)->Option<Value>{
     }
     (!total.is_empty()).then_some(Value::Object(total))
 }
-fn run(
+pub(super) fn run(
     protocol:Protocol,history:&[Value],tools:&mut impl Toolset,stop:&AtomicBool,
     mut round:impl FnMut(&[Value],&[Tool],&mut dyn FnMut(&Output))->io::Result<Output>,
     mut publish:impl FnMut(&Output),
