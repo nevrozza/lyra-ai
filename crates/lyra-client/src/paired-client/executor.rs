@@ -15,15 +15,15 @@ trait Adapter:Sync{
 /// Bind all calls to the original authorized connection epoch. Resolve the
 /// handle again before AND after each call, including terminal observations.
 /// A changed epoch is uncertainty, not a reason to submit again.
-pub(super) struct Compute<F>{resolve:F,epoch:String}
+pub(super) struct Compute<F>{resolve:F,epoch:u64}
 
 impl<F:Fn()->Option<Handle>+Sync> Compute<F>{
     pub(super) fn new(resolve:F)->Result<Self,String>{
-        let epoch=resolve().ok_or("Original node and project mapping unavailable")?.local_epoch().to_string();
+        let epoch=resolve().ok_or("Original node and project mapping unavailable")?.local_epoch();
         Ok(Self{resolve,epoch})
     }
     fn handle(&self)->Result<Handle,String>{
-        (self.resolve)().filter(|h|h.local_epoch().to_string()==self.epoch)
+        (self.resolve)().filter(|h|h.local_epoch()==self.epoch)
             .ok_or_else(||"Original node connection or project authorization changed; reconcile without replaying work".into())
     }
     async fn call(&self,message:Value)->Result<Value,String>{
