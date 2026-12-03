@@ -36,7 +36,7 @@ function Menu({ children,name,onAdd,disabled=false }: { children: ReactNode;name
   return <div className="react-project-action">
     {onAdd&&<button type="button" className="project-entry-add compute-more" title="Новый чат" aria-label={'Новый чат: '+name} disabled={disabled} onClick={onAdd}>+</button>}
     <button type="button" className="project-entry-more compute-more" aria-label="Действия" title={'Действия: '+name} aria-haspopup="true" aria-controls={id} popoverTarget={id}
-      onClick={event=>{const el=menu.current;if(!el)return;const rect=event.currentTarget.getBoundingClientRect();requestAnimationFrame(()=>{if(!el.matches(':popover-open'))return;el.style.left=Math.max(8,Math.min(rect.right-el.offsetWidth,innerWidth-el.offsetWidth-8))+'px';el.style.top=Math.max(8,Math.min(rect.bottom+4,innerHeight-el.offsetHeight-8))+'px';el.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus();});}}>⋯</button>
+      onClick={event=>{const el=menu.current;if(!el)return;const rect=event.currentTarget.getBoundingClientRect();requestAnimationFrame(()=>{if(!el.matches(':popover-open'))return;el.style.left=Math.max(8,Math.min(rect.right-el.offsetWidth,innerWidth-el.offsetWidth-8))+'px';el.style.top=Math.max(8,Math.min(rect.bottom+4,innerHeight-el.offsetHeight-8))+'px';el.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus({preventScroll:true});});}}>⋯</button>
     <div id={id} ref={menu} popover="auto" className="project-action-menu react-project-action-menu" onClick={event=>{if((event.target as HTMLElement).closest('button:not(:disabled)'))menu.current?.hidePopover();}}>{children}</div>
   </div>;
 }
@@ -303,4 +303,9 @@ function GroupContext({ scope, project, group, writable, close }: {
     </form>}
     <ErrorText action={action}/><button type="button" className="unload" disabled={action.pending} onClick={dismiss}>Закрыть</button>
   </Dialog>;
+}
+
+export function GroupContextEntry({scope,project,group,writable}:{scope:Scope;project:Project;group:Group;writable:boolean}){
+ const [open,setOpen]=useState(false);
+ return <><button type="button" className="group-context-entry" title="Общий контекст группы" disabled={scope.kind==='client'&&!scope.epoch} onClick={()=>setOpen(true)}>CONTEXT.md</button>{open&&<GroupContext scope={scope} project={project} group={group} writable={writable} close={()=>setOpen(false)}/>}</>;
 }

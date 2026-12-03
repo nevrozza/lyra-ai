@@ -20,6 +20,8 @@ interface UiState {
   selections: Record<string, Selection | undefined>;
   archived: Record<string, boolean | undefined>;
   collapsedProjects: Record<string, number[] | undefined>;
+  collapsedGroups: Record<string,string[]|undefined>;
+  toggleGroup(scope:string,group:string):void;
   inspectedModels: Partial<Record<'both' | 'ollama' | 'rustingstrata', string>>;
   navigate(view: View): void;
   chooseDevice(device: string | null): void;
@@ -34,9 +36,9 @@ export const useUi = create<UiState>((set, get) => ({
   layoutRevision:0,
   resetLayout(){
     try{for(const key of Object.keys(localStorage))if(key.startsWith('lyra.panel.')||key.startsWith('lyra.layout.')||key==='lyra.compute.benchmark.width'||key==='lyra.compute.benchmark.collapsed')localStorage.removeItem(key);}catch{}
-    set(state=>({layoutRevision:state.layoutRevision+1}));
+    set(state=>({layoutRevision:state.layoutRevision+1,collapsedProjects:{},collapsedGroups:{}}));
   },
-  selections: {}, archived: {}, collapsedProjects:{}, inspectedModels: {},
+  selections: {}, archived: {}, collapsedProjects:{}, collapsedGroups:{}, inspectedModels: {},
   navigate(view) {
     if (view === get().view) return;
     set({ view });
@@ -52,5 +54,6 @@ export const useUi = create<UiState>((set, get) => ({
   select(scope, selection) { set(state => ({ selections: { ...state.selections, [scope]: selection } })); },
   showArchived(scope, archived) { set(state => ({ archived: { ...state.archived, [scope]: archived } })); },
   toggleProject(scope, project) { set(state=>{ const previous=state.collapsedProjects[scope]??[]; return {collapsedProjects:{...state.collapsedProjects,[scope]:previous.includes(project)?previous.filter(id=>id!==project):[...previous,project]}}; }); },
+  toggleGroup(scope,group){set(state=>{const before=state.collapsedGroups[scope]??[];return {collapsedGroups:{...state.collapsedGroups,[scope]:before.includes(group)?before.filter(id=>id!==group):[...before,group]}};});},
   selectModel(mode, model) { set(state => ({ inspectedModels: { ...state.inspectedModels, [mode]: model } })); },
 }));

@@ -213,3 +213,13 @@
 .compute-dashboard .command-external-host {margin:0 0 12px;}
 .compute-dashboard .command-chat-host .react-command {margin:0;}
 .compute-dashboard .command-panel .react-composer-actions {justify-content:flex-end;}
+
+.compute-dashboard .compute-group-heading {display:flex;align-items:center;gap:3px;min-width:0;}
+.compute-dashboard .compute-group-heading > button {flex:1;min-width:0;}
+.compute-dashboard .compute-tree-status {flex:none!important;margin-left:auto;}
+.compute-dashboard .compute-tree-status[data-state="error"] {color:#b0807c;}
+.compute-dashboard .compute-tree-status[data-state="done"] {color:#829987;}
+.compute-dashboard .react-project-toggle > span:nth-child(2) {flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.compute-dashboard .group-context-entry {background:transparent;color:var(--muted);font: .75rem var(--mono);padding:6px 9px;width:100%;text-align:left;}
+.compute-dashboard .group-context-entry:hover:not(:disabled) {background:var(--surface-hover);color:var(--accent);}
+@media(prefers-reduced-motion:reduce){.compute-dashboard .project-tree-branch{transition:none;}}
