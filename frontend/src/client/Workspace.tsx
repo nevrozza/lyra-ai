@@ -8,6 +8,7 @@ import type {Status} from './types';
 import type {Chat,Project,Message,Delegation,ExecutionNode} from '../api/types';
 import {ClientNodeDuties} from './NodeDuties';
 import {ClientTaskQueue} from './ClientTaskQueue';
+import {ApiConnections} from './ApiConnections';
 import {Activity,HistoryMessage} from '../components/ChatHistory';
 import {HistoryDisclosureContext} from '../components/MessageMeta';
 import {LiveChatView} from '../components/LiveChatView';
@@ -48,6 +49,7 @@ export function ClientWorkspace({status,compact,visible}:{status?:Status;compact
   {compact&&<Monitor status={status}/>}
   {epoch?<Chats key={epoch} epoch={epoch} status={status!} compact={compact} visible={visible} permissions={permissions}/>:<><section className="panel"><div className="panel-body"><p className="secondary">{status?.transport==='ready'&&!status.access?'Доступ к рабочим папкам отключён.':status?.transport==='ready'&&status.compute_status&&!status.compute_status.client_chats?'Обнови Lyra Compute для просмотра чатов.':'Ожидаем подключение и синхронизацию с Compute.'}</p></div></section>{permissions}</>}
   <ClientTaskQueue status={status}/>
+  <ApiConnections status={status}/>
   <details className="panel client-workspace-disclosure" open={!epoch||undefined}><summary><span>Проекты на клиенте</span><span className="secondary">{status?.projects.length??'—'}</span></summary><ClientProjects status={status}/></details>
  </div>;
 }

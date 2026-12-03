@@ -37,6 +37,8 @@ mod hub;
 mod task_queue;
 #[path = "paired-client/executor.rs"]
 mod executor;
+#[path = "paired-client/api_catalog.rs"]
+mod api_catalog;
 #[path = "paired-client/workspace_locks.rs"]
 mod workspace_locks;
 
@@ -180,6 +182,7 @@ async fn serve(data: PathBuf, store: ClientStore, port: u16, desktop: bool) -> i
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
     let owner = owner_http::Owner::new(listener.local_addr()?)?;
     let queue = Arc::new(task_queue::Queue::open(&data)?);
+    let api_catalog = Arc::new(api_catalog::Catalog::open(&data)?);
     let (control, supervisor) = connection::Controller::new(store, projects.clone(), queue.clone())?;
     let (stop, stop_rx) = watch::channel(false);
     let mut additional = Vec::new();
@@ -193,7 +196,7 @@ async fn serve(data: PathBuf, store: ClientStore, port: u16, desktop: bool) -> i
         additional.push(controller);
     }
     let state = Arc::new(http::StateData {
-        owner, local_mcp, projects, control, additional, queue,
+        owner, local_mcp, projects, control, additional, queue, api_catalog,
         pairing_lock: tokio::sync::Mutex::new(()),
         long_calls: Arc::new(tokio::sync::Semaphore::new(2)),
     });

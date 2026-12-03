@@ -19,7 +19,7 @@ use lyra_protocol::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{connection, executor, hub, node_access, node_approval, projects, task_queue};
+use super::{api_catalog, connection, executor, hub, node_access, node_approval, projects, task_queue};
 use lyra_protocol::owner_http;
 
 pub(super) struct StateData {
@@ -29,6 +29,7 @@ pub(super) struct StateData {
     pub(super) control: connection::Controller,
     pub(super) additional: Vec<connection::Controller>,
     pub(super) queue: Arc<task_queue::Queue>,
+    pub(super) api_catalog: Arc<api_catalog::Catalog>,
     pub(super) pairing_lock: tokio::sync::Mutex<()>,
     // Long-running waits must leave room for task status/cancellation.
     pub(super) long_calls: Arc<tokio::sync::Semaphore>,
@@ -57,6 +58,9 @@ pub(super) fn routes(state: Shared) -> Router {
         .route("/local/worker-grant",post(set_worker_grant))
         .route("/local/project-parallel",post(set_project_parallel))
         .route("/local/client-queue/cancel",post(cancel_client_assignment))
+        .route("/local/api-connections",post(add_api_connection))
+        .route("/local/api-connections/probe",post(probe_api_connection))
+        .route("/local/api-connections/remove",post(remove_api_connection))
         .route("/local/viewer", get(viewer_status))
         .route("/local/token", post(token))
         .route("/local/probe", post(probe))
@@ -221,12 +225,26 @@ async fn status(State(state): State<Shared>) -> Result<Json<Value>, ApiError> {
         "workspace_access":access,
         "projects": projects,
         "client_queue": state.queue.recent(),
+        "api_connections": state.api_catalog.view(),
         "project_approvals": project_approvals,
         "synced": if ready_handle(&state).is_some() && access { state.control.synced.borrow().clone() } else { BTreeMap::new() },
         "approvals": approvals,
         "approval_error": approval_error,
         "error": view.error,
     })))
+}
+
+async fn add_api_connection(State(state):State<Shared>,Json(input):Json<api_catalog::Add>)->Result<StatusCode,ApiError>{
+    state.api_catalog.add(input).map_err(failed)?;Ok(StatusCode::NO_CONTENT)
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApiConnectionId{id:String}
+async fn remove_api_connection(State(state):State<Shared>,Json(input):Json<ApiConnectionId>)->Result<StatusCode,ApiError>{
+    state.api_catalog.remove(&input.id).map_err(failed)?;Ok(StatusCode::NO_CONTENT)
+}
+async fn probe_api_connection(State(state):State<Shared>,Json(input):Json<ApiConnectionId>)->Result<StatusCode,ApiError>{
+    state.api_catalog.clone().probe(input.id).await.map_err(failed)?;Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]
