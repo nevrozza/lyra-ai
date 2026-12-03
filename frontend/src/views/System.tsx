@@ -1,5 +1,5 @@
 import type { CSSProperties } from 'react';
-import type { Memory } from '../api/types';
+import type { Memory, Metrics } from '../api/types';
 import { useMetrics, useMetricHistory } from '../state/metrics';
 import { QueryState } from '../components/QueryState';
 import { EngineStartup, ResourceSettings } from './SystemSettings';
@@ -13,6 +13,13 @@ function Usage({ name, percent, text }: { name: string; percent: number | null; 
 function MemoryUsage({ name, value }: { name: string; value: Memory | null }) {
   return <Usage name={name} percent={value && value.total > 0 ? 100 * value.used / value.total : null}
     text={value ? gib(value.used) + ' / ' + gib(value.total) + ' GiB' : '—'}/>;
+}
+function VramUsage({value,models,gpuCount}:{value:Memory|null;models:Metrics['models'];gpuCount:number}){
+  if(!value||!Number.isFinite(value.used)||!Number.isFinite(value.total)||value.total<=0||value.used<0||value.used>value.total)return <Usage name="VRAM" percent={null} text="—"/>;
+  const reported=(models??[]).reduce((sum,m)=>sum+(typeof m.size_vram==='number'&&Number.isFinite(m.size_vram)&&m.size_vram>0?m.size_vram:0),0);
+  const attributed=gpuCount===1&&reported>0&&reported<=value.used?reported:0;
+  const segments=[...(attributed?[{kind:'ollama',label:'Ollama (по отчёту)',bytes:attributed}]:[]),{kind:'used',label:attributed?'Остальная занятая VRAM':'Занято',bytes:value.used-attributed},{kind:'free',label:'Свободно',bytes:value.total-value.used}];
+  return <div className="metric"><span>VRAM</span><output>{gib(value.used)} / {gib(value.total)} GiB</output><div className="vram-segments"><div className="vram-segment-bar" aria-hidden="true">{segments.map(s=><span key={s.kind} data-kind={s.kind} style={{flexBasis:100*s.bytes/value.total+'%'}}/>)}</div><div className="vram-segment-legend">{segments.map(s=><span key={s.kind} data-kind={s.kind}>{s.label}: {gib(s.bytes)} GiB</span>)}</div></div></div>;
 }
 function HistoryBars(){
   const samples=useMetricHistory(state=>state.samples);
@@ -32,11 +39,12 @@ export function System() {
             <Usage name="CPU" percent={data.cpu_percent}/><MemoryUsage name="RAM" value={data.ram}/></div>
           {data.gpus.map((gpu, index) => <div className="gpu" key={gpu.name + ':' + index}>
             <div className="gpu-heading"><strong>{gpu.name}</strong><output aria-label="Температура GPU">{gpu.temperature==null?'—':gpu.temperature+' °C'}</output></div>
-            <Usage name="GPU" percent={gpu.load}/><MemoryUsage name="VRAM" value={gpu.vram}/>
+            <Usage name="GPU" percent={gpu.load}/><VramUsage value={gpu.vram} models={data.models} gpuCount={data.gpus.length}/>
           </div>)}
-          <HistoryBars/>
+          {!data.gpus.length&&<p className="secondary gpu-empty">Данные NVIDIA GPU недоступны.</p>}<HistoryBars/>
         </div>}
       </QueryState>
+      <EngineStartup/><ResourceSettings data={data}/>
     </div>
-  </section><ResourceSettings data={data}/><EngineStartup/></div><div className="react-model-side"><HostConnection/><RuntimeSettings/><LauncherSettings/></div></div>;
+  </section></div><div className="react-model-side"><HostConnection/><RuntimeSettings/><LauncherSettings/></div></div>;
 }

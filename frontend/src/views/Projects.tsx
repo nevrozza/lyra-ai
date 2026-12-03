@@ -14,6 +14,7 @@ import { useShallow } from 'zustand/react/shallow';
 import { Markdown } from '../components/Markdown';
 import { TaskDetails, taskStatus } from './TaskDetails';
 import { snapshotFor } from '../state/connections';
+import { CompactPopover } from '../components/CompactPopover';
 import { SavedTool } from '../components/ToolDetails';
 
 export function Projects() {
@@ -22,17 +23,24 @@ export function Projects() {
   const chooseDevice = useUi(state => state.chooseDevice);
   const scope = useProjectScope();
   const availableDevice = pairing.data?.device_id;
+  const [sidebarOpen,setSidebarOpen]=useState(()=>!matchMedia('(max-width: 720px)').matches);
+  const revision=useUi(state=>state.layoutRevision);
+  const seenReset=useRef(revision);
+  useLayoutEffect(()=>{if(seenReset.current!==revision){seenReset.current=revision;setSidebarOpen(!matchMedia('(max-width: 720px)').matches);}},[revision]);
+  const activeCount=useConnection(state=>scope?Object.keys(snapshotFor(state,scope)?.delegations??{}).length:0);
   return <section className="panel react-projects">
     <header className="panel-header"><h2>Проекты</h2>
-      <select aria-label="Устройство проектов" value={device ?? 'local'}
+      {(availableDevice||device)&&<select aria-label="Устройство проектов" value={device ?? 'local'}
         onChange={event => chooseDevice(event.target.value === 'local' ? null : event.target.value)}>
         <option value="local">Этот компьютер</option>
         {availableDevice && <option value={availableDevice}>{pairing.data?.device_name || 'Lyra Client'}</option>}
         {device && device !== availableDevice && <option value={device}>Прежний клиент · недоступен</option>}
-      </select>
+      </select>}
+      <button type="button" className="unload mobile-project-toggle" aria-expanded={sidebarOpen} aria-controls="compute-project-sidebar" onClick={()=>setSidebarOpen(open=>!open)}>Чаты и проекты</button>
+      {activeCount>0&&<p className="secondary" role="status">Активные задачи: {activeCount}</p>}
     </header>
     {!scope ? <div className="panel-body secondary">Клиент недоступен или сопряжение изменилось.</div> :
-      <ProjectScope key={JSON.stringify(scopeKey(scope))} scope={scope}/>}
+      <ProjectScope key={JSON.stringify(scopeKey(scope))} scope={scope} sidebarOpen={sidebarOpen} onSelect={()=>{if(matchMedia('(max-width: 720px)').matches)setSidebarOpen(false);}}/>}
   </section>;
 }
 
@@ -50,7 +58,7 @@ function groupChats(chats: Chat[]) {
   return { ungrouped, groups: [...groups.entries()] };
 }
 
-function ProjectScope({ scope }: { scope: Scope }) {
+function ProjectScope({ scope,sidebarOpen,onSelect }: { scope: Scope;sidebarOpen:boolean;onSelect():void }) {
   const id = scope.kind === 'local' ? 'local' : scope.device;
   const online = useConnection(state => state.online);
   const writable = useWritable(scope);
@@ -81,7 +89,7 @@ function ProjectScope({ scope }: { scope: Scope }) {
     <div key={chat.id} className="react-chat-entry">
       <button className="react-chat-row" type="button"
         aria-pressed={project.id === selectedProjectId && chat.id === selectedChatId}
-        onClick={() => select(id, { project: project.id, chat: chat.id })}>
+        onClick={() => {select(id, { project: project.id, chat: chat.id });onSelect();}}>
         <span title={chat.name}>{chat.name}</span>{chat.job ? <small className="secondary">{taskStatus(chat.job)}</small> : errors?.includes(chat.id) ? <small className="secondary">Ошибка</small> : completed?.includes(chat.id) ? <small className="secondary">Готово</small> : null}
       </button>
       <ProjectChatActions scope={scope} project={project} chat={chat} writable={writable}/>
@@ -91,7 +99,7 @@ function ProjectScope({ scope }: { scope: Scope }) {
     {offline && <p className="project-device-notice secondary" role="status">Клиент не в сети. Сохранённая история доступна для чтения.</p>}
     <QueryState data={catalog.data} pending={catalog.isPending} error={catalog.error}>
       <div className="react-project-grid">
-        <aside className="react-project-tree" aria-label="Проекты и чаты">
+        <aside id="compute-project-sidebar" data-mobile-open={sidebarOpen} className="react-project-tree" aria-label="Проекты и чаты">
           {scope.kind === 'local' && !archived && <ProjectActions scope={scope} writable={writable}/>}
           <div className="project-filters">
             <button type="button" aria-pressed={!archived} onClick={() => showArchived(id, false)}>Рабочие</button>
@@ -154,7 +162,7 @@ function History({ scope, project, chat }: { scope: Scope; project: Project; cha
   }, [history.data, ui.pending, scrollKey]);
 
   return <article className="react-chat">
-    <header><span className="secondary">{project.name}{chat.group && ' / ' + chat.group.name}</span><h2>{chat.name}</h2></header>
+    <ProjectHeader scope={scope} project={project} chat={chat} owner={owner}/>
     {owner?.job && <TaskDetails job={owner.job}/>}
     <div className="compute-reading-wrap"><QueryState data={history.data} pending={history.isPending} error={history.error}>
       <div className="react-messages" ref={viewport} onScroll={event => {
@@ -191,3 +199,16 @@ const HistoryMessage = memo(function HistoryMessage({ message }: { message: Mess
     {message.usage && <p className="secondary">{message.usage.input_tokens ?? '—'} вход · {message.usage.output_tokens ?? '—'} выход</p>}
   </section>;
 });
+
+function ProjectHeader({scope,project,chat,owner}:{scope:Scope;project:Project;chat:Chat;owner?:Chat}){
+  const model=useConnection(state=>Object.values(snapshotFor(state,scope)?.delegations??{}).find(task=>task.project_session_id===chat.id||(owner&&task.project_session_id===owner.id))?.model);
+  const paths=[...new Set([...(chat.folder?[chat.folder]:[]),...project.folders])];
+  return <header className="project-selection"><div className="project-heading"><h3>{chat.name}</h3>
+    <div className="project-header-meta"><span>{project.name}{chat.group&&' / '+chat.group.name}</span>
+      {owner?.job&&<span className="project-job-status">{taskStatus(owner.job)}</span>}
+      {(model||owner?.job?.model)&&<span className="project-working-model" data-active={!!model}><span className="project-working-dot" aria-hidden="true"/>{(model||owner?.job?.model)?.replace(/^rustingstrata::/,'')}</span>}
+      {!!(paths.length||owner?.job?.after?.length)&&<CompactPopover label="Рабочие папки и зависимости" width={340} className="compute-workspace-button" button={<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>}>
+        {()=> <><p className="secondary">Рабочие папки</p>{paths.map(path=><code className="compute-workspace-path" key={path}>{path}</code>)}{!!owner?.job?.after?.length&&<p className="secondary">Зависимости: {owner.job.after.join(', ')}</p>}</>}
+      </CompactPopover>}
+    </div></div></header>;
+}
