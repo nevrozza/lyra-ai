@@ -35,6 +35,8 @@ mod connection;
 mod hub;
 #[path = "paired-client/task_queue.rs"]
 mod task_queue;
+#[path = "paired-client/executor.rs"]
+mod executor;
 #[path = "paired-client/workspace_locks.rs"]
 mod workspace_locks;
 

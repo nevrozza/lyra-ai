@@ -19,7 +19,7 @@ use lyra_protocol::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{connection, hub, node_access, node_approval, projects, task_queue};
+use super::{connection, executor, hub, node_access, node_approval, projects, task_queue};
 use lyra_protocol::owner_http;
 
 pub(super) struct StateData {
@@ -656,20 +656,8 @@ async fn client_queue_call(state:&Shared,message:&Value)->Response{
             },
             "reconcile_client_task"=>{
                 let input:QueueTask=serde_json::from_value(args).map_err(|e|e.to_string())?;
-                let (project,node,remote,mut ids)=state.queue.recovery(&input.task_id).map_err(|e|e.to_string())?;
-                let handle=queue_handle(state,&node,&project,remote).ok_or("Original node and project mapping unavailable")?;
-                let epoch=handle.local_epoch();
-                if ids.is_empty(){
-                    let lookup=json!({"jsonrpc":"2.0","id":input.task_id,"method":"tools/call","params":{"name":"get_project_tasks","arguments":{"project_id":remote,"batch_id":format!("client-{}",input.task_id)}}});
-                    let rows=remote_queue_call(handle.clone(),lookup).await?;
-                    ids=original_ids(&rows,remote)?;
-                }
-                let handle=queue_handle(state,&node,&project,remote).filter(|h|h.local_epoch()==epoch).ok_or("Original node connection or project mapping changed")?;
-                let outcome=remote_queue_call(handle,await_request(&input.task_id,remote,&ids,1)).await?;
-                if queue_handle(state,&node,&project,remote).is_none_or(|h|h.local_epoch()!=epoch){
-                    return Err("Original node connection or project authorization changed; reconcile again without replaying work".into());
-                }
-                state.queue.record(&input.task_id,outcome.clone()).map_err(|e|e.to_string())?;Ok(outcome)
+                let (project,node,remote,ids)=state.queue.recovery(&input.task_id).map_err(|e|e.to_string())?;
+                executor::reconcile(&state.queue,&input.task_id,remote,&ids,||queue_handle(state,&node,&project,remote)).await
             },
             _=>Err("Unknown client queue operation".into()),
         }
@@ -684,20 +672,6 @@ fn queue_handle(state:&StateData,node:&str,project:&str,remote:u64)->Option<Hand
     if !std::ptr::eq(selected,&state.control)&&!state.projects.worker_allowed(project,node){return None}
     state.projects.check_approved(project).ok()?;
     selected.ready_handle()
-}
-fn original_ids(rows:&Value,project:u64)->Result<Vec<u64>,String>{
-    let rows=rows.as_array().ok_or("Invalid remote task list")?;
-    if rows.len()!=1||rows[0]["project_id"].as_u64()!=Some(project){return Err("Original single-task submission not found or ambiguous; do not replay".into())}
-    Ok(vec![rows[0]["project_session_id"].as_u64().filter(|id|*id!=0).ok_or("Invalid original task ID")?])
-}
-fn await_request(id:&str,project:u64,ids:&[u64],seconds:u64)->Value{
-    json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"await_project_tasks","arguments":{"project_id":project,"task_ids":ids,"timeout_seconds":seconds}}})
-}
-async fn remote_queue_call(handle:Handle,message:Value)->Result<Value,String>{
-    let result=tokio::spawn(async move{handle.call(Rpc::Mcp{message},Duration::from_secs(60)).await}).await.map_err(|_|"Remote call outcome unknown")?.map_err(|_|"Remote call outcome unknown")?;
-    let Outcome::Ok(reply)=result else{return Err("Remote rejected assignment or outcome unavailable".into())};
-    if reply["result"]["isError"]==true||!reply["error"].is_null(){return Err("Remote tool rejected assignment; inspect original host before retrying".into())}
-    reply["result"]["content"][0]["text"].as_str().and_then(|s|serde_json::from_str(s).ok()).ok_or_else(||"Invalid remote queue response".into())
 }
 pub(super) async fn run_queue(state:Shared)->std::io::Result<()>{
     let mut tick=tokio::time::interval(Duration::from_secs(1));
@@ -724,21 +698,7 @@ pub(super) async fn run_queue(state:Shared)->std::io::Result<()>{
 }
 
 async fn dispatch_assignment(state:Shared,node:String,work:task_queue::Dispatch)->std::io::Result<()>{
-    let result=async{
-        let handle=queue_handle(&state,&node,&work.client_project_id,work.remote_project_id).ok_or("Node or project authorization changed before dispatch")?;
-        let epoch=handle.local_epoch();
-        let rows=remote_queue_call(handle,work.request()).await?;
-        let ids=original_ids(&rows,work.remote_project_id)?;
-        let mut outcome=json!({"project_id":work.remote_project_id,"task_ids":ids,"reason":"timeout","tasks":rows});
-        loop{
-            if state.queue.record(&work.id,outcome.clone()).map_err(|e|e.to_string())?{return Ok::<(),String>(())}
-            let ids=outcome["task_ids"].as_array().ok_or("Missing remote IDs")?.iter().filter_map(Value::as_u64).collect::<Vec<_>>();
-            let handle=queue_handle(&state,&node,&work.client_project_id,work.remote_project_id).filter(|h|h.local_epoch()==epoch).ok_or("Connection changed; original remote task must be reconciled")?;
-            outcome=remote_queue_call(handle,await_request(&work.id,work.remote_project_id,&ids,45)).await?;
-        }
-    }.await;
-    if let Err(error)=result{state.queue.unknown(&work.id,&error)?;}
-    Ok(())
+    executor::execute(&state.queue,&work,||queue_handle(&state,&node,&work.client_project_id,work.remote_project_id)).await
 }
 
 fn tool_reply(id: &Value, result: Result<Value,String>) -> Response {
