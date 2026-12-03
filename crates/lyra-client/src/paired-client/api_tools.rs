@@ -38,7 +38,7 @@ impl Call{
 }
 pub(super) trait Toolset{
     fn check(&self)->io::Result<()>{Ok(())}
-    fn finish(&self)->io::Result<()>{self.check()}
+    fn finish(&mut self)->io::Result<()>{self.check()}
     fn definitions(&self)->Vec<Tool>;
     // Validation MUST be free of side effects. All calls in a round are
     // validated before the first one can execute.
