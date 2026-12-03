@@ -1,0 +1,252 @@
+//! Project Chat is text-only. It never acquires workspace capabilities or
+//! creates a Work assignment. Only confirmed visible text crosses adapters.
+use std::{collections::{BTreeMap,BTreeSet},fs,io::{self,Read},path::{Path,PathBuf},sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}}};
+use serde::{Deserialize,Serialize};
+use serde_json::{Value,json};
+use super::{api_catalog::Reservation,api_stream::{self,Output,MAX_OUTPUT},node_access::Admission,task_queue::{self,ChatSend}};
+
+const MAX_DISK:usize=32*1024*1024;
+const MAX_CHATS:usize=256;
+const MAX_TURNS:usize=64;
+const MAX_PROMPT:usize=12000;
+const MAX_CONTEXT:usize=128*1024;
+// JSON escaping may expand each output byte by six. Reserve space before
+// dispatch, so another chat cannot consume the active turn's terminal budget.
+const TURN_RESERVE:usize=2*MAX_OUTPUT*6+64*1024;
+fn invalid(s:impl Into<String>)->io::Error{io::Error::other(s.into())}
+fn identity(s:&str)->bool{s.len()==32&&s.bytes().all(|b|b.is_ascii_hexdigit()&&!b.is_ascii_uppercase())}
+fn request_id(s:&str)->bool{(1..=80).contains(&s.len())&&s.bytes().all(|b|b.is_ascii_alphanumeric()||b"._-".contains(&b))}
+fn name_ok(s:&str)->bool{!s.trim().is_empty()&&s.len()<=480&&!s.chars().any(char::is_control)}
+fn prompt_ok(s:&str)->bool{!s.trim().is_empty()&&s.len()<=MAX_PROMPT&&!s.contains('\0')}
+#[derive(Clone,Copy,Debug,Serialize,Deserialize,PartialEq,Eq)]
+#[serde(rename_all="snake_case")]
+enum Phase{Running,Completed,Incomplete,Failed,Cancelled,Interrupted}
+#[derive(Clone,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Turn{
+    request_id:String,node_id:String,model:String,prompt:String,status:Phase,
+    text:String,reasoning:String,usage:Option<Value>,finish_reason:Option<String>,error:Option<String>,
+}
+impl Turn{
+    fn matches(&self,input:&ChatSend)->bool{self.node_id==input.node_id&&self.model==input.model&&self.prompt==input.prompt}
+    fn update(&mut self,out:&Output){
+        self.text=out.text.clone();self.reasoning=out.reasoning.clone();
+        self.usage=out.usage.clone();self.finish_reason=out.finish_reason.clone();
+    }
+}
+#[derive(Clone,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Chat{id:String,project:String,name:String,turns:Vec<Turn>}
+#[derive(Clone,Default,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Data{chats:Vec<Chat>}
+struct State{data:Data,active:BTreeMap<String,Arc<AtomicBool>>,storage_failed:bool}
+pub(super) struct Chats{path:PathBuf,state:Mutex<State>}
+struct Run{project:String,chat:String,request:String,model:String,messages:Vec<Value>,stop:Arc<AtomicBool>}
+
+fn save(path:&Path,data:&Data)->io::Result<()>{
+    if serde_json::to_vec(data)?.len()>MAX_DISK{return Err(invalid("Text chat storage is full"))}
+    crate::storage::write_json(path,data)?;
+    #[cfg(unix)]
+    fs::File::open(path.parent().ok_or_else(||invalid("Invalid chat storage path"))?)?.sync_all()?;
+    Ok(())
+}
+fn chat<'a>(data:&'a Data,project:&str,id:&str)->io::Result<&'a Chat>{
+    data.chats.iter().find(|c|c.project==project&&c.id==id).ok_or_else(||invalid("Unknown Client text chat"))
+}
+fn chat_mut<'a>(data:&'a mut Data,project:&str,id:&str)->io::Result<&'a mut Chat>{
+    data.chats.iter_mut().find(|c|c.project==project&&c.id==id).ok_or_else(||invalid("Unknown Client text chat"))
+}
+fn view(state:&State,project:&str,selected:Option<&str>)->io::Result<Value>{
+    let chats=state.data.chats.iter().filter(|c|c.project==project).map(|c|json!({"id":c.id,"name":c.name,"mode":"chat","turn_count":c.turns.len()})).collect::<Vec<_>>();
+    let mut turns=if let Some(id)=selected{json!(chat(&state.data,project,id)?.turns)}else{json!([])};
+    if selected.and_then(|id|state.active.get(id)).is_some_and(|s|s.load(Ordering::Acquire)){
+        if let Some(t)=turns.as_array_mut().and_then(|a|a.last_mut()){t["status"]=json!("stopping");}
+    }
+    Ok(json!({"project_id":project,"chat_id":selected,"chats":chats,"turns":turns}))
+}
+fn history(c:&Chat,prompt:&str)->io::Result<Vec<Value>>{
+    let mut pairs=Vec::new();
+    let user=json!({"role":"user","content":prompt});
+    let mut bytes=serde_json::to_vec(&user)?.len()+8;
+    for t in c.turns.iter().rev().filter(|t|t.status==Phase::Completed&&!t.text.is_empty()){
+        let pair=[json!({"role":"user","content":t.prompt}),json!({"role":"assistant","content":t.text})];
+        let size=serde_json::to_vec(&pair)?.len()+2;
+        if bytes+size>MAX_CONTEXT{break}
+        bytes+=size;pairs.push(pair);
+    }
+    pairs.reverse();
+    let mut messages=pairs.into_iter().flatten().collect::<Vec<_>>();messages.push(user);Ok(messages)
+}
+impl Chats{
+    pub(super) fn open(base:&Path)->io::Result<Self>{
+        let path=base.join("client-text-chats.json");
+        let mut data:Data=match fs::symlink_metadata(&path){
+            Ok(meta)=>{
+                if !meta.is_file()||meta.file_type().is_symlink()||meta.len()>MAX_DISK as u64{return Err(invalid("Invalid text chat storage"))}
+                #[cfg(unix)]{use std::os::unix::fs::MetadataExt;if meta.uid()!=unsafe{libc::geteuid()}||meta.mode()&0o077!=0||meta.nlink()!=1{return Err(invalid("Unsafe text chat permissions"))}}
+                #[cfg(windows)]{use std::os::windows::fs::MetadataExt;if meta.file_attributes()&0x400!=0{return Err(invalid("Unsafe text chat reparse point"))}}
+                let mut bytes=Vec::new();fs::File::open(&path)?.take((MAX_DISK+1) as u64).read_to_end(&mut bytes)?;
+                if bytes.len()>MAX_DISK{return Err(invalid("Oversized text chat storage"))}
+                serde_json::from_slice(&bytes)?
+            },
+            Err(e) if e.kind()==io::ErrorKind::NotFound=>Data::default(),Err(e)=>return Err(e),
+        };
+        let mut ids=BTreeSet::new();let mut recovered=false;
+        if data.chats.len()>MAX_CHATS{return Err(invalid("Too many text chats"))}
+        for c in &mut data.chats{
+            if !identity(&c.id)||!identity(&c.project)||!name_ok(&c.name)||!ids.insert(c.id.clone())||c.turns.len()>MAX_TURNS{return Err(invalid("Invalid saved text chat"))}
+            let mut requests=BTreeSet::new();
+            for t in &mut c.turns{
+                if !request_id(&t.request_id)||!requests.insert(t.request_id.clone())||!task_queue::api_node(&t.node_id)||!prompt_ok(&t.prompt)||t.model.trim().is_empty()||t.model.len()>512||t.text.len()>MAX_OUTPUT||t.reasoning.len()>MAX_OUTPUT{return Err(invalid("Invalid saved text turn"))}
+                if t.status==Phase::Running{
+                    t.status=Phase::Interrupted;t.error=Some("Client stopped during generation; request will not be replayed".into());recovered=true;
+                }
+            }
+        }
+        if recovered{save(&path,&data)?;}
+        Ok(Self{path,state:Mutex::new(State{data,active:BTreeMap::new(),storage_failed:false})})
+    }
+    fn commit(&self,state:&mut State,next:Data)->io::Result<()>{
+        if state.storage_failed{return Err(invalid("Text chat storage failed; restart Client and inspect history"))}
+        if let Err(e)=save(&self.path,&next){state.storage_failed=true;return Err(e)}
+        state.data=next;Ok(())
+    }
+    pub(super) fn read(&self,project:&str,id:Option<&str>)->io::Result<Value>{
+        view(&self.state.lock().expect("text chats"),project,id)
+    }
+    pub(super) fn create(&self,project:&str,id:&str,name:&str)->io::Result<Value>{
+        if !identity(project)||!identity(id)||!name_ok(name){return Err(invalid("Invalid conversation identity or name"))}
+        let mut s=self.state.lock().expect("text chats");
+        if let Some(c)=s.data.chats.iter().find(|c|c.id==id){
+            if c.project!=project||c.name!=name{return Err(invalid("Chat ID already belongs to a different conversation"))}
+            return view(&s,project,Some(id))
+        }
+        if s.data.chats.len()>=MAX_CHATS{return Err(invalid("Text chat capacity reached"))}
+        let mut next=s.data.clone();next.chats.push(Chat{id:id.into(),project:project.into(),name:name.into(),turns:vec![]});
+        self.commit(&mut s,next)?;view(&s,project,Some(id))
+    }
+    pub(super) fn existing(&self,input:&ChatSend)->io::Result<Option<Value>>{
+        let s=self.state.lock().expect("text chats");
+        let c=chat(&s.data,&input.project_id,&input.chat_id)?;
+        if let Some(t)=c.turns.iter().find(|t|t.request_id==input.request_id){
+            if !t.matches(input){return Err(invalid("Request ID already belongs to a different message"))}
+            return Ok(Some(view(&s,&input.project_id,Some(&input.chat_id))?))
+        }
+        Ok(None)
+    }
+    fn begin(&self,input:ChatSend)->io::Result<(Value,Option<Run>)>{
+        if !request_id(&input.request_id)||!prompt_ok(&input.prompt)||!task_queue::api_node(&input.node_id)||input.model.trim().is_empty()||input.model.len()>512{return Err(invalid("Invalid text chat message or API node"))}
+        let mut s=self.state.lock().expect("text chats");
+        let c=chat(&s.data,&input.project_id,&input.chat_id)?;
+        if let Some(t)=c.turns.iter().find(|t|t.request_id==input.request_id){
+            if !t.matches(&input){return Err(invalid("Request ID already belongs to a different message"))}
+            return Ok((view(&s,&input.project_id,Some(&input.chat_id))?,None))
+        }
+        if s.active.contains_key(&c.id)||c.turns.iter().any(|t|t.status==Phase::Running){return Err(invalid("Wait for the current text generation"))}
+        if c.turns.len()>=MAX_TURNS{return Err(invalid("Conversation limit reached; create a new chat"))}
+        let messages=history(c,&input.prompt)?;
+        let mut next=s.data.clone();
+        chat_mut(&mut next,&input.project_id,&input.chat_id)?.turns.push(Turn{request_id:input.request_id.clone(),node_id:input.node_id,model:input.model.clone(),prompt:input.prompt,status:Phase::Running,text:String::new(),reasoning:String::new(),usage:None,finish_reason:None,error:None});
+        if serde_json::to_vec(&next)?.len().saturating_add((s.active.len()+1)*TURN_RESERVE)>MAX_DISK{return Err(invalid("Text chat storage is full"))}
+        // Durable receipt before any network request; no retry on restart.
+        self.commit(&mut s,next)?;
+        let stop=Arc::new(AtomicBool::new(false));
+        s.active.insert(input.chat_id.clone(),stop.clone());
+        let initial=view(&s,&input.project_id,Some(&input.chat_id))?;
+        Ok((initial,Some(Run{project:input.project_id,chat:input.chat_id,request:input.request_id,model:input.model,messages,stop})))
+    }
+    fn publish(&self,run:&Run,out:&Output){
+        let mut s=self.state.lock().expect("text chats");
+        if !s.active.get(&run.chat).is_some_and(|f|Arc::ptr_eq(f,&run.stop))||run.stop.load(Ordering::Acquire){return}
+        if let Ok(c)=chat_mut(&mut s.data,&run.project,&run.chat){
+            if let Some(t)=c.turns.last_mut().filter(|t|t.request_id==run.request&&t.status==Phase::Running){t.update(out);}
+        }
+    }
+    fn finish(&self,run:&Run,result:io::Result<Output>,revoked:bool)->io::Result<()>{
+        let mut s=self.state.lock().expect("text chats");
+        if !s.active.get(&run.chat).is_some_and(|f|Arc::ptr_eq(f,&run.stop)){return Err(invalid("Text generation identity changed"))}
+        let mut next=s.data.clone();
+        let t=chat_mut(&mut next,&run.project,&run.chat)?.turns.last_mut().filter(|t|t.request_id==run.request).ok_or_else(||invalid("Missing generation receipt"))?;
+        if revoked{t.status=Phase::Failed;t.error=Some("Project authorization changed; no further data will be sent".into());}
+        else if run.stop.load(Ordering::Acquire){t.status=Phase::Cancelled;}
+        else{match result{
+            Ok(out)=>{t.update(&out);t.status=if out.finish_reason.as_deref()==Some("stop"){Phase::Completed}else{Phase::Incomplete};}
+            Err(e)=>{t.status=Phase::Failed;t.error=Some(e.to_string().chars().take(1024).collect());}
+        }}
+        let saved=self.commit(&mut s,next);
+        if saved.is_err(){
+            // The on-disk running receipt remains non-replayable. Preserve
+            // the visible partial result and surface the persistence fault.
+            if let Ok(c)=chat_mut(&mut s.data,&run.project,&run.chat){
+                if let Some(t)=c.turns.last_mut(){t.status=Phase::Interrupted;t.error=Some("Could not save terminal result; restart Client and inspect history".into());}
+            }
+        }
+        s.active.remove(&run.chat);saved
+    }
+    pub(super) fn stop(&self,project:&str,id:&str,request:&str)->io::Result<Value>{
+        let s=self.state.lock().expect("text chats");
+        let c=chat(&s.data,project,id)?;
+        if c.turns.last().is_none_or(|t|t.request_id!=request){return Err(invalid("Generation identity changed"))}
+        if let Some(stop)=s.active.get(id){stop.store(true,Ordering::Release);}
+        view(&s,project,Some(id))
+    }
+    pub(super) fn start(self:&Arc<Self>,input:ChatSend,reservation:Reservation,admission:Admission)->io::Result<Value>{
+        if !reservation.models.contains(&input.model){return Err(invalid("Select an exact discovered API model"))}
+        admission.check()?;
+        let (initial,run)=self.begin(input)?;
+        let Some(run)=run else{return Ok(initial)};
+        let run=Arc::new(run);let this=self.clone();
+        tokio::spawn(async move{
+            let worker=this.clone();let active=run.clone();let profile=reservation.profile.clone();let guard=admission.clone();
+            let result=tokio::task::spawn_blocking(move||{
+                guard.check()?;
+                api_stream::generate_round(&profile,&active.model,&active.messages,api_stream::Options::default(),&[],&active.stop,|out|{
+                    if guard.revoked(){active.stop.store(true,Ordering::Release);}else{worker.publish(&active,out);}
+                })
+            }).await.unwrap_or_else(|_|Err(invalid("Text generation worker failed")));
+            let _=this.finish(&run,result,admission.revoked());
+            // Hold the catalog reservation until the terminal receipt has
+            // been recorded; Work and API node chat cannot overlap it.
+            drop(reservation);
+        });
+        Ok(initial)
+    }
+}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    fn input(id:&str,node:char,model:&str,prompt:&str)->ChatSend{
+        ChatSend{project_id:"a".repeat(32),chat_id:"b".repeat(32),request_id:id.into(),node_id:format!("api:{}",node.to_string().repeat(32)),model:model.into(),prompt:prompt.into()}
+    }
+    #[test]fn hub_text_chat_streams_and_switches_adapters_using_only_confirmed_text(){
+        let dir=tempfile::tempdir().unwrap();let c=Chats::open(dir.path()).unwrap();
+        let p="a".repeat(32);let id="b".repeat(32);
+        c.create(&p,&id,"Conversation").unwrap();
+        let (_,run)=c.begin(input("one",'c',"first","Hello")).unwrap();let run=run.unwrap();
+        let mut out=Output::default();out.text="Part".into();out.reasoning="private reasoning".into();
+        c.publish(&run,&out);
+        assert_eq!(c.read(&p,Some(&id)).unwrap()["turns"][0]["text"],"Part");
+        assert!(c.begin(input("two",'d',"second","Next")).is_err());
+        assert!(c.begin(input("one",'c',"first","Hello")).unwrap().1.is_none());
+        assert!(c.existing(&input("one",'d',"first","Hello")).is_err());
+        out.text="Answer".into();out.finish_reason=Some("stop".into());c.finish(&run,Ok(out),false).unwrap();
+        drop(c);let c=Chats::open(dir.path()).unwrap();
+        let (_,next)=c.begin(input("two",'d',"second","Next")).unwrap();let next=next.unwrap();
+        assert_eq!(next.messages,json!([{"role":"user","content":"Hello"},{"role":"assistant","content":"Answer"},{"role":"user","content":"Next"}]).as_array().unwrap().clone());
+        assert!(c.stop(&p,&id,"one").is_err());
+        c.stop(&p,&id,"two").unwrap();c.finish(&next,Err(invalid("stopped")),false).unwrap();
+        assert_eq!(c.read(&p,Some(&id)).unwrap()["turns"][1]["status"],"cancelled");
+        let (_,third)=c.begin(input("three",'c',"first","Again")).unwrap();assert_eq!(third.unwrap().messages.len(),3);
+    }
+    #[test]fn hub_text_chat_restart_never_replays_running_receipt(){
+        let dir=tempfile::tempdir().unwrap();let p="a".repeat(32);let id="b".repeat(32);
+        let c=Chats::open(dir.path()).unwrap();c.create(&p,&id,"Offline").unwrap();
+        c.begin(input("one",'c',"test","Hello")).unwrap();drop(c);
+        let c=Chats::open(dir.path()).unwrap();
+        assert_eq!(c.read(&p,Some(&id)).unwrap()["turns"][0]["status"],"interrupted");
+        assert!(c.existing(&input("one",'c',"test","Hello")).unwrap().is_some());
+        assert!(c.read(&"e".repeat(32),Some(&id)).is_err());
+        let (_,run)=c.begin(input("new",'d',"next","New request")).unwrap();assert_eq!(run.unwrap().messages.len(),1);
+    }
+}
