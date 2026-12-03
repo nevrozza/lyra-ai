@@ -38,6 +38,7 @@ struct Entry {
 #[serde(deny_unknown_fields)]
 pub(super) struct Registry {
     entries: Vec<Entry>,
+    #[serde(default)] explicit_compute_grants: bool,
 }
 
 pub(super) struct Approved {
@@ -110,7 +111,7 @@ impl Registry {
         }).collect();
         remote_workspaces::validate(&roots)?;
         for (index, entry) in self.entries.iter().enumerate() {
-            if entry.worker_nodes.len()>7||entry.worker_nodes.iter().any(|id|!valid_node_id(id)){return Err(invalid("Invalid additional worker grants"));}
+            if entry.worker_nodes.len()>8||entry.worker_nodes.iter().any(|id|!valid_node_id(id)){return Err(invalid("Invalid Compute worker grants"));}
             if entry.api_grants.len()>8||entry.api_grants.iter().any(|id|!valid_api_id(id)){return Err(invalid("Invalid external API grants"))}
             if entry.node_duties.len() > MAX_DUTY_NODES { return Err(invalid("Too many saved node duties")); }
             for (id,text) in &entry.node_duties { validate_duties(id,text)?; }
@@ -126,6 +127,28 @@ impl Registry {
         self.validate()?;
         if serde_json::to_vec_pretty(self)?.len() as u64 > MAX_RECORD { return Err(invalid("Client project registry is full")); }
         crate::storage::write_json_pretty(&path(data), self)
+    }
+
+    /// One-time migration under the process-exclusive credential store lock,
+    /// before any supervisor starts or any credential can be replaced. Only
+    /// the previously saved pinned peer inherits its former grants.
+    pub(super) fn migrate_compute_grants(&mut self,data:&Path,legacy_node:Option<&str>)->io::Result<()>{
+        if self.explicit_compute_grants{return Ok(())}
+        let mut next=self.clone();
+        if let Some(node)=legacy_node{
+            if !valid_node_id(node){return Err(invalid("Invalid saved Compute identity"))}
+            for entry in next.entries.iter_mut().filter(|e|e.enabled){entry.worker_nodes.insert(node.into());}
+        }
+        next.explicit_compute_grants=true;
+        next.save(data)?;
+        *self=next;Ok(())
+    }
+
+    pub(super) fn forget_worker(&mut self,data:&Path,node:&str)->io::Result<()>{
+        if !valid_node_id(node){return Err(invalid("Invalid Compute identity"))}
+        let mut next=self.clone();
+        for entry in &mut next.entries{entry.worker_nodes.remove(node);}
+        next.save(data)?;*self=next;Ok(())
     }
 
     pub(super) fn add(&mut self, data: &Path, root: &Path, name: Option<String>, native_checks: bool) -> io::Result<()> {
@@ -246,10 +269,6 @@ impl Live {
         let approved=self.updates.borrow();
         let entry=approved.iter().find(|p|p.project.id==id).ok_or_else(||invalid("Project not approved"))?;
         entry.guard.check()
-    }
-
-    pub(super) fn has_enabled_projects(&self) -> bool {
-        self.local.lock().expect("local projects").registry.entries.iter().any(|entry| entry.enabled)
     }
 
     // Capture policy and its revocation generation under the same registry
