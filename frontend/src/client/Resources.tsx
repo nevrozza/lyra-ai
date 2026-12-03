@@ -16,25 +16,19 @@ export const ProviderPanel=memo(function ProviderPanel({name,provider,rs,labels}
     {provider?.catalog&&<div className="model-catalog">{provider.catalog.names.map(model=><code key={model} title={model}>{modelLabel(model,labels)}</code>)}{provider.catalog.total>provider.catalog.names.length&&<p className="secondary">Показано {provider.catalog.names.length} из {provider.catalog.total}</p>}</div>}
   </div>;
 });
-export function ClientResources({status,openViewer}:{status?:Status;openViewer():void}){
-  const action=useClientAction('engines');
-  const compute=status?.transport==='ready'?status.compute_status:undefined;
-  const hw=compute?.hardware;
-  const blocked=!compute?.engine_control||compute.busy!==false||action.pending;
-  return <div className="react-model-side"><section className="panel"><header className="panel-header"><h2>Ресурсы Compute</h2><span className="secondary">{compute?'Удалённые метрики':'Нет связи'}</span></header><div className="panel-body react-editor-body">
-    {!compute?<p className="secondary">Нет актуальных данных от ПК.</p>:<>
-      <p className="secondary">Активных исполнений: {compute.active_tasks}</p>
-      <Gauge name="CPU" value={hw?.cpu_percent}/><MemoryGauge name="RAM" memory={hw?.ram}/>
-      {hw?.gpus?.map((gpu,index)=><div className="gpu" key={gpu.name+index}><strong>{gpu.name}</strong><Gauge name="GPU" value={gpu.load} detail={gpu.load==null?'—':Math.round(gpu.load)+'%'+(gpu.temperature!=null?' · '+gpu.temperature+' °C':'')}/><MemoryGauge name="VRAM" memory={gpu.vram}/></div>)}
-      {compute.viewer_enabled&&<button className="unload" onClick={openViewer}>Сетевой дашборд</button>}
-    </>}
-  </div></section><section className="panel"><header className="panel-header"><h2>Модели и движки</h2></header><div className="panel-body react-editor-body">
-    <p className="secondary">{!compute?'Нет связи с ПК.':!compute.engine_control?'Разреши управление движками на ПК.':compute.busy?'Дождись завершения работы.':'Можно остановить только процесс, запущенный Lyra.'}</p>
-    {([{key:'ollama',name:'Ollama',provider:compute?.ollama},{key:'rusting_strata',name:'RustingStrata',provider:compute?.rustingstrata}] as const).map(item=><div key={item.key} className="react-editor-body">
-      <ProviderPanel name={item.name} provider={item.provider} rs={item.key==='rusting_strata'} labels={compute?.inference_model_labels}/>
-      <div className="react-composer-actions"><button disabled={blocked||!!item.provider?.catalog||item.provider?.managed!==false} onClick={()=>void action.perform('/local/engine',{engine:item.key,action:'start'})}>Запустить</button><button className="unload" disabled={blocked||item.provider?.managed!==true} onClick={async()=>{if(await confirmAction('Остановить управляемый процесс движка на ПК?'))void action.perform('/local/engine',{engine:item.key,action:'stop'});}}>Остановить</button></div></div>)}
-    {action.error&&<p className="settings-feedback" data-error="true">{action.error}</p>}
-  </div></section></div>;
+// The global safety gate is Client-wide, not a feature of a particular node.
+// Keep its real controls accessible without an empty access panel in Nodes.
+export function ClientSystemSettings({status}:{status?:Status}){
+ const action=useClientAction('workspace-safety');
+ const disabled=!status||action.pending||status.compute_nodes?.some(n=>n.pairing_busy||n.failed_cleanup);
+ return <section className="panel"><header className="panel-header"><h2>Выполнение задач</h2></header><div className="panel-body react-editor-body">
+  {status?.access_error?<><p className="settings-feedback" data-error="true">{status.access_error}</p><button disabled={action.pending} onClick={()=>void action.perform('/local/access',{enabled:false})}>Сбросить состояние</button></>:status&&<>
+   <p className="secondary">{status.workspace_access?'Проектные инструменты включены.':'Проектные инструменты приостановлены.'}</p>
+   <button className="unload" disabled={disabled} onClick={async()=>{if(await confirmAction(status.workspace_access?'Остановить проектную работу всех нод?':'Восстановить проектную работу согласно выданным разрешениям?'))void action.perform('/local/access',{enabled:!status.workspace_access});}}>{status.workspace_access?'Приостановить проектную работу':'Возобновить проектную работу'}</button>
+  </>}
+  {status?.compute_nodes?.some(n=>n.failed_cleanup)&&<p className="settings-feedback" data-error="true">Ошибка завершения рабочей сессии. Проверь проект и перезапусти Client.</p>}
+  {action.error&&<p className="settings-feedback" data-error="true">{action.error}</p>}
+ </div></section>;
 }
 export function ClientMcp({status}:{status?:Status}){
   const [config,setConfig]=useState('');
