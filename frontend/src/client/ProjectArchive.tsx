@@ -48,6 +48,7 @@ export function ProjectArchive({status,projectId,visible}:{status?:Status;projec
    {selected&&<section className="client-api-chat">
     {read.isError?<p className="settings-feedback" data-error="true">{read.error.message}</p>:data?<><header className="client-api-chat-heading"><strong>{data.summary.name}</strong><span className="secondary">Локальная копия · только чтение</span></header>
      <p className="secondary">Сохранено {new Date(data.summary.captured_at*1000).toLocaleString()} · {data.summary.mode}</p>
+     {data.history.length>=100&&<p className="secondary">Compute вернул последние 100 видимых сообщений. Более ранняя история может оставаться только на исходном ПК.</p>}
      <div className="react-messages client-api-messages">
       {data.history.map((m,i)=>{
        const metadata=Object.fromEntries(Object.entries(m).filter(([k])=>!['text','role','thinking'].includes(k)));
@@ -64,7 +65,7 @@ export function ProjectArchive({status,projectId,visible}:{status?:Status;projec
     </>:<p className="secondary">Загружаем архив…</p>}
    </section>}
    <details><summary>Импорт с Compute</summary><div className="react-editor-body">
-    <p className="secondary">Выбери исходную ноду и сохранённый чат. Для импорта требуется разрешение на этот проект; сохранённые копии доступны без подключения.</p>
+    <p className="secondary">Выбери исходную ноду и чат. Импорт копирует видимую историю (до 100 сообщений), а не исходный файл сессии. Требуется разрешение на проект; копии доступны без подключения.</p>
     <div className="react-composer-actions"><select aria-label="Исходная нода" value={node} disabled={pending} onChange={e=>{setNode(e.target.value);setCatalog(undefined);setRemoteSession('');setError('');}}><option value="">Выбери ноду</option>{sources.map(n=><option key={n.id} value={n.id}>{n.name}</option>)}</select><button disabled={pending||!sources.some(n=>n.id===node)} onClick={()=>void load()}>Загрузить чаты</button></div>
     {current&&<><select aria-label="Исходный чат" value={remoteSession} disabled={pending} onChange={e=>setRemoteSession(e.target.value)}><option value="">Выбери чат</option>{current.sessions.map(c=><option key={c.session_id} value={c.session_id} disabled={['queued','running'].includes(c.job_status??'')}>{c.name} · {c.mode}{c.archived?' · архив':''}</option>)}</select><button disabled={pending||!remoteSession||!sources.some(n=>n.id===node)} onClick={()=>void copy()}>Скопировать историю</button></>}
     {error&&<p className="settings-feedback" data-error="true">{error}</p>}
