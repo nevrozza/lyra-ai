@@ -11,7 +11,7 @@ import { modelBusy, modelLive } from './ModelDetails';
 import { benchmarkMemoryBlocked, moveModel, selectedModels } from '../state/benchmark-order';
 import { useUi } from '../state/ui';
 import { useConnection } from '../state/connections';
-import { Dialog } from './ProjectActions';
+import { Dialog } from '../components/Dialog';
 import { Markdown } from '../components/Markdown';
 import { QueryState } from '../components/QueryState';
 

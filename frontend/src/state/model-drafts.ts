@@ -23,7 +23,7 @@ const emptyRoles:RoleDraft={};
 export const useModelDrafts=create<Drafts>(set=>({
  models:{},roles:{},
  patchModel(name,patch){set(state=>{
-  const updated={...state.models[name],...patch};
+  const updated={...(Object.hasOwn(state.models,name)?state.models[name]:undefined),...patch};
   const entries=Object.entries(state.models).filter(([key])=>key!==name);
   if(Object.values(updated).some(value=>value!==undefined&&value!==false))entries.push([name,updated]);
   return {models:Object.fromEntries(entries.slice(-32))};
@@ -31,7 +31,7 @@ export const useModelDrafts=create<Drafts>(set=>({
  setRoles(mode,draft){set(state=>({roles:{...state.roles,[mode]:draft}}));},
 }));
 export function useModelDraft(name:string){
- const draft=useModelDrafts(state=>state.models[name]??emptyModel);
+ const draft=useModelDrafts(state=>Object.hasOwn(state.models,name)?state.models[name]??emptyModel:emptyModel);
  const patch=(value:Partial<ModelDraft>)=>useModelDrafts.getState().patchModel(name,value);
  return {draft,patch};
 }

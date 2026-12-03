@@ -3,7 +3,7 @@ import { useEstimate, type BenchmarkRecord, type ProviderPoint } from '../state/
 import { benchmarkSummary } from '../state/benchmark-summary';
 import { FixedReport, AgentResults } from './DetailedBenchmarks';
 import { EvidenceBody } from './RuntimeEvidence';
-import { Dialog } from './ProjectActions';
+import { Dialog } from '../components/Dialog';
 const fmt = (n?: number) => n == null || !Number.isFinite(n) ? '—' : n.toLocaleString('ru-RU', { maximumFractionDigits: 1 });
 const mem = (n?: number) => n == null ? '—' : fmt(n / 2 ** 30) + ' GiB';
 const seconds = (n?: number) => n == null ? '—' : fmt(n / 1000) + ' с';

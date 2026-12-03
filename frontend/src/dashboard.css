@@ -114,3 +114,10 @@
 .lyra-pairing-steps span{font-size:.8rem;border:1px solid var(--line);border-radius:8px;padding:8px;color:var(--muted);}
 .lyra-pairing-steps span[data-active=true]{border-color:var(--accent);color:var(--text);}
 .lyra-client-nav-icon{margin-inline-end:6px;}
+
+/* Shared navigation and dialogs across Compute and Client. */
+.react-dashboard .dashboard-navigation button{display:inline-flex;align-items:center;gap:6px;white-space:nowrap;}
+.react-dashboard .dashboard-navigation button svg{flex:none;}
+.react-editor .compute-dialog-header{display:flex;justify-content:space-between;align-items:center;gap:12px;}
+.react-editor .compute-dialog-header h2{margin:0;font-size:1.05rem;min-width:0;overflow-wrap:anywhere;}
+.react-editor .compute-dialog-header button{flex:none;}

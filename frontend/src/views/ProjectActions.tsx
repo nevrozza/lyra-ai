@@ -1,3 +1,5 @@
+import {Dialog} from '../components/Dialog';
+export {Dialog} from '../components/Dialog';
 import { useState, useEffect, useRef, useId, type ReactNode, type FormEvent } from 'react';
 import type { Chat, Project } from '../api/types';
 import { chatKey, type Scope, type ProjectWrite } from '../api/scope';
@@ -17,13 +19,6 @@ type Action = ReturnType<typeof useProjectMutation>;
 function selectChat(scope: Scope, project: number, chat: number) {
   const owner = scope.kind === 'local' ? null : scope.device;
   if (useUi.getState().device === owner) useUi.getState().select(owner ?? 'local', { project, chat });
-}
-export function Dialog({ title, busy, onClose, children, className='' }: { title: string; busy: boolean; onClose(): void; children: ReactNode; className?:string }) {
-  const ref = useRef<HTMLDialogElement>(null);
-  useEffect(() => { const dialog=ref.current; if(!dialog)return; if(!dialog.open)dialog.showModal(); return()=>{if(dialog.open)dialog.close();}; }, []);
-  return <dialog className={'react-editor '+className} aria-label={title} ref={ref} onCancel={event => { event.preventDefault(); if (!busy) onClose(); }}>
-    <header className="compute-dialog-header"><h2>{title}</h2><button className="compute-more" type="button" disabled={busy} aria-label="Закрыть" onClick={onClose}>×</button></header><div className="react-editor-body">{children}</div>
-  </dialog>;
 }
 function Menu({ children,name,onAdd,disabled=false }: { children: ReactNode;name:string;onAdd?:()=>void;disabled?:boolean }) {
   const id=useId();

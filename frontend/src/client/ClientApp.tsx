@@ -1,4 +1,6 @@
-import {Activity,useEffect,useState} from 'react';
+import {Activity,useEffect,useLayoutEffect,useRef,useState} from 'react';
+import {Identity,Navigation} from '../components/Navigation';
+import {Feedback,Skeleton} from '../components/Feedback';
 import {useStatus,currentStatus} from './state';
 import {ClientConnection} from './Connection';
 import {ClientProjects,ClientApprovals} from './Projects';
@@ -17,16 +19,20 @@ export function ClientApp({openViewer}:{openViewer():void}){
   function navigate(next:View){setSelected(next);try{sessionStorage.setItem('lyra-client-view',next);}catch{}}
   const [visited,setVisited]=useState<Set<View>>(()=>new Set([view]));
   useEffect(()=>setVisited(old=>old.has(view)?old:new Set([...old,view])),[view]);
+  const positions=useRef(new Map<View,number>()),previous=useRef(view);
+  useLayoutEffect(()=>{if(previous.current!==view){previous.current=view;window.scrollTo({top:positions.current.get(view)??0,behavior:'instant'});}},[view]);
+  useEffect(()=>{const save=()=>positions.current.set(previous.current,window.scrollY);window.addEventListener('scroll',save,{passive:true});return()=>window.removeEventListener('scroll',save);},[]);
   const shown=(item:View)=>view===item||view==='overview';
   const keep=(item:View)=>shown(item)||visited.has(item)||visited.has('overview');
   const approvals=(status?.project_approvals.length??0)+(status?.approvals.filter(item=>!item.running).length??0);
   return <main className="shell client-shell react-dashboard" data-client-view={view}>
-    <header className="topbar client-header"><h1 className="identity">Lyra<svg className="identity-star" viewBox="32 11 23 23" aria-hidden="true"><path d="M43.5 11C44.8 18.9 47 21.2 54.4 22.5C47 23.8 44.8 26.1 43.5 34C42.2 26.1 40 23.8 32.6 22.5C40 21.2 42.2 18.9 43.5 11Z" fill="currentColor"/></svg><span className="client-word">Client</span></h1>
-      <nav className="dashboard-navigation client-navigation" aria-label="Разделы Lyra Client">{views.map(item=><button key={item} aria-pressed={item===view} onClick={()=>navigate(item)}><span aria-hidden="true" className="lyra-client-nav-icon">{item==='projects'?'▱':item==='system'?'▦':item==='connection'?'↔':'▥'}</span>{titles[item]}{item==='projects'&&approvals>0&&<span className="client-count">{approvals}</span>}</button>)}</nav>
+    <header className="topbar client-header"><Identity client/>
+      <Navigation items={views} labels={titles} selected={view} onSelect={navigate} client counts={{projects:approvals}}/>
       <span className="runtime-state client-connection-status" role="status" data-state={status?.transport==='ready'?'ready':status?'waiting':'error'}>{status?states[status.transport]??status.transport:query.isPending?'Подключение…':'Недоступно'}</span>
     </header>
-    {(query.error||status?.error||status?.access_error)&&<p className="settings-feedback" data-error="true" role="alert">{query.error?.message||status?.error||status?.access_error}</p>}
+    {(query.error||status?.error||status?.access_error)&&<Feedback error message={query.error?.message||status?.error||status?.access_error||'Нет связи'}/>}
     <div className="react-content">
+      {query.isPending&&!status&&<Skeleton label="Подключаемся к Lyra Client…"/>}
       {keep('connection')&&<Activity mode={shown('connection')?'visible':'hidden'}><ClientConnection status={status}/></Activity>}
       {keep('projects')&&<Activity mode={shown('projects')?'visible':'hidden'}><ClientProjects status={status}/></Activity>}
       <ClientApprovals status={status} visible={view==='projects'||view==='overview'||approvals>0||Boolean(status?.approvals.some(a=>a.running))}/>
