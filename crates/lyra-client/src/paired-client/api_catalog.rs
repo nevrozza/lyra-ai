@@ -144,7 +144,7 @@ impl Catalog{
     }
 }
 fn parse_id(id:&str)->io::Result<&str>{id.strip_prefix("api:").filter(|id|valid_id(id)).ok_or_else(||invalid("Invalid API connection ID"))}
-fn models(body:&[u8])->io::Result<Vec<String>>{
+pub(super) fn models(body:&[u8])->io::Result<Vec<String>>{
     let value:Value=serde_json::from_slice(body).map_err(|_|invalid("Invalid API model response"))?;
     let data=value["data"].as_array().ok_or_else(||invalid("Expected OpenAI-compatible data array"))?;
     if data.len()>1000{return Err(invalid("API returned too many models"))}
