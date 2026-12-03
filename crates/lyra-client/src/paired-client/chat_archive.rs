@@ -91,7 +91,7 @@ impl Archive{
             if old.session==record.session&&old.history==record.history{return Ok(old.summary())}
             // Never replace saved history with a shorter or rewritten history.
             // A changed source requires an explicit future versioning workflow.
-            if !record.history.starts_with(&old.history){return Err(invalid("Source history changed; existing archive preserved"))}
+            if !record.history.starts_with(&old.history){return Err(invalid("Source history changed or its visible window advanced; existing archive preserved"))}
         }else if data.records.iter().any(|r|r.id==record.id){return Err(invalid("Archive identity collision"))}
         let result=record.summary();
         // Roll back the in-memory change if durable persistence fails.
