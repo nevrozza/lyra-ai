@@ -109,6 +109,7 @@ fn execution_nodes(state: &StateData) -> Value {
         }
     }
     let (reservations,_)=state.queue.scheduling_snapshot();
+    let pi_ready=super::client_runtime::selected(&crate::data_directory()).is_ok();
     for row in nodes.as_array_mut().into_iter().flatten(){
         let id=row["id"].as_str().unwrap_or_default();
         let reservation=reservations.get(id).cloned().unwrap_or_else(||json!({"queued":0,"reserved":false,"assignment":null}));
@@ -118,7 +119,14 @@ fn execution_nodes(state: &StateData) -> Value {
         let text_active=state.text_chats.node_active(id);
         row["inference_model_labels"]=compute.as_ref().and_then(|s|s.get("inference_model_labels")).cloned().unwrap_or_else(||json!({}));
         row["schedule"]=reservation;
-        row["text_stream"]=json!(compute.as_ref().is_some_and(|s|s["text_stream"]==true));
+        let supports_pi=compute.as_ref().is_some_and(|s|s["client_pi"]==true);
+        row["client_pi"]=json!(supports_pi);
+        row["runtime_ready"]=json!(pi_ready);
+        row["execution_enabled"]=json!(row["execution_enabled"]==true&&supports_pi&&pi_ready);
+        row["text_stream"]=json!(supports_pi&&pi_ready);
+        row["native_checks"]=json!(false);
+        row["follow_up_supported"]=json!(false);
+        row["context_override_supported"]=json!(false);
         row["schedule"]["text_active"]=json!(text_active);
         row["schedule"]["compute_busy"]=json!(busy);
         row["schedule"]["active_compute_tasks"]=json!(compute.as_ref().and_then(|s|s["active_tasks"].as_u64()));
@@ -825,7 +833,7 @@ fn queue_tools()->Vec<Value>{
     let mut wait=scope.clone();wait["properties"]["timeout_seconds"]=json!({"type":"integer","minimum":1,"maximum":3300});
     let single=json!({"type":"object","properties":{"task_id":string},"required":["task_id"],"additionalProperties":false});
     vec![
-        json!({"name":"enqueue_client_tasks","description":"Create one visible conversation group (1–16 worker chats) in the Client-owned project. Each assignment appears as a Work message in its own chat; result rows include chat_id and group_id. Use stable client_project_id and a descriptive batch_id as the group name. Each task requires an explicit execution-enabled node ID and model; after references earlier keys. The orchestrator chooses nodes, models, independent branches and after dependencies; the Client dispatches ready assignments and preserves their IDs. Submit independent branches together rather than awaiting each one separately. Repeating the identical graph is idempotent. Authorized Compute and API nodes can execute independently, one assignment per node. API targets require an exact discovered model ID and explicit external-data grant; no native checks, context_tokens or automatic follow_up. Express review/fix as explicit dependent assignments. Set parallel:true only when the project owner allows it (parallel_allowed in list_projects) and same-project work has disjoint intended changes and agreed interfaces. Unknown or paused work stops new assignments for the project; default false executes the group in submission order, subject to project workspace reservations. Use only a node listing this client_project_id in project_ids.","inputSchema":{"type":"object","properties":{"client_project_id":string,"batch_id":string,"parallel":{"type":"boolean","default":false,"description":"Opt in to independent same-project assignments across nodes. All overlapping graphs must opt in."},"tasks":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"object","properties":{"key":string,"node_id":string,"name":string,"model":string,"prompt":string,"after":{"type":"array","items":string},"model_reason":string,"context_tokens":{"type":"integer","minimum":1},"role":{"enum":["implement","fix","review"]},"follow_up":{"type":"object"}},"required":["key","node_id","name","model","prompt"],"additionalProperties":false}}},"required":["client_project_id","batch_id","tasks"],"additionalProperties":false}}),
+        json!({"name":"enqueue_client_tasks","description":"Create one visible conversation group (1–16 worker chats) in the Client-owned project. Each assignment appears as a Work message in its own chat; result rows include chat_id and group_id. Use stable client_project_id and a descriptive batch_id as the group name. Each task requires an explicit execution-enabled node ID and model; after references earlier keys. The orchestrator chooses nodes, models, independent branches and after dependencies; the Client dispatches ready assignments and preserves their IDs. Submit independent branches together rather than awaiting each one separately. Repeating the identical graph is idempotent. Authorized Compute and API nodes can execute independently, one assignment per node. Use exact discovered model IDs; API targets additionally require an explicit external-data grant. Client-owned execution currently has no native checks, context override or automatic follow_up. Express review/fix as explicit dependent assignments. Set parallel:true only when the project owner allows it (parallel_allowed in list_projects) and same-project work has disjoint intended changes and agreed interfaces. Unknown or paused work stops new assignments for the project; default false executes the group in submission order, subject to project workspace reservations. Use only a node listing this client_project_id in project_ids.","inputSchema":{"type":"object","properties":{"client_project_id":string,"batch_id":string,"parallel":{"type":"boolean","default":false,"description":"Opt in to independent same-project assignments across nodes. All overlapping graphs must opt in."},"tasks":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"object","properties":{"key":string,"node_id":string,"name":string,"model":string,"prompt":string,"after":{"type":"array","items":string},"model_reason":string,"role":{"enum":["implement","fix","review"]}},"required":["key","node_id","name","model","prompt"],"additionalProperties":false}}},"required":["client_project_id","batch_id","tasks"],"additionalProperties":false}}),
         json!({"name":"get_client_tasks","description":"Read client graph state and bounded remote handoffs, including offline.","inputSchema":scope,"annotations":{"readOnlyHint":true}}),
         json!({"name":"await_client_tasks","description":"Wait for client graph completion, actionable attention, or timeout. Never replays work.","inputSchema":wait,"annotations":{"readOnlyHint":true}}),
         json!({"name":"cancel_client_task","description":"Cancel an undispatched client task. For running work use the original remote task ID and inspect its outcome.","inputSchema":single}),
@@ -851,6 +859,8 @@ async fn client_queue_call(state:&Shared,message:&Value)->Response{
         match message["params"]["name"].as_str().unwrap_or("") {
             "enqueue_client_tasks"=>{
                 let input:task_queue::BatchInput=serde_json::from_value(args).map_err(|e|e.to_string())?;
+                if input.tasks.iter().any(|t|t.context_tokens.is_some()||t.follow_up.is_some()){return Err("Use Compute context settings and explicit graph dependencies; per-task context_tokens/follow_up are not supported by Client-owned execution".into())}
+                if input.tasks.iter().any(|t|t.node_id.starts_with("pc:")){super::client_runtime::selected(&crate::data_directory()).map_err(|e|e.to_string())?;}
                 let (local,_)=state.projects.view();
                 if !local.as_array().into_iter().flatten().any(|p|p["id"]==input.client_project_id&&p["enabled"]==true&&p["issue"].is_null()){return Err("Register and approve the local project first".into())}
                 if input.tasks.iter().any(|t|if super::webui_session::webui_node(&t.node_id){
@@ -860,7 +870,11 @@ async fn client_queue_call(state:&Shared,message:&Value)->Response{
                 }else{!all_controllers(state).any(|control|{
                     let v=control.view.borrow();
                     !v.busy&&!v.failed_cleanup&&v.node_id.as_deref()==Some(t.node_id.as_str())&&
-                    state.projects.worker_allowed(&input.client_project_id,&t.node_id)
+                    state.projects.worker_allowed(&input.client_project_id,&t.node_id)&&
+                    control.ready_handle().and_then(|h|h.compute_status()).is_some_and(|s|s["client_pi"]==true&&{
+                        let (catalog,model)=if let Some(name)=t.model.strip_prefix("rustingstrata::"){(&s["rustingstrata"]["catalog"]["names"],name)}else{(&s["ollama"]["catalog"]["names"],t.model.as_str())};
+                        catalog.as_array().is_some_and(|names|names.iter().any(|n|n.as_str()==Some(model)||n.as_str()==Some(t.model.as_str())))
+                    })
                 })}){
                     return Err("Each assignment must select an authorized node; API models must be exact discovered IDs".into())
                 }
