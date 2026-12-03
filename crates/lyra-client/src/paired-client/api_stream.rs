@@ -49,6 +49,7 @@ fn event(data:&str,out:&mut Output,tools:bool)->io::Result<bool>{
     let choices=v["choices"].as_array().ok_or_else(||invalid("Invalid API stream choices"))?;
     if choices.is_empty(){return Ok(false)}
     if choices.len()!=1||choices[0]["index"].as_u64()!=Some(0){return Err(invalid("Expected one streamed choice"))}
+    if out.finish_reason.is_some(){return Err(invalid("Choice received after terminal marker"))}
     let choice=&choices[0];
     let delta=&choice["delta"];
     if !delta["function_call"].is_null(){return Err(invalid("Legacy function_call is unsupported"))}
