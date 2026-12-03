@@ -113,9 +113,9 @@ fn execution_nodes(state: &StateData) -> Value {
         let compute=all_controllers(state).find(|c|c.view.borrow().node_id.as_deref()==Some(id))
             .and_then(|c|c.ready_handle()).and_then(|h|h.compute_status());
         let busy=compute.as_ref().and_then(|s|s["busy"].as_bool());
+        let text_active=state.text_chats.node_active(id);
         row["inference_model_labels"]=compute.as_ref().and_then(|s|s.get("inference_model_labels")).cloned().unwrap_or_else(||json!({}));
         row["schedule"]=reservation;
-        let text_active=state.text_chats.node_active(id);
         row["text_stream"]=json!(compute.as_ref().is_some_and(|s|s["text_stream"]==true));
         row["schedule"]["text_active"]=json!(text_active);
         row["schedule"]["compute_busy"]=json!(busy);
