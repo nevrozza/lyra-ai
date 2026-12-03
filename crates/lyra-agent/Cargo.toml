@@ -6,6 +6,7 @@ default-run = "lyra-agent"
 publish = false
 
 [dependencies]
+serde-saphyr = { version = "2", default-features = false, features = ["deserialize"] }
 lyra-protocol = { path = "../lyra-protocol" }
 lyra-workspace = { path = "../lyra-workspace" }
 axum = "0.8"

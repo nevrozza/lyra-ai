@@ -13,7 +13,7 @@ type Editor={base:McpConfig;etag:string;text:string;name:string;oldName?:string;
 export function McpServers(){
   const online=toolWritable();
   // Config contains credentials. Do not retain it after leaving this panel.
-  const query=useQuery({queryKey:toolKey('mcp'),enabled:online,gcTime:0,retry:false,
+  const query=useQuery({queryKey:toolKey('mcp'),enabled:online,gcTime:0,staleTime:Infinity,retry:false,
     queryFn:({signal})=>toolRequest<McpConfig>(endpoint,{signal})});
   const action=useToolMutation('mcp');
   const [editor,setEditor]=useState<Editor>();
