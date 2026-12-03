@@ -1,218 +1,20 @@
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    io,
-    path::PathBuf,
-    sync::Arc,
-    hash::{Hash, Hasher},
-};
+use std::{io, sync::Arc};
 
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, State},
-    http::{HeaderMap, HeaderValue, StatusCode, Uri, header::{self, HeaderName}},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     routing::get,
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::Mutex;
 
 mod probe;
 
 use super::App;
 
-#[derive(Default, Deserialize, Serialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub(super) struct Config {
-    mcp_servers: BTreeMap<String, Server>,
-}
-
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct Server {
-    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
-    transport: Option<Transport>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    command: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    args: Vec<String>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    env: BTreeMap<String, String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    cwd: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    url: Option<String>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    headers: BTreeMap<String, String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    description: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    timeout: Option<u32>,
-    #[serde(default = "enabled")]
-    enabled: bool,
-    #[serde(default)]
-    exposure: Exposure,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    tool_exposure: BTreeMap<String, Exposure>,
-}
-
-#[derive(Clone, Copy, Deserialize, Serialize)]
-#[serde(rename_all = "kebab-case")]
-enum Transport {
-    Stdio,
-    Http,
-    StreamableHttp,
-}
-
-#[derive(Clone, Default, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
-enum Exposure {
-    #[default]
-    Direct,
-    Hidden,
-}
-
-fn enabled() -> bool {
-    true
-}
-
-impl Config {
-    fn validate(&self) -> Result<(), String> {
-        let mut names = BTreeSet::new();
-        for (name, server) in &self.mcp_servers {
-            if name.is_empty()
-                || !name
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
-                || !names.insert(name.replace('-', "_").to_ascii_lowercase())
-            {
-                return Err(format!(
-                    "Недопустимое или повторяющееся имя MCP-сервера: {name:?}."
-                ));
-            }
-            server
-                .validate()
-                .map_err(|error| format!("{name}: {error}"))?;
-        }
-        Ok(())
-    }
-}
-
-impl Server {
-    fn validate(&self) -> Result<(), &'static str> {
-        match (self.command.as_deref(), self.url.as_deref(), self.transport) {
-            (Some(command), None, None | Some(Transport::Stdio)) => {
-                if command.trim().is_empty()
-                    || command.chars().any(char::is_control)
-                    || !self.headers.is_empty()
-                    || self.args.iter().any(|argument| argument.contains('\0'))
-                    || self
-                        .cwd
-                        .as_ref()
-                        .is_some_and(|cwd| cwd.trim().is_empty() || cwd.contains('\0'))
-                    || self
-                        .env
-                        .keys()
-                        .any(|key| key.is_empty() || key.contains(['=', '\0']))
-                {
-                    return Err("Проверьте command, args, cwd и env для stdio.");
-                }
-            }
-            (None, Some(url), None | Some(Transport::Http | Transport::StreamableHttp)) => {
-                let uri = url
-                    .parse::<Uri>()
-                    .map_err(|_| "Укажите абсолютный HTTP(S) URL.")?;
-                if !matches!(uri.scheme_str(), Some("http" | "https"))
-                    || uri
-                        .authority()
-                        .is_none_or(|host| host.as_str().contains('@'))
-                    || url.contains('#')
-                {
-                    return Err("Укажите абсолютный HTTP(S) URL без учётных данных или фрагмента.");
-                }
-                if self.cwd.is_some()
-                    || !self.args.is_empty()
-                    || !self.env.is_empty()
-                    || self
-                        .headers
-                        .keys()
-                        .any(|key| key.parse::<HeaderName>().is_err())
-                {
-                    return Err(
-                        "Проверьте headers для Streamable HTTP. Поля cwd, args и env относятся к stdio.",
-                    );
-                }
-            }
-            _ => return Err("Укажите либо command для stdio, либо url для Streamable HTTP."),
-        }
-        if self.timeout == Some(0) {
-            return Err("Таймаут должен быть больше нуля.");
-        }
-        if self
-            .env
-            .values()
-            .chain(self.headers.values())
-            .any(|value| value.trim_start().starts_with('!') || value.contains(['\0', '\r', '\n']))
-        {
-            return Err("В env и headers используйте обычные значения или ${NAME}.");
-        }
-        Ok(())
-    }
-}
-
-pub(super) struct Store(PathBuf, Arc<Mutex<()>>);
-
-impl Store {
-    pub(super) fn new(path: PathBuf) -> Self {
-        Self(path, Arc::new(Mutex::new(())))
-    }
-
-    async fn load(&self) -> io::Result<Config> {
-        match tokio::fs::read(&self.0).await {
-            Ok(bytes) => {
-                let config: Config = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
-                config.validate().map_err(io::Error::other)?;
-                Ok(config)
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Config::default()),
-            Err(error) => Err(error),
-        }
-    }
-
-    async fn save(&self, config: Config, guard: tokio::sync::OwnedMutexGuard<()>) -> io::Result<Config> {
-        let path = self.0.clone();
-        tokio::task::spawn_blocking(move || {
-            // The writer owns the lock until the atomic replacement returns,
-            // including when the caller's future is cancelled.
-            let _guard = guard;
-            lyra_workspace::storage::write_json_pretty(&path, &config)?;
-            Ok(config)
-        })
-        .await
-        .map_err(io::Error::other)?
-    }
-
-    pub(super) async fn enabled_snapshot(&self) -> io::Result<Option<Vec<u8>>> {
-        let mut config = self.load().await?;
-        config.mcp_servers.retain(|_, server| server.enabled);
-        if config.mcp_servers.is_empty() {
-            return Ok(None);
-        }
-        serde_json::to_vec(&config)
-            .map(Some)
-            .map_err(io::Error::other)
-    }
-
-    async fn update(&self, operation: impl FnOnce(&mut Config) -> Result<Value, Error>) -> Result<Value, Error> {
-        let guard = self.1.clone().lock_owned().await;
-        let mut config = self.load().await.map_err(storage_error)?;
-        let result = operation(&mut config)?;
-        config.validate().map_err(bad_request)?;
-        self.save(config, guard).await.map_err(storage_error)?;
-        Ok(result)
-    }
-}
-
-type Error = (StatusCode, String);
+pub(super) use lyra_workspace::mcp_settings::Store;
+use lyra_workspace::mcp_settings::{Config, Server, revision, bad_request, storage_error, Error};
 
 pub(super) fn routes() -> Router<Arc<App>> {
     Router::new()
@@ -233,27 +35,12 @@ fn require_local(app: &App) -> Result<(), Error> {
     ))
 }
 
-fn bad_request(message: String) -> Error { (StatusCode::BAD_REQUEST, message) }
-
 fn missing_server(name: &str) -> Error { (StatusCode::NOT_FOUND, format!("MCP server not found: {name}")) }
-
-fn revision(config: &Config) -> String {
-    let mut hash = std::collections::hash_map::DefaultHasher::new();
-    serde_json::to_vec(config).expect("serializable MCP settings").hash(&mut hash);
-    format!("\"{:016x}\"", hash.finish())
-}
 
 fn response(config: Config) -> (HeaderMap, Json<Config>) {
     let mut headers = HeaderMap::new();
     headers.insert(header::ETAG, HeaderValue::from_str(&revision(&config)).expect("valid ETag"));
     (headers, Json(config))
-}
-
-fn storage_error(_: io::Error) -> Error {
-    (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "Не удалось прочитать или сохранить настройки MCP.".into(),
-    )
 }
 
 async fn get_settings(State(app): State<Arc<App>>) -> Result<(HeaderMap, Json<Config>), Error> {
@@ -269,21 +56,8 @@ async fn save_settings(
     Json(config): Json<Config>,
 ) -> Result<(HeaderMap, Json<Config>), Error> {
     if app.lan_host.is_some() { require_local(&app)?; }
-    config.validate().map_err(bad_request)?;
-    // Keep the revision check, write and notification together when an
-    // HTTP client disconnects. The blocking writer also retains its lock.
     tokio::spawn(async move {
-        let guard = app.mcp_servers.1.clone().lock_owned().await;
-        // A stale editor must not enable an entry whose command or
-        // credentials changed after the owner reviewed it.
-        let expected = headers.get(header::IF_MATCH).ok_or_else(|| (
-            StatusCode::PRECONDITION_REQUIRED, "Обновите настройки MCP перед сохранением.".into()
-        ))?;
-        let current = app.mcp_servers.load().await.map_err(storage_error)?;
-        if expected.to_str().ok() != Some(revision(&current).as_str()) {
-            return Err((StatusCode::CONFLICT, "Настройки MCP изменились. Обновите список и повторите изменения.".into()));
-        }
-        let config = app.mcp_servers.save(config, guard).await.map_err(storage_error)?;
+        let config = app.mcp_servers.replace(&headers, config).await?;
         app.task.send_modify(crate::run::Snapshot::mcp_servers_changed);
         Ok(response(config))
     }).await.map_err(|error| storage_error(io::Error::other(error)))?
