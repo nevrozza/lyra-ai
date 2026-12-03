@@ -6,6 +6,7 @@ import {ClientConnection} from './Connection';
 import {ClientApprovals} from './Projects';
 import {ClientWorkspace} from './Workspace';
 import {ClientSystemSettings,ClientMcp} from './Resources';
+import {nodeSummary} from './node-summary';
 const views=['projects','system','connection','overview','sidebar'] as const;
 type View=typeof views[number];
 const titles:Record<View,string>={projects:'Проекты',system:'Система',connection:'Ноды',overview:'Обзор',sidebar:'Боковая панель'};
@@ -13,6 +14,7 @@ function initial():View|undefined{if(new URLSearchParams(location.search).get('v
 export function ClientApp({openViewer}:{openViewer(nodeId:string):void}){
   const query=useStatus(true);
   const status=currentStatus(query);
+  const nodes=nodeSummary(status);
   const [selected,setSelected]=useState(initial);
   const view=selected??(status?.projects.length?'projects':'connection');
   useEffect(()=>{if(!selected&&status)setSelected(status.projects.length?'projects':'connection');},[status,selected]);
@@ -29,7 +31,7 @@ export function ClientApp({openViewer}:{openViewer(nodeId:string):void}){
   return <main className="shell client-shell react-dashboard" data-client-view={view}>
     <header className="topbar client-header"><Identity client/>
       {view==='sidebar'?<button className="unload client-sidebar-exit" onClick={()=>navigate('projects')} title="Полный интерфейс" aria-label="Полный интерфейс">↗</button>:<Navigation items={views} labels={titles} selected={view} onSelect={navigate} client counts={{projects:approvals}}/>}
-      <span className="runtime-state client-connection-status" role="status" data-state={status?.execution_nodes?.some(n=>n.inspection_available||n.status==='ready')?'ready':status?'waiting':'error'}>{status?(status.execution_nodes??[]).filter(n=>n.inspection_available||n.status==='ready').length+' / '+(status.execution_nodes??[]).length+' нод онлайн':query.isPending?'Подключение…':'Недоступно'}</span>
+      <span className="runtime-state client-connection-status" role="status" data-state={nodes.online>0?'ready':status?'waiting':'error'}>{status?nodes.online+' / '+nodes.total+' нод онлайн':query.isPending?'Подключение…':'Недоступно'}</span>
     </header>
     {(query.error||status?.error||status?.access_error)&&<Feedback error message={query.error?.message||status?.error||status?.access_error||'Нет связи'}/>}
     <div className="react-content">
