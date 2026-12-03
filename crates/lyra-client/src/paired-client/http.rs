@@ -128,6 +128,7 @@ fn execution_nodes(state: &StateData, primary_ready: bool) -> Value {
         let compute=all_controllers(state).find(|c|c.view.borrow().node_id.as_deref()==Some(id))
             .and_then(|c|c.ready_handle()).and_then(|h|h.compute_status());
         let busy=compute.as_ref().and_then(|s|s["busy"].as_bool());
+        row["inference_model_labels"]=compute.as_ref().and_then(|s|s.get("inference_model_labels")).cloned().unwrap_or_else(||json!({}));
         row["schedule"]=reservation;
         row["schedule"]["compute_busy"]=json!(busy);
         row["schedule"]["active_compute_tasks"]=json!(compute.as_ref().and_then(|s|s["active_tasks"].as_u64()));
@@ -498,6 +499,7 @@ async fn viewer_status(State(state): State<Shared>) -> Result<Json<Value>, ApiEr
     }
     Ok(Json(json!({
         "hardware": status["hardware"], "busy": status["busy"], "active_tasks": status["active_tasks"],
+        "inference_model_labels": status["inference_model_labels"],
         "ollama_models": status["ollama"]["catalog"]["names"],
         "rustingstrata_cached_models": status["rustingstrata"]["catalog"]["names"],
         "client_projects": status["viewer_projects"]
