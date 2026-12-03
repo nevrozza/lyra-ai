@@ -102,7 +102,7 @@ function ProjectScope({ scope,sidebarOpen,onSelect }: { scope: Scope;sidebarOpen
   return <>
     {offline && <p className="project-device-notice secondary" role="status">Клиент не в сети. Сохранённая история доступна для чтения.</p>}
     <QueryState data={catalog.data} pending={catalog.isPending} error={catalog.error}>
-      <div className="react-project-grid">
+      <div className="react-project-grid" onPointerDown={event=>{if(sidebarOpen&&matchMedia('(max-width: 720px)').matches&&event.target instanceof Element&&event.target.closest('.react-chat')&&!event.target.closest('dialog, :popover-open'))onSelect();}}>
         <aside id="compute-project-sidebar" data-mobile-open={sidebarOpen} className="react-project-tree" aria-label="Проекты и чаты">
           {scope.kind === 'local' && !archived && <ProjectActions scope={scope} writable={writable}/>}
           <div className="project-filters">
