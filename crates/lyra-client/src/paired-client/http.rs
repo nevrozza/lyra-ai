@@ -144,6 +144,22 @@ fn execution_nodes(state: &StateData) -> Value {
             "native_checks":false,"follow_up_supported":false,"context_override_supported":false
         }));
     }
+    let webui=state.webui_session.view();
+    if let Some(id)=webui["node_id"].as_str(){
+        let project_ids=projects.as_array().into_iter().flatten().filter(|p|p["enabled"]==true&&p["issue"].is_null()&&
+            p["api_grants"].as_array().is_some_and(|grants|grants.iter().any(|g|g==id)))
+            .filter_map(|p|p["id"].as_str()).collect::<Vec<_>>();
+        let ready=webui["models"].as_array().is_some_and(|m|!m.is_empty())&&webui["refresh_expires_at"].as_u64().is_some_and(|expiry|expiry>std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs());
+        let enabled=gate&&ready&&!project_ids.is_empty();
+        nodes.as_array_mut().expect("node catalog").push(json!({
+            "id":id,"kind":"webui","name":"Open WebUI","endpoint":webui["origin"],"status":if ready{"ready"}else{"unverified"},
+            "execution_enabled":false,"chat_enabled":enabled,"text_stream":true,"inspection_available":true,
+            "providers":["open_webui"],"workspace_mode":"text_only","models":webui["models"],"project_ids":project_ids,
+            "schedule":{"queued":0,"reserved":webui["busy"],"assignment":null,"available_now":false,"text_available_now":enabled&&webui["busy"]==false},
+            "parallel":{"ollama_max_tasks":0,"ollama_max_models":0,"rustingstrata_max_tasks":0,"requires_resource_admission":false,"api_max_tasks":1},
+            "native_checks":false,"follow_up_supported":false,"context_override_supported":false
+        }));
+    }
     nodes
 }
 
@@ -250,7 +266,7 @@ async fn api_chat(State(state):State<Shared>,Json(input):Json<ApiChat>)->Result<
 #[serde(deny_unknown_fields)]
 struct ApiProjectGrant{client_project_id:String,api_id:String,enabled:bool}
 async fn set_api_project_grant(State(state):State<Shared>,Json(input):Json<ApiProjectGrant>)->Result<StatusCode,ApiError>{
-    if input.enabled&&!state.api_catalog.contains(&input.api_id){return Err(failed("Unknown external API connection"))}
+    if input.enabled&&!state.api_catalog.contains(&input.api_id)&&!state.webui_session.contains(&input.api_id){return Err(failed("Unknown external connection"))}
     state.projects.set_api_grant(Some(&input.client_project_id),&input.api_id,input.enabled).map_err(failed)?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -372,6 +388,7 @@ enum ProjectChatAction{
 fn chat_target(state:&StateData,input:&task_queue::ChatSend)->Result<(),String>{
     if !node_access::status().is_ok_and(|gate|!gate.blocked){return Err("Project execution is paused".into())}
     state.projects.check_approved(&input.project_id).map_err(|e|e.to_string())?;
+    if super::webui_session::webui_node(&input.node_id){return Err("Open WebUI currently supports Chat only".into())}
     if task_queue::api_node(&input.node_id){
         state.projects.api_access(&input.project_id,&input.node_id).map_err(|e|e.to_string())?;
         if !state.api_catalog.accepts_model(&input.node_id,&input.model){return Err("Discover the exact API model first".into())}
@@ -422,6 +439,10 @@ async fn project_chat(State(state):State<Shared>,Json(action):Json<ProjectChatAc
                 let (admission,_,_)=state.projects.api_access(&input.project_id,&input.node_id).map_err(failed)?;
                 let reservation=state.api_catalog.reserve(&input.node_id).ok_or_else(||failed("Selected API is busy or unavailable"))?;
                 state.text_chats.start(input,reservation,admission)
+            }else if super::webui_session::webui_node(&input.node_id){
+                let admission=state.projects.webui_access(&input.project_id,&input.node_id).map_err(failed)?;
+                let reservation=state.webui_session.reserve(&input.node_id,&input.model).map_err(failed)?;
+                state.text_chats.start_webui(input,reservation,admission)
             }else{
                 let admission=node_access::Admission::capture_optional().map_err(failed)?.ok_or_else(||failed("Project execution is paused"))?;
                 let handle=compute_chat_handle(&state,&input).map_err(failed)?;
@@ -601,16 +622,16 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(mut message):
                 for tool in tools.iter_mut(){hub::advertise_task_scope(tool);if tool["name"]=="list_projects"{tool["description"]=json!("List Client-owned projects and eligible execution nodes, including offline. Use stable client_project_id for all submissions.");}}
                 tools.extend(queue_tools());
                 tools.push(registration_tool());
-                tools.push(json!({"name":"list_execution_nodes","description":"List client-owned execution nodes and their current availability, independent of any compute connection. Only ready nodes with execution_enabled:true can run work; inspection_available indicates a live inspect connection even when project access is disabled. Check project_ids for synchronized project grants and schedule for durable reservations, queued counts and last observed Compute busy state. available_now is a snapshot, not a guarantee. Ungranted PCs and external APIs are inspection-only. API targets have separate explicit project data grants, exact models and one active request; no native commands.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true}}));
+                tools.push(json!({"name":"list_execution_nodes","description":"List client-owned execution nodes and their current availability, independent of any compute connection. Only ready nodes with execution_enabled:true can run work; inspection_available indicates a live inspect connection even when project access is disabled. Check project_ids for synchronized project grants and schedule for durable reservations, queued counts and last observed Compute busy state. available_now is a snapshot, not a guarantee. Ungranted PCs and external APIs are inspection-only. API targets have separate explicit project data grants, exact models and one active request; no native commands. Open WebUI is currently Chat-only: chat_enabled is not Work eligibility; never assign it to enqueue_client_tasks.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true}}));
             }
         }
         return Json(reply).into_response();
     }
     if message["method"]=="tools/call"&&message["params"]["name"]=="inspect"{
-        if let Some(node)=message["params"]["arguments"]["node_id"].as_str().filter(|id|task_queue::api_node(id)){
+        if let Some(node)=message["params"]["arguments"]["node_id"].as_str().filter(|id|task_queue::api_node(id)||super::webui_session::webui_node(id)){
             let nodes=execution_nodes(&state);
             let row=nodes.as_array().into_iter().flatten().find(|row|row["id"]==node);
-            return tool_reply(&message["id"],row.cloned().ok_or_else(||"Unknown API connection".into()));
+            return tool_reply(&message["id"],row.cloned().ok_or_else(||"Unknown external connection".into()));
         }
     }
     // Never dispatch an unrecognized host operation or guess a node.
@@ -722,6 +743,7 @@ async fn client_queue_call(state:&Shared,message:&Value)->Response{
                 let input:task_queue::BatchInput=serde_json::from_value(args).map_err(|e|e.to_string())?;
                 let (local,_)=state.projects.view();
                 if !local.as_array().into_iter().flatten().any(|p|p["id"]==input.client_project_id&&p["enabled"]==true&&p["issue"].is_null()){return Err("Register and approve the local project first".into())}
+                if input.tasks.iter().any(|t|super::webui_session::webui_node(&t.node_id)){return Err("Open WebUI supports Chat only; select a Work-capable node".into())}
                 if input.tasks.iter().any(|t|if task_queue::api_node(&t.node_id){
                     state.projects.api_access(&input.client_project_id,&t.node_id).is_err()||!state.api_catalog.accepts_model(&t.node_id,&t.model)
                 }else{!all_controllers(state).any(|control|{
