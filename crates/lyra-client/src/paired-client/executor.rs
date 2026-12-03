@@ -80,7 +80,7 @@ async fn drive(adapter:&impl Adapter,queue:&Queue,work:&Dispatch)->Result<(),Str
     loop{
         if queue.record(&work.id,outcome.clone()).map_err(|e|e.to_string())?{return Ok(())}
         let ids=outcome["task_ids"].as_array().ok_or("Missing remote IDs")?.iter().filter_map(Value::as_u64).collect::<Vec<_>>();
-        outcome=adapter.observe(&work.id,work.remote_project_id,&ids,45).await?;
+        outcome=adapter.observe(&work.id,work.remote_project_id,&ids,2).await?;
     }
 }
 pub(super) async fn execute<F:Fn()->Option<Handle>+Sync>(queue:&Queue,work:&Dispatch,resolve:F)->io::Result<()>{
@@ -88,6 +88,7 @@ pub(super) async fn execute<F:Fn()->Option<Handle>+Sync>(queue:&Queue,work:&Disp
         Ok(adapter)=>drive(&adapter,queue,work).await,
         Err(error)=>Err(error),
     };
+    queue.clear_progress(&work.id);
     if let Err(error)=result{queue.unknown(&work.id,&error)?;}
     Ok(())
 }
@@ -141,7 +142,7 @@ pub(super) async fn execute_api(
         Ok(Err(error))=>queue.record_api(&id,&node,false,json!({"adapter":"api","assignment_id":id,"reason":"execution_failed"}),Some(format!("{error}; inspect project state, changes are not rolled back"))),
         Err(_)=>queue.unknown(&id,"API worker terminated unexpectedly; inspect local files before owner resolution. Do not replay."),
     };
-    queue.clear_api_progress(&id);
+    queue.clear_progress(&id);
     recorded
 }
 

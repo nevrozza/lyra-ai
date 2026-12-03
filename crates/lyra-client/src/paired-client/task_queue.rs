@@ -15,7 +15,7 @@ fn bounded_preview(value:&str,limit:usize)->(&str,bool){
     (&value[..end],end<value.len())
 }
 #[derive(Serialize)]
-struct LiveProgress{ text:String, reasoning:String, truncated:bool }
+struct LiveProgress{ text:String, reasoning:String, truncated:bool, #[serde(skip_serializing_if="Option::is_none")] phase:Option<String> }
 fn invalid(s:impl Into<String>)->io::Error { io::Error::other(s.into()) }
 fn key(s:&str)->bool { (1..=80).contains(&s.len())&&s.bytes().all(|b|b.is_ascii_alphanumeric()||b"._-".contains(&b)) }
 fn project_id(s:&str)->bool { s.len()==32&&s.bytes().all(|b|b.is_ascii_hexdigit()&&!b.is_ascii_uppercase()) }
@@ -280,9 +280,9 @@ impl Queue {
         if live.len()>=MAX_LIVE_ASSIGNMENTS&&!live.contains_key(id){return}
         let (text,t)=bounded_preview(text,MAX_LIVE_TEXT);
         let (reasoning,r)=bounded_preview(reasoning,MAX_LIVE_REASONING);
-        live.insert(id.into(),LiveProgress{text:text.into(),reasoning:reasoning.into(),truncated:t||r});
+        live.insert(id.into(),LiveProgress{text:text.into(),reasoning:reasoning.into(),truncated:t||r,phase:None});
     }
-    pub(super) fn clear_api_progress(&self,id:&str){
+    pub(super) fn clear_progress(&self,id:&str){
         if let Ok(mut live)=self.live.lock(){live.remove(id);}
     }
     pub(super) fn create_chat(&self,project:&str,id:&str,name:&str)->io::Result<Value>{
@@ -497,14 +497,16 @@ impl Queue {
             Err(invalid("Unknown API assignment"))
         })
     }
-    pub(super) fn record(&self,id:&str,outcome:Value)->io::Result<bool>{
-        self.change(|d|{
+    pub(super) fn record(&self,id:&str,mut outcome:Value)->io::Result<bool>{
+        // Progress is a display hint, never a durable receipt or dependency input.
+        let progress=outcome.as_object_mut().and_then(|o|o.remove("progress"));
+        let mut preview=None;
+        let terminal=self.change(|d|{
             let t=d.batches.iter_mut().flat_map(|b|&mut b.tasks).find(|t|t.id==id).ok_or_else(||invalid("Unknown client task"))?;
             if !matches!(t.phase,Phase::Running|Phase::Unknown|Phase::Attention){return Err(invalid("Task is not awaiting a remote outcome"))}
             let ids=outcome["task_ids"].as_array().ok_or_else(||invalid("Missing remote task IDs"))?.iter().map(|id|id.as_u64().filter(|id|*id!=0).ok_or_else(||invalid("Invalid remote task ID"))).collect::<io::Result<Vec<_>>>()?;
             if ids.len()!=1||t.remote_project_id!=outcome["project_id"].as_u64()||(!t.remote_task_ids.is_empty()&&t.remote_task_ids!=ids){return Err(invalid("Remote task identity changed"))}
             let rows=outcome_rows(&outcome,ids[0])?;
-            t.remote_task_ids=ids;
             let phase=match outcome["reason"].as_str(){
                 // Never release a reservation if a remote child can still
                 // mutate the project or if its result was not published.
@@ -519,11 +521,39 @@ impl Queue {
                 Some("timeout") if t.phase==Phase::Running=>Phase::Running,
                 _=>Phase::Unknown,
             };
-            t.phase=phase;t.error=if phase==Phase::Unknown{Some("Remote outcome needs reconciliation".into())}else{None};
+            if phase==Phase::Running{
+                if let Some(p)=progress.as_ref(){
+                    let remote=p["remote_task_id"].as_u64();
+                    if remote.is_some()&&rows.iter().any(|r|r["project_session_id"].as_u64()==remote&&r["status"]=="running"){
+                        if let (Some(text),Some(reasoning),Some(stage))=(p["text"].as_str(),p["reasoning"].as_str(),p["phase"].as_str()){
+                            if matches!(stage,"preparing"|"preparing_provider"|"connecting_workspace"|"preparing_pi"|"starting_pi"|"awaiting_provider"|"awaiting_first_token"|"generating"|"finishing"){
+                                let (text,a)=bounded_preview(text,MAX_LIVE_TEXT);
+                                let (reasoning,b)=bounded_preview(reasoning,MAX_LIVE_REASONING);
+                                preview=Some(LiveProgress{text:text.into(),reasoning:reasoning.into(),truncated:a||b||p["truncated"]==true,phase:Some(stage.into())});
+                            }
+                        }
+                    }
+                }
+            }
+            let error=(phase==Phase::Unknown).then(||"Remote outcome needs reconciliation".to_owned());
             // Save bounded compact handoffs, never unbounded remote history.
-            t.result=if outcome.to_string().len()<=65536{Some(outcome)}else{Some(json!({"reason":"result_omitted","message":"Inspect the original remote task for its full handoff."}))};
-            Ok((phase!=Phase::Running,true))
-        })
+            let result=if outcome.to_string().len()<=65536{Some(outcome)}else{Some(json!({"reason":"result_omitted","message":"Inspect the original remote task for its full handoff."}))};
+            let changed=t.remote_task_ids!=ids||t.phase!=phase||t.error!=error||t.result!=result;
+            t.remote_task_ids=ids;t.phase=phase;t.error=error;t.result=result;
+            Ok((phase!=Phase::Running,changed))
+        })?;
+        // A preview cannot keep the reservation alive or revive a terminal task.
+        if let Ok(data)=self.data.lock(){
+            if let Ok(mut live)=self.live.lock(){
+                let running=data.batches.iter().flat_map(|b|&b.tasks).any(|t|t.id==id&&t.phase==Phase::Running&&t.remote_project_id.is_some());
+                if running&&!terminal{
+                    if let Some(preview)=preview{
+                        if live.len()<MAX_LIVE_ASSIGNMENTS||live.contains_key(id){live.insert(id.into(),preview);}
+                    }else{live.remove(id);}
+                }else{live.remove(id);}
+            }
+        }
+        Ok(terminal)
     }
     pub(super) fn unknown(&self,id:&str,error:&str)->io::Result<()>{
         self.change(|d|{
@@ -610,7 +640,7 @@ mod tests{
         assert!(queue.read_chat(&"e".repeat(32),Some(&c)).is_err());
         queue.record_api(&work.id,&node,true,json!({"text":"confirmed","reasoning":"final reasoning"}),None).unwrap();
         assert!(queue.read_chat(&p,Some(&c)).unwrap()["turns"][0]["progress"].is_null());
-        queue.clear_api_progress(&work.id);
+        queue.clear_progress(&work.id);
         queue.publish_api_progress(&work.id,&node,"late","");
         assert!(queue.live.lock().unwrap().is_empty());
         drop(queue);
@@ -619,6 +649,30 @@ mod tests{
         assert_eq!(result["turns"][0]["text"],"confirmed");
         assert_eq!(result["turns"][0]["reasoning"],"final reasoning");
         assert!(result["turns"][0]["progress"].is_null());
+    }
+    #[test]fn hub_compute_preview_does_not_change_receipt_or_replay(){
+        let dir=tempfile::tempdir().unwrap();
+        let p="a".repeat(32);let c="b".repeat(32);let node=format!("pc:{}","d".repeat(64));
+        let queue=Queue::open(dir.path()).unwrap();
+        queue.create_chat(&p,&c,"Compute").unwrap();
+        queue.send_chat(ChatSend{project_id:p.clone(),chat_id:c.clone(),request_id:"one".into(),node_id:node.clone(),model:"test".into(),prompt:"Work".into()},Ok(())).unwrap();
+        let work=queue.claim_available(&node,&BTreeMap::from([(p.clone(),7)]),|_,_|true).unwrap().unwrap();
+        let mut outcome=json!({"project_id":7,"task_ids":[11],"reason":"timeout","tasks":[{"project_session_id":11,"status":"running"}],"progress":{"remote_task_id":11,"phase":"generating","text":"draft","reasoning":"thinking","truncated":false}});
+        assert!(!queue.record(&work.id,outcome.clone()).unwrap());
+        assert_eq!(queue.read_chat(&p,Some(&c)).unwrap()["turns"][0]["progress"]["text"],"draft");
+        let before=fs::read(&queue.path).unwrap();
+        let revision=*queue.subscribe().borrow();
+        outcome["progress"]["text"]=json!("second preview");
+        assert!(!queue.record(&work.id,outcome.clone()).unwrap());
+        assert_eq!(fs::read(&queue.path).unwrap(),before);
+        assert_eq!(*queue.subscribe().borrow(),revision);
+        assert_eq!(queue.read_chat(&p,Some(&c)).unwrap()["turns"][0]["progress"]["text"],"second preview");
+        outcome["progress"]["remote_task_id"]=json!(99);
+        assert!(!queue.record(&work.id,outcome).unwrap());
+        assert!(queue.read_chat(&p,Some(&c)).unwrap()["turns"][0]["progress"].is_null());
+        assert!(queue.record(&work.id,json!({"project_id":7,"task_ids":[11],"reason":"completed","tasks":[{"project_session_id":11,"status":"completed","result":{"text":"confirmed"}}]})).unwrap());
+        assert_eq!(queue.read_chat(&p,Some(&c)).unwrap()["turns"][0]["text"],"confirmed");
+        assert!(queue.live.lock().unwrap().is_empty());
     }
     #[test]fn hub_local_chat_uncertain_turn_never_replays_after_restart(){
         let dir=tempfile::tempdir().unwrap();let p="a".repeat(32);let c="b".repeat(32);let node=format!("api:{}","c".repeat(32));
