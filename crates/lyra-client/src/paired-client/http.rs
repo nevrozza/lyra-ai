@@ -55,6 +55,7 @@ pub(super) fn routes(state: Shared) -> Router {
     static_routes()
         .route("/local/status", get(status))
         .route("/local/chat", post(client_chat))
+        .route("/local/project-chat",post(project_chat))
         .route("/local/node-duties", post(set_node_duties))
         .route("/local/worker-grant",post(set_worker_grant))
         .route("/local/project-parallel",post(set_project_parallel))
@@ -435,6 +436,56 @@ async fn set_node_duties(State(state): State<Shared>, Json(input): Json<NodeDuti
 #[serde(deny_unknown_fields)]
 struct ChatInput { epoch: String, action: ClientChat }
 
+#[derive(Deserialize)]
+#[serde(tag="action",rename_all="snake_case",deny_unknown_fields)]
+enum ProjectChatAction{
+    Read{project_id:String,chat_id:Option<String>},
+    Create{project_id:String,chat_id:String,name:String},
+    Send{input:task_queue::ChatSend},
+}
+fn chat_target(state:&StateData,input:&task_queue::ChatSend)->Result<(),String>{
+    if !node_access::status().is_ok_and(|gate|!gate.blocked){return Err("Project execution is paused".into())}
+    state.projects.check_approved(&input.project_id).map_err(|e|e.to_string())?;
+    if task_queue::api_node(&input.node_id){
+        state.projects.api_access(&input.project_id,&input.node_id).map_err(|e|e.to_string())?;
+        if !state.api_catalog.accepts_model(&input.node_id,&input.model){return Err("Discover the exact API model first".into())}
+        return Ok(())
+    }
+    let control=all_controllers(state).find(|c|c.view.borrow().node_id.as_deref()==Some(input.node_id.as_str()))
+        .ok_or("Unknown Compute node")?;
+    let remote=control.synced.borrow().get(&input.project_id).copied().ok_or("Project is not synchronized to the selected node")?;
+    let handle=queue_handle(state,&input.node_id,&input.project_id,remote).ok_or("Selected node is not ready or authorized")?;
+    let status=handle.compute_status().ok_or("No fresh model catalog")?;
+    let (catalog,model)=if let Some(name)=input.model.strip_prefix("rustingstrata::"){(&status["rustingstrata"]["catalog"]["names"],name)}
+        else{(&status["ollama"]["catalog"]["names"],input.model.as_str())};
+    if !catalog.as_array().is_some_and(|names|names.iter().any(|name|name.as_str()==Some(model)||name.as_str()==Some(input.model.as_str()))){
+        return Err("Select an exact advertised model on this node".into())
+    }
+    Ok(())
+}
+async fn project_chat(State(state):State<Shared>,Json(action):Json<ProjectChatAction>)->Result<Json<Value>,ApiError>{
+    // Read/create are local owner operations, independent of all node links,
+    // the workspace gate and the existence of the project's current disk.
+    let project=match &action{
+        ProjectChatAction::Read{project_id,..}|ProjectChatAction::Create{project_id,..}=>project_id,
+        ProjectChatAction::Send{input}=>&input.project_id,
+    };
+    let (local,_)=state.projects.view();
+    if !local.as_array().into_iter().flatten().any(|p|p["id"].as_str()==Some(project.as_str())){
+        return Err((StatusCode::NOT_FOUND,"Unknown local project".into()))
+    }
+    let result=match action{
+        ProjectChatAction::Read{project_id,chat_id}=>state.queue.read_chat(&project_id,chat_id.as_deref()),
+        ProjectChatAction::Create{project_id,chat_id,name}=>state.queue.create_chat(&project_id,&chat_id,&name),
+        ProjectChatAction::Send{input}=>{
+            // Never take a catalog/registry lock while holding the queue.
+            // A queued task is reauthorized at dispatch by the same scheduler.
+            let authorized=chat_target(&state,&input);
+            state.queue.send_chat(input,authorized)
+        }
+    };
+    result.map(Json).map_err(failed)
+}
 async fn client_chat(State(state): State<Shared>, Json(input): Json<ChatInput>) -> Result<Json<Value>, ApiError> {
     let handle = ready_handle(&state).ok_or((StatusCode::SERVICE_UNAVAILABLE, "Compute PC is not ready".into()))?;
     if input.epoch != handle.local_epoch().to_string() {
