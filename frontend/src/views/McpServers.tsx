@@ -1,3 +1,4 @@
+import { CollapsiblePanel } from '../components/PanelCollapse';
 import { useEffect, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { toolRequest,toolWritable } from '../api/tools';
@@ -52,18 +53,19 @@ export function McpServers(){
     const entries=Object.entries(config.mcpServers).filter(([key])=>key!==name);
     void persist({mcpServers:Object.fromEntries(server?[...entries,[name,server]]:entries)},config,etag);
   }
-  return <section className="panel"><header className="panel-header"><h2>MCP-серверы</h2><button className="unload" disabled={!writable} onClick={()=>edit()}>＋ Добавить</button></header>
-    <div className="panel-body react-editor-body">
+  const servers=Object.entries(config?.mcpServers??{});
+  const filtered=servers.filter(([,server])=>filter==='all'||(server.enabled!==false)===(filter==='enabled'));
+  return <CollapsiblePanel name="mcp-servers-title" title="Серверы MCP" className="tool-panel" bodyClass="mcp-servers-body" actions={<button className="unload settings-add" disabled={!writable} onClick={()=>edit()}>＋ Добавить</button>}>
       <QueryState data={config} pending={query.isPending} error={query.error}>
         {config&&!denied&&online&&<>
-          <div className="react-composer-actions"><div className="react-segments">{(['all','enabled','disabled'] as const).map(item=><button key={item} aria-pressed={filter===item} onClick={()=>setFilter(item)}>{item==='all'?'Все':item==='enabled'?'Включённые':'Выключенные'}</button>)}</div>
-            <button className="unload" disabled={!writable} onClick={()=>edit(undefined,true)}>JSON</button>
-            <button className="unload" disabled={query.isFetching||action.pending} onClick={()=>void query.refetch()}>Обновить</button></div>
-          <ul className="settings-list">{Object.entries(config.mcpServers).filter(([,server])=>filter==='all'||(server.enabled!==false)===(filter==='enabled')).map(([name,server])=>
-            <li className="settings-row" key={name}><div className="settings-info"><strong>{name}</strong><span className="secondary">{server.url?'HTTP':'stdio · локальный'} · {server.exposure??'direct'}</span><code>{safeEndpoint(server)}</code>{server.description&&<p>{server.description}</p>}</div>
+          <div className="settings-summary"><span>{servers.filter(([,s])=>s.enabled!==false).length} из {servers.length} включены</span><span className="settings-summary-dot" aria-hidden="true"/></div>
+          {!!servers.length&&<div className="project-filters mcp-filter" role="group" aria-label="Фильтр MCP-серверов">{(['all','enabled','disabled'] as const).map(item=><button key={item} aria-pressed={filter===item} onClick={()=>setFilter(item)}>{item==='all'?'Все':item==='enabled'?'Включены':'Выключены'}</button>)}</div>}
+          <ul className="settings-list">{filtered.map(([name,server])=>
+            <li className="settings-row" data-enabled={server.enabled!==false} key={name}><div className="settings-info"><strong>{name}</strong><span className="secondary">{server.url?'HTTP':'stdio · локальный'} · {server.exposure??'direct'}</span><code>{safeEndpoint(server)}</code>{server.description&&<p>{server.description}</p>}</div>
               <div className="settings-actions"><Switch label={server.enabled===false?'Выключен':'Включён'} checked={server.enabled!==false} disabled={!writable} onChange={enabled=>{if(enabled)edit(name,false,true);else change(name,{...server,enabled:false});}}/>
                 <button className="unload" disabled={!writable} onClick={()=>edit(name)}>Настройки</button><button className="unload" disabled={!writable} onClick={()=>{if(window.confirm('Удалить MCP-сервер '+name+'?'))change(name);}}>Удалить</button></div></li>)}</ul>
-          {!Object.keys(config.mcpServers).length&&<p className="secondary">Нет подключённых MCP-серверов.</p>}
+          {!servers.length?<div className="empty-state mcp-empty"><span className="empty-state-icon"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M9 3v5m6-5v5M7 8h10v3a5 5 0 0 1-10 0zM12 16v5"/></svg></span><div className="empty-state-copy"><strong>Нет MCP-серверов</strong><p>Подключи локальный инструмент или удалённый сервер, чтобы агенты могли использовать его в Work.</p></div><button className="settings-primary" disabled={!writable} onClick={()=>edit()}>＋ Подключить сервер</button></div>:!filtered.length&&<p className="secondary">Нет серверов с таким статусом.</p>}
+          <div className="mcp-servers-footer"><button className="terminal-mode settings-link" disabled={!writable} onClick={()=>edit(undefined,true)}>JSON-конфигурация</button><button className="terminal-mode settings-link" disabled={query.isFetching||action.pending} onClick={()=>void query.refetch()}>Обновить</button></div><p className="secondary mcp-servers-note">Изменения применяются при следующем запуске Work.</p>
         </>}
       </QueryState>
       {(action.error||error)&&<p className="settings-feedback" data-error="true">{error||action.error}</p>}
@@ -75,5 +77,5 @@ export function McpServers(){
         {etag!==editor.etag&&<p className="settings-feedback" data-error="true">Конфигурация изменилась в другом окне.</p>}
         {(action.error||error)&&<p className="settings-feedback" data-error="true">{error||action.error}</p>}
       </Dialog>}
-    </div></section>;
+  </CollapsiblePanel>;
 }

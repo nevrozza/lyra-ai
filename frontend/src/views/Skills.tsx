@@ -1,4 +1,5 @@
-import { useState,useRef } from 'react';
+import { CollapsiblePanel } from '../components/PanelCollapse';
+import { useState,useRef,type ReactNode } from 'react';
 import { useConnection } from '../state/connections';
 import { useTool,useToolMutation } from '../state/tools';
 import { toolWritable } from '../api/tools';
@@ -14,26 +15,29 @@ function fileData(file:File):Promise<string>{
 export function Skills(){
   const query=useTool<Skill[]>('skills','/skills');
   const action=useToolMutation('skills');
-  const run=useConnection(state=>state.local);
+  const running=useConnection(state=>Boolean(state.local?.delegated_model||Object.keys(state.local?.delegations??{}).length));
   const [importing,setImporting]=useState(false);
   const disabled=!toolWritable()||action.pending||query.isError;
-  const running=Boolean(run?.delegated_model||Object.keys(run?.delegations??{}).length);
   const skills=query.data?.data??[];
-  const groups=[{name:'Пользовательские',items:skills.filter(s=>!s.builtin&&!s.role_template)},{name:'Встроенные',items:skills.filter(s=>s.builtin&&!s.role_template)},{name:'Ролевые',items:skills.filter(s=>s.role_template)}];
-  return <section className="panel"><header className="panel-header"><h2>Скиллы</h2><button className="unload" disabled={disabled} onClick={()=>setImporting(true)}>＋ Добавить</button></header>
-    <div className="panel-body react-editor-body">
-      <QueryState data={query.data} pending={query.isPending} error={query.error}>
-        {groups.map(group=><details key={group.name} open={group.name==='Пользовательские'?true:undefined}><summary>{group.name} · {group.items.filter(s=>s.enabled).length}/{group.items.length}</summary>
-          {group.items.length===0&&<p className="secondary">Нет скиллов.</p>}
-          <ul className="settings-list">{group.items.map(skill=><li className="settings-row" key={skill.name}><div className="settings-info"><strong>{skill.name}</strong><p>{skill.description}</p></div><div className="settings-actions">
-            <Switch label="Включён" checked={skill.enabled} disabled={disabled} onChange={enabled=>void action.perform('/skills/enabled',{name:skill.name,enabled})}/>
-            {!skill.builtin&&<button className="unload" disabled={disabled||running} onClick={()=>{if(window.confirm('Удалить скилл '+skill.name+'?'))void action.perform('/skills/remove',{name:skill.name});}}>Удалить</button>}</div></li>)}</ul>
-        </details>)}
-      </QueryState>
-      {action.error&&<p className="settings-feedback" data-error="true">{action.error}</p>}
-      <Agents/>
-      {importing&&<SkillImport close={()=>setImporting(false)}/>}
-    </div></section>;
+  const groups=[{id:'custom',name:'Кастомные скиллы',items:skills.filter(s=>!s.builtin&&!s.role_template)},{id:'builtin',name:'Встроенные скиллы',items:skills.filter(s=>s.builtin&&!s.role_template)},{id:'role',name:'Ролевые скиллы',items:skills.filter(s=>s.role_template)}];
+  function rows(items:Skill[],name:string){return <ul className="settings-list" aria-label={name}>{items.map(skill=><li className="settings-row" data-enabled={skill.enabled} key={skill.name}><div className="settings-info"><strong>{skill.name}</strong>{skill.description&&<p>{skill.description}</p>}{!!skill.package_files&&<small className="secondary">{skill.package_files} файлов</small>}</div><div className="settings-actions"><Switch label="Включён" checked={skill.enabled} disabled={disabled} onChange={enabled=>void action.perform('/skills/enabled',{name:skill.name,enabled})}/>{!skill.builtin&&<button className="unload" disabled={disabled||running} onClick={()=>{if(window.confirm('Удалить скилл '+skill.name+'?'))void action.perform('/skills/remove',{name:skill.name});}}>Удалить</button>}</div></li>)}</ul>;}
+  return <CollapsiblePanel name="skills-title" title="Скиллы" className="tool-panel" bodyClass="skills-body" actions={<button className="unload settings-add" disabled={disabled} onClick={()=>setImporting(true)}>＋ Добавить</button>}>
+    <QueryState data={query.data} pending={query.isPending} error={query.error}>
+      {groups.filter(group=>group.id!=='role'||group.items.length).map(group=>{
+        const heading=<><h3>{group.name}</h3><span className="secondary">{group.items.filter(s=>s.enabled).length}/{group.items.length}</span></>;
+        return group.id==='custom'?<section className="skill-group" key={group.id}><div className="skill-group-heading">{heading}</div>{rows(group.items,group.name)}
+        {!group.items.length&&<div className="empty-state empty-state-compact"><span className="empty-state-icon"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M4 7l8-4 8 4v10l-8 4-8-4zM4 7l8 4 8-4m-8 4v10"/></svg></span><div className="empty-state-copy"><strong>Пока нет кастомных скиллов</strong><p>Добавь папку с инструкциями или файл SKILL.md.</p></div></div>}</section>:
+        <SkillGroup key={group.id} name={group.id} heading={heading} initialOpen={group.id==='builtin'}>{rows(group.items,group.name)}{!group.items.length&&<p className="secondary">Нет встроенных скиллов.</p>}{group.id==='role'&&<p className="secondary skill-role-note">При отключении расширенные инструкции не загружаются. Базовая роль сохраняется.</p>}</SkillGroup>;
+      })}
+    </QueryState>
+    {action.error&&<p className="settings-feedback" data-error="true">{action.error}</p>}
+    <Agents/>{importing&&<SkillImport close={()=>setImporting(false)}/>}
+  </CollapsiblePanel>;
+}
+function SkillGroup({name,heading,children,initialOpen}:{name:string;heading:ReactNode;children:ReactNode;initialOpen:boolean}){
+  const key='lyra.panel.skill-group-'+name;
+  const [open,setOpen]=useState(()=>{try{const saved=localStorage.getItem(key);return saved===null?initialOpen:saved==='true';}catch{return initialOpen;}});
+  return <details className="skill-group skill-group-disclosure" open={open} onToggle={event=>{const next=event.currentTarget.open;setOpen(next);try{localStorage.setItem(key,String(next));}catch{}}}><summary className="skill-group-heading">{heading}</summary>{children}</details>;
 }
 function SkillImport({close}:{close():void}){
   const action=useToolMutation('skills');
@@ -65,9 +69,9 @@ function SkillImport({close}:{close():void}){
   return <Dialog title="Добавить скилл" busy={busy} onClose={close}>
     <input type="file" accept=".md" hidden ref={input} onChange={e=>{choose(e.target.files);e.target.value='';}}/>
     <input type="file" multiple hidden ref={node=>{if(node){node.setAttribute('webkitdirectory','');}directory.current=node;}} onChange={e=>{choose(e.target.files);e.target.value='';}}/>
-    <button className="unload" disabled={busy} onClick={()=>input.current?.click()}>Выбрать SKILL.md</button>
+    <p className="secondary">Для скилла с ресурсами выбери всю папку с SKILL.md. Lyra сохранит её структуру, включая шрифты, изображения и скрипты.</p><div className="skill-import-controls"><button className="unload" disabled={busy} onClick={()=>input.current?.click()}>Выбрать SKILL.md</button>
     <button className="unload" disabled={busy} onClick={()=>directory.current?.click()}>Загрузить папку</button>
-    <button className="unload" disabled={busy||!toolWritable()} onClick={async()=>{const result=await action.perform<string|null>('/projects/pick-folder');if(result.ok&&result.data){setFolder(result.data);setEntries([]);}}}>Папка на компьютере Lyra…</button>
+    <button className="unload" disabled={busy||!toolWritable()} onClick={async()=>{const result=await action.perform<string|null>('/projects/pick-folder');if(result.ok&&result.data){setFolder(result.data);setEntries([]);}}}>Папка на компьютере Lyra…</button></div><p className="secondary">Прямой импорт с диска подходит для больших пакетов. Загрузка через браузер — до 16 МБ. Отдельный SKILL.md не включает зависимости.</p>
     <p className="secondary">{folder|| (entries.length?entries.length+' файлов · '+(entries.reduce((sum,entry)=>sum+entry.file.size,0)/1024/1024).toFixed(2)+' МБ':'Выбери скилл')}</p>
     {(error||action.error)&&<p className="settings-feedback" data-error="true">{error||action.error}</p>}
     <footer><button className="unload" disabled={busy} onClick={close}>Отмена</button><button disabled={busy||!toolWritable()||(!folder&&!entries.length)} onClick={()=>void install()}>{busy?'Загрузка…':'Установить'}</button></footer>
@@ -81,11 +85,11 @@ function Agents(){
   const [preview,setPreview]=useState(false);
   const saved=query.data?.data;
   const value=draft??saved??'';
-  return <><button className="unload" disabled={!toolWritable()} onClick={()=>{setDraft(undefined);setPreview(false);setOpen(true);}}>Редактировать AGENTS.md</button>
-    {open&&<Dialog title="AGENTS.md" busy={action.pending} onClose={()=>{if(draft===undefined||draft===saved||window.confirm('Закрыть без сохранения?'))setOpen(false);}}>
+  return <><div className="agents-card settings-row"><div className="agents-card-identity"><span className="empty-state-icon"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8zM14 2v6h6M8 13h8m-8 4h8"/></svg></span><div className="settings-info"><strong>AGENTS.md</strong><p>Общие инструкции для агентов</p>{saved!==undefined&&<p>{saved.split('\n').length} строк</p>}</div></div><button className="unload" disabled={!toolWritable()} onClick={()=>{setDraft(undefined);setPreview(false);setOpen(true);}}>Открыть</button></div>
+    {open&&<Dialog title="AGENTS.md" className="agents-dialog" busy={action.pending} onClose={()=>{if(draft===undefined||draft===saved||window.confirm('Закрыть без сохранения?'))setOpen(false);}}>
       <QueryState data={saved} pending={query.isPending} error={query.error}>
-        {saved!==undefined&&<><div className="react-segments"><button aria-pressed={!preview} onClick={()=>setPreview(false)}>Редактирование</button><button aria-pressed={preview} onClick={()=>setPreview(true)}>Просмотр</button></div>
-          {preview?<Markdown source={value}/>:<textarea rows={15} value={value} readOnly={!toolWritable()||action.pending} onChange={e=>setDraft(e.target.value)}/>}
+        {saved!==undefined&&<><div className="agents-tabs"><button type="button" className="unload" aria-pressed={!preview} onClick={()=>setPreview(false)}>Редактор</button><button type="button" className="unload" aria-pressed={preview} onClick={()=>setPreview(true)}>Предпросмотр</button></div>
+          {preview?<div className="agents-preview"><Markdown source={value}/></div>:<textarea aria-label="AGENTS.md" rows={18} spellCheck={false} value={value} readOnly={!toolWritable()||action.pending} onChange={e=>setDraft(e.target.value)}/>}
           <p className="secondary">{value.split('\n').length} строк · {new TextEncoder().encode(value).length} Б</p>
           <button disabled={!toolWritable()||action.pending||query.isError||draft===undefined||draft===saved} onClick={async()=>{if((await action.perform('/skills/agents',value)).ok){await query.refetch();setDraft(undefined);}}}>Сохранить</button></>}
       </QueryState>{action.error&&<p className="settings-feedback" data-error="true">{action.error}</p>}
