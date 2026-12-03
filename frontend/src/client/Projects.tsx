@@ -24,7 +24,7 @@ export function ClientProjects({status}:{status?:Status}){
     </div></section>;
 }
 function visibleCommand(value:string){return value.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu,char=>char==='\n'?char:'\\u{'+char.codePointAt(0)!.toString(16)+'}');}
-export function ClientApprovals({status,visible}:{status?:Status;visible:boolean}){
+export function ClientApprovals({status,visible,compact=false}:{status?:Status;visible:boolean;compact?:boolean}){
   const query=useStatus();
   const action=useClientAction('approval');
   const [checking,setChecking]=useState(false);
@@ -43,13 +43,13 @@ export function ClientApprovals({status,visible}:{status?:Status;visible:boolean
     }finally{setChecking(false);}
   }
   if(!visible)return null;
-  return <section className="panel"><header className="panel-header"><h2>Подтверждения на ноутбуке</h2><span className="secondary">{status?(status.project_approvals.length+status.approvals.filter(a=>!a.running).length)+' ожидают':'—'}</span></header><div className="panel-body react-editor-body">
-    <strong>Доступ к проектам</strong>
+  return <section className="panel"><header className="panel-header"><h2>{compact?'Разрешения':'Подтверждения на ноутбуке'}</h2><span className="secondary">{status?(status.project_approvals.length+status.approvals.filter(a=>!a.running).length)+' ожидают':'—'}</span></header><div className="panel-body react-editor-body">
+    {(!compact||!!status?.project_approvals.length)&&<strong>Доступ к проектам</strong>}
     {status?.project_approvals.map(request=><div key={request.id} className="client-item"><strong>{request.name||'Новый проект'}</strong><code>{request.root}</code><p className="secondary">Доступ к файлам только в этой папке, без нативных команд.</p><div className="react-composer-actions"><button disabled={disabled} onClick={()=>void decide('project',request,true)}>Разрешить</button><button className="unload" disabled={disabled} onClick={()=>void decide('project',request,false)}>Отклонить</button></div></div>)}
-    {!status?.project_approvals.length&&<p className="secondary">Нет запросов на папки.</p>}
-    <strong>Команды на этом устройстве</strong>
+    {!compact&&!status?.project_approvals.length&&<p className="secondary">Нет запросов на папки.</p>}
+    {(!compact||!!status?.approvals.length)&&<strong>Команды на этом устройстве</strong>}
     {status?.approvals.map(request=><div key={request.id} className="client-item"><strong>{request.running?'Выполняется':'Требуется подтверждение'}</strong><code>{request.workspace}</code><pre className="react-message-text">{visibleCommand(request.command)}</pre><div className="react-composer-actions">{request.running?<button disabled={disabled||request.stopping} onClick={()=>void decide('command',request,false,true)}>Остановить</button>:<><button disabled={disabled} onClick={()=>void decide('command',request,true)}>Разрешить</button><button className="unload" disabled={disabled} onClick={()=>void decide('command',request,false)}>Отклонить</button></>}</div></div>)}
-    {!status?.approvals.length&&<p className="secondary">{status?.approval_error||'Нет команд.'}</p>}
+    {(!compact||!!status?.approval_error)&&!status?.approvals.length&&<p className="secondary">{status?.approval_error||'Нет команд.'}</p>}
     {(notice||action.error)&&<p className="settings-feedback" data-error="true">{notice||action.error}</p>}
   </div></section>;
 }
