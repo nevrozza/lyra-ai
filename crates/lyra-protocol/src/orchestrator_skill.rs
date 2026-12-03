@@ -4,7 +4,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{hash::{DefaultHasher, Hash, Hasher}, sync::LazyLock};
 
-pub const INSTRUCTIONS: &str = "When invoked, delegate substantive work through Lyra saved project chats. Read get_orchestrator_skill once per task (references on demand). Own design, precise assignments, eligible model/context selection and acceptance. Submit the largest settled graph, use independent review when required, and verify actual evidence without redundant work. Respect permissions; report blockers, recover original task IDs and never override user cancellation.";
+pub const INSTRUCTIONS: &str = "When invoked, delegate substantive work through Lyra saved project chats. Read get_orchestrator_skill once per task (references on demand). Own design, precise assignments, eligible node/model/context selection and acceptance. Read list_projects node duties and execution capacity; schedule independent steps with real dependencies and never invent available nodes. Submit the largest settled graph, use independent review when required, and verify actual evidence without redundant work. Respect permissions; report blockers, recover original task IDs and never override user cancellation.";
 
 const FILES: &[(&str, &str, &str)] = &[
     ("SKILL.md", "Lyra orchestrator guide", include_str!("../../../.agents/skills/lyra/SKILL.md")),

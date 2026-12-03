@@ -75,6 +75,8 @@ pub(in crate::server) struct Job {
     fifo: u64,
     model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     model_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     quality: Option<quality::Classification>,
@@ -156,6 +158,8 @@ pub(in crate::server) struct Enqueue {
 #[serde(deny_unknown_fields)]
 struct NewJob {
     name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    node_id: Option<String>,
     #[serde(default)]
     model: String,
     model_reason: Option<String>,
@@ -180,6 +184,15 @@ struct NewJob {
 enum Prerequisite {
     Key(String),
     Id(u64),
+}
+
+impl NewJob {
+    fn validate_node(&self) -> Result<()> {
+        if self.node_id.as_deref().is_some_and(|id| id != super::COMPUTE_NODE || self.external) {
+            return Err(invalid("Execution node unavailable or incompatible with external step; inspect list_projects"));
+        }
+        Ok(())
+    }
 }
 
 impl Enqueue {
@@ -544,6 +557,7 @@ pub(in crate::server) async fn enqueue(
     {
         return Err(invalid("Некорректный batch_id."));
     }
+    for task in &input.tasks { task.validate_node()?; }
     // Fingerprint the submitted request before resolving aliases or adding
     // dashboard defaults. A lost response can be recovered even offline.
     let revision = input.batch_revision()?;
@@ -1202,6 +1216,7 @@ impl Store {
             let mut tasks = Vec::with_capacity(input.tasks.len());
             let mut keys = HashMap::new();
             for new in input.tasks {
+                new.validate_node()?;
                 let name = checked_name(new.name)?;
                 let folder = self.workspace(project, new.workspace.as_deref())?;
                 catalog.next_id += 1;
@@ -1248,6 +1263,7 @@ impl Store {
                     job: Some(Job {
                         fifo,
                         model: new.model,
+                        node_id: if new.external { None } else { Some(new.node_id.unwrap_or_else(|| super::COMPUTE_NODE.to_owned())) },
                         model_reason: new.model_reason,
                         quality:new.quality,
                         dispatch: None,
@@ -2093,5 +2109,24 @@ mod tests {
         let [next_review]: [TaskView; 1] = ready().try_into().ok().unwrap();
         assert_eq!(next_review.job.after.len(), 3);
         assert!(next_review.job.workflow.unwrap().is_review());
+    }
+}
+
+#[cfg(test)]
+mod execution_node_tests {
+    use super::*;
+    #[test]
+    fn reject_unregistered_nodes_without_changing_legacy_receipts() {
+        let job = |node: Option<&str>, external: bool| {
+            let mut value = serde_json::json!({"name":"Task","prompt":"Work","external":external});
+            if let Some(node) = node { value["node_id"] = serde_json::json!(node); }
+            serde_json::from_value::<NewJob>(value).unwrap()
+        };
+        let old = job(None,false);
+        assert!(old.validate_node().is_ok());
+        assert!(serde_json::to_value(old).unwrap().get("node_id").is_none());
+        assert!(job(Some("compute"),false).validate_node().is_ok());
+        assert!(job(Some("api"),false).validate_node().is_err());
+        assert!(job(Some("compute"),true).validate_node().is_err());
     }
 }

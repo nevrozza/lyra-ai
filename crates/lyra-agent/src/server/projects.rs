@@ -62,6 +62,8 @@ pub(super) struct Project {
     pub(super) name: String,
     pub(super) folders: Vec<PathBuf>,
     pub(super) sessions: Vec<Session>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    node_duties: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     archived: bool,
 }
@@ -270,6 +272,7 @@ pub(super) struct Task {
 pub(super) fn routes() -> Router<Arc<App>> {
     Router::new()
         .route("/projects", get(list).post(save))
+        .route("/projects/node-duties", post(update_node_duties))
         .route("/projects/pick-folder", post(folder_picker::pick))
         .route("/projects/sessions", post(create_session))
         .route("/projects/sessions/settings", post(update_session_settings))
@@ -308,7 +311,7 @@ pub(super) fn set_group_context(app: &App, input: group_context::UpdateBrief) ->
     Ok(document)
 }
 
-async fn list(State(app): State<Arc<App>>) -> Result<Json<Catalog>> {
+async fn list(State(app): State<Arc<App>>) -> Result<Json<Value>> {
     work(app, |app| {
         let mut catalog = app.projects.catalog_summary()?;
         if let Some(compute) = &app.compute {
@@ -318,7 +321,58 @@ async fn list(State(app): State<Arc<App>>) -> Result<Json<Catalog>> {
                 project.name.clone_from(&roots[&project.id].name);
             }
         }
-        Ok(catalog)
+        let mut value = serde_json::to_value(catalog).map_err(storage)?;
+        value["execution_nodes"] = execution_nodes(app);
+        Ok(value)
+    }).await.map(Json)
+}
+
+// The only executable node today is this host. A workspace device is not
+// an inference node. Future registered executors must have stable IDs and
+// their own admission and guarded workspace transport before being exposed.
+pub(super) const COMPUTE_NODE: &str = "compute";
+
+pub(super) fn execution_nodes(app: &App) -> Value {
+    let paired = app.compute.is_some();
+    let settings = &crate::server::ai_settings::AI_SETTINGS;
+    serde_json::json!([{
+        "id": COMPUTE_NODE, "kind": "computer", "name": "Lyra Compute",
+        "providers": ["ollama", "rustingstrata"],
+        "parallel": {
+            "ollama_max_tasks": if paired { 1 } else { settings.parallel_project_tasks },
+            "ollama_max_models": if paired { 1 } else { settings.parallel_project_models },
+            "rustingstrata_max_tasks": 1,
+            "requires_resource_admission": true
+        },
+        "workspace_mode": if paired { "paired" } else { "local" }
+    }])
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NodeDutiesUpdate {
+    project_id: u64,
+    node_id: String,
+    duties: String,
+}
+
+fn validated_duties(node_id: &str, duties: &str) -> Result<String> {
+    if node_id != COMPUTE_NODE { return Err(invalid("Unknown execution node")); }
+    let duties = duties.trim();
+    if duties.len() > 8000 || duties.contains('\0') {
+        return Err(invalid("Node duties must be at most 8000 UTF-8 bytes and contain no NUL"));
+    }
+    Ok(duties.to_owned())
+}
+
+async fn update_node_duties(State(app): State<Arc<App>>, Json(input): Json<NodeDutiesUpdate>) -> Result<Json<Project>> {
+    work(app, move |app| {
+        if app.compute.as_ref().is_some_and(|compute| !compute.has_root(input.project_id)) {
+            return Err((StatusCode::FORBIDDEN, "Project is not authorized".into()));
+        }
+        let project = app.projects.set_node_duties(input)?;
+        app.task.send_modify(crate::run::Snapshot::projects_changed);
+        Ok(project.summary())
     }).await.map(Json)
 }
 
@@ -631,6 +685,24 @@ impl Store {
         result.map(Some)
     }
 
+    fn set_node_duties(&self, input: NodeDutiesUpdate) -> Result<Project> {
+        let duties = validated_duties(&input.node_id, &input.duties)?;
+        self.change_if(|catalog| {
+            let project = catalog.projects.iter_mut().find(|p| p.id == input.project_id)
+                .ok_or_else(|| missing("Project"))?;
+            project.ensure_active()?;
+            let changed = if duties.is_empty() {
+                project.node_duties.remove(&input.node_id).is_some()
+            } else if project.node_duties.get(&input.node_id) == Some(&duties) {
+                false
+            } else {
+                project.node_duties.insert(input.node_id, duties);
+                true
+            };
+            Ok((project.clone(), changed))
+        })
+    }
+
     fn save(&self, input: SaveProject) -> Result<Project> {
         self.save_with_active(input, |_| false)
     }
@@ -684,6 +756,7 @@ impl Store {
                 name,
                 folders: folders.unwrap_or_default(),
                 sessions: Vec::new(),
+                node_duties: Default::default(),
                 archived: false,
             };
             catalog.projects.push(project.clone());
@@ -2014,5 +2087,27 @@ mod tests {
         };
         assert!(mode(first.id) == ChatMode::Chat);
         assert!(mode(second.id) == ChatMode::Work);
+    }
+}
+
+#[cfg(test)]
+mod node_duties_tests {
+    use super::*;
+    #[test]
+    fn duties_are_project_scoped_persistent_and_clearable() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().to_path_buf());
+        let first = store.save(SaveProject { id: None, name: "First".into(), folders: None }).unwrap();
+        let second = store.save(SaveProject { id: None, name: "Second".into(), folders: None }).unwrap();
+        let update = |id, node: &str, text: &str| NodeDutiesUpdate { project_id: id, node_id: node.into(), duties: text.into() };
+        store.set_node_duties(update(first.id, COMPUTE_NODE, "  Write tests  ")).unwrap();
+        assert!(store.set_node_duties(update(second.id, "unregistered-api", "Review")).is_err());
+        let reopened = Store::new(dir.path().to_path_buf());
+        let catalog = reopened.list().unwrap();
+        assert_eq!(catalog.projects[0].node_duties[COMPUTE_NODE], "Write tests");
+        assert!(catalog.projects[1].node_duties.is_empty());
+        reopened.set_node_duties(update(first.id, COMPUTE_NODE, "")).unwrap();
+        assert!(reopened.list().unwrap().projects[0].node_duties.is_empty());
+        assert!(validated_duties(COMPUTE_NODE, &"x".repeat(8001)).is_err());
     }
 }

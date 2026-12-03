@@ -120,7 +120,7 @@ impl Dashboard {
                         }
                         None
                     }
-                    "/projects/archive/restore-chats" | "/projects/groups/settings" => None,
+                    "/projects/archive/restore-chats" | "/projects/groups/settings" | "/projects/node-duties" => None,
                     _ => return StatusCode::FORBIDDEN.into_response(),
                 };
                 if let Some(tool) = tool {
