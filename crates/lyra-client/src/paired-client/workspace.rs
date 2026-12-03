@@ -81,13 +81,12 @@ pub(super) async fn serve(
     queue: Arc<task_queue::Queue>,
     ready: watch::Sender<Option<Handle>>,
     synced: watch::Sender<BTreeMap<String, u64>>,
-    primary: bool,
     node_id: String,
 ) -> io::Result<()> {
     let handle=link.handle();
     let (admission,mut updates)=projects.epoch()?;
     let approved=updates.borrow_and_update().clone();
-    let initial=approved.iter().filter(|p|admission.is_some()&&(primary||p.worker_nodes.contains(&node_id))).collect::<Vec<_>>();
+    let initial=approved.iter().filter(|p|admission.is_some()&&p.worker_nodes.contains(&node_id)).collect::<Vec<_>>();
     if admission.as_ref().is_some_and(|a|a.revoked()){handle.close();return Ok(())}
     let mapping = match publish(&handle, &initial, true).await {
         Ok(mapping) => mapping,
@@ -103,7 +102,7 @@ pub(super) async fn serve(
     ready.send_replace(Some(handle.clone()));
     let _ready = Ready(&ready, &synced);
     let mut incoming_projects = updates.clone();
-    let sync = sync_additions(&handle, &mut updates, &synced, admission.as_ref(),primary,&node_id);
+    let sync = sync_additions(&handle, &mut updates, &synced, admission.as_ref(),&node_id);
     tokio::pin!(sync);
     let mut session: Option<Session> = None;
     let mut next_id = 1u64;
@@ -134,7 +133,7 @@ pub(super) async fn serve(
                                 continue;
                             };
                             let approved = incoming_projects.borrow_and_update().clone();
-                            let Some(project) = approved.iter().find(|project| project.project.id == project_id && (primary||project.worker_nodes.contains(&node_id))) else {
+                            let Some(project) = approved.iter().find(|project| project.project.id == project_id && project.worker_nodes.contains(&node_id)) else {
                                 reply.send(Outcome::Error("Project not approved on this client".into()))?;
                                 continue;
                             };
@@ -265,13 +264,13 @@ async fn sync_additions(
     updates: &mut watch::Receiver<Arc<Vec<Approved>>>,
     synced: &watch::Sender<BTreeMap<String, u64>>,
     admission: Option<&node_access::Admission>,
-    primary:bool,node_id:&str,
+    node_id:&str,
 ) -> io::Result<()> {
     while updates.changed().await.is_ok() {
         let approved = updates.borrow_and_update().clone();
         let Some(admission) = admission else { continue; };
         if admission.revoked() { return Ok(()); }
-        let selected=approved.iter().filter(|p|primary||p.worker_nodes.contains(node_id)).collect::<Vec<_>>();
+        let selected=approved.iter().filter(|p|p.worker_nodes.contains(node_id)).collect::<Vec<_>>();
         let mapping = publish(handle, &selected, false).await?;
         if admission.revoked() { return Ok(()); }
         // An existing numeric project ID must remain immutable.
