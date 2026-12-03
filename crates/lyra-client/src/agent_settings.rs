@@ -10,7 +10,7 @@ const MAX_AGENTS:usize=48*1024;
 type Error=(StatusCode,String);
 fn failed(error:impl std::fmt::Display)->Error{(StatusCode::INTERNAL_SERVER_ERROR,error.to_string())}
 fn invalid(message:&str)->io::Error{io::Error::other(message)}
-pub(super) struct Settings{skills:skills::Store,mcp:mcp_settings::Store,agents:PathBuf}
+pub(super) struct Settings{skills:skills::Store,mcp:mcp_settings::Store,pub(super) mcp_runtime:super::mcp_runtime::Broker,agents:PathBuf}
 static SETTINGS:OnceLock<Arc<Settings>>=OnceLock::new();
 pub(super) fn initialize(data:&Path)->io::Result<Arc<Settings>>{
     let settings=Arc::new(Settings::open(data)?);
@@ -29,6 +29,7 @@ impl RunContext{
 }
 impl Settings{
     pub(super) fn global(&self)->io::Result<String>{read_agents(&self.agents)}
+    pub(super) fn mcp_store(&self)->&mcp_settings::Store{&self.mcp}
     pub(super) fn context(&self,role:&str)->io::Result<RunContext>{
         let (skills,role)=self.skills.run_catalog(role)?;
         let mut catalog=String::from("Available Client skills (text resources only). Use load_skill with exact name and optional relative resource, and next_offset for remaining text. No script execution or binary asset copying through this tool. Report unavailable resources.\n");
@@ -53,7 +54,7 @@ impl Settings{
             Err(e)=>return Err(e),Ok(_)=>{}
         }
         read_agents(&agents)?;
-        Ok(Self{skills,mcp:mcp_settings::Store::new(data.join("mcp-servers.json")),agents})
+        Ok(Self{skills,mcp:mcp_settings::Store::new(data.join("mcp-servers.json")),mcp_runtime:super::mcp_runtime::Broker::default(),agents})
     }
 }
 fn read_agents(path:&Path)->io::Result<String>{
@@ -85,6 +86,7 @@ pub(super) fn routes()->Router<Arc<StateData>>{
         .route("/local/skills/upload",post(upload).layer(DefaultBodyLimit::max(24*1024*1024)))
         .route("/local/skills/agents",get(agents).post(set_agents))
         .route("/local/settings/mcp-servers",get(mcp).post(set_mcp).layer(DefaultBodyLimit::max(64*1024)))
+        .route("/local/settings/mcp-servers/probe",post(probe_mcp).layer(DefaultBodyLimit::max(4096)))
 }
 async fn list(State(state):State<Arc<StateData>>)->Result<Json<Vec<Skill>>,Error>{
     tokio::task::spawn_blocking(move||state.agent_settings.skills.list().map(Json).map_err(failed)).await.map_err(failed)?
@@ -117,7 +119,23 @@ async fn mcp(State(state):State<Arc<StateData>>)->Result<(HeaderMap,Json<Config>
     state.agent_settings.mcp.load().await.map(response).map_err(mcp_settings::storage_error)
 }
 async fn set_mcp(State(state):State<Arc<StateData>>,headers:HeaderMap,Json(config):Json<Config>)->Result<(HeaderMap,Json<Config>),Error>{
-    state.agent_settings.mcp.replace(&headers,config).await.map(response)
+    // Invalidation brackets the atomic write, including a disconnected owner
+    // request. Existing approvals cannot authorize a new configuration.
+    tokio::spawn(async move{
+        state.agent_settings.mcp_runtime.invalidate();
+        let result=state.agent_settings.mcp.replace(&headers,config).await.map(response);
+        state.agent_settings.mcp_runtime.invalidate();
+        result
+    }).await.map_err(failed)?
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProbeMcp{name:String}
+async fn probe_mcp(State(state):State<Arc<StateData>>,headers:HeaderMap,Json(input):Json<ProbeMcp>)->Result<Json<Value>,Error>{
+    let revision=headers.get(header::IF_MATCH).and_then(|v|v.to_str().ok()).map(str::to_owned)
+        .ok_or((StatusCode::PRECONDITION_REQUIRED,"Обнови настройки MCP перед проверкой.".into()))?;
+    tokio::task::spawn_blocking(move||state.agent_settings.mcp_runtime.probe(&state.agent_settings.mcp,&input.name,&revision)
+        .map(Json).map_err(|e|(StatusCode::BAD_REQUEST,e.to_string()))).await.map_err(failed)?
 }
 #[cfg(test)]
 mod tests{

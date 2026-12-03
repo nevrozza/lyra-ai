@@ -10,19 +10,30 @@ import { Switch } from '../components/Switch';
 import { McpServerForm } from '../components/McpServerForm';
 const endpoint='/settings/mcp-servers';
 type Editor={base:McpConfig;etag:string;text:string;name:string;oldName?:string;raw:boolean;review?:boolean};
+type Probe={name:string;tools:{name:string;exposed:boolean}[];exposed:number;note:string};
 export function McpServers(){
   const online=toolWritable();
   // Config contains credentials. Do not retain it after leaving this panel.
   const query=useQuery({queryKey:toolKey('mcp'),enabled:online,gcTime:0,staleTime:Infinity,retry:false,
     queryFn:({signal})=>toolRequest<McpConfig>(endpoint,{signal})});
   const action=useToolMutation('mcp');
+  const probe=useToolMutation('mcp-probe');
+  const [results,setResults]=useState<Record<string,Probe>>({});
   const [editor,setEditor]=useState<Editor>();
   const [error,setError]=useState('');
   const [filter,setFilter]=useState<'all'|'enabled'|'disabled'>('all');
   const config=query.data?.data,etag=query.data?.etag;
+  useEffect(()=>{setResults({});},[etag]);
   const denied=query.error instanceof ApiError&&[401,403].includes(query.error.status);
   useEffect(()=>{if(denied||!online)setEditor(undefined);},[denied,online]);
-  const writable=toolWritable()&&!denied&&!query.isError&&!query.isFetching&&!query.isStale&&!action.pending&&!!config&&!!etag;
+  const writable=toolWritable()&&!denied&&!query.isError&&!query.isFetching&&!query.isStale&&!action.pending&&!probe.pending&&!!config&&!!etag;
+  async function test(name:string){
+    if(!writable||!etag)return;
+    if(!window.confirm('Проверить подключение «'+name+'» на Client? Локальный сервер будет запущен с правами Client; HTTP-сервер получит настроенные заголовки. Список открытых инструментов станет доступен Work.'))return;
+    setResults(old=>Object.fromEntries(Object.entries(old).filter(([key])=>key!==name)));
+    const result=await probe.perform<Probe>(endpoint+'/probe',{name},etag);
+    if(result.ok)setResults(old=>({...old,[name]:result.data}));
+  }
   function edit(name?:string,raw=false,review=false){
     if(!writable||!config||!etag)return;
     const server=name&&Object.hasOwn(config.mcpServers,name)?config.mcpServers[name]:{type:'stdio',command:'',enabled:false,exposure:'direct'};
@@ -59,16 +70,16 @@ export function McpServers(){
           <div className="settings-summary"><span>{servers.filter(([,s])=>s.enabled!==false).length} из {servers.length} включены</span><span className="settings-summary-dot" aria-hidden="true"/></div>
           {!!servers.length&&<div className="project-filters mcp-filter" role="group" aria-label="Фильтр MCP-серверов">{(['all','enabled','disabled'] as const).map(item=><button key={item} aria-pressed={filter===item} onClick={()=>setFilter(item)}>{item==='all'?'Все':item==='enabled'?'Включены':'Выключены'}</button>)}</div>}
           <ul className="settings-list">{filtered.map(([name,server])=>
-            <li className="settings-row" data-enabled={server.enabled!==false} key={name}><div className="settings-info"><strong>{name}</strong><span className="secondary">{server.url?'HTTP':'stdio · локальный'} · {server.exposure??'direct'}</span><code>{safeEndpoint(server)}</code>{server.description&&<p>{server.description}</p>}</div>
+            <li className="settings-row" data-enabled={server.enabled!==false} key={name}><div className="settings-info"><strong>{name}</strong><span className="secondary">{server.url?'HTTP':'stdio · локальный'} · {server.exposure??'direct'}</span><code>{safeEndpoint(server)}</code>{server.description&&<p>{server.description}</p>}{results[name]&&<details><summary>Проверено · {results[name].exposed} из {results[name].tools.length} доступны</summary><ul>{results[name].tools.map(tool=><li key={tool.name}><code>{tool.name}</code>{!tool.exposed&&<span className="secondary"> · скрыт</span>}</li>)}</ul></details>}</div>
               <div className="settings-actions"><Switch label={server.enabled===false?'Выключен':'Включён'} checked={server.enabled!==false} disabled={!writable} onChange={enabled=>{if(enabled)edit(name,false,true);else change(name,{...server,enabled:false});}}/>
-                <button className="unload" disabled={!writable} onClick={()=>edit(name)}>Настройки</button><button className="unload" disabled={!writable} onClick={()=>{if(window.confirm('Удалить MCP-сервер '+name+'?'))change(name);}}>Удалить</button></div></li>)}</ul>
+                <button className="unload" disabled={!writable||server.enabled===false} onClick={()=>void test(name)}>{probe.pending?'Проверка…':'Проверить'}</button><button className="unload" disabled={!writable} onClick={()=>edit(name)}>Настройки</button><button className="unload" disabled={!writable} onClick={()=>{if(window.confirm('Удалить MCP-сервер '+name+'?'))change(name);}}>Удалить</button></div></li>)}</ul>
           {!servers.length?<div className="empty-state mcp-empty"><span className="empty-state-icon"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M9 3v5m6-5v5M7 8h10v3a5 5 0 0 1-10 0zM12 16v5"/></svg></span><div className="empty-state-copy"><strong>Нет MCP-серверов</strong><p>Подключи локальный инструмент или удалённый сервер, чтобы агенты могли использовать его в Work.</p></div><button className="settings-primary" disabled={!writable} onClick={()=>edit()}>＋ Подключить сервер</button></div>:!filtered.length&&<p className="secondary">Нет серверов с таким статусом.</p>}
-          <div className="mcp-servers-footer"><button className="terminal-mode settings-link" disabled={!writable} onClick={()=>edit(undefined,true)}>JSON-конфигурация</button><button className="terminal-mode settings-link" disabled={query.isFetching||action.pending} onClick={()=>void query.refetch()}>Обновить</button></div><p className="secondary mcp-servers-note">Конфигурация сохраняется на Client. Запуск MCP и передача инструментов нодам пока не подключены.</p>
+          <div className="mcp-servers-footer"><button className="terminal-mode settings-link" disabled={!writable} onClick={()=>edit(undefined,true)}>JSON-конфигурация</button><button className="terminal-mode settings-link" disabled={query.isFetching||action.pending} onClick={()=>void query.refetch()}>Обновить</button></div><p className="secondary mcp-servers-note">MCP запускается на Client. Проверь включённый сервер после изменения настроек или перезапуска. В Work каждый вызов требует подтверждения; Review и Chat не получают MCP.</p>
         </>}
       </QueryState>
-      {(action.error||error)&&<p className="settings-feedback" data-error="true">{error||action.error}</p>}
+      {(action.error||probe.error||error)&&<p className="settings-feedback" data-error="true">{error||action.error||probe.error}</p>}
       {editor&&online&&!denied&&<Dialog title={editor.raw?'Конфигурация MCP (JSON)':'Настройки MCP-сервера'} busy={action.pending} onClose={()=>{if(window.confirm('Закрыть редактор без сохранения?'))setEditor(undefined);}}>
-        <p className="secondary">После подключения исполнения локальные MCP-серверы будут запускать процессы с правами Lyra Client. HTTP-серверы могут получать данные и заголовки авторизации. Не публикуй конфигурацию.</p>
+        <p className="secondary">Локальные MCP-серверы запускают процессы с правами Lyra Client, вне файловой песочницы проекта. HTTP-серверы могут получать данные и заголовки авторизации. Не публикуй конфигурацию.</p>
         {editor.raw?<><textarea rows={14} spellCheck={false} autoComplete="off" value={editor.text} readOnly={action.pending} onChange={e=>setEditor({...editor,text:e.target.value})}/>
           <footer><button className="unload" disabled={action.pending} onClick={()=>setEditor(undefined)}>Отмена</button><button disabled={!writable||editor.etag!==etag} onClick={()=>void submit()}>Сохранить</button></footer></>:
           <McpServerForm name={editor.name} server={JSON.parse(editor.text) as McpServer} disabled={!writable||editor.etag!==etag} review={!!editor.review} save={submit} cancel={()=>setEditor(undefined)}/>}
