@@ -12,7 +12,7 @@ export function ClientTaskQueue({status}:{status?:Status}){
   <summary><span>Очередь Client</span><span className="secondary">{active} в работе · {waiting} ожидают</span></summary>
   <div className="panel-body react-editor-body">
    {tasks.some(t=>t.status==='unknown')&&<p className="settings-feedback" data-error="true">Неизвестный результат блокирует новые назначения. Сверь исходную задачу на Compute через reconcile_client_task. Не повторяй запись файлов.</p>}
-   {batches.map(batch=><section className="client-item" key={batch.client_project_id+':'+batch.batch_id}><strong>{status?.projects.find(p=>p.id===batch.client_project_id)?.name??'Проект'} · {batch.batch_id}</strong>
+   {batches.map(batch=><section className="client-item" key={batch.client_project_id+':'+batch.batch_id}><strong>{status?.projects.find(p=>p.id===batch.client_project_id)?.name??'Проект'} · {batch.batch_id}</strong><span className="secondary">{batch.parallel?'Параллельный граф':'Последовательный граф'}</span>
     {batch.tasks.map(task=><div key={task.id} className="client-item react-editor-body"><div className="client-item-title"><span>{task.name}</span><span className="secondary">{labels[task.status]??task.status}</span></div>
      <p className="secondary">{status?.execution_nodes?.find(n=>n.id===task.node_id)?.name??'Нода недоступна'} · {task.model}{task.after.length?' · после '+task.after.join(', '):''}</p>
      {task.remote_task_ids.length>0&&<span className="secondary">Compute ID: {task.remote_task_ids.join(', ')}</span>}{task.error&&<p className="secondary">{task.error}</p>}

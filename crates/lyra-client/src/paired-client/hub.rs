@@ -125,6 +125,7 @@ pub(super) fn catalog(local: &Value, nodes: &Value, synced: &BTreeMap<String,u64
         row["client_project_id"] = json!(key);
         row["name"] = project["name"].clone();
         row["node_duties"] = project["node_duties"].clone();
+        row["parallel_allowed"] = json!(project["parallel_allowed"]==true);
         row["status"] = json!(if matched.is_some() {"ready"} else {"registered"});
         if let Some(sessions) = row["sessions"].as_array_mut() {
             if let Some(node) = nodes.as_array().and_then(|a| a.iter().find(|n| n["slot"] == 0)).and_then(|n| n["id"].as_str()) {

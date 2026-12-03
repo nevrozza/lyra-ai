@@ -150,17 +150,29 @@ impl Queue {
         Ok(result)
     }
     pub(super) fn subscribe(&self)->watch::Receiver<u64>{self.revision.subscribe()}
-    pub(super) fn enqueue(&self,input:BatchInput)->io::Result<Value>{
+    #[cfg(test)]
+    fn enqueue(&self,input:BatchInput)->io::Result<Value>{self.enqueue_allowed(input,|_|true)}
+    pub(super) fn enqueue_allowed(&self,input:BatchInput,allowed:impl FnOnce(&str)->bool)->io::Result<Value>{
         input.validate()?;
         self.change(|d|{
             if let Some(b)=d.batches.iter().find(|b|b.input.client_project_id==input.client_project_id&&b.input.batch_id==input.batch_id){
                 if b.input!=input{return Err(invalid("batch_id already belongs to a different graph"))}
                 return Ok((view(b,true),false))
             }
+            if input.parallel&&!allowed(&input.client_project_id){return Err(invalid("Parallel execution disabled by the project owner; submit a serial graph instead"))}
             if d.batches.len()>=MAX_BATCHES{return Err(invalid("Client queue capacity reached"))}
             let tasks=input.tasks.iter().map(|_|Ok(Task{id:random_id()?,phase:Phase::Queued,remote_project_id:None,remote_task_ids:vec![],result:None,error:None})).collect::<io::Result<Vec<_>>>()?;
             let b=Batch{input,tasks};let result=view(&b,true);d.batches.push(b);Ok((result,true))
         })
+    }
+    // Serialize policy changes with submissions and claims. Do not silently
+    // rewrite already accepted graphs or interrupt active sessions.
+    pub(super) fn change_project_policy<T>(&self,project:&str,change:impl FnOnce()->io::Result<T>)->io::Result<T>{
+        let d=self.data.lock().map_err(|_|invalid("Queue unavailable"))?;
+        if d.batches.iter().any(|b|b.input.client_project_id==project&&b.tasks.iter().any(|t|matches!(t.phase,Phase::Queued|Phase::Running|Phase::Unknown|Phase::Attention))){
+            return Err(invalid("Finish, cancel or reconcile active project assignments before changing parallel execution"));
+        }
+        let result=change();drop(d);result
     }
     pub(super) fn snapshot(&self,project:Option<&str>,batch:Option<&str>,details:bool)->Value{
         let d=self.data.lock().expect("client queue");
@@ -175,20 +187,27 @@ impl Queue {
     pub(super) fn admit_workspace<T>(&self,node:&str,project:&str,acquire:impl FnOnce(bool)->io::Result<T>)->io::Result<T>{
         let data=self.data.lock().map_err(|_|invalid("Queue unavailable"))?;
         let mut own_parallel=false;
+        let mut own_recovery=false;
         let mut foreign=false;
+        let mut foreign_running=false;
         let mut foreign_exclusive=false;
         for b in data.batches.iter().filter(|b|b.input.client_project_id==project){
             for (t,a) in b.tasks.iter().zip(&b.input.tasks){
                 if !matches!(t.phase,Phase::Running|Phase::Unknown|Phase::Attention){continue}
                 if a.node_id==node{
                     own_parallel=b.input.parallel&&t.phase==Phase::Running;
+                    own_recovery=matches!(t.phase,Phase::Unknown|Phase::Attention);
                 }else{
                     foreign=true;
+                    foreign_running|=t.phase==Phase::Running;
                     foreign_exclusive|=!b.input.parallel||t.phase!=Phase::Running;
                 }
             }
         }
-        if foreign&&(!own_parallel||foreign_exclusive){
+        // Multiple paused/unknown assignments can arise after a restart.
+        // Permit original-node recovery exclusively when no peer is marked
+        // running; the actual OS lease still excludes any surviving worker.
+        if foreign&&(!own_parallel||foreign_exclusive)&&!(own_recovery&&!foreign_running){
             return Err(io::Error::new(io::ErrorKind::WouldBlock,"Project reserved by another execution node"));
         }
         let lease=acquire(own_parallel)?;
@@ -327,6 +346,20 @@ mod tests{
         q.unknown(&first.id,"lost").unwrap();
         assert!(q.claim(&node_a,&BTreeMap::from([(project_b.clone(),8)])).unwrap().is_none());
         assert!(q.claim(&node_b,&BTreeMap::from([(project_a,12)])).unwrap().is_none());
+    }
+    #[test]fn hub_queue_owner_policy_and_exclusive_recovery(){
+        let dir=tempfile::tempdir().unwrap();let q=Queue::open(dir.path()).unwrap();let mut b=input();b.parallel=true;
+        let project=b.client_project_id.clone();let a=b.tasks[0].node_id.clone();let c=format!("pc:{}","c".repeat(64));b.tasks[1].node_id=c.clone();b.tasks[1].after.clear();
+        assert!(q.enqueue_allowed(b.clone(),|_|false).is_err());
+        let original=q.enqueue_allowed(b.clone(),|_|true).unwrap();assert_eq!(q.enqueue_allowed(b,|_|false).unwrap(),original);
+        assert!(q.change_project_policy(&project,||Ok(())).is_err());
+        let map=BTreeMap::from([(project.clone(),7)]);let first=q.claim(&a,&map).unwrap().unwrap();let second=q.claim(&c,&map).unwrap().unwrap();
+        q.unknown(&first.id,"lost").unwrap();assert!(q.admit_workspace(&a,&project,|_|Ok(())).is_err());
+        q.unknown(&second.id,"lost").unwrap();
+        assert!(!q.admit_workspace(&a,&project,|shared|Ok(shared)).unwrap());assert!(!q.admit_workspace(&c,&project,|shared|Ok(shared)).unwrap());
+        assert!(q.admit_workspace("unrelated",&project,|_|Ok(())).is_err());
+        for (id,remote) in [(&first.id,11),(&second.id,12)]{q.record(id,json!({"project_id":7,"task_ids":[remote],"reason":"completed","tasks":[{"project_session_id":remote,"status":"completed"}]})).unwrap();}
+        assert!(q.change_project_policy(&project,||Ok(())).is_ok());
     }
     #[test]fn hub_queue_parallel_same_project_and_unknown_barrier(){
         let dir=tempfile::tempdir().unwrap();let q=Queue::open(dir.path()).unwrap();

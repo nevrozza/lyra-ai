@@ -55,6 +55,7 @@ pub(super) fn routes(state: Shared) -> Router {
         .route("/local/chat", post(client_chat))
         .route("/local/node-duties", post(set_node_duties))
         .route("/local/worker-grant",post(set_worker_grant))
+        .route("/local/project-parallel",post(set_project_parallel))
         .route("/local/client-queue/cancel",post(cancel_client_assignment))
         .route("/local/viewer", get(viewer_status))
         .route("/local/token", post(token))
@@ -279,6 +280,18 @@ async fn set_worker_grant(State(state):State<Shared>,Json(input):Json<WorkerGran
         return Err(failed("Select a paired additional Compute node"))
     }
     state.projects.set_worker_grant(Some(&input.client_project_id),&input.node_id,input.enabled).map_err(failed)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectParallel {client_project_id:String,enabled:bool}
+async fn set_project_parallel(State(state):State<Shared>,Json(input):Json<ProjectParallel>)->Result<StatusCode,ApiError>{
+    if state.projects.parallel_allowed(&input.client_project_id)==input.enabled{
+        state.projects.check_approved(&input.client_project_id).map_err(failed)?;
+        return Ok(StatusCode::NO_CONTENT)
+    }
+    state.queue.change_project_policy(&input.client_project_id,||state.projects.set_parallel(&input.client_project_id,input.enabled)).map_err(failed)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -572,7 +585,7 @@ fn queue_tools()->Vec<Value>{
     let mut wait=scope.clone();wait["properties"]["timeout_seconds"]=json!({"type":"integer","minimum":1,"maximum":3300});
     let single=json!({"type":"object","properties":{"task_id":string},"required":["task_id"],"additionalProperties":false});
     vec![
-        json!({"name":"enqueue_client_tasks","description":"Persist a client-owned graph (1–16 tasks). Use stable client_project_id and batch_id. Each task requires an explicit execution-enabled node ID and model; after references earlier keys. The Client dispatches ready assignments and preserves their IDs. Repeating the identical graph is idempotent. Multiple authorized Compute nodes can execute independently, one assignment per node. Set parallel:true only for independent same-project work with disjoint intended changes and agreed interfaces. Unknown or paused work stops new assignments for the project; default false retains serial project execution. Use only a node listing this client_project_id in project_ids.","inputSchema":{"type":"object","properties":{"client_project_id":string,"batch_id":string,"parallel":{"type":"boolean","default":false,"description":"Opt in to independent same-project assignments across nodes. All overlapping graphs must opt in."},"tasks":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"object","properties":{"key":string,"node_id":string,"name":string,"model":string,"prompt":string,"after":{"type":"array","items":string},"model_reason":string,"context_tokens":{"type":"integer","minimum":1},"role":{"enum":["implement","fix","review"]},"follow_up":{"type":"object"}},"required":["key","node_id","name","model","prompt"],"additionalProperties":false}}},"required":["client_project_id","batch_id","tasks"],"additionalProperties":false}}),
+        json!({"name":"enqueue_client_tasks","description":"Persist a client-owned graph (1–16 tasks). Use stable client_project_id and batch_id. Each task requires an explicit execution-enabled node ID and model; after references earlier keys. The Client dispatches ready assignments and preserves their IDs. Repeating the identical graph is idempotent. Multiple authorized Compute nodes can execute independently, one assignment per node. Set parallel:true only when the project owner allows it (parallel_allowed in list_projects) and same-project work has disjoint intended changes and agreed interfaces. Unknown or paused work stops new assignments for the project; default false retains serial project execution. Use only a node listing this client_project_id in project_ids.","inputSchema":{"type":"object","properties":{"client_project_id":string,"batch_id":string,"parallel":{"type":"boolean","default":false,"description":"Opt in to independent same-project assignments across nodes. All overlapping graphs must opt in."},"tasks":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"object","properties":{"key":string,"node_id":string,"name":string,"model":string,"prompt":string,"after":{"type":"array","items":string},"model_reason":string,"context_tokens":{"type":"integer","minimum":1},"role":{"enum":["implement","fix","review"]},"follow_up":{"type":"object"}},"required":["key","node_id","name","model","prompt"],"additionalProperties":false}}},"required":["client_project_id","batch_id","tasks"],"additionalProperties":false}}),
         json!({"name":"get_client_tasks","description":"Read client graph state and bounded remote handoffs, including offline.","inputSchema":scope,"annotations":{"readOnlyHint":true}}),
         json!({"name":"await_client_tasks","description":"Wait for client graph completion, actionable attention, or timeout. Never replays work.","inputSchema":wait,"annotations":{"readOnlyHint":true}}),
         json!({"name":"cancel_client_task","description":"Cancel an undispatched client task. For running work use the original remote task ID and inspect its outcome.","inputSchema":single}),
@@ -608,7 +621,7 @@ async fn client_queue_call(state:&Shared,message:&Value)->Response{
                 })){
                     return Err("Each assignment must select a paired node explicitly authorized for this project".into())
                 }
-                state.queue.enqueue(input).map_err(|e|e.to_string())
+                state.queue.enqueue_allowed(input,|id|state.projects.parallel_allowed(id)).map_err(|e|e.to_string())
             },
             "get_client_tasks"|"await_client_tasks"=>{
                 let scope:QueueScope=serde_json::from_value(args).map_err(|e|e.to_string())?;
