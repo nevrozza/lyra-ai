@@ -65,6 +65,7 @@ pub(super) fn routes(state: Shared) -> Router {
         .route("/local/api-connections/remove",post(remove_api_connection))
         .route("/local/api-chat",post(api_chat))
         .route("/local/webui-session",post(webui_session_action))
+        .route("/local/webui-chat",post(webui_chat))
         .route("/local/api-project-grant",post(set_api_project_grant))
         .route("/local/viewer", get(viewer_status))
         .route("/local/token", post(token))
@@ -291,6 +292,19 @@ async fn set_api_project_grant(State(state):State<Shared>,Json(input):Json<ApiPr
 #[derive(Deserialize)]
 #[serde(tag="action",rename_all="snake_case",deny_unknown_fields)]
 enum WebuiAction{Start{origin:String},Cancel,Probe,Revoke,Forget,Diagnose{model:String,mode:super::webui_session::ProbeMode},StopDiagnostic}
+#[derive(Deserialize)]
+#[serde(tag="action",rename_all="snake_case",deny_unknown_fields)]
+enum WebuiChat{Read,Start{model:String,prompt:String,request_id:String},Stop{request_id:String},Clear}
+async fn webui_chat(State(state):State<Shared>,Json(input):Json<WebuiChat>)->Result<Json<Value>,ApiError>{
+    let session=&state.webui_session;
+    let result=match input{
+        WebuiChat::Read=>Ok(session.chat_view()),
+        WebuiChat::Start{model,prompt,request_id}=>session.chat_start(model,prompt,request_id),
+        WebuiChat::Stop{request_id}=>session.chat_stop(&request_id).map(|_|session.chat_view()),
+        WebuiChat::Clear=>session.chat_clear().map(|_|session.chat_view()),
+    };
+    result.map(Json).map_err(failed)
+}
 async fn webui_session_action(State(state):State<Shared>,Json(input):Json<WebuiAction>)->Result<StatusCode,ApiError>{
     match input{
         WebuiAction::Start{origin}=>state.webui_session.start(&origin),
