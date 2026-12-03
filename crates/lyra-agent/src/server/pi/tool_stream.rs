@@ -21,6 +21,10 @@ pub(super) struct Timing {
     rpc_ms: Option<u64>,
 }
 
+impl Timing {
+    pub(super) fn name(&self) -> &str { &self.name }
+}
+
 struct Pending {
     id: String,
     name: String,

@@ -12,14 +12,16 @@ import type {Status} from './types';
 import {projectTargets} from './project-targets';
 
 type Mode='chat'|'work';
+type ToolActivity={name:string;phase:'generating'|'queued'|'executing'|'returned'};
 type Selection={id:string;mode:Mode};
-type Turn={request_id:string;batch_id?:string;prompt:string;task_id?:string;node_id:string;model:string;status:string;text?:string|null;reasoning?:string;usage?:Record<string,number>|null;finish_reason?:string|null;error?:string|null;result_omitted?:boolean;progress?:{text:string;reasoning:string;truncated:boolean;phase?:string}};
+type Turn={request_id:string;batch_id?:string;prompt:string;task_id?:string;node_id:string;model:string;status:string;text?:string|null;reasoning?:string;usage?:Record<string,number>|null;finish_reason?:string|null;error?:string|null;result_omitted?:boolean;progress?:{text:string;reasoning:string;truncated:boolean;phase?:string;tools?:ToolActivity[]}};
 type ChatView={project_id:string;chat_id:string|null;chats:(Selection&{name:string;turn_count:number})[];turns:Turn[]};
 type Draft={text:string;node?:string;model?:string;request?:{id:string;fingerprint:string};error?:string};
 const empty:Draft={text:''};
 const blocked=(t:Turn)=>['queued','running','stopping','unknown','attention'].includes(t.status);
 const labels:Record<string,string>={queued:'В очереди',running:'Выполняется',completed:'Готово',unknown:'Исход неизвестен',attention:'Требует внимания',failed:'Ошибка',cancelled:'Отменено',blocked:'Заблокировано',stopping:'Останавливается…',incomplete:'Неполный ответ',interrupted:'Прервано'};
 const workPhases:Record<string,string>={preparing:'Подготовка',preparing_provider:'Подготовка модели',connecting_workspace:'Подключение проекта',preparing_pi:'Подготовка Pi',starting_pi:'Запуск Pi',awaiting_provider:'Ожидание движка',awaiting_first_token:'Ожидание первого токена',generating:'Генерация',finishing:'Завершение'};
+const toolPhases:Record<ToolActivity['phase'],string>={generating:'Формирует вызов',queued:'Ожидает исполнения',executing:'Выполняется',returned:'Ответ получен'};
 const uuid=()=>crypto.randomUUID().replaceAll('-','');
 export function LocalProjectChats({status,visible,compact,showQueue,onManage}:{status?:Status;visible:boolean;compact:boolean;showQueue:boolean;onManage():void}){
  const [projectId,setProject]=useState(''),[selected,setSelected]=useState<Record<string,Selection>>({});
@@ -45,7 +47,7 @@ export function LocalProjectChats({status,visible,compact,showQueue,onManage}:{s
  const viewport=useRef<HTMLDivElement>(null),follow=useRef(true);
  useEffect(()=>{if(data&&!chatId&&data.chats.length)setSelected(old=>({...old,[id]:{id:data.chats[0].id,mode:data.chats[0].mode}}));},[data,id,chatId]);
  useEffect(()=>{follow.current=true;},[draftKey]);
- useLayoutEffect(()=>{const el=viewport.current;if(el&&follow.current)el.scrollTop=el.scrollHeight;},[draftKey,turns.at(-1)?.text,turns.at(-1)?.reasoning,turns.at(-1)?.progress?.text,turns.at(-1)?.progress?.reasoning,turns.at(-1)?.status,turns.length]);
+ useLayoutEffect(()=>{const el=viewport.current;if(el&&follow.current)el.scrollTop=el.scrollHeight;},[draftKey,turns.at(-1)?.text,turns.at(-1)?.reasoning,turns.at(-1)?.progress?.text,turns.at(-1)?.progress?.reasoning,turns.at(-1)?.progress?.tools,turns.at(-1)?.status,turns.length]);
  function selectProject(p:string){setProject(p);setCreating(false);setName('');setError('');}
  function selectChat(p:string,c:Selection){setSelected(old=>({...old,[p]:c}));if(compact)setTree(false);}
  async function create(){
@@ -115,6 +117,7 @@ export function LocalProjectChats({status,visible,compact,showQueue,onManage}:{s
       <div className="react-message" data-role="assistant">
        <div className="client-item-title"><strong>{modelLabel(t.model,status?.execution_nodes?.find(n=>n.id===t.node_id)?.inference_model_labels)}</strong><span className="secondary">{labels[t.status]??t.status}</span></div>
        {t.progress&&<p className="secondary">Поток исполнения · {t.progress.phase?workPhases[t.progress.phase]??'Выполняется':'предварительный результат'}{t.progress.truncated?' · вывод ограничен':''}</p>}
+       {mode==='work'&&!!t.progress?.tools?.length&&<div aria-label="Последние вызовы инструментов"><small className="secondary">Инструменты · последние вызовы</small>{t.progress.tools.map((tool,index)=><div className="client-item-title" key={index+":"+tool.name}><code>{tool.name}</code><span className="secondary">{toolPhases[tool.phase]}</span></div>)}</div>}
        {(t.progress?.reasoning||t.reasoning)&&<details><summary>Рассуждения</summary><pre className="react-message-text">{t.progress?.reasoning||t.reasoning}</pre></details>}
        {(t.progress?.text||t.text)&&<Markdown source={t.progress?.text||t.text||''}/>}
        {t.usage&&<span className="secondary">{t.usage.prompt_tokens??'—'} вход · {t.usage.completion_tokens??'—'} выход · {t.usage.total_tokens??'—'} всего</span>}

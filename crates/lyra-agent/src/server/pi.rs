@@ -511,6 +511,9 @@ async fn run_session(
                 publish_tools(&tool_stream);
                 let detail = timing.as_ref().map(|timing| serde_json::to_string(timing).unwrap_or_default()).unwrap_or_default();
                 if let Some(timing) = timing {
+                    if let Some(task) = task {
+                        task.trace.app().task.send_if_modified(|snapshot| snapshot.record_chat_tool_return(task.delegation, timing.name()));
+                    }
                     outcome.tool_timing(timing);
                 }
                 let name = event["toolName"].as_str().unwrap_or("tool");

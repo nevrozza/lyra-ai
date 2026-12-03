@@ -3,6 +3,7 @@
 //! a separately authorized workspace adapter is available.
 use std::{collections::BTreeSet,io,sync::atomic::{AtomicBool,Ordering}};
 use serde_json::{Value,json};
+use lyra_protocol::work_activity::{ToolActivity,ToolPhase,push_recent};
 use super::{api_catalog::{Profile,Protocol},api_stream::{self,Output,Options,MAX_OUTPUT,MAX_ITEMS}};
 
 pub(super) const MAX_CALLS:usize=8;
@@ -140,7 +141,16 @@ fn run(
             // Errors are not automatically retried. The tool adapter must
             // distinguish a normal tool-level rejection from uncertain effects.
             tools.check()?;
+            // Only an already validated local tool can appear as executing.
+            if let Some(activity)=ToolActivity::new(&call.name,ToolPhase::Executing){
+                push_recent(&mut result.tool_activity,activity);
+                publish(&result);
+            }
             let value=tools.execute(&call.name,args)?;
+            if let Some(last)=result.tool_activity.last_mut().filter(|last|last.phase()==ToolPhase::Executing){
+                last.mark_returned();
+                publish(&result);
+            }
             check_stop(stop)?;
             tools.check()?;
             let serialized=serde_json::to_string(&value)?;
@@ -197,6 +207,18 @@ mod tests{
             },|_|{}).unwrap();
             assert_eq!(rounds,2);assert_eq!(tools.calls,vec![json!({"key":"a"})]);assert_eq!(out.text,"done");
         }
+    }
+    #[test]fn tool_activity_reports_validated_execution_and_return_without_arguments(){
+        let mut tools=Fake::default();let mut rounds=0;let mut activity=Vec::new();
+        let out=run(Protocol::Compatible,&[],&mut tools,&AtomicBool::new(false),|_,_,_|{
+            rounds+=1;
+            if rounds==1{Ok(calling(Protocol::Compatible,"call_1",r#"{"key":"private"}"#))}
+            else{let mut done=Output::default();done.text="done".into();done.finish_reason=Some("stop".into());Ok(done)}
+        },|part|activity.push(serde_json::to_value(&part.tool_activity).unwrap())).unwrap();
+        assert!(activity.contains(&json!([{"name":"lookup","phase":"executing"}])));
+        assert!(activity.contains(&json!([{"name":"lookup","phase":"returned"}])));
+        assert!(!serde_json::to_string(&activity).unwrap().contains("private"));
+        assert!(serde_json::to_value(out).unwrap().get("tool_activity").is_none());
     }
     #[test]fn hub_api_tool_loop_validates_all_calls_and_never_replays(){
         let mut tools=Fake::default();

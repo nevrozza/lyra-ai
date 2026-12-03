@@ -5,6 +5,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
+use lyra_protocol::work_activity::{ToolActivity, ToolPhase, MAX_TOOL_ACTIVITY, push_recent};
 
 use crate::{benchmark, ollama::ModelAction};
 
@@ -107,6 +108,7 @@ pub(crate) struct WorkPreview {
     text: String,
     reasoning: String,
     truncated: bool,
+    tools: Vec<ToolActivity>,
 }
 
 #[derive(Serialize)]
@@ -135,6 +137,8 @@ struct Delegation {
     live_text: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     live_tools: Vec<LiveTool>,
+    #[serde(skip)]
+    recent_tools: Vec<ToolActivity>,
     history_revision: u64,
     #[serde(skip)]
     exclusive: bool,
@@ -350,6 +354,7 @@ impl Snapshot {
                 thinking: String::new(),
                 live_text: String::new(),
                 live_tools: Vec::new(),
+                recent_tools: Vec::new(),
                 history_revision: 0,
                 exclusive,
                 writes: Vec::new(),
@@ -446,12 +451,24 @@ impl Snapshot {
             .find(|active| active.project_session_id == Some(session_id))?;
         let text_end = active.live_text.floor_char_boundary(active.live_text.len().min(24_000));
         let thinking_end = active.thinking.floor_char_boundary(active.thinking.len().min(8_000));
+        let active_tools: Vec<_> = active.live_tools.iter().filter_map(|tool| {
+            let phase = match tool.phase {
+                "generating" => ToolPhase::Generating,
+                "queued" => ToolPhase::Queued,
+                "executing" => ToolPhase::Executing,
+                _ => return None,
+            };
+            ToolActivity::new(&tool.name, phase)
+        }).take(MAX_TOOL_ACTIVITY).collect();
+        let recent_start = active.recent_tools.len().saturating_sub(MAX_TOOL_ACTIVITY - active_tools.len());
+        let tools = active.recent_tools[recent_start..].iter().cloned().chain(active_tools).collect();
         Some(WorkPreview {
             remote_task_id: session_id,
             phase: active.phase,
             text: active.live_text[..text_end].to_owned(),
             reasoning: active.thinking[..thinking_end].to_owned(),
             truncated: text_end < active.live_text.len() || thinking_end < active.thinking.len(),
+            tools,
         })
     }
 
@@ -495,6 +512,13 @@ impl Snapshot {
         };
         if active.live_tools == tools { return false; }
         active.live_tools = tools;
+        true
+    }
+
+    pub(crate) fn record_chat_tool_return(&mut self, id: u64, name: &str) -> bool {
+        let Some(active) = self.delegations.get_mut(&id).filter(|active| active.project_session_id.is_some()) else { return false; };
+        let Some(item) = ToolActivity::new(name, ToolPhase::Returned) else { return false; };
+        push_recent(&mut active.recent_tools, item);
         true
     }
 
@@ -788,11 +812,15 @@ mod tests {
         snapshot.append_chat_thinking(a, "draft", false);
         snapshot.append_chat_text(b, "other");
         snapshot.set_delegation_phase(a, RunPhase::Generating);
+        snapshot.record_chat_tool_return(a, "read");
+        snapshot.record_chat_tool_return(b, "write");
         let p = snapshot.project_work_preview(1).unwrap();
         assert_eq!(p.text.len(), 24000);
         assert!(p.truncated);
         assert_eq!(p.reasoning, "draft");
         assert_eq!(p.phase, RunPhase::Generating);
+        assert_eq!(serde_json::to_value(&p.tools).unwrap(), serde_json::json!([{"name":"read","phase":"returned"}]));
+        assert_eq!(serde_json::to_value(snapshot.project_work_preview(2).unwrap().tools).unwrap(), serde_json::json!([{"name":"write","phase":"returned"}]));
         assert_eq!(snapshot.project_work_preview(2).unwrap().text, "other");
         assert!(snapshot.project_work_preview(3).is_none());
         snapshot.clear_chat_text(a);

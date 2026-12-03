@@ -4,6 +4,7 @@ use std::{collections::{BTreeMap,BTreeSet},fs,io::{self,Read},path::{Path,PathBu
 use serde::{Deserialize,Serialize};
 use serde_json::{Value,json};
 use tokio::sync::watch;
+use lyra_protocol::work_activity::{ToolActivity,MAX_TOOL_ACTIVITY};
 
 const MAX_BYTES:usize=32*1024*1024;
 const MAX_BATCHES:usize=128;
@@ -15,7 +16,10 @@ fn bounded_preview(value:&str,limit:usize)->(&str,bool){
     (&value[..end],end<value.len())
 }
 #[derive(Serialize)]
-struct LiveProgress{ text:String, reasoning:String, truncated:bool, #[serde(skip_serializing_if="Option::is_none")] phase:Option<String> }
+struct LiveProgress{ text:String, reasoning:String, truncated:bool, #[serde(skip_serializing_if="Option::is_none")] phase:Option<String>, #[serde(skip_serializing_if="Vec::is_empty")] tools:Vec<ToolActivity> }
+fn remote_tool_activity(value:&Value)->Vec<ToolActivity>{
+    value.as_array().into_iter().flatten().take(MAX_TOOL_ACTIVITY).filter_map(|v|serde_json::from_value::<ToolActivity>(v.clone()).ok()?.validated()).collect()
+}
 fn invalid(s:impl Into<String>)->io::Error { io::Error::other(s.into()) }
 fn key(s:&str)->bool { (1..=80).contains(&s.len())&&s.bytes().all(|b|b.is_ascii_alphanumeric()||b"._-".contains(&b)) }
 fn project_id(s:&str)->bool { s.len()==32&&s.bytes().all(|b|b.is_ascii_hexdigit()&&!b.is_ascii_uppercase()) }
@@ -271,8 +275,8 @@ impl Queue {
     }
     // Volatile, bounded display-only snapshots. Never a durable handoff or
     // dependency result. Always acquire the queue lock before the live lock.
-    pub(super) fn publish_api_progress(&self,id:&str,node:&str,text:&str,reasoning:&str){
-        if !api_node(node)||(text.is_empty()&&reasoning.is_empty()){return}
+    pub(super) fn publish_api_progress(&self,id:&str,node:&str,text:&str,reasoning:&str,tools:&[ToolActivity]){
+        if !api_node(node)||(text.is_empty()&&reasoning.is_empty()&&tools.is_empty()){return}
         let Ok(data)=self.data.lock() else{return};
         if !data.batches.iter().any(|b|b.tasks.iter().zip(&b.input.tasks).any(|(t,a)|
             t.id==id&&t.phase==Phase::Running&&a.node_id==node)){return}
@@ -280,7 +284,7 @@ impl Queue {
         if live.len()>=MAX_LIVE_ASSIGNMENTS&&!live.contains_key(id){return}
         let (text,t)=bounded_preview(text,MAX_LIVE_TEXT);
         let (reasoning,r)=bounded_preview(reasoning,MAX_LIVE_REASONING);
-        live.insert(id.into(),LiveProgress{text:text.into(),reasoning:reasoning.into(),truncated:t||r,phase:None});
+        live.insert(id.into(),LiveProgress{text:text.into(),reasoning:reasoning.into(),truncated:t||r,phase:None,tools:tools[tools.len().saturating_sub(MAX_TOOL_ACTIVITY)..].to_vec()});
     }
     pub(super) fn clear_progress(&self,id:&str){
         if let Ok(mut live)=self.live.lock(){live.remove(id);}
@@ -529,7 +533,7 @@ impl Queue {
                             if matches!(stage,"preparing"|"preparing_provider"|"connecting_workspace"|"preparing_pi"|"starting_pi"|"awaiting_provider"|"awaiting_first_token"|"generating"|"finishing"){
                                 let (text,a)=bounded_preview(text,MAX_LIVE_TEXT);
                                 let (reasoning,b)=bounded_preview(reasoning,MAX_LIVE_REASONING);
-                                preview=Some(LiveProgress{text:text.into(),reasoning:reasoning.into(),truncated:a||b||p["truncated"]==true,phase:Some(stage.into())});
+                                preview=Some(LiveProgress{text:text.into(),reasoning:reasoning.into(),truncated:a||b||p["truncated"]==true,phase:Some(stage.into()),tools:remote_tool_activity(&p["tools"])});
                             }
                         }
                     }
@@ -627,10 +631,12 @@ mod tests{
         queue.create_chat(&p,&c,"Work").unwrap();
         queue.send_chat(ChatSend{project_id:p.clone(),chat_id:c.clone(),request_id:"one".into(),node_id:node.clone(),model:"test".into(),prompt:"Work".into()},Ok(())).unwrap();
         let work=queue.claim_api(&node,&BTreeSet::from([p.clone()]),&["test".into()],|_,_|true).unwrap().unwrap();
-        queue.publish_api_progress(&work.id,&other,"wrong node","");
+        queue.publish_api_progress(&work.id,&other,"wrong node","",&[]);
         assert!(queue.read_chat(&p,Some(&c)).unwrap()["turns"][0]["progress"].is_null());
         let long="я".repeat(MAX_LIVE_TEXT);
-        queue.publish_api_progress(&work.id,&node,&long,"draft reasoning");
+        queue.publish_api_progress(&work.id,&node,"","",&[ToolActivity::new("read",lyra_protocol::work_activity::ToolPhase::Executing).unwrap()]);
+        assert_eq!(queue.read_chat(&p,Some(&c)).unwrap()["turns"][0]["progress"]["tools"],json!([{"name":"read","phase":"executing"}]));
+        queue.publish_api_progress(&work.id,&node,&long,"draft reasoning",&[]);
         let view=queue.read_chat(&p,Some(&c)).unwrap();
         assert_eq!(view["turns"][0]["progress"]["text"].as_str().unwrap().len(),MAX_LIVE_TEXT);
         assert_eq!(view["turns"][0]["progress"]["truncated"],true);
@@ -641,7 +647,7 @@ mod tests{
         queue.record_api(&work.id,&node,true,json!({"text":"confirmed","reasoning":"final reasoning"}),None).unwrap();
         assert!(queue.read_chat(&p,Some(&c)).unwrap()["turns"][0]["progress"].is_null());
         queue.clear_progress(&work.id);
-        queue.publish_api_progress(&work.id,&node,"late","");
+        queue.publish_api_progress(&work.id,&node,"late","",&[]);
         assert!(queue.live.lock().unwrap().is_empty());
         drop(queue);
         let queue=Queue::open(dir.path()).unwrap();
@@ -658,8 +664,10 @@ mod tests{
         queue.send_chat(ChatSend{project_id:p.clone(),chat_id:c.clone(),request_id:"one".into(),node_id:node.clone(),model:"test".into(),prompt:"Work".into()},Ok(())).unwrap();
         let work=queue.claim_available(&node,&BTreeMap::from([(p.clone(),7)]),|_,_|true).unwrap().unwrap();
         let mut outcome=json!({"project_id":7,"task_ids":[11],"reason":"timeout","tasks":[{"project_session_id":11,"status":"running"}],"progress":{"remote_task_id":11,"phase":"generating","text":"draft","reasoning":"thinking","truncated":false}});
+        outcome["progress"]["tools"]=json!([{"name":"read","phase":"returned"},{"name":"write","phase":"executing","arguments":"private"},{"name":"bad/path","phase":"queued"},{"name":"edit","phase":"generating"}]);
         assert!(!queue.record(&work.id,outcome.clone()).unwrap());
         assert_eq!(queue.read_chat(&p,Some(&c)).unwrap()["turns"][0]["progress"]["text"],"draft");
+        assert_eq!(queue.read_chat(&p,Some(&c)).unwrap()["turns"][0]["progress"]["tools"],json!([{"name":"read","phase":"returned"},{"name":"edit","phase":"generating"}]));
         let before=fs::read(&queue.path).unwrap();
         let revision=*queue.subscribe().borrow();
         outcome["progress"]["text"]=json!("second preview");
