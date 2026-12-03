@@ -42,6 +42,7 @@ export interface AgentReport {
   scenario_recommendations?:Record<string,string>;
 }
 export interface MemoryPoint {
+  measured_at?:string;
   context_tokens: number; measured_context_tokens?: number; generated_tokens?: number;
   generated_tokens_per_second?: number; prompt_tokens_per_second?: number;
   profile_gpu_bytes?: number; profile_ram_bytes?: number; load_ms?: number;
@@ -50,7 +51,7 @@ export interface MemoryPoint {
 }
 export interface ProviderSample {
   context_tokens: number; output_tokens?: number; generation_tokens_per_second?: number;
-  prefill_tokens_per_second?: number; preparation_ms?: number; memory?: { ram_peak_delta_bytes?: number };
+  prefill_tokens_per_second?: number; preparation_ms?: number; measured_at_unix?:number; input_tokens?:number; cached_input_tokens?:number; reused_model?:boolean; memory?: { ram_peak_delta_bytes?: number;gpu_peak_delta_bytes?:number };
 }
 export interface ProviderPoint { sample: ProviderSample; speed_probe?: ProviderSample; verified_gpu_bytes?: number }
 interface EstimateMemory {

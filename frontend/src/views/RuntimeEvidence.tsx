@@ -45,17 +45,17 @@ export function EvidenceBody({name,blocked}:{name:string;blocked:boolean}){
   const candidates=Object.entries(estimate.data?.memory_by_context??{}).filter(([,p])=>p.source==='measured').sort((a,b)=>Number(a[0])-Number(b[0]));
   return <div className="react-editor-body">
     <QueryState data={runtime.data} pending={runtime.isPending} error={runtime.error}>{runtime.data&&<RuntimeTable profiles={runtime.data}/>}</QueryState>
-    <h3>Прогноз Auto</h3>
+    <details className="runtime-disclosure"><summary>Прогноз Auto по контекстам</summary>
     <QueryState data={estimate.data} pending={estimate.isPending} error={estimate.error}>
       {!candidates.length?<p className="secondary">{estimate.data?.auto_context_reason??'Нет совместимых измерений.'}</p>:
       <div className="markdown-table-scroll"><table className="react-benchmark-table"><thead><tr><th>Контекст</th><th>VRAM / RAM</th><th>Решение</th></tr></thead><tbody>
       {candidates.map(([tokens,p])=><tr key={tokens}><th>{tokens}</th><td>{mem(p.total_bytes_excluding_unknown_kv)} / {mem(p.required_ram_bytes)}</td><td>{Number(tokens)===estimate.data?.auto_context_tokens?'Выбран Auto':p.runtime_rejected?'Недавняя ошибка памяти':p.speed_approved===false?'Скорость не одобрена':(p.vram_shortfall_bytes??0)>0?'Не хватает VRAM':(p.ram_shortfall_bytes??0)>0?'Не хватает RAM':'Не выбран'}{p.runtime_adjusted?' · учтена статистика':''}</td></tr>)}
       </tbody></table></div>}
-    </QueryState>
+    </QueryState></details>
     <QueryState data={quality.data} pending={quality.isPending} error={quality.error}>{quality.data&&<QualityPanel data={quality.data} name={name} disabled={!canControlModels()||action.pending} refresh={()=>quality.refetch()}/>}</QueryState>
     <div className="react-composer-actions"><button className="unload" disabled={runtime.isFetching||quality.isFetching} onClick={()=>void Promise.all([runtime.refetch(),quality.refetch(),estimate.refetch()])}>Обновить</button>
-      <button className="unload" disabled={!runtime.data||!quality.data||runtime.isError||quality.isError} onClick={exportData}>Экспорт</button>
-      <button className="unload" disabled={disabled} onClick={()=>void reset()}>Сбросить статистику</button></div>
+      <button className="unload" disabled={!runtime.data||!quality.data||runtime.isError||quality.isError} onClick={exportData}>Экспорт модели</button>
+      <button className="unload" disabled={disabled} onClick={()=>void reset()}>Очистить статистику модели</button></div>
     {action.error&&<p className="settings-feedback" data-error="true">{action.error}</p>}
   </div>;
 }
@@ -64,12 +64,12 @@ const RuntimeTable=memo(function RuntimeTable({profiles}:{profiles:Profile[]}){
   const [recentOpen,setRecentOpen]=useState(false);
   return <><h3>Пассивное профилирование</h3><Facts values={ [['Задач',totals.runs],['Без ошибки',fraction(totals.successful,totals.runs)],['OOM',totals.oom],['Наблюдений раннера',totals.attributable]]}/>
     <p className="secondary">Завершение процесса не равно качеству результата. Неизвестные значения не подменяются нулями.</p>
-    {!!profiles.length&&<div className="markdown-table-scroll"><table className="react-benchmark-table"><thead><tr><th>Конфигурация</th><th>Запуски / успех</th><th>OOM</th><th>Раннер VRAM / RAM</th><th>Система VRAM / RAM</th><th>Ток/с</th></tr></thead><tbody>
+    {!!profiles.length&&<details className="runtime-disclosure"><summary>Статистика по конфигурациям</summary><div className="benchmark-table-scroll markdown-table-scroll" role="region" aria-label="Статистика по конфигурациям" tabIndex={0}><table className="react-benchmark-table"><thead><tr><th>Конфигурация</th><th>Запуски / успех</th><th>OOM</th><th>Раннер VRAM / RAM</th><th>Система VRAM / RAM</th><th>Ток/с</th></tr></thead><tbody>
       {[...profiles].sort((a,b)=>a.key.context_tokens-b.key.context_tokens||b.last_seen-a.last_seen).map((p,i)=>{
         const k=p.key,o=p.observations,rates=o.flatMap(v=>v.effective_output_tokens_per_second!=null&&Number.isFinite(v.effective_output_tokens_per_second)?[v.effective_output_tokens_per_second]:[]);
         return <tr key={i}><th>{k.context_tokens}<p className="secondary">{k.concurrent?'Параллельно':'Одиночный'} · Code {k.code_mode?'ON':'OFF'} · Thinking {String(k.thinking??'auto')} · {k.identity?.slice(0,8)??'identity неизвестна'}</p></th><td>{p.runs} / {p.successful}</td><td>{p.oom}</td><td>{mem(maxKnown(o.map(v=>v.runner_gpu_bytes)))} / {mem(maxKnown(o.map(v=>v.runner_ram_bytes)))}</td><td>{mem(maxKnown(o.map(v=>v.system_gpu_peak_bytes)))} / {mem(maxKnown(o.map(v=>v.system_ram_peak_bytes)))}</td><td>{rates.length?n(rates.reduce((a,b)=>a+b,0)/rates.length):'—'}</td></tr>;
       })}
-    </tbody></table></div>}
+    </tbody></table></div></details>}
     <details onToggle={e=>setRecentOpen(e.currentTarget.open)}><summary>Последние наблюдения</summary>{recentOpen&&profiles.flatMap(p=>p.observations.map(o=>({o,k:p.key}))).sort((a,b)=>b.o.at-a.o.at).slice(0,20).map(({o,k},i)=><div className="runtime-observation" key={i}><strong>{statuses[o.status]??o.status}</strong><p>{k.context_tokens} · {new Date(o.at*1000).toLocaleString('ru-RU')}</p><p className="secondary">Время {seconds(o.elapsed_ms)} · сэмплы {o.samples} · вход {n(o.peak_input_tokens)} · выход {n(o.output_tokens)} · бюджет {mem(o.start_gpu_budget)} / {mem(o.start_ram_budget)}</p></div>)}</details>
   </>;
 });
@@ -87,9 +87,9 @@ function QualityPanel({data,name,disabled,refresh}:{data:Quality;name:string;dis
       ['Проверки оркестратора',summary.orchestrator_checks_passed+' / '+summary.orchestrator_checks_failed],
       ['Проверки пользователя',summary.user_checks_passed+' / '+summary.user_checks_failed]
     ]}/><p className="secondary">{Object.entries(summary.root_attempt_outcomes??summary.root_outcomes??{}).map(([k,v])=>(statuses[k]??k)+': '+v).join(' · ')} · Ревью без вердикта: {summary.review_runs_without_verdict}</p></>:<p className="secondary">Нет данных.</p>}
-    {!!data.by_category?.length&&<div className="markdown-table-scroll"><table className="react-benchmark-table"><thead><tr><th>Категория / сложность</th><th>Задач</th><th>Первое ревью</th><th>После правок</th><th>Не устранено</th></tr></thead><tbody>
+    {!!data.by_category?.length&&<details className="runtime-disclosure"><summary>Качество по категориям задач</summary><div className="benchmark-table-scroll markdown-table-scroll" role="region" aria-label="Качество по категориям задач" tabIndex={0}><table className="react-benchmark-table"><thead><tr><th>Категория / сложность</th><th>Задач</th><th>Первое ревью</th><th>После правок</th><th>Не устранено</th></tr></thead><tbody>
       {data.by_category.map(row=><tr key={row.category+':'+row.complexity}><th>{categories[row.category]??row.category} / {categories[row.complexity]??row.complexity}</th><td>{row.summary.tasks}</td><td>{fraction(row.summary.first_review_accepted,row.summary.reviewed)}</td><td>{row.summary.accepted_after_changes}</td><td>{row.summary.review_changes_unresolved}</td></tr>)}
-    </tbody></table></div>}
+    </tbody></table></div></details>}
     <details onToggle={e=>setRecentOpen(e.currentTarget.open)}><summary>Последние задачи и оценки</summary>{recentOpen&&data.recent.map(row=><TaskFeedback key={row.project_id+':'+row.root_id+':'+JSON.stringify(row.user)} row={row} disabled={disabled} refresh={refresh}/>)}</details>
   </>;
 }
