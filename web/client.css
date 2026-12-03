@@ -246,3 +246,4 @@
 .client-api-options>div{padding:10px 0;}
 .client-api-options .secondary{font-size:.75rem;}
 .client-api-composer>.react-composer-actions{justify-content:flex-end;}
+.client-monitor-node{display:grid;gap:8px;min-width:0;padding:10px;border:1px solid var(--line-subtle);border-radius:8px;}
