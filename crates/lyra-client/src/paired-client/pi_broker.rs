@@ -73,7 +73,13 @@ impl Broker{
     async fn start(&mut self,id:u64,body:Value)->io::Result<Value>{
         if self.active.is_some(){return Err(invalid("Finish or cancel the previous Pi completion"))}
         (self.check)()?;
-        let body=completion_body(body,&self.model)?;
+        let mut body=completion_body(body,&self.model)?;
+        if !self.work{
+            if body.get("tools").is_some_and(|tools|!tools.as_array().is_some_and(Vec::is_empty)){
+                return Err(invalid("Text-only Pi cannot advertise function tools"))
+            }
+            if let Some(fields)=body.as_object_mut(){fields.remove("tools");fields.remove("tool_choice");fields.remove("parallel_tool_calls");}
+        }
         let handle=self.handle.clone();let project=self.project.clone();let model=self.model.clone();
         let check=self.check.clone();let context_tokens=self.context_tokens;let work=self.work;
         let stop=Arc::new(AtomicBool::new(false));let cancelled=stop.clone();

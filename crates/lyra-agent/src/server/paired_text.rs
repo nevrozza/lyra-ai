@@ -22,7 +22,7 @@ impl Stream{
         checked["model"]=json!(model);
         checked["stream"]=json!(true);
         validate_body(&checked,&model)?;
-        if !work && (body.get("tools").is_some()||body["messages"].as_array().is_some_and(|messages|messages.iter().any(|m|matches!(m["role"].as_str(),Some("tool"|"function"))||m.get("tool_calls").is_some()))){return Err("Text-only inference cannot use tools".into())}
+        if !work && (body.get("tools").is_some_and(|tools|!tools.as_array().is_some_and(Vec::is_empty))||body["messages"].as_array().is_some_and(|messages|messages.iter().any(|m|matches!(m["role"].as_str(),Some("tool"|"function"))||m.get("tool_calls").is_some_and(|calls|!calls.is_null()&&!calls.as_array().is_some_and(Vec::is_empty))))){return Err("Text-only inference cannot use tools".into())}
         Self::start_body(app,id,project,model,body,Some(context_tokens),work,workers)
     }
     fn start_body(app:Arc<App>,id:String,project:String,model:String,body:Value,expected:Option<u32>,work:bool,workers:&mut tokio::task::JoinSet<()>)->Result<Self,String>{

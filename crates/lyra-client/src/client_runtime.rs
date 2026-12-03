@@ -91,7 +91,6 @@ pub(super) fn status(data:&Path)->io::Result<Value>{
         "entry":selection.entry,"sandbox":runtime.backend()}))
 }
 
-#[allow(dead_code)] // Used by the subsequent client-owned Pi runner.
 pub(super) fn selected(data:&Path)->io::Result<Runtime>{
     let selection=selection(data)?.ok_or_else(||invalid("No local Client Pi runtime selected"))?;
     resolve(data,&selection)
