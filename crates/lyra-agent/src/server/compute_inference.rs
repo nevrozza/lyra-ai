@@ -25,6 +25,7 @@ pub(super) struct Broker {
     model: String,
     active: Option<(u64, mpsc::Receiver<Value>)>,
     last_id: u64,
+    upstream: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Broker {
@@ -44,6 +45,7 @@ impl Broker {
             model: model.to_owned(),
             active: None,
             last_id: 0,
+            upstream: None,
         })
     }
 
@@ -68,7 +70,7 @@ impl Broker {
         })
     }
 
-    async fn start(&mut self, id: u64, body: Value) -> Result<Value, String> {
+    pub(super) async fn start(&mut self, id: u64, body: Value) -> Result<Value, String> {
         if self.active.is_some() {
             return Err("An inference request is already active; finish or cancel it first".into());
         }
@@ -86,7 +88,7 @@ impl Broker {
         let provider = self.provider.clone();
         let endpoint = self.endpoint.clone();
         let (sender, mut receiver) = mpsc::channel(4);
-        tokio::task::spawn_blocking(move || {
+        self.upstream=Some(tokio::task::spawn_blocking(move || {
             let _permit = permit;
             // Keep the real key in the trusted server. Bound idle I/O, not
             // total generation length; never inherit a proxy or follow a redirect.
@@ -134,14 +136,14 @@ impl Broker {
                     }
                 }
             }
-        });
+        }));
         let header = receiver.recv().await.ok_or("Inference provider closed before headers")?;
         if let Some(error) = header["error"].as_str() { return Err(error.into()); }
         self.active = Some((id, receiver));
         Ok(header)
     }
 
-    async fn pull(&mut self, request: Option<u64>) -> Result<Value, String> {
+    pub(super) async fn pull(&mut self, request: Option<u64>) -> Result<Value, String> {
         let (id, receiver) = self.active.as_mut().ok_or("No active inference stream")?;
         if request != Some(*id) { return Err("Inference stream id mismatch".into()); }
         let value = receiver.recv().await;
@@ -156,6 +158,16 @@ impl Broker {
                 Err("Inference provider closed without completion".into())
             }
         }
+    }
+    // For paired text, retain the physical execution reservation until
+    // the blocking upstream worker has actually exited. Dropping only the
+    // stream receiver is not a completion/cancellation acknowledgment.
+    pub(super) async fn drain(mut self)->Result<(),String>{
+        self.active.take();
+        if let Some(worker)=self.upstream.take(){
+            worker.await.map_err(|_|"Local inference worker failed".to_owned())?;
+        }
+        Ok(())
     }
 }
 
