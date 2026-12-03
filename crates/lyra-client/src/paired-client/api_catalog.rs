@@ -63,9 +63,6 @@ impl Catalog{
         s.assignments.insert(id.clone());
         Some(Reservation{catalog:self.clone(),id,profile,models})
     }
-    pub(super) fn reserved(&self,id:&str)->bool{
-        parse_id(id).is_ok_and(|id|self.state.lock().expect("API catalog").assignments.contains(id))
-    }
     pub(super) fn accepts_model(&self,id:&str,model:&str)->bool{
         parse_id(id).is_ok_and(|id|self.state.lock().expect("API catalog").models.get(id).is_some_and(|m|m.iter().any(|m|m==model)))
     }
