@@ -10,7 +10,7 @@ const views=['projects','system','connection','overview','sidebar'] as const;
 type View=typeof views[number];
 const titles:Record<View,string>={projects:'Проекты',system:'Система',connection:'Ноды',overview:'Обзор',sidebar:'Боковая панель'};
 function initial():View|undefined{if(new URLSearchParams(location.search).get('view')==='sidebar')return 'sidebar';try{const saved=sessionStorage.getItem('lyra-client-view');return views.find(v=>v===saved);}catch{return undefined;}}
-export function ClientApp({openViewer}:{openViewer():void}){
+export function ClientApp({openViewer}:{openViewer(nodeId:string):void}){
   const query=useStatus(true);
   const status=currentStatus(query);
   const [selected,setSelected]=useState(initial);
