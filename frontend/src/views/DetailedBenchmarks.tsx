@@ -39,6 +39,7 @@ function TrialCell({sample}:{sample?:Trial}){
 }
 export const AgentResults=memo(function AgentResults({report,name,blocked}:{report:AgentReport;name:string;blocked:boolean}){
   const [scenario,setScenario]=useState<string>('file_filter');
+  const [tab,setTab]=useState<'code'|'scenarios'|'long'>('code');
   const action=useModelMutation();
   const comparable=comparableCodeMode(report);
   const fields:[string,(sample?:Trial)=>string][]=[
@@ -49,30 +50,34 @@ export const AgentResults=memo(function AgentResults({report,name,blocked}:{repo
       ['Пиковый вход','Генерации LLM','Прямые вызовы','Вложенные вызовы','Code Mode вызовы','Ошибки Code Mode','Ошибки вложенных вызовов','Ошибки инструментов','Успешные MCP'][i],
       (s?:Trial)=>num(s?.usage?.[key])] as [string,(sample?:Trial)=>string])),
   ];
-  return <Lazy label="Полный бенчмарк · Code Mode и сценарии">{()=> <>
+  return <div className="react-editor-body">
+    <div className="project-filters benchmark-subtabs" role="group" aria-label="Полный бенчмарк">{(['code','scenarios','long'] as const).map(item=><button type="button" key={item} aria-pressed={tab===item} onClick={()=>setTab(item)}>{item==='code'?'Code Mode':item==='scenarios'?'Сценарии':'Длинный контекст'}</button>)}</div>
     <p className="secondary">{report.environment?.benchmark_protocol==='agent_v5_fresh_preloaded'?'V5 · свежая модель перед каждым прогоном':'Старый протокол · не сравнивать движки'} · {num(report.context_tokens)} токенов · {report.context_source??'—'}</p>
     {report.stopped_reason&&<p>{report.stopped_reason}</p>}
-    {comparable?<p>Code Mode ON относительно OFF: токены {delta(relativeChange(totalTokens(report.off),totalTokens(report.on)))} · время {delta(relativeChange(report.off?.elapsed_ms,report.on?.elapsed_ms))}</p>:<p className="secondary">Эффективность Code Mode не подтверждена сопоставимыми успешными прогонами.</p>}
+    {tab==='code'&&<Lazy label="Code Mode · сравнение · OFF / ON">{()=> <>
+    {comparable?<div className="code-mode-highlights"><div className="code-mode-highlight"><span>Токены · ON к OFF</span><strong>{delta(relativeChange(totalTokens(report.off),totalTokens(report.on)))}</strong></div><div className="code-mode-highlight"><span>Время · ON к OFF</span><strong>{delta(relativeChange(report.off?.elapsed_ms,report.on?.elapsed_ms))}</strong></div></div>:<p className="secondary">Эффективность Code Mode не подтверждена сопоставимыми успешными прогонами.</p>}
     {comparable&&report.recommendation&&<p>Рекомендация: {report.recommendation.toUpperCase()} · синтетический тест, не гарантия.</p>}
     <Table head={['Метрика','OFF','ON']}>{fields.map(([label,format])=><tr key={label}><th scope="row">{label}</th><td>{format(report.off)}</td><td>{format(report.on)}</td></tr>)}</Table>
-    <Lazy label="Возможности по сценариям">{()=> <><p className="secondary">Подтверждённые попытки требуют совпавшего контекста и фактического использования режима. Это не вероятность успеха в проекте.</p>
+    </>}</Lazy>}
+    {tab==='scenarios'&&<><h3>Профиль способностей</h3><section className="react-editor-body"><p className="secondary">Подтверждённые попытки требуют совпавшего контекста и фактического использования режима. Это не вероятность успеха в проекте.</p>
       <Table head={['Сценарий','OFF','ON']}>{scenarios.filter(id=>id!=='long_context').map(id=>{
         const trials=(report.trials??[]).filter(t=>t.scenario===id);
         const off=countEvidence(id==='review'?report.review_samples??[]:trials.flatMap(t=>t.off?[t.off]:[]),report.context_tokens,false);
         const on=countEvidence(trials.flatMap(t=>t.on?[t.on]:[]),report.context_tokens,true);
         const cell=(d:typeof off)=>d.attempted?<>{d.passed}/{d.attempted}<p className="secondary">Подтверждено: {d.verifiedPassed}/{d.verified}</p></>:'—';
         return <tr key={id}><th scope="row">{scenarioTitles[id]}</th><td>{cell(off)}</td><td>{id==='review'?'—':cell(on)}</td></tr>;
-      })}</Table></>}</Lazy>
-    <Lazy label="Отдельные прогоны">{()=> <Table head={['Сценарий','OFF','ON']}>
+      })}</Table></section>
+    <Lazy label="Результаты по задачам">{()=> <Table head={['Сценарий','OFF','ON']}>
       {(report.trials??[]).map((t,i)=><tr key={i}><th scope="row">{scenarioTitles[t.scenario]??t.scenario} · {t.repeat}{report.scenario_recommendations?.[t.scenario]&&<p className="secondary">Лучше {report.scenario_recommendations[t.scenario].toUpperCase()}</p>}</th><TrialCell sample={t.off}/><TrialCell sample={t.on}/></tr>)}
       {(report.review_samples??[]).map((sample,i)=><tr key={'review'+i}><th scope="row">Ревью · {i+1}</th><TrialCell sample={sample}/><td>—</td></tr>)}
     </Table>}</Lazy>
-    <Lazy label="Длинный контекст">{()=> <><p className="secondary">{report.long_context_skip_reason??'Проверка фактического заполнения окна'}</p>
-      {!!report.long_context_profile?.length?<Table head={['Цель','Факт','Проверки','Prefill / генерация','VRAM / RAM Δ','Время']}>{report.long_context_profile.map((p,i)=><tr key={i}><th>{p.target_percent}%</th><td>{num(p.actual_percent)}% · {num(p.input_tokens)} ток.{!p.fill_verified&&<p>Не подтверждено</p>}</td><TrialCell sample={p}/><td>{num(p.prefill_tokens_per_second)} / {num(p.generation_tokens_per_second)}</td><td>{mem(p.memory?.gpu_peak_delta_bytes)} / {mem(p.memory?.ram_peak_delta_bytes)}</td><td>{ms(p.elapsed_ms)} · попыток {p.attempts??'—'}</td></tr>)}</Table>:report.long_context?<Table head={['Сценарий','Результат']}><tr><th>Старый замер</th><TrialCell sample={report.long_context}/></tr></Table>:<p>Нет результатов.</p>}
-    </>}</Lazy>
     {report.scenario==='agent_suite_v4'&&<div className="react-composer-actions"><select aria-label="Сценарий" value={scenario} onChange={e=>setScenario(e.target.value)}>{scenarios.map(id=><option key={id} value={id}>{scenarioTitles[id]}</option>)}</select>
       <button type="button" className="unload" disabled={blocked||action.pending} onClick={()=>void action.perform('/model/benchmark/scenarios',{scenarios:[scenario]},name)}>Повторить сценарий</button></div>}
     {action.error&&<p className="settings-feedback" data-error="true">{action.error}</p>}
+    </>}
+    {tab==='long'&&<Lazy label="Длинный контекст · профиль">{()=> <><p className="secondary">{report.long_context_skip_reason??'Проверка фактического заполнения окна'}</p>
+      {!!report.long_context_profile?.length?<Table head={['Цель','Факт','Проверки','Prefill / генерация','VRAM / RAM Δ','Время']}>{report.long_context_profile.map((p,i)=><tr key={i}><th>{p.target_percent}%</th><td>{num(p.actual_percent)}% · {num(p.input_tokens)} ток.{!p.fill_verified&&<p>Не подтверждено</p>}</td><TrialCell sample={p}/><td>{num(p.prefill_tokens_per_second)} / {num(p.generation_tokens_per_second)}</td><td>{mem(p.memory?.gpu_peak_delta_bytes)} / {mem(p.memory?.ram_peak_delta_bytes)}</td><td>{ms(p.elapsed_ms)} · попыток {p.attempts??'—'}</td></tr>)}</Table>:report.long_context?<Table head={['Сценарий','Результат']}><tr><th>Старый замер</th><TrialCell sample={report.long_context}/></tr></Table>:<p>Нет результатов.</p>}
+    </>}</Lazy>}
     <Lazy label="Исходный JSON">{()=> <pre className="react-message-text">{JSON.stringify(report,null,2)}</pre>}</Lazy>
-  </>}</Lazy>;
+  </div>;
 });

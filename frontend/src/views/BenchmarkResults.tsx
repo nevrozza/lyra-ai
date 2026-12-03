@@ -62,9 +62,14 @@ export const BenchmarkResults = memo(function BenchmarkResults({ record, name, b
     {subtab==='performance'&&(fixed?<FixedReport report={fixed}/>:<p className="secondary">{record.memory_profile||record.provider_profile||record.provider_performance?'Старые замеры несопоставимы по методике с V5.':'Нет результатов производительности.'}</p>)}
     {subtab==='pi'&&<><p className="secondary">{piStatus}</p>{record.pi_check_error&&<p className="secondary">{record.pi_check_error}</p>}</>}
     </>}
-    {tab==='full'&&(report?<AgentResults report={report} name={name} blocked={blocked}/>:<p className="secondary">Нет результатов полного бенчмарка.</p>)}
+    {tab==='full'&&(report?<AgentResults report={report} name={name} blocked={blocked}/>:<EmptyFullReport/> )}
     {tab==='runtime'&&<EvidenceBody name={name} blocked={blocked}/>}
     </Dialog>}
     {!fixed && !rows.length && !report && <p className="secondary">Нет сохранённых замеров.</p>}
   </div>;
 });
+
+function EmptyFullReport(){
+  const [tab,setTab]=useState<'code'|'scenarios'|'long'>('code');
+  return <><div className="project-filters benchmark-subtabs" role="group" aria-label="Полный бенчмарк">{(['code','scenarios','long'] as const).map(item=><button type="button" key={item} aria-pressed={tab===item} onClick={()=>setTab(item)}>{item==='code'?'Code Mode':item==='scenarios'?'Сценарии':'Длинный контекст'}</button>)}</div><p className="secondary">{tab==='code'?'Нет результатов полного бенчмарка.':tab==='scenarios'?'Нет результатов сценариев.':'Нет результатов длинного контекста.'}</p></>;
+}
