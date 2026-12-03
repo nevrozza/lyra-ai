@@ -5,7 +5,7 @@ import {useStatus,currentStatus} from './state';
 import {ClientConnection} from './Connection';
 import {ClientApprovals} from './Projects';
 import {ClientWorkspace} from './Workspace';
-import {ClientResources,ClientMcp} from './Resources';
+import {ClientSystemSettings,ClientMcp} from './Resources';
 const views=['projects','system','connection','overview','sidebar'] as const;
 type View=typeof views[number];
 const titles:Record<View,string>={projects:'Проекты',system:'Система',connection:'Ноды',overview:'Обзор',sidebar:'Боковая панель'};
@@ -34,11 +34,11 @@ export function ClientApp({openViewer}:{openViewer():void}){
     {(query.error||status?.error||status?.access_error)&&<Feedback error message={query.error?.message||status?.error||status?.access_error||'Нет связи'}/>}
     <div className="react-content">
       {query.isPending&&!status&&<Skeleton label="Подключаемся к Lyra Client…"/>}
-      {keep('connection')&&<Activity mode={shown('connection')?'visible':'hidden'}><ClientConnection status={status}/></Activity>}
+      {keep('connection')&&<Activity mode={shown('connection')?'visible':'hidden'}><ClientConnection status={status} openViewer={openViewer}/></Activity>}
       {(workspaceVisible||visited.has('projects')||visited.has('sidebar')||visited.has('overview'))&&<Activity mode={workspaceVisible?'visible':'hidden'}><ClientWorkspace status={status} compact={view==='sidebar'} visible={workspaceVisible}/></Activity>}
       <ClientApprovals status={status} visible={!workspaceVisible&&(approvals>0||Boolean(status?.approvals.some(a=>a.running)))}/>
-      {keep('system')&&<Activity mode={shown('system')?'visible':'hidden'}><ClientResources status={status} openViewer={openViewer}/></Activity>}
-      {(view==='connection'||view==='system'||view==='overview')&&<ClientMcp status={status}/>}
+      {keep('system')&&<Activity mode={shown('system')?'visible':'hidden'}><ClientSystemSettings status={status}/></Activity>}
+      {(view==='system'||view==='overview')&&<ClientMcp status={status}/>}
     </div>
   </main>;
 }
