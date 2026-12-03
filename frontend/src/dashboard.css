@@ -105,3 +105,12 @@
 .react-dashboard :where(button,a,input,select,textarea,summary):focus-visible { outline:2px solid var(--accent,#c5ed97); outline-offset:3px; }
 .react-dashboard :where(button,select,input) { transition:background-color .15s,border-color .15s,color .15s; }
 @media(prefers-reduced-motion:reduce) { .lyra-skeleton > span { animation:none; } .react-dashboard :where(button,input,select) { transition:none; } }
+
+.lyra-confirm-dialog{max-width:min(420px,calc(100vw - 32px));padding:20px;}
+.lyra-confirm-dialog h2{margin:0 0 12px;font-size:1.1rem;}
+.lyra-confirm-dialog p{white-space:pre-wrap;overflow-wrap:anywhere;}
+.lyra-confirm-actions{justify-content:flex-end;margin-top:18px;}
+.lyra-pairing-steps{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;}
+.lyra-pairing-steps span{font-size:.8rem;border:1px solid var(--line);border-radius:8px;padding:8px;color:var(--muted);}
+.lyra-pairing-steps span[data-active=true]{border-color:var(--accent);color:var(--text);}
+.lyra-client-nav-icon{margin-inline-end:6px;}

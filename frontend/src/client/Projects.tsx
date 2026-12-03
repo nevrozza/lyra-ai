@@ -1,3 +1,4 @@
+import {confirmAction} from '../components/confirm';
 import {useState} from 'react';
 import {useClientAction,useStatus,currentStatus} from './state';
 import {Switch} from '../components/Switch';
@@ -6,12 +7,12 @@ export function ClientProjects({status}:{status?:Status}){
   const action=useClientAction('projects');
   const [root,setRoot]=useState(''),[name,setName]=useState(''),[checks,setChecks]=useState(false);
   const disabled=!status||action.pending;
-  return <section className="panel"><header className="panel-header"><h2>Проекты</h2><span className="secondary">{status?.projects.length??'—'}</span></header>
+  return <section className="panel"><header className="panel-header"><h2>Проекты</h2><span className="secondary">{status?.projects.length??'—'} · файлы на этом устройстве</span></header>
     <div className="panel-body react-editor-body">
       {status?.projects.map(project=><div key={project.id} className="client-item"><div className="client-item-title"><strong>{project.name}</strong><span className="secondary">{project.enabled?'Разрешён':'Отключён'}</span></div><code>{project.root}</code>
         <p className="secondary">{project.native_checks?'Файлы · проверки с подтверждением':'Доступ к файлам'} · {project.issue|| (status.synced[project.id]?'Lyra project_id: '+status.synced[project.id]:'Ожидает синхронизации')}</p>
         <div className="react-composer-actions">{(!project.enabled||project.issue)&&<button disabled={disabled} onClick={()=>void action.perform('/local/projects',{root:project.root,native_checks:project.native_checks})}>{project.enabled?'Проверить и включить':'Включить'}</button>}
-        {project.enabled&&<button className="unload" disabled={disabled} onClick={()=>{if(window.confirm('Отключить проект? Текущая удалённая работа будет остановлена.'))void action.perform('/local/projects/'+encodeURIComponent(project.id)+'/disable',{});}}>Отключить</button>}</div></div>)}
+        {project.enabled&&<button className="unload" disabled={disabled} onClick={async()=>{if(await confirmAction('Отключить проект? Текущая удалённая работа будет остановлена.'))void action.perform('/local/projects/'+encodeURIComponent(project.id)+'/disable',{});}}>Отключить</button>}</div></div>)}
       {!status?.projects.length&&<p className="secondary">{status?'Нет проектов.':'Нет актуальных данных.'}</p>}
       <details><summary>Добавить проект</summary><form className="react-editor-body" onSubmit={async e=>{e.preventDefault();if(disabled||!root.trim())return;if((await action.perform('/local/projects',{root:root.trim(),name:name.trim()||null,native_checks:checks})).ok){setRoot('');setName('');setChecks(false);}}}>
         <label>Папка проекта<input type="text" value={root} onChange={e=>setRoot(e.target.value)} placeholder="/Users/me/Code/project"/></label>
@@ -42,11 +43,11 @@ export function ClientApprovals({status,visible}:{status?:Status;visible:boolean
     }finally{setChecking(false);}
   }
   if(!visible)return null;
-  return <section className="panel"><header className="panel-header"><h2>Подтверждения на ноутбуке</h2></header><div className="panel-body react-editor-body">
+  return <section className="panel"><header className="panel-header"><h2>Подтверждения на ноутбуке</h2><span className="secondary">{status?(status.project_approvals.length+status.approvals.filter(a=>!a.running).length)+' ожидают':'—'}</span></header><div className="panel-body react-editor-body">
     <strong>Доступ к проектам</strong>
     {status?.project_approvals.map(request=><div key={request.id} className="client-item"><strong>{request.name||'Новый проект'}</strong><code>{request.root}</code><p className="secondary">Доступ к файлам только в этой папке, без нативных команд.</p><div className="react-composer-actions"><button disabled={disabled} onClick={()=>void decide('project',request,true)}>Разрешить</button><button className="unload" disabled={disabled} onClick={()=>void decide('project',request,false)}>Отклонить</button></div></div>)}
     {!status?.project_approvals.length&&<p className="secondary">Нет запросов на папки.</p>}
-    <strong>Команды</strong>
+    <strong>Команды на этом устройстве</strong>
     {status?.approvals.map(request=><div key={request.id} className="client-item"><strong>{request.running?'Выполняется':'Требуется подтверждение'}</strong><code>{request.workspace}</code><pre className="react-message-text">{visibleCommand(request.command)}</pre><div className="react-composer-actions">{request.running?<button disabled={disabled||request.stopping} onClick={()=>void decide('command',request,false,true)}>Остановить</button>:<><button disabled={disabled} onClick={()=>void decide('command',request,true)}>Разрешить</button><button className="unload" disabled={disabled} onClick={()=>void decide('command',request,false)}>Отклонить</button></>}</div></div>)}
     {!status?.approvals.length&&<p className="secondary">{status?.approval_error||'Нет команд.'}</p>}
     {(notice||action.error)&&<p className="settings-feedback" data-error="true">{notice||action.error}</p>}

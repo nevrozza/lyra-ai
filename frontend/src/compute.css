@@ -271,3 +271,8 @@
 .lyra-trial-progress{display:grid;gap:4px;}
 .model-list li[data-resident=true]>button{border-inline-start:2px solid var(--accent);}
 .lyra-edit-mark{margin-inline-start:5px;color:var(--muted);}
+
+.lyra-limit-bar{position:relative;}
+.lyra-limit-bar .lyra-limit-marker{position:absolute;top:-3px;bottom:-3px;width:2px!important;flex:none!important;background:var(--text)!important;z-index:2;}
+.compute-dashboard .metric-history-panel{grid-template-columns:repeat(3,minmax(0,1fr));}
+@media(max-width:720px){.compute-dashboard .metric-history-panel{grid-template-columns:repeat(2,minmax(0,1fr));}}

@@ -1,3 +1,4 @@
+import {confirmAction} from '../components/confirm';
 import {memo,useEffect,useState} from 'react';
 import {clientRequest} from './api';
 import {useClientAction} from './state';
@@ -19,7 +20,7 @@ export function ClientResources({status,openViewer}:{status?:Status;openViewer()
   const compute=status?.transport==='ready'?status.compute_status:undefined;
   const hw=compute?.hardware;
   const blocked=!compute?.engine_control||compute.busy!==false||action.pending;
-  return <div className="react-model-side"><section className="panel"><header className="panel-header"><h2>Ресурсы ПК</h2></header><div className="panel-body react-editor-body">
+  return <div className="react-model-side"><section className="panel"><header className="panel-header"><h2>Ресурсы Compute</h2><span className="secondary">{compute?'Удалённые метрики':'Нет связи'}</span></header><div className="panel-body react-editor-body">
     {!compute?<p className="secondary">Нет актуальных данных от ПК.</p>:<>
       <p className="secondary">Активных исполнений: {compute.active_tasks}</p>
       <Gauge name="CPU" value={hw?.cpu_percent}/><MemoryGauge name="RAM" memory={hw?.ram}/>
@@ -30,7 +31,7 @@ export function ClientResources({status,openViewer}:{status?:Status;openViewer()
     <p className="secondary">{!compute?'Нет связи с ПК.':!compute.engine_control?'Разреши управление движками на ПК.':compute.busy?'Дождись завершения работы.':'Можно остановить только процесс, запущенный Lyra.'}</p>
     {([{key:'ollama',name:'Ollama',provider:compute?.ollama},{key:'rusting_strata',name:'RustingStrata',provider:compute?.rustingstrata}] as const).map(item=><div key={item.key} className="react-editor-body">
       <ProviderPanel name={item.name} provider={item.provider} rs={item.key==='rusting_strata'}/>
-      <div className="react-composer-actions"><button disabled={blocked||!!item.provider?.catalog||item.provider?.managed!==false} onClick={()=>void action.perform('/local/engine',{engine:item.key,action:'start'})}>Запустить</button><button className="unload" disabled={blocked||item.provider?.managed!==true} onClick={()=>{if(window.confirm('Остановить управляемый процесс движка на ПК?'))void action.perform('/local/engine',{engine:item.key,action:'stop'});}}>Остановить</button></div></div>)}
+      <div className="react-composer-actions"><button disabled={blocked||!!item.provider?.catalog||item.provider?.managed!==false} onClick={()=>void action.perform('/local/engine',{engine:item.key,action:'start'})}>Запустить</button><button className="unload" disabled={blocked||item.provider?.managed!==true} onClick={async()=>{if(await confirmAction('Остановить управляемый процесс движка на ПК?'))void action.perform('/local/engine',{engine:item.key,action:'stop'});}}>Остановить</button></div></div>)}
     {action.error&&<p className="settings-feedback" data-error="true">{action.error}</p>}
   </div></section></div>;
 }

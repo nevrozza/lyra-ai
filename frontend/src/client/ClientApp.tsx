@@ -22,7 +22,7 @@ export function ClientApp({openViewer}:{openViewer():void}){
   const approvals=(status?.project_approvals.length??0)+(status?.approvals.filter(item=>!item.running).length??0);
   return <main className="shell client-shell react-dashboard" data-client-view={view}>
     <header className="topbar client-header"><h1 className="identity">Lyra<svg className="identity-star" viewBox="32 11 23 23" aria-hidden="true"><path d="M43.5 11C44.8 18.9 47 21.2 54.4 22.5C47 23.8 44.8 26.1 43.5 34C42.2 26.1 40 23.8 32.6 22.5C40 21.2 42.2 18.9 43.5 11Z" fill="currentColor"/></svg><span className="client-word">Client</span></h1>
-      <nav className="dashboard-navigation client-navigation">{views.map(item=><button key={item} aria-pressed={item===view} onClick={()=>navigate(item)}>{titles[item]}{item==='projects'&&approvals>0&&<span className="client-count">{approvals}</span>}</button>)}</nav>
+      <nav className="dashboard-navigation client-navigation" aria-label="Разделы Lyra Client">{views.map(item=><button key={item} aria-pressed={item===view} onClick={()=>navigate(item)}><span aria-hidden="true" className="lyra-client-nav-icon">{item==='projects'?'▱':item==='system'?'▦':item==='connection'?'↔':'▥'}</span>{titles[item]}{item==='projects'&&approvals>0&&<span className="client-count">{approvals}</span>}</button>)}</nav>
       <span className="runtime-state client-connection-status" role="status" data-state={status?.transport==='ready'?'ready':status?'waiting':'error'}>{status?states[status.transport]??status.transport:query.isPending?'Подключение…':'Недоступно'}</span>
     </header>
     {(query.error||status?.error||status?.access_error)&&<p className="settings-feedback" data-error="true" role="alert">{query.error?.message||status?.error||status?.access_error}</p>}
