@@ -27,7 +27,8 @@ impl Access{
     fn acquire_mode(projects:&projects::Live,queue:&task_queue::Queue,api:&str,scope:&Scope,queued:bool)->io::Result<Self>{
         let (admission,root,guard)=projects.api_access(&scope.project_id,api)?;
         // Only a durable admitted graph assignment may share the project.
-        let lease=queue.admit_workspace(api,&scope.project_id,|shared|workspace_locks::project_lease(&scope.project_id,queued&&shared))?;
+        let lease=if queued{queue.admit_workspace(api,&scope.project_id,|shared|workspace_locks::project_lease(&scope.project_id,shared))?}
+        else{queue.admit_api_direct(api,&scope.project_id,||workspace_locks::project_lease(&scope.project_id,false))?};
         admission.check()?;
         Ok(Self{admission,root,guard,lease,mode:scope.mode})
     }
