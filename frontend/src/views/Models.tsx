@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useMemo, useRef, useState, type CSSProperties } from 'react';
 import type { Metrics } from '../api/types';
 import type { ModelActivity } from '../state/model-activity';
 import { useModelActivity } from '../state/use-model-activity';
@@ -33,7 +33,14 @@ function modelState(name: string, data: Metrics, run?: ModelActivity, pending?: 
   return ['idle', 'Не загружена'];
 }
 
+function useBenchmarkWidth(){
+  const [width,setWidth]=useState(()=>{try{const saved=Number(localStorage.getItem('lyra.compute.benchmark.width'));return saved>=30&&saved<=65?saved:43;}catch{return 43;}});
+  const ref=useRef<HTMLDivElement>(null);
+  function change(value:number){const next=Math.max(30,Math.min(65,value));setWidth(next);try{localStorage.setItem('lyra.compute.benchmark.width',String(next));}catch{}}
+  return {ref,width,change};
+}
 export function Models() {
+  const layout=useBenchmarkWidth();
   const metrics = useMetrics();
   const run = useModelActivity();
   const routing = useRouting();
@@ -63,7 +70,7 @@ export function Models() {
     ].filter(section => provider === 'both' || section.id === provider);
   }, [data, provider]);
   const inspected = sections.some(section => selected && section.names.includes(selected)) ? selected : sections[0]?.names[0] ?? sections.find(section => section.names.length)?.names[0];
-  return <div className="react-model-workspace"><section className="panel react-models">
+  return <div className="react-model-workspace compute-model-layout" ref={layout.ref} style={{'--benchmark-share':layout.width/100} as CSSProperties}><div className="react-model-side"><section className="panel react-models">
     <header className="panel-header"><h2>Модели</h2>
       <div className="react-segments">{(['both', 'ollama', 'rs'] as const).map(item =>
         <button type="button" key={item} aria-pressed={provider === item} disabled={routing.pending || !routing.editable} onClick={() => void setProvider(item)}>
@@ -87,11 +94,17 @@ export function Models() {
         </div>)}
       </QueryState>
     </div>
-  </section>
-  <div className="react-model-side">
     {data && inspected && <ModelDetails key={inspected} name={inspected} data={data} run={run}/>}
-    {data && <BenchmarkQueue data={data} run={run} mode={routing.mode} names={sections.flatMap(section => section.names)} inspected={inspected ?? undefined}/>}
+  </section>
     {data && <RoutingSettings key={routing.mode} data={data} mode={routing.mode}/>}
     {data && provider !== 'both' && <EngineControls key={provider} provider={provider} data={data} run={run}/>}
+  </div>
+  <div className="compute-benchmark-resizer" role="separator" aria-label="Ширина бенчмарка" aria-orientation="vertical" aria-valuemin={30} aria-valuemax={65} aria-valuenow={Math.round(layout.width)} tabIndex={0}
+    onPointerDown={event=>{event.preventDefault();event.currentTarget.setPointerCapture(event.pointerId);}}
+    onPointerMove={event=>{if(!event.currentTarget.hasPointerCapture(event.pointerId))return;const bounds=layout.ref.current?.getBoundingClientRect();if(bounds)layout.change((bounds.right-event.clientX)/bounds.width*100);}}
+    onKeyDown={event=>{if(event.key==='ArrowLeft'||event.key==='ArrowRight'){event.preventDefault();layout.change(layout.width+(event.key==='ArrowLeft'?2:-2));}}}
+    onDoubleClick={()=>layout.change(43)}/>
+  <div className="react-model-side">
+    {data && <BenchmarkQueue data={data} run={run} mode={routing.mode} names={sections.flatMap(section => section.names)} inspected={inspected ?? undefined}/>}
   </div></div>;
 }

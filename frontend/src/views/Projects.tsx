@@ -82,7 +82,7 @@ function ProjectScope({ scope }: { scope: Scope }) {
       <button className="react-chat-row" type="button"
         aria-pressed={project.id === selectedProjectId && chat.id === selectedChatId}
         onClick={() => select(id, { project: project.id, chat: chat.id })}>
-        <span>{chat.name}</span>{chat.job ? <small className="secondary">{taskStatus(chat.job)}</small> : errors?.includes(chat.id) ? <small className="secondary">Ошибка</small> : completed?.includes(chat.id) ? <small className="secondary">Готово</small> : null}
+        <span title={chat.name}>{chat.name}</span>{chat.job ? <small className="secondary">{taskStatus(chat.job)}</small> : errors?.includes(chat.id) ? <small className="secondary">Ошибка</small> : completed?.includes(chat.id) ? <small className="secondary">Готово</small> : null}
       </button>
       <ProjectChatActions scope={scope} project={project} chat={chat} writable={writable}/>
     </div>;
@@ -91,7 +91,7 @@ function ProjectScope({ scope }: { scope: Scope }) {
     {offline && <p className="project-device-notice secondary" role="status">Клиент не в сети. Сохранённая история доступна для чтения.</p>}
     <QueryState data={catalog.data} pending={catalog.isPending} error={catalog.error}>
       <div className="react-project-grid">
-        <aside className="react-project-tree">
+        <aside className="react-project-tree" aria-label="Проекты и чаты">
           {scope.kind === 'local' && !archived && <ProjectActions scope={scope} writable={writable}/>}
           <div className="project-filters">
             <button type="button" aria-pressed={!archived} onClick={() => showArchived(id, false)}>Рабочие</button>
@@ -103,11 +103,10 @@ function ProjectScope({ scope }: { scope: Scope }) {
             return <Fragment key={project.id}><div className="react-project-heading"><button className="react-project-toggle" type="button" aria-expanded={!isCollapsed} onClick={()=>toggleProject(id,project.id)}><span aria-hidden="true">{isCollapsed?'▸':'▾'}</span><span>{project.name}</span></button>
               <ProjectActions scope={scope} project={project} writable={writable} archiveView={archived}/></div>
               {!isCollapsed&&ungrouped.map(chat => chatButton(project, chat))}
-              {!isCollapsed&&groups.map(([groupId, group]) => <details key={groupId} open>
-                <summary>{group.name}</summary>
-                <ProjectGroupActions scope={scope} project={project} group={{ id: groupId, name: group.name }} writable={writable} archiveView={archived}/>
-                {group.chats.map(chat => chatButton(project, chat))}
-              </details>)}
+              {!isCollapsed&&groups.map(([groupId, group]) => <div className="compute-group" key={groupId}>
+                <details open><summary title={group.name}>{group.name}</summary><div className="compute-group-chats">{group.chats.map(chat => chatButton(project, chat))}</div></details>
+                <div className="compute-group-actions"><ProjectGroupActions scope={scope} project={project} group={{ id: groupId, name: group.name }} writable={writable} archiveView={archived}/></div>
+              </div>)}
             </Fragment>;
           })}
           {!projects.length && <p className="secondary">Нет проектов.</p>}
@@ -143,6 +142,7 @@ function History({ scope, project, chat }: { scope: Scope; project: Project; cha
   const scrollKey = JSON.stringify([scope.kind === 'local' ? 'local' : scope.device, project.id, chat.id]);
   const restored = useRef(false);
   const follow = useRef(chatPositions.get(scrollKey)?.follow ?? true);
+  const [following,setFollowing]=useState(follow.current);
   useLayoutEffect(() => {
     const node = viewport.current;
     if (!node || !history.data) return;
@@ -156,10 +156,11 @@ function History({ scope, project, chat }: { scope: Scope; project: Project; cha
   return <article className="react-chat">
     <header><span className="secondary">{project.name}{chat.group && ' / ' + chat.group.name}</span><h2>{chat.name}</h2></header>
     {owner?.job && <TaskDetails job={owner.job}/>}
-    <QueryState data={history.data} pending={history.isPending} error={history.error}>
+    <div className="compute-reading-wrap"><QueryState data={history.data} pending={history.isPending} error={history.error}>
       <div className="react-messages" ref={viewport} onScroll={event => {
         const node = event.currentTarget;
         follow.current = node.scrollHeight - node.clientHeight - node.scrollTop < 36;
+        setFollowing(follow.current);
         rememberPosition(scrollKey, node.scrollTop, follow.current);
       }}>
         {history.data?.map((message, index) => <HistoryMessage
@@ -171,7 +172,7 @@ function History({ scope, project, chat }: { scope: Scope; project: Project; cha
           if (follow.current && viewport.current) viewport.current.scrollTop = viewport.current.scrollHeight;
         }}/>
       </div>
-    </QueryState>
+    </QueryState>{!following&&<button type="button" className="unload project-scroll-bottom" aria-label="К последним сообщениям" title="К последним сообщениям" onClick={()=>{follow.current=true;setFollowing(true);if(viewport.current)viewport.current.scrollTop=viewport.current.scrollHeight;}}>↓</button>}</div>
     <ChatComposer scope={scope} project={project} chat={chat} owner={owner}/>
   </article>;
 }
@@ -181,7 +182,7 @@ const HistoryMessage = memo(function HistoryMessage({ message }: { message: Mess
   if (message.tool) return <SavedTool tool={message.tool} text={message.text}/>;
   const author=message.role==='user'?(message.origin==='orchestrator'?'Оркестратор':message.origin==='lyra'?'Lyra':'Вы'):
     message.role==='assistant'?message.model||'Модель':message.role;
-  return <section className="react-message" data-role={message.role}>
+  return <section className="react-message" data-role={message.role} data-origin={message.origin}>
     <span className="secondary">{author}{message.timestamp!=null&&' · '+new Date(message.timestamp).toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit'})}</span>
     {message.thinking && <details className="project-thinking" onToggle={event => setExpanded(event.currentTarget.open)}>
       <summary>Размышления</summary>{expanded && <p className="react-message-text">{message.thinking}</p>}

@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, type ReactNode, type FormEvent } from 'react';
+import { useState, useEffect, useRef, useId, type ReactNode, type FormEvent } from 'react';
 import type { Chat, Project } from '../api/types';
 import type { Scope, ProjectWrite } from '../api/scope';
 import { useProjectMutation } from '../state/project-mutation';
@@ -20,12 +20,17 @@ export function Dialog({ title, busy, onClose, children }: { title: string; busy
   const ref = useRef<HTMLDialogElement>(null);
   useEffect(() => { ref.current?.showModal(); }, []);
   return <dialog className="react-editor" ref={ref} onCancel={event => { event.preventDefault(); if (!busy) onClose(); }}>
-    <h2>{title}</h2><div className="react-editor-body">{children}</div>
+    <header className="compute-dialog-header"><h2>{title}</h2><button className="compute-more" type="button" disabled={busy} aria-label="Закрыть" onClick={onClose}>×</button></header><div className="react-editor-body">{children}</div>
   </dialog>;
 }
 function Menu({ children }: { children: ReactNode }) {
-  return <details className="react-project-action"><summary aria-label="Действия">⋯</summary>
-    <div className="react-project-action-menu">{children}</div></details>;
+  const id=useId();
+  const menu=useRef<HTMLDivElement>(null);
+  return <div className="react-project-action">
+    <button type="button" className="compute-more" aria-label="Действия" title="Действия" popoverTarget={id}
+      onClick={event=>{const box=event.currentTarget.getBoundingClientRect();const el=menu.current;if(el){el.style.left=Math.max(8,Math.min(box.right-200,innerWidth-208))+'px';el.style.top=Math.min(box.bottom+4,Math.max(8,innerHeight-280))+'px';}}}>⋯</button>
+    <div id={id} ref={menu} popover="auto" className="react-project-action-menu" onClick={event=>{if((event.target as HTMLElement).closest('button:not(:disabled)'))menu.current?.hidePopover();}}>{children}</div>
+  </div>;
 }
 function ErrorText({ action }: { action: Action }) {
   return action.error ? <p className="settings-feedback" data-error="true" role="alert">{action.error}</p> : null;

@@ -5,7 +5,7 @@ import type { Metrics } from '../api/types';
 import type { ModelActivity } from '../state/model-activity';
 import { useEstimate, useModelMutation, useModelRecord } from '../state/model-data';
 import { QueryState } from '../components/QueryState';
-import { BenchmarkResults } from './BenchmarkResults';
+import { Switch } from '../components/Switch';
 import { RuntimeEvidence } from './RuntimeEvidence';
 
 const presets = [2048, 4096, 8192, 16384, 32768, 65536, 131072];
@@ -53,13 +53,13 @@ export function ModelDetails({ name, data, run }: { name: string; data: Metrics;
     const body = { context_tokens: tokens, ...(rs ? { model: name } : {}) };
     if ((await action.perform(modelPrefix(name) + '/context', body, name)).ok) setContext(undefined);
   }
-  return <section className="panel react-model-detail">
+  return <section className="react-model-detail compute-selected-model">
     <header className="panel-header"><h2>{data.inference_model_labels?.[name] || name.replace(/^rustingstrata::/, '')}</h2><span className="secondary">{rs ? 'RS' : 'Ollama'}</span></header>
     <div className="panel-body react-editor-body">
       <div className="react-composer-actions">
         <button type="button" disabled={blocked || engineBlocked || Boolean(otherPinned) || Boolean(loaded)} onClick={() => void control('load')}>Загрузить</button>
         <button type="button" className="unload" disabled={blocked || engineBlocked || !loaded || (rs && !residency?.supports_unload)} onClick={() => void control('unload')}>Выгрузить</button>
-        <label><input type="checkbox" checked={Boolean(loaded?.pinned)} disabled={blocked || engineBlocked || Boolean(otherPinned)} onChange={event => void control(event.target.checked ? 'pin' : 'unpin')}/> Закрепить</label>
+        <Switch label="Закрепить" checked={Boolean(loaded?.pinned)} disabled={blocked || engineBlocked || Boolean(otherPinned)} onChange={value => void control(value ? 'pin' : 'unpin')}/>
       </div>
       {loaded && <p className="secondary">Контекст: {loaded.context_length ?? '—'} · VRAM: {mem(loaded.size_vram)}</p>}
       {run?.operation_model === name && run.model_error && <p className="settings-feedback" data-error="true">{run.model_error}</p>}
@@ -84,12 +84,11 @@ export function ModelDetails({ name, data, run }: { name: string; data: Metrics;
               <button type="button" disabled={blocked || tokens === (saved.context_tokens ?? null)} onClick={() => void saveContext()}>Сохранить контекст</button>
             </div>
           </details>
-          <label><input type="checkbox" checked={Boolean(saved.code_mode)} disabled={blocked} onChange={event => void action.perform(rs ? modelPrefix(name) + '/preferences' : '/model/code-mode', rs ? { model: name, code_mode: event.target.checked } : { enabled: event.target.checked }, name)}/> Code Mode</label>
+          <Switch label="Code Mode" checked={Boolean(saved.code_mode)} disabled={blocked} onChange={value => void action.perform(rs ? modelPrefix(name) + '/preferences' : '/model/code-mode', rs ? { model: name, code_mode: value } : { enabled: value }, name)}/>
           <details><summary>Описание</summary><textarea value={description ?? saved.description ?? ''} maxLength={2000} onChange={event => setDescription(event.target.value)}/>
             <button type="button" disabled={!canControlModels() || !installed || action.pending || description == null || description === (saved.description ?? '')} onClick={async () => {
               if ((await action.perform(rs ? modelPrefix(name) + '/preferences' : '/model/description', rs ? { model: name, description } : { description }, name)).ok) setDescription(undefined);
             }}>Сохранить описание</button></details>
-          <BenchmarkResults record={saved} estimate={estimate.data} name={name} blocked={blocked||engineBlocked}/>
           <RuntimeEvidence name={name} blocked={busy||!canControlModels()}/>
         </>}
       </QueryState>

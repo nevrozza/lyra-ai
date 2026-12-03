@@ -1,6 +1,7 @@
 import { memo, useState } from 'react';
 import type { BenchmarkRecord, ContextEstimate, ProviderPoint } from '../state/model-data';
 import { FixedReport, AgentResults } from './DetailedBenchmarks';
+import { Dialog } from './ProjectActions';
 const fmt = (n?: number) => n == null || !Number.isFinite(n) ? '—' : n.toLocaleString('ru-RU', { maximumFractionDigits: 1 });
 const mem = (n?: number) => n == null ? '—' : fmt(n / 2 ** 30) + ' GiB';
 const seconds = (n?: number) => n == null ? '—' : fmt(n / 1000) + ' с';
@@ -29,8 +30,9 @@ export const BenchmarkResults = memo(function BenchmarkResults({ record, estimat
   const summary = fixed?.status === 'complete' ? fixed.summary : undefined;
   const report = record.code_mode_benchmark;
   const [profileOpen,setProfileOpen]=useState(false);
+  const [details,setDetails]=useState(false);
   return <div className="react-editor-body">
-    <h3>Бенчмарк</h3>
+    <h3 className="compute-subheading">Быстрый бенчмарк</h3>
     <p className="secondary">{record.pi_check === true ? '✓ Поддержка Pi подтверждена' : record.pi_check === false || record.pi_check_error ? 'Поддержка Pi не подтверждена' : 'Поддержка Pi не проверена'}</p>
     {record.pi_check_error && <p className="secondary">{record.pi_check_error}</p>}
     <div className="react-benchmark-facts">
@@ -38,6 +40,10 @@ export const BenchmarkResults = memo(function BenchmarkResults({ record, estimat
       <span>Холодный запуск 4K <strong>{seconds(summary?.load_ready_ms?.mean)}</strong></span>
       <span>Макс. одобренное окно <strong>{Math.max(0, ...rows.filter(row => row.approved).map(row => row.context)) || '—'}</strong></span>
     </div>
+    {report&&<div className="compute-benchmark-summary"><h3 className="compute-subheading">Полный бенчмарк</h3><span className="secondary">{report.stopped_reason?'Прерван':'Есть сохранённые результаты'}</span></div>}
+    {(fixed||rows.length>0||report)&&<button type="button" className="unload" onClick={()=>setDetails(true)}>Подробные результаты</button>}
+    {details&&<Dialog title="Результаты бенчмарка" busy={false} onClose={()=>{setDetails(false);setProfileOpen(false);}}>
+    <p className="secondary">{name.replace(/^rustingstrata::/,'')}</p>
     {rows.length > 0 && <details onToggle={event=>setProfileOpen(event.currentTarget.open)}><summary>Профиль контекста · {rows.length} замеров</summary>
       {profileOpen&&<><p className="secondary">Галочка означает подтверждённую скорость, а не гарантию достаточной памяти.</p>
       <div className="markdown-table-scroll"><table className="react-benchmark-table"><thead><tr><th>Контекст</th><th>VRAM / RAM</th><th>↑ / ↓ ток/с</th><th>Подготовка</th><th>Скорость</th></tr></thead>
@@ -50,6 +56,7 @@ export const BenchmarkResults = memo(function BenchmarkResults({ record, estimat
     {fixed&&<FixedReport report={fixed}/>}
     {!fixed&&(record.memory_profile||record.provider_profile||record.provider_performance)&&<p className="secondary">Старые замеры несопоставимы по методике с V5.</p>}
     {report&&<AgentResults report={report} name={name} blocked={blocked}/>}
+    </Dialog>}
     {!fixed && !rows.length && !report && <p className="secondary">Нет сохранённых замеров.</p>}
   </div>;
 });
