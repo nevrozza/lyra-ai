@@ -1,4 +1,5 @@
 import { CompactPopover } from './CompactPopover';
+import {modelLabel} from '../state/model-label';
 export function ModelSelect({ models, labels, value, disabled, onChange, compact=false }: {
   models: string[]; labels?: Record<string, string>; value: string; disabled?: boolean; onChange(value: string): void; compact?:boolean;
 }) {
@@ -6,7 +7,7 @@ export function ModelSelect({ models, labels, value, disabled, onChange, compact
     { title: 'Ollama', names: models.filter(name => !name.startsWith('rustingstrata::')) },
     { title: 'RustingStrata', names: models.filter(name => name.startsWith('rustingstrata::')) },
   ];
-  const nameFor=(name:string)=>labels&&Object.hasOwn(labels,name)?labels[name]:name.replace(/^rustingstrata::/,'');
+  const nameFor=(name:string)=>modelLabel(name,labels);
   if(compact)return <CompactPopover label="Выбрать модель" width={360} className="compute-model-picker" disabled={disabled||!models.length}
     button={<span className="compute-model-picker-name">{value?nameFor(value)+(models.includes(value)?'':' · недоступна'):'Нет доступных моделей'}</span>}>
     {close=><><p className="secondary">Модель</p><div className="terminal-options">
@@ -16,7 +17,7 @@ export function ModelSelect({ models, labels, value, disabled, onChange, compact
   </CompactPopover>;
   return <select aria-label="Модель" value={value} disabled={disabled || !models.length} onChange={event => onChange(event.target.value)}>
     {!value && <option value="">Нет доступных моделей</option>}
-    {value && !models.includes(value) && <option value={value}>{value} · недоступна</option>}
+    {value && !models.includes(value) && <option value={value}>{nameFor(value)} · недоступна</option>}
     {sections.filter(section => section.names.length).map(section => <optgroup key={section.title} label={section.title}>
       {section.names.map(name => <option key={name} value={name}>{nameFor(name)}</option>)}
     </optgroup>)}
