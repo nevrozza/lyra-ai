@@ -41,6 +41,8 @@ mod executor;
 mod api_catalog;
 #[path = "paired-client/api_stream.rs"]
 mod api_stream;
+#[path = "paired-client/api_tools.rs"]
+mod api_tools;
 #[path = "paired-client/api_chat.rs"]
 mod api_chat;
 #[path = "paired-client/workspace_locks.rs"]
