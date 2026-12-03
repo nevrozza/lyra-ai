@@ -129,21 +129,6 @@ impl Registry {
         crate::storage::write_json_pretty(&path(data), self)
     }
 
-    /// One-time migration under the process-exclusive credential store lock,
-    /// before any supervisor starts or any credential can be replaced. Only
-    /// the previously saved pinned peer inherits its former grants.
-    pub(super) fn migrate_compute_grants(&mut self,data:&Path,legacy_node:Option<&str>)->io::Result<()>{
-        if self.explicit_compute_grants{return Ok(())}
-        let mut next=self.clone();
-        if let Some(node)=legacy_node{
-            if !valid_node_id(node){return Err(invalid("Invalid saved Compute identity"))}
-            for entry in next.entries.iter_mut().filter(|e|e.enabled){entry.worker_nodes.insert(node.into());}
-        }
-        next.explicit_compute_grants=true;
-        next.save(data)?;
-        *self=next;Ok(())
-    }
-
     pub(super) fn forget_worker(&mut self,data:&Path,node:&str)->io::Result<()>{
         if !valid_node_id(node){return Err(invalid("Invalid Compute identity"))}
         let mut next=self.clone();
@@ -391,27 +376,6 @@ impl Live {
         Ok(duties.into())
     }
 
-    // Migrate old per-host descriptions only for the authenticated PC and
-    // its manifest mapping. Never overwrite an owner edit or explicit clear.
-    pub(super) fn import_node_duties(&self, node_id: &str, legacy: &BTreeMap<String,String>) -> io::Result<()> {
-        let mut local = self.local.lock().expect("local projects");
-        let mut next = local.registry.clone();
-        let mut changed = false;
-        for entry in next.entries.iter_mut().filter(|p| p.enabled) {
-            if let Some(text) = legacy.get(&entry.id) {
-                if text.is_empty() || entry.node_duties.contains_key(node_id) { continue; }
-                validate_duties(node_id,text)?;
-                entry.node_duties.insert(node_id.into(),text.clone());
-                changed = true;
-            }
-        }
-        if changed {
-            next.save(&self.data)?;
-            local.registry = next;
-        }
-        Ok(())
-    }
-
     fn expire(local: &mut Local) {
         let now = Instant::now();
         local.pending.retain(|request| request.expires > now);
@@ -425,17 +389,14 @@ impl Live {
         Ok(None)
     }
 
-    fn registered(id: String, synced: &BTreeMap<String, u64>) -> Value {
-        match synced.get(&id) {
-            Some(project_id) => json!({"status":"ready","project_id":project_id,"client_id":id}),
-            None => json!({"status":"registered","client_id":id,"message":"Approved locally; the compute connection and project access must be ready. After synchronization call register_project again or list_projects; do not delegate without a numeric project_id."}),
-        }
+    fn registered(id:String)->Value{
+        json!({"status":"registered","client_project_id":id,"message":"Approved on Client. Select an explicitly granted node from list_execution_nodes."})
     }
 
     /// Called only by the authenticated local MCP adapter, never by the
     /// compute peer. A missing, explicitly requested directory can be created
     /// exclusively and registered without a separate confirmation.
-    pub(super) fn request(&self, root: &Path, name: Option<String>, create: bool, synced: &BTreeMap<String, u64>) -> io::Result<Value> {
+    pub(super) fn request(&self, root: &Path, name: Option<String>, create: bool) -> io::Result<Value> {
         if create {
             match fs::symlink_metadata(root) {
                 Err(error) if error.kind() == io::ErrorKind::NotFound =>
@@ -450,13 +411,13 @@ impl Live {
         let mut local = self.local.lock().expect("local projects");
         if let Some(id) = Self::existing(&local, &root, &identity)? {
             if local.unavailable.contains_key(&id) {
-                return Ok(json!({"status":"unavailable","client_id":id,
+                return Ok(json!({"status":"unavailable","client_project_id":id,
                     "message":"The owner must restore this registered directory and explicitly enable it in Lyra Client."}));
             }
             if let Some(approved) = self.updates.borrow().iter().find(|entry| entry.project.id == id) {
                 approved.guard.check()?;
             }
-            return Ok(Self::registered(id, synced));
+            return Ok(Self::registered(id));
         }
         if name.as_ref().is_some_and(|name| name.trim().is_empty() || name.chars().count() > 120 || name.chars().any(char::is_control)) {
             return Err(invalid("Invalid project name"));
@@ -504,7 +465,7 @@ impl Live {
         let guard = parent.create_child_exclusive(child)?;
         let id = self.register(&mut local, &target, name, false, &guard)?;
         // A newly registered project never has a compute-side numeric ID yet.
-        Ok(Self::registered(id, &BTreeMap::new()))
+        Ok(Self::registered(id))
     }
 
     /// Preserve pinned identities for all surviving entries. Do not
@@ -601,43 +562,6 @@ mod hub_policy_tests {
     fn legacy_entry_without_duties_loads() {
         let entry:Entry=serde_json::from_value(json!({"id":"a","name":"Project","root":"/tmp/project","identity":"test","enabled":true,"native_checks":false})).unwrap();
         assert!(entry.node_duties.is_empty());assert!(entry.parallel_allowed);assert!(entry.api_grants.is_empty());
-    }
-    #[test]
-    fn hub_migrates_legacy_compute_grants_once_and_never_regrants(){
-        let dir=tempfile::tempdir().unwrap();
-        let data=dir.path().canonicalize().unwrap();
-        let old=format!("pc:{}","a".repeat(64));
-        let other=format!("pc:{}","b".repeat(64));
-        let replacement=format!("pc:{}","c".repeat(64));
-        let entry=|id:&str,name:&str,enabled:bool|->Entry{
-            serde_json::from_value(json!({"id":id,"name":name,"root":data.join(name),"identity":"test","enabled":enabled,"native_checks":false})).unwrap()
-        };
-        let mut registry=Registry::default();
-        registry.entries.push(entry(&"1".repeat(32),"active",true));
-        registry.entries.push(entry(&"2".repeat(32),"disabled",false));
-        registry.entries[0].worker_nodes.insert(other.clone());
-        registry.save(&data).unwrap();
-        let mut registry=Registry::load(&data).unwrap();
-        registry.migrate_compute_grants(&data,Some(&old)).unwrap();
-        assert_eq!(registry.entries[0].worker_nodes,BTreeSet::from([old.clone(),other.clone()]));
-        assert!(registry.entries[1].worker_nodes.is_empty());
-        registry.forget_worker(&data,&old).unwrap();
-        let mut registry=Registry::load(&data).unwrap();
-        registry.migrate_compute_grants(&data,Some(&replacement)).unwrap();
-        assert_eq!(registry.entries[0].worker_nodes,BTreeSet::from([other]));
-        assert!(registry.entries[1].worker_nodes.is_empty());
-        assert!(registry.explicit_compute_grants);
-    }
-    #[test]
-    fn hub_migration_without_saved_pin_never_grants_new_pairing(){
-        let dir=tempfile::tempdir().unwrap();
-        let data=dir.path().canonicalize().unwrap();
-        let mut registry=Registry::default();
-        registry.entries.push(serde_json::from_value(json!({"id":"1".repeat(32),"name":"project","root":data.join("project"),"identity":"test","enabled":true,"native_checks":false})).unwrap());
-        registry.migrate_compute_grants(&data,None).unwrap();
-        let mut registry=Registry::load(&data).unwrap();
-        registry.migrate_compute_grants(&data,Some(&format!("pc:{}","a".repeat(64)))).unwrap();
-        assert!(registry.entries[0].worker_nodes.is_empty());
     }
     #[test]
     fn node_duties_identity_and_size_validation() {
