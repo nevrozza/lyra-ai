@@ -78,8 +78,6 @@ async fn snapshot(app: &Arc<App>, host: &Host, device: &str) -> Value {
     json!({
         "hardware": hardware,
         "inference_model_labels": labels,
-        "client_chats": true,
-        "project_node_duties": true,
         "active_tasks": active,
         "engine_control": host.engine_control_for(device),
         "viewer_enabled": viewer_enabled,
