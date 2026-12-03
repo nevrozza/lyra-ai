@@ -129,11 +129,14 @@ fn main() -> io::Result<()> {
     // The credential store's process lock also serializes all local project
     // and pairing commands with the running client.
     let mut store = ClientStore::open(&data)?;
+    // Migrate before any pairing mutation or connection supervisor can run.
+    let legacy_node=store.load().ok().flatten().map(|saved|format!("pc:{}",saved.peer.fingerprint()));
+    projects::Registry::load(&data)?.migrate_compute_grants(&data,legacy_node.as_deref())?;
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let result = match args.command.unwrap_or(Command::Serve { port: 8787, desktop: false }) {
-        Command::Pair => runtime.block_on(pair(&mut store)),
+        Command::Pair => runtime.block_on(pair(&data,&mut store)),
         Command::Forget => {
-            node_access::set_blocked(true)?;
+            if let Some(saved)=store.load().ok().flatten(){projects::Registry::load(&data)?.forget_worker(&data,&format!("pc:{}",saved.peer.fingerprint()))?;}
             store.clear()
         },
         Command::AddProject { root, name, native_checks } => {
@@ -150,7 +153,7 @@ fn main() -> io::Result<()> {
     result
 }
 
-async fn pair(store: &mut ClientStore) -> io::Result<()> {
+async fn pair(data:&std::path::Path,store: &mut ClientStore) -> io::Result<()> {
     if store.load()?.is_some() { return Err(io::Error::other("Forget the existing peer before pairing again")); }
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(io::Error::other("Pairing requires an interactive owner terminal"));
@@ -160,8 +163,10 @@ async fn pair(store: &mut ClientStore) -> io::Result<()> {
     io::stdin().lock().take(8193).read_line(&mut bundle)?;
     if bundle.len() > 8192 { return Err(io::Error::other("Pairing bundle too large")); }
     let pairing = Pairing::parse(bundle.trim())?;
-    node_access::set_blocked(true)?;
-    let link = client_tls::enroll(pairing, |peer, token| store.save(peer, token)).await?;
+    let link = client_tls::enroll(pairing, |peer, token| {
+        projects::Registry::load(data)?.forget_worker(data,&format!("pc:{}",peer.fingerprint()))?;
+        store.save(peer,token)
+    }).await?;
     // Enrollment is persisted on both sides. A later serve starts a fresh
     // epoch with the owner's current project manifest.
     drop(link);
@@ -201,8 +206,8 @@ async fn serve(data: PathBuf, store: ClientStore, port: u16, desktop: bool) -> i
     // Each slot has its own credentials and supervisor, but all share
     // the Client's durable workspace admission policy.
     for slot in 1..=7 {
-        let (controller, manager) = connection::Controller::with_workspace(
-            ClientStore::open_slot(&data,slot)?, projects.clone(), queue.clone(), false)?;
+        let (controller, manager) = connection::Controller::new(
+            ClientStore::open_slot(&data,slot)?, projects.clone(), queue.clone())?;
         supervisors.spawn(manager.run(stop_rx.clone()));
         additional.push(controller);
     }

@@ -28,7 +28,7 @@ pub(super) struct View {
 pub(super) enum Action {
     Probe(SocketAddr),
     Pair { endpoint: SocketAddr, code: String },
-    Relocate(SocketAddr), Reconnect, Forget, Access(bool),
+    Relocate(SocketAddr), Reconnect, Forget,
 }
 
 struct Command {
@@ -67,15 +67,11 @@ pub(super) struct Manager {
     commands: mpsc::Receiver<Command>,
     initial: Option<Credentials>,
     probed: Option<(Peer, std::time::Instant)>,
-    allow_workspace: bool,
 }
 
 impl Controller {
     pub(super) fn new(store: ClientStore, projects: Arc<projects::Live>, queue: Arc<task_queue::Queue>) -> io::Result<(Self, Manager)> {
-        Self::with_workspace(store,projects,queue,true)
-    }
 
-    pub(super) fn with_workspace(store: ClientStore, projects: Arc<projects::Live>, queue: Arc<task_queue::Queue>, allow_workspace: bool) -> io::Result<(Self, Manager)> {
         let (initial, credential_error) = match store.load() {
             Ok(saved) => (saved, false),
             Err(error) => {
@@ -97,7 +93,7 @@ impl Controller {
         });
         let (commands, receiver) = mpsc::channel(1);
         Ok((Self { status: status_rx, ready: ready_rx, synced: synced_rx, view: view_rx, commands },
-            Manager { store, projects, queue, status, ready, synced, view, commands: receiver, initial, probed: None, allow_workspace }))
+            Manager { store, projects, queue, status, ready, synced, view, commands: receiver, initial, probed: None }))
     }
 
     pub(super) async fn submit(&self, action: Action) -> io::Result<()> {
@@ -121,11 +117,10 @@ impl Manager {
         let status = self.status.clone();
         let ready = self.ready.clone();
         let synced = self.synced.clone();
-        let allow_workspace = self.allow_workspace;
         let node_id=format!("pc:{}",credentials.peer.fingerprint());
         let task = tokio::spawn(async move {
             client_connection::run_client(&credentials, initial, stop_rx, status, move |link| {
-                workspace::serve(link, projects.clone(), queue.clone(), ready.clone(), synced.clone(), allow_workspace,node_id.clone())
+                workspace::serve(link, projects.clone(), queue.clone(), ready.clone(), synced.clone(),node_id.clone())
             }).await
         });
         Running { stop, task }
@@ -167,13 +162,13 @@ impl Manager {
                 command = self.commands.recv() => {
                     let Some(command) = command else { break; };
                     let view = self.view.borrow().clone();
-                    // Blocking remains available after supervisor failure.
+                    // The owner can still block access through the global gate.
                     // Never restart or forget while cleanup is uncertain.
-                    if view.failed_cleanup && !matches!(&command.action, Action::Access(false)) {
+                    if view.failed_cleanup {
                         let _ = command.reply.send(Err(io::Error::other("Connection supervisor stopped; restart the client after checking local work")));
                         continue;
                     }
-                    if view.credential_error && !matches!(&command.action, Action::Forget | Action::Access(false)) {
+                    if view.credential_error && !matches!(&command.action, Action::Forget) {
                         let _ = command.reply.send(Err(io::Error::other("Forget the unreadable saved pairing first")));
                         continue;
                     }
@@ -297,10 +292,7 @@ impl Manager {
                     .filter(|(peer, checked)| peer.endpoint() == endpoint && checked.elapsed() < std::time::Duration::from_secs(300))
                     .map(|(peer, _)| peer)
                     .ok_or_else(|| io::Error::other("Check the PC address again before entering a pairing code"))?;
-                // Pairing grants new projects by default, but never silently
-                // transfer existing enabled workspace grants to a new PC.
-                if self.allow_workspace { node_access::set_blocked(true)?; }
-                // A fresh pairing never revives old additional grants,
+                // A fresh pairing never revives old project grants,
                 // including a pairing restored after credential corruption.
                 self.projects.set_worker_grant(None,&format!("pc:{}",peer.fingerprint()),false)?;
                 let mut persistence_failed = false;
@@ -318,25 +310,7 @@ impl Manager {
                 let credentials = self.store.load()?.ok_or_else(|| io::Error::other("Saved pairing could not be loaded"))?;
                 self.probed = None;
                 self.view.send_modify(|view| { view.probed_endpoint = None; view.probed_node_id = None; });
-                let access = if !self.allow_workspace || self.projects.has_enabled_projects() {
-                    Ok(())
-                } else {
-                    node_access::set_blocked(false).map(|_| ())
-                };
                 *running = Some(self.start(credentials, Some(link)));
-                access
-            }
-            Action::Access(enabled) => {
-                if !self.allow_workspace { return Err(io::Error::other("The master access gate is managed by the client owner")); }
-                let result = node_access::set_blocked(!enabled);
-                // Even a failed write must close the current epoch; its
-                // permission outcome may be uncertain.
-                if let Some(handle) = self.status.borrow().handle() { handle.close(); }
-                if let Err(error) = result {
-                    self.stop_current(running).await?;
-                    self.view.send_modify(|view| view.failed_cleanup = true);
-                    return Err(error);
-                }
                 Ok(())
             }
             Action::Reconnect => {
@@ -351,7 +325,6 @@ impl Manager {
             Action::Forget => {
                 self.probed = None;
                 self.view.send_modify(|view| { view.probed_endpoint = None; view.probed_node_id = None; });
-                if self.allow_workspace { node_access::set_blocked(true)?; }
                 if let Some(saved)=self.store.load().ok().flatten(){self.projects.set_worker_grant(None,&format!("pc:{}",saved.peer.fingerprint()),false)?;}
                 self.stop_current(running).await?;
                 self.store.clear()

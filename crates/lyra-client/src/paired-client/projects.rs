@@ -38,6 +38,7 @@ struct Entry {
 #[serde(deny_unknown_fields)]
 pub(super) struct Registry {
     entries: Vec<Entry>,
+    #[serde(default)] explicit_compute_grants: bool,
 }
 
 pub(super) struct Approved {
@@ -110,7 +111,7 @@ impl Registry {
         }).collect();
         remote_workspaces::validate(&roots)?;
         for (index, entry) in self.entries.iter().enumerate() {
-            if entry.worker_nodes.len()>7||entry.worker_nodes.iter().any(|id|!valid_node_id(id)){return Err(invalid("Invalid additional worker grants"));}
+            if entry.worker_nodes.len()>8||entry.worker_nodes.iter().any(|id|!valid_node_id(id)){return Err(invalid("Invalid Compute worker grants"));}
             if entry.api_grants.len()>8||entry.api_grants.iter().any(|id|!valid_api_id(id)){return Err(invalid("Invalid external API grants"))}
             if entry.node_duties.len() > MAX_DUTY_NODES { return Err(invalid("Too many saved node duties")); }
             for (id,text) in &entry.node_duties { validate_duties(id,text)?; }
@@ -126,6 +127,28 @@ impl Registry {
         self.validate()?;
         if serde_json::to_vec_pretty(self)?.len() as u64 > MAX_RECORD { return Err(invalid("Client project registry is full")); }
         crate::storage::write_json_pretty(&path(data), self)
+    }
+
+    /// One-time migration under the process-exclusive credential store lock,
+    /// before any supervisor starts or any credential can be replaced. Only
+    /// the previously saved pinned peer inherits its former grants.
+    pub(super) fn migrate_compute_grants(&mut self,data:&Path,legacy_node:Option<&str>)->io::Result<()>{
+        if self.explicit_compute_grants{return Ok(())}
+        let mut next=self.clone();
+        if let Some(node)=legacy_node{
+            if !valid_node_id(node){return Err(invalid("Invalid saved Compute identity"))}
+            for entry in next.entries.iter_mut().filter(|e|e.enabled){entry.worker_nodes.insert(node.into());}
+        }
+        next.explicit_compute_grants=true;
+        next.save(data)?;
+        *self=next;Ok(())
+    }
+
+    pub(super) fn forget_worker(&mut self,data:&Path,node:&str)->io::Result<()>{
+        if !valid_node_id(node){return Err(invalid("Invalid Compute identity"))}
+        let mut next=self.clone();
+        for entry in &mut next.entries{entry.worker_nodes.remove(node);}
+        next.save(data)?;*self=next;Ok(())
     }
 
     pub(super) fn add(&mut self, data: &Path, root: &Path, name: Option<String>, native_checks: bool) -> io::Result<()> {
@@ -246,10 +269,6 @@ impl Live {
         let approved=self.updates.borrow();
         let entry=approved.iter().find(|p|p.project.id==id).ok_or_else(||invalid("Project not approved"))?;
         entry.guard.check()
-    }
-
-    pub(super) fn has_enabled_projects(&self) -> bool {
-        self.local.lock().expect("local projects").registry.entries.iter().any(|entry| entry.enabled)
     }
 
     // Capture policy and its revocation generation under the same registry
@@ -582,6 +601,43 @@ mod hub_policy_tests {
     fn legacy_entry_without_duties_loads() {
         let entry:Entry=serde_json::from_value(json!({"id":"a","name":"Project","root":"/tmp/project","identity":"test","enabled":true,"native_checks":false})).unwrap();
         assert!(entry.node_duties.is_empty());assert!(entry.parallel_allowed);assert!(entry.api_grants.is_empty());
+    }
+    #[test]
+    fn hub_migrates_legacy_compute_grants_once_and_never_regrants(){
+        let dir=tempfile::tempdir().unwrap();
+        let data=dir.path().canonicalize().unwrap();
+        let old=format!("pc:{}","a".repeat(64));
+        let other=format!("pc:{}","b".repeat(64));
+        let replacement=format!("pc:{}","c".repeat(64));
+        let entry=|id:&str,name:&str,enabled:bool|->Entry{
+            serde_json::from_value(json!({"id":id,"name":name,"root":data.join(name),"identity":"test","enabled":enabled,"native_checks":false})).unwrap()
+        };
+        let mut registry=Registry::default();
+        registry.entries.push(entry(&"1".repeat(32),"active",true));
+        registry.entries.push(entry(&"2".repeat(32),"disabled",false));
+        registry.entries[0].worker_nodes.insert(other.clone());
+        registry.save(&data).unwrap();
+        let mut registry=Registry::load(&data).unwrap();
+        registry.migrate_compute_grants(&data,Some(&old)).unwrap();
+        assert_eq!(registry.entries[0].worker_nodes,BTreeSet::from([old.clone(),other.clone()]));
+        assert!(registry.entries[1].worker_nodes.is_empty());
+        registry.forget_worker(&data,&old).unwrap();
+        let mut registry=Registry::load(&data).unwrap();
+        registry.migrate_compute_grants(&data,Some(&replacement)).unwrap();
+        assert_eq!(registry.entries[0].worker_nodes,BTreeSet::from([other]));
+        assert!(registry.entries[1].worker_nodes.is_empty());
+        assert!(registry.explicit_compute_grants);
+    }
+    #[test]
+    fn hub_migration_without_saved_pin_never_grants_new_pairing(){
+        let dir=tempfile::tempdir().unwrap();
+        let data=dir.path().canonicalize().unwrap();
+        let mut registry=Registry::default();
+        registry.entries.push(serde_json::from_value(json!({"id":"1".repeat(32),"name":"project","root":data.join("project"),"identity":"test","enabled":true,"native_checks":false})).unwrap());
+        registry.migrate_compute_grants(&data,None).unwrap();
+        let mut registry=Registry::load(&data).unwrap();
+        registry.migrate_compute_grants(&data,Some(&format!("pc:{}","a".repeat(64)))).unwrap();
+        assert!(registry.entries[0].worker_nodes.is_empty());
     }
     #[test]
     fn node_duties_identity_and_size_validation() {

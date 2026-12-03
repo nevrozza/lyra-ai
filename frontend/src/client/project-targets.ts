@@ -10,7 +10,7 @@ export function projectTargets(status:Status|undefined,projectId:string):Project
    const slot=status.compute_nodes?.find(c=>c.node_id===n.id&&c.online&&!c.pairing_busy&&!c.failed_cleanup);
    const compute=slot?.compute_status;
    if(!slot||!compute||!n.project_ids?.includes(projectId))continue;
-   if(slot.slot!==0&&!project.worker_nodes?.includes(n.id))continue;
+   if(!project.worker_nodes?.includes(n.id))continue;
    const models=[...new Set([...(compute.ollama?.catalog?.names??[]),...(compute.rustingstrata?.catalog?.names??[]).map(m=>m.startsWith('rustingstrata::')?m:'rustingstrata::'+m)])];
    if(models.length)result.push({id:n.id,name:n.name,kind:'compute',models,labels:compute.inference_model_labels});
   }else if(n.kind==='api'){

@@ -90,8 +90,6 @@
 .client-workspace-disclosure[open]>summary::before,.client-tree-project[open]>summary::before{transform:rotate(45deg);}
 .client-workspace-disclosure>summary .secondary{margin-left:auto;text-align:right;font-size:.73rem;font-weight:400;}
 .client-workspace-disclosure>.panel{border:0;border-top:1px solid var(--line);border-radius:0;}
-.client-monitor-body{display:grid;gap:10px;padding:0 12px 12px;min-width:0;}
-.client-monitor-gpu,.client-loaded{display:grid;gap:6px;min-width:0;overflow-wrap:anywhere;font-size:.8rem;}
 .client-chats{min-width:0;overflow:hidden;}
 .client-chats-header{gap:8px;min-width:0;flex-wrap:nowrap;}
 .client-tree-toggle{display:flex;align-items:center;gap:6px;flex:none;}
@@ -237,7 +235,6 @@
 .client-api-options>div{padding:10px 0;}
 .client-api-options .secondary{font-size:.75rem;}
 .client-api-composer>.react-composer-actions{justify-content:flex-end;}
-.client-monitor-node{display:grid;gap:8px;min-width:0;padding:10px;border:1px solid var(--line-subtle);border-radius:8px;}
 
 /* Three primary sections; compact mode is a header action. */
 .client-redesign .client-header .client-connection-status{margin-left:auto;}

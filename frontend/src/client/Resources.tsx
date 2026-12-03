@@ -20,7 +20,7 @@ export const ProviderPanel=memo(function ProviderPanel({name,provider,rs,labels}
 // Keep its real controls accessible without an empty access panel in Nodes.
 export function ClientSystemSettings({status}:{status?:Status}){
  const action=useClientAction('workspace-safety');
- const disabled=!status||action.pending||status.compute_nodes?.some(n=>n.pairing_busy||n.failed_cleanup);
+ const disabled=!status||action.pending||(!status.workspace_access&&status.compute_nodes?.some(n=>n.pairing_busy||n.failed_cleanup));
  return <section className="panel"><header className="panel-header"><h2>Выполнение задач</h2></header><div className="panel-body react-editor-body">
   {status?.access_error?<><p className="settings-feedback" data-error="true">{status.access_error}</p><button disabled={action.pending} onClick={()=>void action.perform('/local/access',{enabled:false})}>Сбросить состояние</button></>:status&&<>
    <p className="secondary">{status.workspace_access?'Проектные инструменты включены.':'Проектные инструменты приостановлены.'}</p>

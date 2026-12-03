@@ -3,6 +3,11 @@
 //! Every revocation rotates it, so reopening access cannot revive old sessions.
 use std::{fs, io::{self, Read}, path::PathBuf};
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+// A failed durable gate write must not permit a reconnect to recapture an
+// older generation in this process. Only a successful explicit block repairs it.
+static GATE_WRITE_FAILED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -84,18 +89,25 @@ fn initialize_locked() -> io::Result<State> {
 }
 
 pub(super) fn status() -> io::Result<State> {
-    locked(initialize_locked)
+    locked(|| {
+        if GATE_WRITE_FAILED.load(Ordering::Acquire) { return Err(invalid("Workspace gate persistence failed; block access explicitly to repair it")); }
+        initialize_locked()
+    })
 }
 
 pub(super) fn set_blocked(blocked: bool) -> io::Result<State> {
-    locked(|| {
-        // Blocking must also work if the current state is malformed.
-        // Reopening never silently repairs an invalid state.
-        if !blocked { initialize_locked()?; }
+    let result=locked(|| {
+        if !blocked {
+            if GATE_WRITE_FAILED.load(Ordering::Acquire) {return Err(invalid("Block access successfully before reopening"));}
+            initialize_locked()?;
+        }
         let state = new_state(blocked)?;
         write(&state)?;
+        GATE_WRITE_FAILED.store(false,Ordering::Release);
         Ok(state)
-    })
+    });
+    if result.is_err(){GATE_WRITE_FAILED.store(true,Ordering::Release);}
+    result
 }
 
 /// Before changing the saved policy, permanently invalidate all admitted
@@ -121,6 +133,7 @@ impl Admission {
     }
 
     pub(super) fn check(&self) -> io::Result<()> {
+        if GATE_WRITE_FAILED.load(Ordering::Acquire){return Err(invalid("NODE_ACCESS_REVOKED: workspace gate persistence failed"));}
         let state = read()?;
         if state.blocked || state.generation != self.generation {
             return Err(invalid("NODE_ACCESS_REVOKED: workspace owner revoked access or changed policy; reconnect only with owner permission"));

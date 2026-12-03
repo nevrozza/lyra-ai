@@ -12,3 +12,10 @@ test('project target selection works without slot zero and never borrows another
  status.workspace_access=false;assert.deepEqual(projectTargets(status,'p'),[]);
  assert.deepEqual(projectTargets(undefined,'p'),[]);
 });
+
+test('slot zero has no implicit project permission',()=>{
+ const status={workspace_access:true,projects:[{id:'p',enabled:true,worker_nodes:[]}],execution_nodes:[{id:'pc:first',kind:'computer',name:'PC',execution_enabled:true,project_ids:['p']}],compute_nodes:[{slot:0,node_id:'pc:first',online:true,compute_status:{ollama:{catalog:{names:['local']}}}}]};
+ assert.deepEqual(projectTargets(status,'p'),[]);
+ status.projects[0].worker_nodes=['pc:first'];
+ assert.equal(projectTargets(status,'p')[0].id,'pc:first');
+});

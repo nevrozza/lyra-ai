@@ -107,20 +107,18 @@ fn all_controllers(state: &StateData) -> impl Iterator<Item=&connection::Control
     std::iter::once(&state.control).chain(state.additional.iter())
 }
 
-fn execution_nodes(state: &StateData, primary_ready: bool) -> Value {
-    let mut nodes = hub::nodes(&state.control.view.borrow(),primary_ready);
-    if let Some(row)=nodes.as_array_mut().and_then(|rows|rows.first_mut()) {
-        let view=state.control.view.borrow();
-        row["inspection_available"]=json!(state.control.ready_handle().is_some() && !view.busy && !view.failed_cleanup);
-        row["execution_enabled"]=json!(primary_ready && !view.busy && !view.failed_cleanup);
-        row["project_ids"]=json!(state.control.synced.borrow().keys().collect::<Vec<_>>());
-    }
-    for (index,control) in state.additional.iter().enumerate() {
+fn execution_nodes(state: &StateData) -> Value {
+    let gate=node_access::status().is_ok_and(|gate|!gate.blocked);
+    let mut nodes=json!([]);
+    for (slot,control) in all_controllers(state).enumerate(){
         let before=nodes.as_array().map_or(0,Vec::len);
-        hub::append_additional(&mut nodes,index+1,&control.view.borrow(),control.ready_handle().is_some(),
-            node_access::status().is_ok_and(|gate|!gate.blocked)&&!control.synced.borrow().is_empty());
+        let view=control.view.borrow().clone();
+        let ready=control.ready_handle().is_some();
+        let synced=control.synced.borrow().clone();
+        let project_ids=synced.keys().filter(|project|view.node_id.as_deref().is_some_and(|node|state.projects.worker_allowed(project,node))).collect::<Vec<_>>();
+        hub::append_additional(&mut nodes,slot,&view,ready,gate&&!project_ids.is_empty());
         if let Some(row)=nodes.as_array_mut().and_then(|rows|rows.get_mut(before)){
-            row["project_ids"]=json!(control.synced.borrow().keys().collect::<Vec<_>>());
+            row["project_ids"]=json!(project_ids);
         }
     }
     let (reservations,_)=state.queue.scheduling_snapshot();
@@ -176,7 +174,7 @@ async fn submit_pairing(state: Shared, slot: usize, action: connection::Action) 
     tokio::spawn(async move {
         let _lock=state.pairing_lock.lock().await;
         let control=controller(&state,slot).ok_or_else(||failed("Unknown compute slot"))?;
-        if matches!(&action,connection::Action::Pair{..}|connection::Action::Access(true))
+        if matches!(&action,connection::Action::Pair{..})
             && all_controllers(&state).any(|c|c.view.borrow().failed_cleanup) {
             return Err(failed("A workspace supervisor failed; inspect local work and restart the client before granting access"));
         }
@@ -242,7 +240,7 @@ async fn status(State(state): State<Shared>) -> Result<Json<Value>, ApiError> {
     Ok(Json(json!({
         "transport": transport,
         "compute_status": compute_status,
-        "execution_nodes": execution_nodes(&state,handle.is_some() && access),
+        "execution_nodes": execution_nodes(&state),
         "compute_slots": state.additional.iter().enumerate().map(|(index,control)|slot_view(index+1,control)).collect::<Vec<_>>(),
         "compute_nodes": all_controllers(&state).enumerate().map(|(slot,control)|slot_view(slot,control)).collect::<Vec<_>>(),
         "chat_epoch": chat_epoch,
@@ -401,8 +399,8 @@ struct WorkerGrant {client_project_id:String,node_id:String,enabled:bool}
 
 async fn set_worker_grant(State(state):State<Shared>,Json(input):Json<WorkerGrant>)->Result<StatusCode,ApiError>{
     let _lock=state.pairing_lock.lock().await;
-    if input.enabled&&!state.additional.iter().any(|c|{let v=c.view.borrow();!v.busy&&!v.failed_cleanup&&v.node_id.as_deref()==Some(input.node_id.as_str())}){
-        return Err(failed("Select a paired additional Compute node"))
+    if input.enabled&&!all_controllers(&state).any(|c|{let v=c.view.borrow();!v.busy&&!v.failed_cleanup&&v.node_id.as_deref()==Some(input.node_id.as_str())}){
+        return Err(failed("Select a paired Compute node"))
     }
     state.projects.set_worker_grant(Some(&input.client_project_id),&input.node_id,input.enabled).map_err(failed)?;
     Ok(StatusCode::NO_CONTENT)
@@ -533,7 +531,7 @@ async fn client_chat(State(state): State<Shared>, Json(input): Json<ChatInput>) 
                     hub::import_legacy(&state.projects,node,&synced,&data).map_err(failed)?;
                 }
                 let (local,_) = state.projects.view();
-                let nodes = execution_nodes(&state,true);
+                let nodes = execution_nodes(&state);
                 let catalog = hub::catalog(&local,&nodes,&synced,Some(&data));
                 // Only synchronized rows with actual host chats enter the
                 // legacy chat screen; offline projects are in the local list.
@@ -584,7 +582,17 @@ async fn token(State(state): State<Shared>) -> Json<Value> {
 struct Access { enabled: bool }
 
 async fn access(State(state): State<Shared>, Json(input): Json<Access>) -> Result<StatusCode, ApiError> {
-    submit_pairing(state,0,connection::Action::Access(input.enabled)).await?;
+    let _lock=state.pairing_lock.lock().await;
+    if input.enabled&&all_controllers(&state).any(|c|c.view.borrow().failed_cleanup){
+        return Err(failed("Inspect workspace cleanup and restart Client before resuming execution"))
+    }
+    let result=node_access::set_blocked(!input.enabled);
+    // The global gate is not owned by a Compute slot. Reconnect every link
+    // to publish the correct manifest; even failed persistence is uncertain.
+    for control in all_controllers(&state){
+        if let Some(handle)=control.handle(){handle.close();}
+    }
+    result.map_err(failed)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -663,7 +671,7 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(mut message):
         return register_project(&state, &message);
     }
     if message["method"] == "tools/call" && message["params"]["name"] == "list_execution_nodes" {
-        return tool_reply(&message["id"],Ok(json!({"execution_nodes":execution_nodes(&state,ready_handle(&state).is_some() && node_access::status().is_ok_and(|gate| !gate.blocked))})));
+        return tool_reply(&message["id"],Ok(json!({"execution_nodes":execution_nodes(&state)})));
     }
     if message["method"] == "tools/call" && matches!(message["params"]["name"].as_str(),Some("enqueue_client_tasks"|"get_client_tasks"|"await_client_tasks"|"cancel_client_task"|"reconcile_client_task")) {
         return client_queue_call(&state,&message).await;
@@ -678,7 +686,7 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(mut message):
         let mut instructions = lyra_protocol::mcp::compute_instructions(
             "CLIENT_HUB: this client owns project registration, node identity and duties. list_execution_nodes and list_projects work offline. Use inspect(node_id) for each adapter's capabilities. API inspect returns its exact discovered catalog and limitations; no GPU or Auto evidence.");
         instructions= instructions.replace("external or parallel steps","external or parallel steps within a single Compute host call");
-        instructions.push_str("\nThe orchestrator owns cross-node scheduling: inspect project policy, live node schedule and model evidence; explicitly assign independent branches to distinct eligible nodes and submit one Client graph with parallel:true and real after dependencies. A ready connection is not necessarily idle. Client enforces admission, FIFO and file safety; it never chooses a substitute model or node.\nPaired workflow: register_project is the current Codex project directory. Use register_project with create:true to create a missing project directory without a separate approval (existing parent required). Existing unregistered folders require owner approval. For new client graphs use the stable client_project_id and project_ids on execution_nodes. For existing task inspection, await, cancellation or retry use node_id and client_project_id together to reach the original authorized node; numeric project_id alone retains primary-PC compatibility. Do not retry denied or unavailable access without owner authorization. Read the local orchestrator guide for the exact workflow.");
+        instructions.push_str("\nThe orchestrator owns cross-node scheduling: inspect project policy, live node schedule and model evidence; explicitly assign independent branches to distinct eligible nodes and submit one Client graph with parallel:true and real after dependencies. A ready connection is not necessarily idle. Client enforces admission, FIFO and file safety; it never chooses a substitute model or node.\nPaired workflow: register_project is the current Codex project directory. Use register_project with create:true to create a missing project directory without a separate approval (existing parent required). Existing unregistered folders require owner approval. Registering a folder does not authorize any node, including the first Compute. The owner must grant each intended node explicitly. For new client graphs use the stable client_project_id and project_ids on execution_nodes. For existing task inspection, await, cancellation or retry use node_id and client_project_id together to reach the original authorized node; numeric project_id alone retains primary-PC compatibility. Do not retry denied or unavailable access without owner authorization. Read the local orchestrator guide for the exact workflow.");
         instructions
     }) {
         if message["method"] == "tools/list" {
@@ -697,7 +705,7 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(mut message):
     }
     if message["method"]=="tools/call"&&message["params"]["name"]=="inspect"{
         if let Some(node)=message["params"]["arguments"]["node_id"].as_str().filter(|id|task_queue::api_node(id)){
-            let nodes=execution_nodes(&state,false);
+            let nodes=execution_nodes(&state);
             let row=nodes.as_array().into_iter().flatten().find(|row|row["id"]==node);
             return tool_reply(&message["id"],row.cloned().ok_or_else(||"Unknown API connection".into()));
         }
@@ -816,13 +824,12 @@ async fn client_queue_call(state:&Shared,message:&Value)->Response{
                 let input:task_queue::BatchInput=serde_json::from_value(args).map_err(|e|e.to_string())?;
                 let (local,_)=state.projects.view();
                 if !local.as_array().into_iter().flatten().any(|p|p["id"]==input.client_project_id&&p["enabled"]==true&&p["issue"].is_null()){return Err("Register and approve the local project first".into())}
-                let primary=state.control.view.borrow().node_id.clone();
                 if input.tasks.iter().any(|t|if task_queue::api_node(&t.node_id){
                     state.projects.api_access(&input.client_project_id,&t.node_id).is_err()||!state.api_catalog.accepts_model(&t.node_id,&t.model)
                 }else{!all_controllers(state).any(|control|{
                     let v=control.view.borrow();
                     !v.busy&&!v.failed_cleanup&&v.node_id.as_deref()==Some(t.node_id.as_str())&&
-                    (primary.as_deref()==Some(t.node_id.as_str())||state.projects.worker_allowed(&input.client_project_id,&t.node_id))
+                    state.projects.worker_allowed(&input.client_project_id,&t.node_id)
                 })}){
                     return Err("Each assignment must select an authorized node; API models must be exact discovered IDs".into())
                 }
@@ -861,7 +868,7 @@ fn queue_handle(state:&StateData,node:&str,project:&str,remote:u64)->Option<Hand
     let selected=all_controllers(state).find(|c|c.view.borrow().node_id.as_deref()==Some(node))?;
     let view=selected.view.borrow().clone();
     if view.busy||view.failed_cleanup||view.node_id.as_deref()!=Some(node)||!node_access::status().is_ok_and(|gate|!gate.blocked)||selected.synced.borrow().get(project)!=Some(&remote){return None}
-    if !std::ptr::eq(selected,&state.control)&&!state.projects.worker_allowed(project,node){return None}
+    if !state.projects.worker_allowed(project,node){return None}
     state.projects.check_approved(project).ok()?;
     selected.ready_handle()
 }
@@ -940,7 +947,7 @@ async fn list_client_projects(state: &StateData, message: &Value) -> Response {
     let (local,_) = state.projects.view();
     let current = state.control.view.borrow().clone();
     if current.node_id != view.node_id || current.busy { remote = None; }
-    let nodes = execution_nodes(state,ready_handle(state).is_some() && node_access::status().is_ok_and(|gate|!gate.blocked));
+    let nodes = execution_nodes(state);
     let mut catalog=hub::catalog(&local,&nodes,&synced,remote.as_ref());
     let (_,projects)=state.queue.scheduling_snapshot();
     for row in catalog["projects"].as_array_mut().into_iter().flatten(){
@@ -977,7 +984,7 @@ fn register_project(state: &StateData, message: &Value) -> Response {
         let input: RegisterProject = serde_json::from_value(message["params"]["arguments"].clone())
             .map_err(|error| error.to_string())?;
         let gate = node_access::status().map_err(|error| error.to_string())?;
-        if input.create && state.control.view.borrow().failed_cleanup {
+        if input.create && all_controllers(state).any(|c|c.view.borrow().failed_cleanup) {
             return Err("Resolve the previous workspace cleanup before creating a project".into());
         }
         // Local folder registration is independent of the compute connection.
