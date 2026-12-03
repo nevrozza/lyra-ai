@@ -19,6 +19,7 @@ export function ApiChat({connection,status,webui=false}:{connection:ApiConnectio
  const native=connection.protocol==='openai';
  const [project,setProject]=useState(''),[mode,setMode]=useState<'review'|'work'>('review');
  const lock=useRef(false);
+ const unresolved=useRef<{fingerprint:string;request_id:string}|null>(null);
  const key=['client-owner',webui?'webui-chat':'api-chat',connection.id];
  const path=webui?'/local/webui-chat':'/local/api-chat';
  const read=(signal?:AbortSignal)=>clientRequest<Chat>(path,webui?{action:'read'}:{action:'read',id:connection.id},signal);
@@ -42,7 +43,14 @@ export function ApiChat({connection,status,webui=false}:{connection:ApiConnectio
  async function send(){
   if(!chat||pending||busy||!authorized||!model||!draft.trim()||!connection.models?.includes(model))return;
   const prompt=draft;
-  if(await perform({action:'start',model,prompt,request_id:crypto.randomUUID(),...(!webui?{scope}:{}),...(native?{options:{effort:effort||null,summary}}:{})}))setDraft(old=>old===prompt?'':old);
+  const args={action:'start',model,prompt,...(!webui?{scope}:{}),...(native?{options:{effort:effort||null,summary}}:{})};
+  const fingerprint=JSON.stringify(args);
+  if(unresolved.current&&unresolved.current.fingerprint!==fingerprint){
+   setError('Исход предыдущей отправки неизвестен. Проверь историю; повтори тот же запрос или очисти чат перед новым.');return;
+  }
+  const request_id=unresolved.current?.request_id??crypto.randomUUID();
+  unresolved.current={fingerprint,request_id};
+  if(await perform({...args,request_id})){unresolved.current=null;setDraft(old=>old===prompt?'':old);}
  }
  return <div className="client-item react-editor-body">
   <p className="secondary">Сообщения отправляются на {connection.base_url}. {webui?'Только текстовый чат; проектные инструменты недоступны.':'Проектные инструменты доступны только при явном разрешении владельца.'} История хранится в памяти Client до перезапуска или очистки.</p>
@@ -68,7 +76,7 @@ export function ApiChat({connection,status,webui=false}:{connection:ApiConnectio
    <textarea aria-label="Сообщение внешней модели" placeholder="Напиши сообщение…" value={draft} maxLength={8192} onChange={e=>setDraft(e.target.value)}/>
    <div className="react-composer-actions">
     {active(last)?<button type="button" disabled={pending||last?.status==='stopping'} onClick={()=>void perform({action:'stop',request_id:last!.request_id})}>Остановить</button>:<button type="submit" disabled={!chat||pending||busy||!authorized||!model||!connection.models?.includes(model)||!draft.trim()}>Отправить</button>}
-    <button type="button" className="unload" disabled={!chat||pending||busy||!turns.length} onClick={async()=>{if(await confirmAction('Очистить историю этого API-чата?'))void perform({action:'clear'});}}>Очистить чат</button>
+    <button type="button" className="unload" disabled={!chat||pending||busy||(!turns.length&&!unresolved.current)} onClick={async()=>{if(await confirmAction('Очистить историю этого API-чата?')&&await perform({action:'clear'}))unresolved.current=null;}}>Очистить чат</button>
    </div>
   </form>
   {last?.status==='stopping'&&<p className="secondary">Ожидаем закрытия сетевого запроса. Провайдер может продолжать генерацию и учитывать токены.</p>}
