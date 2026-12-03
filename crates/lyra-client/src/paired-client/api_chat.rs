@@ -52,7 +52,7 @@ impl Chat{
         if state.stop.is_some(){return Err(invalid("This API connection already has a running generation"))}
         if state.model.as_ref().is_some_and(|m|m!=&model){return Err(invalid("Clear this conversation before changing models"))}
         let used=state.turns.iter().map(|t|t.prompt.len()+t.output.text.len()+t.output.reasoning.len()+serde_json::to_vec(&t.output.items).map_or(MAX_ITEMS,|v|v.len())).sum::<usize>();
-        if state.turns.len()>=MAX_TURNS||used+prompt.len()+2*MAX_OUTPUT+if profile.protocol==Protocol::Openai{MAX_ITEMS}else{0}>MAX_HISTORY{return Err(invalid("Conversation limit reached; clear the conversation to continue"))}
+        if state.turns.len()>=MAX_TURNS||used+prompt.len()+2*MAX_OUTPUT+(if profile.protocol==Protocol::Openai{MAX_ITEMS}else{0})>MAX_HISTORY{return Err(invalid("Conversation limit reached; clear the conversation to continue"))}
         let mut messages=Vec::new();
         // Failed, stopped and truncated turns remain visible but are never
         // silently replayed or included as confirmed assistant history.
