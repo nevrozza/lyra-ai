@@ -60,13 +60,17 @@ pub enum Request {
 pub struct TextMessage {pub role:TextRole,pub content:String}
 #[derive(Clone,Copy,Debug,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(rename_all="snake_case")]
-pub enum TextRole{User,Assistant}
+pub enum TextRole{System,User,Assistant}
 pub const TEXT_CONTEXT_BYTES:usize=128*1024;
 fn text_id(s:&str)->bool{s.len()==32&&s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))}
 pub fn valid_text_request(stream:&str,project:&str,model:&str,messages:&[TextMessage])->bool{
+    let turns=if messages.first().is_some_and(|m|m.role==TextRole::System){
+        if messages[0].content.len()>48*1024{return false}
+        &messages[1..]
+    }else{messages};
     text_id(stream)&&text_id(project)&&!model.trim().is_empty()&&model.len()<=512&&!model.chars().any(char::is_control)
-        &&!messages.is_empty()&&messages.len()<=129&&messages.len()%2==1
-        &&messages.iter().enumerate().all(|(i,m)|m.role==if i%2==0{TextRole::User}else{TextRole::Assistant})
+        &&!turns.is_empty()&&turns.len()<=129&&turns.len()%2==1
+        &&turns.iter().enumerate().all(|(i,m)|m.role==if i%2==0{TextRole::User}else{TextRole::Assistant})
         &&messages.iter().all(|m|!m.content.contains('\0'))
         &&messages.last().is_some_and(|m|!m.content.trim().is_empty()&&m.content.len()<=12000)
         &&serde_json::to_vec(messages).is_ok_and(|bytes|bytes.len()<=TEXT_CONTEXT_BYTES)
@@ -505,6 +509,8 @@ mod text_stream_tests{
         assert!(!Request::TextPoll{stream_id:"bad".into()}.allowed_from(Role::Client));
         let invalid=serde_json::json!({"operation":"text_start","stream_id":id,"project_id":project,"model":"model","messages":[{"role":"user","content":"hello","tools":[]}]});
         assert!(serde_json::from_value::<Request>(invalid).is_err());
+        let valid=vec![TextMessage{role:TextRole::System,content:"global".into()},TextMessage{role:TextRole::User,content:"question".into()}];
+        assert!(valid_text_request(&"a".repeat(32),&"b".repeat(32),"model",&valid));
         let invalid=vec![TextMessage{role:TextRole::Assistant,content:"not a user".into()}];
         assert!(!valid_text_request(&"a".repeat(32),&"b".repeat(32),"model",&invalid));
     }

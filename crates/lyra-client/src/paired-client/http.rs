@@ -395,7 +395,7 @@ enum ProjectChatAction{
     SendText{input:task_queue::ChatSend},
     StopText{project_id:String,chat_id:String,request_id:String},
 }
-pub(super) struct ConversationContext{pub sequence:u64,pairs:Vec<(String,String)>}
+pub(super) struct ConversationContext{pub sequence:u64,pairs:Vec<(String,String)>,global:Option<String>}
 impl ConversationContext{
     fn from_turns(turns:&[Value],input:&task_queue::ChatSend,mode:&str)->std::io::Result<Self>{
         let mut duplicate=false;
@@ -417,11 +417,13 @@ impl ConversationContext{
             let text=t["text"].as_str().filter(|s|!s.is_empty())?;
             Some((t["prompt"].as_str()?.to_owned(),text.to_owned()))
         }).collect();
-        Ok(Self{sequence,pairs})
+        Ok(Self{sequence,pairs,global:None})
     }
     pub(super) fn text_messages(&self,prompt:&str)->std::io::Result<Vec<Value>>{
         let user=json!({"role":"user","content":prompt});
-        let mut bytes=serde_json::to_vec(&user)?.len()+8;
+        let system=self.global.as_ref().filter(|s|!s.is_empty()).map(|s|json!({"role":"system","content":s}));
+        let mut bytes=serde_json::to_vec(&user)?.len()+8+system.as_ref().map(serde_json::to_vec).transpose()?.map_or(0,|v|v.len()+1);
+        if bytes>128*1024{return Err(std::io::Error::other("Global instructions and prompt exceed Chat context budget"))}
         let mut pairs=Vec::new();
         for (u,a) in self.pairs.iter().rev(){
             let pair=[json!({"role":"user","content":u}),json!({"role":"assistant","content":a})];
@@ -430,7 +432,7 @@ impl ConversationContext{
             bytes+=size;pairs.push(pair);
         }
         pairs.reverse();
-        let mut messages=pairs.into_iter().flatten().collect::<Vec<_>>();messages.push(user);Ok(messages)
+        let mut messages=system.into_iter().chain(pairs.into_iter().flatten()).collect::<Vec<_>>();messages.push(user);Ok(messages)
     }
     pub(super) fn work_prompt(&self,prompt:&str)->std::io::Result<String>{
         let mut history=Vec::new();let mut bytes=0;
@@ -474,8 +476,10 @@ fn conversation_view(state:&StateData,project:&str,selected:Option<&str>)->std::
 fn conversation_context(state:&StateData,input:&task_queue::ChatSend,mode:&str)->std::io::Result<ConversationContext>{
     let view=conversation_view(state,&input.project_id,Some(&input.chat_id))?;
     let turns=view["turns"].as_array().expect("conversation turns");
-    let context=ConversationContext::from_turns(turns,input,mode)?;
+    let mut context=ConversationContext::from_turns(turns,input,mode)?;
     if !turns.iter().any(|t|t["request_id"]==input.request_id){
+        if mode=="chat"{context.global=Some(state.agent_settings.global()?);}
+
         let group=view["chats"].as_array().into_iter().flatten().find(|r|r["id"]==input.chat_id).and_then(|r|r["group_id"].as_str());
         if let Some(group)=group{
             if view["chats"].as_array().into_iter().flatten().any(|r|r["group_id"]==group&&matches!(r["status"].as_str(),Some("queued"|"running"|"unknown"|"attention"))){

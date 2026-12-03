@@ -1,8 +1,9 @@
 //! Owner-only agent configuration. Never proxy credentials or imported paths to Compute.
-use std::{fs,io::{self,Read,Write},path::{Path,PathBuf},sync::Arc};
+use std::{collections::BTreeSet,fs,io::{self,Read,Write},path::{Path,PathBuf},sync::{Arc,OnceLock}};
 use axum::{Json,Router,extract::{DefaultBodyLimit,State},http::{HeaderMap,HeaderValue,StatusCode,header},routing::{get,post}};
 use lyra_workspace::{skills::{self,Skill,UploadedFile},mcp_settings::{self,Config}};
 use serde::Deserialize;
+use serde_json::{Value,json};
 use crate::http::StateData;
 const DEFAULT_AGENTS:&str=include_str!(concat!(env!("CARGO_MANIFEST_DIR"),"/../../defaults/AGENTS.md"));
 const MAX_AGENTS:usize=48*1024;
@@ -10,7 +11,35 @@ type Error=(StatusCode,String);
 fn failed(error:impl std::fmt::Display)->Error{(StatusCode::INTERNAL_SERVER_ERROR,error.to_string())}
 fn invalid(message:&str)->io::Error{io::Error::other(message)}
 pub(super) struct Settings{skills:skills::Store,mcp:mcp_settings::Store,agents:PathBuf}
+static SETTINGS:OnceLock<Arc<Settings>>=OnceLock::new();
+pub(super) fn initialize(data:&Path)->io::Result<Arc<Settings>>{
+    let settings=Arc::new(Settings::open(data)?);
+    SETTINGS.set(settings.clone()).map_err(|_|invalid("Agent settings already initialized"))?;Ok(settings)
+}
+pub(super) fn current()->io::Result<&'static Settings>{SETTINGS.get().map(Arc::as_ref).ok_or_else(||invalid("Client agent settings unavailable"))}
+pub(super) struct RunContext{pub global:String,pub role:String,pub catalog:String,names:BTreeSet<String>}
+impl RunContext{
+    pub(super) fn load(&self,request:&Value)->io::Result<Value>{
+        let name=request["name"].as_str().filter(|name|self.names.contains(*name)).ok_or_else(||invalid("Skill was not selected for this run"))?;
+        let resource=match request.get("resource"){None=>"SKILL.md",Some(v)=>v.as_str().ok_or_else(||invalid("Expected relative skill resource"))?};
+        let offset=match request.get("offset"){None=>0,Some(v)=>v.as_u64().and_then(|n|usize::try_from(n).ok()).ok_or_else(||invalid("Invalid skill text offset"))?};
+        let (text,next)=current()?.skills.read_text(name,resource,offset)?;
+        Ok(json!({"name":name,"resource":resource,"text":text,"next_offset":next}))
+    }
+}
 impl Settings{
+    pub(super) fn global(&self)->io::Result<String>{read_agents(&self.agents)}
+    pub(super) fn context(&self,role:&str)->io::Result<RunContext>{
+        let (skills,role)=self.skills.run_catalog(role)?;
+        let mut catalog=String::from("Available Client skills (text resources only). Use load_skill with exact name and optional relative resource, and next_offset for remaining text. No script execution or binary asset copying through this tool. Report unavailable resources.\n");
+        let mut names=BTreeSet::new();
+        for (name,description) in skills{
+            let line=format!("- {}: {}\n",name,description.replace(['\r','\n']," "));
+            if catalog.len()+line.len()>32*1024{catalog.push_str("[Additional skills omitted by context limit]\n");break}
+            catalog.push_str(&line);names.insert(name);
+        }
+        Ok(RunContext{global:self.global()?,role,catalog,names})
+    }
     pub(super) fn open(data:&Path)->io::Result<Self>{
         let skills=skills::Store::new(data.join("skills"));skills.install_defaults()?;
         let agents=data.join("AGENTS.md");

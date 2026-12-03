@@ -113,7 +113,7 @@ pub(super) async fn execute_api(
     let result=tokio::task::spawn_blocking(move||{
         let mode=if work.assignment.role.as_deref()==Some("review"){Mode::Review}else{Mode::Work};
         let scope=Scope{project_id:work.client_project_id,mode};
-        let access=Access::acquire_assignment(&projects,&queue_for_worker,&work.assignment.node_id,&scope)?;
+        let access=Access::acquire_assignment(&projects,&queue_for_worker,&work.assignment.node_id,&scope)?.with_role(work.assignment.role.as_deref());
         let mut prompt=work.prompt;
         prompt.push_str("\n\nReturn a concise handoff: completed work, exact changed paths, actual checks, remaining blockers. Do not claim tests ran; this adapter has no native command capability.");
         let mut last_publish:Option<std::time::Instant>=None;

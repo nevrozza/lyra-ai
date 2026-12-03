@@ -202,7 +202,7 @@ async fn serve(data: PathBuf, stores: Vec<ClientStore>, port: u16, desktop: bool
     if port == 0 { return Err(io::Error::other("Use a nonzero loopback port")); }
     lyra_protocol::client_connection::init_connection_log(&data);
     let local_mcp = LocalMcp::open(&data)?;
-    let agent_settings = Arc::new(agent_settings::Settings::open(&data)?);
+    let agent_settings = agent_settings::initialize(&data)?;
     let projects = Arc::new(projects::Live::open(data.clone())?);
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
     let owner = owner_http::Owner::new(listener.local_addr()?)?;

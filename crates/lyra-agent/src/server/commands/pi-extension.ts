@@ -22,6 +22,7 @@ export default async function (pi) {
                 streamSimpleOpenAICompletions(model, context, { ...options, fetch }),
         });
     }
+    const clientSkills = remote && !textOnly && process.env.LYRA_PI_CLIENT_SKILLS === "1";
     const nativeChecks = remote && process.env.LYRA_PI_NATIVE_CHECKS === "1";
     const review = process.env.LYRA_PI_REVIEW === "1" && !textOnly;
     const nativeBuilds = nativeChecks && !review && process.env.LYRA_PI_NATIVE_BUILDS === "1";
@@ -109,6 +110,7 @@ export default async function (pi) {
         const definitions = [
             ["read", "Read a remote file, recording its version.", Type.Object({ path, offset: Type.Optional(Type.Integer({ minimum: 1 })), limit: Type.Optional(Type.Integer({ minimum: 1 })) })],
             ["ls", "List a remote directory. Use . for the workspace root.", Type.Object({ path })],
+            ...(clientSkills ? [["load_skill","Read an enabled Client skill manifest or relative UTF-8 package resource. Offset is a byte position; use next_offset to continue. No binary copies or script execution.",Type.Object({name:Type.String(),resource:Type.Optional(Type.String()),offset:Type.Optional(Type.Integer({minimum:0}))})]] : []),
             ...(prepareWrite ? [["prepare_write", "Before generating mutation content, reserve this exact file for the current session and validate the read version. Read first for edit/replace; list parent for create. No file is changed. Wait for success in a separate call. File remains reserved until session ends.", Type.Object({ path, intent: Type.Union([Type.Literal("create"), Type.Literal("edit"), Type.Literal("replace")]) })]] : []),
             ...(!review ? [
                 ["write", "Create a remote file or replace a completely read current file. Before generating content, read existing file or list new file parent; if prepare_write is advertised, call it and wait for success first. Prefer edit for small changes.", Type.Object({ path, content: Type.String() })],
@@ -128,7 +130,7 @@ export default async function (pi) {
                     if (!result.ok) throw new Error(result.message);
                     const content = result.image
                         ? [{ type: "image", data: result.image, mimeType: result.mime }]
-                        : [{ type: "text", text: name === "read" ? result.text : name === "ls" ? JSON.stringify(result.entries) + (result.truncated ? "\n[Listing truncated]" : "") : name === "prepare_write" ? "Reserved " + args.path + " for " + args.intent + "; no file changed. Generate the targeted mutation now." : "Updated " + args.path }];
+                        : [{ type: "text", text: name === "load_skill" ? JSON.stringify(result) : name === "read" ? result.text : name === "ls" ? JSON.stringify(result.entries) + (result.truncated ? "\n[Listing truncated]" : "") : name === "prepare_write" ? "Reserved " + args.path + " for " + args.intent + "; no file changed. Generate the targeted mutation now." : "Updated " + args.path }];
                     return { content, details: {} };
                 },
             });
@@ -246,7 +248,7 @@ export default async function (pi) {
         }
     }
     const tools = ["read", "grep", "find", "ls", "run_command", "load_skill", "finish_task"];
-    const expected = textOnly ? [] : remote ? ["read", "ls", "finish_task", ...(nativeChecks ? ["run_sandboxed_check"] : []), ...(nativeBuilds ? ["run_sandboxed_build"] : []), ...(!review ? ["write", "edit", "mkdir"] : []), ...(prepareWrite ? ["prepare_write"] : [])] : review ? [...tools, ...reviewTools] : [...tools, "write", "edit", ...(guardedWrite ? ["mkdir", "copy_skill_resource"] : []), ...(codeMode ? ["codemode"] : [])];
+    const expected = textOnly ? [] : remote ? ["read", "ls", "finish_task", ...(clientSkills ? ["load_skill"] : []), ...(nativeChecks ? ["run_sandboxed_check"] : []), ...(nativeBuilds ? ["run_sandboxed_build"] : []), ...(!review ? ["write", "edit", "mkdir"] : []), ...(prepareWrite ? ["prepare_write"] : [])] : review ? [...tools, ...reviewTools] : [...tools, "write", "edit", ...(guardedWrite ? ["mkdir", "copy_skill_resource"] : []), ...(codeMode ? ["codemode"] : [])];
     async function verifyTools() {
         await pi.setActiveTools([...expected, ...pi.getActiveTools().filter(isMcpTool)]);
         const active = pi.getActiveTools();

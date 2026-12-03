@@ -79,7 +79,7 @@ export function LocalProjectChats({status,visible,compact,onManage}:{status?:Sta
   lock.current=true;setPending(true);
   const request_id=draft.request?.id??uuid();
   try{
-   if(node.kind!=='compute'&&!draft.request&&!await confirmAction(mode==='chat'?'Отправить сообщение и недавний текст диалога выбранному внешнему API? Файлы проекта не передаются автоматически.':'Отправить запрос, недавнюю историю и необходимые данные проекта внешнему API? В режиме Work нода может изменять файлы.'))return;
+   if(node.kind!=='compute'&&!draft.request&&!await confirmAction(mode==='chat'?'Отправить сообщение, недавний текст диалога и глобальный AGENTS.md выбранному внешнему API? Файлы проекта не передаются автоматически.':'Отправить запрос, историю, глобальные инструкции, выбранные скиллы и необходимые данные проекта внешнему API? В режиме Work нода может изменять файлы.'))return;
    follow.current=true;patch({request:{id:request_id,fingerprint},error:undefined});
    const result=await clientRequest<ChatView>('/local/project-chat',{action:mode==='chat'?'send_text':'send',input:{...fields,request_id}});
    clientQueries.setQueryData(key,result);patch({text:'',request:undefined,error:undefined});

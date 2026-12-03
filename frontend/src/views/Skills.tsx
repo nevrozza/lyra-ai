@@ -29,7 +29,7 @@ export function Skills(){
         <SkillGroup key={group.id} name={group.id} heading={heading} initialOpen={group.id==='builtin'}>{rows(group.items,group.name)}{!group.items.length&&<p className="secondary">Нет встроенных скиллов.</p>}{group.id==='role'&&<p className="secondary skill-role-note">При отключении расширенные инструкции не загружаются. Базовая роль сохраняется.</p>}</SkillGroup>;
       })}
     </QueryState>
-    <p className="secondary">Настройки хранятся на Client. Подключение пользовательских скиллов и их ресурсов к рабочим сессиям будет отдельным этапом.</p>
+    <p className="secondary">Настройки хранятся на Client. В Work агент получает каталог, выбранную роль и может читать текстовые ресурсы включённых скиллов. Копирование бинарных ресурсов и выполнение скриптов пока недоступны.</p>
     {action.error&&<p className="settings-feedback" data-error="true">{action.error}</p>}
     <Agents/>{importing&&<SkillImport close={()=>setImporting(false)}/>}
   </CollapsiblePanel>;
@@ -87,7 +87,7 @@ function Agents(){
   const [preview,setPreview]=useState(false);
   const saved=query.data?.data;
   const value=draft??saved??'';
-  return <><div className="agents-card settings-row"><div className="agents-card-identity"><span className="empty-state-icon"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8zM14 2v6h6M8 13h8m-8 4h8"/></svg></span><div className="settings-info"><strong>AGENTS.md</strong><p>Общие инструкции для агентов</p>{saved!==undefined&&<p>{saved.split('\n').length} строк</p>}</div></div><button className="unload" disabled={!toolWritable()} onClick={()=>{setDraft(undefined);setPreview(false);setOpen(true);}}>Открыть</button></div>
+  return <><div className="agents-card settings-row"><div className="agents-card-identity"><span className="empty-state-icon"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8zM14 2v6h6M8 13h8m-8 4h8"/></svg></span><div className="settings-info"><strong>AGENTS.md</strong><p>Общие инструкции для агентов. Передаются выбранной модели; не сохраняй здесь секреты.</p>{saved!==undefined&&<p>{saved.split('\n').length} строк</p>}</div></div><button className="unload" disabled={!toolWritable()} onClick={()=>{setDraft(undefined);setPreview(false);setOpen(true);}}>Открыть</button></div>
     {open&&<Dialog title="AGENTS.md" className="agents-dialog" busy={action.pending} onClose={()=>{if(draft===undefined||draft===saved||window.confirm('Закрыть без сохранения?'))setOpen(false);}}>
       <QueryState data={saved} pending={query.isPending} error={query.error}>
         {saved!==undefined&&<><div className="agents-tabs"><button type="button" className="unload" aria-pressed={!preview} onClick={()=>setPreview(false)}>Редактор</button><button type="button" className="unload" aria-pressed={preview} onClick={()=>setPreview(true)}>Предпросмотр</button></div>

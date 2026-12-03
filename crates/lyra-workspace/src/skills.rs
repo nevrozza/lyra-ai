@@ -324,6 +324,46 @@ impl Store {
         Ok(skills)
     }
 
+    /// One dispatch-time catalog, independent of the inference provider.
+    /// No local paths, environment or credentials are returned.
+    pub fn run_catalog(&self, role: &str) -> io::Result<(Vec<(String,String)>,String)> {
+        let _guard = self.lock.lock().expect("skill store lock");
+        let installed = self.list_unlocked()?;
+        let (role_name, role_manifest) = match role {
+            "implement" => ("lyra-implement",IMPLEMENT),
+            "fix" => ("lyra-fix",FIX),
+            "review" => ("lyra-review",REVIEW),
+            _ => return Err(invalid("Invalid skill role")),
+        };
+        let role_text = if installed.iter().any(|s|s.name==role_name&&s.enabled) {
+            split_frontmatter(role_manifest)?.1.to_owned()
+        } else { String::new() };
+        let catalog=installed.into_iter().filter(|s|s.enabled&&!s.role_template)
+            .map(|s|(s.name,s.description)).collect();
+        Ok((catalog,role_text))
+    }
+
+    /// Read-only, bounded text page from an enabled package. Offset is a
+    /// UTF-8 byte position; no absolute paths or package execution.
+    pub fn read_text(&self,name:&str,resource:&str,offset:usize)->io::Result<(String,Option<usize>)>{
+        let _guard=self.lock.lock().expect("skill store lock");
+        let state=self.state()?;
+        if is_role_skill(name)||state.disabled.contains(name)||state.removed.contains(name){return Err(invalid("Skill is not enabled for this run"))}
+        let (directory,_)=self.installed_skill(name).map_err(|(_,msg)|invalid(msg))?;
+        let path=resource_path(&[directory.join(MANIFEST)],name,resource)?;
+        const MAX_TEXT:usize=1024*1024;
+        const PAGE:usize=16*1024;
+        if fs::metadata(&path)?.len()>MAX_TEXT as u64{return Err(invalid("Skill resource exceeds text read limit"))}
+        let mut bytes=Vec::new();
+        use io::Read;
+        fs::File::open(path)?.take((MAX_TEXT+1) as u64).read_to_end(&mut bytes)?;
+        if bytes.len()>MAX_TEXT{return Err(invalid("Skill resource exceeds text read limit"))}
+        let text=std::str::from_utf8(&bytes).map_err(|_|invalid("Skill resource is not UTF-8 text"))?;
+        if offset>text.len()||!text.is_char_boundary(offset)||text.contains('\0'){return Err(invalid("Invalid skill text offset or resource"))}
+        let end=text.floor_char_boundary(text.len().min(offset+PAGE));
+        Ok((text[offset..end].to_owned(),(end<text.len()).then_some(end)))
+    }
+
     pub fn enabled(&self, name: &str) -> Result<bool, String> {
         self.list().map(|skills| skills.iter().any(|skill| skill.name == name && skill.enabled))
             .map_err(|error| storage_error(error).1)
@@ -825,5 +865,24 @@ mod selected_skill_tests {
         assert_eq!(selected_manifest(&paths, "canvas-design").unwrap(), path.as_path());
         assert!(selected_manifest(&paths, "../canvas-design").is_err());
         assert!(selected_manifest(&[], "canvas-design").unwrap_err().contains("SKILL_NOT_AVAILABLE"));
+    }
+}
+
+#[cfg(test)]
+mod client_context_tests {
+    use super::*;
+    #[test]fn roles_and_resource_reads_are_enabled_and_bounded(){
+        let dir=tempfile::tempdir().unwrap();
+        let store=Store::new(dir.path().join("skills"));
+        store.install_defaults().unwrap();
+        let (catalog,role)=store.run_catalog("review").unwrap();
+        assert!(!role.is_empty());assert!(catalog.iter().all(|(name,_)|!is_role_skill(name)));
+        assert!(!store.read_text("ast-index","SKILL.md",0).unwrap().0.is_empty());
+        assert!(store.read_text("ast-index","../lyra-review/SKILL.md",0).is_err());
+        assert!(store.read_text("lyra-review","SKILL.md",0).is_err());
+        store.set_enabled("lyra-review",false).unwrap();
+        assert!(store.run_catalog("review").unwrap().1.is_empty());
+        store.set_enabled("ast-index",false).unwrap();
+        assert!(store.read_text("ast-index","SKILL.md",0).is_err());
     }
 }
