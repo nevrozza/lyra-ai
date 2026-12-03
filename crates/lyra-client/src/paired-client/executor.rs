@@ -121,8 +121,9 @@ pub(super) async fn execute_api(
     }).await;
     match result{
         Ok(Ok(output))=>{
-            let completed=output.finish_reason.as_deref()==Some("stop");
-            let handoff=json!({"adapter":"api","assignment_id":id,"text":output.text,"usage":output.usage,"finish_reason":output.finish_reason});
+            let completed=output.finish_reason.as_deref()==Some("stop")&&!output.text.trim().is_empty();
+            let end=output.text.floor_char_boundary(output.text.len().min(24000));
+            let handoff=json!({"adapter":"api","assignment_id":id,"text":&output.text[..end],"truncated":end<output.text.len(),"usage":output.usage,"finish_reason":output.finish_reason});
             queue.record_api(&id,&node,completed,handoff,(!completed).then(||"API response incomplete; inspect changes before any new assignment".into()))
         },
         Ok(Err(error))=>queue.record_api(&id,&node,false,json!({"adapter":"api","assignment_id":id,"reason":"execution_failed"}),Some(format!("{error}; inspect project state, changes are not rolled back"))),
