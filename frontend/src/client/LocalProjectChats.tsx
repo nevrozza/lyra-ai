@@ -24,7 +24,7 @@ const labels:Record<string,string>={queued:'В очереди',running:'Выпо
 const workPhases:Record<string,string>={preparing:'Подготовка',preparing_provider:'Подготовка модели',connecting_workspace:'Подключение проекта',preparing_pi:'Подготовка Pi',starting_pi:'Запуск Pi',awaiting_provider:'Ожидание движка',awaiting_first_token:'Ожидание первого токена',generating:'Генерация',finishing:'Завершение'};
 const toolPhases:Record<ToolActivity['phase'],string>={generating:'Формирует вызов',queued:'Ожидает исполнения',executing:'Выполняется',returned:'Ответ получен'};
 const uuid=()=>crypto.randomUUID().replaceAll('-','');
-export function LocalProjectChats({status,visible,compact,onManage}:{status?:Status;visible:boolean;compact:boolean;showQueue:boolean;onManage():void}){
+export function LocalProjectChats({status,visible,compact,onManage}:{status?:Status;visible:boolean;compact:boolean;onManage():void}){
  const [projectId,setProject]=useState(''),[selected,setSelected]=useState<Record<string,Selection>>({});
  const [tree,setTree]=useState(()=>!compact),[creating,setCreating]=useState(false),[name,setName]=useState('');
  const [drafts,setDrafts]=useState<Record<string,Draft>>({}),[error,setError]=useState(''),[pending,setPending]=useState(false);
@@ -91,6 +91,7 @@ export function LocalProjectChats({status,visible,compact,onManage}:{status?:Sta
   if(!t.task_id||lock.current)return;
   const cancel=t.status==='queued';
   if(!await confirmAction(cancel?'Отменить это сообщение в очереди?':'Проверил файлы проекта? Неопределённое исполнение будет закрыто без отката изменений.'))return;
+  if(lock.current)return;
   lock.current=true;setPending(true);
   try{
    await clientRequest(cancel?'/local/client-queue/cancel':'/local/client-queue/abandon-api',{task_id:t.task_id});
@@ -155,7 +156,7 @@ export function LocalProjectChats({status,visible,compact,onManage}:{status?:Sta
      {(busy||groupBusy)&&!active&&<p className="secondary">Заверши или сверяй предыдущее исполнение{group?' в группе':''}.</p>}
      <textarea aria-label="Сообщение" rows={3} disabled={pending} value={draft.text} maxLength={4000} placeholder="Что нужно сделать?" onChange={e=>patch({text:e.target.value})} onKeyDown={e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.ctrlKey&&!e.altKey&&!e.metaKey&&!e.nativeEvent.isComposing){e.preventDefault();if(!e.repeat)void send();}}}/>
      <div className="react-composer-actions">
-      <select aria-label="Режим сообщения" value={mode} disabled={pending||busy||!!draft.request} onChange={e=>patch({mode:e.target.value as Mode})}><option value="chat">Chat</option><option value="work">Work</option></select>
+      <select aria-label="Режим сообщения" value={mode} disabled={pending||busy||groupBusy||!!draft.request} onChange={e=>patch({mode:e.target.value as Mode})}><option value="chat">Chat</option><option value="work">Work</option></select>
       <select aria-label="Нода" value={node?.id??''} disabled={!targets.length||pending||busy} onChange={e=>patch({node:e.target.value,model:undefined})}><option value="">{draft.node&&!node?'Выбранная нода недоступна':targets.length?'Выбери ноду':'Нет нод'}</option>{targets.map(n=><option key={n.id} value={n.id}>{n.name}</option>)}</select>
       {node&&node.kind!=='compute'?<select aria-label="Модель" value={model} disabled={pending||busy} onChange={e=>patch({model:e.target.value})}>{node.models.map(m=><option key={m} value={m}>{m}</option>)}</select>:<ModelSelect models={node?.models??[]} labels={node?.labels} value={model} disabled={!node||pending||busy} onChange={v=>patch({model:v})}/>}
       {active?<button type="button" className="unload" disabled={pending||active.status==='stopping'} onClick={()=>void stop()}>{active.status==='stopping'?'Останавливается…':'Остановить'}</button>:<button type="submit" disabled={!writable||!draft.text.trim()}>Отправить</button>}
