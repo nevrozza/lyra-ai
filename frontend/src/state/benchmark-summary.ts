@@ -1,5 +1,5 @@
 import type {BenchmarkRecord} from './model-data';
-import {comparableCodeMode} from './benchmark-evidence';
+import {comparableCodeMode} from './benchmark-evidence.ts';
 export function benchmarkSummary(record:BenchmarkRecord,pointCount:number){
  const fixed=record.fixed_comparison?.protocol==='benchmark_v5_fixed_4k'?record.fixed_comparison:undefined;
  const report=record.code_mode_benchmark;
