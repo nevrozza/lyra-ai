@@ -242,6 +242,18 @@ mod tests{
         assert_eq!(c.chat_view(&id).unwrap()["turns"].as_array().unwrap().len(),2);
         server.join().unwrap();c.chat_clear(&id).unwrap();assert_eq!(c.chat_view(&id).unwrap()["turns"],json!([]));
     }
+    #[test]fn hub_api_native_profile_pins_origin_and_legacy_profiles_remain_compatible(){
+        let legacy:Profile=serde_json::from_value(json!({"id":"a".repeat(32),"name":"Legacy","base_url":"https://example.com/v1","api_key":"old"})).unwrap();
+        assert_eq!(legacy.protocol,Protocol::Compatible);
+        let dir=tempfile::tempdir().unwrap();
+        let c=Catalog::open(&dir.path().canonicalize().unwrap()).unwrap();
+        assert!(c.add(Add{name:"Unsafe".into(),base_url:"https://example.com/v1".into(),api_key:"test".into(),protocol:Protocol::Openai}).is_err());
+        assert!(c.add(Add{name:"No key".into(),base_url:String::new(),api_key:String::new(),protocol:Protocol::Openai}).is_err());
+        c.add(Add{name:"OpenAI".into(),base_url:String::new(),api_key:"test-secret".into(),protocol:Protocol::Openai}).unwrap();
+        assert_eq!(c.view()[0]["base_url"],OPENAI_BASE);
+        assert_eq!(c.view()[0]["protocol"],"openai");
+        assert!(!c.view().to_string().contains("test-secret"));
+    }
     #[test]fn hub_api_secret_store_and_redaction(){
         let d=tempfile::tempdir().unwrap();
         let dir=d.path().canonicalize().unwrap();
