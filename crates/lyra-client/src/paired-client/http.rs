@@ -200,7 +200,7 @@ enum SlotAction {
 }
 
 async fn additional_action(State(state): State<Shared>, Path(slot):Path<usize>, Json(input):Json<SlotAction>) -> Result<StatusCode,ApiError> {
-    if slot==0 || controller(&state,slot).is_none() { return Err(failed("Unknown additional compute slot")); }
+    if controller(&state,slot).is_none() { return Err(failed("Unknown compute slot")); }
     let action=match input {
         SlotAction::Probe{endpoint}=>connection::Action::Probe(endpoint),
         SlotAction::Pair{endpoint,code}=>{
@@ -369,10 +369,16 @@ async fn forget(State(state): State<Shared>) -> Result<StatusCode, ApiError> {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct EngineRequest { engine: Engine, action: EngineAction }
+struct EngineRequest { engine: Engine, action: EngineAction, #[serde(default)] node_id:Option<String> }
 
 async fn engine(State(state): State<Shared>, Json(input): Json<EngineRequest>) -> Result<Json<Value>, ApiError> {
-    let handle = ready_handle(&state).ok_or((StatusCode::SERVICE_UNAVAILABLE, "Compute PC is not ready".into()))?;
+    let handle = match input.node_id.as_deref(){
+        Some(id)=>all_controllers(&state).find(|control|{
+            let view=control.view.borrow();
+            view.node_id.as_deref()==Some(id)&&!view.busy&&!view.failed_cleanup
+        }).and_then(|control|control.ready_handle()),
+        None=>ready_handle(&state), // old owner clients
+    }.ok_or((StatusCode::SERVICE_UNAVAILABLE,"Selected Compute node is not ready".into()))?;
     // Only the owner UI can submit this request, not the MCP bearer.
     // Once submitted, a cancelled browser request must not cancel the
     // RPC waiter and thereby close the whole connection epoch.
