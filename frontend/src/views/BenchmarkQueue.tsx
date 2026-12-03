@@ -53,7 +53,7 @@ export function BenchmarkQueue({ data, run, mode, names, inspected }: { data: Me
   }
   const batch = run?.benchmark_batch;
   const label = (name: string) => data.inference_model_labels?.[name] ?? name.replace(/^rustingstrata::/, '');
-  return <section className="panel compute-benchmark" data-collapsed={collapsed}>
+  return <section id="benchmark-panel" className="panel compute-benchmark model-benchmark" data-collapsed={collapsed}>
     <header className="panel-header"><h2>Бенчмарк</h2><span className="secondary">{selected.length}/{names.length}</span><button type="button" className="compute-more" aria-expanded={!collapsed} aria-label={collapsed?'Развернуть бенчмарк':'Свернуть бенчмарк'} onClick={toggle}>{collapsed?'▸':'▾'}</button></header>
     <div className="panel-body react-editor-body" hidden={collapsed}>
       <Analysis key={mode} mode={mode}/>

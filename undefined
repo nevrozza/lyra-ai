@@ -1,0 +1,26 @@
+undefined
+/* Match surviving pre-migration rules to the actual React tree. */
+.compute-dashboard .react-project-toggle > .compute-tree-label,.compute-dashboard .react-chat-row > .compute-tree-label {display:block;flex:1 1 0;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.compute-dashboard .compute-tree-icon {vertical-align:-2px;margin-right:6px;flex:none;}
+.compute-dashboard .react-project-toggle > .project-group-chevron {flex:0 0 10px;text-align:center;transition:transform var(--motion-normal) var(--motion-ease);}
+.compute-dashboard .react-project-toggle[aria-expanded="true"] > .project-group-chevron {transform:rotate(90deg);}
+.compute-dashboard .compute-group-heading .react-project-toggle {font-weight:550;}
+.compute-dashboard .react-project-action > :is(.project-entry-add,.project-entry-more) {width:25px;min-height:30px;font-size:1rem;}
+.compute-dashboard .react-project-tree {gap:5px;}
+.compute-dashboard .project-new {margin-bottom:7px;}
+.compute-dashboard .compute-mode-host:empty {display:none;}
+.compute-dashboard .project-selection .project-mode {margin:0;}
+.compute-dashboard .compute-history-message > .project-message-time {order:1;padding:0 4px;opacity:0;transition:opacity .12s;}
+.compute-dashboard .compute-history-message:is(:hover,:focus-within) > .project-message-time {opacity:1;}
+.compute-dashboard .compute-history-message > .compute-message-author {padding:0 4px;color:var(--muted);font-weight:550;font-size:.74rem;}
+.compute-dashboard .compute-history-message[data-role="user"] > .compute-message-author {justify-self:end;}
+.compute-dashboard .compute-history-message[data-role="assistant"] > .project-markdown {padding:3px 4px;}
+.compute-dashboard .compute-history-message[data-role="notice"] {text-align:center;}
+.compute-dashboard .compute-history-message[data-role="notice"] > p {padding:4px 0;color:var(--muted);font-size:.78rem;}
+.compute-dashboard .compute-activity {width:min(100%,var(--reading-width));}
+.compute-dashboard .compute-history-message[data-role="user"] > .project-markdown {padding:11px 14px;}
+.compute-dashboard .react-messages:has(.compute-history-message) {overflow-anchor:auto;}
+.compute-dashboard .compute-benchmark.model-benchmark {padding:0;}
+@media (hover:none){.compute-dashboard .compute-history-message > .project-message-time{opacity:1;}}
+@media(max-width:720px){.compute-dashboard .topbar {position:static;}.compute-dashboard .react-messages{gap:16px;}.compute-dashboard .react-message .project-markdown{font-size:.92rem;}.compute-dashboard .react-project-grid{position:relative;}.compute-dashboard .react-project-tree[data-mobile-open="true"] {position:absolute;top:0;left:0;z-index:3;width:min(320px,95%);max-height:56dvh;box-sizing:border-box;border:1px solid var(--line);border-radius:0 0 12px 12px;box-shadow:8px 12px 30px #0009;}.compute-dashboard .react-chat{grid-column:1;}}
+@media(prefers-reduced-motion:reduce){.compute-dashboard .react-project-toggle > .project-group-chevron,.compute-dashboard .compute-history-message > .project-message-time {transition:none;}}

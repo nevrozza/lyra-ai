@@ -1,5 +1,5 @@
 import { useQuery } from '@tanstack/react-query';
-import { Fragment, memo, useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { readScoped } from '../api/read';
 import type { Catalog, Chat, Message, Project } from '../api/types';
 import { chatKey, scopeKey, type Scope } from '../api/scope';
@@ -30,6 +30,7 @@ export function Projects() {
   const revision=useUi(state=>state.layoutRevision);
   const seenReset=useRef(revision);
   useLayoutEffect(()=>{if(seenReset.current!==revision){seenReset.current=revision;setSidebarOpen(!matchMedia('(max-width: 720px)').matches);}},[revision]);
+  useEffect(()=>{const media=matchMedia('(max-width: 720px)');const resize=()=>setSidebarOpen(!media.matches);const escape=(e:KeyboardEvent)=>{if(e.key==='Escape'&&media.matches&&!document.querySelector('dialog[open], :popover-open'))setSidebarOpen(false);};media.addEventListener('change',resize);document.addEventListener('keydown',escape);return()=>{media.removeEventListener('change',resize);document.removeEventListener('keydown',escape);};},[]);
   const activeCount=useConnection(state=>scope?Object.keys(snapshotFor(state,scope)?.delegations??{}).length:0);
   return <section className="panel react-projects">
     <header className="panel-header"><h2>Проекты</h2>
@@ -93,7 +94,7 @@ function ProjectScope({ scope,sidebarOpen,onSelect }: { scope: Scope;sidebarOpen
       <button className="react-chat-row" type="button"
         aria-pressed={project.id === selectedProjectId && chat.id === selectedChatId}
         onClick={() => {select(id, { project: project.id, chat: chat.id });onSelect();}}>
-        <span title={chat.name}>{chat.group?project.sessions.filter(s=>s.group?.id===chat.group?.id).sort((a,b)=>a.id-b.id).findIndex(s=>s.id===chat.id)+1+'. ':''}{chat.name}</span><TreeStatus scope={scope} project={project} chats={[chat]}/>
+        <span className="compute-tree-label" title={chat.name}><TreeIcon kind="chat"/>{chat.group?project.sessions.filter(s=>s.group?.id===chat.group?.id).sort((a,b)=>a.id-b.id).findIndex(s=>s.id===chat.id)+1+'. ':''}{chat.name}</span><TreeStatus scope={scope} project={project} chats={[chat]}/>
       </button>
       <ProjectChatActions scope={scope} project={project} chat={chat} writable={writable}/>
     </div>;
@@ -112,12 +113,12 @@ function ProjectScope({ scope,sidebarOpen,onSelect }: { scope: Scope;sidebarOpen
             const { ungrouped, groups } = groupChats(visibleChats(project));
             const isCollapsed = collapsed?.includes(project.id) ?? false;
             const chats=visibleChats(project);
-            return <Fragment key={project.id}><div className="react-project-heading"><button className="react-project-toggle" type="button" aria-expanded={!isCollapsed} onClick={()=>toggleProject(id,project.id)}><span aria-hidden="true">{isCollapsed?'▸':'▾'}</span><span>{project.name}</span><TreeStatus scope={scope} project={project} chats={chats}/></button>
+            return <Fragment key={project.id}><div className="react-project-heading"><button className="react-project-toggle" type="button" aria-expanded={!isCollapsed} onClick={()=>toggleProject(id,project.id)}><span className="compute-tree-label"><TreeIcon kind="project"/>{project.name}</span><span className="project-group-chevron" aria-hidden="true">▸</span><TreeStatus scope={scope} project={project} chats={chats}/></button>
               <ProjectActions scope={scope} project={project} writable={writable} archiveView={archived}/></div>
               <div className="project-tree-branch" data-collapsed={isCollapsed} inert={isCollapsed} aria-hidden={isCollapsed}><div>
               {ungrouped.map(chat => chatButton(project, chat))}
               {groups.map(([groupId, group])=>{const groupKey=project.id+'/'+groupId,closed=collapsedGroups?.includes(groupKey)??false;return <div className="compute-group" key={groupId}>
-                <div className="compute-group-heading"><button className="react-project-toggle" type="button" aria-expanded={!closed} title={group.name} onClick={()=>toggleGroup(id,groupKey)}><span aria-hidden="true">{closed?'▸':'▾'}</span><span>{group.name}</span><TreeStatus scope={scope} project={project} chats={group.chats}/></button>
+                <div className="compute-group-heading"><button className="react-project-toggle" type="button" aria-expanded={!closed} title={group.name} onClick={()=>toggleGroup(id,groupKey)}><span className="compute-tree-label"><TreeIcon kind="group"/>{group.name}</span><span className="project-group-chevron" aria-hidden="true">▸</span><TreeStatus scope={scope} project={project} chats={group.chats}/></button>
                 <ProjectGroupActions scope={scope} project={project} group={{id:groupId,name:group.name}} writable={writable} archiveView={archived}/></div>
                 <div className="project-tree-branch" data-collapsed={closed} inert={closed} aria-hidden={closed}><div className="compute-group-chats"><GroupContextEntry scope={scope} project={project} group={{id:groupId,name:group.name}} writable={writable&&!archived&&!project.archived}/>{group.chats.map(chat=>chatButton(project,chat))}</div></div>
               </div>})}
@@ -156,6 +157,7 @@ function History({ scope, project, chat }: { scope: Scope; project: Project; cha
   const working=useConnection(state=>Object.values(snapshotFor(state,scope)?.delegations??{}).some(task=>task.project_session_id===chat.id||(owner&&task.project_session_id===owner.id)));
   const blocks=useMemo(()=>groupHistory(history.data??[]),[history.data]);
   const viewport = useRef<HTMLDivElement>(null);
+  const [modeHost,setModeHost]=useState<HTMLDivElement|null>(null);
   const ownHost=useRef<HTMLDivElement|null>(null);
   const commandHost=useCallback((element:HTMLDivElement|null)=>{
     if(element&&scope.kind==='local'){
@@ -181,7 +183,7 @@ function History({ scope, project, chat }: { scope: Scope; project: Project; cha
   }, [history.data, ui.pending, scrollKey]);
 
   return <article className="react-chat">
-    <ProjectHeader scope={scope} project={project} chat={chat} owner={owner}/>
+    <ProjectHeader scope={scope} project={project} chat={chat} owner={owner} modeRef={setModeHost}/>
     <div className="compute-reading-wrap"><QueryState data={history.data} pending={history.isPending} error={history.error}>
       <div className="react-messages" ref={viewport} onScroll={event => {
         const node = event.currentTarget;
@@ -201,7 +203,7 @@ function History({ scope, project, chat }: { scope: Scope; project: Project; cha
     </QueryState>{!following&&<button type="button" className="unload project-scroll-bottom" aria-label="К последним сообщениям" title="К последним сообщениям" onClick={()=>{follow.current=true;setFollowing(true);if(viewport.current)viewport.current.scrollTop=viewport.current.scrollHeight;}}>↓</button>}</div>
     {owner?.job&&<TaskDetails job={owner.job}/>}
     {(project.archived||chat.archived)&&<p className="secondary project-feedback compute-archive-notice">Чат в архиве · только чтение.</p>}
-    <ChatComposer scope={scope} project={project} chat={chat} owner={owner}/>
+    <ChatComposer scope={scope} project={project} chat={chat} owner={owner} modeHost={modeHost}/>
   </article>;
 }
 
@@ -232,7 +234,7 @@ const HistoryMessage = memo(function HistoryMessage({ message,id }: { message: M
   </section>;
 });
 
-function ProjectHeader({scope,project,chat,owner}:{scope:Scope;project:Project;chat:Chat;owner?:Chat}){
+function ProjectHeader({scope,project,chat,owner,modeRef}:{scope:Scope;project:Project;chat:Chat;owner?:Chat;modeRef:(node:HTMLDivElement|null)=>void}){
   const model=useConnection(state=>Object.values(snapshotFor(state,scope)?.delegations??{}).find(task=>task.project_session_id===chat.id||(owner&&task.project_session_id===owner.id))?.model);
   const paths=[...new Set([...(chat.folder?[chat.folder]:[]),...project.folders])];
   return <header className="project-selection"><div className="project-heading"><h3>{chat.name}</h3>
@@ -242,7 +244,7 @@ function ProjectHeader({scope,project,chat,owner}:{scope:Scope;project:Project;c
       {!!(paths.length||owner?.job?.after?.length)&&<CompactPopover label="Рабочие папки и зависимости" width={340} className="compute-workspace-button" button={<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>}>
         {()=> <><p className="secondary">Рабочие папки</p>{paths.map(path=><code className="compute-workspace-path" key={path}>{path}</code>)}{!!owner?.job?.after?.length&&<p className="secondary">Зависимости: {owner.job.after.join(', ')}</p>}</>}
       </CompactPopover>}
-    </div></div></header>;
+    </div></div><div className="project-controls compute-mode-host" ref={modeRef}/></header>;
 }
 
 function TreeStatus({scope,project,chats}:{scope:Scope;project:Project;chats:Chat[]}){
@@ -254,3 +256,5 @@ function TreeStatus({scope,project,chats}:{scope:Scope;project:Project;chats:Cha
  const value=sending?'busy':status;if(!value)return null;const label=value==='busy'?'В работе или в очереди':value==='error'?'Ошибка или требуется действие':'Успешно завершено';
  return <span className={'project-tree-status compute-tree-status '+(value==='busy'?'project-spinner':value==='error'?'project-tree-error':'project-tree-done')} data-state={value} role="img" aria-label={label} title={label}>{value==='error'?'×':value==='done'?'✓':''}</span>;
 }
+
+function TreeIcon({kind}:{kind:'project'|'group'|'chat'}){return <svg className="compute-tree-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round" aria-hidden="true">{kind==='project'?<path d="M3 6h7l2 2h9v12H3z"/>:kind==='group'?<><rect x="5" y="5" width="14" height="14" rx="3"/><path d="M9 10h6M9 14h6"/></>:<path d="M4 4h16v13H9l-5 4z"/>}</svg>}
