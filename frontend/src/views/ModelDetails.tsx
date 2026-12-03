@@ -1,4 +1,5 @@
-import { useState } from 'react';
+import { useModelDraft } from '../state/model-drafts';
+import {confirmAction} from '../components/confirm';
 import { actionRequest, isRs, modelPrefix, sameModel } from '../api/model-paths';
 import { canControlModels } from '../api/global';
 import type { Metrics } from '../api/types';
@@ -27,12 +28,14 @@ export function modelLive(name: string, data: Metrics) {
 export function ModelDetails({ name, data, run }: { name: string; data: Metrics; run?: ModelActivity }) {
   const record = useModelRecord(name);
   const action = useModelMutation();
-  const [context, setContext] = useState<number | null | undefined>();
+  const {draft,patch}=useModelDraft(name);
+  const {context,description,alias,editingName=false,editingDescription=false}=draft;
   const contextDisclosure=usePanelCollapse('model-context',true),contextOpen=!contextDisclosure.collapsed;
-  const [description, setDescription] = useState<string>();
-  const [alias, setAlias] = useState<string>();
-  const [editingName,setEditingName]=useState(false);
-  const [editingDescription,setEditingDescription]=useState(false);
+  const setContext=(context:number|null|undefined)=>patch({context});
+  const setDescription=(description:string|undefined)=>patch({description});
+  const setAlias=(alias:string|undefined)=>patch({alias});
+  const setEditingName=(editingName:boolean)=>patch({editingName});
+  const setEditingDescription=(editingDescription:boolean)=>patch({editingDescription});
   const estimate = useEstimate(name, contextOpen);
   const rs = isRs(name), residency = data.rustingstrata_residency;
   const loaded = loadedModel(name, data);
@@ -48,7 +51,7 @@ export function ModelDetails({ name, data, run }: { name: string; data: Metrics;
   const memory = tokens == null ? estimate.data?.auto_memory : estimate.data?.memory_by_context?.[tokens];
   const aliasValue = Object.hasOwn(data.model_aliases ?? {}, name) ? data.model_aliases![name] : '';
   async function control(kind: 'load' | 'unload' | 'pin' | 'unpin') {
-    if (kind === 'unload' && rs && !window.confirm('Выгрузка перезапустит RustingStrata и освободит все его модели. Продолжить?')) return;
+    if (kind === 'unload' && rs && !await confirmAction('Выгрузка перезапустит RustingStrata и освободит все его модели. Продолжить?')) return;
     const request = actionRequest(name, kind);
     await action.perform(request.path, request.body, name);
   }
@@ -59,6 +62,7 @@ export function ModelDetails({ name, data, run }: { name: string; data: Metrics;
   const running=run?.operation_model===name&&run.model_action;
   const state=running==='load'||running==='pin'||(rs&&residency?.model===name&&residency.loading)?'loading':loaded?'resident':installed?'idle':'unknown';
   const display=data.inference_model_labels?.[name]||name.replace(/^rustingstrata::/,'');
+  const dirty=editingName||editingDescription||context!==undefined;
   async function saveName(value:string){
     if((await action.perform('/model/display-name',{model:name,display_name:value.trim()},name)).ok){setAlias(undefined);setEditingName(false);}
   }
@@ -66,7 +70,7 @@ export function ModelDetails({ name, data, run }: { name: string; data: Metrics;
     if((await action.perform(rs?modelPrefix(name)+'/preferences':'/model/description',rs?{model:name,description}:{description},name)).ok){setDescription(undefined);setEditingDescription(false);}
   }
   return <section id="selected-model" className="react-model-detail compute-selected-model">
-    <div className="model-name-row"><strong className="model-name">{display}</strong><button type="button" className="unload" disabled={!canControlModels()||action.pending} onClick={()=>{setAlias(aliasValue);setEditingName(true);}} aria-label="Редактировать имя модели" title="Редактировать имя модели"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true"><path d="m14 5 5 5M4 20l5-1L20 8l-5-5L4 14z"/></svg> Имя</button></div>
+    <div className="model-name-row"><strong className="model-name">{display}</strong>{dirty&&<span className="secondary lyra-draft-label">Черновик</span>}<button type="button" className="unload" disabled={!canControlModels()||action.pending} onClick={()=>{setAlias(aliasValue);setEditingName(true);}} aria-label="Редактировать имя модели" title="Редактировать имя модели"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true"><path d="m14 5 5 5M4 20l5-1L20 8l-5-5L4 14z"/></svg> Имя</button></div>
     {editingName&&<form className="compute-alias-form react-editor-body" onSubmit={event=>{event.preventDefault();void saveName(alias??'');}}>
       <label>Отображаемое имя<input autoFocus type="text" maxLength={80} value={alias??aliasValue} onChange={event=>setAlias(event.target.value)}/></label>
       <small className="secondary">{name.replace(/^rustingstrata::/,'')}</small>

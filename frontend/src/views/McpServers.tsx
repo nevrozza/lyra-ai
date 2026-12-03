@@ -7,7 +7,7 @@ import { useConnection } from '../state/connections';
 import { useToolMutation,toolKey } from '../state/tools';
 import { activatingServers,parseConfig,replaceServer,safeEndpoint,type McpConfig,type McpServer } from '../state/mcp-config';
 import { QueryState } from '../components/QueryState';
-import { Dialog } from './ProjectActions';
+import { Dialog } from '../components/Dialog';
 import { Switch } from '../components/Switch';
 import { McpServerForm } from '../components/McpServerForm';
 const endpoint='/settings/mcp-servers';

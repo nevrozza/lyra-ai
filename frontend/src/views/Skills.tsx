@@ -6,7 +6,7 @@ import { useTool,useToolMutation } from '../state/tools';
 import { toolWritable } from '../api/tools';
 import { QueryState } from '../components/QueryState';
 import { Switch } from '../components/Switch';
-import { Dialog } from './ProjectActions';
+import { Dialog } from '../components/Dialog';
 import { Markdown } from '../components/Markdown';
 interface Skill{name:string;description:string;enabled:boolean;builtin:boolean;role_template:boolean;package_files?:number;package_bytes?:number}
 interface Entry{path:string;file:File}

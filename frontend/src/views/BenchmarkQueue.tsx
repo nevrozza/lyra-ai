@@ -11,7 +11,7 @@ import { modelBusy, modelLive } from './ModelDetails';
 import { benchmarkMemoryBlocked, moveModel, selectedModels } from '../state/benchmark-order';
 import { CollapseButton, usePanelCollapse, PersistentDetails } from '../components/PanelCollapse';
 import { useConnection } from '../state/connections';
-import { Dialog } from './ProjectActions';
+import { Dialog } from '../components/Dialog';
 import { Markdown } from '../components/Markdown';
 import { QueryState } from '../components/QueryState';
 
@@ -50,6 +50,7 @@ export function BenchmarkQueue({ data, run, mode, names, inspected }: { data: Me
   }
   const batch = run?.benchmark_batch;
   const [dragged,setDragged]=useState<string>();
+  const choices=[...selected,...names.filter(name=>!selected.includes(name))];
   const [started,setStarted]=useState<number>();
   const [clock,setClock]=useState(Date.now);
   useEffect(()=>{if(!run?.benchmark_running){setStarted(undefined);return;}const now=Date.now();setStarted(now);setClock(now);const timer=setInterval(()=>setClock(Date.now()),1000);return()=>clearInterval(timer);},[run?.benchmark_running]);
@@ -65,12 +66,12 @@ export function BenchmarkQueue({ data, run, mode, names, inspected }: { data: Me
           <button type="button" className="unload" disabled={blocked} onClick={() => choose([...new Set([...selected, ...names.filter(name => modelLive(name, data))])])}>Все</button>
           <button type="button" className="unload" disabled={blocked} onClick={() => choose(undefined)}>Только текущая</button>
         </div>
-        <div className="benchmark-model-choices" role="group" aria-label="Модели для последовательного бенчмарка">{names.map(name => { const i = selected.indexOf(name); return <div key={name} className="benchmark-choice-row" draggable={!blocked&&i>=0} onDragStart={e=>{if(blocked||i<0)return;setDragged(name);e.dataTransfer.effectAllowed='move';e.dataTransfer.setData('text/plain',name);}} onDragEnd={()=>setDragged(undefined)} onDragOver={e=>{if(!blocked&&dragged&&i>=0){e.preventDefault();e.dataTransfer.dropEffect='move';}}} onDrop={e=>{e.preventDefault();if(!blocked&&dragged&&i>=0&&selected.includes(dragged)&&dragged!==name){const next=selected.filter(n=>n!==dragged);next.splice(i,0,dragged);choose(next);}setDragged(undefined);}}>
+        <div className="benchmark-model-choices" role="group" aria-label="Модели для последовательного бенчмарка">{choices.map(name => { const i = selected.indexOf(name); return <div key={name} className="benchmark-choice-row" data-selected={i>=0} data-dragged={dragged===name} draggable={!blocked&&i>=0} onDragStart={e=>{if(blocked||i<0)return;setDragged(name);e.dataTransfer.effectAllowed='move';e.dataTransfer.setData('text/plain',name);}} onDragEnd={()=>setDragged(undefined)} onDragOver={e=>{if(!blocked&&dragged&&i>=0){e.preventDefault();e.dataTransfer.dropEffect='move';}}} onDrop={e=>{e.preventDefault();if(!blocked&&dragged&&i>=0&&selected.includes(dragged)&&dragged!==name){const next=selected.filter(n=>n!==dragged);next.splice(i,0,dragged);choose(next);}setDragged(undefined);}}>
           <label><input type="checkbox" checked={i >= 0} disabled={blocked || (i < 0 && !modelLive(name, data))} onChange={event => choose(event.target.checked ? [...selected, name] : selected.filter(item => item !== name))}/>
-            <span className="benchmark-choice-number">{i >= 0 ? i + 1 : ''}</span><span>{label(name)}</span></label>
+            <span className="benchmark-choice-number">{i >= 0 ? i + 1 : ''}</span><span>{label(name)}{i>=0&&<small className="secondary lyra-queue-engine">{isRs(name)?'RS':'Ollama'}</small>}</span></label>
           {i >= 0 && <><button type="button" className="benchmark-order-button" aria-label={'Раньше: ' + label(name)} disabled={blocked || i === 0} onClick={() => choose(moveModel(selected, name, -1))}>↑</button>
             <button type="button" className="benchmark-order-button" aria-label={'Позже: ' + label(name)} disabled={blocked || i === selected.length - 1} onClick={() => choose(moveModel(selected, name, 1))}>↓</button></>}
-        </div>; })}</div><p className="secondary">Замеры идут по списку, по одной модели. Закреплённые модели и посторонние раннеры нужно выгрузить заранее.</p></div>
+        </div>; })}</div><p className="secondary">Выбранные модели показаны в фактическом порядке запуска. Перетащи строку или используй стрелки. Закреплённые модели и посторонние раннеры нужно выгрузить заранее.</p></div>
       </PersistentDetails>
       <div className="model-actions benchmark-actions">
         <button type="button" className="unload" disabled={Boolean(reason)} onClick={() => void action.perform('/model/benchmark/ordered', { models: selected, quick: false }, inspected)}>Полный</button>

@@ -43,6 +43,8 @@ export interface ToolTrace {
 export interface Delegation {
   model: string;
   phase: string;
+  phase_history?: { phase: string; elapsed_ms: number }[];
+  context_selection?: { tokens: number; source: string; reason: string };
   project_session_id: number | null;
   history_revision: number;
   stopping?: boolean;

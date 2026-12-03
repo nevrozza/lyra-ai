@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
+    time::Instant,
 };
 
 use serde::{Deserialize, Serialize};
@@ -97,8 +98,20 @@ pub(crate) enum RunPhase {
 }
 
 #[derive(Serialize)]
+struct PhaseTiming {
+    phase: RunPhase,
+    elapsed_ms: u64,
+}
+
+#[derive(Serialize)]
 struct Delegation {
     phase: RunPhase,
+    phase_history: Vec<PhaseTiming>,
+    #[serde(skip)]
+    phase_started: Instant,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context_selection: Option<ContextSelection>,
+
     model: String,
     project_session_id: Option<u64>,
     stopping: bool,
@@ -117,6 +130,13 @@ struct Delegation {
     parallel: bool,
     #[serde(skip)]
     context_tokens: Option<u32>,
+}
+
+#[derive(Serialize)]
+struct ContextSelection {
+    tokens: u32,
+    source: String,
+    reason: String,
 }
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
@@ -271,8 +291,19 @@ impl Snapshot {
     pub(crate) fn set_delegation_phase(&mut self, id: u64, phase: RunPhase) -> bool {
         let Some(active) = self.delegations.get_mut(&id) else { return false; };
         if active.phase == phase { return false; }
+        let now = Instant::now();
+        let elapsed_ms = active.phase_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        if active.phase_history.len() >= 32 { active.phase_history.remove(0); }
+        active.phase_history.push(PhaseTiming { phase: active.phase, elapsed_ms });
+        active.phase_started = now;
         active.phase = phase;
         true
+    }
+
+    pub(crate) fn set_context_selection(&mut self, id: u64, tokens: u32, source: &str, reason: &str) {
+        if let Some(active) = self.delegations.get_mut(&id) {
+            active.context_selection = Some(ContextSelection { tokens, source: source.to_owned(), reason: reason.to_owned() });
+        }
     }
 
     pub fn set_delegation_context_tokens(&mut self, id: u64, tokens: Option<u32>) {
@@ -295,6 +326,9 @@ impl Snapshot {
             self.next_delegation,
             Delegation {
                 phase: RunPhase::Preparing,
+                phase_history: Vec::new(),
+                phase_started: Instant::now(),
+                context_selection: None,
                 model: model.to_owned(),
                 project_session_id,
                 stopping: false,
@@ -875,5 +909,13 @@ mod phase_tests {
         assert!(!state.set_delegation_phase(id, RunPhase::AwaitingFirstToken));
         assert_eq!(serde_json::to_value(&state).unwrap()["delegations"][id.to_string()]["phase"], "awaiting_first_token");
         assert!(state.set_delegation_phase(id, RunPhase::Generating));
+        state.set_context_selection(id, 8192, "measured", "fits");
+        let json = serde_json::to_value(&state).unwrap();
+        let run = &json["delegations"][id.to_string()];
+        assert_eq!(run["phase_history"].as_array().unwrap().len(), 2);
+        assert_eq!(run["phase_history"][0]["phase"], "preparing");
+        assert!(run["phase_history"][0]["elapsed_ms"].is_u64());
+        assert_eq!(run["phase_history"][1]["phase"], "awaiting_first_token");
+        assert_eq!(run["context_selection"]["tokens"], 8192);
     }
 }

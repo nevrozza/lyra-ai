@@ -3,7 +3,7 @@ import { useEstimate, type BenchmarkRecord, type ProviderPoint } from '../state/
 import { benchmarkSummary } from '../state/benchmark-summary';
 import { FixedReport, AgentResults } from './DetailedBenchmarks';
 import { EvidenceBody } from './RuntimeEvidence';
-import { Dialog } from './ProjectActions';
+import { Dialog } from '../components/Dialog';
 const fmt = (n?: number) => n == null || !Number.isFinite(n) ? '—' : n.toLocaleString('ru-RU', { maximumFractionDigits: 1 });
 const mem = (n?: number) => n == null ? '—' : fmt(n / 2 ** 30) + ' GiB';
 const seconds = (n?: number) => n == null ? '—' : fmt(n / 1000) + ' с';
@@ -56,7 +56,7 @@ export const BenchmarkResults = memo(function BenchmarkResults({ record, name, b
         ['Code Mode',overview.recommendation??(report?'Нет рекомендации':undefined)],
         ['Ревью',overview.reviews?overview.reviewPassed+'/'+overview.reviews:undefined],
         ['Длинный контекст',overview.longPercent==null?undefined:overview.longPercent+'%']]}/></section>
-    <button type="button" className="unload benchmark-details-open" aria-haspopup="dialog" onClick={()=>{setTab('quick');setSubtab('performance');setDetails(true);}}>Подробные результаты</button>
+    <button type="button" className="unload benchmark-details-open" aria-haspopup="dialog" onClick={()=>setDetails(true)}>Подробные результаты</button>
     {details&&<Dialog title="Результаты бенчмарка" className="benchmark-details-dialog" busy={false} onClose={()=>{setDetails(false);}}>
     <p className="secondary">{name.replace(/^rustingstrata::/,'')}</p>
     <div className="project-filters benchmark-detail-tabs" role="group" aria-label="Раздел результатов">{(['quick','full','runtime'] as const).map(item=><button type="button" key={item} aria-pressed={tab===item} onClick={()=>setTab(item)}>{item==='quick'?'Быстрый':item==='full'?'Полный':'Статистика работы'}</button>)}</div>
