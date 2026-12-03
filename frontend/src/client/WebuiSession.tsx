@@ -8,7 +8,7 @@ import {NodeCard} from './NodeCard';
 export function WebuiSession({status,onClose}:{status?:Status;onClose?():void}){
  const action=useClientAction('webui-session');
  const [origin,setOrigin]=useState(''),[selected,setSelected]=useState('');
- const [mode,setMode]=useState<'json'|'stream'>('stream');
+ const [mode,setMode]=useState<'json'|'stream'|'tools'>('stream');
  const [showChat,setShowChat]=useState(false);
  const s=status?.webui_session;
  const disabled=!s||action.pending||s.busy;
@@ -36,12 +36,12 @@ export function WebuiSession({status,onClose}:{status?:Status;onClose?():void}){
    {showChat&&<ApiChat key={s.origin??'webui'} webui connection={{id:'webui-native',name:'Open WebUI',base_url:s.origin??'',protocol:'compatible',has_key:false,models:s.models,probing:false,execution_enabled:false,chat_active:s.chat_active,assignment_active:s.busy&&!s.chat_active}}/>}
    {!!s.models?.length&&<div className="client-item react-editor-body">
     <strong>Диагностика генерации</strong>
-    <p className="secondary">Один запрос с фиксированным тестовым сообщением LYRA_OK. Без файлов, истории и инструментов. Запрос может расходовать лимит аккаунта.</p>
+    <p className="secondary">{mode==='tools'?'Два запроса: модель должна вызвать безопасный тестовый инструмент Client и вернуть его случайный результат. Без файлов и истории проекта. Успех не включает Work автоматически.':'Один запрос с фиксированным тестовым сообщением LYRA_OK. Без файлов, истории и инструментов.'} Проверка может расходовать лимит аккаунта.</p>
     <label>Модель<select value={model} disabled={disabled} onChange={e=>setSelected(e.target.value)}>{s.models.map(m=><option key={m} value={m}>{m}</option>)}</select></label>
-    <label>Режим<select value={mode} disabled={disabled} onChange={e=>setMode(e.target.value as 'json'|'stream')}><option value="stream">Streaming (SSE)</option><option value="json">Обычный ответ (JSON)</option></select></label>
-    <button disabled={disabled||!model} onClick={()=>void action.perform('/local/webui-session',{action:'diagnose',model,mode})}>Проверить генерацию</button>
+    <label>Режим<select value={mode} disabled={disabled} onChange={e=>setMode(e.target.value as 'json'|'stream'|'tools')}><option value="stream">Streaming (SSE)</option><option value="json">Обычный ответ (JSON)</option><option value="tools">Вызов инструмента (Work)</option></select></label>
+    <button disabled={disabled||!model} onClick={()=>void action.perform('/local/webui-session',{action:'diagnose',model,mode})}>{mode==='tools'?'Проверить tool calling':'Проверить генерацию'}</button>
     {d&&<div className="react-editor-body">
-     <strong>{labels[d.status]??d.status}</strong><span className="secondary">{d.model} · {d.mode} · {(d.elapsed_ms/1000).toFixed(2)} с{d.first_text_ms!=null?' · первый текст '+(d.first_text_ms/1000).toFixed(2)+' с':''}</span>
+     <strong>{d.mode==='tools'&&d.status==='passed'?'Вызов и возврат результата подтверждены':labels[d.status]??d.status}</strong><span className="secondary">{d.model} · {d.mode} · {(d.elapsed_ms/1000).toFixed(2)} с{d.first_text_ms!=null?' · первый текст '+(d.first_text_ms/1000).toFixed(2)+' с':''}</span>
      {d.text&&<pre className="react-message-text">{d.text}</pre>}
      {d.reasoning_chars>0&&<span className="secondary">Получено символов reasoning: {d.reasoning_chars}</span>}
      {d.usage&&<span className="secondary">Токены: {d.usage.prompt_tokens??'—'} вход · {d.usage.completion_tokens??'—'} выход · {d.usage.total_tokens??'—'} всего</span>}
