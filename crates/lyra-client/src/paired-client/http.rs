@@ -68,6 +68,7 @@ pub(super) fn routes(state: Shared) -> Router {
         .route("/local/webui-chat",post(webui_chat))
         .route("/local/api-project-grant",post(set_api_project_grant))
         .route("/local/viewer", get(viewer_status))
+        .route("/local/viewer/{node_id}",get(node_viewer_status))
         .route("/local/token", post(token))
         .route("/local/probe", post(probe))
         .route("/local/pair", post(pair))
@@ -496,7 +497,17 @@ async fn client_chat(State(state): State<Shared>, Json(input): Json<ChatInput>) 
 }
 
 async fn viewer_status(State(state): State<Shared>) -> Result<Json<Value>, ApiError> {
-    let handle = ready_handle(&state).ok_or((StatusCode::SERVICE_UNAVAILABLE, "Compute PC is not connected".into()))?;
+    viewer_snapshot(ready_handle(&state))
+}
+async fn node_viewer_status(State(state):State<Shared>,Path(node_id):Path<String>)->Result<Json<Value>,ApiError>{
+    let handle=all_controllers(&state).find(|control|{
+        let view=control.view.borrow();
+        view.node_id.as_deref()==Some(node_id.as_str())&&!view.busy&&!view.failed_cleanup
+    }).and_then(|control|control.ready_handle());
+    viewer_snapshot(handle)
+}
+fn viewer_snapshot(handle:Option<Handle>)->Result<Json<Value>,ApiError>{
+    let handle=handle.ok_or((StatusCode::SERVICE_UNAVAILABLE,"Selected Compute node is not connected".into()))?;
     let status = handle.compute_status().ok_or((StatusCode::SERVICE_UNAVAILABLE, "No fresh compute status".into()))?;
     if status["viewer_enabled"].as_bool() != Some(true) {
         return Err((StatusCode::FORBIDDEN, "Network dashboard disabled on the PC".into()));
