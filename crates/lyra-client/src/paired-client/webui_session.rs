@@ -51,8 +51,11 @@ impl Record{
     }
 }
 fn request(server:&str,method:&str,path:&str,body:Option<Value>,token:Option<&str>)->io::Result<Value>{
+    request_with_timeout(server,method,path,body,token,Duration::from_secs(20))
+}
+fn request_with_timeout(server:&str,method:&str,path:&str,body:Option<Value>,token:Option<&str>,timeout:Duration)->io::Result<Value>{
     let agent=ureq::AgentBuilder::new().try_proxy_from_env(false).redirects(0)
-        .timeout_connect(Duration::from_secs(8)).timeout(Duration::from_secs(20)).build();
+        .timeout_connect(Duration::from_secs(8)).timeout(timeout).build();
     let mut req=agent.request(method,&format!("{server}{path}")).set("Accept","application/json");
     if let Some(t)=token{req=req.set("Authorization",&format!("Bearer {t}"));}
     let response=match if let Some(body)=body{req.send_json(body)}else{req.call()}{
@@ -186,7 +189,7 @@ fn diagnostic_request(record:&Record,model:&str,mode:ProbeMode,stop:&AtomicBool,
         ProbeMode::Stream=>api_stream::send_stream(&format!("{}/api/chat/completions",record.origin),&record.credentials.token,Protocol::Compatible,payload,false,stop,publish),
         ProbeMode::Json=>{
             if stop.load(Ordering::Acquire){return Err(invalid("Diagnostic cancelled"))}
-            let value=request(&record.origin,"POST","/api/chat/completions",Some(payload),Some(&record.credentials.token))?;
+            let value=request_with_timeout(&record.origin,"POST","/api/chat/completions",Some(payload),Some(&record.credentials.token),Duration::from_secs(120))?;
             if stop.load(Ordering::Acquire){return Err(invalid("Diagnostic cancelled"))}
             parse_json_completion(value)
         }
@@ -411,6 +414,42 @@ mod tests{
         let out=parse_json_completion(good.clone()).unwrap();assert_eq!(out.text,"LYRA_OK");assert_eq!(out.reasoning,"think");assert!(out.usage.unwrap().get("private").is_none());
         let mut bad=good.clone();bad["choices"][0]["message"]["tool_calls"]=json!([{"id":"call"}]);assert!(parse_json_completion(bad).is_err());
         let mut bad=good.clone();bad["choices"][0]["finish_reason"]=Value::Null;assert!(parse_json_completion(bad).is_err());
+    }
+    #[test]fn hub_webui_diagnostic_sends_only_fixed_stateless_request(){
+        use std::io::{BufRead,BufReader};
+        for mode in [ProbeMode::Json,ProbeMode::Stream]{
+            let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr=listener.local_addr().unwrap();
+            let server=std::thread::spawn(move||{
+                let (mut socket,_)=listener.accept().unwrap();
+                socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut reader=BufReader::new(&socket);let mut line=String::new();
+                reader.read_line(&mut line).unwrap();
+                assert!(line.starts_with("POST /api/chat/completions HTTP/1.1"));
+                let mut size=0usize;let mut authorized=false;
+                loop{
+                    line.clear();if reader.read_line(&mut line).unwrap()==0||line.trim().is_empty(){break}
+                    if let Some((name,value))=line.split_once(':'){
+                        if name.eq_ignore_ascii_case("content-length"){size=value.trim().parse().unwrap();}
+                        if name.eq_ignore_ascii_case("authorization"){authorized=value.trim()=="Bearer access-test";}
+                    }
+                }
+                assert!(authorized&&size>0&&size<4096);
+                let mut body=vec![0;size];reader.read_exact(&mut body).unwrap();drop(reader);
+                assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(),probe_payload("model-a",mode));
+                let (content_type,wire)=match mode{
+                    ProbeMode::Json=>("application/json",r#"{"choices":[{"message":{"role":"assistant","content":"LYRA_OK"},"finish_reason":"stop"}]}"#.to_owned()),
+                    ProbeMode::Stream=>("text/event-stream","data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"LYRA_OK\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_owned()),
+                };
+                write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{wire}",wire.len()).unwrap();
+            });
+            // Internal mock only: public session setup still requires HTTPS.
+            let record=Record{origin:format!("http://{addr}"),credentials:Credentials{session_id:uuid().unwrap(),token:"access-test".into(),token_type:"Bearer".into(),expires_at:now()+900,refresh_token:"not-sent".into(),refresh_expires_at:now()+3600},refresh_request:None};
+            let mut observed=false;
+            let out=diagnostic_request(&record,"model-a",mode,&AtomicBool::new(false),|o|{observed|=o.text=="LYRA_OK";}).unwrap();
+            assert_eq!(out.text,"LYRA_OK");assert_eq!(out.finish_reason.as_deref(),Some("stop"));
+            assert_eq!(observed,mode==ProbeMode::Stream);server.join().unwrap();
+        }
     }
     #[test]fn hub_webui_session_store_redacts_tokens(){
         let d=tempfile::tempdir().unwrap();let path=d.path().canonicalize().unwrap();
