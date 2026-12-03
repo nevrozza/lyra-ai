@@ -111,6 +111,18 @@ fn execution_nodes(state: &StateData, primary_ready: bool) -> Value {
             row["project_ids"]=json!(control.synced.borrow().keys().collect::<Vec<_>>());
         }
     }
+    let (reservations,_)=state.queue.scheduling_snapshot();
+    for row in nodes.as_array_mut().into_iter().flatten(){
+        let id=row["id"].as_str().unwrap_or_default();
+        let reservation=reservations.get(id).cloned().unwrap_or_else(||json!({"queued":0,"reserved":false,"assignment":null}));
+        let compute=all_controllers(state).find(|c|c.view.borrow().node_id.as_deref()==Some(id))
+            .and_then(|c|c.ready_handle()).and_then(|h|h.compute_status());
+        let busy=compute.as_ref().and_then(|s|s["busy"].as_bool());
+        row["schedule"]=reservation;
+        row["schedule"]["compute_busy"]=json!(busy);
+        row["schedule"]["active_compute_tasks"]=json!(compute.as_ref().and_then(|s|s["active_tasks"].as_u64()));
+        row["schedule"]["available_now"]=json!(row["execution_enabled"]==true&&row["schedule"]["reserved"]==false&&row["schedule"]["queued"]==0&&busy==Some(false)&&row["schedule"]["active_compute_tasks"]==0);
+    }
     nodes
 }
 
@@ -491,7 +503,8 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(mut message):
     if let Some(mut reply) = lyra_protocol::mcp::metadata(&message, true, || {
         let mut instructions = lyra_protocol::mcp::compute_instructions(
             "CLIENT_HUB: this client owns project registration, node identity and duties. list_execution_nodes and list_projects work offline. Use inspect(node_id) for each ready adapter's capabilities.");
-        instructions.push_str("\nPaired workflow: register_project is the current Codex project directory. Use register_project with create:true to create a missing project directory without a separate approval (existing parent required). Existing unregistered folders require owner approval. For new client graphs use the stable client_project_id and project_ids on execution_nodes. For existing task inspection, await, cancellation or retry use node_id and client_project_id together to reach the original authorized node; numeric project_id alone retains primary-PC compatibility. Do not retry denied or unavailable access without owner authorization. Read the local orchestrator guide for the exact workflow.");
+        instructions= instructions.replace("external or parallel steps","external or parallel steps within a single Compute host call");
+        instructions.push_str("\nThe orchestrator owns cross-node scheduling: inspect project policy, live node schedule and model evidence; explicitly assign independent branches to distinct eligible nodes and submit one Client graph with parallel:true and real after dependencies. A ready connection is not necessarily idle. Client enforces admission, FIFO and file safety; it never chooses a substitute model or node.\nPaired workflow: register_project is the current Codex project directory. Use register_project with create:true to create a missing project directory without a separate approval (existing parent required). Existing unregistered folders require owner approval. For new client graphs use the stable client_project_id and project_ids on execution_nodes. For existing task inspection, await, cancellation or retry use node_id and client_project_id together to reach the original authorized node; numeric project_id alone retains primary-PC compatibility. Do not retry denied or unavailable access without owner authorization. Read the local orchestrator guide for the exact workflow.");
         instructions
     }) {
         if message["method"] == "tools/list" {
@@ -503,7 +516,7 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(mut message):
                 for tool in tools.iter_mut(){hub::advertise_task_scope(tool);}
                 tools.extend(queue_tools());
                 tools.push(registration_tool());
-                tools.push(json!({"name":"list_execution_nodes","description":"List client-owned execution nodes and their current availability, independent of any compute connection. Only ready nodes with execution_enabled:true can run work; inspection_available indicates a live inspect connection even when project access is disabled. Check project_ids for synchronized project grants. Ungranted PCs are inspection-only.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true}}));
+                tools.push(json!({"name":"list_execution_nodes","description":"List client-owned execution nodes and their current availability, independent of any compute connection. Only ready nodes with execution_enabled:true can run work; inspection_available indicates a live inspect connection even when project access is disabled. Check project_ids for synchronized project grants and schedule for durable reservations, queued counts and last observed Compute busy state. available_now is a snapshot, not a guarantee. Ungranted PCs are inspection-only.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true}}));
             }
         }
         return Json(reply).into_response();
@@ -585,7 +598,7 @@ fn queue_tools()->Vec<Value>{
     let mut wait=scope.clone();wait["properties"]["timeout_seconds"]=json!({"type":"integer","minimum":1,"maximum":3300});
     let single=json!({"type":"object","properties":{"task_id":string},"required":["task_id"],"additionalProperties":false});
     vec![
-        json!({"name":"enqueue_client_tasks","description":"Persist a client-owned graph (1–16 tasks). Use stable client_project_id and batch_id. Each task requires an explicit execution-enabled node ID and model; after references earlier keys. The Client dispatches ready assignments and preserves their IDs. Repeating the identical graph is idempotent. Multiple authorized Compute nodes can execute independently, one assignment per node. Set parallel:true only when the project owner allows it (parallel_allowed in list_projects) and same-project work has disjoint intended changes and agreed interfaces. Unknown or paused work stops new assignments for the project; default false retains serial project execution. Use only a node listing this client_project_id in project_ids.","inputSchema":{"type":"object","properties":{"client_project_id":string,"batch_id":string,"parallel":{"type":"boolean","default":false,"description":"Opt in to independent same-project assignments across nodes. All overlapping graphs must opt in."},"tasks":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"object","properties":{"key":string,"node_id":string,"name":string,"model":string,"prompt":string,"after":{"type":"array","items":string},"model_reason":string,"context_tokens":{"type":"integer","minimum":1},"role":{"enum":["implement","fix","review"]},"follow_up":{"type":"object"}},"required":["key","node_id","name","model","prompt"],"additionalProperties":false}}},"required":["client_project_id","batch_id","tasks"],"additionalProperties":false}}),
+        json!({"name":"enqueue_client_tasks","description":"Persist a client-owned graph (1–16 tasks). Use stable client_project_id and batch_id. Each task requires an explicit execution-enabled node ID and model; after references earlier keys. The orchestrator chooses nodes, models, independent branches and after dependencies; the Client dispatches ready assignments and preserves their IDs. Submit independent branches together rather than awaiting each one separately. Repeating the identical graph is idempotent. Multiple authorized Compute nodes can execute independently, one assignment per node. Set parallel:true only when the project owner allows it (parallel_allowed in list_projects) and same-project work has disjoint intended changes and agreed interfaces. Unknown or paused work stops new assignments for the project; default false retains serial project execution. Use only a node listing this client_project_id in project_ids.","inputSchema":{"type":"object","properties":{"client_project_id":string,"batch_id":string,"parallel":{"type":"boolean","default":false,"description":"Opt in to independent same-project assignments across nodes. All overlapping graphs must opt in."},"tasks":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"object","properties":{"key":string,"node_id":string,"name":string,"model":string,"prompt":string,"after":{"type":"array","items":string},"model_reason":string,"context_tokens":{"type":"integer","minimum":1},"role":{"enum":["implement","fix","review"]},"follow_up":{"type":"object"}},"required":["key","node_id","name","model","prompt"],"additionalProperties":false}}},"required":["client_project_id","batch_id","tasks"],"additionalProperties":false}}),
         json!({"name":"get_client_tasks","description":"Read client graph state and bounded remote handoffs, including offline.","inputSchema":scope,"annotations":{"readOnlyHint":true}}),
         json!({"name":"await_client_tasks","description":"Wait for client graph completion, actionable attention, or timeout. Never replays work.","inputSchema":wait,"annotations":{"readOnlyHint":true}}),
         json!({"name":"cancel_client_task","description":"Cancel an undispatched client task. For running work use the original remote task ID and inspect its outcome.","inputSchema":single}),
@@ -762,8 +775,14 @@ async fn list_client_projects(state: &StateData, message: &Value) -> Response {
     let (local,_) = state.projects.view();
     let current = state.control.view.borrow().clone();
     if current.node_id != view.node_id || current.busy { remote = None; }
-    let nodes = execution_nodes(state,remote.is_some() && current.node_id==view.node_id);
-    tool_reply(id,Ok(hub::catalog(&local,&nodes,&synced,remote.as_ref())))
+    let nodes = execution_nodes(state,ready_handle(state).is_some() && node_access::status().is_ok_and(|gate|!gate.blocked));
+    let mut catalog=hub::catalog(&local,&nodes,&synced,remote.as_ref());
+    let (_,projects)=state.queue.scheduling_snapshot();
+    for row in catalog["projects"].as_array_mut().into_iter().flatten(){
+        let schedule=projects.get(row["client_project_id"].as_str().unwrap_or_default()).cloned().unwrap_or_else(||json!({"queued":0,"running":0,"unresolved":0,"serial_reservation":false,"active":[]}));
+        row["schedule"]=schedule;
+    }
+    tool_reply(id,Ok(catalog))
 }
 
 fn registration_tool() -> Value {
