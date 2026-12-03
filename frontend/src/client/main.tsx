@@ -12,7 +12,8 @@ initializeOwner();
 function Shell(){
   const [viewer,setViewer]=useState(()=>location.pathname==='/viewer');
   useEffect(()=>{const update=()=>setViewer(location.pathname==='/viewer');window.addEventListener('popstate',update);return()=>window.removeEventListener('popstate',update);},[]);
-  function navigate(next:boolean){history.pushState(null,'',next?'/viewer':'/');setViewer(next);}
-  return viewer?<Viewer back={()=>navigate(false)}/>:<ClientApp openViewer={()=>navigate(true)}/>;
+  function navigate(next:boolean,nodeId?:string){history.pushState(null,'',next?'/viewer'+(nodeId?'?node='+encodeURIComponent(nodeId):''):'/');setViewer(next);}
+  const nodeId=new URLSearchParams(location.search).get('node')??undefined;
+  return viewer?<Viewer back={()=>navigate(false)} nodeId={nodeId}/>:<ClientApp openViewer={id=>navigate(true,id)}/>;
 }
 createRoot(document.getElementById('root')!).render(<QueryClientProvider client={clientQueries}><Shell/></QueryClientProvider>);
