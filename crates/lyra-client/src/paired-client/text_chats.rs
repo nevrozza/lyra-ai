@@ -267,7 +267,13 @@ mod tests{
         assert!(c.stop(&p,&id,"one").is_err());
         c.stop(&p,&id,"two").unwrap();c.finish(&next,Err(invalid("stopped")),false).unwrap();
         assert_eq!(c.read(&p,Some(&id)).unwrap()["turns"][1]["status"],"cancelled");
-        let (_,third)=c.begin(input("three",'c',"first","Again")).unwrap();assert_eq!(third.unwrap().messages.len(),3);
+        let mut third=input("three",'c',"first","Again");third.node_id=format!("webui:{}","e".repeat(32));
+        assert!(!task_queue::node_id(&third.node_id));
+        let (_,run)=c.begin(third).unwrap();let run=run.unwrap();assert_eq!(run.messages.len(),3);
+        let mut out=Output::default();out.text="Native reply".into();out.finish_reason=Some("stop".into());
+        c.finish(&run,Ok(out),false).unwrap();
+        drop(c);let c=Chats::open(dir.path()).unwrap();
+        assert_eq!(c.read(&p,Some(&id)).unwrap()["turns"][2]["text"],"Native reply");
     }
     #[test]fn hub_text_chat_uses_streaming_adapter_without_project_tools(){
         use std::{io::{BufRead,BufReader,Write},net::TcpListener,thread,time::Duration};
