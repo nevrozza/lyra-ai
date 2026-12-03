@@ -22,6 +22,9 @@ struct Entry {
     identity: String,
     enabled: bool,
     native_checks: bool,
+    // Existing graphs still require explicit opt-in; old registries permit it.
+    #[serde(default = "parallel_default")]
+    parallel_allowed: bool,
     // Empty values are intentional clears, not missing legacy settings.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     node_duties: BTreeMap<String,String>,
@@ -41,6 +44,8 @@ pub(super) struct Approved {
     pub(super) guard: remote_fs::Root,
     pub(super) worker_nodes: BTreeSet<String>,
 }
+
+fn parallel_default()->bool{true}
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::other(message.into())
@@ -145,7 +150,7 @@ impl Registry {
             getrandom::fill(&mut random).map_err(|error| invalid(error.to_string()))?;
             let id = random.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
             let name = name.unwrap_or_else(|| root.file_name().unwrap_or_default().to_string_lossy().into_owned());
-            self.entries.push(Entry { id: id.clone(), name, root, identity, enabled: true, native_checks, node_duties: BTreeMap::new(),worker_nodes:BTreeSet::new() });
+            self.entries.push(Entry { id: id.clone(), name, root, identity, enabled: true, native_checks, parallel_allowed:true, node_duties: BTreeMap::new(),worker_nodes:BTreeSet::new() });
             Ok(id)
         }
     }
@@ -162,7 +167,7 @@ impl Registry {
     pub(super) fn view(&self) -> serde_json::Value {
         serde_json::Value::Array(self.entries.iter().map(|entry| serde_json::json!({
             "id": entry.id, "name": entry.name, "root": entry.root,
-            "enabled": entry.enabled, "native_checks": entry.native_checks, "node_duties": entry.node_duties,"worker_nodes":entry.worker_nodes,
+            "enabled": entry.enabled, "native_checks": entry.native_checks, "parallel_allowed":entry.parallel_allowed, "node_duties": entry.node_duties,"worker_nodes":entry.worker_nodes,
         })).collect())
     }
 
@@ -295,6 +300,21 @@ impl Live {
             }
         }
         (projects, json!(pending))
+    }
+
+    pub(super) fn parallel_allowed(&self,id:&str)->bool{
+        self.local.lock().expect("local projects").registry.entries.iter().any(|e|e.id==id&&e.enabled&&e.parallel_allowed)
+    }
+    // Scheduling policy only; never change workspace grants or epochs.
+    pub(super) fn set_parallel(&self,id:&str,enabled:bool)->io::Result<()>{
+        let mut local=self.local.lock().expect("local projects");
+        let mut next=local.registry.clone();
+        let entry=next.entries.iter_mut().find(|e|e.id==id&&e.enabled).ok_or_else(||invalid("Unknown or disabled local project"))?;
+        if entry.parallel_allowed==enabled{return Ok(())}
+        entry.parallel_allowed=enabled;
+        next.save(&self.data)?;
+        local.registry=next;
+        Ok(())
     }
 
     // Routing metadata is owned by this client and editable without a live
@@ -521,7 +541,7 @@ mod hub_policy_tests {
     #[test]
     fn legacy_entry_without_duties_loads() {
         let entry:Entry=serde_json::from_value(json!({"id":"a","name":"Project","root":"/tmp/project","identity":"test","enabled":true,"native_checks":false})).unwrap();
-        assert!(entry.node_duties.is_empty());
+        assert!(entry.node_duties.is_empty());assert!(entry.parallel_allowed);
     }
     #[test]
     fn node_duties_identity_and_size_validation() {
