@@ -7,6 +7,15 @@ use tokio::sync::watch;
 
 const MAX_BYTES:usize=32*1024*1024;
 const MAX_BATCHES:usize=128;
+const MAX_LIVE_ASSIGNMENTS:usize=64;
+const MAX_LIVE_TEXT:usize=24000;
+const MAX_LIVE_REASONING:usize=8000;
+fn bounded_preview(value:&str,limit:usize)->(&str,bool){
+    let end=value.floor_char_boundary(value.len().min(limit));
+    (&value[..end],end<value.len())
+}
+#[derive(Serialize)]
+struct LiveProgress{ text:String, reasoning:String, truncated:bool }
 fn invalid(s:impl Into<String>)->io::Error { io::Error::other(s.into()) }
 fn key(s:&str)->bool { (1..=80).contains(&s.len())&&s.bytes().all(|b|b.is_ascii_alphanumeric()||b"._-".contains(&b)) }
 fn project_id(s:&str)->bool { s.len()==32&&s.bytes().all(|b|b.is_ascii_hexdigit()&&!b.is_ascii_uppercase()) }
@@ -96,6 +105,7 @@ fn turn_view(data:&Data,c:&LocalChat,t:&LocalTurn)->io::Result<Value>{
     let task=&b.tasks[0];let a=&b.input.tasks[0];
     Ok(json!({"request_id":t.request_id,"batch_id":t.batch_id,"prompt":t.prompt,"task_id":task.id,
         "node_id":a.node_id,"model":a.model,"status":task.phase,"text":handoff(b),"error":task.error,
+        "reasoning":task.result.as_ref().filter(|_|api_node(&a.node_id)).and_then(|r|r["reasoning"].as_str()),
         "result_omitted":task.result.as_ref().is_some_and(|r|r["reason"]=="result_omitted")}))
 }
 fn chat_view(data:&Data,project:&str,selected:Option<&str>)->io::Result<Value>{
@@ -124,7 +134,7 @@ fn effective_prompt(data:&Data,c:&LocalChat,prompt:&str)->io::Result<String>{
     Ok(result)
 }
 
-pub(super) struct Queue {path:PathBuf,data:Mutex<Data>,revision:watch::Sender<u64>}
+pub(super) struct Queue {path:PathBuf,data:Mutex<Data>,revision:watch::Sender<u64>,live:Mutex<BTreeMap<String,LiveProgress>>}
 #[derive(Clone)]
 pub(super) struct Dispatch {pub id:String,pub client_project_id:String,pub assignment:Assignment,pub remote_project_id:u64,pub prompt:String}
 
@@ -220,7 +230,7 @@ impl Queue {
         }
         if block_dependants(&mut data){recovered=true;}
         if recovered{save(&path,&data)?;}
-        Ok(Self{path,data:Mutex::new(data),revision:watch::channel(0).0})
+        Ok(Self{path,data:Mutex::new(data),revision:watch::channel(0).0,live:Mutex::new(BTreeMap::new())})
     }
     fn change<T>(&self,f:impl FnOnce(&mut Data)->io::Result<(T,bool)>)->io::Result<T>{
         let mut lock=self.data.lock().map_err(|_|invalid("Queue unavailable"))?;
@@ -247,7 +257,33 @@ impl Queue {
     }
     pub(super) fn read_chat(&self,project:&str,chat:Option<&str>)->io::Result<Value>{
         let d=self.data.lock().map_err(|_|invalid("Queue unavailable"))?;
-        chat_view(&d,project,chat)
+        let mut view=chat_view(&d,project,chat)?;
+        let live=self.live.lock().map_err(|_|invalid("Work preview unavailable"))?;
+        if let Some(turns)=view["turns"].as_array_mut(){
+            for turn in turns{
+                if turn["status"]!="running"{continue}
+                if let Some(progress)=turn["task_id"].as_str().and_then(|id|live.get(id)){
+                    turn["progress"]=json!(progress);
+                }
+            }
+        }
+        Ok(view)
+    }
+    // Volatile, bounded display-only snapshots. Never a durable handoff or
+    // dependency result. Always acquire the queue lock before the live lock.
+    pub(super) fn publish_api_progress(&self,id:&str,node:&str,text:&str,reasoning:&str){
+        if !api_node(node)||(text.is_empty()&&reasoning.is_empty()){return}
+        let Ok(data)=self.data.lock() else{return};
+        if !data.batches.iter().any(|b|b.tasks.iter().zip(&b.input.tasks).any(|(t,a)|
+            t.id==id&&t.phase==Phase::Running&&a.node_id==node)){return}
+        let Ok(mut live)=self.live.lock() else{return};
+        if live.len()>=MAX_LIVE_ASSIGNMENTS&&!live.contains_key(id){return}
+        let (text,t)=bounded_preview(text,MAX_LIVE_TEXT);
+        let (reasoning,r)=bounded_preview(reasoning,MAX_LIVE_REASONING);
+        live.insert(id.into(),LiveProgress{text:text.into(),reasoning:reasoning.into(),truncated:t||r});
+    }
+    pub(super) fn clear_api_progress(&self,id:&str){
+        if let Ok(mut live)=self.live.lock(){live.remove(id);}
     }
     pub(super) fn create_chat(&self,project:&str,id:&str,name:&str)->io::Result<Value>{
         if !project_id(project)||!project_id(id)||!chat_name(name){return Err(invalid("Invalid local conversation identity or name"))}
@@ -551,6 +587,38 @@ mod tests{
         assert_eq!(final_view["turns"][0]["node_id"],api);
         assert_eq!(final_view["turns"][1]["node_id"],pc);
         assert_eq!(queue.snapshot(Some(&p),None,false).as_array().unwrap().len(),2);
+    }
+    #[test]fn hub_api_work_preview_is_bounded_scoped_and_not_durable(){
+        let dir=tempfile::tempdir().unwrap();
+        let p="a".repeat(32);let c="b".repeat(32);
+        let node=format!("api:{}","c".repeat(32));
+        let other=format!("api:{}","d".repeat(32));
+        let queue=Queue::open(dir.path()).unwrap();
+        queue.create_chat(&p,&c,"Work").unwrap();
+        queue.send_chat(ChatSend{project_id:p.clone(),chat_id:c.clone(),request_id:"one".into(),node_id:node.clone(),model:"test".into(),prompt:"Work".into()},Ok(())).unwrap();
+        let work=queue.claim_api(&node,&BTreeSet::from([p.clone()]),&["test".into()],|_,_|true).unwrap().unwrap();
+        queue.publish_api_progress(&work.id,&other,"wrong node","");
+        assert!(queue.read_chat(&p,Some(&c)).unwrap()["turns"][0]["progress"].is_null());
+        let long="я".repeat(MAX_LIVE_TEXT);
+        queue.publish_api_progress(&work.id,&node,&long,"draft reasoning");
+        let view=queue.read_chat(&p,Some(&c)).unwrap();
+        assert_eq!(view["turns"][0]["progress"]["text"].as_str().unwrap().len(),MAX_LIVE_TEXT);
+        assert_eq!(view["turns"][0]["progress"]["truncated"],true);
+        assert_eq!(view["turns"][0]["progress"]["reasoning"],"draft reasoning");
+        assert!(view["turns"][0]["text"].is_null());
+        assert!(!fs::read_to_string(&queue.path).unwrap().contains("draft reasoning"));
+        assert!(queue.read_chat(&"e".repeat(32),Some(&c)).is_err());
+        queue.record_api(&work.id,&node,true,json!({"text":"confirmed","reasoning":"final reasoning"}),None).unwrap();
+        assert!(queue.read_chat(&p,Some(&c)).unwrap()["turns"][0]["progress"].is_null());
+        queue.clear_api_progress(&work.id);
+        queue.publish_api_progress(&work.id,&node,"late","");
+        assert!(queue.live.lock().unwrap().is_empty());
+        drop(queue);
+        let queue=Queue::open(dir.path()).unwrap();
+        let result=queue.read_chat(&p,Some(&c)).unwrap();
+        assert_eq!(result["turns"][0]["text"],"confirmed");
+        assert_eq!(result["turns"][0]["reasoning"],"final reasoning");
+        assert!(result["turns"][0]["progress"].is_null());
     }
     #[test]fn hub_local_chat_uncertain_turn_never_replays_after_restart(){
         let dir=tempfile::tempdir().unwrap();let p="a".repeat(32);let c="b".repeat(32);let node=format!("api:{}","c".repeat(32));
