@@ -71,7 +71,7 @@ export function App() {
     {import.meta.env.DEV && <div className="migration-note secondary">React · Vite, только чтение</div>}
     {uiChanged && <section className="panel"><div className="panel-body react-composer-actions"><span>Lyra обновилась. Перезагрузи интерфейс после завершения текущей работы.</span><button className="unload" onClick={()=>{if(window.confirm('Обновить интерфейс? Несохранённые черновики могут быть потеряны.'))location.reload();}}>Обновить интерфейс</button></div></section>}
     <div className={view === 'overview' ? 'react-overview react-content' : 'react-content'}>
-      {(show('projects')||show('overview'))&&<Activity mode={view==='projects'||view==='overview'?'visible':'hidden'}><Projects/></Activity>}
+      {(show('projects')||show('overview'))&&<Projects/>}
       {show('models')&&<Activity mode={view==='models'?'visible':'hidden'}><Models/></Activity>}
       {show('system')&&<Activity mode={view==='system'?'visible':'hidden'}><System/></Activity>}
       {show('tools')&&<Activity mode={view==='tools'?'visible':'hidden'}><Tools/></Activity>}
