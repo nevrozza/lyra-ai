@@ -112,3 +112,7 @@ For genuinely unresolved consequential decisions (or explicit approval requireme
 Example: for an unresolved landing-page design, decide palette, hierarchy, grid, hero and mobile treatment from a proposal. Persist the approved visual contract before assigning the implementation. For a settled design, skip this checkpoint entirely.
 
 An incomplete/blocked task does not release dependents. Do not override cancellation or create duplicate tasks to bypass a blocker.
+
+## Client-owned graphs
+
+When available, enqueue_client_tasks persists a graph on the Client before dispatch. It uses client_project_id, batch_id, explicit node_id and model, and ordered after keys. await_client_tasks returns client IDs, original remote IDs and compact handoffs. The current dispatcher executes one task at a time on the primary Compute, passes bounded predecessor handoffs, and never redispatches unknown outcomes. For unknown/attention use reconcile_client_task to read the original receipt/result; missing receipts are not permission to replay. Legacy group and session workflows remain separate until migration.

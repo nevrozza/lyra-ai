@@ -388,3 +388,5 @@ desktop commands. Check that the ordinary dashboard remains local and
 The optional network dashboard is available through the authenticated Lyra Client only. It does not open a separate LAN HTTP(S) port or issue browser viewer keys. Windows path-based filesystem mutations,
 concurrent local writers and platform sandbox/toolchain compatibility
 remain important limitations. No real-device verification is implied.
+
+The Client also supports a durable dependency graph through the opt-in MCP tools `enqueue_client_tasks`, `await_client_tasks`, `get_client_tasks`, `cancel_client_task` and `reconcile_client_task`. Client task IDs remain stable across restarts and are distinct from Compute session IDs. The current adapter executes one ready task at a time on the primary PC, retains original receipts, and freezes dispatch on unknown outcomes. Legacy Compute queues, groups and chat histories remain supported; additional PCs do not receive project roots yet.

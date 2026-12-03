@@ -225,6 +225,12 @@ impl Live {
         Ok(Self { data, local: Mutex::new(Local { registry, pending: Vec::new(), unavailable }), updates })
     }
 
+    pub(super) fn check_approved(&self,id:&str)->io::Result<()> {
+        let approved=self.updates.borrow();
+        let entry=approved.iter().find(|p|p.project.id==id).ok_or_else(||invalid("Project not approved"))?;
+        entry.guard.check()
+    }
+
     pub(super) fn has_enabled_projects(&self) -> bool {
         self.local.lock().expect("local projects").registry.entries.iter().any(|entry| entry.enabled)
     }

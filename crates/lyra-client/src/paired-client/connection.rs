@@ -139,7 +139,7 @@ impl Manager {
         loop {
             tokio::select! {
                 biased;
-                _ = shutdown.wait_for(|value| *value) => break,
+                _ = async { let _ = shutdown.wait_for(|value| *value).await; } => break,
                 result = async { (&mut running.as_mut().expect("active supervisor").task).await }, if running.is_some() => {
                     running.take();
                     self.reset_status();

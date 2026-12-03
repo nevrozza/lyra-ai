@@ -19,7 +19,7 @@ use lyra_protocol::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{connection, hub, node_access, node_approval, projects};
+use super::{connection, hub, node_access, node_approval, projects, task_queue};
 use lyra_protocol::owner_http;
 
 pub(super) struct StateData {
@@ -28,6 +28,7 @@ pub(super) struct StateData {
     pub(super) projects: Arc<projects::Live>,
     pub(super) control: connection::Controller,
     pub(super) additional: Vec<connection::Controller>,
+    pub(super) queue: task_queue::Queue,
     pub(super) pairing_lock: tokio::sync::Mutex<()>,
     // Long-running waits must leave room for task status/cancellation.
     pub(super) long_calls: Arc<tokio::sync::Semaphore>,
@@ -53,6 +54,7 @@ pub(super) fn routes(state: Shared) -> Router {
         .route("/local/status", get(status))
         .route("/local/chat", post(client_chat))
         .route("/local/node-duties", post(set_node_duties))
+        .route("/local/client-queue/cancel",post(cancel_client_assignment))
         .route("/local/viewer", get(viewer_status))
         .route("/local/token", post(token))
         .route("/local/probe", post(probe))
@@ -193,6 +195,7 @@ async fn status(State(state): State<Shared>) -> Result<Json<Value>, ApiError> {
         "access_error": access_error,
         "access": access && view.endpoint.is_some() && !view.credential_error && !view.failed_cleanup,
         "projects": projects,
+        "client_queue": state.queue.recent(),
         "project_approvals": project_approvals,
         "synced": if ready_handle(&state).is_some() && access { state.control.synced.borrow().clone() } else { BTreeMap::new() },
         "approvals": approvals,
@@ -438,6 +441,9 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(mut message):
     if message["method"] == "tools/call" && message["params"]["name"] == "list_execution_nodes" {
         return tool_reply(&message["id"],Ok(json!({"execution_nodes":execution_nodes(&state,ready_handle(&state).is_some() && node_access::status().is_ok_and(|gate| !gate.blocked))})));
     }
+    if message["method"] == "tools/call" && matches!(message["params"]["name"].as_str(),Some("enqueue_client_tasks"|"get_client_tasks"|"await_client_tasks"|"cancel_client_task"|"reconcile_client_task")) {
+        return client_queue_call(&state,&message).await;
+    }
     if message["method"] == "tools/call" && message["params"]["name"] == "list_projects" {
         return list_client_projects(&state,&message).await;
     }
@@ -456,6 +462,7 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(mut message):
                     inspect["description"] = json!("Inspect one execution node's own model catalog, Auto/routing evidence, context, benchmarks, hardware and concurrency. Select node_id from list_execution_nodes. No routing preferences are centralized or changed.");
                     inspect["inputSchema"]["properties"]["node_id"] = json!({"type":"string","description":"Exact client execution node ID. Omit only to inspect the primary Compute adapter; use explicit IDs for other PCs."});
                 }
+                tools.extend(queue_tools());
                 tools.push(registration_tool());
                 tools.push(json!({"name":"list_execution_nodes","description":"List client-owned execution nodes and their current availability, independent of any compute connection. Only ready nodes with execution_enabled:true can run work; inspection_available indicates a live inspect connection even when project access is disabled. Additional inspection-only PCs expose their own settings but receive no project files.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true}}));
             }
@@ -502,6 +509,137 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(mut message):
         Ok(Ok(Outcome::Ok(value))) => Json(value).into_response(),
         Ok(Ok(Outcome::Error(_))) => (StatusCode::BAD_GATEWAY, "Compute request rejected").into_response(),
         Ok(Err(error)) => rpc_failure(error),
+    }
+}
+
+async fn cancel_client_assignment(State(state):State<Shared>,Json(input):Json<QueueTask>)->Result<StatusCode,ApiError>{
+    state.queue.cancel(&input.task_id).map_err(failed)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn queue_tools()->Vec<Value>{
+    let string=json!({"type":"string"});
+    let scope=json!({"type":"object","properties":{"client_project_id":string,"batch_id":string},"required":["client_project_id","batch_id"],"additionalProperties":false});
+    let mut wait=scope.clone();wait["properties"]["timeout_seconds"]=json!({"type":"integer","minimum":1,"maximum":3300});
+    let single=json!({"type":"object","properties":{"task_id":string},"required":["task_id"],"additionalProperties":false});
+    vec![
+        json!({"name":"enqueue_client_tasks","description":"Persist a client-owned graph (1–16 tasks). Use stable client_project_id and batch_id. Each task requires an explicit execution-enabled node ID and model; after references earlier keys. The Client dispatches ready assignments and preserves their IDs. Repeating the identical graph is idempotent. Current adapter is serial primary Compute only.","inputSchema":{"type":"object","properties":{"client_project_id":string,"batch_id":string,"tasks":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"object","properties":{"key":string,"node_id":string,"name":string,"model":string,"prompt":string,"after":{"type":"array","items":string},"model_reason":string,"context_tokens":{"type":"integer","minimum":1},"role":{"enum":["implement","fix","review"]},"follow_up":{"type":"object"}},"required":["key","node_id","name","model","prompt"],"additionalProperties":false}}},"required":["client_project_id","batch_id","tasks"],"additionalProperties":false}}),
+        json!({"name":"get_client_tasks","description":"Read client graph state and bounded remote handoffs, including offline.","inputSchema":scope,"annotations":{"readOnlyHint":true}}),
+        json!({"name":"await_client_tasks","description":"Wait for client graph completion, actionable attention, or timeout. Never replays work.","inputSchema":wait,"annotations":{"readOnlyHint":true}}),
+        json!({"name":"cancel_client_task","description":"Cancel an undispatched client task. For running work use the original remote task ID and inspect its outcome.","inputSchema":single}),
+        json!({"name":"reconcile_client_task","description":"Read the known original remote task outcome on the same node after interruption/attention; never resubmit.","inputSchema":single}),
+    ]
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QueueScope {client_project_id:String,batch_id:String,timeout_seconds:Option<u64>}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QueueTask {task_id:String}
+fn queue_done(rows:&Value)->bool{
+    rows.as_array().is_none_or(|b|b.is_empty()||b.iter().any(|batch|{
+        let tasks=batch["tasks"].as_array().expect("queue task list");
+        tasks.iter().any(|t|matches!(t["status"].as_str(),Some("attention"|"unknown"|"failed"|"cancelled"|"blocked")))||tasks.iter().all(|t|t["status"]=="completed")
+    }))
+}
+
+async fn client_queue_call(state:&Shared,message:&Value)->Response{
+    let args=message["params"]["arguments"].clone();
+    let result:Result<Value,String>=async{
+        match message["params"]["name"].as_str().unwrap_or("") {
+            "enqueue_client_tasks"=>{
+                let input:task_queue::BatchInput=serde_json::from_value(args).map_err(|e|e.to_string())?;
+                let (local,_)=state.projects.view();
+                if !local.as_array().into_iter().flatten().any(|p|p["id"]==input.client_project_id&&p["enabled"]==true&&p["issue"].is_null()){return Err("Register and approve the local project first".into())}
+                let view=state.control.view.borrow().clone();
+                if view.busy||view.failed_cleanup||input.tasks.iter().any(|t|Some(t.node_id.as_str())!=view.node_id.as_deref()){
+                    return Err("Only the primary Compute adapter supports client task execution at this stage".into())
+                }
+                state.queue.enqueue(input).map_err(|e|e.to_string())
+            },
+            "get_client_tasks"|"await_client_tasks"=>{
+                let scope:QueueScope=serde_json::from_value(args).map_err(|e|e.to_string())?;
+                let seconds=scope.timeout_seconds.unwrap_or(3300);
+                if !(1..=3300).contains(&seconds){return Err("Invalid wait timeout".into())}
+                let mut updates=state.queue.subscribe();
+                let deadline=tokio::time::Instant::now()+Duration::from_secs(seconds);
+                loop{
+                    let _=*updates.borrow_and_update();
+                    let rows=state.queue.snapshot(Some(&scope.client_project_id),Some(&scope.batch_id),true);
+                    if rows.as_array().is_none_or(Vec::is_empty){return Err("Unknown client batch".into())}
+                    if message["params"]["name"]=="get_client_tasks"||queue_done(&rows)||tokio::time::Instant::now()>=deadline{return Ok(rows)}
+                    if tokio::time::timeout_at(deadline,updates.changed()).await.is_err(){return Ok(state.queue.snapshot(Some(&scope.client_project_id),Some(&scope.batch_id),true))}
+                }
+            },
+            "cancel_client_task"=>{
+                let input:QueueTask=serde_json::from_value(args).map_err(|e|e.to_string())?;
+                state.queue.cancel(&input.task_id).map_err(|e|e.to_string())?;Ok(json!({"status":"cancelled"}))
+            },
+            "reconcile_client_task"=>{
+                let input:QueueTask=serde_json::from_value(args).map_err(|e|e.to_string())?;
+                let (project,node,remote,mut ids)=state.queue.recovery(&input.task_id).map_err(|e|e.to_string())?;
+                let handle=queue_handle(state,&node,&project,remote).ok_or("Original node and project mapping unavailable")?;
+                if ids.is_empty(){
+                    let lookup=json!({"jsonrpc":"2.0","id":input.task_id,"method":"tools/call","params":{"name":"get_project_tasks","arguments":{"project_id":remote,"batch_id":format!("client-{}",input.task_id)}}});
+                    let rows=remote_queue_call(handle.clone(),lookup).await?;
+                    ids=original_ids(&rows,remote)?;
+                }
+                let handle=queue_handle(state,&node,&project,remote).ok_or("Original node and project mapping unavailable")?;
+                let outcome=remote_queue_call(handle,await_request(&input.task_id,remote,&ids,1)).await?;
+                state.queue.record(&input.task_id,outcome.clone()).map_err(|e|e.to_string())?;Ok(outcome)
+            },
+            _=>Err("Unknown client queue operation".into()),
+        }
+    }.await;
+    tool_reply(&message["id"],result)
+}
+
+fn queue_handle(state:&StateData,node:&str,project:&str,remote:u64)->Option<Handle>{
+    let view=state.control.view.borrow().clone();
+    if view.busy||view.failed_cleanup||view.node_id.as_deref()!=Some(node)||!node_access::status().is_ok_and(|gate|!gate.blocked)||state.control.synced.borrow().get(project)!=Some(&remote){return None}
+    state.projects.check_approved(project).ok()?;
+    ready_handle(state)
+}
+fn original_ids(rows:&Value,project:u64)->Result<Vec<u64>,String>{
+    let rows=rows.as_array().ok_or("Invalid remote task list")?;
+    if rows.len()!=1||rows[0]["project_id"].as_u64()!=Some(project){return Err("Original single-task submission not found or ambiguous; do not replay".into())}
+    Ok(vec![rows[0]["project_session_id"].as_u64().filter(|id|*id!=0).ok_or("Invalid original task ID")?])
+}
+fn await_request(id:&str,project:u64,ids:&[u64],seconds:u64)->Value{
+    json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"await_project_tasks","arguments":{"project_id":project,"task_ids":ids,"timeout_seconds":seconds}}})
+}
+async fn remote_queue_call(handle:Handle,message:Value)->Result<Value,String>{
+    let result=tokio::spawn(async move{handle.call(Rpc::Mcp{message},Duration::from_secs(60)).await}).await.map_err(|_|"Remote call outcome unknown")?.map_err(|_|"Remote call outcome unknown")?;
+    let Outcome::Ok(reply)=result else{return Err("Remote rejected assignment or outcome unavailable".into())};
+    if reply["result"]["isError"]==true||!reply["error"].is_null(){return Err("Remote tool rejected assignment; inspect original host before retrying".into())}
+    reply["result"]["content"][0]["text"].as_str().and_then(|s|serde_json::from_str(s).ok()).ok_or_else(||"Invalid remote queue response".into())
+}
+pub(super) async fn run_queue(state:Shared)->std::io::Result<()>{
+    let mut tick=tokio::time::interval(Duration::from_secs(1));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop{
+        tick.tick().await;
+        let view=state.control.view.borrow().clone();
+        let Some(node)=view.node_id else{continue};
+        if view.busy||view.failed_cleanup||ready_handle(&state).is_none()||!node_access::status().is_ok_and(|gate|!gate.blocked){continue}
+        let mut synced=state.control.synced.borrow().clone();
+        synced.retain(|project,_|state.projects.check_approved(project).is_ok());
+        let Some(work)=state.queue.claim(&node,&synced)? else{continue};
+        let result=async{
+            let handle=queue_handle(&state,&node,&work.client_project_id,work.remote_project_id).ok_or("Node or project authorization changed before dispatch")?;
+            let epoch=handle.local_epoch();
+            let rows=remote_queue_call(handle,work.request()).await?;
+            let ids=original_ids(&rows,work.remote_project_id)?;
+            // Persist the receipt immediately, before the first long wait.
+            let mut outcome=json!({"project_id":work.remote_project_id,"task_ids":ids,"reason":"timeout","tasks":rows});
+            loop{
+                if state.queue.record(&work.id,outcome.clone()).map_err(|e|e.to_string())?{return Ok::<(),String>(())}
+                let ids=outcome["task_ids"].as_array().ok_or("Missing remote IDs")?.iter().filter_map(Value::as_u64).collect::<Vec<_>>();
+                let handle=queue_handle(&state,&node,&work.client_project_id,work.remote_project_id).filter(|h|h.local_epoch()==epoch).ok_or("Connection changed; original remote task must be reconciled")?;
+                outcome=remote_queue_call(handle,await_request(&work.id,work.remote_project_id,&ids,45)).await?;
+            }
+        }.await;
+        if let Err(error)=result{state.queue.unknown(&work.id,&error)?;}
     }
 }
 

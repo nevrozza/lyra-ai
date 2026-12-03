@@ -359,6 +359,7 @@ pub fn tools() -> Value {
                 "project_id": {"type": "integer", "minimum": 1},
                 "task_ids": {"type": "array", "items": {"type": "integer", "minimum": 1}},
                 "group_id": {"type": "integer", "minimum": 1, "description": "Filter tasks by their group ID."},
+                "batch_id":{"type":"string","description":"Read original orchestrator submission by its stable batch ID, without resubmitting."},
                 "wait_seconds": {"type": "integer", "minimum": 0, "maximum": 25, "default": 0, "description": "Maximum wait for completion or a context pause."}
             }, "required": ["project_id"], "additionalProperties": false},
             "annotations": {"readOnlyHint": true}
