@@ -1,0 +1,22 @@
+import type {Status} from './types';
+export interface ProjectTarget{id:string;name:string;kind:'compute'|'api';models:string[];labels?:Record<string,string>}
+export function projectTargets(status:Status|undefined,projectId:string):ProjectTarget[]{
+ const project=status?.projects.find(p=>p.id===projectId);
+ if(!status?.workspace_access||!project?.enabled||project.issue)return [];
+ const result:ProjectTarget[]=[];
+ for(const n of status.execution_nodes??[]){
+  if(!n.execution_enabled)continue;
+  if(n.kind==='computer'){
+   const slot=status.compute_nodes?.find(c=>c.node_id===n.id&&c.online&&!c.pairing_busy&&!c.failed_cleanup);
+   const compute=slot?.compute_status;
+   if(!slot||!compute||!n.project_ids?.includes(projectId))continue;
+   if(slot.slot!==0&&!project.worker_nodes?.includes(n.id))continue;
+   const models=[...new Set([...(compute.ollama?.catalog?.names??[]),...(compute.rustingstrata?.catalog?.names??[]).map(m=>m.startsWith('rustingstrata::')?m:'rustingstrata::'+m)])];
+   if(models.length)result.push({id:n.id,name:n.name,kind:'compute',models,labels:compute.inference_model_labels});
+  }else if(n.kind==='api'){
+   const api=status.api_connections?.find(a=>a.id===n.id);
+   if(api?.models?.length&&project.api_grants?.includes(n.id)&&n.project_ids?.includes(projectId))result.push({id:n.id,name:n.name,kind:'api',models:api.models});
+  }
+ }
+ return result;
+}
