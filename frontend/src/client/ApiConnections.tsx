@@ -21,7 +21,7 @@ export function AddApiNode({status,protocol,onClose}:{status:Status;protocol:Api
  const action=useClientAction('add-api-node');
  const [name,setName]=useState(''),[base,setBase]=useState(''),[key,setKey]=useState('');
  const disabled=!status||action.pending;
- return <NodeCard name="Новое подключение" type={protocol==='openai'?'OpenAI':'OpenAI-compatible'} state="Настройка">
+ return <NodeCard name="Новое подключение" type={protocol==='openai'?'OpenAI':'OpenAI-compatible'} state="Настройка" expanded>
  <form className="react-editor-body" onSubmit={async e=>{e.preventDefault();if(disabled||!name.trim()||(protocol==='openai'?!key.trim():!base.trim()))return;const payload={name:name.trim(),protocol,base_url:protocol==='openai'?'':base.trim(),api_key:key};setKey('');if((await action.perform('/local/api-connections',payload)).ok){onClose();}}}>
     <label>Название<input value={name} onChange={e=>setName(e.target.value)} maxLength={120}/></label>
     

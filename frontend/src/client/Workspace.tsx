@@ -28,33 +28,39 @@ const activeFor=(project:Project,chat:Chat,delegations:Record<string,Delegation>
  return {owner,active:Object.entries(delegations).find(([,task])=>task.project_session_id===chat.id||task.project_session_id===owner?.id)};
 };
 function Monitor({status}:{status?:Status}){
- const compute=status?.transport==='ready'?status.compute_status:undefined,hw=compute?.hardware;
+ const online=(status?.compute_nodes??[]).filter(n=>n.online&&n.compute_status);
  const [open,setOpen]=useState(()=>{try{return localStorage.getItem('lyra.client.monitor')==='true';}catch{return false;}});
- const loaded=[...(compute?.ollama?.loaded??[]).map(model=>model.name),...(compute?.rustingstrata?.residency?.model?[compute.rustingstrata.residency.model]:[])];
  const pct=(n?:number|null)=>n==null?'—':Math.round(n)+'%';
  return <details className="panel client-workspace-disclosure" open={open} onToggle={event=>{const next=event.currentTarget.open;setOpen(next);try{localStorage.setItem('lyra.client.monitor',String(next));}catch{}}}>
-  <summary><span>Мониторинг</span><span className="secondary">{compute?'CPU '+pct(hw?.cpu_percent)+' · '+compute.active_tasks+' задач':'Нет связи'}</span></summary>
+  <summary><span>Мониторинг</span><span className="secondary">{online.length?online.length+' ПК · '+online.reduce((sum,n)=>sum+(n.compute_status?.active_tasks??0),0)+' задач':'Нет связи с ПК'}</span></summary>
   <div className="client-monitor-body">
-   {!compute?<p className="secondary">Нет актуальных данных Compute.</p>:<><Gauge name="CPU" value={hw?.cpu_percent}/><MemoryGauge name="RAM" memory={hw?.ram}/>
-   {hw?.gpus?.map((gpu,i)=><div className="client-monitor-gpu" key={gpu.name+i}><strong>{gpu.name}</strong><Gauge name="GPU" value={gpu.load} detail={pct(gpu.load)+(gpu.temperature==null?'':' · '+gpu.temperature+' °C')}/><MemoryGauge name="VRAM" memory={gpu.vram}/></div>)}
-   <div className="client-loaded"><strong>Модели в памяти</strong>{loaded.length?loaded.map((name,i)=><span key={i}>{modelLabel(name,compute?.inference_model_labels)}</span>):<span className="secondary">Нет подтверждённых загруженных моделей</span>}{compute.rustingstrata?.residency?.loading&&<span className="secondary">RustingStrata загружает модель…</span>}</div></>}
+   {!online.length&&<p className="secondary">Нет актуальных метрик.</p>}
+   {online.map(node=>{
+    const compute=node.compute_status!,hw=compute.hardware;
+    const loaded=[...(compute.ollama?.loaded??[]).map(model=>model.name),...(compute.rustingstrata?.residency?.model?[compute.rustingstrata.residency.model]:[])];
+    return <section className="client-monitor-node" key={node.slot}>
+     <strong>Compute · {node.slot+1}</strong><Gauge name="CPU" value={hw?.cpu_percent}/><MemoryGauge name="RAM" memory={hw?.ram}/>
+     {hw?.gpus?.map((gpu,i)=><div className="client-monitor-gpu" key={gpu.name+i}><strong>{gpu.name}</strong><Gauge name="GPU" value={gpu.load} detail={pct(gpu.load)+(gpu.temperature==null?'':' · '+gpu.temperature+' °C')}/><MemoryGauge name="VRAM" memory={gpu.vram}/></div>)}
+     {loaded.length>0&&<div className="client-loaded"><strong>Модели в памяти</strong>{loaded.map((name,i)=><span key={i}>{modelLabel(name,compute.inference_model_labels)}</span>)}</div>}
+     {compute.rustingstrata?.residency?.loading&&<span className="secondary">RustingStrata загружает модель…</span>}
+    </section>;
+   })}
   </div>
  </details>;
 }
-export function ClientWorkspace({status,compact,visible}:{status?:Status;compact:boolean;visible:boolean}){
+export function ClientWorkspace({status,compact,visible,onManage}:{status?:Status;compact:boolean;visible:boolean;onManage():void}){
  const epoch=status?.transport==='ready'&&status.access?status.chat_epoch:undefined;
  const approvals=Boolean(status?.project_approvals.length||status?.approvals.length||status?.approval_error);
- const permissions=<ClientApprovals status={status} visible={visible&&(!compact||approvals)} compact={compact}/>;
+ const permissions=<ClientApprovals status={status} visible={visible&&approvals} compact={compact}/>;
  return <div className="client-workspace" data-compact={compact}>
   {compact&&<Monitor status={status}/>}
-  {epoch?<Chats key={epoch} epoch={epoch} status={status!} compact={compact} visible={visible} permissions={permissions}/>:<><section className="panel"><div className="panel-body"><p className="secondary">{status?.transport==='ready'&&!status.access?'Доступ к рабочим папкам отключён.':status?.transport==='ready'&&status.compute_status&&!status.compute_status.client_chats?'Обнови Lyra Compute для просмотра чатов.':'Ожидаем подключение и синхронизацию с Compute.'}</p></div></section>{permissions}</>}
-  <ClientTaskQueue status={status}/>
-  <details className="panel client-workspace-disclosure" open={!epoch||undefined}><summary><span>Проекты на клиенте</span><span className="secondary">{status?.projects.length??'—'}</span></summary><ClientProjects status={status}/></details>
+  {epoch?<Chats key={epoch} epoch={epoch} status={status!} compact={compact} visible={visible} permissions={permissions} onManage={onManage}/>:<><section className="panel client-empty"><div className="panel-body"><h3>Рабочее пространство</h3><p className="secondary">{status?.transport==='ready'&&!status.access?'Доступ к рабочим папкам отключён.':status?.transport==='ready'&&status.compute_status&&!status.compute_status.client_chats?'Обнови Lyra Compute для просмотра чатов.':'Ожидаем подключение и синхронизацию с Compute.'}</p>{!compact&&<button className="unload" onClick={onManage}>Управление проектами</button>}</div></section>{permissions}</>}
+  {compact&&<><ClientTaskQueue status={status}/><details className="panel client-workspace-disclosure"><summary><span>Проекты на клиенте</span><span className="secondary">{status?.projects.length??'—'}</span></summary><ClientProjects status={status}/></details></>}
  </div>;
 }
 interface Draft {text:string;model?:string;pending?:ChatRequest;uncertain?:ChatRequest;notice?:string;stopping?:boolean}
 const emptyDraft:Draft={text:''};
-function Chats({epoch,status,compact,visible,permissions}:{epoch:string;status:Status;compact:boolean;visible:boolean;permissions:ReactNode}){
+function Chats({epoch,status,compact,visible,permissions,onManage}:{epoch:string;status:Status;compact:boolean;visible:boolean;permissions:ReactNode;onManage():void}){
  const [selected,setSelected]=useState<Selection|null>(null);
  const [tree,setTree]=useState(()=>!compact);
  const [archive,setArchive]=useState(false);
@@ -116,17 +122,17 @@ function Chats({epoch,status,compact,visible,permissions}:{epoch:string;status:S
   {query.isPending&&!data&&<p className="secondary client-chat-error">Загружаем чаты…</p>}
   <div className="client-chat-layout" data-tree={tree}>
    {tree&&<aside className="client-chat-tree" aria-label="Проекты и чаты">
-    <div className="react-segments"><button aria-pressed={!archive} onClick={()=>setArchive(false)}>Рабочие</button><button aria-pressed={archive} onClick={()=>setArchive(true)}>Архив</button></div>
+    <div className="client-tree-toolbar"><strong>Проекты</strong>{!compact&&<button className="unload" title="Управление проектами" aria-label="Управление проектами" onClick={onManage}>+</button>}</div><div className="react-segments"><button aria-pressed={!archive} onClick={()=>setArchive(false)}>Рабочие</button><button aria-pressed={archive} onClick={()=>setArchive(true)}>Архив</button></div>
     {projects.map(p=><details key={p.id} className="client-tree-project" open><summary>{p.name}</summary>
      {chats(p).map(c=>{const state=activeFor(p,c,data?.delegations??{});return <button key={c.id} type="button" className="react-chat-row" aria-pressed={selected?.project===p.id&&selected?.chat===c.id} onClick={()=>select(p,c)}><span>{c.group?c.group.name+' / ':''}{c.name}</span>{state.active?<span className="project-spinner" aria-label="В работе"/>:state.owner?.job?<small>{taskStatus(state.owner.job)}</small>:null}</button>;})}
      {!archive&&!!nodes.length&&!!p.client_project_id&&<button type="button" className="unload client-new-chat" onClick={()=>setEditingDuties(p.id)}>Обязанности нод</button>}
      {!archive&&<button type="button" className="unload client-new-chat" onClick={()=>{setCreating(p.id);setNewName('');setCreateError('');}}>+ Новый чат</button>}
      {creating===p.id&&<form className="client-new-chat-form" onSubmit={e=>{e.preventDefault();void create();}}><input aria-label="Название чата" type="text" value={newName} maxLength={120} onChange={e=>setNewName(e.target.value)}/><select aria-label="Режим нового чата" value={newMode} onChange={e=>setNewMode(e.target.value as 'chat'|'work')}><option value="work">Work</option><option value="chat">Chat</option></select><div className="react-composer-actions"><button disabled={createPending||!newName.trim()}>Создать</button><button type="button" className="unload" disabled={createPending} onClick={()=>setCreating(null)}>Отмена</button></div>{createError&&<p className="settings-feedback" data-error="true">{createError}</p>}</form>}
     </details>)}
-    {!projects.length&&<p className="secondary">{archive?'Архив пуст.':'Нет синхронизированных проектов. Добавь рабочую папку ниже.'}</p>}
+    {!projects.length&&<p className="secondary">{archive?'Архив пуст.':'Нет синхронизированных проектов.'}</p>}
    </aside>}
    <article className="client-chat">
-    {project&&chat&&<header className="client-chat-heading"><strong>{chat.name}</strong><span className="secondary">{project.name} · {chat.mode==='work'?'Work':'Chat'} · файлы на клиенте</span></header>}
+    {project&&chat&&<header className="client-chat-heading"><strong>{chat.name}</strong><span className="secondary">{project.name} · {chat.mode==='work'?'Work':'Chat'}</span></header>}
     <div className="react-messages client-chat-messages" ref={viewport} onScroll={e=>{const node=e.currentTarget;follow.current=node.scrollHeight-node.scrollTop-node.clientHeight<36;}}>
      {project&&chat&&match?<HistoryDisclosureContext.Provider value={'client:'+epoch+':'+key}>
        {blocks.map(block=>block.kind==='activity'?<Activity key={block.key} id={block.key} entries={block.entries} working={busy} labels={labels}/>:<HistoryMessage key={block.key} id={block.key} message={block.message} labels={labels}/>)}
@@ -141,7 +147,7 @@ function Chats({epoch,status,compact,visible,permissions}:{epoch:string;status:S
      {ui.notice&&<p className="settings-feedback" data-error="true" role="alert">{ui.notice}</p>}
      {ui.pending&&!active&&<p className="secondary" role="status">Запрос отправлен · ожидаем Compute…</p>}
      {recovery&&<p className="secondary">Для продолжения прерванной задачи используй оркестратор.</p>}
-     <textarea aria-label="Сообщение" rows={2} placeholder="Сообщение для модели…" value={ui.text} onChange={e=>patch(key,{text:e.target.value})} onKeyDown={e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.ctrlKey&&!e.altKey&&!e.metaKey&&!e.nativeEvent.isComposing){e.preventDefault();if(!e.repeat)void send();}}}/>
+     <textarea aria-label="Сообщение" rows={2} placeholder="Что нужно сделать?" value={ui.text} onChange={e=>patch(key,{text:e.target.value})} onKeyDown={e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.ctrlKey&&!e.altKey&&!e.metaKey&&!e.nativeEvent.isComposing){e.preventDefault();if(!e.repeat)void send();}}}/>
      <div className="react-composer-actions"><ModelSelect models={models} labels={labels} value={model} disabled={busy||!writable} onChange={value=>patch(key,{model:value})}/>
       {active?<button type="button" className="unload" disabled={ui.stopping||active[1].stopping} onClick={()=>void stop()}>{ui.stopping?'Останавливаем…':'Остановить'}</button>:<button type="submit" disabled={!writable||busy||!ui.text.trim()||!models.includes(model)}>Отправить</button>}</div>
     </form>}
