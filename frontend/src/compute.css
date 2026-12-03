@@ -174,3 +174,8 @@
 .compute-dashboard .sessions-body { min-width:0; }
 .compute-dashboard .session-call-body pre { white-space:pre-wrap; overflow-wrap:anywhere; }
 .compute-dashboard .mcp-servers-body .settings-list { min-width:0; }
+
+/* The old shell hid these buttons outside its overview data-view. The React
+   shell uses data-section; keep the restored controls visible in both views. */
+.compute-dashboard .collapsible-panel > .panel-header > .panel-collapse,
+.compute-dashboard .model-roles-panel > .panel-header > .panel-collapse { display:inline-flex; }
