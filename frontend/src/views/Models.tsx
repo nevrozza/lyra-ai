@@ -8,6 +8,7 @@ import { QueryState } from '../components/QueryState';
 import { ModelDetails, loadedModel } from './ModelDetails';
 import { isRs, sameModel } from '../api/model-paths';
 import { useMutationState } from '@tanstack/react-query';
+import {useModelRecord} from '../state/model-data';
 import { BenchmarkQueue } from './BenchmarkQueue';
 import { EngineControls } from './EngineControls';
 import { RoutingSettings, useRouting, useRoles } from './RoutingSettings';
@@ -74,6 +75,9 @@ export function Models() {
     ].filter(section => provider === 'both' || section.id === provider);
   }, [data, provider]);
   const inspected = sections.some(section => selected && section.names.includes(selected)) ? selected : sections[0]?.names[0] ?? sections.find(section => section.names.length)?.names[0];
+  const record=useModelRecord(inspected??'');
+  const fixed=record.data?.fixed_comparison;
+  const speed=fixed?.protocol==='benchmark_v5_fixed_4k'&&fixed.status==='complete'?fixed.summary?.warm_observed_decode_tokens_per_second?.median:undefined;
   return <div className="react-model-workspace compute-model-layout" ref={layout.ref} style={{'--benchmark-share':layout.width/100} as CSSProperties}><div className="react-model-side"><section className="panel react-models models-panel" id="models-panel">
     <header className="panel-header"><h2>Модели</h2>
       <div className="react-segments" id="model-catalog-switch">{(['both', 'ollama', 'rs'] as const).map(item =>
@@ -88,10 +92,11 @@ export function Models() {
           <div className="model-list-section"><span>{section.title}</span><span className="secondary">{section.live ? section.names.length : section.names.length?'':'Нет связи'}</span></div>
           <ul className="model-list">{section.names.map(name => {
             const [mode, label] = modelState(name, data, run, pendingAction(name));
+            const resident=loadedModel(name,data);
             const displayName = Object.hasOwn(data.inference_model_labels ?? {}, name) ? data.inference_model_labels![name] : (isRs(name) ? name.slice('rustingstrata::'.length) : name);
-            return <li key={name}><button type="button" aria-pressed={name === inspected} onClick={() => select(routing.mode, name)}>
+            return <li key={name} data-resident={Boolean(resident)}><button type="button" aria-pressed={name === inspected} onClick={() => select(routing.mode, name)}>
               <span className="list-model-identity"><span className="list-model-name">{displayName}</span>{roles.data&&(['low','medium','high'] as const).some(role=>roles.data?.[role]===name)&&<span className="list-model-roles">{(['low','medium','high'] as const).filter(role=>roles.data?.[role]===name).map(role=>role[0].toUpperCase()+role.slice(1)).join(' · ')}</span>}</span>
-              <span className="list-model-status"><span className="list-model-state"><span className="model-dot" data-state={mode} aria-hidden="true"/>{label}{loadedModel(name,data)?.pinned&&<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" aria-label="Закреплена"><path d="m8 3 8 0-1 6 4 4H5l4-4-1-6m4 10v8"/></svg>}</span>{loadedModel(name,data)?.context_length!=null&&<span className="list-model-detail">{loadedModel(name,data)?.context_length?.toLocaleString('ru-RU')} токенов</span>}</span>
+              <span className="list-model-status"><span className="list-model-state"><span className="model-dot" data-state={mode} aria-hidden="true"/>{label}{resident?.pinned&&<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" aria-label="Закреплена"><path d="m8 3 8 0-1 6 4 4H5l4-4-1-6m4 10v8"/></svg>}</span>{resident?.context_length!=null&&<span className="list-model-detail">{resident?.context_length?.toLocaleString('ru-RU')} токенов</span>}{resident?.size_vram!=null&&<span className="list-model-detail">{(resident.size_vram/2**30).toFixed(1)} GiB VRAM</span>}{name===inspected&&speed!=null&&Number.isFinite(speed)&&<span className="list-model-detail">{speed.toFixed(1)} т/с · V5 4K</span>}</span>
             </button></li>;
           })}</ul>
           {!section.names.length && <p className="secondary">Нет моделей.</p>}
@@ -101,6 +106,7 @@ export function Models() {
     {data && inspected && <ModelDetails key={inspected} name={inspected} data={data} run={run}/>}
   </section>
     {data && <RoutingSettings key={routing.mode} data={data} mode={routing.mode}/>}
+    {data && provider==='both'&&<section className="panel"><header className="panel-header"><h2>Движки</h2></header><div className="panel-body react-editor-body"><div className="lyra-engine-summary"><span>Ollama</span><strong>{data.installed_models!==null?'В сети':'Недоступен'}</strong></div><div className="lyra-engine-summary"><span>RustingStrata</span><strong>{data.rustingstrata_catalog_online?'В сети':'Недоступен'}</strong></div></div></section>}
     {data && provider !== 'both' && <EngineControls key={provider} provider={provider} data={data} run={run}/>}
   </div>
   <div className="compute-benchmark-resizer" role="separator" aria-label="Ширина бенчмарка" aria-orientation="vertical" aria-valuemin={30} aria-valuemax={65} aria-valuenow={Math.round(layout.width)} tabIndex={0}

@@ -24,7 +24,7 @@ const catalog=(data:Metrics)=>({inference_models:data.inference_models,inference
 export function useMetrics(){return useMetricsQuery(allMetrics);}
 export function useModelCatalog(){return useMetricsQuery(catalog);}
 
-type Sample={ram:number|null;gpu:number|null};
+type Sample={ram:number|null;gpu:number|null;vram:number|null;at:number};
 export const useMetricHistory=create<{samples:Sample[]}>(()=>({samples:[]}));
 let lastSample=0;
 queries.getQueryCache().subscribe(event=>{
@@ -37,5 +37,6 @@ queries.getQueryCache().subscribe(event=>{
   if(!data)return;
   const loads=data.gpus.flatMap(gpu=>typeof gpu.load==='number'&&Number.isFinite(gpu.load)?[gpu.load]:[]);
   const ram=data.ram&&data.ram.total>0?data.ram.used/data.ram.total*100:null;
-  useMetricHistory.setState(state=>({samples:[...state.samples,{ram,gpu:loads.length?Math.max(...loads):null}].slice(-30)}));
+  const vram=data.gpus.flatMap(gpu=>gpu.vram&&gpu.vram.total>0?[gpu.vram.used/gpu.vram.total*100]:[]);
+  useMetricHistory.setState(state=>({samples:[...state.samples,{ram,gpu:loads.length?Math.max(...loads):null,vram:vram.length?Math.max(...vram):null,at:stamp}].slice(-30)}));
 });

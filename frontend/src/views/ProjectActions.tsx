@@ -20,7 +20,7 @@ function selectChat(scope: Scope, project: number, chat: number) {
 }
 export function Dialog({ title, busy, onClose, children, className='' }: { title: string; busy: boolean; onClose(): void; children: ReactNode; className?:string }) {
   const ref = useRef<HTMLDialogElement>(null);
-  useEffect(() => { ref.current?.showModal(); }, []);
+  useEffect(() => { const dialog=ref.current; if(!dialog)return; if(!dialog.open)dialog.showModal(); return()=>{if(dialog.open)dialog.close();}; }, []);
   return <dialog className={'react-editor '+className} aria-label={title} ref={ref} onCancel={event => { event.preventDefault(); if (!busy) onClose(); }}>
     <header className="compute-dialog-header"><h2>{title}</h2><button className="compute-more" type="button" disabled={busy} aria-label="Закрыть" onClick={onClose}>×</button></header><div className="react-editor-body">{children}</div>
   </dialog>;
@@ -31,7 +31,7 @@ function Menu({ children,name,onAdd,disabled=false }: { children: ReactNode;name
   useEffect(()=>{
     const close=()=>{if(menu.current?.matches(':popover-open'))menu.current.hidePopover();};
     window.addEventListener('resize',close);document.addEventListener('scroll',close,true);
-    return()=>{window.removeEventListener('resize',close);document.removeEventListener('scroll',close,true);};
+    return()=>{close();window.removeEventListener('resize',close);document.removeEventListener('scroll',close,true);};
   },[]);
   return <div className="react-project-action">
     {onAdd&&<button type="button" className="project-entry-add compute-more" title="Новый чат" aria-label={'Новый чат: '+name} disabled={disabled} onClick={onAdd}>+</button>}

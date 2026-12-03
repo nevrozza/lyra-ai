@@ -1,3 +1,4 @@
+import {confirmAction} from '../components/confirm';
 import {useState,useEffect} from 'react';
 import {endpoint,defaultPort} from '../state/endpoint';
 import {useClientAction} from './state';
@@ -13,7 +14,7 @@ export function ClientConnection({status}:{status?:Status}){
   const paired=Boolean(status?.compute_endpoint);
   const locked=!status||action.pending||status.pairing_busy||status.failed_cleanup;
   const verified=!!checked&&checked.endpoint===address&&checked.until>now&&status?.probed_endpoint===address;
-  useEffect(()=>{if(!checked)return;const timer=setInterval(()=>setNow(Date.now()),1000);return()=>clearInterval(timer);},[checked]);
+  useEffect(()=>{if(!checked)return;setNow(Date.now());const timer=setInterval(()=>setNow(Date.now()),1000);return()=>clearInterval(timer);},[checked]);
   useEffect(()=>{if(!status||paired||status.credential_error||checked&&checked.until<=now){setChecked(undefined);setCode('');}},[Boolean(status),paired,status?.credential_error,checked,now]);
   function change(){setChecked(undefined);setCode('');}
   async function probe(){
@@ -22,29 +23,30 @@ export function ClientConnection({status}:{status?:Status}){
     if(result.ok){const time=Date.now();setNow(time);setChecked({endpoint:address,until:time+300000});}
   }
   return <section className="panel"><header className="panel-header"><h2>Подключение к ПК</h2></header><div className="panel-body react-editor-body">
-    {status?.compute_endpoint&&<code>{status.compute_endpoint}</code>}
+    {status?.compute_endpoint&&<div className="client-item"><strong>Вычислительный компьютер</strong><code>{status.compute_endpoint}</code><span className="secondary">{status.transport==='ready'?'Подключён · вычисления на ПК':'Ожидаем соединение с ПК'}</span></div>}
     {!paired&&!status?.credential_error&&<>
+      <div className="lyra-pairing-steps" aria-label="Этапы сопряжения"><span data-active={!verified}>1 · Проверка адреса</span><span data-active={verified}>2 · Код сопряжения</span></div>
       <form className="react-editor-body" onSubmit={e=>{e.preventDefault();if(!locked&&address)void probe();}}>
         <strong>1. Адрес компьютера</strong>
-        <label>IPv4<input type="text" value={ip} disabled={locked} onChange={e=>{setIp(e.target.value);change();}} placeholder="192.168.1.10"/></label>
+        <label>IP-адрес Compute<input type="text" value={ip} disabled={locked} onChange={e=>{setIp(e.target.value);change();}} placeholder="192.168.1.10"/></label>
         <label>Порт<input type="number" min={1} max={65535} value={port} disabled={locked} onChange={e=>{setPort(e.target.value);change();}}/></label>
-        <button type="submit" disabled={locked||!address}>Проверить соединение</button>
+        <button type="submit" disabled={locked||!address}>{action.pending&&!verified?'Проверяем…':verified?'Проверить повторно':'Проверить соединение'}</button>{verified&&<p className="secondary" role="status">Соединение подтверждено. Код можно ввести в течение {Math.max(0,Math.ceil((checked!.until-now)/1000))} с.</p>}
       </form>
-      {verified&&<form className="react-editor-body" onSubmit={async e=>{e.preventDefault();if(locked||!verified||!/^[A-HJ-NP-Z2-9]{3}-[A-HJ-NP-Z2-9]{3}$/.test(code))return;const submitted=code;setCode('');if((await action.perform('/local/pair',{endpoint:address,code:submitted})).ok)setChecked(undefined);}}>
+      {verified&&<form className="react-editor-body" onSubmit={async e=>{e.preventDefault();if(locked||!verified||!checked||checked.until<=Date.now()||!/^[A-HJ-NP-Z2-9]{3}-[A-HJ-NP-Z2-9]{3}$/.test(code))return;const submitted=code;setCode('');if((await action.perform('/local/pair',{endpoint:address,code:submitted})).ok)setChecked(undefined);}}>
         <strong>2. Код сопряжения</strong><p className="secondary">Создай код на вычислительном ПК и введи его здесь.</p>
         <input aria-label="Код сопряжения" type="text" value={code} autoComplete="off" spellCheck={false} disabled={locked} onChange={e=>setCode(pairingCode(e.target.value))} placeholder="XXX-XXX"/>
         <button type="submit" disabled={locked||!/^[A-HJ-NP-Z2-9]{3}-[A-HJ-NP-Z2-9]{3}$/.test(code)}>Подключиться</button></form>}
     </>}
     {(paired||status?.credential_error)&&<div className="react-composer-actions">
-      {paired&&!status?.credential_error&&<><button disabled={locked} onClick={()=>{if(!['ready','syncing'].includes(status?.transport??'')||window.confirm('Переподключиться? Текущая удалённая работа будет остановлена.'))void action.perform('/local/reconnect',{});}}>Переподключиться</button><button className="unload" disabled={locked} onClick={()=>setRelocate(status?.compute_endpoint??'')}>Изменить адрес</button></>}
-      <button className="unload" disabled={locked} onClick={()=>{if(window.confirm('Забыть ПК? Текущая работа будет остановлена. Старое сопряжение нужно отозвать также на ПК.'))void action.perform('/local/forget',{});}}>{status?.credential_error?'Сбросить сопряжение':'Забыть устройство'}</button>
+      {paired&&!status?.credential_error&&<><button disabled={locked} onClick={async()=>{if(!['ready','syncing'].includes(status?.transport??'')||await confirmAction('Переподключиться? Текущая удалённая работа будет остановлена.'))void action.perform('/local/reconnect',{});}}>Переподключиться</button><button className="unload" disabled={locked} onClick={()=>setRelocate(status?.compute_endpoint??'')}>Изменить адрес</button></>}
+      <button className="unload" disabled={locked} onClick={async()=>{if(await confirmAction('Забыть ПК? Текущая работа будет остановлена. Старое сопряжение нужно отозвать также на ПК.'))void action.perform('/local/forget',{});}}>{status?.credential_error?'Сбросить сопряжение':'Забыть устройство'}</button>
     </div>}
-    {paired&&relocate!==undefined&&<form className="react-editor-body" onSubmit={async e=>{e.preventDefault();const [host,port]=relocate.trim().split(':');if(!endpoint(host,port)||locked||!window.confirm('Переподключиться к тому же ПК по новому адресу?'))return;if((await action.perform('/local/endpoint',{endpoint:relocate.trim()})).ok)setRelocate(undefined);}}>
+    {paired&&relocate!==undefined&&<form className="react-editor-body" onSubmit={async e=>{e.preventDefault();const [host,port]=relocate.trim().split(':');if(!endpoint(host,port)||locked||!await confirmAction('Переподключиться к тому же ПК по новому адресу?'))return;if((await action.perform('/local/endpoint',{endpoint:relocate.trim()})).ok)setRelocate(undefined);}}>
       <label>Новый адрес<input type="text" value={relocate} onChange={e=>setRelocate(e.target.value)}/></label>
       <button type="submit" disabled={locked}>Подключиться</button><button type="button" className="unload" disabled={locked} onClick={()=>setRelocate(undefined)}>Отмена</button></form>}
     <hr/><strong>Доступ к файлам</strong>
     <p className="secondary">{status?.failed_cleanup?'Доступ заблокирован после ошибки завершения. Проверь локальные задачи и перезапусти клиент.':status?.access_error?'Состояние доступа повреждено.':'Доступ ограничен зарегистрированными проектами.'}</p>
-    {paired&&!status?.access&&!status?.credential_error&&!status?.access_error&&!status?.failed_cleanup&&<button disabled={locked} onClick={()=>{if(window.confirm('Разрешить доверенному ПК доступ к включённым проектам?'))void action.perform('/local/access',{enabled:true});}}>Восстановить доступ</button>}
+    {paired&&!status?.access&&!status?.credential_error&&!status?.access_error&&!status?.failed_cleanup&&<button disabled={locked} onClick={async()=>{if(await confirmAction('Разрешить доверенному ПК доступ к включённым проектам?'))void action.perform('/local/access',{enabled:true});}}>Восстановить доступ</button>}
     {status?.access_error&&<button className="unload" disabled={!status||action.pending} onClick={()=>void action.perform('/local/access',{enabled:false})}>Сбросить повреждённое состояние доступа</button>}
     {action.error&&<p className="settings-feedback" data-error="true">{action.error}</p>}
   </div></section>;

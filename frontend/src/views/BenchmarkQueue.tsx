@@ -6,6 +6,7 @@ import { analysisPath, isRs, type RoutingMode } from '../api/model-paths';
 import { canControlModels, readModel } from '../api/global';
 import { useModelMutation, useModelRecord } from '../state/model-data';
 import { BenchmarkResults } from './BenchmarkResults';
+import { BenchmarkComparison } from './BenchmarkComparison';
 import { modelBusy, modelLive } from './ModelDetails';
 import { benchmarkMemoryBlocked, moveModel, selectedModels } from '../state/benchmark-order';
 import { useUi } from '../state/ui';
@@ -52,18 +53,23 @@ export function BenchmarkQueue({ data, run, mode, names, inspected }: { data: Me
     }
   }
   const batch = run?.benchmark_batch;
+  const [dragged,setDragged]=useState<string>();
+  const [started,setStarted]=useState<number>();
+  const [clock,setClock]=useState(Date.now);
+  useEffect(()=>{if(!run?.benchmark_running){setStarted(undefined);return;}const now=Date.now();setStarted(now);setClock(now);const timer=setInterval(()=>setClock(Date.now()),1000);return()=>clearInterval(timer);},[run?.benchmark_running]);
   const label = (name: string) => data.inference_model_labels?.[name] ?? name.replace(/^rustingstrata::/, '');
   return <section id="benchmark-panel" className="panel compute-benchmark model-benchmark" data-collapsed={collapsed}>
     <header className="panel-header"><h2>Бенчмарк</h2><span className="secondary">{selected.length}/{names.length}</span><button type="button" className="compute-more" aria-expanded={!collapsed} aria-label={collapsed?'Развернуть бенчмарк':'Свернуть бенчмарк'} onClick={toggle}>{collapsed?'▸':'▾'}</button></header>
     <div className="panel-body react-editor-body" hidden={collapsed}>
       <Analysis key={mode} mode={mode}/>
+      {!collapsed&&<BenchmarkComparison names={names} data={data}/>}
       {inspected&&<p className="benchmark-model-name">{label(inspected)}</p>}
       <details className="benchmark-model-selection"><summary><span>Модели для замера</span><span className="code-mode-label">{selected.length}</span></summary>
         <div className="benchmark-selection-body"><div className="benchmark-selection-actions">
           <button type="button" className="unload" disabled={blocked} onClick={() => choose([...new Set([...selected, ...names.filter(name => modelLive(name, data))])])}>Все</button>
           <button type="button" className="unload" disabled={blocked} onClick={() => choose(undefined)}>Только текущая</button>
         </div>
-        <div className="benchmark-model-choices" role="group" aria-label="Модели для последовательного бенчмарка">{names.map(name => { const i = selected.indexOf(name); return <div key={name} className="benchmark-choice-row">
+        <div className="benchmark-model-choices" role="group" aria-label="Модели для последовательного бенчмарка">{names.map(name => { const i = selected.indexOf(name); return <div key={name} className="benchmark-choice-row" draggable={!blocked&&i>=0} onDragStart={e=>{if(blocked||i<0)return;setDragged(name);e.dataTransfer.effectAllowed='move';e.dataTransfer.setData('text/plain',name);}} onDragEnd={()=>setDragged(undefined)} onDragOver={e=>{if(!blocked&&dragged&&i>=0){e.preventDefault();e.dataTransfer.dropEffect='move';}}} onDrop={e=>{e.preventDefault();if(!blocked&&dragged&&i>=0&&selected.includes(dragged)&&dragged!==name){const next=selected.filter(n=>n!==dragged);next.splice(i,0,dragged);choose(next);}setDragged(undefined);}}>
           <label><input type="checkbox" checked={i >= 0} disabled={blocked || (i < 0 && !modelLive(name, data))} onChange={event => choose(event.target.checked ? [...selected, name] : selected.filter(item => item !== name))}/>
             <span className="benchmark-choice-number">{i >= 0 ? i + 1 : ''}</span><span>{label(name)}</span></label>
           {i >= 0 && <><button type="button" className="benchmark-order-button" aria-label={'Раньше: ' + label(name)} disabled={blocked || i === 0} onClick={() => choose(moveModel(selected, name, -1))}>↑</button>
@@ -78,7 +84,8 @@ export function BenchmarkQueue({ data, run, mode, names, inspected }: { data: Me
       {reason && !run?.benchmark_running && <p className="secondary">{reason}</p>}
       {(action.error || stop.error) && <p className="settings-feedback" data-error="true">{action.error || stop.error}</p>}
       {batch && <div className="react-editor-body">
-        <p role="status">{batch.active ? `Модель ${batch.current + 1}/${batch.entries.length} · ${stages[run?.benchmark_stage ?? ''] ?? 'Подготовка'}` : 'Очередь завершена'}{run?.benchmark_trial && ` · ${run.benchmark_trial[0]}/${run.benchmark_trial[1]}`}</p>
+        <p role="status">{batch.active ? `Модель ${batch.current + 1}/${batch.entries.length} · ${stages[run?.benchmark_stage ?? ''] ?? 'Подготовка'}` : 'Очередь завершена'}{run?.benchmark_trial && ` · ${run.benchmark_trial[0]}/${run.benchmark_trial[1]}`}{batch.active&&started!=null&&` · наблюдаем ${Math.floor((clock-started)/1000)} с`}</p>
+        {batch.active&&run?.benchmark_trial&&run.benchmark_trial[1]>0&&<div className="lyra-trial-progress"><span className="secondary">Текущий тест · {run.benchmark_trial[0]}/{run.benchmark_trial[1]}</span><progress value={Math.max(0,run.benchmark_trial[0]-1)} max={run.benchmark_trial[1]}/></div>}
         <progress value={batch.entries.filter(entry => !['pending','running'].includes(entry.state)).length} max={Math.max(1,batch.entries.length)}/>
         {batch.entries.map(entry => <div key={entry.model} className="react-batch-entry"><span>{label(entry.model)}</span><span className="secondary">{states[entry.state] ?? entry.state}</span>{entry.error && <small>{entry.error}</small>}</div>)}
       </div>}
