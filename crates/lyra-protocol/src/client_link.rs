@@ -489,3 +489,25 @@ async fn transmit(
         })??;
     }
 }
+
+#[cfg(test)]
+mod client_chat_tests {
+    use super::*;
+    #[test]
+    fn chat_operations_are_client_only_and_require_scoped_ids() {
+        let read = Request::ClientChat { action: ClientChat::Read { project_id: Some(1), session_id: Some(2) } };
+        assert!(read.allowed_from(Role::Client));
+        assert!(!read.allowed_from(Role::Compute));
+        assert!(!ClientChat::Read { project_id: Some(1), session_id: None }.valid());
+        assert!(!ClientChat::Stop { project_id: 0, session_id: 2, delegation_id: 3 }.valid());
+        let invalid = serde_json::from_value::<ClientChat>(serde_json::json!({"action":"read","project_id":1,"session_id":2,"path":"/shutdown"}));
+        assert!(invalid.is_err());
+    }
+    #[test]
+    fn chat_submission_requires_stable_receipt_id_and_valid_mode() {
+        let send = |mode: &str, request_id: &str| ClientChat::Send { project_id: 1, session_id: 2, model: "model".into(), mode: mode.into(), prompt: "hello".into(), request_id: request_id.into() };
+        assert!(send("work","safe-id").valid());
+        assert!(!send("work","../bad").valid());
+        assert!(!send("unknown","safe-id").valid());
+    }
+}

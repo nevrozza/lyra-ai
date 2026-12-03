@@ -139,3 +139,6 @@
 .client-shell[data-client-view="sidebar"] .client-connection-status{margin-left:auto;font-size:.7rem;}
 .client-shell[data-client-view="sidebar"] .client-sidebar-exit{order:3;flex:none;}
 @media(max-width:650px){.client-chat-layout[data-tree="true"]{grid-template-columns:minmax(0,1fr);}.client-chat-tree{max-height:36dvh;border-right:0;border-bottom:1px solid var(--line);}}
+
+.client-chat .project-thinking,.client-chat .lyra-phase-details,.client-chat .lyra-live-tools{border:1px solid var(--line);border-radius:8px;padding:8px;min-width:0;font-size:.8rem;}
+.client-chat .project-task-details{max-height:24dvh;overflow:auto;}

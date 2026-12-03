@@ -29,7 +29,7 @@ export function ClientApp({openViewer}:{openViewer():void}){
   const approvals=(status?.project_approvals.length??0)+(status?.approvals.filter(item=>!item.running).length??0);
   return <main className="shell client-shell react-dashboard" data-client-view={view}>
     <header className="topbar client-header"><Identity client/>
-      {view==='sidebar'?<button className="unload client-sidebar-exit" onClick={()=>navigate('projects')} title="Полный интерфейс">↗</button>:<Navigation items={views} labels={titles} selected={view} onSelect={navigate} client counts={{projects:approvals}}/>}
+      {view==='sidebar'?<button className="unload client-sidebar-exit" onClick={()=>navigate('projects')} title="Полный интерфейс" aria-label="Полный интерфейс">↗</button>:<Navigation items={views} labels={titles} selected={view} onSelect={navigate} client counts={{projects:approvals}}/>}
       <span className="runtime-state client-connection-status" role="status" data-state={status?.transport==='ready'?'ready':status?'waiting':'error'}>{status?states[status.transport]??status.transport:query.isPending?'Подключение…':'Недоступно'}</span>
     </header>
     {(query.error||status?.error||status?.access_error)&&<Feedback error message={query.error?.message||status?.error||status?.access_error||'Нет связи'}/>}

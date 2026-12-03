@@ -1,4 +1,4 @@
-import {useEffect,useLayoutEffect,useMemo,useRef,useState} from 'react';
+import {useEffect,useLayoutEffect,useMemo,useRef,useState,type ReactNode} from 'react';
 import {useQuery} from '@tanstack/react-query';
 import {clientRequest} from './api';
 import {clientQueries} from './state';
@@ -50,14 +50,14 @@ export function ClientWorkspace({status,compact,visible}:{status?:Status;compact
 }
 interface Draft {text:string;model?:string;pending?:ChatRequest;uncertain?:ChatRequest;notice?:string;stopping?:boolean}
 const emptyDraft:Draft={text:''};
-function Chats({epoch,status,compact,visible,permissions}:{epoch:string;status:Status;compact:boolean;visible:boolean;permissions:React.ReactNode}){
+function Chats({epoch,status,compact,visible,permissions}:{epoch:string;status:Status;compact:boolean;visible:boolean;permissions:ReactNode}){
  const [selected,setSelected]=useState<Selection|null>(null);
  const [tree,setTree]=useState(()=>!compact);
  const [archive,setArchive]=useState(false);
  const [drafts,setDrafts]=useState<Record<string,Draft>>({});
  const draftRef=useRef(drafts);
  function patch(key:string,change:Partial<Draft>){const next={...draftRef.current,[key]:{...(draftRef.current[key]??emptyDraft),...change}};draftRef.current=next;setDrafts(next);}
- const query=useQuery({queryKey:['client-owner','chats',epoch,selected?.project??null,selected?.chat??null],queryFn:({signal})=>call<ChatView>(epoch,{action:'read',project_id:selected?.project,session_id:selected?.chat},signal),enabled:visible,refetchInterval:visible?1500:false,staleTime:0,gcTime:0,placeholderData:previous=>previous,retry:false});
+ const query=useQuery({queryKey:['client-owner','chats',epoch,selected?.project??null,selected?.chat??null],queryFn:({signal})=>call<ChatView>(epoch,{action:'read',project_id:selected?.project,session_id:selected?.chat},signal),enabled:visible,refetchInterval:query=>visible?(Object.keys(query.state.data?.delegations??{}).length?1000:2500):false,staleTime:0,gcTime:0,placeholderData:previous=>previous,retry:false});
  const data=query.isError?undefined:query.data;
  const projects=(data?.projects??[]).filter(project=>archive?project.archived||project.sessions.some(chat=>chat.archived):!project.archived);
  const chats=(project:Project)=>project.sessions.filter(chat=>archive?project.archived||chat.archived:!chat.archived);
@@ -80,7 +80,7 @@ function Chats({epoch,status,compact,visible,permissions}:{epoch:string;status:S
  useEffect(()=>{if(query.error instanceof ApiError&&query.error.status===404&&selected)setSelected(null);},[query.error,selected]);
  useEffect(()=>{follow.current=true;},[key]);
  function scroll(){if(follow.current&&viewport.current)viewport.current.scrollTop=viewport.current.scrollHeight;}
- useLayoutEffect(scroll,[messages,active?.[1].thinking,active?.[1].live_tools,key,visible]);
+ useLayoutEffect(scroll,[messages,active?.[1].thinking,active?.[1].live_text,active?.[1].live_tools,key,visible]);
  function select(p:Project,c:Chat){follow.current=true;setSelected({project:p.id,chat:c.id});if(compact)setTree(false);}
  async function create(){if(creating===null||createPending||!newName.trim())return;setCreatePending(true);setCreateError('');
   try{const result=await call<Chat>(epoch,{action:'create',project_id:creating,name:newName.trim(),mode:newMode});setSelected({project:creating,chat:result.id});setCreating(null);setNewName('');if(compact)setTree(false);await refresh();}

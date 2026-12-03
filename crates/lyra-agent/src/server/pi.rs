@@ -450,6 +450,9 @@ async fn run_session(
             }
             Some("message_start") if event["message"]["role"] == "assistant" => {
                 outcome.start_message();
+                if let Some(task) = task {
+                    task.trace.app().task.send_if_modified(|snapshot| snapshot.clear_chat_text(task.delegation));
+                }
                 first_thinking_delta = true;
                 tool_stream.clear();
                 publish_tools(&tool_stream);
@@ -480,6 +483,9 @@ async fn run_session(
                         }
                         Some("text_delta") => {
                             outcome.text_delta(delta);
+                            if let Some(task) = task {
+                                task.trace.app().task.send_if_modified(|snapshot| snapshot.append_chat_text(task.delegation, delta));
+                            }
                         }
                         _ => {}
                     }
@@ -517,7 +523,9 @@ async fn run_session(
             Some("message_end") if event["message"]["role"] == "assistant" => {
                 if let Some(task) = task {
                     task.trace.app().task.send_if_modified(|snapshot| {
-                        snapshot.clear_chat_thinking(task.delegation)
+                        let thinking = snapshot.clear_chat_thinking(task.delegation);
+                        let text = snapshot.clear_chat_text(task.delegation);
+                        thinking || text
                     });
                 }
                 let message = &event["message"];
