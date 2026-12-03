@@ -138,3 +138,14 @@
 .compute-dashboard .mobile-project-toggle { display:none; }
 .compute-dashboard .model-roles-panel .compact-settings-value { margin-left:auto; }
 @media(max-width:720px){.compute-dashboard .mobile-project-toggle {display:inline-flex;} .compute-dashboard .react-project-tree[data-mobile-open="false"] {display:none;} }
+
+.compute-dashboard .system .system-resources { margin-top:12px; }
+.compute-dashboard .system .system-resources > summary { cursor:pointer; }
+.compute-dashboard .paired-devices-body { display:grid; gap:12px; }
+.compute-dashboard .device-card { min-width:0; }
+.compute-dashboard .device-card .resource-toggle-row { margin:10px 0; }
+.compute-dashboard .device-card .device-address-row { margin:5px 0; }
+.compute-dashboard .device-card .device-actions { flex-wrap:wrap; }
+.compute-dashboard .compute-history-cell,.compute-dashboard .gpu-empty { grid-column:auto; }
+.compute-dashboard .gpu-empty { grid-column:1/-1; }
+.compute-dashboard .launcher-row-copy p { margin:3px 0 0; }

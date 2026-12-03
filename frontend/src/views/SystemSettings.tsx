@@ -18,9 +18,9 @@ export function EngineStartup() {
     if (!saved) return;
     if ((await action.perform<Startup>('/local/engine-startup', { ...saved, [engine]: value })).ok) await query.refetch();
   }
-  return <section className="panel">
-    <header className="panel-header"><h2>Запуск вместе с Lyra</h2></header>
-    <div className="panel-body react-editor-body">
+  return <details className="model-roles system-resources">
+    <summary className="compact-settings-summary"><span>Запуск вместе с Lyra</span><span className="compact-settings-value">{saved?[...(saved.ollama?['Ollama']:[]),...(saved.rustingstrata?['RS']:[])].join(' · ')||'Нет':'—'}</span></summary>
+    <div className="resource-settings-form">
       <QueryState data={saved} pending={query.isPending} error={query.error}>
         {saved && <><Switch label="Ollama" checked={saved.ollama} disabled={!ownerControls() || action.pending} onChange={value => void toggle('ollama', value)}/>
           <Switch label="RustingStrata" checked={saved.rustingstrata} disabled={!ownerControls() || action.pending} onChange={value => void toggle('rustingstrata', value)}/></>}
@@ -28,7 +28,7 @@ export function EngineStartup() {
       <p className="secondary">Применяется при следующем запуске Lyra. Запускаются только движки, без загрузки моделей.</p>
       {action.error && <p className="settings-feedback" data-error="true">{action.error}</p>}
     </div>
-  </section>;
+  </details>;
 }
 
 type Resources = { vram_percent: number; ram_percent: number; hybrid: boolean; collect_runtime: boolean; apply_runtime: boolean };
@@ -43,8 +43,8 @@ export function ResourceSettings({ data }: { data?: Metrics }) {
   const dirty = saved && current && (Object.keys(current) as (keyof Resources)[]).some(key => current[key] !== saved[key]);
   const disabled = !canControlModels() || modelBusy(run) || action.pending;
   const patch = <K extends keyof Resources>(key: K, value: Resources[K]) => setDraft(old => ({ ...old, [key]: value }));
-  return <details className="panel compute-resource-settings"><summary className="panel-header"><h2>Управление ресурсами</h2><span className="secondary">{dirty ? 'Есть изменения' : saved ? `VRAM ${saved.vram_percent}% · RAM ${saved.ram_percent}%` : '—'}</span></summary>
-    <div className="panel-body react-editor-body">
+  return <details className="model-roles system-resources"><summary className="compact-settings-summary"><span>Управление ресурсами</span><span className="compact-settings-value">{dirty ? 'Есть изменения' : saved ? `VRAM ${saved.vram_percent}% · RAM ${saved.ram_percent}%` : '—'}</span></summary>
+    <div className="resource-settings-form">
       <QueryState data={saved} pending={query.isPending} error={query.error}>
         {current && <form className="react-editor-body" onSubmit={async event => { event.preventDefault(); if ((await action.perform<Resources>('/model/resources', current)).ok) { await query.refetch(); setDraft({}); } }}>
           <label>Лимит VRAM · {current.vram_percent}%<input type="range" min={10} max={100} value={current.vram_percent} disabled={disabled} onChange={event => patch('vram_percent',Number(event.target.value))}/></label>
