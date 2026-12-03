@@ -14,6 +14,8 @@ struct Prepared{
     _stage:tempfile::TempDir,stage:PathBuf,cwd:PathBuf,config:PathBuf,extension:PathBuf,system:PathBuf,
     provider:&'static str,model:String,
 }
+#[derive(Clone,Copy,Default)]
+pub(super) struct Capabilities{pub work:bool,pub review:bool,pub mcp:bool}
 impl Prepared{
     fn new(model:&str,context_tokens:u32,instructions:&str)->io::Result<Self>{
         if model.trim().is_empty()||model.len()>512||model.chars().any(char::is_control)
@@ -41,14 +43,18 @@ impl Prepared{
         fs::write(&system,instructions)?;
         Ok(Self{_stage:stage,stage:root,cwd,config,extension,system,provider,model:model.into()})
     }
-    fn spawn<'a>(&self,runtime:&'a Runtime,history:Option<&Path>)->io::Result<(Run<'a>,Process)>{
+    fn spawn<'a>(&self,runtime:&'a Runtime,history:Option<&Path>,cap:Capabilities)->io::Result<(Run<'a>,Process)>{
         let run=Run::new(runtime,&self.stage,&self.cwd,history)?;
         let mut command=run.command();
         command.current_dir(&self.cwd)
             .env("PI_CODING_AGENT_DIR",&self.config)
             .env("LYRA_PI_REMOTE_WORKSPACE","1")
             .env("LYRA_PI_BROKER_PROVIDER",self.provider)
-            .env("LYRA_PI_TEXT_ONLY","1")
+            .env("LYRA_PI_TEXT_ONLY",if cap.work{"0"}else{"1"})
+            .env("LYRA_PI_REVIEW",if cap.review{"1"}else{"0"})
+            .env("LYRA_PI_CLIENT_SKILLS",if cap.work{"1"}else{"0"})
+            .env("LYRA_PI_CLIENT_MCP",if cap.mcp&&!cap.review{"1"}else{"0"})
+            .env("LYRA_PI_PREPARE_WRITE",if cap.work&&!cap.review{"1"}else{"0"})
             .env("LYRA_MESSAGE_ORIGIN","user")
             .env("LYRA_CHAT_MODEL",&self.model)
             .args(["--provider",self.provider,"--model",self.model.as_str(),"--mode","rpc",
@@ -90,7 +96,7 @@ async fn wait_ready(process:&mut Process)->io::Result<bool>{
 #[cfg_attr(not(unix),allow(dead_code))]
 pub(super) async fn probe(runtime:&Runtime)->io::Result<()>{
     let prepared=Prepared::new("lyra-probe",4096,"Protected local Pi startup check.")?;
-    let (_run,mut process)=prepared.spawn(runtime,None)?;
+    let (_run,mut process)=prepared.spawn(runtime,None,Capabilities::default())?;
     let result=tokio::time::timeout(Duration::from_secs(90),wait_ready(&mut process)).await;
     process.terminate_protected().await.map_err(invalid)?;
     result.map_err(|_|invalid("Client Pi extension readiness timed out"))??;
@@ -113,16 +119,16 @@ fn append(target:&mut String,delta:&str)->io::Result<()>{
     if target.len().saturating_add(delta.len())>MAX_OUTPUT{return Err(invalid("Client Pi output limit reached"))}
     target.push_str(delta);Ok(())
 }
-fn final_message(out:&mut Output,message:&Value)->io::Result<()>{
+fn final_message(out:&mut Output,message:&Value,work:bool)->io::Result<()>{
     let reason=message["stopReason"].as_str().ok_or_else(||invalid("Pi assistant outcome missing"))?;
     if matches!(reason,"error"|"aborted"){return Err(invalid("Client Pi generation failed or aborted"))}
-    if !matches!(reason,"stop"|"length"){return Err(invalid("Unexpected Pi text-only stop reason"))}
+    if !matches!(reason,"stop"|"length")&&!(work&&reason=="toolUse"){return Err(invalid("Unexpected Pi text-only stop reason"))}
     let mut text=String::new();let mut reasoning=String::new();
     for block in message["content"].as_array().into_iter().flatten(){
         match block["type"].as_str(){
             Some("text")=>append(&mut text,block["text"].as_str().unwrap_or_default())?,
             Some("thinking")=>append(&mut reasoning,block["thinking"].as_str().unwrap_or_default())?,
-            Some("toolCall")=>return Err(invalid("Tool call in text-only Client Pi")),
+            Some("toolCall") if !work=>return Err(invalid("Tool call in text-only Client Pi")),
             _=>{},
         }
     }
@@ -136,13 +142,20 @@ fn final_message(out:&mut Output,message:&Value)->io::Result<()>{
     Ok(())
 }
 
-async fn run_text(spec:TextRun<'_>,mut publish:impl FnMut(&Output))->io::Result<Output>{
+async fn run_text(spec:TextRun<'_>,publish:impl FnMut(&Output))->io::Result<Output>{
+    run_session(spec,Capabilities::default(),|_|Err(invalid("No tools in Chat")),publish).await
+}
+pub(super) async fn run_work(spec:TextRun<'_>,cap:Capabilities,tools:impl FnMut(&Value)->io::Result<Value>,publish:impl FnMut(&Output))->io::Result<Output>{
+    if !cap.work{return Err(invalid("Work requires explicit capabilities"))}
+    run_session(spec,cap,tools,publish).await
+}
+async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Value)->io::Result<Value>,mut publish:impl FnMut(&Output))->io::Result<Output>{
     (spec.check)()?;
     if spec.stop.load(Ordering::Acquire){return Err(invalid("Client Pi stopped locally"))}
     if spec.prompt.trim().is_empty()||spec.prompt.len()>128*1024{return Err(invalid("Invalid Client Pi prompt"))}
     let prepared=Prepared::new(spec.model,spec.context_tokens,spec.instructions)?;
-    let (run,mut process)=prepared.spawn(spec.runtime,spec.history)?;
-    let mut broker=Broker::new(spec.handle,spec.project.into(),spec.model.into(),spec.context_tokens,false,spec.check.clone());
+    let (run,mut process)=prepared.spawn(spec.runtime,spec.history,cap)?;
+    let mut broker=Broker::new(spec.handle,spec.project.into(),spec.model.into(),spec.context_tokens,cap.work,spec.check.clone());
     let mut out=Output::default();
     let result:io::Result<()> = async{
         let legacy=tokio::select!{
@@ -174,8 +187,17 @@ async fn run_text(spec:TextRun<'_>,mut publish:impl FnMut(&Output))->io::Result<
                     };
                     rpc_send(process.stdin(),response).await.map_err(invalid)?;
                 }
-                Some("extension_ui_request") if event["method"]=="input"=>return Err(invalid("Unexpected tool request from text-only Client Pi")),
-                Some("extension_error"|"tool_execution_start")=>return Err(invalid("Client Pi extension or tool boundary failed")),
+                Some("extension_ui_request") if event["method"]=="input"=>{
+                    if !cap.work{return Err(invalid("Unexpected tool request from text-only Client Pi"))}
+                    (spec.check)()?;
+                    if spec.stop.load(Ordering::Acquire){return Err(invalid("Client Pi stopped locally"))}
+                    let id=event["id"].as_str().filter(|s|!s.is_empty()&&s.len()<=256).ok_or_else(||invalid("Invalid Pi tool request identity"))?;
+                    let result=tools(&event)?;
+                    (spec.check)()?;
+                    lyra_workspace::pi_process::rpc_reply(process.stdin(),id,result).await.map_err(invalid)?;
+                }
+                Some("extension_error")=>return Err(invalid("Client Pi extension failed")),
+                Some("tool_execution_start") if !cap.work=>return Err(invalid("Client Pi tool boundary failed")),
                 Some("response") if event["id"]=="task"&&event["success"]==false=>return Err(invalid("Pi rejected the prompt")),
                 Some("message_start") if event["message"]["role"]=="assistant"=>{out=Output::default();publish(&out);}
                 Some("message_update")=>{
@@ -190,7 +212,7 @@ async fn run_text(spec:TextRun<'_>,mut publish:impl FnMut(&Output))->io::Result<
                     }
                 }
                 Some("message_end") if event["message"]["role"]=="assistant"=>{
-                    final_message(&mut out,&event["message"])?;publish(&out);
+                    final_message(&mut out,&event["message"],cap.work)?;publish(&out);
                 }
                 Some("agent_end")=>{
                     ended=true;
@@ -199,7 +221,7 @@ async fn run_text(spec:TextRun<'_>,mut publish:impl FnMut(&Output))->io::Result<
                 _=>{},
             }
         }
-        if !ended||out.finish_reason.is_none(){return Err(invalid("Pi exited without a terminal agent outcome"))}
+        if !ended||!matches!(out.finish_reason.as_deref(),Some("stop"|"length")){return Err(invalid("Pi exited without a terminal agent outcome"))}
         Ok(())
     }.await;
     if let Err(error)=result{
@@ -384,9 +406,9 @@ mod tests{
     }
     #[test]fn final_text_rejects_tool_calls_and_unconfirmed_stop(){
         let mut out=Output::default();
-        final_message(&mut out,&json!({"stopReason":"stop","content":[{"type":"text","text":"done"}],"usage":{"input":4,"output":2,"totalTokens":6}})).unwrap();
+        final_message(&mut out,&json!({"stopReason":"stop","content":[{"type":"text","text":"done"}],"usage":{"input":4,"output":2,"totalTokens":6}}),false).unwrap();
         assert_eq!(out.text,"done");assert_eq!(out.usage.unwrap()["total_tokens"],6);
-        assert!(final_message(&mut Output::default(),&json!({"stopReason":"toolUse","content":[]})).is_err());
-        assert!(final_message(&mut Output::default(),&json!({"stopReason":"stop","content":[{"type":"toolCall"}]})).is_err());
+        assert!(final_message(&mut Output::default(),&json!({"stopReason":"toolUse","content":[]}),false).is_err());
+        assert!(final_message(&mut Output::default(),&json!({"stopReason":"stop","content":[{"type":"toolCall"}]}),false).is_err());
     }
 }

@@ -268,6 +268,20 @@ impl Live {
         Ok((super::node_access::Admission::capture_optional()?,self.updates.subscribe()))
     }
 
+    pub(super) fn compute_work_access(&self,project:&str,node:&str)->io::Result<(super::node_access::Admission,PathBuf,remote_fs::Root)>{
+        let local=self.local.lock().expect("local projects");
+        if !valid_node_id(node)||!local.registry.entries.iter().any(|e|e.id==project&&e.enabled&&e.worker_nodes.contains(node)){
+            return Err(invalid("Compute is not authorized for this project"))
+        }
+        let admission=super::node_access::Admission::capture_optional()?.ok_or_else(||invalid("Workspace access is disabled"))?;
+        let approved=self.updates.borrow();
+        let entry=approved.iter().find(|p|p.project.id==project).ok_or_else(||invalid("Project not approved"))?;
+        let root=entry.profile.root.clone();
+        let guard=entry.guard.duplicate(&root)?;
+        admission.check()?;
+        Ok((admission,root,guard))
+    }
+
     /// API data egress is a distinct owner grant, never inherited from a PC
     /// pairing. Capture it and the revocation epoch under the registry lock.
     pub(super) fn api_access(&self,project:&str,api:&str)->io::Result<(super::node_access::Admission,PathBuf,remote_fs::Root)>{

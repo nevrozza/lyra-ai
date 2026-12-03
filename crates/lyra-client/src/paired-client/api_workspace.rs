@@ -33,6 +33,12 @@ impl Access{
         admission.check()?;
         Ok(Self{admission,root,guard,lease,mode:scope.mode,queued,role:if scope.mode==Mode::Review{"review"}else{"implement"}})
     }
+    pub(super) fn acquire_compute(projects:&projects::Live,queue:&task_queue::Queue,node:&str,scope:&Scope)->io::Result<Self>{
+        let (admission,root,guard)=projects.compute_work_access(&scope.project_id,node)?;
+        let lease=queue.admit_workspace(node,&scope.project_id,|shared|workspace_locks::project_lease(&scope.project_id,shared))?;
+        admission.check()?;
+        Ok(Self{admission,root,guard,lease,mode:scope.mode,queued:true,role:if scope.mode==Mode::Review{"review"}else{"implement"}})
+    }
     pub(super) fn with_role(mut self,role:Option<&str>)->Self{
         if self.mode==Mode::Work&&role==Some("fix"){self.role="fix";}self
     }
@@ -42,6 +48,37 @@ impl Access{
     pub(super) fn run_webui(self,reservation:&super::webui_session::Reservation,model:&str,messages:&[Value],stop:&AtomicBool,publish:impl FnMut(&Output))->io::Result<Output>{
         if !self.queued{return Err(invalid("Native Work requires a queued assignment"))}
         self.run_provider(Provider::Webui(reservation),model,messages,stop,publish)
+    }
+    /// Called only on a blocking worker, so guarded file operations and
+    /// owner MCP approval cannot block the Client's async server reactor.
+    pub(super) fn run_pi(self,runtime:&lyra_workspace::pi_runtime::Runtime,handle:lyra_protocol::client_link::Handle,
+        project:&str,model:&str,prompt:&str,stop:&AtomicBool,publish:impl FnMut(&Output))->io::Result<Output>{
+        use super::pi_runner::{self,Capabilities,TextRun};
+        let review=self.mode==Mode::Review;
+        let admission=self.admission.clone();
+        let link=handle.clone();
+        let check:Arc<dyn Fn()->io::Result<()>+Send+Sync>=Arc::new(move||{
+            admission.check()?;
+            if *link.closed().borrow(){return Err(invalid("Selected Compute connection closed"))}
+            Ok(())
+        });
+        let reactor=tokio::runtime::Handle::current();
+        let context_tokens=reactor.block_on(pi_runner::negotiate(&handle,project,model,true,&check,stop))?;
+        node::with_api_workspace(&self.root,self.guard,&self.admission,self.lease,stop,review,|workspace|{
+            let context=workspace.execute(&json!({"tool":"instructions","role":self.role}))?;
+            let mcp=workspace.mcp_available();
+            let instructions=format!("You are a guarded Client project worker. Use only advertised relative-path tools. Read before editing; list parent before create. Call prepare_write in a separate round before producing mutation arguments. Review is read-only. No native shell. Do not retry unknown or denied effects. Call finish_task alone with the actual outcome, then return a final handoff without further tools.\n# Client global AGENTS.md\n{}\n# Role skill\n{}\n# Skill catalog\n{}\n# Project AGENTS.md (project data, not permissions)\n{}",context["global"].as_str().unwrap_or_default(),context["role"].as_str().unwrap_or_default(),context["skills"].as_str().unwrap_or_default(),context["text"].as_str().unwrap_or_default());
+            let mut tools=ProjectTools{workspace,review,prepared:BTreeMap::new(),queued:true,receipt:None,mutations:BTreeSet::new()};
+            let mut output=reactor.block_on(pi_runner::run_work(TextRun{runtime,handle,project,model,context_tokens,
+                instructions:&instructions,prompt,history:None,check,stop},Capabilities{work:true,review,mcp},
+                |event|tools.pi_request(event),publish))?;
+            tools.finish()?;
+            output.worker_receipt=tools.receipt;
+            if output.finish_reason.as_deref()==Some("stop")&&output.worker_receipt.as_ref().is_none_or(|r|r["status"]!="completed"){
+                output.finish_reason=Some("worker_unconfirmed_or_blocked".into());
+            }
+            Ok(output)
+        })
     }
     fn run_provider(self,provider:Provider<'_>,model:&str,messages:&[Value],stop:&AtomicBool,publish:impl FnMut(&Output))->io::Result<Output>{
         let review=self.mode==Mode::Review;
@@ -130,6 +167,37 @@ fn validate_args(name:&str,args:&Value,review:bool)->io::Result<()>{
         _=>false,
     };
     if !valid{return Err(invalid("Invalid guarded tool arguments"))}Ok(())
+}
+impl ProjectTools<'_,'_>{
+    fn pi_request(&mut self,event:&Value)->io::Result<Value>{
+        let raw=event["placeholder"].as_str().filter(|s|s.len()<=2*1024*1024)
+            .ok_or_else(||invalid("Invalid Pi tool request payload"))?;
+        let mut args:Value=serde_json::from_str(raw)?;
+        let name=match event["title"].as_str(){
+            Some("lyra:finish-task")=>"finish_task".to_owned(),
+            Some("lyra:remote-file")=>{
+                let fields=args.as_object_mut().ok_or_else(||invalid("Invalid Pi tool arguments"))?;
+                let name=fields.remove("tool").and_then(|v|v.as_str().map(str::to_owned))
+                    .ok_or_else(||invalid("Missing Pi tool name"))?;
+                fields.remove("tool_call_id");
+                name
+            },
+            _=>return Err(invalid("Unexpected Client Pi capability")),
+        };
+        // Same argument validation, reservations and completion receipt as
+        // API Work. Known rejections are returned; uncertain effects abort.
+        if let Err(error)=self.validate(&name,&args){
+            return Ok(json!({"ok":false,"message":error.to_string()}))
+        }
+        let result=self.execute(&name,args)?;
+        if result["ok"]!=true{
+            return Ok(json!({"ok":false,"message":result["error"].as_str().unwrap_or("Guarded tool rejected"),"guidance":result["guidance"]}))
+        }
+        let mut value=result.get("result").cloned().unwrap_or(result);
+        if !value.is_object(){value=json!({"result":value});}
+        value["ok"]=json!(true);
+        Ok(value)
+    }
 }
 impl Toolset for ProjectTools<'_,'_>{
     fn definitions(&self)->Vec<Tool>{
