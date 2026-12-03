@@ -39,6 +39,10 @@ mod task_queue;
 mod executor;
 #[path = "paired-client/api_catalog.rs"]
 mod api_catalog;
+#[path = "paired-client/api_stream.rs"]
+mod api_stream;
+#[path = "paired-client/api_chat.rs"]
+mod api_chat;
 #[path = "paired-client/workspace_locks.rs"]
 mod workspace_locks;
 
