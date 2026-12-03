@@ -1,0 +1,136 @@
+//! Catalog discovery only. No project data, inference requests or workspace
+//! grants leave the Client in this stage. Secrets never enter status JSON.
+use std::{collections::{BTreeMap,BTreeSet},io::{self,Read},path::Path,sync::Mutex,time::Duration};
+use lyra_protocol::client_store::ExternalApiStore;
+use serde::{Deserialize,Serialize};
+use serde_json::{Value,json};
+use url::{Host,Url};
+
+const MAX_PROFILES:usize=8;
+const MAX_BODY:u64=1024*1024;
+fn invalid(s:&str)->io::Error{io::Error::other(s)}
+#[derive(Clone,Deserialize,Serialize,PartialEq,Eq)]
+#[serde(deny_unknown_fields)]
+struct Profile{id:String,name:String,base_url:String,api_key:String}
+#[derive(Clone,Default,Deserialize,Serialize)]
+#[serde(deny_unknown_fields)]
+struct Data{profiles:Vec<Profile>}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Add{ name:String,base_url:String,#[serde(default)] api_key:String }
+fn valid_id(id:&str)->bool{id.len()==32&&id.bytes().all(|b|b.is_ascii_hexdigit()&&!b.is_ascii_uppercase())}
+fn base(raw:&str)->io::Result<String>{
+    if raw.len()>1024||raw.chars().any(|c|c.is_control()||c.is_whitespace())||raw.contains('\\'){
+        return Err(invalid("Invalid API base URL"));
+    }
+    let url=Url::parse(raw).map_err(|_|invalid("Invalid API base URL"))?;
+    let loopback=match url.host(){Some(Host::Ipv4(ip))=>ip.is_loopback(),Some(Host::Ipv6(ip))=>ip.is_loopback(),_=>false};
+    if url.host().is_none()||!(url.scheme()=="https"||url.scheme()=="http"&&loopback)||!url.username().is_empty()||url.password().is_some()||url.query().is_some()||url.fragment().is_some(){
+        return Err(invalid("Use HTTPS, or HTTP to a literal loopback IP; no credentials, query or fragment in URL"));
+    }
+    Ok(url.as_str().trim_end_matches('/').to_owned())
+}
+fn validate(p:&Profile)->io::Result<()>{
+    if !valid_id(&p.id)||p.name.trim().is_empty()||p.name.len()>120||p.name.chars().any(char::is_control)
+        ||p.api_key.len()>2048||p.api_key.bytes().any(|b|!(0x21..=0x7e).contains(&b))||base(&p.base_url)?!=p.base_url{
+        return Err(invalid("Invalid API connection"));
+    }
+    Ok(())
+}
+#[derive(Default)]
+struct Runtime{data:Data,models:BTreeMap<String,Vec<String>>,probing:BTreeSet<String>}
+pub(super) struct Catalog{store:ExternalApiStore,state:Mutex<Runtime>}
+impl Catalog{
+    pub(super) fn open(path:&Path)->io::Result<Self>{
+        let store=ExternalApiStore::open(path)?;
+        let data=store.read::<Data>()?.unwrap_or_default();
+        let mut ids=BTreeSet::new();
+        if data.profiles.len()>MAX_PROFILES{return Err(invalid("Too many saved API connections"))}
+        for p in &data.profiles{validate(p)?;if !ids.insert(&p.id){return Err(invalid("Duplicate API connection identity"))}}
+        Ok(Self{store,state:Mutex::new(Runtime{data,..Runtime::default()})})
+    }
+    pub(super) fn view(&self)->Value{
+        let s=self.state.lock().expect("API catalog");
+        json!(s.data.profiles.iter().map(|p|json!({"id":format!("api:{}",p.id),"name":p.name,"base_url":p.base_url,"has_key":!p.api_key.is_empty(),"models":s.models.get(&p.id),"probing":s.probing.contains(&p.id),"execution_enabled":false})).collect::<Vec<_>>())
+    }
+    pub(super) fn add(&self,input:Add)->io::Result<()>{
+        let mut random=[0u8;16];getrandom::fill(&mut random).map_err(|_|invalid("Cannot generate API connection ID"))?;
+        let p=Profile{id:random.iter().map(|b|format!("{b:02x}")).collect(),name:input.name.trim().to_owned(),base_url:base(input.base_url.trim())?,api_key:input.api_key};
+        validate(&p)?;
+        let mut s=self.state.lock().expect("API catalog");
+        if s.data.profiles.len()>=MAX_PROFILES{return Err(invalid("API connection limit reached"))}
+        let mut next=s.data.clone();next.profiles.push(p);self.store.write(&next)?;s.data=next;Ok(())
+    }
+    pub(super) fn remove(&self,id:&str)->io::Result<()>{
+        let id=parse_id(id)?;let mut s=self.state.lock().expect("API catalog");
+        let mut next=s.data.clone();next.profiles.retain(|p|p.id!=id);
+        if next.profiles.len()==s.data.profiles.len(){return Err(invalid("Unknown API connection"))}
+        self.store.write(&next)?;s.data=next;s.models.remove(id);Ok(())
+    }
+    pub(super) async fn probe(self:std::sync::Arc<Self>,id:String)->io::Result<()>{
+        let id=parse_id(&id)?.to_owned();
+        let profile={
+            let mut s=self.state.lock().expect("API catalog");
+            let p=s.data.profiles.iter().find(|p|p.id==id).cloned().ok_or_else(||invalid("Unknown API connection"))?;
+            if !s.probing.insert(id.clone()){return Err(invalid("API discovery already running"))}
+            p
+        };
+        // Detached only from the HTTP request: bounded network time, always
+        // clears the busy state even when the owner closes the browser.
+        let this=self.clone();
+        tokio::spawn(async move{
+            let result=tokio::task::spawn_blocking(move||discover(&profile)).await.unwrap_or_else(|_|Err(invalid("API discovery failed")));
+            let mut s=this.state.lock().expect("API catalog");
+            s.probing.remove(&id);
+            if !s.data.profiles.iter().any(|p|p.id==id){return Err(invalid("API connection removed"))}
+            match result{Ok(models)=>{s.models.insert(id,models);Ok(())},Err(error)=>{s.models.remove(&id);Err(error)}}
+        }).await.map_err(|_|invalid("API discovery failed"))?
+    }
+}
+fn parse_id(id:&str)->io::Result<&str>{id.strip_prefix("api:").filter(|id|valid_id(id)).ok_or_else(||invalid("Invalid API connection ID"))}
+fn models(body:&[u8])->io::Result<Vec<String>>{
+    let value:Value=serde_json::from_slice(body).map_err(|_|invalid("Invalid API model response"))?;
+    let data=value["data"].as_array().ok_or_else(||invalid("Expected OpenAI-compatible data array"))?;
+    if data.len()>1000{return Err(invalid("API returned too many models"))}
+    let mut ids=BTreeSet::new();
+    for row in data{
+        let id=row["id"].as_str().filter(|s|!s.trim().is_empty()&&s.len()<=512&&!s.chars().any(char::is_control)).ok_or_else(||invalid("Invalid model ID in API response"))?;
+        ids.insert(id.to_owned());
+    }
+    Ok(ids.into_iter().collect())
+}
+fn discover(p:&Profile)->io::Result<Vec<String>>{
+    let agent=ureq::AgentBuilder::new().try_proxy_from_env(false).redirects(0)
+        .timeout_connect(Duration::from_secs(8)).timeout(Duration::from_secs(20)).build();
+    let mut req=agent.get(&format!("{}/models",p.base_url)).set("Accept","application/json");
+    if !p.api_key.is_empty(){req=req.set("Authorization",&format!("Bearer {}",p.api_key));}
+    let res=match req.call(){
+        Ok(res) if res.status()==200=>res,
+        Ok(res)=>return Err(io::Error::other(format!("API discovery returned HTTP {}",res.status()))),
+        Err(ureq::Error::Status(code,_))=>return Err(io::Error::other(format!("API discovery returned HTTP {code}"))),
+        Err(_)=>return Err(invalid("API connection failed (network, TLS or timeout)")),
+    };
+    let mut body=Vec::new();res.into_reader().take(MAX_BODY+1).read_to_end(&mut body).map_err(|_|invalid("Cannot read API model response"))?;
+    if body.len() as u64>MAX_BODY{return Err(invalid("API model response too large"))}
+    models(&body)
+}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]fn hub_api_url_and_model_validation(){
+        assert_eq!(base("https://example.com/v1/").unwrap(),"https://example.com/v1");
+        assert!(base("http://127.0.0.1:8080/v1").is_ok());
+        for raw in ["http://example.com/v1","http://localhost/v1","https://user:pass@example.com","https://example.com/v1?token=abc","file:///tmp/test","https://example.com/#fragment"]{assert!(base(raw).is_err(),"{raw}");}
+        assert_eq!(models(br#"{"data":[{"id":"b"},{"id":"a"},{"id":"a"}]}"#).unwrap(),vec!["a","b"]);
+        assert!(models(br#"{"data":[{"id":""}]}"#).is_err());
+    }
+    #[test]fn hub_api_secret_store_and_redaction(){
+        let d=tempfile::tempdir().unwrap();
+        let dir=d.path().canonicalize().unwrap();
+        let c=Catalog::open(&dir).unwrap();
+        c.add(Add{name:"Test".into(),base_url:"https://example.com/v1".into(),api_key:"test-secret-value".into()}).unwrap();
+        let view=c.view();let id=view[0]["id"].as_str().unwrap().to_owned();
+        assert_eq!(view[0]["has_key"],true);assert!(!view.to_string().contains("test-secret-value"));drop(c);
+        let c=Catalog::open(&dir).unwrap();assert_eq!(c.view()[0]["id"],id);c.remove(&id).unwrap();assert_eq!(c.view(),json!([]));
+    }
+}
