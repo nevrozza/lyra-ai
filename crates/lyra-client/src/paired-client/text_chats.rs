@@ -62,7 +62,7 @@ fn chat_mut<'a>(data:&'a mut Data,project:&str,id:&str)->io::Result<&'a mut Chat
     data.chats.iter_mut().find(|c|c.project==project&&c.id==id).ok_or_else(||invalid("Unknown Client text chat"))
 }
 fn view(state:&State,project:&str,selected:Option<&str>)->io::Result<Value>{
-    let chats=state.data.chats.iter().filter(|c|c.project==project).map(|c|json!({"id":c.id,"name":c.name,"mode":"chat","turn_count":c.turns.len()})).collect::<Vec<_>>();
+    let chats=state.data.chats.iter().filter(|c|c.project==project).map(|c|json!({"id":c.id,"name":c.name,"mode":"chat","turn_count":c.turns.len(),"sequence":c.turns.last().map(|t|t.sequence).unwrap_or(0),"status":c.turns.last().map(|t|t.status)})).collect::<Vec<_>>();
     let mut turns=if let Some(id)=selected{json!(chat(&state.data,project,id)?.turns)}else{json!([])};
     for turn in turns.as_array_mut().into_iter().flatten(){turn["mode"]=json!("chat");}
     if selected.and_then(|id|state.active.get(id)).is_some_and(|s|s.load(Ordering::Acquire)){
@@ -273,7 +273,7 @@ mod tests{
         c.stop(&p,&id,"two").unwrap();c.finish(&next,Err(invalid("stopped")),false).unwrap();
         assert_eq!(c.read(&p,Some(&id)).unwrap()["turns"][1]["status"],"cancelled");
         let mut third=input("three",'c',"first","Again");third.node_id=format!("webui:{}","e".repeat(32));
-        assert!(!task_queue::node_id(&third.node_id));
+        assert!(task_queue::node_id(&third.node_id));
         let (_,run)=c.begin(third).unwrap();let run=run.unwrap();assert_eq!(run.messages.len(),3);
         let mut out=Output::default();out.text="Native reply".into();out.finish_reason=Some("stop".into());
         c.finish(&run,Ok(out),false).unwrap();

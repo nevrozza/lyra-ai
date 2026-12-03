@@ -452,6 +452,7 @@ fn conversation_view(state:&StateData,project:&str,selected:Option<&str>)->std::
             if existing["name"]!=row["name"]{return Err(std::io::Error::other("Conversation identity conflict"))}
             let count=existing["turn_count"].as_u64().unwrap_or(0)+row["turn_count"].as_u64().unwrap_or(0);
             existing["turn_count"]=json!(count);
+            if row["sequence"].as_u64().unwrap_or(0)>existing["sequence"].as_u64().unwrap_or(0){existing["status"]=row["status"].clone();}
         }else{rows.push(row.clone());}
     }
     let mut turns=Vec::new();
@@ -466,12 +467,20 @@ fn conversation_view(state:&StateData,project:&str,selected:Option<&str>)->std::
         if !found{return Err(std::io::Error::other("Unknown Client conversation"))}
         turns.sort_by_key(|t|t["sequence"].as_u64().unwrap_or(0));
     }
-    Ok(json!({"project_id":project,"chat_id":selected,"chats":rows,"turns":turns}))
+    Ok(json!({"project_id":project,"chat_id":selected,"groups":work["groups"],"chats":rows,"turns":turns}))
 }
 fn conversation_context(state:&StateData,input:&task_queue::ChatSend,mode:&str)->std::io::Result<ConversationContext>{
     let view=conversation_view(state,&input.project_id,Some(&input.chat_id))?;
     let turns=view["turns"].as_array().expect("conversation turns");
     let context=ConversationContext::from_turns(turns,input,mode)?;
+    if !turns.iter().any(|t|t["request_id"]==input.request_id){
+        let group=view["chats"].as_array().into_iter().flatten().find(|r|r["id"]==input.chat_id).and_then(|r|r["group_id"].as_str());
+        if let Some(group)=group{
+            if view["chats"].as_array().into_iter().flatten().any(|r|r["group_id"]==group&&matches!(r["status"].as_str(),Some("queued"|"running"|"unknown"|"attention"))){
+                return Err(std::io::Error::other("Wait for the group queue to finish or reconcile its unresolved execution before continuing"));
+            }
+        }
+    }
     let name=view["chats"].as_array().into_iter().flatten().find(|r|r["id"]==input.chat_id).and_then(|r|r["name"].as_str()).ok_or_else(||std::io::Error::other("Unknown Client conversation"))?;
     // The second execution store is initialized only on first use of that
     // mode. The ID and name remain shared; message receipts are not copied.
