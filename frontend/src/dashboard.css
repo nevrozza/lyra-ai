@@ -95,3 +95,13 @@
   .react-dashboard .react-composer-submit { width:100%; justify-content:flex-end; }
   .react-dashboard .react-model-workspace { grid-template-columns:minmax(0,1fr); }
 }
+
+/* Shared interaction primitives, using the existing Lyra palette. */
+.lyra-skeleton { display:grid;gap:8px; padding:12px 0; min-height:104px; }
+.lyra-skeleton > span[aria-hidden] { height:12px; border-radius:6px; background:var(--line-subtle,var(--line)); animation:lyra-skeleton-pulse 1.4s ease-in-out infinite alternate; }
+.lyra-skeleton > span:nth-child(3) { width:78%; }
+.lyra-skeleton > span:nth-child(4) { width:52%; }
+@keyframes lyra-skeleton-pulse { from {opacity:.45} to {opacity:1} }
+.react-dashboard :where(button,a,input,select,textarea,summary):focus-visible { outline:2px solid var(--accent,#c5ed97); outline-offset:3px; }
+.react-dashboard :where(button,select,input) { transition:background-color .15s,border-color .15s,color .15s; }
+@media(prefers-reduced-motion:reduce) { .lyra-skeleton > span { animation:none; } .react-dashboard :where(button,input,select) { transition:none; } }
