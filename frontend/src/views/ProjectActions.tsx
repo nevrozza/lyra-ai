@@ -1,6 +1,8 @@
 import { useState, useEffect, useRef, useId, type ReactNode, type FormEvent } from 'react';
 import type { Chat, Project } from '../api/types';
-import type { Scope, ProjectWrite } from '../api/scope';
+import { chatKey, type Scope, type ProjectWrite } from '../api/scope';
+import { useChatState } from '../state/chat';
+import { snapshotFor,useConnection } from '../state/connections';
 import { useProjectMutation } from '../state/project-mutation';
 import { useUi } from '../state/ui';
 import { useModelCatalog } from '../state/metrics';
@@ -23,49 +25,63 @@ export function Dialog({ title, busy, onClose, children, className='' }: { title
     <header className="compute-dialog-header"><h2>{title}</h2><button className="compute-more" type="button" disabled={busy} aria-label="Закрыть" onClick={onClose}>×</button></header><div className="react-editor-body">{children}</div>
   </dialog>;
 }
-function Menu({ children }: { children: ReactNode }) {
+function Menu({ children,name,onAdd,disabled=false }: { children: ReactNode;name:string;onAdd?:()=>void;disabled?:boolean }) {
   const id=useId();
   const menu=useRef<HTMLDivElement>(null);
+  useEffect(()=>{
+    const close=()=>{if(menu.current?.matches(':popover-open'))menu.current.hidePopover();};
+    window.addEventListener('resize',close);document.addEventListener('scroll',close,true);
+    return()=>{window.removeEventListener('resize',close);document.removeEventListener('scroll',close,true);};
+  },[]);
   return <div className="react-project-action">
-    <button type="button" className="compute-more" aria-label="Действия" title="Действия" popoverTarget={id}
-      onClick={event=>{const box=event.currentTarget.getBoundingClientRect();const el=menu.current;if(el){el.style.left=Math.max(8,Math.min(box.right-200,innerWidth-208))+'px';el.style.top=Math.min(box.bottom+4,Math.max(8,innerHeight-280))+'px';}}}>⋯</button>
-    <div id={id} ref={menu} popover="auto" className="react-project-action-menu" onClick={event=>{if((event.target as HTMLElement).closest('button:not(:disabled)'))menu.current?.hidePopover();}}>{children}</div>
+    {onAdd&&<button type="button" className="project-entry-add compute-more" title="Новый чат" aria-label={'Новый чат: '+name} disabled={disabled} onClick={onAdd}>+</button>}
+    <button type="button" className="project-entry-more compute-more" aria-label="Действия" title={'Действия: '+name} aria-haspopup="true" aria-controls={id} popoverTarget={id}
+      onClick={event=>{const el=menu.current;if(!el)return;const rect=event.currentTarget.getBoundingClientRect();requestAnimationFrame(()=>{if(!el.matches(':popover-open'))return;el.style.left=Math.max(8,Math.min(rect.right-el.offsetWidth,innerWidth-el.offsetWidth-8))+'px';el.style.top=Math.max(8,Math.min(rect.bottom+4,innerHeight-el.offsetHeight-8))+'px';el.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus();});}}>⋯</button>
+    <div id={id} ref={menu} popover="auto" className="project-action-menu react-project-action-menu" onClick={event=>{if((event.target as HTMLElement).closest('button:not(:disabled)'))menu.current?.hidePopover();}}>{children}</div>
   </div>;
+}
+function useMembersBusy(scope:Scope,project:Project|undefined,members:Chat[]){
+  const ids=new Set(members.flatMap(member=>[member.id,...project?.sessions.filter(s=>s.job?.chat_session_id===member.id||member.job?.chat_session_id===s.id).map(s=>s.id)??[]]));
+  const queued=project?.sessions.some(member=>ids.has(member.id)&&['queued','running'].includes(member.job?.status??''));
+  const running=useConnection(state=>Object.values(snapshotFor(state,scope)?.delegations??{}).some(task=>task.project_session_id!=null&&ids.has(task.project_session_id)));
+  const sending=useChatState(state=>!!project&&[...ids].some(id=>Boolean(state.chats[chatKey(scope,project.id,id)]?.pending)));
+  return Boolean(queued||running||sending);
 }
 function ErrorText({ action }: { action: Action }) {
   return action.error ? <p className="settings-feedback" data-error="true" role="alert">{action.error}</p> : null;
 }
-function EditorFooter({ action, valid, onClose }: { action: Action; valid: boolean; onClose(): void }) {
-  return <footer><button type="button" className="unload" disabled={action.pending} onClick={onClose}>Отмена</button>
-    <button type="submit" disabled={action.pending || !valid}>Сохранить</button></footer>;
+function EditorFooter({ action, valid, onClose,label='Сохранить' }: { action: Action; valid: boolean; onClose(): void;label?:string }) {
+  return <footer className="project-controls project-dialog-actions"><button type="button" className="unload" disabled={action.pending} onClick={onClose}>Отмена</button>
+    <button type="submit" disabled={action.pending || !valid}>{label}</button></footer>;
 }
 type Props = { scope: Scope; project?: Project; writable: boolean; archiveView?: boolean };
 export function ProjectActions({ scope, project, writable, archiveView = false }: Props) {
   const [editor, setEditor] = useState<'project' | 'chat' | 'task' | 'group'>();
   const action = useProjectMutation(scope);
   const disabled = !writable || action.pending;
+  const busy=useMembersBusy(scope,project,project?.sessions.filter(s=>!archiveView||project.archived||s.archived)??[]);
   async function archive() {
     if (!project || scope.kind !== 'local' || !window.confirm(project.archived ? 'Восстановить проект?' : 'Архивировать проект?')) return;
     await action.perform('/projects/archive', { project_id: project.id, archived: !project.archived });
   }
   return <>
     {!project ? <button type="button" className="unload project-new" disabled={disabled} onClick={() => setEditor('project')}>＋ Новый проект</button> :
-      <Menu>
+      <Menu name={project.name} disabled={disabled} onAdd={!project.archived&&!archiveView?()=>setEditor('chat'):undefined}>
         {!project.archived && !archiveView && <>
           <button type="button" disabled={disabled} onClick={() => setEditor('chat')}>Новый чат</button>
           <button type="button" disabled={disabled} onClick={() => setEditor('group')}>Новая группа</button>
           <button type="button" disabled={disabled} onClick={() => setEditor('task')}>Новая задача</button>
           {scope.kind === 'local' && <button type="button" disabled={disabled} onClick={() => setEditor('project')}>Настройки проекта</button>}
         </>}
-        {scope.kind === 'local' && (!archiveView || project.archived) && <button type="button" disabled={disabled} onClick={() => void archive()}>{project.archived ? 'Восстановить' : 'Архивировать'}</button>}
+        {scope.kind === 'local' && (!archiveView || project.archived) && <button type="button" disabled={disabled||(!project.archived&&busy)} onClick={() => void archive()}>{project.archived ? 'Восстановить' : 'Архивировать'}</button>}
         {archiveView && project.sessions.some(chat => chat.archived) && !project.archived && <>
           <button type="button" disabled={disabled} onClick={() => void action.perform('/projects/archive/restore-chats', { project_id: project.id })}>Восстановить все чаты</button>
-          <button type="button" disabled={disabled} onClick={() => {
+          <button type="button" className="project-delete-action" disabled={disabled||busy} onClick={() => {
             if (window.confirm('Удалить все архивные чаты этого проекта навсегда?'))
               void action.perform('/projects/archive/delete', { project_id: project.id, archived_chats_only: true });
           }}>Удалить архивные чаты</button>
         </>}
-        {scope.kind === 'local' && project.archived && <button type="button" disabled={disabled} onClick={() => {
+        {scope.kind === 'local' && project.archived && <button type="button" className="project-delete-action" disabled={disabled||busy} onClick={() => {
           if (window.confirm('Удалить архивный проект и его историю навсегда?'))
             void action.perform('/projects/archive/delete', { project_id: project.id });
         }}>Удалить проект</button>}
@@ -84,11 +100,12 @@ export function ProjectChatActions({ scope, project, chat, writable }: { scope: 
     if (window.confirm(confirm)) await action.perform(path, body);
   }
   const target = { project_id: project.id, project_session_id: chat.id };
+  const busy=useMembersBusy(scope,project,[chat]);
   return <>
-    <Menu>
-      {!chat.archived && <button type="button" disabled={disabled} onClick={() => setEditing(true)}>Переименовать</button>}
-      <button type="button" disabled={disabled} onClick={() => void change('/projects/archive', { ...target, archived: !chat.archived }, chat.archived ? 'Восстановить чат?' : 'Архивировать чат?')}>{chat.archived ? 'Восстановить' : 'Архивировать'}</button>
-      {chat.archived && <button type="button" disabled={disabled} onClick={() => void change('/projects/archive/delete', target, 'Удалить архивный чат и его историю без возможности восстановления?')}>Удалить</button>}
+    <Menu name={chat.name}>
+      {!chat.archived && <button type="button" disabled={disabled||busy} onClick={() => setEditing(true)}>Настройки чата</button>}
+      <button type="button" disabled={disabled||(!chat.archived&&busy)} onClick={() => void change('/projects/archive', { ...target, archived: !chat.archived }, chat.archived ? 'Восстановить чат?' : 'Архивировать чат?')}>{chat.archived ? 'Восстановить' : 'Архивировать'}</button>
+      {chat.archived && <button type="button" className="project-delete-action" disabled={disabled||busy} onClick={() => void change('/projects/archive/delete', target, 'Удалить архивный чат и его историю без возможности восстановления?')}>Удалить</button>}
       <ErrorText action={action}/>
     </Menu>
     {editing && <ChatEditor scope={scope} project={project} chat={chat} close={() => setEditing(false)}/>}
@@ -98,19 +115,20 @@ export function ProjectGroupActions({ scope, project, group, writable, archiveVi
   const [editor, setEditor] = useState<'chat' | 'task' | 'rename' | 'context'>();
   const action = useProjectMutation(scope);
   const disabled = !writable || action.pending || Boolean(project.archived);
+  const busy=useMembersBusy(scope,project,project.sessions.filter(s=>s.group?.id===group.id));
   return <>
-    <Menu>
+    <Menu name={group.name} disabled={disabled} onAdd={!archiveView&&!project.archived?()=>setEditor('chat'):undefined}>
       <button type="button" disabled={scope.kind === 'client' && !scope.epoch} onClick={() => setEditor('context')}>Общий контекст</button>
       {!archiveView && !project.archived && <>
         <button type="button" disabled={disabled} onClick={() => setEditor('chat')}>Новый чат</button>
         <button type="button" disabled={disabled} onClick={() => setEditor('task')}>Новая задача</button>
         <button type="button" disabled={disabled} onClick={() => setEditor('rename')}>Настройки группы</button>
       </>}
-      {!project.archived && <button type="button" disabled={disabled} onClick={() => {
+      {!project.archived && <button type="button" disabled={disabled||(!archiveView&&busy)} onClick={() => {
         if (window.confirm(archiveView ? 'Восстановить группу?' : 'Архивировать группу?'))
           void action.perform('/projects/archive', { project_id: project.id, group_id: group.id, archived: !archiveView });
       }}>{archiveView ? 'Восстановить' : 'Архивировать'}</button>}
-      {archiveView && <button type="button" disabled={!writable || action.pending} onClick={() => {
+      {archiveView && <button type="button" className="project-delete-action" disabled={!writable || action.pending||busy} onClick={() => {
         if (window.confirm('Удалить архивную группу навсегда?'))
           void action.perform('/projects/archive/delete', { project_id: project.id, group_id: group.id });
       }}>Удалить архивную группу</button>}
@@ -136,12 +154,12 @@ function ProjectEditor({ scope, project, close }: { scope: Scope; project?: Proj
     const folder = await action.perform<string | null>('/projects/pick-folder', null);
     if (folder) setFolders(previous => previous.includes(folder) ? previous : [...previous, folder]);
   }
-  return <Dialog title={project ? 'Настройки проекта' : 'Новый проект'} busy={action.pending} onClose={close}>
-    <form onSubmit={event => void submit(event)}>
-      <label>Название<input type="text" value={name} onChange={event => setName(event.target.value)}/></label>
-      <div>{folders.map(folder => <div key={folder} className="react-composer-actions"><code>{folder}</code>
-        <button type="button" className="unload" disabled={action.pending} onClick={() => setFolders(previous => previous.filter(path => path !== folder))}>Убрать</button></div>)}</div>
-      <button type="button" className="unload" disabled={action.pending} onClick={() => void pick()}>Выбрать папку…</button>
+  return <Dialog title={project ? 'Настройки проекта' : 'Новый проект'} className="project-dialog" busy={action.pending} onClose={close}>
+    <form className="project-form" onSubmit={event => void submit(event)}>
+      <label>Название<input type="text" autoFocus required maxLength={120} value={name} onChange={event => setName(event.target.value)}/></label>
+      <div className="project-folder-settings"><span>Рабочие папки</span><button type="button" className="unload" disabled={action.pending} onClick={() => void pick()}>Выбрать папку</button></div>
+      {!folders.length&&<p className="secondary">Папку можно добавить позже. Первый чат сможет создавать файлы и папки во внутренней рабочей папке проекта.</p>}
+      <ul className="compute-folder-list" aria-label="Рабочие папки">{folders.map(folder=><li key={folder}><code>{folder}</code><button type="button" className="unload" aria-label={'Убрать папку '+folder} disabled={action.pending} onClick={()=>setFolders(previous=>previous.filter(path=>path!==folder))}>Убрать</button></li>)}</ul>
       <ErrorText action={action}/><EditorFooter action={action} valid={Boolean(name.trim())} onClose={close}/>
     </form>
   </Dialog>;
@@ -166,22 +184,23 @@ function ChatEditor({ scope, project, chat, group, createGroup, close }: {
     });
     if (result) { selectChat(scope, project.id, result.id); close(); }
   }
-  return <Dialog title={chat ? 'Настройки чата' : createGroup ? 'Новая группа' : 'Новый чат'} busy={action.pending} onClose={close}>
-    <form onSubmit={event => void submit(event)}>
-      {createGroup && <><label>Название группы<input type="text" value={groupName} onChange={event => setGroupName(event.target.value)}/></label>
-        <label>Общая цель<textarea value={brief} onChange={event => setBrief(event.target.value)}/></label></>}
-      <label>Название чата<input type="text" value={name} onChange={event => setName(event.target.value)}/></label>
+  return <Dialog title={chat ? 'Настройки чата' : createGroup ? 'Новая группа' : 'Новый чат'} className="project-dialog" busy={action.pending} onClose={close}>
+    <form className="project-form" onSubmit={event => void submit(event)}>
+      <p className="project-dialog-target secondary">{project.name}{group?' / '+group.name:''}</p>
+      {createGroup && <><label>Название группы<input type="text" autoFocus required maxLength={120} value={groupName} onChange={event => setGroupName(event.target.value)}/></label>
+        <label>Общая цель<textarea rows={5} maxLength={8000} value={brief} onChange={event => setBrief(event.target.value)}/></label></>}
+      <label>Название чата<input type="text" autoFocus={!createGroup} required maxLength={120} value={name} onChange={event => setName(event.target.value)}/></label>
       {!chat && <label>Режим<select value={mode} onChange={event => setMode(event.target.value === 'chat' ? 'chat' : 'work')}><option value="work">Work</option><option value="chat">Chat</option></select></label>}
-      <ErrorText action={action}/><EditorFooter action={action} valid={valid} onClose={close}/>
+      <ErrorText action={action}/><EditorFooter action={action} valid={valid} onClose={close} label={chat?'Сохранить':createGroup?'Создать группу':'Создать чат'}/>
     </form>
   </Dialog>;
 }
 function GroupEditor({ scope, project, group, close }: { scope: Scope; project: Project; group: Group; close(): void }) {
   const [name, setName] = useState(group.name);
   const action = useProjectMutation(scope);
-  return <Dialog title="Настройки группы" busy={action.pending} onClose={close}>
-    <form onSubmit={async event => { event.preventDefault(); if (name.trim() && await action.perform('/projects/groups/settings', { project_id: project.id, group_id: group.id, name: name.trim() })) close(); }}>
-      <label>Название<input type="text" value={name} onChange={event => setName(event.target.value)}/></label>
+  return <Dialog title="Настройки группы" className="project-dialog" busy={action.pending} onClose={close}>
+    <form className="project-form" onSubmit={async event => { event.preventDefault(); if (name.trim() && await action.perform('/projects/groups/settings', { project_id: project.id, group_id: group.id, name: name.trim() })) close(); }}>
+      <label>Название группы<input type="text" autoFocus required maxLength={120} value={name} onChange={event => setName(event.target.value)}/></label>
       <ErrorText action={action}/><EditorFooter action={action} valid={Boolean(name.trim())} onClose={close}/>
     </form>
   </Dialog>;
@@ -206,13 +225,14 @@ function TaskEditor({ scope, project, group, close }: { scope: Scope; project: P
     const tasks = await action.perform<{ project_session_id: number }[]>('/projects/tasks', { ...body, batch_id: batch.current.id });
     if (tasks?.[0]) { selectChat(scope, project.id, tasks[0].project_session_id); close(); }
   }
-  return <Dialog title="Новая задача" busy={action.pending} onClose={close}>
-    <form onSubmit={event => void submit(event)}>
-      <label>Название<input type="text" value={name} onChange={event => setName(event.target.value)}/></label>
-      <label>Задача<textarea value={prompt} onChange={event => setPrompt(event.target.value)}/></label>
-      <ModelSelect models={models} labels={metrics.data?.inference_model_labels} value={model} onChange={setModel}/>
-      <label><span><input type="checkbox" checked={parallel} onChange={event => setParallel(event.target.checked)}/> Параллельное выполнение</span></label>
-      <ErrorText action={action}/><EditorFooter action={action} valid={valid} onClose={close}/>
+  return <Dialog title="Новая задача" className="project-dialog" busy={action.pending} onClose={close}>
+    <form className="project-form" onSubmit={event => void submit(event)}>
+      <p className="project-dialog-target secondary">{project.name}{group?' / '+group.name:''}</p>
+      <label>Название<input type="text" autoFocus required maxLength={120} value={name} onChange={event => setName(event.target.value)}/></label>
+      <label>Модель<ModelSelect models={models} labels={metrics.data?.inference_model_labels} value={model} onChange={setModel}/></label>
+      <label>Что нужно сделать<textarea rows={5} maxLength={8000} required value={prompt} onChange={event => setPrompt(event.target.value)}/></label>
+      <label className="pin"><span><input type="checkbox" checked={parallel} onChange={event => setParallel(event.target.checked)}/> Можно выполнять параллельно</span></label>
+      <ErrorText action={action}/><EditorFooter action={action} valid={valid} onClose={close} label="В очередь"/>
     </form>
   </Dialog>;
 }
@@ -264,16 +284,17 @@ function GroupContext({ scope, project, group, writable, close }: {
     const anchor = document.createElement('a'); anchor.href = url; anchor.download = 'CONTEXT.md'; anchor.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
-  return <Dialog title={group.name + ' · CONTEXT.md'} busy={action.pending} onClose={dismiss}>
+  return <Dialog title={group.name + ' · CONTEXT.md'} className="project-dialog group-context-dialog" busy={action.pending} onClose={dismiss}>
     {doc.isPending && <p className="secondary">Загружаем контекст…</p>}
     {doc.error && <p className="settings-feedback" data-error="true">{doc.error.message}</p>}
-    {doc.data && !denied && <form onSubmit={event => void save(event)}>
-      <label>Общая цель<textarea readOnly={!editable} value={value} onChange={event => {
+    {doc.data && !denied && <form className="project-form" onSubmit={event => void save(event)}>
+      <p className="secondary">Общая цель и ограничения передаются всем агентам группы. Результаты чатов добавляются автоматически.</p>
+      <label>Общая цель и ограничения (Markdown)<textarea rows={5} maxLength={8000} readOnly={!editable} value={value} onChange={event => {
         const brief = event.target.value;
         setDraft(current => ({ brief, base: current?.base ?? doc.data!.brief, revision: current?.revision ?? doc.data!.brief_revision }));
       }}/></label>
       {conflict && <p className="settings-feedback" data-error="true">Общая цель изменилась в другом окне. Скопируй черновик и обнови контекст.</p>}
-      <Markdown source={doc.data.markdown}/>
+      <h4>Общий контекст группы</h4><div className="group-context-preview"><Markdown source={doc.data.markdown}/></div>
       <footer>
         <button type="button" className="unload" disabled={action.pending} onClick={() => void reload()}>Обновить</button>
         <button type="button" className="unload" onClick={download}>Скачать MD</button>
