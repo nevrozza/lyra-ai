@@ -35,6 +35,8 @@ mod connection;
 mod hub;
 #[path = "paired-client/task_queue.rs"]
 mod task_queue;
+#[path = "paired-client/chat_archive.rs"]
+mod chat_archive;
 #[path = "paired-client/executor.rs"]
 mod executor;
 #[path = "paired-client/api_catalog.rs"]
@@ -197,6 +199,7 @@ async fn serve(data: PathBuf, store: ClientStore, port: u16, desktop: bool) -> i
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
     let owner = owner_http::Owner::new(listener.local_addr()?)?;
     let queue = Arc::new(task_queue::Queue::open(&data)?);
+    let chat_archive = Arc::new(chat_archive::Archive::open(&data)?);
     let api_catalog = Arc::new(api_catalog::Catalog::open(&data)?);
     let webui_session = Arc::new(webui_session::Session::open(&data)?);
     let (control, supervisor) = connection::Controller::new(store, projects.clone(), queue.clone())?;
@@ -212,7 +215,7 @@ async fn serve(data: PathBuf, store: ClientStore, port: u16, desktop: bool) -> i
         additional.push(controller);
     }
     let state = Arc::new(http::StateData {
-        owner, local_mcp, projects, control, additional, queue, api_catalog, webui_session,
+        owner, local_mcp, projects, control, additional, queue, api_catalog, webui_session, chat_archive,
         pairing_lock: tokio::sync::Mutex::new(()),
         long_calls: Arc::new(tokio::sync::Semaphore::new(2)),
     });
