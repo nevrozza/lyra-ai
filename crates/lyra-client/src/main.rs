@@ -69,10 +69,10 @@ enum Command {
         #[arg(long, hide = true)]
         desktop: bool,
     },
-    /// Paste the one-time pairing bundle from the compute PC.
-    Pair,
-    /// Forget the saved compute PC. Revoke its pairing on the PC separately.
-    Forget,
+    /// Paste the one-time pairing bundle into a specified Compute slot.
+    Pair { #[arg(long, value_parser = clap::value_parser!(u8).range(0..=7))] slot:u8 },
+    /// Forget an explicitly selected Compute slot. Revoke its pairing on the PC separately.
+    Forget { #[arg(long, value_parser = clap::value_parser!(u8).range(0..=7))] slot:u8 },
     /// Authorize an existing absolute project directory on this device.
     AddProject {
         root: PathBuf,
@@ -128,14 +128,12 @@ fn main() -> io::Result<()> {
     crate::CLIENT_DATA.set(data.clone()).map_err(|_| io::Error::other("Client data already initialized"))?;
     // The credential store's process lock also serializes all local project
     // and pairing commands with the running client.
-    let mut store = ClientStore::open(&data)?;
-    // Migrate before any pairing mutation or connection supervisor can run.
-    let legacy_node=store.load().ok().flatten().map(|saved|format!("pc:{}",saved.peer.fingerprint()));
-    projects::Registry::load(&data)?.migrate_compute_grants(&data,legacy_node.as_deref())?;
+    let mut stores=(0..=7).map(|slot|ClientStore::open_slot(&data,slot)).collect::<io::Result<Vec<_>>>()?;
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let result = match args.command.unwrap_or(Command::Serve { port: 8787, desktop: false }) {
-        Command::Pair => runtime.block_on(pair(&data,&mut store)),
-        Command::Forget => {
+        Command::Pair {slot} => runtime.block_on(pair(&data,&mut stores,slot)),
+        Command::Forget {slot} => {
+            let store=&mut stores[usize::from(slot)];
             if let Some(saved)=store.load().ok().flatten(){projects::Registry::load(&data)?.forget_worker(&data,&format!("pc:{}",saved.peer.fingerprint()))?;}
             store.clear()
         },
@@ -147,14 +145,15 @@ fn main() -> io::Result<()> {
             println!("{}", serde_json::to_string_pretty(&projects::Registry::load(&data)?.view())?);
             Ok(())
         }
-        Command::Serve { port, desktop } => runtime.block_on(serve(data, store, port, desktop)),
+        Command::Serve { port, desktop } => runtime.block_on(serve(data, stores, port, desktop)),
     };
     runtime.shutdown_timeout(Duration::from_secs(1));
     result
 }
 
-async fn pair(data:&std::path::Path,store: &mut ClientStore) -> io::Result<()> {
-    if store.load()?.is_some() { return Err(io::Error::other("Forget the existing peer before pairing again")); }
+async fn pair(data:&std::path::Path,stores:&mut [ClientStore],slot:u8) -> io::Result<()> {
+    let index=usize::from(slot);
+    if stores[index].load()?.is_some() { return Err(io::Error::other("Forget the existing peer before pairing again")); }
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(io::Error::other("Pairing requires an interactive owner terminal"));
     }
@@ -164,8 +163,13 @@ async fn pair(data:&std::path::Path,store: &mut ClientStore) -> io::Result<()> {
     if bundle.len() > 8192 { return Err(io::Error::other("Pairing bundle too large")); }
     let pairing = Pairing::parse(bundle.trim())?;
     let link = client_tls::enroll(pairing, |peer, token| {
+        for (i,store) in stores.iter().enumerate(){
+            if i!=index&&store.load()?.is_some_and(|saved|saved.peer.fingerprint()==peer.fingerprint()){
+                return Err(io::Error::other("This Compute identity is already paired in another slot"));
+            }
+        }
         projects::Registry::load(data)?.forget_worker(data,&format!("pc:{}",peer.fingerprint()))?;
-        store.save(peer,token)
+        stores[index].save(peer,token)
     }).await?;
     // Enrollment is persisted on both sides. A later serve starts a fresh
     // epoch with the owner's current project manifest.
@@ -186,7 +190,7 @@ fn desktop_pipes() -> bool {
 #[cfg(not(target_os = "macos"))]
 fn desktop_pipes() -> bool { false }
 
-async fn serve(data: PathBuf, store: ClientStore, port: u16, desktop: bool) -> io::Result<()> {
+async fn serve(data: PathBuf, stores: Vec<ClientStore>, port: u16, desktop: bool) -> io::Result<()> {
     if desktop && !desktop_pipes() {
         return Err(io::Error::other("Desktop mode requires macOS and private parent pipes"));
     }
@@ -199,20 +203,16 @@ async fn serve(data: PathBuf, store: ClientStore, port: u16, desktop: bool) -> i
     let queue = Arc::new(task_queue::Queue::open(&data)?);
     let api_catalog = Arc::new(api_catalog::Catalog::open(&data)?);
     let webui_session = Arc::new(webui_session::Session::open(&data)?);
-    let (control, supervisor) = connection::Controller::new(store, projects.clone(), queue.clone())?;
     let (stop, stop_rx) = watch::channel(false);
-    let mut additional = Vec::new();
-    let mut supervisors = tokio::task::JoinSet::new();
-    // Each slot has its own credentials and supervisor, but all share
-    // the Client's durable workspace admission policy.
-    for slot in 1..=7 {
-        let (controller, manager) = connection::Controller::new(
-            ClientStore::open_slot(&data,slot)?, projects.clone(), queue.clone())?;
+    let mut controllers=Vec::with_capacity(stores.len());
+    let mut supervisors=tokio::task::JoinSet::new();
+    for store in stores{
+        let (controller,manager)=connection::Controller::new(store,projects.clone(),queue.clone())?;
         supervisors.spawn(manager.run(stop_rx.clone()));
-        additional.push(controller);
+        controllers.push(controller);
     }
     let state = Arc::new(http::StateData {
-        owner, local_mcp, projects, control, additional, queue, api_catalog, webui_session,
+        owner, local_mcp, projects, controllers, queue, api_catalog, webui_session,
         pairing_lock: tokio::sync::Mutex::new(()),
         long_calls: Arc::new(tokio::sync::Semaphore::new(2)),
     });
@@ -237,16 +237,12 @@ async fn serve(data: PathBuf, store: ClientStore, port: u16, desktop: bool) -> i
     };
     let queue_runner = http::run_queue(state.clone());
     let server = async { axum::serve(listener, http::routes(state).into_make_service()).await };
-    let manager = supervisor.run(stop_rx);
-    tokio::pin!(manager);
-    let mut primary_done = false;
     let result = tokio::select! {
-        result = &mut manager => { primary_done = true; result },
         result = supervisors.join_next(), if !supervisors.is_empty() => {
             match result {
                 Some(Ok(Err(error))) => Err(error),
                 Some(Err(error)) => Err(io::Error::other(error)),
-                _ => Err(io::Error::other("Additional compute supervisor stopped")),
+                _ => Err(io::Error::other("Compute supervisor stopped")),
             }
         },
         result = queue_runner => result,
@@ -260,10 +256,8 @@ async fn serve(data: PathBuf, store: ClientStore, port: u16, desktop: bool) -> i
         } => Ok(()),
     };
     stop.send_replace(true);
-    let primary_result = if primary_done { Ok(()) } else { manager.await };
     while let Some(joined) = supervisors.join_next().await {
-        if let Ok(Err(error)) = joined { eprintln!("Additional compute shutdown: {:?}",error.kind()); }
+        if let Ok(Err(error)) = joined { eprintln!("Compute shutdown: {:?}",error.kind()); }
     }
-    primary_result?;
     result
 }

@@ -10,7 +10,6 @@ mod devices;
 mod launcher_control;
 mod managed_runtime;
 mod paired_dashboard;
-mod paired_chat;
 mod paired_host;
 mod paired_metrics;
 mod paired_engines;

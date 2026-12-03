@@ -317,7 +317,7 @@ implementation, not a second file-tool/sandbox codebase.
 
 ```text
 cargo build --locked -p lyra-client --bin lyra-client
-lyra-client pair
+lyra-client pair --slot 0
 lyra-client add-project /absolute/path/to/project
 lyra-client serve
 ```
@@ -1251,3 +1251,11 @@ This first migration deliberately preserves the old Compute chat interface in a 
 ### Equal Compute project grants
 
 Before starting any connection or accepting a pairing mutation, Client migrates the former slot-zero implicit authorization to the exact previously saved certificate-pinned identity in each existing enabled project. A durable registry marker makes this a one-time migration. Other explicit grants remain unchanged, disabled projects receive none, and no grant is inferred if the saved credentials cannot be read. Fresh pairings and new projects are inspection-only until the owner explicitly grants project work. Forgetting a node removes its grants; it never transfers them to a replacement. The global pause state is preserved and its controls are Client-wide, independent of pairing. All manifests, guarded workspace admissions, scheduler dispatches and picker options require the same exact per-project grant. Grant changes still rotate the shared workspace epoch, so active work can be interrupted on other nodes; unknown outcomes are not replayed. A failed gate write fails closed in the current process; repair the durable block before restarting. Old numeric chat/task routes are retained only for history/recovery compatibility and never bypass explicit grants. The migrated registry format is not readable by older Client builds. Compact sidebar monitoring is removed; CPU, RAM, GPU, VRAM and loaded-model state remain in each expanded Compute card.
+
+### Client-native hub (no legacy remote chat mode)
+
+Client is the project, chat, queue and grant authority. The old remote Compute chat panel, paired chat wire operation, default-node HTTP routes, remote catalog merging and automatic legacy policy import have been removed. The standalone Compute dashboard and its local workflows remain supported. All eight Compute slots use identical supervisors; slot numbers are storage positions, not execution authority. Existing explicit grants and credential storage names remain intact. Pairing and forgetting from the CLI now require an explicit slot (0–7); the Nodes screen chooses a free slot when enrolling. The owner UI uses exact pinned node IDs for engine/viewer operations.
+
+The local MCP project catalog is generated solely from the Client registry and eligible node IDs, including when every node is offline. `register_project` returns stable `client_project_id`; new work must be submitted via `enqueue_client_tasks`. Inspection requires explicit `node_id`; Compute task recovery requires both `node_id` and `client_project_id`, with numeric task IDs scoped to the original node. Numeric host project IDs are translated only internally. Removed host submission tools are neither advertised nor accepted through the Client MCP endpoint. Reconciliation and unknown-outcome protections remain. The owner can still run standalone Compute separately. No historical chat import is performed, and old host session files are not deleted.
+
+Update both Client and Compute; old paired owner-chat clients are no longer supported. This change is architectural cleanup, not streaming chat implementation. New Client Work chats still use durable queue handoffs; ordinary streaming conversations and native WebUI project execution are subsequent work.

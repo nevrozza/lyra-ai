@@ -19,7 +19,7 @@ function Names({title,names,empty,labels,models=false}:{title:string;names?:stri
   </section>;
 }
 export function Viewer({back,nodeId}:{back():void;nodeId?:string}){
-  const query=useQuery({queryKey:['client-owner','viewer',nodeId],queryFn:({signal})=>clientRequest<ViewerStatus>(nodeId?'/local/viewer/'+nodeId:'/local/viewer',undefined,AbortSignal.any([signal,AbortSignal.timeout(6000)])),
+  const query=useQuery({queryKey:['client-owner','viewer',nodeId],queryFn:({signal})=>{if(!nodeId)throw new Error('Выбери ноду на экране Ноды');return clientRequest<ViewerStatus>('/local/viewer/'+nodeId,undefined,AbortSignal.any([signal,AbortSignal.timeout(6000)]));},
     staleTime:0,refetchInterval:2500,retry:false,gcTime:0});
   // Revocation and transport failures immediately hide the prior snapshot.
   const data=query.isError?undefined:query.data;
