@@ -1,0 +1,223 @@
+//! Client side of Pi's private inference RPC. The model and link are
+//! immutable for the lifetime of a run; the child supplies only completion
+//! data. This module does not grant filesystem or network access to Pi.
+use std::{io, sync::{Arc,atomic::{AtomicBool,Ordering}}};
+use base64::{Engine as _,engine::general_purpose::STANDARD};
+use lyra_protocol::client_link::Handle;
+use serde_json::{Value,json};
+use tokio::{sync::{mpsc,oneshot},task::JoinHandle};
+use super::compute_text;
+
+// Reuse the already exercised preload rather than maintaining a second
+// fetch implementation. It must still be launched inside an OS sandbox.
+pub(super) const PRELOAD:&str=include_str!("../../../lyra-agent/src/server/compute-worker/inference.cjs");
+pub(super) const BASE_URL:&str="http://lyra-inference.invalid/v1";
+pub(super) const TOKEN:&str="lyra-client-broker";
+
+fn invalid(message:impl Into<String>)->io::Error{io::Error::other(message.into())}
+type Check=Arc<dyn Fn()->io::Result<()>+Send+Sync>;
+
+/// Pi's SDK produces a complete OpenAI request. Only the exact admitted
+/// model and streaming mode are accepted. Provider settings are not
+/// forwarded: the authenticated Compute resolves them itself.
+fn completion_body(body:Value,model:&str)->io::Result<Value>{
+    let mut fields=body.as_object().cloned().ok_or_else(||invalid("Invalid Pi completion body"))?;
+    if fields.remove("model").as_ref().and_then(Value::as_str)!=Some(model)
+        ||fields.remove("stream")!=Some(Value::Bool(true)){
+        return Err(invalid("Pi completion model or streaming mode changed"));
+    }
+    if fields.remove("n").is_some_and(|n|n.as_u64()!=Some(1))
+        ||fields.remove("store").is_some_and(|s|s!=Value::Bool(false)){
+        return Err(invalid("Pi completion must be single and non-stored"));
+    }
+    // SDK-generated output limits and reasoning preferences are replaced
+    // by the host's effective settings, not trusted as peer overrides.
+    for key in ["max_tokens","max_completion_tokens","reasoning_effort","reasoning",
+        "chat_template_kwargs","thinking","enable_thinking","thinking_budget"]{
+        fields.remove(key);
+    }
+    let body=Value::Object(fields);
+    if !lyra_protocol::client_link::valid_inference_request(&"a".repeat(32),&"b".repeat(32),model,&body){
+        return Err(invalid("Unsupported or oversized Pi completion payload"));
+    }
+    Ok(body)
+}
+
+struct Active{
+    id:u64,stop:Arc<AtomicBool>,chunks:mpsc::Receiver<Value>,worker:JoinHandle<io::Result<()>>,
+}
+pub(super) struct Broker{
+    handle:Handle,project:String,model:String,check:Check,last_id:u64,active:Option<Active>,
+}
+impl Broker{
+    pub(super) fn new(handle:Handle,project:String,model:String,check:Check)->Self{
+        Self{handle,project,model,check,last_id:0,active:None}
+    }
+
+    /// Same private stdio record format as the existing Pi preload. The
+    /// caller must route only lyra_inference_request events here.
+    pub(super) async fn handle(&mut self,event:&Value)->io::Result<Value>{
+        if event["type"]!="lyra_inference_request"{return Err(invalid("Invalid Pi inference record"))}
+        let id=event["id"].as_u64().filter(|id|*id>self.last_id)
+            .ok_or_else(||invalid("Pi inference IDs must increase"))?;
+        self.last_id=id;
+        let result=match event["operation"].as_str(){
+            Some("start")=>self.start(id,event["body"].clone()).await,
+            Some("pull")=>self.pull(event["request"].as_u64()).await,
+            Some("cancel")=>self.cancel(event["request"].as_u64()).await,
+            _=>Err(invalid("Unknown Pi inference operation")),
+        };
+        Ok(match result{
+            Ok(result)=>json!({"type":"lyra_inference_reply","id":id,"ok":true,"result":result}),
+            Err(error)=>json!({"type":"lyra_inference_reply","id":id,"ok":false,"error":error.to_string()}),
+        })
+    }
+
+    async fn start(&mut self,id:u64,body:Value)->io::Result<Value>{
+        if self.active.is_some(){return Err(invalid("Finish or cancel the previous Pi completion"))}
+        (self.check)()?;
+        let body=completion_body(body,&self.model)?;
+        let handle=self.handle.clone();let project=self.project.clone();let model=self.model.clone();
+        let check=self.check.clone();
+        let stop=Arc::new(AtomicBool::new(false));let cancelled=stop.clone();
+        let (tx,chunks)=mpsc::channel(4);
+        let (accepted,ready)=oneshot::channel();
+        let worker=tokio::task::spawn_blocking(move||{
+            let result=compute_text::inference_stream(handle,&project,&model,body,&*check,&cancelled,|reader|{
+                // Acceptance is not an engine HTTP response: any later
+                // provider failure is returned as a stream error to Pi.
+                if accepted.send(()).is_err(){return Ok(())}
+                let mut bytes=[0u8;16*1024];
+                loop{
+                    let n=match reader.read(&mut bytes){
+                        Ok(n)=>n,
+                        Err(error) if cancelled.load(Ordering::Acquire)
+                            &&error.to_string()=="Generation stopped locally"=>return Ok(()),
+                        Err(error)=>return Err(error),
+                    };
+                    if n==0{return Ok(())}
+                    if tx.blocking_send(json!({"chunk":STANDARD.encode(&bytes[..n])})).is_err(){
+                        return Ok(());
+                    }
+                }
+            });
+            // The raw reader only returns after the remote terminal cleanup
+            // receipt. Do not let Pi start a new round before then.
+            let terminal=match &result{
+                Ok(())=>json!({"done":true}),
+                Err(error)=>json!({"error":error.to_string()}),
+            };
+            let _=tx.blocking_send(terminal);
+            result
+        });
+        self.active=Some(Active{id,stop,chunks,worker});
+        if ready.await.is_err(){
+            let active=self.active.take().expect("active Pi inference");
+            drop(active.chunks);
+            active.worker.await.map_err(|_|invalid("Pi inference worker failed"))??;
+            return Err(invalid("Compute did not accept Pi completion"));
+        }
+        Ok(json!({"status":200,"content_type":"text/event-stream"}))
+    }
+
+    async fn pull(&mut self,id:Option<u64>)->io::Result<Value>{
+        let active=self.active.as_mut().filter(|a|Some(a.id)==id)
+            .ok_or_else(||invalid("Pi completion identity mismatch"))?;
+        let value=active.chunks.recv().await;
+        if let Some(value)=value{
+            if value["done"]==true||value["error"].is_string(){
+                let active=self.active.take().expect("active Pi inference");
+                drop(active.chunks);
+                active.worker.await.map_err(|_|invalid("Pi inference worker failed"))??;
+            }
+            return Ok(value);
+        }
+        let active=self.active.take().expect("active Pi inference");
+        active.worker.await.map_err(|_|invalid("Pi inference worker failed"))??;
+        Err(invalid("Pi inference ended without a terminal receipt"))
+    }
+
+    async fn cancel(&mut self,id:Option<u64>)->io::Result<Value>{
+        if self.active.is_none(){return Ok(json!({"done":true}))}
+        if self.active.as_ref().is_none_or(|a|Some(a.id)!=id){
+            return Err(invalid("Pi completion identity mismatch"));
+        }
+        self.drain().await?;
+        Ok(json!({"done":true}))
+    }
+
+    pub(super) async fn drain(&mut self)->io::Result<()>{
+        if let Some(active)=self.active.take(){
+            active.stop.store(true,Ordering::Release);
+            drop(active.chunks);
+            // Keep the worker until cleanup is confirmed; no replay.
+            active.worker.await.map_err(|_|invalid("Pi inference worker failed"))??;
+        }
+        Ok(())
+    }
+}
+impl Drop for Broker{
+    fn drop(&mut self){
+        if let Some(active)=self.active.take(){
+            active.stop.store(true,Ordering::Release);
+            drop(active.chunks);
+            // Unexpected process loss is not a successful cancellation.
+            // Close the original epoch rather than orphaning its stream.
+            self.handle.close();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]fn sdk_payload_cannot_choose_engine_or_provider_settings(){
+        let model="rustingstrata::example";
+        let body=json!({"model":model,"stream":true,"max_tokens":1234,"reasoning_effort":"high","store":false,
+            "messages":[{"role":"user","content":"hello"}],
+            "tools":[{"type":"function","function":{"name":"read","parameters":{"type":"object"}}}]});
+        let clean=completion_body(body.clone(),model).unwrap();
+        assert_eq!(clean["tools"],body["tools"]);
+        assert!(clean.get("model").is_none());
+        assert!(clean.get("max_tokens").is_none());
+        assert!(clean.get("reasoning_effort").is_none());
+        assert!(completion_body(body.clone(),"other").is_err());
+        let mut bad=body.clone();bad["base_url"]=json!("http://example.org");
+        assert!(completion_body(bad,model).is_err());
+        let mut bad=body.clone();bad["stream"]=json!(false);
+        assert!(completion_body(bad,model).is_err());
+        let mut bad=body;bad["store"]=json!(true);
+        assert!(completion_body(bad,model).is_err());
+    }
+    #[tokio::test]
+    async fn private_rpc_preserves_tool_deltas_and_waits_for_terminal_receipt(){
+        use lyra_protocol::client_link::{Link,Role,Request,Outcome};
+        let (client,host)=tokio::io::duplex(128*1024);
+        let client=Link::start(Role::Client,client);
+        let mut host=Link::start(Role::Compute,host);
+        let worker=tokio::spawn(async move{
+            let (request,reply)=host.recv().await.unwrap().into_parts();
+            let Request::InferenceStart{stream_id,project_id,model,body}=request else{panic!("expected inference start")};
+            assert_eq!(project_id,"a".repeat(32));assert_eq!(model,"ollama::example");
+            assert_eq!(body["messages"][0]["content"],"Question");
+            reply.send(Outcome::Ok(json!({"started":true}))).unwrap();
+            let (request,reply)=host.recv().await.unwrap().into_parts();
+            assert!(matches!(request,Request::TextPoll{stream_id:ref id} if id==&stream_id));
+            reply.send(Outcome::Ok(json!({"chunk":STANDARD.encode(b"data: tool-delta\n\n")}))).unwrap();
+            let (request,reply)=host.recv().await.unwrap().into_parts();
+            assert!(matches!(request,Request::TextPoll{stream_id:ref id} if id==&stream_id));
+            reply.send(Outcome::Ok(json!({"done":true}))).unwrap();
+            let _=host.recv().await;
+        });
+        let mut broker=Broker::new(client.handle(),"a".repeat(32),"ollama::example".into(),Arc::new(||Ok(())));
+        let start=broker.handle(&json!({"type":"lyra_inference_request","id":1,"operation":"start",
+            "body":{"model":"ollama::example","stream":true,"messages":[{"role":"user","content":"Question"}]}})).await.unwrap();
+        assert_eq!(start["ok"],true);
+        let chunk=broker.handle(&json!({"type":"lyra_inference_request","id":2,"operation":"pull","request":1})).await.unwrap();
+        assert_eq!(STANDARD.decode(chunk["result"]["chunk"].as_str().unwrap()).unwrap(),b"data: tool-delta\n\n");
+        let done=broker.handle(&json!({"type":"lyra_inference_request","id":3,"operation":"pull","request":1})).await.unwrap();
+        assert_eq!(done["result"]["done"],true);
+        assert!(broker.active.is_none());
+        drop(broker);drop(client);worker.await.unwrap();
+    }
+}

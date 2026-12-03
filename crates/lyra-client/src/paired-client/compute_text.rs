@@ -84,7 +84,6 @@ fn run_stream(handle:Handle,project:&str,model:&str,messages:&[Value],check:&dyn
 
 /// Raw SSE bridge for the client agent. Preserve tool-call deltas and usage
 /// exactly; Pi, not Compute, will own the completion and tool loop.
-#[allow(dead_code)] // Activated by the subsequent client Pi runtime change.
 pub(super) fn inference_stream<T>(handle:Handle,project:&str,model:&str,body:Value,check:&dyn Fn()->io::Result<()>,stop:&AtomicBool,consume:impl FnOnce(&mut dyn Read)->io::Result<T>)->io::Result<T>{
     let stream=id()?;
     if !lyra_protocol::client_link::valid_inference_request(&stream,project,model,&body){return Err(invalid("Invalid client inference request"))}
