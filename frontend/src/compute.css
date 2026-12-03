@@ -8,7 +8,39 @@
 .compute-dashboard .react-projects > .panel-header { justify-content:flex-start; min-height:56px; }
 .compute-dashboard .react-projects > .panel-header select { margin-left:auto; max-width:55%; }
 .compute-dashboard .react-project-grid { grid-template-columns:clamp(210px,23%,310px) minmax(0,1fr); min-height:440px; }
-.compute-dashboard[data-section="projects"] .react-project-grid { height:max(440px,calc(100dvh - 178px)); }
+/* The project list must never determine the height of the desktop workspace. */
+@media(min-width:721px) {
+  .compute-dashboard .react-project-grid {
+    height:max(440px,min(680px,70dvh));
+    grid-template-rows:minmax(0,1fr);
+  }
+  .compute-dashboard[data-section="projects"] {
+    height:100dvh;
+    display:flex;
+    flex-direction:column;
+  }
+  .compute-dashboard[data-section="projects"] > :not(.react-content) { flex-shrink:0; }
+  .compute-dashboard[data-section="projects"] > .react-content {
+    display:flex;
+    flex-direction:column;
+    align-items:stretch;
+    flex:1 1 0;
+    min-height:0;
+    overflow:auto;
+  }
+  .compute-dashboard[data-section="projects"] .react-projects {
+    display:flex;
+    flex-direction:column;
+    flex:1 0 0;
+    min-height:320px;
+  }
+  .compute-dashboard[data-section="projects"] .react-projects > :not(.react-project-grid) { flex-shrink:0; }
+  .compute-dashboard[data-section="projects"] .react-project-grid {
+    height:auto;
+    min-height:0;
+    flex:1 1 0;
+  }
+}
 .compute-dashboard .react-project-tree { background:var(--surface-inset); border-color:var(--line-subtle); padding:14px 12px; max-height:none; min-height:0; border-radius:0 0 0 var(--radius-panel); gap:5px; overflow:auto; }
 .compute-dashboard .project-new { margin-bottom:7px; }
 .compute-dashboard .project-filters { background:var(--canvas); margin-bottom:8px; }
