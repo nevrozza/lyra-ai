@@ -26,6 +26,7 @@ enum Phase{Running,Completed,Incomplete,Failed,Cancelled,Interrupted}
 #[serde(deny_unknown_fields)]
 struct Turn{
     request_id:String,node_id:String,model:String,prompt:String,status:Phase,
+    #[serde(default)] sequence:u64,
     text:String,reasoning:String,usage:Option<Value>,finish_reason:Option<String>,error:Option<String>,
 }
 impl Turn{
@@ -63,6 +64,7 @@ fn chat_mut<'a>(data:&'a mut Data,project:&str,id:&str)->io::Result<&'a mut Chat
 fn view(state:&State,project:&str,selected:Option<&str>)->io::Result<Value>{
     let chats=state.data.chats.iter().filter(|c|c.project==project).map(|c|json!({"id":c.id,"name":c.name,"mode":"chat","turn_count":c.turns.len()})).collect::<Vec<_>>();
     let mut turns=if let Some(id)=selected{json!(chat(&state.data,project,id)?.turns)}else{json!([])};
+    for turn in turns.as_array_mut().into_iter().flatten(){turn["mode"]=json!("chat");}
     if selected.and_then(|id|state.active.get(id)).is_some_and(|s|s.load(Ordering::Acquire)){
         if let Some(t)=turns.as_array_mut().and_then(|a|a.last_mut()){t["status"]=json!("stopping");}
     }
@@ -143,7 +145,9 @@ impl Chats{
         }
         Ok(None)
     }
-    fn begin(&self,input:ChatSend)->io::Result<(Value,Option<Run>)>{
+    #[cfg(test)]
+    fn begin(&self,input:ChatSend)->io::Result<(Value,Option<Run>)>{self.begin_with_context(input,None)}
+    fn begin_with_context(&self,input:ChatSend,context:Option<super::http::ConversationContext>)->io::Result<(Value,Option<Run>)>{
         if !request_id(&input.request_id)||!prompt_ok(&input.prompt)||!text_node(&input.node_id)||input.model.trim().is_empty()||input.model.len()>512{return Err(invalid("Invalid text chat message or execution node"))}
         let mut s=self.state.lock().expect("text chats");
         let c=chat(&s.data,&input.project_id,&input.chat_id)?;
@@ -154,9 +158,10 @@ impl Chats{
         if s.active.contains_key(&c.id)||c.turns.iter().any(|t|t.status==Phase::Running){return Err(invalid("Wait for the current text generation"))}
         if c.turns.len()>=MAX_TURNS{return Err(invalid("Conversation limit reached; create a new chat"))}
         if busy_node(&s,&input.node_id){return Err(invalid("Selected node already has an active text generation"))}
-        let messages=history(c,&input.prompt)?;
+        let sequence=context.as_ref().map(|c|c.sequence).unwrap_or(0);
+        let messages=if let Some(context)=context{context.text_messages(&input.prompt)?}else{history(c,&input.prompt)?};
         let mut next=s.data.clone();
-        chat_mut(&mut next,&input.project_id,&input.chat_id)?.turns.push(Turn{request_id:input.request_id.clone(),node_id:input.node_id,model:input.model.clone(),prompt:input.prompt,status:Phase::Running,text:String::new(),reasoning:String::new(),usage:None,finish_reason:None,error:None});
+        chat_mut(&mut next,&input.project_id,&input.chat_id)?.turns.push(Turn{request_id:input.request_id.clone(),node_id:input.node_id,model:input.model.clone(),prompt:input.prompt,status:Phase::Running,sequence,text:String::new(),reasoning:String::new(),usage:None,finish_reason:None,error:None});
         if serde_json::to_vec(&next)?.len().saturating_add((s.active.len()+1)*TURN_RESERVE)>MAX_DISK{return Err(invalid("Text chat storage is full"))}
         // Durable receipt before any network request; no retry on restart.
         self.commit(&mut s,next)?;
@@ -200,20 +205,20 @@ impl Chats{
         if let Some(stop)=s.active.get(id){stop.store(true,Ordering::Release);}
         view(&s,project,Some(id))
     }
-    pub(super) fn start(self:&Arc<Self>,input:ChatSend,reservation:Reservation,admission:Admission)->io::Result<Value>{
+    pub(super) fn start(self:&Arc<Self>,input:ChatSend,reservation:Reservation,admission:Admission,context:super::http::ConversationContext)->io::Result<Value>{
         if !reservation.models.contains(&input.model){return Err(invalid("Select an exact discovered API model"))}
-        self.start_adapter(input,Adapter::Api(reservation),admission)
+        self.start_adapter(input,Adapter::Api(reservation),admission,context)
     }
-    pub(super) fn start_compute(self:&Arc<Self>,input:ChatSend,handle:Handle,admission:Admission)->io::Result<Value>{
+    pub(super) fn start_compute(self:&Arc<Self>,input:ChatSend,handle:Handle,admission:Admission,context:super::http::ConversationContext)->io::Result<Value>{
         if !handle.compute_status().is_some_and(|s|s["text_stream"]==true){return Err(invalid("Update selected Compute to support text streaming"))}
-        self.start_adapter(input,Adapter::Compute(handle),admission)
+        self.start_adapter(input,Adapter::Compute(handle),admission,context)
     }
-    pub(super) fn start_webui(self:&Arc<Self>,input:ChatSend,reservation:super::webui_session::Reservation,admission:Admission)->io::Result<Value>{
-        self.start_adapter(input,Adapter::Webui(Arc::new(reservation)),admission)
+    pub(super) fn start_webui(self:&Arc<Self>,input:ChatSend,reservation:super::webui_session::Reservation,admission:Admission,context:super::http::ConversationContext)->io::Result<Value>{
+        self.start_adapter(input,Adapter::Webui(Arc::new(reservation)),admission,context)
     }
-    fn start_adapter(self:&Arc<Self>,input:ChatSend,adapter:Adapter,admission:Admission)->io::Result<Value>{
+    fn start_adapter(self:&Arc<Self>,input:ChatSend,adapter:Adapter,admission:Admission,context:super::http::ConversationContext)->io::Result<Value>{
         admission.check()?;
-        let (initial,run)=self.begin(input)?;
+        let (initial,run)=self.begin_with_context(input,Some(context))?;
         let Some(run)=run else{return Ok(initial)};
         let run=Arc::new(run);let this=self.clone();
         tokio::spawn(async move{

@@ -82,7 +82,7 @@ const CHAT_PREFIX:&str="client-chat-";
 struct LocalChat{id:String,project:String,name:String,turns:Vec<LocalTurn>}
 #[derive(Clone,Debug,Deserialize,Serialize)]
 #[serde(deny_unknown_fields)]
-struct LocalTurn{request_id:String,batch_id:String,prompt:String}
+struct LocalTurn{request_id:String,batch_id:String,prompt:String,#[serde(default)] sequence:u64}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ChatSend{
@@ -108,7 +108,7 @@ fn handoff(b:&Batch)->Option<&str>{
 fn turn_view(data:&Data,c:&LocalChat,t:&LocalTurn)->io::Result<Value>{
     let b=turn_batch(data,c,t)?;
     let task=&b.tasks[0];let a=&b.input.tasks[0];
-    Ok(json!({"request_id":t.request_id,"batch_id":t.batch_id,"prompt":t.prompt,"task_id":task.id,
+    Ok(json!({"request_id":t.request_id,"batch_id":t.batch_id,"prompt":t.prompt,"task_id":task.id,"sequence":t.sequence,"mode":"work",
         "node_id":a.node_id,"model":a.model,"status":task.phase,"text":handoff(b),"error":task.error,
         "reasoning":task.result.as_ref().filter(|_|external_node(&a.node_id)).and_then(|r|r["reasoning"].as_str()),
         "result_omitted":task.result.as_ref().is_some_and(|r|r["reason"]=="result_omitted")}))
@@ -302,7 +302,11 @@ impl Queue {
             Ok((chat_view(d,project,Some(id))?,true))
         })
     }
+    #[cfg(test)]
     pub(super) fn send_chat(&self,input:ChatSend,authorized:Result<(),String>)->io::Result<Value>{
+        self.send_chat_with_context(input,authorized,None)
+    }
+    pub(super) fn send_chat_with_context(&self,input:ChatSend,authorized:Result<(),String>,context:Option<super::http::ConversationContext>)->io::Result<Value>{
         if !key(&input.request_id)||!chat_prompt(&input.prompt)||!node_id(&input.node_id)||input.model.trim().is_empty()||input.model.len()>512{return Err(invalid("Invalid local chat request"))}
         self.change(|d|{
             let index=d.chats.iter().position(|c|c.project==input.project_id&&c.id==input.chat_id).ok_or_else(||invalid("Unknown local chat"))?;
@@ -317,7 +321,8 @@ impl Queue {
                 if matches!(turn_batch(d,c,t)?.tasks[0].phase,Phase::Queued|Phase::Running|Phase::Unknown|Phase::Attention){return Err(invalid("Finish or reconcile the previous chat assignment first"))}
             }
             if c.turns.len()>=MAX_CHAT_TURNS||d.batches.len()>=MAX_BATCHES{return Err(invalid("Local chat or queue capacity reached"))}
-            let prompt=effective_prompt(d,c,&input.prompt)?;
+            let sequence=context.as_ref().map(|c|c.sequence).unwrap_or(0);
+            let prompt=if let Some(context)=context{context.work_prompt(&input.prompt)?}else{effective_prompt(d,c,&input.prompt)?};
             let batch_id=format!("{CHAT_PREFIX}{}",random_id()?);
             if d.batches.iter().any(|b|b.input.client_project_id==input.project_id&&b.input.batch_id==batch_id){return Err(invalid("Chat batch identity collision"))}
             let batch=BatchInput{client_project_id:input.project_id.clone(),batch_id:batch_id.clone(),parallel:false,tasks:vec![Assignment{
@@ -326,7 +331,7 @@ impl Queue {
             batch.validate()?;
             let task=Task{id:random_id()?,phase:Phase::Queued,remote_project_id:None,remote_task_ids:vec![],result:None,error:None};
             d.batches.push(Batch{input:batch,tasks:vec![task]});
-            d.chats[index].turns.push(LocalTurn{request_id:input.request_id,batch_id,prompt:input.prompt});
+            d.chats[index].turns.push(LocalTurn{request_id:input.request_id,batch_id,prompt:input.prompt,sequence});
             // One durable transaction: no chat entry without its queue receipt
             // and no admitted assignment without its originating message.
             Ok((chat_view(d,&input.project_id,Some(&input.chat_id))?,true))

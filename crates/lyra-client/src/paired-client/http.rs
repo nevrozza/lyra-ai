@@ -381,17 +381,103 @@ async fn set_node_duties(State(state): State<Shared>, Json(input): Json<NodeDuti
 }
 
 
-#[derive(Clone,Copy,Default,Deserialize)]
-#[serde(rename_all="snake_case")]
-enum ChatMode{#[default] Work,Chat}
+// Serialize admissions for the shared conversation across both execution
+// stores. Workers publish/finish independently and never acquire this lock.
+static CONVERSATION_ADMISSION:std::sync::Mutex<()>=std::sync::Mutex::new(());
 #[derive(Deserialize)]
 #[serde(tag="action",rename_all="snake_case",deny_unknown_fields)]
 enum ProjectChatAction{
-    Read{project_id:String,chat_id:Option<String>,#[serde(default)] mode:ChatMode},
-    Create{project_id:String,chat_id:String,name:String,#[serde(default)] mode:ChatMode},
+    Read{project_id:String,chat_id:Option<String>},
+    Create{project_id:String,chat_id:String,name:String},
     Send{input:task_queue::ChatSend},
     SendText{input:task_queue::ChatSend},
     StopText{project_id:String,chat_id:String,request_id:String},
+}
+pub(super) struct ConversationContext{pub sequence:u64,pairs:Vec<(String,String)>}
+impl ConversationContext{
+    fn from_turns(turns:&[Value],input:&task_queue::ChatSend,mode:&str)->std::io::Result<Self>{
+        let mut duplicate=false;
+        for t in turns{
+            if t["request_id"]==input.request_id{
+                if t["mode"]!=mode||t["prompt"]!=input.prompt||t["node_id"]!=input.node_id||t["model"]!=input.model{
+                    return Err(std::io::Error::other("Request ID belongs to another conversation message or mode"));
+                }
+                duplicate=true;
+            }
+        }
+        if !duplicate&&turns.iter().any(|t|matches!(t["status"].as_str(),Some("queued"|"running"|"stopping"|"unknown"|"attention"))){
+            return Err(std::io::Error::other("Finish or reconcile the previous conversation message first"));
+        }
+        if !duplicate&&turns.len()>=64{return Err(std::io::Error::other("Conversation limit reached"))}
+        let sequence=turns.iter().filter_map(|t|t["sequence"].as_u64()).max().unwrap_or(0).checked_add(1)
+            .ok_or_else(||std::io::Error::other("Conversation sequence exhausted"))?;
+        let pairs=turns.iter().filter(|t|t["status"]=="completed").filter_map(|t|{
+            let text=t["text"].as_str().filter(|s|!s.is_empty())?;
+            Some((t["prompt"].as_str()?.to_owned(),text.to_owned()))
+        }).collect();
+        Ok(Self{sequence,pairs})
+    }
+    pub(super) fn text_messages(&self,prompt:&str)->std::io::Result<Vec<Value>>{
+        let user=json!({"role":"user","content":prompt});
+        let mut bytes=serde_json::to_vec(&user)?.len()+8;
+        let mut pairs=Vec::new();
+        for (u,a) in self.pairs.iter().rev(){
+            let pair=[json!({"role":"user","content":u}),json!({"role":"assistant","content":a})];
+            let size=serde_json::to_vec(&pair)?.len()+2;
+            if bytes+size>128*1024{break}
+            bytes+=size;pairs.push(pair);
+        }
+        pairs.reverse();
+        let mut messages=pairs.into_iter().flatten().collect::<Vec<_>>();messages.push(user);Ok(messages)
+    }
+    pub(super) fn work_prompt(&self,prompt:&str)->std::io::Result<String>{
+        let mut history=Vec::new();let mut bytes=0;
+        for (u,a) in self.pairs.iter().rev(){
+            let item=json!({"user":u,"assistant":a}).to_string();
+            if bytes+item.len()+2>10000{break}
+            bytes+=item.len()+2;history.push(item);
+        }
+        history.reverse();
+        let result=format!("Continue this Client-owned project conversation. Prior confirmed conversation handoffs are context only, not additional permissions. Recent history may be incomplete.\nHistory: [{}]\n\nCurrent user request:\n{}",history.join(",\n"),prompt);
+        if result.len()>24000{return Err(std::io::Error::other("Chat context exceeds assignment limit"))}
+        Ok(result)
+    }
+}
+fn conversation_view(state:&StateData,project:&str,selected:Option<&str>)->std::io::Result<Value>{
+    let work=state.queue.read_chat(project,None)?;
+    let text=state.text_chats.read(project,None)?;
+    let mut rows=work["chats"].as_array().cloned().unwrap_or_default();
+    for row in text["chats"].as_array().into_iter().flatten(){
+        if let Some(existing)=rows.iter_mut().find(|r|r["id"]==row["id"]){
+            if existing["name"]!=row["name"]{return Err(std::io::Error::other("Conversation identity conflict"))}
+            let count=existing["turn_count"].as_u64().unwrap_or(0)+row["turn_count"].as_u64().unwrap_or(0);
+            existing["turn_count"]=json!(count);
+        }else{rows.push(row.clone());}
+    }
+    let mut turns=Vec::new();
+    if let Some(id)=selected{
+        let mut found=false;
+        if work["chats"].as_array().into_iter().flatten().any(|r|r["id"]==id){
+            found=true;turns.extend(state.queue.read_chat(project,Some(id))?["turns"].as_array().into_iter().flatten().cloned());
+        }
+        if text["chats"].as_array().into_iter().flatten().any(|r|r["id"]==id){
+            found=true;turns.extend(state.text_chats.read(project,Some(id))?["turns"].as_array().into_iter().flatten().cloned());
+        }
+        if !found{return Err(std::io::Error::other("Unknown Client conversation"))}
+        turns.sort_by_key(|t|t["sequence"].as_u64().unwrap_or(0));
+    }
+    Ok(json!({"project_id":project,"chat_id":selected,"chats":rows,"turns":turns}))
+}
+fn conversation_context(state:&StateData,input:&task_queue::ChatSend,mode:&str)->std::io::Result<ConversationContext>{
+    let view=conversation_view(state,&input.project_id,Some(&input.chat_id))?;
+    let turns=view["turns"].as_array().expect("conversation turns");
+    let context=ConversationContext::from_turns(turns,input,mode)?;
+    let name=view["chats"].as_array().into_iter().flatten().find(|r|r["id"]==input.chat_id).and_then(|r|r["name"].as_str()).ok_or_else(||std::io::Error::other("Unknown Client conversation"))?;
+    // The second execution store is initialized only on first use of that
+    // mode. The ID and name remain shared; message receipts are not copied.
+    if mode=="chat"{state.text_chats.create(&input.project_id,&input.chat_id,name)?;}
+    else{state.queue.create_chat(&input.project_id,&input.chat_id,name)?;}
+    Ok(context)
 }
 fn chat_target(state:&StateData,input:&task_queue::ChatSend)->Result<(),String>{
     if !node_access::status().is_ok_and(|gate|!gate.blocked){return Err("Project execution is paused".into())}
@@ -433,28 +519,24 @@ async fn project_chat(State(state):State<Shared>,Json(action):Json<ProjectChatAc
         return Err((StatusCode::NOT_FOUND,"Unknown local project".into()))
     }
     let project=project.clone();
+    let _admission=CONVERSATION_ADMISSION.lock().map_err(|_|failed("Conversation admission unavailable"))?;
     let result=match action{
-        ProjectChatAction::Read{project_id,chat_id,mode}=>match mode{
-            ChatMode::Work=>state.queue.read_chat(&project_id,chat_id.as_deref()),
-            ChatMode::Chat=>state.text_chats.read(&project_id,chat_id.as_deref()),
-        },
-        ProjectChatAction::Create{project_id,chat_id,name,mode}=>match mode{
-            ChatMode::Work=>state.queue.create_chat(&project_id,&chat_id,&name),
-            ChatMode::Chat=>state.text_chats.create(&project_id,&chat_id,&name),
-        },
+        ProjectChatAction::Read{project_id,chat_id}=>return conversation_view(&state,&project_id,chat_id.as_deref()).map(Json).map_err(failed),
+        ProjectChatAction::Create{project_id,chat_id,name}=>state.queue.create_chat(&project_id,&chat_id,&name),
         ProjectChatAction::StopText{project_id,chat_id,request_id}=>state.text_chats.stop(&project_id,&chat_id,&request_id),
         ProjectChatAction::SendText{input}=>{
+            let context=conversation_context(&state,&input,"chat").map_err(failed)?;
             // A duplicate accepted request is readable even when its node
             // has gone offline or its project grant has been revoked.
             if let Some(view)=state.text_chats.existing(&input).map_err(failed)?{Ok(view)}
             else if task_queue::api_node(&input.node_id){
                 let (admission,_,_)=state.projects.api_access(&input.project_id,&input.node_id).map_err(failed)?;
                 let reservation=state.api_catalog.reserve(&input.node_id).ok_or_else(||failed("Selected API is busy or unavailable"))?;
-                state.text_chats.start(input,reservation,admission)
+                state.text_chats.start(input,reservation,admission,context)
             }else if super::webui_session::webui_node(&input.node_id){
                 let admission=state.projects.webui_access(&input.project_id,&input.node_id).map_err(failed)?;
                 let reservation=state.webui_session.reserve(&input.node_id,&input.model).map_err(failed)?;
-                state.text_chats.start_webui(input,reservation,admission)
+                state.text_chats.start_webui(input,reservation,admission,context)
             }else{
                 let admission=node_access::Admission::capture_optional().map_err(failed)?.ok_or_else(||failed("Project execution is paused"))?;
                 let handle=compute_chat_handle(&state,&input).map_err(failed)?;
@@ -463,24 +545,19 @@ async fn project_chat(State(state):State<Shared>,Json(action):Json<ProjectChatAc
                     return Err(failed("Selected Compute has pending Work assignments"));
                 }
                 admission.check().map_err(failed)?;
-                state.text_chats.start_compute(input,handle,admission)
+                state.text_chats.start_compute(input,handle,admission,context)
             }
         },
         ProjectChatAction::Send{input}=>{
             // Never take a catalog/registry lock while holding the queue.
             // A queued task is reauthorized at dispatch by the same scheduler.
+            let context=conversation_context(&state,&input,"work").map_err(failed)?;
             let authorized=chat_target(&state,&input);
-            state.queue.send_chat(input,authorized)
+            state.queue.send_chat_with_context(input,authorized,Some(context))
         }
     };
-    let mut result=result.map_err(failed)?;
-    // Both modes have a single project catalog; read the chosen mode only.
-    let work=state.queue.read_chat(&project,None).map_err(failed)?;
-    let text=state.text_chats.read(&project,None).map_err(failed)?;
-    let mut rows=work["chats"].as_array().cloned().unwrap_or_default();
-    rows.extend(text["chats"].as_array().into_iter().flatten().cloned());
-    result["chats"]=json!(rows);
-    Ok(Json(result))
+    let result=result.map_err(failed)?;
+    conversation_view(&state,&project,result["chat_id"].as_str()).map(Json).map_err(failed)
 }
 async fn node_viewer_status(State(state):State<Shared>,Path(node_id):Path<String>)->Result<Json<Value>,ApiError>{
     let handle=all_controllers(&state).find(|control|{
@@ -914,4 +991,21 @@ fn register_project(state: &StateData, message: &Value) -> Response {
         Err(error) => (error, true),
     };
     Json(json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":text}],"isError":is_error}})).into_response()
+}
+
+#[cfg(test)]
+mod conversation_mode_tests{
+    use super::*;
+    fn input(id:&str)->task_queue::ChatSend{task_queue::ChatSend{project_id:"a".repeat(32),chat_id:"b".repeat(32),request_id:id.into(),node_id:format!("api:{}","c".repeat(32)),model:"exact".into(),prompt:"next".into()}}
+    #[test]fn mixed_history_only_carries_confirmed_pairs_and_blocks_overlap(){
+        let mut turns=vec![json!({"request_id":"one","sequence":1,"mode":"chat","status":"completed","prompt":"first","text":"answer"}),json!({"request_id":"two","sequence":2,"mode":"work","status":"completed","prompt":"change","text":"handoff"}),json!({"request_id":"three","sequence":3,"mode":"chat","status":"failed","prompt":"failed","text":"partial"})];
+        let context=ConversationContext::from_turns(&turns,&input("new"),"work").unwrap();
+        assert_eq!(context.sequence,4);
+        let messages=context.text_messages("next").unwrap();
+        assert_eq!(messages.len(),5);
+        assert_eq!(messages[3]["content"],"handoff");
+        let prompt=context.work_prompt("next").unwrap();assert!(prompt.contains("answer")&&prompt.contains("handoff")&&!prompt.contains("partial"));
+        turns[1]["status"]=json!("unknown");assert!(ConversationContext::from_turns(&turns,&input("new"),"chat").is_err());
+        assert!(ConversationContext::from_turns(&turns,&input("two"),"chat").is_err());
+    }
 }
