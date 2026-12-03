@@ -57,7 +57,7 @@ export function ClientApp({openViewer}:{openViewer(nodeId:string):void}){
     {keep('connection')&&<Activity mode={view==='connection'?'visible':'hidden'}><ClientConnection status={status} openViewer={openViewer}/></Activity>}
     {keep('queue')&&<Activity mode={view==='queue'?'visible':'hidden'}><ClientTaskQueue status={status} standalone/></Activity>}
     <ClientApprovals status={status} visible={!workspaceVisible&&(approvals>0||Boolean(status?.approvals.some(a=>a.running)))}/>
-    {keep('system')&&<Activity mode={view==='system'?'visible':'hidden'}><ClientSystemSettings status={status}/><ClientMcp status={status}/></Activity>}
+    {keep('system')&&<Activity mode={view==='system'?'visible':'hidden'}><ClientSystemSettings status={status}/>{view==='system'&&<ClientMcp status={status}/>}</Activity>}
    </div>
   </div>
  </main>;
