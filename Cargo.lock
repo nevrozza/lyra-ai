@@ -839,6 +839,7 @@ name = "lyra-client"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64",
  "clap",
  "getrandom 0.4.3",
  "libc",
@@ -846,6 +847,7 @@ dependencies = [
  "lyra-workspace",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
  "ureq",

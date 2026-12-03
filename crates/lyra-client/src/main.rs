@@ -39,6 +39,8 @@ mod task_queue;
 mod executor;
 #[path = "paired-client/api_catalog.rs"]
 mod api_catalog;
+#[path = "paired-client/webui_session.rs"]
+mod webui_session;
 #[path = "paired-client/api_stream.rs"]
 mod api_stream;
 #[path = "paired-client/api_tools.rs"]
@@ -191,6 +193,7 @@ async fn serve(data: PathBuf, store: ClientStore, port: u16, desktop: bool) -> i
     let owner = owner_http::Owner::new(listener.local_addr()?)?;
     let queue = Arc::new(task_queue::Queue::open(&data)?);
     let api_catalog = Arc::new(api_catalog::Catalog::open(&data)?);
+    let webui_session = Arc::new(webui_session::Session::open(&data)?);
     let (control, supervisor) = connection::Controller::new(store, projects.clone(), queue.clone())?;
     let (stop, stop_rx) = watch::channel(false);
     let mut additional = Vec::new();
@@ -204,7 +207,7 @@ async fn serve(data: PathBuf, store: ClientStore, port: u16, desktop: bool) -> i
         additional.push(controller);
     }
     let state = Arc::new(http::StateData {
-        owner, local_mcp, projects, control, additional, queue, api_catalog,
+        owner, local_mcp, projects, control, additional, queue, api_catalog, webui_session,
         pairing_lock: tokio::sync::Mutex::new(()),
         long_calls: Arc::new(tokio::sync::Semaphore::new(2)),
     });
