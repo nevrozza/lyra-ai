@@ -43,3 +43,31 @@ export function savedPreview(tool:ToolTrace){
   return {target,text,edit,args,truncated:tool.write_preview?.truncated??(clipped||!args),
     output:outputClipped?tool.result!.slice(0,-marker.length):tool.result,outputClipped};
 }
+
+export function codeLanguage(path:string){
+ const name=path.split(/[\\/]/).pop()?.toLowerCase()??'';
+ if(name==='dockerfile')return 'Dockerfile';if(name==='makefile')return 'Makefile';
+ const ext=name.split('.').pop()??'';
+ const names:Record<string,string>={js:'JavaScript',jsx:'JSX',mjs:'JavaScript',ts:'TypeScript',tsx:'TSX',html:'HTML',htm:'HTML',css:'CSS',scss:'SCSS',json:'JSON',rs:'Rust',py:'Python',kt:'Kotlin',kts:'Kotlin',java:'Java',swift:'Swift',cpp:'C++',cc:'C++',hpp:'C++',h:'C/C++',c:'C',cs:'C#',go:'Go',md:'Markdown',yaml:'YAML',yml:'YAML',toml:'TOML',xml:'XML',svg:'SVG',sh:'Shell',ps1:'PowerShell',sql:'SQL',gd:'GDScript'};
+ return Object.hasOwn(names,ext)?names[ext]:'Текст';
+}
+export function toolFields(tool:ToolTrace,args:Record<string,unknown>|undefined){
+ const fields:[string,string][]=[];const a=args??{};
+ function field(label:string,value:unknown){if((typeof value==='string'||typeof value==='number'||typeof value==='boolean')&&value!=='')fields.push([label,String(value)]);}
+ const positive=(n:unknown):n is number=>typeof n==='number'&&Number.isSafeInteger(n)&&n>0;
+ switch(tool.name){
+ case 'read':if(positive(a.limit)){const from=positive(a.offset)?a.offset:1;field('Запрошено','Строки '+from+'–'+(from+a.limit-1));}else if(positive(a.offset))field('Запрошено','С строки '+a.offset);break;
+ case 'copy_skill_resource':field('Скилл',a.skill);field('Источник',a.source);break;
+ case 'ls':field('Лимит',a.limit);break;
+ case 'find':case 'grep':field('Запрос',a.pattern);field('Папка',a.path);field('Фильтр',a.glob);if(a.ignoreCase===true)field('Регистр','Не учитывать');if(a.literal===true)field('Поиск','Точное совпадение');field('Контекст',a.context);field('Лимит',a.limit);break;
+ case 'finish_task':field('Итог',a.status==='completed'?'Завершено':a.status==='blocked'?'Заблокировано':a.status);break;
+ case 'write':case 'edit':case 'mkdir':case 'run_command':case 'start_background_command':case 'bash':break;
+ default:for(const [key,value] of Object.entries(a))field(key,value);
+ }return fields;
+}
+export function toolSuccess(tool:ToolTrace,output:string|undefined){
+ if(tool.status!=='ok')return undefined;
+ if(tool.name==='mkdir'&&/^Directory ready: [^\n]+$/.test(output??''))return 'Каталог готов';
+ if(/^Updated [^\n]+$/.test(output??''))return ({write:'Файл записан',edit:'Изменения сохранены',copy_skill_resource:'Ресурс скопирован'} as Record<string,string>)[tool.name];
+ if(tool.name==='finish_task'&&output==='Outcome recorded.')return 'Итог сохранён';
+}

@@ -15,6 +15,8 @@ import { Markdown } from '../components/Markdown';
 import { TaskDetails, taskStatus } from './TaskDetails';
 import { snapshotFor } from '../state/connections';
 import { CompactPopover } from '../components/CompactPopover';
+import { groupHistory, activityOpen } from '../state/history-layout';
+import { CopyAction, MessageTime, MessageUsage } from '../components/MessageMeta';
 import { SavedTool } from '../components/ToolDetails';
 
 export function Projects() {
@@ -146,6 +148,8 @@ function History({ scope, project, chat }: { scope: Scope; project: Project; cha
   const key = chatKey(scope,project.id,chat.id);
   const ui = useChatState(useShallow(state=>({pending:state.chats[key]?.pending,started:state.chats[key]?.started})));
   const owner = chat.job ? chat : project.sessions.find(item => item.job?.chat_session_id === chat.id);
+  const working=useConnection(state=>Object.values(snapshotFor(state,scope)?.delegations??{}).some(task=>task.project_session_id===chat.id||(owner&&task.project_session_id===owner.id)));
+  const blocks=useMemo(()=>groupHistory(history.data??[]),[history.data]);
   const viewport = useRef<HTMLDivElement>(null);
   const scrollKey = JSON.stringify([scope.kind === 'local' ? 'local' : scope.device, project.id, chat.id]);
   const restored = useRef(false);
@@ -171,8 +175,7 @@ function History({ scope, project, chat }: { scope: Scope; project: Project; cha
         setFollowing(follow.current);
         rememberPosition(scrollKey, node.scrollTop, follow.current);
       }}>
-        {history.data?.map((message, index) => <HistoryMessage
-          key={message.tool?.id ?? `${message.timestamp ?? ''}:${message.role}:${index}`} message={message}/>)}
+        {blocks.map(block=>block.kind==='activity'?<Activity key={block.key} entries={block.entries} working={working}/>:<HistoryMessage key={block.key} message={block.message}/>)}
         {ui.pending && !history.data?.some(message => message.request_id === ui.pending?.request_id) &&
           <HistoryMessage message={{ role: 'user', text: ui.pending.prompt, model: ui.pending.model, timestamp: ui.started }}/>}
         {history.data?.length === 0 && !ui.pending && <p className="secondary">История пуста.</p>}
@@ -185,18 +188,30 @@ function History({ scope, project, chat }: { scope: Scope; project: Project; cha
   </article>;
 }
 
+const Thinking=memo(function Thinking({message}:{message:Message}){
+  const [open,setOpen]=useState(false);
+  return <details className="project-thinking" onToggle={e=>setOpen(e.currentTarget.open)}><summary>{message.model?'Размышления · '+message.model.replace(/^rustingstrata::/,''):'Размышления модели'}</summary>{open&&<><p>{message.thinking}</p>{!message.text?.trim()&&<MessageUsage message={message}/>}</>}</details>;
+});
+const Activity=memo(function Activity({entries,working}:{entries:Message[];working:boolean}){
+  const [manual,setManual]=useState<boolean>();
+  const open=activityOpen(working,manual);
+  const tools=entries.flatMap(m=>m.tool?[m.tool]:[]);
+  const pending=tools.filter(t=>t.status==='pending').length,errors=tools.filter(t=>t.status==='error').length;
+  return <section className="react-message compute-activity" data-role="activity"><details className="project-activity" open={open}>
+    <summary onClick={event=>{event.preventDefault();setManual(!open);}}><span className="project-activity-label">Действия · {entries.length}</span><span className="project-activity-status" data-error={errors>0}>{[pending?'В работе: '+pending:'',errors?'Ошибки: '+errors:'',!pending&&!errors?tools.length+' инструментов':''].filter(Boolean).join(' · ')}</span></summary>
+    {open&&<div className="project-activity-rows">{entries.map((message,index)=>message.tool?<SavedTool key={message.tool.id} message={message}/>:<Thinking key={'thinking:'+index} message={message}/>)}</div>}
+  </details></section>;
+});
 const HistoryMessage = memo(function HistoryMessage({ message }: { message: Message }) {
-  const [expanded, setExpanded] = useState(false);
-  if (message.tool) return <SavedTool tool={message.tool} text={message.text}/>;
-  const author=message.role==='user'?(message.origin==='orchestrator'?'Оркестратор':message.origin==='lyra'?'Lyra':'Вы'):
-    message.role==='assistant'?message.model||'Модель':message.role;
-  return <section className="react-message" data-role={message.role} data-origin={message.origin}>
-    <span className="secondary">{author}{message.timestamp!=null&&' · '+new Date(message.timestamp).toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit'})}</span>
-    {message.thinking && <details className="project-thinking" onToggle={event => setExpanded(event.currentTarget.open)}>
-      <summary>Размышления</summary>{expanded && <p className="react-message-text">{message.thinking}</p>}
-    </details>}
-    {message.text && <Markdown source={message.text}/>}
-    {message.usage && <p className="secondary">{message.usage.input_tokens ?? '—'} вход · {message.usage.output_tokens ?? '—'} выход</p>}
+  if(message.tool)return <section className="react-message compute-activity" data-role="tool"><SavedTool message={message}/></section>;
+  if(message.role==='assistant'&&!message.text?.trim()&&message.thinking)return <section className="react-message compute-activity" data-role="thinking"><Thinking message={message}/></section>;
+  const author=message.role==='assistant'?(message.model?.replace(/^rustingstrata::/,'')||'Lyra'):message.origin==='orchestrator'?'Оркестратор':message.origin==='lyra'?'Lyra · Следующий шаг':'';
+  return <section className="react-message compute-history-message" data-role={message.role} data-origin={message.origin}>
+    <MessageTime message={message}/>{author&&<strong className="compute-message-author">{author}</strong>}
+    {message.thinking&&<Thinking message={message}/>}
+    {message.text&&(message.role==='assistant'||message.role==='user'?<Markdown source={message.text}/>:<p className="react-message-text">{message.text}</p>)}
+    {message.role==='assistant'&&message.text&&<MessageUsage message={message}/>}
+    {message.text&&(message.role==='assistant'||message.role==='user')&&<div className="compute-message-actions"><CopyAction text={message.text} label="Копировать сообщение"/></div>}
   </section>;
 });
 

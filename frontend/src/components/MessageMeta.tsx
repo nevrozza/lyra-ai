@@ -1,0 +1,19 @@
+import {useState,useEffect,useRef} from 'react';
+import type {Message} from '../api/types';
+export function CopyAction({text,label='Копировать'}:{text:string;label?:string}){
+  const [status,setStatus]=useState(''),timer=useRef<ReturnType<typeof setTimeout>|undefined>(undefined);
+  useEffect(()=>()=>clearTimeout(timer.current),[]);
+  return <button type="button" className="copy-action" title={status||label} aria-label={status||label} onClick={async()=>{try{await navigator.clipboard.writeText(text);setStatus('Скопировано');}catch{setStatus('Не удалось скопировать');}clearTimeout(timer.current);timer.current=setTimeout(()=>setStatus(''),1600);}}><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{status==='Скопировано'?<path d="m5 12 4 4L19 6"/>:<><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></>}</svg></button>;
+}
+export function MessageTime({message}:{message:Message}){
+  if(message.timestamp==null)return null;
+  const date=new Date(message.timestamp);if(!Number.isFinite(date.getTime()))return null;
+  const end=message.tool?.finished_at==null?null:new Date(message.tool.finished_at);
+  const title=end&&Number.isFinite(end.getTime())?'Вызов: '+date.toLocaleString('ru-RU')+'\nРезультат: '+end.toLocaleString('ru-RU'):date.toLocaleString('ru-RU');
+  return <time className="project-message-time" title={title} aria-label={title} dateTime={date.toISOString()}>{date.toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit'})}</time>;
+}
+export function MessageUsage({message}:{message:Message}){
+  const u=message.usage;
+  const parts=[...(typeof u?.input_tokens==='number'&&Number.isFinite(u.input_tokens)?['Вход: '+u.input_tokens.toLocaleString('ru-RU')]:[]),...(typeof u?.output_tokens==='number'&&Number.isFinite(u.output_tokens)?['Выход: '+u.output_tokens.toLocaleString('ru-RU')]:[])];
+  return parts.length?<small className="project-message-usage" title="По отчёту модели за одну генерацию; вход включает кэшированные токены.">{parts.join(' · ')} ток.</small>:null;
+}
