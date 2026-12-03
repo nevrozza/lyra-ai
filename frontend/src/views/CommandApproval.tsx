@@ -1,3 +1,5 @@
+import {createPortal} from 'react-dom';
+import {useCommandHost,commandMatchesHost} from '../state/command-host';
 import { useEffect, useRef, useState, useId } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { readScoped } from '../api/read';
@@ -22,6 +24,7 @@ export function CommandApproval(){
   const [checking,setChecking]=useState(false);
   const [notice,setNotice]=useState('');
   const command=query.data?.command;
+  const host=useCommandHost(state=>state.host);
   const snapshot=useScopedSnapshot(localScope);
   useEffect(()=>{ if(!snapshot||!command) setDecided(undefined); },[Boolean(snapshot),command?.id]);
   if(!snapshot||!command)return null;
@@ -44,16 +47,18 @@ export function CommandApproval(){
       await query.refetch();
     } finally {setChecking(false);}
   }
-  return <section className="panel react-command" role="region" aria-label="Локальное подтверждение команды">
-    <header className="panel-header"><h2>{command.stopping?'Остановка команды':command.running?'Команда выполняется':'Разрешить запуск команды?'}</h2><span className="secondary">Этот компьютер</span></header>
-    <div className="panel-body react-editor-body">
+  const inline=commandMatchesHost(command.owner,host);
+  const panel=<section className={'react-command command-panel'+(inline?'':' command-external-host')} role="region" aria-label="Локальное подтверждение команды">
+    <h3 role="status">{command.stopping?'Остановка команды':command.running?'Команда выполняется':'Разрешить запуск команды?'}</h3>
+    <p className="secondary">Этот компьютер</p>
       <p className="secondary">{command.shell} · {command.workspace}{command.approval_reason==='review_unconfined'?' · Review: без read-only песочницы':command.approval_reason==='native_sandbox'?' · Отдельное подтверждение песочницы':''}</p>
       <pre className="react-message-text">{script}</pre>
-      <div className="react-composer-actions">{command.owner&&<button type="button" className="unload" onClick={()=>{const ui=useUi.getState();ui.chooseDevice(null);ui.select('local',{project:command.owner!.project_id,chat:command.owner!.chat_id});ui.navigate('projects');}}>Открыть чат</button>}
+      <div className="react-composer-actions">{!inline&&command.owner&&<button type="button" className="unload" onClick={()=>{const ui=useUi.getState();ui.chooseDevice(null);ui.select('local',{project:command.owner!.project_id,chat:command.owner!.chat_id});ui.navigate('projects');}}>Открыть чат</button>}
         {command.running?<button disabled={disabled} onClick={()=>void decide('stop')}>Остановить</button>:<><button disabled={disabled} onClick={()=>void decide('allow')}>Да, запустить</button><button className="unload" disabled={disabled} onClick={()=>void decide('deny')}>Нет</button></>}
       </div>
-      {(query.error||action.error||notice)&&<p className="settings-feedback" data-error="true">{query.error?.message||action.error||notice}</p>}
-    </div></section>;
+      {(query.error||action.error||notice)&&<p className="settings-feedback" data-error="true" role="alert">{query.error?.message||action.error||notice}</p>}
+    </section>;
+  return inline&&host?createPortal(panel,host.element):panel;
 }
 export function CommandSettings(){
   const query=useCommands(localScope);
@@ -127,5 +132,6 @@ export function TerminalControl(){
   </button><div id={id} ref={popover} popover="auto" className="terminal-popover compute-terminal-popover"><p className="secondary">Терминал · для всей Lyra</p>
     <div className="terminal-options">{(['ask','allow_all'] as const).map(next=><button type="button" key={next} aria-pressed={mode===next} disabled={disabled} onClick={async()=>{if(mode===next)return;if(next==='allow_all'&&!window.confirm('Разрешать команды терминала без обычного подтверждения? Отдельные обязательные проверки песочницы сохраняются.'))return;if((await action.perform('/commands/mode',next)).ok){await query.refetch();popover.current?.hidePopover();}}}><span>{next==='ask'?'Спрашивать всегда':'Разрешать всегда'}</span><span className="terminal-check" aria-hidden="true">✓</span></button>)}</div>
     {action.error&&<p className="settings-feedback" data-error="true">{action.error}</p>}
+    <div className="terminal-notifications"><CommandNotificationSettings/></div>
   </div></div>;
 }

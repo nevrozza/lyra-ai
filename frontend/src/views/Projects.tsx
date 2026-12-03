@@ -1,5 +1,5 @@
 import { useQuery } from '@tanstack/react-query';
-import { Fragment, memo, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, memo, useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { readScoped } from '../api/read';
 import type { Catalog, Chat, Message, Project } from '../api/types';
 import { chatKey, scopeKey, type Scope } from '../api/scope';
@@ -9,6 +9,7 @@ import { useUi } from '../state/ui';
 import { QueryState } from '../components/QueryState';
 import { ChatComposer, LiveChat } from './ChatComposer';
 import { ProjectActions, ProjectChatActions, ProjectGroupActions } from './ProjectActions';
+import { useCommandHost } from '../state/command-host';
 import { useChatState } from '../state/chat';
 import { useShallow } from 'zustand/react/shallow';
 import { Markdown } from '../components/Markdown';
@@ -151,6 +152,16 @@ function History({ scope, project, chat }: { scope: Scope; project: Project; cha
   const working=useConnection(state=>Object.values(snapshotFor(state,scope)?.delegations??{}).some(task=>task.project_session_id===chat.id||(owner&&task.project_session_id===owner.id)));
   const blocks=useMemo(()=>groupHistory(history.data??[]),[history.data]);
   const viewport = useRef<HTMLDivElement>(null);
+  const ownHost=useRef<HTMLDivElement|null>(null);
+  const commandHost=useCallback((element:HTMLDivElement|null)=>{
+    if(element&&scope.kind==='local'){
+      ownHost.current=element;
+      useCommandHost.setState({host:{element,project:project.id,chat:chat.id,task:owner?.id}});
+    }else if(ownHost.current){
+      if(useCommandHost.getState().host?.element===ownHost.current)useCommandHost.setState({host:null});
+      ownHost.current=null;
+    }
+  },[scope.kind,project.id,chat.id,owner?.id]);
   const scrollKey = JSON.stringify([scope.kind === 'local' ? 'local' : scope.device, project.id, chat.id]);
   const restored = useRef(false);
   const follow = useRef(chatPositions.get(scrollKey)?.follow ?? true);
@@ -178,6 +189,7 @@ function History({ scope, project, chat }: { scope: Scope; project: Project; cha
         {ui.pending && !history.data?.some(message => message.request_id === ui.pending?.request_id) &&
           <HistoryMessage id={'pending:'+ui.pending.request_id} message={{ role: 'user', text: ui.pending.prompt, model: ui.pending.model, timestamp: ui.started }}/>}
         {history.data?.length === 0 && !ui.pending && <div className="compute-chat-empty"><span className="empty-state-icon" aria-hidden="true"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="M20 11a8 8 0 0 1-8 8H5l1-4a8 8 0 1 1 14-4Z"/></svg></span><p className="secondary">{project.archived||chat.archived?'В этом чате нет сохранённых сообщений.':'Начни разговор — напиши сообщение ниже.'}</p></div>}
+        {scope.kind==='local'&&<div className="command-chat-host compute-command-host" ref={commandHost}/>}
         <LiveChat scope={scope} chat={chat} owner={owner} onUpdate={() => {
           if (follow.current && viewport.current) viewport.current.scrollTop = viewport.current.scrollHeight;
         }}/>

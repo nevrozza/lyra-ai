@@ -207,3 +207,9 @@
 .compute-dashboard .compute-folder-list {list-style:none;padding:0;margin:0;display:grid;gap:6px;}
 .compute-dashboard .compute-folder-list li {display:flex;align-items:center;justify-content:space-between;gap:8px;}
 .compute-dashboard .compute-folder-list code {overflow-wrap:anywhere;min-width:0;}
+
+.compute-dashboard .compute-command-host:empty {display:none;}
+.compute-dashboard .react-command.command-panel {min-width:0;background:#20252a;}
+.compute-dashboard .command-external-host {margin:0 0 12px;}
+.compute-dashboard .command-chat-host .react-command {margin:0;}
+.compute-dashboard .command-panel .react-composer-actions {justify-content:flex-end;}
