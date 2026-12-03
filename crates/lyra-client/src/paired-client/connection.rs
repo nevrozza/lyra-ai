@@ -120,9 +120,10 @@ impl Manager {
         let ready = self.ready.clone();
         let synced = self.synced.clone();
         let allow_workspace = self.allow_workspace;
+        let node_id=format!("pc:{}",credentials.peer.fingerprint());
         let task = tokio::spawn(async move {
             client_connection::run_client(&credentials, initial, stop_rx, status, move |link| {
-                workspace::serve(link, projects.subscribe(), ready.clone(), synced.clone(), allow_workspace)
+                workspace::serve(link, projects.clone(), ready.clone(), synced.clone(), allow_workspace,node_id.clone())
             }).await
         });
         Running { stop, task }
@@ -151,12 +152,11 @@ impl Manager {
                     // A cleanup failure may leave blocking work alive. Revoke
                     // its generation and require fresh owner authorization on
                     // restart, in addition to latching this process stopped.
-                    let error = if self.allow_workspace {
-                        match node_access::set_blocked(true) {
-                            Ok(_) => error,
-                            Err(block_error) => format!("{error}; could not persist workspace block: {block_error}"),
-                        }
-                    } else { error };
+                    // Every paired PC may now have an admitted worker.
+                    let error = match node_access::set_blocked(true) {
+                        Ok(_) => error,
+                        Err(block_error) => format!("{error}; could not persist workspace block: {block_error}"),
+                    };
                     self.view.send_modify(|view| {
                         view.error = Some(error);
                         view.failed_cleanup = true;
@@ -181,7 +181,7 @@ impl Manager {
                     if endpoint.is_err() && running.is_some() {
                         // Do not continue a live connection with a now
                         // unreadable record, even if it worked at startup.
-                        if self.allow_workspace { let _ = node_access::set_blocked(true); }
+                        let _ = node_access::set_blocked(true);
                         if let Err(error) = self.stop_current(&mut running).await {
                             eprintln!("Credential recovery cleanup failed: {:?}", error.kind());
                         }
@@ -222,10 +222,8 @@ impl Manager {
                 self.view.send_modify(|view| view.failed_cleanup = true);
                 // Failed teardown is not a reason to preserve the old
                 // workspace grant for a future client process.
-                if self.allow_workspace {
-                    if let Err(block_error) = node_access::set_blocked(true) {
-                        return Err(io::Error::other(format!("{error}; could not persist workspace block: {block_error}")));
-                    }
+                if let Err(block_error) = node_access::set_blocked(true) {
+                    return Err(io::Error::other(format!("{error}; could not persist workspace block: {block_error}")));
                 }
                 return Err(error);
             }
@@ -300,6 +298,9 @@ impl Manager {
                 // Pairing grants new projects by default, but never silently
                 // transfer existing enabled workspace grants to a new PC.
                 if self.allow_workspace { node_access::set_blocked(true)?; }
+                // A fresh pairing never revives old additional grants,
+                // including a pairing restored after credential corruption.
+                self.projects.set_worker_grant(None,&format!("pc:{}",peer.fingerprint()),false)?;
                 let mut persistence_failed = false;
                 let enrolled = client_tls::enroll_code(peer, &code, |peer, token| {
                     let result = self.store.save(peer, token);
@@ -324,10 +325,7 @@ impl Manager {
                 access
             }
             Action::Access(enabled) => {
-                if !self.allow_workspace { return Err(io::Error::other("Additional connections are inspection-only")); }
-                if enabled && (running.is_none() || self.store.load()?.is_none()) {
-                    return Err(io::Error::other("Pair a compute PC before granting workspace access"));
-                }
+                if !self.allow_workspace { return Err(io::Error::other("The master access gate is managed by the client owner")); }
                 let result = node_access::set_blocked(!enabled);
                 // Even a failed write must close the current epoch; its
                 // permission outcome may be uncertain.
@@ -352,6 +350,7 @@ impl Manager {
                 self.probed = None;
                 self.view.send_modify(|view| { view.probed_endpoint = None; view.probed_node_id = None; });
                 if self.allow_workspace { node_access::set_blocked(true)?; }
+                if let Some(saved)=self.store.load().ok().flatten(){self.projects.set_worker_grant(None,&format!("pc:{}",saved.peer.fingerprint()),false)?;}
                 self.stop_current(running).await?;
                 self.store.clear()
             }

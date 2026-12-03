@@ -1,5 +1,5 @@
 import type { Memory,ExecutionNode } from '../api/types';
-export interface Project {id:string;name:string;root:string;enabled:boolean;native_checks:boolean;node_duties?:Record<string,string>;issue?:string}
+export interface Project {id:string;name:string;root:string;enabled:boolean;native_checks:boolean;worker_nodes?:string[];node_duties?:Record<string,string>;issue?:string}
 export interface ProjectApproval {id:string;root:string;name?:string}
 export interface CommandApproval {id:string;workspace:string;command:string;backend?:string;review?:boolean;running:boolean;stopping:boolean}
 export interface Provider {catalog?:{names:string[];total:number}|null;managed?:boolean|null;loaded?:{name:string;size_vram?:number;context_length?:number}[]|null;residency?:{model:string|null;loading:boolean;context_tokens?:number}|null}
@@ -7,4 +7,4 @@ export interface Compute {client_chats?:boolean;project_node_duties?:boolean;har
 export interface ComputeSlot {slot:number;compute_endpoint?:string|null;node_id?:string|null;probed_endpoint?:string|null;pairing_busy:boolean;failed_cleanup:boolean;credential_error:boolean;error?:string|null;online:boolean;compute_status?:Compute|null}
 export interface ClientAssignment {id:string;key:string;name:string;node_id:string;model:string;after:string[];status:string;remote_project_id?:number|null;remote_task_ids:number[];error?:string|null}
 export interface ClientBatch {client_project_id:string;batch_id:string;tasks:ClientAssignment[]}
-export interface Status {client_queue?:ClientBatch[];execution_nodes?:ExecutionNode[];compute_slots?:ComputeSlot[];transport:string;chat_epoch?:string|null;compute_status?:Compute|null;endpoint:string;compute_endpoint?:string|null;probed_endpoint?:string|null;pairing_busy:boolean;failed_cleanup:boolean;credential_error:boolean;access_error?:string|null;access:boolean;projects:Project[];project_approvals:ProjectApproval[];synced:Record<string,number>;approvals:CommandApproval[];approval_error?:string|null;error?:string|null}
+export interface Status {workspace_access?:boolean;client_queue?:ClientBatch[];execution_nodes?:ExecutionNode[];compute_slots?:ComputeSlot[];transport:string;chat_epoch?:string|null;compute_status?:Compute|null;endpoint:string;compute_endpoint?:string|null;probed_endpoint?:string|null;pairing_busy:boolean;failed_cleanup:boolean;credential_error:boolean;access_error?:string|null;access:boolean;projects:Project[];project_approvals:ProjectApproval[];synced:Record<string,number>;approvals:CommandApproval[];approval_error?:string|null;error?:string|null}

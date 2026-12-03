@@ -288,11 +288,7 @@ pub(super) fn serve_workspace(
         super::sandbox::Policy::new(&root, Vec::new())?;
         Some(super::sandbox::backend()?)
     } else { None };
-    // One session per OS account/data directory. Never delete an active lock.
-    let directory = crate::data_directory().canonicalize()?;
-    let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false)
-        .open(directory.join("node-session.lock"))?;
-    lock.try_lock().map_err(|error| io::Error::other(format!("Node session unavailable: {error}")))?;
+    // The paired adapter holds the project lease throughout this worker.
     admission.check()?;
     let root_guard = pinned.duplicate(&root)?;
     let mut workspace = Workspace { root: &root, root_guard, versions: FileVersions::default(),
@@ -343,3 +339,18 @@ pub(super) fn serve_workspace(
     Ok(())
 }
 
+
+/// Cross-connection/process lock for one registered, non-overlapping root.
+/// Stable project IDs are validated before constructing a private lock path.
+fn lock_project_at(directory:&Path,id:&str)->io::Result<fs::File>{
+    if id.len()!=32||!id.bytes().all(|b|b.is_ascii_hexdigit()&&!b.is_ascii_uppercase()){return Err(invalid("Invalid project lease identity"))}
+    let lock=OpenOptions::new().read(true).write(true).create(true).truncate(false).open(directory.join(format!("project-session-{id}.lock")))?;
+    lock.try_lock().map_err(|_|io::Error::other("Project already has an active guarded session"))?;
+    Ok(lock)
+}
+pub(super) fn project_lease(id:&str)->io::Result<fs::File>{lock_project_at(&crate::data_directory().canonicalize()?,id)}
+#[cfg(test)]
+mod hub_lease_tests{
+    use super::*;
+    #[test]fn hub_project_lease_is_exclusive_but_independent_projects_overlap(){let d=tempfile::tempdir().unwrap();let a="a".repeat(32);let b="b".repeat(32);let first=lock_project_at(d.path(),&a).unwrap();assert!(lock_project_at(d.path(),&a).is_err());let _second=lock_project_at(d.path(),&b).unwrap();drop(first);assert!(lock_project_at(d.path(),&a).is_ok());assert!(lock_project_at(d.path(),"../x").is_err());}
+}

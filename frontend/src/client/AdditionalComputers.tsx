@@ -21,7 +21,7 @@ function ComputerSlot({slot,close}:{slot:ComputeSlot;close?():void}){
  const compute=slot.online?slot.compute_status:undefined;
  return <div className="client-item react-editor-body">
   <div className="client-item-title"><strong>Compute · {slot.slot+1}</strong><span className="secondary">{slot.online?'Подключён':paired?'Не в сети':'Новое подключение'}</span></div>
-  {paired&&<><code>{slot.compute_endpoint}</code><p className="secondary">Только просмотр моделей и настроек. Файлы проектов на этот компьютер не передаются.</p>
+  {paired&&<><code>{slot.compute_endpoint}</code><p className="secondary">Доступ к рабочим папкам выдаётся отдельно в настройках проектов. Без разрешения доступен только просмотр моделей и настроек.</p>
    <div className="react-composer-actions"><button disabled={locked||slot.credential_error} onClick={()=>void action.perform(path,{action:'reconnect'})}>Переподключиться</button><button className="unload" disabled={locked||slot.credential_error} onClick={()=>setRelocate(slot.compute_endpoint??'')}>Изменить адрес</button></div>
    {relocate!==undefined&&<form className="react-editor-body" onSubmit={async e=>{e.preventDefault();const [host,p]=relocate.trim().split(':');if(locked||!endpoint(host,p))return;if((await action.perform(path,{action:'relocate',endpoint:relocate.trim()})).ok)setRelocate(undefined);}}><label>Новый адрес<input value={relocate} onChange={e=>setRelocate(e.target.value)}/></label><div className="react-composer-actions"><button disabled={locked}>Сохранить</button><button type="button" className="unload" onClick={()=>setRelocate(undefined)}>Отмена</button></div></form>}
    {compute&&<details><summary>Ресурсы и модели</summary><div className="react-editor-body"><Gauge name="CPU" value={compute.hardware?.cpu_percent}/><MemoryGauge name="RAM" memory={compute.hardware?.ram}/>{compute.hardware?.gpus?.map((gpu,i)=><div key={i}><strong>{gpu.name}</strong><Gauge name="GPU" value={gpu.load}/><MemoryGauge name="VRAM" memory={gpu.vram}/></div>)}<ProviderPanel name="Ollama" provider={compute.ollama} rs={false}/><ProviderPanel name="RustingStrata" provider={compute.rustingstrata} rs/></div></details>}
@@ -43,7 +43,7 @@ export function AdditionalComputers({status}:{status?:Status}){
  const active=slots.find(s=>s.slot===adding);
  useEffect(()=>{if(active?.compute_endpoint)setAdding(undefined);},[active?.compute_endpoint]);
  return <section className="panel"><header className="panel-header"><h2>Дополнительные ПК</h2><span className="secondary">{used.length} / {slots.length}</span></header><div className="panel-body react-editor-body">
-  <p className="secondary">Подключай другие Compute для независимого мониторинга и получения их локальных настроек через MCP. Делегирование на них появится после переноса очереди и блокировок файлов в Client.</p>
+  <p className="secondary">Подключай другие Compute для мониторинга и делегирования задач через Client. Разрешай доступ только к выбранным проектам.</p>
   {used.filter(s=>s.slot!==adding).map(slot=><ComputerSlot key={slot.slot} slot={slot}/>)}
   {active&&<ComputerSlot key={active.slot} slot={active} close={()=>setAdding(undefined)}/>}
   {!active&&<button disabled={!free} onClick={()=>setAdding(free?.slot)}>+ Подключить ПК</button>}
