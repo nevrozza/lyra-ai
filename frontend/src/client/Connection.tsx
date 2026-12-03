@@ -14,7 +14,7 @@ export function ClientConnection({status}:{status?:Status}){
   const paired=Boolean(status?.compute_endpoint);
   const locked=!status||action.pending||status.pairing_busy||status.failed_cleanup;
   const verified=!!checked&&checked.endpoint===address&&checked.until>now&&status?.probed_endpoint===address;
-  useEffect(()=>{if(!checked)return;const timer=setInterval(()=>setNow(Date.now()),1000);return()=>clearInterval(timer);},[checked]);
+  useEffect(()=>{if(!checked)return;setNow(Date.now());const timer=setInterval(()=>setNow(Date.now()),1000);return()=>clearInterval(timer);},[checked]);
   useEffect(()=>{if(!status||paired||status.credential_error||checked&&checked.until<=now){setChecked(undefined);setCode('');}},[Boolean(status),paired,status?.credential_error,checked,now]);
   function change(){setChecked(undefined);setCode('');}
   async function probe(){
@@ -32,7 +32,7 @@ export function ClientConnection({status}:{status?:Status}){
         <label>Порт<input type="number" min={1} max={65535} value={port} disabled={locked} onChange={e=>{setPort(e.target.value);change();}}/></label>
         <button type="submit" disabled={locked||!address}>{action.pending&&!verified?'Проверяем…':verified?'Проверить повторно':'Проверить соединение'}</button>{verified&&<p className="secondary" role="status">Соединение подтверждено. Код можно ввести в течение {Math.max(0,Math.ceil((checked!.until-now)/1000))} с.</p>}
       </form>
-      {verified&&<form className="react-editor-body" onSubmit={async e=>{e.preventDefault();if(locked||!verified||!/^[A-HJ-NP-Z2-9]{3}-[A-HJ-NP-Z2-9]{3}$/.test(code))return;const submitted=code;setCode('');if((await action.perform('/local/pair',{endpoint:address,code:submitted})).ok)setChecked(undefined);}}>
+      {verified&&<form className="react-editor-body" onSubmit={async e=>{e.preventDefault();if(locked||!verified||!checked||checked.until<=Date.now()||!/^[A-HJ-NP-Z2-9]{3}-[A-HJ-NP-Z2-9]{3}$/.test(code))return;const submitted=code;setCode('');if((await action.perform('/local/pair',{endpoint:address,code:submitted})).ok)setChecked(undefined);}}>
         <strong>2. Код сопряжения</strong><p className="secondary">Создай код на вычислительном ПК и введи его здесь.</p>
         <input aria-label="Код сопряжения" type="text" value={code} autoComplete="off" spellCheck={false} disabled={locked} onChange={e=>setCode(pairingCode(e.target.value))} placeholder="XXX-XXX"/>
         <button type="submit" disabled={locked||!/^[A-HJ-NP-Z2-9]{3}-[A-HJ-NP-Z2-9]{3}$/.test(code)}>Подключиться</button></form>}

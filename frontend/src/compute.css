@@ -276,3 +276,9 @@
 .lyra-limit-bar .lyra-limit-marker{position:absolute;top:-3px;bottom:-3px;width:2px!important;flex:none!important;background:var(--text)!important;z-index:2;}
 .compute-dashboard .metric-history-panel{grid-template-columns:repeat(3,minmax(0,1fr));}
 @media(max-width:720px){.compute-dashboard .metric-history-panel{grid-template-columns:repeat(2,minmax(0,1fr));}}
+
+.lyra-ram-meter{display:block;position:relative;grid-column:1/-1;width:100%;}
+.lyra-ram-meter meter{width:100%;display:block;}
+.lyra-ram-meter .lyra-limit-marker{position:absolute;top:-2px;bottom:-2px;width:2px;background:var(--text);border-radius:1px;pointer-events:none;}
+.compute-dashboard .compute-composer-box textarea{overflow-y:auto;}
+@media(prefers-reduced-motion:reduce){.compute-dashboard .compute-history-message .compute-message-actions{transition:none;}}

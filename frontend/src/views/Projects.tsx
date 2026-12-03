@@ -10,7 +10,7 @@ import { QueryState } from '../components/QueryState';
 import { ChatComposer, LiveChat } from './ChatComposer';
 import { ProjectActions, ProjectChatActions, ProjectGroupActions, GroupContextEntry } from './ProjectActions';
 import { useCommandHost } from '../state/command-host';
-import { useChatState } from '../state/chat';
+import { useChatState,chatState,patchChat } from '../state/chat';
 import { useShallow } from 'zustand/react/shallow';
 import { Markdown } from '../components/Markdown';
 import { TaskDetails, taskStatus } from './TaskDetails';
@@ -158,6 +158,13 @@ function History({ scope, project, chat }: { scope: Scope; project: Project; cha
     gcTime: 120_000,
   });
   const key = chatKey(scope,project.id,chat.id);
+  const writable=useWritable(scope);
+  const reuse=useCallback((text:string)=>{
+    const draft=chatState(key).draft;
+    if(draft.trim()&&draft!==text&&!window.confirm('Заменить текущий черновик этим сообщением?'))return;
+    patchChat(key,{draft:text});
+    viewport.current?.closest('.react-chat')?.querySelector<HTMLTextAreaElement>('textarea[aria-label="Сообщение"]')?.focus();
+  },[key]);
   const ui = useChatState(useShallow(state=>({pending:state.chats[key]?.pending,started:state.chats[key]?.started})));
   const owner = chat.job ? chat : project.sessions.find(item => item.job?.chat_session_id === chat.id);
   const working=useConnection(state=>Object.values(snapshotFor(state,scope)?.delegations??{}).some(task=>task.project_session_id===chat.id||(owner&&task.project_session_id===owner.id)));
@@ -197,7 +204,7 @@ function History({ scope, project, chat }: { scope: Scope; project: Project; cha
         setFollowing(follow.current);
         rememberPosition(scrollKey, node.scrollTop, follow.current);
       }}>
-        <HistoryDisclosureContext.Provider value={key}>{blocks.map(block=>block.kind==='activity'?<Activity key={block.key} id={block.key} entries={block.entries} working={working}/>:<HistoryMessage key={block.key} id={block.key} message={block.message}/>)}</HistoryDisclosureContext.Provider>
+        <HistoryDisclosureContext.Provider value={key}>{blocks.map(block=>block.kind==='activity'?<Activity key={block.key} id={block.key} entries={block.entries} working={working}/>:<HistoryMessage key={block.key} id={block.key} message={block.message} reuse={writable&&!project.archived&&!chat.archived?reuse:undefined}/>)}</HistoryDisclosureContext.Provider>
         {ui.pending && !history.data?.some(message => message.request_id === ui.pending?.request_id) &&
           <HistoryMessage id={'pending:'+ui.pending.request_id} message={{ role: 'user', text: ui.pending.prompt, model: ui.pending.model, timestamp: ui.started }}/>}
         {history.data?.length === 0 && !ui.pending && <div className="compute-chat-empty"><span className="empty-state-icon" aria-hidden="true"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="M20 11a8 8 0 0 1-8 8H5l1-4a8 8 0 1 1 14-4Z"/></svg></span><p className="secondary">{project.archived||chat.archived?'В этом чате нет сохранённых сообщений.':'Начни разговор — напиши сообщение ниже.'}</p></div>}
@@ -227,7 +234,7 @@ const Activity=memo(function Activity({id,entries,working}:{id:string;entries:Me
     {open&&<div className="project-activity-rows">{entries.map((message,index)=>message.tool?<SavedTool key={message.tool.id} message={message}/>:<Thinking key={'thinking:'+index} id={id+':thinking:'+(message.timestamp??index)} message={message}/>)}</div>}
   </details></section>;
 });
-const HistoryMessage = memo(function HistoryMessage({ message,id }: { message: Message;id:string }) {
+const HistoryMessage = memo(function HistoryMessage({ message,id,reuse }: { message: Message;id:string;reuse?:(text:string)=>void }) {
   if(message.tool)return <section className="react-message compute-activity" data-role="tool"><SavedTool message={message}/></section>;
   if(message.role==='assistant'&&!message.text?.trim()&&message.thinking)return <section className="react-message compute-activity" data-role="thinking"><Thinking id={id+':thinking'} message={message}/></section>;
   const author=message.role==='assistant'?(message.model?.replace(/^rustingstrata::/,'')||'Lyra'):message.origin==='orchestrator'?'Оркестратор':message.origin==='lyra'?'Lyra · Следующий шаг':'';
@@ -236,7 +243,7 @@ const HistoryMessage = memo(function HistoryMessage({ message,id }: { message: M
     {message.thinking&&<Thinking id={id+':thinking'} message={message}/>}
     {message.text&&(message.role==='assistant'||message.role==='user'?<Markdown source={message.text}/>:<p className="react-message-text">{message.text}</p>)}
     {message.role==='assistant'&&message.text&&<MessageUsage message={message}/>}
-    {message.text&&(message.role==='assistant'||message.role==='user')&&<div className="compute-message-actions"><CopyAction text={message.text} label="Копировать сообщение"/></div>}
+    {message.text&&(message.role==='assistant'||message.role==='user')&&<div className="compute-message-actions"><CopyAction text={message.text} label="Копировать сообщение"/>{message.role==='user'&&reuse&&<button type="button" className="copy-action" title="Повторить в поле ввода" aria-label="Повторить в поле ввода" onClick={()=>reuse(message.text!)}><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M3 9h12a6 6 0 0 1 0 12M3 9l5-5M3 9l5 5"/></svg></button>}</div>}
   </section>;
 });
 

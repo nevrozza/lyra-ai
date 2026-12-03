@@ -2,7 +2,7 @@ import { createPortal } from 'react-dom';
 import { ModelSelect } from '../components/ModelSelect';
 import { ThinkingControl } from '../components/ThinkingControl';
 import { LiveToolPreview } from '../components/ToolDetails';
-import { useEffect, useRef, useState, memo } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, memo } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { useIsMutating } from '@tanstack/react-query';
 import { chatKey, type Scope } from '../api/scope';
@@ -52,6 +52,8 @@ const LiveThinking=memo(function LiveThinking({model,text}:{model:string;text:st
 export function ChatComposer({ scope, project, chat, owner, modeHost }: { scope: Scope; project: Project; chat: Chat; owner?: Chat;modeHost?:HTMLDivElement|null }) {
   const key = chatKey(scope, project.id, chat.id);
   const ui = useChat(key);
+  const inputRef=useRef<HTMLTextAreaElement>(null);
+  useLayoutEffect(()=>{const node=inputRef.current;if(!node||CSS.supports('field-sizing','content'))return;node.style.height='auto';node.style.height=Math.min(node.scrollHeight,Math.max(36,window.innerHeight*.25))+'px';},[ui.draft]);
   const run = useConnection(useShallow(state=>{
     const snapshot=snapshotFor(state,scope);
     const active=activeChat(snapshot?.delegations,chat,owner);
@@ -98,7 +100,7 @@ export function ChatComposer({ scope, project, chat, owner, modeHost }: { scope:
     {ui.notice && <p className="settings-feedback" data-error={String(Boolean(ui.error))} role="status">{ui.notice}</p>}
     {action.error && <p className="settings-feedback" data-error="true" role="alert">{action.error}</p>}
     {ui.pending && !active && <p className="secondary" role="status">Запрос отправлен · ожидаем подтверждение Lyra…</p>}
-    <div className="compute-composer-box"><textarea aria-label="Сообщение" value={ui.draft} readOnly={!writable} rows={1}
+    <div className="compute-composer-box"><textarea ref={inputRef} aria-label="Сообщение" value={ui.draft} readOnly={!writable} rows={1}
       placeholder={!writable ? 'Только чтение' : recovery ? 'Опиши оставшуюся работу…' : chat.mode === 'work' ? 'Задача для Lyra…' : 'Спроси модель…'}
       onChange={event => patchChat(key, { draft: event.target.value })}
       onKeyDown={event => {

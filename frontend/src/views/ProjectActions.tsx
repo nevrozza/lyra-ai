@@ -31,7 +31,7 @@ function Menu({ children,name,onAdd,disabled=false }: { children: ReactNode;name
   useEffect(()=>{
     const close=()=>{if(menu.current?.matches(':popover-open'))menu.current.hidePopover();};
     window.addEventListener('resize',close);document.addEventListener('scroll',close,true);
-    return()=>{window.removeEventListener('resize',close);document.removeEventListener('scroll',close,true);};
+    return()=>{close();window.removeEventListener('resize',close);document.removeEventListener('scroll',close,true);};
   },[]);
   return <div className="react-project-action">
     {onAdd&&<button type="button" className="project-entry-add compute-more" title="Новый чат" aria-label={'Новый чат: '+name} disabled={disabled} onClick={onAdd}>+</button>}

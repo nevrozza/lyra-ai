@@ -1,8 +1,9 @@
-import { useId, useRef, type ReactNode } from 'react';
+import { useEffect, useId, useRef, type ReactNode } from 'react';
 export function Chevron(){return <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>}
 export function CompactPopover({label,button,children,disabled,className='',title,width=300}:{label:string;button:ReactNode;children:(close:()=>void)=>ReactNode;disabled?:boolean;className?:string;title?:string;width?:number}){
   const id=useId();
   const panel=useRef<HTMLDivElement>(null);
+  useEffect(()=>{const node=panel.current;return()=>{if(node?.matches(':popover-open'))node.hidePopover();};},[]);
   return <div className={'compute-compact-popover '+className}>
     <button className="terminal-mode project-model-button" type="button" aria-label={label} title={title??label} popoverTarget={id} disabled={disabled}
       onClick={event=>{const box=event.currentTarget.getBoundingClientRect();const el=panel.current;if(!el)return;

@@ -39,7 +39,7 @@ export function SystemHardware() {
       <QueryState data={data} pending={metrics.isPending} error={metrics.error}>
         {data && <div className="react-system-grid">
           <div className="system-host"><div className="gpu-heading"><strong>CPU / RAM</strong></div>
-            <Usage name="CPU" percent={data.cpu_percent}/><RamDetails value={data.ram}/>{limits&&<span className="secondary">Лимит Auto RAM: {limits.ram_percent}%</span>}</div>
+            <Usage name="CPU" percent={data.cpu_percent}/><RamDetails value={data.ram} limit={limits?.ram_percent}/>{limits&&<span className="secondary">Лимит Auto RAM: {limits.ram_percent}%</span>}</div>
           <div className="compute-gpus">{data.gpus.map((gpu, index) => <div className="gpu" key={gpu.name + ':' + index}>
             <div className="gpu-heading"><strong>{gpu.name}</strong><output aria-label="Температура GPU">{gpu.temperature==null?'—':gpu.temperature+' °C'}</output></div>
             <Usage name="GPU" percent={gpu.load}/><VramUsage value={gpu.vram} models={data.models} gpuCount={data.gpus.length} limit={limits?.vram_percent}/>

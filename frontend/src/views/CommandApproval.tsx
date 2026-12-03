@@ -25,6 +25,7 @@ export function CommandApproval(){
   const [notice,setNotice]=useState('');
   const command=query.data?.command;
   const host=useCommandHost(state=>state.host);
+  const view=useUi(state=>state.view);
   const snapshot=useScopedSnapshot(localScope);
   useEffect(()=>{ if(!snapshot||!command) setDecided(undefined); },[Boolean(snapshot),command?.id]);
   if(!snapshot||!command)return null;
@@ -47,7 +48,7 @@ export function CommandApproval(){
       await query.refetch();
     } finally {setChecking(false);}
   }
-  const inline=commandMatchesHost(command.owner,host);
+  const inline=(view==='projects'||view==='overview')&&Boolean(host?.element.isConnected)&&commandMatchesHost(command.owner,host);
   const panel=<section className={'react-command command-panel'+(inline?'':' command-external-host')} role="region" aria-label="Локальное подтверждение команды">
     <h3 role="status">{command.stopping?'Остановка команды':command.running?'Команда выполняется':'Разрешить запуск команды?'}</h3>
     <p className="secondary">Этот компьютер</p>
