@@ -1,5 +1,6 @@
 //! Local owner-authorized workspace execution, never a compute-side shell.
-use std::{fs::{self, OpenOptions}, io, path::{Component, Path}, time::Duration};
+use std::{fs, io, path::{Component, Path}, sync::Arc, time::Duration};
+use super::workspace_locks::{FileClaims,ProjectLease};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use lyra_workspace::write_scope::FileVersions;
@@ -40,6 +41,8 @@ struct Workspace<'a> {
     root: &'a Path,
     root_guard: super::remote_fs::Root,
     versions: FileVersions,
+    lease: Arc<ProjectLease>,
+    claims: FileClaims,
     native_backend: Option<&'static str>,
     disconnected: &'a std::sync::atomic::AtomicBool,
     admission: &'a super::node_access::Admission,
@@ -68,6 +71,7 @@ impl Workspace<'_> {
         // Native reads bypass the per-file RPC guards. Inspect the tree
         // after owner approval, close to actual execution, and remain
         // cancellable throughout preparation.
+        let _native=self.lease.native.try_write().map_err(|_|invalid("WORKSPACE_BUSY: another guarded operation is active; continue independent work before retrying the check"))?;
         self.root_guard.check_native_tree(&cancelled)?;
         lyra_workspace::command::run_native_check(&crate::data_directory(), self.root, script, &policy, cancelled)
     }
@@ -78,7 +82,7 @@ impl Workspace<'_> {
         self.root_guard.check()?;
         match request["tool"].as_str() {
             Some("hello") => {
-                let mut capabilities = vec!["read", "write", "edit", "mkdir", "ls", "instructions", "status", "set_session_mode"];
+                let mut capabilities = vec!["read", "write", "edit", "mkdir", "ls", "instructions", "status", "set_session_mode", "prepare_write"];
                 if self.native_backend.is_some() { capabilities.push("run_sandboxed_check"); }
                 Ok(json!({
                 "protocol": VERSION,
@@ -151,42 +155,64 @@ impl Workspace<'_> {
                 relative_path(request)?;
                 self.versions.read_scoped(&self.root_guard, &request.to_string())
             }
+            Some("prepare_write") => {
+                if self.mode != Some(false) { return Err(invalid("Work session required")); }
+                let relative=relative_path(request)?;
+                let intent=request["intent"].as_str().ok_or_else(||invalid("Expected create, edit or replace intent"))?;
+                let _native=self.lease.native.try_read().map_err(|_|invalid("WORKSPACE_BUSY: native check active; work elsewhere"))?;
+                let _operation=self.lease.mutation.lock().map_err(|_|invalid("Workspace lock unavailable"))?;
+                self.admission.check()?;
+                let target=self.root_guard.resolve(relative,false)?;
+                let newly=match self.claims.claim(&target){
+                    Ok(newly)=>newly,Err(error)=>{self.versions.conflict(&target,&error);return Err(error)}
+                };
+                if let Err(error)=self.versions.preflight_scoped(&self.root_guard,relative,intent){
+                    if newly{self.claims.release(&target);}
+                    return Err(error)
+                }
+                Ok(json!({"reserved":true,"intent":intent}))
+            }
             Some("write" | "edit" | "mkdir") => {
-                if self.mode == Some(true) { return Err(invalid("Read-only review session")); }
-                relative_path(request)?;
+                if self.mode != Some(false) { return Err(invalid("Work session required")); }
+                let relative=relative_path(request)?;
+                let directory=request["tool"]=="mkdir";
+                let _native=self.lease.native.try_read().map_err(|_|invalid("WORKSPACE_BUSY: native check active; work elsewhere"))?;
+                let _operation=self.lease.mutation.lock().map_err(|_|invalid("Workspace lock unavailable"))?;
+                self.admission.check()?;
+                let target=self.root_guard.resolve(relative,directory)?;
+                let claim=if directory{self.claims.check_directory(&target).map(|_|false)}else{self.claims.claim(&target)};
+                let newly=match claim{
+                    Ok(newly)=>newly,Err(error)=>{self.versions.conflict(&target,&error);return Err(error)}
+                };
                 #[cfg(unix)]
-                {
+                let result={
                     let admission = self.admission;
                     let disconnected = self.disconnected;
-                    // Serial Node mutation; recheck revocation at publication,
-                    // not only at RPC admission.
                     mutate_scoped(&self.root_guard, &mut self.versions, &request.to_string(), || {
                         admission.check()?;
                         if disconnected.load(std::sync::atomic::Ordering::Acquire) {
                             return Err(invalid("NODE_DISCONNECTED: remote mutation cancelled"));
                         }
                         Ok(())
-                    })?;
-                }
+                    })
+                };
                 #[cfg(not(unix))]
-                {
-                let relative = relative_path(request)?;
-                let directory = request["tool"] == "mkdir";
-                self.root_guard.resolve(relative, directory)?;
-                // This entire workspace session holds the process-wide node lock.
-                // No other cooperating Node can run concurrently in this account.
-                // External editors are still detected by the existing byte checks.
-                mutate_with_resolver(
-                    self.root, &[], |_, _| Err(invalid("Remote skill copying is not available")), &mut self.versions, &request.to_string(),
-                    |_| {
-                        self.admission.check()?;
-                        if self.disconnected.load(std::sync::atomic::Ordering::Acquire) {
-                            return Err(invalid("NODE_DISCONNECTED: remote mutation cancelled"));
-                        }
-                        self.root_guard.resolve(relative, directory)?;
-                        Ok(true)
-                    }, |_| {},
-                )?;
+                let result={
+                    mutate_with_resolver(
+                        self.root, &[], |_, _| Err(invalid("Remote skill copying is not available")), &mut self.versions, &request.to_string(),
+                        |_| {
+                            self.admission.check()?;
+                            if self.disconnected.load(std::sync::atomic::Ordering::Acquire) {
+                                return Err(invalid("NODE_DISCONNECTED: remote mutation cancelled"));
+                            }
+                            self.root_guard.resolve(relative, directory)?;
+                            Ok(true)
+                        }, |_| {},
+                    )
+                };
+                if let Err(error)=result{
+                    if newly{self.claims.release(&target);}
+                    return Err(error)
                 }
                 Ok(json!({}))
             }
@@ -278,6 +304,7 @@ pub(super) fn serve_workspace(
     receiver: std::sync::mpsc::Receiver<io::Result<Vec<u8>>>,
     disconnected: &std::sync::atomic::AtomicBool,
     pinned: super::remote_fs::Root,
+    lease: Arc<ProjectLease>,
     mut respond: impl FnMut(&[u8]) -> io::Result<()>,
 ) -> io::Result<()> {
     use std::sync::{atomic::Ordering, mpsc};
@@ -288,10 +315,10 @@ pub(super) fn serve_workspace(
         super::sandbox::Policy::new(&root, Vec::new())?;
         Some(super::sandbox::backend()?)
     } else { None };
-    // The paired adapter holds the project lease throughout this worker.
+    // The shared lease and claims live until the worker exits.
     admission.check()?;
     let root_guard = pinned.duplicate(&root)?;
-    let mut workspace = Workspace { root: &root, root_guard, versions: FileVersions::default(),
+    let mut workspace = Workspace { root: &root, root_guard, versions: FileVersions::default(), claims:FileClaims::new(lease.clone()), lease,
         native_backend: backend, disconnected,
         admission: &admission, mode: None };
     let mut last_id = None;
@@ -339,18 +366,3 @@ pub(super) fn serve_workspace(
     Ok(())
 }
 
-
-/// Cross-connection/process lock for one registered, non-overlapping root.
-/// Stable project IDs are validated before constructing a private lock path.
-fn lock_project_at(directory:&Path,id:&str)->io::Result<fs::File>{
-    if id.len()!=32||!id.bytes().all(|b|b.is_ascii_hexdigit()&&!b.is_ascii_uppercase()){return Err(invalid("Invalid project lease identity"))}
-    let lock=OpenOptions::new().read(true).write(true).create(true).truncate(false).open(directory.join(format!("project-session-{id}.lock")))?;
-    lock.try_lock().map_err(|_|io::Error::other("Project already has an active guarded session"))?;
-    Ok(lock)
-}
-pub(super) fn project_lease(id:&str)->io::Result<fs::File>{lock_project_at(&crate::data_directory().canonicalize()?,id)}
-#[cfg(test)]
-mod hub_lease_tests{
-    use super::*;
-    #[test]fn hub_project_lease_is_exclusive_but_independent_projects_overlap(){let d=tempfile::tempdir().unwrap();let a="a".repeat(32);let b="b".repeat(32);let first=lock_project_at(d.path(),&a).unwrap();assert!(lock_project_at(d.path(),&a).is_err());let _second=lock_project_at(d.path(),&b).unwrap();drop(first);assert!(lock_project_at(d.path(),&a).is_ok());assert!(lock_project_at(d.path(),"../x").is_err());}
-}
