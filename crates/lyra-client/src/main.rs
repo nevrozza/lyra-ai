@@ -175,19 +175,19 @@ async fn serve(data: PathBuf, store: ClientStore, port: u16, desktop: bool) -> i
     let projects = Arc::new(projects::Live::open(data.clone())?);
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
     let owner = owner_http::Owner::new(listener.local_addr()?)?;
-    let (control, supervisor) = connection::Controller::new(store, projects.clone())?;
+    let queue = Arc::new(task_queue::Queue::open(&data)?);
+    let (control, supervisor) = connection::Controller::new(store, projects.clone(), queue.clone())?;
     let (stop, stop_rx) = watch::channel(false);
     let mut additional = Vec::new();
     let mut supervisors = tokio::task::JoinSet::new();
-    // Each slot has a separate credential store and supervisor. Until the
-    // client-wide task scheduler exists, only the legacy primary can work.
+    // Each slot has its own credentials and supervisor, but all share
+    // the Client's durable workspace admission policy.
     for slot in 1..=7 {
         let (controller, manager) = connection::Controller::with_workspace(
-            ClientStore::open_slot(&data,slot)?, projects.clone(), false)?;
+            ClientStore::open_slot(&data,slot)?, projects.clone(), queue.clone(), false)?;
         supervisors.spawn(manager.run(stop_rx.clone()));
         additional.push(controller);
     }
-    let queue = task_queue::Queue::open(&data)?;
     let state = Arc::new(http::StateData {
         owner, local_mcp, projects, control, additional, queue,
         pairing_lock: tokio::sync::Mutex::new(()),
