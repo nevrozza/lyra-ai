@@ -116,10 +116,12 @@ pub(super) async fn execute_api(
         let mut prompt=work.prompt;
         prompt.push_str("\n\nReturn a concise handoff: completed work, exact changed paths, actual checks, remaining blockers. Do not claim tests ran; this adapter has no native command capability.");
         let mut last_publish:Option<std::time::Instant>=None;
+        let mut last_tools=Vec::new();
         let output=access.run(&reservation.profile,&work.assignment.model,&[json!({"role":"user","content":prompt})],
             Options::default(),&std::sync::atomic::AtomicBool::new(false),|part|{
-                if last_publish.is_none_or(|last|last.elapsed()>=Duration::from_millis(150)){
-                    queue_for_worker.publish_api_progress(&work.id,&work.assignment.node_id,&part.text,&part.reasoning);
+                if last_tools!=part.tool_activity||last_publish.is_none_or(|last|last.elapsed()>=Duration::from_millis(150)){
+                    queue_for_worker.publish_api_progress(&work.id,&work.assignment.node_id,&part.text,&part.reasoning,&part.tool_activity);
+                    last_tools.clone_from(&part.tool_activity);
                     last_publish=Some(std::time::Instant::now());
                 }
             })?;

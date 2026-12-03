@@ -25,6 +25,7 @@ pub(super) struct Output{
     // Opaque reasoning and native message items stay on the Client, never UI JSON.
     #[serde(skip)] pub items:Vec<Value>,
     #[serde(skip)] pub calls:Vec<Call>,
+    #[serde(skip)] pub tool_activity:Vec<lyra_protocol::work_activity::ToolActivity>,
     #[serde(skip)] pending:BTreeMap<usize,Pending>,
     #[serde(skip)] raw_finish_reason:Option<String>,
 }
