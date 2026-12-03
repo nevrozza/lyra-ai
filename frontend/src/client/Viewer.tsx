@@ -18,8 +18,8 @@ function Names({title,names,empty,labels,models=false}:{title:string;names?:stri
     {names?.length?<ul className="client-model-list">{names.map((name,i)=><li key={i+':'+name} title={models?name:undefined}>{models?modelLabel(name,labels):name}</li>)}</ul>:<p className="secondary">{empty}</p>}
   </section>;
 }
-export function Viewer({back}:{back():void}){
-  const query=useQuery({queryKey:['client-owner','viewer'],queryFn:({signal})=>clientRequest<ViewerStatus>('/local/viewer',undefined,AbortSignal.any([signal,AbortSignal.timeout(6000)])),
+export function Viewer({back,nodeId}:{back():void;nodeId?:string}){
+  const query=useQuery({queryKey:['client-owner','viewer',nodeId],queryFn:({signal})=>clientRequest<ViewerStatus>(nodeId?'/local/viewer/'+nodeId:'/local/viewer',undefined,AbortSignal.any([signal,AbortSignal.timeout(6000)])),
     staleTime:0,refetchInterval:2500,retry:false,gcTime:0});
   // Revocation and transport failures immediately hide the prior snapshot.
   const data=query.isError?undefined:query.data;

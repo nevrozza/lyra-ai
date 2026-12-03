@@ -68,6 +68,7 @@ pub(super) fn routes(state: Shared) -> Router {
         .route("/local/webui-chat",post(webui_chat))
         .route("/local/api-project-grant",post(set_api_project_grant))
         .route("/local/viewer", get(viewer_status))
+        .route("/local/viewer/{node_id}",get(node_viewer_status))
         .route("/local/token", post(token))
         .route("/local/probe", post(probe))
         .route("/local/pair", post(pair))
@@ -200,7 +201,7 @@ enum SlotAction {
 }
 
 async fn additional_action(State(state): State<Shared>, Path(slot):Path<usize>, Json(input):Json<SlotAction>) -> Result<StatusCode,ApiError> {
-    if slot==0 || controller(&state,slot).is_none() { return Err(failed("Unknown additional compute slot")); }
+    if controller(&state,slot).is_none() { return Err(failed("Unknown compute slot")); }
     let action=match input {
         SlotAction::Probe{endpoint}=>connection::Action::Probe(endpoint),
         SlotAction::Pair{endpoint,code}=>{
@@ -242,6 +243,7 @@ async fn status(State(state): State<Shared>) -> Result<Json<Value>, ApiError> {
         "compute_status": compute_status,
         "execution_nodes": execution_nodes(&state,handle.is_some() && access),
         "compute_slots": state.additional.iter().enumerate().map(|(index,control)|slot_view(index+1,control)).collect::<Vec<_>>(),
+        "compute_nodes": all_controllers(&state).enumerate().map(|(slot,control)|slot_view(slot,control)).collect::<Vec<_>>(),
         "chat_epoch": chat_epoch,
         "endpoint": format!("http://{}/mcp", state.owner.host()),
         "compute_endpoint": view.endpoint,
@@ -369,10 +371,16 @@ async fn forget(State(state): State<Shared>) -> Result<StatusCode, ApiError> {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct EngineRequest { engine: Engine, action: EngineAction }
+struct EngineRequest { engine: Engine, action: EngineAction, #[serde(default)] node_id:Option<String> }
 
 async fn engine(State(state): State<Shared>, Json(input): Json<EngineRequest>) -> Result<Json<Value>, ApiError> {
-    let handle = ready_handle(&state).ok_or((StatusCode::SERVICE_UNAVAILABLE, "Compute PC is not ready".into()))?;
+    let handle = match input.node_id.as_deref(){
+        Some(id)=>all_controllers(&state).find(|control|{
+            let view=control.view.borrow();
+            view.node_id.as_deref()==Some(id)&&!view.busy&&!view.failed_cleanup
+        }).and_then(|control|control.ready_handle()),
+        None=>ready_handle(&state), // old owner clients
+    }.ok_or((StatusCode::SERVICE_UNAVAILABLE,"Selected Compute node is not ready".into()))?;
     // Only the owner UI can submit this request, not the MCP bearer.
     // Once submitted, a cancelled browser request must not cancel the
     // RPC waiter and thereby close the whole connection epoch.
@@ -489,7 +497,17 @@ async fn client_chat(State(state): State<Shared>, Json(input): Json<ChatInput>) 
 }
 
 async fn viewer_status(State(state): State<Shared>) -> Result<Json<Value>, ApiError> {
-    let handle = ready_handle(&state).ok_or((StatusCode::SERVICE_UNAVAILABLE, "Compute PC is not connected".into()))?;
+    viewer_snapshot(ready_handle(&state))
+}
+async fn node_viewer_status(State(state):State<Shared>,Path(node_id):Path<String>)->Result<Json<Value>,ApiError>{
+    let handle=all_controllers(&state).find(|control|{
+        let view=control.view.borrow();
+        view.node_id.as_deref()==Some(node_id.as_str())&&!view.busy&&!view.failed_cleanup
+    }).and_then(|control|control.ready_handle());
+    viewer_snapshot(handle)
+}
+fn viewer_snapshot(handle:Option<Handle>)->Result<Json<Value>,ApiError>{
+    let handle=handle.ok_or((StatusCode::SERVICE_UNAVAILABLE,"Selected Compute node is not connected".into()))?;
     let status = handle.compute_status().ok_or((StatusCode::SERVICE_UNAVAILABLE, "No fresh compute status".into()))?;
     if status["viewer_enabled"].as_bool() != Some(true) {
         return Err((StatusCode::FORBIDDEN, "Network dashboard disabled on the PC".into()));

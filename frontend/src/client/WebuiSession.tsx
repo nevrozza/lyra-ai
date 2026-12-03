@@ -3,8 +3,9 @@ import {useClientAction} from './state';
 import {confirmAction} from '../components/confirm';
 import type {Status} from './types';
 import {ApiChat} from './ApiChat';
+import {NodeCard} from './NodeCard';
 
-export function WebuiSession({status}:{status?:Status}){
+export function WebuiSession({status,onClose}:{status?:Status;onClose?():void}){
  const action=useClientAction('webui-session');
  const [origin,setOrigin]=useState(''),[selected,setSelected]=useState('');
  const [mode,setMode]=useState<'json'|'stream'>('stream');
@@ -14,10 +15,8 @@ export function WebuiSession({status}:{status?:Status}){
  const model=s?.models?.includes(selected)?selected:s?.models?.[0]??'';
  const d=s?.diagnostic;
  const labels:Record<string,string>={running:'Выполняется',stopping:'Останавливается',passed:'Тест пройден',unexpected_text:'Ответ получен, но отличается от ожидаемого',incomplete:'Неполный ответ',failed:'Ошибка',cancelled:'Остановлено локально'};
- return <section className="client-item react-editor-body">
-  <div className="client-item-title"><strong>Open WebUI · вход через браузер</strong><span className="secondary">{s?.signed_in?'Сессия сохранена':s?.login_pending?'Ожидает входа':'Не подключено'}</span></div>
+ return <NodeCard name="Open WebUI" type="Вход через браузер · Tether" state={s?.chat_active?'Генерация…':s?.busy?'Проверка…':s?.signed_in?'Сессия сохранена':s?.login_pending?'Ожидает входа':'Новое подключение'} address={s?.origin}>
   <p className="secondary">Нативный вход по протоколу Tether: браузер, SSO и PKCE. Без копирования пароля, cookies или API-ключа. Авторизация, каталог, диагностика и текстовый чат. Проектные данные и задания пока не отправляются.</p>
-  {s?.origin&&<code>{s.origin}</code>}
   {!s?.signed_in&&!s?.login_pending&&<form className="react-editor-body" onSubmit={e=>{e.preventDefault();if(!disabled&&origin.trim())void action.perform('/local/webui-session',{action:'start',origin:origin.trim()});}}>
    <label>Адрес сервера<input value={origin} onChange={e=>setOrigin(e.target.value)} placeholder="https://ai.aero.ru" maxLength={1024}/></label>
    <button type="submit" disabled={disabled||!origin.trim()}>Начать вход</button>
@@ -53,6 +52,7 @@ export function WebuiSession({status}:{status?:Status}){
    </div>}
    {s.models!==null&&<details><summary>Доступные модели ({s.models.length})</summary><div className="react-editor-body">{s.models.map(m=><code key={m}>{m}</code>)}</div></details>}
   </>}
+  {onClose&&!s?.signed_in&&!s?.login_pending&&<button type="button" className="unload" disabled={action.pending} onClick={onClose}>Отмена</button>}
   {(s?.error||action.error)&&<p className="settings-feedback" data-error="true">{s?.error||action.error}</p>}
- </section>;
+ </NodeCard>;
 }
