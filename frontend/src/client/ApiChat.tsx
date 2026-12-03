@@ -7,13 +7,15 @@ import type {ApiConnection} from './types';
 
 interface Turn {
  request_id:string;prompt:string;status:string;error?:string|null;
- output:{text:string;reasoning:string;finish_reason?:string|null;usage?:{prompt_tokens?:number;completion_tokens?:number;total_tokens?:number}|null};
+ output:{text:string;reasoning:string;finish_reason?:string|null;usage?:{prompt_tokens?:number;completion_tokens?:number;total_tokens?:number;reasoning_tokens?:number}|null};
 }
 interface Chat {model:string|null;turns:Turn[]}
 const labels:Record<string,string>={running:'Генерация',stopping:'Останавливается',completed:'Готово',cancelled:'Остановлено локально',incomplete:'Неполный ответ',failed:'Ошибка'};
 const active=(turn?:Turn)=>turn?.status==='running'||turn?.status==='stopping';
 export function ApiChat({connection}:{connection:ApiConnection}){
  const [draft,setDraft]=useState(''),[selected,setSelected]=useState(''),[error,setError]=useState(''),[pending,setPending]=useState(false);
+ const [effort,setEffort]=useState(''),[summary,setSummary]=useState(false);
+ const native=connection.protocol==='openai';
  const lock=useRef(false);
  const key=['client-owner','api-chat',connection.id];
  const read=(signal?:AbortSignal)=>clientRequest<Chat>('/local/api-chat',{action:'read',id:connection.id},signal);
@@ -34,7 +36,7 @@ export function ApiChat({connection}:{connection:ApiConnection}){
  async function send(){
   if(!chat||pending||busy||!model||!draft.trim()||!connection.models?.includes(model))return;
   const prompt=draft;
-  if(await perform({action:'start',model,prompt,request_id:crypto.randomUUID()}))setDraft(old=>old===prompt?'':old);
+  if(await perform({action:'start',model,prompt,request_id:crypto.randomUUID(),...(native?{options:{effort:effort||null,summary}}:{})}))setDraft(old=>old===prompt?'':old);
  }
  return <div className="client-item react-editor-body">
   <p className="secondary">Сообщения отправляются на {connection.base_url}. Только текстовый чат, без доступа к проектам и инструментам. История хранится в памяти Client до перезапуска или очистки.</p>
@@ -46,13 +48,14 @@ export function ApiChat({connection}:{connection:ApiConnection}){
   {turns.map(t=><div key={t.request_id} className="client-item react-editor-body">
    <strong>Ты</strong><pre className="react-message-text">{t.prompt}</pre>
    <div className="client-item-title"><strong>{chat?.model}</strong><span className="secondary">{labels[t.status]??t.status}</span></div>
-   {t.output.reasoning&&<details><summary>Рассуждения</summary><pre className="react-message-text">{t.output.reasoning}</pre></details>}
+   {t.output.reasoning&&<details><summary>{native?'Сводка рассуждений':'Рассуждения'}</summary><pre className="react-message-text">{t.output.reasoning}</pre></details>}
    {t.output.text&&<pre className="react-message-text">{t.output.text}</pre>}
-   {t.output.usage&&<span className="secondary">Токены: {t.output.usage.prompt_tokens??'—'} вход · {t.output.usage.completion_tokens??'—'} выход · {t.output.usage.total_tokens??'—'} всего</span>}
+   {t.output.usage&&<span className="secondary">Токены: {t.output.usage.prompt_tokens??'—'} вход · {t.output.usage.completion_tokens??'—'} выход · {t.output.usage.total_tokens??'—'} всего{t.output.usage.reasoning_tokens!=null?' · reasoning '+t.output.usage.reasoning_tokens:''}</span>}
    {t.status==='incomplete'&&<p className="secondary">Причина: {t.output.finish_reason??'неизвестна'}. Ответ не добавлен в подтверждённый контекст.</p>}
    {t.error&&<p className="settings-feedback" data-error="true">{t.error}</p>}
   </div>)}
   <form className="react-editor-body" onSubmit={e=>{e.preventDefault();void send();}}>
+   {native&&<><label>Reasoning effort<select value={effort} disabled={pending||busy} onChange={e=>setEffort(e.target.value)}><option value="">По умолчанию модели</option><option value="minimal">Minimal</option><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option><option value="xhigh">Extra high</option></select></label><label><input type="checkbox" checked={summary} disabled={pending||busy} onChange={e=>setSummary(e.target.checked)}/> Запрашивать сводку рассуждений</label><p className="secondary">Поддержка параметров зависит от модели. Неподдерживаемые параметры не заменяются автоматически.</p></>}
    <textarea aria-label="Сообщение внешней модели" placeholder="Напиши сообщение…" value={draft} maxLength={8192} onChange={e=>setDraft(e.target.value)}/>
    <div className="react-composer-actions">
     {active(last)?<button type="button" disabled={pending||last?.status==='stopping'} onClick={()=>void perform({action:'stop',request_id:last!.request_id})}>Остановить</button>:<button type="submit" disabled={!chat||pending||busy||!model||!connection.models?.includes(model)||!draft.trim()}>Отправить</button>}

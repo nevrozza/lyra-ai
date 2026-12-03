@@ -11,15 +11,19 @@ use std::sync::Arc;
 const MAX_PROFILES:usize=8;
 const MAX_BODY:u64=1024*1024;
 fn invalid(s:&str)->io::Error{io::Error::other(s)}
+pub(super) const OPENAI_BASE:&str="https://api.openai.com/v1";
+#[derive(Clone,Copy,Debug,Default,Deserialize,Serialize,PartialEq,Eq)]
+#[serde(rename_all="snake_case")]
+pub(super) enum Protocol{#[default] Compatible,Openai}
 #[derive(Clone,Deserialize,Serialize,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Profile{id:String,name:String,pub(super) base_url:String,pub(super) api_key:String}
+pub(super) struct Profile{id:String,name:String,pub(super) base_url:String,pub(super) api_key:String,#[serde(default)] pub(super) protocol:Protocol}
 #[derive(Clone,Default,Deserialize,Serialize)]
 #[serde(deny_unknown_fields)]
 struct Data{profiles:Vec<Profile>}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Add{ name:String,base_url:String,#[serde(default)] api_key:String }
+pub(super) struct Add{ name:String,#[serde(default)] base_url:String,#[serde(default)] api_key:String,#[serde(default)] protocol:Protocol }
 fn valid_id(id:&str)->bool{id.len()==32&&id.bytes().all(|b|b.is_ascii_hexdigit()&&!b.is_ascii_uppercase())}
 fn base(raw:&str)->io::Result<String>{
     if raw.len()>1024||raw.chars().any(|c|c.is_control()||c.is_whitespace())||raw.contains('\\'){
@@ -37,6 +41,7 @@ fn validate(p:&Profile)->io::Result<()>{
         ||p.api_key.len()>2048||p.api_key.bytes().any(|b|!(0x21..=0x7e).contains(&b))||base(&p.base_url)?!=p.base_url{
         return Err(invalid("Invalid API connection"));
     }
+    if p.protocol==Protocol::Openai&&(p.base_url!=OPENAI_BASE||p.api_key.is_empty()){return Err(invalid("OpenAI requires its official HTTPS endpoint and an API key"))}
     Ok(())
 }
 #[derive(Default)]
@@ -53,11 +58,18 @@ impl Catalog{
     }
     pub(super) fn view(&self)->Value{
         let s=self.state.lock().expect("API catalog");
-        json!(s.data.profiles.iter().map(|p|json!({"id":format!("api:{}",p.id),"name":p.name,"base_url":p.base_url,"has_key":!p.api_key.is_empty(),"models":s.models.get(&p.id),"probing":s.probing.contains(&p.id),"execution_enabled":false,"chat_active":s.chats.get(&p.id).is_some_and(|c|c.active())})).collect::<Vec<_>>())
+        json!(s.data.profiles.iter().map(|p|json!({"id":format!("api:{}",p.id),"name":p.name,"base_url":p.base_url,"protocol":p.protocol,"has_key":!p.api_key.is_empty(),"models":s.models.get(&p.id),"probing":s.probing.contains(&p.id),"execution_enabled":false,"chat_active":s.chats.get(&p.id).is_some_and(|c|c.active())})).collect::<Vec<_>>())
     }
     pub(super) fn add(&self,input:Add)->io::Result<()>{
         let mut random=[0u8;16];getrandom::fill(&mut random).map_err(|_|invalid("Cannot generate API connection ID"))?;
-        let p=Profile{id:random.iter().map(|b|format!("{b:02x}")).collect(),name:input.name.trim().to_owned(),base_url:base(input.base_url.trim())?,api_key:input.api_key};
+        let base_url=match input.protocol{
+            Protocol::Openai=>{
+                if !input.base_url.is_empty()&&base(input.base_url.trim())?!=OPENAI_BASE{return Err(invalid("OpenAI uses https://api.openai.com/v1; use compatible mode for another host"))}
+                OPENAI_BASE.to_owned()
+            }
+            Protocol::Compatible=>base(input.base_url.trim())?,
+        };
+        let p=Profile{id:random.iter().map(|b|format!("{b:02x}")).collect(),name:input.name.trim().to_owned(),base_url,api_key:input.api_key,protocol:input.protocol};
         validate(&p)?;
         let mut s=self.state.lock().expect("API catalog");
         if s.data.profiles.len()>=MAX_PROFILES{return Err(invalid("API connection limit reached"))}
@@ -75,11 +87,11 @@ impl Catalog{
         if !s.data.profiles.iter().any(|p|p.id==id){return Err(invalid("Unknown API connection"))}
         Ok(s.chats.get(id).map(|c|c.view()).unwrap_or_else(||json!({"model":null,"turns":[]})))
     }
-    pub(super) fn chat_start(&self,id:&str,model:String,prompt:String,request_id:String)->io::Result<Value>{
+    pub(super) fn chat_start(&self,id:&str,model:String,prompt:String,request_id:String,options:super::api_stream::Options)->io::Result<Value>{
         let id=parse_id(id)?;let mut s=self.state.lock().expect("API catalog");
         let profile=s.data.profiles.iter().find(|p|p.id==id).cloned().ok_or_else(||invalid("Unknown API connection"))?;
         if !s.models.get(id).is_some_and(|models|models.contains(&model)){return Err(invalid("Discover and select a model from this API connection first"))}
-        s.chats.entry(id.to_owned()).or_default().start(profile,model,prompt,request_id)
+        s.chats.entry(id.to_owned()).or_default().start(profile,model,prompt,request_id,options)
     }
     pub(super) fn chat_stop(&self,id:&str,request_id:&str)->io::Result<()>{
         let id=parse_id(id)?;let s=self.state.lock().expect("API catalog");
@@ -172,7 +184,7 @@ mod tests{
                     write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
                 }
             });
-            let p=Profile{id:"a".repeat(32),name:"Test".into(),base_url:format!("http://{endpoint}/api"),api_key:"test-secret".into()};
+            let p=Profile{id:"a".repeat(32),name:"Test".into(),base_url:format!("http://{endpoint}/api"),api_key:"test-secret".into(),protocol:Protocol::Compatible};
             let result=discover(&p);
             server.join().unwrap();
             if redirect{assert!(result.is_err());assert!(destination.accept().is_err());}
@@ -211,13 +223,13 @@ mod tests{
         });
         let dir=tempfile::tempdir().unwrap();
         let c=Catalog::open(&dir.path().canonicalize().unwrap()).unwrap();
-        c.add(Add{name:"Test".into(),base_url:format!("http://{endpoint}/api"),api_key:"test-secret".into()}).unwrap();
+        c.add(Add{name:"Test".into(),base_url:format!("http://{endpoint}/api"),api_key:"test-secret".into(),protocol:Protocol::Compatible}).unwrap();
         let id=c.view()[0]["id"].as_str().unwrap().to_owned();
         c.state.lock().unwrap().models.insert(parse_id(&id).unwrap().to_owned(),vec!["model-a".into()]);
         for i in 0..2{
             let request_id=format!("request-{i}");
-            c.chat_start(&id,"model-a".into(),"question".into(),request_id.clone()).unwrap();
-            c.chat_start(&id,"model-a".into(),"question".into(),request_id.clone()).unwrap();
+            c.chat_start(&id,"model-a".into(),"question".into(),request_id.clone(),Default::default()).unwrap();
+            c.chat_start(&id,"model-a".into(),"question".into(),request_id.clone(),Default::default()).unwrap();
             tokio::time::timeout(Duration::from_secs(8),async{
                 loop{
                     let view=c.chat_view(&id).unwrap();
@@ -230,11 +242,23 @@ mod tests{
         assert_eq!(c.chat_view(&id).unwrap()["turns"].as_array().unwrap().len(),2);
         server.join().unwrap();c.chat_clear(&id).unwrap();assert_eq!(c.chat_view(&id).unwrap()["turns"],json!([]));
     }
+    #[test]fn hub_api_native_profile_pins_origin_and_legacy_profiles_remain_compatible(){
+        let legacy:Profile=serde_json::from_value(json!({"id":"a".repeat(32),"name":"Legacy","base_url":"https://example.com/v1","api_key":"old"})).unwrap();
+        assert_eq!(legacy.protocol,Protocol::Compatible);
+        let dir=tempfile::tempdir().unwrap();
+        let c=Catalog::open(&dir.path().canonicalize().unwrap()).unwrap();
+        assert!(c.add(Add{name:"Unsafe".into(),base_url:"https://example.com/v1".into(),api_key:"test".into(),protocol:Protocol::Openai}).is_err());
+        assert!(c.add(Add{name:"No key".into(),base_url:String::new(),api_key:String::new(),protocol:Protocol::Openai}).is_err());
+        c.add(Add{name:"OpenAI".into(),base_url:String::new(),api_key:"test-secret".into(),protocol:Protocol::Openai}).unwrap();
+        assert_eq!(c.view()[0]["base_url"],OPENAI_BASE);
+        assert_eq!(c.view()[0]["protocol"],"openai");
+        assert!(!c.view().to_string().contains("test-secret"));
+    }
     #[test]fn hub_api_secret_store_and_redaction(){
         let d=tempfile::tempdir().unwrap();
         let dir=d.path().canonicalize().unwrap();
         let c=Catalog::open(&dir).unwrap();
-        c.add(Add{name:"Test".into(),base_url:"https://example.com/v1".into(),api_key:"test-secret-value".into()}).unwrap();
+        c.add(Add{name:"Test".into(),base_url:"https://example.com/v1".into(),api_key:"test-secret-value".into(),protocol:Protocol::Compatible}).unwrap();
         let view=c.view();let id=view[0]["id"].as_str().unwrap().to_owned();
         assert_eq!(view[0]["has_key"],true);assert!(!view.to_string().contains("test-secret-value"));drop(c);
         let c=Catalog::open(&dir).unwrap();assert_eq!(c.view()[0]["id"],id);c.remove(&id).unwrap();assert_eq!(c.view(),json!([]));

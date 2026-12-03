@@ -1,19 +1,28 @@
 //! Text-only streaming transport. No tools or automatic retries.
 use std::{io::{self,BufRead,BufReader,Read},sync::atomic::{AtomicBool,Ordering},time::Duration};
-use serde::Serialize;
+use serde::{Deserialize,Serialize};
 use serde_json::{Value,json};
-use super::api_catalog::Profile;
+use super::api_catalog::{Profile,Protocol};
 
 const MAX_WIRE:u64=8*1024*1024;
-const MAX_EVENT:usize=256*1024;
+const MAX_EVENT:usize=1024*1024;
+pub(super) const MAX_ITEMS:usize=512*1024;
 pub(super) const MAX_OUTPUT:usize=128*1024;
 fn invalid(s:&str)->io::Error{io::Error::other(s)}
+#[derive(Clone,Copy,Debug,Deserialize,Serialize,PartialEq,Eq)]
+#[serde(rename_all="snake_case")]
+pub(super) enum Effort{Minimal,Low,Medium,High,Xhigh}
+#[derive(Clone,Copy,Debug,Default,Deserialize,Serialize,PartialEq,Eq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Options{#[serde(default)] pub effort:Option<Effort>,#[serde(default)] pub summary:bool}
 #[derive(Clone,Default,Serialize)]
 pub(super) struct Output{
     pub text:String,
     pub reasoning:String,
     pub usage:Option<Value>,
     pub finish_reason:Option<String>,
+    // Opaque reasoning and native message items stay on the Client, never UI JSON.
+    #[serde(skip)] pub items:Vec<Value>,
 }
 fn append(target:&mut String,delta:&str)->io::Result<()>{
     if target.len().saturating_add(delta.len())>MAX_OUTPUT{return Err(invalid("API output limit reached"))}
@@ -51,13 +60,86 @@ fn event(data:&str,out:&mut Output)->io::Result<bool>{
     }
     Ok(false)
 }
-fn parse(reader:impl Read,stop:&AtomicBool,mut publish:impl FnMut(&Output))->io::Result<Output>{
+fn responses_event(data:&str,out:&mut Output,response_id:&mut Option<String>)->io::Result<bool>{
+    let v:Value=serde_json::from_str(data).map_err(|_|invalid("Invalid Responses API stream event"))?;
+    let kind=v["type"].as_str().ok_or_else(||invalid("Missing Responses event type"))?;
+    match kind{
+        "response.created"=>{
+            let id=v["response"]["id"].as_str().filter(|s|!s.is_empty()&&s.len()<=256).ok_or_else(||invalid("Invalid response identity"))?;
+            if response_id.replace(id.to_owned()).is_some(){return Err(invalid("Duplicate response creation"))}
+        },
+        "response.output_text.delta"|"response.refusal.delta"=>{
+            append(&mut out.text,v["delta"].as_str().ok_or_else(||invalid("Invalid text delta"))?)?;
+        },
+        "response.reasoning_summary_text.delta"=>{
+            append(&mut out.reasoning,v["delta"].as_str().ok_or_else(||invalid("Invalid summary delta"))?)?;
+        },
+        "response.output_item.added"|"response.output_item.done"=>{
+            if !matches!(v["item"]["type"].as_str(),Some("message"|"reasoning")){
+                return Err(invalid("Unsupported Responses output item; tools are not enabled"))
+            }
+        },
+        "response.completed"|"response.incomplete"=>{
+            let response=&v["response"];
+            if response_id.as_deref().is_none()||response["id"].as_str()!=response_id.as_deref(){return Err(invalid("Responses terminal identity mismatch"))}
+            let status=if kind=="response.completed"{"completed"}else{"incomplete"};
+            if response["status"]!=status{return Err(invalid("Invalid terminal response status"))}
+            let items=response["output"].as_array().ok_or_else(||invalid("Missing Responses output items"))?;
+            if items.len()>128||serde_json::to_vec(items)?.len()>MAX_ITEMS{return Err(invalid("Responses history item limit reached"))}
+            let mut final_text=String::new();let mut summary=String::new();let mut refusal=false;
+            for item in items{
+                match item["type"].as_str(){
+                    Some("message")=>{
+                        if item["role"]!="assistant"{return Err(invalid("Invalid Responses message role"))}
+                        for part in item["content"].as_array().ok_or_else(||invalid("Invalid Responses message content"))?{
+                            match part["type"].as_str(){
+                                Some("output_text")=>append(&mut final_text,part["text"].as_str().ok_or_else(||invalid("Invalid Responses text"))?)?,
+                                Some("refusal")=>{refusal=true;append(&mut final_text,part["refusal"].as_str().ok_or_else(||invalid("Invalid refusal"))?)?;},
+                                _=>return Err(invalid("Unsupported Responses message content")),
+                            }
+                        }
+                    },
+                    Some("reasoning")=>{
+                        for part in item["summary"].as_array().into_iter().flatten(){
+                            if part["type"]=="summary_text"{
+                                if !summary.is_empty(){append(&mut summary,"\n")?;}
+                                append(&mut summary,part["text"].as_str().ok_or_else(||invalid("Invalid reasoning summary"))?)?;
+                            }
+                        }
+                        if status=="completed"&&!item["encrypted_content"].as_str().is_some_and(|s|!s.is_empty()){
+                            return Err(invalid("Missing encrypted reasoning item for stateless continuation"))
+                        }
+                    },
+                    _=>return Err(invalid("Unsupported Responses output item; tools are not enabled")),
+                }
+            }
+            out.text=final_text;out.reasoning=summary;
+            if let Some(usage)=response["usage"].as_object(){
+                let mut safe=serde_json::Map::new();
+                for (from,to) in [("input_tokens","prompt_tokens"),("output_tokens","completion_tokens"),("total_tokens","total_tokens")]{
+                    if let Some(n)=usage.get(from).and_then(Value::as_u64){safe.insert(to.into(),json!(n));}
+                }
+                if let Some(n)=response["usage"]["output_tokens_details"]["reasoning_tokens"].as_u64(){safe.insert("reasoning_tokens".into(),json!(n));}
+                if !safe.is_empty(){out.usage=Some(Value::Object(safe));}
+            }
+            out.finish_reason=Some(if status=="completed"&&!refusal{"stop"}else if refusal{"refusal"}else{match response["incomplete_details"]["reason"].as_str(){Some("max_output_tokens")=>"length",Some("content_filter")=>"content_filter",_=>"incomplete"}}.into());
+            if out.finish_reason.as_deref()==Some("stop"){out.items=items.clone();}
+            return Ok(true)
+        },
+        "error"|"response.failed"=>return Err(invalid("Responses API reported an inference error")),
+        // Metadata and completion markers are not text deltas.
+        _=>{},
+    }
+    Ok(false)
+}
+fn parse_protocol(reader:impl Read,protocol:Protocol,stop:&AtomicBool,mut publish:impl FnMut(&Output))->io::Result<Output>{
     let mut reader=BufReader::new(reader.take(MAX_WIRE+1));
     let mut out=Output::default();
     let mut data=String::new();
     let mut line=Vec::new();
     let mut bytes=0u64;
     let mut done=false;
+    let mut response_id=None;
     loop{
         cancelled(stop)?;
         line.clear();
@@ -71,7 +153,7 @@ fn parse(reader:impl Read,stop:&AtomicBool,mut publish:impl FnMut(&Output))->io:
         let line=std::str::from_utf8(&line).map_err(|_|invalid("Invalid UTF-8 in API stream"))?.trim_end_matches(['\r','\n']);
         if line.is_empty(){
             if !data.is_empty(){
-                done=event(&data,&mut out)?;
+                done=match protocol{Protocol::Compatible=>event(&data,&mut out)?,Protocol::Openai=>responses_event(&data,&mut out,&mut response_id)?};
                 publish(&out);
                 data.clear();
                 if done{break}
@@ -86,19 +168,35 @@ fn parse(reader:impl Read,stop:&AtomicBool,mut publish:impl FnMut(&Output))->io:
     // EOF alone is not success. Some compatible servers end immediately
     // after a finish_reason rather than sending [DONE].
     if !data.is_empty(){return Err(invalid("Truncated API stream event"))}
-    if !done&&out.finish_reason.is_none(){return Err(invalid("API stream ended without a terminal marker"))}
+    if !done&&(protocol==Protocol::Openai||out.finish_reason.is_none()){return Err(invalid("API stream ended without a terminal marker"))}
     if out.finish_reason.is_none(){out.finish_reason=Some("stop".into());}
     Ok(out)
 }
 
-pub(super) fn generate(p:&Profile,model:&str,messages:&[Value],stop:&AtomicBool,publish:impl FnMut(&Output))->io::Result<Output>{
+fn payload(protocol:Protocol,model:&str,messages:&[Value],options:Options)->(&'static str,Value){
+    match protocol{
+        Protocol::Compatible=>("chat/completions",json!({"model":model,"messages":messages,"stream":true})),
+        Protocol::Openai=>{
+            let mut body=json!({"model":model,"input":messages,"stream":true,"store":false,"include":["reasoning.encrypted_content"]});
+            if options.effort.is_some()||options.summary{
+                let mut reasoning=json!({});
+                if let Some(effort)=options.effort{reasoning["effort"]=json!(effort);}
+                if options.summary{reasoning["summary"]=json!("auto");}
+                body["reasoning"]=reasoning;
+            }
+            ("responses",body)
+        },
+    }
+}
+pub(super) fn generate(p:&Profile,model:&str,messages:&[Value],options:Options,stop:&AtomicBool,publish:impl FnMut(&Output))->io::Result<Output>{
     cancelled(stop)?;
     let agent=ureq::AgentBuilder::new().try_proxy_from_env(false).redirects(0)
         .timeout_connect(Duration::from_secs(8)).timeout_read(Duration::from_secs(30))
         .timeout_write(Duration::from_secs(15)).timeout(Duration::from_secs(300)).build();
-    let mut req=agent.post(&format!("{}/chat/completions",p.base_url)).set("Accept","text/event-stream");
+    let (path,body)=payload(p.protocol,model,messages,options);
+    let mut req=agent.post(&format!("{}/{path}",p.base_url)).set("Accept","text/event-stream");
     if !p.api_key.is_empty(){req=req.set("Authorization",&format!("Bearer {}",p.api_key));}
-    let res=match req.send_json(json!({"model":model,"messages":messages,"stream":true})){
+    let res=match req.send_json(body){
         Ok(res) if res.status()==200=>res,
         Ok(res)=>return Err(io::Error::other(format!("API generation returned HTTP {}",res.status()))),
         Err(ureq::Error::Status(code,_))=>return Err(io::Error::other(format!("API generation returned HTTP {code}"))),
@@ -107,12 +205,13 @@ pub(super) fn generate(p:&Profile,model:&str,messages:&[Value],stop:&AtomicBool,
     if !res.header("Content-Type").is_some_and(|s|s.split(';').next().is_some_and(|t|t.trim().eq_ignore_ascii_case("text/event-stream"))){
         return Err(invalid("Provider did not return an SSE stream; no automatic fallback"))
     }
-    parse(res.into_reader(),stop,publish)
+    parse_protocol(res.into_reader(),p.protocol,stop,publish)
 }
 
 #[cfg(test)]
 mod tests{
     use super::*;
+    fn parse(reader:impl Read,stop:&AtomicBool,publish:impl FnMut(&Output))->io::Result<Output>{parse_protocol(reader,Protocol::Compatible,stop,publish)}
     #[test]fn hub_api_stream_reasoning_text_usage_and_terminal(){
         let wire=concat!(
             ": heartbeat\r\n\r\n",
@@ -126,6 +225,42 @@ mod tests{
         let out=parse(wire.as_bytes(),&AtomicBool::new(false),|o|seen.push(o.text.clone())).unwrap();
         assert_eq!(out.text,"Hello world");assert_eq!(out.reasoning,"think");assert_eq!(out.usage.unwrap()["total_tokens"],5);
         assert!(seen.iter().any(|s|s=="Hello "));
+    }
+    #[test]fn hub_api_responses_semantic_stream_and_private_history(){
+        let items=json!([
+            {"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"Summary"}],"encrypted_content":"opaque-secret-item"},
+            {"type":"message","id":"msg_1","status":"completed","role":"assistant","content":[{"type":"output_text","text":"Answer","annotations":[]}]}
+        ]);
+        let events=[
+            json!({"type":"response.created","response":{"id":"resp_1"}}),
+            json!({"type":"response.reasoning_summary_text.delta","delta":"Summary"}),
+            json!({"type":"response.output_text.delta","delta":"Ans"}),
+            json!({"type":"response.output_text.delta","delta":"wer"}),
+            json!({"type":"response.completed","response":{"id":"resp_1","status":"completed","output":items,"usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15,"output_tokens_details":{"reasoning_tokens":2}}}})
+        ];
+        let wire=events.iter().map(|v|format!("event: {}\r\ndata: {v}\r\n\r\n",v["type"].as_str().unwrap())).collect::<String>();
+        let mut live=Vec::new();
+        let out=parse_protocol(wire.as_bytes(),Protocol::Openai,&AtomicBool::new(false),|o|live.push(o.text.clone())).unwrap();
+        assert!(live.iter().any(|s|s=="Ans"));assert_eq!(out.text,"Answer");assert_eq!(out.reasoning,"Summary");
+        assert_eq!(out.items,items.as_array().unwrap().clone());assert_eq!(out.usage.as_ref().unwrap()["reasoning_tokens"],2);
+        assert!(!serde_json::to_string(&out).unwrap().contains("opaque-secret-item"));
+        let mut input=vec![json!({"role":"user","content":"First"})];input.extend(out.items);input.push(json!({"role":"user","content":"Next"}));
+        let (endpoint,body)=payload(Protocol::Openai,"gpt-test",&input,Options{effort:Some(Effort::High),summary:true});
+        assert_eq!(endpoint,"responses");assert_eq!(body["store"],false);assert_eq!(body["reasoning"]["effort"],"high");assert_eq!(body["reasoning"]["summary"],"auto");assert_eq!(body["input"][1]["encrypted_content"],"opaque-secret-item");assert!(body.get("messages").is_none());
+        let (_,default)=payload(Protocol::Openai,"gpt-test",&input,Options::default());assert!(default.get("reasoning").is_none());
+    }
+    #[test]fn hub_api_responses_requires_matching_terminal_and_rejects_tools(){
+        let created=json!({"type":"response.created","response":{"id":"resp_1"}});
+        let run=|event:Value|{
+            let wire=format!("data: {created}\n\ndata: {event}\n\n");
+            parse_protocol(wire.as_bytes(),Protocol::Openai,&AtomicBool::new(false),|_|{})
+        };
+        assert!(run(json!({"type":"response.output_text.delta","delta":"partial"})).is_err());
+        assert!(run(json!({"type":"response.completed","response":{"id":"resp_other","status":"completed","output":[]}})).is_err());
+        assert!(run(json!({"type":"response.output_item.added","item":{"type":"function_call"}})).is_err());
+        assert!(run(json!({"type":"response.completed","response":{"id":"resp_1","status":"completed","output":[{"type":"reasoning","summary":[]}]}})).is_err());
+        let partial=run(json!({"type":"response.incomplete","response":{"id":"resp_1","status":"incomplete","output":[],"incomplete_details":{"reason":"max_output_tokens"}}})).unwrap();
+        assert_eq!(partial.finish_reason.as_deref(),Some("length"));
     }
     #[test]fn hub_api_stream_truncation_tools_and_cancellation(){
         let stop=AtomicBool::new(false);
