@@ -135,3 +135,11 @@ export function TerminalControl(){
     <div className="terminal-notifications"><CommandNotificationSettings/></div>
   </div></div>;
 }
+
+export function CommandPendingLink(){
+ const query=useCommands(localScope);
+ const online=useConnection(state=>state.online);
+ const command=online&&!query.isError?query.data?.command:null;
+ if(!command)return null;
+ return <button type="button" className="unload command-pending-link" data-running={command.running} onClick={()=>{const owner=command.owner;if(owner){const ui=useUi.getState();ui.chooseDevice(null);ui.select('local',{project:owner.project_id,chat:owner.chat_id});ui.navigate('projects');}requestAnimationFrame(()=>document.querySelector('.react-command')?.scrollIntoView({block:'nearest'}));}}>{command.running?'Команда выполняется':'Требуется подтверждение'}</button>;
+}

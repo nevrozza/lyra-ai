@@ -64,7 +64,7 @@ export function ModelDetails({ name, data, run }: { name: string; data: Metrics;
   async function saveDescription(){
     if((await action.perform(rs?modelPrefix(name)+'/preferences':'/model/description',rs?{model:name,description}:{description},name)).ok){setDescription(undefined);setEditingDescription(false);}
   }
-  return <section className="react-model-detail compute-selected-model">
+  return <section id="selected-model" className="react-model-detail compute-selected-model">
     <div className="model-name-row"><strong className="model-name">{display}</strong><button type="button" className="unload" disabled={!canControlModels()||action.pending} onClick={()=>{setAlias(aliasValue);setEditingName(true);}}>Имя</button></div>
     {editingName&&<form className="compute-alias-form react-editor-body" onSubmit={event=>{event.preventDefault();void saveName(alias??'');}}>
       <label>Отображаемое имя<input autoFocus type="text" maxLength={80} value={alias??aliasValue} onChange={event=>setAlias(event.target.value)}/></label>

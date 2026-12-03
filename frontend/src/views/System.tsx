@@ -2,6 +2,7 @@ import type { CSSProperties } from 'react';
 import type { Memory, Metrics } from '../api/types';
 import { useMetrics, useMetricHistory } from '../state/metrics';
 import { RamDetails } from './RamDetails';
+import { CollapsiblePanel } from '../components/PanelCollapse';
 import { QueryState } from '../components/QueryState';
 import { EngineStartup, ResourceSettings } from './SystemSettings';
 import { HostConnection, RuntimeSettings, LauncherSettings } from './OwnerSettings';
@@ -24,12 +25,10 @@ function HistoryBars(){
     {(['ram','gpu'] as const).map(kind=><div className="compute-history-cell" key={kind}><span className="secondary">{kind==='ram'?'История RAM':'История GPU (макс.)'}</span><div className="metric-history" aria-hidden="true">{samples.map((sample,i)=><span key={i} data-missing={sample[kind]==null} style={{'--history-height':Math.min(100,Math.max(0,sample[kind]??0))+'%'} as CSSProperties}/>)}</div></div>)}
   </div>;
 }
-export function System() {
+export function SystemHardware() {
   const metrics = useMetrics();
   const data = metrics.data;
-  return <div className="compute-system-layout"><div className="react-model-side"><section className="panel system-panel">
-    <header className="panel-header"><h2>Система</h2><span className="metrics-freshness" data-state={metrics.isError?'stale':data?'fresh':'waiting'}>{metrics.isError?'Последние данные':data?'Данные получены':'Ожидаем данные'}</span></header>
-    <div className="panel-body system">
+  return <CollapsiblePanel name="system" title="Система" className="system-panel" bodyClass="system" actions={<span className="metrics-freshness" role="status" title={data?new Date(metrics.dataUpdatedAt).toLocaleString('ru-RU'):undefined} data-state={metrics.isError?'stale':data?'fresh':'waiting'}>{metrics.isError?'Последние данные':data?'Данные получены':'Ожидаем данные'}</span>}>
       <QueryState data={data} pending={metrics.isPending} error={metrics.error}>
         {data && <div className="react-system-grid">
           <div className="system-host"><div className="gpu-heading"><strong>CPU / RAM</strong></div>
@@ -43,6 +42,6 @@ export function System() {
       </QueryState>
       {!metrics.isError&&!!data?.models?.some(m=>typeof m.size==='number'&&typeof m.size_vram==='number'&&m.size_vram>=0&&m.size>m.size_vram)&&<p className="memory-warning system-memory-warning">Память раннеров по отчёту Ollama{'\n'}{data.models.flatMap(m=>typeof m.size==='number'&&typeof m.size_vram==='number'&&m.size_vram>=0&&m.size>m.size_vram?[m.name+' · ≈ '+gib(m.size-m.size_vram)+' GiB в ОЗУ, '+gib(m.size_vram)+' GiB в VRAM']:[]).join('\n')}</p>}
       <EngineStartup/><ResourceSettings data={data}/>
-    </div>
-  </section></div><div className="react-model-side"><HostConnection/><RuntimeSettings/><LauncherSettings/></div></div>;
+  </CollapsiblePanel>;
 }
+export function System(){return <div className="compute-system-layout"><div className="react-model-side"><SystemHardware/><RuntimeSettings/></div><div className="react-model-side"><HostConnection/><LauncherSettings/></div></div>;}

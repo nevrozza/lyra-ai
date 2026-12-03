@@ -223,3 +223,21 @@
 .compute-dashboard .group-context-entry {background:transparent;color:var(--muted);font: .75rem var(--mono);padding:6px 9px;width:100%;text-align:left;}
 .compute-dashboard .group-context-entry:hover:not(:disabled) {background:var(--surface-hover);color:var(--accent);}
 @media(prefers-reduced-motion:reduce){.compute-dashboard .project-tree-branch{transition:none;}}
+
+/* Restore the original overview: system/activity stack left, model workspace right. */
+.compute-dashboard .react-overview {grid-template-columns:minmax(0,1fr);}
+.compute-overview-grid {display:grid;grid-template:"system resize models" auto "activity resize models" 1fr / minmax(300px,1fr) 16px clamp(350px,var(--overview-share,60%),calc(100% - 316px));row-gap:16px;align-items:start;min-width:0;}
+.compute-overview-models {grid-area:models;container-type:inline-size;min-width:0;}
+.compute-overview-left {grid-area:system;}
+.compute-overview-activity {grid-area:activity;}
+.compute-overview-left,.compute-overview-activity {display:grid;gap:16px;min-width:0;align-content:start;}
+.compute-overview-resizer {grid-area:resize;position:relative;align-self:stretch;cursor:col-resize;touch-action:none;user-select:none;}
+.compute-overview-resizer::before,.compute-benchmark-resizer::before {content:'';position:absolute;top:16px;left:calc(50% - 1px);width:2px;height:25px;border-radius:2px;background:var(--accent);opacity:0;}
+:is(.compute-overview-resizer,.compute-benchmark-resizer):is(:hover,:focus-visible,:active)::before {opacity:1;}
+.compute-overview-grid .compute-model-layout {grid-template-columns:minmax(0,1fr);gap:16px;}
+.compute-overview-grid .compute-benchmark-resizer {display:none;}
+@media(min-width:1180px){.compute-overview-grid .compute-model-layout {grid-template-columns:minmax(0,1fr) 12px minmax(250px,calc((100% - 12px) * var(--benchmark-share,.43)));gap:0;}.compute-overview-grid .compute-benchmark-resizer {display:block;}}
+@container (width < 560px){.compute-overview-grid .compute-model-layout {grid-template-columns:minmax(0,1fr);gap:16px;}.compute-overview-grid .compute-benchmark-resizer {display:none;}}
+@media(max-width:850px){.compute-overview-grid{grid-template:"system" "models" "activity" / minmax(0,1fr);gap:16px;}.compute-overview-resizer{display:none;}}
+.compute-dashboard .system-panel .panel-header .metrics-freshness {margin-left:auto;}
+.compute-dashboard .system-panel .panel-header .panel-collapse {margin-left:0;}

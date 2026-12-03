@@ -5,8 +5,9 @@ import { views, type View } from './state/navigation';
 import { Projects } from './views/Projects';
 import { Models } from './views/Models';
 import { System } from './views/System';
+import { Overview } from './views/Overview';
 import { Tools } from './views/Tools';
-import { CommandApproval, CommandNotifications } from './views/CommandApproval';
+import { CommandApproval, CommandNotifications, CommandPendingLink } from './views/CommandApproval';
 
 import { ConnectionNotifications } from './components/ConnectionNotifications';
 
@@ -31,6 +32,7 @@ export function App() {
   const online = useConnection(state => state.online);
   const uiChanged = useConnection(state => state.uiChanged);
   const resetLayout=useUi(state=>state.resetLayout);
+  useEffect(()=>{window.scrollTo({top:0,behavior:'instant'});},[view]);
   useEffect(() => {
     const restore = () => useUi.getState().restoreLocation();
     window.addEventListener('popstate', restore);
@@ -46,16 +48,17 @@ export function App() {
         {views.map(item => <button key={item} type="button" aria-pressed={item === view}
           onClick={() => navigate(item)}><NavIcon view={item}/><span>{labels[item]}</span></button>)}
       </nav>
-      <div className="topbar-status"><div className="connection" data-state={online ? 'online' : 'waiting'} role="status"><span/>{online ? 'Подключено' : 'Переподключение'}</div><button type="button" className="terminal-mode layout-reset" aria-label="Сбросить раскладку" title="Сбросить ширину и состояние панелей" onClick={resetLayout}><NavIcon view="reset"/></button><a className="startup-link" href="/startup-log" title="Журнал запуска" aria-label="Журнал запуска"><NavIcon view="log"/></a></div>
+      <div className="topbar-status"><CommandPendingLink/><div className="connection" data-state={online ? 'online' : 'waiting'} role="status"><span/>{online ? 'Подключено' : 'Переподключение'}</div><button type="button" className="terminal-mode layout-reset" aria-label="Сбросить раскладку" title="Сбросить ширину и состояние панелей" onClick={resetLayout}><NavIcon view="reset"/></button><a className="startup-link" href="/startup-log" title="Журнал запуска" aria-label="Журнал запуска"><NavIcon view="log"/></a></div>
     </header>
     <CommandApproval/>
     {import.meta.env.DEV && <div className="migration-note secondary">React · Vite, только чтение</div>}
     {uiChanged && <section className="panel"><div className="panel-body react-composer-actions"><span>Lyra обновилась. Перезагрузи интерфейс после завершения текущей работы.</span><button className="unload" onClick={()=>{if(window.confirm('Обновить интерфейс? Несохранённые черновики могут быть потеряны.'))location.reload();}}>Обновить интерфейс</button></div></section>}
     <div className={view === 'overview' ? 'react-overview react-content' : 'react-content'}>
       {(view === 'projects' || view === 'overview') && <Projects />}
-      {(view === 'models' || view === 'overview') && <Models />}
-      {(view === 'system' || view === 'overview') && <System />}
-      {(view === 'tools' || view === 'overview') && <Tools/>}
+      {view === 'models' && <Models />}
+      {view === 'system' && <System />}
+      {view === 'tools' && <Tools/>}
+      {view === 'overview' && <Overview/>}
     </div>
   </main>;
 }

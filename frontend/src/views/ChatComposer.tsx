@@ -1,3 +1,4 @@
+import { createPortal } from 'react-dom';
 import { ModelSelect } from '../components/ModelSelect';
 import { ThinkingControl } from '../components/ThinkingControl';
 import { LiveToolPreview } from '../components/ToolDetails';
@@ -44,7 +45,7 @@ const LiveThinking=memo(function LiveThinking({model,text}:{model:string;text:st
   const [open,setOpen]=useState(false);
   return <details className="project-thinking" open={open} onToggle={e=>setOpen(e.currentTarget.open)}><summary>Размышления · {model.replace(/^rustingstrata::/,'')}</summary>{open&&<p>{text}</p>}</details>;
 });
-export function ChatComposer({ scope, project, chat, owner }: { scope: Scope; project: Project; chat: Chat; owner?: Chat }) {
+export function ChatComposer({ scope, project, chat, owner, modeHost }: { scope: Scope; project: Project; chat: Chat; owner?: Chat;modeHost?:HTMLDivElement|null }) {
   const key = chatKey(scope, project.id, chat.id);
   const ui = useChat(key);
   const run = useConnection(useShallow(state=>{
@@ -86,6 +87,7 @@ export function ChatComposer({ scope, project, chat, owner }: { scope: Scope; pr
     }
   }
   if (project.archived || chat.archived) return null;
+  const modeControl=<div className="project-filters project-mode" role="group" aria-label="Режим чата">{(['chat','work'] as const).map(mode=><button key={mode} type="button" title={mode==='chat'?'Разговор без инструментов':'Работа с папками проекта и командами'} disabled={disabled||recovery} aria-pressed={chat.mode===mode} onClick={()=>{if(mode!==chat.mode)void action.perform('/projects/sessions/mode',{project_id:project.id,project_session_id:chat.id,mode});}}>{mode==='chat'?'Chat':'Work'}</button>)}</div>;
   return <form className="react-composer" onSubmit={event => { event.preventDefault(); submit(); }}>
     {notice && <p className="secondary" role="status">{contextLabel(notice)}</p>}
     {saveError && <p className="settings-feedback" data-error="true" role="alert">Модель завершила работу, но результат не сохранён: {saveError}</p>}
@@ -102,9 +104,7 @@ export function ChatComposer({ scope, project, chat, owner }: { scope: Scope; pr
         }
       }}/>{!active&&!queued&&!recovery&&<button type="submit" className="compute-send" aria-label="Отправить" title="Отправить (Enter)" disabled={!canSend}><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M12 19V5m-7 7 7-7 7 7"/></svg></button>}</div>
     <div className="react-composer-actions">
-      <div className="react-segments">{(['chat', 'work'] as const).map(mode => <button key={mode} type="button" disabled={disabled || recovery}
-        aria-pressed={chat.mode === mode} onClick={() => { if (mode !== chat.mode) void action.perform('/projects/sessions/mode', { project_id: project.id, project_session_id: chat.id, mode }); }}>
-        {mode === 'chat' ? 'Chat' : 'Work'}</button>)}</div>
+      {modeHost?createPortal(modeControl,modeHost):modeControl}
       <div className="project-model-controls"><ModelSelect compact models={models} labels={metrics.data?.inference_model_labels} value={model}
         disabled={disabled || recovery} onChange={value => patchChat(key, { model: value })}/>
       <ThinkingControl model={model} disabled={disabled || recovery || !models.includes(model)}/></div>
