@@ -121,3 +121,9 @@
 .react-editor .compute-dialog-header{display:flex;justify-content:space-between;align-items:center;gap:12px;}
 .react-editor .compute-dialog-header h2{margin:0;font-size:1.05rem;min-width:0;overflow-wrap:anywhere;}
 .react-editor .compute-dialog-header button{flex:none;}
+
+/* Project-scoped execution responsibilities, shared by Compute and Client. */
+.project-node-duties{width:min(560px,calc(100vw - 24px));}
+.node-duty-card{display:grid;gap:8px;min-width:0;padding:12px;border:1px solid var(--line);border-radius:10px;background:var(--surface-inset);overflow-wrap:anywhere;}
+.node-duty-card textarea{min-height:84px;resize:vertical;}
+.node-duty-footer{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;}
