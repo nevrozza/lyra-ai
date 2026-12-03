@@ -1188,9 +1188,24 @@ stored in the independent private credential store (DPAPI on Windows,
 owner-only permissions on Unix), never returned by owner status or MCP.
 This is not a Keychain integration or an encrypted Unix credential file.
 
-Connections are catalog-only, not execution nodes: no inference, project
-contents, workspace permissions, tool calls or queue submissions are sent
-to an API yet. Adding an API requires owner action, not an orchestrator
+Connections are not project execution nodes. Explicit owner text chats
+can send their own messages to the saved endpoint; no project contents,
+workspace permissions, tool calls or queue submissions are sent to an API yet. Adding an API requires owner action, not an orchestrator
 request. Open WebUI Tether authentication is a separate future adapter;
 model discovery with a bearer key does not establish support for Tether,
 streaming, reasoning, tool calling, model context or usage limits.
+
+### External text chat
+
+After discovery select an exact model in the connection and open Chat. The
+Client sends POST <base>/chat/completions with stream:true, reads bounded
+SSE events, and displays text, supported reasoning fields and usage if
+returned by the provider. It does not request provider-specific usage or
+thinking extensions yet. No automatic retry or non-streaming fallback.
+Only normal completed turns are included in subsequent request history.
+History is in memory, scoped to the connection/model; clear it before
+switching models. Partial or stopped output remains visible. Cancellation
+is cooperative: the UI shows stopping until the local network worker
+exits (bounded read/overall timeout); remote billing or termination is
+not guaranteed. No tools, project data, or MCP exposure. The provider
+must support the standard streamed chat-completions shape.

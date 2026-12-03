@@ -1,17 +1,19 @@
-//! Catalog discovery only. No project data, inference requests or workspace
-//! grants leave the Client in this stage. Secrets never enter status JSON.
+//! External API catalog and owner text-chat admission. No project data or
+//! workspace grants leave the Client. Secrets never enter status JSON.
 use std::{collections::{BTreeMap,BTreeSet},io::{self,Read},path::Path,sync::Mutex,time::Duration};
 use lyra_protocol::client_store::ExternalApiStore;
 use serde::{Deserialize,Serialize};
 use serde_json::{Value,json};
 use url::{Host,Url};
+use super::api_chat::Chat;
+use std::sync::Arc;
 
 const MAX_PROFILES:usize=8;
 const MAX_BODY:u64=1024*1024;
 fn invalid(s:&str)->io::Error{io::Error::other(s)}
 #[derive(Clone,Deserialize,Serialize,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
-struct Profile{id:String,name:String,base_url:String,api_key:String}
+pub(super) struct Profile{id:String,name:String,pub(super) base_url:String,pub(super) api_key:String}
 #[derive(Clone,Default,Deserialize,Serialize)]
 #[serde(deny_unknown_fields)]
 struct Data{profiles:Vec<Profile>}
@@ -38,7 +40,7 @@ fn validate(p:&Profile)->io::Result<()>{
     Ok(())
 }
 #[derive(Default)]
-struct Runtime{data:Data,models:BTreeMap<String,Vec<String>>,probing:BTreeSet<String>}
+struct Runtime{data:Data,models:BTreeMap<String,Vec<String>>,probing:BTreeSet<String>,chats:BTreeMap<String,Arc<Chat>>}
 pub(super) struct Catalog{store:ExternalApiStore,state:Mutex<Runtime>}
 impl Catalog{
     pub(super) fn open(path:&Path)->io::Result<Self>{
@@ -51,7 +53,7 @@ impl Catalog{
     }
     pub(super) fn view(&self)->Value{
         let s=self.state.lock().expect("API catalog");
-        json!(s.data.profiles.iter().map(|p|json!({"id":format!("api:{}",p.id),"name":p.name,"base_url":p.base_url,"has_key":!p.api_key.is_empty(),"models":s.models.get(&p.id),"probing":s.probing.contains(&p.id),"execution_enabled":false})).collect::<Vec<_>>())
+        json!(s.data.profiles.iter().map(|p|json!({"id":format!("api:{}",p.id),"name":p.name,"base_url":p.base_url,"has_key":!p.api_key.is_empty(),"models":s.models.get(&p.id),"probing":s.probing.contains(&p.id),"execution_enabled":false,"chat_active":s.chats.get(&p.id).is_some_and(|c|c.active())})).collect::<Vec<_>>())
     }
     pub(super) fn add(&self,input:Add)->io::Result<()>{
         let mut random=[0u8;16];getrandom::fill(&mut random).map_err(|_|invalid("Cannot generate API connection ID"))?;
@@ -63,9 +65,30 @@ impl Catalog{
     }
     pub(super) fn remove(&self,id:&str)->io::Result<()>{
         let id=parse_id(id)?;let mut s=self.state.lock().expect("API catalog");
+        if s.chats.get(id).is_some_and(|c|c.active()){return Err(invalid("Stop and wait for the API generation before removing the connection"))}
         let mut next=s.data.clone();next.profiles.retain(|p|p.id!=id);
         if next.profiles.len()==s.data.profiles.len(){return Err(invalid("Unknown API connection"))}
-        self.store.write(&next)?;s.data=next;s.models.remove(id);Ok(())
+        self.store.write(&next)?;s.data=next;s.models.remove(id);s.chats.remove(id);Ok(())
+    }
+    pub(super) fn chat_view(&self,id:&str)->io::Result<Value>{
+        let id=parse_id(id)?;let s=self.state.lock().expect("API catalog");
+        if !s.data.profiles.iter().any(|p|p.id==id){return Err(invalid("Unknown API connection"))}
+        Ok(s.chats.get(id).map(|c|c.view()).unwrap_or_else(||json!({"model":null,"turns":[]})))
+    }
+    pub(super) fn chat_start(&self,id:&str,model:String,prompt:String,request_id:String)->io::Result<Value>{
+        let id=parse_id(id)?;let mut s=self.state.lock().expect("API catalog");
+        let profile=s.data.profiles.iter().find(|p|p.id==id).cloned().ok_or_else(||invalid("Unknown API connection"))?;
+        if !s.models.get(id).is_some_and(|models|models.contains(&model)){return Err(invalid("Discover and select a model from this API connection first"))}
+        s.chats.entry(id.to_owned()).or_default().start(profile,model,prompt,request_id)
+    }
+    pub(super) fn chat_stop(&self,id:&str,request_id:&str)->io::Result<()>{
+        let id=parse_id(id)?;let s=self.state.lock().expect("API catalog");
+        s.chats.get(id).ok_or_else(||invalid("Unknown API conversation"))?.stop(request_id)
+    }
+    pub(super) fn chat_clear(&self,id:&str)->io::Result<()>{
+        let id=parse_id(id)?;let s=self.state.lock().expect("API catalog");
+        if !s.data.profiles.iter().any(|p|p.id==id){return Err(invalid("Unknown API connection"))}
+        if let Some(chat)=s.chats.get(id){chat.clear()?;}Ok(())
     }
     pub(super) async fn probe(self:std::sync::Arc<Self>,id:String)->io::Result<()>{
         let id=parse_id(&id)?.to_owned();
@@ -155,6 +178,57 @@ mod tests{
             if redirect{assert!(result.is_err());assert!(destination.accept().is_err());}
             else{assert_eq!(result.unwrap(),vec!["model-a"]);}
         }
+    }
+    #[tokio::test]
+    async fn hub_api_chat_streams_confirmed_history_without_duplicate_submission(){
+        use std::{io::{BufRead,BufReader,Write},net::TcpListener,thread};
+        let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint=listener.local_addr().unwrap();
+        let server=thread::spawn(move||{
+            for i in 0..2{
+                let (mut socket,_)=listener.accept().unwrap();
+                socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut reader=BufReader::new(&socket);let mut line=String::new();
+                reader.read_line(&mut line).unwrap();
+                assert!(line.starts_with("POST /api/chat/completions HTTP/1.1"));
+                let mut size=0usize;let mut authorized=false;
+                loop{
+                    line.clear();if reader.read_line(&mut line).unwrap()==0||line.trim().is_empty(){break}
+                    if let Some((name,value))=line.split_once(':'){
+                        if name.eq_ignore_ascii_case("content-length"){size=value.trim().parse().unwrap();}
+                        if name.eq_ignore_ascii_case("authorization"){authorized=value.trim()=="Bearer test-secret";}
+                    }
+                }
+                assert!(authorized&&size>0&&size<10000);
+                let mut bytes=vec![0;size];reader.read_exact(&mut bytes).unwrap();drop(reader);
+                let body:Value=serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(body["model"],"model-a");assert_eq!(body["stream"],true);assert!(body.get("tools").is_none());
+                assert_eq!(body["messages"].as_array().unwrap().len(),if i==0{1}else{3});
+                if i==1{assert_eq!(body["messages"][1]["content"],"answer");}
+                let wire="data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"answer\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{wire}",wire.len()).unwrap();
+            }
+        });
+        let dir=tempfile::tempdir().unwrap();
+        let c=Catalog::open(&dir.path().canonicalize().unwrap()).unwrap();
+        c.add(Add{name:"Test".into(),base_url:format!("http://{endpoint}/api"),api_key:"test-secret".into()}).unwrap();
+        let id=c.view()[0]["id"].as_str().unwrap().to_owned();
+        c.state.lock().unwrap().models.insert(parse_id(&id).unwrap().to_owned(),vec!["model-a".into()]);
+        for i in 0..2{
+            let request_id=format!("request-{i}");
+            c.chat_start(&id,"model-a".into(),"question".into(),request_id.clone()).unwrap();
+            c.chat_start(&id,"model-a".into(),"question".into(),request_id.clone()).unwrap();
+            tokio::time::timeout(Duration::from_secs(8),async{
+                loop{
+                    let view=c.chat_view(&id).unwrap();
+                    let t=&view["turns"][i];
+                    if t["status"]!="running"{assert_eq!(t["status"],"completed","{t}");assert_eq!(t["output"]["text"],"answer");break}
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.unwrap();
+        }
+        assert_eq!(c.chat_view(&id).unwrap()["turns"].as_array().unwrap().len(),2);
+        server.join().unwrap();c.chat_clear(&id).unwrap();assert_eq!(c.chat_view(&id).unwrap()["turns"],json!([]));
     }
     #[test]fn hub_api_secret_store_and_redaction(){
         let d=tempfile::tempdir().unwrap();

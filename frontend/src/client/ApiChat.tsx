@@ -1,0 +1,65 @@
+import {useState,useRef} from 'react';
+import {useQuery} from '@tanstack/react-query';
+import {clientRequest} from './api';
+import {clientQueries} from './state';
+import {confirmAction} from '../components/confirm';
+import type {ApiConnection} from './types';
+
+interface Turn {
+ request_id:string;prompt:string;status:string;error?:string|null;
+ output:{text:string;reasoning:string;finish_reason?:string|null;usage?:{prompt_tokens?:number;completion_tokens?:number;total_tokens?:number}|null};
+}
+interface Chat {model:string|null;turns:Turn[]}
+const labels:Record<string,string>={running:'Генерация',stopping:'Останавливается',completed:'Готово',cancelled:'Остановлено локально',incomplete:'Неполный ответ',failed:'Ошибка'};
+const active=(turn?:Turn)=>turn?.status==='running'||turn?.status==='stopping';
+export function ApiChat({connection}:{connection:ApiConnection}){
+ const [draft,setDraft]=useState(''),[selected,setSelected]=useState(''),[error,setError]=useState(''),[pending,setPending]=useState(false);
+ const lock=useRef(false);
+ const key=['client-owner','api-chat',connection.id];
+ const read=(signal?:AbortSignal)=>clientRequest<Chat>('/local/api-chat',{action:'read',id:connection.id},signal);
+ const query=useQuery({queryKey:key,queryFn:({signal})=>read(signal),refetchInterval:q=>active(q.state.data?.turns.at(-1))?600:2000,staleTime:0,retry:false,gcTime:0});
+ const chat=query.isError?undefined:query.data;
+ const turns=chat?.turns??[],last=turns.at(-1);
+ const model=chat?.model??(connection.models?.includes(selected)?selected:connection.models?.[0]??'');
+ const busy=active(last)||!!connection.chat_active;
+ async function perform(action:Record<string,unknown>){
+  if(lock.current)return false;lock.current=true;setPending(true);setError('');
+  try{
+   await clientQueries.cancelQueries({queryKey:key,exact:true});
+   const result=await clientRequest<Chat>('/local/api-chat',{...action,id:connection.id});
+   clientQueries.setQueryData(key,result);return true;
+  }catch(e){setError((e instanceof Error?e.message:String(e))+' · Проверь состояние чата перед повторной отправкой.');return false;}
+  finally{lock.current=false;setPending(false);void query.refetch();void clientQueries.invalidateQueries({queryKey:['client-owner','status']});}
+ }
+ async function send(){
+  if(!chat||pending||busy||!model||!draft.trim()||!connection.models?.includes(model))return;
+  const prompt=draft;
+  if(await perform({action:'start',model,prompt,request_id:crypto.randomUUID()}))setDraft(old=>old===prompt?'':old);
+ }
+ return <div className="client-item react-editor-body">
+  <p className="secondary">Сообщения отправляются на {connection.base_url}. Только текстовый чат, без доступа к проектам и инструментам. История хранится в памяти Client до перезапуска или очистки.</p>
+  <label>Модель<select value={model} disabled={pending||busy||!!chat?.model} onChange={e=>setSelected(e.target.value)}>
+   {!model&&<option value="">Сначала получи список моделей</option>}
+   {model&&!connection.models?.includes(model)&&<option value={model}>{model} (нет в текущем каталоге)</option>}
+   {connection.models?.map(m=><option key={m} value={m}>{m}</option>)}
+  </select></label>
+  {turns.map(t=><div key={t.request_id} className="client-item react-editor-body">
+   <strong>Ты</strong><pre className="react-message-text">{t.prompt}</pre>
+   <div className="client-item-title"><strong>{chat?.model}</strong><span className="secondary">{labels[t.status]??t.status}</span></div>
+   {t.output.reasoning&&<details><summary>Рассуждения</summary><pre className="react-message-text">{t.output.reasoning}</pre></details>}
+   {t.output.text&&<pre className="react-message-text">{t.output.text}</pre>}
+   {t.output.usage&&<span className="secondary">Токены: {t.output.usage.prompt_tokens??'—'} вход · {t.output.usage.completion_tokens??'—'} выход · {t.output.usage.total_tokens??'—'} всего</span>}
+   {t.status==='incomplete'&&<p className="secondary">Причина: {t.output.finish_reason??'неизвестна'}. Ответ не добавлен в подтверждённый контекст.</p>}
+   {t.error&&<p className="settings-feedback" data-error="true">{t.error}</p>}
+  </div>)}
+  <form className="react-editor-body" onSubmit={e=>{e.preventDefault();void send();}}>
+   <textarea aria-label="Сообщение внешней модели" placeholder="Напиши сообщение…" value={draft} maxLength={8192} onChange={e=>setDraft(e.target.value)}/>
+   <div className="react-composer-actions">
+    {active(last)?<button type="button" disabled={pending||last?.status==='stopping'} onClick={()=>void perform({action:'stop',request_id:last!.request_id})}>Остановить</button>:<button type="submit" disabled={!chat||pending||busy||!model||!connection.models?.includes(model)||!draft.trim()}>Отправить</button>}
+    <button type="button" className="unload" disabled={!chat||pending||busy||!turns.length} onClick={async()=>{if(await confirmAction('Очистить историю этого API-чата?'))void perform({action:'clear'});}}>Очистить чат</button>
+   </div>
+  </form>
+  {last?.status==='stopping'&&<p className="secondary">Ожидаем закрытия сетевого запроса. Провайдер может продолжать генерацию и учитывать токены.</p>}
+  {(error||query.isError)&&<p className="settings-feedback" data-error="true">{error||query.error?.message}</p>}
+ </div>;
+}
