@@ -62,6 +62,8 @@ mod compute_text;
 #[allow(dead_code)] // Wired into local Pi launch in the next migration step.
 #[path = "paired-client/pi_broker.rs"]
 mod pi_broker;
+#[path = "paired-client/pi_runner.rs"]
+mod pi_runner;
 #[path = "paired-client/workspace_locks.rs"]
 mod workspace_locks;
 

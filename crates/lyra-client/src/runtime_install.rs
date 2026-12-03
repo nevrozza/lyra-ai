@@ -168,6 +168,7 @@ pub(super) async fn install(data:&Path,node_root:&Path,version:&str)->io::Result
     let entry=inspect(staged.path(),&installed)?;
     let runtime=Runtime::new(staged.path().to_path_buf(),entry.clone(),&data)?;
     smoke(&runtime).await?;
+    super::pi_runner::probe(&runtime).await?;
     let mut random=[0u8;16];getrandom::fill(&mut random).map_err(|e|invalid(e.to_string()))?;
     let suffix:String=random.iter().map(|b|format!("{b:02x}")).collect();
     let generation=format!("pi-{installed}-{suffix}");
