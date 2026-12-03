@@ -4,7 +4,7 @@ import type { Metrics } from '../api/types';
 import type { ModelActivity } from '../state/model-activity';
 import { analysisPath, isRs, type RoutingMode } from '../api/model-paths';
 import { canControlModels, readModel } from '../api/global';
-import { useEstimate, useModelMutation, useModelRecord } from '../state/model-data';
+import { useModelMutation, useModelRecord } from '../state/model-data';
 import { BenchmarkResults } from './BenchmarkResults';
 import { modelBusy, modelLive } from './ModelDetails';
 import { benchmarkMemoryBlocked, moveModel, selectedModels } from '../state/benchmark-order';
@@ -58,21 +58,21 @@ export function BenchmarkQueue({ data, run, mode, names, inspected }: { data: Me
     <div className="panel-body react-editor-body" hidden={collapsed}>
       <Analysis key={mode} mode={mode}/>
       {inspected&&<p className="benchmark-model-name">{label(inspected)}</p>}
-      <details><summary>Модели для замера · {selected.length}</summary>
-        <div className="react-composer-actions">
-          <button type="button" className="unload" disabled={blocked} onClick={() => choose([...new Set([...selected, ...names.filter(name => modelLive(name, data))])])}>Выбрать все</button>
-          <button type="button" className="unload" disabled={blocked} onClick={() => choose(undefined)}>Только выбранная</button>
+      <details className="benchmark-model-selection"><summary><span>Модели для замера</span><span className="code-mode-label">{selected.length}</span></summary>
+        <div className="benchmark-selection-body"><div className="benchmark-selection-actions">
+          <button type="button" className="unload" disabled={blocked} onClick={() => choose([...new Set([...selected, ...names.filter(name => modelLive(name, data))])])}>Все</button>
+          <button type="button" className="unload" disabled={blocked} onClick={() => choose(undefined)}>Только текущая</button>
         </div>
-        {names.map(name => { const i = selected.indexOf(name); return <div key={name} className="benchmark-choice-row">
+        <div className="benchmark-model-choices" role="group" aria-label="Модели для последовательного бенчмарка">{names.map(name => { const i = selected.indexOf(name); return <div key={name} className="benchmark-choice-row">
           <label><input type="checkbox" checked={i >= 0} disabled={blocked || (i < 0 && !modelLive(name, data))} onChange={event => choose(event.target.checked ? [...selected, name] : selected.filter(item => item !== name))}/>
             <span className="benchmark-choice-number">{i >= 0 ? i + 1 : ''}</span><span>{label(name)}</span></label>
           {i >= 0 && <><button type="button" className="benchmark-order-button" aria-label={'Раньше: ' + label(name)} disabled={blocked || i === 0} onClick={() => choose(moveModel(selected, name, -1))}>↑</button>
             <button type="button" className="benchmark-order-button" aria-label={'Позже: ' + label(name)} disabled={blocked || i === selected.length - 1} onClick={() => choose(moveModel(selected, name, 1))}>↓</button></>}
-        </div>; })}
+        </div>; })}</div><p className="secondary">Замеры идут по списку, по одной модели. Закреплённые модели и посторонние раннеры нужно выгрузить заранее.</p></div>
       </details>
-      <div className="react-composer-actions">
-        <button type="button" disabled={Boolean(reason)} onClick={() => void action.perform('/model/benchmark/ordered', { models: selected, quick: true }, inspected)}>Быстрый</button>
-        <button type="button" disabled={Boolean(reason)} onClick={() => void action.perform('/model/benchmark/ordered', { models: selected, quick: false }, inspected)}>Полный</button>
+      <div className="model-actions benchmark-actions">
+        <button type="button" className="unload" disabled={Boolean(reason)} onClick={() => void action.perform('/model/benchmark/ordered', { models: selected, quick: false }, inspected)}>Полный</button>
+        <button type="button" className="unload" disabled={Boolean(reason)} onClick={() => void action.perform('/model/benchmark/ordered', { models: selected, quick: true }, inspected)}>Быстрый</button>
         {run?.benchmark_profile_running && <button type="button" className="unload" disabled={!canControlModels() || stop.pending || run.benchmark_stop_requested || (!batch?.active && run.benchmark_stage === 'saving')} onClick={() => void halt()}>{stop.pending || run.benchmark_stop_requested ? 'Останавливаем…' : 'Остановить'}</button>}
       </div>
       {reason && !run?.benchmark_running && <p className="secondary">{reason}</p>}
@@ -83,14 +83,12 @@ export function BenchmarkQueue({ data, run, mode, names, inspected }: { data: Me
         {batch.entries.map(entry => <div key={entry.model} className="react-batch-entry"><span>{label(entry.model)}</span><span className="secondary">{states[entry.state] ?? entry.state}</span>{entry.error && <small>{entry.error}</small>}</div>)}
       </div>}
       {!collapsed&&inspected&&<ModelResults key={inspected} name={inspected} blocked={blocked}/>}
-      <div className="react-composer-actions">{mode !== 'rustingstrata' && <Export provider="ollama"/>}{mode !== 'ollama' && <Export provider="rustingstrata"/>}</div>
     </div>
   </section>;
 }
 function ModelResults({name,blocked}:{name:string;blocked:boolean}){
   const record=useModelRecord(name);
-  const estimate=useEstimate(name,false);
-  return <QueryState data={record.data} pending={record.isPending} error={record.error}>{record.data&&<BenchmarkResults record={record.data} estimate={estimate.data} name={name} blocked={blocked}/>}</QueryState>;
+  return <QueryState data={record.data} pending={record.isPending} error={record.error}>{record.data&&<BenchmarkResults record={record.data} name={name} blocked={blocked}/>}</QueryState>;
 }
 function Export({ provider }: { provider: 'ollama' | 'rustingstrata' }) {
   const [error,setError] = useState('');
@@ -128,8 +126,10 @@ function Analysis({ mode }: { mode: RoutingMode }) {
         <div className="agents-tabs"><button type="button" className="unload" aria-pressed={!preview} onClick={()=>setPreview(false)}>Редактор</button><button type="button" className="unload" aria-pressed={preview} onClick={()=>setPreview(true)}>Предпросмотр</button></div>
         {preview ? <Markdown source={text}/> : <textarea rows={18} maxLength={65536} aria-label="Общий анализ моделей" spellCheck={false} value={text} onChange={event=>setDraft({text:event.target.value,revision:revision!})}/>}
         {stale && <p className="secondary">Результаты изменились. Проверь анализ перед сохранением.</p>}
-        <div className="react-composer-actions">
+        <div className="benchmark-analysis-dialog-actions">
           <button type="button" className="unload" disabled={!online || action.pending} onClick={async()=>{const result=await query.refetch(); if(result.data) setDraft({text,revision:result.data.current_revision});}}>Актуализировать версию</button>
+          {mode!=='rustingstrata'&&<Export provider="ollama"/>}{mode!=='ollama'&&<Export provider="rustingstrata"/>}<span className="analysis-actions-spacer"/>
+          <button type="button" className="unload" disabled={action.pending} onClick={dismiss}>Закрыть</button>
           <button type="button" disabled={!canControlModels() || !draft || stale || action.pending} onClick={async()=>{if((await action.perform(analysisPath(mode),{markdown:text,revision})).ok) {await query.refetch();setDraft(undefined);}}}>Сохранить</button>
         </div>
         {action.error && <p className="settings-feedback" data-error="true">{action.error}</p>}

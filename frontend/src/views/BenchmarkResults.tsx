@@ -1,5 +1,5 @@
 import { memo, useState } from 'react';
-import type { BenchmarkRecord, ContextEstimate, ProviderPoint } from '../state/model-data';
+import { useEstimate, type BenchmarkRecord, type ProviderPoint } from '../state/model-data';
 import { FixedReport, AgentResults } from './DetailedBenchmarks';
 import { EvidenceBody } from './RuntimeEvidence';
 import { Dialog } from './ProjectActions';
@@ -11,7 +11,7 @@ function comparable(point: ProviderPoint) {
   return p && p.context_tokens === point.sample.context_tokens && (p.output_tokens ?? 0) >= 64 &&
     Number.isFinite(p.generation_tokens_per_second) && (p.generation_tokens_per_second ?? 0) > 0 ? p.generation_tokens_per_second : undefined;
 }
-export const BenchmarkResults = memo(function BenchmarkResults({ record, estimate, name, blocked }: { record: BenchmarkRecord; estimate?: ContextEstimate; name:string;blocked:boolean }) {
+export const BenchmarkResults = memo(function BenchmarkResults({ record, name, blocked }: { record: BenchmarkRecord; name:string;blocked:boolean }) {
   const providers = record.provider_profile?.points ?? [];
   const rows = record.memory_profile?.points?.map(point => ({
     context: point.context_tokens, input: point.prompt_tokens_per_second, output: point.generated_tokens_per_second,
@@ -33,6 +33,7 @@ export const BenchmarkResults = memo(function BenchmarkResults({ record, estimat
   const [details,setDetails]=useState(false);
   const [tab,setTab]=useState<'quick'|'full'|'runtime'>('quick');
   const [subtab,setSubtab]=useState<'performance'|'context'|'pi'>('performance');
+  const estimate=useEstimate(name,details&&tab==='quick'&&subtab==='context').data;
   const piStatus=record.pi_check===true?'Поддержка Pi подтверждена':record.pi_check===false||record.pi_check_error?'Поддержка Pi не подтверждена':'Поддержка Pi не проверена';
   return <div className="react-editor-body">
     <div className="benchmark-section-heading"><h3>Быстрый бенчмарк</h3><span className="secondary">{summary?'Завершён':fixed?'Неполный':'Нет замеров'}</span></div>
