@@ -194,3 +194,32 @@
 .compute-dashboard .react-chat > .project-task-details,.compute-dashboard .compute-archive-notice { width:min(calc(100% - 44px),var(--reading-width)); margin:0 auto 8px; flex:none; }
 .compute-dashboard .project-task-details > .react-editor-body { max-height:35dvh; overflow:auto; }
 .compute-dashboard .project-live-tools { display:grid; gap:6px; }
+
+/* Match the original project action menu and form dimensions. */
+.compute-dashboard .react-project-action {display:flex;align-items:center;gap:2px;flex:none;}
+.compute-dashboard .compute-group summary {padding-right:60px;}
+.compute-dashboard .project-action-menu.react-project-action-menu {width:auto;min-width:156px;border-radius:8px;background:#23272c;border-color:#474f56;}
+.compute-dashboard .project-action-menu button.project-delete-action:not(:disabled) {color:#f0ac9c;}
+.compute-dashboard .react-editor.project-dialog {width:min(510px,calc(100vw - 26px));padding:20px;}
+.compute-dashboard .react-editor.group-context-dialog {width:min(800px,calc(100vw - 26px));}
+.compute-dashboard .project-dialog .project-form {padding:0;gap:9px;}
+.compute-dashboard .project-dialog .compute-dialog-header {padding-bottom:10px;}
+.compute-dashboard .compute-folder-list {list-style:none;padding:0;margin:0;display:grid;gap:6px;}
+.compute-dashboard .compute-folder-list li {display:flex;align-items:center;justify-content:space-between;gap:8px;}
+.compute-dashboard .compute-folder-list code {overflow-wrap:anywhere;min-width:0;}
+
+.compute-dashboard .compute-command-host:empty {display:none;}
+.compute-dashboard .react-command.command-panel {min-width:0;background:#20252a;}
+.compute-dashboard .command-external-host {margin:0 0 12px;}
+.compute-dashboard .command-chat-host .react-command {margin:0;}
+.compute-dashboard .command-panel .react-composer-actions {justify-content:flex-end;}
+
+.compute-dashboard .compute-group-heading {display:flex;align-items:center;gap:3px;min-width:0;}
+.compute-dashboard .compute-group-heading > button {flex:1;min-width:0;}
+.compute-dashboard .compute-tree-status {flex:none!important;margin-left:auto;}
+.compute-dashboard .compute-tree-status[data-state="error"] {color:#b0807c;}
+.compute-dashboard .compute-tree-status[data-state="done"] {color:#829987;}
+.compute-dashboard .react-project-toggle > span:nth-child(2) {flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.compute-dashboard .group-context-entry {background:transparent;color:var(--muted);font: .75rem var(--mono);padding:6px 9px;width:100%;text-align:left;}
+.compute-dashboard .group-context-entry:hover:not(:disabled) {background:var(--surface-hover);color:var(--accent);}
+@media(prefers-reduced-motion:reduce){.compute-dashboard .project-tree-branch{transition:none;}}

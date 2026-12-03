@@ -1,5 +1,5 @@
 import { useQuery } from '@tanstack/react-query';
-import { Fragment, memo, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, memo, useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { readScoped } from '../api/read';
 import type { Catalog, Chat, Message, Project } from '../api/types';
 import { chatKey, scopeKey, type Scope } from '../api/scope';
@@ -8,7 +8,8 @@ import { keys } from '../state/query';
 import { useUi } from '../state/ui';
 import { QueryState } from '../components/QueryState';
 import { ChatComposer, LiveChat } from './ChatComposer';
-import { ProjectActions, ProjectChatActions, ProjectGroupActions } from './ProjectActions';
+import { ProjectActions, ProjectChatActions, ProjectGroupActions, GroupContextEntry } from './ProjectActions';
+import { useCommandHost } from '../state/command-host';
 import { useChatState } from '../state/chat';
 import { useShallow } from 'zustand/react/shallow';
 import { Markdown } from '../components/Markdown';
@@ -64,8 +65,6 @@ function ProjectScope({ scope,sidebarOpen,onSelect }: { scope: Scope;sidebarOpen
   const id = scope.kind === 'local' ? 'local' : scope.device;
   const online = useConnection(state => state.online);
   const writable = useWritable(scope);
-  const errors = useConnection(state => snapshotFor(state,scope)?.chat_errors);
-  const completed = useConnection(state => snapshotFor(state,scope)?.chat_completed);
   const offline = scope.kind === 'client' && !scope.epoch;
   const selected = useUi(state => state.selections[id]);
   const archived = useUi(state => state.archived[id] ?? false);
@@ -73,6 +72,8 @@ function ProjectScope({ scope,sidebarOpen,onSelect }: { scope: Scope;sidebarOpen
   const showArchived = useUi(state => state.showArchived);
   const collapsed = useUi(state => state.collapsedProjects[id]);
   const toggleProject = useUi(state => state.toggleProject);
+  const collapsedGroups=useUi(state=>state.collapsedGroups[id]);
+  const toggleGroup=useUi(state=>state.toggleGroup);
   const catalog = useQuery({
     queryKey: keys.projects(scope),
     queryFn: ({ signal }) => readScoped<Catalog>(scope, '/projects', signal),
@@ -92,7 +93,7 @@ function ProjectScope({ scope,sidebarOpen,onSelect }: { scope: Scope;sidebarOpen
       <button className="react-chat-row" type="button"
         aria-pressed={project.id === selectedProjectId && chat.id === selectedChatId}
         onClick={() => {select(id, { project: project.id, chat: chat.id });onSelect();}}>
-        <span title={chat.name}>{chat.name}</span>{chat.job ? <small className="secondary">{taskStatus(chat.job)}</small> : errors?.includes(chat.id) ? <small className="secondary">Ошибка</small> : completed?.includes(chat.id) ? <small className="secondary">Готово</small> : null}
+        <span title={chat.name}>{chat.group?project.sessions.filter(s=>s.group?.id===chat.group?.id).sort((a,b)=>a.id-b.id).findIndex(s=>s.id===chat.id)+1+'. ':''}{chat.name}</span><TreeStatus scope={scope} project={project} chats={[chat]}/>
       </button>
       <ProjectChatActions scope={scope} project={project} chat={chat} writable={writable}/>
     </div>;
@@ -110,16 +111,20 @@ function ProjectScope({ scope,sidebarOpen,onSelect }: { scope: Scope;sidebarOpen
           {projects.map(project => {
             const { ungrouped, groups } = groupChats(visibleChats(project));
             const isCollapsed = collapsed?.includes(project.id) ?? false;
-            return <Fragment key={project.id}><div className="react-project-heading"><button className="react-project-toggle" type="button" aria-expanded={!isCollapsed} onClick={()=>toggleProject(id,project.id)}><span aria-hidden="true">{isCollapsed?'▸':'▾'}</span><span>{project.name}</span></button>
+            const chats=visibleChats(project);
+            return <Fragment key={project.id}><div className="react-project-heading"><button className="react-project-toggle" type="button" aria-expanded={!isCollapsed} onClick={()=>toggleProject(id,project.id)}><span aria-hidden="true">{isCollapsed?'▸':'▾'}</span><span>{project.name}</span><TreeStatus scope={scope} project={project} chats={chats}/></button>
               <ProjectActions scope={scope} project={project} writable={writable} archiveView={archived}/></div>
-              {!isCollapsed&&ungrouped.map(chat => chatButton(project, chat))}
-              {!isCollapsed&&groups.map(([groupId, group]) => <div className="compute-group" key={groupId}>
-                <details open><summary title={group.name}>{group.name}</summary><div className="compute-group-chats">{group.chats.map(chat => chatButton(project, chat))}</div></details>
-                <div className="compute-group-actions"><ProjectGroupActions scope={scope} project={project} group={{ id: groupId, name: group.name }} writable={writable} archiveView={archived}/></div>
-              </div>)}
+              <div className="project-tree-branch" data-collapsed={isCollapsed} inert={isCollapsed} aria-hidden={isCollapsed}><div>
+              {ungrouped.map(chat => chatButton(project, chat))}
+              {groups.map(([groupId, group])=>{const groupKey=project.id+'/'+groupId,closed=collapsedGroups?.includes(groupKey)??false;return <div className="compute-group" key={groupId}>
+                <div className="compute-group-heading"><button className="react-project-toggle" type="button" aria-expanded={!closed} title={group.name} onClick={()=>toggleGroup(id,groupKey)}><span aria-hidden="true">{closed?'▸':'▾'}</span><span>{group.name}</span><TreeStatus scope={scope} project={project} chats={group.chats}/></button>
+                <ProjectGroupActions scope={scope} project={project} group={{id:groupId,name:group.name}} writable={writable} archiveView={archived}/></div>
+                <div className="project-tree-branch" data-collapsed={closed} inert={closed} aria-hidden={closed}><div className="compute-group-chats"><GroupContextEntry scope={scope} project={project} group={{id:groupId,name:group.name}} writable={writable&&!archived&&!project.archived}/>{group.chats.map(chat=>chatButton(project,chat))}</div></div>
+              </div>})}
+              </div></div>
             </Fragment>;
           })}
-          {!projects.length && <p className="secondary">Нет проектов.</p>}
+          {!projects.length && <p className="secondary">{archived?'Архив пуст.':'Рабочих проектов пока нет.'}</p>}
         </aside>
         {project && chat ? <History key={JSON.stringify([...scopeKey(scope), project.id, chat.id])} scope={scope} project={project} chat={chat}/> :
           <div className="react-chat"><p className="secondary">Выберите чат.</p></div>}
@@ -151,6 +156,16 @@ function History({ scope, project, chat }: { scope: Scope; project: Project; cha
   const working=useConnection(state=>Object.values(snapshotFor(state,scope)?.delegations??{}).some(task=>task.project_session_id===chat.id||(owner&&task.project_session_id===owner.id)));
   const blocks=useMemo(()=>groupHistory(history.data??[]),[history.data]);
   const viewport = useRef<HTMLDivElement>(null);
+  const ownHost=useRef<HTMLDivElement|null>(null);
+  const commandHost=useCallback((element:HTMLDivElement|null)=>{
+    if(element&&scope.kind==='local'){
+      ownHost.current=element;
+      useCommandHost.setState({host:{element,project:project.id,chat:chat.id,task:owner?.id}});
+    }else if(ownHost.current){
+      if(useCommandHost.getState().host?.element===ownHost.current)useCommandHost.setState({host:null});
+      ownHost.current=null;
+    }
+  },[scope.kind,project.id,chat.id,owner?.id]);
   const scrollKey = JSON.stringify([scope.kind === 'local' ? 'local' : scope.device, project.id, chat.id]);
   const restored = useRef(false);
   const follow = useRef(chatPositions.get(scrollKey)?.follow ?? true);
@@ -178,6 +193,7 @@ function History({ scope, project, chat }: { scope: Scope; project: Project; cha
         {ui.pending && !history.data?.some(message => message.request_id === ui.pending?.request_id) &&
           <HistoryMessage id={'pending:'+ui.pending.request_id} message={{ role: 'user', text: ui.pending.prompt, model: ui.pending.model, timestamp: ui.started }}/>}
         {history.data?.length === 0 && !ui.pending && <div className="compute-chat-empty"><span className="empty-state-icon" aria-hidden="true"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="M20 11a8 8 0 0 1-8 8H5l1-4a8 8 0 1 1 14-4Z"/></svg></span><p className="secondary">{project.archived||chat.archived?'В этом чате нет сохранённых сообщений.':'Начни разговор — напиши сообщение ниже.'}</p></div>}
+        {scope.kind==='local'&&<div className="command-chat-host compute-command-host" ref={commandHost}/>}
         <LiveChat scope={scope} chat={chat} owner={owner} onUpdate={() => {
           if (follow.current && viewport.current) viewport.current.scrollTop = viewport.current.scrollHeight;
         }}/>
@@ -227,4 +243,14 @@ function ProjectHeader({scope,project,chat,owner}:{scope:Scope;project:Project;c
         {()=> <><p className="secondary">Рабочие папки</p>{paths.map(path=><code className="compute-workspace-path" key={path}>{path}</code>)}{!!owner?.job?.after?.length&&<p className="secondary">Зависимости: {owner.job.after.join(', ')}</p>}</>}
       </CompactPopover>}
     </div></div></header>;
+}
+
+function TreeStatus({scope,project,chats}:{scope:Scope;project:Project;chats:Chat[]}){
+ const owners=chats.map(chat=>({chat,owner:chat.job?chat:project.sessions.find(s=>s.job?.chat_session_id===chat.id)}));
+ const sending=useChatState(state=>chats.some(chat=>!!state.chats[chatKey(scope,project.id,chat.id)]?.pending));
+ const status=useConnection(state=>{const snap=snapshotFor(state,scope);const tasks=Object.values(snap?.delegations??{});
+ const states=owners.map(({chat,owner})=>{const job=owner?.job?.status;if(job==='running'||job==='queued'||tasks.some(task=>task.project_session_id===chat.id||task.project_session_id===owner?.id))return 'busy';if(['failed','blocked','interrupted','context_full','output_limit'].includes(job??'')||(!owner&&snap?.chat_errors?.includes(chat.id)))return 'error';if(job==='completed'||(!owner&&snap?.chat_completed?.includes(chat.id)))return 'done';return '';});
+ return states.includes('busy')?'busy':states.includes('error')?'error':states.length&&states.every(value=>value==='done')?'done':'';});
+ const value=sending?'busy':status;if(!value)return null;const label=value==='busy'?'В работе или в очереди':value==='error'?'Ошибка или требуется действие':'Успешно завершено';
+ return <span className={'project-tree-status compute-tree-status '+(value==='busy'?'project-spinner':value==='error'?'project-tree-error':'project-tree-done')} data-state={value} role="img" aria-label={label} title={label}>{value==='error'?'×':value==='done'?'✓':''}</span>;
 }
