@@ -1,8 +1,26 @@
 import { create } from 'zustand';
 import { validDevice } from '../api/scope';
+import {readTreePreferences, toggleTreeItem, type TreePreferences} from './disclosure-preferences';
 import { dashboardLocation, isView, initialDevice, type View } from './navigation';
 
 type Selection = { project: number; chat: number };
+const projectsKey='lyra.layout.collapsed-projects',groupsKey='lyra.layout.collapsed-groups';
+function storedTree<T extends string|number>(key:string,kind:'string'|'number'):TreePreferences<T>{
+  try{return readTreePreferences<T>(localStorage.getItem(key),kind);}catch{return {};}
+}
+function storePreference(key:string,value:unknown){try{localStorage.setItem(key,JSON.stringify(value));}catch{}}
+function storedPanels():Record<string,boolean>{
+  const values:Record<string,boolean>={};
+  try{
+    for(const key of Object.keys(localStorage))if(key.startsWith('lyra.panel.')){
+      const value=localStorage.getItem(key);
+      if(value==='true'||value==='false')values[key.slice('lyra.panel.'.length)]=value==='true';
+    }
+    const legacy=localStorage.getItem('lyra.compute.benchmark.collapsed');
+    if(values.benchmark===undefined&&(legacy==='true'||legacy==='false'))values.benchmark=legacy==='true';
+  }catch{}
+  return values;
+}
 function initial() {
   const params = new URLSearchParams(window.location.search);
   const device = initialDevice(window.location.pathname, params);
@@ -15,6 +33,8 @@ function initial() {
 interface UiState {
   view: View;
   layoutRevision:number;
+  panelStates:Record<string,boolean>;
+  setPanelState(name:string,collapsed:boolean):void;
   resetLayout():void;
   device: string | null;
   selections: Record<string, Selection | undefined>;
@@ -34,11 +54,13 @@ interface UiState {
 export const useUi = create<UiState>((set, get) => ({
   ...initial(),
   layoutRevision:0,
+  panelStates:storedPanels(),
+  setPanelState(name,collapsed){if(get().panelStates[name]===collapsed)return;storePreference('lyra.panel.'+name,collapsed);set(state=>({panelStates:{...state.panelStates,[name]:collapsed}}));},
   resetLayout(){
     try{for(const key of Object.keys(localStorage))if(key.startsWith('lyra.panel.')||key.startsWith('lyra.layout.')||key==='lyra.compute.benchmark.width'||key==='lyra.compute.benchmark.collapsed')localStorage.removeItem(key);}catch{}
-    set(state=>({layoutRevision:state.layoutRevision+1,collapsedProjects:{},collapsedGroups:{}}));
+    set(state=>({layoutRevision:state.layoutRevision+1,panelStates:{},collapsedProjects:{},collapsedGroups:{}}));
   },
-  selections: {}, archived: {}, collapsedProjects:{}, collapsedGroups:{}, inspectedModels: {},
+  selections: {}, archived: {}, collapsedProjects:storedTree<number>(projectsKey,'number'), collapsedGroups:storedTree<string>(groupsKey,'string'), inspectedModels: {},
   navigate(view) {
     if (view === get().view) return;
     set({ view });
@@ -53,7 +75,7 @@ export const useUi = create<UiState>((set, get) => ({
   restoreLocation() { set(initial()); },
   select(scope, selection) { set(state => ({ selections: { ...state.selections, [scope]: selection } })); },
   showArchived(scope, archived) { set(state => ({ archived: { ...state.archived, [scope]: archived } })); },
-  toggleProject(scope, project) { set(state=>{ const previous=state.collapsedProjects[scope]??[]; return {collapsedProjects:{...state.collapsedProjects,[scope]:previous.includes(project)?previous.filter(id=>id!==project):[...previous,project]}}; }); },
-  toggleGroup(scope,group){set(state=>{const before=state.collapsedGroups[scope]??[];return {collapsedGroups:{...state.collapsedGroups,[scope]:before.includes(group)?before.filter(id=>id!==group):[...before,group]}};});},
+  toggleProject(scope, project) { const next=toggleTreeItem(get().collapsedProjects,scope,project);storePreference(projectsKey,next);set({collapsedProjects:next}); },
+  toggleGroup(scope,group){const next=toggleTreeItem(get().collapsedGroups,scope,group);storePreference(groupsKey,next);set({collapsedGroups:next});},
   selectModel(mode, model) { set(state => ({ inspectedModels: { ...state.inspectedModels, [mode]: model } })); },
 }));

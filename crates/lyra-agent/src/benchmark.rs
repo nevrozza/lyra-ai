@@ -1948,7 +1948,7 @@ mod provider_profile_tests {
         let mut measured = point(8192, Some(200), 5.0);
         measured.speed_probe.as_mut().unwrap().generation_tokens_per_second = Some(49.0);
         let profile = ProviderProfile { identity: "test".into(), protocol: None, stopped_reason: None,
-            points: vec![point(4096, Some(100), 50.0), measured], stopped_reason: None };
+            points: vec![point(4096, Some(100), 50.0), measured] };
         assert_eq!(profile.fit_resources(1000,100,true,|_,v,r|(v,r)),Some(8192));
         let mut legacy = point(16384, Some(300), 50.0);
         legacy.speed_probe = None;

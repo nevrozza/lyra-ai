@@ -8,7 +8,39 @@
 .compute-dashboard .react-projects > .panel-header { justify-content:flex-start; min-height:56px; }
 .compute-dashboard .react-projects > .panel-header select { margin-left:auto; max-width:55%; }
 .compute-dashboard .react-project-grid { grid-template-columns:clamp(210px,23%,310px) minmax(0,1fr); min-height:440px; }
-.compute-dashboard[data-section="projects"] .react-project-grid { height:max(440px,calc(100dvh - 178px)); }
+/* The project list must never determine the height of the desktop workspace. */
+@media(min-width:721px) {
+  .compute-dashboard .react-project-grid {
+    height:max(440px,min(680px,70dvh));
+    grid-template-rows:minmax(0,1fr);
+  }
+  .compute-dashboard[data-section="projects"] {
+    height:100dvh;
+    display:flex;
+    flex-direction:column;
+  }
+  .compute-dashboard[data-section="projects"] > :not(.react-content) { flex-shrink:0; }
+  .compute-dashboard[data-section="projects"] > .react-content {
+    display:flex;
+    flex-direction:column;
+    align-items:stretch;
+    flex:1 1 0;
+    min-height:0;
+    overflow:auto;
+  }
+  .compute-dashboard[data-section="projects"] .react-projects {
+    display:flex;
+    flex-direction:column;
+    flex:1 0 0;
+    min-height:320px;
+  }
+  .compute-dashboard[data-section="projects"] .react-projects > :not(.react-project-grid) { flex-shrink:0; }
+  .compute-dashboard[data-section="projects"] .react-project-grid {
+    height:auto;
+    min-height:0;
+    flex:1 1 0;
+  }
+}
 .compute-dashboard .react-project-tree { background:var(--surface-inset); border-color:var(--line-subtle); padding:14px 12px; max-height:none; min-height:0; border-radius:0 0 0 var(--radius-panel); gap:5px; overflow:auto; }
 .compute-dashboard .project-new { margin-bottom:7px; }
 .compute-dashboard .project-filters { background:var(--canvas); margin-bottom:8px; }
@@ -58,7 +90,7 @@
 .compute-dashboard .react-chat > .project-thinking { margin:8px 22px 0; }
 .compute-dialog-header { display:flex; align-items:center; justify-content:space-between; gap:12px; padding-bottom:14px; }
 .compute-dashboard .react-editor { background:#21262a; border-radius:15px; }
-.compute-system-layout,.compute-tools-layout { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,.9fr); gap:16px; align-items:start; min-width:0; }
+.compute-system-layout,.compute-tools-layout { display:grid; grid-template-columns:minmax(0,var(--split-left,1fr)) 16px minmax(0,var(--split-right,.9fr)); gap:0; align-items:start; min-width:0; }
 .compute-dashboard .system {grid-template-columns:minmax(0,1fr);}
 .compute-dashboard .react-system-grid { grid-column:1/-1; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; align-items:stretch; min-width:0; }
 .compute-dashboard .compute-gpus {display:grid;min-width:0;gap:12px;}
@@ -67,7 +99,7 @@
 @container hardware (max-width:480px){.compute-dashboard .react-system-grid{grid-template-columns:minmax(0,1fr);}}
 .compute-dashboard .react-system-grid meter { grid-column:1/-1; width:100%; }
 @media(max-width:1100px) { .compute-dashboard .topbar { flex-wrap:wrap; } }
-@media(max-width:850px) { .compute-system-layout,.compute-tools-layout,.compute-dashboard .react-overview { grid-template-columns:minmax(0,1fr); } }
+@media(max-width:850px) { .compute-system-layout,.compute-tools-layout,.compute-dashboard .react-overview { grid-template-columns:minmax(0,1fr); } .compute-system-layout,.compute-tools-layout{gap:16px;} .lyra-split-divider{display:none;} }
 @media(max-width:720px) {
   .compute-dashboard .react-project-grid { grid-template-columns:minmax(0,1fr); height:auto!important; min-height:0; }
   .compute-dashboard .react-project-tree { max-height:30dvh; border-radius:0; border-bottom:1px solid var(--line); }
@@ -92,7 +124,7 @@
 .compute-dashboard .react-benchmark-facts strong { font-size:1.04rem; font-variant-numeric:tabular-nums; }
 .compute-dashboard .react-editor:has(.react-benchmark-table),.compute-dashboard .react-editor:has(.compute-benchmark-summary) { width:min(920px,calc(100vw - 32px)); }
 
-.compute-dashboard .compute-model-layout { grid-template-columns:minmax(0,1fr) 12px minmax(320px,calc((100% - 12px) * var(--benchmark-share,.43))); gap:0; }
+.compute-dashboard .compute-model-layout { grid-template-columns:minmax(0,1fr) 16px minmax(0,calc((100% - 16px) * var(--benchmark-share,.43))); gap:0; }
 .compute-benchmark-resizer { align-self:stretch; position:relative; cursor:col-resize; touch-action:none; }
 .compute-benchmark-resizer::after { content:''; position:absolute; inset:0 5px; background:transparent; border-radius:3px; }
 .compute-benchmark-resizer:is(:hover,:focus-visible)::after { background:var(--line); }
@@ -184,6 +216,33 @@
 .compute-dashboard .project-task-details > .react-editor-body { max-height:35dvh; overflow:auto; }
 .compute-dashboard .project-live-tools { display:grid; gap:6px; }
 
+/* A manual, non-modal top-layer popover keeps the original chat mounted and
+   avoids clipping by the dashboard or its scroll containers. */
+.compute-dashboard .react-projects[data-mini-chat]:popover-open {
+  position:fixed; inset:auto max(16px,env(safe-area-inset-right)) max(16px,env(safe-area-inset-bottom)) auto;
+  margin:0; padding:0; width:min(var(--mini-chat-width,480px),calc(100vw - max(16px,env(safe-area-inset-left)) - max(16px,env(safe-area-inset-right)))); height:min(var(--mini-chat-height,660px),calc(100dvh - max(16px,env(safe-area-inset-top)) - max(16px,env(safe-area-inset-bottom))));
+  max-width:none; max-height:none; color:var(--text); background:var(--panel);
+  display:flex; flex-direction:column; box-shadow:0 12px 45px #0009; border-color:var(--line);
+}
+.compute-dashboard .react-projects[data-mini-chat="minimized"]:popover-open {height:auto;width:min(350px,calc(100vw - 32px));}
+.lyra-mini-chat-bar {display:flex;align-items:center;gap:6px;padding:10px 12px;background:var(--surface-raised);border-bottom:1px solid var(--line);flex:none;}
+.compute-dashboard .react-projects[data-mini-chat="open"] .lyra-mini-chat-bar {position:relative;padding-left:28px;}
+.compute-dashboard .lyra-mini-chat-resize {position:absolute;top:2px;left:2px;display:grid;place-items:center;width:23px;height:23px;padding:0;cursor:nwse-resize;touch-action:none;user-select:none;background:transparent;color:var(--muted);border-radius:5px;flex:none;}
+.compute-dashboard .lyra-mini-chat-resize:hover,.compute-dashboard .lyra-mini-chat-resize:focus-visible {background:var(--surface-hover);color:var(--text);}
+.lyra-mini-chat-title {display:flex;flex-direction:column;flex:1;min-width:0;gap:2px;}
+.lyra-mini-chat-title strong {font-size:.86rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.lyra-mini-chat-title .secondary {font-size:.7rem;}
+.compute-dashboard .lyra-mini-chat-action {display:inline-flex;align-items:center;justify-content:center;flex:none;width:30px;height:30px;padding:0;font-size:1rem;}
+.compute-dashboard .react-projects[data-mini-chat] .react-project-grid {flex:1 1 0;min-height:0;height:auto!important;grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr);}
+.compute-dashboard .react-projects[data-mini-chat] :is(.react-project-tree,.lyra-project-resizer) {display:none;}
+.compute-dashboard .react-projects[data-mini-chat] .react-chat {min-height:0;}
+.compute-dashboard .react-projects[data-mini-chat] .react-chat > header {padding:10px 12px;flex-wrap:wrap;}
+.compute-dashboard .react-projects[data-mini-chat] .react-messages {min-height:0;max-height:none!important;padding:12px;gap:12px;}
+.compute-dashboard .react-projects[data-mini-chat] .react-composer {width:calc(100% - 24px);margin-bottom:10px;max-height:45%;overflow:auto;}
+.compute-dashboard .react-projects[data-mini-chat] .react-chat > .project-task-details {width:calc(100% - 24px);max-height:28%;overflow:auto;}
+.compute-dashboard .react-projects[data-mini-chat] .project-device-notice {flex:none;}
+.compute-dashboard .react-projects[data-mini-chat="minimized"] .lyra-mini-chat-bar {border-bottom:0;}
+
 /* Match the original project action menu and form dimensions. */
 .compute-dashboard .react-project-action {display:flex;align-items:center;gap:2px;flex:none;}
 .compute-dashboard .project-action-menu.react-project-action-menu {width:auto;min-width:156px;border-radius:8px;background:#23272c;border-color:#474f56;}
@@ -246,18 +305,25 @@
 .compute-dashboard .compute-terminal-control .terminal-mode[data-mode="allow_all"] {color:#e0bf83;}
 
 /* Work area / compact overview */
-@media(min-width:721px){.compute-dashboard .react-project-grid{grid-template-columns:minmax(0,min(var(--project-sidebar-width,260px),40%)) 8px minmax(0,1fr);}.lyra-project-resizer{cursor:col-resize;touch-action:none;position:relative;}.lyra-project-resizer::after{content:'';position:absolute;inset:12px 3px;border-radius:4px;background:var(--line);}.lyra-project-resizer:is(:hover,:focus-visible,:active)::after{background:var(--accent);}}
+@media(min-width:721px){.compute-dashboard .react-project-grid{grid-template-columns:minmax(0,min(var(--project-sidebar-width,260px),40%)) 16px minmax(0,1fr);}.lyra-project-resizer{cursor:col-resize;touch-action:none;position:relative;}.lyra-project-resizer::after{content:'';position:absolute;inset:12px 3px;border-radius:4px;background:var(--line);}.lyra-project-resizer:is(:hover,:focus-visible,:active)::after{background:var(--accent);}}
 @media(max-width:720px){.lyra-project-resizer{display:none;}}
 .lyra-project-archive{margin-top:auto!important;position:sticky;bottom:0;z-index:1;}
 .lyra-workspace-location{font-size:.72rem;color:var(--muted);white-space:nowrap;}
 .lyra-phase-details,.lyra-live-tools{border:1px solid var(--line);border-radius:8px;padding:8px 10px;font-size:.8rem;}
 .lyra-elapsed{font-variant-numeric:tabular-nums;}
-.lyra-overview-summary{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) minmax(0,1fr);gap:16px;align-items:start;}
-.lyra-overview-summary>div{min-width:0;display:grid;gap:8px;}
+.lyra-overview-summary{display:grid;grid-template-columns:minmax(0,var(--overview-left,1fr)) 16px minmax(0,var(--overview-middle,1fr)) 16px minmax(0,var(--overview-right,1fr));row-gap:16px;align-items:start;min-width:0;}
+.lyra-overview-summary>.react-model-side{min-width:0;display:grid;gap:8px;}
 .lyra-engine-summary{display:flex;justify-content:space-between;align-items:baseline;gap:12px;}
 .lyra-engine-summary strong{font-size:.8rem;text-align:right;}
-@media(max-width:1100px){.lyra-overview-summary{grid-template-columns:repeat(2,minmax(0,1fr));}}
-@media(max-width:720px){.lyra-overview-summary{grid-template-columns:minmax(0,1fr);}}
+@media(max-width:1100px){.lyra-overview-summary{grid-template-columns:minmax(0,var(--overview-left,1fr)) 16px minmax(0,var(--overview-middle,1fr));}.lyra-overview-divider-1{display:none;}.lyra-overview-activity{grid-column:1/-1;}}
+@media(max-width:720px){.lyra-overview-summary{grid-template-columns:minmax(0,1fr);}.lyra-overview-divider{display:none;}}
+/* Invisible hit area, with a small centered handle only during interaction. */
+.compute-dashboard .lyra-layout-divider{position:relative;align-self:stretch;min-width:0;cursor:col-resize;touch-action:none;user-select:none;}
+.compute-dashboard .lyra-layout-divider::before{content:none;}
+.compute-dashboard .lyra-layout-divider::after{content:'';position:absolute;inset:50% auto auto 50%;width:2px;height:24px;max-height:80%;transform:translate(-50%,-50%);border-radius:999px;background:var(--muted);opacity:0;pointer-events:none;transition:opacity 120ms ease,background-color 120ms ease;}
+.compute-dashboard .lyra-layout-divider:is(:hover,:focus-visible,:active)::after{opacity:1;}
+.compute-dashboard .lyra-layout-divider:active::after{background:var(--accent);}
+@media(prefers-reduced-motion:reduce){.compute-dashboard .lyra-layout-divider::after{transition:none;}}
 .compute-dashboard .compute-history-message .compute-message-actions{opacity:.55;transition:opacity .15s;}
 .compute-dashboard .compute-history-message:is(:hover,:focus-within) .compute-message-actions{opacity:1;}
 
@@ -282,6 +348,26 @@
 .lyra-ram-meter .lyra-limit-marker{position:absolute;top:-2px;bottom:-2px;width:2px;background:var(--text);border-radius:1px;pointer-events:none;}
 .compute-dashboard .compute-composer-box textarea{overflow-y:auto;}
 @media(prefers-reduced-motion:reduce){.compute-dashboard .compute-history-message .compute-message-actions{transition:none;}}
+
+/* Dismiss the current outage without interrupting background reconnects. */
+.lyra-disconnected-body {position:relative;}
+.lyra-disconnected-close {position:absolute;top:10px;right:10px;font-size:1.2rem;line-height:1;}
+
+/* Consistent right/down disclosure chevrons, independent of status icons. */
+.compute-dashboard .lyra-disclosure-chevron {display:block;flex:0 0 16px;width:16px;height:16px;color:var(--muted);transition:transform 150ms ease;}
+.compute-dashboard [aria-expanded="true"] > .lyra-disclosure-chevron {transform:rotate(90deg);}
+.compute-dashboard .react-project-toggle > .project-group-chevron {margin-left:auto;order:2;}
+.compute-dashboard .react-project-toggle > .compute-tree-label {flex:1;min-width:0;}
+.compute-dashboard .react-project-toggle > .compute-tree-status {flex:none;}
+.compute-dashboard .panel-header > .panel-collapse {display:inline-flex;align-items:center;justify-content:center;flex:none;width:30px;height:30px;min-width:30px;min-height:30px;padding:0;border-radius:7px;background:transparent;color:var(--muted);}
+.compute-dashboard .panel-header > .panel-collapse:hover {background:var(--surface-hover);}
+.compute-dashboard .panel-header > .panel-collapse:hover .lyra-disclosure-chevron {color:var(--text);}
+.compute-dashboard .lyra-persistent-details > summary {list-style:none;}
+.compute-dashboard .lyra-persistent-details > summary::-webkit-details-marker {display:none;}
+.compute-dashboard .lyra-persistent-details > summary::before {content:'';display:inline-block;flex:0 0 7px;width:7px;height:7px;box-sizing:border-box;border:solid var(--muted);border-width:0 1.5px 1.5px 0;transform:rotate(-45deg);transition:transform 150ms ease;margin-inline:3px 7px;vertical-align:2px;}
+.compute-dashboard .lyra-persistent-details[open] > summary::before {transform:rotate(45deg);}
+@media(prefers-reduced-motion:reduce){.compute-dashboard .lyra-disclosure-chevron,.compute-dashboard .lyra-persistent-details > summary::before{transition:none;}}
+
 
 .lyra-phase-history{list-style:none;padding:0;margin:10px 0;display:grid;gap:6px;}
 .lyra-phase-history li{display:flex;align-items:baseline;gap:8px;justify-content:space-between;border-inline-start:2px solid var(--line);padding-inline-start:8px;color:var(--muted);}

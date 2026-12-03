@@ -1,5 +1,6 @@
-import {useQueries} from '@tanstack/react-query';
 import {useState} from 'react';
+import {useQueries} from '@tanstack/react-query';
+import {usePanelCollapse} from '../components/PanelCollapse';
 import {benchmarkPath,isRs} from '../api/model-paths';
 import {readModel} from '../api/global';
 import {useConnection} from '../state/connections';
@@ -9,7 +10,7 @@ import type {Metrics} from '../api/types';
 type Sort='speed'|'memory'|'load'|'date'|'name';
 const fmt=(n:number|undefined,digits=1)=>n!=null&&Number.isFinite(n)?n.toLocaleString('ru-RU',{maximumFractionDigits:digits}):'—';
 export function BenchmarkComparison({names,data}:{names:string[];data:Metrics}){
- const [open,setOpen]=useState(false);
+ const collapse=usePanelCollapse('benchmark-comparison',true),open=!collapse.collapsed;
  const [sort,setSort]=useState<Sort>('speed');
  const online=useConnection(state=>state.online);
  // Read only when the comparison is opened. Reuse exactly the model record cache.
@@ -29,7 +30,7 @@ export function BenchmarkComparison({names,data}:{names:string[];data:Metrics}){
   return sort==='memory'||sort==='load'?x-y:y-x;
  });
  const max=Math.max(1,...rows.map(row=>row.speed??0));
- return <details className="lyra-benchmark-comparison" open={open} onToggle={e=>setOpen(e.currentTarget.open)}>
+ return <details className="lyra-benchmark-comparison lyra-persistent-details" open={open} onToggle={e=>{if(e.currentTarget.open!==open)collapse.setCollapsed(!e.currentTarget.open);}}>
   <summary>Сравнение моделей · {names.length}</summary>
   {open&&<div className="react-editor-body">
    <p className="secondary">Только завершённые сопоставимые замеры V5 (4K). VRAM — пиковый прирост, не полный размер модели.</p>

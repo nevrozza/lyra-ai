@@ -1,4 +1,5 @@
 import { Journal } from './Journal';
+import { ResizableColumns } from '../components/ResizableColumns';
 import { Skills } from './Skills';
 import { McpServers } from './McpServers';
-export function Tools(){return <div className="compute-tools-layout"><div className="react-model-side"><Journal/></div><div className="react-model-side"><McpServers/><Skills/></div></div>;}
+export function Tools(){return <ResizableColumns name="tools" className="compute-tools-layout" label="Ширина панелей инструментов" left={<Journal/>} right={<><McpServers/><Skills/></>}/>;}

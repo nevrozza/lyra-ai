@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect } from 'react';
+import { useState, useEffect } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import type { Metrics } from '../api/types';
 import type { ModelActivity } from '../state/model-activity';
@@ -9,7 +9,7 @@ import { BenchmarkResults } from './BenchmarkResults';
 import { BenchmarkComparison } from './BenchmarkComparison';
 import { modelBusy, modelLive } from './ModelDetails';
 import { benchmarkMemoryBlocked, moveModel, selectedModels } from '../state/benchmark-order';
-import { useUi } from '../state/ui';
+import { CollapseButton, usePanelCollapse, PersistentDetails } from '../components/PanelCollapse';
 import { useConnection } from '../state/connections';
 import { Dialog } from '../components/Dialog';
 import { Markdown } from '../components/Markdown';
@@ -27,11 +27,7 @@ const stages: Record<string, string> = { preparing: 'Подготовка', chec
 const states: Record<string, string> = { pending: 'В очереди', running: 'Выполняется', finished: 'Завершён', failed: 'Ошибка', stopped: 'Остановлен', skipped: 'Пропущен' };
 export function BenchmarkQueue({ data, run, mode, names, inspected }: { data: Metrics; run?: ModelActivity; mode: RoutingMode; names: string[]; inspected?: string }) {
   const [orders, setOrders] = useState(readOrder);
-  const [collapsed,setCollapsed]=useState(()=>{try{return localStorage.getItem('lyra.compute.benchmark.collapsed')==='true';}catch{return false;}});
-  const revision=useUi(state=>state.layoutRevision);
-  const seenReset=useRef(revision);
-  useEffect(()=>{if(seenReset.current!==revision){seenReset.current=revision;setCollapsed(false);}},[revision]);
-  function toggle(){const next=!collapsed;setCollapsed(next);try{localStorage.setItem('lyra.compute.benchmark.collapsed',String(next));}catch{}}
+  const collapse=usePanelCollapse('benchmark'),{collapsed}=collapse;
   const selected = selectedModels(names, inspected, orders[mode]);
   const action = useModelMutation();
   const stop = useModelMutation('benchmark-stop');
@@ -60,12 +56,12 @@ export function BenchmarkQueue({ data, run, mode, names, inspected }: { data: Me
   useEffect(()=>{if(!run?.benchmark_running){setStarted(undefined);return;}const now=Date.now();setStarted(now);setClock(now);const timer=setInterval(()=>setClock(Date.now()),1000);return()=>clearInterval(timer);},[run?.benchmark_running]);
   const label = (name: string) => data.inference_model_labels?.[name] ?? name.replace(/^rustingstrata::/, '');
   return <section id="benchmark-panel" className="panel compute-benchmark model-benchmark" data-collapsed={collapsed}>
-    <header className="panel-header"><h2>Бенчмарк</h2><span className="secondary">{selected.length}/{names.length}</span><button type="button" className="compute-more" aria-expanded={!collapsed} aria-label={collapsed?'Развернуть бенчмарк':'Свернуть бенчмарк'} onClick={toggle}>{collapsed?'▸':'▾'}</button></header>
-    <div className="panel-body react-editor-body" hidden={collapsed}>
+    <header className="panel-header"><h2>Бенчмарк</h2><span className="secondary">{selected.length}/{names.length}</span><CollapseButton state={collapse} title="бенчмарк"/></header>
+    <div id={collapse.id} className="panel-body react-editor-body" hidden={collapsed}>
       <Analysis key={mode} mode={mode}/>
       {!collapsed&&<BenchmarkComparison names={names} data={data}/>}
       {inspected&&<p className="benchmark-model-name">{label(inspected)}</p>}
-      <details className="benchmark-model-selection"><summary><span>Модели для замера</span><span className="code-mode-label">{selected.length}</span></summary>
+      <PersistentDetails name="benchmark-model-selection" className="benchmark-model-selection"><summary><span>Модели для замера</span><span className="code-mode-label">{selected.length}</span></summary>
         <div className="benchmark-selection-body"><div className="benchmark-selection-actions">
           <button type="button" className="unload" disabled={blocked} onClick={() => choose([...new Set([...selected, ...names.filter(name => modelLive(name, data))])])}>Все</button>
           <button type="button" className="unload" disabled={blocked} onClick={() => choose(undefined)}>Только текущая</button>
@@ -76,7 +72,7 @@ export function BenchmarkQueue({ data, run, mode, names, inspected }: { data: Me
           {i >= 0 && <><button type="button" className="benchmark-order-button" aria-label={'Раньше: ' + label(name)} disabled={blocked || i === 0} onClick={() => choose(moveModel(selected, name, -1))}>↑</button>
             <button type="button" className="benchmark-order-button" aria-label={'Позже: ' + label(name)} disabled={blocked || i === selected.length - 1} onClick={() => choose(moveModel(selected, name, 1))}>↓</button></>}
         </div>; })}</div><p className="secondary">Выбранные модели показаны в фактическом порядке запуска. Перетащи строку или используй стрелки. Закреплённые модели и посторонние раннеры нужно выгрузить заранее.</p></div>
-      </details>
+      </PersistentDetails>
       <div className="model-actions benchmark-actions">
         <button type="button" className="unload" disabled={Boolean(reason)} onClick={() => void action.perform('/model/benchmark/ordered', { models: selected, quick: false }, inspected)}>Полный</button>
         <button type="button" className="unload" disabled={Boolean(reason)} onClick={() => void action.perform('/model/benchmark/ordered', { models: selected, quick: true }, inspected)}>Быстрый</button>
