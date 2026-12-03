@@ -129,9 +129,6 @@ fn main() -> io::Result<()> {
     // The credential store's process lock also serializes all local project
     // and pairing commands with the running client.
     let mut store = ClientStore::open(&data)?;
-    // Migrate before any pairing mutation or connection supervisor can run.
-    let legacy_node=store.load().ok().flatten().map(|saved|format!("pc:{}",saved.peer.fingerprint()));
-    projects::Registry::load(&data)?.migrate_compute_grants(&data,legacy_node.as_deref())?;
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let result = match args.command.unwrap_or(Command::Serve { port: 8787, desktop: false }) {
         Command::Pair => runtime.block_on(pair(&data,&mut store)),
@@ -201,18 +198,19 @@ async fn serve(data: PathBuf, store: ClientStore, port: u16, desktop: bool) -> i
     let webui_session = Arc::new(webui_session::Session::open(&data)?);
     let (control, supervisor) = connection::Controller::new(store, projects.clone(), queue.clone())?;
     let (stop, stop_rx) = watch::channel(false);
-    let mut additional = Vec::new();
+    let mut controllers = vec![control];
     let mut supervisors = tokio::task::JoinSet::new();
+    supervisors.spawn(supervisor.run(stop_rx.clone()));
     // Each slot has its own credentials and supervisor, but all share
     // the Client's durable workspace admission policy.
     for slot in 1..=7 {
         let (controller, manager) = connection::Controller::new(
             ClientStore::open_slot(&data,slot)?, projects.clone(), queue.clone())?;
         supervisors.spawn(manager.run(stop_rx.clone()));
-        additional.push(controller);
+        controllers.push(controller);
     }
     let state = Arc::new(http::StateData {
-        owner, local_mcp, projects, control, additional, queue, api_catalog, webui_session,
+        owner, local_mcp, projects, controllers, queue, api_catalog, webui_session,
         pairing_lock: tokio::sync::Mutex::new(()),
         long_calls: Arc::new(tokio::sync::Semaphore::new(2)),
     });
@@ -237,16 +235,12 @@ async fn serve(data: PathBuf, store: ClientStore, port: u16, desktop: bool) -> i
     };
     let queue_runner = http::run_queue(state.clone());
     let server = async { axum::serve(listener, http::routes(state).into_make_service()).await };
-    let manager = supervisor.run(stop_rx);
-    tokio::pin!(manager);
-    let mut primary_done = false;
     let result = tokio::select! {
-        result = &mut manager => { primary_done = true; result },
         result = supervisors.join_next(), if !supervisors.is_empty() => {
             match result {
                 Some(Ok(Err(error))) => Err(error),
                 Some(Err(error)) => Err(io::Error::other(error)),
-                _ => Err(io::Error::other("Additional compute supervisor stopped")),
+                _ => Err(io::Error::other("Compute supervisor stopped")),
             }
         },
         result = queue_runner => result,
@@ -260,10 +254,8 @@ async fn serve(data: PathBuf, store: ClientStore, port: u16, desktop: bool) -> i
         } => Ok(()),
     };
     stop.send_replace(true);
-    let primary_result = if primary_done { Ok(()) } else { manager.await };
     while let Some(joined) = supervisors.join_next().await {
-        if let Ok(Err(error)) = joined { eprintln!("Additional compute shutdown: {:?}",error.kind()); }
+        if let Ok(Err(error)) = joined { eprintln!("Compute shutdown: {:?}",error.kind()); }
     }
-    primary_result?;
     result
 }
