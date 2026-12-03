@@ -60,19 +60,6 @@ export function CommandApproval(){
     </section>;
   return inline&&host?createPortal(panel,host.element):panel;
 }
-export function CommandSettings(){
-  const query=useCommands(localScope);
-  const action=useToolMutation('commands');
-  const snapshot=useScopedSnapshot(localScope);
-  return <section className="panel"><header className="panel-header"><h2>Терминал</h2></header><div className="panel-body react-editor-body">
-    <p className="secondary">Глобальные разрешения команд на этом компьютере.</p>
-    <div className="react-segments">{(['ask','allow_all'] as const).map(mode=><button key={mode} type="button" aria-pressed={query.data?.mode===mode} disabled={!snapshot||!toolWritable()||query.isError||query.isFetching||query.isStale||action.pending||!query.data}
-      onClick={()=>{if(mode===query.data?.mode)return;if(mode==='allow_all'&&!window.confirm('Разрешать команды терминала без обычного подтверждения? Отдельные обязательные проверки песочницы сохраняются.'))return;void action.perform('/commands/mode',mode);}}>{mode==='ask'?'Спрашивать всегда':'Разрешать всегда'}</button>)}</div>
-    <CommandNotificationSettings/>
-    {action.error&&<p className="settings-feedback" data-error="true">{action.error}</p>}
-  </div></section>;
-}
-
 // Register one notification transport at the shell, not per tab. Approval
 // notifications contain no shell command, paths, prompts or credentials.
 let notificationRegistration: Promise<ServiceWorkerRegistration> | undefined;
@@ -125,8 +112,8 @@ export function TerminalControl(){
   const popover=useRef<HTMLDivElement>(null);
   const mode=query.data?.mode;
   const disabled=!toolWritable()||query.isError||query.isFetching||query.isStale||action.pending||!mode;
-  return <div className="compute-terminal-control"><button type="button" className="terminal-mode" popoverTarget={id} disabled={!mode}
-    onClick={event=>{const box=event.currentTarget.getBoundingClientRect();if(popover.current){popover.current.style.left=Math.max(8,Math.min(box.left,innerWidth-278))+'px';popover.current.style.top=Math.max(8,box.top-128)+'px';}}} title="Терминал · глобальные разрешения Lyra">
+  return <div className="compute-terminal-control"><button type="button" className="terminal-mode" data-mode={mode} aria-label="Терминал — глобальные разрешения Lyra" popoverTarget={id} disabled={!mode}
+    onClick={event=>{const box=event.currentTarget.getBoundingClientRect();const panel=popover.current;if(!panel)return;panel.style.left=Math.max(8,Math.min(box.right-Math.min(270,innerWidth-16),innerWidth-Math.min(270,innerWidth-16)-8))+'px';panel.style.top='auto';panel.style.bottom=Math.max(8,innerHeight-box.top+6)+'px';panel.style.maxHeight=Math.max(80,box.top-14)+'px';}} title="Терминал · глобальные разрешения Lyra">
     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="m7 9 3 3-3 3m6 0h4"/></svg>
     <span>{mode==='allow_all'?'Разрешать всегда':mode==='ask'?'Спрашивать всегда':'Терминал'}</span><span aria-hidden="true">⌄</span>
   </button><div id={id} ref={popover} popover="auto" className="terminal-popover compute-terminal-popover"><p className="secondary">Терминал · для всей Lyra</p>
