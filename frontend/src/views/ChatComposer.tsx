@@ -88,7 +88,7 @@ export function ChatComposer({ scope, project, chat, owner }: { scope: Scope; pr
     {ui.notice && <p className="settings-feedback" data-error={String(Boolean(ui.error))} role="status">{ui.notice}</p>}
     {action.error && <p className="settings-feedback" data-error="true" role="alert">{action.error}</p>}
     {ui.pending && !active && <p className="secondary" role="status">Запрос отправлен · ожидаем подтверждение Lyra…</p>}
-    <div className="compute-composer-box"><textarea aria-label="Сообщение" value={ui.draft} readOnly={!writable} rows={3}
+    <div className="compute-composer-box"><textarea aria-label="Сообщение" value={ui.draft} readOnly={!writable} rows={1}
       placeholder={!writable ? 'Только чтение' : recovery ? 'Опиши оставшуюся работу…' : chat.mode === 'work' ? 'Задача для Lyra…' : 'Спроси модель…'}
       onChange={event => patchChat(key, { draft: event.target.value })}
       onKeyDown={event => {
@@ -101,9 +101,9 @@ export function ChatComposer({ scope, project, chat, owner }: { scope: Scope; pr
       <div className="react-segments">{(['chat', 'work'] as const).map(mode => <button key={mode} type="button" disabled={disabled || recovery}
         aria-pressed={chat.mode === mode} onClick={() => { if (mode !== chat.mode) void action.perform('/projects/sessions/mode', { project_id: project.id, project_session_id: chat.id, mode }); }}>
         {mode === 'chat' ? 'Chat' : 'Work'}</button>)}</div>
-      <ModelSelect models={models} labels={metrics.data?.inference_model_labels} value={model}
+      <div className="project-model-controls"><ModelSelect compact models={models} labels={metrics.data?.inference_model_labels} value={model}
         disabled={disabled || recovery} onChange={value => patchChat(key, { model: value })}/>
-      <ThinkingControl model={model} disabled={disabled || recovery || !models.includes(model)}/>
+      <ThinkingControl model={model} disabled={disabled || recovery || !models.includes(model)}/></div>
       {scope.kind==='local'&&<TerminalControl/>}
       <div className="react-composer-submit">
         {recovery && !active && <button type="button" disabled={disabled || !ui.draft.trim()} onClick={() => void retry()}>Продолжить в новом чате</button>}

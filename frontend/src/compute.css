@@ -112,3 +112,19 @@
 .compute-dashboard .compute-terminal-control > button { display:flex; align-items:center; gap:5px; white-space:nowrap; padding:6px; font-size:.78rem; }
 .compute-terminal-popover[popover] { position:fixed; margin:0; inset:auto; width:270px; max-width:calc(100vw - 16px); }
 @media(max-width:850px) { .compute-dashboard .compute-model-layout { grid-template-columns:minmax(0,1fr); gap:16px; } .compute-benchmark-resizer { display:none; } }
+
+/* Reuse the original model and terminal controls, rather than native selects. */
+.compute-dashboard .compute-selected-model { padding:14px 0 18px; }
+.compute-dashboard .compute-selected-model .model-name-row { margin-bottom:6px; }
+.compute-dashboard .compute-alias-form,.compute-dashboard .compute-description-form { margin-top:8px; }
+.compute-dashboard .compute-description-form textarea { width:100%; }
+.compute-dashboard .compute-selected-model .model-code-mode-setting { margin-top:12px; }
+.compute-dashboard .compute-runtime-evidence { margin-top:12px; }
+.compute-dashboard .compute-compact-popover { min-width:0; flex:0 0 auto; }
+.compute-dashboard .compute-compact-popover.compute-model-picker { flex:0 1 auto; }
+.compute-dashboard .compute-compact-popover > button { display:flex; align-items:center; gap:5px; max-width:100%; padding:6px 5px; }
+.compute-dashboard .compute-model-picker-name { display:block; min-width:0; max-width:290px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.compute-option-popover[popover] { position:fixed; inset:auto; margin:0; overflow:auto; max-width:calc(100vw - 16px); }
+.compute-option-popover .terminal-options button > span:first-child { overflow-wrap:anywhere; text-align:left; }
+.compute-dashboard .compute-composer-box textarea { field-sizing:content; min-height:25px; resize:none; }
+.compute-dashboard .project-model-controls { flex:1 1 0; min-width:0; }
