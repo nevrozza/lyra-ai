@@ -114,21 +114,35 @@ pub(super) async fn execute_api(
         let access=Access::acquire_assignment(&projects,&queue_for_worker,&work.assignment.node_id,&scope)?;
         let mut prompt=work.prompt;
         prompt.push_str("\n\nReturn a concise handoff: completed work, exact changed paths, actual checks, remaining blockers. Do not claim tests ran; this adapter has no native command capability.");
+        let mut last_publish:Option<std::time::Instant>=None;
         let output=access.run(&reservation.profile,&work.assignment.model,&[json!({"role":"user","content":prompt})],
-            Options::default(),&std::sync::atomic::AtomicBool::new(false),|_|{})?;
+            Options::default(),&std::sync::atomic::AtomicBool::new(false),|part|{
+                if last_publish.is_none_or(|last|last.elapsed()>=Duration::from_millis(150)){
+                    queue_for_worker.publish_api_progress(&work.id,&work.assignment.node_id,&part.text,&part.reasoning);
+                    last_publish=Some(std::time::Instant::now());
+                }
+            })?;
         Ok::<_,io::Error>(output)
         // The reservation and workspace lease outlive the actual worker.
     }).await;
-    match result{
+    let recorded=match result{
         Ok(Ok(output))=>{
             let completed=output.finish_reason.as_deref()==Some("stop")&&output.worker_receipt.as_ref().is_some_and(|r|r["status"]=="completed")&&!output.text.trim().is_empty();
             let end=output.text.floor_char_boundary(output.text.len().min(24000));
-            let handoff=json!({"adapter":"api","assignment_id":id,"text":&output.text[..end],"truncated":end<output.text.len(),"worker_receipt":output.worker_receipt,"usage":output.usage,"finish_reason":output.finish_reason});
+            let mut handoff=json!({"adapter":"api","assignment_id":id,"text":&output.text[..end],"truncated":end<output.text.len(),"worker_receipt":output.worker_receipt,"usage":output.usage,"finish_reason":output.finish_reason});
+            // Reasoning is optional and must not displace a valid handoff.
+            if !output.reasoning.is_empty(){
+                let end=output.reasoning.floor_char_boundary(output.reasoning.len().min(8000));
+                handoff["reasoning"]=json!(&output.reasoning[..end]);
+                if handoff.to_string().len()>65536{handoff.as_object_mut().expect("handoff object").remove("reasoning");}
+            }
             queue.record_api(&id,&node,completed,handoff,(!completed).then(||"API response incomplete; inspect changes before any new assignment".into()))
         },
         Ok(Err(error))=>queue.record_api(&id,&node,false,json!({"adapter":"api","assignment_id":id,"reason":"execution_failed"}),Some(format!("{error}; inspect project state, changes are not rolled back"))),
         Err(_)=>queue.unknown(&id,"API worker terminated unexpectedly; inspect local files before owner resolution. Do not replay."),
-    }
+    };
+    queue.clear_api_progress(&id);
+    recorded
 }
 
 #[cfg(test)]
