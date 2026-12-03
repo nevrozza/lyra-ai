@@ -530,6 +530,26 @@ fn edited_content(source: &str, edits: Vec<Replacement>) -> io::Result<String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn guarded_preflight_checks_before_payload_generation(){
+        let d=tempfile::tempdir().unwrap();
+        let path=d.path().canonicalize().unwrap();
+        let root=crate::remote_fs::Root::capture(&path).unwrap();
+        fs::write(path.join("a.txt"),"one\ntwo\n").unwrap();
+        let mut v=FileVersions::default();
+        let a=Path::new("a.txt");
+        assert!(v.preflight_scoped(&root,a,"edit").unwrap_err().to_string().contains("READ_REQUIRED"));
+        v.read_scoped(&root,r#"{"path":"a.txt","limit":1}"#).unwrap();
+        v.preflight_scoped(&root,a,"edit").unwrap();
+        assert!(v.preflight_scoped(&root,a,"replace").unwrap_err().to_string().contains("READ_REQUIRED"));
+        v.read_scoped(&root,r#"{"path":"a.txt"}"#).unwrap();
+        v.preflight_scoped(&root,a,"replace").unwrap();
+        fs::write(path.join("a.txt"),"other\n").unwrap();
+        assert!(v.preflight_scoped(&root,a,"edit").unwrap_err().to_string().contains("FILE_CHANGED"));
+        assert!(v.preflight_scoped(&root,a,"create").is_err());
+        v.preflight_scoped(&root,Path::new("new.txt"),"create").unwrap();
+        assert!(!path.join("new.txt").exists());
+    }
     fn change(root: &Path, versions: &mut FileVersions, request: &str) -> io::Result<()> {
         mutate(root, &[], versions, request, |_| Ok(true), |_| {})
     }
