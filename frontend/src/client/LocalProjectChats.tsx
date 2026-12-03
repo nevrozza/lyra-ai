@@ -13,12 +13,13 @@ import {projectTargets} from './project-targets';
 
 type Mode='chat'|'work';
 type Selection={id:string;mode:Mode};
-type Turn={request_id:string;batch_id?:string;prompt:string;task_id?:string;node_id:string;model:string;status:string;text?:string|null;reasoning?:string;usage?:Record<string,number>|null;finish_reason?:string|null;error?:string|null;result_omitted?:boolean;progress?:{text:string;reasoning:string;truncated:boolean}};
+type Turn={request_id:string;batch_id?:string;prompt:string;task_id?:string;node_id:string;model:string;status:string;text?:string|null;reasoning?:string;usage?:Record<string,number>|null;finish_reason?:string|null;error?:string|null;result_omitted?:boolean;progress?:{text:string;reasoning:string;truncated:boolean;phase?:string}};
 type ChatView={project_id:string;chat_id:string|null;chats:(Selection&{name:string;turn_count:number})[];turns:Turn[]};
 type Draft={text:string;node?:string;model?:string;request?:{id:string;fingerprint:string};error?:string};
 const empty:Draft={text:''};
 const blocked=(t:Turn)=>['queued','running','stopping','unknown','attention'].includes(t.status);
 const labels:Record<string,string>={queued:'В очереди',running:'Выполняется',completed:'Готово',unknown:'Исход неизвестен',attention:'Требует внимания',failed:'Ошибка',cancelled:'Отменено',blocked:'Заблокировано',stopping:'Останавливается…',incomplete:'Неполный ответ',interrupted:'Прервано'};
+const workPhases:Record<string,string>={preparing:'Подготовка',preparing_provider:'Подготовка модели',connecting_workspace:'Подключение проекта',preparing_pi:'Подготовка Pi',starting_pi:'Запуск Pi',awaiting_provider:'Ожидание движка',awaiting_first_token:'Ожидание первого токена',generating:'Генерация',finishing:'Завершение'};
 const uuid=()=>crypto.randomUUID().replaceAll('-','');
 export function LocalProjectChats({status,visible,compact,showQueue,onManage}:{status?:Status;visible:boolean;compact:boolean;showQueue:boolean;onManage():void}){
  const [projectId,setProject]=useState(''),[selected,setSelected]=useState<Record<string,Selection>>({});
@@ -29,7 +30,7 @@ export function LocalProjectChats({status,visible,compact,showQueue,onManage}:{s
  const project=projects.find(p=>p.id===projectId)??projects[0];
  const id=project?.id??'',selection=selected[id],chatId=selection?.id??null,mode=selection?.mode??'work';
  const key=['client-owner','project-chat',id,chatId,mode];
- const query=useQuery({queryKey:key,queryFn:({signal})=>clientRequest<ChatView>('/local/project-chat',{action:'read',project_id:id,chat_id:chatId,mode},signal),enabled:visible&&!!id,refetchInterval:q=>visible?(q.state.data?.turns.some(t=>(t.status==='running'||t.status==='stopping')&&(mode==='chat'||t.node_id.startsWith('api:')))?500:1500):false,staleTime:0,retry:false});
+ const query=useQuery({queryKey:key,queryFn:({signal})=>clientRequest<ChatView>('/local/project-chat',{action:'read',project_id:id,chat_id:chatId,mode},signal),enabled:visible&&!!id,refetchInterval:q=>visible?(q.state.data?.turns.some(t=>(t.status==='running'||t.status==='stopping'))?500:1500):false,staleTime:0,retry:false});
  const data=query.isError?undefined:query.data;
  const chat=data?.chats.find(c=>c.id===chatId&&c.mode===mode);
  const turns=data?.turns??[];
@@ -113,7 +114,7 @@ export function LocalProjectChats({status,visible,compact,showQueue,onManage}:{s
       <div className="react-message" data-role="user"><p className="react-message-text">{t.prompt}</p></div>
       <div className="react-message" data-role="assistant">
        <div className="client-item-title"><strong>{modelLabel(t.model,status?.execution_nodes?.find(n=>n.id===t.node_id)?.inference_model_labels)}</strong><span className="secondary">{labels[t.status]??t.status}</span></div>
-       {t.progress&&<p className="secondary">Поток исполнения · предварительный результат{t.progress.truncated?' · вывод ограничен':''}</p>}
+       {t.progress&&<p className="secondary">Поток исполнения · {t.progress.phase?workPhases[t.progress.phase]??'Выполняется':'предварительный результат'}{t.progress.truncated?' · вывод ограничен':''}</p>}
        {(t.progress?.reasoning||t.reasoning)&&<details><summary>Рассуждения</summary><pre className="react-message-text">{t.progress?.reasoning||t.reasoning}</pre></details>}
        {(t.progress?.text||t.text)&&<Markdown source={t.progress?.text||t.text||''}/>}
        {t.usage&&<span className="secondary">{t.usage.prompt_tokens??'—'} вход · {t.usage.completion_tokens??'—'} выход · {t.usage.total_tokens??'—'} всего</span>}

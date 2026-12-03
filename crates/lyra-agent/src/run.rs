@@ -98,6 +98,17 @@ pub(crate) enum RunPhase {
     Finishing,
 }
 
+/// Bounded, volatile projection of a single queued worker. No tool arguments,
+/// paths, or opaque provider items are included.
+#[derive(Serialize)]
+pub(crate) struct WorkPreview {
+    remote_task_id: u64,
+    phase: RunPhase,
+    text: String,
+    reasoning: String,
+    truncated: bool,
+}
+
 #[derive(Serialize)]
 struct PhaseTiming {
     phase: RunPhase,
@@ -430,6 +441,20 @@ impl Snapshot {
         self.metrics_revision += 1;
     }
 
+    pub(crate) fn project_work_preview(&self, session_id: u64) -> Option<WorkPreview> {
+        let active = self.delegations.values()
+            .find(|active| active.project_session_id == Some(session_id))?;
+        let text_end = active.live_text.floor_char_boundary(active.live_text.len().min(24_000));
+        let thinking_end = active.thinking.floor_char_boundary(active.thinking.len().min(8_000));
+        Some(WorkPreview {
+            remote_task_id: session_id,
+            phase: active.phase,
+            text: active.live_text[..text_end].to_owned(),
+            reasoning: active.thinking[..thinking_end].to_owned(),
+            truncated: text_end < active.live_text.len() || thinking_end < active.thinking.len(),
+        })
+    }
+
     pub fn project_context_notice(&self, session_id: u64) -> Option<ContextNotice> {
         self.delegations
             .values()
@@ -733,7 +758,7 @@ impl Snapshot {
 
 #[cfg(test)]
 mod tests {
-    use super::{DelegationScope, Snapshot};
+    use super::{DelegationScope, RunPhase, Snapshot};
 
     #[test]
     fn chat_history_revisions_are_scoped_to_the_delegation() {
@@ -749,6 +774,31 @@ mod tests {
         assert!(snapshot.chat_history_changed(id));
         assert_eq!(snapshot.delegations[&id].history_revision, 2);
         assert!(!snapshot.chat_history_changed(id + 1));
+    }
+
+    #[test]
+    fn work_preview_is_scoped_bounded_and_removed_with_worker() {
+        let mut snapshot = Snapshot::new(None);
+        let scope = |session_id| DelegationScope::Queued {
+            session_id, parallel: true, context_tokens: None, max_tasks: 2, max_models: 1,
+        };
+        let a = snapshot.begin_delegation("one", scope(1)).unwrap();
+        let b = snapshot.begin_delegation("one", scope(2)).unwrap();
+        snapshot.append_chat_text(a, &"я".repeat(15000));
+        snapshot.append_chat_thinking(a, "draft", false);
+        snapshot.append_chat_text(b, "other");
+        snapshot.set_delegation_phase(a, RunPhase::Generating);
+        let p = snapshot.project_work_preview(1).unwrap();
+        assert_eq!(p.text.len(), 24000);
+        assert!(p.truncated);
+        assert_eq!(p.reasoning, "draft");
+        assert_eq!(p.phase, RunPhase::Generating);
+        assert_eq!(snapshot.project_work_preview(2).unwrap().text, "other");
+        assert!(snapshot.project_work_preview(3).is_none());
+        snapshot.clear_chat_text(a);
+        assert!(snapshot.project_work_preview(1).unwrap().text.is_empty());
+        snapshot.finish_delegation(a, true);
+        assert!(snapshot.project_work_preview(1).is_none());
     }
 
     #[test]
