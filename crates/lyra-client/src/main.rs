@@ -49,6 +49,8 @@ mod api_tools;
 mod api_workspace;
 #[path = "paired-client/api_chat.rs"]
 mod api_chat;
+#[path = "paired-client/text_chats.rs"]
+mod text_chats;
 #[path = "paired-client/workspace_locks.rs"]
 mod workspace_locks;
 
@@ -201,6 +203,7 @@ async fn serve(data: PathBuf, stores: Vec<ClientStore>, port: u16, desktop: bool
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
     let owner = owner_http::Owner::new(listener.local_addr()?)?;
     let queue = Arc::new(task_queue::Queue::open(&data)?);
+    let text_chats = Arc::new(text_chats::Chats::open(&data)?);
     let api_catalog = Arc::new(api_catalog::Catalog::open(&data)?);
     let webui_session = Arc::new(webui_session::Session::open(&data)?);
     let (stop, stop_rx) = watch::channel(false);
@@ -212,7 +215,7 @@ async fn serve(data: PathBuf, stores: Vec<ClientStore>, port: u16, desktop: bool
         controllers.push(controller);
     }
     let state = Arc::new(http::StateData {
-        owner, local_mcp, projects, controllers, queue, api_catalog, webui_session,
+        owner, local_mcp, projects, controllers, queue, api_catalog, webui_session, text_chats,
         pairing_lock: tokio::sync::Mutex::new(()),
         long_calls: Arc::new(tokio::sync::Semaphore::new(2)),
     });
