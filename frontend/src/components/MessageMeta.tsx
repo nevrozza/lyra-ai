@@ -1,4 +1,4 @@
-import {useState,useEffect,useRef} from 'react';
+import {useState,useEffect,useRef,createContext,useContext} from 'react';
 import type {Message} from '../api/types';
 export function CopyAction({text,label='Копировать'}:{text:string;label?:string}){
   const [status,setStatus]=useState(''),timer=useRef<ReturnType<typeof setTimeout>|undefined>(undefined);
@@ -16,4 +16,15 @@ export function MessageUsage({message}:{message:Message}){
   const u=message.usage;
   const parts=[...(typeof u?.input_tokens==='number'&&Number.isFinite(u.input_tokens)?['Вход: '+u.input_tokens.toLocaleString('ru-RU')]:[]),...(typeof u?.output_tokens==='number'&&Number.isFinite(u.output_tokens)?['Выход: '+u.output_tokens.toLocaleString('ru-RU')]:[])];
   return parts.length?<small className="project-message-usage" title="По отчёту модели за одну генерацию; вход включает кэшированные токены.">{parts.join(' · ')} ток.</small>:null;
+}
+
+// Preferences only, never retain message contents. Namespace by guarded scope/chat.
+export const HistoryDisclosureContext=createContext('');
+const disclosures=new Map<string,boolean>();
+export function useHistoryDisclosure(id:string,initial?:boolean){
+ const scope=useContext(HistoryDisclosureContext);
+ const key=JSON.stringify([scope,id]);
+ const [open,setOpen]=useState<boolean|undefined>(()=>disclosures.get(key)??initial);
+ function change(next:boolean){setOpen(next);disclosures.delete(key);disclosures.set(key,next);while(disclosures.size>512)disclosures.delete(disclosures.keys().next().value!);}
+ return [open,change] as const;
 }

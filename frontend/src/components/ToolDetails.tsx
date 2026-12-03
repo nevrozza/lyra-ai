@@ -1,7 +1,7 @@
 import {memo,useMemo,useState,useRef,useLayoutEffect} from 'react';
 import type {Delegation,Message} from '../api/types';
 import {livePreview,savedPreview,codeLanguage,toolFields,toolSuccess} from '../state/tool-preview';
-import {CopyAction,MessageTime,MessageUsage} from './MessageMeta';
+import {CopyAction,MessageTime,MessageUsage,useHistoryDisclosure} from './MessageMeta';
 function Output({label,text,clipped=false,error=false}:{label:string;text:string;clipped?:boolean;error?:boolean}){
   return <div className="tool-output" data-error={error}><h4>{label}</h4><CopyAction text={text}/><pre dir="ltr"><code>{text||'(пусто)'}</code></pre>{clipped&&<p className="tool-code-note">Показана только часть содержимого.</p>}</div>;
 }
@@ -14,7 +14,7 @@ function CodeBlock({target,text,clipped=false,live=false}:{target:string;text:st
 const statuses:Record<string,[string,string]>={pending:['…','Ожидает результата'],ok:['✓','Готово'],error:['×','Ошибка'],cancelled:['–','Остановлено'],unknown:['?','Неизвестно']};
 export const SavedTool=memo(function SavedTool({message}:{message:Message}){
   const tool=message.tool!;
-  const [open,setOpen]=useState(false),[technical,setTechnical]=useState(false);
+  const [open,setOpen]=useHistoryDisclosure('tool:'+tool.id,false),[technical,setTechnical]=useHistoryDisclosure('technical:'+tool.id,false);
   const view=useMemo(()=>open?savedPreview(tool):undefined,[tool,open]);
   const [mark,status]=statuses[tool.status]??statuses.unknown;
   const elapsed=tool.finished_at!=null&&message.timestamp!=null?tool.finished_at-message.timestamp:NaN;
@@ -33,7 +33,7 @@ export const SavedTool=memo(function SavedTool({message}:{message:Message}){
       {tool.status==='error'?<Output label="Ошибка" text={view.output??message.text??''} clipped={view.outputClipped} error/>:success?<p className="tool-inline-status" data-success="true">{success}</p>:!readCode&&view.output!=null&&<Output label={tool.name==='ls'?'Содержимое каталога':['find','grep'].includes(tool.name)?'Совпадения':command?'Вывод команды':'Результат'} text={view.output} clipped={view.outputClipped}/>}
       {tool.status==='pending'&&<p className="tool-inline-status">Ожидает результата…</p>}
       {message.text&&message.text!==view.output&&<p className="react-message-text">{message.text}</p>}
-      <details className="tool-technical" onToggle={e=>setTechnical(e.currentTarget.open)}><summary>Технические детали</summary>{technical&&<div className="tool-technical-content"><Output label="Аргументы (сохранённый предпросмотр)" text={tool.arguments??'{}'}/>{tool.write_preview&&<Output label="Содержимое (предпросмотр)" text={tool.write_preview.text} clipped={tool.write_preview.truncated}/>}{tool.result!=null&&<Output label="Результат (предпросмотр)" text={tool.result}/>}</div>}</details>
+      <details className="tool-technical" open={technical} onToggle={e=>setTechnical(e.currentTarget.open)}><summary>Технические детали</summary>{technical&&<div className="tool-technical-content"><Output label="Аргументы (сохранённый предпросмотр)" text={tool.arguments??'{}'}/>{tool.write_preview&&<Output label="Содержимое (предпросмотр)" text={tool.write_preview.text} clipped={tool.write_preview.truncated}/>}{tool.result!=null&&<Output label="Результат (предпросмотр)" text={tool.result}/>}</div>}</details>
     </div>}
   </details>;
 });

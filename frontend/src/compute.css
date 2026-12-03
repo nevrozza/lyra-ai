@@ -189,3 +189,8 @@
 .compute-dashboard .compute-activity { gap:0; }
 .compute-dashboard .project-tool-body > pre { max-width:100%; }
 .compute-dashboard .react-live-chat { display:grid; gap:7px; }
+
+.compute-dashboard .compute-chat-empty { display:grid; justify-items:center; align-content:center; gap:9px; flex:1; text-align:center; min-height:100px; }
+.compute-dashboard .react-chat > .project-task-details,.compute-dashboard .compute-archive-notice { width:min(calc(100% - 44px),var(--reading-width)); margin:0 auto 8px; flex:none; }
+.compute-dashboard .project-task-details > .react-editor-body { max-height:35dvh; overflow:auto; }
+.compute-dashboard .project-live-tools { display:grid; gap:6px; }

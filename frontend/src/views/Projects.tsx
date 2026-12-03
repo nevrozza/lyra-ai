@@ -16,7 +16,7 @@ import { TaskDetails, taskStatus } from './TaskDetails';
 import { snapshotFor } from '../state/connections';
 import { CompactPopover } from '../components/CompactPopover';
 import { groupHistory, activityOpen } from '../state/history-layout';
-import { CopyAction, MessageTime, MessageUsage } from '../components/MessageMeta';
+import { CopyAction, MessageTime, MessageUsage, HistoryDisclosureContext, useHistoryDisclosure } from '../components/MessageMeta';
 import { SavedTool } from '../components/ToolDetails';
 
 export function Projects() {
@@ -167,7 +167,6 @@ function History({ scope, project, chat }: { scope: Scope; project: Project; cha
 
   return <article className="react-chat">
     <ProjectHeader scope={scope} project={project} chat={chat} owner={owner}/>
-    {owner?.job && <TaskDetails job={owner.job}/>}
     <div className="compute-reading-wrap"><QueryState data={history.data} pending={history.isPending} error={history.error}>
       <div className="react-messages" ref={viewport} onScroll={event => {
         const node = event.currentTarget;
@@ -175,40 +174,42 @@ function History({ scope, project, chat }: { scope: Scope; project: Project; cha
         setFollowing(follow.current);
         rememberPosition(scrollKey, node.scrollTop, follow.current);
       }}>
-        {blocks.map(block=>block.kind==='activity'?<Activity key={block.key} entries={block.entries} working={working}/>:<HistoryMessage key={block.key} message={block.message}/>)}
+        <HistoryDisclosureContext.Provider value={key}>{blocks.map(block=>block.kind==='activity'?<Activity key={block.key} id={block.key} entries={block.entries} working={working}/>:<HistoryMessage key={block.key} id={block.key} message={block.message}/>)}</HistoryDisclosureContext.Provider>
         {ui.pending && !history.data?.some(message => message.request_id === ui.pending?.request_id) &&
-          <HistoryMessage message={{ role: 'user', text: ui.pending.prompt, model: ui.pending.model, timestamp: ui.started }}/>}
-        {history.data?.length === 0 && !ui.pending && <p className="secondary">История пуста.</p>}
+          <HistoryMessage id={'pending:'+ui.pending.request_id} message={{ role: 'user', text: ui.pending.prompt, model: ui.pending.model, timestamp: ui.started }}/>}
+        {history.data?.length === 0 && !ui.pending && <div className="compute-chat-empty"><span className="empty-state-icon" aria-hidden="true"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="M20 11a8 8 0 0 1-8 8H5l1-4a8 8 0 1 1 14-4Z"/></svg></span><p className="secondary">{project.archived||chat.archived?'В этом чате нет сохранённых сообщений.':'Начни разговор — напиши сообщение ниже.'}</p></div>}
         <LiveChat scope={scope} chat={chat} owner={owner} onUpdate={() => {
           if (follow.current && viewport.current) viewport.current.scrollTop = viewport.current.scrollHeight;
         }}/>
       </div>
     </QueryState>{!following&&<button type="button" className="unload project-scroll-bottom" aria-label="К последним сообщениям" title="К последним сообщениям" onClick={()=>{follow.current=true;setFollowing(true);if(viewport.current)viewport.current.scrollTop=viewport.current.scrollHeight;}}>↓</button>}</div>
+    {owner?.job&&<TaskDetails job={owner.job}/>}
+    {(project.archived||chat.archived)&&<p className="secondary project-feedback compute-archive-notice">Чат в архиве · только чтение.</p>}
     <ChatComposer scope={scope} project={project} chat={chat} owner={owner}/>
   </article>;
 }
 
-const Thinking=memo(function Thinking({message}:{message:Message}){
-  const [open,setOpen]=useState(false);
-  return <details className="project-thinking" onToggle={e=>setOpen(e.currentTarget.open)}><summary>{message.model?'Размышления · '+message.model.replace(/^rustingstrata::/,''):'Размышления модели'}</summary>{open&&<><p>{message.thinking}</p>{!message.text?.trim()&&<MessageUsage message={message}/>}</>}</details>;
+const Thinking=memo(function Thinking({message,id}:{message:Message;id:string}){
+  const [open,setOpen]=useHistoryDisclosure(id,false);
+  return <details className="project-thinking" open={open} onToggle={e=>setOpen(e.currentTarget.open)}><summary>{message.model?'Размышления · '+message.model.replace(/^rustingstrata::/,''):'Размышления модели'}</summary>{open&&<><p>{message.thinking}</p>{!message.text?.trim()&&<MessageUsage message={message}/>}</>}</details>;
 });
-const Activity=memo(function Activity({entries,working}:{entries:Message[];working:boolean}){
-  const [manual,setManual]=useState<boolean>();
+const Activity=memo(function Activity({id,entries,working}:{id:string;entries:Message[];working:boolean}){
+  const [manual,setManual]=useHistoryDisclosure(id);
   const open=activityOpen(working,manual);
   const tools=entries.flatMap(m=>m.tool?[m.tool]:[]);
   const pending=tools.filter(t=>t.status==='pending').length,errors=tools.filter(t=>t.status==='error').length;
   return <section className="react-message compute-activity" data-role="activity"><details className="project-activity" open={open}>
     <summary onClick={event=>{event.preventDefault();setManual(!open);}}><span className="project-activity-label">Действия · {entries.length}</span><span className="project-activity-status" data-error={errors>0}>{[pending?'В работе: '+pending:'',errors?'Ошибки: '+errors:'',!pending&&!errors?tools.length+' инструментов':''].filter(Boolean).join(' · ')}</span></summary>
-    {open&&<div className="project-activity-rows">{entries.map((message,index)=>message.tool?<SavedTool key={message.tool.id} message={message}/>:<Thinking key={'thinking:'+index} message={message}/>)}</div>}
+    {open&&<div className="project-activity-rows">{entries.map((message,index)=>message.tool?<SavedTool key={message.tool.id} message={message}/>:<Thinking key={'thinking:'+index} id={id+':thinking:'+(message.timestamp??index)} message={message}/>)}</div>}
   </details></section>;
 });
-const HistoryMessage = memo(function HistoryMessage({ message }: { message: Message }) {
+const HistoryMessage = memo(function HistoryMessage({ message,id }: { message: Message;id:string }) {
   if(message.tool)return <section className="react-message compute-activity" data-role="tool"><SavedTool message={message}/></section>;
-  if(message.role==='assistant'&&!message.text?.trim()&&message.thinking)return <section className="react-message compute-activity" data-role="thinking"><Thinking message={message}/></section>;
+  if(message.role==='assistant'&&!message.text?.trim()&&message.thinking)return <section className="react-message compute-activity" data-role="thinking"><Thinking id={id+':thinking'} message={message}/></section>;
   const author=message.role==='assistant'?(message.model?.replace(/^rustingstrata::/,'')||'Lyra'):message.origin==='orchestrator'?'Оркестратор':message.origin==='lyra'?'Lyra · Следующий шаг':'';
   return <section className="react-message compute-history-message" data-role={message.role} data-origin={message.origin}>
     <MessageTime message={message}/>{author&&<strong className="compute-message-author">{author}</strong>}
-    {message.thinking&&<Thinking message={message}/>}
+    {message.thinking&&<Thinking id={id+':thinking'} message={message}/>}
     {message.text&&(message.role==='assistant'||message.role==='user'?<Markdown source={message.text}/>:<p className="react-message-text">{message.text}</p>)}
     {message.role==='assistant'&&message.text&&<MessageUsage message={message}/>}
     {message.text&&(message.role==='assistant'||message.role==='user')&&<div className="compute-message-actions"><CopyAction text={message.text} label="Копировать сообщение"/></div>}
