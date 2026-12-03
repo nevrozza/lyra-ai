@@ -28,16 +28,23 @@ const activeFor=(project:Project,chat:Chat,delegations:Record<string,Delegation>
  return {owner,active:Object.entries(delegations).find(([,task])=>task.project_session_id===chat.id||task.project_session_id===owner?.id)};
 };
 function Monitor({status}:{status?:Status}){
- const compute=status?.transport==='ready'?status.compute_status:undefined,hw=compute?.hardware;
+ const online=(status?.compute_nodes??[]).filter(n=>n.online&&n.compute_status);
  const [open,setOpen]=useState(()=>{try{return localStorage.getItem('lyra.client.monitor')==='true';}catch{return false;}});
- const loaded=[...(compute?.ollama?.loaded??[]).map(model=>model.name),...(compute?.rustingstrata?.residency?.model?[compute.rustingstrata.residency.model]:[])];
  const pct=(n?:number|null)=>n==null?'—':Math.round(n)+'%';
  return <details className="panel client-workspace-disclosure" open={open} onToggle={event=>{const next=event.currentTarget.open;setOpen(next);try{localStorage.setItem('lyra.client.monitor',String(next));}catch{}}}>
-  <summary><span>Мониторинг</span><span className="secondary">{compute?'CPU '+pct(hw?.cpu_percent)+' · '+compute.active_tasks+' задач':'Нет связи'}</span></summary>
+  <summary><span>Мониторинг</span><span className="secondary">{online.length?online.length+' ПК · '+online.reduce((sum,n)=>sum+(n.compute_status?.active_tasks??0),0)+' задач':'Нет связи с ПК'}</span></summary>
   <div className="client-monitor-body">
-   {!compute?<p className="secondary">Нет актуальных данных Compute.</p>:<><Gauge name="CPU" value={hw?.cpu_percent}/><MemoryGauge name="RAM" memory={hw?.ram}/>
-   {hw?.gpus?.map((gpu,i)=><div className="client-monitor-gpu" key={gpu.name+i}><strong>{gpu.name}</strong><Gauge name="GPU" value={gpu.load} detail={pct(gpu.load)+(gpu.temperature==null?'':' · '+gpu.temperature+' °C')}/><MemoryGauge name="VRAM" memory={gpu.vram}/></div>)}
-   <div className="client-loaded"><strong>Модели в памяти</strong>{loaded.length?loaded.map((name,i)=><span key={i}>{modelLabel(name,compute?.inference_model_labels)}</span>):<span className="secondary">Нет подтверждённых загруженных моделей</span>}{compute.rustingstrata?.residency?.loading&&<span className="secondary">RustingStrata загружает модель…</span>}</div></>}
+   {!online.length&&<p className="secondary">Нет актуальных метрик.</p>}
+   {online.map(node=>{
+    const compute=node.compute_status!,hw=compute.hardware;
+    const loaded=[...(compute.ollama?.loaded??[]).map(model=>model.name),...(compute.rustingstrata?.residency?.model?[compute.rustingstrata.residency.model]:[])];
+    return <section className="client-monitor-node" key={node.slot}>
+     <strong>Compute · {node.slot+1}</strong><Gauge name="CPU" value={hw?.cpu_percent}/><MemoryGauge name="RAM" memory={hw?.ram}/>
+     {hw?.gpus?.map((gpu,i)=><div className="client-monitor-gpu" key={gpu.name+i}><strong>{gpu.name}</strong><Gauge name="GPU" value={gpu.load} detail={pct(gpu.load)+(gpu.temperature==null?'':' · '+gpu.temperature+' °C')}/><MemoryGauge name="VRAM" memory={gpu.vram}/></div>)}
+     {loaded.length>0&&<div className="client-loaded"><strong>Модели в памяти</strong>{loaded.map((name,i)=><span key={i}>{modelLabel(name,compute.inference_model_labels)}</span>)}</div>}
+     {compute.rustingstrata?.residency?.loading&&<span className="secondary">RustingStrata загружает модель…</span>}
+    </section>;
+   })}
   </div>
  </details>;
 }
