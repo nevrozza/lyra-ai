@@ -169,7 +169,28 @@ impl Queue {
         let d=self.data.lock().expect("client queue");
         json!(d.batches.iter().rev().enumerate().filter(|(index,b)|*index<12||b.tasks.iter().any(|t|matches!(t.phase,Phase::Queued|Phase::Running|Phase::Unknown|Phase::Attention))).map(|(_,b)|view(b,false)).collect::<Vec<_>>())
     }
-    pub(super) fn claim(&self,node:&str,synced:&BTreeMap<String,u64>)->io::Result<Option<Dispatch>>{
+    // All paired workspace sessions (including legacy direct chats) use this
+    // gate. Acquire the actual OS lease while holding the same mutex used
+    // by claim_available, so a different node cannot open a reserved project
+    // between the availability probe and the durable queue commit.
+    pub(super) fn admit_workspace<T>(&self,node:&str,project:&str,acquire:impl FnOnce()->io::Result<T>)->io::Result<T>{
+        let data=self.data.lock().map_err(|_|invalid("Queue unavailable"))?;
+        if data.batches.iter().filter(|b|b.input.client_project_id==project).any(|b|{
+            b.tasks.iter().zip(&b.input.tasks).any(|(t,a)|{
+                matches!(t.phase,Phase::Running|Phase::Unknown|Phase::Attention)&&a.node_id!=node
+            })
+        }){
+            return Err(io::Error::new(io::ErrorKind::WouldBlock,"Project reserved by another execution node"));
+        }
+        let lease=acquire()?;
+        drop(data);
+        Ok(lease)
+    }
+    #[cfg(test)]
+    fn claim(&self,node:&str,synced:&BTreeMap<String,u64>)->io::Result<Option<Dispatch>>{
+        self.claim_available(node,synced,|_|true)
+    }
+    pub(super) fn claim_available(&self,node:&str,synced:&BTreeMap<String,u64>,mut available:impl FnMut(&str)->bool)->io::Result<Option<Dispatch>>{
         self.change(|d|{
             // One assignment per physical node and project. Uncertain or
             // paused work reserves both until reconciled, not the entire hub.
@@ -190,6 +211,9 @@ impl Queue {
                     let a=&b.input.tasks[i];
                     let deps=a.after.iter().map(|key|b.input.tasks.iter().position(|t|&t.key==key).expect("validated dependencies")).collect::<Vec<_>>();
                     if a.node_id!=node||deps.iter().any(|&j|b.tasks[j].phase!=Phase::Completed){continue}
+                    // A legacy session can own the OS lease even without a
+                    // Client receipt. Leave the assignment queued, not unknown.
+                    if !available(&b.input.client_project_id){break}
                     let mut prompt=a.prompt.clone();
                     // Carry bounded prerequisite handoffs across adapters;
                     // file artifacts remain in the guarded shared project.
@@ -292,6 +316,33 @@ mod tests{
         q.unknown(&first.id,"lost").unwrap();
         assert!(q.claim(&node_a,&BTreeMap::from([(project_b.clone(),8)])).unwrap().is_none());
         assert!(q.claim(&node_b,&BTreeMap::from([(project_a,12)])).unwrap().is_none());
+    }
+    #[test]fn hub_queue_shared_workspace_admission(){
+        let dir=tempfile::tempdir().unwrap();
+        let q=Queue::open(dir.path()).unwrap();
+        let batch=input();let project=batch.client_project_id.clone();let node=batch.tasks[0].node_id.clone();
+        let other=format!("pc:{}","c".repeat(64));
+        let mapping=BTreeMap::from([(project.clone(),7)]);
+        q.enqueue(batch).unwrap();
+        // Exercise the same lock order with a real OS lease. No production
+        // directory or network connection is needed.
+        let acquire=||{
+            let file=fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.path().join("test-workspace.lock"))?;
+            file.try_lock().map_err(|_|invalid("busy"))?;Ok(file)
+        };
+        let legacy=q.admit_workspace(&other,&project,acquire).unwrap();
+        assert!(q.claim_available(&node,&mapping,|_|acquire().is_ok()).unwrap().is_none());
+        assert_eq!(q.snapshot(None,None,false)[0]["tasks"][0]["status"],"queued");
+        drop(legacy);
+        let work=q.claim_available(&node,&mapping,|_|acquire().is_ok()).unwrap().unwrap();
+        assert!(q.admit_workspace(&other,&project,||->io::Result<()>{panic!("foreign reservation must reject before lease acquisition")}).is_err());
+        let original=q.admit_workspace(&node,&project,acquire).unwrap();drop(original);
+        q.unknown(&work.id,"lost").unwrap();drop(q);
+        let q=Queue::open(dir.path()).unwrap();
+        assert!(q.admit_workspace(&other,&project,acquire).is_err());
+        assert!(q.admit_workspace(&other,&"d".repeat(32),||Ok(())).is_ok());
+        q.record(&work.id,json!({"project_id":7,"task_ids":[11],"reason":"completed","tasks":[{"project_session_id":11,"status":"completed"}]})).unwrap();
+        assert!(q.admit_workspace(&other,&project,acquire).is_ok());
     }
     #[test]fn hub_queue_failure_blocks_dependants(){
         let dir=tempfile::tempdir().unwrap();let q=Queue::open(dir.path()).unwrap();let batch=input();let mapping=BTreeMap::from([(batch.client_project_id.clone(),7)]);let node=batch.tasks[0].node_id.clone();
