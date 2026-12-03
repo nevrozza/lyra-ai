@@ -48,7 +48,8 @@ export function ClientConnection({status}:{status?:Status}){
       <button type="submit" disabled={locked}>Подключиться</button><button type="button" className="unload" disabled={locked} onClick={()=>setRelocate(undefined)}>Отмена</button></form>}
     <hr/><strong>Доступ к файлам</strong>
     <p className="secondary">{status?.failed_cleanup?'Доступ заблокирован после ошибки завершения. Проверь локальные задачи и перезапусти клиент.':status?.access_error?'Состояние доступа повреждено.':'Доступ ограничен зарегистрированными проектами.'}</p>
-    {paired&&!status?.access&&!status?.credential_error&&!status?.access_error&&!status?.failed_cleanup&&<button disabled={locked} onClick={async()=>{if(await confirmAction('Разрешить доверенному ПК доступ к включённым проектам?'))void action.perform('/local/access',{enabled:true});}}>Восстановить доступ</button>}
+    {status&&!status.workspace_access&&!status.credential_error&&!status.access_error&&!status.failed_cleanup&&<button disabled={locked} onClick={async()=>{if(await confirmAction('Разрешить доступ к включённым проектам основному ПК и явно разрешённым дополнительным нодам?'))void action.perform('/local/access',{enabled:true});}}>Восстановить доступ</button>}
+    {status?.workspace_access&&<button className="unload" disabled={locked} onClick={async()=>{if(await confirmAction('Отключить доступ всех вычислительных нод к файлам?'))void action.perform('/local/access',{enabled:false});}}>Отключить доступ</button>}
     {status?.access_error&&<button className="unload" disabled={!status||action.pending} onClick={()=>void action.perform('/local/access',{enabled:false})}>Сбросить повреждённое состояние доступа</button>}
     {action.error&&<p className="settings-feedback" data-error="true">{action.error}</p>}
   </div></section><AdditionalComputers status={status}/></>;

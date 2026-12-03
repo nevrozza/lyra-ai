@@ -54,6 +54,7 @@ pub(super) fn routes(state: Shared) -> Router {
         .route("/local/status", get(status))
         .route("/local/chat", post(client_chat))
         .route("/local/node-duties", post(set_node_duties))
+        .route("/local/worker-grant",post(set_worker_grant))
         .route("/local/client-queue/cancel",post(cancel_client_assignment))
         .route("/local/viewer", get(viewer_status))
         .route("/local/token", post(token))
@@ -99,9 +100,15 @@ fn execution_nodes(state: &StateData, primary_ready: bool) -> Value {
         let view=state.control.view.borrow();
         row["inspection_available"]=json!(state.control.ready_handle().is_some() && !view.busy && !view.failed_cleanup);
         row["execution_enabled"]=json!(primary_ready && !view.busy && !view.failed_cleanup);
+        row["project_ids"]=json!(state.control.synced.borrow().keys().collect::<Vec<_>>());
     }
     for (index,control) in state.additional.iter().enumerate() {
-        hub::append_additional(&mut nodes,index+1,&control.view.borrow(),control.ready_handle().is_some());
+        let before=nodes.as_array().map_or(0,Vec::len);
+        hub::append_additional(&mut nodes,index+1,&control.view.borrow(),control.ready_handle().is_some(),
+            node_access::status().is_ok_and(|gate|!gate.blocked)&&!control.synced.borrow().is_empty());
+        if let Some(row)=nodes.as_array_mut().and_then(|rows|rows.get_mut(before)){
+            row["project_ids"]=json!(control.synced.borrow().keys().collect::<Vec<_>>());
+        }
     }
     nodes
 }
@@ -194,6 +201,7 @@ async fn status(State(state): State<Shared>) -> Result<Json<Value>, ApiError> {
         "credential_error": view.credential_error,
         "access_error": access_error,
         "access": access && view.endpoint.is_some() && !view.credential_error && !view.failed_cleanup,
+        "workspace_access":access,
         "projects": projects,
         "client_queue": state.queue.recent(),
         "project_approvals": project_approvals,
@@ -255,6 +263,19 @@ async fn engine(State(state): State<Shared>, Json(input): Json<EngineRequest>) -
         Ok(Outcome::Error(message)) => Err((StatusCode::CONFLICT, message)),
         Err(error) => Err((rpc_status(&error), error.to_string())),
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkerGrant {client_project_id:String,node_id:String,enabled:bool}
+
+async fn set_worker_grant(State(state):State<Shared>,Json(input):Json<WorkerGrant>)->Result<StatusCode,ApiError>{
+    let _lock=state.pairing_lock.lock().await;
+    if input.enabled&&!state.additional.iter().any(|c|{let v=c.view.borrow();!v.busy&&!v.failed_cleanup&&v.node_id.as_deref()==Some(input.node_id.as_str())}){
+        return Err(failed("Select a paired additional Compute node"))
+    }
+    state.projects.set_worker_grant(Some(&input.client_project_id),&input.node_id,input.enabled).map_err(failed)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]
@@ -360,7 +381,7 @@ async fn token(State(state): State<Shared>) -> Json<Value> {
 struct Access { enabled: bool }
 
 async fn access(State(state): State<Shared>, Json(input): Json<Access>) -> Result<StatusCode, ApiError> {
-    state.control.submit(connection::Action::Access(input.enabled)).await.map_err(failed)?;
+    submit_pairing(state,0,connection::Action::Access(input.enabled)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -453,7 +474,7 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(mut message):
     if let Some(mut reply) = lyra_protocol::mcp::metadata(&message, true, || {
         let mut instructions = lyra_protocol::mcp::compute_instructions(
             "CLIENT_HUB: this client owns project registration, node identity and duties. list_execution_nodes and list_projects work offline. The current Compute adapter must be ready for inference; use inspect for its capabilities.");
-        instructions.push_str("\nPaired workflow: register_project is the current Codex project directory. Use register_project with create:true to create a missing project directory without a separate approval (existing parent required). Existing unregistered folders require owner approval. Delegate only after status ready returns its numeric project_id; do not retry denied or unavailable access without owner authorization. Read the local orchestrator guide for the exact workflow.");
+        instructions.push_str("\nPaired workflow: register_project is the current Codex project directory. Use register_project with create:true to create a missing project directory without a separate approval (existing parent required). Existing unregistered folders require owner approval. For new client graphs use the stable client_project_id and project_ids on execution_nodes. Legacy host calls require a ready primary numeric project_id; do not retry denied or unavailable access without owner authorization. Read the local orchestrator guide for the exact workflow.");
         instructions
     }) {
         if message["method"] == "tools/list" {
@@ -464,7 +485,7 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(mut message):
                 }
                 tools.extend(queue_tools());
                 tools.push(registration_tool());
-                tools.push(json!({"name":"list_execution_nodes","description":"List client-owned execution nodes and their current availability, independent of any compute connection. Only ready nodes with execution_enabled:true can run work; inspection_available indicates a live inspect connection even when project access is disabled. Additional inspection-only PCs expose their own settings but receive no project files.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true}}));
+                tools.push(json!({"name":"list_execution_nodes","description":"List client-owned execution nodes and their current availability, independent of any compute connection. Only ready nodes with execution_enabled:true can run work; inspection_available indicates a live inspect connection even when project access is disabled. Check project_ids for synchronized project grants. Ungranted PCs are inspection-only.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true}}));
             }
         }
         return Json(reply).into_response();
@@ -523,7 +544,7 @@ fn queue_tools()->Vec<Value>{
     let mut wait=scope.clone();wait["properties"]["timeout_seconds"]=json!({"type":"integer","minimum":1,"maximum":3300});
     let single=json!({"type":"object","properties":{"task_id":string},"required":["task_id"],"additionalProperties":false});
     vec![
-        json!({"name":"enqueue_client_tasks","description":"Persist a client-owned graph (1–16 tasks). Use stable client_project_id and batch_id. Each task requires an explicit execution-enabled node ID and model; after references earlier keys. The Client dispatches ready assignments and preserves their IDs. Repeating the identical graph is idempotent. Current adapter is serial primary Compute only.","inputSchema":{"type":"object","properties":{"client_project_id":string,"batch_id":string,"tasks":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"object","properties":{"key":string,"node_id":string,"name":string,"model":string,"prompt":string,"after":{"type":"array","items":string},"model_reason":string,"context_tokens":{"type":"integer","minimum":1},"role":{"enum":["implement","fix","review"]},"follow_up":{"type":"object"}},"required":["key","node_id","name","model","prompt"],"additionalProperties":false}}},"required":["client_project_id","batch_id","tasks"],"additionalProperties":false}}),
+        json!({"name":"enqueue_client_tasks","description":"Persist a client-owned graph (1–16 tasks). Use stable client_project_id and batch_id. Each task requires an explicit execution-enabled node ID and model; after references earlier keys. The Client dispatches ready assignments and preserves their IDs. Repeating the identical graph is idempotent. Multiple authorized Compute nodes can execute independently, one assignment per project and node. Use only a node listing this client_project_id in project_ids.","inputSchema":{"type":"object","properties":{"client_project_id":string,"batch_id":string,"tasks":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"object","properties":{"key":string,"node_id":string,"name":string,"model":string,"prompt":string,"after":{"type":"array","items":string},"model_reason":string,"context_tokens":{"type":"integer","minimum":1},"role":{"enum":["implement","fix","review"]},"follow_up":{"type":"object"}},"required":["key","node_id","name","model","prompt"],"additionalProperties":false}}},"required":["client_project_id","batch_id","tasks"],"additionalProperties":false}}),
         json!({"name":"get_client_tasks","description":"Read client graph state and bounded remote handoffs, including offline.","inputSchema":scope,"annotations":{"readOnlyHint":true}}),
         json!({"name":"await_client_tasks","description":"Wait for client graph completion, actionable attention, or timeout. Never replays work.","inputSchema":wait,"annotations":{"readOnlyHint":true}}),
         json!({"name":"cancel_client_task","description":"Cancel an undispatched client task. For running work use the original remote task ID and inspect its outcome.","inputSchema":single}),
@@ -551,9 +572,13 @@ async fn client_queue_call(state:&Shared,message:&Value)->Response{
                 let input:task_queue::BatchInput=serde_json::from_value(args).map_err(|e|e.to_string())?;
                 let (local,_)=state.projects.view();
                 if !local.as_array().into_iter().flatten().any(|p|p["id"]==input.client_project_id&&p["enabled"]==true&&p["issue"].is_null()){return Err("Register and approve the local project first".into())}
-                let view=state.control.view.borrow().clone();
-                if view.busy||view.failed_cleanup||input.tasks.iter().any(|t|Some(t.node_id.as_str())!=view.node_id.as_deref()){
-                    return Err("Only the primary Compute adapter supports client task execution at this stage".into())
+                let primary=state.control.view.borrow().node_id.clone();
+                if input.tasks.iter().any(|t|!all_controllers(state).any(|control|{
+                    let v=control.view.borrow();
+                    !v.busy&&!v.failed_cleanup&&v.node_id.as_deref()==Some(t.node_id.as_str())&&
+                    (primary.as_deref()==Some(t.node_id.as_str())||state.projects.worker_allowed(&input.client_project_id,&t.node_id))
+                })){
+                    return Err("Each assignment must select a paired node explicitly authorized for this project".into())
                 }
                 state.queue.enqueue(input).map_err(|e|e.to_string())
             },
@@ -595,10 +620,12 @@ async fn client_queue_call(state:&Shared,message:&Value)->Response{
 }
 
 fn queue_handle(state:&StateData,node:&str,project:&str,remote:u64)->Option<Handle>{
-    let view=state.control.view.borrow().clone();
-    if view.busy||view.failed_cleanup||view.node_id.as_deref()!=Some(node)||!node_access::status().is_ok_and(|gate|!gate.blocked)||state.control.synced.borrow().get(project)!=Some(&remote){return None}
+    let selected=all_controllers(state).find(|c|c.view.borrow().node_id.as_deref()==Some(node))?;
+    let view=selected.view.borrow().clone();
+    if view.busy||view.failed_cleanup||view.node_id.as_deref()!=Some(node)||!node_access::status().is_ok_and(|gate|!gate.blocked)||selected.synced.borrow().get(project)!=Some(&remote){return None}
+    if !std::ptr::eq(selected,&state.control)&&!state.projects.worker_allowed(project,node){return None}
     state.projects.check_approved(project).ok()?;
-    ready_handle(state)
+    selected.ready_handle()
 }
 fn original_ids(rows:&Value,project:u64)->Result<Vec<u64>,String>{
     let rows=rows.as_array().ok_or("Invalid remote task list")?;
@@ -617,30 +644,43 @@ async fn remote_queue_call(handle:Handle,message:Value)->Result<Value,String>{
 pub(super) async fn run_queue(state:Shared)->std::io::Result<()>{
     let mut tick=tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut workers=tokio::task::JoinSet::new();
     loop{
-        tick.tick().await;
-        let view=state.control.view.borrow().clone();
-        let Some(node)=view.node_id else{continue};
-        if view.busy||view.failed_cleanup||ready_handle(&state).is_none()||!node_access::status().is_ok_and(|gate|!gate.blocked){continue}
-        let mut synced=state.control.synced.borrow().clone();
-        synced.retain(|project,_|state.projects.check_approved(project).is_ok());
-        let Some(work)=state.queue.claim(&node,&synced)? else{continue};
-        let result=async{
-            let handle=queue_handle(&state,&node,&work.client_project_id,work.remote_project_id).ok_or("Node or project authorization changed before dispatch")?;
-            let epoch=handle.local_epoch();
-            let rows=remote_queue_call(handle,work.request()).await?;
-            let ids=original_ids(&rows,work.remote_project_id)?;
-            // Persist the receipt immediately, before the first long wait.
-            let mut outcome=json!({"project_id":work.remote_project_id,"task_ids":ids,"reason":"timeout","tasks":rows});
-            loop{
-                if state.queue.record(&work.id,outcome.clone()).map_err(|e|e.to_string())?{return Ok::<(),String>(())}
-                let ids=outcome["task_ids"].as_array().ok_or("Missing remote IDs")?.iter().filter_map(Value::as_u64).collect::<Vec<_>>();
-                let handle=queue_handle(&state,&node,&work.client_project_id,work.remote_project_id).filter(|h|h.local_epoch()==epoch).ok_or("Connection changed; original remote task must be reconciled")?;
-                outcome=remote_queue_call(handle,await_request(&work.id,work.remote_project_id,&ids,45)).await?;
+        tokio::select!{
+            joined=workers.join_next(),if !workers.is_empty()=>{if let Some(result)=joined{result.map_err(std::io::Error::other)??;}},
+            _=tick.tick()=>{
+                if !node_access::status().is_ok_and(|gate|!gate.blocked){continue}
+                for control in all_controllers(&state){
+                    let view=control.view.borrow().clone();
+                    let Some(node)=view.node_id else{continue};
+                    if view.busy||view.failed_cleanup||control.ready_handle().is_none(){continue}
+                    let mut synced=control.synced.borrow().clone();
+                    synced.retain(|project,remote|queue_handle(&state,&node,project,*remote).is_some());
+                    if let Some(work)=state.queue.claim(&node,&synced)?{
+                        workers.spawn(dispatch_assignment(state.clone(),node,work));
+                    }
+                }
             }
-        }.await;
-        if let Err(error)=result{state.queue.unknown(&work.id,&error)?;}
+        }
     }
+}
+
+async fn dispatch_assignment(state:Shared,node:String,work:task_queue::Dispatch)->std::io::Result<()>{
+    let result=async{
+        let handle=queue_handle(&state,&node,&work.client_project_id,work.remote_project_id).ok_or("Node or project authorization changed before dispatch")?;
+        let epoch=handle.local_epoch();
+        let rows=remote_queue_call(handle,work.request()).await?;
+        let ids=original_ids(&rows,work.remote_project_id)?;
+        let mut outcome=json!({"project_id":work.remote_project_id,"task_ids":ids,"reason":"timeout","tasks":rows});
+        loop{
+            if state.queue.record(&work.id,outcome.clone()).map_err(|e|e.to_string())?{return Ok::<(),String>(())}
+            let ids=outcome["task_ids"].as_array().ok_or("Missing remote IDs")?.iter().filter_map(Value::as_u64).collect::<Vec<_>>();
+            let handle=queue_handle(&state,&node,&work.client_project_id,work.remote_project_id).filter(|h|h.local_epoch()==epoch).ok_or("Connection changed; original remote task must be reconciled")?;
+            outcome=remote_queue_call(handle,await_request(&work.id,work.remote_project_id,&ids,45)).await?;
+        }
+    }.await;
+    if let Err(error)=result{state.queue.unknown(&work.id,&error)?;}
+    Ok(())
 }
 
 fn tool_reply(id: &Value, result: Result<Value,String>) -> Response {

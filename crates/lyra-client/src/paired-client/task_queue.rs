@@ -131,11 +131,20 @@ impl Queue {
     }
     pub(super) fn claim(&self,node:&str,synced:&BTreeMap<String,u64>)->io::Result<Option<Dispatch>>{
         self.change(|d|{
-            // Until per-project cross-node admissions exist, one client
-            // assignment at a time. Unknown outcomes freeze new dispatch.
-            if d.batches.iter().flat_map(|b|&b.tasks).any(|t|matches!(t.phase,Phase::Running|Phase::Unknown)){return Ok((None,false))}
+            // One assignment per physical node and project. Uncertain or
+            // paused work reserves both until reconciled, not the entire hub.
+            let mut reserved_projects=BTreeSet::new();
+            for batch in &d.batches{
+                for (task,assignment) in batch.tasks.iter().zip(&batch.input.tasks){
+                    if matches!(task.phase,Phase::Running|Phase::Unknown|Phase::Attention){
+                        if assignment.node_id==node{return Ok((None,false))}
+                        reserved_projects.insert(batch.input.client_project_id.clone());
+                    }
+                }
+            }
             let mut changed=false;
             for b in &mut d.batches{
+                if reserved_projects.contains(&b.input.client_project_id){continue}
                 let Some(&remote)=synced.get(&b.input.client_project_id) else {continue};
                 for i in 0..b.tasks.len(){
                     if b.tasks[i].phase!=Phase::Queued{continue}
@@ -229,6 +238,19 @@ mod tests{
         assert!(q.record(&a.id,json!({"project_id":7,"task_ids":[11],"reason":"completed","tasks":[{"project_session_id":11,"status":"completed","result":{"text":"done"}}]})).unwrap());
         let b=q.claim(&node,&mapping).unwrap().unwrap();assert_eq!(b.assignment.key,"b");assert!(b.prompt.contains("done"));assert_ne!(a.id,b.id);
         drop(q);let recovered=Queue::open(dir.path()).unwrap();assert_eq!(recovered.snapshot(None,None,false)[0]["tasks"][1]["status"],"unknown");assert!(recovered.claim(&node,&mapping).unwrap().is_none());
+    }
+    #[test]fn hub_queue_distinct_projects_and_nodes_overlap(){
+        let dir=tempfile::tempdir().unwrap();let q=Queue::open(dir.path()).unwrap();
+        let a=input();let node_a=a.tasks[0].node_id.clone();let project_a=a.client_project_id.clone();
+        let mut b=input();let node_b=format!("pc:{}","c".repeat(64));b.tasks.iter_mut().for_each(|t|t.node_id=node_b.clone());b.client_project_id="d".repeat(32);let project_b=b.client_project_id.clone();
+        let mut conflict=b.clone();conflict.client_project_id=project_a.clone();conflict.batch_id="other".into();
+        q.enqueue(a).unwrap();q.enqueue(conflict).unwrap();q.enqueue(b).unwrap();
+        let first=q.claim(&node_a,&BTreeMap::from([(project_a.clone(),7)])).unwrap().unwrap();
+        let second=q.claim(&node_b,&BTreeMap::from([(project_a.clone(),12),(project_b.clone(),7)])).unwrap().unwrap();
+        assert_eq!(second.client_project_id,project_b);assert_ne!(first.id,second.id);
+        q.unknown(&first.id,"lost").unwrap();
+        assert!(q.claim(&node_a,&BTreeMap::from([(project_b.clone(),8)])).unwrap().is_none());
+        assert!(q.claim(&node_b,&BTreeMap::from([(project_a,12)])).unwrap().is_none());
     }
     #[test]fn hub_queue_failure_blocks_dependants(){
         let dir=tempfile::tempdir().unwrap();let q=Queue::open(dir.path()).unwrap();let batch=input();let mapping=BTreeMap::from([(batch.client_project_id.clone(),7)]);let node=batch.tasks[0].node_id.clone();
