@@ -1,7 +1,7 @@
 //! Loopback-only UI and authenticated Streamable HTTP MCP adapter.
 //! The owner UI token is separate from the MCP token, and neither is sent
 //! to the compute peer.
-use std::{collections::BTreeMap, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use std::{collections::{BTreeMap,BTreeSet}, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
 use axum::{
     Json, Router,
@@ -58,6 +58,7 @@ pub(super) fn routes(state: Shared) -> Router {
         .route("/local/worker-grant",post(set_worker_grant))
         .route("/local/project-parallel",post(set_project_parallel))
         .route("/local/client-queue/cancel",post(cancel_client_assignment))
+        .route("/local/client-queue/abandon-api",post(abandon_api_assignment))
         .route("/local/api-connections",post(add_api_connection))
         .route("/local/api-connections/probe",post(probe_api_connection))
         .route("/local/api-connections/remove",post(remove_api_connection))
@@ -128,6 +129,28 @@ fn execution_nodes(state: &StateData, primary_ready: bool) -> Value {
         row["schedule"]["compute_busy"]=json!(busy);
         row["schedule"]["active_compute_tasks"]=json!(compute.as_ref().and_then(|s|s["active_tasks"].as_u64()));
         row["schedule"]["available_now"]=json!(row["execution_enabled"]==true&&row["schedule"]["reserved"]==false&&row["schedule"]["queued"]==0&&busy==Some(false)&&row["schedule"]["active_compute_tasks"]==0);
+    }
+    let (projects,_)=state.projects.view();
+    let gate=node_access::status().is_ok_and(|gate|!gate.blocked);
+    for api in state.api_catalog.view().as_array().into_iter().flatten(){
+        let id=api["id"].as_str().unwrap_or_default();
+        let project_ids=projects.as_array().into_iter().flatten().filter(|p|p["enabled"]==true&&p["issue"].is_null()&&
+            p["api_grants"].as_array().is_some_and(|grants|grants.iter().any(|g|g==id)))
+            .filter_map(|p|p["id"].as_str()).collect::<Vec<_>>();
+        let ready=api["models"].as_array().is_some_and(|m|!m.is_empty());
+        let busy=api["chat_active"]==true||api["assignment_active"]==true||api["probing"]==true;
+        let enabled=gate&&ready&&!project_ids.is_empty();
+        let mut schedule=reservations.get(id).cloned().unwrap_or_else(||json!({"queued":0,"reserved":false,"assignment":null}));
+        schedule["api_busy"]=json!(busy);
+        schedule["available_now"]=json!(enabled&&!busy&&schedule["reserved"]==false&&schedule["queued"]==0);
+        nodes.as_array_mut().expect("node catalog").push(json!({
+            "id":id,"kind":"api","name":api["name"],"protocol":api["protocol"],
+            "status":if ready{"ready"}else{"unverified"},"execution_enabled":enabled,
+            "inspection_available":true,"providers":[api["protocol"]],"workspace_mode":"guarded_api",
+            "models":api["models"],"project_ids":project_ids,"schedule":schedule,
+            "parallel":{"ollama_max_tasks":0,"ollama_max_models":0,"rustingstrata_max_tasks":0,"requires_resource_admission":false,"api_max_tasks":1},
+            "native_checks":false,"follow_up_supported":false,"context_override_supported":false
+        }));
     }
     nodes
 }
@@ -549,7 +572,7 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(mut message):
     // calls still require a ready epoch and server-side authorization.
     if let Some(mut reply) = lyra_protocol::mcp::metadata(&message, true, || {
         let mut instructions = lyra_protocol::mcp::compute_instructions(
-            "CLIENT_HUB: this client owns project registration, node identity and duties. list_execution_nodes and list_projects work offline. Use inspect(node_id) for each ready adapter's capabilities.");
+            "CLIENT_HUB: this client owns project registration, node identity and duties. list_execution_nodes and list_projects work offline. Use inspect(node_id) for each adapter's capabilities. API inspect returns its exact discovered catalog and limitations; no GPU or Auto evidence.");
         instructions= instructions.replace("external or parallel steps","external or parallel steps within a single Compute host call");
         instructions.push_str("\nThe orchestrator owns cross-node scheduling: inspect project policy, live node schedule and model evidence; explicitly assign independent branches to distinct eligible nodes and submit one Client graph with parallel:true and real after dependencies. A ready connection is not necessarily idle. Client enforces admission, FIFO and file safety; it never chooses a substitute model or node.\nPaired workflow: register_project is the current Codex project directory. Use register_project with create:true to create a missing project directory without a separate approval (existing parent required). Existing unregistered folders require owner approval. For new client graphs use the stable client_project_id and project_ids on execution_nodes. For existing task inspection, await, cancellation or retry use node_id and client_project_id together to reach the original authorized node; numeric project_id alone retains primary-PC compatibility. Do not retry denied or unavailable access without owner authorization. Read the local orchestrator guide for the exact workflow.");
         instructions
@@ -563,10 +586,17 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(mut message):
                 for tool in tools.iter_mut(){hub::advertise_task_scope(tool);}
                 tools.extend(queue_tools());
                 tools.push(registration_tool());
-                tools.push(json!({"name":"list_execution_nodes","description":"List client-owned execution nodes and their current availability, independent of any compute connection. Only ready nodes with execution_enabled:true can run work; inspection_available indicates a live inspect connection even when project access is disabled. Check project_ids for synchronized project grants and schedule for durable reservations, queued counts and last observed Compute busy state. available_now is a snapshot, not a guarantee. Ungranted PCs are inspection-only.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true}}));
+                tools.push(json!({"name":"list_execution_nodes","description":"List client-owned execution nodes and their current availability, independent of any compute connection. Only ready nodes with execution_enabled:true can run work; inspection_available indicates a live inspect connection even when project access is disabled. Check project_ids for synchronized project grants and schedule for durable reservations, queued counts and last observed Compute busy state. available_now is a snapshot, not a guarantee. Ungranted PCs and external APIs are inspection-only. API targets have separate explicit project data grants, exact models and one active request; no native commands.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true}}));
             }
         }
         return Json(reply).into_response();
+    }
+    if message["method"]=="tools/call"&&message["params"]["name"]=="inspect"{
+        if let Some(node)=message["params"]["arguments"]["node_id"].as_str().filter(|id|task_queue::api_node(id)){
+            let nodes=execution_nodes(&state,false);
+            let row=nodes.as_array().into_iter().flatten().find(|row|row["id"]==node);
+            return tool_reply(&message["id"],row.cloned().ok_or_else(||"Unknown API connection".into()));
+        }
     }
     // Existing task recovery may address the original node explicitly.
     // New graph submissions still use the Client queue, and unscoped legacy
@@ -634,6 +664,15 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(mut message):
     }
 }
 
+async fn abandon_api_assignment(State(state):State<Shared>,Json(input):Json<QueueTask>)->Result<StatusCode,ApiError>{
+    // Snapshot outside the queue lock: catalog/chat admission can lock the
+    // queue while holding its own state lock.
+    let active=state.api_catalog.view().as_array().into_iter().flatten().filter(|row|row["assignment_active"]==true)
+        .filter_map(|row|row["id"].as_str().map(str::to_owned)).collect::<BTreeSet<_>>();
+    state.queue.abandon_api(&input.task_id,|node|!active.contains(node)).map_err(failed)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn cancel_client_assignment(State(state):State<Shared>,Json(input):Json<QueueTask>)->Result<StatusCode,ApiError>{
     state.queue.cancel(&input.task_id).map_err(failed)?;
     Ok(StatusCode::NO_CONTENT)
@@ -645,11 +684,11 @@ fn queue_tools()->Vec<Value>{
     let mut wait=scope.clone();wait["properties"]["timeout_seconds"]=json!({"type":"integer","minimum":1,"maximum":3300});
     let single=json!({"type":"object","properties":{"task_id":string},"required":["task_id"],"additionalProperties":false});
     vec![
-        json!({"name":"enqueue_client_tasks","description":"Persist a client-owned graph (1–16 tasks). Use stable client_project_id and batch_id. Each task requires an explicit execution-enabled node ID and model; after references earlier keys. The orchestrator chooses nodes, models, independent branches and after dependencies; the Client dispatches ready assignments and preserves their IDs. Submit independent branches together rather than awaiting each one separately. Repeating the identical graph is idempotent. Multiple authorized Compute nodes can execute independently, one assignment per node. Set parallel:true only when the project owner allows it (parallel_allowed in list_projects) and same-project work has disjoint intended changes and agreed interfaces. Unknown or paused work stops new assignments for the project; default false retains serial project execution. Use only a node listing this client_project_id in project_ids.","inputSchema":{"type":"object","properties":{"client_project_id":string,"batch_id":string,"parallel":{"type":"boolean","default":false,"description":"Opt in to independent same-project assignments across nodes. All overlapping graphs must opt in."},"tasks":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"object","properties":{"key":string,"node_id":string,"name":string,"model":string,"prompt":string,"after":{"type":"array","items":string},"model_reason":string,"context_tokens":{"type":"integer","minimum":1},"role":{"enum":["implement","fix","review"]},"follow_up":{"type":"object"}},"required":["key","node_id","name","model","prompt"],"additionalProperties":false}}},"required":["client_project_id","batch_id","tasks"],"additionalProperties":false}}),
+        json!({"name":"enqueue_client_tasks","description":"Persist a client-owned graph (1–16 tasks). Use stable client_project_id and batch_id. Each task requires an explicit execution-enabled node ID and model; after references earlier keys. The orchestrator chooses nodes, models, independent branches and after dependencies; the Client dispatches ready assignments and preserves their IDs. Submit independent branches together rather than awaiting each one separately. Repeating the identical graph is idempotent. Authorized Compute and API nodes can execute independently, one assignment per node. API targets require an exact discovered model ID and explicit external-data grant; no native checks, context_tokens or automatic follow_up. Express review/fix as explicit dependent assignments. Set parallel:true only when the project owner allows it (parallel_allowed in list_projects) and same-project work has disjoint intended changes and agreed interfaces. Unknown or paused work stops new assignments for the project; default false retains serial project execution. Use only a node listing this client_project_id in project_ids.","inputSchema":{"type":"object","properties":{"client_project_id":string,"batch_id":string,"parallel":{"type":"boolean","default":false,"description":"Opt in to independent same-project assignments across nodes. All overlapping graphs must opt in."},"tasks":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"object","properties":{"key":string,"node_id":string,"name":string,"model":string,"prompt":string,"after":{"type":"array","items":string},"model_reason":string,"context_tokens":{"type":"integer","minimum":1},"role":{"enum":["implement","fix","review"]},"follow_up":{"type":"object"}},"required":["key","node_id","name","model","prompt"],"additionalProperties":false}}},"required":["client_project_id","batch_id","tasks"],"additionalProperties":false}}),
         json!({"name":"get_client_tasks","description":"Read client graph state and bounded remote handoffs, including offline.","inputSchema":scope,"annotations":{"readOnlyHint":true}}),
         json!({"name":"await_client_tasks","description":"Wait for client graph completion, actionable attention, or timeout. Never replays work.","inputSchema":wait,"annotations":{"readOnlyHint":true}}),
         json!({"name":"cancel_client_task","description":"Cancel an undispatched client task. For running work use the original remote task ID and inspect its outcome.","inputSchema":single}),
-        json!({"name":"reconcile_client_task","description":"Read the known original remote task outcome on the same node after interruption/attention; never resubmit.","inputSchema":single}),
+        json!({"name":"reconcile_client_task","description":"Read the known original Compute task outcome on the same node after interruption/attention; never resubmit. An uncertain API assignment has no remote recovery receipt: owner must inspect files and abandon it in Client.","inputSchema":single}),
     ]
 }
 #[derive(Deserialize)]
@@ -674,12 +713,14 @@ async fn client_queue_call(state:&Shared,message:&Value)->Response{
                 let (local,_)=state.projects.view();
                 if !local.as_array().into_iter().flatten().any(|p|p["id"]==input.client_project_id&&p["enabled"]==true&&p["issue"].is_null()){return Err("Register and approve the local project first".into())}
                 let primary=state.control.view.borrow().node_id.clone();
-                if input.tasks.iter().any(|t|!all_controllers(state).any(|control|{
+                if input.tasks.iter().any(|t|if task_queue::api_node(&t.node_id){
+                    state.projects.api_access(&input.client_project_id,&t.node_id).is_err()||!state.api_catalog.accepts_model(&t.node_id,&t.model)
+                }else{!all_controllers(state).any(|control|{
                     let v=control.view.borrow();
                     !v.busy&&!v.failed_cleanup&&v.node_id.as_deref()==Some(t.node_id.as_str())&&
                     (primary.as_deref()==Some(t.node_id.as_str())||state.projects.worker_allowed(&input.client_project_id,&t.node_id))
-                })){
-                    return Err("Each assignment must select a paired node explicitly authorized for this project".into())
+                })}){
+                    return Err("Each assignment must select an authorized node; API models must be exact discovered IDs".into())
                 }
                 state.queue.enqueue_allowed(input,|id|state.projects.parallel_allowed(id)).map_err(|e|e.to_string())
             },
@@ -737,6 +778,19 @@ pub(super) async fn run_queue(state:Shared)->std::io::Result<()>{
                     synced.retain(|project,remote|queue_handle(&state,&node,project,*remote).is_some());
                     if let Some(work)=state.queue.claim_available(&node,&synced,|project,shared|super::workspace_locks::project_lease(project,shared).is_ok())?{
                         workers.spawn(dispatch_assignment(state.clone(),node,work));
+                    }
+                }
+                let (local,_)=state.projects.view();
+                for api in state.api_catalog.view().as_array().into_iter().flatten(){
+                    let Some(node)=api["id"].as_str() else{continue};
+                    let projects=local.as_array().into_iter().flatten().filter(|p|p["enabled"]==true&&p["issue"].is_null()&&
+                        p["api_grants"].as_array().is_some_and(|g|g.iter().any(|id|id==node)))
+                        .filter_map(|p|p["id"].as_str().map(str::to_owned)).collect::<BTreeSet<_>>();
+                    if projects.is_empty(){continue}
+                    let Some(reservation)=state.api_catalog.reserve(node) else{continue};
+                    if let Some(work)=state.queue.claim_api(node,&projects,&reservation.models,|project,shared|
+                        super::workspace_locks::project_lease(project,shared).is_ok())?{
+                        workers.spawn(executor::execute_api(state.queue.clone(),state.projects.clone(),reservation,work));
                     }
                 }
             }
