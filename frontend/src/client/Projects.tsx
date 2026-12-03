@@ -2,16 +2,19 @@ import {confirmAction} from '../components/confirm';
 import {useState} from 'react';
 import {useClientAction,useStatus,currentStatus} from './state';
 import {Switch} from '../components/Switch';
+import {ClientNodeDuties} from './NodeDuties';
 import type {Status,ProjectApproval,CommandApproval} from './types';
 export function ClientProjects({status}:{status?:Status}){
   const action=useClientAction('projects');
+  const [editing,setEditing]=useState<string>();
+  const dutyProject=status?.projects.find(p=>p.id===editing&&p.enabled);
   const [root,setRoot]=useState(''),[name,setName]=useState(''),[checks,setChecks]=useState(false);
   const disabled=!status||action.pending;
   return <section className="panel"><header className="panel-header"><h2>Проекты</h2><span className="secondary">{status?.projects.length??'—'} · файлы на этом устройстве</span></header>
     <div className="panel-body react-editor-body">
       {status?.projects.map(project=><div key={project.id} className="client-item"><div className="client-item-title"><strong>{project.name}</strong><span className="secondary">{project.enabled?'Разрешён':'Отключён'}</span></div><code>{project.root}</code>
         <p className="secondary">{project.native_checks?'Файлы · проверки с подтверждением':'Доступ к файлам'} · {project.issue|| (status.synced[project.id]?'Lyra project_id: '+status.synced[project.id]:'Ожидает синхронизации')}</p>
-        <div className="react-composer-actions">{(!project.enabled||project.issue)&&<button disabled={disabled} onClick={()=>void action.perform('/local/projects',{root:project.root,native_checks:project.native_checks})}>{project.enabled?'Проверить и включить':'Включить'}</button>}
+        <div className="react-composer-actions">{project.enabled&&!!status.execution_nodes?.length&&<button className="unload" disabled={disabled||status.pairing_busy} onClick={()=>setEditing(project.id)}>Обязанности нод</button>}{(!project.enabled||project.issue)&&<button disabled={disabled} onClick={()=>void action.perform('/local/projects',{root:project.root,native_checks:project.native_checks})}>{project.enabled?'Проверить и включить':'Включить'}</button>}
         {project.enabled&&<button className="unload" disabled={disabled} onClick={async()=>{if(await confirmAction('Отключить проект? Текущая удалённая работа будет остановлена.'))void action.perform('/local/projects/'+encodeURIComponent(project.id)+'/disable',{});}}>Отключить</button>}</div></div>)}
       {!status?.projects.length&&<p className="secondary">{status?'Нет проектов.':'Нет актуальных данных.'}</p>}
       <details><summary>Добавить проект</summary><form className="react-editor-body" onSubmit={async e=>{e.preventDefault();if(disabled||!root.trim())return;if((await action.perform('/local/projects',{root:root.trim(),name:name.trim()||null,native_checks:checks})).ok){setRoot('');setName('');setChecks(false);}}}>
@@ -19,7 +22,8 @@ export function ClientProjects({status}:{status?:Status}){
         <label>Название<input type="text" value={name} maxLength={120} onChange={e=>setName(e.target.value)}/></label>
         <Switch label="Проверки с подтверждением" checked={checks} onChange={setChecks} help="Каждая нативная команда требует разрешения."/>
         <button type="submit" disabled={disabled||!root.trim()}>Добавить проект</button></form></details>
-      <p className="secondary">Codex может создать и зарегистрировать новую папку сам. Для существующей папки потребуется подтверждение.</p>
+      <p className="secondary">Проекты и обязанности сохраняются на этом устройстве, даже без соединения с ПК. Codex может создать новую папку сам; существующая папка требует подтверждения.</p>
+      {status&&dutyProject&&!!status.execution_nodes?.length&&<ClientNodeDuties key={dutyProject.id} status={status} project={dutyProject} onClose={()=>setEditing(undefined)}/>}
       {action.error&&<p className="settings-feedback" data-error="true">{action.error}</p>}
     </div></section>;
 }

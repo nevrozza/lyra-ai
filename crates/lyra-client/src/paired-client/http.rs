@@ -207,8 +207,8 @@ async fn client_chat(State(state): State<Shared>, Json(input): Json<ChatInput>) 
     if !handle.compute_status().is_some_and(|value| value["client_chats"] == true) {
         return Err((StatusCode::SERVICE_UNAVAILABLE, "Update Lyra Compute to use client chats".into()));
     }
-    if matches!(&input.action, ClientChat::SetNodeDuties { .. }) && !handle.compute_status().is_some_and(|value| value["project_node_duties"] == true) {
-        return Err((StatusCode::SERVICE_UNAVAILABLE, "Update Lyra Compute to edit node duties".into()));
+    if matches!(&input.action, ClientChat::SetNodeDuties { .. }) {
+        return Err((StatusCode::CONFLICT, "Node duties are now owned by Lyra Client; refresh the UI".into()));
     }
     if !input.action.valid() {
         return Err((StatusCode::BAD_REQUEST, "Invalid chat action".into()));
@@ -238,6 +238,7 @@ async fn client_chat(State(state): State<Shared>, Json(input): Json<ChatInput>) 
             if reading {
                 let view = state.control.view.borrow().clone();
                 let synced = state.control.synced.borrow().clone();
+                if view.busy { return Err((StatusCode::CONFLICT,"Connection changed".into())); }
                 if let Some(node) = view.node_id.as_deref() {
                     hub::import_legacy(&state.projects,node,&synced,&data).map_err(failed)?;
                 }
@@ -383,10 +384,11 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(mut message):
         }
         return Json(reply).into_response();
     }
-    let Some(handle) = ready_handle(&state) else {
+    let view = state.control.view.borrow().clone();
+    let Some(handle) = ready_handle(&state).filter(|_| !view.busy && !view.failed_cleanup && view.node_id.is_some()) else {
         return (StatusCode::SERVICE_UNAVAILABLE, "Compute PC is not ready").into_response();
     };
-    if let Err(error) = hub::route_compute(&mut message,state.control.view.borrow().node_id.as_deref()) {
+    if let Err(error) = hub::route_compute(&mut message,view.node_id.as_deref()) {
         return tool_reply(&message["id"],Err(error));
     }
     let long = message["method"] == "tools/call" && match message["params"]["name"].as_str() {
@@ -433,7 +435,8 @@ async fn list_client_projects(state: &StateData, message: &Value) -> Response {
         let epoch = handle.local_epoch();
         // Keep the existing host protocol for chat IDs/history. If the host
         // is not available, return local registered projects without IDs.
-        if let Ok(Outcome::Ok(reply)) = handle.call(Rpc::Mcp { message: message.clone() },Duration::from_secs(10)).await {
+        let request = message.clone();
+        if let Ok(Ok(Outcome::Ok(reply))) = tokio::spawn(async move { handle.call(Rpc::Mcp { message: request },Duration::from_secs(10)).await }).await {
             if ready_handle(state).is_some_and(|current| current.local_epoch()==epoch)
                 && node_access::status().is_ok_and(|gate| !gate.blocked) {
                 if let Some(value) = reply["result"]["content"][0]["text"].as_str().and_then(|text| serde_json::from_str::<Value>(text).ok()).filter(|value| value["projects"].is_array()) {
@@ -448,7 +451,9 @@ async fn list_client_projects(state: &StateData, message: &Value) -> Response {
         }
     }
     let (local,_) = state.projects.view();
-    let nodes = hub::nodes(&view,remote.is_some());
+    let current = state.control.view.borrow().clone();
+    if current.node_id != view.node_id || current.busy { remote = None; }
+    let nodes = hub::nodes(&current,remote.is_some());
     tool_reply(id,Ok(hub::catalog(&local,&nodes,&synced,remote.as_ref())))
 }
 
@@ -479,12 +484,11 @@ fn register_project(state: &StateData, message: &Value) -> Response {
         let input: RegisterProject = serde_json::from_value(message["params"]["arguments"].clone())
             .map_err(|error| error.to_string())?;
         let gate = node_access::status().map_err(|error| error.to_string())?;
-        if input.create {
-            let view = state.control.view.borrow();
-            if view.endpoint.is_none() || view.busy || view.failed_cleanup || view.credential_error || gate.blocked {
-                return Err("Pair a PC and restore healthy workspace access before creating a project".into());
-            }
+        if input.create && state.control.view.borrow().failed_cleanup {
+            return Err("Resolve the previous workspace cleanup before creating a project".into());
         }
+        // Local folder registration is independent of the compute connection.
+        // The existing access gate still controls publishing the manifest.
         let synced = if ready_handle(state).is_some() && !gate.blocked {
             state.control.synced.borrow().clone()
         } else { BTreeMap::new() };

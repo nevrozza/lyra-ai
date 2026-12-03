@@ -1,9 +1,10 @@
 // Minimal typed projections of the existing Rust API. Extend with each
 // migrated feature; never invent an alternate server-side catalog.
-export interface ExecutionNode {id:string;kind:string;name:string;providers:string[];workspace_mode:string;parallel:{ollama_max_tasks:number;ollama_max_models:number;rustingstrata_max_tasks:number;requires_resource_admission:boolean}}
+export interface ExecutionNode {id:string;kind:string;name:string;endpoint?:string;status?:string;providers:string[];workspace_mode:string;parallel:{ollama_max_tasks:number;ollama_max_models:number;rustingstrata_max_tasks:number;requires_resource_admission:boolean}}
 export interface Catalog { projects: Project[]; execution_nodes?:ExecutionNode[] }
 export interface Project {
   id: number;
+  client_project_id?:string;
   name: string;
   folders: string[];
   node_duties?:Record<string,string>;

@@ -2,7 +2,7 @@ import {useState,useRef} from 'react';
 import {Dialog} from './Dialog';
 import type {ExecutionNode,Project} from '../api/types';
 
-export function NodeDutiesEditor({project,nodes,onClose,onSave}:{project:Project;nodes:ExecutionNode[];onClose():void;onSave(node:string,duties:string):Promise<string>}){
+export function NodeDutiesEditor({project,nodes,onClose,onSave}:{project:Pick<Project,'name'|'node_duties'>;nodes:ExecutionNode[];onClose():void;onSave(node:string,duties:string):Promise<string>}){
  const [saved,setSaved]=useState<Record<string,string>>(()=>({...project.node_duties}));
  const [drafts,setDrafts]=useState<Record<string,string>>(()=>({...project.node_duties}));
  const [pending,setPending]=useState<string>(),busy=useRef(false);
@@ -22,7 +22,7 @@ export function NodeDutiesEditor({project,nodes,onClose,onSave}:{project:Project
   <p className="secondary">{project.name}</p>
   <p className="secondary">Опиши, какие задачи лучше поручать каждому вычислительному исполнителю. Оркестратор сам выбирает ноды, модели и порядок выполнения. Это не разрешения на доступ к файлам.</p>
   {nodes.map(node=>{const value=drafts[node.id]??'',length=new TextEncoder().encode(value.trim()).length,valid=length<=8000&&!value.includes('\0'),changed=value.trim()!==(saved[node.id]??'');return <section className="node-duty-card" key={node.id}>
-    <strong>{node.name}</strong>
+    <strong>{node.name}</strong>{node.status&&<p className="secondary">{node.status==='ready'?'Подключена':'Не в сети'}</p>}
     <p className="secondary">{node.workspace_mode==='paired'?'Защищённое удалённое исполнение · последовательно':'Локальное исполнение · параллельность зависит от ресурсов'}</p>
     <p className="secondary">Ollama: до {node.parallel.ollama_max_tasks} задач / {node.parallel.ollama_max_models} моделей · RustingStrata: до {node.parallel.rustingstrata_max_tasks} задачи</p>
     <label>Обязанности<textarea rows={4} value={value} disabled={!!pending} onChange={event=>setDrafts(old=>({...old,[node.id]:event.target.value}))} placeholder="Например: реализация функциональности, исправление ошибок, тесты…"/></label>

@@ -464,3 +464,20 @@ impl Live {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod hub_policy_tests {
+    use super::*;
+    #[test]
+    fn legacy_entry_without_duties_loads() {
+        let entry:Entry=serde_json::from_value(json!({"id":"a","name":"Project","root":"/tmp/project","identity":"test","enabled":true,"native_checks":false})).unwrap();
+        assert!(entry.node_duties.is_empty());
+    }
+    #[test]
+    fn node_duties_identity_and_size_validation() {
+        let node=format!("pc:{}", "a".repeat(64));
+        assert!(validate_duties(&node,"").is_ok());
+        assert!(validate_duties("compute","legacy").is_err());
+        assert!(validate_duties(&node,&"x".repeat(8001)).is_err());
+    }
+}

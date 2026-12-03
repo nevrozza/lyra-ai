@@ -22,8 +22,9 @@ export function ClientConnection({status}:{status?:Status}){
     const result=await action.perform('/local/probe',{endpoint:address});
     if(result.ok){const time=Date.now();setNow(time);setChecked({endpoint:address,until:time+300000});}
   }
-  return <section className="panel"><header className="panel-header"><h2>Подключение к ПК</h2></header><div className="panel-body react-editor-body">
-    {status?.compute_endpoint&&<div className="client-item"><strong>Вычислительный компьютер</strong><code>{status.compute_endpoint}</code><span className="secondary">{status.transport==='ready'?'Подключён · вычисления на ПК':'Ожидаем соединение с ПК'}</span></div>}
+  return <section className="panel"><header className="panel-header"><h2>Вычислительные ноды</h2></header><div className="panel-body react-editor-body">
+    <p className="secondary">Lyra Client хранит проекты и управляет подключениями исполнителей. Пока доступна одна Compute-нода.</p>
+    {status?.execution_nodes?.map(node=><div key={node.id} className="client-item"><div className="client-item-title"><strong>{node.name}</strong><span className="secondary">{node.status==='ready'?'Подключена':'Не в сети'}</span></div><code>{node.endpoint}</code><span className="secondary">{node.providers.join(' · ')}</span></div>)}
     {!paired&&!status?.credential_error&&<>
       <div className="lyra-pairing-steps" aria-label="Этапы сопряжения"><span data-active={!verified}>1 · Проверка адреса</span><span data-active={verified}>2 · Код сопряжения</span></div>
       <form className="react-editor-body" onSubmit={e=>{e.preventDefault();if(!locked&&address)void probe();}}>
