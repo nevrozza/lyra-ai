@@ -28,7 +28,7 @@ pub(super) struct StateData {
     pub(super) projects: Arc<projects::Live>,
     pub(super) control: connection::Controller,
     pub(super) additional: Vec<connection::Controller>,
-    pub(super) queue: task_queue::Queue,
+    pub(super) queue: Arc<task_queue::Queue>,
     pub(super) pairing_lock: tokio::sync::Mutex<()>,
     // Long-running waits must leave room for task status/cancellation.
     pub(super) long_calls: Arc<tokio::sync::Semaphore>,
@@ -688,7 +688,7 @@ pub(super) async fn run_queue(state:Shared)->std::io::Result<()>{
                     if view.busy||view.failed_cleanup||control.ready_handle().is_none(){continue}
                     let mut synced=control.synced.borrow().clone();
                     synced.retain(|project,remote|queue_handle(&state,&node,project,*remote).is_some());
-                    if let Some(work)=state.queue.claim(&node,&synced)?{
+                    if let Some(work)=state.queue.claim_available(&node,&synced,|project|super::node::project_lease(project).is_ok())?{
                         workers.spawn(dispatch_assignment(state.clone(),node,work));
                     }
                 }
