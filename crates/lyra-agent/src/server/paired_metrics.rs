@@ -62,7 +62,7 @@ async fn snapshot(app: &Arc<App>, host: &Host, device: &str) -> Value {
     let resident=serde_json::to_value(&residency).unwrap_or_default();
     let advertised=metrics.installed_models().into_iter().flatten().take(MAX_MODELS).cloned()
         .chain(strata.iter().flatten().take(MAX_MODELS).cloned())
-        .chain(loaded.iter().flatten().filter_map(|m|m["name"].as_str().map(str::to_owned)))
+        .chain(metrics.models.iter().flatten().take(32).map(|model|model.name.clone()))
         .chain(resident["model"].as_str().map(str::to_owned));
     let labels=paired_labels(&app.catalog_cache.lock().await.display_labels(),advertised);
     let (active, busy) = app.global_activity();
