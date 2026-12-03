@@ -134,7 +134,7 @@ impl Toolset for ProjectTools<'_,'_>{
         self.validate(name,&args)?;
         if name=="finish_task"{
             self.finish()?;
-            self.receipt=Some(json!({"status":args["status"],"summary":args["summary"],"confirmed_mutation_paths":self.mutations}));
+            self.receipt=Some(json!({"status":args["status"],"summary":args["summary"],"confirmed_mutation_count":self.mutations.len(),"confirmed_mutation_paths":self.mutations.iter().take(24).collect::<Vec<_>>(),"paths_truncated":self.mutations.len()>24}));
             return Ok(json!({"ok":true,"message":"Confirmation recorded; return the final handoff without additional tool calls"}))
         }
         let path=args["path"].as_str().unwrap().to_owned();
