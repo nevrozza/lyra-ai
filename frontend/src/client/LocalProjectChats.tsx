@@ -4,6 +4,7 @@ import {clientRequest} from './api';
 import {ApiError} from '../api/read';
 import {clientQueries} from './state';
 import {ClientTaskQueue} from './ClientTaskQueue';
+import {ProjectArchive} from './ProjectArchive';
 import {ModelSelect} from '../components/ModelSelect';
 import {Markdown} from '../components/Markdown';
 import {confirmAction} from '../components/confirm';
@@ -123,5 +124,5 @@ export function LocalProjectChats({status,visible,compact,showQueue,onManage}:{s
     </form>}
    </article>
   </div>
- </section>{showQueue&&id&&<ClientTaskQueue key={id} status={status} projectId={id}/>}</>;
+ </section>{id&&<ProjectArchive key={id} status={status} projectId={id} visible={visible}/>}{showQueue&&id&&<ClientTaskQueue key={id} status={status} projectId={id}/>}</>;
 }
