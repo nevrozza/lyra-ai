@@ -16,6 +16,7 @@ use super::{node_access, projects, workspace};
 #[derive(Clone, Default)]
 pub(super) struct View {
     pub endpoint: Option<SocketAddr>,
+    pub node_id: Option<String>,
     pub probed_endpoint: Option<SocketAddr>,
     pub busy: bool,
     pub error: Option<String>,
@@ -82,6 +83,7 @@ impl Controller {
         let (synced, synced_rx) = watch::channel(BTreeMap::new());
         let (view, view_rx) = watch::channel(View {
             endpoint: initial.as_ref().map(|value| value.peer.endpoint()),
+            node_id: initial.as_ref().map(|value| format!("pc:{}", value.peer.fingerprint())),
             credential_error,
             error: credential_error.then(|| "Saved pairing cannot be read. Forget it locally and revoke the old pairing on the PC.".into()),
             ..View::default()
@@ -163,7 +165,7 @@ impl Manager {
                     }
                     self.view.send_modify(|view| { view.busy = true; view.error = None; });
                     let result = self.apply(command.action, &mut running).await;
-                    let endpoint = self.store.load().map(|saved| saved.map(|value| value.peer.endpoint()));
+                    let endpoint = self.store.load().map(|saved| saved.map(|value| (value.peer.endpoint(), format!("pc:{}",value.peer.fingerprint()))));
                     if endpoint.is_err() && running.is_some() {
                         // Do not continue a live connection with a now
                         // unreadable record, even if it worked at startup.
@@ -176,11 +178,13 @@ impl Manager {
                         view.busy = false;
                         match endpoint {
                             Ok(endpoint) => {
-                                view.endpoint = endpoint;
+                                view.node_id = endpoint.as_ref().map(|(_,id)| id.clone());
+                                view.endpoint = endpoint.map(|(address,_)| address);
                                 view.credential_error = false;
                             }
                             Err(_) => {
                                 view.endpoint = None;
+                                view.node_id = None;
                                 view.credential_error = true;
                                 view.error = Some("Saved pairing cannot be read. Forget it locally and revoke the old pairing on the PC.".into());
                             }

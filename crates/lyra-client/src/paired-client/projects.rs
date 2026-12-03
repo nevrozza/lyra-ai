@@ -10,7 +10,8 @@ use serde::{Deserialize, Serialize};
 use super::{workspace_policy::WorkspaceProfile, node, remote_fs, remote_workspaces};
 
 const MAX_PROJECTS: usize = 64;
-const MAX_RECORD: u64 = 512 * 1024;
+const MAX_RECORD: u64 = 16 * 1024 * 1024;
+const MAX_DUTY_NODES: usize = 16;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -21,6 +22,9 @@ struct Entry {
     identity: String,
     enabled: bool,
     native_checks: bool,
+    // Empty values are intentional clears, not missing legacy settings.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    node_duties: BTreeMap<String,String>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -37,6 +41,17 @@ pub(super) struct Approved {
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::other(message.into())
+}
+
+fn valid_node_id(id: &str) -> bool {
+    id.strip_prefix("pc:").is_some_and(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+}
+
+fn validate_duties(id: &str, text: &str) -> io::Result<()> {
+    if !valid_node_id(id) || text.len() > 8000 || text.contains('\0') {
+        return Err(invalid("Invalid node identity or duties"));
+    }
+    Ok(())
 }
 
 fn overlap(a: &Path, b: &Path) -> bool {
@@ -83,6 +98,8 @@ impl Registry {
         }).collect();
         remote_workspaces::validate(&roots)?;
         for (index, entry) in self.entries.iter().enumerate() {
+            if entry.node_duties.len() > MAX_DUTY_NODES { return Err(invalid("Too many saved node duties")); }
+            for (id,text) in &entry.node_duties { validate_duties(id,text)?; }
             if !entry.root.is_absolute() || entry.root.to_str().is_none() || entry.identity.is_empty()
                 || entry.identity.len() > 256 || self.entries[..index].iter().any(|old| overlap(&old.root, &entry.root)) {
                 return Err(invalid("Invalid or overlapping registered projects"));
@@ -93,6 +110,7 @@ impl Registry {
 
     fn save(&self, data: &Path) -> io::Result<()> {
         self.validate()?;
+        if serde_json::to_vec_pretty(self)?.len() as u64 > MAX_RECORD { return Err(invalid("Client project registry is full")); }
         crate::storage::write_json_pretty(&path(data), self)
     }
 
@@ -123,7 +141,7 @@ impl Registry {
             getrandom::fill(&mut random).map_err(|error| invalid(error.to_string()))?;
             let id = random.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
             let name = name.unwrap_or_else(|| root.file_name().unwrap_or_default().to_string_lossy().into_owned());
-            self.entries.push(Entry { id: id.clone(), name, root, identity, enabled: true, native_checks });
+            self.entries.push(Entry { id: id.clone(), name, root, identity, enabled: true, native_checks, node_duties: BTreeMap::new() });
             Ok(id)
         }
     }
@@ -139,7 +157,7 @@ impl Registry {
     pub(super) fn view(&self) -> serde_json::Value {
         serde_json::Value::Array(self.entries.iter().map(|entry| serde_json::json!({
             "id": entry.id, "name": entry.name, "root": entry.root,
-            "enabled": entry.enabled, "native_checks": entry.native_checks,
+            "enabled": entry.enabled, "native_checks": entry.native_checks, "node_duties": entry.node_duties,
         })).collect())
     }
 
@@ -228,6 +246,43 @@ impl Live {
             }
         }
         (projects, json!(pending))
+    }
+
+    // Routing metadata is owned by this client and editable without a live
+    // compute connection. This does not grant filesystem access.
+    pub(super) fn set_node_duties(&self, project_id: &str, node_id: &str, duties: &str) -> io::Result<String> {
+        let duties = duties.trim();
+        validate_duties(node_id, duties)?;
+        let mut local = self.local.lock().expect("local projects");
+        let mut next = local.registry.clone();
+        let entry = next.entries.iter_mut().find(|p| p.id == project_id && p.enabled)
+            .ok_or_else(|| invalid("Unknown or disabled local project"))?;
+        if entry.node_duties.get(node_id).is_some_and(|old| old == duties) { return Ok(duties.into()); }
+        entry.node_duties.insert(node_id.into(), duties.into());
+        next.save(&self.data)?;
+        local.registry = next;
+        Ok(duties.into())
+    }
+
+    // Migrate old per-host descriptions only for the authenticated PC and
+    // its manifest mapping. Never overwrite an owner edit or explicit clear.
+    pub(super) fn import_node_duties(&self, node_id: &str, legacy: &BTreeMap<String,String>) -> io::Result<()> {
+        let mut local = self.local.lock().expect("local projects");
+        let mut next = local.registry.clone();
+        let mut changed = false;
+        for entry in next.entries.iter_mut().filter(|p| p.enabled) {
+            if let Some(text) = legacy.get(&entry.id) {
+                if text.is_empty() || entry.node_duties.contains_key(node_id) { continue; }
+                validate_duties(node_id,text)?;
+                entry.node_duties.insert(node_id.into(),text.clone());
+                changed = true;
+            }
+        }
+        if changed {
+            next.save(&self.data)?;
+            local.registry = next;
+        }
+        Ok(())
     }
 
     fn expire(local: &mut Local) {
@@ -407,5 +462,22 @@ impl Live {
         self.updates.send_replace(Arc::new(approved));
         local.pending.retain(|request| request.root != root);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod hub_policy_tests {
+    use super::*;
+    #[test]
+    fn legacy_entry_without_duties_loads() {
+        let entry:Entry=serde_json::from_value(json!({"id":"a","name":"Project","root":"/tmp/project","identity":"test","enabled":true,"native_checks":false})).unwrap();
+        assert!(entry.node_duties.is_empty());
+    }
+    #[test]
+    fn node_duties_identity_and_size_validation() {
+        let node=format!("pc:{}", "a".repeat(64));
+        assert!(validate_duties(&node,"").is_ok());
+        assert!(validate_duties("compute","legacy").is_err());
+        assert!(validate_duties(&node,&"x".repeat(8001)).is_err());
     }
 }

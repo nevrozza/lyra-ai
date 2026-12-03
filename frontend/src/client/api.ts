@@ -13,7 +13,7 @@ export function initializeOwner(){
   }catch{ownerToken=fragment||null;if(fragment)history.replaceState(null,'',location.pathname+location.search);}
 }
 const readPaths=new Set(['/local/status','/local/viewer']);
-const writePaths=new Set(['/local/token','/local/probe','/local/pair','/local/forget','/local/endpoint','/local/reconnect','/local/engine','/local/access','/local/projects','/local/chat']);
+const writePaths=new Set(['/local/token','/local/probe','/local/pair','/local/forget','/local/endpoint','/local/reconnect','/local/engine','/local/access','/local/projects','/local/chat','/local/node-duties']);
 export function clientPathAllowed(path:string,post:boolean){
   return post?writePaths.has(path)||/^\/local\/(?:projects\/[A-Za-z0-9_-]+\/disable|project-approvals\/[A-Za-z0-9_-]+|approvals\/[A-Za-z0-9_-]+(?:\/stop)?)$/.test(path):readPaths.has(path);
 }

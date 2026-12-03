@@ -31,6 +31,8 @@ mod workspace;
 mod http;
 #[path = "paired-client/connection.rs"]
 mod connection;
+#[path = "paired-client/hub.rs"]
+mod hub;
 
 #[derive(Parser)]
 #[command(name = "lyra-client", about = "Local Lyra workspace and MCP client")]

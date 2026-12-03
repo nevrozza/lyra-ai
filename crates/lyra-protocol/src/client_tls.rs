@@ -111,6 +111,7 @@ impl Peer {
     }
 
     pub fn endpoint(&self) -> SocketAddr { self.endpoint }
+    pub fn fingerprint(&self) -> String { fingerprint(&self.certificate) }
     pub fn certificate_der(&self) -> &[u8] { &self.certificate }
 
     async fn tls(&self) -> io::Result<client::TlsStream<TcpStream>> {
