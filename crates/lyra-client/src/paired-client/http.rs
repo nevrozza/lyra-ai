@@ -107,7 +107,7 @@ fn all_controllers(state: &StateData) -> impl Iterator<Item=&connection::Control
     std::iter::once(&state.control).chain(state.additional.iter())
 }
 
-fn execution_nodes(state: &StateData, _legacy_ready: bool) -> Value {
+fn execution_nodes(state: &StateData) -> Value {
     let gate=node_access::status().is_ok_and(|gate|!gate.blocked);
     let mut nodes=json!([]);
     for (slot,control) in all_controllers(state).enumerate(){
@@ -240,7 +240,7 @@ async fn status(State(state): State<Shared>) -> Result<Json<Value>, ApiError> {
     Ok(Json(json!({
         "transport": transport,
         "compute_status": compute_status,
-        "execution_nodes": execution_nodes(&state,handle.is_some() && access),
+        "execution_nodes": execution_nodes(&state),
         "compute_slots": state.additional.iter().enumerate().map(|(index,control)|slot_view(index+1,control)).collect::<Vec<_>>(),
         "compute_nodes": all_controllers(&state).enumerate().map(|(slot,control)|slot_view(slot,control)).collect::<Vec<_>>(),
         "chat_epoch": chat_epoch,
@@ -531,7 +531,7 @@ async fn client_chat(State(state): State<Shared>, Json(input): Json<ChatInput>) 
                     hub::import_legacy(&state.projects,node,&synced,&data).map_err(failed)?;
                 }
                 let (local,_) = state.projects.view();
-                let nodes = execution_nodes(&state,true);
+                let nodes = execution_nodes(&state);
                 let catalog = hub::catalog(&local,&nodes,&synced,Some(&data));
                 // Only synchronized rows with actual host chats enter the
                 // legacy chat screen; offline projects are in the local list.
@@ -671,7 +671,7 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(mut message):
         return register_project(&state, &message);
     }
     if message["method"] == "tools/call" && message["params"]["name"] == "list_execution_nodes" {
-        return tool_reply(&message["id"],Ok(json!({"execution_nodes":execution_nodes(&state,ready_handle(&state).is_some() && node_access::status().is_ok_and(|gate| !gate.blocked))})));
+        return tool_reply(&message["id"],Ok(json!({"execution_nodes":execution_nodes(&state)})));
     }
     if message["method"] == "tools/call" && matches!(message["params"]["name"].as_str(),Some("enqueue_client_tasks"|"get_client_tasks"|"await_client_tasks"|"cancel_client_task"|"reconcile_client_task")) {
         return client_queue_call(&state,&message).await;
@@ -686,7 +686,7 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(mut message):
         let mut instructions = lyra_protocol::mcp::compute_instructions(
             "CLIENT_HUB: this client owns project registration, node identity and duties. list_execution_nodes and list_projects work offline. Use inspect(node_id) for each adapter's capabilities. API inspect returns its exact discovered catalog and limitations; no GPU or Auto evidence.");
         instructions= instructions.replace("external or parallel steps","external or parallel steps within a single Compute host call");
-        instructions.push_str("\nThe orchestrator owns cross-node scheduling: inspect project policy, live node schedule and model evidence; explicitly assign independent branches to distinct eligible nodes and submit one Client graph with parallel:true and real after dependencies. A ready connection is not necessarily idle. Client enforces admission, FIFO and file safety; it never chooses a substitute model or node.\nPaired workflow: register_project is the current Codex project directory. Use register_project with create:true to create a missing project directory without a separate approval (existing parent required). Existing unregistered folders require owner approval. For new client graphs use the stable client_project_id and project_ids on execution_nodes. For existing task inspection, await, cancellation or retry use node_id and client_project_id together to reach the original authorized node; numeric project_id alone retains primary-PC compatibility. Do not retry denied or unavailable access without owner authorization. Read the local orchestrator guide for the exact workflow.");
+        instructions.push_str("\nThe orchestrator owns cross-node scheduling: inspect project policy, live node schedule and model evidence; explicitly assign independent branches to distinct eligible nodes and submit one Client graph with parallel:true and real after dependencies. A ready connection is not necessarily idle. Client enforces admission, FIFO and file safety; it never chooses a substitute model or node.\nPaired workflow: register_project is the current Codex project directory. Use register_project with create:true to create a missing project directory without a separate approval (existing parent required). Existing unregistered folders require owner approval. Registering a folder does not authorize any node, including the first Compute. The owner must grant each intended node explicitly. For new client graphs use the stable client_project_id and project_ids on execution_nodes. For existing task inspection, await, cancellation or retry use node_id and client_project_id together to reach the original authorized node; numeric project_id alone retains primary-PC compatibility. Do not retry denied or unavailable access without owner authorization. Read the local orchestrator guide for the exact workflow.");
         instructions
     }) {
         if message["method"] == "tools/list" {
@@ -705,7 +705,7 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(mut message):
     }
     if message["method"]=="tools/call"&&message["params"]["name"]=="inspect"{
         if let Some(node)=message["params"]["arguments"]["node_id"].as_str().filter(|id|task_queue::api_node(id)){
-            let nodes=execution_nodes(&state,false);
+            let nodes=execution_nodes(&state);
             let row=nodes.as_array().into_iter().flatten().find(|row|row["id"]==node);
             return tool_reply(&message["id"],row.cloned().ok_or_else(||"Unknown API connection".into()));
         }
@@ -947,7 +947,7 @@ async fn list_client_projects(state: &StateData, message: &Value) -> Response {
     let (local,_) = state.projects.view();
     let current = state.control.view.borrow().clone();
     if current.node_id != view.node_id || current.busy { remote = None; }
-    let nodes = execution_nodes(state,ready_handle(state).is_some() && node_access::status().is_ok_and(|gate|!gate.blocked));
+    let nodes = execution_nodes(state);
     let mut catalog=hub::catalog(&local,&nodes,&synced,remote.as_ref());
     let (_,projects)=state.queue.scheduling_snapshot();
     for row in catalog["projects"].as_array_mut().into_iter().flatten(){
@@ -984,7 +984,7 @@ fn register_project(state: &StateData, message: &Value) -> Response {
         let input: RegisterProject = serde_json::from_value(message["params"]["arguments"].clone())
             .map_err(|error| error.to_string())?;
         let gate = node_access::status().map_err(|error| error.to_string())?;
-        if input.create && state.control.view.borrow().failed_cleanup {
+        if input.create && all_controllers(state).any(|c|c.view.borrow().failed_cleanup) {
             return Err("Resolve the previous workspace cleanup before creating a project".into());
         }
         // Local folder registration is independent of the compute connection.
