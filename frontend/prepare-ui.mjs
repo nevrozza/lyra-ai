@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, readFileSync, readdirSync, writeFileSync, rmSync, renameSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, readdirSync, writeFileSync, rmSync, renameSync, realpathSync } from 'node:fs';
 import { join, relative, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
@@ -94,6 +94,6 @@ function prepare() {
   atomicStamp(stamp,{input:inputHash,output:outputDigest()});
   console.log('React UI prepared for Rust embedding.');
 }
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1])) {
   try { prepare(); } catch (error) { console.error(error.message); process.exitCode = 1; }
 }
