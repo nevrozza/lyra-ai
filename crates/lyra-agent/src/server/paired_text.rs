@@ -4,7 +4,7 @@ use std::{sync::Arc,time::Duration};
 use lyra_protocol::client_link::{Outcome,TextMessage,valid_text_request};
 use serde_json::{Value,json};
 use tokio::sync::{mpsc,watch};
-use super::{App,compute_inference::Broker,context_policy::plan_context,providers::ModelRef,projects};
+use super::{App,compute_inference::Broker,context_policy::plan_context,providers::{ModelRef,Provider},projects};
 use crate::run::{DelegationScope,RunPhase};
 
 pub(super) struct Stream{
@@ -94,12 +94,15 @@ async fn run(app:Arc<App>,requested:String,messages:Vec<TextMessage>,tx:&mpsc::S
     let mut broker=Broker::new(&provider,&backend)?;
     let mut body=json!({"model":backend,"messages":messages,"stream":true});
     // Use the effective model setting, never a peer-provided provider option.
+    if provider.token_limit=="minus-one"{body["max_tokens"]=json!(-1);}
     if let Some(think)=think{
-        body["reasoning_effort"]=match think{
-            crate::ollama::Think::Enabled(true)=>json!("high"),
-            crate::ollama::Think::Enabled(false)=>json!("none"),
-            crate::ollama::Think::Level(level)=>json!(level),
-        };
+        match (engine,think){
+            (Provider::RustingStrata,crate::ollama::Think::Enabled(enabled))=>body["chat_template_kwargs"]=json!({"enable_thinking":enabled}),
+            (Provider::RustingStrata,crate::ollama::Think::Level(_))=>{},
+            (Provider::Ollama,crate::ollama::Think::Enabled(true))=>body["reasoning_effort"]=json!("medium"),
+            (Provider::Ollama,crate::ollama::Think::Enabled(false))=>body["reasoning_effort"]=json!("none"),
+            (Provider::Ollama,crate::ollama::Think::Level(level))=>body["reasoning_effort"]=json!(level),
+        }
     }
     app.task.send_modify(|s|{s.set_delegation_phase(id,RunPhase::AwaitingProvider);});
     let result=async{
