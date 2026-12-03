@@ -61,6 +61,7 @@ pub(super) fn routes(state: Shared) -> Router {
         .route("/local/api-connections",post(add_api_connection))
         .route("/local/api-connections/probe",post(probe_api_connection))
         .route("/local/api-connections/remove",post(remove_api_connection))
+        .route("/local/api-chat",post(api_chat))
         .route("/local/viewer", get(viewer_status))
         .route("/local/token", post(token))
         .route("/local/probe", post(probe))
@@ -234,6 +235,24 @@ async fn status(State(state): State<Shared>) -> Result<Json<Value>, ApiError> {
     })))
 }
 
+#[derive(Deserialize)]
+#[serde(tag="action",rename_all="snake_case",deny_unknown_fields)]
+enum ApiChat{
+    Read{id:String},
+    Start{id:String,model:String,prompt:String,request_id:String},
+    Stop{id:String,request_id:String},
+    Clear{id:String},
+}
+async fn api_chat(State(state):State<Shared>,Json(input):Json<ApiChat>)->Result<Json<Value>,ApiError>{
+    let catalog=&state.api_catalog;
+    let value=match input{
+        ApiChat::Read{id}=>catalog.chat_view(&id),
+        ApiChat::Start{id,model,prompt,request_id}=>catalog.chat_start(&id,model,prompt,request_id),
+        ApiChat::Stop{id,request_id}=>catalog.chat_stop(&id,&request_id).and_then(|_|catalog.chat_view(&id)),
+        ApiChat::Clear{id}=>catalog.chat_clear(&id).and_then(|_|catalog.chat_view(&id)),
+    }.map_err(failed)?;
+    Ok(Json(value))
+}
 async fn add_api_connection(State(state):State<Shared>,Json(input):Json<api_catalog::Add>)->Result<StatusCode,ApiError>{
     state.api_catalog.add(input).map_err(failed)?;Ok(StatusCode::NO_CONTENT)
 }
