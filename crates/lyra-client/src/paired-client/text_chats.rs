@@ -44,7 +44,8 @@ struct Data{chats:Vec<Chat>}
 struct State{data:Data,active:BTreeMap<String,Arc<AtomicBool>>,storage_failed:bool}
 pub(super) struct Chats{path:PathBuf,state:Mutex<State>}
 struct Run{project:String,chat:String,request:String,model:String,messages:Vec<Value>,stop:Arc<AtomicBool>}
-enum Adapter{Api(Reservation),Compute(Handle)}
+enum Adapter{Api(Reservation),Compute(Handle),Webui(Arc<super::webui_session::Reservation>)}
+fn text_node(id:&str)->bool{task_queue::node_id(id)||super::webui_session::webui_node(id)}
 
 fn save(path:&Path,data:&Data)->io::Result<()>{
     if serde_json::to_vec(data)?.len()>MAX_DISK{return Err(invalid("Text chat storage is full"))}
@@ -104,7 +105,7 @@ impl Chats{
             if !identity(&c.id)||!identity(&c.project)||!name_ok(&c.name)||!ids.insert(c.id.clone())||c.turns.len()>MAX_TURNS{return Err(invalid("Invalid saved text chat"))}
             let mut requests=BTreeSet::new();
             for t in &mut c.turns{
-                if !request_id(&t.request_id)||!requests.insert(t.request_id.clone())||!task_queue::node_id(&t.node_id)||!prompt_ok(&t.prompt)||t.model.trim().is_empty()||t.model.len()>512||t.text.len()>MAX_OUTPUT||t.reasoning.len()>MAX_OUTPUT{return Err(invalid("Invalid saved text turn"))}
+                if !request_id(&t.request_id)||!requests.insert(t.request_id.clone())||!text_node(&t.node_id)||!prompt_ok(&t.prompt)||t.model.trim().is_empty()||t.model.len()>512||t.text.len()>MAX_OUTPUT||t.reasoning.len()>MAX_OUTPUT{return Err(invalid("Invalid saved text turn"))}
                 if t.status==Phase::Running{
                     t.status=Phase::Interrupted;t.error=Some("Client stopped during generation; request will not be replayed".into());recovered=true;
                 }
@@ -143,7 +144,7 @@ impl Chats{
         Ok(None)
     }
     fn begin(&self,input:ChatSend)->io::Result<(Value,Option<Run>)>{
-        if !request_id(&input.request_id)||!prompt_ok(&input.prompt)||!task_queue::node_id(&input.node_id)||input.model.trim().is_empty()||input.model.len()>512{return Err(invalid("Invalid text chat message or execution node"))}
+        if !request_id(&input.request_id)||!prompt_ok(&input.prompt)||!text_node(&input.node_id)||input.model.trim().is_empty()||input.model.len()>512{return Err(invalid("Invalid text chat message or execution node"))}
         let mut s=self.state.lock().expect("text chats");
         let c=chat(&s.data,&input.project_id,&input.chat_id)?;
         if let Some(t)=c.turns.iter().find(|t|t.request_id==input.request_id){
@@ -207,6 +208,9 @@ impl Chats{
         if !handle.compute_status().is_some_and(|s|s["text_stream"]==true){return Err(invalid("Update selected Compute to support text streaming"))}
         self.start_adapter(input,Adapter::Compute(handle),admission)
     }
+    pub(super) fn start_webui(self:&Arc<Self>,input:ChatSend,reservation:super::webui_session::Reservation,admission:Admission)->io::Result<Value>{
+        self.start_adapter(input,Adapter::Webui(Arc::new(reservation)),admission)
+    }
     fn start_adapter(self:&Arc<Self>,input:ChatSend,adapter:Adapter,admission:Admission)->io::Result<Value>{
         admission.check()?;
         let (initial,run)=self.begin(input)?;
@@ -217,14 +221,16 @@ impl Chats{
             // Clone only the transport inputs; retain the API reservation until final persistence.
             let profile=match &adapter{Adapter::Api(r)=>Some(r.profile.clone()),_=>None};
             let handle=match &adapter{Adapter::Compute(h)=>Some(h.clone()),_=>None};
+            let webui=match &adapter{Adapter::Webui(r)=>Some(r.clone()),_=>None};
             let result=tokio::task::spawn_blocking(move||{
                 guard.check()?;
                 let publish=|out:&Output|{
                     if guard.revoked(){active.stop.store(true,Ordering::Release);}else{worker.publish(&active,out);}
                 };
-                match (profile,handle){
-                    (Some(profile),None)=>api_stream::generate_round(&profile,&active.model,&active.messages,api_stream::Options::default(),&[],&active.stop,publish),
-                    (None,Some(handle))=>super::compute_text::generate(handle,&active.project,&active.model,&active.messages,&guard,&active.stop,publish),
+                match (profile,handle,webui){
+                    (Some(profile),None,None)=>api_stream::generate_round(&profile,&active.model,&active.messages,api_stream::Options::default(),&[],&active.stop,publish),
+                    (None,Some(handle),None)=>super::compute_text::generate(handle,&active.project,&active.model,&active.messages,&guard,&active.stop,publish),
+                    (None,None,Some(reservation))=>reservation.generate(&active.model,&active.messages,&guard,&active.stop,publish),
                     _=>Err(invalid("Invalid text adapter")),
                 }
             }).await.unwrap_or_else(|_|Err(invalid("Text generation worker failed")));
