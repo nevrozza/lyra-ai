@@ -10,7 +10,8 @@ const MAX_BATCHES:usize=128;
 fn invalid(s:impl Into<String>)->io::Error { io::Error::other(s.into()) }
 fn key(s:&str)->bool { (1..=80).contains(&s.len())&&s.bytes().all(|b|b.is_ascii_alphanumeric()||b"._-".contains(&b)) }
 fn project_id(s:&str)->bool { s.len()==32&&s.bytes().all(|b|b.is_ascii_hexdigit()&&!b.is_ascii_uppercase()) }
-fn node_id(s:&str)->bool { s.strip_prefix("pc:").is_some_and(|id|id.len()==64&&id.bytes().all(|b|b.is_ascii_hexdigit()&&!b.is_ascii_uppercase())) }
+pub(super) fn api_node(s:&str)->bool {s.strip_prefix("api:").is_some_and(project_id)}
+fn node_id(s:&str)->bool { api_node(s)||s.strip_prefix("pc:").is_some_and(|id|id.len()==64&&id.bytes().all(|b|b.is_ascii_hexdigit()&&!b.is_ascii_uppercase())) }
 fn random_id()->io::Result<String>{ let mut bytes=[0u8;16];getrandom::fill(&mut bytes).map_err(|e|invalid(e.to_string()))?;Ok(bytes.iter().map(|b|format!("{b:02x}")).collect()) }
 
 #[derive(Clone,Debug,Deserialize,Serialize,PartialEq)]
@@ -38,6 +39,7 @@ impl BatchInput{
                 ||t.follow_up.as_ref().is_some_and(|f|!f.is_object()||!f["launch"].is_null()||f.to_string().len()>32000) {
                 return Err(invalid("Invalid client task; use a bounded assignment and supported Compute options"));
             }
+            if api_node(&t.node_id)&&(t.context_tokens.is_some()||t.follow_up.is_some()){return Err(invalid("API assignments require explicit graph review dependencies; Compute context_tokens and follow_up are unsupported"))}
             if t.after.iter().any(|id|!keys.contains(id))||!keys.insert(t.key.clone()){
                 return Err(invalid("Task keys must be unique and dependencies must reference earlier tasks"));
             }
@@ -61,6 +63,9 @@ struct Data {batches:Vec<Batch>}
 pub(super) struct Queue {path:PathBuf,data:Mutex<Data>,revision:watch::Sender<u64>}
 #[derive(Clone)]
 pub(super) struct Dispatch {pub id:String,pub client_project_id:String,pub assignment:Assignment,pub remote_project_id:u64,pub prompt:String}
+
+#[derive(Clone)]
+pub(super) struct ApiDispatch{pub id:String,pub client_project_id:String,pub assignment:Assignment,pub prompt:String}
 
 fn view(batch:&Batch,details:bool)->Value{
     json!({"client_project_id":batch.input.client_project_id,"batch_id":batch.input.batch_id,"parallel":batch.input.parallel,"tasks":batch.tasks.iter().zip(&batch.input.tasks).map(|(t,a)|{
@@ -248,6 +253,15 @@ impl Queue {
         self.claim_available(node,synced,|_,_|true)
     }
     pub(super) fn claim_available(&self,node:&str,synced:&BTreeMap<String,u64>,mut available:impl FnMut(&str,bool)->bool)->io::Result<Option<Dispatch>>{
+        if api_node(node){return Err(invalid("Use API claim for external targets"))}
+        Ok(self.claim_target(node,|project|synced.get(project).copied().filter(|n|*n!=0).map(Some),|project,shared,_|available(project,shared))?
+            .map(|(work,remote)|Dispatch{id:work.id,client_project_id:work.client_project_id,assignment:work.assignment,remote_project_id:remote.expect("Compute mapping"),prompt:work.prompt}))
+    }
+    pub(super) fn claim_api(&self,node:&str,projects:&BTreeSet<String>,models:&[String],mut available:impl FnMut(&str,bool)->bool)->io::Result<Option<ApiDispatch>>{
+        if !api_node(node){return Err(invalid("Invalid API target"))}
+        Ok(self.claim_target(node,|project|projects.contains(project).then_some(None),|project,shared,model|models.iter().any(|m|m==model)&&available(project,shared))?.map(|(work,_)|work))
+    }
+    fn claim_target(&self,node:&str,mut mapping:impl FnMut(&str)->Option<Option<u64>>,mut available:impl FnMut(&str,bool,&str)->bool)->io::Result<Option<(ApiDispatch,Option<u64>)>>{
         self.change(|d|{
             let mut active_projects=BTreeSet::new();
             let mut exclusive_projects=BTreeSet::new();
@@ -264,7 +278,7 @@ impl Queue {
             }
             for b in &mut d.batches{
                 if exclusive_projects.contains(&b.input.client_project_id)||(!b.input.parallel&&active_projects.contains(&b.input.client_project_id)){continue}
-                let Some(&remote)=synced.get(&b.input.client_project_id) else {continue};
+                let Some(remote)=mapping(&b.input.client_project_id) else {continue};
                 for i in 0..b.tasks.len(){
                     if b.tasks[i].phase!=Phase::Queued{continue}
                     let a=&b.input.tasks[i];
@@ -272,7 +286,7 @@ impl Queue {
                     if a.node_id!=node||deps.iter().any(|&j|b.tasks[j].phase!=Phase::Completed){continue}
                     // A legacy session can own the OS lease even without a
                     // Client receipt. Leave the assignment queued, not unknown.
-                    if !available(&b.input.client_project_id,b.input.parallel){break}
+                    if !available(&b.input.client_project_id,b.input.parallel,&a.model){break}
                     let mut prompt=a.prompt.clone();
                     // Carry bounded prerequisite handoffs across adapters;
                     // file artifacts remain in the guarded shared project.
@@ -283,11 +297,38 @@ impl Queue {
                         let end=handoff.floor_char_boundary(room.min(1500).min(handoff.len()));
                         prompt.push_str(&format!("\n\nPrerequisite {} completed. Handoff (may be truncated):\n{}",b.input.tasks[j].key,&handoff[..end]));
                     }
-                    let t=&mut b.tasks[i];t.phase=Phase::Running;t.remote_project_id=Some(remote);
-                    return Ok((Some(Dispatch{id:t.id.clone(),client_project_id:b.input.client_project_id.clone(),assignment:a.clone(),remote_project_id:remote,prompt}),true))
+                    let t=&mut b.tasks[i];t.phase=Phase::Running;t.remote_project_id=remote;
+                    return Ok((Some((ApiDispatch{id:t.id.clone(),client_project_id:b.input.client_project_id.clone(),assignment:a.clone(),prompt},remote)),true))
                 }
             }
             Ok((None,false))
+        })
+    }
+    /// API assignments have a Client-owned receipt (the assignment ID),
+    /// never a manufactured Compute project/session ID.
+    pub(super) fn record_api(&self,id:&str,node:&str,completed:bool,handoff:Value,error:Option<String>)->io::Result<()>{
+        if !api_node(node){return Err(invalid("Invalid API receipt"))}
+        self.change(|d|{
+            for b in &mut d.batches{for (t,a) in b.tasks.iter_mut().zip(&b.input.tasks){
+                if t.id!=id{continue}
+                if a.node_id!=node||t.phase!=Phase::Running||t.remote_project_id.is_some()||!t.remote_task_ids.is_empty(){return Err(invalid("API receipt identity changed"))}
+                t.phase=if completed{Phase::Completed}else{Phase::Failed};
+                t.error=error;
+                t.result=Some(if handoff.to_string().len()<=65536{handoff}else{json!({"reason":"result_omitted","message":"API handoff exceeds the durable result limit"})});
+                return Ok(((),true))
+            }}
+            Err(invalid("Unknown API assignment"))
+        })
+    }
+    pub(super) fn abandon_api(&self,id:&str)->io::Result<()>{
+        self.change(|d|{
+            for b in &mut d.batches{for (t,a) in b.tasks.iter_mut().zip(&b.input.tasks){
+                if t.id!=id{continue}
+                if !api_node(&a.node_id)||t.phase!=Phase::Unknown{return Err(invalid("Only uncertain API assignments may be abandoned after owner inspection"))}
+                t.phase=Phase::Failed;t.error=Some("Owner inspected the project and abandoned the uncertain assignment; changes were not rolled back".into());
+                return Ok(((),true))
+            }}
+            Err(invalid("Unknown API assignment"))
         })
     }
     pub(super) fn record(&self,id:&str,outcome:Value)->io::Result<bool>{
@@ -334,7 +375,7 @@ impl Queue {
     pub(super) fn recovery(&self,id:&str)->io::Result<(String,String,u64,Vec<u64>)>{
         let d=self.data.lock().map_err(|_|invalid("Queue unavailable"))?;
         for b in &d.batches{for (t,a) in b.tasks.iter().zip(&b.input.tasks){
-            if t.id==id&&matches!(t.phase,Phase::Unknown|Phase::Attention){return Ok((b.input.client_project_id.clone(),a.node_id.clone(),t.remote_project_id.ok_or_else(||invalid("Missing remote project"))?,t.remote_task_ids.clone()))}
+            if t.id==id&&matches!(t.phase,Phase::Unknown|Phase::Attention){if api_node(&a.node_id){return Err(invalid("API assignment has no remote recovery receipt; owner must inspect files and abandon the uncertain assignment in Client, never replay automatically"))}return Ok((b.input.client_project_id.clone(),a.node_id.clone(),t.remote_project_id.ok_or_else(||invalid("Missing remote project"))?,t.remote_task_ids.clone()))}
         }}
         Err(invalid("No known original remote task to reconcile; inspect the Compute UI without replaying the assignment"))
     }
