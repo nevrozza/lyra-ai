@@ -159,7 +159,7 @@ fn wait_callback(listener:TcpListener,host:&str,state:&str,stop:&AtomicBool)->io
 const PROBE_PROMPT:&str="Reply with exactly LYRA_OK. Do not call tools.";
 #[derive(Clone,Copy,Debug,Deserialize,Serialize,PartialEq,Eq)]
 #[serde(rename_all="snake_case")]
-pub(super) enum ProbeMode{Json,Stream}
+pub(super) enum ProbeMode{Json,Stream,Tools}
 #[derive(Clone,Serialize)]
 struct Diagnostic{
     model:String,mode:ProbeMode,status:&'static str,elapsed_ms:u64,
@@ -198,9 +198,55 @@ fn chat_request(record:&Record,model:&str,messages:&[Value],stop:&AtomicBool,pub
     api_stream::send_stream(&format!("{}/api/chat/completions",record.origin),&record.credentials.token,Protocol::Compatible,
         json!({"model":model,"messages":messages,"stream":true}),false,stop,publish)
 }
+const TOOL_PROBE_NAME:&str="lyra_probe";
+const TOOL_PROBE_PROMPT:&str="Call lyra_probe exactly once with an empty JSON object. After receiving the tool result, reply with only its value field, verbatim. Do not invent a value.";
+fn tool_probe_payload(model:&str,messages:&[Value])->Value{
+    let tool=super::api_tools::Tool{name:TOOL_PROBE_NAME,description:"Return a random diagnostic value from Lyra Client. No project data or side effects.",parameters:json!({"type":"object","properties":{},"additionalProperties":false})};
+    json!({"model":model,"messages":messages,"stream":true,"max_tokens":256,"tools":[tool.schema(Protocol::Compatible)],"tool_choice":"auto"})
+}
+// A two-round diagnostic, not a general agent. No workspace handle,
+// registration of server tools, external files, or arbitrary local execution.
+fn tool_probe(model:&str,stop:&AtomicBool,
+    mut round:impl FnMut(Value,&mut dyn FnMut(&Output))->io::Result<Output>,
+    mut publish:impl FnMut(&Output),
+)->io::Result<Output>{
+    if stop.load(Ordering::Acquire){return Err(invalid("Diagnostic cancelled"))}
+    let mut messages=vec![json!({"role":"user","content":TOOL_PROBE_PROMPT})];
+    // Do not publish the first round: its text is not the final answer.
+    let first=round(tool_probe_payload(model,&messages),&mut |_|{})?;
+    if stop.load(Ordering::Acquire){return Err(invalid("Diagnostic cancelled"))}
+    if first.finish_reason.as_deref()!=Some("tool_calls")||first.calls.len()!=1{
+        return Err(invalid("Model did not return exactly one confirmed client tool call"));
+    }
+    let call=&first.calls[0];
+    if call.name!=TOOL_PROBE_NAME||serde_json::from_str::<Value>(&call.arguments).ok()!=Some(json!({})){
+        return Err(invalid("Unexpected diagnostic tool or arguments"));
+    }
+    // Generate the value only after the actual call; a hard-coded answer
+    // or an upstream model ignoring the tool result cannot pass the probe.
+    let value=format!("LYRA_{}",random::<8>()?.iter().map(|b|format!("{b:02x}")).collect::<String>());
+    let tool_result=serde_json::to_string(&json!({"value":value}))?;
+    messages.push(json!({"role":"assistant","content":if first.text.is_empty(){Value::Null}else{json!(first.text)},"tool_calls":[{"id":call.id,"type":"function","function":{"name":TOOL_PROBE_NAME,"arguments":"{}"}}]}));
+    // Preserve compatible provider reasoning when required by its tool protocol.
+    if !first.reasoning.is_empty(){messages[1]["reasoning_content"]=json!(first.reasoning);}
+    messages.push(json!({"role":"tool","tool_call_id":call.id,"content":tool_result}));
+    let second=round(tool_probe_payload(model,&messages),&mut publish)?;
+    if stop.load(Ordering::Acquire){return Err(invalid("Diagnostic cancelled"))}
+    if second.finish_reason.as_deref()!=Some("stop")||!second.calls.is_empty()||second.text.trim()!=value{
+        return Err(invalid("Model did not return the exact client tool result with a confirmed stop"));
+    }
+    // Normalized success sentinel used by the existing diagnostic UI.
+    // The random challenge and raw provider items are not persisted.
+    let mut result=Output::default();
+    result.text="LYRA_OK".into();result.finish_reason=Some("stop".into());
+    result.reasoning=second.reasoning;
+    // Do not misrepresent second-round usage as total diagnostic usage.
+    Ok(result)
+}
 fn diagnostic_request(record:&Record,model:&str,mode:ProbeMode,stop:&AtomicBool,publish:impl FnMut(&Output))->io::Result<Output>{
     let payload=probe_payload(model,mode);
     match mode{
+        ProbeMode::Tools=>tool_probe(model,stop,|body,emit|api_stream::send_stream(&format!("{}/api/chat/completions",record.origin),&record.credentials.token,Protocol::Compatible,body,true,stop,emit),publish),
         ProbeMode::Stream=>api_stream::send_stream(&format!("{}/api/chat/completions",record.origin),&record.credentials.token,Protocol::Compatible,payload,false,stop,publish),
         ProbeMode::Json=>{
             if stop.load(Ordering::Acquire){return Err(invalid("Diagnostic cancelled"))}
@@ -211,7 +257,7 @@ fn diagnostic_request(record:&Record,model:&str,mode:ProbeMode,stop:&AtomicBool,
     }
 }
 fn update_diagnostic(d:&mut Diagnostic,out:&Output,start:Instant){
-    if d.first_text_ms.is_none()&&!out.text.is_empty()&&d.mode==ProbeMode::Stream{d.first_text_ms=Some(elapsed(start));}
+    if d.first_text_ms.is_none()&&!out.text.is_empty()&&matches!(d.mode,ProbeMode::Stream|ProbeMode::Tools){d.first_text_ms=Some(elapsed(start));}
     let end=out.text.floor_char_boundary(out.text.len().min(4096));
     d.text=out.text[..end].to_owned();d.reasoning_chars=out.reasoning.chars().count();d.usage=out.usage.clone();d.finish_reason=out.finish_reason.clone();d.elapsed_ms=elapsed(start);
 }
@@ -486,6 +532,54 @@ mod tests{
         let mut bad=good.clone();bad["choices"][0]["message"]["tool_calls"]=json!([{"id":"call"}]);assert!(parse_json_completion(bad).is_err());
         let mut bad=good.clone();bad["choices"][0]["finish_reason"]=Value::Null;assert!(parse_json_completion(bad).is_err());
     }
+    #[test]fn hub_webui_tool_probe_requires_a_real_correlated_roundtrip(){
+        use super::super::api_tools::Call;
+        let mut rounds=0;
+        let stop=AtomicBool::new(false);
+        let out=tool_probe("exact",&stop,|body,_|{
+            rounds+=1;
+            assert_eq!(body["model"],"exact");
+            assert_eq!(body["stream"],true);
+            assert_eq!(body["tools"].as_array().unwrap().len(),1);
+            for field in ["chat_id","session_id","tool_ids","files","features","parent_id"]{assert!(body.get(field).is_none());}
+            let mut out=Output::default();
+            if rounds==1{
+                assert_eq!(body["messages"],json!([{"role":"user","content":TOOL_PROBE_PROMPT}]));
+                out.calls.push(Call::from_fields("call_1",TOOL_PROBE_NAME,"{}").unwrap());
+                out.finish_reason=Some("tool_calls".into());
+            }else{
+                let msgs=body["messages"].as_array().unwrap();
+                assert_eq!(msgs.len(),3);
+                assert_eq!(msgs[1]["tool_calls"][0]["id"],"call_1");
+                assert_eq!(msgs[2]["role"],"tool");
+                assert_eq!(msgs[2]["tool_call_id"],"call_1");
+                let result:Value=serde_json::from_str(msgs[2]["content"].as_str().unwrap()).unwrap();
+                let value=result["value"].as_str().unwrap();
+                assert!(value.starts_with("LYRA_")&&value.len()==21);
+                out.text=value.into();out.finish_reason=Some("stop".into());
+            }
+            Ok(out)
+        },|_|{}).unwrap();
+        assert_eq!(rounds,2);assert_eq!(out.text,"LYRA_OK");
+    }
+    #[test]fn hub_webui_tool_probe_rejects_text_only_wrong_calls_and_fake_results(){
+        use super::super::api_tools::Call;
+        for scenario in 0..5{
+            let mut rounds=0;
+            let result=tool_probe("exact",&AtomicBool::new(false),|_,_|{
+                rounds+=1;let mut out=Output::default();
+                if rounds==2||scenario==0{out.text="LYRA_OK".into();out.finish_reason=Some("stop".into());}
+                else{
+                    out.finish_reason=Some("tool_calls".into());
+                    out.calls.push(Call::from_fields("call_1",if scenario==1{"read"}else{TOOL_PROBE_NAME},if scenario==2{r#"{"path":"file"}"#}else{"{}"}).unwrap());
+                    if scenario==3{out.calls.push(Call::from_fields("call_2",TOOL_PROBE_NAME,"{}").unwrap());}
+                }
+                Ok(out)
+            },|_|{});
+            assert!(result.is_err());
+            assert_eq!(rounds,if scenario==4{2}else{1});
+        }
+    }
     #[test]fn hub_webui_diagnostic_sends_only_fixed_stateless_request(){
         use std::io::{BufRead,BufReader};
         for mode in [ProbeMode::Json,ProbeMode::Stream]{
@@ -509,6 +603,7 @@ mod tests{
                 let mut body=vec![0;size];reader.read_exact(&mut body).unwrap();drop(reader);
                 assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(),probe_payload("model-a",mode));
                 let (content_type,wire)=match mode{
+                    ProbeMode::Tools=>unreachable!("text-only diagnostic test"),
                     ProbeMode::Json=>("application/json",r#"{"choices":[{"message":{"role":"assistant","content":"LYRA_OK"},"finish_reason":"stop"}]}"#.to_owned()),
                     ProbeMode::Stream=>("text/event-stream","data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"LYRA_OK\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_owned()),
                 };
