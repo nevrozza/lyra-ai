@@ -20,6 +20,8 @@ mod agent_settings;
 mod mcp_transport;
 mod mcp_runtime;
 mod client_runtime;
+#[cfg(unix)]
+mod runtime_install;
 
 static CLIENT_DATA: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
@@ -102,6 +104,16 @@ enum Command {
     Projects,
     /// Select a previously provisioned trusted Pi generation in the reserved runtime directory.
     SelectPiRuntime { generation: String, entry: PathBuf },
+    /// Install official Pi into a fresh private runtime using an existing Node distribution.
+    #[cfg(unix)]
+    InstallPiRuntime {
+        /// Absolute root of a trusted Node distribution containing bin/node and npm.
+        #[arg(long)]
+        node_root: PathBuf,
+        /// latest or an exact stable release.
+        #[arg(long, default_value = "latest")]
+        version: String,
+    },
     /// Inspect the local Pi selection; does not launch or download anything.
     PiRuntimeStatus,
 }
@@ -167,6 +179,8 @@ fn main() -> io::Result<()> {
             Ok(())
         }
         Command::SelectPiRuntime {generation,entry} => client_runtime::select(&data,generation,entry),
+        #[cfg(unix)]
+        Command::InstallPiRuntime {node_root,version} => runtime.block_on(runtime_install::install(&data,&node_root,&version)),
         Command::PiRuntimeStatus => {
             println!("{}",serde_json::to_string_pretty(&client_runtime::status(&data)?)?);
             Ok(())

@@ -1,6 +1,6 @@
 //! Owner-local selection of a trusted Pi generation. The private runtime
 //! directory is never a project, and the selection is never supplied by a
-//! Compute peer, model, MCP tool or project. Provisioning is a separate step.
+//! Compute peer, model, MCP tool or project. Provisioning publishes a new generation.
 use std::{fs,io::{self,Read},path::{Path,PathBuf}};
 use serde::{Deserialize,Serialize};
 use serde_json::{Value,json};
@@ -15,6 +15,7 @@ pub(super) fn directory(data:&Path)->io::Result<PathBuf>{
 }
 fn generation_ok(value:&str)->bool{
     value.starts_with("pi-")&&value.len()>3&&value.len()<=128
+        &&!value.ends_with('.')
         &&value.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'.'||b==b'_')
 }
 #[derive(Clone,Debug,Serialize,Deserialize)]
