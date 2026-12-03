@@ -22,7 +22,7 @@ impl Session {
         admission.check()?;
         // Acquire before acknowledging OpenWorkspace. Hold in the worker
         // until it exits, including cancellation or transport loss.
-        let lease=queue.admit_workspace(node_id,&approved.project.id,||node::project_lease(&approved.project.id))?;
+        let lease=queue.admit_workspace(node_id,&approved.project.id,|shared|super::workspace_locks::project_lease(&approved.project.id,shared))?;
         let guard = approved.guard.duplicate(&approved.profile.root)?;
         let profile = approved.profile.clone();
         let disconnected = Arc::new(AtomicBool::new(false));
@@ -30,8 +30,7 @@ impl Session {
         let (input, receiver) = mpsc::sync_channel(1);
         let (output, responses) = async_mpsc::channel(1);
         let worker = tokio::task::spawn_blocking(move || {
-            let _lease=lease;
-            node::serve_workspace(profile, admission, receiver, &flag, guard, |frame| {
+            node::serve_workspace(profile, admission, receiver, &flag, guard, lease, |frame| {
                 output.try_send(frame.to_vec()).map_err(|_| io::Error::other("Workspace reply channel closed or full"))
             })
         });
