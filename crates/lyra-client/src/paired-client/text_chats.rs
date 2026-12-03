@@ -3,6 +3,7 @@
 use std::{collections::{BTreeMap,BTreeSet},fs,io::{self,Read},path::{Path,PathBuf},sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}}};
 use serde::{Deserialize,Serialize};
 use serde_json::{Value,json};
+use lyra_protocol::client_link::Handle;
 use super::{api_catalog::Reservation,api_stream::{self,Output,MAX_OUTPUT},node_access::Admission,task_queue::{self,ChatSend}};
 
 const MAX_DISK:usize=32*1024*1024;
@@ -43,6 +44,7 @@ struct Data{chats:Vec<Chat>}
 struct State{data:Data,active:BTreeMap<String,Arc<AtomicBool>>,storage_failed:bool}
 pub(super) struct Chats{path:PathBuf,state:Mutex<State>}
 struct Run{project:String,chat:String,request:String,model:String,messages:Vec<Value>,stop:Arc<AtomicBool>}
+enum Adapter{Api(Reservation),Compute(Handle)}
 
 fn save(path:&Path,data:&Data)->io::Result<()>{
     if serde_json::to_vec(data)?.len()>MAX_DISK{return Err(invalid("Text chat storage is full"))}
@@ -78,7 +80,11 @@ fn history(c:&Chat,prompt:&str)->io::Result<Vec<Value>>{
     pairs.reverse();
     let mut messages=pairs.into_iter().flatten().collect::<Vec<_>>();messages.push(user);Ok(messages)
 }
+fn busy_node(s:&State,node:&str)->bool{
+    s.data.chats.iter().any(|c|s.active.contains_key(&c.id)&&c.turns.last().is_some_and(|t|t.node_id==node))
+}
 impl Chats{
+    pub(super) fn node_active(&self,node:&str)->bool{busy_node(&self.state.lock().expect("text chats"),node)}
     pub(super) fn open(base:&Path)->io::Result<Self>{
         let path=base.join("client-text-chats.json");
         let mut data:Data=match fs::symlink_metadata(&path){
@@ -98,7 +104,7 @@ impl Chats{
             if !identity(&c.id)||!identity(&c.project)||!name_ok(&c.name)||!ids.insert(c.id.clone())||c.turns.len()>MAX_TURNS{return Err(invalid("Invalid saved text chat"))}
             let mut requests=BTreeSet::new();
             for t in &mut c.turns{
-                if !request_id(&t.request_id)||!requests.insert(t.request_id.clone())||!task_queue::api_node(&t.node_id)||!prompt_ok(&t.prompt)||t.model.trim().is_empty()||t.model.len()>512||t.text.len()>MAX_OUTPUT||t.reasoning.len()>MAX_OUTPUT{return Err(invalid("Invalid saved text turn"))}
+                if !request_id(&t.request_id)||!requests.insert(t.request_id.clone())||!task_queue::node_id(&t.node_id)||!prompt_ok(&t.prompt)||t.model.trim().is_empty()||t.model.len()>512||t.text.len()>MAX_OUTPUT||t.reasoning.len()>MAX_OUTPUT{return Err(invalid("Invalid saved text turn"))}
                 if t.status==Phase::Running{
                     t.status=Phase::Interrupted;t.error=Some("Client stopped during generation; request will not be replayed".into());recovered=true;
                 }
@@ -137,7 +143,7 @@ impl Chats{
         Ok(None)
     }
     fn begin(&self,input:ChatSend)->io::Result<(Value,Option<Run>)>{
-        if !request_id(&input.request_id)||!prompt_ok(&input.prompt)||!task_queue::api_node(&input.node_id)||input.model.trim().is_empty()||input.model.len()>512{return Err(invalid("Invalid text chat message or API node"))}
+        if !request_id(&input.request_id)||!prompt_ok(&input.prompt)||!task_queue::node_id(&input.node_id)||input.model.trim().is_empty()||input.model.len()>512{return Err(invalid("Invalid text chat message or execution node"))}
         let mut s=self.state.lock().expect("text chats");
         let c=chat(&s.data,&input.project_id,&input.chat_id)?;
         if let Some(t)=c.turns.iter().find(|t|t.request_id==input.request_id){
@@ -146,6 +152,7 @@ impl Chats{
         }
         if s.active.contains_key(&c.id)||c.turns.iter().any(|t|t.status==Phase::Running){return Err(invalid("Wait for the current text generation"))}
         if c.turns.len()>=MAX_TURNS{return Err(invalid("Conversation limit reached; create a new chat"))}
+        if busy_node(&s,&input.node_id){return Err(invalid("Selected node already has an active text generation"))}
         let messages=history(c,&input.prompt)?;
         let mut next=s.data.clone();
         chat_mut(&mut next,&input.project_id,&input.chat_id)?.turns.push(Turn{request_id:input.request_id.clone(),node_id:input.node_id,model:input.model.clone(),prompt:input.prompt,status:Phase::Running,text:String::new(),reasoning:String::new(),usage:None,finish_reason:None,error:None});
@@ -194,22 +201,37 @@ impl Chats{
     }
     pub(super) fn start(self:&Arc<Self>,input:ChatSend,reservation:Reservation,admission:Admission)->io::Result<Value>{
         if !reservation.models.contains(&input.model){return Err(invalid("Select an exact discovered API model"))}
+        self.start_adapter(input,Adapter::Api(reservation),admission)
+    }
+    pub(super) fn start_compute(self:&Arc<Self>,input:ChatSend,handle:Handle,admission:Admission)->io::Result<Value>{
+        if !handle.compute_status().is_some_and(|s|s["text_stream"]==true){return Err(invalid("Update selected Compute to support text streaming"))}
+        self.start_adapter(input,Adapter::Compute(handle),admission)
+    }
+    fn start_adapter(self:&Arc<Self>,input:ChatSend,adapter:Adapter,admission:Admission)->io::Result<Value>{
         admission.check()?;
         let (initial,run)=self.begin(input)?;
         let Some(run)=run else{return Ok(initial)};
         let run=Arc::new(run);let this=self.clone();
         tokio::spawn(async move{
-            let worker=this.clone();let active=run.clone();let profile=reservation.profile.clone();let guard=admission.clone();
+            let worker=this.clone();let active=run.clone();let guard=admission.clone();
+            // Clone only the transport inputs; retain the API reservation until final persistence.
+            let profile=match &adapter{Adapter::Api(r)=>Some(r.profile.clone()),_=>None};
+            let handle=match &adapter{Adapter::Compute(h)=>Some(h.clone()),_=>None};
             let result=tokio::task::spawn_blocking(move||{
                 guard.check()?;
-                api_stream::generate_round(&profile,&active.model,&active.messages,api_stream::Options::default(),&[],&active.stop,|out|{
+                let publish=|out:&Output|{
                     if guard.revoked(){active.stop.store(true,Ordering::Release);}else{worker.publish(&active,out);}
-                })
+                };
+                match (profile,handle){
+                    (Some(profile),None)=>api_stream::generate_round(&profile,&active.model,&active.messages,api_stream::Options::default(),&[],&active.stop,publish),
+                    (None,Some(handle))=>super::compute_text::generate(handle,&active.project,&active.model,&active.messages,&guard,&active.stop,publish),
+                    _=>Err(invalid("Invalid text adapter")),
+                }
             }).await.unwrap_or_else(|_|Err(invalid("Text generation worker failed")));
             let _=this.finish(&run,result,admission.revoked());
             // Hold the catalog reservation until the terminal receipt has
             // been recorded; Work and API node chat cannot overlap it.
-            drop(reservation);
+            drop(adapter);
         });
         Ok(initial)
     }
@@ -233,7 +255,8 @@ mod tests{
         assert!(c.existing(&input("one",'d',"first","Hello")).is_err());
         out.text="Answer".into();out.finish_reason=Some("stop".into());c.finish(&run,Ok(out),false).unwrap();
         drop(c);let c=Chats::open(dir.path()).unwrap();
-        let (_,next)=c.begin(input("two",'d',"second","Next")).unwrap();let next=next.unwrap();
+        let mut second=input("two",'d',"second","Next");second.node_id=format!("pc:{}","d".repeat(64));
+        let (_,next)=c.begin(second).unwrap();let next=next.unwrap();
         assert_eq!(next.messages,json!([{"role":"user","content":"Hello"},{"role":"assistant","content":"Answer"},{"role":"user","content":"Next"}]).as_array().unwrap().clone());
         assert!(c.stop(&p,&id,"one").is_err());
         c.stop(&p,&id,"two").unwrap();c.finish(&next,Err(invalid("stopped")),false).unwrap();

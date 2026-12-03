@@ -115,9 +115,12 @@ fn execution_nodes(state: &StateData) -> Value {
         let busy=compute.as_ref().and_then(|s|s["busy"].as_bool());
         row["inference_model_labels"]=compute.as_ref().and_then(|s|s.get("inference_model_labels")).cloned().unwrap_or_else(||json!({}));
         row["schedule"]=reservation;
+        let text_active=state.text_chats.node_active(id);
+        row["text_stream"]=json!(compute.as_ref().is_some_and(|s|s["text_stream"]==true));
+        row["schedule"]["text_active"]=json!(text_active);
         row["schedule"]["compute_busy"]=json!(busy);
         row["schedule"]["active_compute_tasks"]=json!(compute.as_ref().and_then(|s|s["active_tasks"].as_u64()));
-        row["schedule"]["available_now"]=json!(row["execution_enabled"]==true&&row["schedule"]["reserved"]==false&&row["schedule"]["queued"]==0&&busy==Some(false)&&row["schedule"]["active_compute_tasks"]==0);
+        row["schedule"]["available_now"]=json!(row["execution_enabled"]==true&&row["schedule"]["reserved"]==false&&row["schedule"]["queued"]==0&&!text_active&&busy==Some(false)&&row["schedule"]["active_compute_tasks"]==0);
     }
     let (projects,_)=state.projects.view();
     let gate=node_access::status().is_ok_and(|gate|!gate.blocked);
@@ -374,6 +377,9 @@ fn chat_target(state:&StateData,input:&task_queue::ChatSend)->Result<(),String>{
         if !state.api_catalog.accepts_model(&input.node_id,&input.model){return Err("Discover the exact API model first".into())}
         return Ok(())
     }
+    compute_chat_handle(state,input).map(|_|())
+}
+fn compute_chat_handle(state:&StateData,input:&task_queue::ChatSend)->Result<Handle,String>{
     let control=all_controllers(state).find(|c|c.view.borrow().node_id.as_deref()==Some(input.node_id.as_str()))
         .ok_or("Unknown Compute node")?;
     let remote=control.synced.borrow().get(&input.project_id).copied().ok_or("Project is not synchronized to the selected node")?;
@@ -384,7 +390,7 @@ fn chat_target(state:&StateData,input:&task_queue::ChatSend)->Result<(),String>{
     if !catalog.as_array().is_some_and(|names|names.iter().any(|name|name.as_str()==Some(model)||name.as_str()==Some(input.model.as_str()))){
         return Err("Select an exact advertised model on this node".into())
     }
-    Ok(())
+    Ok(handle)
 }
 async fn project_chat(State(state):State<Shared>,Json(action):Json<ProjectChatAction>)->Result<Json<Value>,ApiError>{
     // Read/create are local owner operations, independent of all node links,
@@ -412,10 +418,19 @@ async fn project_chat(State(state):State<Shared>,Json(action):Json<ProjectChatAc
             // A duplicate accepted request is readable even when its node
             // has gone offline or its project grant has been revoked.
             if let Some(view)=state.text_chats.existing(&input).map_err(failed)?{Ok(view)}
-            else{
+            else if task_queue::api_node(&input.node_id){
                 let (admission,_,_)=state.projects.api_access(&input.project_id,&input.node_id).map_err(failed)?;
                 let reservation=state.api_catalog.reserve(&input.node_id).ok_or_else(||failed("Selected API is busy or unavailable"))?;
                 state.text_chats.start(input,reservation,admission)
+            }else{
+                let admission=node_access::Admission::capture_optional().map_err(failed)?.ok_or_else(||failed("Project execution is paused"))?;
+                let handle=compute_chat_handle(&state,&input).map_err(failed)?;
+                let (nodes,_)=state.queue.scheduling_snapshot();
+                if nodes.get(&input.node_id).is_some_and(|n|n["reserved"]==true||n["queued"].as_u64().unwrap_or(0)>0){
+                    return Err(failed("Selected Compute has pending Work assignments"));
+                }
+                admission.check().map_err(failed)?;
+                state.text_chats.start_compute(input,handle,admission)
             }
         },
         ProjectChatAction::Send{input}=>{
@@ -767,7 +782,7 @@ pub(super) async fn run_queue(state:Shared)->std::io::Result<()>{
                 for control in all_controllers(&state){
                     let view=control.view.borrow().clone();
                     let Some(node)=view.node_id else{continue};
-                    if view.busy||view.failed_cleanup||control.ready_handle().is_none(){continue}
+                    if view.busy||view.failed_cleanup||control.ready_handle().is_none()||state.text_chats.node_active(&node){continue}
                     let mut synced=control.synced.borrow().clone();
                     synced.retain(|project,remote|queue_handle(&state,&node,project,*remote).is_some());
                     if let Some(work)=state.queue.claim_available(&node,&synced,|project,shared|super::workspace_locks::project_lease(project,shared).is_ok())?{

@@ -77,6 +77,7 @@ async fn snapshot(app: &Arc<App>, host: &Host, device: &str) -> Value {
     } else { None };
     json!({
         "hardware": hardware,
+        "text_stream": true,
         "inference_model_labels": labels,
         "active_tasks": active,
         "engine_control": host.engine_control_for(device),

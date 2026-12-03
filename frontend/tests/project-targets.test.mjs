@@ -19,3 +19,11 @@ test('slot zero has no implicit project permission',()=>{
  status.projects[0].worker_nodes=['pc:first'];
  assert.equal(projectTargets(status,'p')[0].id,'pc:first');
 });
+
+test('Chat capability is specific to each node, without changing Work availability',()=>{
+ const status={workspace_access:true,projects:[{id:'p',enabled:true,worker_nodes:['pc:a','pc:b'],api_grants:['api:c']}],execution_nodes:[{id:'pc:a',kind:'computer',name:'A',execution_enabled:true,project_ids:['p']},{id:'pc:b',kind:'computer',name:'B',execution_enabled:true,project_ids:['p']},{id:'api:c',kind:'api',name:'API',execution_enabled:true,project_ids:['p']}],compute_nodes:[{slot:0,node_id:'pc:a',online:true,compute_status:{ollama:{catalog:{names:['local']}}}},{slot:4,node_id:'pc:b',online:true,compute_status:{text_stream:true,rustingstrata:{catalog:{names:['example']}}}}],api_connections:[{id:'api:c',models:['cloud']}]};
+ const targets=projectTargets(status,'p');
+ assert.deepEqual(targets.map(n=>n.id),['pc:a','pc:b','api:c']);
+ assert.deepEqual(targets.filter(n=>n.textStream).map(n=>n.id),['pc:b','api:c']);
+ assert.deepEqual(targets[1].models,['rustingstrata::example']);
+});

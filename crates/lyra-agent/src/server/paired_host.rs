@@ -429,6 +429,7 @@ async fn serve_epoch(mut link: HostLink, options: &Options, data: &Path, host: A
     let mut background = JoinSet::new();
     background.spawn(super::discover_startup_models(app.clone(), options.model.clone()));
     let mut calls = JoinSet::new();
+    let mut text_stream:Option<super::paired_text::Stream>=None;
     let mut device_name = handle.device_name();
     // The manifest reply is the application readiness checkpoint, not merely
     // the TLS handshake. Queued work has the exact epoch's approved roots.
@@ -456,6 +457,20 @@ async fn serve_epoch(mut link: HostLink, options: &Options, data: &Path, host: A
                     let Some(incoming) = incoming else { break; };
                     let (request, reply) = incoming.into_parts();
                     match request {
+                        Request::TextStart{stream_id,project_id,model,messages}=>{
+                            let result=if text_stream.is_some(){Err("Finish the current text stream first".into())}
+                            else{super::paired_text::Stream::start(app.clone(),stream_id,project_id,model,messages,&mut calls).map(|stream|{text_stream=Some(stream);json!({"started":true})})};
+                            let _=reply.send(super::paired_text::response(result));
+                        }
+                        Request::TextPoll{stream_id}=>{
+                            let result=text_stream.as_mut().ok_or_else(||"No active text stream".to_owned()).and_then(|stream|stream.poll(&stream_id));
+                            let result=result.map(|(value,terminal)|{if terminal{text_stream.take();}value});
+                            let _=reply.send(super::paired_text::response(result));
+                        }
+                        Request::TextStop{stream_id}=>{
+                            let result=text_stream.as_ref().ok_or_else(||"No active text stream".to_owned()).and_then(|stream|stream.stop(&stream_id)).map(|_|json!({"stopping":true}));
+                            let _=reply.send(super::paired_text::response(result));
+                        }
                         Request::Mcp { message } => {
                             let app = app.clone();
                             calls.spawn(async move {
@@ -520,6 +535,7 @@ async fn serve_epoch(mut link: HostLink, options: &Options, data: &Path, host: A
     app.task.send_modify(Snapshot::close);
     app.fifo.wake();
     dashboard.remove_remote(&app);
+    text_stream.take();
     background.abort_all();
     while background.join_next().await.is_some() {}
     while calls.join_next().await.is_some() {}

@@ -190,7 +190,7 @@ fn responses_event(data:&str,out:&mut Output,response_id:&mut Option<String>,too
     }
     Ok(false)
 }
-fn parse_with_tools(reader:impl Read,protocol:Protocol,tools:bool,stop:&AtomicBool,mut publish:impl FnMut(&Output))->io::Result<Output>{
+pub(super) fn parse_with_tools(reader:impl Read,protocol:Protocol,tools:bool,stop:&AtomicBool,mut publish:impl FnMut(&Output))->io::Result<Output>{
     let mut reader=BufReader::new(reader.take(MAX_WIRE+1));
     let mut out=Output::default();
     let mut data=String::new();

@@ -11,7 +11,7 @@ fn invalid(s:impl Into<String>)->io::Error { io::Error::other(s.into()) }
 fn key(s:&str)->bool { (1..=80).contains(&s.len())&&s.bytes().all(|b|b.is_ascii_alphanumeric()||b"._-".contains(&b)) }
 fn project_id(s:&str)->bool { s.len()==32&&s.bytes().all(|b|b.is_ascii_hexdigit()&&!b.is_ascii_uppercase()) }
 pub(super) fn api_node(s:&str)->bool {s.strip_prefix("api:").is_some_and(project_id)}
-fn node_id(s:&str)->bool { api_node(s)||s.strip_prefix("pc:").is_some_and(|id|id.len()==64&&id.bytes().all(|b|b.is_ascii_hexdigit()&&!b.is_ascii_uppercase())) }
+pub(super) fn node_id(s:&str)->bool { api_node(s)||s.strip_prefix("pc:").is_some_and(|id|id.len()==64&&id.bytes().all(|b|b.is_ascii_hexdigit()&&!b.is_ascii_uppercase())) }
 fn random_id()->io::Result<String>{ let mut bytes=[0u8;16];getrandom::fill(&mut bytes).map_err(|e|invalid(e.to_string()))?;Ok(bytes.iter().map(|b|format!("{b:02x}")).collect()) }
 
 #[derive(Clone,Debug,Deserialize,Serialize,PartialEq)]

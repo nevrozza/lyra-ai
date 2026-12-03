@@ -44,11 +44,32 @@ pub enum Request {
     Projects { projects: Vec<Project> },
     // Fixed provider lifecycle operations, not a command or path surface.
     EngineControl { engine: Engine, action: EngineAction },
+    // Stateless text inference, no project session or workspace tools.
+    TextStart { stream_id:String, project_id:String, model:String, messages:Vec<TextMessage> },
+    TextPoll { stream_id:String },
+    TextStop { stream_id:String },
     // Identifiers refer to client-owned, already approved projects. A compute
     // peer cannot submit a path or change local workspace authorization.
     OpenWorkspace { project_id: String },
     Workspace { session_id: u64, message: Value },
     CloseWorkspace { session_id: u64 },
+}
+
+#[derive(Clone,Debug,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TextMessage {pub role:TextRole,pub content:String}
+#[derive(Clone,Copy,Debug,Serialize,Deserialize,PartialEq,Eq)]
+#[serde(rename_all="snake_case")]
+pub enum TextRole{User,Assistant}
+pub const TEXT_CONTEXT_BYTES:usize=128*1024;
+fn text_id(s:&str)->bool{s.len()==32&&s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))}
+pub fn valid_text_request(stream:&str,project:&str,model:&str,messages:&[TextMessage])->bool{
+    text_id(stream)&&text_id(project)&&!model.trim().is_empty()&&model.len()<=512&&!model.chars().any(char::is_control)
+        &&!messages.is_empty()&&messages.len()<=129&&messages.len()%2==1
+        &&messages.iter().enumerate().all(|(i,m)|m.role==if i%2==0{TextRole::User}else{TextRole::Assistant})
+        &&messages.iter().all(|m|!m.content.contains('\0'))
+        &&messages.last().is_some_and(|m|!m.content.trim().is_empty()&&m.content.len()<=12000)
+        &&serde_json::to_vec(messages).is_ok_and(|bytes|bytes.len()<=TEXT_CONTEXT_BYTES)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -77,6 +98,8 @@ impl Request {
             (Role::Client, Self::Mcp { message }) => message.is_object(),
             (Role::Client, Self::Projects { projects }) => projects.len() <= 64,
             (Role::Client, Self::EngineControl { .. }) => true,
+            (Role::Client, Self::TextStart{stream_id,project_id,model,messages})=>valid_text_request(stream_id,project_id,model,messages),
+            (Role::Client, Self::TextPoll{stream_id}|Self::TextStop{stream_id})=>text_id(stream_id),
             (Role::Compute, Self::OpenWorkspace { project_id }) =>
                 !project_id.is_empty() && project_id.len() <= 64
                     && project_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
@@ -468,5 +491,21 @@ mod removed_chat_tests{
     fn remote_owner_chat_operation_is_not_accepted(){
         let wire=serde_json::json!({"operation":"client_chat","action":{"action":"read","project_id":1,"session_id":2}});
         assert!(serde_json::from_value::<super::Request>(wire).is_err());
+    }
+}
+
+#[cfg(test)]
+mod text_stream_tests{
+    use super::*;
+    #[test]fn text_requests_are_client_only_and_text_only(){
+        let id="a".repeat(32);let project="b".repeat(32);
+        let messages=vec![TextMessage{role:TextRole::User,content:"Question".into()}];
+        let request=Request::TextStart{stream_id:id.clone(),project_id:project.clone(),model:"model".into(),messages};
+        assert!(request.allowed_from(Role::Client));assert!(!request.allowed_from(Role::Compute));
+        assert!(!Request::TextPoll{stream_id:"bad".into()}.allowed_from(Role::Client));
+        let invalid=serde_json::json!({"operation":"text_start","stream_id":id,"project_id":project,"model":"model","messages":[{"role":"user","content":"hello","tools":[]}]});
+        assert!(serde_json::from_value::<Request>(invalid).is_err());
+        let invalid=vec![TextMessage{role:TextRole::Assistant,content:"not a user".into()}];
+        assert!(!valid_text_request(&"a".repeat(32),&"b".repeat(32),"model",&invalid));
     }
 }
