@@ -462,6 +462,11 @@ async fn serve_epoch(mut link: HostLink, options: &Options, data: &Path, host: A
                             else{super::paired_text::Stream::start(app.clone(),stream_id,project_id,model,messages,&mut calls).map(|stream|{text_stream=Some(stream);json!({"started":true})})};
                             let _=reply.send(super::paired_text::response(result));
                         }
+                        Request::InferenceStart{stream_id,project_id,model,body}=>{
+                            let result=if text_stream.is_some(){Err("Finish the current inference stream first".into())}
+                            else{super::paired_text::Stream::start_inference(app.clone(),stream_id,project_id,model,body,&mut calls).map(|stream|{text_stream=Some(stream);json!({"started":true})})};
+                            let _=reply.send(super::paired_text::response(result));
+                        }
                         Request::TextPoll{stream_id}=>{
                             let result=text_stream.as_mut().ok_or_else(||"No active text stream".to_owned()).and_then(|stream|stream.poll(&stream_id));
                             let result=result.map(|(value,terminal)|{if terminal{text_stream.take();}value});

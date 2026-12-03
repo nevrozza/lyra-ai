@@ -171,7 +171,7 @@ impl Broker {
     }
 }
 
-fn validate_body(body: &Value, model: &str) -> Result<(), String> {
+pub(super) fn validate_body(body: &Value, model: &str) -> Result<(), String> {
     let map = body.as_object().ok_or("Expected inference JSON object")?;
     if body["model"].as_str() != Some(model) {
         return Err("Inference model must match the admitted worker model".into());

@@ -1,10 +1,10 @@
 //! One bounded text stream per authenticated connection epoch. No Pi session,
 //! workspace tool, arbitrary URL or project history is created on Compute.
 use std::{sync::Arc,time::Duration};
-use lyra_protocol::client_link::{Outcome,TextMessage,valid_text_request};
+use lyra_protocol::client_link::{Outcome,TextMessage,valid_text_request,valid_inference_request};
 use serde_json::{Value,json};
 use tokio::sync::{mpsc,watch};
-use super::{App,compute_inference::Broker,context_policy::plan_context,providers::{ModelRef,Provider},projects};
+use super::{App,compute_inference::{Broker,validate_body},context_policy::plan_context,providers::{ModelRef,Provider},projects};
 use crate::run::{DelegationScope,RunPhase};
 
 pub(super) struct Stream{
@@ -13,13 +13,25 @@ pub(super) struct Stream{
 impl Stream{
     pub(super) fn start(app:Arc<App>,id:String,project:String,model:String,messages:Vec<TextMessage>,workers:&mut tokio::task::JoinSet<()>)->Result<Self,String>{
         if !valid_text_request(&id,&project,&model,&messages){return Err("Invalid text request".into())}
+        Self::start_body(app,id,project,model,json!({"messages":messages}),workers)
+    }
+    pub(super) fn start_inference(app:Arc<App>,id:String,project:String,model:String,body:Value,workers:&mut tokio::task::JoinSet<()>)->Result<Self,String>{
+        if !valid_inference_request(&id,&project,&model,&body){return Err("Invalid client inference request".into())}
+        // Validate function schemas, roles and media before reserving an engine.
+        let mut checked=body.clone();
+        checked["model"]=json!(model);
+        checked["stream"]=json!(true);
+        validate_body(&checked,&model)?;
+        Self::start_body(app,id,project,model,body,workers)
+    }
+    fn start_body(app:Arc<App>,id:String,project:String,model:String,body:Value,workers:&mut tokio::task::JoinSet<()>)->Result<Self,String>{
         if !app.compute.as_ref().is_some_and(|c|c.roots.read().expect("compute roots").values().any(|r|r.id==project)){
             return Err("Project is not granted on this connection".into())
         }
         let (tx,rx)=mpsc::channel(4);
         let (stop,mut cancelled)=watch::channel(false);
         workers.spawn(async move{
-            let result=run(app,model,messages,&tx,&mut cancelled).await;
+            let result=run(app,model,body,&tx,&mut cancelled).await;
             // Terminal is published only after releasing the real engine
             // worker and its resource reservation.
             let terminal=match result{
@@ -53,7 +65,7 @@ impl Drop for Admission{
     }
 }
 async fn stopped(stop:&mut watch::Receiver<bool>){let _=stop.wait_for(|v|*v).await;}
-async fn run(app:Arc<App>,requested:String,messages:Vec<TextMessage>,tx:&mpsc::Sender<Value>,stop:&mut watch::Receiver<bool>)->Result<(),String>{
+async fn run(app:Arc<App>,requested:String,mut body:Value,tx:&mpsc::Sender<Value>,stop:&mut watch::Receiver<bool>)->Result<(),String>{
     let lock=tokio::select!{
         result=projects::queue::direct_admission(&app)=>result?,
         _=stopped(stop)=>return Ok(()),
@@ -92,7 +104,9 @@ async fn run(app:Arc<App>,requested:String,messages:Vec<TextMessage>,tx:&mpsc::S
     }).await.map_err(|_|"Model preparation failed".to_owned())??;
     if *stop.borrow()||app.task.borrow().closed(){return Ok(())}
     let mut broker=Broker::new(&provider,&backend)?;
-    let mut body=json!({"model":backend,"messages":messages,"stream":true});
+    // The host alone resolves the backend ID and effective engine options.
+    body["model"]=json!(backend);
+    body["stream"]=json!(true);
     // Use the effective model setting, never a peer-provided provider option.
     if provider.token_limit=="minus-one"{body["max_tokens"]=json!(-1);}
     if let Some(think)=think{

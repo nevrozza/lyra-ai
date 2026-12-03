@@ -46,6 +46,8 @@ pub enum Request {
     EngineControl { engine: Engine, action: EngineAction },
     // Stateless text inference, no project session or workspace tools.
     TextStart { stream_id:String, project_id:String, model:String, messages:Vec<TextMessage> },
+    // Client-owned agent completion; shares text stream admission and cleanup.
+    InferenceStart { stream_id:String, project_id:String, model:String, body:Value },
     TextPoll { stream_id:String },
     TextStop { stream_id:String },
     // Identifiers refer to client-owned, already approved projects. A compute
@@ -76,6 +78,16 @@ pub fn valid_text_request(stream:&str,project:&str,model:&str,messages:&[TextMes
         &&serde_json::to_vec(messages).is_ok_and(|bytes|bytes.len()<=TEXT_CONTEXT_BYTES)
 }
 
+/// Bounded completion payload, not a provider URL or execution request.
+pub fn valid_inference_request(stream:&str,project:&str,model:&str,body:&Value)->bool{
+    text_id(stream)&&text_id(project)&&!model.trim().is_empty()&&model.len()<=512
+        &&!model.chars().any(char::is_control)
+        &&body.as_object().is_some_and(|fields|fields.keys().all(|key|
+            matches!(key.as_str(),"messages"|"tools"|"tool_choice"|"parallel_tool_calls"|"stream_options"|"temperature"|"top_p"|"stop")))
+        &&body["messages"].as_array().is_some_and(|messages|!messages.is_empty()&&messages.len()<=1024)
+        &&serde_json::to_vec(body).is_ok_and(|bytes|bytes.len()<=8*1024*1024)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Project {
@@ -103,6 +115,7 @@ impl Request {
             (Role::Client, Self::Projects { projects }) => projects.len() <= 64,
             (Role::Client, Self::EngineControl { .. }) => true,
             (Role::Client, Self::TextStart{stream_id,project_id,model,messages})=>valid_text_request(stream_id,project_id,model,messages),
+            (Role::Client, Self::InferenceStart{stream_id,project_id,model,body})=>valid_inference_request(stream_id,project_id,model,body),
             (Role::Client, Self::TextPoll{stream_id}|Self::TextStop{stream_id})=>text_id(stream_id),
             (Role::Compute, Self::OpenWorkspace { project_id }) =>
                 !project_id.is_empty() && project_id.len() <= 64
@@ -501,6 +514,18 @@ mod removed_chat_tests{
 #[cfg(test)]
 mod text_stream_tests{
     use super::*;
+    #[test]fn agent_inference_is_client_only_and_rejects_provider_overrides(){
+        let stream="a".repeat(32);let project="b".repeat(32);
+        let mut body=serde_json::json!({"messages":[{"role":"user","content":"Question"},{"role":"assistant","tool_calls":[{"id":"call","type":"function","function":{"name":"read","arguments":"{}"}}]},{"role":"tool","tool_call_id":"call","content":"result"}],"tools":[{"type":"function","function":{"name":"read","parameters":{"type":"object"}}}]});
+        let request=Request::InferenceStart{stream_id:stream.clone(),project_id:project.clone(),model:"example".into(),body:body.clone()};
+        assert!(request.allowed_from(Role::Client));
+        assert!(!request.allowed_from(Role::Compute));
+        for key in ["model","base_url","api_key","max_tokens","chat_template_kwargs","stream"]{
+            body[key]=serde_json::json!("override");
+            assert!(!valid_inference_request(&stream,&project,"example",&body));
+            body.as_object_mut().unwrap().remove(key);
+        }
+    }
     #[test]fn text_requests_are_client_only_and_text_only(){
         let id="a".repeat(32);let project="b".repeat(32);
         let messages=vec![TextMessage{role:TextRole::User,content:"Question".into()}];

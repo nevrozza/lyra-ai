@@ -78,12 +78,28 @@ fn run_stream(handle:Handle,project:&str,model:&str,messages:&[Value],check:&dyn
     let messages:Vec<TextMessage>=messages.iter().cloned().map(serde_json::from_value).collect::<Result<_,_>>()?;
     let stream=id()?;
     if !lyra_protocol::client_link::valid_text_request(&stream,project,model,&messages){return Err(invalid("Invalid paired text request"))}
+    let request=Request::TextStart{stream_id:stream.clone(),project_id:project.into(),model:model.into(),messages};
+    with_stream(handle,stream,request,check,stop,|reader|api_stream::parse_with_tools(reader,Protocol::Compatible,false,stop,publish))
+}
+
+/// Raw SSE bridge for the client agent. Preserve tool-call deltas and usage
+/// exactly; Pi, not Compute, will own the completion and tool loop.
+#[allow(dead_code)] // Activated by the subsequent client Pi runtime change.
+pub(super) fn inference_stream<T>(handle:Handle,project:&str,model:&str,body:Value,check:&dyn Fn()->io::Result<()>,stop:&AtomicBool,consume:impl FnOnce(&mut dyn Read)->io::Result<T>)->io::Result<T>{
+    let stream=id()?;
+    if !lyra_protocol::client_link::valid_inference_request(&stream,project,model,&body){return Err(invalid("Invalid client inference request"))}
+    let request=Request::InferenceStart{stream_id:stream.clone(),project_id:project.into(),model:model.into(),body};
+    with_stream(handle,stream,request,check,stop,|reader|consume(reader))
+}
+fn with_stream<T>(handle:Handle,stream:String,request:Request,check:&dyn Fn()->io::Result<()>,stop:&AtomicBool,consume:impl FnOnce(&mut Reader<'_>)->io::Result<T>)->io::Result<T>{
+    check()?;
+    if stop.load(Ordering::Acquire){return Err(invalid("Generation stopped locally"))}
     let mut reader=Reader{handle,stream,runtime:tokio::runtime::Handle::current(),check,stop,pending:Default::default(),ended:false,deadline:Instant::now()+LIMIT,terminal_error:None};
-    let start=reader.call(Request::TextStart{stream_id:reader.stream.clone(),project_id:project.into(),model:model.into(),messages});
+    let start=reader.call(request);
     // An uncertain start must not leave a live remote stream behind.
     let response=match start{Ok(v)=>v,Err(e)=>{if *reader.handle.closed().borrow(){reader.handle.close();}return Err(e)}};
     if response["started"]!=true{reader.handle.close();return Err(invalid("Compute start not acknowledged"))}
-    let result=api_stream::parse_with_tools(&mut reader,Protocol::Compatible,false,stop,publish);
+    let result=consume(&mut reader);
     let cleanup=reader.settle();
     cleanup?;
     check()?;
