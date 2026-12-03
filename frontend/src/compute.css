@@ -224,3 +224,6 @@
 @media(max-width:850px){.compute-overview-grid{grid-template:"system" "models" "activity" / minmax(0,1fr);gap:16px;}.compute-overview-resizer{display:none;}}
 .compute-dashboard .system-panel .panel-header .metrics-freshness {margin-left:auto;}
 .compute-dashboard .system-panel .panel-header .panel-collapse {margin-left:0;}
+
+.compute-dashboard .benchmark-inline-facts {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,110px),1fr));gap:8px;}
+.compute-dashboard .runtime-disclosure > .benchmark-table-scroll {margin-top:8px;}

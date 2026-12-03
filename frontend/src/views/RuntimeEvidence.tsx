@@ -89,7 +89,7 @@ function QualityPanel({data,name,disabled,refresh}:{data:Quality;name:string;dis
     ]}/><p className="secondary">{Object.entries(summary.root_attempt_outcomes??summary.root_outcomes??{}).map(([k,v])=>(statuses[k]??k)+': '+v).join(' · ')} · Ревью без вердикта: {summary.review_runs_without_verdict}</p></>:<p className="secondary">Нет данных.</p>}
     {!!data.by_category?.length&&<details className="runtime-disclosure"><summary>Качество по категориям задач</summary><div className="benchmark-table-scroll markdown-table-scroll" role="region" aria-label="Качество по категориям задач" tabIndex={0}><table className="react-benchmark-table"><thead><tr><th>Категория / сложность</th><th>Задач</th><th>Первое ревью</th><th>После правок</th><th>Не устранено</th></tr></thead><tbody>
       {data.by_category.map(row=><tr key={row.category+':'+row.complexity}><th>{categories[row.category]??row.category} / {categories[row.complexity]??row.complexity}</th><td>{row.summary.tasks}</td><td>{fraction(row.summary.first_review_accepted,row.summary.reviewed)}</td><td>{row.summary.accepted_after_changes}</td><td>{row.summary.review_changes_unresolved}</td></tr>)}
-    </tbody></table></div>}
+    </tbody></table></div></details>}
     <details onToggle={e=>setRecentOpen(e.currentTarget.open)}><summary>Последние задачи и оценки</summary>{recentOpen&&data.recent.map(row=><TaskFeedback key={row.project_id+':'+row.root_id+':'+JSON.stringify(row.user)} row={row} disabled={disabled} refresh={refresh}/>)}</details>
   </>;
 }

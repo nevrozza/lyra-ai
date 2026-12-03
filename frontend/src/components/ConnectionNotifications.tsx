@@ -40,7 +40,7 @@ export function ConnectionNotifications(){
       <h2 id="lyra-disconnected-title">{closed?'Lyra остановлена':'Соединение с Lyra потеряно'}</h2>
       <p id="lyra-disconnected-detail" className="secondary">Проверь, что приложение запущено. Открытый чат сохранится.</p>
       <div className="lyra-reconnecting"><span className="lyra-reconnecting-dot" aria-hidden="true"/><span>Автоматическое переподключение…</span></div>
-      <button type="button" className="unload" autoFocus onClick={()=>window.dispatchEvent(new Event('lyra-reconnect'))}>Повторить подключение</button></div>
+      <button id="lyra-disconnected-retry" type="button" className="unload" autoFocus onClick={()=>window.dispatchEvent(new Event('lyra-reconnect'))}>Повторить подключение</button></div>
     </dialog>
   </>;
 }
