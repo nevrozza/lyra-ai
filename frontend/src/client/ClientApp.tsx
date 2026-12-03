@@ -49,7 +49,7 @@ export function ClientApp({openViewer}:{openViewer(nodeId:string):void}){
     {!compact&&<header className="client-view-heading"><div><h2>{titles[view]}</h2><p className="secondary">{view==='projects'?'Рабочие пространства и диалоги':view==='connection'?'Вычислительные устройства и провайдеры':'Параметры Client и интеграции'}</p></div>{view==='projects'&&<button className="unload" aria-expanded={manage} onClick={()=>setManage(v=>!v)}>{manage?'Скрыть настройки проектов':'Управление проектами'}</button>}</header>}
     {(workspaceVisible||visited.has('projects')||visited.has('sidebar'))&&<Activity mode={workspaceVisible?'visible':'hidden'}>
      {!compact&&manage&&<ClientProjects status={status}/>}
-     <ClientWorkspace status={status} compact={compact} visible={workspaceVisible} onManage={()=>setManage(true)}/>
+     <ClientWorkspace status={status} compact={compact} visible={workspaceVisible} showQueue={compact||!manage} onManage={()=>setManage(true)}/>
     </Activity>}
     {keep('connection')&&<Activity mode={view==='connection'?'visible':'hidden'}><ClientConnection status={status} openViewer={openViewer}/></Activity>}
     <ClientApprovals status={status} visible={!workspaceVisible&&(approvals>0||Boolean(status?.approvals.some(a=>a.running)))}/>
