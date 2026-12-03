@@ -514,6 +514,55 @@ impl Queue {
 mod tests{
     use super::*;
     fn input()->BatchInput{serde_json::from_value(json!({"client_project_id":"a".repeat(32),"batch_id":"test","tasks":[{"key":"a","node_id":format!("pc:{}","b".repeat(64)),"name":"A","model":"test","prompt":"Implement"},{"key":"b","node_id":format!("pc:{}","b".repeat(64)),"name":"B","model":"test","prompt":"Review","after":["a"]}]})).unwrap()}
+    #[test]fn hub_local_chat_persists_offline_and_switches_executor_without_replaying(){
+        let dir=tempfile::tempdir().unwrap();
+        let p="a".repeat(32);let c="b".repeat(32);
+        let api=format!("api:{}","c".repeat(32));
+        let pc=format!("pc:{}","d".repeat(64));
+        let queue=Queue::open(dir.path()).unwrap();
+        assert_eq!(queue.create_chat(&p,&c,"Project chat").unwrap()["chat_id"],c);
+        assert!(queue.create_chat(&p,&c,"Different").is_err());
+        assert_eq!(queue.create_chat(&p,&c,"Project chat").unwrap()["chats"].as_array().unwrap().len(),1);
+        let send=|id:&str,node:&str,prompt:&str|ChatSend{project_id:p.clone(),chat_id:c.clone(),request_id:id.into(),node_id:node.into(),model:"test".into(),prompt:prompt.into()};
+        assert!(queue.send_chat(send("one",&api,"First"),Err("not authorized".into())).is_err());
+        assert_eq!(queue.read_chat(&p,Some(&c)).unwrap()["turns"],json!([]));
+        let first=queue.send_chat(send("one",&api,"First"),Ok(())).unwrap();
+        let receipt=first["turns"][0]["task_id"].as_str().unwrap().to_owned();
+        assert_eq!(queue.send_chat(send("one",&api,"First"),Err("offline".into())).unwrap()["turns"][0]["task_id"],receipt);
+        assert!(queue.send_chat(send("one",&pc,"First"),Ok(())).is_err());
+        assert!(queue.send_chat(send("two",&pc,"Second"),Ok(())).is_err());
+        let work=queue.claim_api(&api,&BTreeSet::from([p.clone()]),&["test".into()],|_,_|true).unwrap().unwrap();
+        assert_eq!(work.id,receipt);
+        queue.record_api(&receipt,&api,true,json!({"text":"First handoff"}),None).unwrap();
+        drop(queue);
+        let queue=Queue::open(dir.path()).unwrap();
+        let old=queue.read_chat(&p,Some(&c)).unwrap();
+        assert_eq!(old["turns"][0]["text"],"First handoff");
+        assert!(queue.read_chat(&"e".repeat(32),Some(&c)).is_err());
+        let second=queue.send_chat(send("two",&pc,"Second"),Ok(())).unwrap();
+        assert_eq!(second["turns"].as_array().unwrap().len(),2);
+        let work=queue.claim_available(&pc,&BTreeMap::from([(p.clone(),7)]),|_,_|true).unwrap().unwrap();
+        assert!(work.prompt.contains("First handoff"));assert!(work.prompt.contains("Second"));
+        queue.record(&work.id,json!({"project_id":7,"task_ids":[11],"reason":"completed","tasks":[{"project_session_id":11,"status":"completed","result":{"text":"Second handoff"}}]})).unwrap();
+        drop(queue);
+        let queue=Queue::open(dir.path()).unwrap();
+        let final_view=queue.read_chat(&p,Some(&c)).unwrap();
+        assert_eq!(final_view["turns"][1]["text"],"Second handoff");
+        assert_eq!(final_view["turns"][0]["node_id"],api);
+        assert_eq!(final_view["turns"][1]["node_id"],pc);
+        assert_eq!(queue.snapshot(Some(&p),None,false).as_array().unwrap().len(),2);
+    }
+    #[test]fn hub_local_chat_uncertain_turn_never_replays_after_restart(){
+        let dir=tempfile::tempdir().unwrap();let p="a".repeat(32);let c="b".repeat(32);let node=format!("api:{}","c".repeat(32));
+        let send=|id:&str|ChatSend{project_id:p.clone(),chat_id:c.clone(),request_id:id.into(),node_id:node.clone(),model:"test".into(),prompt:"Work".into()};
+        let queue=Queue::open(dir.path()).unwrap();queue.create_chat(&p,&c,"Offline chat").unwrap();queue.send_chat(send("one"),Ok(())).unwrap();
+        let original=queue.claim_api(&node,&BTreeSet::from([p.clone()]),&["test".into()],|_,_|true).unwrap().unwrap();drop(queue);
+        let queue=Queue::open(dir.path()).unwrap();let view=queue.read_chat(&p,Some(&c)).unwrap();
+        assert_eq!(view["turns"][0]["status"],"unknown");
+        assert_eq!(queue.send_chat(send("one"),Err("offline".into())).unwrap()["turns"][0]["task_id"],original.id);
+        assert!(queue.send_chat(send("two"),Ok(())).is_err());
+        assert!(queue.claim_api(&node,&BTreeSet::from([p]),&["test".into()],|_,_|true).unwrap().is_none());
+    }
     #[test]fn hub_queue_api_and_compute_share_graph_without_numeric_api_receipts(){
         let d=tempfile::tempdir().unwrap();let q=Queue::open(d.path()).unwrap();
         let mut batch=input();batch.parallel=true;
