@@ -1,0 +1,107 @@
+//! Owner-only agent configuration. Never proxy credentials or imported paths to Compute.
+use std::{fs,io::{self,Read,Write},path::{Path,PathBuf},sync::Arc};
+use axum::{Json,Router,extract::{DefaultBodyLimit,State},http::{HeaderMap,HeaderValue,StatusCode,header},routing::{get,post}};
+use lyra_workspace::{skills::{self,Skill,UploadedFile},mcp_settings::{self,Config}};
+use serde::Deserialize;
+use crate::http::StateData;
+const DEFAULT_AGENTS:&str=include_str!(concat!(env!("CARGO_MANIFEST_DIR"),"/../../defaults/AGENTS.md"));
+const MAX_AGENTS:usize=48*1024;
+type Error=(StatusCode,String);
+fn failed(error:impl std::fmt::Display)->Error{(StatusCode::INTERNAL_SERVER_ERROR,error.to_string())}
+fn invalid(message:&str)->io::Error{io::Error::other(message)}
+pub(super) struct Settings{skills:skills::Store,mcp:mcp_settings::Store,agents:PathBuf}
+impl Settings{
+    pub(super) fn open(data:&Path)->io::Result<Self>{
+        let skills=skills::Store::new(data.join("skills"));skills.install_defaults()?;
+        let agents=data.join("AGENTS.md");
+        // Preserve the owner's edits, including an intentionally empty file.
+        match fs::symlink_metadata(&agents){
+            Err(e) if e.kind()==io::ErrorKind::NotFound=>{
+                let mut file=tempfile::NamedTempFile::new_in(data)?;
+                file.write_all(DEFAULT_AGENTS.as_bytes())?;
+                match file.persist_noclobber(&agents){Ok(_)=>{},Err(e) if e.error.kind()==io::ErrorKind::AlreadyExists=>{},Err(e)=>return Err(e.error)}
+            },
+            Err(e)=>return Err(e),Ok(_)=>{}
+        }
+        read_agents(&agents)?;
+        Ok(Self{skills,mcp:mcp_settings::Store::new(data.join("mcp-servers.json")),agents})
+    }
+}
+fn read_agents(path:&Path)->io::Result<String>{
+    let meta=fs::symlink_metadata(path)?;
+    if !meta.is_file()||meta.file_type().is_symlink()||meta.len()>MAX_AGENTS as u64{return Err(invalid("Invalid global AGENTS.md"))}
+    #[cfg(windows)]{use std::os::windows::fs::MetadataExt;if meta.file_attributes()&0x400!=0{return Err(invalid("Global AGENTS.md is a reparse point"))}}
+    let mut text=String::new();fs::File::open(path)?.take((MAX_AGENTS+1) as u64).read_to_string(&mut text)?;
+    if text.len()>MAX_AGENTS||text.contains('\0'){return Err(invalid("Global AGENTS.md exceeds limit or contains NUL"))}Ok(text)
+}
+fn save_agents(path:&Path,text:&str)->io::Result<()>{
+    if text.len()>MAX_AGENTS||text.contains('\0'){return Err(invalid("Global AGENTS.md exceeds 48 KiB or contains NUL"))}
+    let mut file=tempfile::NamedTempFile::new_in(path.parent().ok_or_else(||invalid("Invalid AGENTS.md path"))?)?;
+    file.write_all(text.as_bytes())?;file.as_file().sync_all()?;file.persist(path)?;Ok(())
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Import{path:PathBuf}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Enable{name:String,enabled:bool}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Remove{name:String}
+pub(super) fn routes()->Router<Arc<StateData>>{
+    Router::new()
+        .route("/local/skills",get(list).post(install))
+        .route("/local/skills/enabled",post(enable))
+        .route("/local/skills/remove",post(remove))
+        .route("/local/skills/upload",post(upload).layer(DefaultBodyLimit::max(24*1024*1024)))
+        .route("/local/skills/agents",get(agents).post(set_agents))
+        .route("/local/settings/mcp-servers",get(mcp).post(set_mcp).layer(DefaultBodyLimit::max(64*1024)))
+}
+async fn list(State(state):State<Arc<StateData>>)->Result<Json<Vec<Skill>>,Error>{
+    tokio::task::spawn_blocking(move||state.agent_settings.skills.list().map(Json).map_err(failed)).await.map_err(failed)?
+}
+async fn install(State(state):State<Arc<StateData>>,Json(input):Json<Import>)->Result<Json<Skill>,Error>{
+    tokio::task::spawn_blocking(move||state.agent_settings.skills.install(&input.path).map(Json)).await.map_err(failed)?
+}
+async fn upload(State(state):State<Arc<StateData>>,Json(files):Json<Vec<UploadedFile>>)->Result<Json<Skill>,Error>{
+    tokio::task::spawn_blocking(move||state.agent_settings.skills.upload(files).map(Json)).await.map_err(failed)?
+}
+async fn enable(State(state):State<Arc<StateData>>,Json(input):Json<Enable>)->Result<Json<Skill>,Error>{
+    tokio::task::spawn_blocking(move||state.agent_settings.skills.set_enabled(&input.name,input.enabled).map(Json)).await.map_err(failed)?
+}
+async fn remove(State(state):State<Arc<StateData>>,Json(input):Json<Remove>)->Result<StatusCode,Error>{
+    tokio::task::spawn_blocking(move||state.agent_settings.skills.remove(&input.name).map(|_|StatusCode::NO_CONTENT)).await.map_err(failed)?
+}
+async fn agents(State(state):State<Arc<StateData>>)->Result<Json<String>,Error>{
+    tokio::task::spawn_blocking(move||read_agents(&state.agent_settings.agents).map(Json).map_err(failed)).await.map_err(failed)?
+}
+async fn set_agents(State(state):State<Arc<StateData>>,Json(text):Json<String>)->Result<StatusCode,Error>{
+    if text.len()>MAX_AGENTS||text.contains('\0'){return Err((StatusCode::BAD_REQUEST,"AGENTS.md: до 48 КиБ, без NUL".into()))}
+    tokio::task::spawn_blocking(move||save_agents(&state.agent_settings.agents,&text).map(|_|StatusCode::NO_CONTENT).map_err(failed)).await.map_err(failed)?
+}
+fn response(config:Config)->(HeaderMap,Json<Config>){
+    let mut headers=HeaderMap::new();
+    headers.insert(header::ETAG,HeaderValue::from_str(&mcp_settings::revision(&config)).expect("valid ETag"));
+    (headers,Json(config))
+}
+async fn mcp(State(state):State<Arc<StateData>>)->Result<(HeaderMap,Json<Config>),Error>{
+    state.agent_settings.mcp.load().await.map(response).map_err(mcp_settings::storage_error)
+}
+async fn set_mcp(State(state):State<Arc<StateData>>,headers:HeaderMap,Json(config):Json<Config>)->Result<(HeaderMap,Json<Config>),Error>{
+    state.agent_settings.mcp.replace(&headers,config).await.map(response)
+}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]fn initializes_defaults_without_resetting_global_instructions(){
+        let dir=tempfile::tempdir().unwrap();
+        let settings=Settings::open(dir.path()).unwrap();
+        assert_eq!(read_agents(&settings.agents).unwrap(),DEFAULT_AGENTS);
+        save_agents(&settings.agents,"custom").unwrap();
+        drop(settings);
+        let settings=Settings::open(dir.path()).unwrap();
+        assert_eq!(read_agents(&settings.agents).unwrap(),"custom");
+        save_agents(&settings.agents,"").unwrap();drop(settings);
+        assert_eq!(read_agents(&Settings::open(dir.path()).unwrap().agents).unwrap(),"");
+    }
+}

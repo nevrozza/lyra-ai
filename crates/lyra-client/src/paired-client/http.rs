@@ -23,6 +23,7 @@ use lyra_protocol::owner_http;
 
 pub(super) struct StateData {
     pub(super) owner: owner_http::Owner,
+    pub(super) agent_settings: Arc<super::agent_settings::Settings>,
     pub(super) local_mcp: LocalMcp,
     pub(super) projects: Arc<projects::Live>,
     pub(super) controllers: Vec<connection::Controller>,
@@ -52,6 +53,7 @@ fn static_routes() -> Router<Shared> {
 
 pub(super) fn routes(state: Shared) -> Router {
     static_routes()
+        .merge(super::agent_settings::routes())
         .route("/local/status", get(status))
         .route("/local/project-chat",post(project_chat))
         .route("/local/node-duties", post(set_node_duties))
