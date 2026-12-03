@@ -226,6 +226,42 @@ mod tests{
         assert_eq!(out.text,"Hello world");assert_eq!(out.reasoning,"think");assert_eq!(out.usage.unwrap()["total_tokens"],5);
         assert!(seen.iter().any(|s|s=="Hello "));
     }
+    #[test]fn hub_api_responses_semantic_stream_and_private_history(){
+        let items=json!([
+            {"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"Summary"}],"encrypted_content":"opaque-secret-item"},
+            {"type":"message","id":"msg_1","status":"completed","role":"assistant","content":[{"type":"output_text","text":"Answer","annotations":[]}]}
+        ]);
+        let events=[
+            json!({"type":"response.created","response":{"id":"resp_1"}}),
+            json!({"type":"response.reasoning_summary_text.delta","delta":"Summary"}),
+            json!({"type":"response.output_text.delta","delta":"Ans"}),
+            json!({"type":"response.output_text.delta","delta":"wer"}),
+            json!({"type":"response.completed","response":{"id":"resp_1","status":"completed","output":items,"usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15,"output_tokens_details":{"reasoning_tokens":2}}}})
+        ];
+        let wire=events.iter().map(|v|format!("event: {}\r\ndata: {v}\r\n\r\n",v["type"].as_str().unwrap())).collect::<String>();
+        let mut live=Vec::new();
+        let out=parse_protocol(wire.as_bytes(),Protocol::Openai,&AtomicBool::new(false),|o|live.push(o.text.clone())).unwrap();
+        assert!(live.iter().any(|s|s=="Ans"));assert_eq!(out.text,"Answer");assert_eq!(out.reasoning,"Summary");
+        assert_eq!(out.items,items.as_array().unwrap().clone());assert_eq!(out.usage.as_ref().unwrap()["reasoning_tokens"],2);
+        assert!(!serde_json::to_string(&out).unwrap().contains("opaque-secret-item"));
+        let mut input=vec![json!({"role":"user","content":"First"})];input.extend(out.items);input.push(json!({"role":"user","content":"Next"}));
+        let (endpoint,body)=payload(Protocol::Openai,"gpt-test",&input,Options{effort:Some(Effort::High),summary:true});
+        assert_eq!(endpoint,"responses");assert_eq!(body["store"],false);assert_eq!(body["reasoning"]["effort"],"high");assert_eq!(body["reasoning"]["summary"],"auto");assert_eq!(body["input"][1]["encrypted_content"],"opaque-secret-item");assert!(body.get("messages").is_none());
+        let (_,default)=payload(Protocol::Openai,"gpt-test",&input,Options::default());assert!(default.get("reasoning").is_none());
+    }
+    #[test]fn hub_api_responses_requires_matching_terminal_and_rejects_tools(){
+        let created=json!({"type":"response.created","response":{"id":"resp_1"}});
+        let run=|event:Value|{
+            let wire=format!("data: {created}\n\ndata: {event}\n\n");
+            parse_protocol(wire.as_bytes(),Protocol::Openai,&AtomicBool::new(false),|_|{})
+        };
+        assert!(run(json!({"type":"response.output_text.delta","delta":"partial"})).is_err());
+        assert!(run(json!({"type":"response.completed","response":{"id":"resp_other","status":"completed","output":[]}})).is_err());
+        assert!(run(json!({"type":"response.output_item.added","item":{"type":"function_call"}})).is_err());
+        assert!(run(json!({"type":"response.completed","response":{"id":"resp_1","status":"completed","output":[{"type":"reasoning","summary":[]}]}})).is_err());
+        let partial=run(json!({"type":"response.incomplete","response":{"id":"resp_1","status":"incomplete","output":[],"incomplete_details":{"reason":"max_output_tokens"}}})).unwrap();
+        assert_eq!(partial.finish_reason.as_deref(),Some("length"));
+    }
     #[test]fn hub_api_stream_truncation_tools_and_cancellation(){
         let stop=AtomicBool::new(false);
         let wire=b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"}}]}\n\n";
