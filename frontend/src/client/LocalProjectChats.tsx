@@ -1,6 +1,7 @@
 import {useEffect,useLayoutEffect,useRef,useState} from 'react';
 import {useQuery} from '@tanstack/react-query';
 import {clientRequest} from './api';
+import {ApiError} from '../api/read';
 import {clientQueries} from './state';
 import {ClientTaskQueue} from './ClientTaskQueue';
 import {ModelSelect} from '../components/ModelSelect';
@@ -34,8 +35,8 @@ export function LocalProjectChats({status,visible,compact,showQueue,onManage}:{s
  const draft=drafts[draftKey]??empty;
  const patch=(change:Partial<Draft>)=>setDrafts(old=>({...old,[draftKey]:{...(old[draftKey]??empty),...change}}));
  const targets=projectTargets(status,id);
- const node=targets.find(n=>n.id===draft.node)??targets[0];
- const model=node?.models.includes(draft.model??'')?draft.model!:node?.models[0]??'';
+ const node=targets.find(n=>n.id===draft.node);
+ const model=draft.model===undefined?node?.models[0]??'':node?.models.includes(draft.model)?draft.model:'';
  const busy=turns.some(blocked);
  const writable=!!chat&&!!project?.enabled&&!project.issue&&!!status?.workspace_access&&!!node&&!!model&&!busy&&!pending&&!query.isError;
  const viewport=useRef<HTMLDivElement>(null),follow=useRef(true);
@@ -56,7 +57,7 @@ export function LocalProjectChats({status,visible,compact,showQueue,onManage}:{s
    clientQueries.setQueryData(['client-owner','project-chat',id,chat_id],result);
    await clientQueries.invalidateQueries({queryKey:['client-owner','project-chat',id]});
    createAttempt.current=null;selectChat(id,chat_id);setCreating(false);setName('');
-  }catch(e){setError(e instanceof Error?e.message:String(e));}
+  }catch(e){if(e instanceof ApiError&&e.status>=400&&e.status<500)createAttempt.current=null;setError(e instanceof Error?e.message:String(e));}
   finally{lock.current=false;setPending(false);}
  }
  async function send(){
@@ -72,7 +73,7 @@ export function LocalProjectChats({status,visible,compact,showQueue,onManage}:{s
    const result=await clientRequest<ChatView>('/local/project-chat',{action:'send',input:{...fields,request_id}});
    clientQueries.setQueryData(key,result);patch({text:'',request:undefined,error:undefined});
    void clientQueries.invalidateQueries({queryKey:['client-owner','status']});
-  }catch(e){patch({error:(e instanceof Error?e.message:String(e))+' · Повтор исходного сообщения использует тот же ID.'});}
+  }catch(e){const rejected=e instanceof ApiError&&e.status>=400&&e.status<500;patch({request:rejected?undefined:{id:request_id,fingerprint},error:(e instanceof Error?e.message:String(e))+(rejected?'':' · Повтор исходного сообщения использует тот же ID.')});}
   finally{lock.current=false;setPending(false);void query.refetch();}
  }
  // If an acknowledged response was lost, reconcile the local durable receipt
@@ -110,11 +111,12 @@ export function LocalProjectChats({status,visible,compact,showQueue,onManage}:{s
     </div>
     {chat&&<form className="react-composer client-chat-composer" onSubmit={e=>{e.preventDefault();void send();}}>
      {draft.error&&<p className="settings-feedback" data-error="true">{draft.error}</p>}
-     {!targets.length&&<p className="secondary">Нет доступных исполнителей для проекта. История и черновик остаются на Client.</p>}
+     {!targets.length&&<p className="secondary">Нет доступных исполнителей для проекта. История остаётся на Client.</p>}
+     {draft.node&&!node&&targets.length>0&&<p className="secondary">Выбранная нода недоступна. Выбери другого исполнителя вручную.</p>}
      {busy&&<p className="secondary">Заверши или сверяй предыдущее назначение через очередь проекта.</p>}
-     <textarea aria-label="Сообщение" rows={3} value={draft.text} maxLength={4000} placeholder="Что нужно сделать?" onChange={e=>patch({text:e.target.value})} onKeyDown={e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.ctrlKey&&!e.altKey&&!e.metaKey&&!e.nativeEvent.isComposing){e.preventDefault();if(!e.repeat)void send();}}}/>
+     <textarea aria-label="Сообщение" rows={3} disabled={pending} value={draft.text} maxLength={4000} placeholder="Что нужно сделать?" onChange={e=>patch({text:e.target.value})} onKeyDown={e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.ctrlKey&&!e.altKey&&!e.metaKey&&!e.nativeEvent.isComposing){e.preventDefault();if(!e.repeat)void send();}}}/>
      <div className="react-composer-actions">
-      <select aria-label="Нода" value={node?.id??''} disabled={!targets.length||pending||busy} onChange={e=>patch({node:e.target.value,model:undefined})}>{!targets.length&&<option value="">Нет нод</option>}{targets.map(n=><option key={n.id} value={n.id}>{n.name}</option>)}</select>
+      <select aria-label="Нода" value={node?.id??''} disabled={!targets.length||pending||busy} onChange={e=>patch({node:e.target.value,model:undefined})}><option value="">{draft.node&&!node?'Выбранная нода недоступна':targets.length?'Выбери ноду':'Нет нод'}</option>{targets.map(n=><option key={n.id} value={n.id}>{n.name}</option>)}</select>
       {node?.kind==='api'?<select aria-label="Модель" value={model} disabled={pending||busy} onChange={e=>patch({model:e.target.value})}>{node.models.map(m=><option key={m} value={m}>{m}</option>)}</select>:<ModelSelect models={node?.models??[]} labels={node?.labels} value={model} disabled={!node||pending||busy} onChange={v=>patch({model:v})}/>}
       <button type="submit" disabled={!writable||!draft.text.trim()}>Отправить</button>
      </div>
