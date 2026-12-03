@@ -13,7 +13,7 @@ use axum::{
 };
 use lyra_protocol::{
     client_connection::ClientStatus,
-    client_link::{Engine, EngineAction, Handle, Outcome, Request as Rpc},
+    client_link::{ClientChat, Engine, EngineAction, Handle, Outcome, Request as Rpc},
     client_store::LocalMcp,
 };
 use serde::Deserialize;
@@ -49,6 +49,7 @@ fn static_routes() -> Router<Shared> {
 pub(super) fn routes(state: Shared) -> Router {
     static_routes()
         .route("/local/status", get(status))
+        .route("/local/chat", post(client_chat))
         .route("/local/viewer", get(viewer_status))
         .route("/local/token", post(token))
         .route("/local/probe", post(probe))
@@ -99,9 +100,13 @@ async fn status(State(state): State<Shared>) -> Result<Json<Value>, ApiError> {
         Err(_) => (Vec::new(), Some("Cannot read command approvals; inspect local approval storage.")),
     };
     let (projects, project_approvals) = state.projects.view();
+    let handle = ready_handle(&state);
+    let compute_status = handle.as_ref().and_then(Handle::compute_status);
+    let chat_epoch = handle.as_ref().filter(|_| access && compute_status.as_ref().is_some_and(|value| value["client_chats"] == true)).map(|handle| handle.local_epoch().to_string());
     Ok(Json(json!({
         "transport": transport,
-        "compute_status": ready_handle(&state).and_then(|handle| handle.compute_status()),
+        "compute_status": compute_status,
+        "chat_epoch": chat_epoch,
         "endpoint": format!("http://{}/mcp", state.owner.host()),
         "compute_endpoint": view.endpoint,
         "probed_endpoint": view.probed_endpoint,
@@ -168,6 +173,51 @@ async fn engine(State(state): State<Shared>, Json(input): Json<EngineRequest>) -
     match result {
         Ok(Outcome::Ok(value)) => Ok(Json(value)),
         Ok(Outcome::Error(message)) => Err((StatusCode::CONFLICT, message)),
+        Err(error) => Err((rpc_status(&error), error.to_string())),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChatInput { epoch: String, action: ClientChat }
+
+async fn client_chat(State(state): State<Shared>, Json(input): Json<ChatInput>) -> Result<Json<Value>, ApiError> {
+    let handle = ready_handle(&state).ok_or((StatusCode::SERVICE_UNAVAILABLE, "Compute PC is not ready".into()))?;
+    if input.epoch != handle.local_epoch().to_string() {
+        return Err((StatusCode::CONFLICT, "Connection changed; refresh without replaying the action".into()));
+    }
+    if !node_access::status().is_ok_and(|gate| !gate.blocked) {
+        return Err((StatusCode::FORBIDDEN, "Workspace access disabled".into()));
+    }
+    if !handle.compute_status().is_some_and(|value| value["client_chats"] == true) {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, "Update Lyra Compute to use client chats".into()));
+    }
+    if !input.action.valid() {
+        return Err((StatusCode::BAD_REQUEST, "Invalid chat action".into()));
+    }
+    let long = matches!(&input.action, ClientChat::Send { .. });
+    let permit = if long {
+        Some(state.long_calls.clone().try_acquire_owned().map_err(|_| (StatusCode::TOO_MANY_REQUESTS, "Too many active tasks".into()))?)
+    } else { None };
+    // Never cancel an admitted link waiter when the browser changes view.
+    let result = tokio::spawn(async move {
+        let _permit = permit;
+        handle.call(Rpc::ClientChat { action: input.action }, Duration::from_secs(if long { 3600 } else { 60 })).await
+    }).await.map_err(|_| (StatusCode::BAD_GATEWAY, "Chat operation outcome unknown".into()))?;
+    match result {
+        Ok(Outcome::Ok(value)) => {
+            if ready_handle(&state).is_none_or(|current| current.local_epoch().to_string() != input.epoch)
+                || !node_access::status().is_ok_and(|gate| !gate.blocked) {
+                return Err((StatusCode::CONFLICT, "Connection or workspace access changed".into()));
+            }
+            let status = value["status"].as_u64().and_then(|n| u16::try_from(n).ok()).and_then(|n| StatusCode::from_u16(n).ok())
+                .ok_or((StatusCode::BAD_GATEWAY, "Invalid chat response".into()))?;
+            if !status.is_success() {
+                return Err((status, value["error"].as_str().unwrap_or("Chat request rejected").to_owned()));
+            }
+            Ok(Json(value["data"].clone()))
+        }
+        Ok(Outcome::Error(message)) => Err((StatusCode::BAD_GATEWAY, message)),
         Err(error) => Err((rpc_status(&error), error.to_string())),
     }
 }
