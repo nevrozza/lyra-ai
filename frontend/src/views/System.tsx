@@ -33,11 +33,11 @@ export function SystemHardware() {
         {data && <div className="react-system-grid">
           <div className="system-host"><div className="gpu-heading"><strong>CPU / RAM</strong></div>
             <Usage name="CPU" percent={data.cpu_percent}/><RamDetails value={data.ram}/></div>
-          {data.gpus.map((gpu, index) => <div className="gpu" key={gpu.name + ':' + index}>
+          <div className="compute-gpus">{data.gpus.map((gpu, index) => <div className="gpu" key={gpu.name + ':' + index}>
             <div className="gpu-heading"><strong>{gpu.name}</strong><output aria-label="Температура GPU">{gpu.temperature==null?'—':gpu.temperature+' °C'}</output></div>
             <Usage name="GPU" percent={gpu.load}/><VramUsage value={gpu.vram} models={data.models} gpuCount={data.gpus.length}/>
           </div>)}
-          {!data.gpus.length&&<p className="secondary gpu-empty">Данные NVIDIA GPU недоступны.</p>}<HistoryBars/>
+          {!data.gpus.length&&<p className="secondary gpu-empty">Данные NVIDIA GPU недоступны.</p>}</div><HistoryBars/>
         </div>}
       </QueryState>
       {!metrics.isError&&!!data?.models?.some(m=>typeof m.size==='number'&&typeof m.size_vram==='number'&&m.size_vram>=0&&m.size>m.size_vram)&&<p className="memory-warning system-memory-warning">Память раннеров по отчёту Ollama{'\n'}{data.models.flatMap(m=>typeof m.size==='number'&&typeof m.size_vram==='number'&&m.size_vram>=0&&m.size>m.size_vram?[m.name+' · ≈ '+gib(m.size-m.size_vram)+' GiB в ОЗУ, '+gib(m.size_vram)+' GiB в VRAM']:[]).join('\n')}</p>}
