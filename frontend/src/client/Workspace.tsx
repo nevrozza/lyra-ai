@@ -18,6 +18,7 @@ import {confirmAction} from '../components/confirm';
 import {groupHistory} from '../state/history-layout';
 import {requestFor,outcomeUnknown,type ChatRequest} from '../state/chat-request';
 import {ApiError} from '../api/read';
+import {modelLabel} from '../state/model-label';
 
 type Selection={project:number;chat:number};
 interface ChatView {projects:Project[];execution_nodes?:ExecutionNode[];delegations:Record<string,Delegation>;history:Message[]|null;project_id:number|null;session_id:number|null}
@@ -37,7 +38,7 @@ function Monitor({status}:{status?:Status}){
   <div className="client-monitor-body">
    {!compute?<p className="secondary">Нет актуальных данных Compute.</p>:<><Gauge name="CPU" value={hw?.cpu_percent}/><MemoryGauge name="RAM" memory={hw?.ram}/>
    {hw?.gpus?.map((gpu,i)=><div className="client-monitor-gpu" key={gpu.name+i}><strong>{gpu.name}</strong><Gauge name="GPU" value={gpu.load} detail={pct(gpu.load)+(gpu.temperature==null?'':' · '+gpu.temperature+' °C')}/><MemoryGauge name="VRAM" memory={gpu.vram}/></div>)}
-   <div className="client-loaded"><strong>Модели в памяти</strong>{loaded.length?loaded.map((name,i)=><span key={i}>{name.replace(/^rustingstrata::/,'')}</span>):<span className="secondary">Нет подтверждённых загруженных моделей</span>}{compute.rustingstrata?.residency?.loading&&<span className="secondary">RustingStrata загружает модель…</span>}</div></>}
+   <div className="client-loaded"><strong>Модели в памяти</strong>{loaded.length?loaded.map((name,i)=><span key={i}>{modelLabel(name,compute?.inference_model_labels)}</span>):<span className="secondary">Нет подтверждённых загруженных моделей</span>}{compute.rustingstrata?.residency?.loading&&<span className="secondary">RustingStrata загружает модель…</span>}</div></>}
   </div>
  </details>;
 }
@@ -80,6 +81,7 @@ function Chats({epoch,status,compact,visible,permissions}:{epoch:string;status:S
  const viewport=useRef<HTMLDivElement>(null),follow=useRef(true);
  const [creating,setCreating]=useState<number|null>(null),[newName,setNewName]=useState(''),[newMode,setNewMode]=useState<'chat'|'work'>('work'),[createError,setCreateError]=useState(''),[createPending,setCreatePending]=useState(false);
  const models=[...new Set([...(status.compute_status?.ollama?.catalog?.names??[]),...(status.compute_status?.rustingstrata?.catalog?.names??[]).map(name=>name.startsWith('rustingstrata::')?name:'rustingstrata::'+name)])];
+ const labels=status.compute_status?.inference_model_labels;
  const model=ui.model??owner?.job?.model??models[0]??'';
  const busy=!!(active||ui.pending||['queued','running'].includes(owner?.job?.status??''));
  const recovery=['context_full','output_limit','interrupted'].includes(owner?.job?.status??'');
@@ -129,20 +131,20 @@ function Chats({epoch,status,compact,visible,permissions}:{epoch:string;status:S
     {project&&chat&&<header className="client-chat-heading"><strong>{chat.name}</strong><span className="secondary">{project.name} · {chat.mode==='work'?'Work':'Chat'} · файлы на клиенте</span></header>}
     <div className="react-messages client-chat-messages" ref={viewport} onScroll={e=>{const node=e.currentTarget;follow.current=node.scrollHeight-node.scrollTop-node.clientHeight<36;}}>
      {project&&chat&&match?<HistoryDisclosureContext.Provider value={'client:'+epoch+':'+key}>
-       {blocks.map(block=>block.kind==='activity'?<Activity key={block.key} id={block.key} entries={block.entries} working={busy}/>:<HistoryMessage key={block.key} id={block.key} message={block.message}/>)}
+       {blocks.map(block=>block.kind==='activity'?<Activity key={block.key} id={block.key} entries={block.entries} working={busy} labels={labels}/>:<HistoryMessage key={block.key} id={block.key} message={block.message} labels={labels}/>)}
        {ui.pending&&!messages.some(m=>m.request_id===ui.pending?.request_id)&&<HistoryMessage id={'pending:'+ui.pending.request_id} message={{role:'user',text:ui.pending.prompt}}/>}
        {!messages.length&&!ui.pending&&!active&&<p className="secondary">В этом чате пока нет сообщений.</p>}
-       <LiveChatView activeId={active?.[0]} active={active?.[1]} owner={owner} location="Lyra Client" onUpdate={scroll}/>
+       <LiveChatView activeId={active?.[0]} active={active?.[1]} owner={owner} location="Lyra Client" onUpdate={scroll} labels={labels}/>
      </HistoryDisclosureContext.Provider>:<p className="secondary">{chat?'Загружаем историю…':'Выбери проект и чат.'}</p>}
     </div>
     {permissions}
-    {owner?.job&&match&&<TaskDetails job={owner.job}/>}
+    {owner?.job&&match&&<TaskDetails job={owner.job} labels={labels}/>}
     {project&&chat&&!project.archived&&!chat.archived&&<form className="react-composer client-chat-composer" onSubmit={e=>{e.preventDefault();void send();}}>
      {ui.notice&&<p className="settings-feedback" data-error="true" role="alert">{ui.notice}</p>}
      {ui.pending&&!active&&<p className="secondary" role="status">Запрос отправлен · ожидаем Compute…</p>}
      {recovery&&<p className="secondary">Для продолжения прерванной задачи используй оркестратор.</p>}
      <textarea aria-label="Сообщение" rows={2} placeholder="Сообщение для модели…" value={ui.text} onChange={e=>patch(key,{text:e.target.value})} onKeyDown={e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.ctrlKey&&!e.altKey&&!e.metaKey&&!e.nativeEvent.isComposing){e.preventDefault();if(!e.repeat)void send();}}}/>
-     <div className="react-composer-actions"><ModelSelect models={models} value={model} disabled={busy||!writable} onChange={value=>patch(key,{model:value})}/>
+     <div className="react-composer-actions"><ModelSelect models={models} labels={labels} value={model} disabled={busy||!writable} onChange={value=>patch(key,{model:value})}/>
       {active?<button type="button" className="unload" disabled={ui.stopping||active[1].stopping} onClick={()=>void stop()}>{ui.stopping?'Останавливаем…':'Остановить'}</button>:<button type="submit" disabled={!writable||busy||!ui.text.trim()||!models.includes(model)}>Отправить</button>}</div>
     </form>}
    </article>
