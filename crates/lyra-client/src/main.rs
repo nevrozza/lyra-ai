@@ -19,6 +19,7 @@ mod workspace_policy;
 mod agent_settings;
 mod mcp_transport;
 mod mcp_runtime;
+mod client_runtime;
 
 static CLIENT_DATA: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
@@ -65,6 +66,9 @@ mod workspace_locks;
 #[derive(Parser)]
 #[command(name = "lyra-client", about = "Local Lyra workspace and MCP client")]
 struct Args {
+    /// Internal AppContainer launch plan. Never a remote or UI command.
+    #[arg(long, hide = true)]
+    internal_compute_worker: Option<PathBuf>,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -96,6 +100,10 @@ enum Command {
     DisableProject { id: String },
     /// List locally registered project identities.
     Projects,
+    /// Select a previously provisioned trusted Pi generation in the reserved runtime directory.
+    SelectPiRuntime { generation: String, entry: PathBuf },
+    /// Inspect the local Pi selection; does not launch or download anything.
+    PiRuntimeStatus,
 }
 
 fn private_data() -> io::Result<PathBuf> {
@@ -134,6 +142,9 @@ fn private_data() -> io::Result<PathBuf> {
 
 fn main() -> io::Result<()> {
     let args = Args::parse();
+    if let Some(plan)=args.internal_compute_worker {
+        std::process::exit(lyra_workspace::pi_runtime::run_windows_helper(&plan)?);
+    }
     let data = private_data()?;
     crate::CLIENT_DATA.set(data.clone()).map_err(|_| io::Error::other("Client data already initialized"))?;
     // The credential store's process lock also serializes all local project
@@ -153,6 +164,11 @@ fn main() -> io::Result<()> {
         Command::DisableProject { id } => projects::Registry::load(&data)?.disable(&data, &id),
         Command::Projects => {
             println!("{}", serde_json::to_string_pretty(&projects::Registry::load(&data)?.view())?);
+            Ok(())
+        }
+        Command::SelectPiRuntime {generation,entry} => client_runtime::select(&data,generation,entry),
+        Command::PiRuntimeStatus => {
+            println!("{}",serde_json::to_string_pretty(&client_runtime::status(&data)?)?);
             Ok(())
         }
         Command::Serve { port, desktop } => runtime.block_on(serve(data, stores, port, desktop)),

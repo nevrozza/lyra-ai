@@ -310,6 +310,8 @@ pub(super) fn validate_root_location(root: &Path) -> io::Result<()> {
     reject_private_overlap(&root_key, &crate::data_directory())?;
     reject_private_overlap(&root_key, &crate::agent_data_directory())?;
     reject_private_overlap(&root_key, &crate::client_data_directory()?)?;
+    reject_private_overlap(&root_key, &super::client_runtime::directory(&crate::data_directory())?)?;
+    reject_private_overlap(&root_key, &super::client_runtime::directory(&crate::client_data_directory()?)?)?;
 
     // Reject a broad home or its ancestor without rejecting ordinary projects
     // inside the home. Credential directories are excluded separately.
