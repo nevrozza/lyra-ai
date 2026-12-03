@@ -124,6 +124,7 @@ impl Chats{
         }
         if s.data.chats.len()>=MAX_CHATS{return Err(invalid("Text chat capacity reached"))}
         let mut next=s.data.clone();next.chats.push(Chat{id:id.into(),project:project.into(),name:name.into(),turns:vec![]});
+        if serde_json::to_vec(&next)?.len().saturating_add(s.active.len()*TURN_RESERVE)>MAX_DISK{return Err(invalid("Text chat storage is full"))}
         self.commit(&mut s,next)?;view(&s,project,Some(id))
     }
     pub(super) fn existing(&self,input:&ChatSend)->io::Result<Option<Value>>{
