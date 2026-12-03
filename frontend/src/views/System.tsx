@@ -20,7 +20,7 @@ function VramUsage({value,models,gpuCount,limit}:{value:Memory|null;models:Metri
   const reported=(models??[]).reduce((sum,m)=>sum+(typeof m.size_vram==='number'&&Number.isFinite(m.size_vram)&&m.size_vram>0?m.size_vram:0),0);
   const attributed=gpuCount===1&&reported>0&&reported<=value.used?reported:0;
   const segments=[...(attributed?[{kind:'ollama',label:'Ollama (по отчёту)',bytes:attributed}]:[]),{kind:'used',label:attributed?'Остальная занятая VRAM':'Занято',bytes:value.used-attributed},{kind:'free',label:'Свободно',bytes:value.total-value.used}];
-  return <div className="metric"><span>VRAM</span><output>{gib(value.used)} / {gib(value.total)} GiB</output><div className="vram-segments"><div className="vram-segment-bar lyra-limit-bar" aria-hidden="true">{limit!=null&&<span className="lyra-limit-marker" style={{left:Math.max(0,Math.min(100,limit))+'%'}}/>}{segments.map(s=><span key={s.kind} data-kind={s.kind} style={{flexBasis:100*s.bytes/value.total+'%'}}/>)}</div><div className="vram-segment-legend">{segments.map(s=><span key={s.kind} data-kind={s.kind}>{s.label}: {gib(s.bytes)} GiB</span>)}</div>{limit!=null&&<span className="secondary">Лимит Auto: {limit}%</span>}</div></div>;
+  return <div className="metric"><span>VRAM</span><output>{gib(value.used)} / {gib(value.total)} GiB</output><div className="vram-segments"><div className="vram-segment-bar lyra-limit-bar" aria-hidden="true">{limit!=null&&<span className="lyra-limit-marker" style={{left:Math.max(0,Math.min(100,limit))+'%'}}/>}{segments.map(s=><span key={s.kind} data-kind={s.kind} style={{flexBasis:100*s.bytes/value.total+'%'}}/>)}</div><div className="vram-segment-legend">{segments.map(s=><span key={s.kind} data-kind={s.kind}>{s.label}: {gib(s.bytes)} GiB</span>)}</div></div></div>;
 }
 function HistoryBars(){
   const samples=useMetricHistory(state=>state.samples);
@@ -39,7 +39,7 @@ export function SystemHardware() {
       <QueryState data={data} pending={metrics.isPending} error={metrics.error}>
         {data && <div className="react-system-grid">
           <div className="system-host"><div className="gpu-heading"><strong>CPU / RAM</strong></div>
-            <Usage name="CPU" percent={data.cpu_percent}/><RamDetails value={data.ram} limit={limits?.ram_percent}/>{limits&&<span className="secondary">Лимит Auto RAM: {limits.ram_percent}%</span>}</div>
+            <Usage name="CPU" percent={data.cpu_percent}/><RamDetails value={data.ram} limit={limits?.ram_percent}/></div>
           <div className="compute-gpus">{data.gpus.map((gpu, index) => <div className="gpu" key={gpu.name + ':' + index}>
             <div className="gpu-heading"><strong>{gpu.name}</strong><output aria-label="Температура GPU">{gpu.temperature==null?'—':gpu.temperature+' °C'}</output></div>
             <Usage name="GPU" percent={gpu.load}/><VramUsage value={gpu.vram} models={data.models} gpuCount={data.gpus.length} limit={limits?.vram_percent}/>
