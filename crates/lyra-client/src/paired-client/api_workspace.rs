@@ -53,7 +53,7 @@ impl Access{
             let mut tools=ProjectTools{workspace,review,prepared:BTreeMap::new(),queued:self.queued,receipt:None,mutations:BTreeSet::new()};
             let mut output=match provider{
                 Provider::Api(profile,options)=>api_tools::generate(profile,model,&input,options,stop,&mut tools,publish),
-                Provider::Webui(reservation)=>reservation.generate_work(model,&input,stop,&mut tools,publish),
+                Provider::Webui(reservation)=>reservation.generate_work(model,&input,&self.admission,stop,&mut tools,publish),
             }?;
             if self.queued{
                 output.worker_receipt=tools.receipt;

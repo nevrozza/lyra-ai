@@ -281,11 +281,13 @@ impl Reservation{
         if stop.load(Ordering::Acquire){return Err(invalid("Generation stopped locally"))}
         chat_request(&record,model,messages,stop,publish)
     }
-    pub(super) fn generate_work(&self,model:&str,messages:&[Value],stop:&AtomicBool,tools:&mut impl super::api_tools::Toolset,publish:impl FnMut(&Output))->io::Result<Output>{
+    pub(super) fn generate_work(&self,model:&str,messages:&[Value],admission:&super::node_access::Admission,stop:&AtomicBool,tools:&mut impl super::api_tools::Toolset,publish:impl FnMut(&Output))->io::Result<Output>{
         if !self.work_models.iter().any(|m|m==model){return Err(invalid("Model has no confirmed native tool roundtrip"))}
         let mut record=self.record.clone();
         let result=super::api_tools::run(Protocol::Compatible,messages,tools,stop,|input,defs,emit|{
+            admission.check()?;
             record=self.session.refresh(record.clone())?;
+            admission.check()?;
             let (_,body)=api_stream::payload_with_tools(Protocol::Compatible,model,input,Options::default(),defs);
             api_stream::send_stream(&format!("{}/api/chat/completions",record.origin),&record.credentials.token,Protocol::Compatible,body,!defs.is_empty(),stop,emit)
         },publish);
