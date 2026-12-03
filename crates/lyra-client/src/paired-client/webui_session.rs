@@ -86,6 +86,7 @@ fn callback_code(target:&str,state:&str)->io::Result<String>{
     code.filter(|s|!s.is_empty()&&s.len()<=8192&&!s.chars().any(|c|c.is_control()||c.is_whitespace())).ok_or_else(||invalid("Invalid sign-in code"))
 }
 fn read_callback(stream:&mut TcpStream,host:&str,state:&str)->io::Result<String>{
+    stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_millis(300)))?;
     stream.set_write_timeout(Some(Duration::from_secs(1)))?;
     let deadline=Instant::now()+Duration::from_secs(3);
