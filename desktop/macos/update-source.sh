@@ -1,5 +1,5 @@
 #!/bin/bash
-# Called only by the native owner's update action. No remote/MCP entrypoint.
+# Called only by native startup or the owner's update action. No remote/MCP entrypoint.
 set -euo pipefail
 [[ $# == 2 && "$1" =~ ^[0-9a-f]{40}$ && -d "$2" ]] || exit 2
 revision="$1"

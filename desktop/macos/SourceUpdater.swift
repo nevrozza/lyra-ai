@@ -2,16 +2,15 @@ import AppKit
 import Foundation
 
 // Same trust model as the Windows archive updater: the fixed GitHub main
-// branch is executable source. Only a native owner confirmation can build it.
+// branch is executable source. Build once before the local client starts,
+// or after a deliberate native menu action; never from a running timer.
 final class SourceUpdater {
     private let installed = Bundle.main.bundleURL
     private let current = Bundle.main.object(forInfoDictionaryKey: "LyraSourceRevision") as? String ?? ""
     private let prepared: (URL, String) -> Void
     private var checking = false
-    private var manualCheckRequested = false
     private var builder: Process?
     private var presentingResult = false
-    private var lastOffered: String?
     var building: Bool { builder != nil || presentingResult }
 
     init(prepared: @escaping (URL, String) -> Void) {
@@ -26,19 +25,22 @@ final class SourceUpdater {
         alert.runModal()
     }
 
-    func check(manual: Bool) {
-        if checking {
-            // A manual check arriving during the silent startup check still
-            // deserves an explicit result, rather than doing nothing.
-            manualCheckRequested = manualCheckRequested || manual
-            return
-        }
+    func checkAtStartup(continueWithoutUpdate: @escaping () -> Void) {
+        check(startupFallback: continueWithoutUpdate)
+    }
+
+    func checkManually() {
+        check(startupFallback: nil)
+    }
+
+    private func check(startupFallback: (() -> Void)?) {
+        let manual = startupFallback == nil
+        guard !checking else { return }
         guard !building else {
             if manual && !presentingResult { alert("Update in progress", "The update is being built. The installed client remains running.") }
             return
         }
         checking = true
-        manualCheckRequested = manual
         var request = URLRequest(url: URL(string: "https://api.github.com/repos/nevrozza/lyra-ai/git/ref/heads/main")!)
         request.timeoutInterval = 15
         request.cachePolicy = .reloadIgnoringLocalCacheData
@@ -76,19 +78,23 @@ final class SourceUpdater {
             }
             DispatchQueue.main.async {
                 guard let self = self else { return }
-                let interactive = self.manualCheckRequested
-                self.manualCheckRequested = false
                 defer { self.checking = false }
                 guard let revision = revision else {
-                    if interactive { self.alert("Update check failed", diagnostic + "\nThe installed client is unchanged.") }
+                    if let fallback = startupFallback {
+                        NSLog("Lyra startup update check failed: %@", diagnostic)
+                        fallback()
+                    } else { self.alert("Update check failed", diagnostic + "\nThe installed client is unchanged.") }
                     return
                 }
                 if revision == self.current {
-                    if interactive { self.alert("Lyra Client is up to date", "Installed revision: " + String(revision.prefix(12))) }
+                    if let fallback = startupFallback { fallback() }
+                    else { self.alert("Lyra Client is up to date", "Installed revision: " + String(revision.prefix(12))) }
                     return
                 }
-                if !interactive && self.lastOffered == revision { return }
-                self.lastOffered = revision
+                if let fallback = startupFallback {
+                    self.build(revision, startupFallback: fallback)
+                    return
+                }
                 NSApp.activate(ignoringOtherApps: true)
                 let confirm = NSAlert()
                 confirm.messageText = "New Lyra Client revision available"
@@ -161,8 +167,14 @@ final class SourceUpdater {
         sha.utf8.count == 40 && sha.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
     }
 
-    private func build(_ revision: String) {
-        guard !building, Self.valid(revision) else { return }
+    private func build(_ revision: String, startupFallback: (() -> Void)? = nil) {
+        guard !building, Self.valid(revision) else { startupFallback?(); return }
+        func cannotBuild(_ title: String, _ detail: String) {
+            if let fallback = startupFallback {
+                NSLog("%@: %@", title, detail)
+                fallback()
+            } else { alert(title, detail) }
+        }
         // Build beside the installed app so final directory moves are on
         // the same volume. Do not request elevated permissions.
         let parent = installed.deletingLastPathComponent()
@@ -170,7 +182,7 @@ final class SourceUpdater {
         let fm = FileManager.default
         do {
             guard fm.isWritableFile(atPath: parent.path) else {
-                alert("Lyra Client cannot update here", "Move Lyra Client.app from the DMG or read-only location into a writable Applications directory, then reopen it and check for updates.")
+                cannotBuild("Lyra Client cannot update here", "Move Lyra Client.app from the DMG or read-only location into a writable Applications directory, then reopen it and check for updates.")
                 return
             }
             guard installed.pathExtension == "app",
@@ -199,10 +211,20 @@ final class SourceUpdater {
                     defer { self.presentingResult = false }
                     let candidate = stage.appendingPathComponent("Lyra Client.app")
                     if finished.terminationStatus != 0 || !Self.matches(candidate, revision: revision) {
-                        self.buildFailure(log: log, status: finished.terminationStatus)
                         // Keep only the diagnostic log on failure, not a
                         // partially built application or source checkout.
                         try? fm.removeItem(at: candidate)
+                        if let fallback = startupFallback {
+                            NSLog("Lyra startup update build failed (%d). Build log: %@", finished.terminationStatus, log.path)
+                            fallback()
+                        } else { self.buildFailure(log: log, status: finished.terminationStatus) }
+                        return
+                    }
+                    if startupFallback != nil {
+                        // No Rust child has been started, so there is no
+                        // live workspace to interrupt and no restart prompt.
+                        self.presentingResult = false
+                        self.prepared(stage, revision)
                         return
                     }
                     NSApp.activate(ignoringOtherApps: true)
@@ -224,7 +246,7 @@ final class SourceUpdater {
         } catch {
             builder = nil
             try? fm.removeItem(at: stage)
-            alert("Could not start update", "Install the app in a writable Applications directory and make sure Rust and Apple developer tools are installed. " + error.localizedDescription)
+            cannotBuild("Could not start update", "Install the app in a writable Applications directory and make sure Rust and Apple developer tools are installed. " + error.localizedDescription)
         }
     }
 
