@@ -10,6 +10,7 @@ import { modelBusy, modelLive } from './ModelDetails';
 import { benchmarkMemoryBlocked, moveModel, selectedModels } from '../state/benchmark-order';
 import { useUi } from '../state/ui';
 import { useConnection } from '../state/connections';
+import { Dialog } from './ProjectActions';
 import { Markdown } from '../components/Markdown';
 import { QueryState } from '../components/QueryState';
 
@@ -119,11 +120,13 @@ function Analysis({ mode }: { mode: RoutingMode }) {
   const text = draft?.text ?? query.data?.markdown ?? '';
   const revision = draft?.revision ?? query.data?.revision ?? query.data?.current_revision;
   const stale = Boolean(query.data && revision !== query.data.current_revision);
-  return <details className="compute-analysis-card" onToggle={event=>setOpen(event.currentTarget.open)}><summary><strong>Общий анализ моделей</strong><span className="secondary">{open?'Свернуть':'Открыть'}</span></summary>
-    {open && <QueryState data={query.data} pending={query.isPending} error={query.error}>
+  function dismiss(){if(!draft||window.confirm('Закрыть редактор? Несохранённые изменения будут потеряны.')){setOpen(false);setDraft(undefined);}}
+  return <><div className="agents-card settings-row benchmark-analysis-card"><div className="agents-card-identity"><span className="empty-state-icon"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8zM14 2v6h6M8 13h8m-8 4h8"/></svg></span><div className="settings-info"><strong>Общий анализ моделей</strong><p>Сводка результатов бенчмарков</p></div></div><button className="unload" type="button" disabled={!online} onClick={()=>setOpen(true)}>Открыть</button></div>
+    {open&&<Dialog title="Общий анализ моделей" className="agents-dialog" busy={action.pending} onClose={dismiss}>
+    <QueryState data={query.data} pending={query.isPending} error={query.error}>
       {query.data && <div className="react-editor-body">
-        <div className="react-segments"><button type="button" aria-pressed={!preview} onClick={()=>setPreview(false)}>Редактирование</button><button type="button" aria-pressed={preview} onClick={()=>setPreview(true)}>Просмотр</button></div>
-        {preview ? <Markdown source={text}/> : <textarea rows={7} value={text} onChange={event=>setDraft({text:event.target.value,revision:revision!})}/>}
+        <div className="agents-tabs"><button type="button" className="unload" aria-pressed={!preview} onClick={()=>setPreview(false)}>Редактор</button><button type="button" className="unload" aria-pressed={preview} onClick={()=>setPreview(true)}>Предпросмотр</button></div>
+        {preview ? <Markdown source={text}/> : <textarea rows={18} maxLength={65536} aria-label="Общий анализ моделей" spellCheck={false} value={text} onChange={event=>setDraft({text:event.target.value,revision:revision!})}/>}
         {stale && <p className="secondary">Результаты изменились. Проверь анализ перед сохранением.</p>}
         <div className="react-composer-actions">
           <button type="button" className="unload" disabled={!online || action.pending} onClick={async()=>{const result=await query.refetch(); if(result.data) setDraft({text,revision:result.data.current_revision});}}>Актуализировать версию</button>
@@ -131,6 +134,6 @@ function Analysis({ mode }: { mode: RoutingMode }) {
         </div>
         {action.error && <p className="settings-feedback" data-error="true">{action.error}</p>}
       </div>}
-    </QueryState>}
-  </details>;
+    </QueryState></Dialog>}
+  </>;
 }

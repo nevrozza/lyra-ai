@@ -149,3 +149,15 @@
 .compute-dashboard .compute-history-cell,.compute-dashboard .gpu-empty { grid-column:auto; }
 .compute-dashboard .gpu-empty { grid-column:1/-1; }
 .compute-dashboard .launcher-row-copy p { margin:3px 0 0; }
+
+/* Original modal layouts; detailed queries only run when the view is open. */
+.compute-dashboard .ram-trigger { width:100%; text-align:left; }
+.compute-dashboard .compute-ram-list { display:grid; gap:0; list-style:none; margin:0; padding:0; }
+.compute-dashboard .compute-ram-list li { display:flex; justify-content:space-between; gap:12px; padding:9px 0; border-bottom:1px solid var(--line-subtle); }
+.compute-dashboard .compute-ram-list output { white-space:nowrap; }
+.compute-dashboard .react-editor.benchmark-details-dialog { width:min(1080px,calc(100vw - 32px)); }
+.compute-dashboard .react-editor.agents-dialog { width:min(900px,calc(100vw - 32px)); }
+.compute-dashboard .benchmark-detail-tabs,.compute-dashboard .benchmark-subtabs { width:100%; }
+.compute-dashboard .benchmark-detail-tabs button,.compute-dashboard .benchmark-subtabs button { flex:1; white-space:normal; }
+.compute-dashboard .benchmark-analysis-card { min-width:0; }
+.compute-dashboard .system-memory-warning { white-space:pre-wrap; }

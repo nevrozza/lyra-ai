@@ -1,6 +1,7 @@
 import type { CSSProperties } from 'react';
 import type { Memory, Metrics } from '../api/types';
 import { useMetrics, useMetricHistory } from '../state/metrics';
+import { RamDetails } from './RamDetails';
 import { QueryState } from '../components/QueryState';
 import { EngineStartup, ResourceSettings } from './SystemSettings';
 import { HostConnection, RuntimeSettings, LauncherSettings } from './OwnerSettings';
@@ -8,11 +9,7 @@ import { HostConnection, RuntimeSettings, LauncherSettings } from './OwnerSettin
 const gib = (value: number) => (value / 2 ** 30).toFixed(1);
 function Usage({ name, percent, text }: { name: string; percent: number | null; text?: string }) {
   return <div className="metric"><span>{name}</span><output>{text ?? (percent == null ? '—' : Math.round(percent) + '%')}</output>
-    {percent != null && <meter min={0} max={100} value={Math.min(100, Math.max(0, percent))} aria-label={name}/>}</div>;
-}
-function MemoryUsage({ name, value }: { name: string; value: Memory | null }) {
-  return <Usage name={name} percent={value && value.total > 0 ? 100 * value.used / value.total : null}
-    text={value ? gib(value.used) + ' / ' + gib(value.total) + ' GiB' : '—'}/>;
+    {percent != null && <meter min={0} max={100} value={Math.min(100, Math.max(0, percent))} aria-label={name} data-motion-meter="" style={{'--meter-fill':Math.min(100,Math.max(0,percent))+'%'} as CSSProperties}/>}</div>;
 }
 function VramUsage({value,models,gpuCount}:{value:Memory|null;models:Metrics['models'];gpuCount:number}){
   if(!value||!Number.isFinite(value.used)||!Number.isFinite(value.total)||value.total<=0||value.used<0||value.used>value.total)return <Usage name="VRAM" percent={null} text="—"/>;
@@ -36,7 +33,7 @@ export function System() {
       <QueryState data={data} pending={metrics.isPending} error={metrics.error}>
         {data && <div className="react-system-grid">
           <div className="system-host"><div className="gpu-heading"><strong>CPU / RAM</strong></div>
-            <Usage name="CPU" percent={data.cpu_percent}/><MemoryUsage name="RAM" value={data.ram}/></div>
+            <Usage name="CPU" percent={data.cpu_percent}/><RamDetails value={data.ram}/></div>
           {data.gpus.map((gpu, index) => <div className="gpu" key={gpu.name + ':' + index}>
             <div className="gpu-heading"><strong>{gpu.name}</strong><output aria-label="Температура GPU">{gpu.temperature==null?'—':gpu.temperature+' °C'}</output></div>
             <Usage name="GPU" percent={gpu.load}/><VramUsage value={gpu.vram} models={data.models} gpuCount={data.gpus.length}/>
@@ -44,6 +41,7 @@ export function System() {
           {!data.gpus.length&&<p className="secondary gpu-empty">Данные NVIDIA GPU недоступны.</p>}<HistoryBars/>
         </div>}
       </QueryState>
+      {!metrics.isError&&!!data?.models?.some(m=>typeof m.size==='number'&&typeof m.size_vram==='number'&&m.size_vram>=0&&m.size>m.size_vram)&&<p className="memory-warning system-memory-warning">Память раннеров по отчёту Ollama{'\n'}{data.models.flatMap(m=>typeof m.size==='number'&&typeof m.size_vram==='number'&&m.size_vram>=0&&m.size>m.size_vram?[m.name+' · ≈ '+gib(m.size-m.size_vram)+' GiB в ОЗУ, '+gib(m.size_vram)+' GiB в VRAM']:[]).join('\n')}</p>}
       <EngineStartup/><ResourceSettings data={data}/>
     </div>
   </section></div><div className="react-model-side"><HostConnection/><RuntimeSettings/><LauncherSettings/></div></div>;

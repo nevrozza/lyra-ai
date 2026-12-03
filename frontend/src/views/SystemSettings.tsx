@@ -1,7 +1,8 @@
 import { useState } from 'react';
 import { Switch } from '../components/Switch';
 import { QueryState } from '../components/QueryState';
-import { canControlModels, ownerControls } from '../api/global';
+import { useConnection } from '../state/connections';
+import { canControlModels, ownerControls, readModel } from '../api/global';
 import type { Metrics } from '../api/types';
 import { useModelActivity } from '../state/use-model-activity';
 import { useModelMutation, useSetting } from '../state/model-data';
@@ -38,6 +39,19 @@ export function ResourceSettings({ data }: { data?: Metrics }) {
   const action = useModelMutation();
   const run = useModelActivity();
   const [draft,setDraft] = useState<Partial<Resources>>({});
+  const online=useConnection(state=>state.online);
+  const [exporting,setExporting]=useState(false);
+  const [feedback,setFeedback]=useState('');
+  async function exportAll(){
+    setExporting(true);setFeedback('');
+    try{const [runtime_profiles,delegation_quality]=await Promise.all([readModel<unknown>('/model/runtime-profiles'),readModel<unknown>('/model/delegation-quality')]);
+      const url=URL.createObjectURL(new Blob([JSON.stringify({runtime_profiles,delegation_quality},null,2)],{type:'application/json'}));const a=document.createElement('a');a.href=url;a.download='lyra-runtime-profiles.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+    }catch(error){setFeedback(error instanceof Error?error.message:String(error));}finally{setExporting(false);}
+  }
+  async function resetAll(){
+    if(!window.confirm('Очистить всю накопленную статистику ресурсов и качества? Бенчмарки и чаты сохранятся.'))return;
+    if((await action.perform('/model/runtime-profiles/reset',{model:null})).ok)setFeedback('Статистика очищена.');
+  }
   const saved = query.data;
   const current = saved && { ...saved, ...draft };
   const dirty = saved && current && (Object.keys(current) as (keyof Resources)[]).some(key => current[key] !== saved[key]);
@@ -57,6 +71,8 @@ export function ResourceSettings({ data }: { data?: Metrics }) {
           <Switch label="Учитывать статистику в Auto" checked={current.apply_runtime} disabled={disabled} onChange={value => patch('apply_runtime',value)} help="Уточняет потребности в памяти по наблюдениям, не меняет одобрение скорости."/>
           <div className="react-composer-actions"><button type="submit" disabled={disabled || !dirty}>Сохранить</button>
             <button type="button" className="unload" disabled={action.pending || query.isFetching} onClick={async()=>{if(dirty&&!window.confirm('Сбросить несохранённые изменения?'))return;await query.refetch();setDraft({});}}>Обновить</button></div>
+          <details className="settings-secondary-actions"><summary>Статистика всех моделей</summary><div className="model-actions"><button type="button" className="unload" disabled={!online||exporting} onClick={()=>void exportAll()}>Экспорт статистики</button><button type="button" className="unload" disabled={disabled} onClick={()=>void resetAll()}>Очистить всю статистику</button></div></details>
+          {feedback&&<p className="secondary" role="status">{feedback}</p>}
         </form>}
       </QueryState>
       {action.error && <p className="settings-feedback" data-error="true">{action.error}</p>}
