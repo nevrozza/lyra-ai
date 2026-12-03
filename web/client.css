@@ -247,3 +247,8 @@
 .client-project-queue .client-queue-list{min-width:0;}
 .client-project-queue .client-queue-batch{background:var(--surface-inset);}
 .client-project-queue .client-queue-row .react-composer-actions{justify-content:flex-end;}
+
+.client-local-project{display:grid;gap:3px;min-width:0;}
+.client-local-project-name{font-weight:600;}
+.client-local-chat-list{display:grid;gap:4px;padding-left:9px;min-width:0;}
+.client-local-chat-list .react-chat-row{min-width:0;overflow-wrap:anywhere;}

@@ -1,0 +1,127 @@
+import {useEffect,useLayoutEffect,useRef,useState} from 'react';
+import {useQuery} from '@tanstack/react-query';
+import {clientRequest} from './api';
+import {ApiError} from '../api/read';
+import {clientQueries} from './state';
+import {ClientTaskQueue} from './ClientTaskQueue';
+import {ModelSelect} from '../components/ModelSelect';
+import {Markdown} from '../components/Markdown';
+import {confirmAction} from '../components/confirm';
+import {modelLabel} from '../state/model-label';
+import type {Status} from './types';
+import {projectTargets} from './project-targets';
+
+type Turn={request_id:string;batch_id:string;prompt:string;task_id:string;node_id:string;model:string;status:string;text?:string|null;error?:string|null;result_omitted?:boolean};
+type ChatView={project_id:string;chat_id:string|null;chats:{id:string;name:string;turn_count:number}[];turns:Turn[]};
+type Draft={text:string;node?:string;model?:string;request?:{id:string;fingerprint:string};error?:string};
+const empty:Draft={text:''};
+const blocked=(t:Turn)=>['queued','running','unknown','attention'].includes(t.status);
+const labels:Record<string,string>={queued:'В очереди',running:'Выполняется',completed:'Готово',unknown:'Исход неизвестен',attention:'Требует внимания',failed:'Ошибка',cancelled:'Отменено',blocked:'Заблокировано'};
+const uuid=()=>crypto.randomUUID().replaceAll('-','');
+export function LocalProjectChats({status,visible,compact,showQueue,onManage}:{status?:Status;visible:boolean;compact:boolean;showQueue:boolean;onManage():void}){
+ const [projectId,setProject]=useState(''),[selected,setSelected]=useState<Record<string,string>>({});
+ const [tree,setTree]=useState(()=>!compact),[creating,setCreating]=useState(false),[name,setName]=useState('');
+ const [drafts,setDrafts]=useState<Record<string,Draft>>({}),[error,setError]=useState(''),[pending,setPending]=useState(false);
+ const lock=useRef(false),createAttempt=useRef<{project:string;name:string;id:string}|null>(null);
+ const projects=status?.projects??[];
+ const project=projects.find(p=>p.id===projectId)??projects[0];
+ const id=project?.id??'',chatId=selected[id]||null;
+ const key=['client-owner','project-chat',id,chatId];
+ const query=useQuery({queryKey:key,queryFn:({signal})=>clientRequest<ChatView>('/local/project-chat',{action:'read',project_id:id,chat_id:chatId},signal),enabled:visible&&!!id,refetchInterval:visible?1500:false,staleTime:0,retry:false});
+ const data=query.isError?undefined:query.data;
+ const chat=data?.chats.find(c=>c.id===chatId);
+ const turns=data?.turns??[];
+ const draftKey=id+'/'+(chatId??'');
+ const draft=drafts[draftKey]??empty;
+ const patch=(change:Partial<Draft>)=>setDrafts(old=>({...old,[draftKey]:{...(old[draftKey]??empty),...change}}));
+ const targets=projectTargets(status,id);
+ const node=targets.find(n=>n.id===draft.node);
+ const model=draft.model===undefined?node?.models[0]??'':node?.models.includes(draft.model)?draft.model:'';
+ const busy=turns.some(blocked);
+ const writable=!!chat&&!!project?.enabled&&!project.issue&&!!status?.workspace_access&&!!node&&!!model&&!busy&&!pending&&!query.isError;
+ const viewport=useRef<HTMLDivElement>(null),follow=useRef(true);
+ useEffect(()=>{if(data&&!chatId&&data.chats.length)setSelected(old=>({...old,[id]:data.chats[0].id}));},[data,id,chatId]);
+ useEffect(()=>{follow.current=true;},[draftKey]);
+ useLayoutEffect(()=>{const el=viewport.current;if(el&&follow.current)el.scrollTop=el.scrollHeight;},[draftKey,turns.at(-1)?.text,turns.at(-1)?.status,turns.length]);
+ function selectProject(p:string){setProject(p);setCreating(false);setName('');setError('');}
+ function selectChat(p:string,c:string){setSelected(old=>({...old,[p]:c}));if(compact)setTree(false);}
+ async function create(){
+  if(!id||!name.trim()||lock.current)return;
+  const title=name.trim();
+  const attempt=createAttempt.current;
+  if(attempt&&(attempt.project!==id||attempt.name!==title)){setError('Исход создания предыдущего чата неизвестен. Сначала повтори создание с прежним названием в том же проекте.');return;}
+  const chat_id=attempt?.id??uuid();createAttempt.current={project:id,name:title,id:chat_id};
+  lock.current=true;setPending(true);setError('');
+  try{
+   const result=await clientRequest<ChatView>('/local/project-chat',{action:'create',project_id:id,chat_id,name:title});
+   clientQueries.setQueryData(['client-owner','project-chat',id,chat_id],result);
+   await clientQueries.invalidateQueries({queryKey:['client-owner','project-chat',id]});
+   createAttempt.current=null;selectChat(id,chat_id);setCreating(false);setName('');
+  }catch(e){if(e instanceof ApiError&&e.status>=400&&e.status<500)createAttempt.current=null;setError(e instanceof Error?e.message:String(e));}
+  finally{lock.current=false;setPending(false);}
+ }
+ async function send(){
+  if(!writable||!chatId||!node||!draft.text.trim()||lock.current)return;
+  const fields={project_id:id,chat_id:chatId,node_id:node.id,model,prompt:draft.text};
+  const fingerprint=JSON.stringify(fields);
+  if(draft.request&&draft.request.fingerprint!==fingerprint){patch({error:'Исход предыдущей отправки неизвестен. Повтори исходное сообщение с той же нодой и моделью или проверь историю.'});return;}
+  if(node.kind==='api'&&!draft.request&&!await confirmAction('Отправить запрос, недавнюю историю и необходимые данные проекта внешнему API? В режиме Work нода может изменять файлы.'))return;
+  if(lock.current)return;
+  const request_id=draft.request?.id??uuid();
+  lock.current=true;setPending(true);follow.current=true;patch({request:{id:request_id,fingerprint},error:undefined});
+  try{
+   const result=await clientRequest<ChatView>('/local/project-chat',{action:'send',input:{...fields,request_id}});
+   clientQueries.setQueryData(key,result);patch({text:'',request:undefined,error:undefined});
+   void clientQueries.invalidateQueries({queryKey:['client-owner','status']});
+  }catch(e){const rejected=e instanceof ApiError&&e.status>=400&&e.status<500;patch({request:rejected?undefined:{id:request_id,fingerprint},error:(e instanceof Error?e.message:String(e))+(rejected?'':' · Повтор исходного сообщения использует тот же ID.')});}
+  finally{lock.current=false;setPending(false);void query.refetch();}
+ }
+ // If an acknowledged response was lost, reconcile the local durable receipt
+ // rather than requiring the user to resubmit an already accepted message.
+ useEffect(()=>{if(draft.request&&turns.some(t=>t.request_id===draft.request?.id))patch({request:undefined,text:'',error:undefined});},[data,draft.request?.id]);
+ return <><section className="panel client-chats">
+  <header className="panel-header client-chats-header"><button className="unload client-tree-toggle" aria-expanded={tree} onClick={()=>setTree(v=>!v)}>Проекты</button><span className="secondary client-current-chat">{project?.name??'Нет проектов'}{chat?' / '+chat.name:''}</span></header>
+  <div className="client-chat-layout" data-tree={tree}>
+   {tree&&<aside className="client-chat-tree" aria-label="Локальные проекты и чаты">
+    <div className="client-tree-toolbar"><strong>Проекты</strong>{!compact&&<button className="unload" onClick={onManage} title="Управление проектами">+</button>}</div>
+    {projects.map(p=><section key={p.id} className="client-local-project">
+     <button type="button" className="react-chat-row client-local-project-name" aria-pressed={p.id===id} disabled={pending} onClick={()=>selectProject(p.id)}><strong>{p.name}</strong>{!p.enabled&&<small>Отключён</small>}</button>
+     {p.id===id&&<div className="client-local-chat-list">
+      {data?.chats.map(c=><button type="button" className="react-chat-row" aria-pressed={chatId===c.id} disabled={pending} key={c.id} onClick={()=>selectChat(id,c.id)}><span>{c.name}</span></button>)}
+      <button type="button" className="unload client-new-chat" disabled={pending} onClick={()=>{setCreating(true);setName('');}}>+ Новый чат</button>
+      {creating&&<form className="client-new-chat-form" onSubmit={e=>{e.preventDefault();void create();}}><input aria-label="Название чата" placeholder="Название" maxLength={120} value={name} onChange={e=>setName(e.target.value)}/><div className="react-composer-actions"><button disabled={pending||!name.trim()}>Создать</button><button type="button" className="unload" disabled={pending} onClick={()=>{setCreating(false);setError('');}}>Отмена</button></div></form>}
+     </div>}
+    </section>)}
+    {!projects.length&&<p className="secondary">Добавь проект на Client.</p>}
+    {error&&<p className="settings-feedback" data-error="true">{error}</p>}
+   </aside>}
+   <article className="client-chat">
+    {project&&<header className="client-chat-heading"><strong>{chat?.name??project.name}</strong><span className="secondary">{chat?'Work · история на Client':'Локальный проект'}</span></header>}
+    <div className="react-messages client-chat-messages" ref={viewport} onScroll={e=>{const el=e.currentTarget;follow.current=el.scrollHeight-el.scrollTop-el.clientHeight<36;}}>
+     {!project?<p className="secondary">Проекты доступны независимо от подключения нод.</p>:query.isError?<p className="settings-feedback" data-error="true">{query.error.message}</p>:query.isPending?<p className="secondary">Загружаем локальную историю…</p>:!chat?<p className="secondary">Создай или выбери чат проекта.</p>:!turns.length?<p className="secondary">Начни рабочий диалог. Для отправки выбери доступную ноду.</p>:turns.map(t=><div key={t.request_id} className="client-api-turn">
+      <div className="react-message" data-role="user"><p className="react-message-text">{t.prompt}</p></div>
+      <div className="react-message" data-role="assistant">
+       <div className="client-item-title"><strong>{modelLabel(t.model,status?.execution_nodes?.find(n=>n.id===t.node_id)?.inference_model_labels)}</strong><span className="secondary">{labels[t.status]??t.status}</span></div>
+       {t.text&&<Markdown source={t.text}/>}
+       {t.result_omitted&&<p className="secondary">Полный результат не поместился в сохранённую квитанцию.</p>}
+       {!t.text&&!t.error&&!t.result_omitted&&<p className="secondary">{t.status==='running'?'Нода выполняет назначение…':t.status==='completed'?'Исполнение завершено без сохранённого текста.':labels[t.status]??t.status}</p>}
+       {t.error&&<p className="settings-feedback" data-error="true">{t.error}</p>}
+      </div>
+     </div>)}
+    </div>
+    {chat&&<form className="react-composer client-chat-composer" onSubmit={e=>{e.preventDefault();void send();}}>
+     {draft.error&&<p className="settings-feedback" data-error="true">{draft.error}</p>}
+     {!targets.length&&<p className="secondary">Нет доступных исполнителей для проекта. История остаётся на Client.</p>}
+     {draft.node&&!node&&targets.length>0&&<p className="secondary">Выбранная нода недоступна. Выбери другого исполнителя вручную.</p>}
+     {busy&&<p className="secondary">Заверши или сверяй предыдущее назначение через очередь проекта.</p>}
+     <textarea aria-label="Сообщение" rows={3} disabled={pending} value={draft.text} maxLength={4000} placeholder="Что нужно сделать?" onChange={e=>patch({text:e.target.value})} onKeyDown={e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.ctrlKey&&!e.altKey&&!e.metaKey&&!e.nativeEvent.isComposing){e.preventDefault();if(!e.repeat)void send();}}}/>
+     <div className="react-composer-actions">
+      <select aria-label="Нода" value={node?.id??''} disabled={!targets.length||pending||busy} onChange={e=>patch({node:e.target.value,model:undefined})}><option value="">{draft.node&&!node?'Выбранная нода недоступна':targets.length?'Выбери ноду':'Нет нод'}</option>{targets.map(n=><option key={n.id} value={n.id}>{n.name}</option>)}</select>
+      {node?.kind==='api'?<select aria-label="Модель" value={model} disabled={pending||busy} onChange={e=>patch({model:e.target.value})}>{node.models.map(m=><option key={m} value={m}>{m}</option>)}</select>:<ModelSelect models={node?.models??[]} labels={node?.labels} value={model} disabled={!node||pending||busy} onChange={v=>patch({model:v})}/>}
+      <button type="submit" disabled={!writable||!draft.text.trim()}>Отправить</button>
+     </div>
+    </form>}
+   </article>
+  </div>
+ </section>{showQueue&&id&&<ClientTaskQueue key={id} status={status} projectId={id}/>}</>;
+}
