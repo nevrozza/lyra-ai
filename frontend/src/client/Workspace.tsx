@@ -5,7 +5,8 @@ import {clientQueries} from './state';
 import {ClientProjects,ClientApprovals} from './Projects';
 import {Gauge,MemoryGauge} from './Resources';
 import type {Status} from './types';
-import type {Chat,Project,Message,Delegation} from '../api/types';
+import type {Chat,Project,Message,Delegation,ExecutionNode} from '../api/types';
+import {NodeDutiesEditor} from '../components/NodeDutiesEditor';
 import {Activity,HistoryMessage} from '../components/ChatHistory';
 import {HistoryDisclosureContext} from '../components/MessageMeta';
 import {LiveChatView} from '../components/LiveChatView';
@@ -17,8 +18,8 @@ import {requestFor,outcomeUnknown,type ChatRequest} from '../state/chat-request'
 import {ApiError} from '../api/read';
 
 type Selection={project:number;chat:number};
-interface ChatView {projects:Project[];delegations:Record<string,Delegation>;history:Message[]|null;project_id:number|null;session_id:number|null}
-type Action={action:'read';project_id?:number;session_id?:number}|{action:'create';project_id:number;name:string;mode:'chat'|'work'}|({action:'send';session_id:number}&Omit<ChatRequest,'project_session_id'>)|{action:'stop';project_id:number;session_id:number;delegation_id:number};
+interface ChatView {projects:Project[];execution_nodes?:ExecutionNode[];delegations:Record<string,Delegation>;history:Message[]|null;project_id:number|null;session_id:number|null}
+type Action={action:'set_node_duties';project_id:number;node_id:string;duties:string}|{action:'read';project_id?:number;session_id?:number}|{action:'create';project_id:number;name:string;mode:'chat'|'work'}|({action:'send';session_id:number}&Omit<ChatRequest,'project_session_id'>)|{action:'stop';project_id:number;session_id:number;delegation_id:number};
 const call=<T,>(epoch:string,action:Action,signal?:AbortSignal)=>clientRequest<T>('/local/chat',{epoch,action},signal);
 const activeFor=(project:Project,chat:Chat,delegations:Record<string,Delegation>)=>{
  const owner=chat.job?chat:project.sessions.find(item=>item.job?.chat_session_id===chat.id);
@@ -54,11 +55,14 @@ function Chats({epoch,status,compact,visible,permissions}:{epoch:string;status:S
  const [selected,setSelected]=useState<Selection|null>(null);
  const [tree,setTree]=useState(()=>!compact);
  const [archive,setArchive]=useState(false);
+ const [editingDuties,setEditingDuties]=useState<number>();
  const [drafts,setDrafts]=useState<Record<string,Draft>>({});
  const draftRef=useRef(drafts);
  function patch(key:string,change:Partial<Draft>){const next={...draftRef.current,[key]:{...(draftRef.current[key]??emptyDraft),...change}};draftRef.current=next;setDrafts(next);}
  const query=useQuery({queryKey:['client-owner','chats',epoch,selected?.project??null,selected?.chat??null],queryFn:({signal})=>call<ChatView>(epoch,{action:'read',project_id:selected?.project,session_id:selected?.chat},signal),enabled:visible,refetchInterval:query=>visible?(Object.keys(query.state.data?.delegations??{}).length?1000:2500):false,staleTime:0,gcTime:0,placeholderData:previous=>previous,retry:false});
  const data=query.isError?undefined:query.data;
+ const dutiesProject=data?.projects.find(p=>p.id===editingDuties&&!p.archived);
+ const nodes=data?.execution_nodes??[];
  const projects=(data?.projects??[]).filter(project=>archive?project.archived||project.sessions.some(chat=>chat.archived):!project.archived);
  const chats=(project:Project)=>project.sessions.filter(chat=>archive?project.archived||chat.archived:!chat.archived);
  const project=projects.find(p=>p.id===selected?.project),chat=project&&chats(project).find(c=>c.id===selected?.chat);
@@ -110,6 +114,7 @@ function Chats({epoch,status,compact,visible,permissions}:{epoch:string;status:S
     <div className="react-segments"><button aria-pressed={!archive} onClick={()=>setArchive(false)}>Рабочие</button><button aria-pressed={archive} onClick={()=>setArchive(true)}>Архив</button></div>
     {projects.map(p=><details key={p.id} className="client-tree-project" open><summary>{p.name}</summary>
      {chats(p).map(c=>{const state=activeFor(p,c,data?.delegations??{});return <button key={c.id} type="button" className="react-chat-row" aria-pressed={selected?.project===p.id&&selected?.chat===c.id} onClick={()=>select(p,c)}><span>{c.group?c.group.name+' / ':''}{c.name}</span>{state.active?<span className="project-spinner" aria-label="В работе"/>:state.owner?.job?<small>{taskStatus(state.owner.job)}</small>:null}</button>;})}
+     {!archive&&!!nodes.length&&status.compute_status?.project_node_duties&&<button type="button" className="unload client-new-chat" onClick={()=>setEditingDuties(p.id)}>Обязанности нод</button>}
      {!archive&&<button type="button" className="unload client-new-chat" onClick={()=>{setCreating(p.id);setNewName('');setCreateError('');}}>+ Новый чат</button>}
      {creating===p.id&&<form className="client-new-chat-form" onSubmit={e=>{e.preventDefault();void create();}}><input aria-label="Название чата" type="text" value={newName} maxLength={120} onChange={e=>setNewName(e.target.value)}/><select aria-label="Режим нового чата" value={newMode} onChange={e=>setNewMode(e.target.value as 'chat'|'work')}><option value="work">Work</option><option value="chat">Chat</option></select><div className="react-composer-actions"><button disabled={createPending||!newName.trim()}>Создать</button><button type="button" className="unload" disabled={createPending} onClick={()=>setCreating(null)}>Отмена</button></div>{createError&&<p className="settings-feedback" data-error="true">{createError}</p>}</form>}
     </details>)}
@@ -137,5 +142,6 @@ function Chats({epoch,status,compact,visible,permissions}:{epoch:string;status:S
     </form>}
    </article>
   </div>
+  {dutiesProject&&!!nodes.length&&status.compute_status?.project_node_duties&&<NodeDutiesEditor project={dutiesProject} nodes={nodes} onClose={()=>setEditingDuties(undefined)} onSave={async(node,duties)=>{const result=await call<Project>(epoch,{action:'set_node_duties',project_id:dutiesProject.id,node_id:node,duties});await refresh();return result.node_duties?.[node]??'';}}/>}
  </section>;
 }

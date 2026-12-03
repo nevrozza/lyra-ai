@@ -58,6 +58,7 @@ pub enum Request {
 pub enum ClientChat {
     Read { project_id: Option<u64>, session_id: Option<u64> },
     Create { project_id: u64, name: String, mode: String },
+    SetNodeDuties { project_id: u64, node_id: String, duties: String },
     Send { project_id: u64, session_id: u64, model: String, mode: String, prompt: String, request_id: String },
     Stop { project_id: u64, session_id: u64, delegation_id: u64 },
 }
@@ -68,6 +69,7 @@ impl ClientChat {
             Self::Read { project_id, session_id } => match (project_id, session_id) {
                 (None,None) => true, (Some(p),Some(s)) => *p != 0 && *s != 0, _ => false,
             },
+            Self::SetNodeDuties { project_id, node_id, duties } => *project_id != 0 && node_id == "compute" && duties.len() <= 8000 && !duties.contains('\0'),
             Self::Create { project_id, name, mode } => *project_id != 0 && !name.trim().is_empty() && name.len() <= 480 && mode_ok(mode),
             Self::Send { project_id, session_id, model, mode, prompt, request_id } =>
                 *project_id != 0 && *session_id != 0 && !model.trim().is_empty() && model.len() <= 512

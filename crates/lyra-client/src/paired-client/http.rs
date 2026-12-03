@@ -192,6 +192,9 @@ async fn client_chat(State(state): State<Shared>, Json(input): Json<ChatInput>) 
     if !handle.compute_status().is_some_and(|value| value["client_chats"] == true) {
         return Err((StatusCode::SERVICE_UNAVAILABLE, "Update Lyra Compute to use client chats".into()));
     }
+    if matches!(&input.action, ClientChat::SetNodeDuties { .. }) && !handle.compute_status().is_some_and(|value| value["project_node_duties"] == true) {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, "Update Lyra Compute to edit node duties".into()));
+    }
     if !input.action.valid() {
         return Err((StatusCode::BAD_REQUEST, "Invalid chat action".into()));
     }

@@ -1,7 +1,8 @@
 import {Dialog} from '../components/Dialog';
 export {Dialog} from '../components/Dialog';
 import { useState, useEffect, useRef, useId, type ReactNode, type FormEvent } from 'react';
-import type { Chat, Project } from '../api/types';
+import type { Chat, Project, ExecutionNode } from '../api/types';
+import { NodeDutiesEditor } from '../components/NodeDutiesEditor';
 import { chatKey, type Scope, type ProjectWrite } from '../api/scope';
 import { useChatState } from '../state/chat';
 import { snapshotFor,useConnection } from '../state/connections';
@@ -49,9 +50,9 @@ function EditorFooter({ action, valid, onClose,label='Сохранить' }: { a
   return <footer className="project-controls project-dialog-actions"><button type="button" className="unload" disabled={action.pending} onClick={onClose}>Отмена</button>
     <button type="submit" disabled={action.pending || !valid}>{label}</button></footer>;
 }
-type Props = { scope: Scope; project?: Project; writable: boolean; archiveView?: boolean };
-export function ProjectActions({ scope, project, writable, archiveView = false }: Props) {
-  const [editor, setEditor] = useState<'project' | 'chat' | 'task' | 'group'>();
+type Props = { scope: Scope; project?: Project; writable: boolean; archiveView?: boolean; nodes?:ExecutionNode[] };
+export function ProjectActions({ scope, project, writable, archiveView = false, nodes }: Props) {
+  const [editor, setEditor] = useState<'project' | 'chat' | 'task' | 'group' | 'nodes'>();
   const action = useProjectMutation(scope);
   const disabled = !writable || action.pending;
   const busy=useMembersBusy(scope,project,project?.sessions.filter(s=>!archiveView||project.archived||s.archived)??[]);
@@ -67,6 +68,7 @@ export function ProjectActions({ scope, project, writable, archiveView = false }
           <button type="button" disabled={disabled} onClick={() => setEditor('group')}>Новая группа</button>
           <button type="button" disabled={disabled} onClick={() => setEditor('task')}>Новая задача</button>
           {scope.kind === 'local' && <button type="button" disabled={disabled} onClick={() => setEditor('project')}>Настройки проекта</button>}
+          {!!nodes?.length&&<button type="button" disabled={disabled} onClick={()=>setEditor('nodes')}>Обязанности нод</button>}
         </>}
         {scope.kind === 'local' && (!archiveView || project.archived) && <button type="button" disabled={disabled||(!project.archived&&busy)} onClick={() => void archive()}>{project.archived ? 'Восстановить' : 'Архивировать'}</button>}
         {archiveView && project.sessions.some(chat => chat.archived) && !project.archived && <>
@@ -82,6 +84,7 @@ export function ProjectActions({ scope, project, writable, archiveView = false }
         }}>Удалить проект</button>}
         <ErrorText action={action}/>
       </Menu>}
+    {project&&editor==='nodes'&&nodes&&<NodeDutiesEditor project={project} nodes={nodes} onClose={()=>setEditor(undefined)} onSave={async(node,duties)=>{const saved=await action.perform<Project>('/projects/node-duties',{project_id:project.id,node_id:node,duties});if(!saved)throw Error('Не удалось сохранить обязанности. Проверь подключение.');return saved.node_duties?.[node]??'';}}/>}
     {editor === 'project' && <ProjectEditor scope={scope} project={project} close={() => setEditor(undefined)}/>}
     {project && (editor === 'chat' || editor === 'group') && <ChatEditor scope={scope} project={project} createGroup={editor === 'group'} close={() => setEditor(undefined)}/>}
     {project && editor === 'task' && <TaskEditor scope={scope} project={project} close={() => setEditor(undefined)}/>}

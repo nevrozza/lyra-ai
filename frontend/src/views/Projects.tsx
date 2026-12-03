@@ -152,7 +152,7 @@ function ProjectScope({ scope,view,header,sidebarOpen,onSelect }: { scope: Scope
             const isCollapsed = collapsed?.includes(project.id) ?? false;
             const chats=visibleChats(project);
             return <Fragment key={project.id}><div className="react-project-heading"><button className="react-project-toggle" type="button" aria-expanded={!isCollapsed} onClick={()=>toggleProject(id,project.id)}><span className="compute-tree-label"><TreeIcon kind="project"/>{project.name}</span><Chevron className="project-group-chevron"/><TreeStatus scope={scope} project={project} chats={chats}/></button>
-              <ProjectActions scope={scope} project={project} writable={writable} archiveView={archived}/></div>
+              <ProjectActions scope={scope} project={project} writable={writable} archiveView={archived} nodes={catalog.data?.execution_nodes}/></div>
               <div className="project-tree-branch" data-collapsed={isCollapsed} inert={isCollapsed} aria-hidden={isCollapsed}><div>
               {ungrouped.map(chat => chatButton(project, chat))}
               {groups.map(([groupId, group])=>{const groupKey=project.id+'/'+groupId,closed=collapsedGroups?.includes(groupKey)??false;return <div className="compute-group" key={groupId}>

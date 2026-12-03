@@ -36,7 +36,7 @@ async fn dispatch(app: Arc<App>, action: ClientChat) -> Result<Value,(StatusCode
     if !action.valid() { return Err((StatusCode::BAD_REQUEST,"Invalid chat operation".into())); }
     let project_id = match &action {
         ClientChat::Read { project_id,.. } => *project_id,
-        ClientChat::Create { project_id,.. } | ClientChat::Send { project_id,.. } | ClientChat::Stop { project_id,.. } => Some(*project_id),
+        ClientChat::Create { project_id,.. } | ClientChat::SetNodeDuties { project_id,.. } | ClientChat::Send { project_id,.. } | ClientChat::Stop { project_id,.. } => Some(*project_id),
     };
     if project_id.is_some_and(|id| !compute.has_root(id)) {
         return Err((StatusCode::FORBIDDEN,"Project is not authorized".into()));
@@ -64,8 +64,9 @@ async fn dispatch(app: Arc<App>, action: ClientChat) -> Result<Value,(StatusCode
             let history = if let (Some(p),Some(s)) = (project_id,session_id) {
                 route(app.clone(),&format!("/projects/{p}/sessions/{s}"),None).await?
             } else { Value::Null };
-            Ok(json!({"projects":projects,"delegations":delegations,"history":history,"project_id":project_id,"session_id":session_id}))
+            Ok(json!({"projects":projects,"execution_nodes":catalog["execution_nodes"],"delegations":delegations,"history":history,"project_id":project_id,"session_id":session_id}))
         }
+        ClientChat::SetNodeDuties { project_id,node_id,duties } => route(app.clone(),"/projects/node-duties",Some(json!({"project_id":project_id,"node_id":node_id,"duties":duties}))).await,
         ClientChat::Create { project_id,name,mode } => {
             let payload = json!({"project_id":project_id,"name":name,"mode":mode});
             super::mcp::validate_compute_call(compute,"create_project_session",&payload).map_err(|e|(StatusCode::FORBIDDEN,e))?;

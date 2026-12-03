@@ -1,10 +1,12 @@
 // Minimal typed projections of the existing Rust API. Extend with each
 // migrated feature; never invent an alternate server-side catalog.
-export interface Catalog { projects: Project[] }
+export interface ExecutionNode {id:string;kind:string;name:string;providers:string[];workspace_mode:string;parallel:{ollama_max_tasks:number;ollama_max_models:number;rustingstrata_max_tasks:number;requires_resource_admission:boolean}}
+export interface Catalog { projects: Project[]; execution_nodes?:ExecutionNode[] }
 export interface Project {
   id: number;
   name: string;
   folders: string[];
+  node_duties?:Record<string,string>;
   archived?: boolean;
   sessions: Chat[];
 }
@@ -18,7 +20,7 @@ export interface Chat {
   job?: Job;
 }
 export interface Job {
-  status: string; model?: string; chat_session_id?: number; external?: boolean;
+  status: string; node_id?:string; model?: string; chat_session_id?: number; external?: boolean;
   model_reason?: string; after?: number[]; artifacts?: string[];
   dispatch?: {reason:string; context_tokens?:number|null; context_source?:string; context_reason?:string};
   diagnostics?: {stop_reason?:string; truncated?:boolean; work?:{confirmation?:string;confirmed_mutations?:number;context?:{last_input?:number;observed?:number;elapsed_ms?:number}}};

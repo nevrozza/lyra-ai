@@ -358,6 +358,7 @@ async fn call(
                         }
                     }
                 }
+                value["execution_nodes"] = projects::execution_nodes(app);
                 Ok(value)
             }).await)
         }

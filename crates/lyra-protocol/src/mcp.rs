@@ -113,6 +113,7 @@ pub fn tools() -> Value {
     let worker_role = json!({"enum": ["implement", "fix", "review"], "description": "Local worker role. Review uses read-only file tools."});
     let mut queue_task = json!({"type": "object", "properties": {
         "name": {"type": "string"}, "prompt": {"type": "string", "description": "Bounded executable assignment: goal, verified code context, concrete actions, scope, dependencies, constraints, checks and handoff. Fit peak working context with headroom; no broad product requests."}, "model": {"type": "string", "description": "Installed exact model ID with sufficient capability AND context. Optional label for an external step."},
+        "node_id": {"type":"string","description":"Execution node ID from list_projects.execution_nodes; omit for current default. Do not select an unregistered node or use for external steps."},
         "model_reason": {"type":"string","maxLength":1000,"description":"Optional concise rationale for this assignment based on the current task and current model/context evidence, not past task history."},
         "key": {"type": "string", "description": "Unique key for this task within the batch."},
         "after": {"type": "array", "maxItems": 16, "items": {"anyOf": [{"type": "string"}, {"type": "integer", "minimum": 1}]}, "description": "Earlier task keys in this batch or existing task chat IDs in the same project."},
@@ -301,7 +302,7 @@ pub fn tools() -> Value {
         }),
         json!({
             "name": "list_projects",
-            "description": "List projects and saved Pi chats with IDs and archive status.",
+            "description": "List projects, saved Pi chats, owner-defined node_duties, and the actual execution_nodes with intra-node concurrency limits. Read before assigning work.",
             "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
             "annotations": {"readOnlyHint": true}
         }),

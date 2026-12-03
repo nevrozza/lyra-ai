@@ -39,14 +39,14 @@ const projectWrites = new Set([
   '/projects/sessions', '/projects/sessions/settings', '/projects/sessions/mode',
   '/projects/tasks', '/projects/tasks/retry', '/projects/tasks/cancel',
   '/projects/archive', '/projects/archive/delete', '/projects/archive/restore-chats',
-  '/projects/groups/context', '/projects/groups/settings',
+  '/projects/groups/context', '/projects/groups/settings', '/projects/node-duties',
 ]);
 export type ProjectWrite = 
   | '/projects' | '/projects/pick-folder' | '/projects/run' | '/projects/run/stop'
   | '/projects/sessions' | '/projects/sessions/settings' | '/projects/sessions/mode'
   | '/projects/tasks' | '/projects/tasks/retry' | '/projects/tasks/cancel'
   | '/projects/archive' | '/projects/archive/delete' | '/projects/archive/restore-chats'
-  | '/projects/groups/context' | '/projects/groups/settings';
+  | '/projects/groups/context' | '/projects/groups/settings' | '/projects/node-duties';
 
 export function scopedWrite(scope: Scope, path: ProjectWrite, body: unknown) {
   if (!projectWrites.has(path)) throw new Error('Unsupported project mutation');

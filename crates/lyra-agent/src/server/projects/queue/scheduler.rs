@@ -94,6 +94,16 @@ async fn start_next(local: &Arc<App>) -> Result<()> {
     // missing or temporarily out of memory. Dependencies and offline or
     // revoked workspaces are not eligible in the first place.
     if app.task.borrow().closed() || app.other_scope_busy() { return Ok(()); }
+    // Never silently execute a task addressed to an unsupported executor (e.g. after a downgrade).
+    if task.job.node_id.as_deref().is_some_and(|id| id != super::super::COMPUTE_NODE) {
+        let key = task.key();
+        let updated = work(app.clone(), move |app| app.projects.set_job(&key, &[Status::Queued], Status::Failed, Some(JobResult {
+            text: "Execution node unavailable; this host cannot dispatch the assigned node".into(),
+            stop_reason: None, truncated: false, context: None, work_progress: None,
+        }))).await?;
+        if updated { app.task.send_modify(Snapshot::projects_changed); }
+        return Ok(());
+    }
     let provider = ModelRef::parse(&task.job.model).map_err(invalid)?.provider;
     let parallel = app.compute.is_none() && task.job.parallel && provider == Provider::Ollama;
     if app.compute.is_some() && app.task.borrow().active_delegation_count() != 0 { return Ok(()); }
