@@ -12,6 +12,7 @@ mod managed_runtime;
 mod paired_dashboard;
 mod paired_host;
 mod paired_metrics;
+mod paired_text;
 mod paired_engines;
 mod paired_host_ui;
 mod remote_workspaces;
