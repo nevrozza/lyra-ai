@@ -142,7 +142,7 @@ impl CatalogCache {
         self.refresh(None, Some(&names), Some(labels));
     }
 
-    fn display_labels(&self) -> BTreeMap<String, String> {
+    pub(super) fn display_labels(&self) -> BTreeMap<String, String> {
         let mut labels = self.data.labels.clone();
         labels.extend(self.aliases.clone());
         labels

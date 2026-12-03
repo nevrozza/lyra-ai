@@ -2,18 +2,20 @@ import { useQuery } from '@tanstack/react-query';
 import { clientRequest } from './api';
 import type { Compute } from './types';
 import { Gauge, MemoryGauge } from './Resources';
+import {modelLabel} from '../state/model-label';
 
 interface ViewerStatus {
   hardware?: Compute['hardware'];
+  inference_model_labels?:Record<string,string>|null;
   active_tasks: number;
   busy: boolean;
   ollama_models?: string[] | null;
   rustingstrata_cached_models?: string[] | null;
   client_projects?: string[] | null;
 }
-function Names({title,names,empty}:{title:string;names?:string[]|null;empty:string}){
+function Names({title,names,empty,labels,models=false}:{title:string;names?:string[]|null;empty:string;labels?:Record<string,string>|null;models?:boolean}){
   return <section className="client-provider"><h3>{title}</h3>
-    {names?.length?<ul className="client-model-list">{names.map((name,i)=><li key={i+':'+name}>{name}</li>)}</ul>:<p className="secondary">{empty}</p>}
+    {names?.length?<ul className="client-model-list">{names.map((name,i)=><li key={i+':'+name} title={models?name:undefined}>{models?modelLabel(name,labels):name}</li>)}</ul>:<p className="secondary">{empty}</p>}
   </section>;
 }
 export function Viewer({back}:{back():void}){
@@ -32,7 +34,7 @@ export function Viewer({back}:{back():void}){
         <p>{data.busy?'В работе · '+data.active_tasks:'Свободно'}</p><Gauge name="CPU" value={hw?.cpu_percent}/><MemoryGauge name="RAM" memory={hw?.ram}/>
         {hw?.gpus?.map((gpu,i)=><div className="gpu" key={gpu.name+i}><strong>{gpu.name}</strong><Gauge name="GPU" value={gpu.load}/><MemoryGauge name="VRAM" memory={gpu.vram}/></div>)}
       </div></section>
-      <section className="panel"><header className="panel-header"><h2>Модели</h2></header><div className="panel-body react-editor-body"><Names title="Ollama" names={data.ollama_models} empty="Нет доступных данных"/><Names title="RustingStrata" names={data.rustingstrata_cached_models} empty="Нет сохранённого каталога"/></div></section>
+      <section className="panel"><header className="panel-header"><h2>Модели</h2></header><div className="panel-body react-editor-body"><Names title="Ollama" names={data.ollama_models} models labels={data.inference_model_labels} empty="Нет доступных данных"/><Names title="RustingStrata" names={data.rustingstrata_cached_models} models labels={data.inference_model_labels} empty="Нет сохранённого каталога"/></div></section>
       <section className="panel"><header className="panel-header"><h2>Проекты клиента</h2></header><div className="panel-body"><Names title="Доступные проекты" names={data.client_projects} empty="Нет доступных клиентских проектов"/></div></section>
     </div>}
   </main>;

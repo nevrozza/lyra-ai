@@ -1,7 +1,7 @@
 //! Read-only, bounded compute status for the paired owner UI.
 //! This is an explicit export, not serialization of App, Snapshot, process
 //! lists, paths, provider credentials or the ordinary dashboard response.
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use lyra_protocol::{client_link::Handle, client_tls::Host};
 use serde_json::{Value, json};
@@ -21,6 +21,22 @@ fn names(models: Option<&[String]>) -> Value {
         }),
         None => Value::Null,
     }
+}
+
+// Export only labels of advertised or resident models, keeping the status
+// frame bounded and retaining provider-qualified identity keys.
+fn paired_labels(labels:&BTreeMap<String,String>,models:impl Iterator<Item=String>)->BTreeMap<String,String>{
+    let mut result=BTreeMap::new();
+    let mut bytes=0usize;
+    for id in models{
+        if id.chars().count()>MAX_NAME_CHARS||result.contains_key(&id){continue}
+        let Some(label)=labels.get(&id).filter(|s|!s.trim().is_empty()&&!s.chars().any(char::is_control)) else{continue};
+        let label=label.chars().take(MAX_NAME_CHARS).collect::<String>();
+        let cost=serde_json::to_string(&(&id,&label)).map_or(usize::MAX,|s|s.len()+4);
+        if cost>24*1024usize-bytes{continue}
+        bytes+=cost;result.insert(id,label);
+    }
+    result
 }
 
 async fn snapshot(app: &Arc<App>, host: &Host, device: &str) -> Value {
@@ -43,6 +59,12 @@ async fn snapshot(app: &Arc<App>, host: &Host, device: &str) -> Value {
         let strata_managed = store.strata_models.confirmed_stopped().ok().map(|stopped| !stopped);
         (catalog, residency, ollama_managed, strata_managed)
     }).await.unwrap_or_default();
+    let resident=serde_json::to_value(&residency).unwrap_or_default();
+    let advertised=metrics.installed_models().into_iter().flatten().take(MAX_MODELS).cloned()
+        .chain(strata.iter().flatten().take(MAX_MODELS).cloned())
+        .chain(metrics.models.iter().flatten().take(32).map(|model|model.name.clone()))
+        .chain(resident["model"].as_str().map(str::to_owned));
+    let labels=paired_labels(&app.catalog_cache.lock().await.display_labels(),advertised);
     let (active, busy) = app.global_activity();
     let viewer_enabled = host.viewer_enabled_for(device);
     // Only the already approved client project names. No filesystem paths,
@@ -55,6 +77,7 @@ async fn snapshot(app: &Arc<App>, host: &Host, device: &str) -> Value {
     } else { None };
     json!({
         "hardware": hardware,
+        "inference_model_labels": labels,
         "client_chats": true,
         "project_node_duties": true,
         "active_tasks": active,
@@ -91,5 +114,23 @@ pub(super) async fn publish(app: Arc<App>, handle: Handle, host: Arc<Host>, devi
             // Never turn failure to export telemetry into a work failure.
             eprintln!("Compute status not published: {:?}", error.kind());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn paired_model_labels_preserve_exact_engine_identity(){
+        let labels=BTreeMap::from([
+            ("qwen:latest".into(),"Ollama short".into()),
+            ("rustingstrata::qwen:latest".into(),"RS short".into()),
+            ("removed".into(),"Hidden".into()),
+            ("bad".into(),"\ninvalid".into()),
+        ]);
+        let out=paired_labels(&labels,["qwen:latest","rustingstrata::qwen:latest","bad"].into_iter().map(str::to_owned));
+        assert_eq!(out.len(),2);
+        assert_eq!(out["qwen:latest"],"Ollama short");
+        assert_eq!(out["rustingstrata::qwen:latest"],"RS short");
     }
 }
