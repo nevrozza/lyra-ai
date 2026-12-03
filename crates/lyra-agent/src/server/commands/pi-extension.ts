@@ -25,6 +25,7 @@ export default async function (pi) {
     const nativeChecks = remote && process.env.LYRA_PI_NATIVE_CHECKS === "1";
     const review = process.env.LYRA_PI_REVIEW === "1" && !textOnly;
     const nativeBuilds = nativeChecks && !review && process.env.LYRA_PI_NATIVE_BUILDS === "1";
+    const prepareWrite = remote && !review && !textOnly && process.env.LYRA_PI_PREPARE_WRITE === "1";
     const guardedWrite = process.env.LYRA_PI_GUARDED_WRITE === "1" && !textOnly && !review;
     const origin = process.env.LYRA_MESSAGE_ORIGIN;
     const mcpEnabled = process.env.LYRA_PI_MCP === "1" && !textOnly && !review;
@@ -61,14 +62,14 @@ export default async function (pi) {
             ["read", "Read a file and record its version. Optional 1-based offset and line limit.", Type.Object({
                 path, offset: Type.Optional(Type.Integer({ minimum: 1 })), limit: Type.Optional(Type.Integer({ minimum: 1 })),
             }), "Read current file contents before editing. Use offset and limit for large files."],
-            ["write", "Create a file or replace a fully read file. Parent directories are automatic. Generate content directly here, not in thinking.", Type.Object({ path, content: Type.String() }), "Create a new file or replace a fully read file."],
+            ["write", "Create a new file or replace a fully read current file. Before generating content, read existing files completely; prefer targeted edit for small changes. Parent directories are automatic. Generate content directly here, not in thinking.", Type.Object({ path, content: Type.String() }), "Create a new file or replace a fully read file."],
             ["copy_skill_resource", "Copy a resource from an available Lyra skill package to a new file in the project. Preserves binary bytes, including fonts and images. Never overwrites existing files; source is relative to the skill package root.", Type.Object({
                 skill: Type.String({ description: "Exact name of an available skill" }),
                 source: Type.String({ description: "Relative resource path within the package, e.g. assets/fonts/Example.ttf" }),
                 path,
             }), "Copy a skill asset to a new project file without reading its binary contents."],
             ["mkdir", "Create a directory and missing parents within the registered workspace. For a fresh folderless project with an empty internal workspace and no queued work, the first mkdir can create a new directory under an existing authorized parent at any absolute path and bind it as the only project workspace. End the turn after binding.", Type.Object({ path }), "Create an empty or nested directory; write already creates parents for files."],
-            ["edit", "Replace exact, unique, non-overlapping text in a file read this run. Generate replacements directly here.", Type.Object({
+            ["edit", "Replace exact, unique, non-overlapping text in a file freshly read this run. Read relevant lines before generating replacements; never reconstruct the whole file for a small change.", Type.Object({
                 path,
                 edits: Type.Array(Type.Object({ oldText: Type.String(), newText: Type.String() }), { minItems: 1 }),
             }), "Apply exact oldText/newText replacements to a file you have read."],
@@ -80,8 +81,8 @@ export default async function (pi) {
                 ...(name === "read" ? {} : directOnly),
                 promptSnippet: snippet,
                 promptGuidelines: [
-                    "Use the exact path and advertised argument schema. Existing files require a current read; new files can be created directly.",
-                    "FILE_CHANGED: reread and reconcile. FILE_LOCKED: work elsewhere or report the dependency. Never bypass via run_command."
+                    "Before generating write/edit arguments, read the current file (complete read for replacement; relevant lines for edit). Inspect the parent before creating a new file.",
+                    "READ_REQUIRED: read before generating again. FILE_CHANGED: reread and reconcile a minimal patch, never replay the old body. FILE_LOCKED: work elsewhere or report the dependency; never spin or bypass."
                 ],
                 async execute(id, args, signal, _onUpdate, ctx) {
                     const started = performance.now();
@@ -108,9 +109,10 @@ export default async function (pi) {
         const definitions = [
             ["read", "Read a remote file, recording its version.", Type.Object({ path, offset: Type.Optional(Type.Integer({ minimum: 1 })), limit: Type.Optional(Type.Integer({ minimum: 1 })) })],
             ["ls", "List a remote directory. Use . for the workspace root.", Type.Object({ path })],
+            ...(prepareWrite ? [["prepare_write", "Before generating mutation content, reserve this exact file for the current session and validate the read version. Read first for edit/replace; list parent for create. No file is changed. Wait for success in a separate call. File remains reserved until session ends.", Type.Object({ path, intent: Type.Union([Type.Literal("create"), Type.Literal("edit"), Type.Literal("replace")]) })]] : []),
             ...(!review ? [
-                ["write", "Create a remote file or replace a fully read file.", Type.Object({ path, content: Type.String() })],
-                ["edit", "Replace exact unique text in a remote file read this run.", Type.Object({ path, edits: Type.Array(Type.Object({ oldText: Type.String(), newText: Type.String() }), { minItems: 1 }) })],
+                ["write", "Create a remote file or replace a completely read current file. Before generating content, read existing file or list new file parent; if prepare_write is advertised, call it and wait for success first. Prefer edit for small changes.", Type.Object({ path, content: Type.String() })],
+                ["edit", "Replace exact unique text in a freshly read remote file. Before generating replacements, read relevant lines and if advertised call prepare_write with edit intent and wait for success.", Type.Object({ path, edits: Type.Array(Type.Object({ oldText: Type.String(), newText: Type.String() }), { minItems: 1 }) })],
                 ["mkdir", "Create a remote directory inside the workspace.", Type.Object({ path })],
             ] : []),
         ];
@@ -118,6 +120,7 @@ export default async function (pi) {
             guardedDescriptions.set(name, description);
             pi.registerTool({
                 name, label: name, description, parameters, executionMode: "sequential",
+                promptGuidelines: ["Read current contents BEFORE generating edit/write payloads. Complete read required for whole-file replacement. Prefer targeted edits.", ...(prepareWrite && !review ? ["Call prepare_write separately after reading or listing and wait for success before generating mutation arguments."] : []), "FILE_LOCKED: do independent work or report the dependency. FILE_CHANGED: reread and reconcile a minimal patch. READ_REQUIRED: read first. Never spin or bypass."],
                 async execute(id, args, signal, _onUpdate, ctx) {
                     const value = await ctx.ui.input("lyra:remote-file", JSON.stringify({ ...args, tool: name, tool_call_id: id }), { signal });
                     if (value === undefined) throw new Error("Remote Node did not return a result");
@@ -125,7 +128,7 @@ export default async function (pi) {
                     if (!result.ok) throw new Error(result.message);
                     const content = result.image
                         ? [{ type: "image", data: result.image, mimeType: result.mime }]
-                        : [{ type: "text", text: name === "read" ? result.text : name === "ls" ? JSON.stringify(result.entries) + (result.truncated ? "\n[Listing truncated]" : "") : "Updated " + args.path }];
+                        : [{ type: "text", text: name === "read" ? result.text : name === "ls" ? JSON.stringify(result.entries) + (result.truncated ? "\n[Listing truncated]" : "") : name === "prepare_write" ? "Reserved " + args.path + " for " + args.intent + "; no file changed. Generate the targeted mutation now." : "Updated " + args.path }];
                     return { content, details: {} };
                 },
             });
@@ -243,7 +246,7 @@ export default async function (pi) {
         }
     }
     const tools = ["read", "grep", "find", "ls", "run_command", "load_skill", "finish_task"];
-    const expected = textOnly ? [] : remote ? ["read", "ls", "finish_task", ...(nativeChecks ? ["run_sandboxed_check"] : []), ...(nativeBuilds ? ["run_sandboxed_build"] : []), ...(!review ? ["write", "edit", "mkdir"] : [])] : review ? [...tools, ...reviewTools] : [...tools, "write", "edit", ...(guardedWrite ? ["mkdir", "copy_skill_resource"] : []), ...(codeMode ? ["codemode"] : [])];
+    const expected = textOnly ? [] : remote ? ["read", "ls", "finish_task", ...(nativeChecks ? ["run_sandboxed_check"] : []), ...(nativeBuilds ? ["run_sandboxed_build"] : []), ...(!review ? ["write", "edit", "mkdir"] : []), ...(prepareWrite ? ["prepare_write"] : [])] : review ? [...tools, ...reviewTools] : [...tools, "write", "edit", ...(guardedWrite ? ["mkdir", "copy_skill_resource"] : []), ...(codeMode ? ["codemode"] : [])];
     async function verifyTools() {
         await pi.setActiveTools([...expected, ...pi.getActiveTools().filter(isMcpTool)]);
         const active = pi.getActiveTools();

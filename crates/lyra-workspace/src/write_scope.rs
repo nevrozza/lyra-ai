@@ -142,7 +142,7 @@ impl FileVersions {
         Some(text)
     }
 
-    fn conflict(&mut self, target: &Path, error: &io::Error) {
+    pub fn conflict(&mut self, target: &Path, error: &io::Error) {
         let message = error.to_string();
         if ["FILE_LOCKED:", "FILE_CHANGED:", "READ_REQUIRED:"].iter().any(|prefix| message.starts_with(*prefix)) {
             self.conflicts.insert(crate::path_key(target), message);
@@ -225,6 +225,32 @@ impl FileVersions {
         }
         self.remember(target, bytes, full || old_full);
         Ok(serde_json::json!({"text": output}))
+    }
+
+    /// Cheap version/existence check before a worker generates mutation text.
+    /// The caller serializes this with cooperating mutations and owns the
+    /// file reservation. The actual mutation MUST still revalidate.
+    pub fn preflight_scoped(&mut self, root:&crate::remote_fs::Root, relative:&Path, intent:&str)->io::Result<()>{
+        let target=root.resolve(relative,false)?;
+        let result=(||{
+            let current=match root.read(relative,FILE_LIMIT as u64){
+                Ok((actual,bytes)) if actual==target=>Some(bytes),
+                Ok(_)=>return Err(invalid("FILE_CHANGED: remote path changed during read")),
+                Err(error) if error.kind()==io::ErrorKind::NotFound=>None,
+                Err(error)=>return Err(error),
+            };
+            match intent{
+                "create" if current.is_some()=>Err(invalid("READ_REQUIRED: target already exists; read it and use edit or replace intent")),
+                "create"=>self.validate(&target,None,true),
+                "edit" if current.is_none()=>Err(invalid("FILE_CHANGED: target does not exist; inspect it before choosing create")),
+                "replace" if current.is_none()=>Err(invalid("FILE_CHANGED: target does not exist; inspect it before choosing create")),
+                "edit"=>self.validate(&target,current.as_deref(),false),
+                "replace"=>self.validate(&target,current.as_deref(),true),
+                _=>Err(invalid("Expected create, edit or replace intent")),
+            }
+        })();
+        if let Err(error)=&result{self.conflict(&target,error);}
+        result
     }
 
     fn validate(&self, target: &Path, current: Option<&[u8]>, replacing: bool) -> io::Result<()> {
@@ -504,6 +530,26 @@ fn edited_content(source: &str, edits: Vec<Replacement>) -> io::Result<String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn guarded_preflight_checks_before_payload_generation(){
+        let d=tempfile::tempdir().unwrap();
+        let path=d.path().canonicalize().unwrap();
+        let root=crate::remote_fs::Root::capture(&path).unwrap();
+        fs::write(path.join("a.txt"),"one\ntwo\n").unwrap();
+        let mut v=FileVersions::default();
+        let a=Path::new("a.txt");
+        assert!(v.preflight_scoped(&root,a,"edit").unwrap_err().to_string().contains("READ_REQUIRED"));
+        v.read_scoped(&root,r#"{"path":"a.txt","limit":1}"#).unwrap();
+        v.preflight_scoped(&root,a,"edit").unwrap();
+        assert!(v.preflight_scoped(&root,a,"replace").unwrap_err().to_string().contains("READ_REQUIRED"));
+        v.read_scoped(&root,r#"{"path":"a.txt"}"#).unwrap();
+        v.preflight_scoped(&root,a,"replace").unwrap();
+        fs::write(path.join("a.txt"),"other\n").unwrap();
+        assert!(v.preflight_scoped(&root,a,"edit").unwrap_err().to_string().contains("FILE_CHANGED"));
+        assert!(v.preflight_scoped(&root,a,"create").is_err());
+        v.preflight_scoped(&root,Path::new("new.txt"),"create").unwrap();
+        assert!(!path.join("new.txt").exists());
+    }
     fn change(root: &Path, versions: &mut FileVersions, request: &str) -> io::Result<()> {
         mutate(root, &[], versions, request, |_| Ok(true), |_| {})
     }

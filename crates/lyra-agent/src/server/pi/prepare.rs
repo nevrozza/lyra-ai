@@ -11,6 +11,8 @@ use super::{BenchmarkRun, Role, Task};
 
 const WORK_HANDOFF_RULE: &str = "\n\n# Work result\nVerify material claims with actual checks; distinguish source inspection, tests/builds and runtime/rendering. Report results and denied/skipped/unavailable checks. Before ending call finish_task directly with completed or blocked and summarize changes/findings, checks and unmet criteria. Completed means assignment finished, not review pass; unfinished or essential unverified work is blocked. Return the requested handoff/verdict; update finish_task after further tools.\n";
 
+const FILE_WORK_RULE: &str = "\n## Guarded file workflow (mandatory)\nBefore generating ANY edit or replacement content, read the current file in this run. For targeted edit read the relevant lines; whole-file write needs one complete current read, not a clipped or paginated excerpt. Prefer small targeted edits; never reconstruct a large existing file just to change a few lines. For a new file, inspect its parent/listing first. When prepare_write is advertised, call it with the path and create/edit/replace intent AFTER the read (or listing for create), BEFORE generating the write/edit payload; wait for success. Do not combine preflight and mutation in one tool-call batch. FILE_LOCKED: do independent work or report the dependency, never spin or bypass. READ_REQUIRED: read before generating again. FILE_CHANGED: reread the actual current version and reconcile a minimal patch, preserving other contributors; never resend an old replacement. A successful preflight is not a guarantee against external editors. Do not bypass guarded tools via shell.\n";
+
 const COMMAND_EXTENSION: &str = include_str!("../commands/pi-extension.ts");
 const CODE_MODE_SKILL: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../defaults/skills/lyra-code-mode/SKILL.md"));
 const CODE_MODE_GUIDANCE: &str = include_str!("../commands/codemode-guidance.ts");
@@ -73,6 +75,7 @@ pub(super) struct Prepared<'a> {
     extension: Option<PathBuf>,
     agents_file: Option<PathBuf>,
     remote_cwd: Option<PathBuf>,
+    remote_preflight: bool,
     // Keep staging alive until the child and protected history import finish.
     _command_directory: Option<TemporaryDirectory>,
     _project_run: Option<TemporaryDirectory>,
@@ -88,6 +91,7 @@ pub(super) async fn prepare<'a>(
     let text_only = task.is_some_and(|task| task.text_only);
     let reviewing = task.is_some_and(|task| matches!(task.role, Some(Role::Review)));
     let native_checks = remote_session.as_ref().is_some_and(|session| session.native_checks);
+    let remote_preflight = !text_only&&!reviewing&&remote_session.as_ref().is_some_and(|session|session.prepare_write);
     let output_dirs = remote_session.as_ref().map(|session| session.output_dirs.clone()).unwrap_or_default();
     let native_builds = native_checks && !output_dirs.is_empty()
         && !text_only && !reviewing;
@@ -176,6 +180,7 @@ pub(super) async fn prepare<'a>(
         project_instructions = directory.0.join("AGENTS.md");
         if remote {
             let mut instructions = String::from("Compute-only worker. All file tools operate on the pinned remote workspace. Use relative paths; . is the root for ls. Never attempt desktop access, unrestricted shell commands, MCP tools or Code Mode. Report verification limits honestly.\n");
+            if !text_only&&!reviewing { instructions.push_str(FILE_WORK_RULE); }
             if native_checks {
                 instructions.push_str("\nUse run_sandboxed_check for focused native offline checks against the real workspace. The OS sandbox allows reading sources but writing only private temporary space; use guarded file tools for actual changes. HOME/TMPDIR are private; Linux exposes the workspace at /workspace. Toolchains or caches outside permitted roots may be unavailable. The Node owner may need to approve each exact command on the laptop (up to 120 seconds). If approval is denied, expires, or a command is stopped, report it as blocked; do not retry the same or equivalent command without new owner authorization. Report checks blocked by these restrictions.\n");
             } else {
@@ -303,7 +308,7 @@ pub(super) async fn prepare<'a>(
     Ok(Prepared {
         policy: Policy { text_only, reviewing, remote, mcp_enabled, code_mode, native_checks, native_builds },
         engine: model_ref.provider, backend, context_window, inference, protected_run,
-        provider, config, extension, agents_file, remote_cwd,
+        provider, config, extension, agents_file, remote_cwd, remote_preflight,
         _command_directory: command_directory, _project_run: project_run,
     })
 }
@@ -349,6 +354,7 @@ async fn write_project_instructions(
     } else if matches!(task.role, Some(Role::Review)) {
         text.push_str("\nReview is read-only. Inspect using file/diff tools; run only authorized non-source-mutating checks/builds. Never bypass this restriction through commands or scripts. Report findings, not edits.\n");
     } else {
+        text.push_str(FILE_WORK_RULE);
         text.push_str("\nWork: exact plain paths; read before editing. Prefer targeted edit; write creates files/parents or replaces a fully read current file. mkdir for explicit/empty dirs; copy_skill_resource for selected new assets. Locks last until run ends. READ_REQUIRED: read; FILE_CHANGED: reread/reconcile; FILE_LOCKED: independent work or report dependency, never spin. Shell only for authorized inspection/checks/builds with nonconflicting outputs, not source/config changes. Never bypass guarded tools, locks, versions or scope via commands/scripts, generators, formatters, Git, subprocesses or indirect writes. Report blocked mutations.\n");
     }
     if let Some(role) = task.role {
@@ -471,6 +477,8 @@ impl Prepared<'_> {
             command.env_remove("LYRA_PI_TEXT_ONLY");
             command.env_remove("LYRA_PI_REMOTE_WORKSPACE");
             command.env_remove("LYRA_PI_NATIVE_CHECKS");
+            command.env_remove("LYRA_PI_PREPARE_WRITE");
+            if self.remote_preflight { command.env("LYRA_PI_PREPARE_WRITE","1"); }
             command.env_remove("LYRA_PI_NATIVE_BUILDS");
             if native_builds { command.env("LYRA_PI_NATIVE_BUILDS", "1"); }
             if native_checks { command.env("LYRA_PI_NATIVE_CHECKS", "1"); }
@@ -520,6 +528,7 @@ impl Prepared<'_> {
                     "read,grep,find,ls,write,edit"
                 };
                 let mut tools = tools.to_owned();
+                if self.remote_preflight { tools.push_str(",prepare_write"); }
                 if remote && native_checks { tools.push_str(",run_sandboxed_check"); }
                 if remote && native_builds && !reviewing { tools.push_str(",run_sandboxed_build"); }
                 if code_mode { tools.push_str(",codemode"); }
