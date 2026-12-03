@@ -37,7 +37,7 @@ fn relative_path(request: &Value) -> io::Result<&Path> {
     Ok(path)
 }
 
-struct Workspace<'a> {
+pub(super) struct Workspace<'a> {
     root: &'a Path,
     root_guard: super::remote_fs::Root,
     versions: FileVersions,
@@ -50,6 +50,12 @@ struct Workspace<'a> {
 }
 
 impl Workspace<'_> {
+    pub(super) fn check(&self)->io::Result<()> {
+        self.admission.check()?;
+        self.root_guard.check()?;
+        if self.disconnected.load(std::sync::atomic::Ordering::Acquire){return Err(invalid("Workspace session stopped"))}
+        Ok(())
+    }
     fn run_command(&self, script: &str) -> io::Result<Value> {
         if script.trim().is_empty() || script.len() > 4000 || script.contains('\0') {
             return Err(invalid("Expected a nonempty native command (max 4000 bytes)"));
@@ -76,10 +82,8 @@ impl Workspace<'_> {
         lyra_workspace::command::run_native_check(&crate::data_directory(), self.root, script, &policy, cancelled)
     }
 
-    fn execute(&mut self, request: &Value) -> io::Result<Value> {
-        self.admission.check()?;
-        // A replacement at the same path must not inherit the old session.
-        self.root_guard.check()?;
+    pub(super) fn execute(&mut self, request: &Value) -> io::Result<Value> {
+        self.check()?;
         match request["tool"].as_str() {
             Some("hello") => {
                 let mut capabilities = vec!["read", "write", "edit", "mkdir", "ls", "instructions", "status", "set_session_mode", "prepare_write"];
@@ -298,6 +302,22 @@ pub(super) fn validate_root_location(root: &Path) -> io::Result<()> {
 /// the logical session (even while a command is waiting for approval).
 /// Do not carry sessions across reconnects; their mode, versions and root
 /// identity belong to this session only.
+/// External API workers use exactly the same guarded operations as Compute,
+/// but never enable native commands. The lease is held across tool rounds.
+pub(super) fn with_api_workspace<T>(
+    root:&Path, pinned:super::remote_fs::Root, admission:&super::node_access::Admission,
+    lease:Arc<ProjectLease>, stop:&std::sync::atomic::AtomicBool, review:bool,
+    run:impl FnOnce(&mut Workspace<'_>)->io::Result<T>,
+)->io::Result<T>{
+    admission.check()?;
+    if validate_root(root)?!=root{return Err(invalid("Saved workspace path changed"))}
+    let root_guard=pinned.duplicate(root)?;
+    let mut workspace=Workspace{root,root_guard,versions:FileVersions::default(),claims:FileClaims::new(lease.clone()),lease,
+        native_backend:None,disconnected:stop,admission,mode:Some(review)};
+    workspace.check()?;
+    run(&mut workspace)
+}
+
 pub(super) fn serve_workspace(
     profile: super::workspace_policy::WorkspaceProfile,
     admission: super::node_access::Admission,
