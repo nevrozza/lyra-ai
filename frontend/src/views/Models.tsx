@@ -109,9 +109,9 @@ export function Models() {
     {data && provider==='both'&&<section className="panel"><header className="panel-header"><h2>Движки</h2></header><div className="panel-body react-editor-body"><div className="lyra-engine-summary"><span>Ollama</span><strong>{data.installed_models!==null?'В сети':'Недоступен'}</strong></div><div className="lyra-engine-summary"><span>RustingStrata</span><strong>{data.rustingstrata_catalog_online?'В сети':'Недоступен'}</strong></div></div></section>}
     {data && provider !== 'both' && <EngineControls key={provider} provider={provider} data={data} run={run}/>}
   </div>
-  <div className="compute-benchmark-resizer" role="separator" aria-label="Ширина бенчмарка" aria-orientation="vertical" aria-valuemin={30} aria-valuemax={65} aria-valuenow={Math.round(layout.width)} tabIndex={0}
-    onPointerDown={event=>{event.preventDefault();event.currentTarget.setPointerCapture(event.pointerId);}}
-    onPointerMove={event=>{if(!event.currentTarget.hasPointerCapture(event.pointerId))return;const bounds=layout.ref.current?.getBoundingClientRect();if(bounds)layout.change((bounds.right-event.clientX)/bounds.width*100);}}
+  <div className="compute-benchmark-resizer lyra-layout-divider" title="Перетащить для изменения ширины; двойной щелчок — сброс" role="separator" aria-label="Ширина бенчмарка" aria-orientation="vertical" aria-valuemin={30} aria-valuemax={65} aria-valuenow={Math.round(layout.width)} tabIndex={0}
+    onPointerDown={event=>{if(event.button!==0||!event.isPrimary)return;event.preventDefault();event.currentTarget.setPointerCapture(event.pointerId);}}
+    onPointerMove={event=>{if(!event.currentTarget.hasPointerCapture(event.pointerId))return;const bounds=layout.ref.current?.getBoundingClientRect();if(bounds&&bounds.width>16)layout.change((bounds.right-event.clientX-8)/(bounds.width-16)*100);}}
     onKeyDown={event=>{if(['ArrowLeft','ArrowRight','Home','End'].includes(event.key)){event.preventDefault();layout.change(event.key==='Home'?30:event.key==='End'?65:layout.width+(event.key==='ArrowLeft'?2:-2));}}}
     onDoubleClick={()=>layout.change(43)}/>
   <div className="react-model-side">

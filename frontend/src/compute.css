@@ -124,7 +124,7 @@
 .compute-dashboard .react-benchmark-facts strong { font-size:1.04rem; font-variant-numeric:tabular-nums; }
 .compute-dashboard .react-editor:has(.react-benchmark-table),.compute-dashboard .react-editor:has(.compute-benchmark-summary) { width:min(920px,calc(100vw - 32px)); }
 
-.compute-dashboard .compute-model-layout { grid-template-columns:minmax(0,1fr) 12px minmax(320px,calc((100% - 12px) * var(--benchmark-share,.43))); gap:0; }
+.compute-dashboard .compute-model-layout { grid-template-columns:minmax(0,1fr) 16px minmax(0,calc((100% - 16px) * var(--benchmark-share,.43))); gap:0; }
 .compute-benchmark-resizer { align-self:stretch; position:relative; cursor:col-resize; touch-action:none; }
 .compute-benchmark-resizer::after { content:''; position:absolute; inset:0 5px; background:transparent; border-radius:3px; }
 .compute-benchmark-resizer:is(:hover,:focus-visible)::after { background:var(--line); }
@@ -305,18 +305,23 @@
 .compute-dashboard .compute-terminal-control .terminal-mode[data-mode="allow_all"] {color:#e0bf83;}
 
 /* Work area / compact overview */
-@media(min-width:721px){.compute-dashboard .react-project-grid{grid-template-columns:minmax(0,min(var(--project-sidebar-width,260px),40%)) 8px minmax(0,1fr);}.lyra-project-resizer{cursor:col-resize;touch-action:none;position:relative;}.lyra-project-resizer::after{content:'';position:absolute;inset:12px 3px;border-radius:4px;background:var(--line);}.lyra-project-resizer:is(:hover,:focus-visible,:active)::after{background:var(--accent);}}
+@media(min-width:721px){.compute-dashboard .react-project-grid{grid-template-columns:minmax(0,min(var(--project-sidebar-width,260px),40%)) 16px minmax(0,1fr);}.lyra-project-resizer{cursor:col-resize;touch-action:none;position:relative;}.lyra-project-resizer::after{content:'';position:absolute;inset:12px 3px;border-radius:4px;background:var(--line);}.lyra-project-resizer:is(:hover,:focus-visible,:active)::after{background:var(--accent);}}
 @media(max-width:720px){.lyra-project-resizer{display:none;}}
 .lyra-project-archive{margin-top:auto!important;position:sticky;bottom:0;z-index:1;}
 .lyra-workspace-location{font-size:.72rem;color:var(--muted);white-space:nowrap;}
 .lyra-phase-details,.lyra-live-tools{border:1px solid var(--line);border-radius:8px;padding:8px 10px;font-size:.8rem;}
 .lyra-elapsed{font-variant-numeric:tabular-nums;}
-.lyra-overview-summary{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) minmax(0,1fr);gap:16px;align-items:start;}
-.lyra-overview-summary>div{min-width:0;display:grid;gap:8px;}
+.lyra-overview-summary{display:grid;grid-template-columns:minmax(0,var(--overview-left,1fr)) 16px minmax(0,var(--overview-middle,1fr)) 16px minmax(0,var(--overview-right,1fr));row-gap:16px;align-items:start;min-width:0;}
+.lyra-overview-summary>.react-model-side{min-width:0;display:grid;gap:8px;}
 .lyra-engine-summary{display:flex;justify-content:space-between;align-items:baseline;gap:12px;}
 .lyra-engine-summary strong{font-size:.8rem;text-align:right;}
-@media(max-width:1100px){.lyra-overview-summary{grid-template-columns:repeat(2,minmax(0,1fr));}}
-@media(max-width:720px){.lyra-overview-summary{grid-template-columns:minmax(0,1fr);}}
+@media(max-width:1100px){.lyra-overview-summary{grid-template-columns:minmax(0,var(--overview-left,1fr)) 16px minmax(0,var(--overview-middle,1fr));}.lyra-overview-divider-1{display:none;}.lyra-overview-activity{grid-column:1/-1;}}
+@media(max-width:720px){.lyra-overview-summary{grid-template-columns:minmax(0,1fr);}.lyra-overview-divider{display:none;}}
+/* Keep layout handles visible without requiring hover to discover them. */
+.compute-dashboard .lyra-layout-divider{position:relative;align-self:stretch;min-width:0;cursor:col-resize;touch-action:none;user-select:none;}
+.compute-dashboard .lyra-layout-divider::before{content:none;}
+.compute-dashboard .lyra-layout-divider::after{content:'';position:absolute;inset:8px 7px;border-radius:4px;background:var(--line);pointer-events:none;}
+.compute-dashboard .lyra-layout-divider:is(:hover,:focus-visible,:active)::after{background:var(--accent);inset-inline:6px;}
 .compute-dashboard .compute-history-message .compute-message-actions{opacity:.55;transition:opacity .15s;}
 .compute-dashboard .compute-history-message:is(:hover,:focus-within) .compute-message-actions{opacity:1;}
 
