@@ -1,139 +1,43 @@
-//! Optional owner view of a connected client's catalog. The ordinary local
-//! dashboard and MCP never switch their App when a client connects.
-use std::{io, sync::{Arc, Weak, Mutex}};
-use axum::{Json, body::{Body, to_bytes}, extract::Request,
-    http::{Method, StatusCode}, response::{IntoResponse, Response}};
-use serde_json::{Value, json};
-use tower::ServiceExt;
-use super::App;
+//! Connection readiness for the owner dashboard. Project UI and history
+//! belong to Client; there is no remote App behind this endpoint.
+use std::{io,sync::Mutex};
+use axum::{extract::Request,http::StatusCode,response::{IntoResponse,Response}};
 
-struct View {
-    app: Weak<App>,
-    epoch: String,
-    device: String,
+struct View { epoch:String, device:String }
+pub(super) struct Dashboard { active:Mutex<Option<View>> }
+pub(super) struct Epoch<'a> { dashboard:&'a Dashboard, epoch:String }
+impl Drop for Epoch<'_>{
+    fn drop(&mut self){
+        let mut active=self.dashboard.active.lock().expect("client dashboard");
+        if active.as_ref().is_some_and(|v|v.epoch==self.epoch){*active=None;}
+    }
 }
-
-pub(super) struct Dashboard {
-    active: Mutex<Option<View>>,
+impl Dashboard{
+    pub(super) fn new()->Self{Self{active:Mutex::new(None)}}
+    pub(super) fn install_epoch(&self,device:&str)->io::Result<Epoch<'_>>{
+        let mut active=self.active.lock().expect("client dashboard");
+        if active.is_some(){return Err(io::Error::other("Previous client epoch has not drained"))}
+        let epoch=lyra_protocol::client_pairing::Token::generate()?.expose();
+        *active=Some(View{epoch:epoch.clone(),device:device.to_owned()});
+        Ok(Epoch{dashboard:self,epoch})
+    }
+    pub(super) fn epoch_for(&self,device:&str)->Option<String>{
+        self.active.lock().expect("client dashboard").as_ref().filter(|v|v.device==device).map(|v|v.epoch.clone())
+    }
+    pub(super) async fn request(&self,_request:Request)->Response{
+        (StatusCode::GONE,"Project dashboard belongs to Lyra Client").into_response()
+    }
 }
-
-impl Dashboard {
-    pub(super) fn new() -> Self {
-        Self { active: Mutex::new(None) }
-    }
-
-    fn remote_view(&self) -> Option<(Arc<App>, String)> {
-        let active = self.active.lock().expect("client dashboard");
-        let view = active.as_ref()?;
-        let app = view.app.upgrade()?;
-        if app.task.borrow().closed() { return None; }
-        Some((app, view.epoch.clone()))
-    }
-
-    pub(super) fn install_remote(&self, app: &Arc<App>, device: &str) -> io::Result<()> {
-        if app.compute.is_none() {
-            return Err(io::Error::other("Client view requires a remote scope"));
-        }
-        let mut active = self.active.lock().expect("client dashboard");
-        if active.as_ref().and_then(|view| view.app.upgrade()).is_some() {
-            return Err(io::Error::other("Previous client scope has not drained"));
-        }
-        let epoch = lyra_protocol::client_pairing::Token::generate()?.expose();
-        *active = Some(View { app: Arc::downgrade(app), epoch, device: device.to_owned() });
-        Ok(())
-    }
-
-    pub(super) fn remove_remote(&self, app: &Arc<App>) {
-        let mut active = self.active.lock().expect("client dashboard");
-        if active.as_ref().is_some_and(|view| view.app.ptr_eq(&Arc::downgrade(app))) {
-            *active = None;
-        }
-    }
-
-    pub(super) fn epoch_for(&self, device: &str) -> Option<String> {
-        let active = self.active.lock().expect("client dashboard");
-        let view = active.as_ref()?;
-        if view.device != device || view.app.upgrade()?.task.borrow().closed() { return None; }
-        Some(view.epoch.clone())
-    }
-
-    pub(super) async fn request(&self, mut request: Request) -> Response {
-        // Keep this authenticated remote epoch alive for the complete request.
-        let Some((app, epoch)) = self.remote_view() else { return StatusCode::SERVICE_UNAVAILABLE.into_response(); };
-        if request.headers().get("x-lyra-dashboard-epoch").and_then(|value| value.to_str().ok()) != Some(epoch.as_str()) {
-            return (StatusCode::CONFLICT, "Dashboard device changed; refresh without replaying the request").into_response();
-        }
-        if app.task.borrow().closed() { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
-        let path = request.uri().path().to_owned();
-        let get = request.method() == Method::GET;
-        if !get && request.method() != Method::POST { return StatusCode::METHOD_NOT_ALLOWED.into_response(); }
-        if matches!(path.as_str(), "/mcp" | "/shutdown" | "/events")
-            || (!get && path.starts_with("/devices/runtime/")) {
-            return StatusCode::FORBIDDEN.into_response();
-        }
-        if get && path == "/dashboard/snapshot" {
-            let Ok(mut snapshot) = serde_json::to_value(&*app.task.borrow()) else {
-                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-            };
-            snapshot["ui_revision"] = json!(super::assets::revision());
-            return Json(snapshot).into_response();
-        }
-        // The client view is for its projects and associated session/command
-        // history only. Global owner controls always use the local App.
-        if !(path == "/projects" || path.starts_with("/projects/")
-            || (get && (path == "/sessions" || path.starts_with("/sessions/") || path == "/commands"))) {
-            return StatusCode::FORBIDDEN.into_response();
-        }
-        if let Some(compute) = &app.compute {
-            if !get && path.starts_with("/commands") {
-                return StatusCode::FORBIDDEN.into_response();
-            }
-            if (path == "/projects" && !get) || path == "/projects/pick-folder" {
-                return (StatusCode::FORBIDDEN, "Register remote projects in Lyra Client").into_response();
-            }
-            if get && path.starts_with("/projects/") {
-                let id = path.split('/').nth(2).and_then(|id| id.parse().ok());
-                if !id.is_some_and(|id| compute.has_root(id)) { return StatusCode::FORBIDDEN.into_response(); }
-            }
-            if !get && path.starts_with("/projects/") && path != "/projects/run/stop" {
-                let (parts, body) = request.into_parts();
-                let Ok(bytes) = to_bytes(body, 2 * 1024 * 1024).await else { return StatusCode::PAYLOAD_TOO_LARGE.into_response(); };
-                let Ok(payload) = serde_json::from_slice::<Value>(&bytes) else { return StatusCode::BAD_REQUEST.into_response(); };
-                if !payload["project_id"].as_u64().is_some_and(|id| compute.has_root(id)) {
-                    return StatusCode::FORBIDDEN.into_response();
-                }
-                let tool = match path.as_str() {
-                    "/projects/run" => Some("run_pi"),
-                    "/projects/tasks" => Some("enqueue_project_tasks"),
-                    "/projects/tasks/retry" => Some("retry_project_task"),
-                    "/projects/tasks/cancel" => Some("cancel_project_task"),
-                    "/projects/sessions" => Some("create_project_session"),
-                    "/projects/sessions/settings" => Some("set_project_session_settings"),
-                    "/projects/sessions/mode" => Some("set_project_session_mode"),
-                    "/projects/groups/context" => Some("set_group_context"),
-                    // Owner may manage existing chats/groups, never remove
-                    // or rewrite the manifest-owned project identity.
-                    "/projects/archive" | "/projects/archive/delete" => {
-                        if payload["project_session_id"].is_null() && payload["group_id"].is_null()
-                            && !(path == "/projects/archive/delete" && payload["archived_chats_only"].as_bool() == Some(true)) {
-                            return StatusCode::FORBIDDEN.into_response();
-                        }
-                        None
-                    }
-                    "/projects/archive/restore-chats" | "/projects/groups/settings" | "/projects/node-duties" => None,
-                    _ => return StatusCode::FORBIDDEN.into_response(),
-                };
-                if let Some(tool) = tool {
-                    if let Err(error) = super::mcp::validate_compute_call(compute, tool, &payload) {
-                        return (StatusCode::FORBIDDEN, error).into_response();
-                    }
-                }
-                request = Request::from_parts(parts, Body::from(bytes));
-            }
-        }
-        match super::dashboard_api_routes().with_state(app).oneshot(request).await {
-            Ok(response) => response,
-            Err(error) => match error {},
-        }
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]fn readiness_belongs_to_live_epoch(){
+        let dashboard=Dashboard::new();
+        let epoch=dashboard.install_epoch("client-a").unwrap();
+        assert!(dashboard.epoch_for("client-a").is_some());
+        assert!(dashboard.epoch_for("client-b").is_none());
+        assert!(dashboard.install_epoch("client-b").is_err());
+        drop(epoch);
+        assert!(dashboard.epoch_for("client-a").is_none());
     }
 }

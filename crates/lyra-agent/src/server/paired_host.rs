@@ -1,6 +1,6 @@
 //! Optional authenticated LAN listener owned by the normal Lyra process.
 //! The listener and its client epochs never own local App or engine lifetime.
-use std::{io, net::{Ipv4Addr, SocketAddrV4}, path::{Path, PathBuf}, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, io, net::{Ipv4Addr, SocketAddrV4}, path::{Path, PathBuf}, sync::Arc, time::Duration};
 use lyra_protocol::{
     client_connection::{self, HostStatus},
     client_link::{Outcome, Request},
@@ -10,41 +10,9 @@ use lyra_protocol::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{net::TcpListener, sync::{Mutex, watch}, task::{JoinHandle, JoinSet}};
-use crate::{Options, run::Snapshot};
-use super::{App, compute_worker, mcp, node, projects, remote_workspaces,
-    paired_dashboard::Dashboard};
-
-fn runtime(options: &Options) -> io::Result<compute_worker::Runtime> {
-    compute_worker::Runtime::new(
-        options.paired_runtime.clone().ok_or_else(|| io::Error::other("Missing protected Pi runtime"))?,
-        options.paired_entry.clone().ok_or_else(|| io::Error::other("Missing protected Pi entrypoint"))?,
-    )
-}
-
-/// Resolve only local owner-controlled runtime inputs under the common server
-/// lock. The network listener is not opened until preparation succeeds.
-async fn prepare_runtime(options: &mut Options) -> io::Result<()> {
-    match (&options.paired_runtime, &options.paired_entry) {
-        (Some(_), Some(_)) => {
-            runtime(options)?;
-            return Ok(());
-        }
-        (None, None) => {},
-        _ => return Err(io::Error::other("Supply both protected runtime and relative Pi entry")),
-    }
-    let selected = match super::managed_runtime::ensure_selected(options.install_pi_runtime).await? {
-        Some(selected) => selected,
-        None if super::managed_runtime::supported() => {
-            return Err(io::Error::other("No managed Pi runtime. Start with --install-pi-runtime to authorize initial installation, or supply explicit runtime paths."));
-        }
-        None => return Err(io::Error::other("Managed Pi preparation is Windows-only; supply --paired-runtime and --paired-entry on this platform.")),
-    };
-    println!("Using managed Pi {} in protected Compute mode", selected.version);
-    options.paired_runtime = Some(selected.root);
-    options.paired_entry = Some(selected.entry);
-    runtime(options)?;
-    Ok(())
-}
+use crate::Options;
+use super::{App, paired_dashboard::Dashboard};
+use lyra_protocol::client_link::Project;
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -173,36 +141,24 @@ impl Access {
         if state.running.as_ref().is_some_and(|run| run.endpoint == config.endpoint && !run.task.is_finished()) {
             return Ok(());
         }
-        // Validate the runtime before changing an existing listener; never
-        // install packages or start/stop an engine as part of this toggle.
-        {
-            let _guard = self.local.device_setup.lock().await;
-            let mut options = self.options.clone();
-            options.install_pi_runtime = false;
-            prepare_runtime(&mut options).await?;
-        }
         let (store, host) = self.identity(state)?;
         if host.pairing_status().1 { return Err(io::Error::other("Pairing is blocked; resolve credential storage first")); }
         let disabled = Config { enabled: false, endpoint: config.endpoint };
         self.save(disabled)?;
         state.config = disabled;
         Self::stop_locked(state).await?;
-        if self.local.other_scope_present() {
-            return Err(io::Error::other("Previous client execution has not drained"));
-        }
         let listener = TcpListener::bind(config.endpoint).await?;
         self.save(config)?;
         state.config = config;
         let (stop, stop_rx) = watch::channel(false);
         let (status, status_rx) = watch::channel(HostStatus::Listening);
-        let options = self.options.clone();
         let data = self.data.clone();
         let local = self.local.clone();
         let dashboard = self.dashboard.clone();
         let handler_host = host.clone();
         let task = tokio::spawn(client_connection::run_host(listener, host, store, stop_rx, status, move |link| {
-            let (options, data, local, dashboard, host) = (options.clone(), data.clone(), local.clone(), dashboard.clone(), handler_host.clone());
-            async move { serve_epoch(link, &options, &data, host, &local, &dashboard).await }
+            let (data, local, dashboard, host) = (data.clone(), local.clone(), dashboard.clone(), handler_host.clone());
+            async move { serve_epoch(link, &data, host, &local, &dashboard).await }
         }));
         state.running = Some(Listening { endpoint: config.endpoint, stop, status: status_rx, task });
         Ok(())
@@ -293,295 +249,186 @@ impl Access {
         self.dashboard.request(request).await
     }
 
-    /// Local owner can inspect the currently enrolled device's saved catalog
-    /// without constructing a compute App, recovering jobs or opening a link.
-    pub(super) async fn client_history(&self, request: axum::extract::Request) -> axum::response::Response {
-        use axum::{http::{Method, StatusCode}, response::IntoResponse};
-        if request.method() != Method::GET { return StatusCode::METHOD_NOT_ALLOWED.into_response(); }
-        let Some(requested) = request.headers().get("x-lyra-dashboard-device").and_then(|value| value.to_str().ok()) else {
-            return StatusCode::FORBIDDEN.into_response();
-        };
-        let device = {
-            let state = self.state.lock().await;
-            state.identity.as_ref().and_then(|(_, host)| host.paired_device_id())
-        };
-        let Some(device) = device.filter(|device| device == requested) else {
-            return (StatusCode::FORBIDDEN, "Client enrollment changed").into_response();
-        };
-        let path = request.uri().path().to_owned();
-        let data = self.data.clone();
-        let local = self.local.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            use axum::{Json, response::IntoResponse};
-            let directory = data.join("paired-projects").join(&device);
-            let store = projects::Store::new(directory.clone());
-            let catalog = match remote_workspaces::saved_catalog(&directory, &store, &device) {
-                Ok(catalog) => catalog,
-                Err(error) => {
-                    eprintln!("Saved client history unavailable: {error}");
-                    return (StatusCode::SERVICE_UNAVAILABLE, "Saved client history unavailable").into_response();
-                }
-            };
-            if path == "/local/client-history/projects" { return Json(catalog).into_response(); }
-            let parts: Vec<_> = path.split('/').collect();
-            // The sole history route accepts only exact numeric project/chat IDs.
-            if let ["", "local", "client-history", "projects", project, "sessions", chat] = parts.as_slice() {
-                if let (Ok(project_id), Ok(project_session_id)) = (project.parse::<u64>(), chat.parse::<u64>()) {
-                    if catalog.projects.iter().any(|p| p.id == project_id && p.sessions.iter().any(|s| s.id == project_session_id)) {
-                        return match store.history(projects::SessionKey { project_id, project_session_id }, &local.benchmarks, true) {
-                            Ok(messages) => Json(messages).into_response(),
-                            Err(error) => error.into_response(),
-                        };
-                    }
-                    return StatusCode::NOT_FOUND.into_response();
-                }
-            }
-            StatusCode::FORBIDDEN.into_response()
-        }).await;
-        // A revocation/re-enrollment during the disk read must not publish
-        // a response to an old tab under the new enrollment.
-        let current = {
-            let state = self.state.lock().await;
-            state.identity.as_ref().and_then(|(_, host)| host.paired_device_id())
-        };
-        if current.as_deref() != Some(requested) {
-            return (StatusCode::FORBIDDEN, "Client enrollment changed").into_response();
-        }
-        result.unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    /// Old project histories remain on disk; never expose or import them
+    /// into the new inference-only connection.
+    pub(super) async fn client_history(&self, _request: axum::extract::Request) -> axum::response::Response {
+        use axum::response::IntoResponse;
+        (axum::http::StatusCode::GONE, "Project history belongs to Lyra Client").into_response()
     }
 }
 
-async fn serve_epoch(mut link: HostLink, options: &Options, data: &Path, host: Arc<Host>, local: &Arc<App>, dashboard: &super::paired_dashboard::Dashboard) -> io::Result<()> {
-    let handle = link.handle();
-    let incoming = match tokio::time::timeout(Duration::from_secs(30), link.recv()).await {
-        Ok(Some(incoming)) => incoming,
-        _ => {
-            client_connection::connection_log("host: initial project manifest missing or timed out");
-            return Ok(());
+// The manifest is only an inference authorization, not a PC workspace
+// catalog. Numeric IDs are epoch-local acknowledgements for the current
+// Client sync protocol; no paths or remote tasks are created or persisted.
+struct Grants {
+    active: Vec<Project>,
+    ids: BTreeMap<String,u64>,
+}
+impl Grants {
+    fn new() -> Self { Self { active: Vec::new(), ids: BTreeMap::new() } }
+    fn update(&mut self, offered: Vec<Project>) -> io::Result<Value> {
+        lyra_protocol::workspace_manifest::validate(&offered)?;
+        if !self.active.iter().all(|old|offered.contains(old)) {
+            return Err(io::Error::other("Project changes require a fresh connection"));
         }
-    };
-    let (request, reply) = incoming.into_parts();
-    let Request::Projects { projects: offered } = request else {
-        let _ = reply.send(Outcome::Error("Send the approved project manifest before MCP".into()));
-        return Ok(());
-    };
-    let active = offered;
-    if lyra_protocol::workspace_manifest::validate(&active).is_err() {
-        let _ = reply.send(Outcome::Error("Invalid client project manifest".into()));
-        return Ok(());
+        for project in &offered {
+            if !self.ids.contains_key(&project.id) {
+                let next=self.ids.len() as u64+1;
+                self.ids.insert(project.id.clone(),next);
+            }
+        }
+        self.active=offered;
+        Ok(json!({"device_name_supported":true,"client_pi":true,
+            "projects":self.ids.iter().map(|(id,number)|json!({"project_id":number,"client_id":id})).collect::<Vec<_>>() }))
     }
-    let device = link.device_id().to_owned();
-    // Device ID is derived on the host from the authenticated credential.
-    // Never use a peer-supplied path or name as a catalog directory.
-    if device.len() != 64 || !device.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+    fn permits(&self, project: &str) -> bool { self.ids.contains_key(project) }
+}
+
+async fn inspect_only(app: Arc<App>, message: Value) -> Outcome {
+    let Some(id)=message.get("id").filter(|id|id.is_string()||id.is_number()) else {
+        return Outcome::Error("Invalid inspection request".into());
+    };
+    if message["jsonrpc"]!="2.0"||message["method"]!="tools/call"||message["params"]["name"]!="inspect" {
+        return Outcome::Error("Compute serves inference and inspection only; use Lyra Client for project work".into());
+    }
+    let args=message["params"].get("arguments").cloned().unwrap_or_else(||json!({}));
+    let result=match serde_json::from_value::<super::model_inspection::Inspect>(args) {
+        Ok(request)=>super::model_inspection::inspect_paired(app,request).await,
+        Err(_)=>Err("Invalid inspection arguments".into()),
+    };
+    let (text,is_error)=match result{Ok(text)=>(text,false),Err(error)=>(error,true)};
+    Outcome::Ok(json!({"jsonrpc":"2.0","id":id,"result":{"isError":is_error,"content":[{"type":"text","text":text}]}}))
+}
+
+async fn serve_epoch(mut link: HostLink, data: &Path, host: Arc<Host>, local: &Arc<App>, dashboard: &super::paired_dashboard::Dashboard) -> io::Result<()> {
+    let handle=link.handle();
+    let incoming=match tokio::time::timeout(Duration::from_secs(30),link.recv()).await {
+        Ok(Some(incoming))=>incoming,
+        _=>return Ok(()),
+    };
+    let (request,reply)=incoming.into_parts();
+    let Request::Projects{projects:offered}=request else{
+        let _=reply.send(Outcome::Error("Send the approved inference manifest first".into()));
+        return Ok(());
+    };
+    let mut grants=Grants::new();
+    let mapping=match grants.update(offered){
+        Ok(mapping)=>mapping,
+        Err(error)=>{let _=reply.send(Outcome::Error(error.to_string()));return Ok(())}
+    };
+    let device=link.device_id().to_owned();
+    if device.len()!=64||!device.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)){
         return Err(io::Error::other("Invalid authenticated device identity"));
     }
-    // Do not admit a fresh remote scope while a disconnected scope still
-    // has detached workers. Local work itself never prevents connection.
-    if local.other_scope_present() || local.task.borrow().closed() {
-        drop(reply);
-        handle.close();
-        return Ok(());
-    }
-    let directory = data.join("paired-projects").join(&device);
+    if local.task.borrow().closed(){handle.close();return Ok(())}
+    // No remote App, Pi runtime, project store or queue. All physical
+    // resource admission uses the ordinary host's shared engine state.
+    let directory=data.join("paired-projects").join(&device);
     std::fs::create_dir_all(&directory)?;
-    let store = projects::Store::new(directory.clone());
-    let roots = match remote_workspaces::reconcile_paired(&directory, &store, &device, &active) {
-        Ok(roots) => roots,
-        Err(error) => {
-            eprintln!("Paired project catalog unavailable: {error}");
-            let _ = reply.send(Outcome::Error("Project catalog unavailable; verify client bindings locally".into()));
-            return Ok(());
-        }
-    };
-    let setup = local.device_setup.lock().await;
-    let mut resolved = options.clone();
-    resolved.install_pi_runtime = false;
-    let prepared = match prepare_runtime(&mut resolved).await {
-        Ok(()) => runtime(&resolved),
-        Err(error) => Err(error),
-    };
-    let pi_runtime = match prepared {
-        Ok(runtime) => runtime,
-        Err(error) => {
-            eprintln!("Protected Pi runtime unavailable: {error}");
-            let _ = reply.send(Outcome::Error("Protected Pi runtime unavailable; check the PC settings".into()));
-            return Ok(());
-        }
-    };
-    if local.task.borrow().closed() {
-        handle.close();
-        return Ok(());
-    }
-    let compute = node::Compute {
-        alias: "paired-client".into(), roots: std::sync::RwLock::new(roots),
-        link: handle.clone(), slot: Mutex::default(), pi_runtime,
-    };
-    let app = super::build_app(options, data.to_path_buf(), local.host.clone(), None,
-        Some(compute), store, None, directory.join("delegation-quality.json"), &local.shared)?;
-    drop(setup);
-    let _shutdown = EpochShutdown(&app);
-    if let Err((_, error)) = app.projects.recover_tasks() {
-        return Err(io::Error::other(format!("Paired queue recovery failed: {error}")));
-    }
-    dashboard.install_remote(&app, &device)?;
-    client_connection::connection_log("host: project manifest synchronized");
-    let mut background = JoinSet::new();
-    background.spawn(super::discover_startup_models(app.clone(), options.model.clone()));
-    let mut calls = JoinSet::new();
+    let _epoch=dashboard.install_epoch(&device)?;
+    if reply.send(Outcome::Ok(mapping)).is_err(){return Ok(())}
+    let mut background=JoinSet::new();
+    background.spawn(super::paired_metrics::publish(local.clone(),handle.clone(),host.clone(),device.clone()));
+    let mut calls=JoinSet::new();
     let mut text_stream:Option<super::paired_text::Stream>=None;
-    let mut device_name = handle.device_name();
-    // The manifest reply is the application readiness checkpoint, not merely
-    // the TLS handshake. Queued work has the exact epoch's approved roots.
-    if reply.send(Outcome::Ok(project_mapping(&app))).is_ok() {
-        app.queue_ready.store(true, std::sync::atomic::Ordering::Release);
-        app.fifo.wake();
-        background.spawn(super::paired_metrics::publish(app.clone(), handle.clone(), host.clone(), device.clone()));
-        loop {
-            tokio::select! {
-                biased;
-                result = calls.join_next(), if !calls.is_empty() => {
-                    if result.is_some_and(|result| result.is_err()) { handle.close(); break; }
-                }
-                changed = device_name.changed() => {
-                    if changed.is_ok() {
-                        let name = device_name.borrow_and_update().clone();
-                        if let Some(name) = name {
-                            if let Err(error) = lyra_workspace::storage::write_json(&directory.join("device-name.json"), &name) {
-                                client_connection::connection_log(&format!("host: device metadata persistence failed: {:?}", error.kind()));
-                            }
+    let mut device_name=handle.device_name();
+    loop {
+        tokio::select! {
+            biased;
+            result=calls.join_next(),if !calls.is_empty()=>{
+                if result.is_some_and(|result|result.is_err()){handle.close();break}
+            }
+            changed=device_name.changed()=>{
+                if changed.is_ok(){
+                    let name=device_name.borrow_and_update().clone();
+                    if let Some(name)=name{
+                        if let Err(error)=lyra_workspace::storage::write_json(&directory.join("device-name.json"),&name){
+                            client_connection::connection_log(&format!("host: device metadata persistence failed: {:?}",error.kind()));
                         }
                     }
                 }
-                incoming = link.recv() => {
-                    let Some(incoming) = incoming else { break; };
-                    let (request, reply) = incoming.into_parts();
-                    match request {
-                        Request::TextStart{stream_id,project_id,model,messages}=>{
-                            let result=if text_stream.is_some(){Err("Finish the current text stream first".into())}
-                            else{super::paired_text::Stream::start(app.clone(),stream_id,project_id,model,messages,&mut calls).map(|stream|{text_stream=Some(stream);json!({"started":true})})};
-                            let _=reply.send(super::paired_text::response(result));
-                        }
-                        Request::InferencePlan{project_id,model,work}=>{
-                            if text_stream.is_some(){
-                                let _=reply.send(Outcome::Error("Finish the current inference stream first".into()));
-                            }else{
-                                let app=app.clone();
-                                calls.spawn(async move{
-                                    let result=super::paired_text::plan(app,project_id,model,work).await;
-                                    let _=reply.send(super::paired_text::response(result));
-                                });
-                            }
-                        }
-                        Request::InferenceStart{stream_id,project_id,model,context_tokens,work,body}=>{
-                            let result=if text_stream.is_some(){Err("Finish the current inference stream first".into())}
-                            else{super::paired_text::Stream::start_inference(app.clone(),stream_id,project_id,model,context_tokens,work,body,&mut calls).map(|stream|{text_stream=Some(stream);json!({"started":true})})};
-                            let _=reply.send(super::paired_text::response(result));
-                        }
-                        Request::TextPoll{stream_id}=>{
-                            let result=text_stream.as_mut().ok_or_else(||"No active text stream".to_owned()).and_then(|stream|stream.poll(&stream_id));
-                            let result=result.map(|(value,terminal)|{if terminal{text_stream.take();}value});
-                            let _=reply.send(super::paired_text::response(result));
-                        }
-                        Request::TextStop{stream_id}=>{
-                            let result=text_stream.as_ref().ok_or_else(||"No active text stream".to_owned()).and_then(|stream|stream.stop(&stream_id)).map(|_|json!({"stopping":true}));
-                            let _=reply.send(super::paired_text::response(result));
-                        }
-                        Request::Mcp { message } => {
-                            let app = app.clone();
-                            calls.spawn(async move {
-                                let result = mcp::dispatch(app, message).await.unwrap_or(Value::Null);
-                                let _ = reply.send(Outcome::Ok(result));
+            }
+            incoming=link.recv()=>{
+                let Some(incoming)=incoming else{break};
+                let (request,reply)=incoming.into_parts();
+                match request {
+                    Request::InferencePlan{project_id,model,work}=>{
+                        if !grants.permits(&project_id)||text_stream.is_some(){
+                            let _=reply.send(Outcome::Error("Project inference not granted or stream still active".into()));
+                        }else{
+                            let app=local.clone();let closed=handle.closed();
+                            calls.spawn(async move{
+                                let result=super::paired_text::plan(app,model,work,closed).await;
+                                let _=reply.send(super::paired_text::response(result));
                             });
-                        }
-                        Request::EngineControl { engine, action } => {
-                            let app = app.clone();
-                            let host = host.clone();
-                            let device = device.clone();
-                            let handle = handle.clone();
-                            calls.spawn(async move {
-                                let result = super::paired_engines::execute(app, host, device, handle, engine, action).await;
-                                let _ = reply.send(result);
-                            });
-                        }
-                        Request::Projects { projects: offered } => {
-                            let active = offered;
-                            let compute = app.compute.as_ref().expect("paired compute");
-                            // Additions only. Revoking or changing an existing
-                            // binding requires closing the epoch first.
-                            let additive = compute.roots.read().expect("compute roots")
-                                .values().all(|old| active.contains(old));
-                            if !additive || lyra_protocol::workspace_manifest::validate(&active).is_err() {
-                                let _ = reply.send(Outcome::Error("Project changes require a fresh connection".into()));
-                                handle.close();
-                                break;
-                            }
-                            let app_for_update = app.clone();
-                            let directory = directory.clone();
-                            let device = device.clone();
-                            let updated = tokio::task::spawn_blocking(move || {
-                                remote_workspaces::reconcile_paired(&directory, &app_for_update.projects, &device, &active)
-                            }).await;
-                            match updated {
-                                Ok(Ok(roots)) => {
-                                    *compute.roots.write().expect("compute roots") = roots;
-                                    app.task.send_modify(Snapshot::projects_changed);
-                                    if reply.send(Outcome::Ok(project_mapping(&app))).is_err() { break; }
-                                }
-                                _ => {
-                                    let _ = reply.send(Outcome::Error("Could not reconcile project catalog".into()));
-                                    handle.close();
-                                    break;
-                                }
-                            }
-                        }
-                        _ => {
-                            let _ = reply.send(Outcome::Error("Unsupported compute operation".into()));
                         }
                     }
+                    Request::InferenceStart{stream_id,project_id,model,context_tokens,work,body}=>{
+                        let result=if !grants.permits(&project_id)||text_stream.is_some(){
+                            Err("Project inference not granted or stream still active".into())
+                        }else{
+                            super::paired_text::Stream::start_inference(local.clone(),stream_id,project_id,model,context_tokens,work,body,&mut calls)
+                                .map(|stream|{text_stream=Some(stream);json!({"started":true})})
+                        };
+                        let _=reply.send(super::paired_text::response(result));
+                    }
+                    Request::TextPoll{stream_id}=>{
+                        let result=text_stream.as_mut().ok_or_else(||"No active inference stream".to_owned()).and_then(|stream|stream.poll(&stream_id));
+                        let result=result.map(|(value,terminal)|{if terminal{text_stream.take();}value});
+                        let _=reply.send(super::paired_text::response(result));
+                    }
+                    Request::TextStop{stream_id}=>{
+                        let result=text_stream.as_ref().ok_or_else(||"No active inference stream".to_owned()).and_then(|stream|stream.stop(&stream_id)).map(|_|json!({"stopping":true}));
+                        let _=reply.send(super::paired_text::response(result));
+                    }
+                    Request::Mcp{message}=>{
+                        let app=local.clone();
+                        calls.spawn(async move{
+                            let result=inspect_only(app,message).await;
+                            let _=reply.send(result);
+                        });
+                    }
+                    Request::EngineControl{engine,action}=>{
+                        let (app,host,device,handle)=(local.clone(),host.clone(),device.clone(),handle.clone());
+                        calls.spawn(async move{
+                            let result=super::paired_engines::execute(app,host,device,handle,engine,action).await;
+                            let _=reply.send(result);
+                        });
+                    }
+                    Request::Projects{projects:offered}=>{
+                        match grants.update(offered){
+                            Ok(mapping)=>{if reply.send(Outcome::Ok(mapping)).is_err(){break}}
+                            Err(error)=>{let _=reply.send(Outcome::Error(error.to_string()));handle.close();break}
+                        }
+                    }
+                    _=>{let _=reply.send(Outcome::Error("Unsupported inference-only Compute operation".into()));}
                 }
-
             }
         }
     }
-
-    // Do not admit a replacement epoch while an earlier one can still use
-    // the catalog or GPU. Close the snapshot to wake waits and cancel Pi.
+    // Never close the local App on client disconnect. Stop the one stream
+    // and drain its real engine admission before accepting another epoch.
     handle.close();
-    app.task.send_modify(Snapshot::close);
-    app.fifo.wake();
-    dashboard.remove_remote(&app);
     text_stream.take();
     background.abort_all();
-    while background.join_next().await.is_some() {}
-    while calls.join_next().await.is_some() {}
-    drain(&app).await?;
-    drop(_shutdown);
-    drop(app);
+    while background.join_next().await.is_some(){}
+    while calls.join_next().await.is_some(){}
     Ok(())
 }
 
-fn project_mapping(app: &App) -> Value {
-    let compute = app.compute.as_ref().expect("paired compute");
-    let roots = compute.roots.read().expect("compute roots");
-    json!({"device_name_supported": true, "projects": roots.iter().map(|(id, root)| json!({"project_id": id, "client_id": root.id})).collect::<Vec<_>>()})
-}
-
-// Close admission even if the supervisor drops the epoch before normal
-// drain completes. Provider lifetime is deliberately not tied to this guard.
-struct EpochShutdown<'a>(&'a App);
-impl Drop for EpochShutdown<'_> {
-    fn drop(&mut self) {
-        self.0.task.send_modify(Snapshot::close);
+#[cfg(test)]
+mod tests{
+    use super::*;
+    fn project(id:&str)->Project{Project{id:id.into(),name:id.into(),root:format!("/client/{id}")}}
+    #[test]fn inference_manifest_is_additive_and_epoch_local(){
+        let mut grants=Grants::new();
+        let a=project("a");let b=project("b");
+        assert!(grants.update(vec![a.clone()]).is_ok());
+        assert!(grants.permits("a"));assert!(!grants.permits("b"));
+        let mapping=grants.update(vec![b.clone(),a.clone()]).unwrap();
+        assert_eq!(mapping["projects"][0]["project_id"],1);
+        assert!(grants.update(vec![b]).is_err());assert!(grants.permits("a"));
+        let mut modified=a;modified.root="/other".into();
+        assert!(grants.update(vec![modified]).is_err());
     }
-}
-
-async fn drain(app: &Arc<App>) -> io::Result<()> {
-    // Existing MCP and queue handlers may spawn work that intentionally
-    // outlives their request. Keep the remote scope registered until all such
-    // references are gone. The outer supervisor fails closed on timeout.
-    while Arc::strong_count(app) != 1 {
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    Ok(())
 }
