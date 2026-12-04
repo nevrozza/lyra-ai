@@ -48,9 +48,7 @@ namespace LyraTray
                         return window;
                     }
                 }
-                // A browser without an accessible tab strip may still have Lyra selected.
-                string title = browser.Current.Name;
-                if (HasTitle(title, expectedTitle)) return window;
+
             }
             catch (COMException) { }
             catch (ElementNotAvailableException) { }

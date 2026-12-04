@@ -654,55 +654,15 @@ on the chosen LAN; existing firewall and VPN configuration is unchanged.
 
 ## Standalone macOS application
 
-The native macOS window is a small AppKit/WKWebView wrapper around the
-existing Rust client, not a second implementation of pairing, MCP,
-authorization or the project UI. It requires macOS 13 or later, Rust
-and the Apple command-line developer tools to build locally. Build
-on the Mac using:
+The macOS AppKit menu-bar launcher starts the same Rust client as Windows and opens the ordinary default browser, without WKWebView or a native window.
 
 ```sh
 bash Build-Lyra-Client-App-macOS.sh
 open "target/macos-client/Lyra Client.app"
 ```
 
-The script builds for the Mac's current architecture, embeds the
-`lyra-client` executable inside the app, compiles the small Swift
-wrapper, and signs the bundle locally. Quit the old app before rebuilding.
-Open the app from Finder inside the generated portable folder, or move the entire folder (including its hidden marker) into a writable owner-controlled location. Moving only the app is not supported. Cargo and a terminal are not needed to run the built bundle. CLI development remains supported through Cargo.
-Only one instance may own the client data and loopback port (8787).
-The current native launcher does not expose a configurable port.
+The build produces a signed app inside a private portable folder. Move the entire folder, not only the app. Quit from the menu bar before rebuilding. The tray/menu-bar launcher uses a private parent pipe to start and stop Client and request a short-lived access code; no permanent credential is exposed in a launch argument. Open http://127.0.0.1:8787/ from any local browser. For a new session, copy the one-use code from the tray and paste it into the page. The existing bearer, origin, Host and MCP permission checks remain. Close the tab without stopping MCP. On macOS, tab reuse attempts Apple events for supported default browsers, with a normal URL fallback; on Windows, tab reuse attempts UI Automation.
 
-The wrapper launches its bundled child directly, using inherited
-stdin/stdout pipes rather than shell commands or a secret in launch
-arguments. A single readiness line contains the private owner URL;
-the wrapper validates the expected loopback endpoint and token shape,
-does not log the URL, and uses a nonpersistent WKWebView data store.
-Main-frame navigation is restricted to that local UI. Existing HTTP
-owner-token, Host/Origin and MCP credential checks remain in Rust.
-No JavaScript-to-native command bridge is installed. The native
-Projects menu (Cmd+Shift+O) opens a directory picker; it fills the
-existing project form without granting any access. The owner still
-adds the directory through the normal guarded registry. JavaScript
-confirmation dialogs remain explicit native confirmation sheets.
-
-Closing the last window keeps the local MCP and connection supervisor
-running. Open the window again through the macOS status menu or Dock.
-Choosing Quit closes the parent's pipe to ask the child to stop and join
-its sessions; the app waits for child exit before normal termination. Parent death also closes
-that pipe; the existing supervisor handles epoch cleanup. Forced OS
-termination is not a guarantee of graceful cleanup. No separate login item, launch agent, auto-start, Pi installation or
-model engine is introduced on the Mac. The already-running application
-itself remains active after the window closes. The native wrapper does not retain child
-stderr; use the existing CLI launcher for detailed diagnostics.
-
-The default ad-hoc signature is intended for local development, not
-notarized distribution or App Store submission. An installed signing
-identity can be selected with `LYRA_CODESIGN_IDENTITY`; notarization
-is not part of this script. If macOS requests local network access,
-allow it for the client; the app does not bypass OS privacy policy.
-No Apple App Sandbox entitlement is added; existing guarded workspace
-operations and optional native command confinement remain unchanged.
-The window and bundle require actual Mac validation before release.
 
 ## Legacy SSH isolation and migration cleanup
 

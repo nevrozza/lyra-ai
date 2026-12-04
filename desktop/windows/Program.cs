@@ -140,8 +140,9 @@ internal sealed class ClientTray : ApplicationContext
         requestingCode=true;Refresh();
         try
         {
-            await child.StandardInput.WriteAsync("CODE\n");
-            await child.StandardInput.FlushAsync();
+            var command=Encoding.ASCII.GetBytes("CODE\n");
+            await child.StandardInput.BaseStream.WriteAsync(command,0,command.Length);
+            await child.StandardInput.BaseStream.FlushAsync();
             var line=await ReadFrame();
             if(!Regex.IsMatch(line,@"\ALYRA_BROWSER [A-Za-z0-9_-]{43}\z"))throw new IOException("Invalid browser code.");
             if(quitting)return;

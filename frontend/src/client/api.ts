@@ -44,7 +44,7 @@ export async function clientRequest<T>(path:string,body?:unknown,signal?:AbortSi
 export function clientOwnerWritable(){return !import.meta.env.DEV&&!!ownerToken;}
 export async function clientOwnerRequest<T>(path:string,{body,signal,etag}:{body?:unknown;signal?:AbortSignal;etag?:string}={}):Promise<{data:T;etag:string|null}>{
   const post=body!==undefined;
-  if(import.meta.env.DEV||!ownerToken||!clientPathAllowed(path,post))throw new ApiError(403,'Открой приватную ссылку владельца, выданную Lyra Client.');
+  if(import.meta.env.DEV||!ownerToken||!clientPathAllowed(path,post))throw new ApiError(403,'Открой Lyra Client и войди с кодом из трея.');
   const headers:Record<string,string>={Authorization:'Bearer '+ownerToken};
   if(post)headers['Content-Type']='application/json';
   if(etag)headers['If-Match']=etag;
@@ -54,7 +54,7 @@ export async function clientOwnerRequest<T>(path:string,{body,signal,etag}:{body
     try{sessionStorage.removeItem(tokenKey);}catch{}
     window.dispatchEvent(new Event('lyra-owner-expired'));
   }
-  if(!response.ok)throw new ApiError(response.status,response.status===401?'Ссылка владельца устарела. Открой новую ссылку.':(await response.text())||'HTTP '+response.status);
+  if(!response.ok)throw new ApiError(response.status,response.status===401?'Сессия владельца устарела. Войди с новым кодом из трея.':(await response.text())||'HTTP '+response.status);
   const text=await response.text();
   return {data:(text?JSON.parse(text):undefined) as T,etag:response.headers.get('ETag')};
 }

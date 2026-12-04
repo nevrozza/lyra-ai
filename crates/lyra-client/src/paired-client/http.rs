@@ -88,6 +88,15 @@ pub(super) fn routes(state: Shared) -> Router {
 }
 
 async fn local_only(State(state): State<Shared>, request: Request, next: Next) -> Response {
+    // The usual localhost URL is an alias for the canonical IPv4 origin.
+    // Only public page navigation is redirected; API Host checks stay strict.
+    if request.method()==axum::http::Method::GET &&
+       matches!(request.uri().path(),"/"|"/viewer") &&
+       state.owner.host().strip_prefix("127.0.0.1:").is_some_and(|port|
+           request.headers().get(axum::http::header::HOST).and_then(|v|v.to_str().ok())==Some(format!("localhost:{port}").as_str())) {
+        let target=format!("http://{}{}",state.owner.host(),request.uri().path_and_query().map_or("/",|v|v.as_str()));
+        return owner_http::protect(axum::response::Redirect::temporary(&target).into_response());
+    }
     match state.owner.check(&request, Some(state.local_mcp.token())) {
         Ok(()) => owner_http::protect(next.run(request).await),
         Err(status) => owner_http::rejection(status),
