@@ -328,10 +328,10 @@ async fn serve(data: PathBuf, stores: Vec<ClientStore>, port: u16, desktop: bool
         std::thread::spawn(move || {
             let mut input=io::stdin().lock();
             let mut request=[0u8;5];
-            while input.read_exact(&mut request).is_ok() && &request==b"OPEN\n" {
-                let Ok(url)=desktop_state.owner.browser_url() else{break};
+            while input.read_exact(&mut request).is_ok() && &request==b"CODE\n" {
+                let Ok(code)=desktop_state.owner.browser_code() else{break};
                 let mut output=io::stdout().lock();
-                if writeln!(output,"LYRA_BROWSER {url}").and_then(|_|output.flush()).is_err(){break}
+                if writeln!(output,"LYRA_BROWSER {code}").and_then(|_|output.flush()).is_err(){break}
             }
             let _=gone.send(());
         });

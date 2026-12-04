@@ -22,14 +22,13 @@ impl Owner {
         format!("http://{}/#{}", self.host, self.token.expose())
     }
 
-    /// One-use, short-lived launch capability for the default browser. The
-    /// persistent owner credential never enters the browser launch command.
-    pub fn browser_url(&self) -> io::Result<String> {
+    /// One-use, short-lived code for authenticating a new local browser.
+    pub fn browser_code(&self) -> io::Result<String> {
         let ticket=Token::generate()?;
-        let url=format!("http://{}/#launch={}",self.host,ticket.expose());
+        let code=ticket.expose();
         *self.browser_ticket.lock().map_err(|_|io::Error::other("Browser ticket unavailable"))?=
             Some((ticket,Instant::now()+Duration::from_secs(60)));
-        Ok(url)
+        Ok(code)
     }
 
     pub fn redeem_browser_ticket(&self, headers:&HeaderMap) -> Result<String,StatusCode> {
@@ -123,8 +122,7 @@ mod browser_tests {
     #[test]
     fn ticket_requires_same_origin_and_is_consumed_once() {
         let owner=Owner::new("127.0.0.1:8787".parse().unwrap()).unwrap();
-        let launch=owner.browser_url().unwrap();
-        let ticket=launch.split("#launch=").nth(1).unwrap();
+        let ticket=owner.browser_code().unwrap();
         let mut h=HeaderMap::new();
         h.insert(header::HOST,"127.0.0.1:8787".parse().unwrap());
         h.insert(header::AUTHORIZATION,format!("Bearer {ticket}").parse().unwrap());
