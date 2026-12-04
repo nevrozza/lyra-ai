@@ -6,6 +6,9 @@ use lyra_protocol::client_link::{Handle,Request,Outcome};
 use lyra_workspace::{pi_runtime::{Runtime,Run,COMMAND_EXTENSION,PROVIDER_REQUEST,CODE_MODE_GUIDANCE},pi_process::{Process,rpc_send}};
 use serde_json::{Value,json};
 use super::{api_stream::{Output,MAX_OUTPUT},pi_broker::{self,Broker,Target}};
+#[path="loop_detector.rs"]
+mod loop_detector;
+use loop_detector::{Signal,Tools as ToolLoop,Text as TextLoop};
 type Check=Arc<dyn Fn()->io::Result<()>+Send+Sync>;
 fn invalid(message:impl Into<String>)->io::Error{io::Error::other(message.into())}
 
@@ -300,6 +303,19 @@ impl std::error::Error for SettledToolRejection{}
 pub(super) fn settled_tool_rejection(error:&io::Error)->bool{
     error.get_ref().is_some_and(|e|e.is::<SettledToolRejection>())
 }
+#[derive(Debug)]
+struct LoopStopped;
+impl std::fmt::Display for LoopStopped{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str("Lyra stopped repeated model behavior after a loop warning (5+3)")}
+}
+impl std::error::Error for LoopStopped{}
+#[derive(Debug)]
+struct SettledLoop;
+impl std::fmt::Display for SettledLoop{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str("Обнаружено зацикливание (5+3). Исполнитель остановлен; ранее подтвержденные изменения сохранены. Продолжите чат с уточненным подходом.")}
+}
+impl std::error::Error for SettledLoop{}
+pub(super) fn settled_loop(error:&io::Error)->bool{error.get_ref().is_some_and(|e|e.is::<SettledLoop>())}
 impl TurnGuard{
     fn start_round(&mut self)->io::Result<()>{
         if !self.pending.is_empty(){return Err(invalid("Previous Pi tool round not settled"))}
@@ -398,6 +414,9 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
     let mut guard=TurnGuard::default();
     let mut possible_effects=false;
     let mut uncertain_effects=false;
+    let mut tool_loop=ToolLoop::default();
+    let mut thinking_loop=TextLoop::default();let mut text_loop=TextLoop::default();
+    let mut text_warning=false;
     let result:io::Result<()> = async{
         let legacy=tokio::select!{
             ready=wait_ready(&mut process)=>ready?,
@@ -412,7 +431,7 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
                 if awaiting_provider{
                     tokio::time::timeout_at(deadline,process.next_event(true)).await
                         .map_err(|_|invalid("Client Pi did not submit an inference request"))?.map_err(invalid)
-                }else{broker.wait_event(process.next_event(true),|phase|{out.phase=Some(phase);publish(&out);}).await?.map_err(invalid)}
+                }else{broker.wait_event(process.next_event(true),|phase|{out.phase=Some(if phase=="generating"&&tool_loop.warned(){"loop_warning"}else{phase});publish(&out);}).await?.map_err(invalid)}
             };
             let event=tokio::select!{
                 event=next=>event?,
@@ -427,7 +446,7 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
                         awaiting_provider=false;
                     }
                     let response=tokio::select!{
-                        result=broker.handle_with_progress(&event,|phase|{out.phase=Some(phase);publish(&out);})=>result?,
+                        result=broker.handle_with_progress(&event,|phase|{out.phase=Some(if phase=="generating"&&tool_loop.warned(){"loop_warning"}else{phase});publish(&out);})=>result?,
                         error=cancelled(&spec.check,spec.stop)=>return Err(error),
                     };
                     let failed=response["ok"]!=true;
@@ -456,7 +475,7 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
                     // idle failure after confirmed process/transport cleanup.
                     possible_effects|=!replay_rejected&&effectful_tool(&name);
                     out.phase=Some("executing_tool");publish(&out);
-                    let result=if replay_rejected{
+                    let mut result=if replay_rejected{
                         json!({"ok":false,"error":"REPEATED_TOOL_CALL","message":"Repeated effectful call with the same provider ID and arguments was not executed.","guidance":"Inspect the previous tool result and current file state. Do not replay the old mutation or external action. Continue only with a corrected, necessary operation.","mutation_applied":false})
                     }else{tools(&event)?};
                     // A returned guarded file success or an explicit no-write
@@ -466,6 +485,12 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
                     (spec.check)()?;
                     if serde_json::to_vec(&result)?.len()>MAX_TOOL_BYTES{return Err(invalid("Pi tool result exceeds transport budget; do not replay"))}
                     if name=="finish_task"&&result["ok"]==true{guard.finished=true;}
+                    let loop_signal=tool_loop.observe(&name,&args,&result);
+                    if loop_signal==Signal::Warn||text_warning{
+                        if name!="finish_task"{result["loop_warning"]=json!(loop_detector::NOTICE);}
+                        text_warning=false;
+                    }
+                    if serde_json::to_vec(&result)?.len()>MAX_TOOL_BYTES{return Err(invalid("Pi tool result exceeds transport budget; do not replay"))}
                     if let Some(i)=preview_index{
                         let row=&mut out.ui_tools[i];row["phase"]=json!("returned");row["status"]=json!(if result["ok"]==true{"ok"}else{"error"});
                         if file_preview(&name){
@@ -474,14 +499,17 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
                             if !output.is_empty(){row["result"]=json!(if clipped{format!("{output}\n… (вывод сокращён)")}else{output.to_owned()});}
                         }
                     }
-                    out.phase=Some("awaiting_provider");
-                    if let Some(item)=out.tool_activity.last_mut(){item.mark_returned();publish(&out);}
+                    out.phase=Some(if tool_loop.warned(){"loop_warning"}else{"awaiting_provider"});
+                    if let Some(item)=out.tool_activity.last_mut(){item.mark_returned();}
+                    publish(&out);
                     lyra_workspace::pi_process::rpc_reply(process.stdin(),id,result).await.map_err(invalid)?;
+                    if loop_signal==Signal::Stop{return Err(io::Error::other(LoopStopped))}
                 }
                 Some("extension_error")=>return Err(invalid("Client Pi extension failed")),
                 Some("tool_execution_start") if !cap.work=>return Err(invalid("Client Pi tool boundary failed")),
                 Some("response") if event["id"]=="task"&&event["success"]==false=>return Err(invalid("Pi rejected the prompt")),
                 Some("message_start") if event["message"]["role"]=="assistant"=>{
+                    thinking_loop=TextLoop::default();text_loop=TextLoop::default();
                     let activity=std::mem::take(&mut out.tool_activity);let previews=std::mem::take(&mut out.ui_tools);let phase=out.phase;out=Output::default();out.phase=phase;out.tool_activity=activity;out.ui_tools=previews;publish(&out);
                 }
                 Some("message_update")=>{
@@ -493,6 +521,14 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
                             Some("thinking_delta")=>append(&mut out.reasoning,delta)?,
                             _=>{},
                         }
+                        let signal=if cap.work{match update["type"].as_str(){
+                            Some("thinking_delta")=>thinking_loop.observe(delta),
+                            Some("text_delta")=>text_loop.observe(delta),
+                            _=>Signal::None,
+                        }}else{Signal::None};
+                        if signal==Signal::Warn{out.phase=Some("loop_warning");text_warning=true;}
+                        if signal==Signal::Stop{publish(&out);return Err(io::Error::other(LoopStopped))}
+                        if signal==Signal::None&&out.phase==Some("loop_warning")&&!tool_loop.warned()&&!thinking_loop.warned()&&!text_loop.warned(){out.phase=Some("generating");text_warning=false;}
                         publish(&out);
                     }
                 }
@@ -526,11 +562,13 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
         // Stop the confined process before importing any history. A lost
         // engine stream is reconciled, never replayed on another node.
         let idle=pi_broker::idle_timeout(&error);
-        out.phase=Some(if idle{"inference_idle_cleanup"}else{"finishing"});publish(&out);
+        let looping=error.get_ref().is_some_and(|e|e.is::<LoopStopped>());
+        out.phase=Some(if idle{"inference_idle_cleanup"}else if looping{"loop_cleanup"}else{"finishing"});publish(&out);
         process.terminate_protected().await.map_err(invalid)?;
         broker.drain().await?;
         if spec.history.is_some(){run.commit_history()?;}
         if idle&&!possible_effects{return Err(io::Error::other(pi_broker::SettledIdle))}
+        if looping&&!uncertain_effects{return Err(io::Error::other(SettledLoop))}
         if !uncertain_effects&&error.get_ref().is_some_and(|e|e.is::<RejectedToolBatch>()){
             return Err(io::Error::other(SettledToolRejection(error.to_string())))
         }
