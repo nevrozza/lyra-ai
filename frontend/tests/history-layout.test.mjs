@@ -27,3 +27,15 @@ test('tool display uses saved evidence and never infers success from errors',()=
  assert.equal(codeLanguage('C:\\project\\main.rs'),'Rust');
  assert.equal(codeLanguage('Dockerfile'),'Dockerfile');
 });
+
+test('live Client activity keeps its identity as tools arrive and complete',()=>{
+ const thought={...thinking,request_id:'turn:reasoning'};
+ const before=groupHistory([thought],true);
+ const during=groupHistory([thought,tool('a','pending')],true);
+ const after=groupHistory([thought,tool('a'),tool('b'),{role:'assistant',request_id:'turn:answer',text:'done'}],true);
+ assert.equal(before[0].kind,'activity');
+ assert.equal(before[0].key,during[0].key);
+ assert.equal(before[0].key,after[0].key);
+ assert.equal(after[0].entries.length,3);
+ assert.equal(after[1].key,'request:turn:answer');
+});

@@ -1,10 +1,10 @@
 import type {Message} from '../api/types';
 export type HistoryBlock={kind:'message';key:string;message:Message}|{kind:'activity';key:string;entries:Message[]};
-export function groupHistory(entries:Message[]):HistoryBlock[]{
+export function groupHistory(entries:Message[],stableActivity=false):HistoryBlock[]{
   const blocks:HistoryBlock[]=[];
   let activity:Extract<HistoryBlock,{kind:'message'}>[]=[];
   const flush=()=>{const tool=activity.find(item=>item.message.tool)?.message.tool;
-    if(activity.length>1&&tool)blocks.push({kind:'activity',key:'activity:'+tool.id,entries:activity.map(item=>item.message)});
+    if((activity.length>1&&tool)||(stableActivity&&activity.length))blocks.push({kind:'activity',key:'activity:'+(stableActivity?activity[0].key:tool!.id),entries:activity.map(item=>item.message)});
     else blocks.push(...activity);
     activity=[];
   };
