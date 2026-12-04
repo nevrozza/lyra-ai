@@ -1,4 +1,4 @@
-import {useEffect,useLayoutEffect,useRef,useState,type CSSProperties} from 'react';
+import {Fragment,useEffect,useLayoutEffect,useRef,useState,type CSSProperties} from 'react';
 import {useQueries,useQuery} from '@tanstack/react-query';
 import {Dialog} from '../components/Dialog';
 import {Chevron} from '../components/PanelCollapse';
@@ -7,12 +7,16 @@ import {TreeIcon} from '../components/ProjectTreeIcon';
 import {clientRequest} from './api';
 import {ApiError} from '../api/read';
 import {clientQueries} from './state';
-import {ModelSelect} from '../components/ModelSelect';
-import {Markdown} from '../components/Markdown';
+import {ChatInputBox,ChatModeControl} from '../components/ChatInputBox';
+import {HistoryMessage} from '../components/ChatHistory';
+import {HistoryDisclosureContext} from '../components/MessageMeta';
+import {LiveChatView} from '../components/LiveChatView';
+import {CompactPopover} from '../components/CompactPopover';
+import {ClientModelPicker} from './ClientModelPicker';
 import {confirmAction} from '../components/confirm';
 import {modelLabel} from '../state/model-label';
 import type {Status} from './types';
-import {projectTargets} from './project-targets';
+import {projectTargets,externalTargetReasons} from './project-targets';
 import {CreateProjectDialog,ProjectSettingsDialog} from './Projects';
 
 type Mode='chat'|'work';
@@ -26,8 +30,6 @@ type Draft={text:string;mode?:Mode;node?:string;model?:string;request?:{id:strin
 const empty:Draft={text:''};
 const blocked=(t:Turn)=>['queued','running','stopping','unknown','attention'].includes(t.status);
 const labels:Record<string,string>={queued:'В очереди',running:'Выполняется',completed:'Готово',unknown:'Исход неизвестен',attention:'Требует внимания',failed:'Ошибка',cancelled:'Отменено',blocked:'Заблокировано',stopping:'Останавливается…',incomplete:'Неполный ответ',interrupted:'Прервано'};
-const workPhases:Record<string,string>={preparing:'Подготовка',preparing_provider:'Подготовка модели',connecting_workspace:'Подключение проекта',preparing_pi:'Подготовка Pi',starting_pi:'Запуск Pi',awaiting_provider:'Ожидание движка',awaiting_first_token:'Ожидание первого токена',generating:'Генерация',finishing:'Завершение'};
-const toolPhases:Record<ToolActivity['phase'],string>={generating:'Формирует вызов',queued:'Ожидает исполнения',executing:'Выполняется',returned:'Ответ получен'};
 const uuid=()=>crypto.randomUUID().replaceAll('-','');
 type CreateTarget={project:string;kind:'chat'|'group';group?:string};
 function stored<T>(key:string,fallback:T):T{try{const raw=localStorage.getItem('lyra.client.projects.'+key);return raw===null?fallback:JSON.parse(raw) as T;}catch{return fallback;}}
@@ -70,12 +72,15 @@ export function LocalProjectChats({status,visible,compact}:{status?:Status;visib
  const patch=(change:Partial<Draft>)=>setDrafts(old=>({...old,[draftKey]:{...(old[draftKey]??empty),...change}}));
  const targets=projectTargets(status,id,mode).filter(n=>mode==='work'||n.textStream);
  const node=targets.find(n=>n.id===draft.node);
+ const unavailableTargets=externalTargetReasons(status,id,mode);
  const model=draft.model===undefined?node?.models[0]??'':node?.models.includes(draft.model)?draft.model:'';
  const busy=turns.some(blocked),active=turns.find(t=>t.mode==='chat'&&(t.status==='running'||t.status==='stopping'));
  const writable=!!chat&&!!project?.enabled&&!project.issue&&!!status?.workspace_access&&!!node&&!!model&&!busy&&!groupBusy&&!pending&&!query.isError;
  const viewport=useRef<HTMLDivElement>(null),follow=useRef(true);
+ const [following,setFollowing]=useState(true);
  useEffect(()=>{if(data&&!chatId&&data.chats.length)setSelected(old=>({...old,[id]:{id:data.chats[0].id,mode:data.chats[0].mode}}));},[data,id,chatId]);
- useEffect(()=>{follow.current=true;},[draftKey]);
+ useEffect(()=>{follow.current=true;setFollowing(true);},[draftKey]);
+ useLayoutEffect(()=>{const el=viewport.current;if(!el||!visible)return;const observer=new ResizeObserver(()=>{if(follow.current&&el.clientHeight)el.scrollTop=el.scrollHeight;});observer.observe(el);return()=>observer.disconnect();},[visible,chatId]);
  useLayoutEffect(()=>{const el=viewport.current;if(el&&follow.current)el.scrollTop=el.scrollHeight;},[draftKey,turns.at(-1)?.text,turns.at(-1)?.reasoning,turns.at(-1)?.progress?.text,turns.at(-1)?.progress?.reasoning,turns.at(-1)?.progress?.tools,turns.at(-1)?.status,turns.length]);
  function selectProject(p:string){setProject(p);setProjectOpen(p,true);setError('');}
  function selectChat(p:string,c:Selection){setProject(p);setProjectOpen(p,true);setSelected(old=>({...old,[p]:c}));if(compact){setTree(false);store('compact-tree',false);}}
@@ -111,7 +116,7 @@ export function LocalProjectChats({status,visible,compact}:{status?:Status;visib
   const request_id=draft.request?.id??uuid();
   try{
    if(node.kind!=='compute'&&!draft.request&&!await confirmAction(mode==='chat'?'Отправить сообщение, недавний текст диалога и глобальный AGENTS.md выбранному внешнему API? Файлы проекта не передаются автоматически.':'Отправить запрос, историю, глобальные инструкции, выбранные скиллы и необходимые данные проекта внешнему API? В режиме Work нода может изменять файлы.'))return;
-   follow.current=true;patch({request:{id:request_id,fingerprint},error:undefined});
+   follow.current=true;setFollowing(true);patch({request:{id:request_id,fingerprint},error:undefined});
    const result=await clientRequest<ChatView>('/local/project-chat',{action:mode==='chat'?'send_text':'send',input:{...fields,request_id}});
    clientQueries.setQueryData(key,result);patch({text:'',request:undefined,error:undefined});
    void clientQueries.invalidateQueries({queryKey:['client-owner','status']});
@@ -142,7 +147,7 @@ export function LocalProjectChats({status,visible,compact}:{status?:Status;visib
  // If an acknowledged response was lost, reconcile the local durable receipt
  // rather than requiring the user to resubmit an already accepted message.
  useEffect(()=>{if(draft.request&&turns.some(t=>t.request_id===draft.request?.id))patch({request:undefined,text:'',error:undefined});},[data,draft.request?.id]);
- return <><section className="panel client-chats">
+ return <><section className="panel client-chats client-chat-surface">
   <header className="panel-header client-chats-header"><button type="button" className="unload client-tree-toggle" aria-expanded={tree} aria-controls="client-project-tree" title={tree?'Скрыть список проектов':'Показать список проектов'} onClick={toggleTree}><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg>Проекты</button><span className="secondary client-current-chat">{project?.name??'Нет проектов'}{group?' / '+group.name:''}{chat?' / '+chat.name:''}</span></header>
   <div className="client-chat-layout client-conversation-layout" data-tree={tree} style={{'--client-project-sidebar-width':sidebarWidth+'px'} as CSSProperties}>
    {tree&&<aside id="client-project-tree" className="client-chat-tree client-conversation-tree" aria-label="Проекты, группы и чаты">
@@ -179,37 +184,50 @@ export function LocalProjectChats({status,visible,compact}:{status?:Status;visib
     onPointerDown={e=>{if(e.button!==0||!e.isPrimary)return;e.preventDefault();e.currentTarget.setPointerCapture(e.pointerId);}}
     onPointerMove={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId)){const parent=e.currentTarget.parentElement;if(parent)resize(e.clientX-parent.getBoundingClientRect().left);}}}
     onKeyDown={e=>{if(['ArrowLeft','ArrowRight','Home','End'].includes(e.key)){e.preventDefault();resize(e.key==='Home'?180:e.key==='End'?420:sidebarWidth+(e.key==='ArrowLeft'?-10:10));}}} onDoubleClick={()=>resize(260)}/>}
-   <article className="client-chat">
-    {project&&<header className="client-chat-heading"><strong>{chat?.name??project.name}</strong><span className="secondary">{group?group.name+' · ':''}{chat?'История на Client':'Локальный проект'}</span></header>}
-    <div className="react-messages client-chat-messages" ref={viewport} onScroll={e=>{const el=e.currentTarget;follow.current=el.scrollHeight-el.scrollTop-el.clientHeight<36;}}>
-     {!project?<p className="secondary">Проекты доступны независимо от подключения нод.</p>:query.isError?<p className="settings-feedback" data-error="true">{query.error.message}</p>:query.isPending?<p className="secondary">Загружаем локальную историю…</p>:!chat?<p className="secondary">Создай или выбери чат проекта.</p>:!turns.length?<p className="secondary">Начни диалог. Для отправки выбери доступную ноду.</p>:turns.map(t=><div key={t.request_id} className="client-api-turn">
-      <div className="react-message" data-role="user"><p className="react-message-text">{t.prompt}</p></div>
-      <div className="react-message" data-role="assistant">
-       <div className="client-item-title"><strong>{modelLabel(t.model,status?.execution_nodes?.find(n=>n.id===t.node_id)?.inference_model_labels)}</strong><span className="secondary">{t.mode==='chat'?'Chat':'Work'} · {labels[t.status]??t.status}</span></div>
-       {t.progress&&<p className="secondary">Поток исполнения · {t.progress.phase?workPhases[t.progress.phase]??'Выполняется':'предварительный результат'}{t.progress.truncated?' · вывод ограничен':''}</p>}
-       {t.mode==='work'&&!!t.progress?.tools?.length&&<div aria-label="Последние вызовы инструментов"><small className="secondary">Инструменты · последние вызовы</small>{t.progress.tools.map((tool,index)=><div className="client-item-title" key={index+":"+tool.name}><code>{tool.name}</code><span className="secondary">{toolPhases[tool.phase]}</span></div>)}</div>}
-       {(t.progress?.reasoning||t.reasoning)&&<details><summary>Рассуждения</summary><pre className="react-message-text">{t.progress?.reasoning||t.reasoning}</pre></details>}
-       {(t.progress?.text||t.text)&&<Markdown source={t.progress?.text||t.text||''}/>}
-       {t.usage&&<span className="secondary">{t.usage.prompt_tokens??'—'} вход · {t.usage.completion_tokens??'—'} выход · {t.usage.total_tokens??'—'} всего</span>}
-       {t.result_omitted&&<p className="secondary">Полный результат не поместился в сохранённую квитанцию.</p>}
-       {!t.text&&!t.progress&&!t.error&&!t.result_omitted&&<p className="secondary">{t.status==='running'?(t.mode==='chat'?'Модель отвечает…':'Нода выполняет работу…'):t.status==='completed'?'Исполнение завершено без сохранённого текста.':labels[t.status]??t.status}</p>}
-       {t.error&&<p className="settings-feedback" data-error="true">{t.error}</p>}
-       {t.task_id&&t.status==='queued'&&<button type="button" className="unload" disabled={pending} onClick={()=>void resolveWork(t)}>Отменить сообщение</button>}
-       {t.task_id&&(t.status==='unknown'||t.status==='attention')&&<button type="button" className="unload" disabled={pending} onClick={()=>void resolveWork(t)}>Закрыть после проверки файлов</button>}
-      </div>
-     </div>)}
+   <article className="react-chat client-project-conversation">
+    {project&&<header className="project-selection"><div className="project-heading"><h3>{chat?.name??project.name}</h3>
+      <div className="project-header-meta"><span>{project.name}{group?' / '+group.name:''}</span><span className="lyra-workspace-location">Файлы: Lyra Client</span>
+      {turns.at(-1)&&<span className="project-job-status">{labels[turns.at(-1)!.status]??turns.at(-1)!.status}</span>}
+      {turns.at(-1)&&<span className="project-working-model" data-active={busy}><span className="project-working-dot" aria-hidden="true"/>{modelLabel(turns.at(-1)!.model,status?.execution_nodes?.find(n=>n.id===turns.at(-1)!.node_id)?.inference_model_labels)}</span>}
+      <CompactPopover label="Рабочие папки" width={340} className="compute-workspace-button" button={<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>}>{()=> <><p className="secondary">Рабочие папки</p><code className="compute-workspace-path">{project.root}</code></>}</CompactPopover>
+      </div></div></header>}
+    <div className="compute-reading-wrap">
+     <div className="react-messages" ref={viewport} onScroll={e=>{const el=e.currentTarget;if(!el.clientHeight)return;follow.current=el.scrollHeight-el.scrollTop-el.clientHeight<36;setFollowing(follow.current);}}>
+      <HistoryDisclosureContext.Provider value={'client:'+draftKey}>
+      {!project?<p className="secondary">Проекты доступны независимо от подключения нод.</p>:query.isError?<p className="settings-feedback" data-error="true">{query.error.message}</p>:query.isPending?<p className="secondary">Загружаем локальную историю…</p>:!chat||!turns.length?<div className="compute-chat-empty"><span className="empty-state-icon" aria-hidden="true"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="M20 11a8 8 0 0 1-8 8H5l1-4a8 8 0 1 1 14-4Z"/></svg></span><p className="secondary">{chat?'В этом чате пока нет сообщений.':'Создай или выбери чат проекта.'}</p></div>:turns.map(t=>{
+       const live=t.status==='running'||t.status==='stopping';
+       const n=status?.execution_nodes?.find(n=>n.id===t.node_id);
+       const labelsForModel=n?.inference_model_labels;
+       const usage=t.usage?{input_tokens:t.usage.prompt_tokens,output_tokens:t.usage.completion_tokens}:undefined;
+       const reuse=(text:string)=>{if(draft.request||pending)return;if(draft.text.trim()&&draft.text!==text&&!window.confirm('Заменить текущий черновик этим сообщением?'))return;patch({text});viewport.current?.closest('.react-chat')?.querySelector<HTMLTextAreaElement>('textarea[aria-label="Сообщение"]')?.focus();};
+       return <Fragment key={t.request_id}>
+        <HistoryMessage id={t.request_id+':user'} message={{role:'user',text:t.prompt}} reuse={reuse}/>
+        {live?<LiveChatView activeId={t.request_id} active={{model:t.model,phase:t.progress?.phase??(t.progress?.text||t.progress?.reasoning?'generating':''),thinking:t.progress?.reasoning||t.reasoning,live_text:t.progress?.text||t.text||undefined,live_tools:t.progress?.tools?.map((tool,index)=>({id:t.request_id+':'+index,name:tool.name,target:'',phase:tool.phase,argument_bytes:0}))}} location="Lyra Client" labels={labelsForModel} providerLabel={n?.kind==='api'||n?.kind==='webui'?n.name:undefined} metadataOnly onUpdate={()=>{if(follow.current&&viewport.current)viewport.current.scrollTop=viewport.current.scrollHeight;}}/>:
+         (t.text||t.reasoning)&&<HistoryMessage id={t.request_id+':assistant'} message={{role:'assistant',text:t.text??'',thinking:t.reasoning,model:t.model,usage}} labels={labelsForModel}/>}
+        {(!live&&(t.status!=='completed'||!t.text)||t.error||t.result_omitted||t.progress?.truncated)&&<div className="react-message compute-history-message" data-role="assistant">
+         {!live&&<p className="secondary">{modelLabel(t.model,labelsForModel)} · {labels[t.status]??t.status}</p>}
+         {t.result_omitted&&<p className="secondary">Полный результат не поместился в сохранённую квитанцию.</p>}
+         {t.progress?.truncated&&<p className="secondary">Предпросмотр ограничен.</p>}
+         {t.error&&<p className="settings-feedback" data-error="true">{t.error}</p>}
+         {t.task_id&&t.status==='queued'&&<button type="button" className="unload" disabled={pending} onClick={()=>void resolveWork(t)}>Отменить сообщение</button>}
+         {t.task_id&&(t.status==='unknown'||t.status==='attention')&&<button type="button" className="unload" disabled={pending} onClick={()=>void resolveWork(t)}>Закрыть после проверки файлов</button>}
+        </div>}
+       </Fragment>;
+      })}
+      </HistoryDisclosureContext.Provider>
+     </div>
+     {!following&&<button type="button" className="unload project-scroll-bottom" aria-label="К последним сообщениям" title="К последним сообщениям" onClick={()=>{follow.current=true;setFollowing(true);if(viewport.current)viewport.current.scrollTop=viewport.current.scrollHeight;}}>↓</button>}
     </div>
-    {chat&&<form className="react-composer client-chat-composer" onSubmit={e=>{e.preventDefault();void send();}}>
-     {draft.error&&<p className="settings-feedback" data-error="true">{draft.error}</p>}
-     {!targets.length&&<p className="secondary">{mode==='chat'?'Нет разрешённых нод с поддержкой Chat. Обнови Compute или проверь подключение API.':'Нет доступных исполнителей для проекта.'} История остаётся на Client.</p>}
+    {chat&&<form className="react-composer" onSubmit={e=>{e.preventDefault();void send();}}>
+     {draft.error&&<p className="settings-feedback" data-error="true" role="alert">{draft.error}</p>}
+     {!targets.length&&<p className="secondary">{mode==='chat'?'Нет разрешённых нод с поддержкой Chat.':'Нет доступных исполнителей для проекта.'} История остаётся на Client.</p>}
      {draft.node&&!node&&targets.length>0&&<p className="secondary">Выбранная нода недоступна. Выбери другого исполнителя вручную.</p>}
      {(busy||groupBusy)&&!active&&<p className="secondary">Заверши или сверяй предыдущее исполнение{group?' в группе':''}.</p>}
-     <textarea aria-label="Сообщение" rows={3} disabled={pending} value={draft.text} maxLength={4000} placeholder="Что нужно сделать?" onChange={e=>patch({text:e.target.value})} onKeyDown={e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.ctrlKey&&!e.altKey&&!e.metaKey&&!e.nativeEvent.isComposing){e.preventDefault();if(!e.repeat)void send();}}}/>
+     <ChatInputBox value={draft.text} maxLength={4000} disabled={pending} placeholder={mode==='work'?'Задача для Lyra…':'Спроси модель…'} onChange={text=>patch({text})} onSend={()=>void send()} showSend={!busy&&!groupBusy} canSend={writable&&!!draft.text.trim()}/>
      <div className="react-composer-actions">
-      <select aria-label="Режим сообщения" value={mode} disabled={pending||busy||groupBusy||!!draft.request} onChange={e=>patch({mode:e.target.value as Mode})}><option value="chat">Chat</option><option value="work">Work</option></select>
-      <select aria-label="Нода" value={node?.id??''} disabled={!targets.length||pending||busy} onChange={e=>patch({node:e.target.value,model:undefined})}><option value="">{draft.node&&!node?'Выбранная нода недоступна':targets.length?'Выбери ноду':'Нет нод'}</option>{targets.map(n=><option key={n.id} value={n.id}>{n.name}</option>)}</select>
-      {node&&node.kind!=='compute'?<select aria-label="Модель" value={model} disabled={pending||busy} onChange={e=>patch({model:e.target.value})}>{node.models.map(m=><option key={m} value={m}>{m}</option>)}</select>:<ModelSelect models={node?.models??[]} labels={node?.labels} value={model} disabled={!node||pending||busy} onChange={v=>patch({model:v})}/>}
-      {active?<button type="button" className="unload" disabled={pending||active.status==='stopping'} onClick={()=>void stop()}>{active.status==='stopping'?'Останавливается…':'Остановить'}</button>:<button type="submit" disabled={!writable||!draft.text.trim()}>Отправить</button>}
+      <ChatModeControl mode={mode} disabled={pending||busy||groupBusy||!!draft.request} onChange={mode=>patch({mode})}/>
+      <div className="project-model-controls"><ClientModelPicker targets={targets} unavailable={unavailableTargets} nodeId={node?.id} model={model} disabled={pending||busy||groupBusy||!!draft.request} onChange={(node,model)=>patch({node,model})} onSettings={()=>setSettings(id)}/></div>
+      {active&&<div className="react-composer-submit"><button type="button" disabled={pending||active.status==='stopping'} onClick={()=>void stop()}>{active.status==='stopping'?'Останавливаем…':'Остановить'}</button></div>}
      </div>
     </form>}
    </article>

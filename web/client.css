@@ -344,3 +344,13 @@
 .client-redesign[data-client-view="sidebar"] .client-conversation-tree{max-height:36dvh;border-bottom:1px solid var(--line);}
 @media(max-width:720px){.client-redesign .client-conversation-layout[data-tree="true"]{grid-template-columns:minmax(0,1fr);}.client-project-resizer{display:none;}.client-redesign .client-conversation-tree{max-height:36dvh;border-bottom:1px solid var(--line);}}
 @media(prefers-reduced-motion:reduce){.client-conversation-tree .lyra-disclosure-chevron{transition:none;}}
+
+/* Use the shared Compute chat, keeping the surrounding Client workspace docked. */
+.client-chat-surface .client-project-conversation{min-width:0;background:var(--panel);}
+@media(min-width:721px){
+ .client-redesign[data-client-view="projects"] .client-chat-surface .client-conversation-layout{height:max(440px,min(680px,70dvh));grid-template-rows:minmax(0,1fr);}
+ .client-redesign[data-client-view="projects"] .client-chat-surface .client-conversation-tree{max-height:none;min-height:0;}
+ .client-redesign[data-client-view="sidebar"] .client-project-conversation{height:min(680px,70dvh);min-height:320px;}
+}
+.client-chat-surface .project-filters.project-mode{background:var(--canvas);margin-bottom:8px;}
+.client-chat-surface .terminal-options .chat-model-section .chat-model-section{padding-left:6px;}
