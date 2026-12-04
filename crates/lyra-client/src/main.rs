@@ -121,6 +121,46 @@ enum Command {
     PiRuntimeStatus,
 }
 
+// A copied or restored portable installation may have acquired broader
+// directory permissions. Tighten only our own real directory, through its
+// open descriptor; never follow a symlink or change ownership.
+#[cfg(target_os = "macos")]
+fn repair_private_data(path: &std::path::Path) -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    let directory = fs::OpenOptions::new().read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+        .open(path)?;
+    let meta = directory.metadata()?;
+    if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } {
+        return Err(io::Error::other("Client data directory must belong to the current user"));
+    }
+    if meta.mode() & 0o777 != 0o700 {
+        directory.set_permissions(fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod private_data_tests {
+    use super::*;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+
+    #[test]
+    fn restores_owner_only_directory_permissions_without_changing_contents() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("data");
+        fs::create_dir(&data).unwrap();
+        fs::write(data.join("keep"), b"keep").unwrap();
+        fs::set_permissions(&data, fs::Permissions::from_mode(0o755)).unwrap();
+        repair_private_data(&data).unwrap();
+        assert_eq!(fs::metadata(&data).unwrap().mode() & 0o777, 0o700);
+        assert_eq!(fs::read(data.join("keep")).unwrap(), b"keep");
+        let alias = temp.path().join("alias");
+        symlink(&data, &alias).unwrap();
+        assert!(repair_private_data(&alias).is_err());
+    }
+}
+
 fn private_data() -> io::Result<PathBuf> {
     let base = crate::client_data_directory()?;
     let parent = base.parent().ok_or_else(|| io::Error::other("Missing client data parent"))?;
@@ -152,6 +192,8 @@ fn private_data() -> io::Result<PathBuf> {
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {},
         Err(error) => return Err(error),
     }
+    #[cfg(target_os = "macos")]
+    repair_private_data(&base)?;
     let meta = fs::symlink_metadata(&base)?;
     if !meta.is_dir() || meta.file_type().is_symlink() {
         return Err(io::Error::other("Unsafe client data directory"));
