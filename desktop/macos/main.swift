@@ -523,6 +523,36 @@ final class ClientApp: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         parentInput = nil
     }
 
+    // Only offer a repair for the private portable layout, not arbitrary
+    // startup errors or an app that has been separated from its marker.
+    private func dataPermissionFix(_ message: String) -> String? {
+        let lower = message.lowercased()
+        guard lower.contains("owner-private") || lower.contains("private to the owner") ||
+              (lower.contains("client data") && lower.contains("permission denied")) else { return nil }
+        let root = Bundle.main.bundleURL.resolvingSymlinksInPath().deletingLastPathComponent()
+        let marker = root.appendingPathComponent(".lyra-client-portable")
+        guard (try? String(contentsOf: marker, encoding: .utf8)) == "lyra-client-portable\n" else { return nil }
+        let quoted = "'" + root.path.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        return """
+        (
+          root=\(quoted)
+          fix_dir() {
+            if [ -e "$1" ] || [ -L "$1" ]; then
+              [ -d "$1" ] && [ ! -L "$1" ] && [ -O "$1" ] || { printf 'Unsafe directory: %s\\n' "$1" >&2; return 1; }
+              /bin/chmod -h 700 "$1" || return 1
+            fi
+          }
+          marker="$root/.lyra-client-portable"
+          [ -f "$marker" ] && [ ! -L "$marker" ] && [ -O "$marker" ] &&
+            [ "$(/bin/cat "$marker")" = lyra-client-portable ] || { echo 'Invalid portable folder'; exit 1; }
+          fix_dir "$root" && fix_dir "$root/data" || exit 1
+          for name in agents connections auth projects pi logs; do
+            fix_dir "$root/data/$name" || exit 1
+          done
+        )
+        """
+    }
+
     private func fail(_ message: String) {
         guard !failed, !quitting else { return }
         failed = true
@@ -532,9 +562,29 @@ final class ClientApp: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         requestingCode = false
         let alert = NSAlert()
         alert.messageText = "Lyra Client stopped"
-        alert.informativeText = message + "\nQuit and reopen Lyra Client."
+        let fix = dataPermissionFix(message)
+        alert.informativeText = message + (fix == nil ? "\nQuit and reopen Lyra Client." :
+            "\n\nQuick fix: copy the command below, quit Lyra Client, paste it into Terminal and reopen the app. It only restricts permissions on existing owner-owned data directories.")
+        alert.addButton(withTitle: "OK")
+        if let fix = fix {
+            let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 440, height: 140))
+            scroll.hasVerticalScroller = true
+            scroll.borderType = .bezelBorder
+            let field = NSTextView(frame: scroll.bounds)
+            field.string = fix
+            field.isEditable = false
+            field.isSelectable = true
+            field.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+            field.autoresizingMask = [.width]
+            scroll.documentView = field
+            alert.accessoryView = scroll
+            alert.addButton(withTitle: "Copy quick fix")
+        }
         NSApp.activate(ignoringOtherApps: true)
-        alert.runModal()
+        if alert.runModal() == .alertSecondButtonReturn, let fix = fix {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(fix, forType: .string)
+        }
         closeInput()
     }
 
