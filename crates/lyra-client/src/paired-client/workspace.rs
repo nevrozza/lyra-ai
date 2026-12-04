@@ -15,7 +15,8 @@ impl Drop for Ready<'_> {
 pub(super) async fn serve(
     mut link: Link,
     projects: Arc<super::projects::Live>,
-    _queue: Arc<task_queue::Queue>,
+    queue: Arc<task_queue::Queue>,
+    text_chats:Arc<super::text_chats::Chats>,
     ready: watch::Sender<Option<Handle>>,
     synced: watch::Sender<BTreeSet<String>>,
     node_id: String,
@@ -40,6 +41,8 @@ pub(super) async fn serve(
     let _ready = Ready(&ready, &synced);
     let sync = sync_additions(&handle, &mut updates, &synced, admission.as_ref(),&node_id);
     tokio::pin!(sync);
+    let mut mirror=tokio::time::interval(Duration::from_secs(1));
+    mirror.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut revocation = tokio::time::interval(Duration::from_millis(250));
     revocation.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let result: io::Result<()> = async {
@@ -52,6 +55,15 @@ pub(super) async fn serve(
                     }
                 }
                 updated = &mut sync => { updated?; break; }
+                _=mirror.tick()=>{
+                    if admission.as_ref().is_some_and(|a|a.revoked()){break}
+                    let ids=synced.borrow().clone();
+                    let approved=updates_for_mirror(&projects)?;
+                    let snapshot=super::mirror::snapshot(&queue,&text_chats,&approved,&ids,&node_id);
+                    if admission.as_ref().is_some_and(|a|a.revoked()){break}
+                    if let Ok(snapshot)=snapshot{let _=handle.publish_client_mirror(snapshot);}
+                    else{let _=handle.publish_client_mirror(serde_json::json!({"projects":[],"truncated":true}));}
+                }
                 incoming = link.recv() => {
                     // Reverse requests are rejected by client_link before
                     // dispatch. Defend in depth if the transport changes.
@@ -147,3 +159,9 @@ async fn sync_additions(
     Ok(())
 }
 
+
+fn updates_for_mirror(projects:&super::projects::Live)->io::Result<Arc<Vec<Approved>>>{
+    let (_,updates)=projects.epoch()?;
+    let approved=updates.borrow().clone();
+    Ok(approved)
+}

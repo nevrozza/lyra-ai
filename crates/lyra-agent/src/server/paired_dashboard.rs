@@ -2,7 +2,7 @@
 //! belong to Client; there is no remote App behind this endpoint.
 use std::{io,sync::Mutex};
 
-struct View { epoch:String, device:String }
+struct View { epoch:String, device:String, handle:Option<lyra_protocol::client_link::Handle> }
 pub(super) struct Dashboard { active:Mutex<Option<View>> }
 pub(super) struct Epoch<'a> { dashboard:&'a Dashboard, epoch:String }
 impl Drop for Epoch<'_>{
@@ -17,8 +17,19 @@ impl Dashboard{
         let mut active=self.active.lock().expect("client dashboard");
         if active.is_some(){return Err(io::Error::other("Previous client epoch has not drained"))}
         let epoch=lyra_protocol::client_pairing::Token::generate()?.expose();
-        *active=Some(View{epoch:epoch.clone(),device:device.to_owned()});
+        *active=Some(View{epoch:epoch.clone(),device:device.to_owned(),handle:None});
         Ok(Epoch{dashboard:self,epoch})
+    }
+    pub(super) fn attach(&self,device:&str,handle:lyra_protocol::client_link::Handle){
+        if let Some(view)=self.active.lock().expect("client dashboard").as_mut().filter(|v|v.device==device){
+            view.handle=Some(handle);
+        }
+    }
+    pub(super) fn mirror(&self)->Option<serde_json::Value>{
+        let active=self.active.lock().expect("client dashboard");
+        let view=active.as_ref()?;
+        let snapshot=view.handle.as_ref()?.client_mirror()?;
+        Some(serde_json::json!({"epoch":view.epoch,"device":view.device,"snapshot":snapshot}))
     }
     pub(super) fn epoch_for(&self,device:&str)->Option<String>{
         self.active.lock().expect("client dashboard").as_ref().filter(|v|v.device==device).map(|v|v.epoch.clone())

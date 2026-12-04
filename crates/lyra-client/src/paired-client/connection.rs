@@ -60,6 +60,7 @@ pub(super) struct Manager {
     store: ClientStore,
     projects: Arc<projects::Live>,
     queue: Arc<task_queue::Queue>,
+    text_chats:Arc<super::text_chats::Chats>,
     status: watch::Sender<ClientStatus>,
     ready: watch::Sender<Option<Handle>>,
     synced: watch::Sender<BTreeSet<String>>,
@@ -70,7 +71,7 @@ pub(super) struct Manager {
 }
 
 impl Controller {
-    pub(super) fn new(store: ClientStore, projects: Arc<projects::Live>, queue: Arc<task_queue::Queue>) -> io::Result<(Self, Manager)> {
+    pub(super) fn new(store: ClientStore, projects: Arc<projects::Live>, queue: Arc<task_queue::Queue>,text_chats:Arc<super::text_chats::Chats>) -> io::Result<(Self, Manager)> {
 
         let (initial, credential_error) = match store.load() {
             Ok(saved) => (saved, false),
@@ -93,7 +94,7 @@ impl Controller {
         });
         let (commands, receiver) = mpsc::channel(1);
         Ok((Self { status: status_rx, ready: ready_rx, synced: synced_rx, view: view_rx, commands },
-            Manager { store, projects, queue, status, ready, synced, view, commands: receiver, initial, probed: None }))
+            Manager { store, projects, queue, text_chats, status, ready, synced, view, commands: receiver, initial, probed: None }))
     }
 
     pub(super) async fn submit(&self, action: Action) -> io::Result<()> {
@@ -114,13 +115,14 @@ impl Manager {
         let (stop, stop_rx) = watch::channel(false);
         let projects = self.projects.clone();
         let queue = self.queue.clone();
+        let text_chats=self.text_chats.clone();
         let status = self.status.clone();
         let ready = self.ready.clone();
         let synced = self.synced.clone();
         let node_id=format!("pc:{}",credentials.peer.fingerprint());
         let task = tokio::spawn(async move {
             client_connection::run_client(&credentials, initial, stop_rx, status, move |link| {
-                workspace::serve(link, projects.clone(), queue.clone(), ready.clone(), synced.clone(),node_id.clone())
+                workspace::serve(link, projects.clone(), queue.clone(), text_chats.clone(), ready.clone(), synced.clone(),node_id.clone())
             }).await
         });
         Running { stop, task }

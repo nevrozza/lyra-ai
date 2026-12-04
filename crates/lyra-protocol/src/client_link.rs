@@ -11,7 +11,8 @@ use tokio::{
     sync::{mpsc, oneshot, watch},
 };
 
-const VERSION: u16 = 2;
+const VERSION: u16 = 3;
+pub const MAX_MIRROR_BYTES:usize=512*1024;
 static NEXT_LOCAL_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 // Existing Node frames are bounded to 32 MiB. Allow room for the link envelope.
 const MAX_FRAME: usize = 32 * 1024 * 1024 + 64 * 1024;
@@ -169,6 +170,7 @@ enum Message {
     // Optional one-way display metadata; negotiated in the manifest reply.
     DeviceName { name: String },
     ComputeStatus { snapshot: Value },
+    ClientMirror { snapshot: Value },
     Request { id: u64, request: Request },
     Reply { id: u64, outcome: Outcome },
 }
@@ -234,6 +236,8 @@ struct Shared {
     status_out: watch::Sender<Option<Vec<u8>>>,
     status_in: watch::Sender<Option<(Instant, Value)>>,
     device_name: watch::Sender<Option<String>>,
+    mirror_out: watch::Sender<Option<Vec<u8>>>,
+    mirror_in: watch::Sender<Option<(Instant, Value)>>,
 }
 
 impl Shared {
@@ -246,6 +250,7 @@ impl Shared {
             crate::client_connection::connection_log(&format!("{:?}: link closed: {reason}", self.role));
             state.pending.clear();
             self.status_in.send_replace(None);
+            self.mirror_in.send_replace(None);
             self.closed.send_replace(true);
         }
     }
@@ -310,6 +315,22 @@ impl Handle {
         self.0.status_in.borrow().as_ref()
             .filter(|(at, _)| at.elapsed() <= STATUS_MAX_AGE)
             .map(|(_, snapshot)| snapshot.clone())
+    }
+
+    /// One-way coalesced display data; never a reverse operation or receipt.
+    pub fn publish_client_mirror(&self,snapshot:Value)->io::Result<()>{
+        if self.0.role!=Role::Client||!snapshot.is_object(){return Err(invalid("Invalid Client mirror"))}
+        let frame=encode(Message::ClientMirror{snapshot})?;
+        if frame.len()>MAX_MIRROR_BYTES{return Err(invalid("Client mirror too large"))}
+        let state=self.0.state.lock().expect("link state");
+        if state.closed{return Err(disconnected())}
+        self.0.mirror_out.send_replace(Some(frame));Ok(())
+    }
+    pub fn client_mirror(&self)->Option<Value>{
+        if self.0.role!=Role::Compute{return None}
+        let state=self.0.state.lock().expect("link state");
+        if state.closed{return None}
+        self.0.mirror_in.borrow().as_ref().filter(|(at,_)|at.elapsed()<=STATUS_MAX_AGE).map(|(_,value)|value.clone())
     }
 
     pub async fn call(&self, request: Request, timeout: Duration) -> io::Result<Outcome> {
@@ -409,16 +430,18 @@ impl Link {
         let (status_out, status_rx) = watch::channel(None);
         let (status_in, _) = watch::channel(None);
         let (device_name, _) = watch::channel(None);
+        let (mirror_out, mirror_rx)=watch::channel(None);
+        let (mirror_in,_)=watch::channel(None);
         let shared = Arc::new(Shared {
             role, local_epoch: NEXT_LOCAL_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            closed, requests: request_tx, replies: reply_tx, status_out, status_in, device_name,
+            closed, requests: request_tx, replies: reply_tx, status_out, status_in, device_name, mirror_out, mirror_in,
             state: Mutex::new(State { closed: false, next_id: 1, pending: BTreeMap::new(), incoming: 0 }),
         });
         let driver = shared.clone();
         tokio::spawn(async move {
             let (stage, result) = tokio::select! {
                 result = receive(reader, driver.clone(), incoming_tx) => ("read", result),
-                result = transmit(writer, request_rx, reply_rx, status_rx) => ("write", result),
+                result = transmit(writer, request_rx, reply_rx, status_rx, mirror_rx) => ("write", result),
                 _ = wait_closed(&mut closed_rx) => ("local shutdown", Ok(())),
             };
             // Error kinds only: never record peer-supplied payloads.
@@ -476,6 +499,14 @@ async fn receive(
                 if state.closed { return Err(disconnected()); }
                 shared.status_in.send_replace(Some((Instant::now(), snapshot)));
             }
+            Message::ClientMirror{snapshot}=>{
+                if shared.role!=Role::Compute||!snapshot.is_object()||serde_json::to_vec(&snapshot)?.len()>MAX_MIRROR_BYTES{
+                    return Err(invalid("Invalid Client mirror"))
+                }
+                let state=shared.state.lock().expect("link state");
+                if state.closed{return Err(disconnected())}
+                shared.mirror_in.send_replace(Some((Instant::now(),snapshot)));
+            }
             Message::Request { id, request } => {
                 if id <= last_id || !request.allowed_from(peer) {
                     return Err(invalid("Invalid Lyra link request ID or direction"));
@@ -506,6 +537,7 @@ async fn transmit(
     mut requests: mpsc::Receiver<Vec<u8>>,
     mut replies: mpsc::Receiver<Vec<u8>>,
     mut status: watch::Receiver<Option<Vec<u8>>>,
+    mut mirror:watch::Receiver<Option<Vec<u8>>>,
 ) -> io::Result<()> {
     loop {
         let frame = tokio::select! {
@@ -515,6 +547,10 @@ async fn transmit(
             changed = status.changed() => {
                 changed.map_err(|_| disconnected())?;
                 status.borrow_and_update().clone()
+            }
+            changed=mirror.changed()=>{
+                changed.map_err(|_|disconnected())?;
+                mirror.borrow_and_update().clone()
             }
             _ = tokio::time::sleep(HEARTBEAT_INTERVAL) => Some(encode(Message::Heartbeat)?),
         }.ok_or_else(disconnected)?;
@@ -541,6 +577,21 @@ mod removed_chat_tests{
 #[cfg(test)]
 mod text_stream_tests{
     use super::*;
+    #[tokio::test]
+    async fn client_mirror_is_one_way_and_epoch_local(){
+        let (a,b)=tokio::io::duplex(128*1024);
+        let client=Link::start(Role::Client,a);let compute=Link::start(Role::Compute,b);
+        let c=client.handle();let h=compute.handle();
+        let value=serde_json::json!({"projects":[],"truncated":false});
+        assert!(h.publish_client_mirror(value.clone()).is_err());
+        assert!(c.client_mirror().is_none());
+        c.publish_client_mirror(value.clone()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2),async{
+            while h.client_mirror().is_none(){tokio::time::sleep(Duration::from_millis(10)).await;}
+        }).await.unwrap();
+        assert_eq!(h.client_mirror(),Some(value));
+        h.close();assert!(h.client_mirror().is_none());
+    }
     #[test]fn agent_inference_is_client_only_and_rejects_provider_overrides(){
         let stream="a".repeat(32);let project="b".repeat(32);
         let mut body=serde_json::json!({"messages":[{"role":"user","content":"Question"},{"role":"assistant","tool_calls":[{"id":"call","type":"function","function":{"name":"read","arguments":"{}"}}]},{"role":"tool","tool_call_id":"call","content":"result"}],"tools":[{"type":"function","function":{"name":"read","parameters":{"type":"object"}}}]});

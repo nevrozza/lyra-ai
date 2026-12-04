@@ -14,6 +14,7 @@ fn failed(error: impl ToString) -> Error { (StatusCode::CONFLICT, error.to_strin
 pub(super) fn routes(state: Shared) -> Router<Arc<App>> {
     Router::new()
         .route("/local/status", get(status))
+        .route("/local/client-view",get(client_view))
         .route("/local/remote-access", post(configure))
         .route("/local/pair", post(pair))
         .route("/local/pair/cancel", post(cancel_pairing_code))
@@ -21,6 +22,10 @@ pub(super) fn routes(state: Shared) -> Router<Arc<App>> {
         .route("/local/engine-control", post(engine_control))
         .route("/local/network-dashboard", get(network_status).post(network_toggle))
         .with_state(state)
+}
+
+async fn client_view(State(access):State<Shared>)->Result<Json<Value>,Error>{
+    access.client_mirror().map(Json).ok_or((StatusCode::CONFLICT,"Client mirror unavailable".into()))
 }
 
 async fn status(State(access): State<Shared>) -> Json<Value> {

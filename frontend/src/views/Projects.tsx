@@ -1,14 +1,13 @@
 import { useQuery } from '@tanstack/react-query';
 import { Activity as ReactActivity, Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
-import { ApiError, readScoped } from '../api/read';
-import type { Catalog, Chat, Message, Project } from '../api/types';
+import { readGlobal } from '../api/read';
+import type { Chat, Message, Project } from '../api/types';
 import { chatKey, scopeKey, type Scope } from '../api/scope';
-import { useConnection, useProjectScope, useWritable } from '../state/connections';
-import { keys } from '../state/query';
+import { useConnection, usePairing, useWritable } from '../state/connections';
 import { useUi } from '../state/ui';
 import { QueryState } from '../components/QueryState';
 import { Chevron } from '../components/PanelCollapse';
-import { ChatComposer, LiveChat } from './ChatComposer';
+import { LiveChat } from './ChatComposer';
 import { ProjectActions, ProjectChatActions, ProjectGroupActions, GroupContextEntry } from './ProjectActions';
 import { useCommandHost } from '../state/command-host';
 import { useChatState,chatState,patchChat } from '../state/chat';
@@ -21,25 +20,37 @@ import { groupHistory } from '../state/history-layout';
 import { HistoryDisclosureContext } from '../components/MessageMeta';
 import { nextMiniChat, defaultMiniChatSize, parseMiniChatSize, resizeMiniChat, type MiniChatSize, type MiniChatState } from '../state/mini-chat';
 import type { View } from '../state/navigation';
+import {projectMirror,type MirrorEnvelope,type MirrorProjection} from './ProjectMirror';
 
 export function Projects() {
   const view = useUi(state => state.view);
   const device = useUi(state => state.device);
-  const chooseDevice = useUi(state => state.chooseDevice);
-  const scope = useProjectScope();
+  const pairing=usePairing(true);
+  const epoch=pairing.data?.dashboard_epoch;
+  const peer=pairing.data?.device_id;
+  const online=useConnection(state=>state.online);
+  const scope:Scope|undefined=online&&!pairing.isError&&pairing.data?.client_ready&&peer&&epoch&&(!device||device===peer)?{kind:'client',device:peer,epoch}:undefined;
+  const mirror=useQuery({queryKey:['compute-mirror',peer,epoch],queryFn:({signal})=>readGlobal<MirrorEnvelope>('/local/client-view',signal),enabled:!!scope,refetchInterval:scope?1000:false,retry:false,gcTime:0});
+  const ids=useRef<{epoch?:string;map:Map<string,number>}>({map:new Map()});
+  const projection=useMemo(()=>{
+    if(!scope||mirror.isError||!mirror.data||mirror.data.epoch!==epoch||mirror.data.device!==peer)return undefined;
+    if(ids.current.epoch!==epoch)ids.current={epoch:epoch??undefined,map:new Map()};
+    return projectMirror(mirror.data.snapshot,ids.current.map);
+  },[mirror.data,mirror.isError,epoch,peer,!!scope]);
   const [sidebarOpen,setSidebarOpen]=useState(()=>!matchMedia('(max-width: 720px)').matches);
   const revision=useUi(state=>state.layoutRevision);
   const seenReset=useRef(revision);
   useLayoutEffect(()=>{if(seenReset.current!==revision){seenReset.current=revision;setSidebarOpen(!matchMedia('(max-width: 720px)').matches);}},[revision]);
   useEffect(()=>{const media=matchMedia('(max-width: 720px)');const resize=()=>setSidebarOpen(!media.matches);const escape=(e:KeyboardEvent)=>{if(e.key==='Escape'&&media.matches&&!document.querySelector('dialog[open], :popover-open'))setSidebarOpen(false);};media.addEventListener('change',resize);document.addEventListener('keydown',escape);return()=>{media.removeEventListener('change',resize);document.removeEventListener('keydown',escape);};},[]);
-  const activeCount=useConnection(state=>scope?Object.keys(snapshotFor(state,scope)?.delegations??{}).length:0);
+  const activeCount=projection?.active??0;
   const header = <header className="panel-header"><h2>Проекты</h2>
-      {device&&<button type="button" className="unload" onClick={()=>chooseDevice(null)}>Открыть локальные проекты</button>}
+      <span className="secondary">{pairing.data?.device_name??'Lyra Client'} · Только просмотр</span>
+      {device&&device!==peer&&<button type="button" className="unload" onClick={()=>useUi.getState().chooseDevice(null)}>Текущий клиент</button>}
       <button type="button" className="unload mobile-project-toggle" aria-expanded={sidebarOpen} aria-controls="compute-project-sidebar" onClick={()=>setSidebarOpen(open=>!open)}>Чаты и проекты</button>
       {activeCount>0&&<p className="secondary" role="status">Активные задачи: {activeCount}</p>}
     </header>;
-  if (!scope) return view==='projects'||view==='overview' ? <section className="panel react-projects">{header}<div className="panel-body secondary">Проекты и история клиента теперь доступны только в Lyra Client.</div></section> : null;
-  return <ProjectScope key={JSON.stringify(scopeKey(scope))} scope={scope} view={view} header={header} sidebarOpen={sidebarOpen} onSelect={()=>{if(matchMedia('(max-width: 720px)').matches)setSidebarOpen(false);}}/>;
+  if (!scope||!projection) return view==='projects'||view==='overview' ? <section className="panel react-projects">{header}<div className="panel-body secondary">{scope&&!mirror.isError?'Получаем состояние Client…':'Подключи Lyra Client, чтобы просматривать его работу.'}</div></section> : null;
+  return <ProjectScope key={JSON.stringify(scopeKey(scope))} mirror={projection} scope={scope} view={view} header={header} sidebarOpen={sidebarOpen} onSelect={()=>{if(matchMedia('(max-width: 720px)').matches)setSidebarOpen(false);}}/>;
 }
 
 function groupChats(chats: Chat[]) {
@@ -56,11 +67,9 @@ function groupChats(chats: Chat[]) {
   return { ungrouped, groups: [...groups.entries()] };
 }
 
-function ProjectScope({ scope,view,header,sidebarOpen,onSelect }: { scope: Scope;view:View;header:ReactNode;sidebarOpen:boolean;onSelect():void }) {
-  const id = scope.kind === 'local' ? 'local' : scope.device;
-  const online = useConnection(state => state.online);
-  const writable = useWritable(scope);
-  const offline = scope.kind === 'client' && !scope.epoch;
+function ProjectScope({ scope,view,header,sidebarOpen,onSelect,mirror }: { scope: Scope;view:View;header:ReactNode;sidebarOpen:boolean;onSelect():void;mirror:MirrorProjection }) {
+  const id = scope.kind === 'local' ? 'local' : scope.device+':'+scope.epoch;
+  const writable=false;
   const selected = useUi(state => state.selections[id]);
   const archived = useUi(state => state.archived[id] ?? false);
   const select = useUi(state => state.select);
@@ -69,12 +78,7 @@ function ProjectScope({ scope,view,header,sidebarOpen,onSelect }: { scope: Scope
   const toggleProject = useUi(state => state.toggleProject);
   const collapsedGroups=useUi(state=>state.collapsedGroups[id]);
   const toggleGroup=useUi(state=>state.toggleGroup);
-  const catalog = useQuery({
-    queryKey: keys.projects(scope),
-    queryFn: ({ signal }) => readScoped<Catalog>(scope, '/projects', signal),
-    enabled: scope.kind === 'client' || online,
-    refetchInterval: offline ? 3_000 : false,
-  });
+  const catalog={data:mirror.catalog,error:null,isPending:false};
   const projects = useMemo(() => (catalog.data?.projects ?? []).filter(project =>
     archived ? project.archived || project.sessions.some(chat => chat.archived) : !project.archived
   ), [catalog.data, archived]);
@@ -85,7 +89,7 @@ function ProjectScope({ scope,view,header,sidebarOpen,onSelect }: { scope: Scope
   const owner = chat && (chat.job ? chat : project?.sessions.find(item => item.job?.chat_session_id === chat.id));
   const pending = useChatState(state => Boolean(project && chat && state.chats[chatKey(scope,project.id,chat.id)]?.pending));
   const delegated = useConnection(state => Boolean(chat && Object.values(snapshotFor(state,scope)?.delegations??{}).some(task=>task.project_session_id===chat.id || task.project_session_id===owner?.id)));
-  const denied = catalog.error instanceof ApiError && [401,403,409].includes(catalog.error.status);
+  const denied=false;
   const hasChat = Boolean(project && chat && !denied);
   const active = hasChat && (pending || delegated || owner?.job?.status==='running' || owner?.job?.status==='queued');
   const [mini,setMini] = useState<MiniChatState>(()=>({view,mode:'auto'}));
@@ -134,7 +138,7 @@ function ProjectScope({ scope,view,header,sidebarOpen,onSelect }: { scope: Scope
       <button type="button" className="unload lyra-mini-chat-action" aria-label="Закрыть мини-чат" title="Закрыть мини-чат (задача продолжится)" onClick={()=>changeMini('closed')}>×</button>
     </div> : header}
     <ReactActivity mode={showChat?'visible':'hidden'}>
-    {offline && <p className="project-device-notice secondary" role="status">Клиент не в сети. Сохранённая история доступна для чтения.</p>}
+    {mirror.truncated&&<p className="project-device-notice secondary">Показана ограниченная история. Полная история на Client.</p>}
     <QueryState data={catalog.data} pending={catalog.isPending} error={catalog.error}>
       <div className="react-project-grid" style={{'--project-sidebar-width':sidebarWidth+'px'} as CSSProperties} onPointerDown={event=>{if(sidebarOpen&&matchMedia('(max-width: 720px)').matches&&event.target instanceof Element&&event.target.closest('.react-chat')&&!event.target.closest('dialog, :popover-open'))onSelect();}}>
         <aside id="compute-project-sidebar" data-mobile-open={sidebarOpen} className="react-project-tree" aria-label="Проекты и чаты">
@@ -163,7 +167,7 @@ function ProjectScope({ scope,view,header,sidebarOpen,onSelect }: { scope: Scope
           onPointerDown={e=>{if(e.button!==0||!e.isPrimary)return;e.preventDefault();e.currentTarget.setPointerCapture(e.pointerId);}}
           onPointerMove={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId)){const parent=e.currentTarget.parentElement;if(parent)resize(e.clientX-parent.getBoundingClientRect().left-8);}}}
           onKeyDown={e=>{if(['ArrowLeft','ArrowRight','Home','End'].includes(e.key)){e.preventDefault();resize(e.key==='Home'?180:e.key==='End'?420:sidebarWidth+(e.key==='ArrowLeft'?-10:10));}}} onDoubleClick={()=>resize(260)}/>
-        {project && chat ? <History key={JSON.stringify([...scopeKey(scope), project.id, chat.id])} scope={scope} project={project} chat={chat} visible={showChat} floating={floating} onFloat={docked&&hasChat?openMini:undefined}/> :
+        {project && chat ? <History key={JSON.stringify([...scopeKey(scope), project.id, chat.id])} messages={mirror.histories[chat.id]??[]} scope={scope} project={project} chat={chat} visible={showChat} floating={floating} onFloat={docked&&hasChat?openMini:undefined}/> :
           <div className="react-chat"><p className="secondary">Выберите чат.</p></div>}
       </div>
     </QueryState>
@@ -217,15 +221,8 @@ function rememberPosition(key: string, top: number, follow: boolean) {
   if (chatPositions.size > 100) chatPositions.delete(chatPositions.keys().next().value!);
 }
 
-function History({ scope, project, chat, visible, floating, onFloat }: { scope: Scope; project: Project; chat: Chat; visible:boolean; floating:boolean; onFloat?:()=>void }) {
-  const online = useConnection(state => state.online);
-  const history = useQuery({
-    queryKey: keys.history(scope, project.id, chat.id),
-    queryFn: ({ signal }) => readScoped<Message[]>(scope, `/projects/${project.id}/sessions/${chat.id}`, signal),
-    enabled: scope.kind === 'client' || online,
-    refetchInterval: scope.kind === 'client' && !scope.epoch ? 3_000 : false,
-    gcTime: 120_000,
-  });
+function History({ scope, project, chat, visible, floating, onFloat,messages }: { scope: Scope; project: Project; chat: Chat; visible:boolean; floating:boolean; onFloat?:()=>void;messages:Message[] }) {
+  const history={data:messages,error:null,isPending:false};
   const key = chatKey(scope,project.id,chat.id);
   const writable=useWritable(scope);
   const reuse=useCallback((text:string)=>{
@@ -236,10 +233,10 @@ function History({ scope, project, chat, visible, floating, onFloat }: { scope: 
   },[key]);
   const ui = useChatState(useShallow(state=>({pending:state.chats[key]?.pending,started:state.chats[key]?.started})));
   const owner = chat.job ? chat : project.sessions.find(item => item.job?.chat_session_id === chat.id);
-  const working=useConnection(state=>Object.values(snapshotFor(state,scope)?.delegations??{}).some(task=>task.project_session_id===chat.id||(owner&&task.project_session_id===owner.id)));
+  const working=owner?.job?.status==='running'||owner?.job?.status==='queued';
   const blocks=useMemo(()=>groupHistory(history.data??[]),[history.data]);
   const viewport = useRef<HTMLDivElement>(null);
-  const [modeHost,setModeHost]=useState<HTMLDivElement|null>(null);
+  const [,setModeHost]=useState<HTMLDivElement|null>(null);
   const ownHost=useRef<HTMLDivElement|null>(null);
   const commandHost=useCallback((element:HTMLDivElement|null)=>{
     if(element&&visible&&scope.kind==='local'){
@@ -284,7 +281,7 @@ function History({ scope, project, chat, visible, floating, onFloat }: { scope: 
         <HistoryDisclosureContext.Provider value={key}>{blocks.map(block=>block.kind==='activity'?<Activity key={block.key} id={block.key} entries={block.entries} working={working}/>:<HistoryMessage key={block.key} id={block.key} message={block.message} reuse={writable&&!project.archived&&!chat.archived?reuse:undefined}/>)}</HistoryDisclosureContext.Provider>
         {ui.pending && !history.data?.some(message => message.request_id === ui.pending?.request_id) &&
           <HistoryMessage id={'pending:'+ui.pending.request_id} message={{ role: 'user', text: ui.pending.prompt, model: ui.pending.model, timestamp: ui.started }}/>}
-        {history.data?.length === 0 && !ui.pending && <div className="compute-chat-empty"><span className="empty-state-icon" aria-hidden="true"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="M20 11a8 8 0 0 1-8 8H5l1-4a8 8 0 1 1 14-4Z"/></svg></span><p className="secondary">{project.archived||chat.archived?'В этом чате нет сохранённых сообщений.':'Начни разговор — напиши сообщение ниже.'}</p></div>}
+        {history.data?.length === 0 && !ui.pending && <div className="compute-chat-empty"><span className="empty-state-icon" aria-hidden="true"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="M20 11a8 8 0 0 1-8 8H5l1-4a8 8 0 1 1 14-4Z"/></svg></span><p className="secondary">{project.archived||chat.archived?'В этом чате нет сохранённых сообщений.':'В этом чате пока нет сообщений.'}</p></div>}
         {scope.kind==='local'&&<div className="command-chat-host compute-command-host" ref={commandHost}/>}
         <LiveChat scope={scope} chat={chat} owner={owner} onUpdate={() => {
           if (follow.current && viewport.current) viewport.current.scrollTop = viewport.current.scrollHeight;
@@ -293,7 +290,7 @@ function History({ scope, project, chat, visible, floating, onFloat }: { scope: 
     </QueryState>{!following&&<button type="button" className="unload project-scroll-bottom" aria-label="К последним сообщениям" title="К последним сообщениям" onClick={()=>{follow.current=true;setFollowing(true);if(viewport.current)viewport.current.scrollTop=viewport.current.scrollHeight;}}>↓</button>}</div>
     {owner?.job&&<TaskDetails job={owner.job}/>}
     {(project.archived||chat.archived)&&<p className="secondary project-feedback compute-archive-notice">Чат в архиве · только чтение.</p>}
-    <ChatComposer scope={scope} project={project} chat={chat} owner={owner} modeHost={modeHost}/>
+    <p className="secondary project-feedback compute-archive-notice">Только просмотр · сообщения отправляются в Lyra Client.</p>
   </article>;
 }
 
@@ -301,7 +298,7 @@ function ProjectHeader({scope,project,chat,owner,modeRef,onFloat}:{scope:Scope;p
   const model=useConnection(state=>Object.values(snapshotFor(state,scope)?.delegations??{}).find(task=>task.project_session_id===chat.id||(owner&&task.project_session_id===owner.id))?.model);
   const paths=[...new Set([...(chat.folder?[chat.folder]:[]),...project.folders])];
   return <header className="project-selection"><div className="project-heading"><h3>{chat.name}</h3>
-    <div className="project-header-meta"><span>{project.name}{chat.group&&' / '+chat.group.name}</span><span className="lyra-workspace-location" title="Где находятся файлы проекта">Файлы: этот компьютер</span>
+    <div className="project-header-meta"><span>{project.name}{chat.group&&' / '+chat.group.name}</span><span className="lyra-workspace-location" title="Где находятся файлы проекта">Файлы: Lyra Client</span>
       {owner?.job&&<span className="project-job-status">{taskStatus(owner.job)}</span>}
       {(model||owner?.job?.model)&&<span className="project-working-model" data-active={!!model}><span className="project-working-dot" aria-hidden="true"/>{(model||owner?.job?.model)?.replace(/^rustingstrata::/,'')}</span>}
       {!!(paths.length||owner?.job?.after?.length)&&<CompactPopover label="Рабочие папки и зависимости" width={340} className="compute-workspace-button" button={<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>}>

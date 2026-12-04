@@ -8,7 +8,7 @@ async function read<T>(path: string, headers: Record<string, string>, signal?: A
   if (!response.ok) throw new ApiError(response.status, (await response.text()) || `HTTP ${response.status}`);
   return response.json() as Promise<T>;
 }
-export function readGlobal<T>(path: '/metrics' | '/ram' | '/local/status', signal?: AbortSignal) {
+export function readGlobal<T>(path: '/metrics' | '/ram' | '/local/status' | '/local/client-view', signal?: AbortSignal) {
   return read<T>(path, {}, signal);
 }
 export function readScoped<T>(scope: Scope, path: string, signal?: AbortSignal) {
