@@ -24,7 +24,6 @@ namespace LyraTray
         private static readonly Regex ValidModel = new Regex(@"\A[A-Za-z0-9][A-Za-z0-9._:/-]*\z");
 
         private readonly string root, requestedModel, logs, localData;
-        private bool hasReachedReady;
         private string legacyRemoteAddress;
         private LauncherSignals.ReadyMarker readyMarker;
         private int DashboardPort { get { return port; } }
@@ -53,7 +52,6 @@ namespace LyraTray
         private bool stopped;
         private bool quitting;
         private bool openingDashboard;
-        private bool dashboardOpened;
         private long lastDashboardLaunch;
         private string waitingFor;
 
@@ -373,7 +371,6 @@ namespace LyraTray
                     StopFollowingLogs();
                     stage = Stage.Ready;
                     timer.Interval = 2000;
-                    hasReachedReady = true;
                     EnsureTray();
                     MarkLauncherReady();
                     Console.WriteLine("Ready: " + dashboard);
@@ -521,7 +518,6 @@ namespace LyraTray
             Console.WriteLine("Starting Lyra AI...");
             lyra = job.Start(Executable, arguments, root, Log("lyra"));
             FollowLog("lyra");
-            dashboardOpened = false;
             lastDashboardLaunch = 0;
             BeginProbe(Stage.StartingLyra);
             RefreshTray();
@@ -698,11 +694,9 @@ namespace LyraTray
                 if(window != IntPtr.Zero)
                 {
                     BrowserTab.Activate(window);
-                    dashboardOpened = true;
                     return;
                 }
                 using (Process.Start(new ProcessStartInfo(dashboard) { UseShellExecute = true })) { }
-                dashboardOpened = true;
                 lastDashboardLaunch = Stopwatch.GetTimestamp();
             }
             catch (Exception error)

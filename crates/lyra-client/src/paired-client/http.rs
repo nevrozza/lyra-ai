@@ -46,6 +46,7 @@ mod react_assets {
 
 fn static_routes() -> Router<Shared> {
     react_assets::routes()
+        .route("/lyra.svg", get(|| async { ([(axum::http::header::CONTENT_TYPE, "image/svg+xml")], include_str!("../../../../assets/lyra.svg")) }))
         .route("/", get(|| async { Html(react_assets::CLIENT_HTML) }))
         .route("/viewer", get(|| async { Html(react_assets::CLIENT_HTML) }))
 }

@@ -60,50 +60,9 @@ export function CommandApproval(){
     </section>;
   return inline&&host?createPortal(panel,host.element):panel;
 }
-// Register one notification transport at the shell, not per tab. Approval
-// notifications contain no shell command, paths, prompts or credentials.
-let notificationRegistration: Promise<ServiceWorkerRegistration> | undefined;
-function registration(){
-  if(import.meta.env.DEV||!('serviceWorker' in navigator)||!('Notification' in window))return undefined;
-  return notificationRegistration??=navigator.serviceWorker.register('/service-worker.js').then(()=>navigator.serviceWorker.ready);
-}
-export function CommandNotifications(){
-  const query=useCommands(localScope);
-  const online=useConnection(state=>state.online);
-  const command=online&&!query.isError?query.data?.command:null;
-  const id=command&&!command.running?command.id:null;
-  const notified=useRef<number|null>(null);
-  useEffect(()=>{
-    const ready=registration();if(!ready)return;
-    let cancelled=false;
-    const tag='lyra-command-approval';
-    async function sync(){
-      try{
-        const worker=await ready;
-        if(!worker||cancelled||Notification.permission!=='granted')return;
-        const shown=await worker.getNotifications({tag});
-        if(cancelled)return;
-        for(const notification of shown)if(notification.data!==id)notification.close();
-        if(id===null){notified.current=null;return;}
-        if(!document.hidden||notified.current===id)return;
-        if(!shown.some(n=>n.data===id))await worker.showNotification('Lyra ждёт подтверждения',{body:'Открой Lyra, чтобы проверить команду терминала.',icon:'/lyra.svg',tag,data:id});
-        if(!cancelled)notified.current=id;
-      }catch{/* Notification support is optional. */}
-    }
-    const show=(event:MessageEvent)=>{if(event.data==='show-command')document.querySelector('.react-command')?.scrollIntoView({block:'nearest'});};
-    document.addEventListener('visibilitychange',sync);
-    navigator.serviceWorker.addEventListener('message',show);
-    void sync();
-    return()=>{cancelled=true;document.removeEventListener('visibilitychange',sync);navigator.serviceWorker.removeEventListener('message',show);};
-  },[id]);
-  return null;
-}
-function CommandNotificationSettings(){
-  const [permission,setPermission]=useState<NotificationPermission|undefined>(()=>'Notification' in window?Notification.permission:undefined);
-  if(!permission||import.meta.env.DEV||!('serviceWorker' in navigator))return null;
-  return permission==='default'?<button className="unload" onClick={async()=>{try{await registration();setPermission(await Notification.requestPermission());}catch{/* optional */}}}>Включить уведомления о командах</button>:
-    <p className="secondary">{permission==='granted'?'Уведомления о командах включены.':'Уведомления заблокированы браузером.'}</p>;
-}
+// Compute no longer runs local terminal commands or installs a PWA worker.
+export function CommandNotifications(){return null;}
+function CommandNotificationSettings(){return null;}
 
 export function TerminalControl(){
   const query=useCommands(localScope);

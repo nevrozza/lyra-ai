@@ -1,8 +1,6 @@
 using System;
 using System.Runtime.InteropServices;
-using System.Text;
 using System.Windows.Automation;
-using System.Windows.Forms;
 
 namespace LyraTray
 {
@@ -72,12 +70,6 @@ namespace LyraTray
                 windowTitle.StartsWith(tabTitle + " - ", StringComparison.Ordinal) ||
                 windowTitle.StartsWith(tabTitle + " \u2014 ", StringComparison.Ordinal);
         }
-
-        [DllImport("user32.dll")]
-        private static extern IntPtr GetForegroundWindow();
-
-        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-        private static extern int GetWindowText(IntPtr window, StringBuilder title, int capacity);
 
         [DllImport("user32.dll")]
         private static extern bool IsIconic(IntPtr window);
