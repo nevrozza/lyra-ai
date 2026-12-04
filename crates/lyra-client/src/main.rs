@@ -297,7 +297,7 @@ async fn serve(data: PathBuf, stores: Vec<ClientStore>, port: u16, desktop: bool
     let agent_settings = agent_settings::initialize(&data)?;
     let projects = Arc::new(projects::Live::open(data.clone())?);
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
-    let owner = owner_http::Owner::new(listener.local_addr()?)?;
+    let owner = owner_http::Owner::with_browser_auth(listener.local_addr()?, lyra_protocol::client_store::BrowserAuth::open(&data)?)?;
     let queue = Arc::new(task_queue::Queue::open(&data)?);
     let text_chats = Arc::new(text_chats::Chats::open(&data)?);
     let api_catalog = Arc::new(api_catalog::Catalog::open(&data)?);
@@ -328,10 +328,20 @@ async fn serve(data: PathBuf, stores: Vec<ClientStore>, port: u16, desktop: bool
         std::thread::spawn(move || {
             let mut input=io::stdin().lock();
             let mut request=[0u8;5];
-            while input.read_exact(&mut request).is_ok() && &request==b"CODE\n" {
-                let Ok(code)=desktop_state.owner.browser_code() else{break};
+            while input.read_exact(&mut request).is_ok() {
+                let frame=match &request {
+                    b"STOP\n"=>break,
+                    b"CODE\n"=>match desktop_state.owner.browser_code(){
+                        Ok(code)=>format!("LYRA_BROWSER {code}"),
+                        Err(_)=>"LYRA_BROWSER_ERROR".to_owned(),
+                    },
+                    b"DROP\n"=>if desktop_state.owner.reset_browser_access().is_ok(){
+                        "LYRA_BROWSER_RESET".to_owned()
+                    }else{"LYRA_BROWSER_ERROR".to_owned()},
+                    _=>break,
+                };
                 let mut output=io::stdout().lock();
-                if writeln!(output,"LYRA_BROWSER {code}").and_then(|_|output.flush()).is_err(){break}
+                if writeln!(output,"{frame}").and_then(|_|output.flush()).is_err(){break}
             }
             let _=gone.send(());
         });
@@ -362,8 +372,13 @@ async fn serve(data: PathBuf, stores: Vec<ClientStore>, port: u16, desktop: bool
         } => Ok(()),
     };
     stop.send_replace(true);
+    let mut result=result;
     while let Some(joined) = supervisors.join_next().await {
-        if let Ok(Err(error)) = joined { eprintln!("Compute shutdown: {:?}",error.kind()); }
+        match joined {
+            Ok(Ok(()))=>{},
+            Ok(Err(error))=>{eprintln!("Compute shutdown: {:?}",error.kind());if result.is_ok(){result=Err(error);}},
+            Err(error)=>{if result.is_ok(){result=Err(io::Error::other(error));}},
+        }
     }
     result
 }

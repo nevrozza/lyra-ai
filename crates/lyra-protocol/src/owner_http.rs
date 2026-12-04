@@ -3,18 +3,41 @@
 //! is sent to a compute peer.
 use std::{io::{self, IsTerminal}, net::SocketAddr, sync::Mutex, time::{Duration,Instant}};
 use axum::{http::{HeaderMap, StatusCode, Method, header}, extract::Request, response::{Response, IntoResponse}};
-use crate::client_pairing::Token;
+use crate::{client_pairing::Token, client_store::BrowserAuth};
 
 pub struct Owner {
     host: String,
     token: Token,
     browser_ticket: Mutex<Option<(Token,Instant)>>,
+    browser_auth: Option<Mutex<BrowserAuth>>,
 }
 
 impl Owner {
     pub fn new(address: SocketAddr) -> io::Result<Self> {
         if !address.ip().is_loopback() { return Err(io::Error::other("Owner UI must bind loopback")); }
-        Ok(Self { host: address.to_string(), token: Token::generate()?, browser_ticket: Mutex::new(None) })
+        Ok(Self { host: address.to_string(), token: Token::generate()?, browser_ticket: Mutex::new(None), browser_auth: None })
+    }
+
+    /// Only Client enables remembered browser authorization. Compute and
+    /// interactive CLI owner sessions keep their existing ephemeral token.
+    pub fn with_browser_auth(address: SocketAddr, auth: BrowserAuth) -> io::Result<Self> {
+        let mut owner=Self::new(address)?;
+        owner.browser_auth=Some(Mutex::new(auth));
+        Ok(owner)
+    }
+
+    /// Called only by the native parent, never via an HTTP or MCP route.
+    pub fn reset_browser_access(&self) -> io::Result<()> {
+        let mut pending=self.browser_ticket.lock().map_err(|_|io::Error::other("Browser ticket unavailable"))?;
+        let auth=self.browser_auth.as_ref().ok_or_else(||io::Error::other("Remembered browser authorization unavailable"))?;
+        let mut auth=auth.lock().map_err(|_|io::Error::other("Browser authorization unavailable"))?;
+        auth.rotate()?;
+        *pending=None;
+        Ok(())
+    }
+
+    fn browser_authorized(&self, headers:&HeaderMap) -> bool {
+        self.browser_auth.as_ref().and_then(|auth|auth.lock().ok()).is_some_and(|auth|authorized(headers,auth.token()))
     }
 
     pub fn host(&self) -> &str { &self.host }
@@ -42,7 +65,10 @@ impl Owner {
         let (ticket,deadline)=pending.as_ref().ok_or(StatusCode::UNAUTHORIZED)?;
         if Instant::now()>=*deadline || !authorized(headers,ticket) { return Err(StatusCode::UNAUTHORIZED); }
         *pending=None;
-        Ok(self.token.expose())
+        match &self.browser_auth {
+            Some(auth)=>Ok(auth.lock().map_err(|_|StatusCode::INTERNAL_SERVER_ERROR)?.token().expose()),
+            None=>Ok(self.token.expose()),
+        }
     }
 
     pub fn print_url(&self, name: &str) {
@@ -79,9 +105,10 @@ impl Owner {
             || (local && request.method() != Method::GET && !same_origin) {
             return Err(StatusCode::FORBIDDEN);
         }
-        let required = if local { Some(&self.token) }
-            else if path == "/mcp" { Some(mcp.ok_or(StatusCode::FORBIDDEN)?) } else { None };
-        if required.is_some_and(|token| !authorized(headers, token)) {
+        if local && !authorized(headers,&self.token) && !self.browser_authorized(headers) {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        if path=="/mcp" && !authorized(headers,mcp.ok_or(StatusCode::FORBIDDEN)?) {
             return Err(StatusCode::UNAUTHORIZED);
         }
         Ok(())
@@ -131,6 +158,34 @@ mod browser_tests {
         h.insert(header::ORIGIN,"http://127.0.0.1:8787".parse().unwrap());
         assert_eq!(owner.redeem_browser_ticket(&h).unwrap(),owner.token.expose());
         assert_eq!(owner.redeem_browser_ticket(&h).unwrap_err(),StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn remembered_browser_survives_restart_but_reset_revokes_it() {
+        let dir=tempfile::tempdir().unwrap();
+        let address="127.0.0.1:8787".parse().unwrap();
+        let code;
+        {
+            let owner=Owner::with_browser_auth(address,BrowserAuth::open(dir.path()).unwrap()).unwrap();
+            let ticket=owner.browser_code().unwrap();
+            let mut headers=HeaderMap::new();
+            headers.insert(header::HOST,"127.0.0.1:8787".parse().unwrap());
+            headers.insert(header::ORIGIN,"http://127.0.0.1:8787".parse().unwrap());
+            headers.insert(header::AUTHORIZATION,format!("Bearer {ticket}").parse().unwrap());
+            code=owner.redeem_browser_ticket(&headers).unwrap();
+            assert_ne!(code,owner.token.expose());
+        }
+        let owner=Owner::with_browser_auth(address,BrowserAuth::open(dir.path()).unwrap()).unwrap();
+        let request=|path:&str|axum::http::Request::builder().uri(path).header(header::HOST,"127.0.0.1:8787")
+            .header(header::AUTHORIZATION,format!("Bearer {code}")).body(axum::body::Body::empty()).unwrap();
+        assert!(owner.check(&request("/local/status"),None).is_ok());
+        let mcp=Token::generate().unwrap();
+        assert_eq!(owner.check(&request("/mcp"),Some(&mcp)),Err(StatusCode::UNAUTHORIZED));
+        owner.reset_browser_access().unwrap();
+        assert_eq!(owner.check(&request("/local/status"),None),Err(StatusCode::UNAUTHORIZED));
+        drop(owner);
+        let owner=Owner::with_browser_auth(address,BrowserAuth::open(dir.path()).unwrap()).unwrap();
+        assert_eq!(owner.check(&request("/local/status"),None),Err(StatusCode::UNAUTHORIZED));
     }
 
     #[test]

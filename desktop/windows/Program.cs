@@ -39,11 +39,11 @@ internal sealed class ClientTray : ApplicationContext
     private readonly NotifyIcon tray;
     private readonly Icon image;
     private readonly ContextMenuStrip menu;
-    private readonly ToolStripMenuItem status, open, copyCode;
+    private readonly ToolStripMenuItem status, open, copyCode, resetCode, update;
     private readonly System.Windows.Forms.Timer timer;
     private readonly EventWaitHandle activate;
     private Process child;
-    private bool ready, opening, requestingCode, quitting, started;
+    private bool ready, opening, requestingCode, quitting, started, checkingUpdate;
 
     internal ClientTray(EventWaitHandle activate)
     {
@@ -54,13 +54,12 @@ internal sealed class ClientTray : ApplicationContext
         status.Enabled = false;
         open = (ToolStripMenuItem)menu.Items.Add("Open Lyra Client", null, async (s,e) => await OpenBrowser());
         copyCode = (ToolStripMenuItem)menu.Items.Add("Copy browser access code", null, async (s,e) => await CopyCode());
+        resetCode = (ToolStripMenuItem)menu.Items.Add("Reset browser access", null, async (s,e) => await ResetBrowserAccess());
         menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add("Build / update instructions", null, (s,e) => MessageBox.Show(
-            "Quit Lyra Client, then run Build-Lyra-Client-Win.cmd. It pulls and rebuilds without starting the app.",
-            "Lyra Client", MessageBoxButtons.OK, MessageBoxIcon.Information));
+        update = (ToolStripMenuItem)menu.Items.Add("Check for Updates...", null, async (s,e) => await CheckUpdates());
         menu.Items.Add("Quit", null, async (s,e) => await Quit());
         tray = new NotifyIcon { Text = "Lyra Client", Icon = image, ContextMenuStrip = menu, Visible = true };
-        tray.MouseClick += async (s,e) => { if(e.Button==MouseButtons.Left) await OpenBrowser(); };
+        tray.MouseClick += (s,e) => { if(e.Button==MouseButtons.Left) menu.Show(Cursor.Position); };
         timer = new System.Windows.Forms.Timer { Interval=350 };
         timer.Tick += async (s,e) => {
             if(!started){started=true;await StartClient();return;}
@@ -74,7 +73,9 @@ internal sealed class ClientTray : ApplicationContext
     private void Refresh()
     {
         open.Enabled=ready&&!quitting&&!opening;
-        copyCode.Enabled=ready&&!quitting&&!requestingCode;
+        copyCode.Enabled=ready&&!quitting&&!requestingCode&&!checkingUpdate;
+        resetCode.Enabled=ready&&!quitting&&!requestingCode&&!checkingUpdate;
+        update.Enabled=ready&&!quitting&&!checkingUpdate&&!requestingCode;
     }
 
     private void Fail(string message)
@@ -153,6 +154,122 @@ internal sealed class ClientTray : ApplicationContext
         finally{requestingCode=false;Refresh();}
     }
 
+    private async Task ResetBrowserAccess()
+    {
+        if(!ready||quitting||requestingCode)return;
+        if(MessageBox.Show("Sign out every remembered browser? Running model tasks will not be stopped.",
+            "Lyra Client",MessageBoxButtons.YesNo,MessageBoxIcon.Question)!=DialogResult.Yes)return;
+        requestingCode=true;Refresh();
+        try
+        {
+            var command=Encoding.ASCII.GetBytes("DROP\n");
+            await child.StandardInput.BaseStream.WriteAsync(command,0,command.Length);
+            await child.StandardInput.BaseStream.FlushAsync();
+            if(await ReadFrame()!="LYRA_BROWSER_RESET")throw new IOException("Browser access reset failed.");
+            tray.ShowBalloonTip(4000,"Lyra Client","Browser access reset. Copy a new access code to sign in.",ToolTipIcon.Info);
+        }
+        catch(Exception){Fail("Could not reset browser access. Restart Client.");}
+        finally{requestingCode=false;Refresh();}
+    }
+
+    private string UpdateScript()
+    {
+        var bin=new DirectoryInfo(AppDomain.CurrentDomain.BaseDirectory);
+        var portable=bin.Parent;
+        var target=portable==null?null:portable.Parent;
+        var root=target==null?null:target.Parent;
+        if(portable==null||target==null||root==null||
+            !String.Equals(bin.Name,"bin",StringComparison.OrdinalIgnoreCase)||
+            !String.Equals(portable.Name,"windows-client",StringComparison.OrdinalIgnoreCase)||
+            !String.Equals(target.Name,"target",StringComparison.OrdinalIgnoreCase)||
+            !(Directory.Exists(Path.Combine(root.FullName,".git"))||File.Exists(Path.Combine(root.FullName,".git"))))
+            throw new IOException("The original Git checkout is required for updates.");
+        var script=Path.Combine(root.FullName,"desktop","windows","Update-Client.ps1");
+        if(!File.Exists(script))throw new IOException("Update script not found. Rebuild Client from the original checkout.");
+        return script;
+    }
+
+    private ProcessStartInfo UpdateCommand(string script,string args)
+    {
+        var powershell=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System),"WindowsPowerShell","v1.0","powershell.exe");
+        return new ProcessStartInfo(powershell,"-NoProfile -ExecutionPolicy Bypass -File \""+script+"\" "+args);
+    }
+
+    private async Task CheckUpdates()
+    {
+        if(!ready||quitting||checkingUpdate||requestingCode)return;
+        checkingUpdate=true;update.Text="Checking for updates...";Refresh();
+        try
+        {
+            var script=UpdateScript();
+            var info=UpdateCommand(script,"-Check");
+            info.UseShellExecute=false;info.CreateNoWindow=true;
+            info.RedirectStandardOutput=true;info.RedirectStandardError=true;
+            string latest;
+            using(var check=Process.Start(info))
+            {
+                if(check==null)throw new IOException("Could not start update check.");
+                var output=check.StandardOutput.ReadToEndAsync();
+                var error=check.StandardError.ReadToEndAsync();
+                var exited=Task.Run(()=>check.WaitForExit());
+                if(await Task.WhenAny(exited,Task.Delay(45000))!=exited)
+                {
+                    try{check.Kill();}catch{}
+                    throw new IOException("GitHub update check timed out.");
+                }
+                latest=(await output).Trim();
+                var diagnostic=await error;
+                if(check.ExitCode!=0||!Regex.IsMatch(latest,@"\A[0-9a-f]{40}\z"))
+                    throw new IOException("Could not check for updates. Check Git, main branch and local changes.\n"+diagnostic);
+            }
+            if(quitting)return;
+            var revisionFile=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"source-revision.txt");
+            var installed=File.Exists(revisionFile)?File.ReadAllText(revisionFile).Trim():"";
+            if(installed==latest)
+            {
+                MessageBox.Show("Lyra Client is up to date.","Lyra Client",MessageBoxButtons.OK,MessageBoxIcon.Information);
+                return;
+            }
+            if(MessageBox.Show("A new version is available. Finish your current tasks before installing. Client will stop, rebuild and restart.",
+                "Lyra Client",MessageBoxButtons.YesNo,MessageBoxIcon.Question)!=DialogResult.Yes)return;
+            if(quitting)return;
+            quitting=true;ready=false;Refresh();status.Text="Stopping local Client...";
+            tray.ShowBalloonTip(5000,"Lyra Client","Waiting for local workspace sessions to stop...",ToolTipIcon.Info);
+            try
+            {
+                if(child!=null)
+                {
+                    await StopChild();
+                    if(child.ExitCode!=0)throw new IOException("Client did not shut down cleanly. Update cancelled.");
+                }
+                var restart=UpdateCommand(script,"-ExpectedRevision "+latest+" -WaitForProcess "+Process.GetCurrentProcess().Id);
+                restart.UseShellExecute=true;
+                using(var updater=Process.Start(restart))
+                {
+                    if(updater==null)throw new IOException("Could not start updater.");
+                }
+            }
+            catch(Exception error){MessageBox.Show(error.Message,"Lyra Client",MessageBoxButtons.OK,MessageBoxIcon.Error);}
+            finally{ExitThread();}
+        }
+        catch(Exception error){if(!quitting)MessageBox.Show(error.Message,"Lyra Client",MessageBoxButtons.OK,MessageBoxIcon.Error);}
+        finally{checkingUpdate=false;update.Text="Check for Updates...";if(!quitting)Refresh();}
+    }
+
+    private async Task StopChild()
+    {
+        if(child==null||child.HasExited)return;
+        try
+        {
+            var command=Encoding.ASCII.GetBytes("STOP\n");
+            await child.StandardInput.BaseStream.WriteAsync(command,0,command.Length);
+            await child.StandardInput.BaseStream.FlushAsync();
+        }
+        catch{}
+        finally{try{child.StandardInput.Close();}catch{}}
+        await Task.Run(()=>child.WaitForExit());
+    }
+
     private async Task Quit()
     {
         if(quitting)return;
@@ -161,9 +278,7 @@ internal sealed class ClientTray : ApplicationContext
         {
             if(child!=null)
             {
-                try{child.StandardInput.Close();}catch{}
-                // Let Rust drain guarded work before exiting.
-                await Task.Run(()=>child.WaitForExit());
+                await StopChild();
             }
         }
         catch(Exception){}

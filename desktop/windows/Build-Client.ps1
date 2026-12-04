@@ -86,6 +86,15 @@ try {
     Invoke-Build $csc $arguments
     Copy-Item -LiteralPath (Join-Path $target "rust\$rustTarget\release\lyra-client.exe") -Destination $app
     Set-Content -LiteralPath (Join-Path $app $marker) -Value 'Lyra Client' -Encoding ASCII
+    $revision = ''
+    if ((Test-Path -LiteralPath (Join-Path $root '.git')) -and (Get-Command git.exe -ErrorAction SilentlyContinue)) {
+        $changes = & git.exe -C $root status --porcelain --untracked-files=no
+        if ($LASTEXITCODE -eq 0 -and !$changes) {
+            $head = & git.exe -C $root rev-parse --verify HEAD
+            if ($LASTEXITCODE -eq 0 -and $head -cmatch '^[0-9a-f]{40}$') { $revision = $head }
+        }
+    }
+    Set-Content -LiteralPath (Join-Path $app 'source-revision.txt') -Value ([string]$revision) -Encoding ASCII
     if (Get-Process -Name 'LyraClient','lyra-client' -ErrorAction SilentlyContinue) {
         throw 'Quit Lyra Client from the tray before replacing the build.'
     }

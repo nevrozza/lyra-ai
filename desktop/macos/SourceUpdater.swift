@@ -5,12 +5,17 @@ import Foundation
 // branch is executable source. Build once before the local client starts,
 // or after a deliberate native menu action; never from a running timer.
 final class SourceUpdater {
-    private let installed = Bundle.main.bundleURL
+    private let installed = Bundle.main.bundleURL.resolvingSymlinksInPath()
     private let current = Bundle.main.object(forInfoDictionaryKey: "LyraSourceRevision") as? String ?? ""
     private let prepared: (URL, String) -> Void
     private var checking = false
     private var builder: Process?
     private var presentingResult = false
+    private let progress = UpdateProgress()
+    private var buildMonitor: Timer?
+
+    func showProgress(_ stage: String) { progress.show(stage) }
+    func hideProgress() { progress.close() }
     var building: Bool { builder != nil || presentingResult }
 
     init(prepared: @escaping (URL, String) -> Void) {
@@ -100,8 +105,8 @@ final class SourceUpdater {
                 confirm.messageText = "New Lyra Client revision available"
                 let installedRevision = Self.valid(self.current) ? String(self.current.prefix(12)) : "local build"
                 confirm.informativeText = "Installed: " + installedRevision + "\nGitHub main: " + String(revision.prefix(12))
-                    + "\nDownload and compile the source on this Mac? The installed version stays in use until the build succeeds. Rust and Apple developer tools are required."
-                confirm.addButton(withTitle: "Build Update")
+                    + "\nFinish current work before updating. Lyra will build the new version, stop the local Client, install it and restart. Rust and Apple developer tools are required."
+                confirm.addButton(withTitle: "Install Update")
                 confirm.addButton(withTitle: "Later")
                 if confirm.runModal() == .alertFirstButtonReturn { self.build(revision) }
             }
@@ -206,6 +211,8 @@ final class SourceUpdater {
                 try? output.close()
                 DispatchQueue.main.async {
                     guard let self = self else { return }
+                    self.buildMonitor?.invalidate()
+                    self.buildMonitor = nil
                     self.presentingResult = true
                     self.builder = nil
                     defer { self.presentingResult = false }
@@ -214,37 +221,31 @@ final class SourceUpdater {
                         // Keep only the diagnostic log on failure, not a
                         // partially built application or source checkout.
                         try? fm.removeItem(at: candidate)
+                        self.hideProgress()
                         if let fallback = startupFallback {
                             NSLog("Lyra startup update build failed (%d). Build log: %@", finished.terminationStatus, log.path)
                             fallback()
                         } else { self.buildFailure(log: log, status: finished.terminationStatus) }
                         return
                     }
-                    if startupFallback != nil {
-                        // No Rust child has been started, so there is no
-                        // live workspace to interrupt and no restart prompt.
-                        self.presentingResult = false
-                        self.prepared(stage, revision)
-                        return
-                    }
-                    NSApp.activate(ignoringOtherApps: true)
-                    let confirm = NSAlert()
-                    confirm.messageText = "Update built successfully"
-                    confirm.informativeText = "Finish your current Codex work before restarting. Projects, pairing and MCP settings are kept."
-                    confirm.addButton(withTitle: "Install and Restart")
-                    confirm.addButton(withTitle: "Discard")
-                    if confirm.runModal() == .alertFirstButtonReturn {
-                        // Release the update guard only after the modal result
-                        // is settled so the explicit restart can terminate.
-                        self.presentingResult = false
-                        self.prepared(stage, revision)
-                    } else { try? fm.removeItem(at: stage) }
+                    self.presentingResult = false
+                    self.showProgress("Build verified · waiting for local Client to stop")
+                    self.prepared(stage, revision)
                 }
             }
             builder = process
             try process.run()
+            showProgress("Preparing update…")
+            let phaseFile = stage.appendingPathComponent("phase.txt")
+            buildMonitor = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+                guard let self = self, let text = try? String(contentsOf: phaseFile, encoding: .utf8), text.utf8.count < 256 else { return }
+                self.showProgress(text.trimmingCharacters(in: .whitespacesAndNewlines))
+            }
         } catch {
             builder = nil
+            buildMonitor?.invalidate()
+            buildMonitor = nil
+            hideProgress()
             try? fm.removeItem(at: stage)
             cannotBuild("Could not start update", "Keep the app in its writable portable folder and make sure Rust and Apple developer tools are installed. " + error.localizedDescription)
         }
@@ -323,5 +324,69 @@ final class SourceUpdater {
         } catch {
             return "The update is installed, but temporary files could not be removed. Remove this folder manually: " + stage.path
         }
+    }
+}
+
+
+// Non-modal native progress survives the transition from build to shutdown,
+// replacement and restart. Show actual phases, not an invented percentage.
+private final class UpdateProgress {
+    private var panel: NSPanel?
+    private var label: NSTextField?
+    private var detail: NSTextField?
+    private var timer: Timer?
+    private var started = Date()
+    private var stage = ""
+
+    func show(_ next: String) {
+        if panel == nil {
+            started = Date()
+            let window = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 440, height: 145),
+                                 styleMask: [.titled], backing: .buffered, defer: false)
+            window.title = "Updating Lyra Client"
+            window.isFloatingPanel = true
+            window.isReleasedWhenClosed = false
+            let content = NSView(frame: NSRect(x: 0, y: 0, width: 440, height: 145))
+            let spinner = NSProgressIndicator(frame: NSRect(x: 22, y: 94, width: 24, height: 24))
+            spinner.style = .spinning
+            spinner.controlSize = .regular
+            spinner.startAnimation(nil)
+            content.addSubview(spinner)
+            let title = NSTextField(wrappingLabelWithString: "")
+            title.frame = NSRect(x: 58, y: 71, width: 360, height: 56)
+            title.font = .systemFont(ofSize: 14, weight: .semibold)
+            content.addSubview(title)
+            let subtitle = NSTextField(wrappingLabelWithString: "")
+            subtitle.frame = NSRect(x: 22, y: 16, width: 396, height: 49)
+            subtitle.textColor = .secondaryLabelColor
+            content.addSubview(subtitle)
+            window.contentView = content
+            panel = window
+            label = title
+            detail = subtitle
+            window.center()
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.refresh() }
+        }
+        if !next.isEmpty { stage = next }
+        label?.stringValue = stage
+        refresh()
+    }
+
+    private func refresh() {
+        let seconds = max(0, Int(Date().timeIntervalSince(started)))
+        var text = "Elapsed: \(seconds / 60)m \(seconds % 60)s"
+        if stage.contains("stop") { text += "\nWaiting for active workspace sessions to drain safely." }
+        detail?.stringValue = text
+    }
+
+    func close() {
+        timer?.invalidate()
+        timer = nil
+        panel?.orderOut(nil)
+        panel = nil
+        label = nil
+        detail = nil
     }
 }
