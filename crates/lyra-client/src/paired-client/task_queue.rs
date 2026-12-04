@@ -1,6 +1,6 @@
 //! Durable Client-owned dependency graph. All assignments execute locally;
 //! providers supply inference only.
-use std::{collections::{BTreeMap,BTreeSet},fs,io::{self,Read},path::{Path,PathBuf},sync::Mutex};
+use std::{collections::{BTreeMap,BTreeSet},fs,io::{self,Read},path::{Path,PathBuf},sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}}};
 use serde::{Deserialize,Serialize};
 use serde_json::{Value,json};
 use tokio::sync::watch;
@@ -189,7 +189,7 @@ fn effective_prompt(data:&Data,c:&LocalChat,prompt:&str)->io::Result<String>{
     Ok(result)
 }
 
-pub(super) struct Queue {path:PathBuf,data:Mutex<Data>,revision:watch::Sender<u64>,live:Mutex<BTreeMap<String,LiveProgress>>}
+pub(super) struct Queue {path:PathBuf,data:Mutex<Data>,revision:watch::Sender<u64>,live:Mutex<BTreeMap<String,LiveProgress>>,stops:Mutex<BTreeMap<String,Arc<AtomicBool>>>}
 #[derive(Clone)]
 pub(super) struct ApiDispatch{pub id:String,pub client_project_id:String,pub assignment:Assignment,pub prompt:String,pub group_id:Option<String>}
 
@@ -276,7 +276,7 @@ impl Queue {
         }
         if block_dependants(&mut data){recovered=true;}
         if recovered{save(&path,&data)?;}
-        Ok(Self{path,data:Mutex::new(data),revision:watch::channel(0).0,live:Mutex::new(BTreeMap::new())})
+        Ok(Self{path,data:Mutex::new(data),revision:watch::channel(0).0,live:Mutex::new(BTreeMap::new()),stops:Mutex::new(BTreeMap::new())})
     }
     fn change<T>(&self,f:impl FnOnce(&mut Data)->io::Result<(T,bool)>)->io::Result<T>{
         let mut lock=self.data.lock().map_err(|_|invalid("Queue unavailable"))?;
@@ -345,10 +345,22 @@ impl Queue {
     pub(super) fn read_chat(&self,project:&str,chat:Option<&str>)->io::Result<Value>{
         let d=self.data.lock().map_err(|_|invalid("Queue unavailable"))?;
         let mut view=chat_view(&d,project,chat)?;
+        let stops=self.stops.lock().map_err(|_|invalid("Work cancellation unavailable"))?;
+        let stopping=|id:&str|stops.get(id).is_some_and(|flag|flag.load(Ordering::Acquire));
+        if let Some(chats)=view["chats"].as_array_mut(){
+            for row in chats{
+                if row["status"]!="running"{continue}
+                let c=d.chats.iter().find(|c|c.project==project&&row["id"]==c.id).ok_or_else(||invalid("Unknown conversation"))?;
+                if let Some(t)=c.turns.last(){
+                    if stopping(&turn_batch(&d,c,t)?.tasks[t.task_index].id){row["status"]=json!("stopping");}
+                }
+            }
+        }
         let live=self.live.lock().map_err(|_|invalid("Work preview unavailable"))?;
         if let Some(turns)=view["turns"].as_array_mut(){
             for turn in turns{
                 if turn["status"]!="running"{continue}
+                if turn["task_id"].as_str().is_some_and(stopping){turn["status"]=json!("stopping");}
                 if let Some(progress)=turn["task_id"].as_str().and_then(|id|live.get(id)){
                     turn["progress"]=json!(progress);
                 }
@@ -700,12 +712,18 @@ impl Queue {
     /// API assignments have a Client-owned receipt (the assignment ID),
     /// never a manufactured Compute project/session ID.
     pub(super) fn record_api(&self,id:&str,node:&str,completed:bool,handoff:Value,error:Option<String>)->io::Result<()>{
+        self.record_local(id,node,if completed{Phase::Completed}else{Phase::Failed},handoff,error)
+    }
+    pub(super) fn record_cancelled(&self,id:&str,node:&str)->io::Result<()>{
+        self.record_local(id,node,Phase::Cancelled,json!({"reason":"cancelled","message":"Client worker stopped; applied changes were not rolled back."}),None)
+    }
+    fn record_local(&self,id:&str,node:&str,phase:Phase,handoff:Value,error:Option<String>)->io::Result<()>{
         if !node_id(node){return Err(invalid("Invalid Client receipt"))}
         self.change(|d|{
             for b in &mut d.batches{for (t,a) in b.tasks.iter_mut().zip(&b.input.tasks){
                 if t.id!=id{continue}
                 if a.node_id!=node||t.phase!=Phase::Running||t.remote_project_id.is_some()||!t.remote_task_ids.is_empty(){return Err(invalid("Client receipt identity changed"))}
-                t.phase=if completed{Phase::Completed}else{Phase::Failed};
+                t.phase=phase;
                 t.error=error;
                 t.ui_tools=self.saved_previews(id);
                 t.result=Some(if handoff.to_string().len()<=65536{handoff}else{json!({"reason":"result_omitted","message":"Client handoff exceeds the durable result limit"})});
@@ -768,6 +786,38 @@ impl Queue {
             turn_batch(&d,c,t)?.tasks[t.task_index].id.clone()
         };
         self.cancel(&id)
+    }
+    // Keep the durable phase Running until the worker has joined and cleanup
+    // has been confirmed. A restart therefore recovers a pending stop as
+    // Unknown, not as a completed cancellation or an eligible retry.
+    pub(super) fn stop_flag(&self,id:&str)->io::Result<Arc<AtomicBool>>{
+        let d=self.data.lock().map_err(|_|invalid("Queue unavailable"))?;
+        let task=d.batches.iter().flat_map(|b|&b.tasks).find(|t|t.id==id).ok_or_else(||invalid("Unknown client task"))?;
+        if task.phase!=Phase::Running||task.remote_project_id.is_some()||!task.remote_task_ids.is_empty(){return Err(invalid("No local running assignment"))}
+        let mut stops=self.stops.lock().map_err(|_|invalid("Work cancellation unavailable"))?;
+        Ok(stops.entry(id.into()).or_insert_with(||Arc::new(AtomicBool::new(false))).clone())
+    }
+    pub(super) fn clear_stop(&self,id:&str){
+        if let Ok(mut stops)=self.stops.lock(){stops.remove(id);}
+    }
+    pub(super) fn request_cancel(&self,id:&str)->io::Result<()>{
+        // Serialized with claim and receipt writes: cancel-before-dispatch
+        // prevents the worker from starting, even before it obtains its flag.
+        let running=self.change(|d|{
+            let t=d.batches.iter_mut().flat_map(|b|&mut b.tasks).find(|t|t.id==id).ok_or_else(||invalid("Unknown client task"))?;
+            match t.phase{
+                Phase::Queued=>{t.phase=Phase::Cancelled;Ok((false,true))},
+                Phase::Running if t.remote_project_id.is_none()&&t.remote_task_ids.is_empty()=>{
+                    let mut stops=self.stops.lock().map_err(|_|invalid("Work cancellation unavailable"))?;
+                    stops.entry(id.into()).or_insert_with(||Arc::new(AtomicBool::new(false))).store(true,Ordering::Release);
+                    Ok((true,false))
+                },
+                Phase::Cancelled=>Ok((false,false)),
+                _=>Err(invalid("Assignment is not cancellable")),
+            }
+        })?;
+        if running{self.revision.send_modify(|n|*n=n.wrapping_add(1));}
+        Ok(())
     }
     pub(super) fn cancel(&self,id:&str)->io::Result<()>{
         self.change(|d|{
