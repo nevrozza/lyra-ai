@@ -75,6 +75,7 @@ pub(super) fn routes(state: Shared) -> Router {
         .route("/local/node-duties", post(set_node_duties))
         .route("/local/worker-grant",post(set_worker_grant))
         .route("/local/project-parallel",post(set_project_parallel))
+        .route("/local/project-orchestration",post(set_project_orchestration))
         .route("/local/project-settings",post(set_project_settings))
         .route("/local/webui-project-mode",post(set_webui_project_mode))
         .route("/local/client-queue/cancel",post(cancel_client_assignment))
@@ -472,6 +473,15 @@ async fn set_project_parallel(State(state):State<Shared>,Json(input):Json<Projec
         return Ok(StatusCode::NO_CONTENT)
     }
     state.queue.change_project_policy(&input.client_project_id,||state.projects.set_parallel(&input.client_project_id,input.enabled)).map_err(failed)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectOrchestration{client_project_id:String,strategy:super::projects::OrchestrationStrategy}
+async fn set_project_orchestration(State(state):State<Shared>,Json(input):Json<ProjectOrchestration>)->Result<StatusCode,ApiError>{
+    state.projects.check_approved(&input.client_project_id).map_err(failed)?;
+    state.projects.set_orchestration_strategy(&input.client_project_id,input.strategy).map_err(failed)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
