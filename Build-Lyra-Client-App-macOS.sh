@@ -18,7 +18,7 @@ elif [[ -e "$root/.git" && -z "${LYRA_CLIENT_REVISION:-}" ]]; then
         echo "Local tracked changes detected. Skipping pull and building the working copy." >&2
     else
         echo "Updating source (git pull --ff-only)..."
-        git -C "$root" pull --ff-only --no-rebase || {
+        git -C "$root" pull --ff-only --no-rebase --no-autostash || {
             echo "Git pull failed. Build stopped. Use --local-build to build the existing checkout." >&2
             exit 1
         }

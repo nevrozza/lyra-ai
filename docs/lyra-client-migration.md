@@ -472,7 +472,7 @@ Terminal pairing commands remain supported for offline administration.
 The remote-access refactor supersedes the older mode-switching and separate
 owner-port implementation notes elsewhere in this migration history.
 
-On the Windows PC, start `Build-Lyra-Compute-Win.cmd` normally. In the local dashboard
+On the Windows PC, run `Build-Lyra-Compute-Win.cmd`, then open `target/windows-compute/Lyra Compute.lnk`. In the local dashboard
 open Devices and enable remote access with an explicit private IPv4 address
 (or loopback for testing). The default RPC port is 8789; the ordinary owner
 dashboard and local MCP remain on their existing loopback port (default 8787).
@@ -884,7 +884,7 @@ The menu-bar item restores the existing window; closing it keeps local MCP
 and the compute connection alive. Quit / Cmd+Q stops both. No login item,
 LaunchAgent or automatic startup is installed.
 
-Quit the running client and build on the Mac:
+Quit the running client and build on the Mac (the script pulls the current Git branch before building, but does not open the app):
 
 ```sh
 bash Build-Lyra-Client-App-macOS.sh

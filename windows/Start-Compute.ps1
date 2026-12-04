@@ -261,9 +261,12 @@ try {
     catch { [Console]::WriteLine("Could not update the Lyra AI shortcut: $($_.Exception.Message)") }
     Add-Type -AssemblyName System.Windows.Forms
     Add-Type -AssemblyName System.Drawing
-    [Console]::WriteLine('Checking Cargo...')
-    $cargo = Find-Application @('cargo.exe') @("$env:USERPROFILE\.cargo\bin\cargo.exe")
-    $env:PATH = "$(Split-Path -Parent $cargo);$env:PATH"
+    $cargo = ''
+    if (-not $UseBuilt) {
+        [Console]::WriteLine('Checking Cargo...')
+        $cargo = Find-Application @('cargo.exe') @("$env:USERPROFILE\.cargo\bin\cargo.exe")
+        $env:PATH = "$(Split-Path -Parent $cargo);$env:PATH"
+    }
     if (-not ('LyraTray.Session' -as [type])) {
         Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
         $references = @('System.dll', 'System.Core.dll', 'System.Windows.Forms.dll', 'System.Drawing.dll',

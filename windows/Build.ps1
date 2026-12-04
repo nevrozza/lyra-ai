@@ -10,7 +10,7 @@ if (!$LocalBuild -and (Test-Path -LiteralPath (Join-Path $root '.git'))) {
         Write-Warning 'Local tracked changes detected. Skipping pull and building the working copy.'
     } else {
         Write-Host 'Updating source (git pull --ff-only)...'
-        & $git.Source -C $root pull --ff-only --no-rebase
+        & $git.Source -C $root pull --ff-only --no-rebase --no-autostash
         if ($LASTEXITCODE -ne 0) { throw 'Git pull failed. Build stopped. Use -LocalBuild to explicitly build the existing checkout.' }
     }
 } elseif (!$LocalBuild) {
