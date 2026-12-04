@@ -54,7 +54,7 @@ export function LocalProjectChats({status,visible,compact}:{status?:Status;visib
  const data=query.isError?undefined:query.data;
  const projectOpen=(p:string)=>projectDisclosure[p]??p===id;
  const groupOpen=(p:string,g:string)=>groupDisclosure[p+'/'+g]??true;
- const treeQueries=useQueries({queries:projects.map(p=>({queryKey:['client-owner','project-chat',p.id,null],queryFn:({signal}:{signal:AbortSignal})=>clientRequest<ChatView>('/local/project-chat',{action:'read',project_id:p.id,chat_id:null},signal),enabled:visible&&tree&&p.id!==id&&projectOpen(p.id),refetchInterval:visible&&tree&&p.id!==id&&projectOpen(p.id)?2000:false,staleTime:0,retry:false}))});
+ const treeQueries=useQueries({queries:projects.map(p=>({queryKey:['client-owner','project-chat',p.id,null],queryFn:({signal}:{signal:AbortSignal})=>clientRequest<ChatView>('/local/project-chat',{action:'read',project_id:p.id,chat_id:null},signal),enabled:visible&&tree&&p.id!==id&&projectOpen(p.id),refetchInterval:visible&&tree&&p.id!==id&&projectOpen(p.id)?2000:false as const,staleTime:0,retry:false}))});
  const toggleTree=()=>setTree(v=>{store(compact?'compact-tree':'tree',!v);return !v;});
  const setProjectOpen=(p:string,open:boolean)=>setProjectDisclosure(old=>{const next={...old,[p]:open};store('project-disclosure',next);return next;});
  const setGroupOpen=(p:string,g:string,open:boolean)=>setGroupDisclosure(old=>{const next={...old,[p+'/'+g]:open};store('group-disclosure',next);return next;});

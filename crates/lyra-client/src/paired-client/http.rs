@@ -964,13 +964,14 @@ fn public_conversation(mut view:Value)->Value{
 fn group_state(state:&StateData,project:&str,group:&str)->Result<Value,String>{
     let view=conversation_view(state,project,None).map_err(|e|e.to_string())?;
     let metadata=view["groups"].as_array().into_iter().flatten().find(|g|g["id"]==group).ok_or("Unknown conversation group")?;
-    let first=state.queue.snapshot(Some(project),Some(group),true);
+    let first=state.queue.snapshot(Some(project),Some(group),false);
     let initial=first.as_array().and_then(|a|a.first()).and_then(|b|b["tasks"].as_array());
     let mut chats=Vec::new();
     for row in view["chats"].as_array().into_iter().flatten().filter(|c|c["group_id"]==group){
         let id=row["id"].as_str().ok_or("Invalid chat identity")?;
         let current=conversation_view(state,project,Some(id)).map_err(|e|e.to_string())?;
         let mut chat=row.clone();
+        chat["chat_id"]=json!(id);
         if let Some(seed)=initial.into_iter().flatten().find(|seed|seed["chat_id"]==id){
             chat["key"]=seed["key"].clone();chat["after"]=seed["after"].clone();
         }

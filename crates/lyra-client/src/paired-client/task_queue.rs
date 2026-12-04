@@ -255,7 +255,7 @@ impl Queue {
         if input.batch_id.starts_with(CHAT_PREFIX){return Err(invalid("Reserved local conversation batch namespace"))}
         self.change(|d|{
             if let Some(b)=d.batches.iter().find(|b|b.input.client_project_id==input.client_project_id&&b.input.batch_id==input.batch_id){
-                if b.input!=input{return Err(invalid("batch_id already belongs to a different graph"))}
+                if b.input!=input||d.groups.iter().any(|g|g.project==input.client_project_id&&g.id==input.batch_id&&g.name!=name){return Err(invalid("Group ID already belongs to a different conversation group"))}
                 return Ok((view(d,b,true),false))
             }
             if d.groups.iter().any(|g|g.project==input.client_project_id&&g.id==input.batch_id){return Err(invalid("Group ID already belongs to an existing conversation group"))}
@@ -396,7 +396,7 @@ impl Queue {
         let mut nodes:BTreeMap<String,Value>=BTreeMap::new();
         let mut projects:BTreeMap<String,Value>=BTreeMap::new();
         for b in &data.batches{
-            for (t,a) in b.tasks.iter().zip(&b.input.tasks){
+            for (index,(t,a)) in b.tasks.iter().zip(&b.input.tasks).enumerate(){
                 if !matches!(t.phase,Phase::Queued|Phase::Running|Phase::Unknown|Phase::Attention){continue}
                 let project=projects.entry(b.input.client_project_id.clone()).or_insert_with(||json!({"queued":0,"running":0,"unresolved":0,"serial_reservation":false,"active":[]}));
                 let node=nodes.entry(a.node_id.clone()).or_insert_with(||json!({"queued":0,"reserved":false,"assignment":null}));
@@ -409,7 +409,8 @@ impl Queue {
                 let counter=if unresolved{"unresolved"}else{"running"};
                 project[counter]=json!(project[counter].as_u64().unwrap_or(0)+1);
                 if unresolved||!b.input.parallel{project["serial_reservation"]=json!(true);}
-                let assignment=json!({"task_id":t.id,"client_project_id":b.input.client_project_id,"batch_id":b.input.batch_id,"key":a.key,"node_id":a.node_id,"status":t.phase,"parallel":b.input.parallel});
+                let linked=data.chats.iter().filter(|c|c.project==b.input.client_project_id).find_map(|c|c.turns.iter().find(|turn|turn.batch_id==b.input.batch_id&&turn.task_index==index).map(|turn|(c,turn)));
+                let assignment=json!({"client_project_id":b.input.client_project_id,"group_id":linked.and_then(|(c,_)|c.group_id.as_deref()),"chat_id":linked.map(|(c,_)|c.id.as_str()),"message_id":linked.map(|(_,turn)|turn.request_id.as_str()),"node_id":a.node_id,"status":t.phase,"parallel":b.input.parallel});
                 project["active"].as_array_mut().expect("active list").push(assignment.clone());
                 node["reserved"]=json!(true);
                 node["assignment"]=assignment;
@@ -769,7 +770,7 @@ mod tests{
         let (nodes,projects)=q.scheduling_snapshot();
         assert_eq!(nodes[&a]["reserved"],true);assert_eq!(nodes[&c]["reserved"],false);
         assert_eq!(nodes[&c]["queued"],1);assert_eq!(projects[&p]["running"],1);assert_eq!(projects[&p]["serial_reservation"],false);
-        assert_eq!(nodes[&a]["assignment"]["task_id"],first.id);
+        assert_eq!(nodes[&a]["assignment"]["message_id"],first.id);
         assert!(nodes[&a]["assignment"].get("prompt").is_none());
         q.unknown(&first.id,"lost").unwrap();
         let (_,projects)=q.scheduling_snapshot();assert_eq!(projects[&p]["unresolved"],1);assert_eq!(projects[&p]["serial_reservation"],true);

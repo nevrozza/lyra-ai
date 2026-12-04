@@ -4,11 +4,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{hash::{DefaultHasher, Hash, Hasher}, sync::LazyLock};
 
-pub const INSTRUCTIONS: &str = "When invoked, delegate substantive work through Lyra Client project conversations. Read get_orchestrator_skill once per task (references on demand). Use list_projects and list_execution_nodes; node duties are optional routing guidance, never permissions. Select exact eligible nodes and models, verify project grants and capacity, submit a visible Client conversation graph with real dependencies, and await its original IDs. Client owns Pi, skills, MCP and files; Compute provides inference. Use explicit review/fix assignments, verify evidence, respect owner permissions and never replay uncertain work.";
+pub const INSTRUCTIONS: &str = "When invoked, delegate substantive work through Lyra Client project conversations. Read get_orchestrator_skill once per request (references on demand). Use list_projects and list_execution_nodes; node duties are optional routing guidance, never permissions. Select exact eligible nodes and models, verify project grants and capacity, create or continue visible project groups and chats with real dependencies, and await their original group/chat/message IDs. Client owns Pi, skills, MCP and files; Compute provides inference. Use explicit review/fix messages, verify evidence, respect owner permissions and never replay uncertain work.";
 
 const FILES: &[(&str, &str, &str)] = &[
     ("SKILL.md", "Lyra orchestrator guide", include_str!("../../../.agents/skills/lyra/SKILL.md")),
-    ("references/project-pipelines.md", "Planning, delegation and project pipelines", include_str!("../../../.agents/skills/lyra/references/project-pipelines.md")),
+    ("references/project-pipelines.md", "Planning, groups, chats and messages", include_str!("../../../.agents/skills/lyra/references/project-pipelines.md")),
     ("references/models-and-context.md", "Model selection and context recovery", include_str!("../../../.agents/skills/lyra/references/models-and-context.md")),
 ];
 
@@ -48,7 +48,7 @@ pub fn get(request: Request) -> Result<String, String> {
 pub fn tool() -> Value {
     json!({
         "name": "get_orchestrator_skill",
-        "description": "Read the current Lyra orchestrator instructions before delegating a new task, unless already loaded for this task. Default returns SKILL.md; use path to read a linked reference on demand. No model inference, disk access, or project mutation.",
+        "description": "Read the current Lyra orchestrator instructions before delegating a new request, unless already loaded for this request. Default returns SKILL.md; use path to read a linked reference on demand. No model inference, disk access, or project mutation.",
         "inputSchema": {"type": "object", "properties": {
             "path": {"type": "string", "enum": ["SKILL.md", "references/project-pipelines.md", "references/models-and-context.md"], "default": "SKILL.md"}
         }, "additionalProperties": false},
