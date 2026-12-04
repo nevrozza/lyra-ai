@@ -73,6 +73,9 @@ pub(super) async fn plan(app:Arc<App>,model:String,work:bool,thinking:Option<Str
     Ok(json!({"context_tokens":tokens,"source":selection.source,"reason":selection.reason,"thinking":applied}))
 }
 async fn settings(app:&Arc<App>,requested:&str,work:bool,thinking:Option<String>)->Result<(Provider,Option<u32>,Option<crate::ollama::Think>),String>{
+    if !app.project_models.mode().await.allows_model(requested){
+        return Err("Model is outside the active Compute engine profile".into());
+    }
     let store=app.clone();let model=requested.to_owned();
     tokio::task::spawn_blocking(move||{
         let engine=ModelRef::parse(&model)?.provider;

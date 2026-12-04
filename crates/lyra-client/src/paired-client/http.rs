@@ -126,6 +126,27 @@ async fn browser_session(State(state):State<Shared>,headers:HeaderMap)->Result<J
 fn controller(state:&StateData,slot:usize)->Option<&connection::Controller>{state.controllers.get(slot)}
 fn all_controllers(state:&StateData)->impl Iterator<Item=&connection::Controller>{state.controllers.iter()}
 
+// Physical telemetry retains both catalogues; only executable selections are filtered.
+fn compute_callable_models(status:&Value)->Vec<String>{
+    let mode=status["routing_profile"].as_str().unwrap_or("both");
+    let mut models=Vec::new();
+    if matches!(mode,"both"|"ollama"){
+        models.extend(status["ollama"]["catalog"]["names"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned));
+    }
+    if matches!(mode,"both"|"rustingstrata"){
+        models.extend(status["rustingstrata"]["catalog"]["names"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|name|if name.starts_with("rustingstrata::"){name.to_owned()}else{format!("rustingstrata::{name}")}));
+    }
+    models.sort();models.dedup();models
+}
+#[test]
+fn compute_callable_catalog_respects_profile_and_preserves_legacy_both(){
+    let mut status=json!({"ollama":{"catalog":{"names":["qwen"]}},"rustingstrata":{"catalog":{"names":["qwen","rustingstrata::qwen"]}}});
+    assert_eq!(compute_callable_models(&status),vec!["qwen","rustingstrata::qwen"]);
+    status["routing_profile"]=json!("rustingstrata");
+    assert_eq!(compute_callable_models(&status),vec!["rustingstrata::qwen"]);
+    status["routing_profile"]=json!("ollama");
+    assert_eq!(compute_callable_models(&status),vec!["qwen"]);
+}
 fn execution_nodes(state: &StateData) -> Value {
     let gate=node_access::status().is_ok_and(|gate|!gate.blocked);
     let mut nodes=json!([]);
@@ -150,6 +171,10 @@ fn execution_nodes(state: &StateData) -> Value {
         let busy=compute.as_ref().and_then(|s|s["busy"].as_bool());
         let text_active=state.text_chats.node_active(id);
         row["inference_model_labels"]=compute.as_ref().and_then(|s|s.get("inference_model_labels")).cloned().unwrap_or_else(||json!({}));
+        row["routing_profile"]=compute.as_ref().and_then(|s|s.get("routing_profile")).cloned().unwrap_or(Value::Null);
+        row["models"]=json!(compute.as_ref().map(compute_callable_models).unwrap_or_default());
+        row["model_strategy"]=compute.as_ref().and_then(|s|s.get("model_strategy")).cloned().unwrap_or(Value::Null);
+        row["primary_model"]=compute.as_ref().and_then(|s|s.get("primary_model")).cloned().unwrap_or(Value::Null);
         row["schedule"]=reservation;
         let supports_pi=compute.as_ref().is_some_and(|s|s["client_pi"]==true);
         row["client_pi"]=json!(supports_pi);
@@ -626,9 +651,7 @@ fn chat_target(state:&StateData,input:&task_queue::ChatSend)->Result<(),String>{
 fn compute_chat_handle(state:&StateData,input:&task_queue::ChatSend)->Result<Handle,String>{
     let handle=queue_handle(state,&input.node_id,&input.project_id).ok_or("Selected node is not ready or authorized for this project")?;
     let status=handle.compute_status().ok_or("No fresh model catalog")?;
-    let (catalog,model)=if let Some(name)=input.model.strip_prefix("rustingstrata::"){(&status["rustingstrata"]["catalog"]["names"],name)}
-        else{(&status["ollama"]["catalog"]["names"],input.model.as_str())};
-    if !catalog.as_array().is_some_and(|names|names.iter().any(|name|name.as_str()==Some(model)||name.as_str()==Some(input.model.as_str()))){
+    if !compute_callable_models(&status).contains(&input.model){
         return Err("Select an exact advertised model on this node".into())
     }
     Ok(handle)
@@ -1186,8 +1209,7 @@ async fn conversation_call(state:&Shared,message:&Value)->Response{
                     !v.busy&&!v.failed_cleanup&&v.node_id.as_deref()==Some(t.node_id.as_str())&&
                     state.projects.worker_allowed(&input.client_project_id,&t.node_id)&&
                     control.ready_handle().and_then(|h|h.compute_status()).is_some_and(|s|s["client_pi"]==true&&{
-                        let (catalog,model)=if let Some(name)=t.model.strip_prefix("rustingstrata::"){(&s["rustingstrata"]["catalog"]["names"],name)}else{(&s["ollama"]["catalog"]["names"],t.model.as_str())};
-                        catalog.as_array().is_some_and(|names|names.iter().any(|n|n.as_str()==Some(model)||n.as_str()==Some(t.model.as_str())))
+                        compute_callable_models(&s).contains(&t.model)
                     })
                 })}){
                     return Err("Each chat must select an authorized node and an exact discovered model".into())
@@ -1297,11 +1319,7 @@ pub(super) async fn run_queue(state:Shared)->std::io::Result<()>{
                     let synced=control.synced.borrow().clone();
                     let projects=synced.iter().filter(|project|queue_handle(&state,&node,project).is_some_and(|h|h.local_epoch()==handle.local_epoch()))
                         .cloned().collect::<BTreeSet<_>>();
-                    let mut models=Vec::new();
-                    for name in status["ollama"]["catalog"]["names"].as_array().into_iter().flatten().filter_map(Value::as_str){models.push(name.to_owned());}
-                    for name in status["rustingstrata"]["catalog"]["names"].as_array().into_iter().flatten().filter_map(Value::as_str){
-                        models.push(if name.starts_with("rustingstrata::"){name.to_owned()}else{format!("rustingstrata::{name}")});
-                    }
+                    let models=compute_callable_models(&status);
                     if let Some(work)=state.queue.claim_pi(&node,&projects,&models,|project,shared|super::workspace_locks::project_lease(project,shared).is_ok())?{
                         workers.spawn(executor::execute_pi(state.queue.clone(),state.projects.clone(),runtime,handle,work));
                     }

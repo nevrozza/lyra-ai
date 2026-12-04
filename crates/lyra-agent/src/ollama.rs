@@ -269,6 +269,19 @@ pub(crate) fn wait_unloaded(matches: impl Fn(&Model) -> bool) -> Result<(), Stri
     }
 }
 
+/// Renew only an existing idle runner, using a finite lease so disabling
+/// the preference or exiting Lyra naturally restores normal eviction.
+pub(crate) fn retain_resident(model:&str)->Result<(),String>{
+    let alias=context::alias(model);
+    let loaded=running_models().ok_or("Ollama недоступна")?;
+    for entry in loaded.iter().filter(|entry|same_model(&entry.name,model)||context::profile_base(&entry.name)==Some(alias.as_str())){
+        if entry.remaining_lifetime().is_some_and(|remaining|remaining.num_seconds()>0&&remaining.num_seconds()<=120){
+            set_keep_alive(&entry.name,json!(SESSION_KEEP_ALIVE),Duration::from_secs(10))?;
+        }
+    }
+    Ok(())
+}
+
 fn set_keep_alive(
     model: &str,
     keep_alive: serde_json::Value,
