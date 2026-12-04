@@ -28,7 +28,7 @@ export function workTimeline(rows:TimelineRow[],model:string,requestId:string,li
      group.requests.push(request);
      const tool=group.message.tool!;
      tool.read_requests=[...group.requests];
-     tool.status=group.requests.some(r=>r.status==='error')?'error':group.requests.some(r=>r.phase!=='returned')?'pending':row.status;
+     tool.status=group.requests.some(r=>r.status==='error')?'error':group.requests.some(r=>r.status==='unknown')?'unknown':group.requests.some(r=>r.phase!=='returned')?(live?'pending':'unknown'):row.status;
      const times=group.requests.map(r=>r.execution_ms).filter((ms):ms is number=>typeof ms==='number');
      tool.execution_ms=times.length?times.reduce((a,b)=>a+b,0):undefined;
      // Keep the first action ID stable while new requests arrive.
