@@ -38,7 +38,7 @@ fn bounded_preview(value:&str,limit:usize)->(&str,bool){
 struct LiveProgress{ #[serde(skip)] last_checkpoint:Option<std::time::Instant>, #[serde(skip)] checkpoint_error:Option<String>, text:String, reasoning:String, truncated:bool, #[serde(skip_serializing_if="Option::is_none")] watchdog:Option<super::api_stream::WatchdogTiming>, #[serde(skip_serializing_if="Option::is_none")] phase:Option<String>, #[serde(skip_serializing_if="Vec::is_empty")] tools:Vec<ToolActivity>, #[serde(skip_serializing_if="Vec::is_empty")] ui_tools:Vec<Value> }
 // The queue holds only authoritative execution receipts. Per-assignment UI
 // history is stored independently and is never used as worker instructions.
-#[derive(Default,Deserialize,Serialize,PartialEq)]
+#[derive(Default,Deserialize,Serialize)]
 #[serde(default,deny_unknown_fields)]
 struct WorkHistory{
     ui_tools:Vec<Value>,
@@ -47,6 +47,7 @@ struct WorkHistory{
     reasoning:String,
 }
 fn history_directory(base:&Path)->io::Result<PathBuf>{
+    fs::create_dir_all(base)?;
     let path=base.join("client-work-history");
     let mut builder=fs::DirBuilder::new();
     #[cfg(unix)] {use std::os::unix::fs::DirBuilderExt;builder.mode(0o700);}
@@ -87,10 +88,12 @@ fn write_history(directory:&Path,id:&str,history:&WorkHistory)->io::Result<()>{
 }
 fn checkpoint_history(directory:&Path,id:&str,progress:&LiveProgress)->io::Result<()>{
     let mut history=read_history(directory,id)?;
-    if !progress.ui_tools.is_empty(){history.ui_tools.clone_from(&progress.ui_tools);}
-    if !progress.text.is_empty(){history.text.clone_from(&progress.text);}
-    if !progress.reasoning.is_empty(){history.reasoning.clone_from(&progress.reasoning);}
-    write_history(directory,id,&history)
+    let mut changed=false;
+    if !progress.ui_tools.is_empty()&&history.ui_tools!=progress.ui_tools{history.ui_tools.clone_from(&progress.ui_tools);changed=true;}
+    if !progress.text.is_empty()&&history.text!=progress.text{history.text.clone_from(&progress.text);changed=true;}
+    if !progress.reasoning.is_empty()&&history.reasoning!=progress.reasoning{history.reasoning.clone_from(&progress.reasoning);changed=true;}
+    if changed{write_history(directory,id,&history)?;}
+    Ok(())
 }
 // Old queue records (and the fallback if a history write fails) retain their
 // payload until an atomic independent copy has actually been persisted.
@@ -1183,7 +1186,7 @@ mod tests{
         assert_eq!(final_view["turns"][1]["node_id"],pc);
         assert_eq!(queue.snapshot(Some(&p),None,false).as_array().unwrap().len(),2);
     }
-    #[test]fn hub_api_work_preview_is_bounded_scoped_and_not_durable(){
+    #[test]fn hub_api_work_preview_is_bounded_scoped_and_not_a_durable_receipt(){
         let dir=tempfile::tempdir().unwrap();
         let p="a".repeat(32);let c="b".repeat(32);
         let node=format!("api:{}","c".repeat(32));
@@ -1266,6 +1269,58 @@ mod tests{
         assert_eq!(rows.len(),24);
         for (i,row) in rows.iter().enumerate(){assert_eq!(row["id"],json!(i));assert_eq!(row["status"],"ok");}
         assert!(rows[0]["preview_truncated"]==true);
+    }
+    #[test]fn restart_preserves_checkpointed_work_and_keeps_partial_text_out_of_receipt(){
+        let dir=tempfile::tempdir().unwrap();let q=Queue::open(dir.path()).unwrap();
+        let batch=input();let p=batch.client_project_id.clone();let node=batch.tasks[0].node_id.clone();
+        let initial=q.enqueue(batch).unwrap();
+        let chat=initial["tasks"][0]["chat_id"].as_str().unwrap().to_owned();
+        let work=q.claim_pi(&node,&BTreeSet::from([p.clone()]),&["test".into()],|_,_|true).unwrap().unwrap();
+        let previews=vec![json!({"id":"tool1","kind":"tool","name":"read","phase":"executing","status":"pending","target":"src/a.rs"})];
+        q.publish_work_preview(&work.id,&node,"partial answer","partial reasoning",&[],&previews,None,None);
+        assert!(history_path(&q.history_dir,&work.id).unwrap().is_file());
+        assert!(!fs::read_to_string(&q.path).unwrap().contains("partial answer"));
+        drop(q);
+        let q=Queue::open(dir.path()).unwrap();
+        let view=q.read_chat(&p,Some(&chat)).unwrap();let turn=&view["turns"][0];
+        assert_eq!(turn["status"],"unknown");
+        assert_eq!(turn["ui_tools"][0]["status"],"unknown");
+        assert_eq!(turn["ui_partial_text"],"partial answer");
+        assert_eq!(turn["ui_partial_reasoning"],"partial reasoning");
+        assert!(turn["text"].is_null());
+        assert!(q.snapshot(None,None,true)[0]["tasks"][0]["result"].is_null());
+    }
+    #[test]fn migrated_history_is_independent_of_later_failed_tasks(){
+        let dir=tempfile::tempdir().unwrap();let q=Queue::open(dir.path()).unwrap();
+        let batch=input();let p=batch.client_project_id.clone();let node=batch.tasks[0].node_id.clone();
+        let initial=q.enqueue(batch).unwrap();
+        let chat=initial["tasks"][0]["chat_id"].as_str().unwrap().to_owned();
+        let projects=BTreeSet::from([p.clone()]);
+        let first=q.claim_pi(&node,&projects,&["test".into()],|_,_|true).unwrap().unwrap();
+        q.record_api(&first.id,&node,true,json!({"text":"confirmed"}),None).unwrap();
+        let body="legacy history ".repeat(50000);
+        {
+            let mut d=q.data.lock().unwrap();
+            let t=&mut d.batches[0].tasks[0];
+            t.ui_tools=vec![json!({"id":"legacy","kind":"thinking","body":body,"phase":"returned"})];
+            t.ui_summary=Some(json!({"text":"old report"}));
+            save(&q.path,&d).unwrap();
+        }
+        drop(q);
+        let q=Queue::open(dir.path()).unwrap();
+        assert!(!fs::read_to_string(&q.path).unwrap().contains("legacy history"));
+        let second=q.claim_pi(&node,&projects,&["test".into()],|_,_|true).unwrap().unwrap();
+        q.publish_work_preview(&second.id,&node,"failure evidence","",&[],&[],None,None);
+        q.unknown(&second.id,"disconnected").unwrap();
+        q.clear_progress(&second.id);
+        let view=q.read_chat(&p,Some(&chat)).unwrap();
+        assert_eq!(view["turns"][0]["ui_tools"][0]["body"],body);
+        assert_eq!(view["turns"][0]["ui_summary"]["text"],"old report");
+        assert_eq!(view["turns"][0]["text"],"confirmed");
+        q.abandon_api(&second.id,|_|true).unwrap();
+        q.delete_history(&p,&BTreeSet::from([chat]),&BTreeSet::new(),false).unwrap();
+        assert!(!history_path(&q.history_dir,&first.id).unwrap().exists());
+        assert!(history_path(&q.history_dir,&second.id).unwrap().exists());
     }
     #[test]fn file_preview_survives_unknown_outcome_without_entering_handoff(){
         let dir=tempfile::tempdir().unwrap();let q=Queue::open(dir.path()).unwrap();
