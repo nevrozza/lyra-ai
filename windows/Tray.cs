@@ -59,7 +59,7 @@ namespace LyraTray
 
         private enum Stage { Building, WaitingForPort, StartingLyra, Ready, Offline }
 
-        public static void Run(string root, string cargo, string model, int port, string startupDirectory, string target, string revision, bool atLogon)
+        public static void Run(string root, string cargo, string model, int port, string startupDirectory, string target, string revision, bool atLogon, bool useBuilt)
         {
             if (port == OllamaPort || port == 8788) throw new ArgumentException("Dashboard port must differ from Ollama (11434) and retired SSH MCP (8788).");
             using (var singleInstance = new Mutex(false, @"Local\LyraAI.Tray"))
@@ -75,7 +75,7 @@ namespace LyraTray
                 {
                     Application.EnableVisualStyles();
                     File.WriteAllText(Path.Combine(startupDirectory, "worker-started"), "");
-                    using (var session = new Session(root, cargo, model, port, startupDirectory, target, revision, atLogon))
+                    using (var session = new Session(root, cargo, model, port, startupDirectory, target, revision, atLogon, useBuilt))
                     {
                         Application.Run(session);
                         if (session.startupError != null) throw new InvalidOperationException(session.startupError.Message, session.startupError);
@@ -85,7 +85,7 @@ namespace LyraTray
             }
         }
 
-        private Session(string root, string cargo, string model, int port, string startupDirectory, string target, string revision, bool atLogon)
+        private Session(string root, string cargo, string model, int port, string startupDirectory, string target, string revision, bool atLogon, bool useBuilt)
         {
             this.root = root;
             this.port = port;
@@ -110,6 +110,14 @@ namespace LyraTray
 
             try
             {
+                if (useBuilt)
+                {
+                    if (!File.Exists(Executable)) throw new InvalidOperationException("Run Build-Lyra-Compute-Win.cmd first.");
+                    EnsureTray();
+                    BeginProbe(Stage.WaitingForPort);
+                    timer.Start();
+                    return;
+                }
                 Console.WriteLine("Building Lyra in release mode...");
                 var powershell = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), @"WindowsPowerShell\v1.0\powershell.exe");
                 var script = Path.Combine(root, "frontend", "build.ps1");
@@ -335,6 +343,7 @@ namespace LyraTray
                     build = null;
                     if (exitCode != 0) throw new InvalidOperationException("Lyra build failed (exit code " + exitCode + "). See " + Log("build"));
                     Console.WriteLine("Build finished.");
+                    File.WriteAllText(Path.Combine(target, "built-revision.txt"), revision ?? "");
                     // Keep the tray available even if a saved mode fails to start.
                     EnsureTray();
                     BeginProbe(Stage.WaitingForPort);

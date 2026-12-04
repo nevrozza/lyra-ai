@@ -7,6 +7,25 @@ if [[ "$(uname -s)" != Darwin ]]; then
 fi
 root="$(cd -- "$(dirname -- "$0")" && pwd)"
 cd "$root"
+# An archive update supplies its exact revision; never pull inside it.
+# Re-exec the current script after a successful pull, so changes to the
+# build procedure itself take effect on this invocation.
+if [[ "${1:-}" == --local-build ]]; then
+    shift
+elif [[ -e "$root/.git" && -z "${LYRA_CLIENT_REVISION:-}" ]]; then
+    changes="$(git -C "$root" status --porcelain --untracked-files=no)"
+    if [[ -n "$changes" ]]; then
+        echo "Local tracked changes detected. Skipping pull and building the working copy." >&2
+    else
+        echo "Updating source (git pull --ff-only)..."
+        git -C "$root" pull --ff-only --no-rebase || {
+            echo "Git pull failed. Build stopped. Use --local-build to build the existing checkout." >&2
+            exit 1
+        }
+        exec /bin/bash "$root/Build-Lyra-Client-App-macOS.sh" --local-build "$@"
+    fi
+fi
+[[ $# == 0 ]] || { echo "Usage: $0 [--local-build]" >&2; exit 2; }
 export PATH="$HOME/.cargo/bin:$PATH"
 command -v cargo >/dev/null || { echo "Install Rust/Cargo first." >&2; exit 1; }
 xcrun --find swiftc >/dev/null
