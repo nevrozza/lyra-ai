@@ -274,6 +274,10 @@ final class ClientApp: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     }
 
     @objc private func openWindow(_ sender: Any?) {
+        openBrowser(refresh: false)
+    }
+
+    private func openBrowser(refresh: Bool) {
         guard ready, !quitting, !opening else { return }
         opening = true
         // Search only the user's default browser. If it does not support
@@ -281,7 +285,7 @@ final class ClientApp: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         guard let app = NSWorkspace.shared.urlForApplication(toOpen: address),
               let id = Bundle(url: app)?.bundleIdentifier,
               !NSRunningApplication.runningApplications(withBundleIdentifier: id).isEmpty,
-              let source = BrowserTabs.script(for: id) else {
+              let source = BrowserTabs.script(for: id, refresh: refresh) else {
             NSWorkspace.shared.open(address)
             opening = false
             return
@@ -410,7 +414,9 @@ final class ClientApp: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                 ready = true
                 startupDiagnostic?.discard()
                 localStatus("Local MCP running")
-                openWindow(nil)
+                // Existing tabs may still run JS from before the revision
+                // watcher was introduced. Reload once on child readiness.
+                openBrowser(refresh: true)
             } else if ready && requestingCode && resettingAccess && line == "LYRA_BROWSER_RESET" {
                 requestingCode = false
                 resettingAccess = false
@@ -494,10 +500,13 @@ final class ClientApp: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 // Fixed AppleScript programs contain only a public loopback origin. No
 // credentials or untrusted page text are passed to the OS automation API.
 enum BrowserTabs {
-    static func script(for id: String) -> String? {
+    static func script(for id: String, refresh: Bool = false) -> String? {
         let chromium = ["com.google.Chrome","com.google.Chrome.beta","com.microsoft.edgemac","com.brave.Browser","com.vivaldi.Vivaldi","company.thebrowser.Browser"]
         guard id == "com.apple.Safari" || chromium.contains(id) else { return nil }
         let select = id == "com.apple.Safari" ? "set current tab of w to t" : "set active tab index of w to i"
+        // Safari supports navigation by assigning the tab URL; Chromium
+        // exposes an explicit reload command. Never send JS or keystrokes.
+        let reload = !refresh ? "" : (id == "com.apple.Safari" ? "set URL of t to u" : "reload t")
         return """
         with timeout of 5 seconds
             tell application id "\(id)"
@@ -508,6 +517,7 @@ enum BrowserTabs {
                         set u to URL of t
                         if u is "http://127.0.0.1:8787" or u starts with "http://127.0.0.1:8787/" then
                             \(select)
+                            \(reload)
                             set index of w to 1
                             activate
                             return

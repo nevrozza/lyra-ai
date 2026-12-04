@@ -1,7 +1,7 @@
 import {useState} from 'react';
 import {useClientAction} from './state';
 import {confirmAction} from '../components/confirm';
-import type {Status} from './types';
+import type {Status,WebuiSession as Session} from './types';
 import {ApiChat} from './ApiChat';
 import {NodeCard} from './NodeCard';
 
@@ -10,13 +10,10 @@ export function WebuiSession({status,onClose}:{status?:Status;onClose?():void}){
  const [origin,setOrigin]=useState(''),[selected,setSelected]=useState('');
  const [mode,setMode]=useState<'json'|'stream'|'tools'>('stream');
  const [showChat,setShowChat]=useState(false);
- const [context,setContext]=useState('');
  const s=status?.webui_session;
  const disabled=!s||action.pending||s.busy;
  const model=s?.models?.includes(selected)?selected:s?.models?.[0]??'';
  const d=s?.diagnostic;
- const tokens=Number(context||s?.pi_context_tokens||8192);
- const contextValid=Number.isInteger(tokens)&&tokens>=1024&&tokens<=1048576;
  const labels:Record<string,string>={running:'Выполняется',stopping:'Останавливается',passed:'Тест пройден',unexpected_text:'Ответ получен, но отличается от ожидаемого',incomplete:'Неполный ответ',failed:'Ошибка',cancelled:'Остановлено локально'};
  return <NodeCard name="Open WebUI" type="Вход через браузер · Tether" state={s?.chat_active||s?.project_active?'Генерация…':s?.busy?'Проверка…':s?.signed_in?(s.error?'Ошибка проверки':'Сессия сохранена'):s?.login_pending?'Ожидает входа':'Новое подключение'} address={s?.origin} expanded={!s?.signed_in} tone={s?.error?'error':s?.signed_in?'ready':undefined}>
   <p className="secondary">Нативный вход по протоколу Tether: браузер, SSO и PKCE. Без копирования пароля, cookies или API-ключа. После разрешения в настройках проекта нода доступна в общем режиме Chat. Для Work нужна успешная проверка tool calling конкретной модели и отдельное разрешение проекта.</p>
@@ -31,15 +28,13 @@ export function WebuiSession({status,onClose}:{status?:Status;onClose?():void}){
   {s?.signed_in&&<>
    <div className="client-webui-section react-editor-body"><div className="client-item-title"><strong>Каталог моделей</strong><span className="secondary">{s.models?.length??0} Chat · {s.work_models?.length??0} Work</span></div>
    {s.catalog_checked_at!=null&&<span className="secondary">Последний успешный каталог: {new Date(s.catalog_checked_at*1000).toLocaleString()}</span>}
-   {s.models!==null&&<details className="client-model-list"><summary>Доступные модели</summary><div className="react-editor-body">{s.models.map(m=><div className="client-item-title" key={m}><code>{m}</code>{s.work_models?.includes(m)&&<span className="secondary">Work ✓</span>}</div>)}</div></details>}
+   {s.models!==null&&<details className="client-model-list"><summary>Доступные модели</summary><div className="react-editor-body"><p className="secondary">Контекст Pi для Chat и Work. Если сервер не сообщает лимит, используется 8192 токена. Ручные значения сохраняются для каждой модели.</p>{s.models.map(m=><ModelContext key={JSON.stringify([s.node_id,m])} session={s} model={m} disabled={disabled}/>)}</div></details>}
    <button className="unload" disabled={disabled} onClick={()=>void action.perform('/local/webui-session',{action:'probe'})}>{s.models===null?'Получить модели':'Обновить каталог'}</button>
    </div>
    <details className="client-model-list"><summary>Управление сессией</summary><div className="react-editor-body"><p className="secondary">Токены хранятся локально. При проверке каталога сессия обновляется, если нужно.</p><div className="react-composer-actions">
     <button className="unload" disabled={disabled} onClick={async()=>{if(await confirmAction('Отозвать сессию на сервере и удалить локальные токены?'))void action.perform('/local/webui-session',{action:'revoke'});}}>Выйти</button>
     <button className="unload" disabled={disabled} onClick={async()=>{if(await confirmAction('Удалить токены только локально? Сессию на сервере нужно отдельно отозвать в настройках аккаунта.'))void action.perform('/local/webui-session',{action:'forget'});}}>Забыть локально</button>
    </div></div></details>
-   <div className="client-webui-section react-editor-body"><label>Контекст Pi (токены)<input type="number" min={1024} max={1048576} value={context||String(s.pi_context_tokens??8192)} onChange={e=>setContext(e.target.value)} disabled={disabled}/></label>
-   <p className="secondary">Локальное окно контекста для проектных Chat и Work. Укажи поддерживаемый моделью размер.</p><button className="unload" disabled={disabled||!contextValid||tokens===(s.pi_context_tokens??8192)} onClick={()=>void action.perform("/local/webui-session",{action:"set_pi_context",tokens})}>Сохранить контекст</button></div>
    <details className="client-diagnostic"><summary>Диагностика генерации</summary><div className="react-editor-body">
    <button className="unload" disabled={!s.models?.length&&!s.chat_active&&!showChat} onClick={()=>setShowChat(old=>!old)}>{showChat?'Скрыть чат':'Открыть чат'}</button>
    {showChat&&<ApiChat key={s.origin??'webui'} webui connection={{id:'webui-native',name:'Open WebUI',base_url:s.origin??'',protocol:'compatible',has_key:false,models:s.models,probing:false,execution_enabled:false,chat_active:s.chat_active,assignment_active:s.busy&&!s.chat_active}}/>}
@@ -66,4 +61,33 @@ export function WebuiSession({status,onClose}:{status?:Status;onClose?():void}){
   {onClose&&!s?.signed_in&&!s?.login_pending&&<button type="button" className="unload" disabled={action.pending} onClick={onClose}>Отмена</button>}
   {(s?.error||action.error)&&<p className="settings-feedback" data-error="true">{s?.error||action.error}</p>}
  </NodeCard>;
+}
+
+
+function contextValue(values:Record<string,number>|null|undefined,model:string):number|undefined{
+ return values&&Object.prototype.hasOwnProperty.call(values,model)?values[model]:undefined;
+}
+function ModelContext({session,model,disabled}:{session:Session;model:string;disabled:boolean}){
+ const action=useClientAction('webui-model-context');
+ const advertised=contextValue(session.model_context_tokens,model);
+ const override=contextValue(session.model_context_overrides,model);
+ const stored=override??advertised;
+ const [draft,setDraft]=useState<string>();
+ const value=draft??(stored==null?'':String(stored));
+ const tokens=Number(value);
+ const valid=value.trim()!==''&&Number.isInteger(tokens)&&tokens>=1024&&tokens<=1048576;
+ const busy=disabled||action.pending;
+ async function save(next:number|null){
+   if((await action.perform('/local/webui-session',{action:'set_model_context',model,tokens:next})).ok)setDraft(undefined);
+ }
+ return <div className="client-model-context">
+  <div className="client-item-title"><code>{model}</code>{session.work_models?.includes(model)&&<span className="secondary">Work ✓</span>}</div>
+  <div className="client-model-context-controls">
+   <label>Контекст Pi<input type="number" min={1024} max={1048576} aria-label={'Контекст Pi · '+model} placeholder="8192" value={value} disabled={busy} onChange={e=>setDraft(e.target.value)}/></label>
+   <button className="unload" disabled={busy||!valid||tokens===stored} onClick={()=>void save(tokens)}>Сохранить</button>
+   {override!=null&&<button className="unload" disabled={busy} onClick={()=>void save(null)}>Сбросить</button>}
+  </div>
+  <span className="secondary">{override!=null?'Вручную':advertised!=null?'Из каталога':'Лимит не указан · 8K по умолчанию'}{advertised!=null&&override!=null?' · сервер: '+advertised.toLocaleString():''}</span>
+  {action.error&&<p className="settings-feedback" data-error="true">{action.error}</p>}
+ </div>;
 }

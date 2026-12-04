@@ -5,7 +5,7 @@ import type {Status} from './types';
 export const clientQueries=new QueryClient({defaultOptions:{queries:{retry:false,refetchOnWindowFocus:false,staleTime:1500,gcTime:30000},mutations:{retry:false,networkMode:'always',gcTime:0}}});
 const statusKey=['client-owner','status'];
 export function useStatus(poll=false){
-  return useQuery({queryKey:statusKey,queryFn:({signal})=>clientRequest<Status>('/local/status',undefined,AbortSignal.any([signal,AbortSignal.timeout(6000)])),refetchInterval:poll?2000:false,enabled:poll,refetchOnMount:false});
+  return useQuery({queryKey:statusKey,queryFn:({signal})=>clientRequest<Status>('/local/status',undefined,AbortSignal.any([signal,AbortSignal.timeout(6000)])),refetchInterval:poll?2000:false,refetchIntervalInBackground:poll,refetchOnWindowFocus:poll?'always':false,refetchOnReconnect:poll?'always':false,enabled:poll,refetchOnMount:false});
 }
 export function useClientAction(channel='control'){
   const key=['client-owner','action',channel];

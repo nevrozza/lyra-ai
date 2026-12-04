@@ -198,7 +198,7 @@ fn execution_nodes(state: &StateData) -> Value {
         schedule["text_available_now"]=json!(enabled&&webui["busy"]==false);
         nodes.as_array_mut().expect("node catalog").push(json!({
             "id":id,"kind":"webui","name":"Open WebUI","endpoint":webui["origin"],"status":if ready{"ready"}else{"unverified"},
-            "execution_enabled":work_enabled,"chat_enabled":enabled,"text_stream":pi_ready,"inspection_available":true,"client_pi":true,"runtime_ready":pi_ready,"pi_context_tokens":webui["pi_context_tokens"],
+            "execution_enabled":work_enabled,"chat_enabled":enabled,"text_stream":pi_ready,"inspection_available":true,"client_pi":true,"runtime_ready":pi_ready,"pi_context_tokens":webui["pi_context_tokens"],"model_context_tokens":webui["model_context_tokens"],"model_context_overrides":webui["model_context_overrides"],
             "providers":["open_webui"],"workspace_mode":"guarded_api","models":webui["work_models"],"chat_models":webui["models"],"project_ids":work_projects,"chat_project_ids":project_ids,
             "schedule":schedule,
             "parallel":{"ollama_max_tasks":0,"ollama_max_models":0,"rustingstrata_max_tasks":0,"requires_resource_admission":false,"api_max_tasks":1},
@@ -347,7 +347,7 @@ async fn set_api_project_grant(State(state):State<Shared>,Json(input):Json<ApiPr
 }
 #[derive(Deserialize)]
 #[serde(tag="action",rename_all="snake_case",deny_unknown_fields)]
-enum WebuiAction{Start{origin:String},Cancel,Probe,Revoke,Forget,Diagnose{model:String,mode:super::webui_session::ProbeMode},DiagnoseAll{mode:super::webui_session::ProbeMode},StopDiagnostic,SetPiContext{tokens:u32}}
+enum WebuiAction{Start{origin:String},Cancel,Probe,Revoke,Forget,Diagnose{model:String,mode:super::webui_session::ProbeMode},DiagnoseAll{mode:super::webui_session::ProbeMode},StopDiagnostic,SetModelContext{model:String,tokens:Option<u32>}}
 #[derive(Deserialize)]
 #[serde(tag="action",rename_all="snake_case",deny_unknown_fields)]
 enum WebuiChat{Read,Start{model:String,prompt:String,request_id:String},Stop{request_id:String},Clear}
@@ -371,7 +371,7 @@ async fn webui_session_action(State(state):State<Shared>,Json(input):Json<WebuiA
         WebuiAction::Diagnose{model,mode}=>state.webui_session.diagnose(model,mode),
         WebuiAction::DiagnoseAll{mode}=>state.webui_session.diagnose_all(mode),
         WebuiAction::StopDiagnostic=>state.webui_session.stop_diagnostic(),
-        WebuiAction::SetPiContext{tokens}=>state.webui_session.set_pi_context(tokens),
+        WebuiAction::SetModelContext{model,tokens}=>state.webui_session.set_model_context(&model,tokens),
     }.map_err(failed)?;
     Ok(StatusCode::NO_CONTENT)
 }

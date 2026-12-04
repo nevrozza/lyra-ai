@@ -284,3 +284,8 @@
 .client-node-body :is(.client-compute-provider,.client-diagnostic) .react-composer-actions>button{min-height:30px;padding:5px 10px;font-size:.8rem;}
 .client-node-body .react-composer-actions>.unload:not(:disabled){background:var(--surface-inset);border-color:var(--line);}
 .client-node-body .react-composer-actions>.unload:hover:not(:disabled){background:var(--surface-raised);border-color:#555e67;}
+
+.client-model-context{display:grid;gap:7px;min-width:0;padding:10px;border:1px solid var(--line-subtle);border-radius:8px;}
+.client-model-context-controls{display:flex;align-items:end;gap:7px;flex-wrap:wrap;}
+.client-model-context-controls label{display:grid;gap:4px;flex:0 1 160px;min-width:0;}
+.client-model-context-controls button{min-height:30px;padding:5px 10px;}

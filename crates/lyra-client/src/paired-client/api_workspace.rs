@@ -55,7 +55,7 @@ impl Access{
         let context_tokens=match &target{
             Target::Compute(handle)=>reactor.block_on(pi_runner::negotiate(handle,project,model,true,&check,stop))?,
             Target::Api(profile)=>profile.pi_context_tokens,
-            Target::Webui(reservation)=>reservation.pi_context_tokens(),
+            Target::Webui(reservation)=>reservation.pi_context_tokens(model),
         };
         let native_checks=self.native_checks&&workspace_link.is_some();
         node::with_pi_workspace(&self.root,self.guard,&self.admission,self.lease,stop,review,workspace_link.as_ref(),native_checks,|workspace|{
