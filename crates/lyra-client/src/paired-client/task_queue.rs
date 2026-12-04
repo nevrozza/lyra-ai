@@ -65,7 +65,11 @@ enum Phase {Queued,Running,Completed,Attention,Unknown,Failed,Cancelled,Blocked}
 struct Task {
     id:String,phase:Phase,remote_project_id:Option<u64>,remote_task_ids:Vec<u64>,
     result:Option<Value>,error:Option<String>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    recovery:Option<Recovery>,
 }
+#[derive(Clone,Debug,Deserialize,Serialize)]
+struct Recovery{source:String,inspection:String,original_error:Option<String>}
 #[derive(Clone,Debug,Deserialize,Serialize)]
 struct Batch {input:BatchInput,tasks:Vec<Task>}
 #[derive(Clone,Default,Deserialize,Serialize)]
@@ -114,7 +118,7 @@ fn turn_view(data:&Data,c:&LocalChat,t:&LocalTurn)->io::Result<Value>{
     Ok(json!({"request_id":t.request_id,"batch_id":t.batch_id,"prompt":t.prompt,"task_id":task.id,"sequence":t.sequence,"mode":"work",
         "node_id":a.node_id,"model":a.model,"status":task.phase,"remote_project_id":task.remote_project_id,"text":handoff(b,t.task_index),"error":task.error,"after":a.after,
         "reasoning":task.result.as_ref().filter(|_|task.remote_project_id.is_none()).and_then(|r|r["reasoning"].as_str()),
-        "role":a.role,"worker_receipt":task.result.as_ref().and_then(|r|r.get("worker_receipt")),
+        "role":a.role,"worker_receipt":task.result.as_ref().and_then(|r|r.get("worker_receipt")),"recovery":task.recovery,
         "result_omitted":task.result.as_ref().is_some_and(|r|r["reason"]=="result_omitted")}))
 }
 fn chat_view(data:&Data,project:&str,selected:Option<&str>)->io::Result<Value>{
@@ -270,7 +274,7 @@ impl Queue {
             if d.groups.len()>=MAX_CHATS{return Err(invalid("Conversation group capacity reached"))}
             if input.parallel&&!allowed(&input.client_project_id){return Err(invalid("Parallel execution disabled by the project owner; submit a serial graph instead"))}
             if d.batches.len()>=MAX_BATCHES{return Err(invalid("Client queue capacity reached"))}
-            let tasks=input.tasks.iter().map(|_|Ok(Task{id:random_id()?,phase:Phase::Queued,remote_project_id:None,remote_task_ids:vec![],result:None,error:None})).collect::<io::Result<Vec<_>>>()?;
+            let tasks=input.tasks.iter().map(|_|Ok(Task{id:random_id()?,phase:Phase::Queued,remote_project_id:None,remote_task_ids:vec![],result:None,error:None,recovery:None})).collect::<io::Result<Vec<_>>>()?;
             if d.chats.len()+input.tasks.len()>MAX_CHATS{return Err(invalid("Conversation capacity reached"))}
             let b=Batch{input,tasks};
             // Each delegated execution has an ordinary visible conversation.
@@ -375,7 +379,7 @@ impl Queue {
                 key:"turn".into(),node_id:input.node_id,name:c.name.clone(),model:input.model,prompt,after:vec![],model_reason:None,context_tokens:None,role:Some(role.into()),follow_up:None,
             }]};
             batch.validate()?;
-            let task=Task{id:random_id()?,phase:Phase::Queued,remote_project_id:None,remote_task_ids:vec![],result:None,error:None};
+            let task=Task{id:random_id()?,phase:Phase::Queued,remote_project_id:None,remote_task_ids:vec![],result:None,error:None,recovery:None};
             d.batches.push(Batch{input:batch,tasks:vec![task]});
             d.chats[index].turns.push(LocalTurn{request_id:input.request_id,batch_id,prompt:input.prompt,sequence,task_index:0});
             // One durable transaction: no chat entry without its queue receipt
@@ -551,6 +555,35 @@ impl Queue {
             if t.phase==Phase::Running{t.phase=Phase::Unknown;t.error=Some(error.into());Ok(((),true))}else{Ok(((),false))}
         })
     }
+    // The caller must hold an exclusive project lease throughout this operation
+    // and take its provider activity snapshot outside the queue lock.
+    // Recovery changes only the durable receipt; no worker is launched here.
+    pub(super) fn resolve_message(&self,project:&str,chat:&str,request:&str,inspection:&str,not_active:impl FnOnce(&str)->bool)->io::Result<()>{
+        let inspection=inspection.trim();
+        if inspection.is_empty()||inspection.len()>2000||inspection.chars().any(|c|c.is_control()&&c!='\n'&&c!='\t'){
+            return Err(invalid("Provide a concise factual inspection of project files and any tool effects (1–2000 bytes)"))
+        }
+        self.change(|d|{
+            let (batch_id,index)={
+                let c=d.chats.iter().find(|c|c.project==project&&c.id==chat).ok_or_else(||invalid("Unknown conversation"))?;
+                let t=c.turns.iter().find(|t|t.request_id==request).ok_or_else(||invalid("Unknown Work message"))?;
+                turn_batch(d,c,t)?;
+                (t.batch_id.clone(),t.task_index)
+            };
+            let b=d.batches.iter_mut().find(|b|b.input.client_project_id==project&&b.input.batch_id==batch_id).ok_or_else(||invalid("Missing conversation receipt"))?;
+            let t=&mut b.tasks[index];
+            if t.phase==Phase::Failed&&t.recovery.as_ref().is_some_and(|r|r.source=="orchestrator"&&r.inspection==inspection){
+                return Ok(((),false))
+            }
+            if !matches!(t.phase,Phase::Unknown|Phase::Attention){return Err(invalid("Only unknown or attention Work messages can be resolved"))}
+            if t.remote_project_id.is_some()||!t.remote_task_ids.is_empty(){return Err(invalid("Remote execution receipt requires owner resolution"))}
+            if !not_active(&b.input.tasks[index].node_id){return Err(invalid("Client worker still active; do not resolve"))}
+            t.recovery=Some(Recovery{source:"orchestrator".into(),inspection:inspection.into(),original_error:t.error.take()});
+            t.phase=Phase::Failed;
+            t.error=Some(format!("Orchestrator inspected the project and closed the uncertain message as failed. Changes were not rolled back. Inspection: {inspection}"));
+            Ok(((),true))
+        })
+    }
     pub(super) fn cancel_message(&self,project:&str,chat:&str,request:&str)->io::Result<()>{
         let id={let d=self.data.lock().map_err(|_|invalid("Conversation state unavailable"))?;
             let c=d.chats.iter().find(|c|c.project==project&&c.id==chat).ok_or_else(||invalid("Unknown conversation"))?;
@@ -703,6 +736,35 @@ mod tests{
         let view=q.snapshot(None,None,true);
         assert!(view[0]["tasks"][1]["remote_project_id"].is_null());assert_eq!(view[0]["tasks"][1]["remote_task_ids"],json!([]));
         assert_eq!(view[0]["tasks"][1]["status"],"completed");
+    }
+    #[test]fn orchestrator_recovery_is_scoped_terminal_and_durable(){
+        let dir=tempfile::tempdir().unwrap();let q=Queue::open(dir.path()).unwrap();
+        let mut batch=input();let p=batch.client_project_id.clone();let node=format!("api:{}","c".repeat(32));batch.tasks[0].node_id=node.clone();
+        let initial=q.enqueue(batch).unwrap();
+        let chat=initial["tasks"][0]["chat_id"].as_str().unwrap().to_owned();
+        let other=initial["tasks"][1]["chat_id"].as_str().unwrap().to_owned();
+        let work=q.claim_api(&node,&BTreeSet::from([p.clone()]),&["test".into()],|_,_|true).unwrap().unwrap();
+        let msg=work.id.clone();let note="Inspected the changed source; no external effects; implementation incomplete.";
+        assert!(q.resolve_message(&p,&chat,&msg,note,|_|true).is_err());
+        q.unknown(&work.id,"original error").unwrap();
+        assert!(q.resolve_message(&p,&other,&msg,note,|_|true).is_err());
+        assert!(q.resolve_message(&"f".repeat(32),&chat,&msg,note,|_|true).is_err());
+        assert!(q.resolve_message(&p,&chat,&msg," ",|_|true).is_err());
+        assert!(q.resolve_message(&p,&chat,&msg,note,|_|false).is_err());
+        assert_eq!(q.read_chat(&p,Some(&chat)).unwrap()["turns"][0]["status"],"unknown");
+        q.resolve_message(&p,&chat,&msg,note,|_|true).unwrap();
+        q.resolve_message(&p,&chat,&msg,note,|_|false).unwrap();
+        assert!(q.resolve_message(&p,&chat,&msg,"different inspection",|_|true).is_err());
+        assert_eq!(q.snapshot(None,None,false)[0]["tasks"][1]["status"],"blocked");
+        assert!(q.claim_api(&node,&BTreeSet::from([p.clone()]),&["test".into()],|_,_|true).unwrap().is_none());
+        drop(q);
+        let q=Queue::open(dir.path()).unwrap();
+        let v=q.read_chat(&p,Some(&chat)).unwrap();
+        assert_eq!(v["turns"][0]["status"],"failed");
+        assert_eq!(v["turns"][0]["recovery"]["inspection"],note);
+        assert_eq!(v["turns"][0]["recovery"]["original_error"],"original error");
+        assert_eq!(v["turns"][0]["recovery"]["source"],"orchestrator");
+        q.send_chat(ChatSend{project_id:p,chat_id:chat,request_id:"remaining".into(),node_id:node,model:"test".into(),prompt:"Only remaining work".into()},Ok(())).unwrap();
     }
     #[test]fn hub_queue_api_restart_requires_owner_abandon_and_blocks_dependants(){
         let d=tempfile::tempdir().unwrap();let q=Queue::open(d.path()).unwrap();let mut batch=input();
