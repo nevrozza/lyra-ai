@@ -1,4 +1,5 @@
 @echo off
 call "%~dp0Build-Lyra-Client-App.cmd" -Install
-if errorlevel 1 pause
-exit /b %ERRORLEVEL%
+set "LYRA_EXIT=%ERRORLEVEL%"
+if not "%LYRA_EXIT%"=="0" pause
+exit /b %LYRA_EXIT%
