@@ -23,13 +23,13 @@ export function ClientWorkspaceAccess({status,compact=false}:{status?:Status;com
  const action=useClientAction('workspace-safety');
  const disabled=!status||action.pending||(!status.workspace_access&&status.compute_nodes?.some(n=>n.pairing_busy||n.failed_cleanup));
  if(compact&&!status?.access_error)return <div className="client-work-paused"><span>Работа с проектами приостановлена.</span><button className="unload" disabled={disabled} onClick={async()=>{if(await confirmAction('Возобновить работу согласно ранее выданным разрешениям?'))void action.perform('/local/access',{enabled:true});}}>Возобновить</button>{action.error&&<p className="settings-feedback" data-error="true">{action.error}</p>}</div>;
- return <section className="panel"><header className="panel-header"><h2>Глобальный доступ к проектам</h2></header><div className="panel-body react-editor-body">
+ return <div className="panel panel-body react-editor-body">
   {status?.access_error?<><p className="settings-feedback" data-error="true">{status.access_error}</p><button disabled={action.pending} onClick={()=>void action.perform('/local/access',{enabled:false})}>Сбросить состояние</button></>:status&&<>
    <Switch label="Разрешить работу с проектами" checked={!!status.workspace_access} disabled={disabled} help="Общий защитный переключатель Client. Разрешения каждой ноды по-прежнему проверяются отдельно." onChange={async enabled=>{if(await confirmAction(enabled?'Разрешить работу согласно выданным разрешениям?':'Остановить текущие рабочие сессии всех проектов?'))void action.perform('/local/access',{enabled});}}/>
   </>}
   {status?.compute_nodes?.some(n=>n.failed_cleanup)&&<p className="settings-feedback" data-error="true">Ошибка завершения рабочей сессии. Проверь проект и перезапусти Client.</p>}
   {action.error&&<p className="settings-feedback" data-error="true">{action.error}</p>}
- </div></section>;
+ </div>;
 }
 const piPhases:Record<string,string>={validating:'Проверка Node.js',resolving:'Разрешение зависимостей',installing:'Установка пакетов',verifying:'Проверка файлов',checking:'Проверка Pi в песочнице',publishing:'Активация версии',completed:'Установка завершена',failed:'Ошибка установки'};
 export function ClientPiRuntime({status}:{status?:Status}){
