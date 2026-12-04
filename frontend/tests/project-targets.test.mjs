@@ -62,3 +62,5 @@ test('Work uses authoritative API and WebUI node model catalogs without duplicat
  status.projects[0].api_grants=[];
  assert.deepEqual(projectTargets(status,'p','work'),[]);
 });
+
+test('Compute routing profile filters Chat and Work',()=>{const status={workspace_access:true,projects:[{id:'p',enabled:true,worker_nodes:['pc:b']}],execution_nodes:[{id:'pc:b',name:'PC',kind:'computer',execution_enabled:true,project_ids:['p']}],compute_nodes:[{node_id:'pc:b',online:true,compute_status:{routing_profile:'rustingstrata',ollama:{catalog:{names:['local']}},rustingstrata:{catalog:{names:['local']}}}}]};assert.deepEqual(projectTargets(status,'p','chat')[0].models,['rustingstrata::local']);assert.deepEqual(projectTargets(status,'p','work')[0].models,['rustingstrata::local']);status.compute_nodes[0].compute_status.routing_profile='ollama';assert.deepEqual(projectTargets(status,'p')[0].models,['local']);});

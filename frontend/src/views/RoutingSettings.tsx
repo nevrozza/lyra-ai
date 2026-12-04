@@ -51,5 +51,5 @@ export function RoutingSettings({data,mode}: { data: Metrics; mode: RoutingMode 
         <div className="model-actions"><button className="unload" type="submit" disabled={!canControlModels()||action.pending||!changed||(current.strategy==='single'&&!current.single)}>Применить</button>{dirty&&<button type="button" className="unload" disabled={action.pending} onClick={()=>setDraft({})}>Отменить изменения</button>}</div>
         {action.error&&<p className="settings-feedback" data-error="true">{action.error}</p>}
       </form>}
-    </QueryState><BenchmarkAnalysis key={mode} mode={mode}/></div></section>;
+    </QueryState>{current?.strategy==='tiers'&&<BenchmarkAnalysis key={mode} mode={mode}/>}</div></section>;
 }

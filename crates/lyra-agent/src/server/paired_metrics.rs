@@ -65,6 +65,7 @@ async fn snapshot(app: &Arc<App>, host: &Host, device: &str) -> Value {
         .chain(metrics.models.iter().flatten().take(32).map(|model|model.name.clone()))
         .chain(resident["model"].as_str().map(str::to_owned));
     let labels=paired_labels(&app.catalog_cache.lock().await.display_labels(),advertised);
+    let (routing, strategy) = app.project_models.snapshot().await;
     let (active, busy) = app.global_activity();
     let viewer_enabled = host.viewer_enabled_for(device);
     json!({
@@ -72,6 +73,9 @@ async fn snapshot(app: &Arc<App>, host: &Host, device: &str) -> Value {
         "text_stream": true,
         "text_system": true,
         "client_pi": true,
+        "routing_profile": routing,
+        "model_strategy": strategy.strategy,
+        "primary_model": strategy.single.as_ref().filter(|_|strategy.strategy==super::ai_settings::ModelStrategy::Single),
         "thinking_override_supported": true,
         "inference_model_labels": labels,
         "active_tasks": active,
