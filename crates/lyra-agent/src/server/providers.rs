@@ -300,18 +300,7 @@ impl Provider {
         }
         let record = super::models::model_settings(app, model)?;
         let tokens = self.validate_preferred_context(model, requested.or(record.context_tokens), estimate.as_ref())?;
-        if !text_only {
-            if self == Self::RustingStrata && record.tools_unsupported() {
-                return Err(format!("{model}: RustingStrata rejected native tools. Select another model or rerun the Pi check after updating the engine. Chat remains available."));
-            }
-            if record.pi_check == Some(false) {
-                return Err(match self {
-                    Self::RustingStrata => format!("{model} failed Lyra's Pi check. Repeat the check or select another model."),
-                    Self::Ollama if dashboard => format!("Модель {model} не прошла проверку Pi для режима Work. Выберите другую модель, повторите проверку или переключитесь на Chat."),
-                    Self::Ollama => format!("{model} failed Lyra's Pi benchmark. Choose another model or rerun the Pi benchmark in Lyra."),
-                });
-            }
-        }
+        // Historical Compute Pi checks are not admission evidence for Client-owned Work.
         Ok((tokens, capability.effective(record.think), record.code_mode))
     }
 

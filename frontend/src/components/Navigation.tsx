@@ -1,6 +1,6 @@
 import type {ReactNode} from 'react';
 import type {View} from '../state/navigation';
-type NavView=View|'connection'|'sidebar';
+type NavView=View|'connection'|'sidebar'|'tools';
 export function NavIcon({view}:{view:NavView}){
   const paths:Record<NavView,ReactNode>={
     projects:<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v10H3z"/>,

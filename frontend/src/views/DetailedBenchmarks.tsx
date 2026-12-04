@@ -1,5 +1,5 @@
 import {memo,useState,type ReactNode} from 'react';
-import {useModelMutation,type AgentReport,type FixedComparison,type Trial} from '../state/model-data';
+import {type AgentReport,type FixedComparison,type Trial} from '../state/model-data';
 import {comparableCodeMode,countEvidence,relativeChange,scenarioTitles,scenarios,totalTokens} from '../state/benchmark-evidence';
 const num=(n?:number|null)=>n==null||!Number.isFinite(n)?'—':n.toLocaleString('ru-RU',{maximumFractionDigits:1});
 const ms=(n?:number|null)=>n==null?'—':n<1000?num(n)+' мс':num(n/1000)+' с';
@@ -37,10 +37,8 @@ function TrialCell({sample}:{sample?:Trial}){
     {sample.answer_format==='fenced_json'&&<small>JSON в блоке</small>}<Answer sample={sample}/>
   </>:'—'}</td>;
 }
-export const AgentResults=memo(function AgentResults({report,name,blocked}:{report:AgentReport;name:string;blocked:boolean}){
-  const [scenario,setScenario]=useState<string>('file_filter');
+export const AgentResults=memo(function AgentResults({report}:{report:AgentReport}){
   const [tab,setTab]=useState<'code'|'scenarios'|'long'>('code');
-  const action=useModelMutation();
   const comparable=comparableCodeMode(report);
   const fields:[string,(sample?:Trial)=>string][]=[
     ['Результат',s=>s?s.passed?'✓ Пройден':'✕ Не пройден':'—'],['Проверки',s=>s?num(s.checks_passed)+'/'+num(s.checks_total):'—'],
@@ -71,9 +69,6 @@ export const AgentResults=memo(function AgentResults({report,name,blocked}:{repo
       {(report.trials??[]).map((t,i)=><tr key={i}><th scope="row">{scenarioTitles[t.scenario]??t.scenario} · {t.repeat}{report.scenario_recommendations?.[t.scenario]&&<p className="secondary">Лучше {report.scenario_recommendations[t.scenario].toUpperCase()}</p>}</th><TrialCell sample={t.off}/><TrialCell sample={t.on}/></tr>)}
       {(report.review_samples??[]).map((sample,i)=><tr key={'review'+i}><th scope="row">Ревью · {i+1}</th><TrialCell sample={sample}/><td>—</td></tr>)}
     </Table>}</Lazy>
-    {report.scenario==='agent_suite_v4'&&<div className="react-composer-actions"><select aria-label="Сценарий" value={scenario} onChange={e=>setScenario(e.target.value)}>{scenarios.map(id=><option key={id} value={id}>{scenarioTitles[id]}</option>)}</select>
-      <button type="button" className="unload" disabled={blocked||action.pending} onClick={()=>void action.perform('/model/benchmark/scenarios',{scenarios:[scenario]},name)}>Повторить сценарий</button></div>}
-    {action.error&&<p className="settings-feedback" data-error="true">{action.error}</p>}
     </>}
     {tab==='long'&&<Lazy initialOpen label="Длинный контекст · профиль">{()=> <><p className="secondary">{report.long_context_skip_reason??'Проверка фактического заполнения окна'}</p>
       {!!report.long_context_profile?.length?<Table head={['Цель','Факт','Проверки','Prefill / генерация','VRAM / RAM Δ','Время']}>{report.long_context_profile.map((p,i)=><tr key={i}><th>{p.target_percent}%</th><td>{num(p.actual_percent)}% · {num(p.input_tokens)} ток.{!p.fill_verified&&<p>Не подтверждено</p>}</td><TrialCell sample={p}/><td>{num(p.prefill_tokens_per_second)} / {num(p.generation_tokens_per_second)}</td><td>{mem(p.memory?.gpu_peak_delta_bytes)} / {mem(p.memory?.ram_peak_delta_bytes)}</td><td>{ms(p.elapsed_ms)} · попыток {p.attempts??'—'}</td></tr>)}</Table>:report.long_context?<Table head={['Сценарий','Результат']}><tr><th>Старый замер</th><TrialCell sample={report.long_context}/></tr></Table>:<p>Нет результатов.</p>}

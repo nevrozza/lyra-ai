@@ -1,5 +1,5 @@
 import { validDevice } from '../api/scope.ts';
-export const views = ['projects', 'models', 'system', 'tools', 'overview'] as const;
+export const views = ['projects', 'models', 'system', 'overview'] as const;
 export type View = typeof views[number];
 export function isView(value: unknown): value is View {
   return typeof value === 'string' && (views as readonly string[]).includes(value);

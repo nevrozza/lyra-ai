@@ -5,39 +5,6 @@ use axum::http::{HeaderMap, StatusCode};
 use crate::{benchmark, context, ollama, run};
 use super::{App, benchmark_v5, models::matches_selection, providers::{ModelRef, Provider}, rustingstrata};
 
-pub(super) async fn start_code_mode_comparison(
-    app: Arc<App>, model: String, headers: Option<HeaderMap>, scenarios:Option<Vec<String>>,
-) -> StatusCode {
-    let selected=match scenarios {None=>None,Some(names)=>{
-        if names.is_empty()||names.len()>7{return StatusCode::BAD_REQUEST;}
-        let mut result=Vec::new();for name in names {let Some(s)=benchmark::tasks::Scenario::from_id(&name) else{return StatusCode::BAD_REQUEST;};if result.contains(&s){return StatusCode::BAD_REQUEST;}result.push(s);}Some(result)
-    }};
-    let admission = app.context_admission.lock().await;
-    if app.other_scope_busy() || app.task.borrow().busy() { return StatusCode::CONFLICT; }
-    let store = app.clone();
-    let target = model.clone();
-    let valid = tokio::task::spawn_blocking(move || {
-        let engine = ModelRef::parse(&target)?.provider;
-        if !engine.catalog(&store)?.contains(&target) { return Err("Model is not installed".into()); }
-        checked_runners(&store, &[target]).map(|_| ())
-    }).await;
-    if !matches!(valid, Ok(Ok(()))) { return StatusCode::CONFLICT; }
-    if !app.task.send_if_modified(|snapshot| {
-        headers.as_ref().is_none_or(|h| matches_selection(snapshot, h))
-            && snapshot.begin_benchmark_profile(model.clone())
-    }) { return StatusCode::CONFLICT; }
-    drop(admission);
-    tokio::spawn(async move {
-        let result = benchmark_v5::run_agent_only(&app, &model, selected).await;
-        let result = if result.is_err() {
-            cleanup_result(result, isolate_benchmark(&app, vec![model]).await).0
-        } else { result };
-        app.metrics.lock().await.invalidate();
-        app.task.send_modify(|snapshot| snapshot.finish_benchmark(result));
-    });
-    StatusCode::ACCEPTED
-}
-
 async fn run_full_profile(app: &Arc<App>, model: String, quick: bool) -> Result<(), String> {
     let store = app.clone();
     let source = model.clone();

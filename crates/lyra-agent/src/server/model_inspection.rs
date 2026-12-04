@@ -136,12 +136,9 @@ fn strata_score_identity(record: &benchmark::Record, current: Option<&str>) -> O
     Some(recorded == current?)
 }
 
-fn tool_status(record: &benchmark::Record, advertised: Option<bool>) -> &'static str {
-    if record.tools_unsupported() || advertised == Some(false) { "unsupported" }
-    else if record.pi_check == Some(true) { "verified" }
-    else if record.pi_check == Some(false) { "failed" }
-    else if advertised == Some(true) { "advertised" }
-    else { "unknown" }
+fn tool_status(_record: &benchmark::Record, advertised: Option<bool>) -> &'static str {
+    // Old Compute Pi evidence does not establish Client agent compatibility.
+    match advertised { Some(false) => "unsupported", Some(true) => "advertised", None => "unknown" }
 }
 
 // Keep the same compact evidence keys and redaction behavior for catalog

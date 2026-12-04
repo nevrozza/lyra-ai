@@ -67,7 +67,7 @@ export const BenchmarkResults = memo(function BenchmarkResults({ record, name, b
       {(record.memory_profile?.stopped_reason??record.provider_profile?.stopped_reason)&&<details><summary>Диагностика прогона</summary><p className="secondary">{record.memory_profile?.stopped_reason??record.provider_profile?.stopped_reason}</p></details>}</section>:record.provider_performance?<NativeSample record={record}/>:<p className="secondary">Нет сохранённых замеров контекста.</p>)}
     {subtab==='performance'&&<>{fixed?<FixedReport report={fixed}/>:<p className="secondary">{record.memory_profile||record.provider_profile||record.provider_performance?'Старые замеры несопоставимы по методике с V5.':'Нет результатов производительности.'}</p>}{(record.provider_performance||record.provider_profile?.points.length||record.memory_profile?.points.length)&&<details className="benchmark-legacy-diagnostics"><summary>Нативные замеры движка (не для сравнения)</summary><NativeSample record={record}/></details>}</>}
     </>}
-    {tab==='full'&&<><NativeLongContext record={record}/>{report&&<details><summary>Предыдущие агентные замеры (Pi)</summary><AgentResults report={report} name={name} blocked={blocked}/></details>}</>}
+    {tab==='full'&&<><NativeLongContext record={record}/>{report&&<details><summary>Предыдущие агентные замеры (Pi)</summary><AgentResults report={report}/></details>}</>}
     {tab==='runtime'&&<EvidenceBody name={name} blocked={blocked}/>}
     </Dialog>}
     {!fixed && !rows.length && !report && !native && <p className="secondary">Нет сохранённых замеров.</p>}
