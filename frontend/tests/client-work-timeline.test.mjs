@@ -25,3 +25,16 @@ test('Intermediate assistant text splits activity blocks without reordering tool
  assert.deepEqual(blocks.map(b=>b.kind),['activity','message','activity']);
  assert.equal(blocks[1].message.text,'intermediate');
 });
+
+test('tool argument and execution durations survive live-to-saved conversion',()=>{
+ const rows=[{kind:'tool',id:'w',phase:'returned',name:'write',target:'a.rs',status:'ok',argument_bytes:100,generation_ms:3200,execution_ms:12}];
+ for(const live of [true,false]){
+  const {entries,liveTools}=workTimeline(rows,'model','message',live);
+  assert.equal(entries[0].tool.generation_ms,3200);
+  assert.equal(entries[0].tool.execution_ms,12);
+  assert.deepEqual(Object.keys(liveTools),[]);
+ }
+ const pending=workTimeline([{...rows[0],phase:'generating',execution_ms:undefined}],'model','message',true);
+ assert.equal(pending.liveTools['message:w'].generation_ms,3200);
+ assert.equal(pending.liveTools['message:w'].execution_ms,undefined);
+});
