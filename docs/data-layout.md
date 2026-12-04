@@ -46,6 +46,7 @@ The installed Pi generation directory remains a sibling of the private data dire
 | `resource-settings.json` | `settings/resource-settings.json` |
 | `rustingstrata.json` | `settings/rustingstrata.json` |
 | `model-catalog.json` | `models/model-catalog.json` |
+| `model-aliases.json` | `models/model-aliases.json` |
 | `runtime-profiles.json` | `models/runtime-profiles.json` |
 | `project-models.json` | `models/project-models.json` |
 | `model-benchmarks.json` | `benchmarks/model-benchmarks.json` |
