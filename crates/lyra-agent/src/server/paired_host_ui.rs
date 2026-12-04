@@ -2,7 +2,7 @@
 //! The parent local_only middleware verifies the actual peer, Host and Origin.
 //! The authenticated LAN RPC listener never mounts these routes.
 use std::sync::Arc;
-use axum::{Json, Router, extract::State, http::StatusCode, routing::{get, post}};
+use axum::{Json, Router, extract::{State,Query}, http::StatusCode, routing::{get, post}};
 use serde::Deserialize;
 use serde_json::Value;
 use super::{App, paired_host::{Access, Config}};
@@ -24,8 +24,11 @@ pub(super) fn routes(state: Shared) -> Router<Arc<App>> {
         .with_state(state)
 }
 
-async fn client_view(State(access):State<Shared>)->Result<Json<Value>,Error>{
-    access.client_mirror().map(Json).ok_or((StatusCode::CONFLICT,"Client mirror unavailable".into()))
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MirrorQuery { device_id:String }
+async fn client_view(State(access):State<Shared>,Query(query):Query<MirrorQuery>)->Result<Json<Value>,Error>{
+    access.client_mirror(&query.device_id).map(Json).ok_or((StatusCode::CONFLICT,"Client mirror unavailable".into()))
 }
 
 async fn status(State(access): State<Shared>) -> Json<Value> {
@@ -49,17 +52,23 @@ async fn cancel_pairing_code(State(access): State<Shared>) -> StatusCode {
     StatusCode::NO_CONTENT
 }
 
-async fn revoke(State(access): State<Shared>) -> Result<StatusCode, Error> {
-    access.revoke().await.map_err(failed)?;
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Revoke { device_id:Option<String> }
+async fn revoke(State(access): State<Shared>,Json(input):Json<Revoke>) -> Result<StatusCode, Error> {
+    access.revoke(input.device_id).await.map_err(failed)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Enabled { enabled: bool }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EngineControl { device_id:String, enabled:bool }
 
-async fn engine_control(State(access): State<Shared>, Json(input): Json<Enabled>) -> Result<StatusCode, Error> {
-    access.engine_control(input.enabled).await.map_err(failed)?;
+async fn engine_control(State(access): State<Shared>, Json(input): Json<EngineControl>) -> Result<StatusCode, Error> {
+    access.engine_control(&input.device_id,input.enabled).await.map_err(failed)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
