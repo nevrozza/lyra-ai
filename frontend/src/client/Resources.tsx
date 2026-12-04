@@ -78,8 +78,11 @@ export function ClientMcp({status}:{status?:Status}){
     catch(e){setError(e instanceof Error?e.message:String(e));}finally{setPending(false);}
   }
   return <section className="panel"><header className="panel-header"><h2>Локальный MCP</h2></header><div className="panel-body react-editor-body"><code>{status?.endpoint??'—'}</code><p className="secondary">HTTP MCP с Bearer-авторизацией. Токен хранится в переменной LYRA_CLIENT_TOKEN. Для длительных вызовов (enqueue/await) рекомендуемый таймаут MCP-клиента — 3600 секунд; название параметра зависит от клиента.</p>
-    {status&&config?<><pre className="react-message-text">{config}</pre><button className="unload" onClick={()=>setConfig('')}>Скрыть</button></>:<button className="unload" disabled={!status||pending} onClick={()=>void reveal()}>Показать настройки подключения</button>}
-    <div className="client-item react-editor-body"><strong>Боковая панель</strong><a href="?view=sidebar" target="_blank" rel="noopener noreferrer">{location.origin+location.pathname+'?view=sidebar'}</a><p className="secondary">Компактный интерфейс проектов и чатов.</p></div>
+    {status&&config&&<pre className="react-message-text">{config}</pre>}
+    <div className="react-composer-actions client-mcp-actions">
+      {status&&config?<button className="unload" onClick={()=>setConfig('')}>Скрыть</button>:<button className="unload" disabled={!status||pending} onClick={()=>void reveal()}>Показать настройки подключения</button>}
+      <a className="client-sidebar-link" href="/?view=sidebar" target="_blank" rel="noopener noreferrer" title="Открыть компактный интерфейс проектов и чатов">Боковая панель<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M7 17 17 7M7 7h10v10"/></svg></a>
+    </div>
     {error&&<p className="settings-feedback" data-error="true">{error}</p>}
   </div></section>;
 }

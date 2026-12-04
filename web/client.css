@@ -289,3 +289,10 @@
 .client-model-context-controls{display:flex;align-items:end;gap:7px;flex-wrap:wrap;}
 .client-model-context-controls label{display:grid;gap:4px;flex:0 1 160px;min-width:0;}
 .client-model-context-controls button{min-height:30px;padding:5px 10px;}
+
+/* The sidebar is a companion link, not a separate settings card. */
+.client-mcp-actions{column-gap:12px;row-gap:8px;}
+.client-sidebar-link{display:inline-flex;align-items:center;gap:4px;padding:4px 0;color:var(--muted);font-size:.82rem;text-decoration:none;}
+.client-sidebar-link:visited{color:var(--muted);}
+.client-sidebar-link:hover,.client-sidebar-link:focus-visible{color:var(--text);text-decoration:underline;text-underline-offset:3px;}
+.client-sidebar-link svg{flex:none;}
