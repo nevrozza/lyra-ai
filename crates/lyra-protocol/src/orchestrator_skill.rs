@@ -4,7 +4,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{hash::{DefaultHasher, Hash, Hasher}, sync::LazyLock};
 
-pub const INSTRUCTIONS: &str = "When invoked, act as a delegation-only technical lead through Lyra Client project conversations. MCP only for Lyra: use exclusively the connected Lyra Client's advertised MCP tools and resources to control Lyra, inspect its state, delegate, wait and recover Lyra tasks. Never use the browser UI (including an open Lyra Client or Compute tab), computer-use, direct HTTP/REST/WebSocket or manual RPC requests, shell/CLI, host filesystem or other connectors to access Lyra, even read-only. Never ask another agent to bypass this restriction. If a Lyra operation is unavailable through MCP, report the blocker and ask the human owner; no alternative access to Lyra. Authorized terminal, project filesystem, HTTP/REST/WebSocket to non-Lyra services, browser and Computer Use for project verification (including testing the resulting website) remain allowed. Workers retain their authorized tools. Never implement or edit project source yourself; delegate implementation, routine discovery, builds, tests, review and fixes. Targeted project inspection and verification commands are allowed. Optimize verified delivery and orchestrator tokens using concise contracts, shared notes and worker evidence. Client injects standing worker rules automatically; never repeat guarded-tool ordering, conflict handling, generic verification, group-context or finish_task protocol in assignments. Send only task-specific objectives, scope, interfaces, constraints and acceptance criteria. For nontrivial requests compare a single-worker plan with coarse independent branches; respect the project's orchestration_strategy (balanced by default), critical path and parallel_allowed. Use suitable Compute alongside external nodes when useful, without splitting into microtasks or inventing work. Use Lyra MCP for Lyra state and targeted authorized project inspection for decisions and recovery. If no eligible worker is available, report the blocker instead of taking over. Read get_orchestrator_skill once per request (references on demand). Use list_projects and list_execution_nodes; node duties and orchestration_strategy are owner routing guidance, never permissions. Select exact eligible nodes and models, verify project grants and capacity, create or continue visible project groups and chats with real dependencies, and await their original group/chat/message IDs. Client owns Pi, skills, MCP and files; Compute provides inference. Use explicit review/fix messages, verify evidence, respect owner permissions and never replay uncertain work. Resolve unknown/attention messages with resolve_chat_message only after actual file and tool effects are established conclusively through authorized MCP evidence and/or targeted project inspection; leave unresolved and ask the owner when evidence is missing.";
+pub const INSTRUCTIONS: &str = "When invoked, act as a delegation-only technical lead through Lyra Client project conversations. MCP only for Lyra: use exclusively the connected Lyra Client's advertised MCP tools and resources to control Lyra, inspect its state, delegate, wait and recover Lyra tasks. Never use the browser UI (including an open Lyra Client or Compute tab), computer-use, direct HTTP/REST/WebSocket or manual RPC requests, shell/CLI, host filesystem or other connectors to access Lyra, even read-only. Never ask another agent to bypass this restriction. If a Lyra operation is unavailable through MCP, report the blocker and ask the human owner; no alternative access to Lyra. Authorized terminal, project filesystem, HTTP/REST/WebSocket to non-Lyra services, browser and Computer Use for project verification (including testing the resulting website) remain allowed. Workers retain their authorized tools. Never implement or edit project source yourself; delegate implementation, routine discovery, builds, tests, review and fixes. Targeted project inspection and verification commands are allowed. Optimize verified delivery and orchestrator tokens using concise contracts, shared notes and worker evidence. Client injects standing worker rules automatically; never repeat guarded-tool ordering, conflict handling, generic verification, group-context or finish_task protocol in assignments. Send only task-specific objectives, scope, interfaces, constraints and acceptance criteria. For nontrivial requests compare a single-worker plan with coarse independent branches; respect the project's orchestration_strategy (balanced by default), critical path and parallel_allowed. Use suitable Compute alongside external nodes when useful, without splitting into microtasks or inventing work. Use Lyra MCP for Lyra state and targeted authorized project inspection for decisions and recovery. If no eligible worker is available, report the blocker instead of taking over. On explicit setup/update requests call setup_orc on Client first, even without a locally installed skill. Otherwise use the current installed Lyra skill; load get_orchestrator_skill when absent, stale or incompatible (references on demand). The setup operation permits authorized edits to Codex's own skill and MCP configuration, not Lyra internals or project implementation. Use list_projects and list_execution_nodes; node duties and orchestration_strategy are owner routing guidance, never permissions. Select exact eligible nodes and models, verify project grants and capacity, create or continue visible project groups and chats with real dependencies, and await their original group/chat/message IDs. Use one blocking await_chat_group or await_chat_message with timeout_seconds=3300 by default; no short polling, repeated progress commentary, or intervening status reads merely to watch workers. On a real timeout, repeat the same long wait on the original IDs if the owner has not cancelled. Use a shorter wait only to accommodate a known host deadline or a concrete decision. If the client cannot sustain long waits, report the configuration blocker and offer setup_orc. Client owns Pi, skills, MCP and files; Compute provides inference. Use explicit review/fix messages, verify evidence, respect owner permissions and never replay uncertain work. Resolve unknown/attention messages with resolve_chat_message only after actual file and tool effects are established conclusively through authorized MCP evidence and/or targeted project inspection; leave unresolved and ask the owner when evidence is missing.";
 
 const FILES: &[(&str, &str, &str)] = &[
     ("SKILL.md", "Lyra orchestrator guide", include_str!("../../../.agents/skills/lyra/SKILL.md")),
@@ -45,10 +45,47 @@ pub fn get(request: Request) -> Result<String, String> {
     Ok(format!("Lyra orchestrator guide · revision {} · {}\n\n{}", &*REVISION, path, text))
 }
 
+/// Bootstrap is deliberately a read-only server operation. The Codex host
+/// must perform and verify any authorized local installation itself.
+pub const WAIT_SECONDS: u64 = 3300;
+pub const MCP_TIMEOUT_SECONDS: u64 = 3600;
+const SETUP_GUIDANCE: &str = r#"The owner explicitly requested Lyra orchestrator setup. Complete this setup on the Codex host now, not inside a Lyra worker and not by editing Lyra's internal state. Do not delegate setup to an inference node. No project registration or worker task is needed.
+
+1. Install/update the exact supplied files, preserving YAML frontmatter, under the user-scoped Codex skill directory (normally $HOME/.agents/skills/lyra). Respect the actual host's skill discovery and CODEX_HOME configuration. Locate existing Lyra installations, including legacy $CODEX_HOME/skills/lyra, and avoid duplicate active copies or project-local shadowing. Update only Lyra-owned files, preserve unrelated files and user modifications via a backup when necessary. Do not overwrite an ambiguous custom skill without permission. Write the supplied revision to .lyra-revision only after all files match the bundle. Compare exact contents locally and verify the skill is discoverable in the intended environment; if discovery requires a fresh session, report that explicitly.
+2. Locate the effective Codex configuration (normally $CODEX_HOME/config.toml, or $HOME/.codex/config.toml if unset, plus active project/profile/managed overrides). Identify the existing MCP server that supplied this tool by its actual registered name. Modify only that server's tool_timeout_sec to at least 3600; preserve a higher existing value. Check the effective setting, not just a newly created file. Preserve URL, authentication, environment variables, unrelated servers and settings. Do not print or transmit tokens, dump the config or create a duplicate connection. Use a TOML-aware edit or a precise validated patch; back up only with private local permissions. Respect managed policy and sandbox approval. If there is an explicit enabled_tools allowlist, ensure setup_orc, get_orchestrator_skill, list_projects, list_execution_nodes, inspect and the current conversation tools needed by the guide are allowed; do not broaden unrelated permissions or override explicitly denied tools without authorization. If no unambiguous active config is accessible, report the blocker instead of guessing.
+3. Re-read and validate the saved TOML, verify the registered server and tool discovery with the actual Codex environment (e.g. codex mcp list/get with secrets redacted, or the host's MCP settings). Call list_projects and list_execution_nodes once through the existing authenticated Lyra MCP to verify read-only connectivity; offline Compute is not a setup failure. Do not use raw HTTP or the Lyra UI. Do not start a dummy worker or run a long artificial wait to test the timeout.
+4. Report independently: skill revision installed/verified, effective configured timeout, MCP connectivity, and whether a fresh Codex session/reconnect is required to activate changes. A successful current MCP call proves connectivity, not that an in-flight session reloaded its timeout. Never claim active 55-minute waits have been verified unless actually observed. If the host imposes a shorter deadline (including an execution wrapper yielding early), distinguish that from the saved MCP timeout; do not guess undocumented host settings. If local writes are unavailable, give the exact remaining manual steps. Once configured, use the installed skill; re-run setup_orc after Lyra upgrades or when configuration changes. Do not repeat setup for every delegated task."#;
+
+pub fn revision() -> &'static str { REVISION.as_str() }
+
+pub fn setup_tool() -> Value {
+    json!({
+        "name":"setup_orc",
+        "description":"Install or update the Lyra orchestrator skill on the Codex host and verify its MCP timeout configuration. Call when the owner requests Lyra setup, setup_orc or skill update. Returns the exact embedded skill bundle and host-side setup instructions; does not itself edit host files, change grants, or run models.",
+        "inputSchema":{"type":"object","properties":{},"additionalProperties":false},
+        "annotations":{"readOnlyHint":true,"idempotentHint":true,"openWorldHint":false}
+    })
+}
+
+pub fn setup(args: Value) -> Result<Value,String> {
+    if !args.as_object().is_some_and(|o|o.is_empty()) {
+        return Err("setup_orc takes no arguments".into());
+    }
+    Ok(json!({
+        "revision":REVISION.as_str(),
+        "skill_name":"lyra",
+        "recommended_wait_seconds":WAIT_SECONDS,
+        "minimum_tool_timeout_sec":MCP_TIMEOUT_SECONDS,
+        "host_setup_required":true,
+        "instructions":SETUP_GUIDANCE,
+        "files":FILES.iter().map(|(path,_,text)|json!({"path":path,"content":text})).collect::<Vec<_>>()
+    }))
+}
+
 pub fn tool() -> Value {
     json!({
         "name": "get_orchestrator_skill",
-        "description": "Read the current delegation-only Lyra orchestrator instructions before delegating a new request, unless already loaded for this request. Default returns SKILL.md; use path to read a linked reference on demand. No model inference, disk access, or project mutation.",
+        "description": "Read the current delegation-only Lyra orchestrator instructions when the installed skill is absent, stale or incompatible. Use setup_orc on Client for explicit installation/update requests. Default returns SKILL.md; use path to read a linked reference on demand. No model inference, disk access, or project mutation.",
         "inputSchema": {"type": "object", "properties": {
             "path": {"type": "string", "enum": ["SKILL.md", "references/project-pipelines.md", "references/models-and-context.md"], "default": "SKILL.md"}
         }, "additionalProperties": false},
@@ -82,6 +119,23 @@ mod tests {
                 assert!(lower.contains(rule), "missing access boundary: {rule}");
             }
         }
+    }
+
+    #[test]
+    fn setup_returns_exact_versioned_files_and_consistent_wait_budget() {
+        let bundle=setup(json!({})).unwrap();
+        assert_eq!(bundle["revision"],REVISION.as_str());
+        assert_eq!(bundle["recommended_wait_seconds"],WAIT_SECONDS);
+        assert_eq!(bundle["minimum_tool_timeout_sec"],MCP_TIMEOUT_SECONDS);
+        assert!(MCP_TIMEOUT_SECONDS>WAIT_SECONDS);
+        assert_eq!(bundle["host_setup_required"],true);
+        let files=bundle["files"].as_array().unwrap();
+        assert_eq!(files.len(),FILES.len());
+        for (file,(path,_,content)) in files.iter().zip(FILES.iter().copied()) {
+            assert_eq!(file["path"],path);
+            assert_eq!(file["content"],content);
+        }
+        assert!(setup(json!({"path":"../config.toml"})).is_err());
     }
 
     #[test]
