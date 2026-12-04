@@ -162,10 +162,12 @@ async fn run(app:Arc<App>,requested:String,mut body:Value,expected:u32,work:bool
             let value=tokio::select!{result=broker.pull(Some(1))=>result?,_=stopped(stop)=>return Ok(false)};
             if value["done"]==true{return Ok(true)}
             let chunk=value["chunk"].as_str().ok_or("Invalid local inference chunk")?;
-            if first_chunk_ms.is_none(){first_chunk_ms=Some(submitted.elapsed().as_millis());}
+            if first_chunk_ms.is_none(){
+                first_chunk_ms=Some(submitted.elapsed().as_millis());
+                app.task.send_modify(|s|{s.set_delegation_phase(id,RunPhase::Generating);});
+            }
             encoded_bytes=encoded_bytes.saturating_add(chunk.len());
             if encoded_bytes>12*1024*1024{return Err("Local inference stream size limit reached".into())}
-            app.task.send_modify(|s|{s.set_delegation_phase(id,RunPhase::Generating);});
             // Bound backpressure: a disconnected or stalled reader cannot
             // leave a full buffer and a model reservation indefinitely.
             tokio::select!{
