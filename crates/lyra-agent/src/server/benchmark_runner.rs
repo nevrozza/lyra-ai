@@ -59,8 +59,9 @@ async fn run_full_profile(app: &Arc<App>, model: String, quick: bool) -> Result<
     result?;
     app.task.send_modify(run::Snapshot::model_record_changed);
     if app.task.borrow().benchmark_stop_requested() { return Ok(()); }
+    if quick { return Ok(()); }
     let (tokens, source) = benchmark_v5::benchmark_context(app, &model).await?;
-    benchmark_v5::run_pi_stage(app, &model, quick, tokens, source).await
+    benchmark_v5::run_native_long_context(app, &model, tokens, source).await
 }
 
 pub(super) async fn start_ordered_benchmark_batch(

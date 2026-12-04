@@ -75,6 +75,8 @@ pub struct Record {
     pub(crate) think: Option<ollama::Think>,
     pub code_mode: bool,
     pub code_mode_benchmark: Option<CodeModeBenchmark>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) native_long_context: Option<long_context::Profile>,
     pub latest: Option<Measurement>,
     pub memory_profile: Option<MemoryProfile>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -809,7 +811,7 @@ impl Store {
             (record.memory_profile.is_some() || record.latest.is_some()
                 || record.provider_performance.is_some() || record.provider_profile.is_some() || record.code_mode_benchmark.is_some()
                 || record.pi_check.is_some() || record.pi_check_error.is_some()
-                || record.fixed_comparison.is_some()).then(|| name.clone())
+                || record.fixed_comparison.is_some() || record.native_long_context.is_some()).then(|| name.clone())
         }).collect())
     }
 
@@ -822,7 +824,7 @@ impl Store {
     }
 
     fn benchmark_revision(records:&Records)->io::Result<String>{
-        let data: BTreeMap<_,_>=records.iter().filter(|(_,r)|r.latest.is_some()||r.memory_profile.is_some()||r.provider_performance.is_some()||r.provider_profile.is_some()||r.code_mode_benchmark.is_some()||r.pi_check.is_some()||r.pi_check_error.is_some()||r.fixed_comparison.is_some()).map(|(name,r)| {
+        let data: BTreeMap<_,_>=records.iter().filter(|(_,r)|r.latest.is_some()||r.memory_profile.is_some()||r.provider_performance.is_some()||r.provider_profile.is_some()||r.code_mode_benchmark.is_some()||r.pi_check.is_some()||r.pi_check_error.is_some()||r.fixed_comparison.is_some()||r.native_long_context.is_some()).map(|(name,r)| {
             let mut data = json!({"latest":r.latest,"memory_profile":r.memory_profile,"agent":r.code_mode_benchmark,"pi":r.pi_check,"pi_error":r.pi_check_error,"thinking":r.think,"context":r.context_tokens});
             // Preserve existing Ollama analysis revisions; include provider-specific
             // speed measurements only when actually present.
@@ -831,6 +833,7 @@ impl Store {
             }
             if let Some(profile) = &r.provider_profile { data["provider_profile"] = json!(profile); }
             if let Some(comparison) = &r.fixed_comparison { data["fixed_comparison"] = comparison.clone(); }
+            if let Some(profile) = &r.native_long_context { data["native_long_context"] = json!(profile); }
             (name, data)
         }).collect();
         Ok(stable_revision(&serde_json::to_vec(&json!({"data":data,"environment":tasks::environment(None)})).map_err(io::Error::other)?))
@@ -967,6 +970,13 @@ impl Store {
         })
     }
 
+    pub(crate) fn save_native_long_context(&self, model: String, profile: long_context::Profile) -> io::Result<()> {
+        self.update(|records| {
+            records.entry(model).or_default().native_long_context = Some(profile);
+            true
+        })
+    }
+
     pub fn save_profile(&self, model: String, profile: MemoryProfile) -> io::Result<()> {
         self.update(|records| {
             records.entry(model).or_default().memory_profile = Some(profile);
@@ -1050,6 +1060,26 @@ fn provider_benchmark_files_are_independent() {
     assert_eq!(ollama.get("same-model").unwrap().pi_check, Some(true));
     assert_eq!(strata.get("same-model").unwrap().pi_check, Some(false));
     assert!(temp.path().join("custom-rustingstrata.json").is_file());
+}
+
+#[cfg(test)]
+#[test]
+fn native_long_context_does_not_change_pi_evidence() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::new(Some(temp.path().join("benchmarks.json")));
+    store.save_pi_check("model".into(), Ok(false)).unwrap();
+    store.save_native_long_context("model".into(), long_context::Profile {
+        protocol: "native_long_context_v1".into(),
+        measured_at_unix: 1,
+        context_tokens: 4096,
+        context_source: "manual".into(),
+        points: vec![long_context::Point::new(4096, 25, 100, 1)],
+        stopped_reason: None,
+    }).unwrap();
+    let record = store.get("model").unwrap();
+    assert_eq!(record.pi_check, Some(false));
+    assert!(record.code_mode_benchmark.is_none());
+    assert_eq!(record.native_long_context.unwrap().points[0].target_percent, 25);
 }
 
 #[derive(Deserialize)]

@@ -46,6 +46,17 @@ pub(crate) struct Point {
     pub error:Option<String>,
 }
 
+/// Native inference report, independent of Pi or agent tool results.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Profile {
+    pub protocol: String,
+    pub measured_at_unix: u64,
+    pub context_tokens: u32,
+    pub context_source: String,
+    pub points: Vec<Point>,
+    pub stopped_reason: Option<String>,
+}
+
 impl Point {
     pub(crate) fn new(window:u32,percent:u32,rows:u32,attempt:usize)->Self {
         let target=u64::from(window)*u64::from(percent)/100;

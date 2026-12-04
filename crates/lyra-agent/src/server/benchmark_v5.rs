@@ -262,7 +262,7 @@ struct Prepared {
 }
 
 // Every arm gets an empty engine, a verified resident model with the same
-// requested context, and a fresh Pi process. Model load is measured separately;
+// requested context. Model load is measured separately;
 // the task's elapsed_ms excludes it on both engines.
 async fn prepare_trial(app: &Arc<App>, model: &str, tokens: u32) -> Result<Prepared, String> {
     super::benchmark_runner::isolate_benchmark(app, vec![model.to_owned()]).await?;
@@ -281,8 +281,8 @@ async fn prepare_trial(app: &Arc<App>, model: &str, tokens: u32) -> Result<Prepa
     }).await.map_err(|error|error.to_string())?
 }
 
-// The adaptive hardware probe is provider-specific. All subsequent Pi
-// checks and agent scenarios share one selected window and one report path.
+// The adaptive hardware probe is provider-specific. Select a verified
+// context before native retrieval or an explicitly requested agent trial.
 pub(super) async fn benchmark_context(app: &Arc<App>, model: &str) -> Result<(u32, &'static str), String> {
     super::benchmark_runner::isolate_benchmark(app, vec![model.to_owned()]).await?;
     let engine = ModelRef::parse(model)?.provider;
@@ -332,30 +332,75 @@ async fn effective_think(app: &Arc<App>, model: &str) -> Result<Option<ollama::T
     }).await.map_err(|error| error.to_string())?
 }
 
-pub(super) async fn run_pi_stage(app: &Arc<App>, model: &str, quick: bool, tokens: u32, context_source: &str) -> Result<(), String> {
-    if !app.task.send_if_modified(crate::run::Snapshot::begin_benchmark_pi_stage) { return Ok(()); }
-    let think = effective_think(app, model).await?;
-    let result = match prepare_trial(app, model, tokens).await {
-        Ok(prepared) => pi::check_on_provider(model, Some(tokens), think.as_ref(), &prepared.provider).await,
-        Err(error) => Err(error),
+/// Full Compute benchmarks extend hardware measurements with native
+/// long-prompt retrieval. Pi compatibility and agent trials are separate
+/// client concerns; never write a native result into their evidence fields.
+pub(super) async fn run_native_long_context(app: &Arc<App>, model: &str, tokens: u32, source: &str) -> Result<(), String> {
+    let mut profile = long_context::Profile {
+        protocol: "native_long_context_v1".into(),
+        measured_at_unix: SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),
+        context_tokens: tokens,
+        context_source: source.into(),
+        points: Vec::new(),
+        stopped_reason: None,
     };
-    let passed = matches!(&result, Ok(true));
-    // Cleanup is required even if preparation failed. Do not turn a cleanup
-    // error into a fake successful compatibility result or start another arm.
-    let cleanup = super::benchmark_runner::isolate_benchmark(app, vec![model.to_owned()]).await;
-    if app.task.borrow().benchmark_stop_requested() {
-        // Cancellation is not evidence that the model lacks tool support.
-        return cleanup;
+    let mut previous = None;
+    'profile: for (index, percent) in tasks::LONG_FILL_LEVELS.into_iter().enumerate() {
+        let target = u64::from(tokens) * u64::from(percent) / 100;
+        let mut rows = long_context::initial_rows(target, previous);
+        for attempt in 1..=long_context::MAX_ATTEMPTS {
+            if app.task.borrow().benchmark_stop_requested() {
+                profile.stopped_reason = Some("Stopped by user".into());
+                break 'profile;
+            }
+            app.task.send_modify(|s| s.set_benchmark_trial(Stage::LongContext, index + 1, tasks::LONG_FILL_LEVELS.len(), &format!("long_context_{percent}")));
+            let point = match long_context_sample(app, model, tokens, percent, rows, attempt).await {
+                Ok(point) => point,
+                Err(error) => { profile.stopped_reason = Some(error); break 'profile; }
+            };
+            if let Some(actual) = point.input_tokens.filter(|&n| n > 0) {
+                if point.cold_isolated && point.observed_context == Some(u64::from(tokens)) {
+                    previous = Some((rows, actual));
+                }
+            }
+            let next = if point.needs_calibration() {
+                long_context::scale_rows(rows, point.input_tokens.unwrap(), target)
+            } else { rows };
+            if attempt < long_context::MAX_ATTEMPTS && next != rows && !app.task.borrow().benchmark_stop_requested() {
+                rows = next;
+                continue;
+            }
+            profile.points.push(point);
+            // Preserve a partial result on interruption without replacing an
+            // earlier report before the first completed point.
+            let mut partial = profile.clone();
+            partial.stopped_reason = Some("Benchmark in progress; results may be incomplete".into());
+            models::model_store(app, model)?.save_native_long_context(model.into(), partial)
+                .map_err(|error| error.to_string())?;
+            app.task.send_modify(crate::run::Snapshot::model_record_changed);
+            break;
+        }
     }
-    let store = app.clone();
-    let name = model.to_owned();
-    tokio::task::spawn_blocking(move || {
-        models::model_store(&store, &name)?.save_pi_check(name, result).map_err(|error| error.to_string())
-    }).await.map_err(|error| error.to_string())??;
-    app.task.send_modify(crate::run::Snapshot::model_record_changed);
+    if app.task.borrow().benchmark_stop_requested() {
+        profile.stopped_reason = Some("Stopped by user".into());
+    }
+    let cleanup = super::benchmark_runner::isolate_benchmark(app, vec![model.to_owned()]).await;
+    if let Err(error) = &cleanup {
+        profile.stopped_reason = Some(match profile.stopped_reason.take() {
+            Some(original) => format!("{original}; cleanup: {error}"),
+            None => format!("Cleanup: {error}"),
+        });
+    }
+    let failure = profile.stopped_reason.clone();
+    if !profile.points.is_empty() {
+        app.task.send_modify(|s| s.set_benchmark_stage(Stage::Saving));
+        models::model_store(app, model)?.save_native_long_context(model.into(), profile)
+            .map_err(|error| error.to_string())?;
+        app.task.send_modify(crate::run::Snapshot::model_record_changed);
+    }
     cleanup?;
-    if !quick && passed && !app.task.borrow().benchmark_stop_requested() {
-        run_agent_report(app, model, tokens, context_source, think.as_ref(), None).await?;
+    if !app.task.borrow().benchmark_stop_requested() {
+        if let Some(error) = failure { return Err(error); }
     }
     Ok(())
 }

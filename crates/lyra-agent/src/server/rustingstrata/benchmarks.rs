@@ -345,7 +345,8 @@ pub(super) async fn run(
     }).await.map_err(|error| error.to_string())??;
     let Some((context_tokens, context_source)) = prepared else { return Ok(()); };
     app.task.send_modify(Snapshot::model_record_changed);
-    benchmark_v5::run_pi_stage(app, model, quick, context_tokens, context_source).await
+    if quick { return Ok(()); }
+    benchmark_v5::run_native_long_context(app, model, context_tokens, context_source).await
 }
 
 fn now() -> u64 {
