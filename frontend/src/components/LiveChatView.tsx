@@ -18,7 +18,7 @@ const phases: Record<string, string> = {
   executing_tool: 'Выполняется инструмент…',
   generating: 'Модель отвечает…', finishing: 'Завершаем сессию…', stopping: 'Останавливаем…',
 };
-type LiveState=Pick<Delegation,'model'|'phase'>&Partial<Omit<Delegation,'model'|'phase'>>&{watchdog?:WatchdogTiming|null};
+type LiveState=Pick<Delegation,'model'|'phase'>&Partial<Omit<Delegation,'model'|'phase'>>&{watchdog?:WatchdogTiming|null;thinkingModeLabel?:string};
 export function LiveChatView({activeId,active,onUpdate,labels,metadataOnly=false,part='all'}:{activeId?:string;active?:LiveState;owner?:Chat;location:string;onUpdate():void;labels?:Record<string,string>;providerLabel?:string;metadataOnly?:boolean;part?:'all'|'status'|'content'}){
   const callback = useRef(onUpdate);
   const [clock,setClock]=useState(Date.now);
@@ -30,7 +30,7 @@ export function LiveChatView({activeId,active,onUpdate,labels,metadataOnly=false
   useEffect(() => {if(part!=='status')callback.current();}, [active?.thinking, active?.live_text, active?.live_tools, active?.phase,part]);
   if (!active || (part==='content'&&!active.thinking?.trim()&&!active.live_text&&!active.live_tools?.length)) return null;
   return <section className="react-live-chat" aria-label="Выполнение задачи">
-    {part!=='content'&&<><p className="secondary compute-live-status" role="status">{active.phase!=='queued'&&<span className="project-spinner" aria-hidden="true"/>}{phases[active.phase] ?? 'Выполняем задачу…'} · {modelLabel(active.model,labels)}{timing&&elapsed!==null&&<span className="lyra-elapsed" title="Время с последнего прогресса модели до остановки по таймауту"> · Без прогресса: {elapsed}/{timing.budget_seconds} с</span>}</p>
+    {part!=='content'&&<><p className="secondary compute-live-status" role="status">{active.phase!=='queued'&&<span className="project-spinner" aria-hidden="true"/>}{phases[active.phase] ?? 'Выполняем задачу…'} · {modelLabel(active.model,labels)}{active.thinkingModeLabel&&<span> · {active.thinkingModeLabel}</span>}{timing&&elapsed!==null&&<span className="lyra-elapsed" title="Время с последнего прогресса модели до остановки по таймауту"> · Без прогресса: {elapsed}/{timing.budget_seconds} с</span>}</p>
     </>}
     {part!=='status'&&<>{active.thinking?.trim()&&<LiveThinking key={activeId} model={modelLabel(active.model,labels)} text={active.thinking}/>}
     {active.live_text&&<section className="react-message compute-history-message" data-role="assistant"><strong className="compute-message-author">{modelLabel(active.model,labels)}</strong><Markdown source={active.live_text}/></section>}
