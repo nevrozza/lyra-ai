@@ -1,6 +1,6 @@
 # Client project conversations
 
-The orchestrator owns design, decomposition, dependencies, node/model choice and acceptance. Client owns the project, groups, chat history and execution scheduling. The scheduler does not choose substitute nodes.
+The orchestrator owns design, decomposition, dependencies, node/model choice and acceptance; workers own all source discovery, code and project-file changes, builds, tests, integration, review and fixes. Never perform implementation or commands directly, even for small fixes. Use compact worker evidence and targeted authorized read-only inspection to make decisions. Client owns the project, groups, chat history and execution scheduling. The scheduler does not choose substitute nodes.
 
 ## Register and inspect
 
@@ -36,10 +36,10 @@ Use get_project_chats with client_project_id, optionally chat_id, to discover gr
 
 ## Workers and evidence
 
-Specify concrete outcomes, preserved behavior, verified paths or focused discovery, shared interfaces, ordered work, constraints, edge cases and observable checks. Low requires exact mechanical instructions, Medium a settled contract, High a bounded difficult problem. Read before editing, list parent before creation, use prepare_write if advertised. Guarded delete requires inspection and respects file claims. Native checks are Client-side, offline/read-only workspace with private scratch and individual owner approval, only when supported and enabled. API/WebUI have no native checks. MCP tool calls require actual owner permissions.
+Specify concrete outcomes, preserved behavior, verified paths or focused discovery, shared interfaces, ordered work, constraints, edge cases and observable checks. Low requires exact mechanical instructions, Medium a settled contract, High a bounded difficult problem. Workers read before editing, list parent before creation, use prepare_write if advertised. Guarded delete requires inspection and respects file claims. Native checks are Client-side, offline/read-only workspace with private scratch and individual owner approval, only when supported and enabled. API/WebUI have no native checks. MCP tool calls require actual owner permissions.
 
 Independent review follows actual final implementation; it must not write. If blockers remain after known results, continue implementation/fix and reviewer conversations with explicit roles. Unknown/attention: inspect the saved message, actual authorized files and possible external effects. If conclusive and no worker is active, use resolve_chat_message with client_project_id, chat_id, message_id and inspection (factual summary, up to 2000 bytes). This is the MCP equivalent of closing after inspection: failed, not completed; no rollback. Dependent messages are blocked and other eligible queued messages may resume. If access or evidence is missing, leave the lock in place and ask the owner. Never create a replacement group or replay the message. Continue the existing chat only with verified remaining work after resolution. A wait timeout is not cancellation. cancel_chat_message cancels only queued Work.
 
 ## Acceptance
 
-Inspect critical changes and actual authorized checks proportionate to risk. Report changed files, behavior verified, checks not run and blockers. The orchestrator owns acceptance even when every worker reports success.
+Delegate critical-change inspection and authorized checks proportionate to risk; inspect only targeted read-only evidence yourself when needed for acceptance or required recovery. Do not execute checks directly. Report changed files, behavior verified, checks not run and blockers. The orchestrator owns acceptance even when every worker reports success.
