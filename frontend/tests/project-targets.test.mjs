@@ -53,3 +53,12 @@ test('native Work requires exact session, separate project permission and tested
  status.projects[0].api_grants=[];
  assert.deepEqual(projectTargets(status,'p','work'),[]);
 });
+
+test('Work uses authoritative API and WebUI node model catalogs without duplicate provider metadata',()=>{
+ const status={workspace_access:true,projects:[{id:'p',enabled:true,api_grants:['api:c','webui:w'],webui_work_grant:'webui:w'}],execution_nodes:[{id:'api:c',name:'API',kind:'api',execution_enabled:true,project_ids:['p'],models:['cloud']},{id:'webui:w',name:'WebUI',kind:'webui',execution_enabled:true,chat_enabled:true,project_ids:['p'],models:['tested'],chat_models:['tested','untested']}]};
+ assert.deepEqual(projectTargets(status,'p','work').map(n=>n.models),[['cloud'],['tested']]);
+ status.execution_nodes[1].models=[];
+ assert.deepEqual(projectTargets(status,'p','work').map(n=>n.id),['api:c']);
+ status.projects[0].api_grants=[];
+ assert.deepEqual(projectTargets(status,'p','work'),[]);
+});
