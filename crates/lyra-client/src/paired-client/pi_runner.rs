@@ -222,6 +222,21 @@ fn file_previews_are_bounded_and_exclude_external_arguments(){
     assert!(row["preview"].is_null());assert!(!row.to_string().contains("secret"));
 }
 fn confirmed_previews(out:&mut Output,message:&Value,round:usize){
+    // A provider error may finalize an assistant message with empty or
+    // incomplete content. Never erase already observed streaming evidence.
+    if matches!(message["stopReason"].as_str(),Some("error"|"aborted")|None){
+        for (index,block) in message["content"].as_array().into_iter().flatten().enumerate(){
+            if let Some(kind @ ("thinking"|"text"))=block["type"].as_str(){
+                if let Some(body)=block[kind].as_str().filter(|s|!s.is_empty()){
+                    let row=text_row(round,index,kind,body,"generating");
+                    let longer=out.ui_tools.iter().find(|old|old["id"]==row["id"]).is_none_or(|old|
+                        old["body"].as_str().unwrap_or_default().len()<row["body"].as_str().unwrap_or_default().len());
+                    if longer{put_row(&mut out.ui_tools,row);}
+                }
+            }
+        }
+        return
+    }
     let wire=std::mem::take(&mut out.wire_file_previews);
     // Replace only this round's streaming drafts with authoritative blocks;
     // earlier thinking, messages and tool results stay in their exact order.
@@ -254,6 +269,17 @@ fn confirmed_previews(out:&mut Output,message:&Value,round:usize){
             _=>{},
         }
     }
+}
+#[test]
+fn failed_assistant_message_does_not_erase_streamed_preview(){
+    let mut out=Output::default();
+    update_draft_preview(&mut out,&json!({"type":"thinking_delta","contentIndex":0,"partial":{"content":[{"type":"thinking","thinking":"observed reasoning"}]}}),1);
+    update_draft_preview(&mut out,&json!({"type":"text_delta","contentIndex":1,"partial":{"content":[{},{"type":"text","text":"observed text"}]}}),1);
+    confirmed_previews(&mut out,&json!({"stopReason":"error","content":[]}),1);
+    assert_eq!(out.ui_tools.len(),2);
+    assert_eq!(out.ui_tools[0]["body"],"observed reasoning");
+    assert_eq!(out.ui_tools[1]["body"],"observed text");
+    assert_eq!(out.ui_tools[1]["phase"],"generating");
 }
 #[test]
 fn confirmed_file_tool_preserves_wire_diagnostics_even_with_rewritten_id(){
