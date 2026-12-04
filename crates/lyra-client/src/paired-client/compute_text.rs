@@ -78,7 +78,7 @@ pub(super) fn inference_stream<T>(handle:Handle,project:&str,model:&str,context_
 fn with_stream<T>(handle:Handle,stream:String,request:Request,check:&dyn Fn()->io::Result<()>,stop:&AtomicBool,consume:impl FnOnce(&mut Reader<'_>)->io::Result<T>)->io::Result<T>{
     check()?;
     if stop.load(Ordering::Acquire){return Err(invalid("Generation stopped locally"))}
-    let mut reader=Reader{handle,stream,runtime:tokio::runtime::Handle::current(),check,stop,pending:Default::default(),ended:false,deadline:Instant::now()+LIMIT,terminal_error:None};
+    let mut reader=Reader{handle,stream,runtime:tokio::runtime::Handle::current(),check,stop,pending:Default::default(),ended:false,terminal_error:None};
     let start=reader.call(request);
     // An uncertain start must not leave a live remote stream behind.
     let response=match start{

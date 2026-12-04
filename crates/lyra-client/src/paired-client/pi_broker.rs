@@ -195,14 +195,12 @@ fn nonempty(v:&Value)->bool{v.as_str().is_some_and(|s|!s.is_empty())}
 fn model_progress(v:&Value)->bool{
     match v["type"].as_str(){
         Some("response.output_text.delta"|"response.refusal.delta"|"response.reasoning_summary_text.delta"|"response.reasoning_text.delta"|"response.function_call_arguments.delta")=>return nonempty(&v["delta"]),
-        Some("response.completed"|"response.incomplete"|"response.failed")=>return true,
         _=>{},
     }
     v["choices"].as_array().is_some_and(|choices|choices.iter().any(|c|{
         let d=&c["delta"];
         ["content","reasoning_content","reasoning","refusal"].iter().any(|key|nonempty(&d[*key]))||
-        d["tool_calls"].as_array().is_some_and(|calls|calls.iter().any(|call|nonempty(&call["function"]["arguments"])))||
-        c["finish_reason"].as_str().is_some_and(|s|!s.is_empty())
+        d["tool_calls"].as_array().is_some_and(|calls|calls.iter().any(|call|nonempty(&call["function"]["arguments"])))
     }))
 }
 #[derive(Default)]
@@ -240,6 +238,7 @@ impl Watchdog{
     fn budget(&self)->std::time::Duration{if self.seen{IDLE}else{self.first_budget}}
     async fn wait<T>(&mut self,future:impl std::future::Future<Output=T>,phase:&mut impl FnMut(&'static str))->io::Result<T>{
         tokio::pin!(future);
+        if tokio::time::Instant::now()>=self.last+self.budget(){return Err(io::Error::other(IdleTimeout))}
         if !self.warned{
             if tokio::time::Instant::now()<self.last+WARN{
                 if let Ok(value)=tokio::time::timeout_at(self.last+WARN,&mut future).await{return Ok(value)}
@@ -294,6 +293,11 @@ impl Broker{
         })
     }
 
+    // Also cover a stalled Pi between pull RPCs while a provider stream
+    // remains open. Tool execution occurs outside this wait.
+    pub(super) async fn wait_event<T>(&mut self,future:impl std::future::Future<Output=T>,mut phase:impl FnMut(&'static str))->io::Result<T>{
+        if let Some(active)=self.active.as_mut(){active.watchdog.wait(future,&mut phase).await}else{Ok(future.await)}
+    }
     async fn start(&mut self,id:u64,body:Value,phase:&mut impl FnMut(&'static str))->io::Result<Value>{
         if self.failed{return Err(invalid("Previous inference failed; do not retry automatically"))}
         if self.active.is_some(){return Err(invalid("Finish or cancel the previous Pi completion"))}
@@ -417,6 +421,51 @@ impl Drop for Broker{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn semantic_progress_ignores_heartbeats_empty_deltas_and_terminal_trailers(){
+        let mut s=SseProgress::default();
+        for bytes in [
+            b": heartbeat\r\n\r\n".as_slice(),
+            b"data: {\"choices\":[],\"usage\":{\"completion_tokens\":9}}\n\n",
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"\",\"role\":\"assistant\"}}]}\n\n",
+            b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            b"data: [DONE]\n\n",
+            b"data: {\"type\":\"response.in_progress\",\"response\":{\"id\":\"a\"}}\n\n",
+        ]{assert!(!s.feed(bytes));}
+        assert!(!s.feed(b"data: {\"choices\":[{\"delta\":{\"reasoning_content\":\""));
+        assert!(s.feed(b"think\"}}]}\r\n\r\n"));
+        assert!(s.feed(b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"arguments\":\"abc\"}}]}}]}\n\n"));
+        assert!(s.feed(b"data: {\"type\":\"response.function_call_arguments.delta\",\"delta\":\"x\"}\n\n"));
+        assert!(s.feed(b"data: {\"choices\":[{\"delta\":{\"content\":\" \"}}]}\n\n"));
+    }
+    #[tokio::test]
+    async fn watchdog_warns_resets_and_expires_without_a_total_deadline(){
+        let mut w=Watchdog::new(true);
+        assert_eq!(w.budget(),COMPUTE_FIRST);
+        let mut phases=vec![];
+        w.last=tokio::time::Instant::now()-WARN;
+        w.wait(std::future::ready(()),&mut |p|phases.push(p)).await.unwrap();
+        assert_eq!(phases,vec!["inference_first_token_warning"]);
+        let chunk=json!({"chunk":STANDARD.encode(b"data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n")});
+        w.observe(&chunk,&mut |p|phases.push(p));
+        assert_eq!(w.budget(),IDLE);
+        assert_eq!(phases.last(),Some(&"generating"));
+        // Simulate multiple 60-second intervals: total > old 300 seconds.
+        for _ in 0..10{
+            w.last=tokio::time::Instant::now()-std::time::Duration::from_secs(60);
+            w.wait(std::future::ready(()),&mut |p|phases.push(p)).await.unwrap();
+            assert_eq!(phases.last(),Some(&"inference_idle_warning"));
+            let before=w.last;
+            w.observe(&json!({"chunk":STANDARD.encode(b": heartbeat\n\n")}),&mut |p|phases.push(p));
+            assert_eq!(w.last,before);
+            w.observe(&chunk,&mut |p|phases.push(p));
+            assert_eq!(phases.last(),Some(&"generating"));
+            assert!(!w.warned);
+        }
+        w.last=tokio::time::Instant::now()-IDLE;
+        let error=w.wait(std::future::pending::<()>(),&mut |_|{}).await.unwrap_err();
+        assert!(idle_timeout(&error));assert!(!settled_idle(&error));
+    }
     #[test]fn sdk_payload_cannot_choose_engine_or_provider_settings(){
         let model="rustingstrata::example";
         let body=json!({"model":model,"stream":true,"max_tokens":1234,"reasoning_effort":"high","store":false,
