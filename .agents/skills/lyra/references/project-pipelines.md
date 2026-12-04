@@ -4,7 +4,7 @@ The orchestrator owns design, decomposition, dependencies, node/model choice and
 
 ## Register and inspect
 
-Use the exact authorized local directory with register_project; create:true only for a new missing directory under an existing parent. Existing unregistered directories require owner confirmation. Retain client_project_id. Archived projects, groups and chats are read-only; only the owner can restore or delete them. Do not retry a deleted group or chat ID. Verify eligibility, duties, orchestration_strategy, parallel_allowed and schedule with list_projects, list_execution_nodes and inspect(node_id). Registration and pairing do not authorize a node. Open WebUI requires Chat + Work permission and a verified exact Work model. API grants authorize data egress, not native commands.
+Use the exact authorized local directory with register_project; create:true only for a new missing directory under an existing parent. Existing unregistered directories require owner confirmation. Retain client_project_id. Archived projects, groups and chats are read-only; only the owner can restore or delete them. Do not retry a deleted group or chat ID. Verify eligibility, duties, orchestration_strategy, parallel_allowed and schedule with list_projects, list_execution_nodes and inspect(node_id). Newly registered projects default to granting already configured nodes; pairing alone does not grant access to existing projects. Check actual saved grants. Open WebUI requires Chat + Work permission and a verified exact Work model. API grants authorize data egress, not native commands.
 
 ## Coarse planning example
 
