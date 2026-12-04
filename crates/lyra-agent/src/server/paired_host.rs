@@ -3,7 +3,7 @@
 use std::{collections::BTreeSet, io, net::{Ipv4Addr, SocketAddrV4}, path::{Path, PathBuf}, sync::Arc, time::Duration};
 use lyra_protocol::{
     client_connection::{self, HostStatus},
-    client_link::{Outcome, Request},
+    client_link::{Outcome, Reply, Request},
     client_store::HostStore,
     client_tls::{Host, HostLink},
 };
@@ -317,6 +317,9 @@ async fn serve_epoch(mut link: HostLink, data: &Path, host: Arc<Host>, local: &A
     background.spawn(super::paired_metrics::publish(local.clone(),handle.clone(),host.clone(),device.clone()));
     let mut calls=JoinSet::new();
     let mut text_stream:Option<super::paired_text::Stream>=None;
+    // Keep at most one waiting poll per connection epoch. A short deadline
+    // bounds cancellation latency for existing clients which poll synchronously.
+    let mut pending_poll:Option<(Reply,tokio::time::Instant)>=None;
     let mut device_name=handle.device_name();
     loop {
         tokio::select! {
@@ -333,6 +336,15 @@ async fn serve_epoch(mut link: HostLink, data: &Path, host: Arc<Host>, local: &A
                         }
                     }
                 }
+            }
+            result=async{
+                let deadline=pending_poll.as_ref().expect("pending text poll").1;
+                text_stream.as_mut().expect("active text stream").poll_until(deadline).await
+            },if pending_poll.is_some()=>{
+                let (value,terminal)=result;
+                let (reply,_)=pending_poll.take().expect("pending text poll");
+                if terminal{text_stream.take();}
+                if reply.send(Outcome::Ok(value)).is_err(){break}
             }
             incoming=link.recv()=>{
                 let Some(incoming)=incoming else{break};
@@ -371,9 +383,14 @@ async fn serve_epoch(mut link: HostLink, data: &Path, host: Arc<Host>, local: &A
                         let _=reply.send(super::paired_text::response(result));
                     }
                     Request::TextPoll{stream_id}=>{
-                        let result=text_stream.as_mut().ok_or_else(||"No active inference stream".to_owned()).and_then(|stream|stream.poll(&stream_id));
-                        let result=result.map(|(value,terminal)|{if terminal{text_stream.take();}value});
-                        let _=reply.send(super::paired_text::response(result));
+                        let result=text_stream.as_ref().ok_or_else(||"No active inference stream".to_owned()).and_then(|stream|stream.validate_id(&stream_id));
+                        if let Err(error)=result{
+                            let _=reply.send(Outcome::Error(error));
+                        }else if pending_poll.is_some(){
+                            let _=reply.send(Outcome::Error("Text poll already outstanding".into()));
+                        }else{
+                            pending_poll=Some((reply,tokio::time::Instant::now()+Duration::from_millis(250)));
+                        }
                     }
                     Request::TextStop{stream_id}=>{
                         let result=text_stream.as_ref().ok_or_else(||"No active inference stream".to_owned()).and_then(|stream|stream.stop(&stream_id)).map(|_|json!({"stopping":true}));
@@ -407,6 +424,7 @@ async fn serve_epoch(mut link: HostLink, data: &Path, host: Arc<Host>, local: &A
     // Never close the local App on client disconnect. Stop the one stream
     // and drain its real engine admission before accepting another epoch for this device.
     handle.close();
+    pending_poll.take();
     text_stream.take();
     background.abort_all();
     while background.join_next().await.is_some(){}
