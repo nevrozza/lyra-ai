@@ -337,7 +337,7 @@ pub(super) fn validate_root_location(root: &Path) -> io::Result<()> {
         // Old installations are not migrated or deleted automatically, but
         // their credentials must remain excluded from project authorization.
         if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-            let local = PathBuf::from(local);
+            let local = std::path::PathBuf::from(local);
             for name in ["LyraAI", "LyraClient", "LyraClient-runtime", "Programs/Lyra Client"] {
                 reject_private_overlap(&root_key, &local.join(name))?;
             }

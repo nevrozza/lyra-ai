@@ -24,6 +24,8 @@ function Update-LyraShortcut($Directory, $BuildRoot) {
     $shortcut.IconLocation = (Join-Path $Directory 'assets\lyra.ico') + ',0'
     $shortcut.Description = 'Start Lyra Compute'
     $shortcut.Save()
+    # Relative launcher remains usable after moving the entire repository.
+    Set-Content -LiteralPath (Join-Path $BuildRoot 'Start-Compute.cmd') -Encoding ASCII -Value '@echo off', 'call "%~dp0..\..\Start-Lyra.cmd" %*'
 }
 
 function Request-LyraDashboard {
@@ -225,7 +227,7 @@ try {
                 # The tray shuts down its child processes before this worker exits.
                 if (-not $previousWorker.WaitForExit(30000)) { throw 'The previous Lyra process did not exit.' }
             } else {
-                try { $source = & "$PSScriptRoot\windows\Update-Lyra.ps1" -Root $installation -Log $startupLog }
+                try { $source = & "$PSScriptRoot\windows\Update-Lyra.ps1" -Root $installation -BuildDirectory $BuildDirectory -Log $startupLog }
                 catch {
                     $message = "Update check failed. Starting the installed version. $($_.Exception.Message)"
                     Write-Warning $message

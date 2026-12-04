@@ -75,6 +75,7 @@ try {
     Copy-Item -LiteralPath (Join-Path $target "rust\$rustTarget\release\lyra-client.exe") -Destination $app
     Set-Content -LiteralPath (Join-Path $app $marker) -Value 'Lyra Client' -Encoding ASCII
     Publish-Bundle $app $bundle
+    Set-Content -LiteralPath (Join-Path $target 'Start-Client.cmd') -Encoding ASCII -Value '@echo off', 'start "" "%~dp0bin\LyraClient.exe"'
     Write-Host "Built: $bundle\LyraClient.exe"
     if ($Install) {
         # Installation only creates a shortcut inside the portable root.
