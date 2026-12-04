@@ -10,7 +10,7 @@ use axum::{
 use crate::{benchmark, context, model_name, ollama, run};
 
 use super::{App, ai_settings::RoutingMode, context_policy, providers::{ModelRef, Provider}};
-use super::benchmark_runner::{start_code_mode_comparison, start_ordered_benchmark_batch};
+use super::benchmark_runner::start_ordered_benchmark_batch;
 
 pub(super) fn routes() -> Router<Arc<App>> {
     Router::new()
@@ -23,7 +23,6 @@ pub(super) fn routes() -> Router<Arc<App>> {
         .route("/model/benchmark/analysis", get(get_analysis).post(save_analysis))
         .route("/model/benchmark/both/analysis", get(get_both_analysis).post(save_both_analysis))
         .route("/model/benchmark/export", get(export_benchmarks))
-        .route("/model/benchmark/scenarios", post(start_scenarios))
         .route("/model/benchmark/profile", post(start_profile))
         .route("/model/benchmark/batch", post(start_batch_profile))
         .route("/model/benchmark/ordered", post(start_ordered_http))
@@ -90,8 +89,6 @@ async fn get_benchmark(
 
 #[derive(serde::Deserialize)]
 pub(super) struct AnalysisRequest {pub markdown:String,pub revision:String}
-#[derive(serde::Deserialize)]
-struct ScenarioRequest {scenarios:Vec<String>}
 // Keep the public routes stable, but use one implementation for each
 // operation. Combined analysis never creates a combined benchmark export.
 pub(super) async fn read_analysis(app: Arc<App>, mode: RoutingMode) -> Result<Json<serde_json::Value>, StatusCode> {
@@ -138,16 +135,6 @@ async fn export_benchmarks(State(app): State<Arc<App>>) -> Result<Json<serde_jso
     export_provider(app, Provider::Ollama).await
 }
 
-async fn start_scenarios(State(app):State<Arc<App>>,headers:HeaderMap,Json(request):Json<ScenarioRequest>)->StatusCode{
-    let model = if let Some(value) = headers.get("x-lyra-target-model") {
-        let Ok(value) = value.to_str() else { return StatusCode::BAD_REQUEST; };
-        if super::providers::ModelRef::parse(value).is_err() { return StatusCode::BAD_REQUEST; }
-        value.to_owned()
-    } else {
-        match control_model(&app, &headers).await { Ok(model) => model, Err(status) => return status }
-    };
-    start_code_mode_comparison(app,model,Some(headers),Some(request.scenarios)).await
-}
 #[derive(serde::Deserialize)]
 struct DescriptionRequest {
     description: String,

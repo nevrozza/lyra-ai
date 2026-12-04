@@ -23,8 +23,8 @@ namespace LyraTray
         private const string LauncherKey = @"Software\LyraAI\Launcher";
         private static readonly Regex ValidModel = new Regex(@"\A[A-Za-z0-9][A-Za-z0-9._:/-]*\z");
 
-        private readonly string root, requestedModel, logs, piDirectory, localData;
-        private bool installRuntime, hasReachedReady;
+        private readonly string root, requestedModel, logs, localData;
+        private bool hasReachedReady;
         private string legacyRemoteAddress;
         private LauncherSignals.ReadyMarker readyMarker;
         private int DashboardPort { get { return port; } }
@@ -96,7 +96,7 @@ namespace LyraTray
             localData = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LyraAI");
             // Old unauthenticated telemetry preference is deliberately ignored.
             logs = Path.Combine(localData, "logs");
-            piDirectory = Path.Combine(localData, "pi-agent");
+
             Directory.CreateDirectory(logs);
             // The old saved SSH mode must not silently launch an ordinary
             // server on sign-in or an unattended restart.
@@ -502,34 +502,13 @@ namespace LyraTray
             RefreshNetworkAddresses(true);
             readyMarker = null;
             string arguments;
-            // First launch of either mode may provision the same managed runtime.
-            // Keep the timer and tray actions from reentering during confirmation.
-            if (!installRuntime && !File.Exists(Path.Combine(localData, "managed-compute-runtime.json")))
-            {
-                bool wasSwitching = switching;
-                switching = true;
-                RefreshTray();
-                try
-                {
-                    installRuntime = MessageBox.Show("Install the shared Pi runtime? This downloads official Pi. You can also install it later in System settings.",
-                        "Lyra AI", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes;
-                }
-                finally
-                {
-                    switching = wasSwitching;
-                    RefreshTray();
-                }
-            }
-            bool provisioning = installRuntime;
             string model = PreferredModel();
             string modelArgument = string.IsNullOrEmpty(model) ? "" : " --model \"" + model + "\"";
             arguments = "--port " + port;
-            arguments += modelArgument + " --pi-agent-dir \"" + piDirectory + "\"" +
+            arguments += modelArgument +
                 " --startup-log \"" + Path.Combine(startupDirectory, "startup.log") + "\"";
             if (!File.Exists(Path.Combine(localData, "remote-access.json")) && !string.IsNullOrEmpty(legacyRemoteAddress))
                 arguments += " --paired-listen " + legacyRemoteAddress + ":" + ComputePort;
-            if (provisioning) arguments += " --install-pi-runtime";
-            installRuntime = false; // one explicit authorization only
             arguments += " --internal-supervisor-dir \"" + signals.DirectoryPath + "\"";
             Console.WriteLine("Starting Lyra AI...");
             lyra = job.Start(Executable, arguments, root, Log("lyra"));
@@ -537,7 +516,6 @@ namespace LyraTray
             dashboardOpened = false;
             lastDashboardLaunch = 0;
             BeginProbe(Stage.StartingLyra);
-            if (provisioning) deadline = Stopwatch.GetTimestamp() + 1200 * Stopwatch.Frequency;
             RefreshTray();
         }
 
@@ -624,7 +602,6 @@ namespace LyraTray
             {
                 job.Dispose();
                 stage = Stage.Offline;
-                installRuntime = false;
                 throw;
             }
         }
@@ -632,22 +609,6 @@ namespace LyraTray
         private string PreferredModel()
         {
             string desired = requestedModel;
-            var original = Environment.GetEnvironmentVariable("PI_CODING_AGENT_DIR");
-            if (string.IsNullOrWhiteSpace(original)) original = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".pi", "agent");
-            if (string.IsNullOrWhiteSpace(desired))
-            {
-                var settings = Path.Combine(original, "settings.json");
-                if (File.Exists(settings))
-                {
-                    try
-                    {
-                        var config = json.Deserialize<PiSettings>(File.ReadAllText(settings));
-                        if (config != null) desired = config.defaultModel;
-                    }
-                    catch (ArgumentException) { /* Pi may have a config this launcher cannot read. */ }
-                    catch (InvalidOperationException) { /* Use an installed model below. */ }
-                }
-            }
             return !string.IsNullOrEmpty(desired) && ValidModel.IsMatch(desired) ? desired : null;
         }
 
@@ -807,6 +768,5 @@ namespace LyraTray
             timer.Dispose();
         }
 
-        public sealed class PiSettings { public string defaultModel { get; set; } }
     }
 }

@@ -12,7 +12,7 @@ use std::{path::PathBuf, time::Duration};
 use clap::Parser;
 
 #[derive(Parser, Clone)]
-#[command(about = "Local dashboard for a Pi agent running on Ollama")]
+#[command(about = "Lyra Compute inference host and engine dashboard")]
 struct Options {
     /// Preferred local model, as shown by `ollama list`.
     #[arg(long, value_parser = model_name)]
@@ -35,9 +35,6 @@ struct Options {
     /// Paired compute listener. Bind an explicit private IPv4 address and port.
     #[arg(long, conflicts_with_all = ["lan_ip", "benchmark_mcp_seed"])]
     paired_listen: Option<std::net::SocketAddrV4>,
-    /// Owner authorizes first-time installation of Pi for standalone Windows work.
-    #[arg(long, conflicts_with = "benchmark_mcp_seed")]
-    install_pi_runtime: bool,
     /// Use native read-only confinement for local terminal commands.
     #[arg(long, conflicts_with_all = ["benchmark_mcp_seed"])]
     native_command_sandbox: bool,

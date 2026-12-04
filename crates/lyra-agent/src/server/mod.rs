@@ -5,7 +5,6 @@ mod benchmark_runner;
 mod benchmark_v5;
 mod commands;
 mod compute_inference;
-mod devices;
 mod launcher_control;
 mod managed_runtime;
 mod paired_dashboard;
@@ -16,7 +15,6 @@ mod paired_engines;
 mod paired_host_ui;
 mod context_policy;
 mod execution;
-mod mcp;
 mod tool_output;
 mod model_inspection;
 mod mcp_servers;
@@ -71,7 +69,6 @@ struct App {
 
 struct Shared {
     engine_startup_file: PathBuf,
-    device_setup: Mutex<()>,
     metrics: Mutex<telemetry::Cache>,
     catalog_cache: Mutex<runtime::CatalogCache>,
     context_admission: Mutex<()>,
@@ -136,14 +133,6 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
         .open(data.join("server.lock"))?;
     server_lock.try_lock().map_err(|error| std::io::Error::other(format!("Another Lyra server is active: {error}")))?;
     let _server_lock = server_lock;
-    if options.install_pi_runtime {
-        if !managed_runtime::supported() {
-            return Err(std::io::Error::other("Managed Pi installation is Windows-only"));
-        }
-        if let Some(installed) = managed_runtime::ensure_selected(true).await? {
-            println!("Using managed Pi {}", installed.version);
-        }
-    }
     let native_policy = if options.native_command_sandbox {
         Some(sandbox::Policy::local(options.windows_sandbox_codex.clone().zip(options.windows_sandbox_home.clone()))?)
     } else { None };
@@ -163,17 +152,12 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
     let quality_file = data.join("delegation-quality.json");
     let shared = Shared::new(&options, &data)?;
     let app = build_app(&options, data.clone(), host, lan_host, project_store, native_policy, quality_file, &shared)?;
-    match app.projects.recover_tasks() {
-        Ok(()) => app.queue_ready.store(true, std::sync::atomic::Ordering::Release),
-        Err((_, error)) => eprintln!("Could not recover project tasks; local queue disabled until restart: {error}"),
-    }
-    // Launch configured engines before accepting paired or local work.
+    // Launch configured engines before accepting paired inference.
     engine_startup::launch(&app).await;
     let access = Arc::new(paired_host::Access::new(options.clone(), data, app.clone()));
     access.restore().await;
     let router = assets::routes()
         .merge(dashboard_api_routes())
-        .merge(mcp::routes())
         .merge(paired_host_ui::routes(access.clone()))
         .merge(launcher_control::routes(supervisor.clone()))
     .layer(middleware::from_fn_with_state(app.clone(), local_only))
@@ -187,7 +171,6 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
             return Err(error);
         }
     }
-    let dispatch = tokio::spawn(projects::queue::dispatch(app.clone()));
     let model_discovery = tokio::spawn(discover_startup_models(app.clone(), preferred_model));
     let cleanup = tokio::spawn(models::clean_context_profiles(app.clone()));
     let sampler = tokio::spawn(runtime_profiles::sample_active(app.clone()));
@@ -200,17 +183,15 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
     access.shutdown().await;
     sampler.abort();
     cleanup.abort();
-    dispatch.abort();
     model_discovery.abort();
     shared.shutdown();
     result
 }
 
-// Common owner dashboard API. The paired adapter separately authenticates
-// owner requests and restricts project operations to the active scope.
+// Compute owner dashboard exposes engine control and physical telemetry only.
+// Client owns project and agent APIs; the mirror is mounted separately.
 fn dashboard_api_routes() -> axum::Router<Arc<App>> {
     runtime::routes()
-        .merge(devices::routes())
         .merge(resources::routes())
         .merge(runtime_profiles::routes())
         .merge(delegation_quality::routes())
@@ -219,12 +200,6 @@ fn dashboard_api_routes() -> axum::Router<Arc<App>> {
         .merge(engine_startup::routes())
         .merge(rustingstrata::routes())
         .merge(ai_settings::routes())
-        .merge(mcp_servers::routes())
-        .merge(sessions::routes())
-        .merge(commands::routes())
-        .merge(skills::routes())
-        .merge(agents::routes())
-        .merge(projects::routes())
 }
 
 impl Shared {
@@ -235,7 +210,6 @@ impl Shared {
         skills.install_defaults()?;
         Ok(Arc::new(Self {
             engine_startup_file: data.join("engine-startup.json"),
-            device_setup: Mutex::default(),
             metrics: Mutex::default(),
             catalog_cache: Mutex::new(runtime::CatalogCache::load(data.join("model-catalog.json"))),
             context_admission: Mutex::default(),
