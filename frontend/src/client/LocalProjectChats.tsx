@@ -13,7 +13,7 @@ import {Activity,HistoryMessage} from '../components/ChatHistory';
 import {groupHistory} from '../state/history-layout';
 import {workTimeline,type TimelineRow,type ToolPreview} from './work-timeline';
 import {HistoryDisclosureContext} from '../components/MessageMeta';
-import {LiveChatView} from '../components/LiveChatView';
+import {LiveChatView,type WatchdogTiming} from '../components/LiveChatView';
 import {CompactPopover} from '../components/CompactPopover';
 import {ClientModelPicker} from './ClientModelPicker';
 import {projectTreeState} from './project-queue';
@@ -28,7 +28,7 @@ type ToolActivity={name:string;phase:'generating'|'queued'|'executing'|'returned
 type Selection={id:string;mode?:Mode};
 type ChatRow=Selection&{archived?:boolean;name:string;turn_count:number;group_id?:string|null;status?:string|null};
 type Group={id:string;name:string;parallel:boolean;archived?:boolean};
-type Turn={mode:Mode;request_id:string;batch_id?:string;prompt:string;task_id?:string;remote_project_id?:number|null;node_id:string;model:string;status:string;phase?:string|null;text?:string|null;reasoning?:string;usage?:Record<string,number>|null;finish_reason?:string|null;error?:string|null;result_omitted?:boolean;ui_tools?:TimelineRow[];progress?:{text:string;reasoning:string;truncated:boolean;phase?:string;tools?:ToolActivity[];ui_tools?:TimelineRow[]}};
+type Turn={mode:Mode;request_id:string;batch_id?:string;prompt:string;task_id?:string;remote_project_id?:number|null;node_id:string;model:string;status:string;phase?:string|null;watchdog?:WatchdogTiming|null;text?:string|null;reasoning?:string;usage?:Record<string,number>|null;finish_reason?:string|null;error?:string|null;result_omitted?:boolean;ui_tools?:TimelineRow[];progress?:{text:string;reasoning:string;truncated:boolean;phase?:string;watchdog?:WatchdogTiming|null;tools?:ToolActivity[];ui_tools?:TimelineRow[]}};
 type ChatView={project_id:string;chat_id:string|null;chats:ChatRow[];groups?:Group[];turns:Turn[]};
 type Draft={text:string;mode?:Mode;node?:string;model?:string;thinking?:string;request?:{id:string;fingerprint:string};error?:string};
 const empty:Draft={text:''};
@@ -288,7 +288,7 @@ export function LocalProjectChats({status,visible,compact}:{status?:Status;visib
      {!following&&<button type="button" className="unload project-scroll-bottom" aria-label="К последним сообщениям" title="К последним сообщениям" onClick={()=>{follow.current=true;setFollowing(true);if(viewport.current)viewport.current.scrollTop=viewport.current.scrollHeight;}}>↓</button>}
     </div>
     {execution&&!archiveView&&<div className="client-execution-bar"><div className="client-execution-info">
-      {execution.status==='running'||execution.status==='stopping'?<LiveChatView part="status" activeId={execution.request_id} active={{model:execution.model,phase:execution.status==='stopping'?'stopping':execution.progress?.phase??execution.phase??(execution.progress?.text||execution.progress?.reasoning||execution.text||execution.reasoning?'generating':'')}} location="Lyra Client" labels={executionNode?.inference_model_labels} providerLabel={executionNode?.kind==='api'||executionNode?.kind==='webui'?executionNode.name:undefined} onUpdate={()=>{}}/>:<p className="secondary" role="status"><TreeStatus chats={[{id:execution.request_id,name:'',turn_count:0,status:execution.status}]}/>{labels[execution.status]??execution.status} · {modelLabel(execution.model,executionNode?.inference_model_labels)}</p>}
+      {execution.status==='running'||execution.status==='stopping'?<LiveChatView part="status" activeId={execution.request_id} active={{model:execution.model,watchdog:execution.status==='running'?(execution.progress?.watchdog??execution.watchdog):undefined,phase:execution.status==='stopping'?'stopping':execution.progress?.phase??execution.phase??(execution.progress?.text||execution.progress?.reasoning||execution.text||execution.reasoning?'generating':'')}} location="Lyra Client" labels={executionNode?.inference_model_labels} providerLabel={executionNode?.kind==='api'||executionNode?.kind==='webui'?executionNode.name:undefined} onUpdate={()=>{}}/>:<p className="secondary" role="status"><TreeStatus chats={[{id:execution.request_id,name:'',turn_count:0,status:execution.status}]}/>{labels[execution.status]??execution.status} · {modelLabel(execution.model,executionNode?.inference_model_labels)}</p>}
       {execution.error&&<p className="settings-feedback" data-error="true">{execution.error}</p>}
      </div>
       {active&&active.request_id===execution.request_id&&<button type="button" className="unload" disabled={!status||query.isError||pending||active.status==='stopping'} onClick={()=>void stop()}>{active.status==='stopping'?'Останавливаем…':'Остановить'}</button>}

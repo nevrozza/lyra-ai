@@ -27,15 +27,15 @@ pub(super) async fn execute_pi(
         let access=Access::acquire_compute(&projects,&queue_for_worker,&work.assignment.node_id,&scope)?.with_role(work.assignment.role.as_deref()).with_group(queue_for_worker.clone(),&scope.project_id,work.group_id.clone());
         let mut prompt=work.prompt;
         prompt.push_str("\n\nReturn the final handoff with changed paths, actual checks and unresolved requirements. Report only checks actually performed using authorized tools.");
-        let mut last_publish:Option<std::time::Instant>=None;let mut last_tools=Vec::new();let mut last_phase=None;
+        let mut last_publish:Option<std::time::Instant>=None;let mut last_tools=Vec::new();let mut last_phase=None;let mut last_watchdog_active=false;
         let result=access.run_pi(&runtime,handle,&scope.project_id,&work.assignment.model,&prompt,work.assignment.thinking.clone(),&stop,|part|{
-            if last_phase!=part.phase||last_tools!=part.tool_activity||last_publish.is_none_or(|last|last.elapsed()>=Duration::from_millis(150)){
-                queue_for_worker.publish_work_preview(&work.id,&work.assignment.node_id,&part.text,&part.reasoning,&part.tool_activity,&part.ui_tools,part.phase);
-                last_tools.clone_from(&part.tool_activity);last_phase=part.phase;last_publish=Some(std::time::Instant::now());
+            if last_phase!=part.phase||last_watchdog_active!=part.watchdog.is_some()||last_tools!=part.tool_activity||last_publish.is_none_or(|last|last.elapsed()>=Duration::from_millis(150)){
+                queue_for_worker.publish_work_preview(&work.id,&work.assignment.node_id,&part.text,&part.reasoning,&part.tool_activity,&part.ui_tools,part.phase,part.watchdog);
+                last_tools.clone_from(&part.tool_activity);last_phase=part.phase;last_watchdog_active=part.watchdog.is_some();last_publish=Some(std::time::Instant::now());
             }
         });
         if let Ok(part)=&result{
-            queue_for_worker.publish_work_preview(&work.id,&work.assignment.node_id,&part.text,&part.reasoning,&part.tool_activity,&part.ui_tools,part.phase);
+            queue_for_worker.publish_work_preview(&work.id,&work.assignment.node_id,&part.text,&part.reasoning,&part.tool_activity,&part.ui_tools,part.phase,part.watchdog);
         }
         result
     }).await;
@@ -58,11 +58,11 @@ pub(super) async fn execute_api(
         let mut prompt=work.prompt;
         prompt.push_str("\n\nReturn a concise handoff: completed work, exact changed paths, actual checks, remaining blockers. Do not claim tests ran; this adapter has no native command capability.");
         let mut last_publish:Option<std::time::Instant>=None;
-        let mut last_tools=Vec::new();let mut last_phase=None;
+        let mut last_tools=Vec::new();let mut last_phase=None;let mut last_watchdog_active=false;
         let publish=|part:&super::api_stream::Output|{
-                if last_phase!=part.phase||last_tools!=part.tool_activity||last_publish.is_none_or(|last|last.elapsed()>=Duration::from_millis(150)){
-                    queue_for_worker.publish_work_preview(&work.id,&work.assignment.node_id,&part.text,&part.reasoning,&part.tool_activity,&part.ui_tools,part.phase);
-                    last_tools.clone_from(&part.tool_activity);last_phase=part.phase;
+                if last_phase!=part.phase||last_watchdog_active!=part.watchdog.is_some()||last_tools!=part.tool_activity||last_publish.is_none_or(|last|last.elapsed()>=Duration::from_millis(150)){
+                    queue_for_worker.publish_work_preview(&work.id,&work.assignment.node_id,&part.text,&part.reasoning,&part.tool_activity,&part.ui_tools,part.phase,part.watchdog);
+                    last_tools.clone_from(&part.tool_activity);last_phase=part.phase;last_watchdog_active=part.watchdog.is_some();
                     last_publish=Some(std::time::Instant::now());
                 }
             };
@@ -78,7 +78,7 @@ pub(super) async fn execute_api(
                 result
             },
         }?;
-        queue_for_worker.publish_work_preview(&work.id,&work.assignment.node_id,&output.text,&output.reasoning,&output.tool_activity,&output.ui_tools,output.phase);
+        queue_for_worker.publish_work_preview(&work.id,&work.assignment.node_id,&output.text,&output.reasoning,&output.tool_activity,&output.ui_tools,output.phase,output.watchdog);
         Ok::<_,io::Error>(output)
         // The reservation and workspace lease outlive the actual worker.
     }).await;

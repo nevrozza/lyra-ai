@@ -29,13 +29,14 @@ struct Turn{
     #[serde(default,skip_serializing_if="Option::is_none")] thinking_mode:Option<String>,
     #[serde(default)] sequence:u64,
     #[serde(default,skip_serializing_if="Option::is_none")] phase:Option<String>,
+    #[serde(default,skip_serializing_if="Option::is_none")] watchdog:Option<super::api_stream::WatchdogTiming>,
     text:String,reasoning:String,usage:Option<Value>,finish_reason:Option<String>,error:Option<String>,
 }
 impl Turn{
     fn matches(&self,input:&ChatSend)->bool{self.node_id==input.node_id&&self.model==input.model&&self.prompt==input.prompt&&self.thinking_mode==input.thinking}
     fn update(&mut self,out:&Output){
         self.text=out.text.clone();self.reasoning=out.reasoning.clone();
-        self.usage=out.usage.clone();self.finish_reason=out.finish_reason.clone();self.phase=out.phase.map(str::to_owned);
+        self.usage=out.usage.clone();self.finish_reason=out.finish_reason.clone();self.phase=out.phase.map(str::to_owned);self.watchdog=out.watchdog;
     }
 }
 #[derive(Clone,Serialize,Deserialize)]
@@ -179,7 +180,7 @@ impl Chats{
         let previous_completed=context.as_ref().is_some_and(|c|c.previous_completed);
         let messages=if let Some(context)=context{context.text_messages(&input.prompt)?}else{history(c,&input.prompt)?};
         let mut next=s.data.clone();
-        chat_mut(&mut next,&input.project_id,&input.chat_id)?.turns.push(Turn{request_id:input.request_id.clone(),node_id:input.node_id,model:input.model.clone(),thinking_mode:input.thinking.clone(),prompt:input.prompt,status:Phase::Running,sequence,phase:None,text:String::new(),reasoning:String::new(),usage:None,finish_reason:None,error:None});
+        chat_mut(&mut next,&input.project_id,&input.chat_id)?.turns.push(Turn{request_id:input.request_id.clone(),node_id:input.node_id,model:input.model.clone(),thinking_mode:input.thinking.clone(),prompt:input.prompt,status:Phase::Running,sequence,phase:None,watchdog:None,text:String::new(),reasoning:String::new(),usage:None,finish_reason:None,error:None});
         if serde_json::to_vec(&next)?.len().saturating_add((s.active.len()+1)*TURN_RESERVE)>MAX_DISK{return Err(invalid("Text chat storage is full"))}
         // Durable receipt before any network request; no retry on restart.
         self.commit(&mut s,next)?;
@@ -206,7 +207,7 @@ impl Chats{
             Ok(out)=>{t.update(&out);t.status=if out.finish_reason.as_deref()==Some("stop"){Phase::Completed}else{Phase::Incomplete};}
             Err(e)=>{t.status=Phase::Failed;t.error=Some(e.to_string().chars().take(1024).collect());}
         }}
-        t.phase=None;
+        t.phase=None;t.watchdog=None;
         let saved=self.commit(&mut s,next);
         if saved.is_err(){
             // The on-disk running receipt remains non-replayable. Preserve

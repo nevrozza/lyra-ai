@@ -33,7 +33,7 @@ fn bounded_preview(value:&str,limit:usize)->(&str,bool){
     (&value[..end],end<value.len())
 }
 #[derive(Serialize)]
-struct LiveProgress{ text:String, reasoning:String, truncated:bool, #[serde(skip_serializing_if="Option::is_none")] phase:Option<String>, #[serde(skip_serializing_if="Vec::is_empty")] tools:Vec<ToolActivity>, #[serde(skip_serializing_if="Vec::is_empty")] ui_tools:Vec<Value> }
+struct LiveProgress{ text:String, reasoning:String, truncated:bool, #[serde(skip_serializing_if="Option::is_none")] watchdog:Option<super::api_stream::WatchdogTiming>, #[serde(skip_serializing_if="Option::is_none")] phase:Option<String>, #[serde(skip_serializing_if="Vec::is_empty")] tools:Vec<ToolActivity>, #[serde(skip_serializing_if="Vec::is_empty")] ui_tools:Vec<Value> }
 fn invalid(s:impl Into<String>)->io::Error { io::Error::other(s.into()) }
 fn key(s:&str)->bool { (1..=80).contains(&s.len())&&s.bytes().all(|b|b.is_ascii_alphanumeric()||b"._-".contains(&b)) }
 fn project_id(s:&str)->bool { s.len()==32&&s.bytes().all(|b|b.is_ascii_hexdigit()&&!b.is_ascii_uppercase()) }
@@ -376,9 +376,9 @@ impl Queue {
     // dependency result. Always acquire the queue lock before the live lock.
     #[cfg(test)]
     pub(super) fn publish_api_progress(&self,id:&str,node:&str,text:&str,reasoning:&str,tools:&[ToolActivity]){
-        self.publish_work_preview(id,node,text,reasoning,tools,&[],None);
+        self.publish_work_preview(id,node,text,reasoning,tools,&[],None,None);
     }
-    pub(super) fn publish_work_preview(&self,id:&str,node:&str,text:&str,reasoning:&str,tools:&[ToolActivity],ui_tools:&[Value],phase:Option<&str>){
+    pub(super) fn publish_work_preview(&self,id:&str,node:&str,text:&str,reasoning:&str,tools:&[ToolActivity],ui_tools:&[Value],phase:Option<&str>,watchdog:Option<super::api_stream::WatchdogTiming>){
         if !node_id(node)||(text.is_empty()&&reasoning.is_empty()&&tools.is_empty()&&ui_tools.is_empty()&&phase.is_none()){return}
         let Ok(data)=self.data.lock() else{return};
         if !data.batches.iter().any(|b|b.tasks.iter().zip(&b.input.tasks).any(|(t,a)|
@@ -389,7 +389,7 @@ impl Queue {
         let (reasoning,r)=bounded_preview(reasoning,MAX_LIVE_REASONING);
         let mut timeline=ui_tools.to_vec();
         compact_timeline(&mut timeline,MAX_TIMELINE_BYTES);
-        live.insert(id.into(),LiveProgress{text:text.into(),reasoning:reasoning.into(),truncated:t||r,phase:phase.map(str::to_owned),tools:tools[tools.len().saturating_sub(MAX_TOOL_ACTIVITY)..].to_vec(),ui_tools:timeline});
+        live.insert(id.into(),LiveProgress{text:text.into(),reasoning:reasoning.into(),truncated:t||r,watchdog,phase:phase.map(str::to_owned),tools:tools[tools.len().saturating_sub(MAX_TOOL_ACTIVITY)..].to_vec(),ui_tools:timeline});
     }
     // Caller holds the data lock (same ordering as progress publishing).
     fn saved_previews(&self,id:&str)->Vec<Value>{
@@ -992,7 +992,7 @@ mod tests{
         let chat=initial["tasks"][0]["chat_id"].as_str().unwrap().to_owned();
         let work=q.claim_api(&node,&BTreeSet::from([p.clone()]),&["test".into()],|_,_|true).unwrap().unwrap();
         let previews=vec![json!({"id":"tool1","name":"write","phase":"executing","status":"pending","target":"src/a.rs","preview":"{}"})];
-        q.publish_work_preview(&work.id,&node,"","",&[],&previews,None);
+        q.publish_work_preview(&work.id,&node,"","",&[],&previews,None,None);
         assert_eq!(q.read_chat(&p,Some(&chat)).unwrap()["turns"][0]["progress"]["ui_tools"][0]["target"],"src/a.rs");
         q.unknown(&work.id,"interrupted").unwrap();q.clear_progress(&work.id);
         drop(q);let q=Queue::open(dir.path()).unwrap();
