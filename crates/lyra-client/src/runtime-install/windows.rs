@@ -110,7 +110,7 @@ pub(super) fn check_regular(path:&Path)->io::Result<()> {
     Ok(())
 }
 
-pub(super) fn validate_source(node_root:&Path)->io::Result<(PathBuf,PathBuf,PathBuf)>{
+pub(crate) fn validate_source(node_root:&Path)->io::Result<(PathBuf,PathBuf,PathBuf)>{
     if !node_root.is_absolute(){return Err(error("Use an absolute trusted Node distribution root"))}
     let root=node_root.canonicalize()?;
     plain(&root,true)?;
@@ -128,7 +128,7 @@ pub(super) fn validate_source(node_root:&Path)->io::Result<(PathBuf,PathBuf,Path
     Ok((root,node,npm))
 }
 
-pub(super) fn candidates()->Vec<PathBuf>{
+pub(crate) fn candidates()->Vec<PathBuf>{
     let mut roots=Vec::new();
     if let Some(program_files)=env::var_os("ProgramFiles"){roots.push(PathBuf::from(program_files).join("nodejs"));}
     if let Some(path)=env::var_os("PATH"){roots.extend(env::split_paths(&path).filter(|p|p.is_absolute()).take(64));}
@@ -172,4 +172,32 @@ pub(super) async fn prepare_runtime(stage:&Path,scratch:&Path,log:&fs::File,log_
     let mut acl=clean_command(&system.join("System32/icacls.exe"),&system,scratch);
     acl.current_dir(stage).arg(stage).args(["/grant:r","*S-1-15-2-1:(OI)(CI)RX","/T","/Q"]);
     super::run(&mut acl,log,log_path,Duration::from_secs(180),"Grant runtime AppContainer read/execute").await
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn npm_path_preserves_identity_without_extended_prefix(){
+        let dir=tempfile::tempdir().unwrap();
+        let normal=npm_path(dir.path()).unwrap();
+        assert!(matches!(normal.components().next(),Some(Component::Prefix(p)) if matches!(p.kind(),Prefix::Disk(_))));
+        assert_eq!(normal.canonicalize().unwrap(),dir.path().canonicalize().unwrap());
+    }
+
+    #[test]
+    fn runtime_scan_rejects_hardlinks_before_acl_changes(){
+        let dir=tempfile::tempdir().unwrap();
+        let root=dir.path().join("runtime");
+        fs::create_dir(&root).unwrap();
+        let outside=dir.path().join("private");
+        fs::write(&outside,"private").unwrap();
+        let linked=root.join("linked");
+        fs::hard_link(&outside,&linked).unwrap();
+        assert!(check_tree(&root).is_err());
+        assert!(check_regular(&linked).is_err());
+        fs::remove_file(linked).unwrap();
+        fs::write(root.join("ordinary"),"runtime").unwrap();
+        check_tree(&root).unwrap();
+    }
 }

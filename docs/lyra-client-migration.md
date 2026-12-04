@@ -483,38 +483,13 @@ No process or model engine is restarted by this setting.
 The launcher does not install firewall rules, VPN settings, SSH keys,
 or system-wide permission changes.
 
-Both Windows Local and Compute use the same selected managed Pi and Node.
-For an existing valid managed Windows runtime, no additional Pi setup
-or npm download occurs. Local never falls back to global Pi; a dashboard
-without a runtime can still be used to install one. On first startup without a managed selection,
-the launcher asks for explicit owner consent and then invokes the
-existing official npm runtime installer. The installer uses installed
-Node.js/npm, checks the registry dependency lock, disables lifecycle
-scripts and grants AppContainer read/execute only on the newly prepared
-runtime tree. The common Lyra server lock is already held, and the
-paired listener is not opened until the runtime validates. The
-selection is persisted by the installer and reused after restart.
-A corrupt or missing-on-disk selected runtime fails closed rather than
-silently downloading a replacement or running unprotected Pi.
-
-Manual CLI examples (replace the address with the actual PC address):
-
-```powershell
-cargo run --locked -p lyra-agent --bin lyra-agent -- --paired-listen 192.168.1.10:8789
-# First-time Windows provisioning, only with owner consent:
-cargo run --locked -p lyra-agent --bin lyra-agent -- --paired-listen 192.168.1.10:8789 --install-pi-runtime
-```
-
-For Local CLI setup, use `cargo run --locked -p lyra-agent -- --install-pi-runtime`.
-The previous `--paired-install-runtime` option is retained as an alias.
-The `--paired-runtime` and `--paired-entry` options remain available as
-a pair for custom installations; on non-Windows compute hosts they
-are still required. Do not mix explicit paths with installation
-authorization. Runtime preparation does not install Node.js itself
-or automatically update a valid existing Pi installation. Ollama must
-already be running locally when used, and RustingStrata startup remains
-an explicit owner choice. No runtime or engine preparation is performed
-on the workspace client.
+Compute now provides inference only; all Pi setup happens on Client.
+Install the official package from Client's System → Pi Runtime panel using
+a trusted installed Node.js/npm distribution. On Windows the installer
+prepares a fresh portable runtime generation and grants AppContainer
+read/execute only on that tree. It requires the protected CLI and extension
+readiness checks to succeed before changing selection. No old Compute
+runtime migration or raw Pi fallback is performed.
 
 On macOS, build with `bash Build-Lyra-Client-App-macOS.sh` and open the resulting app. On Windows, build with `Build-Lyra-Client-Win.cmd` and open the generated shortcut. For Linux or CLI development, prepare the UI with `npm --prefix frontend run prepare:ui`, then run `cargo run --locked -p lyra-client -- serve`.
 Both launch the separate binary with its loopback UI/MCP, optionally
