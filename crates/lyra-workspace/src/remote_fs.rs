@@ -199,8 +199,7 @@ impl Root {
         let current=if directory{open_directory(&current)?}else{open_file(&current)?};
         if !same_identity(&file,&current)?{return Err(denied("FILE_CHANGED: entry changed before deletion"))}
         drop(current);
-        let mut info:FILE_DISPOSITION_INFO=unsafe{std::mem::zeroed()};
-        info.DeleteFile=1;
+        let info=FILE_DISPOSITION_INFO{DeleteFile:true};
         if unsafe{SetFileInformationByHandle(file.as_raw_handle(),FileDispositionInfo,(&info as *const FILE_DISPOSITION_INFO).cast(),std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32)}==0{
             let e=io::Error::last_os_error();
             return Err(if directory&&e.raw_os_error()==Some(145){crate::write_scope::reject_edit("DIRECTORY_NOT_EMPTY","List the directory and remove individual intended entries first.")}else{e})
