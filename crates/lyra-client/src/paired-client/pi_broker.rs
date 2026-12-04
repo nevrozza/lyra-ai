@@ -297,9 +297,10 @@ impl SseProgress{
     }
     fn observe_text_loops(&mut self,value:&Value){
         if !self.detect_loops||self.loop_stopped{return}
+        let mut stopped=false;
         let mut observe=|detector:&mut Text,delta:Option<&str>|{
             if let Some(delta)=delta.filter(|s|!s.is_empty()){
-                if detector.observe(delta)==Signal::Stop{self.loop_stopped=true;}
+                if detector.observe(delta)==Signal::Stop{stopped=true;}
             }
         };
         // One admitted completion, not a combination of multiple choices.
@@ -314,6 +315,7 @@ impl SseProgress{
             Some("response.output_text.delta")=>observe(&mut self.text_loop,value["delta"].as_str()),
             _=>{},
         }
+        self.loop_stopped|=stopped;
     }
     fn loop_warned(&self)->bool{self.reasoning_loop.warned()||self.text_loop.warned()}
     fn feed(&mut self,bytes:&[u8])->bool{
@@ -590,11 +592,11 @@ mod tests{
     fn raw_reasoning_repetition_warns_and_stops_even_without_pi_message_updates(){
         let mut s=SseProgress{detect_loops:true,..Default::default()};
         let phrase="We must inspect the current file before deciding how to change the implementation. ";
-        let frame=format!("data: {}\n\n",json!({"choices":[{"delta":{"reasoning_content":phrase}}]}));
-        for _ in 0..5{s.feed(frame.as_bytes());}
+        let frame=|repeats|format!("data: {}\n\n",json!({"choices":[{"delta":{"reasoning_content":phrase.repeat(repeats)}}]}));
+        s.feed(frame(5).as_bytes());
         assert!(s.loop_warned());
         assert!(!s.loop_stopped);
-        for _ in 0..3{s.feed(frame.as_bytes());}
+        s.feed(frame(3).as_bytes());
         assert!(s.loop_stopped);
         assert!(s.wire_bytes>0);
     }
