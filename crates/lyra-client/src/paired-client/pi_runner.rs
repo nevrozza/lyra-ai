@@ -492,7 +492,7 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
                 if awaiting_provider{
                     tokio::time::timeout_at(deadline,process.next_event(true)).await
                         .map_err(|_|invalid("Client Pi did not submit an inference request"))?.map_err(invalid)
-                }else{broker.wait_event(process.next_event(true),|phase|{out.phase=Some(if phase=="generating"&&tool_loop.warned(){"loop_warning"}else{phase});publish(&out);}).await?.map_err(invalid)}
+                }else{broker.wait_event(process.next_event(true),|phase,timing|{if let Some(phase)=phase{out.phase=Some(if phase=="generating"&&(tool_loop.warned()||text_warning){"loop_warning"}else{phase});}out.watchdog=Some(timing);publish(&out);}).await?.map_err(invalid)}
             };
             let event=tokio::select!{
                 event=next=>event?,
@@ -507,9 +507,10 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
                         awaiting_provider=false;
                     }
                     let response=tokio::select!{
-                        result=broker.handle_with_progress(&event,|phase|{out.phase=Some(if phase=="generating"&&tool_loop.warned(){"loop_warning"}else{phase});publish(&out);})=>result?,
+                        result=broker.handle_with_progress(&event,|phase,timing|{if let Some(phase)=phase{out.phase=Some(if phase=="generating"&&(tool_loop.warned()||text_warning){"loop_warning"}else{phase});}out.watchdog=Some(timing);publish(&out);})=>result?,
                         error=cancelled(&spec.check,spec.stop)=>return Err(error),
                     };
+                    if !broker.has_active_inference()&&out.watchdog.take().is_some(){publish(&out);}
                     let failed=response["ok"]!=true;
                     let error=response["error"].as_str().unwrap_or("Client Pi inference rejected").to_owned();
                     rpc_send(process.stdin(),response).await.map_err(invalid)?;
@@ -535,7 +536,7 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
                     // Only a read-only history can be classified as an ordinary
                     // idle failure after confirmed process/transport cleanup.
                     possible_effects|=!replay_rejected&&effectful_tool(&name);
-                    out.phase=Some("executing_tool");publish(&out);
+                    out.watchdog=None;out.phase=Some("executing_tool");publish(&out);
                     let executing_since=std::time::Instant::now();
                     let mut result=if replay_rejected{
                         json!({"ok":false,"error":"REPEATED_TOOL_CALL","message":"Repeated effectful call with the same provider ID and arguments was not executed.","guidance":"Inspect the previous tool result and current file state. Do not replay the old mutation or external action. Continue only with a corrected, necessary operation.","mutation_applied":false})
@@ -585,7 +586,7 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
                 Some("response") if event["id"]=="task"&&event["success"]==false=>return Err(invalid("Pi rejected the prompt")),
                 Some("message_start") if event["message"]["role"]=="assistant"=>{
                     thinking_loop=TextLoop::default();text_loop=TextLoop::default();argument_started.clear();
-                    let activity=std::mem::take(&mut out.tool_activity);let previews=std::mem::take(&mut out.ui_tools);let phase=out.phase;out=Output::default();out.phase=phase;out.tool_activity=activity;out.ui_tools=previews;publish(&out);
+                    let activity=std::mem::take(&mut out.tool_activity);let previews=std::mem::take(&mut out.ui_tools);let phase=out.phase;let watchdog=out.watchdog;out=Output::default();out.phase=phase;out.watchdog=watchdog;out.tool_activity=activity;out.ui_tools=previews;publish(&out);
                 }
                 Some("message_update")=>{
                     let update=&event["assistantMessageEvent"];
@@ -634,7 +635,7 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
                 Some("agent_end")=>{
                     guard.settled()?;
                     ended=true;
-                    out.phase=Some("finishing");publish(&out);
+                    out.watchdog=None;out.phase=Some("finishing");publish(&out);
                     if legacy{rpc_send(process.stdin(),json!({"type":"get_state"})).await.map_err(invalid)?;}
                 }
                 _=>{},
@@ -649,7 +650,7 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
         // engine stream is reconciled, never replayed on another node.
         let idle=pi_broker::idle_timeout(&error);
         let looping=error.get_ref().is_some_and(|e|e.is::<LoopStopped>());
-        out.phase=Some(if idle{"inference_idle_cleanup"}else if looping{"loop_cleanup"}else{"finishing"});publish(&out);
+        out.watchdog=None;out.phase=Some(if idle{"inference_idle_cleanup"}else if looping{"loop_cleanup"}else{"finishing"});publish(&out);
         process.terminate_protected().await.map_err(invalid)?;
         broker.drain().await?;
         if spec.history.is_some(){run.commit_history()?;}

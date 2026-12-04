@@ -236,7 +236,12 @@ struct Watchdog{
 impl Watchdog{
     fn new(compute:bool)->Self{Self{last:tokio::time::Instant::now(),first_budget:if compute{COMPUTE_FIRST}else{IDLE},seen:false,warned:false,sse:SseProgress::default()}}
     fn budget(&self)->std::time::Duration{if self.seen{IDLE}else{self.first_budget}}
-    async fn wait<T>(&mut self,future:impl std::future::Future<Output=T>,phase:&mut impl FnMut(&'static str))->io::Result<T>{
+    fn timing(&self)->super::api_stream::WatchdogTiming{
+        let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        let remaining=(self.last+self.budget()).saturating_duration_since(tokio::time::Instant::now());
+        super::api_stream::WatchdogTiming{deadline_ms:(now+remaining).as_millis() as u64,budget_seconds:self.budget().as_secs()}
+    }
+    async fn wait<T>(&mut self,future:impl std::future::Future<Output=T>,phase:&mut impl FnMut(Option<&'static str>,super::api_stream::WatchdogTiming))->io::Result<T>{
         tokio::pin!(future);
         if tokio::time::Instant::now()>=self.last+self.budget(){return Err(io::Error::other(IdleTimeout))}
         if !self.warned{
@@ -244,18 +249,18 @@ impl Watchdog{
                 if let Ok(value)=tokio::time::timeout_at(self.last+WARN,&mut future).await{return Ok(value)}
             }
             self.warned=true;
-            phase(if self.seen{"inference_idle_warning"}else{"inference_first_token_warning"});
+            phase(Some(if self.seen{"inference_idle_warning"}else{"inference_first_token_warning"}),self.timing());
         }
         if tokio::time::Instant::now()>=self.last+self.budget(){return Err(io::Error::other(IdleTimeout))}
         tokio::time::timeout_at(self.last+self.budget(),future).await.map_err(|_|io::Error::other(IdleTimeout))
     }
-    fn observe(&mut self,value:&Value,phase:&mut impl FnMut(&'static str)){
+    fn observe(&mut self,value:&Value,phase:&mut impl FnMut(Option<&'static str>,super::api_stream::WatchdogTiming)){
         let Some(chunk)=value["chunk"].as_str() else{return};
         let Ok(bytes)=STANDARD.decode(chunk) else{return};
         if self.sse.feed(&bytes){
             let changed=!self.seen||self.warned;
             self.last=tokio::time::Instant::now();self.seen=true;self.warned=false;
-            if changed{phase("generating");}
+            phase(changed.then_some("generating"),self.timing());
         }
     }
 }
@@ -273,8 +278,8 @@ impl Broker{
     /// Same private stdio record format as the existing Pi preload. The
     /// caller must route only lyra_inference_request events here.
     #[cfg(test)]
-    pub(super) async fn handle(&mut self,event:&Value)->io::Result<Value>{self.handle_with_progress(event,|_|{}).await}
-    pub(super) async fn handle_with_progress(&mut self,event:&Value,mut phase:impl FnMut(&'static str))->io::Result<Value>{
+    pub(super) async fn handle(&mut self,event:&Value)->io::Result<Value>{self.handle_with_progress(event,|_,_|{}).await}
+    pub(super) async fn handle_with_progress(&mut self,event:&Value,mut phase:impl FnMut(Option<&'static str>,super::api_stream::WatchdogTiming))->io::Result<Value>{
         if event["type"]!="lyra_inference_request"{return Err(invalid("Invalid Pi inference record"))}
         let id=event["id"].as_u64().filter(|id|*id>self.last_id)
             .ok_or_else(||invalid("Pi inference IDs must increase"))?;
@@ -295,10 +300,10 @@ impl Broker{
 
     // Also cover a stalled Pi between pull RPCs while a provider stream
     // remains open. Tool execution occurs outside this wait.
-    pub(super) async fn wait_event<T>(&mut self,future:impl std::future::Future<Output=T>,mut phase:impl FnMut(&'static str))->io::Result<T>{
+    pub(super) async fn wait_event<T>(&mut self,future:impl std::future::Future<Output=T>,mut phase:impl FnMut(Option<&'static str>,super::api_stream::WatchdogTiming))->io::Result<T>{
         if let Some(active)=self.active.as_mut(){active.watchdog.wait(future,&mut phase).await}else{Ok(future.await)}
     }
-    async fn start(&mut self,id:u64,body:Value,phase:&mut impl FnMut(&'static str))->io::Result<Value>{
+    async fn start(&mut self,id:u64,body:Value,phase:&mut impl FnMut(Option<&'static str>,super::api_stream::WatchdogTiming))->io::Result<Value>{
         if self.failed{return Err(invalid("Previous inference failed; do not retry automatically"))}
         if self.active.is_some(){return Err(invalid("Finish or cancel the previous Pi completion"))}
         (self.check)()?;
@@ -356,8 +361,9 @@ impl Broker{
             let _=tx.blocking_send(terminal);
             result
         });
-        phase("awaiting_first_token");
-        self.active=Some(Active{id,stop,chunks,worker,watchdog:Watchdog::new(matches!(&self.target,Target::Compute(_)))});
+        let watchdog=Watchdog::new(matches!(&self.target,Target::Compute(_)));
+        phase(Some("awaiting_first_token"),watchdog.timing());
+        self.active=Some(Active{id,stop,chunks,worker,watchdog});
         if self.active.as_mut().expect("active inference").watchdog.wait(ready,phase).await?.is_err(){
             self.join_active(false).await?;
             return Err(invalid("Selected inference transport did not accept Pi completion"));
@@ -365,7 +371,7 @@ impl Broker{
         Ok(json!({"status":200,"content_type":"text/event-stream"}))
     }
 
-    async fn pull(&mut self,id:Option<u64>,phase:&mut impl FnMut(&'static str))->io::Result<Value>{
+    async fn pull(&mut self,id:Option<u64>,phase:&mut impl FnMut(Option<&'static str>,super::api_stream::WatchdogTiming))->io::Result<Value>{
         let active=self.active.as_mut().filter(|a|Some(a.id)==id)
             .ok_or_else(||invalid("Pi completion identity mismatch"))?;
         let value=active.watchdog.wait(active.chunks.recv(),phase).await?;
@@ -389,6 +395,7 @@ impl Broker{
         Ok(json!({"done":true}))
     }
 
+    pub(super) fn has_active_inference(&self)->bool{self.active.is_some()}
     pub(super) async fn drain(&mut self)->io::Result<()>{
         self.join_active(true).await
     }
@@ -442,28 +449,30 @@ mod tests{
     async fn watchdog_warns_resets_and_expires_without_a_total_deadline(){
         let mut w=Watchdog::new(true);
         assert_eq!(w.budget(),COMPUTE_FIRST);
+        assert_eq!(w.timing().budget_seconds,300);
         let mut phases=vec![];
         w.last=tokio::time::Instant::now()-WARN;
-        w.wait(std::future::ready(()),&mut |p|phases.push(p)).await.unwrap();
+        w.wait(std::future::ready(()),&mut |p,_|{if let Some(p)=p{phases.push(p)}}).await.unwrap();
         assert_eq!(phases,vec!["inference_first_token_warning"]);
         let chunk=json!({"chunk":STANDARD.encode(b"data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n")});
-        w.observe(&chunk,&mut |p|phases.push(p));
+        w.observe(&chunk,&mut |p,_|{if let Some(p)=p{phases.push(p)}});
         assert_eq!(w.budget(),IDLE);
+        assert_eq!(w.timing().budget_seconds,120);
         assert_eq!(phases.last(),Some(&"generating"));
         // Simulate multiple 60-second intervals: total > old 300 seconds.
         for _ in 0..10{
             w.last=tokio::time::Instant::now()-std::time::Duration::from_secs(60);
-            w.wait(std::future::ready(()),&mut |p|phases.push(p)).await.unwrap();
+            w.wait(std::future::ready(()),&mut |p,_|{if let Some(p)=p{phases.push(p)}}).await.unwrap();
             assert_eq!(phases.last(),Some(&"inference_idle_warning"));
             let before=w.last;
-            w.observe(&json!({"chunk":STANDARD.encode(b": heartbeat\n\n")}),&mut |p|phases.push(p));
+            w.observe(&json!({"chunk":STANDARD.encode(b": heartbeat\n\n")}),&mut |p,_|{if let Some(p)=p{phases.push(p)}});
             assert_eq!(w.last,before);
-            w.observe(&chunk,&mut |p|phases.push(p));
+            w.observe(&chunk,&mut |p,_|{if let Some(p)=p{phases.push(p)}});
             assert_eq!(phases.last(),Some(&"generating"));
             assert!(!w.warned);
         }
         w.last=tokio::time::Instant::now()-IDLE;
-        let error=w.wait(std::future::pending::<()>(),&mut |_|{}).await.unwrap_err();
+        let error=w.wait(std::future::pending::<()>(),&mut |_,_|{}).await.unwrap_err();
         assert!(idle_timeout(&error));assert!(!settled_idle(&error));
     }
     #[test]fn sdk_payload_cannot_choose_engine_or_provider_settings(){

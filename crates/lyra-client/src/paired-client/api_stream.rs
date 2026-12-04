@@ -15,9 +15,16 @@ pub(super) enum Effort{Minimal,Low,Medium,High,Xhigh}
 #[derive(Clone,Copy,Debug,Default,Deserialize,Serialize,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Options{#[serde(default)] pub effort:Option<Effort>,#[serde(default)] pub summary:bool}
+/// UI projection of the monotonic inference watchdog, not a second timeout.
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
+pub(super) struct WatchdogTiming{
+    pub deadline_ms:u64,
+    pub budget_seconds:u64,
+}
 #[derive(Clone,Default,Serialize)]
 pub(super) struct Output{
     #[serde(skip)] pub phase:Option<&'static str>,
+    #[serde(skip)] pub watchdog:Option<WatchdogTiming>,
     pub text:String,
     pub reasoning:String,
     pub usage:Option<Value>,
