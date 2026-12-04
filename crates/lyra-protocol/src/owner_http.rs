@@ -176,7 +176,7 @@ mod browser_tests {
             assert_ne!(code,owner.token.expose());
         }
         let owner=Owner::with_browser_auth(address,BrowserAuth::open(dir.path()).unwrap()).unwrap();
-        let request=|path:&str|Request::builder().uri(path).header(header::HOST,"127.0.0.1:8787")
+        let request=|path:&str|axum::http::Request::builder().uri(path).header(header::HOST,"127.0.0.1:8787")
             .header(header::AUTHORIZATION,format!("Bearer {code}")).body(axum::body::Body::empty()).unwrap();
         assert!(owner.check(&request("/local/status"),None).is_ok());
         let mcp=Token::generate().unwrap();
