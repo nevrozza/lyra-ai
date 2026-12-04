@@ -13,7 +13,7 @@
 body.lyra-client {
   color-scheme: dark;
   --bg: #141618; --panel: #1c1f22; --text: #e9ebed; --muted: #a2aab2;
-  --line: #34383d; --accent: #c5ed97; --raised: #24282c;
+  --line: #34383d; --accent: #a2bba3; --raised: #24282c; --action-fill: #89a58c; --action-hover: #9ab59d; --action-ink: #17241b;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
   accent-color: var(--accent);
 }
@@ -34,11 +34,11 @@ body.lyra-client {
 .lyra-client .badge { display: inline-flex; gap: 8px; align-items: center; border: 0; color: var(--muted); background: var(--raised); border-radius: 8px; }
 .lyra-client .badge::before { content: ''; width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
 .lyra-client .badge[data-state="ready"] { color: var(--accent); }
-.lyra-client .badge[data-state="ready"]::before { background: var(--accent); box-shadow: 0 0 0 3px #c5ed9718; }
+.lyra-client .badge[data-state="ready"]::before { background: var(--accent); box-shadow: 0 0 0 3px #a2bba318; }
 .lyra-client .row, .lyra-client .buttons { flex-wrap: wrap; gap: 9px; }
 .lyra-client button { font-family: inherit; line-height: 1.35; font-size: 13px; font-weight: 550; min-height: 34px; background: var(--raised); border-color: var(--line); color: var(--text); border-radius: 9px; white-space: normal; }
 .lyra-client button:hover:not(:disabled) { background: #30363b; border-color: #555e67; }
-.lyra-client :is(#pair,#add-project,#save-endpoint):not(:disabled) { background: var(--accent); color: #1b2816; border-color: transparent; }
+.lyra-client :is(#pair,#add-project,#save-endpoint):not(:disabled) { background: var(--action-fill); color: var(--action-ink); border-color: transparent; }
 .lyra-client :is(button,input,textarea):focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 .lyra-client input[type="checkbox"] { flex: 0 0 auto; width: 36px; height: 21px; margin: 0; background: #3a4046; border-color: #535b63; }
 .lyra-client input[type="checkbox"]::before { width: 15px; height: 15px; top: 2px; left: 2px; background: #cbd0d4; }
@@ -75,3 +75,6 @@ body.lyra-client {
 .lyra-client .client-address-inputs { display: grid; grid-template-columns: minmax(0,1fr) minmax(75px, 105px); gap: 8px; }
 .lyra-client .client-pairing-code { text-align: center; font-size: 1.4rem; letter-spacing: .16em; font-family: ui-monospace, monospace; }
 .lyra-client #probe-result { min-height: 1em; }
+
+.lyra-client :is(#pair,#add-project,#save-endpoint):hover:not(:disabled){background:var(--action-hover);}
+.lyra-client button{min-height:32px;padding:6px 11px;}

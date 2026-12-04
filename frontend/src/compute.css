@@ -78,7 +78,7 @@
 .compute-dashboard .react-message .project-markdown { font-size:.95rem; line-height:1.65; }
 .compute-dashboard .react-composer { flex:none; width:min(calc(100% - 44px),var(--reading-width)); margin:0 auto 14px; padding:0; border:0; gap:5px; }
 .compute-composer-box { display:flex; align-items:flex-end; gap:8px; border:1px solid var(--line); border-radius:17px; padding:10px 11px 10px 14px; background:var(--surface-raised); }
-.compute-composer-box:focus-within { border-color:#829878; box-shadow:0 0 0 3px #c5ed9710; }
+.compute-composer-box:focus-within { border-color:#829878; box-shadow:0 0 0 3px #a2bba310; }
 .compute-dashboard .compute-composer-box textarea { border:0; background:transparent; padding:3px 0; min-height:36px; max-height:25dvh; resize:vertical; outline:none; font-size:.94rem; line-height:1.45; }
 .compute-send { display:grid; place-items:center; width:36px; height:36px; padding:0; border-radius:11px; flex:none; }
 .compute-dashboard .react-composer-actions { gap:6px; }

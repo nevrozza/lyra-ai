@@ -102,7 +102,7 @@
 .lyra-skeleton > span:nth-child(3) { width:78%; }
 .lyra-skeleton > span:nth-child(4) { width:52%; }
 @keyframes lyra-skeleton-pulse { from {opacity:.45} to {opacity:1} }
-.react-dashboard :where(button,a,input,select,textarea,summary):focus-visible { outline:2px solid var(--accent,#c5ed97); outline-offset:3px; }
+.react-dashboard :where(button,a,input,select,textarea,summary):focus-visible { outline:2px solid var(--accent,#a2bba3); outline-offset:3px; }
 .react-dashboard :where(button,select,input) { transition:background-color .15s,border-color .15s,color .15s; }
 @media(prefers-reduced-motion:reduce) { .lyra-skeleton > span { animation:none; } .react-dashboard :where(button,input,select) { transition:none; } }
 
@@ -127,3 +127,8 @@
 .node-duty-card{display:grid;gap:8px;min-width:0;padding:12px;border:1px solid var(--line);border-radius:10px;background:var(--surface-inset);overflow-wrap:anywhere;}
 .node-duty-card textarea{min-height:84px;resize:vertical;}
 .node-duty-footer{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;}
+
+/* Form actions stay content-sized even inside a grid; navigation and cards
+   keep their own full-width layouts. */
+.react-dashboard :where(.react-editor-body) > button:not(.client-node-head){justify-self:start;max-width:100%;white-space:normal;}
+.react-dashboard :where(.react-composer-actions,.react-composer-submit) > button{max-width:100%;white-space:normal;}

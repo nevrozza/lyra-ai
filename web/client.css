@@ -277,3 +277,10 @@
 .client-gpu-metrics>strong{grid-column:1/-1;font-size:.85rem;}
 .client-diagnostic-results{display:grid;gap:6px;max-height:320px;overflow:auto;min-width:0;}
 @media(max-width:620px){.client-gpu-metrics,.client-runtime-summary{grid-template-columns:minmax(0,1fr);}}
+
+/* Routine node operations should not compete with chat, pairing and saving. */
+.client-node-body .react-composer-actions{gap:6px;align-items:center;}
+.client-node-body .react-composer-actions>button{max-width:100%;white-space:normal;}
+.client-node-body :is(.client-compute-provider,.client-diagnostic) .react-composer-actions>button{min-height:30px;padding:5px 10px;font-size:.8rem;}
+.client-node-body .react-composer-actions>.unload:not(:disabled){background:var(--surface-inset);border-color:var(--line);}
+.client-node-body .react-composer-actions>.unload:hover:not(:disabled){background:var(--surface-raised);border-color:#555e67;}
