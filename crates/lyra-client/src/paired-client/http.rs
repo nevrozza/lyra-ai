@@ -803,7 +803,7 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(mut message):
     if message["method"] == "tools/call" && message["params"]["name"] == "list_execution_nodes" {
         return tool_reply(&message["id"],Ok(json!({"execution_nodes":execution_nodes(&state)})));
     }
-    if message["method"] == "tools/call" && matches!(message["params"]["name"].as_str(),Some("create_chat_group"|"create_chat"|"get_project_chats"|"get_chat_group"|"await_chat_group"|"send_chat_message"|"await_chat_message"|"cancel_chat_message")) {
+    if message["method"] == "tools/call" && matches!(message["params"]["name"].as_str(),Some("create_chat_group"|"create_chat"|"get_project_chats"|"get_chat_group"|"await_chat_group"|"send_chat_message"|"await_chat_message"|"cancel_chat_message"|"resolve_chat_message")) {
         return conversation_call(&state,&message).await;
     }
     if message["method"] == "tools/call" && message["params"]["name"] == "list_projects" {
@@ -814,7 +814,7 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(mut message):
     // calls still require a ready epoch and server-side authorization.
     if let Some(mut reply) = lyra_protocol::mcp::metadata(&message, true, || {
         let mut instructions = String::from("CLIENT_HUB: Client owns projects, groups, chats, messages and grants. list_projects and list_execution_nodes work offline. Use inspect with exact node_id. API inspection reports discovered models, not GPU or Auto evidence. Use relative paths and guarded workspace tools. Native checks require owner permission; denied or uncertain operations must not be replayed.");
-        instructions.push_str("\nThe orchestrator owns cross-node scheduling: inspect project policy, live node schedule and model evidence; explicitly assign independent branches to distinct eligible nodes and create one Client chat group with parallel:true and real after dependencies between its initial messages. A ready connection is not necessarily idle. Client enforces admission, FIFO and file safety; it never chooses a substitute model or node.\nPaired workflow: register_project registers the exact current user-authorized project directory on Client. Use register_project with create:true to create a missing project directory without a separate approval (existing parent required). Existing unregistered folders require owner approval. Registering a folder does not authorize any node, including the first Compute. The owner must grant each intended node explicitly. Use create_chat_group with stable client_project_id and group_id, and project_ids on execution_nodes. Read and await groups or messages using their original conversation IDs. Continue a chat with send_chat_message. Never send project work to Compute directly. If a local execution is uncertain, the owner must inspect the project before closing it. Do not retry denied or unavailable access without owner authorization. Read project node_duties as optional routing guidance, not permissions. Open WebUI Work requires its project Work grant and a verified exact model. Client owns Pi, skills, MCP and conversation groups; Compute provides inference. Use explicit review/fix dependencies, no host retry or reconcile tools. Read the local orchestrator guide for the exact workflow.");
+        instructions.push_str("\nThe orchestrator owns cross-node scheduling: inspect project policy, live node schedule and model evidence; explicitly assign independent branches to distinct eligible nodes and create one Client chat group with parallel:true and real after dependencies between its initial messages. A ready connection is not necessarily idle. Client enforces admission, FIFO and file safety; it never chooses a substitute model or node.\nPaired workflow: register_project registers the exact current user-authorized project directory on Client. Use register_project with create:true to create a missing project directory without a separate approval (existing parent required). Existing unregistered folders require owner approval. Registering a folder does not authorize any node, including the first Compute. The owner must grant each intended node explicitly. Use create_chat_group with stable client_project_id and group_id, and project_ids on execution_nodes. Read and await groups or messages using their original conversation IDs. Continue a chat with send_chat_message. Never send project work to Compute directly. If a local execution is uncertain, inspect actual project files and all tool effects before using resolve_chat_message; if evidence is missing, leave it unresolved and ask the owner. Never replay the original message. Do not retry denied or unavailable access without owner authorization. Read project node_duties as optional routing guidance, not permissions. Open WebUI Work requires its project Work grant and a verified exact model. Client owns Pi, skills, MCP and conversation groups; Compute provides inference. Use explicit review/fix dependencies, no host retry or reconcile tools. Read the local orchestrator guide for the exact workflow.");
         instructions
     }) {
         if message["method"] == "tools/list" {
@@ -865,14 +865,19 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(mut message):
 }
 
 async fn abandon_api_assignment(State(state):State<Shared>,Json(input):Json<QueueTask>)->Result<StatusCode,ApiError>{
+    let active=active_external_workers(&state);
+    state.queue.abandon_api(&input.task_id,|node|!active.contains(node)).map_err(failed)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn active_external_workers(state:&StateData)->BTreeSet<String>{
     // Snapshot outside the queue lock: catalog/chat admission can lock the
     // queue while holding its own state lock.
     let mut active=state.api_catalog.view().as_array().into_iter().flatten().filter(|row|row["assignment_active"]==true)
         .filter_map(|row|row["id"].as_str().map(str::to_owned)).collect::<BTreeSet<_>>();
     let webui=state.webui_session.view();
     if webui["project_active"]==true{if let Some(id)=webui["node_id"].as_str(){active.insert(id.into());}}
-    state.queue.abandon_api(&input.task_id,|node|!active.contains(node)).map_err(failed)?;
-    Ok(StatusCode::NO_CONTENT)
+    active
 }
 
 async fn cancel_client_assignment(State(state):State<Shared>,Json(input):Json<QueueTask>)->Result<StatusCode,ApiError>{
@@ -896,6 +901,9 @@ fn conversation_tools()->Vec<Value>{
     let mut message=chat.clone();message["properties"]["message_id"]=string.clone();message["required"]=json!(["client_project_id","chat_id","message_id"]);
     let mut send=message.clone();for key in ["node_id","model","message"]{send["properties"][key]=string.clone();send["required"].as_array_mut().unwrap().push(json!(key));}
     send["properties"]["role"]=json!({"enum":["implement","fix","review"],"default":"implement"});
+    let mut resolve=message.clone();
+    resolve["properties"]["inspection"]=json!({"type":"string","minLength":1,"maxLength":2000,"description":"Factual summary of actual inspection of files, partial changes and any external tool effects. Do not invent evidence."});
+    resolve["required"].as_array_mut().unwrap().push(json!("inspection"));
     let mut message_wait=message.clone();message_wait["properties"]["timeout_seconds"]=json!({"type":"integer","minimum":1,"maximum":3300});
     vec![
         json!({"name":"create_chat_group","description":"Create a visible group inside one Client project. group_id is a stable ASCII identifier; name is its display title. Optionally submit 1–16 new worker chats with their initial Work messages atomically. Use exact authorized node/model IDs and unique chat keys; after references earlier chat keys. Use parallel only for real independent branches with project permission. Identical submission preserves conversation identities. Empty chats creates an empty group.","inputSchema":group_create}),
@@ -905,7 +913,8 @@ fn conversation_tools()->Vec<Value>{
         json!({"name":"await_chat_group","description":"Wait for all group messages to settle, an unknown/attention outcome or timeout. Return the group and current chat states. Never resends messages.","inputSchema":group_wait,"annotations":{"readOnlyHint":true}}),
         json!({"name":"send_chat_message","description":"Send a Work message to an existing chat on an explicit authorized node and model, with the confirmed conversation history. Use a stable message_id and explicit review role for read-only review. Do not send while previous group messages are unresolved. Identical message IDs are idempotent.","inputSchema":send}),
         json!({"name":"await_chat_message","description":"Wait for one exact chat message to settle, or return its current state at timeout. Do not replay an unknown outcome.","inputSchema":message_wait,"annotations":{"readOnlyHint":true}}),
-        json!({"name":"cancel_chat_message","description":"Cancel one queued Work message by project, chat and message IDs. Does not stop already running work.","inputSchema":message})
+        json!({"name":"cancel_chat_message","description":"Cancel one queued Work message by project, chat and message IDs. Does not stop already running work.","inputSchema":message}),
+        json!({"name":"resolve_chat_message","description":"After actually inspecting the authorized project files and any external tool effects, close one unknown/attention Work message as failed using exact project/chat/message IDs. No separate owner click is needed if inspection is conclusive. Requires no active guarded project session or active target worker. Preserves the original error and inspection; no rollback, replay, success assertion, permission change or cancellation of running work. Dependants of this message are blocked; other eligible queued messages may resume. If inspection or external effects cannot be verified, leave it unresolved and ask the owner.","inputSchema":resolve})
     ]
 }
 #[derive(Deserialize)]
@@ -929,6 +938,9 @@ struct ChatScope{client_project_id:String,chat_id:Option<String>}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MessageScope{client_project_id:String,chat_id:String,message_id:String,timeout_seconds:Option<u64>}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MessageResolution{client_project_id:String,chat_id:String,message_id:String,inspection:String}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MessageSend{client_project_id:String,chat_id:String,message_id:String,node_id:String,model:String,message:String,role:Option<String>}
@@ -1076,6 +1088,20 @@ async fn conversation_call(state:&Shared,message:&Value)->Response{
                     let next=(tokio::time::Instant::now()+Duration::from_secs(1)).min(deadline);
                     let _=tokio::time::timeout_at(next,updates.changed()).await;
                 }
+            },
+            "resolve_chat_message"=>{
+                let input:MessageResolution=serde_json::from_value(args).map_err(|e|e.to_string())?;
+                known_project(state,&input.client_project_id)?;
+                let _guard=CONVERSATION_ADMISSION.lock().map_err(|_|"Conversation admission unavailable")?;
+                state.projects.check_approved(&input.client_project_id).map_err(|e|e.to_string())?;
+                // Unlike a normal shared Work lease, recovery requires an
+                // exclusive lease for the whole project. This also excludes
+                // an active guarded session in a different Client process.
+                let _lease=super::workspace_locks::project_lease(&input.client_project_id,false).map_err(|e|format!("Cannot resolve while the project has active guarded work: {e}"))?;
+                let active=active_external_workers(state);
+                state.projects.check_approved(&input.client_project_id).map_err(|e|e.to_string())?;
+                state.queue.resolve_message(&input.client_project_id,&input.chat_id,&input.message_id,&input.inspection,|node|!active.contains(node)).map_err(|e|e.to_string())?;
+                message_state(state,&MessageScope{client_project_id:input.client_project_id,chat_id:input.chat_id,message_id:input.message_id,timeout_seconds:None})
             },
             "cancel_chat_message"=>{
                 let scope:MessageScope=serde_json::from_value(args).map_err(|e|e.to_string())?;
