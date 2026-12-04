@@ -2,6 +2,9 @@ import {useLayoutEffect,useRef,type ReactNode} from 'react';
 export function ChatModeControl({mode,disabled,onChange}:{mode:'chat'|'work';disabled?:boolean;onChange(mode:'chat'|'work'):void}){
  return <div className="project-filters project-mode" role="group" aria-label="Режим чата">{(['chat','work'] as const).map(value=><button key={value} type="button" title={value==='chat'?'Разговор без инструментов':'Работа с папками проекта и командами'} disabled={disabled} aria-pressed={mode===value} onClick={()=>onChange(value)}>{value==='chat'?'Chat':'Work'}</button>)}</div>;
 }
+export function ActiveChatInput({children,onStop,disabled,stopLabel='Остановить'}:{children:ReactNode;onStop?:()=>void;disabled?:boolean;stopLabel?:string}){
+ return <div className="compute-composer-box active-chat-input"><div className="active-chat-status">{children}</div>{onStop&&<button type="button" className="compute-send compute-stop" aria-label={stopLabel} title={stopLabel} disabled={disabled} onClick={onStop}><svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="1.5" fill="currentColor"/></svg></button>}</div>;
+}
 export function ChatInputBox({value,readOnly,disabled,maxLength,placeholder,onChange,onSend,showSend,canSend,controls}:{value:string;readOnly?:boolean;disabled?:boolean;maxLength?:number;placeholder:string;onChange(value:string):void;onSend():void;showSend:boolean;canSend:boolean;controls?:ReactNode}){
  const ref=useRef<HTMLTextAreaElement>(null);
  useLayoutEffect(()=>{const node=ref.current;if(!node||CSS.supports('field-sizing','content'))return;node.style.height='auto';node.style.height=Math.min(node.scrollHeight,Math.max(36,window.innerHeight*.25))+'px';},[value]);
