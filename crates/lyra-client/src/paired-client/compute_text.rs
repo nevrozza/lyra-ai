@@ -45,8 +45,10 @@ impl Reader<'_>{
             let deadline=Instant::now()+CLEANUP_LIMIT;
             while !self.ended{
                 if Instant::now()>=deadline{return Err(invalid("Compute cleanup timed out"))}
-                self.poll()?;
-                if !self.ended{std::thread::sleep(Duration::from_millis(100));}
+                // Drain buffered data immediately. Back off only for an
+                // empty response (also compatible with older Compute builds).
+                let chunk=self.poll()?;
+                if chunk.is_none()&&!self.ended{std::thread::sleep(Duration::from_millis(100));}
             }
             Ok(())
         })();
