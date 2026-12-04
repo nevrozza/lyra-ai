@@ -813,6 +813,55 @@ mod tests{
         session.forget().unwrap();assert_eq!(session.chat_view()["turns"],json!([]));
     }
     #[tokio::test]
+    async fn hub_webui_diagnose_all_reports_each_model_in_order(){
+        use std::io::{BufRead,BufReader};
+        let d=tempfile::tempdir().unwrap();
+        let session=Arc::new(Session::open(&d.path().canonicalize().unwrap()).unwrap());
+        let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr=listener.local_addr().unwrap();
+        let server=std::thread::spawn(move||{
+            for (model,reply) in [("alpha","LYRA_OK"),("beta","unexpected")]{
+                let (mut socket,_)=listener.accept().unwrap();
+                socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut reader=BufReader::new(&socket);let mut line=String::new();
+                reader.read_line(&mut line).unwrap();
+                assert!(line.starts_with("POST /api/chat/completions HTTP/1.1"));
+                let mut size=0usize;
+                loop{
+                    line.clear();if reader.read_line(&mut line).unwrap()==0||line.trim().is_empty(){break}
+                    if let Some((name,value))=line.split_once(':'){
+                        if name.eq_ignore_ascii_case("content-length"){size=value.trim().parse().unwrap();}
+                    }
+                }
+                assert!(size>0&&size<4096);
+                let mut bytes=vec![0;size];reader.read_exact(&mut bytes).unwrap();drop(reader);
+                let payload:Value=serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(payload,probe_payload(model,ProbeMode::Json));
+                let body=json!({"choices":[{"message":{"role":"assistant","content":reply},"finish_reason":"stop"}]}).to_string();
+                write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+            }
+        });
+        {
+            let mut s=session.state.lock().unwrap();
+            s.models=Some(vec!["alpha".into(),"beta".into()]);
+            s.record=Some(Record{origin:format!("http://{addr}"),credentials:Credentials{session_id:uuid().unwrap(),token:"access-test".into(),token_type:"Bearer".into(),expires_at:now()+900,refresh_token:"not-sent".into(),refresh_expires_at:now()+3600},refresh_request:None,pi_context_tokens:default_pi_context(),models:s.models.clone(),work_models:Default::default(),catalog_checked_at:None});
+        }
+        session.diagnose_all(ProbeMode::Json).unwrap();
+        assert!(session.diagnose_all(ProbeMode::Json).is_err());
+        let deadline=Instant::now()+Duration::from_secs(10);
+        while session.view()["busy"]==true{
+            assert!(Instant::now()<deadline);tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        server.join().unwrap();
+        let view=session.view();
+        assert_eq!(view["diagnostic_total"],2);
+        let results=view["diagnostic_results"].as_array().unwrap();
+        assert_eq!(results.len(),2);
+        assert_eq!(results[0]["model"],"alpha");assert_eq!(results[0]["status"],"passed");
+        assert_eq!(results[1]["model"],"beta");assert_eq!(results[1]["status"],"unexpected_text");
+        assert_eq!(view["work_models"],json!([]));
+    }
+    #[tokio::test]
     async fn hub_webui_project_reservation_is_session_bound_and_exclusive(){
         let d=tempfile::tempdir().unwrap();
         let session=Arc::new(Session::open(&d.path().canonicalize().unwrap()).unwrap());

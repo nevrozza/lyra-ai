@@ -261,3 +261,19 @@
 .client-compute-provider+.client-compute-provider{border-top:1px solid var(--line-subtle);padding-top:12px;}
 .client-item-title code{overflow-wrap:anywhere;min-width:0;}
 @media(max-width:620px){.client-resource-grid{grid-template-columns:minmax(0,1fr);}}
+
+.client-status-pill,.client-node-state[data-tone]{display:inline-flex;align-items:center;gap:6px;max-width:100%;width:fit-content;}
+.client-status-pill::before,.client-node-state[data-tone]::before{content:"";width:7px;height:7px;border-radius:50%;background:currentColor;flex:none;}
+.client-status-pill[data-tone="ready"],.client-node-state[data-tone="ready"]{color:var(--success,#2a8461);}
+.client-node-state[data-tone="error"]{color:var(--danger,#c35f5f);}
+.client-runtime-summary{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;}
+.client-runtime-summary>div{display:grid;gap:5px;border:1px solid var(--line-subtle);border-radius:8px;padding:12px;min-width:0;}
+.client-runtime-summary strong{font-size:.86rem;overflow-wrap:anywhere;}
+.client-runtime-install,.client-runtime-progress,.client-webui-section{border:1px solid var(--line-subtle);border-radius:10px;padding:12px;min-width:0;}
+.client-runtime-progress progress{width:100%;height:8px;}
+.client-model-list>summary{cursor:pointer;color:var(--muted);font-size:.85rem;}
+.client-model-list[open]>summary{margin-bottom:10px;}
+.client-gpu-metrics{grid-column:1/-1;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;padding-top:10px;border-top:1px solid var(--line-subtle);}
+.client-gpu-metrics>strong{grid-column:1/-1;font-size:.85rem;}
+.client-diagnostic-results{display:grid;gap:6px;max-height:320px;overflow:auto;min-width:0;}
+@media(max-width:620px){.client-gpu-metrics,.client-runtime-summary{grid-template-columns:minmax(0,1fr);}}

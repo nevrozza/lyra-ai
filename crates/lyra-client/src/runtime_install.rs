@@ -158,15 +158,23 @@ pub(super) async fn install(data:&Path,node_root:&Path,version:&str)->io::Result
     install_with_progress(data,node_root,version,|_|{}).await
 }
 #[cfg(unix)]
-pub(super) fn validate_source(node_root:&Path)->io::Result<(PathBuf,PathBuf,PathBuf)>{
-    if !node_root.is_absolute(){return Err(invalid("Use an absolute trusted Node distribution root"))}
+fn resolve_node_root(node_root:&Path)->io::Result<PathBuf>{
+    if !node_root.is_absolute(){return Err(invalid("Use an absolute trusted Node distribution path"))}
     let supplied=node_root.canonicalize().map_err(|e|invalid(format!("Cannot resolve Node.js path {}: {e}",node_root.display())))?;
-    let root=if supplied.is_file()&&supplied.file_name().is_some_and(|name|name=="node"){
-        supplied.parent().filter(|bin|bin.file_name().is_some_and(|name|name=="bin"))
-            .and_then(Path::parent).ok_or_else(||invalid("Node executable must belong to a distribution containing bin/node and npm"))?.to_path_buf()
+    let node=if supplied.is_file()&&(node_root.file_name().is_some_and(|name|name=="node")||supplied.file_name().is_some_and(|name|name=="node")){
+        Some(supplied.clone())
     }else if supplied.is_dir()&&supplied.file_name().is_some_and(|name|name=="bin"){
-        supplied.parent().ok_or_else(||invalid("Missing Node distribution root"))?.to_path_buf()
-    }else{supplied};
+        Some(supplied.join("node").canonicalize().map_err(|e|invalid(format!("Missing Node.js executable in {}: {e}",supplied.display())))?)
+    }else{None};
+    if let Some(node)=node{
+        return node.parent().filter(|bin|bin.file_name().is_some_and(|name|name=="bin"))
+            .and_then(Path::parent).map(Path::to_path_buf).ok_or_else(||invalid("Node executable must belong to a distribution containing bin/node and npm"))
+    }
+    Ok(supplied)
+}
+#[cfg(unix)]
+pub(super) fn validate_source(node_root:&Path)->io::Result<(PathBuf,PathBuf,PathBuf)>{
+    let root=resolve_node_root(node_root)?;
     let node=root.join("bin/node").canonicalize().map_err(|e|invalid(format!("Missing bin/node in {}: {e}",root.display())))?;
     let npm=root.join("lib/node_modules/npm/bin/npm-cli.js").canonicalize().map_err(|e|invalid(format!("Missing npm CLI in {}: {e}",root.display())))?;
     if !node.starts_with(&root)||!npm.starts_with(&root)||!node.is_file()||!npm.is_file(){
@@ -273,6 +281,24 @@ pub(super) async fn install_with_progress(data:&Path,node_root:&Path,version:&st
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[cfg(unix)]
+    #[test]fn node_path_resolves_distribution_and_symlink_without_executing(){
+        use std::os::unix::fs::symlink;
+        let temp=tempfile::tempdir().unwrap();
+        let base=temp.path().canonicalize().unwrap();
+        let root=base.join("node-dist");let bin=root.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(bin.join("node"),b"not an executable").unwrap();
+        let global=base.join("global/bin");fs::create_dir_all(&global).unwrap();
+        symlink(bin.join("node"),global.join("node")).unwrap();
+        for path in [&root,&bin,&bin.join("node"),&global,&global.join("node")]{
+            assert_eq!(resolve_node_root(path).unwrap(),root);
+        }
+        assert!(resolve_node_root(Path::new("node")).is_err());
+        assert!(resolve_node_root(&base.join("missing")).is_err());
+        // Root normalization is not sufficient to trust a distribution.
+        assert!(validate_source(&root).is_err());
+    }
     #[test]fn lock_rejects_external_dependencies_and_wrong_versions(){
         let key=format!("node_modules/{PACKAGE}");
         let mut lock=json!({"packages":{"":{},(key):{"version":"1.2.3","resolved":"https://registry.npmjs.org/pi/-/pi-1.2.3.tgz","integrity":"sha512-test"}}});

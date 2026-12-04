@@ -18,7 +18,7 @@ export function WebuiSession({status,onClose}:{status?:Status;onClose?():void}){
  const tokens=Number(context||s?.pi_context_tokens||8192);
  const contextValid=Number.isInteger(tokens)&&tokens>=1024&&tokens<=1048576;
  const labels:Record<string,string>={running:'Выполняется',stopping:'Останавливается',passed:'Тест пройден',unexpected_text:'Ответ получен, но отличается от ожидаемого',incomplete:'Неполный ответ',failed:'Ошибка',cancelled:'Остановлено локально'};
- return <NodeCard name="Open WebUI" type="Вход через браузер · Tether" state={s?.chat_active||s?.project_active?'Генерация…':s?.busy?'Проверка…':s?.signed_in?'Подключён':s?.login_pending?'Ожидает входа':'Новое подключение'} address={s?.origin} expanded={!s?.signed_in}>
+ return <NodeCard name="Open WebUI" type="Вход через браузер · Tether" state={s?.chat_active||s?.project_active?'Генерация…':s?.busy?'Проверка…':s?.signed_in?(s.error?'Ошибка проверки':'Сессия сохранена'):s?.login_pending?'Ожидает входа':'Новое подключение'} address={s?.origin} expanded={!s?.signed_in} tone={s?.error?'error':s?.signed_in?'ready':undefined}>
   <p className="secondary">Нативный вход по протоколу Tether: браузер, SSO и PKCE. Без копирования пароля, cookies или API-ключа. После разрешения в настройках проекта нода доступна в общем режиме Chat. Для Work нужна успешная проверка tool calling конкретной модели и отдельное разрешение проекта.</p>
   {!s?.signed_in&&!s?.login_pending&&<form className="react-editor-body" onSubmit={e=>{e.preventDefault();if(!disabled&&origin.trim())void action.perform('/local/webui-session',{action:'start',origin:origin.trim()});}}>
    <label>Адрес сервера<input value={origin} onChange={e=>setOrigin(e.target.value)} placeholder="https://chat.example.com" maxLength={1024}/></label>
@@ -29,15 +29,17 @@ export function WebuiSession({status,onClose}:{status?:Status;onClose?():void}){
    <button type="button" className="unload" disabled={disabled} onClick={()=>void action.perform('/local/webui-session',{action:'cancel'})}>Отменить вход</button>
   </div>}
   {s?.signed_in&&<>
-   <p className="secondary">Токены хранятся локально. При проверке каталога сессия обновляется, если нужно.</p>
-   <div className="react-composer-actions">
-    <button disabled={disabled} onClick={()=>void action.perform('/local/webui-session',{action:'probe'})}>Проверить сессию и модели</button>
+   <div className="client-webui-section react-editor-body"><div className="client-item-title"><strong>Каталог моделей</strong><span className="secondary">{s.models?.length??0} Chat · {s.work_models?.length??0} Work</span></div>
+   {s.catalog_checked_at!=null&&<span className="secondary">Последний успешный каталог: {new Date(s.catalog_checked_at*1000).toLocaleString()}</span>}
+   {s.models!==null&&<details className="client-model-list"><summary>Доступные модели</summary><div className="react-editor-body">{s.models.map(m=><div className="client-item-title" key={m}><code>{m}</code>{s.work_models?.includes(m)&&<span className="secondary">Work ✓</span>}</div>)}</div></details>}
+   <button className="unload" disabled={disabled} onClick={()=>void action.perform('/local/webui-session',{action:'probe'})}>{s.models===null?'Получить модели':'Обновить каталог'}</button>
+   </div>
+   <details className="client-model-list"><summary>Управление сессией</summary><div className="react-editor-body"><p className="secondary">Токены хранятся локально. При проверке каталога сессия обновляется, если нужно.</p><div className="react-composer-actions">
     <button className="unload" disabled={disabled} onClick={async()=>{if(await confirmAction('Отозвать сессию на сервере и удалить локальные токены?'))void action.perform('/local/webui-session',{action:'revoke'});}}>Выйти</button>
     <button className="unload" disabled={disabled} onClick={async()=>{if(await confirmAction('Удалить токены только локально? Сессию на сервере нужно отдельно отозвать в настройках аккаунта.'))void action.perform('/local/webui-session',{action:'forget'});}}>Забыть локально</button>
-   </div>
-   <div className="react-editor-body"><label>Контекст Pi (токены)<input type="number" min={1024} max={1048576} value={context||String(s.pi_context_tokens??8192)} onChange={e=>setContext(e.target.value)} disabled={disabled}/></label>
+   </div></div></details>
+   <div className="client-webui-section react-editor-body"><label>Контекст Pi (токены)<input type="number" min={1024} max={1048576} value={context||String(s.pi_context_tokens??8192)} onChange={e=>setContext(e.target.value)} disabled={disabled}/></label>
    <p className="secondary">Локальное окно контекста для проектных Chat и Work. Укажи поддерживаемый моделью размер.</p><button className="unload" disabled={disabled||!contextValid||tokens===(s.pi_context_tokens??8192)} onClick={()=>void action.perform("/local/webui-session",{action:"set_pi_context",tokens})}>Сохранить контекст</button></div>
-   <div className="client-item react-editor-body"><strong>{s.models?.length??0} моделей · {s.work_models?.length??0} проверены для Work</strong>{s.catalog_checked_at!=null&&<span className="secondary">Последний успешный каталог: {new Date(s.catalog_checked_at*1000).toLocaleString()}</span>}</div>
    <details className="client-diagnostic"><summary>Диагностика генерации</summary><div className="react-editor-body">
    <button className="unload" disabled={!s.models?.length&&!s.chat_active&&!showChat} onClick={()=>setShowChat(old=>!old)}>{showChat?'Скрыть чат':'Открыть чат'}</button>
    {showChat&&<ApiChat key={s.origin??'webui'} webui connection={{id:'webui-native',name:'Open WebUI',base_url:s.origin??'',protocol:'compatible',has_key:false,models:s.models,probing:false,execution_enabled:false,chat_active:s.chat_active,assignment_active:s.busy&&!s.chat_active}}/>}
@@ -48,7 +50,7 @@ export function WebuiSession({status,onClose}:{status?:Status;onClose?():void}){
     <div className="react-composer-actions"><button disabled={disabled||!model} onClick={()=>void action.perform('/local/webui-session',{action:'diagnose',model,mode})}>{mode==='tools'?'Проверить tool calling':'Проверить генерацию'}</button><button className="unload" disabled={disabled||!s.models.length} onClick={async()=>{if(await confirmAction('Последовательно проверить '+s.models!.length+' моделей в выбранном режиме? Это может расходовать лимит аккаунта.'))void action.perform('/local/webui-session',{action:'diagnose_all',mode});}}>Проверить все модели</button></div>
     {!!s.diagnostic_total&&<p className="secondary" role="status">Проверено {s.diagnostic_results?.length??0} из {s.diagnostic_total}</p>}
     {!!s.diagnostic_results?.length&&<div className="client-diagnostic-results">{s.diagnostic_results.map(result=><div key={result.model} className="client-item react-editor-body"><div className="client-item-title"><code>{result.model}</code><span className="secondary">{labels[result.status]??result.status} · {(result.elapsed_ms/1000).toFixed(2)} с</span></div>{result.error&&<p className="settings-feedback" data-error="true">{result.error}</p>}</div>)}</div>}
-    {d&&<div className="react-editor-body">
+    {d&&<div className="client-webui-section react-editor-body">
      <strong>{d.mode==='tools'&&d.status==='passed'?'Вызов и возврат результата подтверждены':labels[d.status]??d.status}</strong><span className="secondary">{d.model} · {d.mode} · {(d.elapsed_ms/1000).toFixed(2)} с{d.first_text_ms!=null?' · первый текст '+(d.first_text_ms/1000).toFixed(2)+' с':''}</span>
      {d.text&&<pre className="react-message-text">{d.text}</pre>}
      {d.reasoning_chars>0&&<span className="secondary">Получено символов reasoning: {d.reasoning_chars}</span>}
@@ -60,7 +62,6 @@ export function WebuiSession({status,onClose}:{status?:Status;onClose?():void}){
     {s.busy&&!s.chat_active&&!s.project_active&&!!s.diagnostic_total&&(s.diagnostic_results?.length??0)<s.diagnostic_total&&<button className="unload" disabled={action.pending||d?.status==='stopping'} onClick={()=>void action.perform('/local/webui-session',{action:'stop_diagnostic'})}>Остановить проверку</button>}
    </>}
    </div></details>
-   {s.models!==null&&<details><summary>Доступные модели ({s.models.length})</summary><div className="react-editor-body">{s.models.map(m=><div className="client-item-title" key={m}><code>{m}</code>{s.work_models?.includes(m)&&<span className="secondary">Work ✓</span>}</div>)}</div></details>}
   </>}
   {onClose&&!s?.signed_in&&!s?.login_pending&&<button type="button" className="unload" disabled={action.pending} onClick={onClose}>Отмена</button>}
   {(s?.error||action.error)&&<p className="settings-feedback" data-error="true">{s?.error||action.error}</p>}
