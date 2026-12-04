@@ -262,7 +262,7 @@ struct Prepared {
 }
 
 // Every arm gets an empty engine, a verified resident model with the same
-// requested context, and a fresh Pi process. Model load is measured separately;
+// requested context. Model load is measured separately;
 // the task's elapsed_ms excludes it on both engines.
 async fn prepare_trial(app: &Arc<App>, model: &str, tokens: u32) -> Result<Prepared, String> {
     super::benchmark_runner::isolate_benchmark(app, vec![model.to_owned()]).await?;
@@ -281,8 +281,8 @@ async fn prepare_trial(app: &Arc<App>, model: &str, tokens: u32) -> Result<Prepa
     }).await.map_err(|error|error.to_string())?
 }
 
-// The adaptive hardware probe is provider-specific. All subsequent Pi
-// checks and agent scenarios share one selected window and one report path.
+// The adaptive hardware probe is provider-specific. Select a verified
+// context before native retrieval or an explicitly requested agent trial.
 pub(super) async fn benchmark_context(app: &Arc<App>, model: &str) -> Result<(u32, &'static str), String> {
     super::benchmark_runner::isolate_benchmark(app, vec![model.to_owned()]).await?;
     let engine = ModelRef::parse(model)?.provider;

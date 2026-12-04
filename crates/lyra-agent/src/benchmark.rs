@@ -1062,6 +1062,26 @@ fn provider_benchmark_files_are_independent() {
     assert!(temp.path().join("custom-rustingstrata.json").is_file());
 }
 
+#[cfg(test)]
+#[test]
+fn native_long_context_does_not_change_pi_evidence() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::new(Some(temp.path().join("benchmarks.json")));
+    store.save_pi_check("model".into(), Ok(false)).unwrap();
+    store.save_native_long_context("model".into(), long_context::Profile {
+        protocol: "native_long_context_v1".into(),
+        measured_at_unix: 1,
+        context_tokens: 4096,
+        context_source: "manual".into(),
+        points: vec![long_context::Point::new(4096, 25, 100, 1)],
+        stopped_reason: None,
+    }).unwrap();
+    let record = store.get("model").unwrap();
+    assert_eq!(record.pi_check, Some(false));
+    assert!(record.code_mode_benchmark.is_none());
+    assert_eq!(record.native_long_context.unwrap().points[0].target_percent, 25);
+}
+
 #[derive(Deserialize)]
 struct Generation {
     created_at: String,

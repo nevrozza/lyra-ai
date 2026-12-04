@@ -20,7 +20,7 @@ export function BenchmarkComparison({names,data}:{names:string[];data:Metrics}){
   const fixed=record?.fixed_comparison;
   const measured=fixed?.protocol==='benchmark_v5_fixed_4k'&&fixed.status==='complete'?fixed:undefined;
   const metric=(key:string)=>{const n=measured?.summary?.[key]?.median;return n!=null&&Number.isFinite(n)?n:undefined;};
-  return {name,label:data.inference_model_labels?.[name]??name.replace(/^rustingstrata::/,''),speed:metric('warm_observed_decode_tokens_per_second'),memory:metric('gpu_peak_delta_bytes'),load:metric('load_ready_ms'),date:measured?.measured_at_unix,pi:record?.pi_check,loading:records[i]?.isPending&&online,error:records[i]?.isError};
+  return {name,label:data.inference_model_labels?.[name]??name.replace(/^rustingstrata::/,''),speed:metric('warm_observed_decode_tokens_per_second'),memory:metric('gpu_peak_delta_bytes'),load:metric('load_ready_ms'),date:measured?.measured_at_unix,loading:records[i]?.isPending&&online,error:records[i]?.isError};
  });
  rows.sort((a,b)=>{
   if(sort==='name')return a.label.localeCompare(b.label);
@@ -36,8 +36,8 @@ export function BenchmarkComparison({names,data}:{names:string[];data:Metrics}){
    <p className="secondary">Только завершённые сопоставимые замеры V5 (4K). VRAM — пиковый прирост, не полный размер модели.</p>
    <label>Сортировка <select value={sort} onChange={e=>setSort(e.target.value as Sort)}><option value="speed">Скорость ↓</option><option value="memory">VRAM ↑</option><option value="load">Время загрузки ↑</option><option value="date">Дата ↓</option><option value="name">Название</option></select></label>
    {!online&&<p className="secondary">Нет соединения · доступны только сохранённые в интерфейсе данные.</p>}
-   <div className="benchmark-table-scroll markdown-table-scroll" tabIndex={0} role="region" aria-label="Сравнение моделей"><table className="react-benchmark-table"><thead><tr><th>Модель</th><th>Ток/с</th><th>VRAM Δ</th><th>Загрузка</th><th>Pi</th><th>Дата</th></tr></thead><tbody>
-    {rows.map(row=><tr key={row.name}><th scope="row"><span>{row.label}</span><small className="secondary lyra-comparison-engine">{isRs(row.name)?'RS':'Ollama'}{row.loading?' · Загрузка…':row.error?' · Не удалось обновить':''}</small></th><td>{fmt(row.speed)}{row.speed!=null&&<meter min={0} max={max} value={row.speed} aria-label="Скорость относительно остальных моделей"/>}</td><td>{row.memory==null?'—':fmt(row.memory/2**30)+' GiB'}</td><td>{row.load==null?'—':fmt(row.load/1000)+' с'}</td><td>{row.pi===true?'✓':row.pi===false?'Не подтверждена':'—'}</td><td>{row.date!=null&&Number.isFinite(row.date)?new Date(row.date*1000).toLocaleDateString('ru-RU'):'—'}</td></tr>)}
+   <div className="benchmark-table-scroll markdown-table-scroll" tabIndex={0} role="region" aria-label="Сравнение моделей"><table className="react-benchmark-table"><thead><tr><th>Модель</th><th>Ток/с</th><th>VRAM Δ</th><th>Загрузка</th><th>Дата</th></tr></thead><tbody>
+    {rows.map(row=><tr key={row.name}><th scope="row"><span>{row.label}</span><small className="secondary lyra-comparison-engine">{isRs(row.name)?'RS':'Ollama'}{row.loading?' · Загрузка…':row.error?' · Не удалось обновить':''}</small></th><td>{fmt(row.speed)}{row.speed!=null&&<meter min={0} max={max} value={row.speed} aria-label="Скорость относительно остальных моделей"/>}</td><td>{row.memory==null?'—':fmt(row.memory/2**30)+' GiB'}</td><td>{row.load==null?'—':fmt(row.load/1000)+' с'}</td><td>{row.date!=null&&Number.isFinite(row.date)?new Date(row.date*1000).toLocaleDateString('ru-RU'):'—'}</td></tr>)}
    </tbody></table></div>
   </div>}
  </details>;
