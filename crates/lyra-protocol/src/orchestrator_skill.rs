@@ -56,6 +56,8 @@ const SETUP_GUIDANCE: &str = r#"The owner explicitly requested Lyra orchestrator
 3. Re-read and validate the saved TOML, verify the registered server and tool discovery with the actual Codex environment (e.g. codex mcp list/get with secrets redacted, or the host's MCP settings). Call list_projects and list_execution_nodes once through the existing authenticated Lyra MCP to verify read-only connectivity; offline Compute is not a setup failure. Do not use raw HTTP or the Lyra UI. Do not start a dummy worker or run a long artificial wait to test the timeout.
 4. Report independently: skill revision installed/verified, effective configured timeout, MCP connectivity, and whether a fresh Codex session/reconnect is required to activate changes. A successful current MCP call proves connectivity, not that an in-flight session reloaded its timeout. Never claim active 55-minute waits have been verified unless actually observed. If the host imposes a shorter deadline (including an execution wrapper yielding early), distinguish that from the saved MCP timeout; do not guess undocumented host settings. If local writes are unavailable, give the exact remaining manual steps. Once configured, use the installed skill; re-run setup_orc after Lyra upgrades or when configuration changes. Do not repeat setup for every delegated task."#;
 
+pub fn revision() -> &'static str { REVISION.as_str() }
+
 pub fn setup_tool() -> Value {
     json!({
         "name":"setup_orc",
@@ -83,7 +85,7 @@ pub fn setup(args: Value) -> Result<Value,String> {
 pub fn tool() -> Value {
     json!({
         "name": "get_orchestrator_skill",
-        "description": "Read the current delegation-only Lyra orchestrator instructions before delegating a new request, unless already loaded for this request. Default returns SKILL.md; use path to read a linked reference on demand. No model inference, disk access, or project mutation.",
+        "description": "Read the current delegation-only Lyra orchestrator instructions when the installed skill is absent, stale or incompatible. Use setup_orc on Client for explicit installation/update requests. Default returns SKILL.md; use path to read a linked reference on demand. No model inference, disk access, or project mutation.",
         "inputSchema": {"type": "object", "properties": {
             "path": {"type": "string", "enum": ["SKILL.md", "references/project-pipelines.md", "references/models-and-context.md"], "default": "SKILL.md"}
         }, "additionalProperties": false},
