@@ -28,7 +28,7 @@ pub(super) fn routes(state: Shared) -> Router<Arc<App>> {
 #[serde(deny_unknown_fields)]
 struct MirrorQuery { device_id:String }
 async fn client_view(State(access):State<Shared>,Query(query):Query<MirrorQuery>)->Result<Json<Value>,Error>{
-    access.client_mirror(&query.device_id).map(Json).ok_or((StatusCode::CONFLICT,"Client mirror unavailable".into()))
+    access.client_mirror(&query.device_id).await.map(Json).ok_or((StatusCode::CONFLICT,"Client mirror unavailable".into()))
 }
 
 async fn status(State(access): State<Shared>) -> Json<Value> {

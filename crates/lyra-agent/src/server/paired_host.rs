@@ -169,7 +169,12 @@ impl Access {
         if let Err(error) = Self::stop_locked(&mut state).await { eprintln!("Remote listener cleanup: {error}"); }
     }
 
-    pub(super) fn client_mirror(&self,device:&str)->Option<Value>{self.dashboard.mirror(device)}
+    pub(super) async fn client_mirror(&self,device:&str)->Option<Value>{
+        let state=self.state.lock().await;
+        let (_,host)=state.identity.as_ref()?;
+        if host.pairing_status().1 || !host.paired_devices().iter().any(|id|id==device){return None}
+        self.dashboard.mirror(device)
+    }
 
     pub(super) async fn status(&self) -> Value {
         let mut state = self.state.lock().await;
@@ -388,7 +393,7 @@ async fn serve_epoch(mut link: HostLink, data: &Path, host: Arc<Host>, local: &A
         }
     }
     // Never close the local App on client disconnect. Stop the one stream
-    // and drain its real engine admission before accepting another epoch.
+    // and drain its real engine admission before accepting another epoch for this device.
     handle.close();
     text_stream.take();
     background.abort_all();

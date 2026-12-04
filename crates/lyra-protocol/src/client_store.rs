@@ -402,3 +402,27 @@ impl LocalMcp {
 
     pub fn token(&self) -> &Token { &self.token }
 }
+
+#[cfg(test)]
+mod host_store_tests {
+    use super::*;
+    #[test]
+    fn independent_credentials_survive_restart_and_targeted_revocation() {
+        let dir=tempfile::tempdir().unwrap();
+        let a=Token::generate().unwrap();
+        let b=Token::generate().unwrap();
+        {
+            let (store,_host)=HostStore::open(dir.path()).unwrap();
+            store.enroll(&a).unwrap();
+            store.enroll(&b).unwrap();
+            assert!(store.enroll(&a).is_err());
+        }
+        {
+            let (store,host)=HostStore::open(dir.path()).unwrap();
+            assert_eq!(host.paired_devices().len(),2);
+            host.revoke_device(&a.device_id(),||store.clear_device(&a.device_id())).unwrap();
+        }
+        let (_store,host)=HostStore::open(dir.path()).unwrap();
+        assert_eq!(host.paired_devices(),vec![b.device_id()]);
+    }
+}

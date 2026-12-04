@@ -206,7 +206,7 @@ where
                     if let Some(result) = joined { result.map_err(io::Error::other)??; }
                     continue;
                 }
-                result = listener.accept() => result?.0,
+                result = listener.accept(), if tasks.len() < crate::client_tls::MAX_PAIRED_CLIENTS => result?.0,
             };
             if tasks.is_empty() { status.send_replace(HostStatus::Authenticating); }
             let link = tokio::select! {

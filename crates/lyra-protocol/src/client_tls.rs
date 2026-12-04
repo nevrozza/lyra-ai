@@ -671,6 +671,40 @@ mod pairing_proof_tests {
         drop(server);
     }
 
+    #[tokio::test]
+    async fn two_clients_have_independent_connection_leases_and_grants() {
+        let a=Token::generate().unwrap();
+        let b=Token::generate().unwrap();
+        let host=Host::new(Identity::generate().unwrap(),vec![Token::parse(&a.expose()).unwrap(),Token::parse(&b.expose()).unwrap()]);
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer=Peer::from_der(listener.local_addr().unwrap(),host.identity.certificate_der().to_vec()).unwrap();
+        let (ca,ha)=tokio::join!(connect(&peer,&a),async{
+            host.accept(listener.accept().await.unwrap().0, |_|panic!("Unexpected enrollment")).await
+        });
+        let (ca,ha)=(ca.unwrap(),ha.unwrap());
+        tokio::time::sleep(ATTEMPT_INTERVAL+Duration::from_millis(50)).await;
+        let (cb,hb)=tokio::join!(connect(&peer,&b),async{
+            host.accept(listener.accept().await.unwrap().0, |_|panic!("Unexpected enrollment")).await
+        });
+        let (cb,hb)=(cb.unwrap(),hb.unwrap());
+        assert_ne!(ha.device_id(),hb.device_id());
+        host.set_engine_control(ha.device_id(),true).unwrap();
+        assert!(host.engine_control_for(ha.device_id()));
+        assert!(!host.engine_control_for(hb.device_id()));
+        tokio::time::sleep(ATTEMPT_INTERVAL+Duration::from_millis(50)).await;
+        let (duplicate,refused)=tokio::join!(connect(&peer,&a),async{
+            host.accept(listener.accept().await.unwrap().0, |_|panic!("Unexpected enrollment")).await
+        });
+        assert!(duplicate.is_err()&&refused.is_err());
+        let mut closed=ha.handle().closed();
+        host.revoke_device(ha.device_id(),||Ok(())).unwrap();
+        tokio::time::timeout(Duration::from_secs(2),closed.wait_for(|v|*v)).await.unwrap().unwrap();
+        assert!(!*hb.handle().closed().borrow());
+        assert_eq!(host.paired_devices(),vec![b.device_id()]);
+        assert!(!host.engine_control_for(ha.device_id()));
+        drop((ca,ha,cb,hb));
+    }
+
     #[test]
     fn reject_invalid_or_non_prime_order_shares() {
         use curve25519_dalek::{constants::{ED25519_BASEPOINT_POINT, EIGHT_TORSION}, traits::IsIdentity};
