@@ -315,12 +315,6 @@ impl Drop for Reservation{
 }
 impl Reservation{
     pub(super) fn pi_context_tokens(&self,model:&str)->u32{self.record.context_for(model)}
-    pub(super) fn invalidate_work_model(&self,model:&str){
-        let mut s=self.session.state.lock().expect("native session");
-        if s.work_models.remove(model){
-            if let Err(e)=self.session.persist_catalog(&mut s){s.error=Some(format!("Could not save invalidated Work model: {e}"));}
-        }
-    }
     /// Pi owns the agent loop, while this reservation owns session refresh
     /// and the fixed endpoint. Never pass the native session token to Pi.
     pub(super) fn relay_pi(&self,model:&str,mut body:Value,work:bool,check:&dyn Fn()->io::Result<()>,stop:&AtomicBool,

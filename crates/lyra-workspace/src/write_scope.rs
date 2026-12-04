@@ -228,7 +228,9 @@ impl FileVersions {
         }
         let source = std::str::from_utf8(&bytes).map_err(|_| invalid("File is not UTF-8 text or a supported image"))?;
         let start = input.offset.unwrap_or(1).max(1) - 1;
-        let max_lines = input.limit.unwrap_or(2000).clamp(1, 2000);
+        // A path-only read means the whole file up to the byte budget.
+        // Explicit ranges retain their existing maximum.
+        let max_lines = input.limit.map(|limit| limit.clamp(1, 2000)).unwrap_or(usize::MAX);
         let mut output = String::new();
         let mut lines = source.split_inclusive('\n');
         for _ in 0..start {
@@ -731,6 +733,26 @@ mod tests {
         change(root, &mut a, r#"{"tool":"edit","path":"shared.txt","edits":[{"oldText":"new from B","newText":"new from B and A"}]}"#).unwrap();
         assert_eq!(fs::read_to_string(root.join("shared.txt")).unwrap(), "new from B and A");
         assert!(a.unresolved_conflicts().is_none());
+    }
+
+    #[test]
+    fn default_read_is_not_capped_by_line_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let source = "x\n".repeat(3000);
+        fs::write(root.join("a"), &source).unwrap();
+        let mut v = FileVersions::default();
+        let whole = v.read(root, r#"{"path":"a"}"#).unwrap();
+        assert_eq!(whole["text"].as_str(), Some(source.as_str()));
+        let mut partial = FileVersions::default();
+        let page = partial.read(root, r#"{"path":"a","limit":2000}"#).unwrap();
+        assert!(page["text"].as_str().unwrap().ends_with("[More text available: read with offset=2001.]"));
+        let large = "abcd\n".repeat(12000);
+        fs::write(root.join("large"), large).unwrap();
+        let page = v.read(root, r#"{"path":"large"}"#).unwrap();
+        let text = page["text"].as_str().unwrap();
+        assert!(text.contains("[More text available: read with offset=9831.]"));
+        assert!(text.len() < READ_LIMIT + 128);
     }
 
     #[test]

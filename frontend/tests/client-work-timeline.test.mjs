@@ -39,6 +39,31 @@ test('tool argument and execution durations survive live-to-saved conversion',()
  assert.equal(pending.liveTools['message:w'].execution_ms,undefined);
 });
 
+test('repeated reads are one stable action across thinking, preserving ranges and errors',()=>{
+ const read=(id,offset,status='ok',phase='returned',target='a.rs')=>({kind:'tool',id,phase,name:'read',target,status,argument_bytes:0,preview:JSON.stringify({path:target,offset,limit:100}),result:status==='error'?'failed':'page '+offset});
+ const rows=[read('a',1),{id:'think',kind:'thinking',phase:'returned',body:'continue'},read('b',101,'error'),read('c',101,'pending','executing')];
+ const live=workTimeline(rows,'model','msg',true);
+ assert.equal(live.entries.length,2);
+ assert.equal(live.entries[0].tool.id,'msg:a');
+ assert.equal(live.entries[0].tool.status,'error');
+ assert.equal(live.entries[1].thinking,'continue');
+ assert.deepEqual(live.entries[0].tool.read_requests.map(r=>JSON.parse(r.arguments).offset),[1,101,101]);
+ assert.deepEqual(Object.keys(live.liveTools),['msg:a']);
+ assert.equal(live.liveTools['msg:a'].read_requests.length,3);
+ const saved=workTimeline([...rows.slice(0,3),read('c',101),read('d',1,'ok','returned','b.rs'),read('e',201)],'model','msg',false);
+ assert.equal(saved.entries.length,4);
+ assert.equal(saved.entries[0].tool.read_requests.length,3);
+ assert.equal(saved.entries[0].tool.read_requests[1].result,'failed');
+ assert.equal(saved.entries[2].tool.target,'b.rs');
+ assert.equal(saved.entries[3].tool.target,'a.rs');
+ assert.deepEqual(Object.keys(saved.liveTools),[]);
+});
+test('read groups do not cross edits or visible assistant messages',()=>{
+ const read=(id)=>({kind:'tool',id,phase:'returned',name:'read',target:'a.rs',status:'ok',argument_bytes:0});
+ const rows=[read('a'),{...read('edit'),name:'edit'},read('b'),{id:'text',kind:'text',phase:'returned',body:'report'},read('c')];
+ assert.equal(workTimeline(rows,'model','msg',false).entries.length,5);
+});
+
 test('provider wire diagnostics survive live and saved tool projection',()=>{
  const wire_stream={first_model_ms:100,first_argument_ms:300,last_argument_ms:900,first_fragment_bytes:10,fragments:4,argument_bytes:120};
  const row={kind:'tool',id:'w',phase:'generating',name:'write',target:'a.rs',status:'pending',argument_bytes:120,wire_stream};
