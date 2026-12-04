@@ -1,5 +1,5 @@
 import type { Memory,ExecutionNode } from '../api/types';
-export interface Project {id:string;name:string;root:string;enabled:boolean;native_checks:boolean;parallel_allowed?:boolean;worker_nodes?:string[];api_grants?:string[];webui_work_grant?:string|null;node_duties?:Record<string,string>;issue?:string}
+export interface Project {id:string;name:string;root:string;enabled:boolean;archived?:boolean;native_checks:boolean;parallel_allowed?:boolean;worker_nodes?:string[];api_grants?:string[];webui_work_grant?:string|null;node_duties?:Record<string,string>;issue?:string}
 export interface ProjectApproval {id:string;root:string;name?:string}
 export interface CommandApproval {id:string;workspace:string;command:string;backend?:string;review?:boolean;running:boolean;stopping:boolean}
 export interface Provider {catalog?:{names:string[];total:number}|null;managed?:boolean|null;loaded?:{name:string;size_vram?:number;context_length?:number}[]|null;residency?:{model:string|null;loading:boolean;context_tokens?:number}|null}

@@ -70,8 +70,7 @@ export function ProjectSettingsDialog({status,project,onClose}:{status:Status;pr
    })}
   </>}
   <div className="react-composer-actions">
-   {project.enabled?<button className="unload" disabled={busy} onClick={async()=>{if(await confirmAction('Отключить проект и отозвать разрешения нод? Файлы и чаты сохранятся.')){const r=await action.perform('/local/projects/'+encodeURIComponent(project.id)+'/disable',{});if(r.ok)onClose();}}}>Отключить проект</button>:null}
-   {(!project.enabled||project.issue)&&<button className="unload" disabled={busy} onClick={()=>void action.perform('/local/projects',{root:project.root,native_checks:project.native_checks})}>{project.enabled?'Проверить и включить':'Включить проект'}</button>}
+   {project.enabled&&project.issue&&<button className="unload" disabled={busy} onClick={()=>void action.perform('/local/projects',{root:project.root,native_checks:project.native_checks})}>Проверить папку</button>}
    <button className="unload" disabled={busy} onClick={close}>Закрыть</button>
   </div>
   {action.error&&<p className="settings-feedback" data-error="true" role="alert">{action.error}</p>}

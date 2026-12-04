@@ -23,8 +23,8 @@ import {CreateProjectDialog,ProjectSettingsDialog} from './Projects';
 type Mode='chat'|'work';
 type ToolActivity={name:string;phase:'generating'|'queued'|'executing'|'returned'};
 type Selection={id:string;mode?:Mode};
-type ChatRow=Selection&{name:string;turn_count:number;group_id?:string|null;status?:string|null};
-type Group={id:string;name:string;parallel:boolean};
+type ChatRow=Selection&{archived?:boolean;name:string;turn_count:number;group_id?:string|null;status?:string|null};
+type Group={id:string;name:string;parallel:boolean;archived?:boolean};
 type ToolPreview=NonNullable<Delegation['live_tools']>[number]&{status:string;result?:string};
 type Turn={mode:Mode;request_id:string;batch_id?:string;prompt:string;task_id?:string;remote_project_id?:number|null;node_id:string;model:string;status:string;text?:string|null;reasoning?:string;usage?:Record<string,number>|null;finish_reason?:string|null;error?:string|null;result_omitted?:boolean;ui_tools?:ToolPreview[];progress?:{text:string;reasoning:string;truncated:boolean;phase?:string;tools?:ToolActivity[];ui_tools?:ToolPreview[]}};
 type ChatView={project_id:string;chat_id:string|null;chats:ChatRow[];groups?:Group[];turns:Turn[]};
@@ -43,6 +43,7 @@ function TreeStatus({chats}:{chats:ChatRow[]}){
 }
 export function LocalProjectChats({status,visible,compact}:{status?:Status;visible:boolean;compact:boolean}){
  const [adding,setAdding]=useState(false),[settings,setSettings]=useState<string>();
+ const [archiveView,setArchiveView]=useState(()=>stored('archive',false)),[archiveError,setArchiveError]=useState('');
  const settingsProject=status?.projects.find(p=>p.id===settings);
  const [projectId,setProject]=useState(''),[selected,setSelected]=useState<Record<string,Selection>>({});
  const [tree,setTree]=useState(()=>stored(compact?'compact-tree':'tree',!compact)),[creating,setCreating]=useState<CreateTarget>(),[name,setName]=useState('');
@@ -50,15 +51,31 @@ export function LocalProjectChats({status,visible,compact}:{status?:Status;visib
  const [sidebarWidth,setSidebarWidth]=useState(()=>Math.max(180,Math.min(420,Number(stored('width',260))||260)));
  const [drafts,setDrafts]=useState<Record<string,Draft>>({}),[error,setError]=useState(''),[pending,setPending]=useState(false);
  const lock=useRef(false),createAttempt=useRef<{target:CreateTarget;name:string;id:string}|null>(null);
- const projects=status?.projects??[];
+ const allProjects=status?.projects??[];
+ const treeQueries=useQueries({queries:allProjects.map(p=>({queryKey:['client-owner','project-chat',p.id,null],queryFn:({signal}:{signal:AbortSignal})=>clientRequest<ChatView>('/local/project-chat',{action:'read',project_id:p.id,chat_id:null},signal),enabled:visible&&(archiveView||tree||p.id===projectId),refetchInterval:visible&&(archiveView||tree||p.id===projectId)?2000:false as const,staleTime:0,retry:false}))});
+ const summary=(p:string)=>treeQueries[allProjects.findIndex(row=>row.id===p)];
+ function visibleRows(p:Status['projects'][number],result:ChatView|undefined){
+  const groups=result?.groups??[],chats=result?.chats??[];
+  const archived=(c:ChatRow)=>!p.enabled||!!c.archived||!!groups.find(g=>g.id===c.group_id)?.archived;
+  const filtered=chats.filter(c=>archived(c)===archiveView);
+  return {chats:filtered,groups:groups.filter(g=>(!p.enabled||!!g.archived)===archiveView||filtered.some(c=>c.group_id===g.id))};
+ }
+ const projects=allProjects.filter(p=>{
+  if(!archiveView)return p.enabled;
+  if(!p.enabled)return true;
+  const result=summary(p.id)?.data;
+  return !result||visibleRows(p,result).chats.length>0||visibleRows(p,result).groups.length>0;
+ });
  const project=projects.find(p=>p.id===projectId)??projects[0];
- const id=project?.id??'',selection=selected[id],chatId=selection?.id??null;
+ const id=project?.id??'',selection=selected[id];
+ const projectSummary=summary(id)?.data;
+ const candidates=project?visibleRows(project,projectSummary).chats:[];
+ const chatId=projectSummary?(candidates.find(c=>c.id===selection?.id)?.id??candidates[0]?.id??null):(selection?.id??null);
  const key=['client-owner','project-chat',id,chatId];
  const query=useQuery({queryKey:key,queryFn:({signal})=>clientRequest<ChatView>('/local/project-chat',{action:'read',project_id:id,chat_id:chatId},signal),enabled:visible&&!!id,refetchInterval:q=>visible?(q.state.data?.turns.some(t=>(t.status==='running'||t.status==='stopping'))?500:1500):false,staleTime:0,retry:false});
  const data=query.isError?undefined:query.data;
  const projectOpen=(p:string)=>projectDisclosure[p]??p===id;
  const groupOpen=(p:string,g:string)=>groupDisclosure[p+'/'+g]??true;
- const treeQueries=useQueries({queries:projects.map(p=>({queryKey:['client-owner','project-chat',p.id,null],queryFn:({signal}:{signal:AbortSignal})=>clientRequest<ChatView>('/local/project-chat',{action:'read',project_id:p.id,chat_id:null},signal),enabled:visible&&tree&&p.id!==id&&projectOpen(p.id),refetchInterval:visible&&tree&&p.id!==id&&projectOpen(p.id)?2000:false as const,staleTime:0,retry:false}))});
  const toggleTree=()=>setTree(v=>{store(compact?'compact-tree':'tree',!v);return !v;});
  const setProjectOpen=(p:string,open:boolean)=>setProjectDisclosure(old=>{const next={...old,[p]:open};store('project-disclosure',next);return next;});
  const setGroupOpen=(p:string,g:string,open:boolean)=>setGroupDisclosure(old=>{const next={...old,[p+'/'+g]:open};store('group-disclosure',next);return next;});
@@ -70,23 +87,46 @@ export function LocalProjectChats({status,visible,compact}:{status?:Status;visib
  const groupBusy=!!group&&!!data?.chats.some(c=>c.group_id===group.id&&['queued','running','stopping','unknown','attention'].includes(c.status??''));
  const draftKey=id+'/'+(chatId??'');
  const draft=drafts[draftKey]??empty;
- const mode=draft.mode??selection?.mode??'work';
+ const mode=draft.mode??chat?.mode??selection?.mode??'work';
  const patch=(change:Partial<Draft>)=>setDrafts(old=>({...old,[draftKey]:{...(old[draftKey]??empty),...change}}));
  const targets=projectTargets(status,id,mode).filter(n=>mode==='work'||n.textStream);
  const node=targets.find(n=>n.id===draft.node);
  const unavailableTargets=externalTargetReasons(status,id,mode);
  const model=draft.model===undefined?node?.models[0]??'':node?.models.includes(draft.model)?draft.model:'';
  const busy=turns.some(blocked),active=turns.find(t=>t.mode==='chat'&&(t.status==='running'||t.status==='stopping'));
- const writable=!!chat&&!!project?.enabled&&!project.issue&&!!status?.workspace_access&&!!node&&!!model&&!busy&&!groupBusy&&!pending&&!query.isError;
+ const writable=!archiveView&&!chat?.archived&&!group?.archived&&!!chat&&!!project?.enabled&&!project.issue&&!!status?.workspace_access&&!!node&&!!model&&!busy&&!groupBusy&&!pending&&!query.isError;
  const viewport=useRef<HTMLDivElement>(null),follow=useRef(true);
  const [following,setFollowing]=useState(true);
- useEffect(()=>{if(data&&!chatId&&data.chats.length)setSelected(old=>({...old,[id]:{id:data.chats[0].id,mode:data.chats[0].mode}}));},[data,id,chatId]);
+
  useEffect(()=>{follow.current=true;setFollowing(true);},[draftKey]);
  useLayoutEffect(()=>{const el=viewport.current;if(!el||!visible)return;const observer=new ResizeObserver(()=>{if(follow.current&&el.clientHeight)el.scrollTop=el.scrollHeight;});observer.observe(el);return()=>observer.disconnect();},[visible,chatId]);
  useLayoutEffect(()=>{const el=viewport.current;if(el&&follow.current)el.scrollTop=el.scrollHeight;},[draftKey,turns.at(-1)?.text,turns.at(-1)?.reasoning,turns.at(-1)?.progress?.text,turns.at(-1)?.progress?.reasoning,turns.at(-1)?.progress?.tools,turns.at(-1)?.progress?.ui_tools,turns.at(-1)?.status,turns.length]);
  function selectProject(p:string){setProject(p);setProjectOpen(p,true);setError('');}
  function selectChat(p:string,c:Selection){setProject(p);setProjectOpen(p,true);setSelected(old=>({...old,[p]:c}));if(compact){setTree(false);store('compact-tree',false);}}
- function chatRow(p:string,c:ChatRow,index?:number){return <div key={c.id} className="react-chat-entry client-conversation-entry"><button type="button" className="react-chat-row" aria-pressed={id===p&&chatId===c.id} disabled={pending} onClick={()=>selectChat(p,c)}><span className="client-tree-label" title={c.name}><TreeIcon kind="chat"/><span>{index===undefined?'':index+1+'. '}{c.name}</span></span><TreeStatus chats={[c]}/></button></div>}
+ async function changeArchive(p:string,action:'archive'|'restore'|'delete',target:{group_id?:string;chat_id?:string;children_only?:boolean}={}){
+  if(lock.current)return;
+  const kind=target.children_only?'архивные чаты и группы':target.chat_id?'чат':target.group_id?'группу':'проект';
+  const question=action==='delete'?'Удалить '+kind+' и историю без возможности восстановления? Рабочие файлы проекта не удаляются.':action==='archive'?'Архивировать '+kind+'?':'Восстановить '+kind+'?';
+  if(!await confirmAction(question)||lock.current)return;
+  lock.current=true;setPending(true);setArchiveError('');
+  try{
+   await clientRequest('/local/project-archive',{project_id:p,action,...target});
+   await Promise.all([clientQueries.invalidateQueries({queryKey:['client-owner','status']}),clientQueries.invalidateQueries({queryKey:['client-owner','project-chat',p]})]);
+   setSelected(old=>{const next={...old};delete next[p];return next;});
+  }catch(e){setArchiveError(e instanceof Error?e.message:String(e));}
+  finally{lock.current=false;setPending(false);}
+ }
+ function chatRow(p:string,c:ChatRow,index?:number){
+  const project=allProjects.find(row=>row.id===p),g=summary(p)?.data?.groups?.find(g=>g.id===c.group_id);
+  const inherited=!project?.enabled||!!g?.archived;
+  return <div key={c.id} className="react-chat-entry client-conversation-entry"><button type="button" className="react-chat-row" aria-pressed={id===p&&chatId===c.id} disabled={pending} onClick={()=>selectChat(p,c)}><span className="client-tree-label" title={c.name}><TreeIcon kind="chat"/><span>{index===undefined?'':index+1+'. '}{c.name}</span></span><TreeStatus chats={[c]}/></button>
+   <ProjectTreeMenu name={c.name} disabled={pending}>
+    {!archiveView&&<button type="button" disabled={pending} onClick={()=>void changeArchive(p,'archive',{chat_id:c.id})}>Архивировать</button>}
+    {archiveView&&!inherited&&<button type="button" disabled={pending} onClick={()=>void changeArchive(p,'restore',{chat_id:c.id})}>Восстановить</button>}
+    {archiveView&&<button type="button" className="project-delete-action" disabled={pending} onClick={()=>void changeArchive(p,'delete',{chat_id:c.id})}>Удалить</button>}
+   </ProjectTreeMenu>
+  </div>
+ }
  function beginCreate(target:CreateTarget){
   if(createAttempt.current){setCreating(createAttempt.current.target);setName(createAttempt.current.name);setError('Исход предыдущего создания неизвестен. Повтори исходный запрос с тем же ID.');return;}
   setCreating(target);setName('');setError('');
@@ -153,26 +193,33 @@ export function LocalProjectChats({status,visible,compact}:{status?:Status;visib
   <header className="panel-header client-chats-header"><button type="button" className="unload client-tree-toggle" aria-expanded={tree} aria-controls="client-project-tree" title={tree?'Скрыть список проектов':'Показать список проектов'} onClick={toggleTree}><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg>Проекты</button><span className="secondary client-current-chat">{project?.name??'Нет проектов'}{group?' / '+group.name:''}{chat?' / '+chat.name:''}</span></header>
   <div className="client-chat-layout client-conversation-layout" data-tree={tree} style={{'--client-project-sidebar-width':sidebarWidth+'px'} as CSSProperties}>
    {tree&&<aside id="client-project-tree" className="client-chat-tree client-conversation-tree" aria-label="Проекты, группы и чаты">
-    <button type="button" className="unload client-new-project" disabled={!status||pending} onClick={()=>setAdding(true)}>＋ Новый проект</button>
-    {projects.map((p,index)=>{
-     const open=projectOpen(p.id),result=p.id===id?data:treeQueries[index]?.data;
-     const chats=result?.chats??[],projectGroups=result?.groups??[];
-     const treeError=p.id===id?query.error:treeQueries[index]?.error;
+    {!archiveView&&<button type="button" className="unload client-new-project" disabled={!status||pending} onClick={()=>setAdding(true)}>＋ Новый проект</button>}
+    {projects.map(p=>{
+     const open=projectOpen(p.id),result=summary(p.id)?.data??(p.id===id?data:undefined);
+     const {chats,groups:projectGroups}=visibleRows(p,result);
+     const treeError=summary(p.id)?.error;
      return <section key={p.id} className="client-local-project">
       <div className="react-project-heading client-project-tree-row">
        <button type="button" className="react-project-toggle client-local-project-name" aria-expanded={open} title={p.name} onClick={()=>setProjectOpen(p.id,!open)}><span className="client-tree-label"><TreeIcon kind="project"/><span>{p.name}</span></span><TreeStatus chats={chats}/><Chevron/></button>
-       <ProjectTreeMenu name={p.name} disabled={pending} onAdd={()=>beginCreate({project:p.id,kind:'chat'})}>
-        <button type="button" disabled={pending} onClick={()=>beginCreate({project:p.id,kind:'chat'})}>Новый чат</button>
+       <ProjectTreeMenu name={p.name} disabled={pending} onAdd={!archiveView?()=>beginCreate({project:p.id,kind:'chat'}):undefined}>
+        {!archiveView?<><button type="button" disabled={pending} onClick={()=>beginCreate({project:p.id,kind:'chat'})}>Новый чат</button>
         <button type="button" disabled={pending} onClick={()=>beginCreate({project:p.id,kind:'group'})}>Новая группа</button>
         <button type="button" disabled={pending} onClick={()=>setSettings(p.id)}>Настройки проекта</button>
+        <button type="button" disabled={pending} onClick={()=>void changeArchive(p.id,'archive')}>Архивировать</button></>:<>
+        <button type="button" disabled={pending} onClick={()=>void changeArchive(p.id,'restore',p.enabled?{children_only:true}:{})}>{p.enabled?'Восстановить все чаты':'Восстановить'}</button>
+        <button type="button" className="project-delete-action" disabled={pending} onClick={()=>void changeArchive(p.id,'delete',p.enabled?{children_only:true}:{})}>{p.enabled?'Удалить архивные чаты':'Удалить'}</button></>}
        </ProjectTreeMenu>
       </div>
       {open&&<div className="client-local-chat-list">
-       {!p.enabled&&<small className="secondary">Доступ отключён</small>}
        {treeError?<small className="settings-feedback" data-error="true">{treeError.message}</small>:!result?<small className="secondary">Загрузка…</small>:<>
         {chats.filter(c=>!c.group_id).map(c=>chatRow(p.id,c))}
         {projectGroups.map(g=>{const members=chats.filter(c=>c.group_id===g.id),expanded=groupOpen(p.id,g.id);return <div className="client-conversation-group" key={g.id}>
-         <div className="react-project-heading client-group-heading"><button type="button" className="react-project-toggle" aria-expanded={expanded} title={g.name} onClick={()=>setGroupOpen(p.id,g.id,!expanded)}><span className="client-tree-label"><TreeIcon kind="group"/><span>{g.name}</span></span><TreeStatus chats={members}/><Chevron/></button><ProjectTreeMenu name={g.name} disabled={pending} onAdd={()=>beginCreate({project:p.id,kind:'chat',group:g.id})}><button type="button" disabled={pending} onClick={()=>beginCreate({project:p.id,kind:'chat',group:g.id})}>Новый чат</button></ProjectTreeMenu></div>
+         <div className="react-project-heading client-group-heading"><button type="button" className="react-project-toggle" aria-expanded={expanded} title={g.name} onClick={()=>setGroupOpen(p.id,g.id,!expanded)}><span className="client-tree-label"><TreeIcon kind="group"/><span>{g.name}</span></span><TreeStatus chats={members}/><Chevron/></button>
+         <ProjectTreeMenu name={g.name} disabled={pending} onAdd={!archiveView?()=>beginCreate({project:p.id,kind:'chat',group:g.id}):undefined}>
+          {!archiveView?<><button type="button" disabled={pending} onClick={()=>beginCreate({project:p.id,kind:'chat',group:g.id})}>Новый чат</button><button type="button" disabled={pending} onClick={()=>void changeArchive(p.id,'archive',{group_id:g.id})}>Архивировать</button></>:<>
+          {p.enabled&&<button type="button" disabled={pending} onClick={()=>void changeArchive(p.id,'restore',{group_id:g.id,children_only:!g.archived})}>Восстановить</button>}
+          <button type="button" className="project-delete-action" disabled={pending} onClick={()=>void changeArchive(p.id,'delete',{group_id:g.id,children_only:p.enabled&&!g.archived})}>Удалить</button></>}
+         </ProjectTreeMenu></div>
          {expanded&&<div className="client-group-chats">{members.map((c,index)=>chatRow(p.id,c,index))}{!members.length&&<small className="secondary">Нет чатов</small>}</div>}
         </div>})}
         {!chats.length&&!projectGroups.length&&<small className="secondary">Нет чатов и групп</small>}
@@ -180,7 +227,9 @@ export function LocalProjectChats({status,visible,compact}:{status?:Status;visib
       </div>}
      </section>
     })}
-    {!projects.length&&<p className="secondary">Добавь проект на Client.</p>}
+    {!projects.length&&<p className="secondary">{archiveView?'Архив пуст.':'Рабочих проектов пока нет.'}</p>}
+    <div className="project-filters lyra-project-archive"><button type="button" aria-pressed={!archiveView} disabled={pending} onClick={()=>{setArchiveView(false);store('archive',false);setArchiveError('');}}>Рабочие</button><button type="button" aria-pressed={archiveView} disabled={pending} onClick={()=>{setArchiveView(true);store('archive',true);setArchiveError('');}}>Архив</button></div>
+    {archiveError&&<p className="settings-feedback" data-error="true" role="alert">{archiveError}</p>}
    </aside>}
    {tree&&!compact&&<div className="client-project-resizer" role="separator" aria-label="Ширина списка проектов" aria-orientation="vertical" aria-valuemin={180} aria-valuemax={420} aria-valuenow={sidebarWidth} tabIndex={0} title="Перетащить для изменения ширины"
     onPointerDown={e=>{if(e.button!==0||!e.isPrimary)return;e.preventDefault();e.currentTarget.setPointerCapture(e.pointerId);}}
@@ -225,7 +274,8 @@ export function LocalProjectChats({status,visible,compact}:{status?:Status;visib
      </div>
      {!following&&<button type="button" className="unload project-scroll-bottom" aria-label="К последним сообщениям" title="К последним сообщениям" onClick={()=>{follow.current=true;setFollowing(true);if(viewport.current)viewport.current.scrollTop=viewport.current.scrollHeight;}}>↓</button>}
     </div>
-    {chat&&<form className="react-composer" onSubmit={e=>{e.preventDefault();void send();}}>
+    {archiveView&&chat&&<p className="compute-archive-notice secondary">Архивный чат · только чтение</p>}
+    {chat&&!archiveView&&<form className="react-composer" onSubmit={e=>{e.preventDefault();void send();}}>
      {draft.error&&<p className="settings-feedback" data-error="true" role="alert">{draft.error}</p>}
      {!targets.length&&<p className="secondary">{mode==='chat'?'Нет разрешённых нод с поддержкой Chat.':'Нет доступных исполнителей для проекта.'} История остаётся на Client.</p>}
      {draft.node&&!node&&targets.length>0&&<p className="secondary">Выбранная нода недоступна. Выбери другого исполнителя вручную.</p>}
