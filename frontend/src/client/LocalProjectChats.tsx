@@ -39,8 +39,8 @@ function stored<T>(key:string,fallback:T):T{try{const raw=localStorage.getItem('
 function store<T>(key:string,value:T){try{localStorage.setItem('lyra.client.projects.'+key,JSON.stringify(value));}catch{}}
 function TreeStatus({chats}:{chats:ChatRow[]}){
  const states=chats.map(c=>c.status??'');
- const status=states.some(s=>['unknown','attention','failed','blocked','interrupted','incomplete'].includes(s))?'error':states.some(s=>['queued','running','stopping'].includes(s))?'busy':states.some(s=>s==='completed')?'done':'';
- return status?<span className="client-tree-state" data-state={status} role="img" aria-label={status==='error'?'Требует внимания':status==='busy'?'В работе':'Завершено'} title={status==='error'?'Требует внимания':status==='busy'?'В работе':'Завершено'}/>:null;
+ const status=states.some(s=>['queued','running','stopping'].includes(s))?'busy':states.some(s=>['unknown','attention','failed','blocked','interrupted','incomplete','cancelled'].includes(s))?'error':states.some(s=>s==='completed')?'done':'';
+ return status?<span className="client-tree-state" data-state={status} role="img" aria-label={status==='error'?'Требует внимания':status==='busy'?'В работе':'Завершено'} title={status==='error'?'Требует внимания':status==='busy'?'В работе':'Завершено'}><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{status==='busy'?<path d="M8 2a6 6 0 1 1-6 6"/>:status==='done'?<path d="m3 8 3.2 3.2L13 4.4"/>:<path d="m4 4 8 8m0-8-8 8"/>}</svg></span>:null;
 }
 export function LocalProjectChats({status,visible,compact}:{status?:Status;visible:boolean;compact:boolean}){
  const [adding,setAdding]=useState(false),[settings,setSettings]=useState<string>();
@@ -53,7 +53,9 @@ export function LocalProjectChats({status,visible,compact}:{status?:Status;visib
  const [sidebarWidth,setSidebarWidth]=useState(()=>Math.max(180,Math.min(420,Number(stored('width',260))||260)));
  const [drafts,setDrafts]=useState<Record<string,Draft>>({}),[error,setError]=useState(''),[pending,setPending]=useState(false);
  const lock=useRef(false),createAttempt=useRef<{target:CreateTarget;name:string;id:string}|null>(null);
- const allProjects=status?.projects??[];
+ const [knownProjects,setKnownProjects]=useState<Status['projects']>(status?.projects??[]);
+ useEffect(()=>{if(status)setKnownProjects(status.projects);},[status?.projects]);
+ const allProjects=status?.projects??knownProjects;
  const activeProject=allProjects.find(p=>p.enabled&&p.id===projectId)?.id??allProjects.find(p=>p.enabled)?.id;
  const treeQueries=useQueries({queries:allProjects.map(p=>({queryKey:['client-owner','project-chat',p.id,null],queryFn:({signal}:{signal:AbortSignal})=>clientRequest<ChatView>('/local/project-chat',{action:'read',project_id:p.id,chat_id:null},signal),enabled:visible&&(archiveView||p.id===activeProject||tree&&!!projectDisclosure[p.id]),refetchInterval:visible&&(archiveView||p.id===activeProject||tree&&!!projectDisclosure[p.id])?2000:false as const,staleTime:0,retry:false}))});
  const summary=(p:string)=>treeQueries[allProjects.findIndex(row=>row.id===p)];
@@ -76,7 +78,7 @@ export function LocalProjectChats({status,visible,compact}:{status?:Status;visib
  const chatId=projectSummary?(candidates.find(c=>c.id===selection?.id)?.id??candidates[0]?.id??null):(selection?.id??null);
  const key=['client-owner','project-chat',id,chatId];
  const query=useQuery({queryKey:key,queryFn:({signal})=>clientRequest<ChatView>('/local/project-chat',{action:'read',project_id:id,chat_id:chatId},signal),enabled:visible&&!!id,refetchInterval:q=>visible?(q.state.data?.turns.some(t=>(t.status==='running'||t.status==='stopping'))?500:1500):false,staleTime:0,retry:false});
- const data=query.isError?undefined:query.data;
+ const data=query.data;
  const projectOpen=(p:string)=>projectDisclosure[p]??p===id;
  const groupOpen=(p:string,g:string)=>groupDisclosure[p+'/'+g]??true;
  const toggleTree=()=>setTree(v=>{store(compact?'compact-tree':'tree',!v);return !v;});
@@ -97,13 +99,20 @@ export function LocalProjectChats({status,visible,compact}:{status?:Status;visib
  const unavailableTargets=externalTargetReasons(status,id,mode);
  const model=draft.model===undefined?node?.models[0]??'':node?.models.includes(draft.model)?draft.model:'';
  const busy=turns.some(blocked),active=turns.find(t=>t.mode==='chat'&&(t.status==='running'||t.status==='stopping'));
+ const execution=turns.find(blocked);
+ const executionNode=status?.execution_nodes?.find(n=>n.id===execution?.node_id);
  const writable=!archiveView&&!chat?.archived&&!group?.archived&&!!chat&&!!project?.enabled&&!project.issue&&!!status?.workspace_access&&!!node&&!!model&&!busy&&!groupBusy&&!pending&&!query.isError;
- const viewport=useRef<HTMLDivElement>(null),follow=useRef(true);
+ const viewport=useRef<HTMLDivElement>(null),messageList=useRef<HTMLDivElement>(null),follow=useRef(true);
  const [following,setFollowing]=useState(true);
 
- useEffect(()=>{follow.current=true;setFollowing(true);},[draftKey]);
- useLayoutEffect(()=>{const el=viewport.current;if(!el||!visible)return;const observer=new ResizeObserver(()=>{if(follow.current&&el.clientHeight)el.scrollTop=el.scrollHeight;});observer.observe(el);return()=>observer.disconnect();},[visible,chatId]);
- useLayoutEffect(()=>{const el=viewport.current;if(el&&follow.current)el.scrollTop=el.scrollHeight;},[draftKey,turns.at(-1)?.text,turns.at(-1)?.reasoning,turns.at(-1)?.progress?.text,turns.at(-1)?.progress?.reasoning,turns.at(-1)?.progress?.tools,turns.at(-1)?.progress?.ui_tools,turns.at(-1)?.status,turns.length]);
+ useLayoutEffect(()=>{follow.current=true;setFollowing(true);const el=viewport.current;if(el)el.scrollTop=el.scrollHeight;},[draftKey]);
+ useLayoutEffect(()=>{
+  const el=viewport.current,content=messageList.current;
+  if(!el||!content||!visible)return;
+  const observer=new ResizeObserver(()=>{if(follow.current&&el.clientHeight&&el.scrollHeight-el.scrollTop-el.clientHeight>1)el.scrollTop=el.scrollHeight;});
+  observer.observe(el);observer.observe(content);
+  return()=>observer.disconnect();
+ },[visible,draftKey]);
  function selectProject(p:string){setProject(p);setProjectOpen(p,true);setError('');}
  function selectChat(p:string,c:Selection){setProject(p);setProjectOpen(p,true);setSelected(old=>({...old,[p]:c}));if(compact){setTree(false);store('compact-tree',false);}}
  async function changeArchive(p:string,action:'archive'|'restore'|'delete',target:{group_id?:string;chat_id?:string;children_only?:boolean}={}){
@@ -168,7 +177,7 @@ export function LocalProjectChats({status,visible,compact}:{status?:Status;visib
   finally{lock.current=false;setPending(false);void query.refetch();}
  }
  async function resolveWork(t:Turn){
-  if(!t.task_id||lock.current)return;
+  if(!status||query.isError||!t.task_id||lock.current)return;
   const cancel=t.status==='queued';
   if(!await confirmAction(cancel?'Отменить это сообщение в очереди?':'Проверил файлы проекта? Неопределённое исполнение будет закрыто без отката изменений.'))return;
   if(lock.current)return;
@@ -180,7 +189,7 @@ export function LocalProjectChats({status,visible,compact}:{status?:Status;visib
   finally{lock.current=false;setPending(false);void query.refetch();}
  }
  async function stop(){
-  if(!active||!chatId||lock.current)return;
+  if(!status||query.isError||!active||!chatId||lock.current)return;
   lock.current=true;setPending(true);
   try{
    const result=await clientRequest<ChatView>('/local/project-chat',{action:'stop_text',project_id:id,chat_id:chatId,request_id:active.request_id});
@@ -192,7 +201,7 @@ export function LocalProjectChats({status,visible,compact}:{status?:Status;visib
  // rather than requiring the user to resubmit an already accepted message.
  useEffect(()=>{if(draft.request&&turns.some(t=>t.request_id===draft.request?.id))patch({request:undefined,text:'',error:undefined});},[data,draft.request?.id]);
  return <><section className="panel client-chats client-chat-surface">
-  <header className="panel-header client-chats-header"><button type="button" className="unload client-tree-toggle" aria-expanded={tree} aria-controls="client-project-tree" title={tree?'Скрыть список проектов':'Показать список проектов'} onClick={toggleTree}><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg>Проекты</button><span className="secondary client-current-chat">{project?.name??'Нет проектов'}{group?' / '+group.name:''}{chat?' / '+chat.name:''}</span></header>
+  <header className="panel-header client-chats-header"><button type="button" className="unload client-tree-toggle" aria-expanded={tree} aria-controls="client-project-tree" title={tree?'Скрыть список проектов':'Показать список проектов'} onClick={toggleTree}><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg>Проекты</button><span className="secondary client-current-chat">{project?.name??'Нет проектов'}{group?' / '+group.name:''}{chat?' / '+chat.name:''}</span>{chat&&!archiveView&&<ChatModeControl mode={mode} disabled={!status||query.isError||pending||busy||groupBusy||!!draft.request} onChange={mode=>patch({mode})}/>}</header>
   <div className="client-chat-layout client-conversation-layout" data-tree={tree} style={{'--client-project-sidebar-width':sidebarWidth+'px'} as CSSProperties}>
    {tree&&<aside id="client-project-tree" className="client-chat-tree client-conversation-tree" aria-label="Проекты, группы и чаты">
     {!archiveView&&<button type="button" className="unload client-new-project" disabled={!status||pending} onClick={()=>setAdding(true)}>＋ Новый проект</button>}
@@ -213,7 +222,7 @@ export function LocalProjectChats({status,visible,compact}:{status?:Status;visib
        </ProjectTreeMenu>
       </div>
       {open&&<div className="client-local-chat-list">
-       {treeError?<small className="settings-feedback" data-error="true">{treeError.message}</small>:!result?<small className="secondary">Загрузка…</small>:<>
+       {treeError&&!result?<small className="settings-feedback" data-error="true">{treeError.message}</small>:!result?<small className="secondary">Загрузка…</small>:<>
         {chats.filter(c=>!c.group_id).map(c=>chatRow(p.id,c))}
         {projectGroups.map(g=>{const members=chats.filter(c=>c.group_id===g.id),expanded=groupOpen(p.id,g.id);return <div className="client-conversation-group" key={g.id}>
          <div className="react-project-heading client-group-heading"><button type="button" className="react-project-toggle" aria-expanded={expanded} title={g.name} onClick={()=>setGroupOpen(p.id,g.id,!expanded)}><span className="client-tree-label"><TreeIcon kind="group"/><span>{g.name}</span></span><TreeStatus chats={members}/><Chevron/></button>
@@ -240,15 +249,13 @@ export function LocalProjectChats({status,visible,compact}:{status?:Status;visib
     onKeyDown={e=>{if(['ArrowLeft','ArrowRight','Home','End'].includes(e.key)){e.preventDefault();resize(e.key==='Home'?180:e.key==='End'?420:sidebarWidth+(e.key==='ArrowLeft'?-10:10));}}} onDoubleClick={()=>resize(260)}/>}
    <article className="react-chat client-project-conversation">
     {project&&<header className="project-selection"><div className="project-heading"><h3>{chat?.name??project.name}</h3>
-      <div className="project-header-meta"><span>{project.name}{group?' / '+group.name:''}</span><span className="lyra-workspace-location">Файлы: Lyra Client</span>
-      {turns.at(-1)&&<span className="project-job-status">{labels[turns.at(-1)!.status]??turns.at(-1)!.status}</span>}
-      {turns.at(-1)&&<span className="project-working-model" data-active={busy}><span className="project-working-dot" aria-hidden="true"/>{modelLabel(turns.at(-1)!.model,status?.execution_nodes?.find(n=>n.id===turns.at(-1)!.node_id)?.inference_model_labels)}</span>}
+      <div className="project-header-meta">{query.isError&&data&&<span className="secondary" role="status">Обновление недоступно · сохранённая история</span>}<span>{project.name}{group?' / '+group.name:''}</span><span className="lyra-workspace-location">Файлы: Lyra Client</span>
       <CompactPopover label="Рабочие папки" width={340} className="compute-workspace-button" button={<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>}>{()=> <><p className="secondary">Рабочие папки</p><code className="compute-workspace-path">{project.root}</code></>}</CompactPopover>
-      </div></div></header>}
-    <div className="compute-reading-wrap">
-     <div className="react-messages" ref={viewport} onScroll={e=>{const el=e.currentTarget;if(!el.clientHeight)return;follow.current=el.scrollHeight-el.scrollTop-el.clientHeight<36;setFollowing(follow.current);}}>
-      <HistoryDisclosureContext.Provider value={'client:'+draftKey}>
-      {!project?<p className="secondary">Проекты доступны независимо от подключения нод.</p>:query.isError?<p className="settings-feedback" data-error="true">{query.error.message}</p>:query.isPending?<p className="secondary">Загружаем локальную историю…</p>:!chat||!turns.length?<div className="compute-chat-empty"><span className="empty-state-icon" aria-hidden="true"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="M20 11a8 8 0 0 1-8 8H5l1-4a8 8 0 1 1 14-4Z"/></svg></span><p className="secondary">{chat?'В этом чате пока нет сообщений.':'Создай или выбери чат проекта.'}</p></div>:turns.map(t=>{
+      </div></div>{chat&&!archiveView&&<div className="project-model-controls client-header-model"><ClientModelPicker targets={targets} unavailable={unavailableTargets} nodeId={node?.id} model={model} disabled={!status||query.isError||pending||busy||groupBusy||!!draft.request} onChange={(node,model)=>patch({node,model})} onSettings={()=>setSettings(id)}/></div>}</header>}
+     <div className="compute-reading-wrap">
+     <div className="react-messages" data-following={following} ref={viewport} onScroll={e=>{const el=e.currentTarget;if(!el.clientHeight)return;follow.current=el.scrollHeight-el.scrollTop-el.clientHeight<36;setFollowing(follow.current);}}>
+      <div className="client-message-list" ref={messageList}><HistoryDisclosureContext.Provider value={'client:'+draftKey}>
+      {!project?<p className="secondary">Проекты доступны независимо от подключения нод.</p>:query.isError&&!data?<p className="settings-feedback" data-error="true">{query.error.message}</p>:query.isPending?<p className="secondary">Загружаем локальную историю…</p>:!chat||!turns.length?<div className="compute-chat-empty"><span className="empty-state-icon" aria-hidden="true"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="M20 11a8 8 0 0 1-8 8H5l1-4a8 8 0 1 1 14-4Z"/></svg></span><p className="secondary">{chat?'В этом чате пока нет сообщений.':'Создай или выбери чат проекта.'}</p></div>:turns.map(t=>{
        const live=t.status==='running'||t.status==='stopping';
        const traces=live?t.progress?.ui_tools??[]:t.ui_tools??[];
        const ordered=traces.some(row=>row.kind!==undefined);
@@ -257,42 +264,43 @@ export function LocalProjectChats({status,visible,compact}:{status?:Status;visib
        const usage=t.usage?{input_tokens:t.usage.prompt_tokens,output_tokens:t.usage.completion_tokens}:undefined;
        const rows=ordered?traces:traces.filter(row=>'name' in row&&(!live||row.phase==='returned'));
        const timeline=workTimeline(rows,t.model,t.request_id,live,ordered?usage:undefined);
-       const blocks=groupHistory(timeline.entries);
+       const blocks=groupHistory(timeline.entries,true);
        const fallbackLiveTools=traces.filter((row):row is ToolPreview=>'name' in row&&row.phase!=='returned');
        const liveTools=ordered?undefined:fallbackLiveTools.length?fallbackLiveTools:t.progress?.tools?.map((tool,index)=>({id:t.request_id+':'+index,name:tool.name,target:'',phase:tool.phase,argument_bytes:0}));
        const reuse=(text:string)=>{if(draft.request||pending)return;if(draft.text.trim()&&draft.text!==text&&!window.confirm('Заменить текущий черновик этим сообщением?'))return;patch({text});viewport.current?.closest('.react-chat')?.querySelector<HTMLTextAreaElement>('textarea[aria-label="Сообщение"]')?.focus();};
        return <Fragment key={t.request_id}>
         <HistoryMessage id={t.request_id+':user'} message={{role:'user',text:t.prompt}} reuse={reuse}/>
         {blocks.map(block=>block.kind==='activity'?<Activity key={block.key} id={t.request_id+':'+block.key} entries={block.entries} working={live} labels={labelsForModel} liveTools={timeline.liveTools}/>:<HistoryMessage key={block.key} id={t.request_id+':'+block.key} message={block.message} labels={labelsForModel} liveTool={block.message.tool?timeline.liveTools[block.message.tool.id]:undefined}/>)}
-        {live?<LiveChatView activeId={t.request_id} active={{model:t.model,phase:t.progress?.phase??t.phase??(t.progress?.text||t.progress?.reasoning||t.text||t.reasoning?'generating':''),thinking:ordered?undefined:t.progress?.reasoning||t.reasoning,live_text:ordered?undefined:t.progress?.text||t.text||undefined,live_tools:liveTools}} location="Lyra Client" labels={labelsForModel} providerLabel={n?.kind==='api'||n?.kind==='webui'?n.name:undefined} metadataOnly={!traces.length} onUpdate={()=>{if(follow.current&&viewport.current)viewport.current.scrollTop=viewport.current.scrollHeight;}}/>:
+        {live?<LiveChatView part="content" activeId={t.request_id} active={{model:t.model,phase:t.progress?.phase??t.phase??(t.progress?.text||t.progress?.reasoning||t.text||t.reasoning?'generating':''),thinking:ordered?undefined:t.progress?.reasoning||t.reasoning,live_text:ordered?undefined:t.progress?.text||t.text||undefined,live_tools:liveTools}} location="Lyra Client" labels={labelsForModel} providerLabel={n?.kind==='api'||n?.kind==='webui'?n.name:undefined} metadataOnly={!traces.length} onUpdate={()=>{}}/>:
          !ordered&&(t.text||t.reasoning)&&<HistoryMessage id={t.request_id+':assistant'} message={{role:'assistant',text:t.text??'',thinking:t.reasoning,model:t.model,usage}} labels={labelsForModel}/>}
-        {(!live&&(t.status!=='completed'||!t.text)||t.error||t.result_omitted||t.progress?.truncated)&&<div className="react-message compute-history-message" data-role="assistant">
-         {!live&&<p className="secondary">{modelLabel(t.model,labelsForModel)} · {labels[t.status]??t.status}</p>}
+        {((!blocked(t)&&t.status!=='completed'&&t.error)||t.result_omitted||(!live&&t.progress?.truncated))&&<div className="react-message compute-history-message" data-role="assistant">
+         {!blocked(t)&&t.error&&<p className="secondary">{modelLabel(t.model,labelsForModel)} · {labels[t.status]??t.status}</p>}
          {t.result_omitted&&<p className="secondary">Полный результат не поместился в сохранённую квитанцию.</p>}
          {t.progress?.truncated&&<p className="secondary">Предпросмотр ограничен.</p>}
-         {t.error&&<p className="settings-feedback" data-error="true">{t.error}</p>}
-         {t.task_id&&t.status==='queued'&&<button type="button" className="unload" disabled={pending} onClick={()=>void resolveWork(t)}>Отменить сообщение</button>}
-         {t.task_id&&(t.status==='unknown'||t.status==='attention')&&<button type="button" className="unload" disabled={pending} onClick={()=>void resolveWork(t)}>Закрыть после проверки файлов</button>}
+         {!blocked(t)&&t.error&&<p className="settings-feedback" data-error="true">{t.error}</p>}
         </div>}
        </Fragment>;
       })}
-      </HistoryDisclosureContext.Provider>
+      </HistoryDisclosureContext.Provider></div>
      </div>
      {!following&&<button type="button" className="unload project-scroll-bottom" aria-label="К последним сообщениям" title="К последним сообщениям" onClick={()=>{follow.current=true;setFollowing(true);if(viewport.current)viewport.current.scrollTop=viewport.current.scrollHeight;}}>↓</button>}
     </div>
-    {archiveView&&chat&&<p className="compute-archive-notice secondary">Архивный чат · только чтение</p>}
+    {execution&&!archiveView&&<div className="client-execution-bar"><div className="client-execution-info">
+      {execution.status==='running'||execution.status==='stopping'?<LiveChatView part="status" activeId={execution.request_id} active={{model:execution.model,phase:execution.status==='stopping'?'stopping':execution.progress?.phase??execution.phase??(execution.progress?.text||execution.progress?.reasoning||execution.text||execution.reasoning?'generating':'')}} location="Lyra Client" labels={executionNode?.inference_model_labels} providerLabel={executionNode?.kind==='api'||executionNode?.kind==='webui'?executionNode.name:undefined} onUpdate={()=>{}}/>:<p className="secondary" role="status"><TreeStatus chats={[{id:execution.request_id,name:'',turn_count:0,status:execution.status}]}/>{labels[execution.status]??execution.status} · {modelLabel(execution.model,executionNode?.inference_model_labels)}</p>}
+      {execution.error&&<p className="settings-feedback" data-error="true">{execution.error}</p>}
+      {execution.progress?.truncated&&<p className="secondary">Предпросмотр ограничен.</p>}
+     </div>
+      {active&&<button type="button" className="unload" disabled={!status||query.isError||pending||active.status==='stopping'} onClick={()=>void stop()}>{active.status==='stopping'?'Останавливаем…':'Остановить'}</button>}
+      {execution.task_id&&execution.status==='queued'&&<button type="button" className="unload" disabled={!status||query.isError||pending} onClick={()=>void resolveWork(execution)}>Отменить</button>}
+      {execution.task_id&&(execution.status==='unknown'||execution.status==='attention')&&<button type="button" className="unload" disabled={!status||query.isError||pending} onClick={()=>void resolveWork(execution)}>Закрыть после проверки файлов</button>}
+     </div>}
+     {archiveView&&chat&&<p className="compute-archive-notice secondary">Архивный чат · только чтение</p>}
     {chat&&!archiveView&&<form className="react-composer" onSubmit={e=>{e.preventDefault();void send();}}>
      {draft.error&&<p className="settings-feedback" data-error="true" role="alert">{draft.error}</p>}
      {!targets.length&&<p className="secondary">{mode==='chat'?'Нет разрешённых нод с поддержкой Chat.':'Нет доступных исполнителей для проекта.'} История остаётся на Client.</p>}
      {draft.node&&!node&&targets.length>0&&<p className="secondary">Выбранная нода недоступна. Выбери другого исполнителя вручную.</p>}
-     {(busy||groupBusy)&&!active&&<p className="secondary">Заверши или сверяй предыдущее исполнение{group?' в группе':''}.</p>}
      <ChatInputBox value={draft.text} maxLength={4000} disabled={pending} placeholder={mode==='work'?'Задача для Lyra…':'Спроси модель…'} onChange={text=>patch({text})} onSend={()=>void send()} showSend={!busy&&!groupBusy} canSend={writable&&!!draft.text.trim()}/>
-     <div className="react-composer-actions">
-      <ChatModeControl mode={mode} disabled={pending||busy||groupBusy||!!draft.request} onChange={mode=>patch({mode})}/>
-      <div className="project-model-controls"><ClientModelPicker targets={targets} unavailable={unavailableTargets} nodeId={node?.id} model={model} disabled={pending||busy||groupBusy||!!draft.request} onChange={(node,model)=>patch({node,model})} onSettings={()=>setSettings(id)}/></div>
-      {active&&<div className="react-composer-submit"><button type="button" disabled={pending||active.status==='stopping'} onClick={()=>void stop()}>{active.status==='stopping'?'Останавливаем…':'Остановить'}</button></div>}
-     </div>
-    </form>}
+     </form>}
    </article>
   </div>
  </section>{contextGroup&&visible&&<GroupContextDialog key={contextGroup.project+":"+contextGroup.id} projectId={contextGroup.project} groupId={contextGroup.id} name={contextGroup.name} readOnly={contextGroup.readOnly} onClose={()=>setContextGroup(undefined)}/>}{creating&&visible&&<Dialog title={creating.kind==='group'?'Новая группа':'Новый чат'} busy={pending} onClose={()=>{setCreating(undefined);setError('');}}><form className="react-editor-body" onSubmit={e=>{e.preventDefault();void create();}}><label>Название<input autoFocus aria-label="Название" maxLength={120} value={name} disabled={pending||!!createAttempt.current} onChange={e=>setName(e.target.value)}/></label>{error&&<p className="settings-feedback" data-error="true">{error}</p>}<div className="react-composer-actions"><button type="submit" disabled={pending||!name.trim()}>{createAttempt.current&&!pending?'Повторить запрос':'Создать'}</button><button type="button" className="unload" disabled={pending} onClick={()=>{setCreating(undefined);setError('');}}>Отмена</button></div></form></Dialog>}{adding&&visible&&<CreateProjectDialog onClose={()=>setAdding(false)} onCreated={id=>{selectProject(id);setAdding(false);}}/>}{settingsProject&&status&&visible&&<ProjectSettingsDialog key={settingsProject.id} status={status} project={settingsProject} onClose={()=>setSettings(undefined)}/>}</>;
