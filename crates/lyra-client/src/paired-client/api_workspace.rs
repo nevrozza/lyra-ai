@@ -187,10 +187,13 @@ impl ProjectTools<'_,'_>{
     fn check(&self)->io::Result<()>{self.workspace.check()}
     fn finish(&mut self)->io::Result<()>{
         self.check()?;
-        if !self.workspace.execute(&json!({"tool":"status"}))?["unresolved_conflicts"].is_null(){
+        if self.receipt.as_ref().is_none_or(|r|r["status"]!="blocked") && self.has_conflicts()? {
             return Err(invalid("Unresolved guarded file conflicts; inspect the project before continuing"))
         }
         Ok(())
+    }
+    fn has_conflicts(&mut self)->io::Result<bool>{
+        Ok(!self.workspace.execute(&json!({"tool":"status"}))?["unresolved_conflicts"].is_null())
     }
     fn validate(&self,name:&str,args:&Value)->io::Result<()>{
         self.check()?;
@@ -212,7 +215,10 @@ impl ProjectTools<'_,'_>{
     fn execute(&mut self,name:&str,mut args:Value)->io::Result<Value>{
         self.validate(name,&args)?;
         if name=="finish_task"{
-            self.finish()?;
+            self.check()?;
+            if args["status"]=="completed" && self.has_conflicts()?{
+                return Ok(json!({"ok":false,"error":"UNRESOLVED_FILE_CONFLICTS","message":"Cannot report completion with unresolved guarded file conflicts.","guidance":"Resolve the conflicts safely or report finish_task with status blocked and describe the remaining dependency."}))
+            }
             self.receipt=Some(json!({"status":args["status"],"summary":args["summary"],"confirmed_mutation_count":self.mutations.len(),"confirmed_mutation_paths":self.mutations.iter().take(24).collect::<Vec<_>>(),"paths_truncated":self.mutations.len()>24}));
             return Ok(json!({"ok":true,"message":"Confirmation recorded; return the final handoff without additional tool calls"}))
         }
