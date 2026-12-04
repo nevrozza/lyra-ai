@@ -39,3 +39,5 @@ test('live Client activity keeps its identity as tools arrive and complete',()=>
  assert.equal(after[0].entries.length,3);
  assert.equal(after[1].key,'request:turn:answer');
 });
+
+test('completed action groups remain visible unless manually collapsed',()=>{assert.equal(activityOpen(false,undefined),true);assert.equal(activityOpen(false,false),false);});

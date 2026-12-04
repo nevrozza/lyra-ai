@@ -307,11 +307,13 @@ mod tests{
         let mut out=Output::default();out.text="Part".into();out.reasoning="private reasoning".into();
         c.publish(&run,&out);
         assert_eq!(c.read(&p,Some(&id)).unwrap()["turns"][0]["text"],"Part");
+        assert!(c.read(&p,Some(&id)).unwrap()["turns"][0]["duration_ms"].is_null());
         assert!(c.begin(input("two",'d',"second","Next")).is_err());
         assert!(c.begin(input("one",'c',"first","Hello")).unwrap().1.is_none());
         assert!(c.existing(&input("one",'d',"first","Hello")).is_err());
         out.text="Answer".into();out.finish_reason=Some("stop".into());c.finish(&run,Ok(out),false).unwrap();
         drop(c);let c=Chats::open(dir.path()).unwrap();
+        assert!(c.read(&p,Some(&id)).unwrap()["turns"][0]["duration_ms"].is_u64());
         let mut second=input("two",'d',"second","Next");second.node_id=format!("pc:{}","d".repeat(64));
         let (_,next)=c.begin(second).unwrap();let next=next.unwrap();
         assert_eq!(next.messages,json!([{"role":"user","content":"Hello"},{"role":"assistant","content":"Answer"},{"role":"user","content":"Next"}]).as_array().unwrap().clone());

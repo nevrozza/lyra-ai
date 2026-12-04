@@ -746,6 +746,7 @@ impl Queue {
     fn execution_duration(&self,id:&str)->Option<u64>{
         self.started.lock().ok()?.get(id).map(|start|start.elapsed().as_millis().min(u64::MAX as u128) as u64)
     }
+    #[cfg(test)]
     pub(super) fn record_finish_task(&self,id:&str,node:&str,adapter:&str,receipt:&Value)->io::Result<()>{
         self.record_finish_task_with_usage(id,node,adapter,receipt,None)
     }
@@ -953,8 +954,14 @@ mod tests{
         let first=q.claim_pi(&node,&projects,&["test".into()],|_,_|true).unwrap().unwrap();
         assert!(q.claim_pi(&other,&projects,&["test".into()],|_,_|true).unwrap().is_none());
         let receipt=json!({"status":"completed","summary":"VERIFIED_RECEIPT","confirmed_mutation_count":1,"confirmed_mutation_paths":["index.html"]});
-        q.record_finish_task(&first.id,&node,"pi",&receipt).unwrap();
+        q.started.lock().unwrap().insert(first.id.clone(),std::time::Instant::now()-std::time::Duration::from_secs(3));
+        q.record_finish_task_with_usage(&first.id,&node,"pi",&receipt,Some(json!({"prompt_tokens":12,"completion_tokens":8}))).unwrap();
         let view=q.read_chat(&project,Some(&chat)).unwrap();
+        let elapsed=view["turns"][0]["duration_ms"].as_u64().unwrap();
+        assert!(elapsed>=3000);
+        assert_eq!(view["turns"][0]["usage"]["completion_tokens"],8);
+        let send=||ChatSend{project_id:project.clone(),chat_id:chat.clone(),request_id:"new-message".into(),node_id:other.clone(),model:"test".into(),prompt:"Continue".into(),thinking:None};
+        assert!(q.send_chat(send(),Ok(())).is_err());
         assert_eq!(view["turns"][0]["status"],"completed");
         assert_eq!(view["turns"][0]["summary_pending"],true);
         assert!(q.request_cancel(&first.id).is_err());
@@ -966,6 +973,8 @@ mod tests{
         assert_eq!(view["turns"][0]["ui_summary"]["text"],"PRIVATE_UI_REPORT");
         assert_eq!(view["turns"][0]["text"],"VERIFIED_RECEIPT");
         assert!(view["turns"][0]["summary_pending"].is_null());
+        assert_eq!(view["turns"][0]["duration_ms"].as_u64(),Some(elapsed));
+        assert!(q.send_chat(send(),Ok(())).is_ok());
         assert!(!q.snapshot(Some(&project),None,true).to_string().contains("PRIVATE_UI_REPORT"));
         assert!(!q.scheduling_snapshot().0.contains_key(&node));
         drop(q);

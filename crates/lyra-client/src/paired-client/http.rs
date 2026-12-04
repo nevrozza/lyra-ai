@@ -1097,6 +1097,14 @@ fn public_message_does_not_export_human_report(){
     assert_eq!(public["text"],"confirmed receipt");
     for key in ["ui_summary","summary_pending","progress","ui_tools"]{assert!(public.get(key).is_none());}
 }
+#[test]
+fn report_pending_blocks_only_a_new_message_in_that_conversation(){
+    let turns=vec![json!({"request_id":"first","mode":"work","status":"completed","summary_pending":true,"sequence":1,"prompt":"first","text":"receipt"})];
+    let input=task_queue::ChatSend{project_id:"a".repeat(32),chat_id:"b".repeat(32),request_id:"next".into(),node_id:format!("pc:{}","c".repeat(64)),model:"test".into(),prompt:"next".into(),thinking:None};
+    assert!(ConversationContext::from_turns(&turns,&input,"chat").is_err());
+    let mut settled=turns;settled[0]["summary_pending"]=json!(false);
+    assert!(ConversationContext::from_turns(&settled,&input,"chat").is_ok());
+}
 fn public_conversation(mut view:Value)->Value{
     if let Some(obj)=view.as_object_mut(){
         let turns=obj.remove("turns").and_then(|v|v.as_array().cloned()).unwrap_or_default();

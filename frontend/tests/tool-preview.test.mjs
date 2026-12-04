@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {partialString,savedPreview,livePreview} from '../src/state/tool-preview.ts';
+import {partialString,savedPreview,livePreview,actionLabel} from '../src/state/tool-preview.ts';
 import {contextLabel,taskDetailLines} from '../src/state/task-details.ts';
 test('decodes partial file contents without interpreting JSON as commands',()=>{
  assert.equal(partialString('{"content":"line\\nnext','content'),'line\nnext');
@@ -32,3 +32,5 @@ test('live edit follows the newest replacement field',()=>{
  const before=livePreview({name:'edit',preview:'{"edits":[{"oldText":"a","newText":"b"},{"oldText":"c'});
  assert.equal(before.text,'c');assert.equal(before.label,'Было');
 });
+
+test('compact action labels preserve recognizable purpose',()=>{assert.equal(actionLabel('write'),'Запись файла');assert.equal(actionLabel('run_sandboxed_check'),'Проверка проекта');assert.equal(actionLabel('finish_task'),'Завершение задачи');assert.equal(actionLabel('custom_tool'),'Действие · custom_tool');});

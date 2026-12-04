@@ -17,7 +17,7 @@ export function MessageUsage({message,durationMs}:{message:Message;durationMs?:n
   const parts=[...(typeof u?.input_tokens==='number'&&Number.isFinite(u.input_tokens)?['Вход: '+u.input_tokens.toLocaleString('ru-RU')]:[]),...(typeof u?.output_tokens==='number'&&Number.isFinite(u.output_tokens)?['Выход: '+u.output_tokens.toLocaleString('ru-RU')]:[])];
   if(parts.length)parts[parts.length-1]+=' ток.';
   if(durationMs!=null&&Number.isFinite(durationMs)&&durationMs>=0)parts.push('Время: '+formatExecutionDuration(durationMs));
-  return parts.length?<small className="project-message-usage" title="Токены по отчёту модели за генерацию; время выполнения без очереди и финального отчёта.">{parts.join(' · ')}</small>:null;
+  return parts.length?<small className="project-message-usage" title="Токены по доступным отчётам модели; время выполнения без очереди и финального отчёта.">{parts.join(' · ')}</small>:null;
 }
 
 // Preferences only, never retain message contents. Namespace by guarded scope/chat.
