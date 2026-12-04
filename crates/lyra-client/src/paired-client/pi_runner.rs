@@ -259,6 +259,7 @@ struct TurnGuard{
     // Provider IDs need only be unique within a response. Keep fingerprints
     // of effectful calls to reject ambiguous exact replays across rounds.
     effectful:BTreeSet<(String,[u8;32])>,
+    rejected_replays:BTreeSet<String>,
     pending:BTreeMap<String,(String,Value)>,
     finished:bool,
 }
@@ -308,6 +309,7 @@ impl TurnGuard{
         if self.rounds>=MAX_ROUNDS{return Err(invalid("Client Pi inference round limit reached"))}
         self.rounds+=1;
         self.assistant_confirmed=false;
+        self.rejected_replays.clear();
         Ok(())
     }
     fn assistant(&mut self,message:&Value,cap:Capabilities)->io::Result<()>{
@@ -315,19 +317,18 @@ impl TurnGuard{
         let blocks=message["content"].as_array().ok_or_else(||invalid("Invalid Pi assistant content"))?;
         let mut batch=BTreeMap::new();
         let mut effects=BTreeSet::new();
+        let mut replays=BTreeSet::new();
         for block in blocks.iter().filter(|b|b["type"]=="toolCall"){
-            let id=block["id"].as_str().filter(|s|call_id(s)).ok_or_else(||invalid("Invalid Pi tool call ID"))?;
-            let name=block["name"].as_str().filter(|s|allowed_tool(s,cap)).ok_or_else(||invalid("Unknown or unauthorized Pi tool"))?;
+            let id=block["id"].as_str().filter(|s|call_id(s)).ok_or_else(||reject_batch("Invalid Pi tool call ID"))?;
+            let name=block["name"].as_str().filter(|s|allowed_tool(s,cap)).ok_or_else(||reject_batch("Unknown or unauthorized Pi tool"))?;
             let args=&block["arguments"];
             if !args.is_object(){return Err(reject_batch("Tool arguments must be a JSON object"))}
             if serde_json::to_vec(args)?.len()>MAX_TOOL_BYTES{return Err(reject_batch("Tool arguments exceed 2 MiB"))}
             if batch.contains_key(id){return Err(reject_batch("Duplicate tool call ID within the same inference round"))}
             if effectful_tool(name){
                 let key=(id.to_owned(),effect_fingerprint(name,args)?);
-                if self.effectful.contains(&key){
-                    return Err(reject_batch("Repeated effectful tool call with identical ID and arguments; refusing ambiguous replay"))
-                }
-                effects.insert(key);
+                if self.effectful.contains(&key){replays.insert(id.to_owned());}
+                else{effects.insert(key);}
             }
             batch.insert(id.to_owned(),(name.to_owned(),args.clone()));
         }
@@ -340,18 +341,19 @@ impl TurnGuard{
         }
         let has=|names:&[&str]|batch.values().any(|(name,_)|names.contains(&name.as_str()));
         if batch.len()!=1&&has(&["finish_task","call_mcp_tool","run_sandboxed_check"]){
-            return Err(invalid("Completion, MCP and native checks require separate tool rounds"))
+            return Err(reject_batch("Completion, MCP and native checks require separate tool rounds"))
         }
         if has(&["prepare_write"])&&has(&["write","edit"]){
-            return Err(invalid("prepare_write must precede mutation generation in a separate round"))
+            return Err(reject_batch("prepare_write must precede mutation generation in a separate round"))
         }
         self.assistant_confirmed=true;
         self.total_calls+=batch.len();
         self.effectful.extend(effects);
+        self.rejected_replays=replays;
         self.pending=batch;
         Ok(())
     }
-    fn authorize(&mut self,event:&Value)->io::Result<String>{
+    fn authorize(&mut self,event:&Value)->io::Result<(String,bool)>{
         if self.finished{return Err(invalid("No tools after finish_task"))}
         let raw=event["placeholder"].as_str().filter(|s|s.len()<=MAX_TOOL_BYTES)
             .ok_or_else(||invalid("Invalid Pi tool request payload"))?;
@@ -375,7 +377,7 @@ impl TurnGuard{
         };
         let expected=self.pending.remove(&id).ok_or_else(||invalid("Unconfirmed or repeated Pi tool request"))?;
         if expected!=(name.clone(),args){return Err(invalid("Pi tool RPC differs from confirmed assistant call"))}
-        Ok(name)
+        Ok((name,self.rejected_replays.remove(&id)))
     }
     fn settled(&self)->io::Result<()>{
         if !self.pending.is_empty(){return Err(invalid("Pi exited with unexecuted tool calls"))}
@@ -444,7 +446,7 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
                     if spec.stop.load(Ordering::Acquire){return Err(invalid("Client Pi stopped locally"))}
                     let id=event["id"].as_str().filter(|s|!s.is_empty()&&s.len()<=256).ok_or_else(||invalid("Invalid Pi tool request identity"))?;
                     if ended{return Err(invalid("Tool request after terminal agent outcome"))}
-                    let name=guard.authorize(&event)?;
+                    let (name,replay_rejected)=guard.authorize(&event)?;
                     // Confirm transport cleanup before any tool effects.
                     broker.drain().await?;
                     (spec.check)()?;
@@ -457,13 +459,15 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
                     if let Some(i)=preview_index{out.ui_tools[i]["phase"]=json!("executing");publish(&out);}
                     // Only a read-only history can be classified as an ordinary
                     // idle failure after confirmed process/transport cleanup.
-                    possible_effects|=effectful_tool(&name);
+                    possible_effects|=!replay_rejected&&effectful_tool(&name);
                     out.phase=Some("executing_tool");publish(&out);
-                    let result=tools(&event)?;
+                    let result=if replay_rejected{
+                        json!({"ok":false,"error":"REPEATED_TOOL_CALL","message":"Repeated effectful call with the same provider ID and arguments was not executed.","guidance":"Inspect the previous tool result and current file state. Do not replay the old mutation or external action. Continue only with a corrected, necessary operation.","mutation_applied":false})
+                    }else{tools(&event)?};
                     // A returned guarded file success or an explicit no-write
                     // rejection has a known result. External tools/checks remain
                     // conservative because a return does not prove their effects.
-                    uncertain_effects|=effectful_tool(&name)&&(!file_mutation(&name)||(result["ok"]!=true&&result["mutation_applied"]!=false));
+                    uncertain_effects|=!replay_rejected&&effectful_tool(&name)&&(!file_mutation(&name)||(result["ok"]!=true&&result["mutation_applied"]!=false));
                     (spec.check)()?;
                     if serde_json::to_vec(&result)?.len()>MAX_TOOL_BYTES{return Err(invalid("Pi tool result exceeds transport budget; do not replay"))}
                     if name=="finish_task"&&result["ok"]==true{guard.finished=true;}
@@ -760,12 +764,12 @@ mod tests{
         g.assistant(&turn,cap).unwrap();
         assert!(g.start_round().is_err());
         let rpc=tool_rpc("call1","read",args.clone());
-        assert_eq!(g.authorize(&rpc).unwrap(),"read");
+        assert_eq!(g.authorize(&rpc).unwrap(),("read".into(),false));
         assert!(g.authorize(&rpc).is_err());
         // Some providers restart their tool ID counter on each response.
         assert!(g.assistant(&turn,cap).is_err()); // no second batch in the same round
         g.start_round().unwrap();g.assistant(&turn,cap).unwrap();
-        assert_eq!(g.authorize(&rpc).unwrap(),"read");
+        assert_eq!(g.authorize(&rpc).unwrap(),("read".into(),false));
         assert!(g.authorize(&rpc).is_err());
         g.start_round().unwrap();
         g.assistant(&tool_turn(vec![tool_call("call2","read",args)]),cap).unwrap();
@@ -777,16 +781,18 @@ mod tests{
         let a=json!({"path":"a","content":"one"});let b=json!({"path":"b","content":"two"});
         let first=tool_turn(vec![tool_call("call_0","write",a.clone())]);
         g.assistant(&first,cap).unwrap();
-        assert_eq!(g.authorize(&tool_rpc("call_0","write",a.clone())).unwrap(),"write");
+        assert_eq!(g.authorize(&tool_rpc("call_0","write",a.clone())).unwrap(),("write".into(),false));
         g.start_round().unwrap();
-        assert!(g.assistant(&first,cap).unwrap_err().to_string().contains("ambiguous replay"));
+        g.assistant(&first,cap).unwrap();
+        assert_eq!(g.authorize(&tool_rpc("call_0","write",a)).unwrap(),("write".into(),true));
+        g.start_round().unwrap();
         g.assistant(&tool_turn(vec![tool_call("call_0","write",b.clone())]),cap).unwrap();
-        assert_eq!(g.authorize(&tool_rpc("call_0","write",b)).unwrap(),"write");
+        assert_eq!(g.authorize(&tool_rpc("call_0","write",b)).unwrap(),("write".into(),false));
         g.start_round().unwrap();
         let duplicate=tool_turn(vec![tool_call("call_0","read",json!({"path":"a"})),tool_call("call_0","read",json!({"path":"b"}))]);
         assert!(g.assistant(&duplicate,cap).unwrap_err().to_string().contains("same inference round"));
         assert!(g.pending.is_empty());
-        assert_eq!(g.total_calls,2);
+        assert_eq!(g.total_calls,3);
         let malformed=tool_turn(vec![tool_call("call_1","read",json!("invalid"))]);
         assert!(g.assistant(&malformed,cap).unwrap_err().to_string().contains("JSON object"));
     }
@@ -800,7 +806,7 @@ mod tests{
         let finish=tool_call("f","finish_task",json!({"status":"completed","summary":"done"}));
         assert!(g.assistant(&tool_turn(vec![finish.clone(),tool_call("r","read",json!({"path":"a"}))]),cap).is_err());
         g.assistant(&tool_turn(vec![finish]),cap).unwrap();
-        assert_eq!(g.authorize(&json!({"title":"lyra:finish-task","placeholder":json!({"status":"completed","summary":"done"}).to_string()})).unwrap(),"finish_task");
+        assert_eq!(g.authorize(&json!({"title":"lyra:finish-task","placeholder":json!({"status":"completed","summary":"done"}).to_string()})).unwrap(),("finish_task".into(),false));
         g.finished=true;
         g.start_round().unwrap();assert!(g.assistant(&write,cap).is_err());
     }
