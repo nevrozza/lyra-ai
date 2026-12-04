@@ -12,10 +12,12 @@ export function MessageTime({message}:{message:Message}){
   const title=end&&Number.isFinite(end.getTime())?'Вызов: '+date.toLocaleString('ru-RU')+'\nРезультат: '+end.toLocaleString('ru-RU'):date.toLocaleString('ru-RU');
   return <time className="project-message-time" title={title} aria-label={title} dateTime={date.toISOString()}>{date.toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit'})}</time>;
 }
-export function MessageUsage({message}:{message:Message}){
+export function MessageUsage({message,durationMs}:{message:Message;durationMs?:number}){
   const u=message.usage;
   const parts=[...(typeof u?.input_tokens==='number'&&Number.isFinite(u.input_tokens)?['Вход: '+u.input_tokens.toLocaleString('ru-RU')]:[]),...(typeof u?.output_tokens==='number'&&Number.isFinite(u.output_tokens)?['Выход: '+u.output_tokens.toLocaleString('ru-RU')]:[])];
-  return parts.length?<small className="project-message-usage" title="По отчёту модели за одну генерацию; вход включает кэшированные токены.">{parts.join(' · ')} ток.</small>:null;
+  if(parts.length)parts[parts.length-1]+=' ток.';
+  if(durationMs!=null&&Number.isFinite(durationMs)&&durationMs>=0)parts.push('Время: '+formatExecutionDuration(durationMs));
+  return parts.length?<small className="project-message-usage" title="Токены по отчёту модели за генерацию; время выполнения без очереди и финального отчёта.">{parts.join(' · ')}</small>:null;
 }
 
 // Preferences only, never retain message contents. Namespace by guarded scope/chat.
@@ -28,3 +30,5 @@ export function useHistoryDisclosure(id:string,initial?:boolean){
  function change(next:boolean){setOpen(next);disclosures.delete(key);disclosures.set(key,next);while(disclosures.size>512)disclosures.delete(disclosures.keys().next().value!);}
  return [open,change] as const;
 }
+
+export function formatExecutionDuration(ms:number){const s=Math.floor(ms/1000);return ms<1000?Math.round(ms)+' мс':s<60?s+' с':s<3600?Math.floor(s/60)+' мин '+s%60+' с':Math.floor(s/3600)+' ч '+Math.floor(s%3600/60)+' мин '+s%60+' с';}

@@ -31,6 +31,7 @@ struct Turn{
     #[serde(default,skip_serializing_if="Option::is_none")] phase:Option<String>,
     #[serde(default,skip_serializing_if="Option::is_none")] watchdog:Option<super::api_stream::WatchdogTiming>,
     text:String,reasoning:String,usage:Option<Value>,finish_reason:Option<String>,error:Option<String>,
+    #[serde(default,skip_serializing_if="Option::is_none")] duration_ms:Option<u64>,
 }
 impl Turn{
     fn matches(&self,input:&ChatSend)->bool{self.node_id==input.node_id&&self.model==input.model&&self.prompt==input.prompt&&self.thinking_mode==input.thinking}
@@ -47,7 +48,7 @@ struct Chat{id:String,project:String,name:String,turns:Vec<Turn>}
 struct Data{chats:Vec<Chat>}
 struct State{data:Data,active:BTreeMap<String,Arc<AtomicBool>>,storage_failed:bool}
 pub(super) struct Chats{path:PathBuf,state:Mutex<State>}
-struct Run{project:String,chat:String,request:String,model:String,thinking:Option<String>,sequence:u64,previous_completed:bool,messages:Vec<Value>,stop:Arc<AtomicBool>}
+struct Run{started:std::time::Instant,project:String,chat:String,request:String,model:String,thinking:Option<String>,sequence:u64,previous_completed:bool,messages:Vec<Value>,stop:Arc<AtomicBool>}
 enum Adapter{Api(Reservation,lyra_workspace::pi_runtime::Runtime),Compute(Handle,lyra_workspace::pi_runtime::Runtime),Webui(Arc<super::webui_session::Reservation>,lyra_workspace::pi_runtime::Runtime)}
 fn text_node(id:&str)->bool{task_queue::node_id(id)||super::webui_session::webui_node(id)}
 
@@ -180,14 +181,14 @@ impl Chats{
         let previous_completed=context.as_ref().is_some_and(|c|c.previous_completed);
         let messages=if let Some(context)=context{context.text_messages(&input.prompt)?}else{history(c,&input.prompt)?};
         let mut next=s.data.clone();
-        chat_mut(&mut next,&input.project_id,&input.chat_id)?.turns.push(Turn{request_id:input.request_id.clone(),node_id:input.node_id,model:input.model.clone(),thinking_mode:input.thinking.clone(),prompt:input.prompt,status:Phase::Running,sequence,phase:None,watchdog:None,text:String::new(),reasoning:String::new(),usage:None,finish_reason:None,error:None});
+        chat_mut(&mut next,&input.project_id,&input.chat_id)?.turns.push(Turn{request_id:input.request_id.clone(),node_id:input.node_id,model:input.model.clone(),thinking_mode:input.thinking.clone(),prompt:input.prompt,status:Phase::Running,sequence,phase:None,watchdog:None,text:String::new(),reasoning:String::new(),usage:None,finish_reason:None,error:None,duration_ms:None});
         if serde_json::to_vec(&next)?.len().saturating_add((s.active.len()+1)*TURN_RESERVE)>MAX_DISK{return Err(invalid("Text chat storage is full"))}
         // Durable receipt before any network request; no retry on restart.
         self.commit(&mut s,next)?;
         let stop=Arc::new(AtomicBool::new(false));
         s.active.insert(input.chat_id.clone(),stop.clone());
         let initial=view(&s,&input.project_id,Some(&input.chat_id))?;
-        Ok((initial,Some(Run{project:input.project_id,chat:input.chat_id,request:input.request_id,model:input.model,thinking:input.thinking,sequence,previous_completed,messages,stop})))
+        Ok((initial,Some(Run{started:std::time::Instant::now(),project:input.project_id,chat:input.chat_id,request:input.request_id,model:input.model,thinking:input.thinking,sequence,previous_completed,messages,stop})))
     }
     fn publish(&self,run:&Run,out:&Output){
         let mut s=self.state.lock().expect("text chats");
@@ -207,7 +208,7 @@ impl Chats{
             Ok(out)=>{t.update(&out);t.status=if out.finish_reason.as_deref()==Some("stop"){Phase::Completed}else{Phase::Incomplete};}
             Err(e)=>{t.status=Phase::Failed;t.error=Some(e.to_string().chars().take(1024).collect());}
         }}
-        t.phase=None;t.watchdog=None;
+        t.phase=None;t.watchdog=None;t.duration_ms=Some(run.started.elapsed().as_millis().min(u64::MAX as u128) as u64);
         let saved=self.commit(&mut s,next);
         if saved.is_err(){
             // The on-disk running receipt remains non-replayable. Preserve

@@ -510,7 +510,7 @@ impl ConversationContext{
                 duplicate=true;
             }
         }
-        if !duplicate&&turns.iter().any(|t|matches!(t["status"].as_str(),Some("queued"|"running"|"stopping"|"unknown"|"attention"))){
+        if !duplicate&&turns.iter().any(|t|t["summary_pending"]==true||matches!(t["status"].as_str(),Some("queued"|"running"|"stopping"|"unknown"|"attention"))){
             return Err(std::io::Error::other("Finish or reconcile the previous conversation message first"));
         }
         if !duplicate&&turns.len()>=64{return Err(std::io::Error::other("Conversation limit reached"))}

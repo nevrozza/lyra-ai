@@ -459,13 +459,13 @@ impl TurnGuard{
 }
 
 async fn run_text(spec:TextRun<'_>,publish:impl FnMut(&Output))->io::Result<Output>{
-    run_session(spec,Capabilities::default(),|_|Err(invalid("No tools in Chat")),publish,|_|Err(invalid("No finish_task in Chat"))).await
+    run_session(spec,Capabilities::default(),|_|Err(invalid("No tools in Chat")),publish,|_,_|Err(invalid("No finish_task in Chat"))).await
 }
-pub(super) async fn run_work(spec:TextRun<'_>,cap:Capabilities,tools:impl FnMut(&Value)->io::Result<Value>,publish:impl FnMut(&Output),on_finish:impl FnMut(&Value)->io::Result<()>)->io::Result<Output>{
+pub(super) async fn run_work(spec:TextRun<'_>,cap:Capabilities,tools:impl FnMut(&Value)->io::Result<Value>,publish:impl FnMut(&Output),on_finish:impl FnMut(&Value,Option<Value>)->io::Result<()>)->io::Result<Output>{
     if !cap.work{return Err(invalid("Work requires explicit capabilities"))}
     run_session(spec,cap,tools,publish,on_finish).await
 }
-async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Value)->io::Result<Value>,mut publish:impl FnMut(&Output),mut on_finish:impl FnMut(&Value)->io::Result<()>)->io::Result<Output>{
+async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Value)->io::Result<Value>,mut publish:impl FnMut(&Output),mut on_finish:impl FnMut(&Value,Option<Value>)->io::Result<()>)->io::Result<Output>{
     (spec.check)()?;
     if spec.stop.load(Ordering::Acquire){return Err(io::Error::other(SettledCancellation))}
     if spec.prompt.trim().is_empty()||spec.prompt.len()>128*1024{return Err(invalid("Invalid Client Pi prompt"))}
@@ -573,7 +573,7 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
                         // Persist completion before replying to the tool. A later
                         // report failure must never roll back this accepted receipt.
                         let receipt=result.get("worker_receipt").ok_or_else(||invalid("Missing sealed finish_task receipt"))?;
-                        on_finish(receipt)?;
+                        on_finish(receipt,out.usage.clone())?;
                     }
                     lyra_workspace::pi_process::rpc_reply(process.stdin(),id,result).await.map_err(invalid)?;
                     if !guard.finished&&loop_signal==Signal::Stop{return Err(io::Error::other(LoopStopped))}

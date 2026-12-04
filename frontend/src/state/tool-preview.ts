@@ -74,3 +74,6 @@ export function toolSuccess(tool:ToolTrace,output:string|undefined){
  if(/^Updated [^\n]+$/.test(output??''))return ({write:'Файл записан',edit:'Изменения сохранены',copy_skill_resource:'Ресурс скопирован'} as Record<string,string>)[tool.name];
  if(tool.name==='finish_task'&&output==='Outcome recorded.')return 'Итог сохранён';
 }
+
+const actionLabels:Record<string,string>={read:'Чтение файла',write:'Запись файла',edit:'Изменение файла',ls:'Просмотр папки',mkdir:'Создание папки',delete:'Удаление',prepare_write:'Подготовка изменений',grep:'Поиск по содержимому',find:'Поиск файлов',load_skill:'Загрузка инструкции',copy_skill_resource:'Копирование ресурса',run_sandboxed_check:'Проверка проекта',run_sandboxed_build:'Сборка проекта',run_command:'Выполнение команды',start_background_command:'Фоновая команда',bash:'Выполнение команды',call_mcp_tool:'Вызов MCP',list_mcp_tools:'Просмотр MCP',read_group_context:'Чтение контекста группы',update_group_context:'Обновление контекста группы',finish_task:'Завершение задачи',codemode:'Пакет действий'};
+export function actionLabel(name:string){return actionLabels[name]??'Действие · '+name;}

@@ -10,6 +10,7 @@ import {ApiError} from '../api/read';
 import {clientQueries} from './state';
 import {ActiveChatInput,ChatInputBox,ChatModeControl} from '../components/ChatInputBox';
 import {Activity,HistoryMessage} from '../components/ChatHistory';
+import {MessageUsage} from '../components/MessageMeta';
 import {groupHistory} from '../state/history-layout';
 import {workTimeline,type TimelineRow,type ToolPreview} from './work-timeline';
 import {HistoryDisclosureContext} from '../components/MessageMeta';
@@ -28,7 +29,7 @@ type ToolActivity={name:string;phase:'generating'|'queued'|'executing'|'returned
 type Selection={id:string;mode?:Mode};
 type ChatRow=Selection&{archived?:boolean;name:string;turn_count:number;group_id?:string|null;status?:string|null};
 type Group={id:string;name:string;parallel:boolean;archived?:boolean};
-type Turn={mode:Mode;request_id:string;batch_id?:string;prompt:string;task_id?:string;remote_project_id?:number|null;node_id:string;model:string;status:string;phase?:string|null;watchdog?:WatchdogTiming|null;text?:string|null;reasoning?:string;usage?:Record<string,number>|null;finish_reason?:string|null;error?:string|null;result_omitted?:boolean;summary_pending?:boolean;finish_task_accepted?:boolean;ui_summary?:{text?:string;error?:string;truncated?:boolean}|null;ui_tools?:TimelineRow[];progress?:{text:string;reasoning:string;truncated:boolean;phase?:string;watchdog?:WatchdogTiming|null;tools?:ToolActivity[];ui_tools?:TimelineRow[]}};
+type Turn={mode:Mode;request_id:string;batch_id?:string;prompt:string;task_id?:string;remote_project_id?:number|null;node_id:string;model:string;status:string;phase?:string|null;watchdog?:WatchdogTiming|null;text?:string|null;reasoning?:string;usage?:Record<string,number>|null;finish_reason?:string|null;error?:string|null;result_omitted?:boolean;duration_ms?:number|null;summary_pending?:boolean;finish_task_accepted?:boolean;ui_summary?:{text?:string;error?:string;truncated?:boolean}|null;ui_tools?:TimelineRow[];progress?:{text:string;reasoning:string;truncated:boolean;phase?:string;watchdog?:WatchdogTiming|null;tools?:ToolActivity[];ui_tools?:TimelineRow[]}};
 type ChatView={project_id:string;chat_id:string|null;chats:ChatRow[];groups?:Group[];turns:Turn[]};
 type Draft={text:string;mode?:Mode;node?:string;model?:string;thinking?:string;request?:{id:string;fingerprint:string};error?:string};
 const empty:Draft={text:''};
@@ -106,9 +107,10 @@ export function LocalProjectChats({status,visible,compact}:{status?:Status;visib
  const defaultThinking=thinkingQuery.data?.default;
  const thinking=thinkingOptions.includes(draft.thinking??'')?draft.thinking:defaultThinking!=null&&thinkingOptions.includes(modeName(defaultThinking))?modeName(defaultThinking):undefined;
  const thinkingReady=node?.kind!=='compute'||(thinkingQuery.isSuccess&&(!thinkingOptions.length||!!thinking));
- const busy=turns.some(blocked),active=turns.find(t=>t.mode==='chat'&&(t.status==='running'||t.status==='stopping'));
- const execution=turns.find(t=>t.status==='running'||t.status==='stopping')??turns.find(blocked);
- const stoppingComposer=!!execution&&(execution.status==='stopping'||(stoppingRequest===execution.request_id&&['queued','running'].includes(execution.status)));
+ const reporting=turns.find(t=>t.summary_pending);
+ const busy=turns.some(blocked)||!!reporting,active=turns.find(t=>t.mode==='chat'&&(t.status==='running'||t.status==='stopping'));
+ const execution=turns.find(t=>t.status==='running'||t.status==='stopping')??turns.find(blocked)??reporting;
+ const stoppingComposer=!!execution&&!execution.summary_pending&&(execution.status==='stopping'||(stoppingRequest===execution.request_id&&['queued','running'].includes(execution.status)));
  const executionNode=status?.execution_nodes?.find(n=>n.id===execution?.node_id);
  const writable=!archiveView&&!chat?.archived&&!group?.archived&&!!chat&&!!project?.enabled&&!project.issue&&!!status?.workspace_access&&!!node&&!!model&&!busy&&!groupBusy&&!pending&&!query.isError;
  const viewport=useRef<HTMLDivElement>(null),messageList=useRef<HTMLDivElement>(null),follow=useRef(true);
@@ -273,7 +275,7 @@ export function LocalProjectChats({status,visible,compact}:{status?:Status;visib
        const labelsForModel=n?.inference_model_labels;
        const usage=t.usage?{input_tokens:t.usage.prompt_tokens,output_tokens:t.usage.completion_tokens}:undefined;
        const rows=ordered?traces:traces.filter(row=>'name' in row&&(!live||row.phase==='returned'));
-       const timeline=workTimeline(rows,t.model,t.request_id,live,ordered?usage:undefined);
+       const timeline=workTimeline(rows,t.model,t.request_id,live,undefined);
        const blocks=groupHistory(timeline.entries,true);
        const fallbackLiveTools=traces.filter((row):row is ToolPreview=>'name' in row&&row.phase!=='returned');
        const liveTools=ordered?undefined:fallbackLiveTools.length?fallbackLiveTools:t.progress?.tools?.map((tool,index)=>({id:t.request_id+':'+index,name:tool.name,target:'',phase:tool.phase,argument_bytes:0}));
@@ -282,8 +284,8 @@ export function LocalProjectChats({status,visible,compact}:{status?:Status;visib
         <HistoryMessage id={t.request_id+':user'} message={{role:'user',text:t.prompt}} reuse={reuse}/>
         {blocks.map(block=>block.kind==='activity'?<Activity key={block.key} id={t.request_id+':'+block.key} entries={block.entries} working={live} labels={labelsForModel} liveTools={timeline.liveTools}/>:<HistoryMessage key={block.key} id={t.request_id+':'+block.key} message={block.message} labels={labelsForModel} liveTool={block.message.tool?timeline.liveTools[block.message.tool.id]:undefined}/>)}
         {live?<LiveChatView part="content" activeId={t.request_id} active={{model:t.model,phase:t.progress?.phase??t.phase??(t.progress?.text||t.progress?.reasoning||t.text||t.reasoning?'generating':''),thinking:ordered?undefined:t.progress?.reasoning||t.reasoning,live_text:ordered?undefined:t.progress?.text||(t.summary_pending?undefined:t.text)||undefined,live_tools:liveTools}} location="Lyra Client" labels={labelsForModel} providerLabel={n?.kind==='api'||n?.kind==='webui'?n.name:undefined} metadataOnly={!traces.length} onUpdate={()=>{}}/>:
-         (showReportFallback||(!ordered&&!!t.reasoning))&&<HistoryMessage id={t.request_id+':assistant'} message={{role:'assistant',text:reportText,thinking:t.reasoning,model:t.model,usage}} labels={labelsForModel}/>}
-        {t.summary_pending&&<p className="secondary" role="status">Работа завершена · формируем итог для пользователя…</p>}
+         (showReportFallback||(!ordered&&!!t.reasoning))&&<HistoryMessage id={t.request_id+':assistant'} message={{role:'assistant',text:reportText,thinking:t.reasoning,model:t.model}} labels={labelsForModel}/>}
+        {(!live||t.summary_pending)&&(usage||t.duration_ms!=null)&&<MessageUsage message={{role:'assistant',text:'',usage}} durationMs={t.duration_ms??undefined}/>}
         {t.ui_summary?.error&&<p className="secondary" title={t.ui_summary.error}>Задача закрыта; дополнительный отчёт не получен.</p>}
         {((!blocked(t)&&t.status!=='completed'&&t.error)||t.result_omitted )&&<div className="react-message compute-history-message" data-role="assistant">
          {!blocked(t)&&t.error&&<p className="secondary">{modelLabel(t.model,labelsForModel)} · {labels[t.status]??t.status}</p>}
@@ -302,7 +304,7 @@ export function LocalProjectChats({status,visible,compact}:{status?:Status;visib
      {execution&&!stoppingComposer?<ActiveChatInput disabled={!status||query.isError||pending||execution.status==='stopping'||(execution.mode==='work'&&execution.status==='running'&&execution.remote_project_id!=null)}
        onStop={active?.request_id===execution.request_id?()=>void stop():execution.task_id&&execution.mode==='work'&&['queued','running','stopping'].includes(execution.status)?()=>void resolveWork(execution):undefined}
        stopLabel={execution.status==='queued'?'Отменить сообщение в очереди':'Остановить выполнение (применённые изменения не откатываются)'}>
-       {execution.status==='running'||execution.status==='stopping'?<LiveChatView part="status" activeId={execution.request_id} active={{model:execution.model,watchdog:execution.status==='running'?(execution.progress?.watchdog??execution.watchdog):undefined,phase:execution.status==='stopping'?'stopping':execution.progress?.phase??execution.phase??(execution.progress?.text||execution.progress?.reasoning||execution.text||execution.reasoning?'generating':'')}} location="Lyra Client" labels={executionNode?.inference_model_labels} providerLabel={executionNode?.kind==='api'||executionNode?.kind==='webui'?executionNode.name:undefined} onUpdate={()=>{}}/>:<p className="secondary" role="status"><TreeStatus chats={[{id:execution.request_id,name:'',turn_count:0,status:execution.status}]}/>{labels[execution.status]??execution.status} · {modelLabel(execution.model,executionNode?.inference_model_labels)}</p>}
+       {execution.summary_pending?<p className="secondary" role="status"><span className="project-spinner" aria-hidden="true"/> Формируем итог · {modelLabel(execution.model,executionNode?.inference_model_labels)}</p>:execution.status==='running'||execution.status==='stopping'?<LiveChatView part="status" activeId={execution.request_id} active={{model:execution.model,watchdog:execution.status==='running'?(execution.progress?.watchdog??execution.watchdog):undefined,phase:execution.status==='stopping'?'stopping':execution.progress?.phase??execution.phase??(execution.progress?.text||execution.progress?.reasoning||execution.text||execution.reasoning?'generating':'')}} location="Lyra Client" labels={executionNode?.inference_model_labels} providerLabel={executionNode?.kind==='api'||executionNode?.kind==='webui'?executionNode.name:undefined} onUpdate={()=>{}}/>:<p className="secondary" role="status"><TreeStatus chats={[{id:execution.request_id,name:'',turn_count:0,status:execution.status}]}/>{labels[execution.status]??execution.status} · {modelLabel(execution.model,executionNode?.inference_model_labels)}</p>}
       {execution.error&&<p className="settings-feedback" data-error="true">{execution.error}</p>}
        {execution.task_id&&(execution.status==='unknown'||execution.status==='attention')&&<button type="button" className="unload" disabled={!status||query.isError||pending} onClick={()=>void resolveWork(execution)}>Закрыть после проверки файлов</button>}
      </ActiveChatInput>:<>
