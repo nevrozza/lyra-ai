@@ -73,8 +73,8 @@ internal sealed class ClientTray : ApplicationContext
     private void Refresh()
     {
         open.Enabled=ready&&!quitting&&!opening;
-        copyCode.Enabled=ready&&!quitting&&!requestingCode;
-        resetCode.Enabled=ready&&!quitting&&!requestingCode;
+        copyCode.Enabled=ready&&!quitting&&!requestingCode&&!checkingUpdate;
+        resetCode.Enabled=ready&&!quitting&&!requestingCode&&!checkingUpdate;
         update.Enabled=ready&&!quitting&&!checkingUpdate&&!requestingCode;
     }
 
@@ -239,8 +239,7 @@ internal sealed class ClientTray : ApplicationContext
             {
                 if(child!=null)
                 {
-                    child.StandardInput.Close();
-                    await Task.Run(()=>child.WaitForExit());
+                    await StopChild();
                     if(child.ExitCode!=0)throw new IOException("Client did not shut down cleanly. Update cancelled.");
                 }
                 var restart=UpdateCommand(script,"-ExpectedRevision "+latest+" -WaitForProcess "+Process.GetCurrentProcess().Id);
@@ -257,6 +256,20 @@ internal sealed class ClientTray : ApplicationContext
         finally{checkingUpdate=false;update.Text="Check for Updates...";if(!quitting)Refresh();}
     }
 
+    private async Task StopChild()
+    {
+        if(child==null||child.HasExited)return;
+        try
+        {
+            var command=Encoding.ASCII.GetBytes("STOP\n");
+            await child.StandardInput.BaseStream.WriteAsync(command,0,command.Length);
+            await child.StandardInput.BaseStream.FlushAsync();
+        }
+        catch{}
+        finally{try{child.StandardInput.Close();}catch{}}
+        await Task.Run(()=>child.WaitForExit());
+    }
+
     private async Task Quit()
     {
         if(quitting)return;
@@ -265,9 +278,7 @@ internal sealed class ClientTray : ApplicationContext
         {
             if(child!=null)
             {
-                try{child.StandardInput.Close();}catch{}
-                // Let Rust drain guarded work before exiting.
-                await Task.Run(()=>child.WaitForExit());
+                await StopChild();
             }
         }
         catch(Exception){}

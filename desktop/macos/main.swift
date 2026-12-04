@@ -83,6 +83,7 @@ final class ClientApp: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     private func prepareUpdate(stage: URL, revision: String) {
         guard !quitting else {
+            updater.hideProgress()
             try? FileManager.default.removeItem(at: stage)
             return
         }
@@ -105,13 +106,18 @@ final class ClientApp: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             return
         }
         updater.showProgress("Installing verified application…")
-        // Yield the main run loop before replacement so the stage is visible.
-        DispatchQueue.main.async { self.installAndRestart(update) }
+        // File replacement and cleanup may take time. Keep the main run
+        // loop free to repaint the progress panel while the disk work runs.
+        let sourceUpdater = updater
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = Result { try sourceUpdater.install(stage: update.stage, revision: update.revision) }
+            DispatchQueue.main.async { self.finishInstallation(result) }
+        }
     }
 
-    private func installAndRestart(_ update: (stage: URL, revision: String)) {
+    private func finishInstallation(_ result: Result<String?, Error>) {
         do {
-            if let warning = try updater.install(stage: update.stage, revision: update.revision) {
+            if let warning = try result.get() {
                 let alert = NSAlert()
                 alert.messageText = "Update installed"
                 alert.informativeText = warning
@@ -139,9 +145,6 @@ final class ClientApp: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             alert.informativeText = error.localizedDescription
             alert.runModal()
             if startupInProgress {
-                // The replacement transaction attempts to restore the old
-                // bundle. If it is usable, continue this launch; otherwise
-                // launch() reports the missing executable without running it.
                 quitting = false
                 NSApp.reply(toApplicationShouldTerminate: false)
                 startInstalledClient()
@@ -372,6 +375,9 @@ final class ClientApp: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         quitting = true
         localStatus("Closing local client…")
         if pendingUpdate != nil { updater.showProgress("Waiting for local Client to stop…") }
+        // Explicit stop does not depend on every inherited pipe writer
+        // having closed. EOF remains a crash fallback.
+        try? parentInput?.write(contentsOf: Data("STOP\n".utf8))
         closeInput()
         DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
             guard let self = self, self.quitting, self.child != nil, self.pendingUpdate != nil else { return }

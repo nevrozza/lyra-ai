@@ -330,6 +330,7 @@ async fn serve(data: PathBuf, stores: Vec<ClientStore>, port: u16, desktop: bool
             let mut request=[0u8;5];
             while input.read_exact(&mut request).is_ok() {
                 let frame=match &request {
+                    b"STOP\n"=>break,
                     b"CODE\n"=>match desktop_state.owner.browser_code(){
                         Ok(code)=>format!("LYRA_BROWSER {code}"),
                         Err(_)=>"LYRA_BROWSER_ERROR".to_owned(),
@@ -371,8 +372,13 @@ async fn serve(data: PathBuf, stores: Vec<ClientStore>, port: u16, desktop: bool
         } => Ok(()),
     };
     stop.send_replace(true);
+    let mut result=result;
     while let Some(joined) = supervisors.join_next().await {
-        if let Ok(Err(error)) = joined { eprintln!("Compute shutdown: {:?}",error.kind()); }
+        match joined {
+            Ok(Ok(()))=>{},
+            Ok(Err(error))=>{eprintln!("Compute shutdown: {:?}",error.kind());if result.is_ok(){result=Err(error);}},
+            Err(error)=>{if result.is_ok(){result=Err(io::Error::other(error));}},
+        }
     }
     result
 }

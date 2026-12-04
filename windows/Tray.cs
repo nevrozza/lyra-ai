@@ -137,6 +137,7 @@ namespace LyraTray
             menu = new ContextMenuStrip();
             modeStatus = menu.Items.Add("Lyra status");
             modeStatus.Enabled = false;
+            menu.Items.Add("Open Lyra Compute", null, delegate { OpenDashboard(); });
             normalItem = menu.Items.Add("Restart Lyra", null, async delegate { await RestartDashboardAsync(); });
             menu.Items.Add("Open logs folder", null, delegate {
                 using (Process.Start(new ProcessStartInfo(logs) { UseShellExecute = true })) { }
@@ -148,7 +149,7 @@ namespace LyraTray
             icon = new NotifyIcon { Icon = trayImage, Text = "Lyra AI: open dashboard", ContextMenuStrip = menu };
             icon.MouseClick += delegate(object sender, MouseEventArgs click)
             {
-                if (click.Button == MouseButtons.Left) OpenDashboard();
+                if (click.Button == MouseButtons.Left) menu.Show(Cursor.Position);
             };
             icon.Visible = true;
             RefreshTray();
