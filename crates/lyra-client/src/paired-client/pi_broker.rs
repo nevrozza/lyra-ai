@@ -6,7 +6,7 @@ use base64::{Engine as _,engine::general_purpose::STANDARD};
 use lyra_protocol::client_link::Handle;
 use serde_json::{Value,json};
 use tokio::{sync::{mpsc,oneshot},task::JoinHandle};
-use super::{compute_text,api_stream,api_catalog::{Profile,Protocol}};
+use super::{compute_text,api_stream,api_catalog::{Profile,Protocol},pi_runner::loop_detector::{Text,Signal}};
 
 pub(super) const BASE_URL:&str="http://lyra-inference.invalid/v1";
 pub(super) const TOKEN:&str="lyra-client-broker";
@@ -188,6 +188,24 @@ impl std::error::Error for SettledIdle{}
 pub(super) fn settled_idle(error:&io::Error)->bool{
     error.get_ref().is_some_and(|e|e.is::<SettledIdle>())
 }
+// Keep a last-resort raw transport budget in addition to the idle/loop
+// detector. Wire bytes include JSON/SSE framing, not just generated text.
+const WIRE_LIMIT_ERROR:&str="Pi inference stream exceeds 8 MiB";
+pub(super) fn wire_limit_reached(error:&io::Error)->bool{error.to_string()==WIRE_LIMIT_ERROR}
+#[derive(Debug)]
+pub(super) struct SettledWireLimit;
+impl std::fmt::Display for SettledWireLimit{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str("Inference stopped at the 8 MiB raw SSE safety limit; worker cleanup confirmed, no file mutations or external tools attempted")}
+}
+impl std::error::Error for SettledWireLimit{}
+pub(super) fn settled_wire_limit(error:&io::Error)->bool{error.get_ref().is_some_and(|e|e.is::<SettledWireLimit>())}
+#[derive(Debug)]
+struct RawLoopStopped;
+impl std::fmt::Display for RawLoopStopped{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str("Lyra stopped repeated reasoning or text in the provider stream (5+3)")}
+}
+impl std::error::Error for RawLoopStopped{}
+pub(super) fn raw_loop_stopped(error:&io::Error)->bool{error.get_ref().is_some_and(|e|e.is::<RawLoopStopped>())}
 fn nonempty(v:&Value)->bool{v.as_str().is_some_and(|s|!s.is_empty())}
 // Inspect actual incremental provider events, not transport bytes, comments,
 // usage-only frames, empty deltas or repeated snapshots. Pi still validates
@@ -206,6 +224,7 @@ fn model_progress(v:&Value)->bool{
 #[derive(Default)]
 struct SseProgress{line:Vec<u8>,event:Vec<u8>,discard:bool,capture_files:bool,file_rows:Vec<Value>,
     started:Option<tokio::time::Instant>,first_model_ms:Option<u64>,last_model_ms:Option<u64>,model_events:u64,wire_revision:u64,
+    wire_bytes:u64,detect_loops:bool,reasoning_loop:Text,text_loop:Text,loop_stopped:bool,
 }
 impl SseProgress{
     fn elapsed_ms(&self)->u64{self.started.map(|s|s.elapsed().as_millis() as u64).unwrap_or_default()}
@@ -276,7 +295,29 @@ impl SseProgress{
             _=>{}
         }
     }
+    fn observe_text_loops(&mut self,value:&Value){
+        if !self.detect_loops||self.loop_stopped{return}
+        let mut observe=|detector:&mut Text,delta:Option<&str>|{
+            if let Some(delta)=delta.filter(|s|!s.is_empty()){
+                if detector.observe(delta)==Signal::Stop{self.loop_stopped=true;}
+            }
+        };
+        // One admitted completion, not a combination of multiple choices.
+        if let Some(choice)=value["choices"].as_array().and_then(|v|v.first()){
+            let d=&choice["delta"];
+            let reasoning=d["reasoning_content"].as_str().filter(|s|!s.is_empty()).or_else(||d["reasoning"].as_str());
+            observe(&mut self.reasoning_loop,reasoning);
+            observe(&mut self.text_loop,d["content"].as_str());
+        }
+        match value["type"].as_str(){
+            Some("response.reasoning_text.delta"|"response.reasoning_summary_text.delta")=>observe(&mut self.reasoning_loop,value["delta"].as_str()),
+            Some("response.output_text.delta")=>observe(&mut self.text_loop,value["delta"].as_str()),
+            _=>{},
+        }
+    }
+    fn loop_warned(&self)->bool{self.reasoning_loop.warned()||self.text_loop.warned()}
     fn feed(&mut self,bytes:&[u8])->bool{
+        self.wire_bytes=self.wire_bytes.saturating_add(bytes.len() as u64);
         let mut progress=false;
         for &byte in bytes{
             if byte!=b'\n'{
@@ -297,6 +338,7 @@ impl SseProgress{
                             progress=true;
                         }
                         self.capture(&value);
+                        self.observe_text_loops(&value);
                     }
                 }
                 self.event.clear();self.discard=false;
@@ -341,10 +383,13 @@ impl Watchdog{
         let Some(chunk)=value["chunk"].as_str() else{return};
         let Ok(bytes)=STANDARD.decode(chunk) else{return};
         let revision=self.sse.wire_revision;
+        let loop_warned=self.sse.loop_warned();
         if self.sse.feed(&bytes){
             let changed=!self.seen||self.warned;
             self.last=tokio::time::Instant::now();self.seen=true;self.warned=false;
-            phase(changed.then_some("generating"),self.timing(),&self.sse.file_rows);
+            let warned=self.sse.loop_warned();
+            let phase_name=if warned{Some("loop_warning")}else if changed||loop_warned{Some("generating")}else{None};
+            phase(phase_name,self.timing(),&self.sse.file_rows);
         }else if revision!=self.sse.wire_revision{
             // A name-only event is useful for display but not model progress.
             phase(None,self.timing(),&self.sse.file_rows);
@@ -378,7 +423,7 @@ impl Broker{
             _=>Err(invalid("Unknown Pi inference operation")),
         };
         if result.is_err(){self.failed=true;}
-        if result.as_ref().is_err_and(idle_timeout){return result}
+        if result.as_ref().is_err_and(|e|idle_timeout(e)||raw_loop_stopped(e)){return result}
         Ok(match result{
             Ok(result)=>json!({"type":"lyra_inference_reply","id":id,"ok":true,"result":result}),
             Err(error)=>json!({"type":"lyra_inference_reply","id":id,"ok":false,"error":error.to_string()}),
@@ -427,7 +472,7 @@ impl Broker{
                     };
                     if n==0{return Ok(())}
                     total=total.saturating_add(n);
-                    if total>8*1024*1024{return Err(invalid("Pi inference stream exceeds 8 MiB"))}
+                    if total>8*1024*1024{return Err(invalid(WIRE_LIMIT_ERROR))}
                     check()?;
                     if tx.blocking_send(json!({"chunk":STANDARD.encode(&bytes[..n])})).is_err(){
                         return Ok(());
@@ -450,6 +495,7 @@ impl Broker{
         });
         let mut watchdog=Watchdog::new(matches!(&self.target,Target::Compute(_)));
         watchdog.sse.capture_files=self.work;
+        watchdog.sse.detect_loops=self.work;
         phase(Some("awaiting_first_token"),watchdog.timing(),&[]);
         self.active=Some(Active{id,stop,chunks,worker,watchdog});
         if self.active.as_mut().expect("active inference").watchdog.wait(ready,phase).await?.is_err(){
@@ -465,6 +511,7 @@ impl Broker{
         let value=active.watchdog.wait(active.chunks.recv(),phase).await?;
         if let Some(value)=value{
             active.watchdog.observe(&value,phase);
+            if active.watchdog.sse.loop_stopped{return Err(io::Error::other(RawLoopStopped))}
             if value["done"]==true||value["error"].is_string(){
                 self.join_active(false).await?;
             }
@@ -498,8 +545,8 @@ impl Broker{
             if self.work{
                 let s=&active.watchdog.sse;
                 let file_stats=s.file_rows.iter().filter_map(|row|row.get("wire_stream").cloned()).collect::<Vec<_>>();
-                lyra_protocol::client_connection::connection_log(&format!("client: work stream request={} stop={} model_events={} first_model_ms={:?} last_model_ms={:?} file_streams={}",
-                    active.id,stop,s.model_events,s.first_model_ms,s.last_model_ms,json!(file_stats)));
+                lyra_protocol::client_connection::connection_log(&format!("client: work stream request={} stop={} wire_bytes={} model_events={} first_model_ms={:?} last_model_ms={:?} file_streams={}",
+                    active.id,stop,s.wire_bytes,s.model_events,s.first_model_ms,s.last_model_ms,json!(file_stats)));
             }
             self.active.take();
             result.map_err(|_|invalid("Pi inference worker failed"))??;
@@ -538,6 +585,18 @@ mod tests{
         assert!(s.feed(b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"arguments\":\"abc\"}}]}}]}\n\n"));
         assert!(s.feed(b"data: {\"type\":\"response.function_call_arguments.delta\",\"delta\":\"x\"}\n\n"));
         assert!(s.feed(b"data: {\"choices\":[{\"delta\":{\"content\":\" \"}}]}\n\n"));
+    }
+    #[test]
+    fn raw_reasoning_repetition_warns_and_stops_even_without_pi_message_updates(){
+        let mut s=SseProgress{detect_loops:true,..Default::default()};
+        let phrase="We must inspect the current file before deciding how to change the implementation. ";
+        let frame=format!("data: {}\n\n",json!({"choices":[{"delta":{"reasoning_content":phrase}}]}));
+        for _ in 0..5{s.feed(frame.as_bytes());}
+        assert!(s.loop_warned());
+        assert!(!s.loop_stopped);
+        for _ in 0..3{s.feed(frame.as_bytes());}
+        assert!(s.loop_stopped);
+        assert!(s.wire_bytes>0);
     }
     #[test]
     fn wire_file_arguments_are_incremental_and_external_arguments_are_excluded(){
