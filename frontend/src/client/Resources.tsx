@@ -32,6 +32,14 @@ export function ClientWorkspaceAccess({status,compact=false}:{status?:Status;com
   {action.error&&<p className="settings-feedback" data-error="true">{action.error}</p>}
  </div>;
 }
+export function ClientCodeMode({status}:{status?:Status}){
+ const action=useClientAction('agent-code-mode');
+ return <section className="panel"><header className="panel-header"><h2>Инструменты агентов</h2></header><div className="panel-body react-editor-body">
+  <Switch label="Code Mode" checked={status?.code_mode_enabled===true} disabled={action.pending||status?.code_mode_enabled===undefined} onChange={enabled=>void action.perform('/local/agents/code-mode',{enabled})} help="Глобально для всех моделей в Work: Compute, API и Open WebUI. Модель сама решает, когда использовать инструмент."/>
+  <p className="secondary">Пакетное чтение и фильтрация файлов в изолированном JavaScript. Обычные инструменты остаются доступны. Chat и Review не изменяются. Настройка применяется к новым запускам Work.</p>
+  {action.error&&<p className="settings-feedback" data-error="true">{action.error}</p>}
+ </div></section>;
+}
 const piPhases:Record<string,string>={validating:'Подготовка',checking_node:'Проверка Node.js LTS',downloading_node:'Загрузка Node.js LTS',resolving:'Разрешение зависимостей',installing:'Установка пакетов',verifying:'Проверка файлов',checking:'Проверка Pi в песочнице',publishing:'Активация версии',completed:'Установка завершена',failed:'Ошибка установки'};
 export function ClientPiRuntime({status}:{status?:Status}){
  const runtime=status?.pi_runtime;
