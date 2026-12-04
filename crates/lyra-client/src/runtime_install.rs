@@ -1,0 +1,245 @@
+//! Explicit owner-local Unix provisioning. No project, MCP or peer can invoke
+//! npm. Resolve from the official registry, verify integrity-pinned lock
+//! entries, install without lifecycle scripts, and publish only after an
+//! OS-confined smoke check. Never overwrite an existing selected generation.
+use std::{fs,io::{self,Read},os::unix::fs::{DirBuilderExt,MetadataExt,PermissionsExt},path::{Component,Path,PathBuf},process::Stdio,time::Duration};
+use serde_json::{Value,json};
+use tokio::process::Command;
+use lyra_workspace::pi_runtime::{Runtime,Run};
+
+const PACKAGE:&str="@earendil-works/pi-coding-agent";
+const REGISTRY:&str="https://registry.npmjs.org/";
+const JSON_LIMIT:u64=16*1024*1024;
+fn invalid(message:impl Into<String>)->io::Error{io::Error::other(message.into())}
+
+fn version_ok(version:&str)->bool{
+    let parts:Vec<_>=version.split('.').collect();
+    version.len()<=32&&parts.len()==3&&parts.iter().all(|p|!p.is_empty()&&p.bytes().all(|b|b.is_ascii_digit())&&(p.len()==1||!p.starts_with('0')))
+}
+fn relative(path:&Path)->bool{
+    !path.as_os_str().is_empty()&&path.components().all(|p|matches!(p,Component::Normal(_)))
+}
+fn read_json(path:&Path)->io::Result<Value>{
+    let meta=fs::symlink_metadata(path)?;
+    if !meta.is_file()||meta.nlink()!=1||meta.len()>JSON_LIMIT{return Err(invalid("Invalid runtime JSON"))}
+    let mut bytes=Vec::new();
+    fs::File::open(path)?.take(JSON_LIMIT+1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64>JSON_LIMIT{return Err(invalid("Runtime JSON exceeds limit"))}
+    Ok(serde_json::from_slice(&bytes)?)
+}
+fn verify_lock(lock:&Value,requested:&str)->io::Result<String>{
+    let packages=lock["packages"].as_object().ok_or_else(||invalid("Missing npm package lock table"))?;
+    let key=format!("node_modules/{PACKAGE}");
+    let version=packages.get(&key).and_then(|p|p["version"].as_str())
+        .filter(|v|version_ok(v)&& (requested=="latest"||*v==requested))
+        .ok_or_else(||invalid("Official Pi version missing from npm lock"))?;
+    for (name,value) in packages{
+        if name.is_empty(){continue}
+        if !relative(Path::new(name))||!name.starts_with("node_modules/")
+            ||value["link"]==true
+            ||!value["resolved"].as_str().is_some_and(|url|url.starts_with(REGISTRY))
+            ||!value["integrity"].as_str().is_some_and(|hash|hash.starts_with("sha512-")||hash.starts_with("sha1-")){
+            return Err(invalid("Runtime dependency is not an integrity-pinned npm registry package"));
+        }
+    }
+    Ok(version.to_owned())
+}
+fn inspect(root:&Path,version:&str)->io::Result<PathBuf>{
+    let package_dir=PathBuf::from("node_modules").join(PACKAGE);
+    let package=read_json(&root.join(&package_dir).join("package.json"))?;
+    if package["name"]!=PACKAGE||package["version"]!=version{return Err(invalid("Installed Pi package identity mismatch"))}
+    let bin=package["bin"].as_str().or_else(||package["bin"]["pi"].as_str())
+        .ok_or_else(||invalid("Installed Pi does not declare its CLI"))?;
+    let bin=Path::new(bin.strip_prefix("./").unwrap_or(bin));
+    if !relative(bin){return Err(invalid("Invalid Pi CLI entrypoint"))}
+    let entry=package_dir.join(bin);
+    if !root.join(&entry).is_file(){return Err(invalid("Pi CLI entrypoint missing"))}
+    Ok(entry)
+}
+fn check_tree(root:&Path)->io::Result<()>{
+    let mut pending=vec![root.to_path_buf()];
+    let mut count=0usize;
+    while let Some(path)=pending.pop(){
+        count+=1;
+        if count>500_000{return Err(invalid("Runtime tree exceeds file-count limit"))}
+        let meta=fs::symlink_metadata(&path)?;
+        if meta.uid()!=unsafe{libc::geteuid()}||meta.mode()&0o022!=0{
+            return Err(invalid("Runtime files must be owned by the Client owner and not writable by others"));
+        }
+        if meta.is_dir(){
+            for entry in fs::read_dir(path)?{pending.push(entry?.path());}
+        }else if !meta.is_file()||meta.nlink()!=1{
+            return Err(invalid("Unexpected link or file type in Pi runtime"));
+        }
+    }
+    Ok(())
+}
+fn private_base(data:&Path)->io::Result<PathBuf>{
+    let base=super::client_runtime::directory(data)?;
+    match fs::DirBuilder::new().mode(0o700).create(&base){
+        Ok(())=>{},
+        Err(error) if error.kind()==io::ErrorKind::AlreadyExists=>{},
+        Err(error)=>return Err(error),
+    }
+    let meta=fs::symlink_metadata(&base)?;
+    if !meta.is_dir()||meta.uid()!=unsafe{libc::geteuid()}||meta.mode()&0o077!=0{
+        return Err(invalid("Pi runtime directory must be owner-private"));
+    }
+    let base=base.canonicalize()?;
+    if base.parent()!=data.parent(){return Err(invalid("Pi runtime directory was redirected"))}
+    Ok(base)
+}
+fn npm_command(node:&Path,npm:&Path,scratch:&Path,stage:&Path)->io::Result<Command>{
+    let bin=node.parent().ok_or_else(||invalid("Missing Node bin directory"))?;
+    let path=std::env::join_paths([bin,Path::new("/usr/bin"),Path::new("/bin")]).map_err(io::Error::other)?;
+    let mut command=Command::new(node);
+    command.env_clear().env("PATH",path).env("HOME",scratch)
+        .env("TMPDIR",scratch).env("LANG","C.UTF-8").current_dir(stage)
+        .arg(npm)
+        .arg("--userconfig").arg(scratch.join("user.npmrc"))
+        .arg("--globalconfig").arg(scratch.join("global.npmrc"))
+        .arg("--cache").arg(scratch.join("cache"))
+        .arg("--prefix").arg(stage)
+        .args(["--registry",REGISTRY,"--strict-ssl=true","--global=false","--ignore-scripts","--no-bin-links","--no-audit","--no-fund","--omit=dev","--engine-strict","--fetch-retries=1","--fetch-timeout=60000","--loglevel=warn"])
+        .stdin(Stdio::null()).kill_on_drop(true);
+    Ok(command)
+}
+async fn run(command:&mut Command,deadline:Duration,label:&str)->io::Result<()>{
+    let status=tokio::time::timeout(deadline,command.status()).await
+        .map_err(|_|invalid(format!("{label} timed out")))??;
+    if !status.success(){return Err(invalid(format!("{label} failed ({status})")))}
+    Ok(())
+}
+
+/// Check the staged runtime using the same OS sandbox as real Pi runs.
+/// No raw execution fallback: incompatible Node builds must be replaced
+/// with an official standalone Node distribution.
+async fn smoke(runtime:&Runtime)->io::Result<()>{
+    let stage=tempfile::Builder::new().prefix("lyra-pi-project-").tempdir()?;
+    let cwd=stage.path().join("empty");
+    fs::create_dir(&cwd)?;
+    let run=Run::new(runtime,stage.path(),&cwd,None)?;
+    let mut command=run.command();
+    command.current_dir(cwd.canonicalize()?).arg("--version");
+    let child=run.spawn(&command)?;
+    let result=tokio::time::timeout(Duration::from_secs(30),child.wait_with_output()).await
+        .map_err(|_|invalid("Protected Pi smoke check timed out"))??;
+    if !result.status.success()||result.stdout.is_empty(){
+        return Err(invalid(format!("Protected Pi could not start ({}) — use an official standalone Node distribution compatible with this host",result.status)));
+    }
+    Ok(())
+}
+pub(super) async fn install(data:&Path,node_root:&Path,version:&str)->io::Result<()>{
+    install_with_progress(data,node_root,version,|_|{}).await
+}
+pub(super) fn validate_source(node_root:&Path)->io::Result<(PathBuf,PathBuf,PathBuf)>{
+    if !node_root.is_absolute(){return Err(invalid("Use an absolute trusted Node distribution root"))}
+    let root=node_root.canonicalize()?;
+    let node=root.join("bin/node").canonicalize()?;
+    let npm=root.join("lib/node_modules/npm/bin/npm-cli.js").canonicalize()?;
+    if !node.starts_with(&root)||!npm.starts_with(&root)||!node.is_file()||!npm.is_file(){
+        return Err(invalid("Node/npm must be contained in the trusted distribution root"));
+    }
+    let uid=unsafe{libc::geteuid()};
+    for path in [&node,&npm]{
+        for ancestor in path.ancestors(){
+            let meta=fs::metadata(ancestor)?;
+            if (meta.uid()!=0&&meta.uid()!=uid)||meta.mode()&0o022!=0{
+                return Err(invalid("Node distribution path is writable by other users; choose a trusted private or system installation"));
+            }
+        }
+    }
+    Ok((root,node,npm))
+}
+pub(super) fn candidates()->Vec<PathBuf>{
+    // These are suggestions only; never execute a binary discovered in PATH
+    // until the local owner confirms the resolved distribution.
+    let mut roots=vec![PathBuf::from("/opt/homebrew/opt/node"),PathBuf::from("/usr/local"),PathBuf::from("/usr")];
+    if let Some(path)=std::env::var_os("PATH"){
+        for bin in std::env::split_paths(&path).take(64){
+            if bin.file_name().is_some_and(|name|name=="bin"){
+                if let Some(root)=bin.parent(){roots.push(root.to_path_buf());}
+            }
+        }
+    }
+    let mut result=Vec::new();
+    for root in roots{
+        if let Ok((root,_,_))=validate_source(&root){
+            if !result.contains(&root){result.push(root);}
+        }
+    }
+    result
+}
+pub(super) async fn install_with_progress(data:&Path,node_root:&Path,version:&str,progress:impl Fn(&'static str))->io::Result<()>{
+    if unsafe{libc::geteuid()}==0{return Err(invalid("Install Client Pi as the non-root owner"))}
+    if version!="latest"&&!version_ok(version){return Err(invalid("Use latest or an exact stable Pi version"))}
+    progress("validating");
+    let (_,node,npm)=validate_source(node_root)?;
+    let data=data.canonicalize()?;
+    let base=private_base(&data)?;
+    let scratch=tempfile::Builder::new().prefix("pi-install-").tempdir_in(&data)?;
+    let staged=tempfile::Builder::new().prefix("install-").tempdir_in(&base)?;
+    fs::write(scratch.path().join("user.npmrc"),"")?;
+    fs::write(scratch.path().join("global.npmrc"),"")?;
+    fs::write(staged.path().join("package.json"),serde_json::to_vec(&json!({
+        "name":"lyra-client-managed-pi","version":"1.0.0","private":true,"dependencies":{(PACKAGE):version}
+    }))?)?;
+    progress("resolving");
+    let mut resolve=npm_command(&node,&npm,scratch.path(),staged.path())?;
+    run(resolve.args(["install","--package-lock-only"]),Duration::from_secs(300),"Resolve official Pi dependencies").await?;
+    let lock=read_json(&staged.path().join("package-lock.json"))?;
+    let installed=verify_lock(&lock,version)?;
+    progress("installing");
+    let mut install=npm_command(&node,&npm,scratch.path(),staged.path())?;
+    run(install.arg("ci"),Duration::from_secs(600),"Install locked Pi dependencies").await?;
+    if read_json(&staged.path().join("package-lock.json"))?!=lock{
+        return Err(invalid("npm changed the validated dependency lock"));
+    }
+    let target=staged.path().join("node");
+    let mut source=fs::File::open(&node)?;
+    let mut output=fs::OpenOptions::new().write(true).create_new(true).open(&target)?;
+    io::copy(&mut source,&mut output)?;
+    output.sync_all()?;
+    drop(output);
+    fs::set_permissions(&target,fs::Permissions::from_mode(0o700))?;
+    progress("verifying");
+    check_tree(staged.path())?;
+    let entry=inspect(staged.path(),&installed)?;
+    let runtime=Runtime::new(staged.path().to_path_buf(),entry.clone(),&data)?;
+    progress("checking");
+    smoke(&runtime).await?;
+    super::pi_runner::probe(&runtime).await?;
+    let mut random=[0u8;16];getrandom::fill(&mut random).map_err(|e|invalid(e.to_string()))?;
+    let suffix:String=random.iter().map(|b|format!("{b:02x}")).collect();
+    let generation=format!("pi-{installed}-{suffix}");
+    let destination=base.join(&generation);
+    if destination.exists(){return Err(invalid("Runtime destination collision"))}
+    fs::rename(staged.path(),&destination)?;
+    // A failed selection leaves the old selection untouched. The published
+    // generation is not used until explicit selection succeeds.
+    progress("publishing");
+    super::client_runtime::select(&data,generation,entry)?;
+    println!("Installed and selected Client Pi {installed}");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]fn lock_rejects_external_dependencies_and_wrong_versions(){
+        let key=format!("node_modules/{PACKAGE}");
+        let mut lock=json!({"packages":{"":{},(key):{"version":"1.2.3","resolved":"https://registry.npmjs.org/pi/-/pi-1.2.3.tgz","integrity":"sha512-test"}}});
+        assert_eq!(verify_lock(&lock,"latest").unwrap(),"1.2.3");
+        assert!(verify_lock(&lock,"2.0.0").is_err());
+        for resolved in ["file:../project","https://example.org/pi.tgz","https://registry.npmjs.org.evil.test/pi.tgz"]{
+            lock["packages"][&key]["resolved"]=json!(resolved);
+            assert!(verify_lock(&lock,"latest").is_err());
+        }
+    }
+    #[test]fn version_and_entry_are_not_paths_or_shell_arguments(){
+        assert!(version_ok("1.2.3"));
+        for value in ["latest","1.02.3","1.2.3;exit","../1.2.3","1.2.3-beta"]{assert!(!version_ok(value))}
+        assert!(!relative(Path::new("../bin/pi")));
+        assert!(!relative(Path::new("/bin/pi")));
+    }
+}

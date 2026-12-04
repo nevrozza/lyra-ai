@@ -44,8 +44,8 @@ struct Chat{id:String,project:String,name:String,turns:Vec<Turn>}
 struct Data{chats:Vec<Chat>}
 struct State{data:Data,active:BTreeMap<String,Arc<AtomicBool>>,storage_failed:bool}
 pub(super) struct Chats{path:PathBuf,state:Mutex<State>}
-struct Run{project:String,chat:String,request:String,model:String,messages:Vec<Value>,stop:Arc<AtomicBool>}
-enum Adapter{Api(Reservation),Compute(Handle),Webui(Arc<super::webui_session::Reservation>)}
+struct Run{project:String,chat:String,request:String,model:String,sequence:u64,previous_completed:bool,messages:Vec<Value>,stop:Arc<AtomicBool>}
+enum Adapter{Api(Reservation,lyra_workspace::pi_runtime::Runtime),Compute(Handle,lyra_workspace::pi_runtime::Runtime),Webui(Arc<super::webui_session::Reservation>,lyra_workspace::pi_runtime::Runtime)}
 fn text_node(id:&str)->bool{task_queue::node_id(id)||super::webui_session::webui_node(id)}
 
 fn save(path:&Path,data:&Data)->io::Result<()>{
@@ -159,6 +159,7 @@ impl Chats{
         if c.turns.len()>=MAX_TURNS{return Err(invalid("Conversation limit reached; create a new chat"))}
         if busy_node(&s,&input.node_id){return Err(invalid("Selected node already has an active text generation"))}
         let sequence=context.as_ref().map(|c|c.sequence).unwrap_or(0);
+        let previous_completed=context.as_ref().is_some_and(|c|c.previous_completed);
         let messages=if let Some(context)=context{context.text_messages(&input.prompt)?}else{history(c,&input.prompt)?};
         let mut next=s.data.clone();
         chat_mut(&mut next,&input.project_id,&input.chat_id)?.turns.push(Turn{request_id:input.request_id.clone(),node_id:input.node_id,model:input.model.clone(),prompt:input.prompt,status:Phase::Running,sequence,text:String::new(),reasoning:String::new(),usage:None,finish_reason:None,error:None});
@@ -168,7 +169,7 @@ impl Chats{
         let stop=Arc::new(AtomicBool::new(false));
         s.active.insert(input.chat_id.clone(),stop.clone());
         let initial=view(&s,&input.project_id,Some(&input.chat_id))?;
-        Ok((initial,Some(Run{project:input.project_id,chat:input.chat_id,request:input.request_id,model:input.model,messages,stop})))
+        Ok((initial,Some(Run{project:input.project_id,chat:input.chat_id,request:input.request_id,model:input.model,sequence,previous_completed,messages,stop})))
     }
     fn publish(&self,run:&Run,out:&Output){
         let mut s=self.state.lock().expect("text chats");
@@ -207,14 +208,17 @@ impl Chats{
     }
     pub(super) fn start(self:&Arc<Self>,input:ChatSend,reservation:Reservation,admission:Admission,context:super::http::ConversationContext)->io::Result<Value>{
         if !reservation.models.contains(&input.model){return Err(invalid("Select an exact discovered API model"))}
-        self.start_adapter(input,Adapter::Api(reservation),admission,context)
+        let runtime=super::client_runtime::selected(&crate::data_directory())?;
+        self.start_adapter(input,Adapter::Api(reservation,runtime),admission,context)
     }
     pub(super) fn start_compute(self:&Arc<Self>,input:ChatSend,handle:Handle,admission:Admission,context:super::http::ConversationContext)->io::Result<Value>{
-        if !handle.compute_status().is_some_and(|s|s["text_stream"]==true&&s["text_system"]==true){return Err(invalid("Update selected Compute to support Client-owned system instructions"))}
-        self.start_adapter(input,Adapter::Compute(handle),admission,context)
+        if !handle.compute_status().is_some_and(|s|s["client_pi"]==true){return Err(invalid("Update selected Compute for Client-owned Pi"))}
+        let runtime=super::client_runtime::selected(&crate::data_directory())?;
+        self.start_adapter(input,Adapter::Compute(handle,runtime),admission,context)
     }
     pub(super) fn start_webui(self:&Arc<Self>,input:ChatSend,reservation:super::webui_session::Reservation,admission:Admission,context:super::http::ConversationContext)->io::Result<Value>{
-        self.start_adapter(input,Adapter::Webui(Arc::new(reservation)),admission,context)
+        let runtime=super::client_runtime::selected(&crate::data_directory())?;
+        self.start_adapter(input,Adapter::Webui(Arc::new(reservation),runtime),admission,context)
     }
     fn start_adapter(self:&Arc<Self>,input:ChatSend,adapter:Adapter,admission:Admission,context:super::http::ConversationContext)->io::Result<Value>{
         admission.check()?;
@@ -222,23 +226,25 @@ impl Chats{
         let Some(run)=run else{return Ok(initial)};
         let run=Arc::new(run);let this=self.clone();
         tokio::spawn(async move{
-            let worker=this.clone();let active=run.clone();let guard=admission.clone();
-            // Clone only the transport inputs; retain the API reservation until final persistence.
-            let profile=match &adapter{Adapter::Api(r)=>Some(r.profile.clone()),_=>None};
-            let handle=match &adapter{Adapter::Compute(h)=>Some(h.clone()),_=>None};
-            let webui=match &adapter{Adapter::Webui(r)=>Some(r.clone()),_=>None};
-            let result=tokio::task::spawn_blocking(move||{
-                guard.check()?;
-                let publish=|out:&Output|{
-                    if guard.revoked(){active.stop.store(true,Ordering::Release);}else{worker.publish(&active,out);}
-                };
-                match (profile,handle,webui){
-                    (Some(profile),None,None)=>api_stream::generate_round(&profile,&active.model,&active.messages,api_stream::Options::default(),&[],&active.stop,publish),
-                    (None,Some(handle),None)=>super::compute_text::generate(handle,&active.project,&active.model,&active.messages,&guard,&active.stop,publish),
-                    (None,None,Some(reservation))=>reservation.generate(&active.model,&active.messages,&guard,&active.stop,publish),
-                    _=>Err(invalid("Invalid text adapter")),
-                }
-            }).await.unwrap_or_else(|_|Err(invalid("Text generation worker failed")));
+            let result=if let Adapter::Compute(handle,runtime)=&adapter{
+                let guard=admission.clone();
+                let check=Arc::new(move||guard.check());
+                super::pi_runner::run_chat(runtime,handle.clone(),&run.project,&run.chat,&run.model,
+                    run.sequence,run.previous_completed,&run.messages,check,&run.stop,|out|{
+                        if admission.revoked(){run.stop.store(true,Ordering::Release);}else{this.publish(&run,out);}
+                    }).await
+            }else if let Adapter::Api(reservation,runtime)=&adapter{
+                let guard=admission.clone();let check=Arc::new(move||guard.check());
+                super::pi_runner::run_api_chat(runtime,reservation.profile.clone(),&run.project,&run.model,&run.messages,check,&run.stop,|out|{
+                    if admission.revoked(){run.stop.store(true,Ordering::Release);}else{this.publish(&run,out);}
+                }).await
+            }else if let Adapter::Webui(reservation,runtime)=&adapter{
+                let guard=admission.clone();let check=Arc::new(move||guard.check());
+                super::pi_runner::run_external_chat(runtime,super::pi_broker::Target::Webui(reservation.clone()),reservation.pi_context_tokens(),&run.project,&run.model,&run.messages,check,&run.stop,|out|{
+                    if admission.revoked(){run.stop.store(true,Ordering::Release);}else{this.publish(&run,out);}
+                }).await
+            }else{unreachable!("all project chat adapters use Client Pi")
+            };
             let _=this.finish(&run,result,admission.revoked());
             // Hold the catalog reservation until the terminal receipt has
             // been recorded; Work and API node chat cannot overlap it.

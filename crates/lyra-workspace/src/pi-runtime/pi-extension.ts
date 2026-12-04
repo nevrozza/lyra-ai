@@ -6,20 +6,32 @@ export default async function (pi) {
     if (remote) {
         const fetch = globalThis[Symbol.for("lyra.protectedInferenceFetch")];
         const provider = process.env.LYRA_PI_BROKER_PROVIDER;
-        if (typeof fetch !== "function" || !["ollama", "rustingstrata"].includes(provider)) {
+        if (typeof fetch !== "function" || !["ollama", "rustingstrata", "lyra-compatible", "lyra-responses"].includes(provider)) {
             throw new Error("Protected Pi inference broker is not configured");
         }
         // Reuse Pi's own OpenAI-compatible conversion, tools, usage and SSE
         // handling. Override only the transport, keeping models.json metadata.
         // An explicit fetch option survives undici.install() and SDK defaults.
-        const { streamSimpleOpenAICompletions } = await import("@earendil-works/pi-ai");
-        if (typeof streamSimpleOpenAICompletions !== "function") {
-            throw new Error("Protected Pi requires the OpenAI completions streaming API");
+        const responses = provider === "lyra-responses";
+        const api = responses ? "openai-responses" : "openai-completions";
+        // SDK versions before the API modules were split export named
+        // functions at the package root. New versions use explicit subpaths.
+        let streamSimple;
+        try {
+            const implementation = responses
+                ? await import("@earendil-works/pi-ai/api/openai-responses")
+                : await import("@earendil-works/pi-ai/api/openai-completions");
+            streamSimple = implementation.streamSimple;
+        } catch (error) {
+            if (!["ERR_PACKAGE_PATH_NOT_EXPORTED", "ERR_MODULE_NOT_FOUND", "MODULE_NOT_FOUND"].includes(error?.code)) throw error;
+            const implementation = await import("@earendil-works/pi-ai");
+            streamSimple = responses ? implementation.streamSimpleOpenAIResponses : implementation.streamSimpleOpenAICompletions;
         }
+        if (typeof streamSimple !== "function") throw new Error("Protected Pi streaming API unavailable: " + api);
         pi.registerProvider(provider, {
-            api: "openai-completions",
+            api,
             streamSimple: (model, context, options) =>
-                streamSimpleOpenAICompletions(model, context, { ...options, fetch }),
+                streamSimple(model, context, { ...options, fetch, maxRetries: 0, cacheRetention: "none" }),
         });
     }
     const clientSkills = remote && !textOnly && process.env.LYRA_PI_CLIENT_SKILLS === "1";

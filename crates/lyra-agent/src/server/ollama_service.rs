@@ -210,7 +210,7 @@ pub(super) fn routes() -> Router<Arc<App>> {
 }
 
 async fn stop(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<StatusCode, HttpError> {
-    if app.compute.is_some() || !headers.get(header::HOST).is_some_and(|host| host == app.host.as_str()) {
+    if !headers.get(header::HOST).is_some_and(|host| host == app.host.as_str()) {
         return Err((StatusCode::FORBIDDEN, "Остановка Ollama доступна только в локальной панели.".into()));
     }
     let _admission = app.context_admission.try_lock()

@@ -5,7 +5,7 @@ import {useStatus,currentStatus} from './state';
 import {ClientConnection} from './Connection';
 import {ClientApprovals,ClientProjects} from './Projects';
 import {ClientWorkspace} from './Workspace';
-import {ClientSystemSettings,ClientMcp} from './Resources';
+import {ClientSystemSettings,ClientMcp,ClientPiRuntime} from './Resources';
 import {nodeSummary} from './node-summary';
 import {projectQueueAttention} from './project-queue';
 import {Skills} from '../views/Skills';
@@ -56,7 +56,7 @@ export function ClientApp({openViewer}:{openViewer(nodeId:string):void}){
     {keep('connection')&&<Activity mode={view==='connection'?'visible':'hidden'}><ClientConnection status={status} openViewer={openViewer}/></Activity>}
     <ClientApprovals status={status} visible={!workspaceVisible&&(approvals>0||Boolean(status?.approvals.some(a=>a.running)))}/>
     {view==='agents'&&<><Skills/><McpServers/></>}
-    {keep('system')&&<Activity mode={view==='system'?'visible':'hidden'}><ClientSystemSettings status={status}/>{view==='system'&&<ClientMcp status={status}/>}</Activity>}
+    {keep('system')&&<Activity mode={view==='system'?'visible':'hidden'}><ClientSystemSettings status={status}/><ClientPiRuntime status={status}/>{view==='system'&&<ClientMcp status={status}/>}</Activity>}
    </div>
   </div>
  </main>;

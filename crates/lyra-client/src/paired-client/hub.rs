@@ -1,5 +1,4 @@
 //! Client-owned execution topology and project policy.
-use std::collections::BTreeMap;
 use serde_json::{Value,json};
 use super::connection;
 
@@ -15,41 +14,7 @@ pub(super) fn append_node(nodes:&mut Value,slot:usize,view:&connection::View,rea
     }));
 }
 
-fn node_task_tool(name:&str)->bool{
-    matches!(name,"get_project_tasks"|"await_project_tasks"|"retry_project_task"|"cancel_project_task")
-}
-pub(super) fn forwarded_tool(name:&str)->bool{name=="inspect"||node_task_tool(name)}
-
-pub(super) fn task_scope(message:&Value)->Result<Option<(String,String)>,String>{
-    if message["method"]!="tools/call"||!message["params"]["name"].as_str().is_some_and(node_task_tool){return Ok(None)}
-    let args=&message["params"]["arguments"];
-    if args.get("project_id").is_some(){return Err("Use stable client_project_id and node_id, not a numeric project_id".into())}
-    let node=args["node_id"].as_str().filter(|id|!id.is_empty()).ok_or("Task routing requires node_id")?;
-    let project=args["client_project_id"].as_str().filter(|id|!id.is_empty()).ok_or("Task routing requires client_project_id")?;
-    Ok(Some((node.to_owned(),project.to_owned())))
-}
-
-pub(super) fn map_task_scope(message:&mut Value,project:&str,synced:&BTreeMap<String,u64>)->Result<u64,String>{
-    let remote=synced.get(project).copied().filter(|id|*id!=0).ok_or("Project is not synchronized on the selected node")?;
-    let args=message["params"]["arguments"].as_object_mut().ok_or("Invalid task arguments")?;
-    args.remove("node_id");args.remove("client_project_id");args.insert("project_id".into(),json!(remote));
-    Ok(remote)
-}
-
-pub(super) fn advertise_task_scope(tool:&mut Value){
-    if !tool["name"].as_str().is_some_and(node_task_tool){return}
-    let schema=&mut tool["inputSchema"];
-    if let Some(properties)=schema["properties"].as_object_mut(){properties.remove("project_id");}
-    schema["properties"]["node_id"]=json!({"type":"string","description":"Exact certificate-pinned Client execution node ID."});
-    schema["properties"]["client_project_id"]=json!({"type":"string","description":"Stable Client project ID authorized and synchronized on that node."});
-    if !schema["required"].is_array(){schema["required"]=json!([]);}
-    let required=schema["required"].as_array_mut().expect("required array");
-    required.retain(|v|v!="project_id");
-    required.extend([json!("node_id"),json!("client_project_id")]);
-    if let Some(description)=tool["description"].as_str(){
-        tool["description"]=json!(format!("{description} Use the exact original node_id and client_project_id. Numeric task/group IDs remain local to that node."));
-    }
-}
+pub(super) fn forwarded_tool(name:&str)->bool{name=="inspect"}
 
 pub(super) fn route_compute(message:&mut Value,node_id:Option<&str>)->Result<(),String>{
     if message["params"]["name"]=="inspect"{
@@ -88,21 +53,7 @@ mod tests{
         assert_eq!(online["projects"][1]["eligible_node_ids"],json!([]));
     }
     #[test]fn hub_no_default_or_unscoped_execution(){
-        assert!(!forwarded_tool("run_pi"));assert!(!forwarded_tool("enqueue_project_tasks"));assert!(forwarded_tool("inspect"));
-        let mut request=json!({"method":"tools/call","params":{"name":"retry_project_task","arguments":{"node_id":"pc:two","client_project_id":"local","project_session_id":19,"prompt":"remaining"}}});
-        assert_eq!(task_scope(&request).unwrap(),Some(("pc:two".into(),"local".into())));
-        let mut missing=request.clone();missing["params"]["arguments"].as_object_mut().unwrap().remove("node_id");assert!(task_scope(&missing).is_err());
-        let mut numeric=request.clone();numeric["params"]["arguments"]["project_id"]=json!(7);assert!(task_scope(&numeric).is_err());
-        assert!(map_task_scope(&mut request.clone(),"local",&BTreeMap::new()).is_err());
-        assert_eq!(map_task_scope(&mut request,"local",&BTreeMap::from([("local".into(),42)])).unwrap(),42);
-        assert_eq!(request["params"]["arguments"]["project_id"],42);
-    }
-    #[test]fn hub_schema_requires_exact_scope(){
-        let mut tool=json!({"name":"await_project_tasks","inputSchema":{"properties":{"project_id":{"type":"integer"}},"required":["project_id"],"anyOf":[{"required":["task_ids"]},{"required":["group_id"]}]}});
-        advertise_task_scope(&mut tool);
-        assert_eq!(tool["inputSchema"]["required"],json!(["node_id","client_project_id"]));
-        assert!(tool["inputSchema"]["properties"].get("project_id").is_none());
-        assert_eq!(tool["inputSchema"]["anyOf"],json!([{"required":["task_ids"]},{"required":["group_id"]}]));
+        assert!(!forwarded_tool("run_pi"));assert!(!forwarded_tool("enqueue_project_tasks"));assert!(!forwarded_tool("retry_project_task"));assert!(!forwarded_tool("await_project_tasks"));assert!(forwarded_tool("inspect"));
         let mut request=json!({"params":{"name":"inspect","arguments":{"node_id":"pc:b","model":"test"}}});
         assert!(route_compute(&mut request.clone(),Some("pc:a")).is_err());
         assert!(route_compute(&mut request,Some("pc:b")).is_ok());

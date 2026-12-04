@@ -33,7 +33,6 @@ pub(super) struct StateData {
     pub(super) webui_session: Arc<super::webui_session::Session>,
     pub(super) pairing_lock: tokio::sync::Mutex<()>,
     // Long-running waits must leave room for task status/cancellation.
-    pub(super) long_calls: Arc<tokio::sync::Semaphore>,
 }
 
 type Shared = Arc<StateData>;
@@ -55,6 +54,7 @@ pub(super) fn routes(state: Shared) -> Router {
     static_routes()
         .merge(super::agent_settings::routes())
         .route("/local/status", get(status))
+        .route("/local/pi-runtime/install",post(install_client_pi))
         .route("/local/project-chat",post(project_chat))
         .route("/local/node-duties", post(set_node_duties))
         .route("/local/worker-grant",post(set_worker_grant))
@@ -62,6 +62,7 @@ pub(super) fn routes(state: Shared) -> Router {
         .route("/local/client-queue/cancel",post(cancel_client_assignment))
         .route("/local/client-queue/abandon-api",post(abandon_api_assignment))
         .route("/local/api-connections",post(add_api_connection))
+        .route("/local/api-connections/pi-context",post(set_api_pi_context))
         .route("/local/api-connections/probe",post(probe_api_connection))
         .route("/local/api-connections/remove",post(remove_api_connection))
         .route("/local/api-chat",post(api_chat))
@@ -102,13 +103,14 @@ fn execution_nodes(state: &StateData) -> Value {
         let view=control.view.borrow().clone();
         let ready=control.ready_handle().is_some();
         let synced=control.synced.borrow().clone();
-        let project_ids=synced.keys().filter(|project|view.node_id.as_deref().is_some_and(|node|state.projects.worker_allowed(project,node))).collect::<Vec<_>>();
+        let project_ids=synced.iter().filter(|project|view.node_id.as_deref().is_some_and(|node|state.projects.worker_allowed(project,node))).collect::<Vec<_>>();
         hub::append_node(&mut nodes,slot,&view,ready,gate&&!project_ids.is_empty());
         if let Some(row)=nodes.as_array_mut().and_then(|rows|rows.get_mut(before)){
             row["project_ids"]=json!(project_ids);
         }
     }
     let (reservations,_)=state.queue.scheduling_snapshot();
+    let pi_ready=super::client_runtime::selected(&crate::data_directory()).is_ok();
     for row in nodes.as_array_mut().into_iter().flatten(){
         let id=row["id"].as_str().unwrap_or_default();
         let reservation=reservations.get(id).cloned().unwrap_or_else(||json!({"queued":0,"reserved":false,"assignment":null}));
@@ -118,7 +120,14 @@ fn execution_nodes(state: &StateData) -> Value {
         let text_active=state.text_chats.node_active(id);
         row["inference_model_labels"]=compute.as_ref().and_then(|s|s.get("inference_model_labels")).cloned().unwrap_or_else(||json!({}));
         row["schedule"]=reservation;
-        row["text_stream"]=json!(compute.as_ref().is_some_and(|s|s["text_stream"]==true));
+        let supports_pi=compute.as_ref().is_some_and(|s|s["client_pi"]==true);
+        row["client_pi"]=json!(supports_pi);
+        row["runtime_ready"]=json!(pi_ready);
+        row["execution_enabled"]=json!(row["execution_enabled"]==true&&supports_pi&&pi_ready);
+        row["text_stream"]=json!(supports_pi&&pi_ready);
+        row["native_checks"]=json!(pi_ready&&supports_pi&&super::sandbox::backend().is_ok());
+        row["follow_up_supported"]=json!(false);
+        row["context_override_supported"]=json!(false);
         row["schedule"]["text_active"]=json!(text_active);
         row["schedule"]["compute_busy"]=json!(busy);
         row["schedule"]["active_compute_tasks"]=json!(compute.as_ref().and_then(|s|s["active_tasks"].as_u64()));
@@ -133,7 +142,8 @@ fn execution_nodes(state: &StateData) -> Value {
             .filter_map(|p|p["id"].as_str()).collect::<Vec<_>>();
         let ready=api["models"].as_array().is_some_and(|m|!m.is_empty());
         let busy=api["chat_active"]==true||api["assignment_active"]==true||api["probing"]==true;
-        let enabled=gate&&ready&&!project_ids.is_empty();
+        let uses_pi=true;
+        let enabled=gate&&ready&&!project_ids.is_empty()&&pi_ready;
         let mut schedule=reservations.get(id).cloned().unwrap_or_else(||json!({"queued":0,"reserved":false,"assignment":null}));
         schedule["api_busy"]=json!(busy);
         schedule["available_now"]=json!(enabled&&!busy&&schedule["reserved"]==false&&schedule["queued"]==0);
@@ -141,7 +151,7 @@ fn execution_nodes(state: &StateData) -> Value {
             "id":id,"kind":"api","name":api["name"],"protocol":api["protocol"],
             "status":if ready{"ready"}else{"unverified"},"execution_enabled":enabled,
             "inspection_available":true,"providers":[api["protocol"]],"workspace_mode":"guarded_api",
-            "models":api["models"],"project_ids":project_ids,"schedule":schedule,
+            "models":api["models"],"project_ids":project_ids,"schedule":schedule,"client_pi":uses_pi,"runtime_ready":!uses_pi||pi_ready,"pi_context_tokens":api["pi_context_tokens"],
             "parallel":{"ollama_max_tasks":0,"ollama_max_models":0,"rustingstrata_max_tasks":0,"requires_resource_admission":false,"api_max_tasks":1},
             "native_checks":false,"follow_up_supported":false,"context_override_supported":false
         }));
@@ -152,17 +162,17 @@ fn execution_nodes(state: &StateData) -> Value {
             p["api_grants"].as_array().is_some_and(|grants|grants.iter().any(|g|g==id)))
             .filter_map(|p|p["id"].as_str()).collect::<Vec<_>>();
         let ready=webui["models"].as_array().is_some_and(|m|!m.is_empty())&&webui["refresh_expires_at"].as_u64().is_some_and(|expiry|expiry>std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs());
-        let enabled=gate&&ready&&!project_ids.is_empty();
+        let enabled=gate&&ready&&!project_ids.is_empty()&&pi_ready;
         let work_projects=projects.as_array().into_iter().flatten().filter(|p|p["enabled"]==true&&p["issue"].is_null()&&p["webui_work_grant"]==id&&p["api_grants"].as_array().is_some_and(|g|g.iter().any(|v|v==id)))
             .filter_map(|p|p["id"].as_str()).collect::<Vec<_>>();
-        let work_enabled=gate&&ready&&!work_projects.is_empty()&&webui["work_models"].as_array().is_some_and(|m|!m.is_empty());
+        let work_enabled=gate&&ready&&pi_ready&&!work_projects.is_empty()&&webui["work_models"].as_array().is_some_and(|m|!m.is_empty());
         let mut schedule=reservations.get(id).cloned().unwrap_or_else(||json!({"queued":0,"reserved":false,"assignment":null}));
         schedule["api_busy"]=webui["busy"].clone();
         schedule["available_now"]=json!(work_enabled&&webui["busy"]==false&&schedule["reserved"]==false&&schedule["queued"]==0);
         schedule["text_available_now"]=json!(enabled&&webui["busy"]==false);
         nodes.as_array_mut().expect("node catalog").push(json!({
             "id":id,"kind":"webui","name":"Open WebUI","endpoint":webui["origin"],"status":if ready{"ready"}else{"unverified"},
-            "execution_enabled":work_enabled,"chat_enabled":enabled,"text_stream":true,"inspection_available":true,
+            "execution_enabled":work_enabled,"chat_enabled":enabled,"text_stream":pi_ready,"inspection_available":true,"client_pi":true,"runtime_ready":pi_ready,"pi_context_tokens":webui["pi_context_tokens"],
             "providers":["open_webui"],"workspace_mode":"guarded_api","models":webui["work_models"],"chat_models":webui["models"],"project_ids":work_projects,"chat_project_ids":project_ids,
             "schedule":schedule,
             "parallel":{"ollama_max_tasks":0,"ollama_max_models":0,"rustingstrata_max_tasks":0,"requires_resource_admission":false,"api_max_tasks":1},
@@ -238,6 +248,7 @@ async fn status(State(state): State<Shared>) -> Result<Json<Value>, ApiError> {
     };
     let (projects, project_approvals) = state.projects.view();
     Ok(Json(json!({
+        "pi_runtime":super::client_runtime::owner_status(&crate::data_directory()),
         "execution_nodes": execution_nodes(&state),
         "compute_nodes": all_controllers(&state).enumerate().map(|(slot,control)|slot_view(slot,control)).collect::<Vec<_>>(),
         "endpoint": format!("http://{}/mcp", state.owner.host()),
@@ -254,6 +265,30 @@ async fn status(State(state): State<Shared>) -> Result<Json<Value>, ApiError> {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InstallClientPi{node_root:PathBuf,version:String}
+async fn install_client_pi(State(state):State<Shared>,Json(input):Json<InstallClientPi>)->Result<StatusCode,ApiError>{
+    #[cfg(not(unix))]
+    {
+        let _=(state,input.node_root,input.version);
+        Err((StatusCode::NOT_IMPLEMENTED,"Client Pi installer is not available on this platform".into()))
+    }
+    #[cfg(unix)]
+    {
+        // This is a separate owner-only /local/ operation, never a tool
+        // available to the MCP token, Compute peer, or project agent.
+        let (root,_,_)=super::runtime_install::validate_source(&input.node_root).map_err(failed)?;
+        let (projects,_)=state.projects.view();
+        if projects.as_array().into_iter().flatten().filter_map(|p|p["root"].as_str())
+            .any(|p|lyra_workspace::paths_overlap(&lyra_workspace::path_key(std::path::Path::new(p)),&lyra_workspace::path_key(&root))){
+            return Err(failed("Node distribution must be outside all registered project directories"))
+        }
+        super::client_runtime::start_install(crate::data_directory(),root,input.version).map_err(failed)?;
+        Ok(StatusCode::ACCEPTED)
+    }
+}
+
+#[derive(Deserialize)]
 #[serde(tag="action",rename_all="snake_case",deny_unknown_fields)]
 enum ApiChat{
     Read{id:String},
@@ -265,7 +300,10 @@ async fn api_chat(State(state):State<Shared>,Json(input):Json<ApiChat>)->Result<
     let catalog=&state.api_catalog;
     let value=match input{
         ApiChat::Read{id}=>catalog.chat_view(&id),
-        ApiChat::Start{id,model,prompt,request_id,options,scope}=>catalog.chat_start(&id,model,prompt,request_id,options,scope,|scope|super::api_workspace::Access::acquire(&state.projects,&state.queue,&id,scope)),
+        ApiChat::Start{id,model,prompt,request_id,options,scope}=>{
+            if scope.is_some(){return Err(failed("Use project Chat or Work; node diagnostic chat cannot access project files"))}
+            catalog.chat_start(&id,model,prompt,request_id,options)
+        },
         ApiChat::Stop{id,request_id}=>catalog.chat_stop(&id,&request_id).and_then(|_|catalog.chat_view(&id)),
         ApiChat::Clear{id}=>catalog.chat_clear(&id).and_then(|_|catalog.chat_view(&id)),
     }.map_err(failed)?;
@@ -282,7 +320,7 @@ async fn set_api_project_grant(State(state):State<Shared>,Json(input):Json<ApiPr
 }
 #[derive(Deserialize)]
 #[serde(tag="action",rename_all="snake_case",deny_unknown_fields)]
-enum WebuiAction{Start{origin:String},Cancel,Probe,Revoke,Forget,Diagnose{model:String,mode:super::webui_session::ProbeMode},StopDiagnostic}
+enum WebuiAction{Start{origin:String},Cancel,Probe,Revoke,Forget,Diagnose{model:String,mode:super::webui_session::ProbeMode},StopDiagnostic,SetPiContext{tokens:u32}}
 #[derive(Deserialize)]
 #[serde(tag="action",rename_all="snake_case",deny_unknown_fields)]
 enum WebuiChat{Read,Start{model:String,prompt:String,request_id:String},Stop{request_id:String},Clear}
@@ -305,10 +343,18 @@ async fn webui_session_action(State(state):State<Shared>,Json(input):Json<WebuiA
         WebuiAction::Forget=>state.webui_session.forget(),
         WebuiAction::Diagnose{model,mode}=>state.webui_session.diagnose(model,mode),
         WebuiAction::StopDiagnostic=>state.webui_session.stop_diagnostic(),
+        WebuiAction::SetPiContext{tokens}=>state.webui_session.set_pi_context(tokens),
     }.map_err(failed)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApiPiContext{id:String,tokens:u32}
+async fn set_api_pi_context(State(state):State<Shared>,Json(input):Json<ApiPiContext>)->Result<StatusCode,ApiError>{
+    state.api_catalog.set_pi_context(&input.id,input.tokens).map_err(failed)?;
+    Ok(StatusCode::NO_CONTENT)
+}
 async fn add_api_connection(State(state):State<Shared>,Json(input):Json<api_catalog::Add>)->Result<StatusCode,ApiError>{
     state.api_catalog.add(input).map_err(failed)?;Ok(StatusCode::NO_CONTENT)
 }
@@ -395,7 +441,7 @@ enum ProjectChatAction{
     SendText{input:task_queue::ChatSend},
     StopText{project_id:String,chat_id:String,request_id:String},
 }
-pub(super) struct ConversationContext{pub sequence:u64,pairs:Vec<(String,String)>,global:Option<String>}
+pub(super) struct ConversationContext{pub sequence:u64,pub previous_completed:bool,pairs:Vec<(String,String)>,global:Option<String>}
 impl ConversationContext{
     fn from_turns(turns:&[Value],input:&task_queue::ChatSend,mode:&str)->std::io::Result<Self>{
         let mut duplicate=false;
@@ -417,7 +463,8 @@ impl ConversationContext{
             let text=t["text"].as_str().filter(|s|!s.is_empty())?;
             Some((t["prompt"].as_str()?.to_owned(),text.to_owned()))
         }).collect();
-        Ok(Self{sequence,pairs,global:None})
+        let previous_completed=turns.iter().any(|t|t["sequence"].as_u64()==sequence.checked_sub(1)&&t["status"]=="completed");
+        Ok(Self{sequence,previous_completed,pairs,global:None})
     }
     pub(super) fn text_messages(&self,prompt:&str)->std::io::Result<Vec<Value>>{
         let user=json!({"role":"user","content":prompt});
@@ -507,13 +554,13 @@ fn chat_target(state:&StateData,input:&task_queue::ChatSend)->Result<(),String>{
         if !state.api_catalog.accepts_model(&input.node_id,&input.model){return Err("Discover the exact API model first".into())}
         return Ok(())
     }
-    compute_chat_handle(state,input).map(|_|())
+    let handle=compute_chat_handle(state,input)?;
+    if !handle.compute_status().is_some_and(|s|s["client_pi"]==true){return Err("Update selected Compute for Client-owned Pi".into())}
+    super::client_runtime::selected(&crate::data_directory()).map_err(|e|e.to_string())?;
+    Ok(())
 }
 fn compute_chat_handle(state:&StateData,input:&task_queue::ChatSend)->Result<Handle,String>{
-    let control=all_controllers(state).find(|c|c.view.borrow().node_id.as_deref()==Some(input.node_id.as_str()))
-        .ok_or("Unknown Compute node")?;
-    let remote=control.synced.borrow().get(&input.project_id).copied().ok_or("Project is not synchronized to the selected node")?;
-    let handle=queue_handle(state,&input.node_id,&input.project_id,remote).ok_or("Selected node is not ready or authorized")?;
+    let handle=queue_handle(state,&input.node_id,&input.project_id).ok_or("Selected node is not ready or authorized for this project")?;
     let status=handle.compute_status().ok_or("No fresh model catalog")?;
     let (catalog,model)=if let Some(name)=input.model.strip_prefix("rustingstrata::"){(&status["rustingstrata"]["catalog"]["names"],name)}
         else{(&status["ollama"]["catalog"]["names"],input.model.as_str())};
@@ -699,7 +746,7 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(mut message):
     if message["method"] == "tools/call" && message["params"]["name"] == "list_execution_nodes" {
         return tool_reply(&message["id"],Ok(json!({"execution_nodes":execution_nodes(&state)})));
     }
-    if message["method"] == "tools/call" && matches!(message["params"]["name"].as_str(),Some("enqueue_client_tasks"|"get_client_tasks"|"await_client_tasks"|"cancel_client_task"|"reconcile_client_task")) {
+    if message["method"] == "tools/call" && matches!(message["params"]["name"].as_str(),Some("enqueue_client_tasks"|"get_client_tasks"|"await_client_tasks"|"cancel_client_task")) {
         return client_queue_call(&state,&message).await;
     }
     if message["method"] == "tools/call" && message["params"]["name"] == "list_projects" {
@@ -710,7 +757,7 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(mut message):
     // calls still require a ready epoch and server-side authorization.
     if let Some(mut reply) = lyra_protocol::mcp::metadata(&message, true, || {
         let mut instructions = String::from("CLIENT_HUB: Client owns projects, conversations, grants and task graphs. list_projects and list_execution_nodes work offline. Use inspect with exact node_id. API inspection reports discovered models, not GPU or Auto evidence. Use relative paths and guarded workspace tools. Native checks require owner permission; denied or uncertain operations must not be replayed.");
-        instructions.push_str("\nThe orchestrator owns cross-node scheduling: inspect project policy, live node schedule and model evidence; explicitly assign independent branches to distinct eligible nodes and submit one Client graph with parallel:true and real after dependencies. A ready connection is not necessarily idle. Client enforces admission, FIFO and file safety; it never chooses a substitute model or node.\nPaired workflow: register_project is the current Codex project directory. Use register_project with create:true to create a missing project directory without a separate approval (existing parent required). Existing unregistered folders require owner approval. Registering a folder does not authorize any node, including the first Compute. The owner must grant each intended node explicitly. For new client graphs use the stable client_project_id and project_ids on execution_nodes. For existing task inspection, await, cancellation or retry use node_id and client_project_id together to reach the original authorized node; Unscoped numeric project IDs are not accepted. Do not retry denied or unavailable access without owner authorization. Read the local orchestrator guide for the exact workflow.");
+        instructions.push_str("\nThe orchestrator owns cross-node scheduling: inspect project policy, live node schedule and model evidence; explicitly assign independent branches to distinct eligible nodes and submit one Client graph with parallel:true and real after dependencies. A ready connection is not necessarily idle. Client enforces admission, FIFO and file safety; it never chooses a substitute model or node.\nPaired workflow: register_project is the current Codex project directory. Use register_project with create:true to create a missing project directory without a separate approval (existing parent required). Existing unregistered folders require owner approval. Registering a folder does not authorize any node, including the first Compute. The owner must grant each intended node explicitly. For new client graphs use the stable client_project_id and project_ids on execution_nodes. Inspect and await the Client-owned graph using client_project_id and batch_id. Never send project tasks to Compute directly. If a local execution is uncertain, the owner must inspect the project before closing it. Do not retry denied or unavailable access without owner authorization. Read the local orchestrator guide for the exact workflow.");
         instructions
     }) {
         if message["method"] == "tools/list" {
@@ -723,7 +770,7 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(mut message):
                     if !schema["required"].is_array(){schema["required"]=json!([]);}
                     schema["required"].as_array_mut().expect("required array").push(json!("node_id"));
                 }
-                for tool in tools.iter_mut(){hub::advertise_task_scope(tool);if tool["name"]=="list_projects"{tool["description"]=json!("List Client-owned projects and eligible execution nodes, including offline. Use stable client_project_id for all submissions.");}}
+                for tool in tools.iter_mut(){if tool["name"]=="list_projects"{tool["description"]=json!("List Client-owned projects and eligible execution nodes, including offline. Use stable client_project_id for all submissions.");}}
                 tools.extend(queue_tools());
                 tools.push(registration_tool());
                 tools.push(json!({"name":"list_execution_nodes","description":"List client-owned execution nodes and their current availability, independent of any compute connection. Only ready nodes with execution_enabled:true can run work; inspection_available indicates a live inspect connection even when project access is disabled. Check project_ids for synchronized project grants and schedule for durable reservations, queued counts and last observed Compute busy state. available_now is a snapshot, not a guarantee. Ungranted PCs and external APIs are inspection-only. API targets have separate explicit project data grants, exact models and one active request; no native commands. Open WebUI Work requires a distinct project Work grant and a confirmed exact model in models; chat_enabled and chat_models are not Work eligibility.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true}}));
@@ -742,54 +789,15 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(mut message):
     if message["method"]!="tools/call"||!message["params"]["name"].as_str().is_some_and(hub::forwarded_tool){
         return tool_reply(&message["id"],Err("Use the Client queue and explicitly scoped execution-node tools".into()));
     }
-    let scope=match hub::task_scope(&message){Ok(scope)=>scope,Err(error)=>return tool_reply(&message["id"],Err(error))};
-    let node=scope.as_ref().map(|(node,_)|node.as_str()).or_else(||message["params"]["arguments"]["node_id"].as_str());
-    let Some(node)=node else{return tool_reply(&message["id"],Err("Explicit node_id is required".into()))};
-    let selected=all_controllers(&state).find(|control|control.view.borrow().node_id.as_deref()==Some(node));
-    let Some(selected)=selected else { return tool_reply(&message["id"],Err("Unknown execution node; refresh list_execution_nodes".into())); };
-    let view = selected.view.borrow().clone();
-    let (handle,receipt_scope)=if let Some((node,project))=scope{
-        let remote=match hub::map_task_scope(&mut message,&project,&selected.synced.borrow()){
-            Ok(remote)=>remote,Err(error)=>return tool_reply(&message["id"],Err(error)),
-        };
-        let Some(handle)=queue_handle(&state,&node,&project,remote) else{
-            return tool_reply(&message["id"],Err("Original node or project authorization unavailable; refresh execution_nodes".into()));
-        };
-        let epoch=handle.local_epoch();
-        (handle,Some((node,project,remote,epoch)))
-    }else{
-        let Some(handle)=selected.ready_handle().filter(|_|!view.busy&&!view.failed_cleanup&&view.node_id.is_some()) else{
-            return (StatusCode::SERVICE_UNAVAILABLE,"Compute PC is not ready").into_response();
-        };
-        (handle,None)
+    let Some(node)=message["params"]["arguments"]["node_id"].as_str() else{return tool_reply(&message["id"],Err("Explicit node_id is required".into()))};
+    let Some(selected)=all_controllers(&state).find(|control|control.view.borrow().node_id.as_deref()==Some(node)) else{return tool_reply(&message["id"],Err("Unknown execution node; refresh list_execution_nodes".into()))};
+    let view=selected.view.borrow().clone();
+    let Some(handle)=selected.ready_handle().filter(|_|!view.busy&&!view.failed_cleanup&&view.node_id.is_some()) else{
+        return (StatusCode::SERVICE_UNAVAILABLE,"Compute PC is not ready").into_response();
     };
-    if let Err(error) = hub::route_compute(&mut message,view.node_id.as_deref()) {
-        return tool_reply(&message["id"],Err(error));
-    }
-    let long = message["method"] == "tools/call" && match message["params"]["name"].as_str() {
-        Some("await_project_tasks") => true,
-        Some("get_project_tasks") => message["params"]["arguments"]["wait_seconds"].as_u64().unwrap_or(0) > 0,
-        _ => false,
-    };
-    let permit = if long {
-        match state.long_calls.clone().try_acquire_owned() {
-            Ok(permit) => Some(permit),
-            Err(_) => return (StatusCode::TOO_MANY_REQUESTS,
-                "Two long-running MCP calls already active; use status or cancel before starting another").into_response(),
-        }
-    } else { None };
-    // An HTTP caller disappearing must not drop a submitted link waiter.
-    // Keep draining its reply, with the original bounded deadline; explicit
-    // task cancellation remains a separate MCP tool. Never replay a call.
-    let result = tokio::spawn(async move {
-        let _permit = permit;
-        handle.call(Rpc::Mcp { message }, Duration::from_secs(3600)).await
-    }).await;
-    if let Some((node,project,remote,epoch))=receipt_scope{
-        if queue_handle(&state,&node,&project,remote).is_none_or(|current|current.local_epoch()!=epoch){
-            return (StatusCode::CONFLICT,"Original node connection or authorization changed; inspect the original task before any further mutation").into_response();
-        }
-    }
+    if let Err(error)=hub::route_compute(&mut message,view.node_id.as_deref()){return tool_reply(&message["id"],Err(error))}
+    // Drain the submitted inspection even if its HTTP caller disconnects.
+    let result=tokio::spawn(async move{handle.call(Rpc::Mcp{message},Duration::from_secs(60)).await}).await;
     match result {
         Err(_) => (StatusCode::BAD_GATEWAY, "Compute request outcome unknown").into_response(),
         Ok(Ok(Outcome::Ok(Value::Null))) => StatusCode::ACCEPTED.into_response(),
@@ -821,11 +829,10 @@ fn queue_tools()->Vec<Value>{
     let mut wait=scope.clone();wait["properties"]["timeout_seconds"]=json!({"type":"integer","minimum":1,"maximum":3300});
     let single=json!({"type":"object","properties":{"task_id":string},"required":["task_id"],"additionalProperties":false});
     vec![
-        json!({"name":"enqueue_client_tasks","description":"Create one visible conversation group (1–16 worker chats) in the Client-owned project. Each assignment appears as a Work message in its own chat; result rows include chat_id and group_id. Use stable client_project_id and a descriptive batch_id as the group name. Each task requires an explicit execution-enabled node ID and model; after references earlier keys. The orchestrator chooses nodes, models, independent branches and after dependencies; the Client dispatches ready assignments and preserves their IDs. Submit independent branches together rather than awaiting each one separately. Repeating the identical graph is idempotent. Authorized Compute and API nodes can execute independently, one assignment per node. API targets require an exact discovered model ID and explicit external-data grant; no native checks, context_tokens or automatic follow_up. Express review/fix as explicit dependent assignments. Set parallel:true only when the project owner allows it (parallel_allowed in list_projects) and same-project work has disjoint intended changes and agreed interfaces. Unknown or paused work stops new assignments for the project; default false executes the group in submission order, subject to project workspace reservations. Use only a node listing this client_project_id in project_ids.","inputSchema":{"type":"object","properties":{"client_project_id":string,"batch_id":string,"parallel":{"type":"boolean","default":false,"description":"Opt in to independent same-project assignments across nodes. All overlapping graphs must opt in."},"tasks":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"object","properties":{"key":string,"node_id":string,"name":string,"model":string,"prompt":string,"after":{"type":"array","items":string},"model_reason":string,"context_tokens":{"type":"integer","minimum":1},"role":{"enum":["implement","fix","review"]},"follow_up":{"type":"object"}},"required":["key","node_id","name","model","prompt"],"additionalProperties":false}}},"required":["client_project_id","batch_id","tasks"],"additionalProperties":false}}),
-        json!({"name":"get_client_tasks","description":"Read client graph state and bounded remote handoffs, including offline.","inputSchema":scope,"annotations":{"readOnlyHint":true}}),
+        json!({"name":"enqueue_client_tasks","description":"Create one visible conversation group (1–16 worker chats) in the Client-owned project. Each assignment appears as a Work message in its own chat; result rows include chat_id and group_id. Use stable client_project_id and a descriptive batch_id as the group name. Each task requires an explicit execution-enabled node ID and model; after references earlier keys. The orchestrator chooses nodes, models, independent branches and after dependencies; the Client dispatches ready assignments and preserves their IDs. Submit independent branches together rather than awaiting each one separately. Repeating the identical graph is idempotent. Authorized Compute and API nodes can execute independently, one assignment per node. Use exact discovered model IDs; API targets additionally require an explicit external-data grant. Compute Work may use owner-enabled, offline read-only native checks on Client with per-command approval. API and WebUI have no native checks. Client-owned execution has no context override or automatic follow_up. Express review/fix as explicit dependent assignments. Set parallel:true only when the project owner allows it (parallel_allowed in list_projects) and same-project work has disjoint intended changes and agreed interfaces. Unknown or paused work stops new assignments for the project; default false executes the group in submission order, subject to project workspace reservations. Use only a node listing this client_project_id in project_ids.","inputSchema":{"type":"object","properties":{"client_project_id":string,"batch_id":string,"parallel":{"type":"boolean","default":false,"description":"Opt in to independent same-project assignments across nodes. All overlapping graphs must opt in."},"tasks":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"object","properties":{"key":string,"node_id":string,"name":string,"model":string,"prompt":string,"after":{"type":"array","items":string},"model_reason":string,"role":{"enum":["implement","fix","review"]}},"required":["key","node_id","name","model","prompt"],"additionalProperties":false}}},"required":["client_project_id","batch_id","tasks"],"additionalProperties":false}}),
+        json!({"name":"get_client_tasks","description":"Read Client graph state and bounded local handoffs, including offline.","inputSchema":scope,"annotations":{"readOnlyHint":true}}),
         json!({"name":"await_client_tasks","description":"Wait for client graph completion, actionable attention, or timeout. Never replays work.","inputSchema":wait,"annotations":{"readOnlyHint":true}}),
-        json!({"name":"cancel_client_task","description":"Cancel an undispatched client task. For running work use the original remote task ID and inspect its outcome.","inputSchema":single}),
-        json!({"name":"reconcile_client_task","description":"Read the known original Compute task outcome on the same node after interruption/attention; never resubmit. An uncertain API assignment has no remote recovery receipt: owner must inspect files and abandon it in Client.","inputSchema":single}),
+        json!({"name":"cancel_client_task","description":"Cancel an undispatched Client task. Running work cannot be cancelled by this operation.","inputSchema":single}),
     ]
 }
 #[derive(Deserialize)]
@@ -847,6 +854,8 @@ async fn client_queue_call(state:&Shared,message:&Value)->Response{
         match message["params"]["name"].as_str().unwrap_or("") {
             "enqueue_client_tasks"=>{
                 let input:task_queue::BatchInput=serde_json::from_value(args).map_err(|e|e.to_string())?;
+                if input.tasks.iter().any(|t|t.context_tokens.is_some()||t.follow_up.is_some()){return Err("Use Compute context settings and explicit graph dependencies; per-task context_tokens/follow_up are not supported by Client-owned execution".into())}
+                super::client_runtime::selected(&crate::data_directory()).map_err(|e|e.to_string())?;
                 let (local,_)=state.projects.view();
                 if !local.as_array().into_iter().flatten().any(|p|p["id"]==input.client_project_id&&p["enabled"]==true&&p["issue"].is_null()){return Err("Register and approve the local project first".into())}
                 if input.tasks.iter().any(|t|if super::webui_session::webui_node(&t.node_id){
@@ -856,7 +865,11 @@ async fn client_queue_call(state:&Shared,message:&Value)->Response{
                 }else{!all_controllers(state).any(|control|{
                     let v=control.view.borrow();
                     !v.busy&&!v.failed_cleanup&&v.node_id.as_deref()==Some(t.node_id.as_str())&&
-                    state.projects.worker_allowed(&input.client_project_id,&t.node_id)
+                    state.projects.worker_allowed(&input.client_project_id,&t.node_id)&&
+                    control.ready_handle().and_then(|h|h.compute_status()).is_some_and(|s|s["client_pi"]==true&&{
+                        let (catalog,model)=if let Some(name)=t.model.strip_prefix("rustingstrata::"){(&s["rustingstrata"]["catalog"]["names"],name)}else{(&s["ollama"]["catalog"]["names"],t.model.as_str())};
+                        catalog.as_array().is_some_and(|names|names.iter().any(|n|n.as_str()==Some(model)||n.as_str()==Some(t.model.as_str())))
+                    })
                 })}){
                     return Err("Each assignment must select an authorized node; API models must be exact discovered IDs".into())
                 }
@@ -880,21 +893,16 @@ async fn client_queue_call(state:&Shared,message:&Value)->Response{
                 let input:QueueTask=serde_json::from_value(args).map_err(|e|e.to_string())?;
                 state.queue.cancel(&input.task_id).map_err(|e|e.to_string())?;Ok(json!({"status":"cancelled"}))
             },
-            "reconcile_client_task"=>{
-                let input:QueueTask=serde_json::from_value(args).map_err(|e|e.to_string())?;
-                let (project,node,remote,ids)=state.queue.recovery(&input.task_id).map_err(|e|e.to_string())?;
-                executor::reconcile(&state.queue,&input.task_id,remote,&ids,||queue_handle(state,&node,&project,remote)).await
-            },
             _=>Err("Unknown client queue operation".into()),
         }
     }.await;
     tool_reply(&message["id"],result)
 }
 
-fn queue_handle(state:&StateData,node:&str,project:&str,remote:u64)->Option<Handle>{
+fn queue_handle(state:&StateData,node:&str,project:&str)->Option<Handle>{
     let selected=all_controllers(state).find(|c|c.view.borrow().node_id.as_deref()==Some(node))?;
     let view=selected.view.borrow().clone();
-    if view.busy||view.failed_cleanup||view.node_id.as_deref()!=Some(node)||!node_access::status().is_ok_and(|gate|!gate.blocked)||selected.synced.borrow().get(project)!=Some(&remote){return None}
+    if view.busy||view.failed_cleanup||view.node_id.as_deref()!=Some(node)||!node_access::status().is_ok_and(|gate|!gate.blocked)||!selected.synced.borrow().contains(project){return None}
     if !state.projects.worker_allowed(project,node){return None}
     state.projects.check_approved(project).ok()?;
     selected.ready_handle()
@@ -912,10 +920,19 @@ pub(super) async fn run_queue(state:Shared)->std::io::Result<()>{
                     let view=control.view.borrow().clone();
                     let Some(node)=view.node_id else{continue};
                     if view.busy||view.failed_cleanup||control.ready_handle().is_none()||state.text_chats.node_active(&node){continue}
-                    let mut synced=control.synced.borrow().clone();
-                    synced.retain(|project,remote|queue_handle(&state,&node,project,*remote).is_some());
-                    if let Some(work)=state.queue.claim_available(&node,&synced,|project,shared|super::workspace_locks::project_lease(project,shared).is_ok())?{
-                        workers.spawn(dispatch_assignment(state.clone(),node,work));
+                    let Some(handle)=control.ready_handle() else{continue};
+                    let Some(status)=handle.compute_status().filter(|s|s["client_pi"]==true) else{continue};
+                    let Ok(runtime)=super::client_runtime::selected(&crate::data_directory()) else{continue};
+                    let synced=control.synced.borrow().clone();
+                    let projects=synced.iter().filter(|project|queue_handle(&state,&node,project).is_some_and(|h|h.local_epoch()==handle.local_epoch()))
+                        .cloned().collect::<BTreeSet<_>>();
+                    let mut models=Vec::new();
+                    for name in status["ollama"]["catalog"]["names"].as_array().into_iter().flatten().filter_map(Value::as_str){models.push(name.to_owned());}
+                    for name in status["rustingstrata"]["catalog"]["names"].as_array().into_iter().flatten().filter_map(Value::as_str){
+                        models.push(if name.starts_with("rustingstrata::"){name.to_owned()}else{format!("rustingstrata::{name}")});
+                    }
+                    if let Some(work)=state.queue.claim_pi(&node,&projects,&models,|project,shared|super::workspace_locks::project_lease(project,shared).is_ok())?{
+                        workers.spawn(executor::execute_pi(state.queue.clone(),state.projects.clone(),runtime,handle,work));
                     }
                 }
                 let (local,_)=state.projects.view();
@@ -926,6 +943,7 @@ pub(super) async fn run_queue(state:Shared)->std::io::Result<()>{
                         .filter_map(|p|p["id"].as_str().map(str::to_owned)).collect::<BTreeSet<_>>();
                     if projects.is_empty(){continue}
                     let Some(reservation)=state.api_catalog.reserve(node) else{continue};
+                    if super::client_runtime::selected(&crate::data_directory()).is_err(){continue}
                     if let Some(work)=state.queue.claim_api(node,&projects,&reservation.models,|project,shared|
                         super::workspace_locks::project_lease(project,shared).is_ok())?{
                         workers.spawn(executor::execute_api(state.queue.clone(),state.projects.clone(),executor::ExternalReservation::Api(reservation),work));
@@ -935,10 +953,10 @@ pub(super) async fn run_queue(state:Shared)->std::io::Result<()>{
                 if let Some(node)=webui["node_id"].as_str(){
                     let projects=local.as_array().into_iter().flatten().filter(|p|p["enabled"]==true&&p["issue"].is_null()&&p["webui_work_grant"]==node&&p["api_grants"].as_array().is_some_and(|g|g.iter().any(|id|id==node)))
                         .filter_map(|p|p["id"].as_str().map(str::to_owned)).collect::<BTreeSet<_>>();
-                    if !projects.is_empty(){
+                    if !projects.is_empty()&&super::client_runtime::selected(&crate::data_directory()).is_ok(){
                         if let Some(reservation)=state.webui_session.reserve_work(node){
                             if let Some(work)=state.queue.claim_api(node,&projects,&reservation.work_models,|project,shared|super::workspace_locks::project_lease(project,shared).is_ok())?{
-                                workers.spawn(executor::execute_api(state.queue.clone(),state.projects.clone(),executor::ExternalReservation::Webui(reservation),work));
+                                workers.spawn(executor::execute_api(state.queue.clone(),state.projects.clone(),executor::ExternalReservation::Webui(Arc::new(reservation)),work));
                             }
                         }
                     }
@@ -946,10 +964,6 @@ pub(super) async fn run_queue(state:Shared)->std::io::Result<()>{
             }
         }
     }
-}
-
-async fn dispatch_assignment(state:Shared,node:String,work:task_queue::Dispatch)->std::io::Result<()>{
-    executor::execute(&state.queue,&work,||queue_handle(&state,&node,&work.client_project_id,work.remote_project_id)).await
 }
 
 fn tool_reply(id: &Value, result: Result<Value,String>) -> Response {
@@ -1016,6 +1030,7 @@ mod conversation_mode_tests{
         let mut turns=vec![json!({"request_id":"one","sequence":1,"mode":"chat","status":"completed","prompt":"first","text":"answer"}),json!({"request_id":"two","sequence":2,"mode":"work","status":"completed","prompt":"change","text":"handoff"}),json!({"request_id":"three","sequence":3,"mode":"chat","status":"failed","prompt":"failed","text":"partial"})];
         let context=ConversationContext::from_turns(&turns,&input("new"),"work").unwrap();
         assert_eq!(context.sequence,4);
+        assert!(!context.previous_completed);
         let messages=context.text_messages("next").unwrap();
         assert_eq!(messages.len(),5);
         assert_eq!(messages[3]["content"],"handoff");

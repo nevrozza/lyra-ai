@@ -8,9 +8,15 @@ import {NodeCard} from './NodeCard';
 export function ApiNode({connection:p,status}:{connection:ApiConnection;status:Status}){
  const action=useClientAction('api-node-'+p.id);
  const [chatId,setChatId]=useState<string>();
+ const [context,setContext]=useState(String(p.pi_context_tokens??8192));
+ const tokens=Number(context);
+ const contextValid=Number.isInteger(tokens)&&tokens>=1024&&tokens<=1048576;
  const disabled=action.pending;
  return <NodeCard name={p.name} type={p.protocol==='openai'?'OpenAI · Responses API':'OpenAI-compatible · Chat Completions'} state={p.assignment_active?'Задача оркестратора…':p.chat_active?'Генерация…':p.probing?'Проверка…':p.models===null?'Не проверено':p.models.length+' моделей'} address={p.base_url}>
     <div className="react-composer-actions"><button disabled={disabled||p.probing||p.assignment_active} onClick={()=>void action.perform('/local/api-connections/probe',{id:p.id})}>Получить модели</button><button disabled={disabled||(!p.models?.length&&!p.chat_active&&chatId!==p.id)} onClick={()=>setChatId(old=>old===p.id?undefined:p.id)}>{chatId===p.id?'Скрыть чат':'Чат'}</button><button className="unload" disabled={disabled||p.probing||p.chat_active||p.assignment_active} onClick={async()=>{if(await confirmAction('Удалить подключение и сохранённый ключ?'))void action.perform('/local/api-connections/remove',{id:p.id});}}>Удалить</button></div>
+    {<div className="react-editor-body"><label>Контекст Pi (токены)<input type="number" min={1024} max={1048576} step={1024} value={context} onChange={e=>setContext(e.target.value)} disabled={disabled||p.assignment_active||p.chat_active||p.probing}/></label>
+    <p className="secondary">Локальная настройка окна контекста. Укажи поддерживаемое моделью значение; API не сообщает его автоматически.</p>
+    <button className="unload" disabled={disabled||p.assignment_active||p.chat_active||p.probing||!contextValid||tokens===(p.pi_context_tokens??8192)} onClick={()=>void action.perform('/local/api-connections/pi-context',{id:p.id,tokens})}>Сохранить контекст</button></div>}
     {chatId===p.id&&<ApiChat key={p.id} connection={p} status={status}/>}
     {p.models!==null&&<details><summary>Модели ({p.models.length})</summary><div className="react-editor-body">{p.models.map(id=><code key={id}>{id}</code>)}</div></details>}
    {action.error&&<p className="settings-feedback" data-error="true">{action.error}</p>}

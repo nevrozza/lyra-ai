@@ -24,37 +24,12 @@ use super::{
 };
 
 use lyra_protocol::orchestrator_skill;
-use lyra_protocol::mcp::{compute_instructions, metadata, version_supported};
-use lyra_protocol::mcp::{compute_tool, rpc_error};
+use lyra_protocol::mcp::{metadata, version_supported};
+use lyra_protocol::mcp::rpc_error;
 #[cfg(test)]
 use lyra_protocol::mcp::tools;
 pub(super) fn routes() -> Router<Arc<App>> {
     Router::new().route("/mcp", post(handle))
-}
-
-pub(super) fn validate_compute_call(compute: &super::node::Compute, name: &str, args: &Value) -> Result<(), String> {
-    if !compute_tool(name) {
-        return Err("COMPUTE_ONLY: tool unavailable on the compute server".into());
-    }
-    if matches!(name, "inspect" | "get_orchestrator_skill" | "list_projects") { return Ok(()); }
-    let input = if name == "enqueue_and_wait" { &args["batch"] } else { args };
-    if !input["project_id"].as_u64().is_some_and(|id| compute.has_root(id)) {
-        return Err("COMPUTE_ONLY: select an authorized remote project from list_projects".into());
-    }
-    if !input["workspace"].is_null() {
-        return Err("COMPUTE_ONLY: omit workspace; the remote root is pinned by the server owner".into());
-    }
-    if matches!(name, "enqueue_project_tasks" | "enqueue_and_wait") {
-        if let Some(tasks) = input["tasks"].as_array() {
-            if tasks.iter().any(|task| !task["workspace"].is_null()
-                || task["external"].as_bool() == Some(true)
-                || task["parallel"].as_bool() == Some(true)
-                || !task["follow_up"]["launch"].is_null()) {
-                return Err("COMPUTE_ONLY: use serial Node tasks; external/launch steps and workspace overrides are disabled".into());
-            }
-        }
-    }
-    Ok(())
 }
 
 async fn handle(
@@ -77,8 +52,8 @@ async fn handle(
 }
 
 /// Transport-neutral JSON-RPC dispatch. Authentication, peer/origin checks
-/// and transport version headers are the adapter's responsibility. The
-/// Compute-only tool and project restrictions remain inside this dispatcher.
+/// and transport version headers are the adapter's responsibility. This
+/// dispatcher is local-owner only; paired inference uses a separate handler.
 pub(super) async fn dispatch(app: Arc<App>, message: Value) -> Option<Value> {
     let id = message.get("id");
     let method = message["method"].as_str();
@@ -92,12 +67,7 @@ pub(super) async fn dispatch(app: Arc<App>, message: Value) -> Option<Value> {
         return None;
     };
     let params = &message["params"];
-    if let Some(reply) = metadata(&message, app.compute.is_some(), || {
-        if let Some(compute) = &app.compute {
-            compute_instructions(&format!("COMPUTE_ONLY: {} authorized projects on Node {}. Configured Pi isolation: {} (runtime startup may still fail).",
-                compute.roots.read().expect("compute roots").len(), compute.alias, compute.pi_isolation()))
-        } else { orchestrator_skill::INSTRUCTIONS.to_owned() }
-    }) { return Some(reply); }
+    if let Some(reply)=metadata(&message,false,||orchestrator_skill::INSTRUCTIONS.to_owned()){return Some(reply);}
     let result = match method.unwrap_or_default() {
         "tools/call" => {
             let Some(name) = params["name"].as_str() else {
@@ -157,11 +127,6 @@ pub(super) async fn dispatch(app: Arc<App>, message: Value) -> Option<Value> {
                 Some(Value::String(value)) if projects::is_session_id(&value) => Some(value),
                 _ => return rpc_error(id, -32602, "Invalid session_id"),
             };
-            if let Some(compute) = &app.compute
-                && let Err(error) = validate_compute_call(compute, name, &args)
-            {
-                return rpc_error(id, -32602, &error);
-            }
             let model = args["model"]
                 .as_str()
                 .filter(|model| ModelRef::parse(model).is_ok());
@@ -342,22 +307,6 @@ async fn call(
                 let catalog = app.projects.catalog_summary()?;
                 let mut value = serde_json::to_value(catalog)
                     .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
-                if let Some(compute) = &app.compute {
-                    if let Some(projects) = value["projects"].as_array_mut() {
-                        let roots = compute.roots.read().expect("compute roots");
-                        projects.retain(|project| project["id"].as_u64().is_some_and(|id| roots.contains_key(&id)));
-                        for project in projects {
-                            let root = &roots[&project["id"].as_u64().expect("authorized project ID")];
-                            project["name"] = json!(root.name);
-                            project["remote_workspace"] = json!({"device": compute.alias, "id":root.id, "name":root.name, "root":root.root, "terminal": false, "pi_isolation": compute.pi_isolation()});
-                            if let Some(sessions) = project["sessions"].as_array_mut() {
-                                for session in sessions {
-                                    if let Some(object) = session.as_object_mut() { object.remove("folder"); }
-                                }
-                            }
-                        }
-                    }
-                }
                 value["execution_nodes"] = projects::execution_nodes(app);
                 Ok(value)
             }).await)

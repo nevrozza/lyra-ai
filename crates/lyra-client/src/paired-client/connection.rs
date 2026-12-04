@@ -1,7 +1,7 @@
 //! Serialize owner pairing operations and connection epochs. The HTTP handler
 //! only submits an action; cancelling the browser request cannot interrupt
 //! enrollment persistence or detach a supervisor during teardown.
-use std::{collections::BTreeMap, io, net::SocketAddr, sync::Arc};
+use std::{collections::BTreeSet, io, net::SocketAddr, sync::Arc};
 
 use lyra_protocol::{
     client_connection::{self, ClientStatus},
@@ -39,7 +39,7 @@ struct Command {
 pub(super) struct Controller {
     pub status: watch::Receiver<ClientStatus>,
     pub ready: watch::Receiver<Option<Handle>>,
-    pub synced: watch::Receiver<BTreeMap<String, u64>>,
+    pub synced: watch::Receiver<BTreeSet<String>>,
     pub view: watch::Receiver<View>,
     commands: mpsc::Sender<Command>,
 }
@@ -62,7 +62,7 @@ pub(super) struct Manager {
     queue: Arc<task_queue::Queue>,
     status: watch::Sender<ClientStatus>,
     ready: watch::Sender<Option<Handle>>,
-    synced: watch::Sender<BTreeMap<String, u64>>,
+    synced: watch::Sender<BTreeSet<String>>,
     view: watch::Sender<View>,
     commands: mpsc::Receiver<Command>,
     initial: Option<Credentials>,
@@ -83,7 +83,7 @@ impl Controller {
         };
         let (status, status_rx) = watch::channel(ClientStatus::Stopped);
         let (ready, ready_rx) = watch::channel(None);
-        let (synced, synced_rx) = watch::channel(BTreeMap::new());
+        let (synced, synced_rx) = watch::channel(BTreeSet::new());
         let (view, view_rx) = watch::channel(View {
             endpoint: initial.as_ref().map(|value| value.peer.endpoint()),
             node_id: initial.as_ref().map(|value| format!("pc:{}", value.peer.fingerprint())),
@@ -129,7 +129,7 @@ impl Manager {
     fn reset_status(&self) {
         self.status.send_replace(ClientStatus::Stopped);
         self.ready.send_replace(None);
-        self.synced.send_replace(BTreeMap::new());
+        self.synced.send_replace(BTreeSet::new());
     }
 
     pub(super) async fn run(mut self, mut shutdown: watch::Receiver<bool>) -> io::Result<()> {

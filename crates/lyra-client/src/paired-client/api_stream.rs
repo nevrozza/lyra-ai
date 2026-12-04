@@ -278,6 +278,13 @@ pub(super) fn generate_round(p:&Profile,model:&str,messages:&[Value],options:Opt
 /// Shared streaming HTTP transport. Callers must supply their own validated
 /// endpoint, credential and explicit tool capability; no redirects or retry.
 pub(super) fn send_stream(url:&str,token:&str,protocol:Protocol,body:Value,tools:bool,stop:&AtomicBool,publish:impl FnMut(&Output))->io::Result<Output>{
+    let reader=open_sse(url,token,body,stop)?;
+    parse_with_tools(reader,protocol,tools,stop,publish)
+}
+
+/// Raw SSE is also consumed by Pi's SDK through the private Client broker.
+/// The caller supplies only an owner-validated endpoint and credential.
+pub(super) fn open_sse(url:&str,token:&str,body:Value,stop:&AtomicBool)->io::Result<impl Read>{
     cancelled(stop)?;
     let agent=ureq::AgentBuilder::new().try_proxy_from_env(false).redirects(0)
         .timeout_connect(Duration::from_secs(8)).timeout_read(Duration::from_secs(30))
@@ -293,7 +300,8 @@ pub(super) fn send_stream(url:&str,token:&str,protocol:Protocol,body:Value,tools
     if !res.header("Content-Type").is_some_and(|s|s.split(';').next().is_some_and(|t|t.trim().eq_ignore_ascii_case("text/event-stream"))){
         return Err(invalid("Provider did not return an SSE stream; no automatic fallback"))
     }
-    parse_with_tools(res.into_reader(),protocol,tools,stop,publish)
+    cancelled(stop)?;
+    Ok(res.into_reader())
 }
 
 #[cfg(test)]

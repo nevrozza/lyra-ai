@@ -1,11 +1,16 @@
-//! OS-confined Pi runtime for compute-only mode. Only the trusted Rust
-//! server can reach model engines or the remote workspace bridge.
+//! Shared OS-confined Pi runtime for Client and Compute. The owning Rust
+//! process supplies inference and workspace capabilities through private RPC.
 use std::{fs, io::{self, BufRead, BufReader, Read, Write}, path::{Component, Path, PathBuf}, process::Stdio};
 use tokio::process::{Child, Command};
 
 #[cfg(windows)]
-#[path = "compute-worker/windows.rs"]
+#[path = "pi-runtime/windows.rs"]
 mod windows;
+
+pub const PRELOAD: &str = include_str!("pi-runtime/inference.cjs");
+pub const COMMAND_EXTENSION: &str = include_str!("pi-runtime/pi-extension.ts");
+pub const PROVIDER_REQUEST: &str = include_str!("pi-runtime/provider-request.ts");
+pub const CODE_MODE_GUIDANCE: &str = include_str!("pi-runtime/codemode-guidance.ts");
 
 const HISTORY_LIMIT: u64 = 256 * 1024 * 1024;
 // Node's old-generation heap cap is not a total process memory limit.
@@ -18,7 +23,7 @@ fn denied(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, message.into())
 }
 
-pub(super) struct Runtime {
+pub struct Runtime {
     root: PathBuf,
     node: PathBuf,
     entry: PathBuf,
@@ -28,19 +33,19 @@ impl Runtime {
     /// Owner-local launch: same validated binaries as Compute, without the
     /// protected-run preload or AppContainer environment and permissions.
     #[cfg(windows)]
-    pub(super) fn local_command(&self) -> Command {
+    pub fn local_command(&self) -> Command {
         let mut command = Command::new(&self.node);
         command.arg(&self.entry);
         command
     }
 
-    pub(super) fn backend(&self) -> &'static str {
+    pub fn backend(&self) -> &'static str {
         if cfg!(windows) { "appcontainer" }
         else if cfg!(target_os = "macos") { "seatbelt" }
         else { "bubblewrap-seccomp" }
     }
 
-    pub(super) fn new(root: PathBuf, entry: PathBuf) -> io::Result<Self> {
+    pub fn new(root: PathBuf, entry: PathBuf, private_data: &Path) -> io::Result<Self> {
         if !root.is_absolute() || entry.as_os_str().is_empty()
             || entry.components().any(|part| !matches!(part, Component::Normal(_))) {
             return Err(denied("Use an absolute trusted Pi runtime directory and a relative CLI entry path"));
@@ -52,10 +57,10 @@ impl Runtime {
             || !node.starts_with(&root) || !entry.starts_with(&root) {
             return Err(denied("Node executable and Pi CLI must be contained in the trusted runtime"));
         }
-        let data = std::path::absolute(crate::data_directory())?;
+        let data = std::path::absolute(private_data)?;
         fs::create_dir_all(&data)?;
         let data = data.canonicalize()?;
-        if lyra_workspace::paths_overlap(&lyra_workspace::path_key(&root), &lyra_workspace::path_key(&data)) {
+        if crate::paths_overlap(&crate::path_key(&root), &crate::path_key(&data)) {
             return Err(denied("Pi runtime must be separate from Lyra private data"));
         }
         #[cfg(unix)]
@@ -73,7 +78,7 @@ impl Runtime {
 /// A fresh run directory contains only this chat's staged history, generated
 /// Pi configuration, trusted extension and broker preload. Never grant the
 /// worker access to the actual catalog, token, SSH config or other sessions.
-pub(super) struct Run<'a> {
+pub struct Run<'a> {
     runtime: &'a Runtime,
     stage: PathBuf,
     preload: PathBuf,
@@ -88,17 +93,17 @@ struct Session {
 }
 
 impl<'a> Run<'a> {
-    pub(super) fn new(runtime: &'a Runtime, stage: &Path, cwd: &Path, history: Option<&Path>) -> io::Result<Self> {
+    pub fn new(runtime: &'a Runtime, stage: &Path, cwd: &Path, history: Option<&Path>) -> io::Result<Self> {
         let stage = stage.canonicalize()?;
         let actual_cwd = cwd.canonicalize()?;
         if !actual_cwd.is_dir() || !actual_cwd.starts_with(&stage) {
             return Err(denied("Protected Pi working directory is outside its run"));
         }
-        if lyra_workspace::paths_overlap(&lyra_workspace::path_key(&stage), &lyra_workspace::path_key(&runtime.root)) {
+        if crate::paths_overlap(&crate::path_key(&stage), &crate::path_key(&runtime.root)) {
             return Err(denied("Protected run overlaps trusted Pi runtime"));
         }
         let preload = stage.join("inference.cjs");
-        fs::write(&preload, super::compute_inference::PRELOAD)?;
+        fs::write(&preload, PRELOAD)?;
         let home = stage.join("home");
         fs::create_dir(&home)?;
         fs::create_dir(home.join("tmp"))?;
@@ -117,11 +122,11 @@ impl<'a> Run<'a> {
         Ok(Self { runtime, stage, preload, session })
     }
 
-    pub(super) fn session(&self) -> Option<&Path> {
+    pub fn session(&self) -> Option<&Path> {
         self.session.as_ref().map(|session| session.staged.as_path())
     }
 
-    pub(super) fn command(&self) -> Command {
+    pub fn command(&self) -> Command {
         let mut command = Command::new(&self.runtime.node);
         command.env_clear().arg(NODE_OLD_SPACE_MIB);
         // AppContainer can open the staged preload and trusted runtime files,
@@ -146,7 +151,7 @@ impl<'a> Run<'a> {
         command
     }
 
-    pub(super) fn spawn(&self, command: &Command) -> io::Result<Child> {
+    pub fn spawn(&self, command: &Command) -> io::Result<Child> {
         // Only launch the trusted Node executable with a fixed CLI/preload.
         // On unsupported or failed OS setup, there is no raw Pi fallback.
         #[cfg(windows)]
@@ -213,7 +218,7 @@ impl<'a> Run<'a> {
             .arg("--").arg(&self.runtime.node).args(original.as_std().get_args());
         // The helper uses a private network namespace AND socket/connect
         // seccomp restrictions, so even pathname Unix sockets are unavailable.
-        lyra_workspace::sandbox::add_seccomp(&mut command)?;
+        crate::sandbox::add_seccomp(&mut command)?;
         copy_environment(&mut command, original);
         command.process_group(0);
         Ok(command)
@@ -221,7 +226,7 @@ impl<'a> Run<'a> {
 
     /// Call only after the supervised worker has exited. The only persisted
     /// output is its bounded, regular JSONL file for this exact chat.
-    pub(super) fn commit_history(&self) -> io::Result<bool> {
+    pub fn commit_history(&self) -> io::Result<bool> {
         let Some(session) = &self.session else { return Ok(false); };
         let Some(source) = open_regular(&session.staged)? else { return Ok(false); };
         let parent = session.original.parent().ok_or_else(|| denied("Missing chat history directory"))?;
@@ -381,7 +386,7 @@ fn copy_history(source: fs::File, target: &mut impl Write, cwd: Option<&Path>)
 
 // Local Pi uses its real, already-authorized workspace and writes directly
 // to the chat file. Repair only before starting a new run, atomically.
-pub(super) fn repair_local_history(path: &Path, cwd: &Path) -> io::Result<()> {
+pub fn repair_local_history(path: &Path, cwd: &Path) -> io::Result<()> {
     let Some(source) = open_regular(path)? else { return Ok(()); };
     let cwd = std::path::absolute(cwd)?;
     if !cwd.is_dir() { return Err(denied("Pi working directory is unavailable")); }
@@ -406,7 +411,7 @@ fn copy_environment(target: &mut Command, original: &Command) {
     }
 }
 
-pub(in crate::server) fn run_windows_helper(plan: &Path) -> io::Result<i32> {
+pub fn run_windows_helper(plan: &Path) -> io::Result<i32> {
     #[cfg(windows)]
     { windows::run(plan) }
     #[cfg(not(windows))]

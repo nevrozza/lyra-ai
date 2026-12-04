@@ -24,6 +24,12 @@ pub(super) struct Inspect {
 }
 
 pub(super) async fn inspect(app: Arc<App>, request: Inspect) -> Result<String, String> {
+    inspect_scope(app,request,false).await
+}
+pub(super) async fn inspect_paired(app:Arc<App>,request:Inspect)->Result<String,String>{
+    inspect_scope(app,request,true).await
+}
+async fn inspect_scope(app:Arc<App>,request:Inspect,compute:bool)->Result<String,String>{
     let workload = request.expected_input_tokens.zip(request.expected_output_tokens)
         .map(|(input, output)| (input.get(), output.get()));
     if request.expected_input_tokens.is_some() != request.expected_output_tokens.is_some()
@@ -33,7 +39,6 @@ pub(super) async fn inspect(app: Arc<App>, request: Inspect) -> Result<String, S
     if request.context_tokens.is_some() && request.model.is_none() {
         return Err("context_tokens requires model".into());
     }
-    let compute = app.compute.is_some();
     // Model routing evidence is allowed in Compute-only; raw local
     // benchmark logs, skill metadata and process inventories are not.
     let engine = request.model.as_deref().map(ModelRef::parse).transpose()?.map(|m| m.provider);
@@ -63,7 +68,7 @@ pub(super) async fn inspect(app: Arc<App>, request: Inspect) -> Result<String, S
             let skills = if compute { Vec::new() } else { store.skills.list().map_err(|error| error.to_string())? };
             Ok::<_, String>((names, models, skills))
         }).await.map_err(|error| error.to_string())??;
-        let mut quality = app.delegation_quality.export(None, None, false);
+        let mut quality = if compute{Value::Null}else{app.delegation_quality.export(None,None,false)};
         if let Some(models) = quality["models"].as_object_mut() { models.retain(|name, _| names.contains(name)); }
         if let Some(rows) = quality["by_category"].as_array_mut() {
             rows.retain(|row| row["model"].as_str().is_some_and(|name| names.iter().any(|model| model == name)));

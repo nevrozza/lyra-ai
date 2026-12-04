@@ -1,0 +1,414 @@
+//! Client side of Pi's private inference RPC. The model and link are
+//! immutable for the lifetime of a run; the child supplies only completion
+//! data. This module does not grant filesystem or network access to Pi.
+use std::{io, sync::{Arc,atomic::{AtomicBool,Ordering}}};
+use base64::{Engine as _,engine::general_purpose::STANDARD};
+use lyra_protocol::client_link::Handle;
+use serde_json::{Value,json};
+use tokio::{sync::{mpsc,oneshot},task::JoinHandle};
+use super::{compute_text,api_stream,api_catalog::{Profile,Protocol}};
+
+pub(super) const BASE_URL:&str="http://lyra-inference.invalid/v1";
+pub(super) const TOKEN:&str="lyra-client-broker";
+
+fn invalid(message:impl Into<String>)->io::Error{io::Error::other(message.into())}
+type Check=Arc<dyn Fn()->io::Result<()>+Send+Sync>;
+
+/// Pi's SDK produces a complete OpenAI request. Only the exact admitted
+/// model and streaming mode are accepted. Provider settings are not
+/// forwarded: the authenticated Compute resolves them itself.
+fn completion_body(body:Value,model:&str)->io::Result<Value>{
+    let mut fields=body.as_object().cloned().ok_or_else(||invalid("Invalid Pi completion body"))?;
+    if fields.remove("model").as_ref().and_then(Value::as_str)!=Some(model)
+        ||fields.remove("stream")!=Some(Value::Bool(true)){
+        return Err(invalid("Pi completion model or streaming mode changed"));
+    }
+    if fields.remove("n").is_some_and(|n|n.as_u64()!=Some(1))
+        ||fields.remove("store").is_some_and(|s|s!=Value::Bool(false)){
+        return Err(invalid("Pi completion must be single and non-stored"));
+    }
+    // SDK-generated output limits and reasoning preferences are replaced
+    // by the host's effective settings, not trusted as peer overrides.
+    for key in ["max_tokens","max_completion_tokens","reasoning_effort","reasoning",
+        "chat_template_kwargs","thinking","enable_thinking","thinking_budget",
+        "prompt_cache_key","prompt_cache_retention","service_tier"]{
+        fields.remove(key);
+    }
+    let body=Value::Object(fields);
+    if !lyra_protocol::client_link::valid_inference_request(&"a".repeat(32),&"b".repeat(32),model,&body){
+        return Err(invalid("Unsupported or oversized Pi completion payload"));
+    }
+    Ok(body)
+}
+
+/// Immutable, host-selected transport. A Pi request never chooses a
+/// URL, credential, provider, or another reservation.
+#[derive(Clone)]
+pub(super) enum Target{
+    Compute(Handle),
+    Api(Profile),
+    Webui(Arc<super::webui_session::Reservation>),
+}
+impl Target{
+    pub(super) fn provider(&self,model:&str)->&'static str{
+        match self{
+            Self::Compute(_) if model.starts_with("rustingstrata::")=>"rustingstrata",
+            Self::Compute(_)=>"ollama",
+            Self::Api(p) if p.protocol==Protocol::Openai=>"lyra-responses",
+            Self::Api(_)|Self::Webui(_)=>"lyra-compatible",
+        }
+    }
+    fn responses(&self)->bool{matches!(self,Self::Api(p) if p.protocol==Protocol::Openai)}
+    fn close(&self){
+        if let Self::Compute(handle)=self{handle.close();}
+    }
+}
+
+fn compatible_body(profile:&Profile,model:&str,mut body:Value)->io::Result<Value>{
+    if profile.protocol!=Protocol::Compatible{return Err(invalid("Expected a Chat Completions profile"))}
+    body["model"]=json!(model);
+    body["stream"]=json!(true);
+    // Keep tool calls sequential even when an SDK or provider offers
+    // parallel execution. All mutations require independent reservations.
+    if body.get("tools").is_some(){body["parallel_tool_calls"]=json!(false);}
+    Ok(body)
+}
+
+// Responses is a different wire protocol, not Chat Completions with a
+// different URL. Allow only stateless text/function-tool turns; no hosted
+// tools, conversation IDs, previous responses, or background execution.
+fn responses_body(body:Value,model:&str,work:bool,context_tokens:u32)->io::Result<Value>{
+    let mut fields=body.as_object().cloned().ok_or_else(||invalid("Invalid Responses body"))?;
+    if fields.get("model").and_then(Value::as_str)!=Some(model)||fields.get("stream")!=Some(&Value::Bool(true))
+        ||fields.get("store").is_some_and(|v|v!=&Value::Bool(false)){
+        return Err(invalid("Responses model, streaming or storage setting changed"))
+    }
+    for key in ["prompt_cache_key","prompt_cache_retention","prompt_cache_options","service_tier"]{fields.remove(key);}
+    if fields.keys().any(|k|!matches!(k.as_str(),"model"|"stream"|"store"|"input"|"instructions"|"tools"|"tool_choice"|"parallel_tool_calls"|"reasoning"|"include"|"max_output_tokens"|"temperature"|"top_p")){
+        return Err(invalid("Unsupported Responses request field"))
+    }
+    let input=fields.get("input").and_then(Value::as_array).filter(|v|!v.is_empty()&&v.len()<=1024)
+        .ok_or_else(||invalid("Expected bounded Responses input items"))?;
+    for item in input{
+        match item["type"].as_str(){
+            None|Some("message") if matches!(item["role"].as_str(),Some("user"|"assistant"|"system"|"developer"))=>{
+                if !item.as_object().is_some_and(|m|m.keys().all(|k|matches!(k.as_str(),"type"|"role"|"content"|"id"|"status"))){
+                    return Err(invalid("Unsupported Responses message field"))
+                }
+                match &item["content"]{
+                    Value::String(_)=>{},
+                    Value::Array(parts)=>{
+                        for part in parts{
+                            let valid=match part["type"].as_str(){
+                                Some("input_text"|"output_text")=>part["text"].is_string()
+                                    &&part.as_object().is_some_and(|m|m.keys().all(|k|matches!(k.as_str(),"type"|"text"|"annotations"))&&m.get("annotations").is_none_or(|a|a.as_array().is_some_and(Vec::is_empty))),
+                                Some("refusal")=>part["refusal"].is_string()
+                                    &&part.as_object().is_some_and(|m|m.keys().all(|k|matches!(k.as_str(),"type"|"refusal"))),
+                                Some("input_image")=>part["image_url"].as_str().is_some_and(lyra_protocol::client_link::valid_inline_image)
+                                    &&part.as_object().is_some_and(|m|m.keys().all(|k|matches!(k.as_str(),"type"|"image_url"|"detail"))),
+                                _=>false,
+                            };
+                            if !valid{return Err(invalid("Only text and inline images are permitted in Responses"))}
+                        }
+                    },
+                    _=>return Err(invalid("Invalid Responses message content")),
+                }
+            },
+            Some("reasoning") if item["encrypted_content"].is_string()=>{},
+            Some("function_call") if work&&item["name"].is_string()&&item["call_id"].is_string()&&item["arguments"].is_string()=>{},
+            Some("function_call_output") if work&&item["call_id"].is_string()&&item["output"].is_string()=>{},
+            _=>return Err(invalid("Unsupported Responses input item")),
+        }
+    }
+    if let Some(tools)=fields.get("tools"){
+        let tools=tools.as_array().filter(|v|v.len()<=64).ok_or_else(||invalid("Invalid Responses tools"))?;
+        if (!work&&!tools.is_empty())||tools.iter().any(|t|t["type"]!="function"||!t["name"].is_string()||!t["parameters"].is_object()){
+            return Err(invalid("Only guarded local function tools are allowed"))
+        }
+    }
+    if let Some(choice)=fields.get("tool_choice"){
+        if !matches!(choice.as_str(),Some("auto"|"none")){return Err(invalid("Unsupported Responses tool choice"))}
+    }
+    if let Some(reasoning)=fields.get("reasoning"){
+        if !reasoning.as_object().is_some_and(|r|r.keys().all(|k|matches!(k.as_str(),"effort"|"summary"))){
+            return Err(invalid("Unsupported Responses reasoning options"))
+        }
+    }
+    if let Some(limit)=fields.get("max_output_tokens"){
+        if !limit.as_u64().is_some_and(|n|n>=16&&n<=u64::from(context_tokens)){
+            return Err(invalid("Invalid Responses output limit"))
+        }
+    }
+    fields.insert("store".into(),json!(false));
+    fields.insert("include".into(),json!(["reasoning.encrypted_content"]));
+    if work&&fields.get("tools").and_then(Value::as_array).is_some_and(|t|!t.is_empty()){
+        fields.insert("parallel_tool_calls".into(),json!(false));
+    }else{
+        fields.remove("tools");fields.remove("tool_choice");fields.remove("parallel_tool_calls");
+    }
+    let body=Value::Object(fields);
+    if serde_json::to_vec(&body)?.len()>8*1024*1024{return Err(invalid("Responses request exceeds 8 MiB"))}
+    Ok(body)
+}
+fn relay_api(profile:Profile,model:&str,body:Value,check:&dyn Fn()->io::Result<()>,stop:&AtomicBool,
+    consume:impl FnOnce(&mut dyn io::Read)->io::Result<()>)->io::Result<()>{
+    check()?;
+    let (path,body)=match profile.protocol{
+        Protocol::Compatible=>("chat/completions",compatible_body(&profile,model,body)?),
+        Protocol::Openai=>{
+            if profile.base_url!=super::api_catalog::OPENAI_BASE{return Err(invalid("Responses requires the official OpenAI endpoint"))}
+            ("responses",body)
+        },
+    };
+    let mut reader=api_stream::open_sse(&format!("{}/{path}",profile.base_url),&profile.api_key,body,stop)?;
+    check()?;
+    consume(&mut reader)?;
+    check()
+}
+struct Active{
+    id:u64,stop:Arc<AtomicBool>,chunks:mpsc::Receiver<Value>,worker:JoinHandle<io::Result<()>>,
+}
+pub(super) struct Broker{
+    target:Target,project:String,model:String,context_tokens:u32,work:bool,check:Check,last_id:u64,active:Option<Active>,failed:bool,
+}
+impl Broker{
+    pub(super) fn new(target:Target,project:String,model:String,context_tokens:u32,work:bool,check:Check)->Self{
+        Self{target,project,model,context_tokens,work,check,last_id:0,active:None,failed:false}
+    }
+
+    /// Same private stdio record format as the existing Pi preload. The
+    /// caller must route only lyra_inference_request events here.
+    pub(super) async fn handle(&mut self,event:&Value)->io::Result<Value>{
+        if event["type"]!="lyra_inference_request"{return Err(invalid("Invalid Pi inference record"))}
+        let id=event["id"].as_u64().filter(|id|*id>self.last_id)
+            .ok_or_else(||invalid("Pi inference IDs must increase"))?;
+        self.last_id=id;
+        let result=match event["operation"].as_str(){
+            Some("start")=>self.start(id,event["body"].clone()).await,
+            Some("pull")=>self.pull(event["request"].as_u64()).await,
+            Some("cancel")=>self.cancel(event["request"].as_u64()).await,
+            _=>Err(invalid("Unknown Pi inference operation")),
+        };
+        if result.is_err(){self.failed=true;}
+        Ok(match result{
+            Ok(result)=>json!({"type":"lyra_inference_reply","id":id,"ok":true,"result":result}),
+            Err(error)=>json!({"type":"lyra_inference_reply","id":id,"ok":false,"error":error.to_string()}),
+        })
+    }
+
+    async fn start(&mut self,id:u64,body:Value)->io::Result<Value>{
+        if self.failed{return Err(invalid("Previous inference failed; do not retry automatically"))}
+        if self.active.is_some(){return Err(invalid("Finish or cancel the previous Pi completion"))}
+        (self.check)()?;
+        let responses=self.target.responses();
+        let mut body=if responses{responses_body(body,&self.model,self.work,self.context_tokens)?}else{completion_body(body,&self.model)?};
+        if !self.work&&!responses{
+            if body["messages"].as_array().is_some_and(|messages|messages.iter().any(|m|matches!(m["role"].as_str(),Some("tool"|"function"))||m.get("tool_calls").is_some_and(|calls|!calls.is_null()&&!calls.as_array().is_some_and(Vec::is_empty))||!m["function_call"].is_null())){
+                return Err(invalid("Text-only Pi cannot submit tool history"))
+            }
+            if body.get("tools").is_some_and(|tools|!tools.as_array().is_some_and(Vec::is_empty)){
+                return Err(invalid("Text-only Pi cannot advertise function tools"))
+            }
+            if let Some(fields)=body.as_object_mut(){fields.remove("tools");fields.remove("tool_choice");fields.remove("parallel_tool_calls");}
+        }
+        let target=self.target.clone();let project=self.project.clone();let model=self.model.clone();
+        let check=self.check.clone();let context_tokens=self.context_tokens;let work=self.work;
+        let stop=Arc::new(AtomicBool::new(false));let cancelled=stop.clone();
+        let (tx,chunks)=mpsc::channel(4);
+        let (accepted,ready)=oneshot::channel();
+        let worker=tokio::task::spawn_blocking(move||{
+            let consume=|reader:&mut dyn io::Read|{
+                // Acceptance is not an engine HTTP response: any later
+                // provider failure is returned as a stream error to Pi.
+                if accepted.send(()).is_err(){return Ok(())}
+                let mut bytes=[0u8;16*1024];let mut total=0usize;
+                loop{
+                    if cancelled.load(Ordering::Acquire){return Ok(())}
+                    check()?;
+                    let n=match reader.read(&mut bytes){
+                        Ok(n)=>n,
+                        Err(error) if cancelled.load(Ordering::Acquire)
+                            &&error.to_string()=="Generation stopped locally"=>return Ok(()),
+                        Err(error)=>return Err(error),
+                    };
+                    if n==0{return Ok(())}
+                    total=total.saturating_add(n);
+                    if total>8*1024*1024{return Err(invalid("Pi inference stream exceeds 8 MiB"))}
+                    check()?;
+                    if tx.blocking_send(json!({"chunk":STANDARD.encode(&bytes[..n])})).is_err(){
+                        return Ok(());
+                    }
+                }
+            };
+            let result=match target{
+                Target::Compute(handle)=>compute_text::inference_stream(handle,&project,&model,context_tokens,work,body,&*check,&cancelled,consume),
+                Target::Api(profile)=>relay_api(profile,&model,body,&*check,&cancelled,consume),
+                Target::Webui(reservation)=>reservation.relay_pi(&model,body,work,&*check,&cancelled,consume),
+            };
+            // The raw reader only returns after the remote terminal cleanup
+            // receipt. Do not let Pi start a new round before then.
+            let terminal=match &result{
+                Ok(())=>json!({"done":true}),
+                Err(error)=>json!({"error":error.to_string()}),
+            };
+            let _=tx.blocking_send(terminal);
+            result
+        });
+        self.active=Some(Active{id,stop,chunks,worker});
+        if ready.await.is_err(){
+            self.join_active(false).await?;
+            return Err(invalid("Selected inference transport did not accept Pi completion"));
+        }
+        Ok(json!({"status":200,"content_type":"text/event-stream"}))
+    }
+
+    async fn pull(&mut self,id:Option<u64>)->io::Result<Value>{
+        let active=self.active.as_mut().filter(|a|Some(a.id)==id)
+            .ok_or_else(||invalid("Pi completion identity mismatch"))?;
+        let value=active.chunks.recv().await;
+        if let Some(value)=value{
+            if value["done"]==true||value["error"].is_string(){
+                self.join_active(false).await?;
+            }
+            return Ok(value);
+        }
+        self.join_active(false).await?;
+        Err(invalid("Pi inference ended without a terminal receipt"))
+    }
+
+    async fn cancel(&mut self,id:Option<u64>)->io::Result<Value>{
+        if self.active.is_none(){return Ok(json!({"done":true}))}
+        if self.active.as_ref().is_none_or(|a|Some(a.id)!=id){
+            return Err(invalid("Pi completion identity mismatch"));
+        }
+        self.drain().await?;
+        Ok(json!({"done":true}))
+    }
+
+    pub(super) async fn drain(&mut self)->io::Result<()>{
+        self.join_active(true).await
+    }
+    async fn join_active(&mut self,stop:bool)->io::Result<()>{
+        if let Some(active)=self.active.as_mut(){
+            if stop{active.stop.store(true,Ordering::Release);}
+            active.chunks.close();
+            // Keep the join handle in self until completion. If a select!
+            // cancels this await, the runner can still drain it, and Drop
+            // still fails closed on the original connection.
+            let result=(&mut active.worker).await;
+            self.active.take();
+            result.map_err(|_|invalid("Pi inference worker failed"))??;
+        }
+        Ok(())
+    }
+}
+impl Drop for Broker{
+    fn drop(&mut self){
+        if let Some(active)=self.active.take(){
+            active.stop.store(true,Ordering::Release);
+            drop(active.chunks);
+            // Unexpected process loss is not a successful cancellation.
+            // Close the original epoch rather than orphaning its stream.
+            self.target.close();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]fn sdk_payload_cannot_choose_engine_or_provider_settings(){
+        let model="rustingstrata::example";
+        let body=json!({"model":model,"stream":true,"max_tokens":1234,"reasoning_effort":"high","store":false,
+            "messages":[{"role":"user","content":"hello"}],
+            "tools":[{"type":"function","function":{"name":"read","parameters":{"type":"object"}}}]});
+        let clean=completion_body(body.clone(),model).unwrap();
+        assert_eq!(clean["tools"],body["tools"]);
+        assert!(clean.get("model").is_none());
+        assert!(clean.get("max_tokens").is_none());
+        assert!(clean.get("reasoning_effort").is_none());
+        assert!(completion_body(body.clone(),"other").is_err());
+        let mut bad=body.clone();bad["base_url"]=json!("http://example.org");
+        assert!(completion_body(bad,model).is_err());
+        let mut bad=body.clone();bad["stream"]=json!(false);
+        assert!(completion_body(bad,model).is_err());
+        let mut bad=body;bad["store"]=json!(true);
+        assert!(completion_body(bad,model).is_err());
+    }
+    #[test]fn all_completion_targets_reject_hosted_tools_and_remote_media(){
+        let mut body=json!({"model":"example","stream":true,"messages":[{"role":"user","content":"hello"}]});
+        body["tools"]=json!([{"type":"web_search"}]);
+        assert!(completion_body(body.clone(),"example").is_err());
+        body.as_object_mut().unwrap().remove("tools");
+        body["messages"][0]["content"]=json!([{"type":"image_url","image_url":{"url":"https://example.com/image.png"}}]);
+        assert!(completion_body(body.clone(),"example").is_err());
+        body["messages"][0]["content"]=json!([{"type":"image_url","image_url":{"url":"data:image/png;base64,YQ=="}}]);
+        assert!(completion_body(body,"example").is_ok());
+    }
+    #[test]fn responses_rejects_remote_media_and_file_references(){
+        let mut body=json!({"model":"example","stream":true,"input":[{"role":"user","content":[{"type":"input_image","image_url":"https://example.com/image.png"}]}]});
+        assert!(responses_body(body.clone(),"example",true,8192).is_err());
+        body["input"][0]["content"]=json!([{"type":"input_file","file_id":"file_123"}]);
+        assert!(responses_body(body.clone(),"example",true,8192).is_err());
+        body["input"][0]["content"]=json!([{"type":"input_image","image_url":"data:image/png;base64,YQ=="}]);
+        assert!(responses_body(body,"example",true,8192).is_ok());
+    }
+    #[test]fn responses_stays_stateless_and_rejects_hosted_tools(){
+        let body=json!({"model":"example","stream":true,"input":[{"role":"user","content":"hello"}],
+            "tools":[{"type":"function","name":"read","parameters":{"type":"object"}}],
+            "store":false,"prompt_cache_key":"private-session"});
+        let clean=responses_body(body.clone(),"example",true,8192).unwrap();
+        assert_eq!(clean["store"],false);assert_eq!(clean["parallel_tool_calls"],false);
+        assert_eq!(clean["include"],json!(["reasoning.encrypted_content"]));assert!(clean.get("prompt_cache_key").is_none());
+        assert!(responses_body(body.clone(),"example",false,8192).is_err());
+        for (key,value) in [("store",json!(true)),("previous_response_id",json!("resp_1")),("background",json!(true)),("tools",json!([{"type":"web_search"}])),("base_url",json!("https://example.com"))]{
+            let mut bad=body.clone();bad[key]=value;
+            assert!(responses_body(bad,"example",true,8192).is_err(),"{key}");
+        }
+        let mut continuation=body.clone();
+        continuation["input"]=json!([{"type":"reasoning","encrypted_content":"opaque"},{"type":"function_call","name":"read","call_id":"call_1","arguments":"{}"},{"type":"function_call_output","call_id":"call_1","output":"ok"}]);
+        assert!(responses_body(continuation.clone(),"example",true,8192).is_ok());
+        assert!(responses_body(continuation,"example",false,8192).is_err());
+    }
+    #[test]fn compatible_transport_pins_model_and_does_not_accept_responses_profiles(){
+        let mut profile:Profile=serde_json::from_value(json!({"id":"a".repeat(32),"name":"test","base_url":"https://example.com/v1","api_key":"secret","protocol":"compatible"})).unwrap();
+        let body=completion_body(json!({"model":"vendor/model","stream":true,"messages":[{"role":"user","content":"hello"}],
+            "tools":[{"type":"function","function":{"name":"read","parameters":{"type":"object"}}}],"parallel_tool_calls":true}),"vendor/model").unwrap();
+        let result=compatible_body(&profile,"vendor/model",body.clone()).unwrap();
+        assert_eq!(result["model"],"vendor/model");assert_eq!(result["stream"],true);assert_eq!(result["parallel_tool_calls"],false);
+        assert!(result.get("api_key").is_none());assert!(result.get("base_url").is_none());
+        profile.protocol=Protocol::Openai;
+        assert!(compatible_body(&profile,"vendor/model",body).is_err());
+    }
+    #[tokio::test]
+    async fn private_rpc_preserves_tool_deltas_and_waits_for_terminal_receipt(){
+        use lyra_protocol::client_link::{Link,Role,Request,Outcome};
+        let (client,host)=tokio::io::duplex(128*1024);
+        let client=Link::start(Role::Client,client);
+        let mut host=Link::start(Role::Compute,host);
+        let worker=tokio::spawn(async move{
+            let (request,reply)=host.recv().await.unwrap().into_parts();
+            let Request::InferenceStart{stream_id,project_id,model,context_tokens,work,body}=request else{panic!("expected inference start")};
+            assert_eq!(project_id,"a".repeat(32));assert_eq!(model,"ollama::example");
+            assert_eq!(body["messages"][0]["content"],"Question");assert_eq!(context_tokens,8192);assert!(!work);
+            reply.send(Outcome::Ok(json!({"started":true}))).unwrap();
+            let (request,reply)=host.recv().await.unwrap().into_parts();
+            assert!(matches!(request,Request::TextPoll{stream_id:ref id} if id==&stream_id));
+            reply.send(Outcome::Ok(json!({"chunk":STANDARD.encode(b"data: tool-delta\n\n")}))).unwrap();
+            let (request,reply)=host.recv().await.unwrap().into_parts();
+            assert!(matches!(request,Request::TextPoll{stream_id:ref id} if id==&stream_id));
+            reply.send(Outcome::Ok(json!({"done":true}))).unwrap();
+            let _=host.recv().await;
+        });
+        let mut broker=Broker::new(Target::Compute(client.handle()),"a".repeat(32),"ollama::example".into(),8192,false,Arc::new(||Ok(())));
+        let start=broker.handle(&json!({"type":"lyra_inference_request","id":1,"operation":"start",
+            "body":{"model":"ollama::example","stream":true,"messages":[{"role":"user","content":"Question"}]}})).await.unwrap();
+        assert_eq!(start["ok"],true);
+        let chunk=broker.handle(&json!({"type":"lyra_inference_request","id":2,"operation":"pull","request":1})).await.unwrap();
+        assert_eq!(STANDARD.decode(chunk["result"]["chunk"].as_str().unwrap()).unwrap(),b"data: tool-delta\n\n");
+        let done=broker.handle(&json!({"type":"lyra_inference_request","id":3,"operation":"pull","request":1})).await.unwrap();
+        assert_eq!(done["result"]["done"],true);
+        assert!(broker.active.is_none());
+        drop(broker);drop(client);worker.await.unwrap();
+    }
+}

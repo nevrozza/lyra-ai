@@ -54,7 +54,7 @@ pub(super) async fn ensure_selected(authorized: bool) -> io::Result<Option<Insta
 pub(super) fn local_command() -> io::Result<tokio::process::Command> {
     let installed = selected()?.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound,
         "Pi runtime is not installed. Open System → Pi runtime in Lyra Local or start with --install-pi-runtime."))?;
-    let runtime = super::compute_worker::Runtime::new(installed.root, installed.entry)?;
+    let runtime = lyra_workspace::pi_runtime::Runtime::new(installed.root, installed.entry, &crate::data_directory())?;
     Ok(runtime.local_command())
 }
 
@@ -98,7 +98,7 @@ pub(super) fn selected() -> io::Result<Option<Installed>> {
     fs::File::open(path)?.take(16385).read_to_end(&mut bytes)?;
     if bytes.len() > 16384 { return Err(io::Error::other("Managed runtime selection too large")); }
     let selected: Installed = serde_json::from_slice(&bytes)?;
-    super::compute_worker::Runtime::new(selected.root.clone(), selected.entry.clone())?;
+    lyra_workspace::pi_runtime::Runtime::new(selected.root.clone(), selected.entry.clone(), &crate::data_directory())?;
     Ok(Some(selected))
 }
 
@@ -392,7 +392,7 @@ mod windows {
             plain(&path, parts.peek().is_some())?;
         }
         plain(&root.join("node.exe"), false)?;
-        super::super::compute_worker::Runtime::new(root.to_path_buf(), entry.clone())?;
+        lyra_workspace::pi_runtime::Runtime::new(root.to_path_buf(), entry.clone(), &crate::data_directory())?;
         Ok(Installed { root: root.to_path_buf(), entry, version: version.to_owned() })
     }
 
@@ -431,7 +431,7 @@ mod windows {
             // remove an ancestor, descendant or alias of its runtime.
             let protected = protected.canonicalize().map_err(|e| error(format!("Cannot verify saved runtime path: {e}")))?;
             if lyra_workspace::paths_overlap(&lyra_workspace::path_key(&canonical), &lyra_workspace::path_key(&protected)) {
-                return Err(error("Runtime is referenced by the saved Compute-only profile"));
+                return Err(error("Runtime is selected for standalone local Pi"));
             }
         }
         check_tree(&canonical)?;
@@ -529,7 +529,7 @@ mod windows {
         acl.current_dir(staged.path()).arg(staged.path())
             .args(["/grant:r", "*S-1-15-2-1:(OI)(CI)RX", "/T", "/Q"]);
         run(&mut acl, &log, Duration::from_secs(180), "Grant runtime AppContainer read/execute").await?;
-        super::super::compute_worker::Runtime::new(staged.path().to_path_buf(), entry.clone())?;
+        lyra_workspace::pi_runtime::Runtime::new(staged.path().to_path_buf(), entry.clone(), &crate::data_directory())?;
         let mut random = [0u8; 16];
         getrandom::fill(&mut random).map_err(|e| error(e.to_string()))?;
         let suffix: String = random.iter().map(|b| format!("{b:02x}")).collect();
@@ -538,7 +538,7 @@ mod windows {
         // a runtime referenced by a previously saved profile.
         if final_root.exists() { return Err(error("Managed runtime destination already exists")); }
         fs::rename(staged.path(), &final_root)?;
-        super::super::compute_worker::Runtime::new(final_root.clone(), entry.clone())?;
+        lyra_workspace::pi_runtime::Runtime::new(final_root.clone(), entry.clone(), &crate::data_directory())?;
         Ok(Installed { root: final_root, entry, version: installed })
     }
 }

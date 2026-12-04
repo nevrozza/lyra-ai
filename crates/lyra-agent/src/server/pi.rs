@@ -209,55 +209,19 @@ async fn run_inner(
     workspace: &Path, model: &str, prompt: &str, config: &Path,
     context_tokens: Option<u32>, task: Option<Task<'_>>, benchmark_run: Option<BenchmarkRun<'_>>,
 ) -> Result<Reply, String> {
-    let project = task.as_ref().and_then(|task| task.project);
-    let remote = task.as_ref().and_then(|task| task.trace.app().compute.as_ref());
-    let protected_runtime = remote.map(|compute| &compute.pi_runtime);
-    let _remote_slot = if let Some(compute) = remote {
-        Some(compute.slot.try_lock().map_err(|_| "Remote workspace is busy; wait for its current task")?)
-    } else { None };
-    let remote_root = if let Some(compute) = remote {
-        let project = project.filter(|project| project.project.folders.is_empty())
-            .ok_or("COMPUTE_ONLY: invalid remote project binding")?;
-        Some(compute.root(project.project.id).ok_or("COMPUTE_ONLY: remote project not authorized")?)
-    } else { None };
-    if remote.is_some() && !task.as_ref().is_some_and(|task| task.text_only) {
-        report_phase(task.as_ref(), RunPhase::ConnectingWorkspace);
-    }
-    let mut remote_session = if let Some(compute) = remote {
-        if task.as_ref().is_some_and(|task| task.text_only) {
-            None
-        } else {
-            Some(compute.connect(project.expect("validated remote project").project.id, task.as_ref().is_some_and(|task| matches!(task.role, Some(Role::Review)))).await.map_err(|error| format!("Remote workspace unavailable; verify the laptop owner has enabled Node access and the project is still authorized: {error}"))?)
-        }
-    } else { None };
-    let result = run_session(workspace, model, prompt, config, context_tokens,
-        task.as_ref(), protected_runtime, remote_root, &mut remote_session, benchmark_run).await;
-    // Pi preparation, startup and RPC errors must not discard an otherwise
-    // healthy remote workspace session. Keep the remote slot until the client
-    // acknowledges close. Cancellation or an uncertain workspace request still
-    // drops the session fail-closed, invalidating the entire link epoch.
-    report_phase(task.as_ref(), RunPhase::Finishing);
-    if let Some(session) = remote_session.take() {
-        if let Err(error) = session.close().await {
-            return Err(match result {
-                Err(original) => format!("{original}; remote session cleanup failed: {error}"),
-                Ok(_) => format!("Remote session cleanup failed: {error}"),
-            });
-        }
-    }
+    // Paired inference never enters the standalone local Pi runner.
+    let result=run_session(workspace,model,prompt,config,context_tokens,task.as_ref(),benchmark_run).await;
+    report_phase(task.as_ref(),RunPhase::Finishing);
     result
 }
 
 async fn run_session(
     workspace: &Path, model: &str, prompt: &str, config: &Path,
     context_tokens: Option<u32>, task: Option<&Task<'_>>,
-    protected_runtime: Option<&super::compute_worker::Runtime>,
-    remote_root: Option<lyra_protocol::workspace_manifest::RemoteRoot>,
-    remote_session: &mut Option<super::node::Session>, benchmark_run: Option<BenchmarkRun<'_>>,
+    benchmark_run: Option<BenchmarkRun<'_>>,
 ) -> Result<Reply, String> {
     report_phase(task, RunPhase::PreparingPi);
-    let mut prepared = prepare::prepare(model, config, context_tokens, task,
-        protected_runtime, remote_session, benchmark_run).await?;
+    let prepared = prepare::prepare(model, config, context_tokens, task, benchmark_run).await?;
     let prepare::Policy { text_only, mcp_enabled, .. } = prepared.policy;
     let trace = task.map(|task| task.trace);
     let commands = trace;
@@ -265,7 +229,7 @@ async fn run_session(
     report_phase(task, RunPhase::StartingPi);
     let child = prepared.spawn(workspace, task, benchmark_run)
         .map_err(|error| format!("Could not start Pi: {error}"))?;
-    let mut process = Process::new(child, mcp_enabled, prepared.protected_run.is_some(),
+    let mut process = Process::new(child, mcp_enabled, false,
         commands.is_some() || benchmark_run.is_some(), prompt)?;
     let log = |kind, title: &str, text: &str, status| {
         if let Some(trace) = trace {
@@ -275,7 +239,7 @@ async fn run_session(
     log(
         Kind::Pi,
         "Pi",
-        &remote_root.map(|root| root.root.clone()).unwrap_or_else(|| workspace.display().to_string()),
+        &workspace.display().to_string(),
         Some("running"),
     );
     let work_mode = commands.is_some() && !text_only;
@@ -295,21 +259,9 @@ async fn run_session(
             task.trace.app().task.send_if_modified(|snapshot| snapshot.set_chat_tools(task.delegation, tools));
         }
     };
-    // The extension-ready deadline only covers initialization. After the
-    // prompt is sent, require the protected broker to actually receive its
-    // first start request. Never apply this deadline to model loading,
-    // prefill, generation, or a later tool call.
-    let mut first_provider_deadline = None;
     let event_result: Result<(), String> = async {
     loop {
-        let next = match first_provider_deadline {
-            Some(deadline) => tokio::time::timeout_at(deadline, process.next_event(ready)).await
-                .map_err(|_| {
-                    lyra_protocol::client_connection::connection_log("host: Pi prompt sent but no inference broker start within 90s");
-                    "Protected Pi did not submit an inference request within 90 seconds after receiving the prompt. Check the Pi runtime and connection.log.".to_owned()
-                })??,
-            None => process.next_event(ready).await?,
-        };
+        let next=process.next_event(ready).await?;
         let Some(event) = next else { break; };
         // Pi can emit message_end before appending the message to its session.
         // The next lifecycle event is emitted after that append has completed.
@@ -336,18 +288,6 @@ async fn run_session(
             history_dirty = true;
         }
         match event_type {
-            Some("lyra_inference_request") if prepared.inference.is_some() => {
-                let starting = event["operation"] == "start";
-                if starting {
-                    first_provider_deadline = None;
-                    report_phase(task, RunPhase::AwaitingFirstToken);
-                }
-                let response = prepared.inference.as_mut().expect("protected inference broker").handle(&event).await?;
-                if starting && response["ok"] == false {
-                    lyra_protocol::client_connection::connection_log("host: inference broker start rejected");
-                }
-                rpc_send(process.stdin(), response).await?;
-            }
             Some("auto_compaction_start") => {
                 report_context(task, ContextNotice::Compacting)
             }
@@ -389,7 +329,7 @@ async fn run_session(
                     Some("notify") if event["message"].as_str().is_some_and(|message| message.starts_with("lyra:provider-request:")) => {
                         let raw = event["message"].as_str().unwrap_or_default().trim_start_matches("lyra:provider-request:");
                         if let Ok(value) = serde_json::from_str::<Value>(raw) {
-                            if protected_runtime.is_none() { report_phase(task, RunPhase::AwaitingFirstToken); }
+                            report_phase(task, RunPhase::AwaitingFirstToken);
                             outcome.provider_request(value);
                             log(Kind::Pi, "Provider request limits (hook)", raw, None);
                         }
@@ -418,12 +358,9 @@ async fn run_session(
                         .await?;
                         ready = true;
                         report_phase(task, RunPhase::AwaitingProvider);
-                        if protected_runtime.is_some() {
-                            first_provider_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(90));
-                        }
                     }
                     Some("input") if ready => {
-                        tools.handle(&event, stdin, remote_session, &mut outcome, &mut tool_stream, &log).await?;
+                        tools.handle(&event, stdin, &mut outcome, &mut tool_stream, &log).await?;
                     }
                     _ => {}
                 }
@@ -548,45 +485,10 @@ async fn run_session(
     }
     Ok(())
     }.await;
-    // On transport/extension failure, stop the worker before importing any
-    // complete records. Never replay a request whose tools may have run.
-    if let Err(error) = event_result {
-        if let Some(run) = &prepared.protected_run {
-            process.terminate_protected().await.map_err(|stop| format!("{error}; {stop}"))?;
-            if ready && run.commit_history().map_err(|save| format!("{error}; Could not recover Pi history: {save}"))?
-                && let Some(task) = task
-            {
-                task.trace.app().task.send_if_modified(|snapshot| snapshot.chat_history_changed(task.delegation));
-            }
-        }
-        return Err(error);
-    }
-    let status = process.wait().await?;
-    // The confined process has stopped. Import only this run's validated
-    // history, never give Pi a writable handle to the persistent catalog.
-    if ready && let Some(run) = &prepared.protected_run {
-        if run.commit_history().map_err(|error| format!("Could not persist protected Pi history: {error}"))?
-            && let Some(task) = task
-        {
-            task.trace.app().task.send_if_modified(|snapshot| snapshot.chat_history_changed(task.delegation));
-        }
-    }
-    drop(prepared.inference.take());
-    process.finish_io(status, ready, &mut outcome.last_error).await?;
-    let mut remote_conflicts = None;
-    if let Some(mut session) = remote_session.take() {
-        match session.request(json!({"tool":"status"})).await {
-            Ok(status) => remote_conflicts = status["unresolved_conflicts"].as_str().map(str::to_owned),
-            Err(error) => {
-                if outcome.last_error.is_none() { outcome.last_error = Some(format!("Remote status unavailable: {error}")); }
-            }
-        }
-        if let Err(error) = session.close().await {
-            if outcome.last_error.is_none() { outcome.last_error = Some(format!("Remote session close failed: {error}")); }
-        }
-    }
-    let classified = outcome.classify(work_mode,
-        || remote_conflicts.or_else(|| tools.unresolved_conflicts()), &log);
+    event_result?;
+    let status=process.wait().await?;
+    process.finish_io(status,ready,&mut outcome.last_error).await?;
+    let classified=outcome.classify(work_mode,||tools.unresolved_conflicts(),&log);
     tool_stream.clear();
     publish_tools(&tool_stream);
     let sample_ollama = prepared.engine == Provider::Ollama && (task.is_some() || benchmark_run.is_some());

@@ -19,6 +19,9 @@ mod workspace_policy;
 mod agent_settings;
 mod mcp_transport;
 mod mcp_runtime;
+mod client_runtime;
+#[cfg(unix)]
+mod runtime_install;
 
 static CLIENT_DATA: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
@@ -56,12 +59,19 @@ mod api_chat;
 mod text_chats;
 #[path = "paired-client/compute_text.rs"]
 mod compute_text;
+#[path = "paired-client/pi_broker.rs"]
+mod pi_broker;
+#[path = "paired-client/pi_runner.rs"]
+mod pi_runner;
 #[path = "paired-client/workspace_locks.rs"]
 mod workspace_locks;
 
 #[derive(Parser)]
 #[command(name = "lyra-client", about = "Local Lyra workspace and MCP client")]
 struct Args {
+    /// Internal AppContainer launch plan. Never a remote or UI command.
+    #[arg(long, hide = true)]
+    internal_compute_worker: Option<PathBuf>,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -93,6 +103,20 @@ enum Command {
     DisableProject { id: String },
     /// List locally registered project identities.
     Projects,
+    /// Select a previously provisioned trusted Pi generation in the reserved runtime directory.
+    SelectPiRuntime { generation: String, entry: PathBuf },
+    /// Install official Pi into a fresh private runtime using an existing Node distribution.
+    #[cfg(unix)]
+    InstallPiRuntime {
+        /// Absolute root of a trusted Node distribution containing bin/node and npm.
+        #[arg(long)]
+        node_root: PathBuf,
+        /// latest or an exact stable release.
+        #[arg(long, default_value = "latest")]
+        version: String,
+    },
+    /// Inspect the local Pi selection; does not launch or download anything.
+    PiRuntimeStatus,
 }
 
 fn private_data() -> io::Result<PathBuf> {
@@ -131,6 +155,9 @@ fn private_data() -> io::Result<PathBuf> {
 
 fn main() -> io::Result<()> {
     let args = Args::parse();
+    if let Some(plan)=args.internal_compute_worker {
+        std::process::exit(lyra_workspace::pi_runtime::run_windows_helper(&plan)?);
+    }
     let data = private_data()?;
     crate::CLIENT_DATA.set(data.clone()).map_err(|_| io::Error::other("Client data already initialized"))?;
     // The credential store's process lock also serializes all local project
@@ -150,6 +177,13 @@ fn main() -> io::Result<()> {
         Command::DisableProject { id } => projects::Registry::load(&data)?.disable(&data, &id),
         Command::Projects => {
             println!("{}", serde_json::to_string_pretty(&projects::Registry::load(&data)?.view())?);
+            Ok(())
+        }
+        Command::SelectPiRuntime {generation,entry} => client_runtime::select(&data,generation,entry),
+        #[cfg(unix)]
+        Command::InstallPiRuntime {node_root,version} => runtime.block_on(runtime_install::install(&data,&node_root,&version)),
+        Command::PiRuntimeStatus => {
+            println!("{}",serde_json::to_string_pretty(&client_runtime::status(&data)?)?);
             Ok(())
         }
         Command::Serve { port, desktop } => runtime.block_on(serve(data, stores, port, desktop)),
@@ -223,7 +257,6 @@ async fn serve(data: PathBuf, stores: Vec<ClientStore>, port: u16, desktop: bool
     let state = Arc::new(http::StateData {
         owner, local_mcp, projects, controllers, queue, api_catalog, webui_session, text_chats, agent_settings,
         pairing_lock: tokio::sync::Mutex::new(()),
-        long_calls: Arc::new(tokio::sync::Semaphore::new(2)),
     });
     let parent = if desktop {
         // This is a private inherited pipe, not stdout redirected to a log.

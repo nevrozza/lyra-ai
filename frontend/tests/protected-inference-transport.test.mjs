@@ -5,7 +5,7 @@ import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 
-const preload = fileURLToPath(new URL('../../crates/lyra-agent/src/server/compute-worker/inference.cjs', import.meta.url));
+const preload = fileURLToPath(new URL('../../crates/lyra-workspace/src/pi-runtime/inference.cjs', import.meta.url));
 
 test('protected inference keeps the original RPC stdout after Pi redirects ordinary stdout', { timeout: 10000 }, async t => {
   const script = `

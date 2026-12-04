@@ -15,7 +15,7 @@ type ToolActivity={name:string;phase:'generating'|'queued'|'executing'|'returned
 type Selection={id:string;mode?:Mode};
 type ChatRow=Selection&{name:string;turn_count:number;group_id?:string|null;status?:string|null};
 type Group={id:string;name:string;parallel:boolean};
-type Turn={mode:Mode;request_id:string;batch_id?:string;prompt:string;task_id?:string;node_id:string;model:string;status:string;text?:string|null;reasoning?:string;usage?:Record<string,number>|null;finish_reason?:string|null;error?:string|null;result_omitted?:boolean;progress?:{text:string;reasoning:string;truncated:boolean;phase?:string;tools?:ToolActivity[]}};
+type Turn={mode:Mode;request_id:string;batch_id?:string;prompt:string;task_id?:string;remote_project_id?:number|null;node_id:string;model:string;status:string;text?:string|null;reasoning?:string;usage?:Record<string,number>|null;finish_reason?:string|null;error?:string|null;result_omitted?:boolean;progress?:{text:string;reasoning:string;truncated:boolean;phase?:string;tools?:ToolActivity[]}};
 type ChatView={project_id:string;chat_id:string|null;chats:ChatRow[];groups?:Group[];turns:Turn[]};
 type Draft={text:string;mode?:Mode;node?:string;model?:string;request?:{id:string;fingerprint:string};error?:string};
 const empty:Draft={text:''};
@@ -144,8 +144,7 @@ export function LocalProjectChats({status,visible,compact,onManage}:{status?:Sta
        {!t.text&&!t.progress&&!t.error&&!t.result_omitted&&<p className="secondary">{t.status==='running'?(t.mode==='chat'?'Модель отвечает…':'Нода выполняет работу…'):t.status==='completed'?'Исполнение завершено без сохранённого текста.':labels[t.status]??t.status}</p>}
        {t.error&&<p className="settings-feedback" data-error="true">{t.error}</p>}
        {t.task_id&&t.status==='queued'&&<button type="button" className="unload" disabled={pending} onClick={()=>void resolveWork(t)}>Отменить сообщение</button>}
-       {t.task_id&&t.status==='unknown'&&(t.node_id.startsWith('api:')||t.node_id.startsWith('webui:'))&&<button type="button" className="unload" disabled={pending} onClick={()=>void resolveWork(t)}>Закрыть после проверки файлов</button>}
-       {t.status==='unknown'&&t.node_id.startsWith('pc:')&&<p className="secondary">Сверь исходное исполнение на Compute через reconcile_client_task.</p>}
+       {t.task_id&&(t.status==='unknown'||t.status==='attention')&&<button type="button" className="unload" disabled={pending} onClick={()=>void resolveWork(t)}>Закрыть после проверки файлов</button>}
       </div>
      </div>)}
     </div>

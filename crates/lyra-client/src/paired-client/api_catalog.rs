@@ -9,6 +9,8 @@ use super::api_chat::Chat;
 use std::sync::Arc;
 
 const MAX_PROFILES:usize=8;
+fn default_pi_context()->u32{8192}
+fn valid_pi_context(tokens:u32)->bool{(1024..=1<<20).contains(&tokens)}
 const MAX_BODY:u64=1024*1024;
 fn invalid(s:&str)->io::Error{io::Error::other(s)}
 pub(super) const OPENAI_BASE:&str="https://api.openai.com/v1";
@@ -17,7 +19,7 @@ pub(super) const OPENAI_BASE:&str="https://api.openai.com/v1";
 pub(super) enum Protocol{#[default] Compatible,Openai}
 #[derive(Clone,Deserialize,Serialize,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Profile{id:String,name:String,pub(super) base_url:String,pub(super) api_key:String,#[serde(default)] pub(super) protocol:Protocol}
+pub(super) struct Profile{id:String,name:String,pub(super) base_url:String,pub(super) api_key:String,#[serde(default)] pub(super) protocol:Protocol,#[serde(default="default_pi_context")] pub(super) pi_context_tokens:u32}
 #[derive(Clone,Default,Deserialize,Serialize)]
 #[serde(deny_unknown_fields)]
 struct Data{profiles:Vec<Profile>}
@@ -41,6 +43,7 @@ fn validate(p:&Profile)->io::Result<()>{
         ||p.api_key.len()>2048||p.api_key.bytes().any(|b|!(0x21..=0x7e).contains(&b))||base(&p.base_url)?!=p.base_url{
         return Err(invalid("Invalid API connection"));
     }
+    if !valid_pi_context(p.pi_context_tokens){return Err(invalid("Pi context must be between 1024 and 1048576 tokens"))}
     if p.protocol==Protocol::Openai&&(p.base_url!=OPENAI_BASE||p.api_key.is_empty()){return Err(invalid("OpenAI requires its official HTTPS endpoint and an API key"))}
     Ok(())
 }
@@ -76,7 +79,7 @@ impl Catalog{
     }
     pub(super) fn view(&self)->Value{
         let s=self.state.lock().expect("API catalog");
-        json!(s.data.profiles.iter().map(|p|json!({"id":format!("api:{}",p.id),"name":p.name,"base_url":p.base_url,"protocol":p.protocol,"has_key":!p.api_key.is_empty(),"models":s.models.get(&p.id),"probing":s.probing.contains(&p.id),"execution_enabled":false,"assignment_active":s.assignments.contains(&p.id),"chat_active":s.chats.get(&p.id).is_some_and(|c|c.active())})).collect::<Vec<_>>())
+        json!(s.data.profiles.iter().map(|p|json!({"id":format!("api:{}",p.id),"name":p.name,"base_url":p.base_url,"protocol":p.protocol,"pi_context_tokens":p.pi_context_tokens,"has_key":!p.api_key.is_empty(),"models":s.models.get(&p.id),"probing":s.probing.contains(&p.id),"execution_enabled":false,"assignment_active":s.assignments.contains(&p.id),"chat_active":s.chats.get(&p.id).is_some_and(|c|c.active())})).collect::<Vec<_>>())
     }
     pub(super) fn add(&self,input:Add)->io::Result<()>{
         let mut random=[0u8;16];getrandom::fill(&mut random).map_err(|_|invalid("Cannot generate API connection ID"))?;
@@ -87,11 +90,21 @@ impl Catalog{
             }
             Protocol::Compatible=>base(input.base_url.trim())?,
         };
-        let p=Profile{id:random.iter().map(|b|format!("{b:02x}")).collect(),name:input.name.trim().to_owned(),base_url,api_key:input.api_key,protocol:input.protocol};
+        let p=Profile{id:random.iter().map(|b|format!("{b:02x}")).collect(),name:input.name.trim().to_owned(),base_url,api_key:input.api_key,protocol:input.protocol,pi_context_tokens:default_pi_context()};
         validate(&p)?;
         let mut s=self.state.lock().expect("API catalog");
         if s.data.profiles.len()>=MAX_PROFILES{return Err(invalid("API connection limit reached"))}
         let mut next=s.data.clone();next.profiles.push(p);self.store.write(&next)?;s.data=next;Ok(())
+    }
+    pub(super) fn set_pi_context(&self,id:&str,tokens:u32)->io::Result<()>{
+        if !valid_pi_context(tokens){return Err(invalid("Pi context must be between 1024 and 1048576 tokens"))}
+        let id=parse_id(id)?;let mut s=self.state.lock().expect("API catalog");
+        if s.assignments.contains(id)||s.probing.contains(id)||s.chats.get(id).is_some_and(|c|c.active()){
+            return Err(invalid("Stop and wait for the API connection before editing Pi context"))
+        }
+        let mut next=s.data.clone();
+        let p=next.profiles.iter_mut().find(|p|p.id==id).ok_or_else(||invalid("Unknown API connection"))?;
+        p.pi_context_tokens=tokens;self.store.write(&next)?;s.data=next;Ok(())
     }
     pub(super) fn remove(&self,id:&str)->io::Result<()>{
         let id=parse_id(id)?;let mut s=self.state.lock().expect("API catalog");
@@ -106,12 +119,12 @@ impl Catalog{
         Ok(s.chats.get(id).map(|c|c.view()).unwrap_or_else(||json!({"model":null,"turns":[]})))
     }
     pub(super) fn contains(&self,id:&str)->bool{parse_id(id).is_ok_and(|id|self.state.lock().expect("API catalog").data.profiles.iter().any(|p|p.id==id))}
-    pub(super) fn chat_start(&self,id:&str,model:String,prompt:String,request_id:String,options:super::api_stream::Options,scope:Option<super::api_workspace::Scope>,authorize:impl FnOnce(&super::api_workspace::Scope)->io::Result<super::api_workspace::Access>)->io::Result<Value>{
+    pub(super) fn chat_start(&self,id:&str,model:String,prompt:String,request_id:String,options:super::api_stream::Options)->io::Result<Value>{
         let id=parse_id(id)?;let mut s=self.state.lock().expect("API catalog");
         let profile=s.data.profiles.iter().find(|p|p.id==id).cloned().ok_or_else(||invalid("Unknown API connection"))?;
         if !s.models.get(id).is_some_and(|models|models.contains(&model)){return Err(invalid("Discover and select a model from this API connection first"))}
         if s.assignments.contains(id){return Err(invalid("API connection is reserved by a queued assignment"))}
-        s.chats.entry(id.to_owned()).or_default().start(profile,model,prompt,request_id,options,scope,authorize)
+        s.chats.entry(id.to_owned()).or_default().start(profile,model,prompt,request_id,options)
     }
     pub(super) fn chat_stop(&self,id:&str,request_id:&str)->io::Result<()>{
         let id=parse_id(id)?;let s=self.state.lock().expect("API catalog");
@@ -205,7 +218,7 @@ mod tests{
                     write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
                 }
             });
-            let p=Profile{id:"a".repeat(32),name:"Test".into(),base_url:format!("http://{endpoint}/api"),api_key:"test-secret".into(),protocol:Protocol::Compatible};
+            let p=Profile{id:"a".repeat(32),name:"Test".into(),base_url:format!("http://{endpoint}/api"),api_key:"test-secret".into(),protocol:Protocol::Compatible,pi_context_tokens:8192};
             let result=discover(&p);
             server.join().unwrap();
             if redirect{assert!(result.is_err());assert!(destination.accept().is_err());}
@@ -249,8 +262,8 @@ mod tests{
         c.state.lock().unwrap().models.insert(parse_id(&id).unwrap().to_owned(),vec!["model-a".into()]);
         for i in 0..2{
             let request_id=format!("request-{i}");
-            c.chat_start(&id,"model-a".into(),"question".into(),request_id.clone(),Default::default(),None,|_|panic!("text chat must not acquire workspace")).unwrap();
-            c.chat_start(&id,"model-a".into(),"question".into(),request_id.clone(),Default::default(),None,|_|panic!("text chat must not acquire workspace")).unwrap();
+            c.chat_start(&id,"model-a".into(),"question".into(),request_id.clone(),Default::default()).unwrap();
+            c.chat_start(&id,"model-a".into(),"question".into(),request_id.clone(),Default::default()).unwrap();
             tokio::time::timeout(Duration::from_secs(8),async{
                 loop{
                     let view=c.chat_view(&id).unwrap();

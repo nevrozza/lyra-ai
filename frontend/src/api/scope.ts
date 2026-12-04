@@ -22,16 +22,7 @@ export function scopedRead(scope: Scope, path: string): { path: string; headers:
     if (path === '/dashboard/snapshot') throw new Error('Local snapshots use SSE');
     return { path, headers: {} };
   }
-  if (!validDevice(scope.device)) throw new Error('Invalid enrollment');
-  if (scope.epoch) return {
-    path: '/client-api' + path,
-    headers: { 'X-Lyra-Dashboard-Epoch': scope.epoch },
-  };
-  if (!isHistoryPath(path)) throw new Error('Клиент не в сети');
-  return {
-    path: '/local/client-history' + path,
-    headers: { 'X-Lyra-Dashboard-Device': scope.device },
-  };
+  throw new Error('Проекты клиента доступны только в Lyra Client');
 }
 
 const projectWrites = new Set([
@@ -51,16 +42,7 @@ export type ProjectWrite =
 export function scopedWrite(scope: Scope, path: ProjectWrite, body: unknown) {
   if (!projectWrites.has(path)) throw new Error('Unsupported project mutation');
   if (scope.kind === 'local') return { path, headers: {} as Record<string, string> };
-  if (!validDevice(scope.device) || !scope.epoch) throw new Error('Клиент не в сети');
-  if (path === '/projects' || path === '/projects/pick-folder')
-    throw new Error('Регистрация проектов доступна только в Lyra Client');
-  if (path === '/projects/archive' || path === '/projects/archive/delete') {
-    const target = body as { project_session_id?: number; group_id?: number; archived_chats_only?: boolean } | null;
-    if (!target?.project_session_id && !target?.group_id &&
-        !(path === '/projects/archive/delete' && target?.archived_chats_only))
-      throw new Error('Нельзя изменить зарегистрированный проект клиента');
-  }
-  return { path: '/client-api' + path, headers: { 'X-Lyra-Dashboard-Epoch': scope.epoch } };
+  throw new Error('Проекты клиента доступны только в Lyra Client');
 }
 export function chatKey(scope: Scope, project: number, chat: number) {
   // Drafts/receipts survive reconnect of the same enrollment, but never mix devices.

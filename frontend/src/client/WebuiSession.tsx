@@ -10,10 +10,13 @@ export function WebuiSession({status,onClose}:{status?:Status;onClose?():void}){
  const [origin,setOrigin]=useState(''),[selected,setSelected]=useState('');
  const [mode,setMode]=useState<'json'|'stream'|'tools'>('stream');
  const [showChat,setShowChat]=useState(false);
+ const [context,setContext]=useState('');
  const s=status?.webui_session;
  const disabled=!s||action.pending||s.busy;
  const model=s?.models?.includes(selected)?selected:s?.models?.[0]??'';
  const d=s?.diagnostic;
+ const tokens=Number(context||s?.pi_context_tokens||8192);
+ const contextValid=Number.isInteger(tokens)&&tokens>=1024&&tokens<=1048576;
  const labels:Record<string,string>={running:'Выполняется',stopping:'Останавливается',passed:'Тест пройден',unexpected_text:'Ответ получен, но отличается от ожидаемого',incomplete:'Неполный ответ',failed:'Ошибка',cancelled:'Остановлено локально'};
  return <NodeCard name="Open WebUI" type="Вход через браузер · Tether" state={s?.chat_active||s?.project_active?'Генерация…':s?.busy?'Проверка…':s?.signed_in?'Сессия сохранена':s?.login_pending?'Ожидает входа':'Новое подключение'} address={s?.origin} expanded={!s?.signed_in}>
   <p className="secondary">Нативный вход по протоколу Tether: браузер, SSO и PKCE. Без копирования пароля, cookies или API-ключа. После разрешения в настройках проекта нода доступна в общем режиме Chat. Для Work нужна успешная проверка tool calling конкретной модели и отдельное разрешение проекта.</p>
@@ -34,6 +37,8 @@ export function WebuiSession({status,onClose}:{status?:Status;onClose?():void}){
    </div>
    <button disabled={!s.models?.length&&!s.chat_active&&!showChat} onClick={()=>setShowChat(old=>!old)}>{showChat?'Скрыть чат':'Открыть чат'}</button>
    {showChat&&<ApiChat key={s.origin??'webui'} webui connection={{id:'webui-native',name:'Open WebUI',base_url:s.origin??'',protocol:'compatible',has_key:false,models:s.models,probing:false,execution_enabled:false,chat_active:s.chat_active,assignment_active:s.busy&&!s.chat_active}}/>}
+   <div className="react-editor-body"><label>Контекст Pi (токены)<input type="number" min={1024} max={1048576} value={context||String(s.pi_context_tokens??8192)} onChange={e=>setContext(e.target.value)} disabled={disabled}/></label>
+   <p className="secondary">Локальное окно контекста для проектных Chat и Work. Укажи поддерживаемый моделью размер.</p><button className="unload" disabled={disabled||!contextValid||tokens===(s.pi_context_tokens??8192)} onClick={()=>void action.perform("/local/webui-session",{action:"set_pi_context",tokens})}>Сохранить контекст</button></div>
    {!!s.work_models?.length&&<p className="secondary">Проверены для Work: {s.work_models.join(", ")}</p>}
    {!!s.models?.length&&<div className="client-item react-editor-body">
     <strong>Диагностика генерации</strong>

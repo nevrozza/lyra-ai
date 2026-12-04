@@ -11,16 +11,11 @@ test('identical project IDs in separate scopes never share a query identity', ()
   assert.notDeepEqual(scopeKey(remote), scopeKey({ ...remote, epoch: 'epoch-2' }));
   assert.notDeepEqual(scopeKey(remote), scopeKey({ ...remote, device: 'b'.repeat(64) }));
 });
-test('client reads use only their explicit epoch or enrollment', () => {
-  assert.deepEqual(scopedRead(remote, '/projects/1/sessions/2'), {
-    path: '/client-api/projects/1/sessions/2', headers: { 'X-Lyra-Dashboard-Epoch': 'epoch-1' },
-  });
-  assert.deepEqual(scopedRead({ ...remote, epoch: null }, '/projects'), {
-    path: '/local/client-history/projects', headers: { 'X-Lyra-Dashboard-Device': device },
-  });
-  assert.throws(() => scopedRead({ ...remote, epoch: null }, '/dashboard/snapshot'));
-  assert.throws(() => scopedRead(remote, '/metrics'));
-  assert.throws(() => scopedRead(remote, '/projects/../local/status'));
+test('retired client scopes cannot read PC project endpoints', () => {
+  assert.throws(() => scopedRead(remote, '/projects/1/sessions/2'));
+  assert.throws(() => scopedRead({ ...remote, epoch: null }, '/projects'));
+  assert.throws(() => scopedRead(remote, '/dashboard/snapshot'));
+  assert.deepEqual(scopedRead(localScope, '/projects'), { path: '/projects', headers: {} });
 });
 test('navigation preserves the selected client across every tab', () => {
   assert.equal(dashboardLocation('models', device), '/?view=models&client=' + device);

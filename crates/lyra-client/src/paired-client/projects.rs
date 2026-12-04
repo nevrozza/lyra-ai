@@ -4,7 +4,7 @@ use std::{collections::{BTreeMap,BTreeSet}, fs, io::{self, Read}, path::{Path, P
 use tokio::sync::watch;
 use serde_json::{Value, json};
 
-use lyra_protocol::client_link::Project;
+use lyra_protocol::workspace_manifest::RemoteRoot as Project;
 use serde::{Deserialize, Serialize};
 
 use super::{workspace_policy::WorkspaceProfile, node, remote_fs, remote_workspaces};
@@ -266,6 +266,20 @@ impl Live {
     pub(super) fn epoch(&self)->io::Result<(Option<super::node_access::Admission>,watch::Receiver<Arc<Vec<Approved>>>)>{
         let _local=self.local.lock().expect("local projects");
         Ok((super::node_access::Admission::capture_optional()?,self.updates.subscribe()))
+    }
+
+    pub(super) fn compute_work_access(&self,project:&str,node:&str)->io::Result<(super::node_access::Admission,PathBuf,remote_fs::Root,bool)>{
+        let local=self.local.lock().expect("local projects");
+        if !valid_node_id(node)||!local.registry.entries.iter().any(|e|e.id==project&&e.enabled&&e.worker_nodes.contains(node)){
+            return Err(invalid("Compute is not authorized for this project"))
+        }
+        let admission=super::node_access::Admission::capture_optional()?.ok_or_else(||invalid("Workspace access is disabled"))?;
+        let approved=self.updates.borrow();
+        let entry=approved.iter().find(|p|p.project.id==project).ok_or_else(||invalid("Project not approved"))?;
+        let root=entry.profile.root.clone();
+        let guard=entry.guard.duplicate(&root)?;
+        admission.check()?;
+        Ok((admission,root,guard,entry.profile.native_checks))
     }
 
     /// API data egress is a distinct owner grant, never inherited from a PC

@@ -1,6 +1,5 @@
-//! Per-run inference broker for compute-only Pi. The worker has no reason
-//! to know engine URLs/credentials or to reach the network. All messages
-//! use its existing private stdio channel; there is no new HTTP listener.
+//! Bounded upstream SSE relay for paired inference. Real engine endpoints
+//! and credentials remain on Compute; no Pi process is launched here.
 use std::{io::Read, net::SocketAddrV4, time::Duration};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -15,16 +14,11 @@ const CHUNK: usize = 16 * 1024;
 // another provider request until that blocking connection actually exits.
 static UPSTREAM_SLOT: Semaphore = Semaphore::const_new(1);
 
-pub(super) const PRELOAD: &str = include_str!("compute-worker/inference.cjs");
-pub(super) const BASE_URL: &str = "http://lyra-inference.invalid/v1";
-pub(super) const TOKEN: &str = "lyra-compute-broker";
-
 pub(super) struct Broker {
     provider: PiProvider,
     endpoint: String,
     model: String,
     active: Option<(u64, mpsc::Receiver<Value>)>,
-    last_id: u64,
     upstream: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -44,29 +38,7 @@ impl Broker {
             endpoint: format!("http://{addr}/v1/chat/completions"),
             model: model.to_owned(),
             active: None,
-            last_id: 0,
             upstream: None,
-        })
-    }
-
-    pub(super) async fn handle(&mut self, event: &Value) -> Result<Value, String> {
-        let id = event["id"].as_u64().ok_or("Invalid inference RPC id")?;
-        if id <= self.last_id { return Err("Inference RPC ids must increase".into()); }
-        self.last_id = id;
-        let result = match event["operation"].as_str() {
-            Some("start") => self.start(id, event["body"].clone()).await,
-            Some("pull") => self.pull(event["request"].as_u64()).await,
-            Some("cancel") => {
-                if self.active.as_ref().is_some_and(|(key, _)| Some(*key) == event["request"].as_u64()) {
-                    self.active.take();
-                }
-                Ok(json!({"done": true}))
-            }
-            _ => Err("Unsupported inference operation".into()),
-        };
-        Ok(match result {
-            Ok(value) => json!({"type":"lyra_inference_reply","id":id,"ok":true,"result":value}),
-            Err(error) => json!({"type":"lyra_inference_reply","id":id,"ok":false,"error":error}),
         })
     }
 
@@ -159,7 +131,7 @@ impl Broker {
             }
         }
     }
-    // For paired text, retain the physical execution reservation until
+    // Retain the physical execution reservation until
     // the blocking upstream worker has actually exited. Dropping only the
     // stream receiver is not a completion/cancellation acknowledgment.
     pub(super) async fn drain(mut self)->Result<(),String>{
@@ -171,7 +143,7 @@ impl Broker {
     }
 }
 
-fn validate_body(body: &Value, model: &str) -> Result<(), String> {
+pub(super) fn validate_body(body: &Value, model: &str) -> Result<(), String> {
     let map = body.as_object().ok_or("Expected inference JSON object")?;
     if body["model"].as_str() != Some(model) {
         return Err("Inference model must match the admitted worker model".into());
@@ -193,54 +165,7 @@ fn validate_body(body: &Value, model: &str) -> Result<(), String> {
     if body.get("n").is_some_and(|n| n.as_u64() != Some(1)) {
         return Err("Compute inference supports one completion per request".into());
     }
-    // The local model may propose function calls for Pi, but must never
-    // request engine-hosted web/search/shell tools or a provider connector.
-    if let Some(tools) = body.get("tools") {
-        let tools = tools.as_array().ok_or("Expected function tool definitions")?;
-        if tools.iter().any(|tool| tool["type"] != "function"
-            || tool.as_object().is_none_or(|fields| fields.keys().any(|key| !["type", "function"].contains(&key.as_str())))
-            || !tool["function"]["name"].is_string()) {
-            return Err("Only client-side function tools are permitted in compute inference".into());
-        }
-    }
-    if let Some(choice) = body.get("tool_choice") {
-        let valid = matches!(choice.as_str(), Some("auto" | "none" | "required"))
-            || (choice["type"] == "function" && choice["function"]["name"].is_string()
-                && choice.as_object().is_some_and(|fields| fields.keys().all(|key| ["type", "function"].contains(&key.as_str()))));
-        if !valid { return Err("Unsupported compute inference tool choice".into()); }
-    }
-    let messages = body["messages"].as_array().ok_or("Expected chat messages")?;
-    // Remote media URLs can induce a server-side network fetch. Permit only
-    // text and inline base64 images in chat content.
-    for message in messages {
-        let message = message.as_object().ok_or("Invalid chat message")?;
-        if message.keys().any(|key| !["role","content","name","tool_call_id","tool_calls","function_call",
-            "reasoning_content","reasoning","reasoning_details","reasoning_opaque","refusal"].contains(&key.as_str()))
-            || !message.get("role").and_then(Value::as_str).is_some_and(|role|
-                matches!(role, "system" | "developer" | "user" | "assistant" | "tool" | "function"))
-        {
-            return Err("Unsupported compute chat message fields or role".into());
-        }
-        if let Some(content) = message.get("content") {
-            match content {
-                Value::String(_) | Value::Null => {}
-                Value::Array(parts) => {
-                    for part in parts {
-                        match part["type"].as_str() {
-                            Some("text") if part["text"].is_string() && part.as_object().is_some_and(|fields| fields.keys().all(|key| ["type", "text"].contains(&key.as_str()))) => {}
-                            Some("image_url") if part.as_object().is_some_and(|fields| fields.keys().all(|key| ["type", "image_url"].contains(&key.as_str())))
-                                && part["image_url"].as_object().is_some_and(|fields| fields.keys().all(|key| ["url", "detail"].contains(&key.as_str())))
-                                && part["image_url"]["url"].as_str().is_some_and(|url|
-                                ["data:image/png;base64,","data:image/jpeg;base64,","data:image/webp;base64,","data:image/gif;base64,"]
-                                    .iter().any(|prefix| url.starts_with(prefix))) => {}
-                            _ => return Err("Only text and inline images are permitted in compute inference".into()),
-                        }
-                    }
-                }
-                _ => return Err("Unsupported chat content".into()),
-            }
-        }
-    }
+    lyra_protocol::client_link::validate_completion_content(body)?;
     if serde_json::to_vec(body).map_err(|_| "Invalid inference request")?.len() > REQUEST_LIMIT {
         return Err("Inference request exceeds transport limit".into());
     }

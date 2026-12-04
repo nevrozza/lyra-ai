@@ -1,4 +1,4 @@
-//! Bounded, symmetric RPC over an already authenticated, encrypted byte stream.
+//! Bounded Client-to-Compute RPC over an authenticated, encrypted byte stream.
 //! This layer does not establish trust or open sockets. The transport adapter
 //! must finish pairing/authentication before starting a Link. A Link is one
 //! connection epoch: never transfer outstanding calls to a replacement stream.
@@ -11,7 +11,7 @@ use tokio::{
     sync::{mpsc, oneshot, watch},
 };
 
-const VERSION: u16 = 1;
+const VERSION: u16 = 2;
 static NEXT_LOCAL_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 // Existing Node frames are bounded to 32 MiB. Allow room for the link envelope.
 const MAX_FRAME: usize = 32 * 1024 * 1024 + 64 * 1024;
@@ -40,48 +40,93 @@ pub enum Role { Client, Compute }
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
     Mcp { message: Value },
-    // Initial or additive epoch manifest; the host never interprets these paths locally.
-    Projects { projects: Vec<Project> },
+    // Initial or additive epoch inference grants. Never names or paths.
+    InferenceGrants { project_ids: Vec<String> },
     // Fixed provider lifecycle operations, not a command or path surface.
     EngineControl { engine: Engine, action: EngineAction },
-    // Stateless text inference, no project session or workspace tools.
-    TextStart { stream_id:String, project_id:String, model:String, messages:Vec<TextMessage> },
+    // Client-owned agent completion; shares text stream admission and cleanup.
+    InferencePlan { project_id:String, model:String, work:bool },
+    InferenceStart { stream_id:String, project_id:String, model:String, context_tokens:u32, work:bool, body:Value },
     TextPoll { stream_id:String },
     TextStop { stream_id:String },
-    // Identifiers refer to client-owned, already approved projects. A compute
-    // peer cannot submit a path or change local workspace authorization.
-    OpenWorkspace { project_id: String },
-    Workspace { session_id: u64, message: Value },
-    CloseWorkspace { session_id: u64 },
 }
 
-#[derive(Clone,Debug,Serialize,Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TextMessage {pub role:TextRole,pub content:String}
-#[derive(Clone,Copy,Debug,Serialize,Deserialize,PartialEq,Eq)]
-#[serde(rename_all="snake_case")]
-pub enum TextRole{System,User,Assistant}
-pub const TEXT_CONTEXT_BYTES:usize=128*1024;
 fn text_id(s:&str)->bool{s.len()==32&&s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))}
-pub fn valid_text_request(stream:&str,project:&str,model:&str,messages:&[TextMessage])->bool{
-    let turns=if messages.first().is_some_and(|m|m.role==TextRole::System){
-        if messages[0].content.len()>48*1024{return false}
-        &messages[1..]
-    }else{messages};
-    text_id(stream)&&text_id(project)&&!model.trim().is_empty()&&model.len()<=512&&!model.chars().any(char::is_control)
-        &&!turns.is_empty()&&turns.len()<=129&&turns.len()%2==1
-        &&turns.iter().enumerate().all(|(i,m)|m.role==if i%2==0{TextRole::User}else{TextRole::Assistant})
-        &&messages.iter().all(|m|!m.content.contains('\0'))
-        &&messages.last().is_some_and(|m|!m.content.trim().is_empty()&&m.content.len()<=12000)
-        &&serde_json::to_vec(messages).is_ok_and(|bytes|bytes.len()<=TEXT_CONTEXT_BYTES)
+
+pub fn valid_inference_grants(ids:&[String])->bool{
+    ids.len()<=64&&ids.iter().all(|id|text_id(id))
+        &&ids.iter().collect::<std::collections::BTreeSet<_>>().len()==ids.len()
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct Project {
-    pub id: String,
-    pub name: String,
-    pub root: String,
+/// Accept only inline image data. Remote URLs, uploaded file references and
+/// arbitrary media types must not turn a model call into a provider fetch.
+pub fn valid_inline_image(url:&str)->bool{
+    ["data:image/png;base64,","data:image/jpeg;base64,","data:image/webp;base64,","data:image/gif;base64,"]
+        .iter().any(|prefix|url.strip_prefix(prefix).is_some_and(|data|!data.is_empty()&&data.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'+'|b'/'|b'='))))
+}
+
+/// Shared nested Chat Completions validation for every protected Pi target.
+/// This deliberately does not validate engine-owned top-level options.
+pub fn validate_completion_content(body:&Value)->Result<(),String>{
+    // The local model may propose function calls for Pi, but must never
+    // request engine-hosted web/search/shell tools or a provider connector.
+    if let Some(tools) = body.get("tools") {
+        let tools = tools.as_array().ok_or("Expected function tool definitions")?;
+        if tools.len()>64 || tools.iter().any(|tool| tool["type"] != "function"
+            || tool.as_object().is_none_or(|fields| fields.keys().any(|key| !["type", "function"].contains(&key.as_str())))
+            || !tool["function"]["name"].is_string()) {
+            return Err("Only client-side function tools are permitted in inference".into());
+        }
+    }
+    if let Some(choice) = body.get("tool_choice") {
+        let valid = matches!(choice.as_str(), Some("auto" | "none" | "required"))
+            || (choice["type"] == "function" && choice["function"]["name"].is_string()
+                && choice.as_object().is_some_and(|fields| fields.keys().all(|key| ["type", "function"].contains(&key.as_str()))));
+        if !valid { return Err("Unsupported inference tool choice".into()); }
+    }
+    let messages = body["messages"].as_array().ok_or("Expected chat messages")?;
+    if messages.is_empty() || messages.len()>1024 {return Err("Expected bounded chat messages".into());}
+    // Remote media URLs can induce a server-side network fetch. Permit only
+    // text and inline base64 images in chat content.
+    for message in messages {
+        let message = message.as_object().ok_or("Invalid chat message")?;
+        if message.keys().any(|key| !["role","content","name","tool_call_id","tool_calls","function_call",
+            "reasoning_content","reasoning","reasoning_details","reasoning_opaque","refusal"].contains(&key.as_str()))
+            || !message.get("role").and_then(Value::as_str).is_some_and(|role|
+                matches!(role, "system" | "developer" | "user" | "assistant" | "tool" | "function"))
+        {
+            return Err("Unsupported chat message fields or role".into());
+        }
+        if let Some(content) = message.get("content") {
+            match content {
+                Value::String(_) | Value::Null => {}
+                Value::Array(parts) => {
+                    for part in parts {
+                        match part["type"].as_str() {
+                            Some("text") if part["text"].is_string() && part.as_object().is_some_and(|fields| fields.keys().all(|key| ["type", "text"].contains(&key.as_str()))) => {}
+                            Some("image_url") if part.as_object().is_some_and(|fields| fields.keys().all(|key| ["type", "image_url"].contains(&key.as_str())))
+                                && part["image_url"].as_object().is_some_and(|fields| fields.keys().all(|key| ["url", "detail"].contains(&key.as_str())))
+                                && part["image_url"]["url"].as_str().is_some_and(|url|
+                                valid_inline_image(url)) => {}
+                            _ => return Err("Only text and inline images are permitted in inference".into()),
+                        }
+                    }
+                }
+                _ => return Err("Unsupported chat content".into()),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Bounded completion payload, not a provider URL or execution request.
+pub fn valid_inference_request(stream:&str,project:&str,model:&str,body:&Value)->bool{
+    text_id(stream)&&text_id(project)&&!model.trim().is_empty()&&model.len()<=512
+        &&!model.chars().any(char::is_control)
+        &&body.as_object().is_some_and(|fields|fields.keys().all(|key|
+            matches!(key.as_str(),"messages"|"tools"|"tool_choice"|"parallel_tool_calls"|"stream_options"|"temperature"|"top_p"|"stop")))
+        &&validate_completion_content(body).is_ok()
+        &&serde_json::to_vec(body).is_ok_and(|bytes|bytes.len()<=8*1024*1024)
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -99,17 +144,12 @@ pub fn valid_device_name(name: &str) -> bool {
 impl Request {
     fn allowed_from(&self, role: Role) -> bool {
         match (role, self) {
-            (Role::Client, Self::Mcp { message }) => message.is_object(),
-            (Role::Client, Self::Projects { projects }) => projects.len() <= 64,
+            (Role::Client, Self::Mcp { message }) => message["jsonrpc"]=="2.0"&&message["method"]=="tools/call"&&message["params"]["name"]=="inspect",
+            (Role::Client, Self::InferenceGrants { project_ids }) => valid_inference_grants(project_ids),
             (Role::Client, Self::EngineControl { .. }) => true,
-            (Role::Client, Self::TextStart{stream_id,project_id,model,messages})=>valid_text_request(stream_id,project_id,model,messages),
+            (Role::Client, Self::InferencePlan{project_id,model,..})=>text_id(project_id)&&!model.trim().is_empty()&&model.len()<=512&&!model.chars().any(char::is_control),
+            (Role::Client, Self::InferenceStart{stream_id,project_id,model,context_tokens,body,..})=>(256..=1<<20).contains(context_tokens)&&valid_inference_request(stream_id,project_id,model,body),
             (Role::Client, Self::TextPoll{stream_id}|Self::TextStop{stream_id})=>text_id(stream_id),
-            (Role::Compute, Self::OpenWorkspace { project_id }) =>
-                !project_id.is_empty() && project_id.len() <= 64
-                    && project_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
-            (Role::Compute, Self::Workspace { session_id, message }) =>
-                *session_id != 0 && message.is_object(),
-            (Role::Compute, Self::CloseWorkspace { session_id }) => *session_id != 0,
             _ => false,
         }
     }
@@ -278,7 +318,7 @@ impl Handle {
         let receiver = {
             let mut state = shared.state.lock().expect("link state");
             if state.closed { return Err(disconnected()); }
-            let manifest = matches!(&request, Request::Projects { .. });
+            let manifest = matches!(&request, Request::InferenceGrants { .. });
             let has_manifest = state.pending.values().any(|call| call.manifest);
             let ordinary = state.pending.values().filter(|call| !call.manifest).count();
             if state.pending.len() >= MAX_CALLS || (shared.role == Role::Client &&
@@ -447,8 +487,8 @@ async fn receive(
                     if state.incoming >= MAX_CALLS { return Err(invalid("Lyra link peer exceeded request capacity")); }
                     state.incoming += 1;
                 }
-                // Never wait for handlers here: a long MCP wait can depend
-                // on an RPC in the opposite direction on this same stream.
+                // Never wait for handlers here; an inspection or engine
+                // operation must not stall frame reception.
                 incoming.try_send(Incoming { request, reply: Reply { id, shared: Some(shared.clone()) } })
                     .map_err(|_| invalid("Lyra link incoming queue overflow"))?;
             }
@@ -501,17 +541,46 @@ mod removed_chat_tests{
 #[cfg(test)]
 mod text_stream_tests{
     use super::*;
-    #[test]fn text_requests_are_client_only_and_text_only(){
-        let id="a".repeat(32);let project="b".repeat(32);
-        let messages=vec![TextMessage{role:TextRole::User,content:"Question".into()}];
-        let request=Request::TextStart{stream_id:id.clone(),project_id:project.clone(),model:"model".into(),messages};
-        assert!(request.allowed_from(Role::Client));assert!(!request.allowed_from(Role::Compute));
-        assert!(!Request::TextPoll{stream_id:"bad".into()}.allowed_from(Role::Client));
-        let invalid=serde_json::json!({"operation":"text_start","stream_id":id,"project_id":project,"model":"model","messages":[{"role":"user","content":"hello","tools":[]}]});
-        assert!(serde_json::from_value::<Request>(invalid).is_err());
-        let valid=vec![TextMessage{role:TextRole::System,content:"global".into()},TextMessage{role:TextRole::User,content:"question".into()}];
-        assert!(valid_text_request(&"a".repeat(32),&"b".repeat(32),"model",&valid));
-        let invalid=vec![TextMessage{role:TextRole::Assistant,content:"not a user".into()}];
-        assert!(!valid_text_request(&"a".repeat(32),&"b".repeat(32),"model",&invalid));
+    #[test]fn agent_inference_is_client_only_and_rejects_provider_overrides(){
+        let stream="a".repeat(32);let project="b".repeat(32);
+        let mut body=serde_json::json!({"messages":[{"role":"user","content":"Question"},{"role":"assistant","tool_calls":[{"id":"call","type":"function","function":{"name":"read","arguments":"{}"}}]},{"role":"tool","tool_call_id":"call","content":"result"}],"tools":[{"type":"function","function":{"name":"read","parameters":{"type":"object"}}}]});
+        let request=Request::InferenceStart{stream_id:stream.clone(),project_id:project.clone(),model:"example".into(),context_tokens:8192,work:true,body:body.clone()};
+        assert!(request.allowed_from(Role::Client));
+        assert!(!request.allowed_from(Role::Compute));
+        let plan=Request::InferencePlan{project_id:project.clone(),model:"example".into(),work:true};
+        assert!(plan.allowed_from(Role::Client));
+        assert!(!plan.allowed_from(Role::Compute));
+        let invalid=Request::InferenceStart{stream_id:stream.clone(),project_id:project.clone(),model:"example".into(),context_tokens:0,work:true,body:body.clone()};
+        assert!(!invalid.allowed_from(Role::Client));
+        for key in ["model","base_url","api_key","max_tokens","chat_template_kwargs","stream"]{
+            body[key]=serde_json::json!("override");
+            assert!(!valid_inference_request(&stream,&project,"example",&body));
+            body.as_object_mut().unwrap().remove(key);
+        }
     }
+    #[test]fn retired_agent_and_reverse_file_operations_are_not_wire_variants(){
+        for wire in [
+            serde_json::json!({"operation":"open_workspace","project_id":"a".repeat(32)}),
+            serde_json::json!({"operation":"workspace","session_id":1,"message":{"tool":"read","path":"private"}}),
+            serde_json::json!({"operation":"close_workspace","session_id":1}),
+            serde_json::json!({"operation":"text_start","stream_id":"a".repeat(32),"project_id":"b".repeat(32),"model":"model","messages":[]}),
+            serde_json::json!({"operation":"projects","projects":[]}),
+        ]{assert!(serde_json::from_value::<Request>(wire).is_err());}
+        let retired=Request::Mcp{message:serde_json::json!({"jsonrpc":"2.0","method":"tools/call","params":{"name":"enqueue_project_tasks"}})};
+        assert!(!retired.allowed_from(Role::Client));
+        assert!(!retired.allowed_from(Role::Compute));
+        let inspect=Request::Mcp{message:serde_json::json!({"jsonrpc":"2.0","method":"tools/call","params":{"name":"inspect","arguments":{}}})};
+        assert!(inspect.allowed_from(Role::Client));assert!(!inspect.allowed_from(Role::Compute));
+    }
+    #[test]fn grants_allow_only_unique_opaque_project_ids(){
+        let id="a".repeat(32);
+        let grants=Request::InferenceGrants{project_ids:vec![id.clone()]};
+        assert!(grants.allowed_from(Role::Client));assert!(!grants.allowed_from(Role::Compute));
+        assert!(valid_inference_grants(&[]));
+        assert!(!valid_inference_grants(&[id.clone(),id]));
+        assert!(!valid_inference_grants(&["/private/project".into()]));
+        assert!(!valid_inference_grants(&["A".repeat(32)]));
+        assert!(serde_json::from_value::<Request>(serde_json::json!({"operation":"inference_grants","project_ids":[],"root":"/private"})).is_err());
+    }
+
 }

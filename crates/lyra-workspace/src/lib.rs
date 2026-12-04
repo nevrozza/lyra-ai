@@ -6,6 +6,8 @@ pub mod skills;
 pub mod mcp_settings;
 pub mod data_paths;
 pub mod process_tree;
+pub mod pi_runtime;
+pub mod pi_process;
 pub mod remote_fs;
 pub mod sandbox;
 pub mod storage;

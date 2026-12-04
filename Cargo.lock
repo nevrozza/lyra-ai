@@ -884,6 +884,7 @@ dependencies = [
  "http",
  "icu_normalizer",
  "libc",
+ "ring",
  "serde",
  "serde-saphyr",
  "serde_json",
