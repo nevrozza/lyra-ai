@@ -9,9 +9,9 @@
 :is(.compute-dashboard,.client-chat-surface) .react-message { content-visibility:visible; contain-intrinsic-size:none; background:none; padding:0; border-radius:0; gap:5px; font-size:.95rem; line-height:1.65; }
 :is(.compute-dashboard,.client-chat-surface) .react-message > .secondary { font-size:.74rem; }
 :is(.compute-dashboard,.client-chat-surface) .react-message[data-role="user"] { background:none; margin-inline:auto; }
-:is(.compute-dashboard,.client-chat-surface) .react-message[data-role="user"] > .project-markdown { justify-self:end; max-width:min(86%,650px); background:var(--surface-raised); padding:11px 15px; border-radius:15px 15px 4px 15px; }
+:is(.compute-dashboard,.client-chat-surface) .react-message[data-role="user"] > .compute-message-content { justify-self:end; max-width:min(86%,650px); background:var(--surface-raised); padding:11px 15px; border-radius:15px 15px 4px 15px; }
 :is(.compute-dashboard,.client-chat-surface) .react-message[data-role="user"] > .secondary { justify-self:end; }
-:is(.compute-dashboard,.client-chat-surface) .react-message[data-origin="orchestrator"] > .project-markdown { background:#282f27; border:1px solid #39483b; }
+:is(.compute-dashboard,.client-chat-surface) .react-message[data-origin="orchestrator"] > .compute-message-content { background:#282f27; border:1px solid #39483b; }
 :is(.compute-dashboard,.client-chat-surface) .react-message .project-markdown { font-size:.95rem; line-height:1.65; }
 :is(.compute-dashboard,.client-chat-surface) .react-composer { flex:none; width:min(calc(100% - 44px),var(--reading-width)); margin:0 auto 14px; padding:0; border:0; gap:5px; }
 .compute-composer-box { display:flex; align-items:flex-end; gap:8px; border:1px solid var(--line); border-radius:17px; padding:10px 11px 10px 14px; background:var(--surface-raised); }
@@ -43,8 +43,12 @@
 :is(.compute-dashboard,.client-chat-surface) .compute-history-message { position:relative; }
 :is(.compute-dashboard,.client-chat-surface) .compute-message-author { color:var(--text); font-size:.8rem; font-weight:600; }
 :is(.compute-dashboard,.client-chat-surface) .compute-history-message > .project-message-time { font-size:.68rem; color:var(--muted); justify-self:end; opacity:.7; }
-:is(.compute-dashboard,.client-chat-surface) .compute-message-actions { display:flex; justify-content:flex-start; }
-:is(.compute-dashboard,.client-chat-surface) .compute-history-message[data-role="user"] .compute-message-actions { justify-content:flex-end; }
+:is(.compute-dashboard,.client-chat-surface) .compute-message-content {position:relative;min-width:0;padding-right:40px;}
+:is(.compute-dashboard,.client-chat-surface) .react-message[data-role="user"] > .compute-message-content {padding-right:44px;}
+:is(.compute-dashboard,.client-chat-surface) .compute-message-actions {position:absolute;top:3px;right:5px;display:flex;align-items:center;justify-content:center;z-index:1;}
+:is(.compute-dashboard,.client-chat-surface) .compute-message-actions > .copy-action {display:grid;place-items:center;min-width:30px;min-height:30px;width:30px;height:30px;padding:0;border:1px solid transparent;border-radius:7px;background:transparent;color:var(--muted);box-shadow:none;}
+:is(.compute-dashboard,.client-chat-surface) .compute-message-actions > .copy-action:is(:hover,:focus-visible) {background:var(--surface-hover);color:var(--text);border-color:var(--line);}
+:is(.compute-dashboard,.client-chat-surface) .compute-message-actions > .copy-action:focus-visible {outline:2px solid var(--accent);outline-offset:1px;}
 :is(.compute-dashboard,.client-chat-surface) .compute-activity { gap:0; }
 :is(.compute-dashboard,.client-chat-surface) .project-tool-body > pre { max-width:100%; }
 :is(.compute-dashboard,.client-chat-surface) .react-live-chat { display:grid; gap:7px; }
@@ -53,8 +57,9 @@
 .lyra-workspace-location{font-size:.72rem;color:var(--muted);white-space:nowrap;}
 .lyra-phase-details,.lyra-live-tools{border:1px solid var(--line);border-radius:8px;padding:8px 10px;font-size:.8rem;}
 .lyra-elapsed{font-variant-numeric:tabular-nums;}
-:is(.compute-dashboard,.client-chat-surface) .compute-history-message .compute-message-actions{opacity:.55;transition:opacity .15s;}
-:is(.compute-dashboard,.client-chat-surface) .compute-history-message:is(:hover,:focus-within) .compute-message-actions{opacity:1;}
+:is(.compute-dashboard,.client-chat-surface) .compute-history-message .compute-message-actions{opacity:0;pointer-events:none;transition:opacity .15s;}
+:is(.compute-dashboard,.client-chat-surface) .compute-history-message:is(:hover,:focus-within) .compute-message-actions{opacity:1;pointer-events:auto;}
+@media(hover:none),(pointer:coarse){:is(.compute-dashboard,.client-chat-surface) .compute-history-message .compute-message-actions{opacity:1;pointer-events:auto;}}
 :is(.compute-dashboard,.client-chat-surface) .compute-composer-box textarea{overflow-y:auto;}
 @media(prefers-reduced-motion:reduce){:is(.compute-dashboard,.client-chat-surface) .compute-history-message .compute-message-actions{transition:none;}}
 
