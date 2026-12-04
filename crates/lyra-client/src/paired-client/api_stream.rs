@@ -284,7 +284,7 @@ pub(super) fn send_stream(url:&str,token:&str,protocol:Protocol,body:Value,tools
 
 /// Raw SSE is also consumed by Pi's SDK through the private Client broker.
 /// The caller supplies only an owner-validated endpoint and credential.
-pub(super) fn open_sse(url:&str,token:&str,body:Value,stop:&AtomicBool)->io::Result<impl Read>{
+pub(super) fn open_sse(url:&str,token:&str,body:Value,stop:&AtomicBool)->io::Result<impl Read + use<>>{
     cancelled(stop)?;
     let agent=ureq::AgentBuilder::new().try_proxy_from_env(false).redirects(0)
         .timeout_connect(Duration::from_secs(8)).timeout_read(Duration::from_secs(30))
