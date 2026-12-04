@@ -230,12 +230,25 @@ fn desktop_pipes() -> bool {
             && stat.assume_init().st_mode & libc::S_IFMT == libc::S_IFIFO }
     })
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+fn desktop_pipes() -> bool {
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetStdHandle(kind: u32) -> *mut c_void;
+        fn GetFileType(handle: *mut c_void) -> u32;
+    }
+    const FILE_TYPE_PIPE: u32 = 3;
+    [(-10i32) as u32, (-11i32) as u32].into_iter().all(|kind| unsafe {
+        GetFileType(GetStdHandle(kind)) == FILE_TYPE_PIPE
+    })
+}
+#[cfg(not(any(target_os = "macos", windows)))]
 fn desktop_pipes() -> bool { false }
 
 async fn serve(data: PathBuf, stores: Vec<ClientStore>, port: u16, desktop: bool) -> io::Result<()> {
     if desktop && !desktop_pipes() {
-        return Err(io::Error::other("Desktop mode requires macOS and private parent pipes"));
+        return Err(io::Error::other("Desktop mode requires macOS or Windows and private parent pipes"));
     }
     if port == 0 { return Err(io::Error::other("Use a nonzero loopback port")); }
     lyra_protocol::client_connection::init_connection_log(&data);
