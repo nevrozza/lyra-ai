@@ -19,6 +19,7 @@ export interface BenchmarkRecord {
   provider_performance?: ProviderSample;
   fixed_comparison?: FixedComparison;
   code_mode_benchmark?: AgentReport;
+  native_long_context?: { protocol: string; measured_at_unix: number; context_tokens: number; context_source: string; points: LongPoint[]; stopped_reason?: string };
 }
 export interface Aggregate {mean?:number;median?:number;min?:number;max?:number;samples?:number}
 export interface FixedComparison {

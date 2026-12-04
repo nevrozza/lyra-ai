@@ -31,36 +31,31 @@ export const BenchmarkResults = memo(function BenchmarkResults({ record, name, b
   const fixed = record.fixed_comparison?.protocol === 'benchmark_v5_fixed_4k' ? record.fixed_comparison : undefined;
   const summary = fixed?.status === 'complete' ? fixed.summary : undefined;
   const report = record.code_mode_benchmark;
+  const native = record.native_long_context;
   const overview=benchmarkSummary(record,rows.length);
   const date=(n:number|undefined)=>n!=null&&Number.isFinite(n)?new Date(n*1000).toLocaleString('ru-RU',{dateStyle:'short',timeStyle:'short'}):'';
   const maxContext=Math.max(0,...rows.filter(row=>row.approved).map(row=>row.context));
   const maxSpeed=Math.max(1,...rows.map(row=>Number.isFinite(row.output)?Math.max(0,row.output!):0));
   const [details,setDetails]=useState(false);
   const [tab,setTab]=useState<'quick'|'full'|'runtime'>('quick');
-  const [subtab,setSubtab]=useState<'performance'|'context'|'pi'>('performance');
+  const [subtab,setSubtab]=useState<'performance'|'context'>('performance');
   const estimate=useEstimate(name,details&&tab==='quick'&&subtab==='context').data;
-  const piStatus=record.pi_check===true?'Поддержка Pi подтверждена':record.pi_check===false||record.pi_check_error?'Поддержка Pi не подтверждена':'Поддержка Pi не проверена';
   return <div className="react-editor-body">
     <div className="benchmark-section-heading"><h3>Быстрый бенчмарк</h3><span className="secondary">{overview.quickState}</span></div>
     {(fixed?.measured_at_unix!=null||overview.contextDate!=null)&&<p className="secondary benchmark-summary-date">{[fixed?.measured_at_unix!=null?'4K: '+date(fixed.measured_at_unix):'',overview.contextDate!=null?'Контекст: '+date(overview.contextDate):''].filter(Boolean).join(' · ')}</p>}
-    <p className="secondary">{record.pi_check === true ? '✓ Поддержка Pi подтверждена' : record.pi_check === false || record.pi_check_error ? 'Поддержка Pi не подтверждена' : 'Поддержка Pi не проверена'}</p>
-    {record.pi_check_error && <p className="secondary">{record.pi_check_error}</p>}
     <SummaryFacts values={[
       ['Генерация · 4K',summary?.warm_observed_decode_tokens_per_second?.median!=null?fmt(summary.warm_observed_decode_tokens_per_second.median)+' т/с':undefined],
       ['Холодный запуск · 4K',summary?.load_ready_ms?.mean!=null?seconds(summary.load_ready_ms.mean):undefined],
       ['Макс. одобренное окно',maxContext?maxContext.toLocaleString('ru-RU'):undefined]]}/>
     <section className="benchmark-summary-section"><div className="benchmark-section-heading"><h3>Полный бенчмарк</h3><span className="secondary">{overview.fullState}</span></div>
-      {report?.measured_at_unix!=null&&<p className="secondary benchmark-summary-date">{date(report.measured_at_unix)}</p>}
+      {native&&<p className="secondary benchmark-summary-date">{date(native.measured_at_unix)} · прямой инференс</p>}
       <SummaryFacts values={[
-        ['Задачи',overview.attempts?overview.passed+'/'+(overview.expected??overview.attempts):undefined],
-        ['Code Mode',overview.recommendation??(report?'Нет рекомендации':undefined)],
-        ['Ревью',overview.reviews?overview.reviewPassed+'/'+overview.reviews:undefined],
-        ['Длинный контекст',overview.longPercent==null?undefined:overview.longPercent+'%']]}/></section>
+        ['Длинный контекст',native&&overview.longPercent!=null?overview.longPercent+'%':undefined]]}/></section>
     <button type="button" className="unload benchmark-details-open" aria-haspopup="dialog" onClick={()=>setDetails(true)}>Подробные результаты</button>
     {details&&<Dialog title="Результаты бенчмарка" className="benchmark-details-dialog" busy={false} onClose={()=>{setDetails(false);}}>
     <p className="secondary">{name.replace(/^rustingstrata::/,'')}</p>
     <div className="project-filters benchmark-detail-tabs" role="group" aria-label="Раздел результатов">{(['quick','full','runtime'] as const).map(item=><button type="button" key={item} aria-pressed={tab===item} onClick={()=>setTab(item)}>{item==='quick'?'Быстрый':item==='full'?'Полный':'Статистика работы'}</button>)}</div>
-    {tab==='quick'&&<><div className="project-filters benchmark-subtabs" role="group" aria-label="Быстрый бенчмарк">{(['performance','context','pi'] as const).map(item=><button type="button" key={item} aria-pressed={subtab===item} onClick={()=>setSubtab(item)}>{item==='performance'?'Производительность':item==='context'?'Контекст':'Pi'}</button>)}</div>
+    {tab==='quick'&&<><div className="project-filters benchmark-subtabs" role="group" aria-label="Быстрый бенчмарк">{(['performance','context'] as const).map(item=><button type="button" key={item} aria-pressed={subtab===item} onClick={()=>setSubtab(item)}>{item==='performance'?'Производительность':'Контекст'}</button>)}</div>
     {subtab==='context'&&(rows.length>0?<section className="react-editor-body"><p className="secondary">Галочка означает подтверждённую скорость, а не гарантию достаточной памяти.</p>
       <div className="benchmark-context-chart" aria-label="Скорость генерации по контекстам">{rows.map((row,i)=><div className="benchmark-chart-row" key={row.context+':'+i}><span>{row.context.toLocaleString('ru-RU')}</span><meter min={0} max={maxSpeed} value={Number.isFinite(row.output)?Math.max(0,row.output!):0} aria-label={row.context+' · генерация, ток/с'}/><span>{fmt(row.output)}</span></div>)}</div>
       <div className="benchmark-table-scroll markdown-table-scroll" role="region" aria-label="Результаты замеров" tabIndex={0}><table className="react-benchmark-table"><thead><tr><th>Контекст</th><th>VRAM / RAM</th><th>↑ / ↓ ток/с</th><th>Подготовка</th><th>Скорость</th></tr></thead>
@@ -71,18 +66,26 @@ export const BenchmarkResults = memo(function BenchmarkResults({ record, name, b
       {estimate?.auto_context_reason&&<p className="secondary">{estimate.auto_context_reason}</p>}
       {(record.memory_profile?.stopped_reason??record.provider_profile?.stopped_reason)&&<details><summary>Диагностика прогона</summary><p className="secondary">{record.memory_profile?.stopped_reason??record.provider_profile?.stopped_reason}</p></details>}</section>:record.provider_performance?<NativeSample record={record}/>:<p className="secondary">Нет сохранённых замеров контекста.</p>)}
     {subtab==='performance'&&<>{fixed?<FixedReport report={fixed}/>:<p className="secondary">{record.memory_profile||record.provider_profile||record.provider_performance?'Старые замеры несопоставимы по методике с V5.':'Нет результатов производительности.'}</p>}{(record.provider_performance||record.provider_profile?.points.length||record.memory_profile?.points.length)&&<details className="benchmark-legacy-diagnostics"><summary>Нативные замеры движка (не для сравнения)</summary><NativeSample record={record}/></details>}</>}
-    {subtab==='pi'&&<><h3>Совместимость с Pi</h3><p className="secondary" role="status">{piStatus}</p>{record.pi_check_error&&<p className="secondary">{record.pi_check_error}</p>}<p className="secondary">Проверяется фактическая способность модели использовать инструменты. Не является оценкой качества всех агентных задач.</p></>}
     </>}
-    {tab==='full'&&(report?<AgentResults report={report} name={name} blocked={blocked}/>:<EmptyFullReport/> )}
+    {tab==='full'&&<><NativeLongContext record={record}/>{report&&<details><summary>Предыдущие агентные замеры (Pi)</summary><AgentResults report={report} name={name} blocked={blocked}/></details>}</>}
     {tab==='runtime'&&<EvidenceBody name={name} blocked={blocked}/>}
     </Dialog>}
-    {!fixed && !rows.length && !report && <p className="secondary">Нет сохранённых замеров.</p>}
+    {!fixed && !rows.length && !report && !native && <p className="secondary">Нет сохранённых замеров.</p>}
   </div>;
 });
 
-function EmptyFullReport(){
-  const [tab,setTab]=useState<'code'|'scenarios'|'long'>('code');
-  return <><div className="project-filters benchmark-subtabs" role="group" aria-label="Полный бенчмарк">{(['code','scenarios','long'] as const).map(item=><button type="button" key={item} aria-pressed={tab===item} onClick={()=>setTab(item)}>{item==='code'?'Code Mode':item==='scenarios'?'Сценарии':'Длинный контекст'}</button>)}</div><p className="secondary">{tab==='code'?'Нет результатов полного бенчмарка.':tab==='scenarios'?'Нет результатов сценариев.':'Нет результатов длинного контекста.'}</p></>;
+function NativeLongContext({record}:{record:BenchmarkRecord}){
+  const profile=record.native_long_context;
+  if(!profile)return <p className="secondary">Нет нативных замеров длинного контекста. Запусти полный бенчмарк.</p>;
+  return <section className="react-editor-body">
+    <h3>Длинный контекст · прямой инференс</h3>
+    <p className="secondary">Окно: {fmt(profile.context_tokens)} токенов · {profile.context_source}. Без Pi и инструментов.</p>
+    {profile.stopped_reason&&<p className="secondary">{profile.stopped_reason}</p>}
+    <div className="benchmark-table-scroll markdown-table-scroll" role="region" aria-label="Длинный контекст" tabIndex={0}><table className="react-benchmark-table">
+      <thead><tr><th>Цель / факт</th><th>Проверки</th><th>↑ / ↓ ток/с</th><th>VRAM / RAM</th><th>Время</th></tr></thead>
+      <tbody>{profile.points.map(p=><tr key={p.target_percent}><th>{p.target_percent}% / {fmt(p.actual_percent)}%{!p.fill_verified&&<p>Не подтверждено</p>}</th><td title={p.error}>{p.passed?'✓':'✕'} {p.checks_passed??'—'}/{p.checks_total??4}</td><td>{fmt(p.prefill_tokens_per_second)} / {fmt(p.generation_tokens_per_second)}</td><td>{mem(p.memory?.gpu_peak_delta_bytes)} / {mem(p.memory?.ram_peak_delta_bytes)}</td><td>{seconds(p.elapsed_ms)}</td></tr>)}</tbody>
+    </table></div>
+  </section>;
 }
 
 function SummaryFacts({values}:{values:[string,string|undefined][]}){
