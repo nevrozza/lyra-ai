@@ -90,9 +90,44 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
     let supervisor = options.internal_supervisor_dir.take().map(launcher_control::Supervisor::new).transpose()?.map(Arc::new);
     let data = std::path::absolute(crate::data_directory())?;
     std::fs::create_dir_all(&data)?;
+    let data = data.canonicalize()?;
+    for name in ["settings", "models", "benchmarks", "connections", "logs", "startup"] {
+        let path = data.join(name);
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&path) {
+            Ok(()) => {},
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {},
+            Err(error) => return Err(error),
+        }
+        let meta = std::fs::symlink_metadata(&path)?;
+        if !meta.is_dir() || meta.file_type().is_symlink()
+            || path.canonicalize()?.parent() != Some(data.as_path()) {
+            return Err(std::io::Error::other("Unsafe Compute data subdirectory"));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o022 != 0
+                || (name == "connections" && meta.mode() & 0o077 != 0) {
+                return Err(std::io::Error::other("Unsafe Compute data subdirectory permissions"));
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if meta.file_attributes() & 0x400 != 0 {
+                return Err(std::io::Error::other("Compute data subdirectory is a reparse point"));
+            }
+        }
+    }
     // A single Compute process owns the physical engine state.
     let server_lock = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
-        .open(data.join("server.lock"))?;
+        .open(data.join("startup/server.lock"))?;
     server_lock.try_lock().map_err(|error| std::io::Error::other(format!("Another Lyra server is active: {error}")))?;
     let _server_lock = server_lock;
     if options.lan_ip.is_some() {
@@ -106,7 +141,7 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
     let lan_host = None;
     let host = format!("127.0.0.1:{}", listener.local_addr()?.port());
     let preferred_model = options.model.clone();
-    let quality_file = data.join("delegation-quality.json");
+    let quality_file = data.join("benchmarks/delegation-quality.json");
     let shared = Shared::new(&options, &data)?;
     let app = build_app(&options, host, lan_host, quality_file, &shared)?;
     // Launch configured engines before accepting paired inference.
@@ -162,17 +197,17 @@ fn dashboard_api_routes() -> axum::Router<Arc<App>> {
 impl Shared {
     fn new(options: &Options, data: &std::path::Path) -> std::io::Result<Arc<Self>> {
         Ok(Arc::new(Self {
-            engine_startup_file: data.join("engine-startup.json"),
+            engine_startup_file: data.join("settings/engine-startup.json"),
             metrics: Mutex::default(),
-            catalog_cache: Mutex::new(runtime::CatalogCache::load(data.join("model-catalog.json"))),
+            catalog_cache: Mutex::new(runtime::CatalogCache::load(data.join("models/model-catalog.json"))),
             context_admission: Mutex::default(),
             inference_waiters: Mutex::default(),
-            resources: resources::Store::load(data.join("resource-settings.json"))?,
-            runtime_profiles: runtime_profiles::Store::load(data.join("runtime-profiles.json"))?,
+            resources: resources::Store::load(data.join("settings/resource-settings.json"))?,
+            runtime_profiles: runtime_profiles::Store::load(data.join("models/runtime-profiles.json"))?,
             ram: Mutex::default(),
             strata_benchmarks: benchmark::Store::for_rustingstrata(options.benchmark_file.as_deref()),
             benchmarks: benchmark::Store::new(options.benchmark_file.clone()),
-            project_models: ai_settings::ProjectModelStore::load(data.join("project-models.json"))?,
+            project_models: ai_settings::ProjectModelStore::load(data.join("models/project-models.json"))?,
             strata_models: Arc::new(rustingstrata::Models::new(data.to_path_buf())),
             ollama_service: Arc::new(ollama_service::Service::new(data.to_path_buf())),
         }))

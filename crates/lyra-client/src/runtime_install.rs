@@ -272,8 +272,8 @@ pub(super) async fn install_with_progress(data:&Path,node_root:&Path,version:&st
     let (_,node,npm)=validate_source(node_root)?;
     let data=data.canonicalize()?;
     let base=private_base(&data)?;
-    let (log,log_path)=tempfile::Builder::new().prefix("pi-install-").suffix(".log").tempfile_in(&data)?.keep().map_err(|e|e.error)?;
-    let scratch=tempfile::Builder::new().prefix("pi-install-").tempdir_in(&data)?;
+    let (log,log_path)=tempfile::Builder::new().prefix("pi-install-").suffix(".log").tempfile_in(data.join("logs"))?.keep().map_err(|e|e.error)?;
+    let scratch=tempfile::Builder::new().prefix("pi-install-").tempdir_in(data.join("pi"))?;
     let staged=tempfile::Builder::new().prefix("install-").tempdir_in(&base)?;
     fs::write(scratch.path().join("user.npmrc"),"")?;
     fs::write(scratch.path().join("global.npmrc"),"")?;

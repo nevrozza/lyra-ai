@@ -1045,7 +1045,7 @@ impl Store {
 }
 
 fn default_path() -> PathBuf {
-    crate::data_directory().join("model-benchmarks.json")
+    crate::data_directory().join("benchmarks/model-benchmarks.json")
 }
 
 #[cfg(test)]

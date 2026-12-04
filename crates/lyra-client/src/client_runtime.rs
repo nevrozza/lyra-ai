@@ -47,7 +47,7 @@ fn resolve(data:&Path,selection:&Selection)->io::Result<Runtime>{
     Runtime::new(root,selection.entry.clone(),&data)
 }
 fn selection(data:&Path)->io::Result<Option<Selection>>{
-    let path=data.join("pi-runtime.json");
+    let path=data.join("pi/pi-runtime.json");
     match fs::symlink_metadata(&path){
         Err(error) if error.kind()==io::ErrorKind::NotFound=>return Ok(None),
         Err(error)=>return Err(error),
@@ -80,7 +80,7 @@ fn selection(data:&Path)->io::Result<Option<Selection>>{
 pub(super) fn select(data:&Path,generation:String,entry:PathBuf)->io::Result<()>{
     let selection=Selection{generation,entry};
     resolve(data,&selection)?;
-    crate::storage::write_json(&data.join("pi-runtime.json"),&selection)
+    crate::storage::write_json(&data.join("pi/pi-runtime.json"),&selection)
 }
 
 pub(super) fn status(data:&Path)->io::Result<Value>{
