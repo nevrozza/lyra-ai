@@ -4,7 +4,7 @@ import {useMutation,useIsMutating,useQuery} from '@tanstack/react-query';
 import {ownerPage,ownerReady,ownerRequest} from '../api/owner';
 import {useConnection,usePairing} from '../state/connections';
 import {keys,queries,queueInvalidation} from '../state/query';
-import {defaultPort,endpoint,privateIPv4,validHost,validPort,validVersion} from '../state/endpoint';
+import {defaultPort,endpoint,privateIPv4,validHost,validPort} from '../state/endpoint';
 import {useUi} from '../state/ui';
 import {Switch} from '../components/Switch';
 import {QueryState} from '../components/QueryState';
@@ -23,7 +23,7 @@ function useOwnerMutation(channel:string){
   const mutation=useMutation({mutationKey,retry:false,gcTime:0,mutationFn:({path,body}:{path:string;body:unknown})=>ownerRequest<unknown>(path,body),
     onSettled:()=>{
       if(channel==='pairing'){queueInvalidation(keys.pairing,{queryKey:keys.pairing});queueInvalidation(key('network'),{queryKey:key('network')});}
-      else {const prefix=key(channel);queueInvalidation(prefix,{queryKey:prefix});if(channel==='runtime')queueInvalidation(key('runtime-selection'),{queryKey:key('runtime-selection')});}
+      else {const prefix=key(channel);queueInvalidation(prefix,{queryKey:prefix});}
     }});
   async function perform<T=void>(path:string,body:unknown){
     if(queries.isMutating({mutationKey}))return {ok:false} as const;
@@ -123,40 +123,6 @@ function NetworkDashboard(){
   const action=useOwnerMutation('network');
   const state=query.data;
   return <section className="device-card"><DeviceHeading kind="web" title="Сетевой дашборд" subtitle="Через Lyra Client · только просмотр" status={state?.enabled?'Включён':'Выключен'} online={!!state?.enabled}/><Switch label="Доступ из браузера" checked={Boolean(state?.enabled)} disabled={!ownerReady()||!state?.available||query.isError||action.pending} onChange={value=>void action.perform('/local/network-dashboard',{enabled:value})}/><p className="secondary">Только через сопряжённый клиент, без локальных настроек и терминала.</p>{(query.error||action.error)&&<p className="settings-feedback" data-error="true">{action.error||query.error?.message}</p>}</section>;
-}
-type Runtime={root:string;version:string;entry:string};
-type Selection={supported:boolean;selected:Runtime|null};
-type Inventory={runtimes:Runtime[];warnings:string[]};
-const sameRoot=(a:string,b?:string)=>!!b&&a.replaceAll('\\','/').toLowerCase()===b.replaceAll('\\','/').toLowerCase();
-export function RuntimeSettings(){
-  const selection=useOwner<Selection>('runtime-selection','/devices/runtime/selection');
-  const inventory=useOwner<Inventory>('runtime','/devices/runtime');
-  const action=useOwnerMutation('runtime');
-  const [version,setVersion]=useState('latest');
-  const [notice,setNotice]=useState('');
-  if(!ownerPage())return null;
-  const selected=selection.data?.selected;
-  const disabled=!ownerReady()||action.pending||!selection.data?.supported||!inventory.data||selection.isError||inventory.isError;
-  async function install(){
-    if(!window.confirm('Установить и выбрать общий Pi runtime для Lyra?'))return;
-    const result=await action.perform<{runtime?:Runtime}>('/devices/runtime/install',{version:version.trim(),confirmed:true});
-    if(result.ok)setNotice(result.data?.runtime?.version?'Pi '+result.data.runtime.version+' установлен и выбран.':'Установка завершена.');
-  }
-  const refresh=<button type="button" className="terminal-mode runtime-refresh" aria-label="Обновить список установленных версий" title="Обновить список установленных версий" disabled={!ownerReady()||action.pending||selection.isFetching||inventory.isFetching} onClick={()=>void Promise.all([selection.refetch(),inventory.refetch()])}><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2 6M20 4v7h-7"/></svg></button>;
-  return <CollapsiblePanel name="pi-runtime" title="Pi Runtime" className="runtime-panel" bodyClass="runtime-panel-body" actions={refresh}>
-    <div className="runtime-current"><span className="runtime-current-icon"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="m7 9 3 3-3 3m6 0h4"/></svg></span><div className="runtime-current-info"><span className="secondary">Выбранная версия</span><strong>{selected?'Pi '+selected.version:selection.data?.supported?'Не установлен':'—'}</strong><p className="secondary">{selected?'Защищённый Pi Runtime':selection.isError?'Не удалось получить данные':'Выбери версию для установки.'}</p></div><span className="runtime-state" role="status" data-state={action.pending?'waiting':selected?'ready':'waiting'}>{action.pending?'Операция…':selected?'Готов':'Ожидание'}</span></div>
-    <QueryState data={selection.data} pending={selection.isPending} error={selection.error}>
-      {selection.data&&!selection.data.supported?<p className="secondary">Управляемая установка доступна на Windows.</p>:selection.data&&<>
-        <form className="runtime-install-form" onSubmit={e=>{e.preventDefault();if(!disabled&&validVersion(version.trim()))void install();}}><label htmlFor="compute-pi-version">Установить версию</label><div className="runtime-install-controls"><input id="compute-pi-version" type="text" aria-label="Версия Pi" spellCheck={false} autoComplete="off" maxLength={32} value={version} disabled={disabled} onChange={e=>setVersion(e.target.value)}/><button type="submit" disabled={disabled||!validVersion(version.trim())}>Установить</button></div><p className="secondary">Укажи latest или точную версию (например, 1.2.3). После установки версия станет выбранной.</p></form>
-        <div className="runtime-inventory"><div className="runtime-inventory-heading"><h3>Установленные версии</h3><span className="secondary">{inventory.data?.runtimes.length??'—'}</span></div>
-        <QueryState data={inventory.data} pending={inventory.isPending} error={inventory.error}>
-          <ul className="runtime-list" aria-label="Установленные версии Pi">{[...(inventory.data?.runtimes??[])].sort((a,b)=>Number(sameRoot(b.root,selected?.root))-Number(sameRoot(a.root,selected?.root))).map(runtime=>{const current=sameRoot(runtime.root,selected?.root);const id=runtime.root.split(/[\\/]/).pop()!;return <li key={runtime.root} className="runtime-version-row"><div className="runtime-version-info"><strong>Pi {runtime.version}</strong><span className="secondary">{id}</span></div>{current?<span className="runtime-state" data-state="ready">Выбрана</span>:<button className="unload" disabled={disabled} onClick={()=>{if(window.confirm('Удалить Pi '+runtime.version+'?'))void action.perform('/devices/runtime/remove',{id,confirmed:true});}}>Удалить</button>}</li>;})}</ul>
-          {inventory.data&&!inventory.data.runtimes.length&&<p className="secondary">Нет установленных версий.</p>}{inventory.data?.warnings.map(warning=><p className="secondary" key={warning}>{warning}</p>)}
-        </QueryState></div></>}
-    </QueryState>
-    {action.pending&&<p className="runtime-feedback secondary" role="status">Операция Pi Runtime выполняется…</p>}{notice&&<p className="secondary">{notice}</p>}{action.error&&<p className="settings-feedback" data-error="true">{action.error}</p>}
-    <p className="secondary runtime-footnote">Одна установка для локальных и клиентских задач. Выбранная версия защищена от удаления. Для активных удалённых сессий новая версия применяется при следующем подключении.</p>
-  </CollapsiblePanel>;
 }
 export function LauncherSettings(){
   const query=useOwner<Launcher>('launcher','/local/launcher',2000);
