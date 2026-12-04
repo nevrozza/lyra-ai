@@ -15,6 +15,7 @@ struct Observation{hash:[u8;32],mutation:bool,read:bool}
 #[derive(Default)]
 pub(super) struct Tools{history:VecDeque<Observation>,warning:Option<Vec<Observation>>}
 impl Tools{
+    pub(super) fn warned(&self)->bool{self.warning.is_some()}
     pub(super) fn observe(&mut self,name:&str,args:&Value,result:&Value)->Signal{
         // Never classify external side effects or approval/check responses
         // using superficial equality. They break a verified local pattern.
@@ -111,6 +112,23 @@ mod tests{
         for i in 1..=5{assert_eq!(d.observe("read",&json!({"path":"b"}),&json!({"ok":true,"text":"b"})),if i==5{Signal::Warn}else{Signal::None});}
         assert_eq!(d.observe("read",&json!({"path":"c"}),&json!({"ok":true,"text":"new"})),Signal::None);
         for _ in 0..3{assert_eq!(d.observe("read",&json!({"path":"b"}),&json!({"ok":true,"text":"b"})),Signal::None);}
+    }
+    #[test]fn observed_file_oscillation_warns_then_stops(){
+        let mut d=Tools::default();
+        for i in 1..=8{
+            assert_eq!(d.observe("read",&json!({"path":"a"}),&json!({"ok":true,"text":"A"})),Signal::None);
+            assert_eq!(d.observe("edit",&json!({"path":"a","from":"A","to":"B"}),&json!({"ok":true})),Signal::None);
+            assert_eq!(d.observe("read",&json!({"path":"a"}),&json!({"ok":true,"text":"B"})),Signal::None);
+            assert_eq!(d.observe("edit",&json!({"path":"a","from":"B","to":"A"}),&json!({"ok":true})),match i{5=>Signal::Warn,8=>Signal::Stop,_=>Signal::None});
+        }
+    }
+    #[test]fn external_operations_break_local_pattern(){
+        let mut d=Tools::default();
+        for _ in 0..5{d.observe("read",&json!({"path":"a"}),&json!({"ok":true,"text":"a"}));}
+        assert!(d.warned());
+        assert_eq!(d.observe("call_mcp_tool",&json!({}),&json!({"ok":true})),Signal::None);
+        assert!(!d.warned());
+        for _ in 0..3{assert_eq!(d.observe("read",&json!({"path":"a"}),&json!({"ok":true,"text":"a"})),Signal::None);}
     }
     #[test]fn repeated_successful_writes_without_reads_are_not_proof(){
         let mut d=Tools::default();

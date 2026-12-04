@@ -431,7 +431,7 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
                 if awaiting_provider{
                     tokio::time::timeout_at(deadline,process.next_event(true)).await
                         .map_err(|_|invalid("Client Pi did not submit an inference request"))?.map_err(invalid)
-                }else{broker.wait_event(process.next_event(true),|phase|{out.phase=Some(phase);publish(&out);}).await?.map_err(invalid)}
+                }else{broker.wait_event(process.next_event(true),|phase|{out.phase=Some(if phase=="generating"&&tool_loop.warned(){"loop_warning"}else{phase});publish(&out);}).await?.map_err(invalid)}
             };
             let event=tokio::select!{
                 event=next=>event?,
@@ -446,7 +446,7 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
                         awaiting_provider=false;
                     }
                     let response=tokio::select!{
-                        result=broker.handle_with_progress(&event,|phase|{out.phase=Some(phase);publish(&out);})=>result?,
+                        result=broker.handle_with_progress(&event,|phase|{out.phase=Some(if phase=="generating"&&tool_loop.warned(){"loop_warning"}else{phase});publish(&out);})=>result?,
                         error=cancelled(&spec.check,spec.stop)=>return Err(error),
                     };
                     let failed=response["ok"]!=true;
@@ -490,6 +490,7 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
                         if name!="finish_task"{result["loop_warning"]=json!(loop_detector::NOTICE);}
                         text_warning=false;
                     }
+                    if serde_json::to_vec(&result)?.len()>MAX_TOOL_BYTES{return Err(invalid("Pi tool result exceeds transport budget; do not replay"))}
                     if let Some(i)=preview_index{
                         let row=&mut out.ui_tools[i];row["phase"]=json!("returned");row["status"]=json!(if result["ok"]==true{"ok"}else{"error"});
                         if file_preview(&name){
@@ -498,7 +499,7 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
                             if !output.is_empty(){row["result"]=json!(if clipped{format!("{output}\n… (вывод сокращён)")}else{output.to_owned()});}
                         }
                     }
-                    out.phase=Some(if loop_signal==Signal::Warn{"loop_warning"}else{"awaiting_provider"});
+                    out.phase=Some(if tool_loop.warned(){"loop_warning"}else{"awaiting_provider"});
                     if let Some(item)=out.tool_activity.last_mut(){item.mark_returned();}
                     publish(&out);
                     lyra_workspace::pi_process::rpc_reply(process.stdin(),id,result).await.map_err(invalid)?;
@@ -527,7 +528,7 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
                         }}else{Signal::None};
                         if signal==Signal::Warn{out.phase=Some("loop_warning");text_warning=true;}
                         if signal==Signal::Stop{publish(&out);return Err(io::Error::other(LoopStopped))}
-                        if signal==Signal::None&&out.phase==Some("loop_warning")&&!thinking_loop.warned()&&!text_loop.warned(){out.phase=Some("generating");}
+                        if signal==Signal::None&&out.phase==Some("loop_warning")&&!tool_loop.warned()&&!thinking_loop.warned()&&!text_loop.warned(){out.phase=Some("generating");text_warning=false;}
                         publish(&out);
                     }
                 }
