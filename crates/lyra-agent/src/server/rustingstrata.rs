@@ -98,14 +98,52 @@ fn local_gguf(model: &str, directory: &Path, models: &[Model]) -> Result<LocalGg
 }
 
 fn verify_gguf(inventory: &serde_json::Value, model: &str, directory: &Path, file: &LocalGguf) -> Result<(), String> {
+    verify_gguf_bytes(inventory, model, directory, file, file.bytes)
+}
+
+// RustingStrata lists a complete split GGUF once, under its first shard's
+// name, with the combined file size. Only the first shard carries the chat
+// template. Resolve the other shards by their exact sibling paths, not by
+// model-name heuristics. This check is for metadata inspection only: the
+// existing benchmark fingerprint does not yet cover all shard contents.
+fn thinking_gguf_bytes(directory: &Path, file: &LocalGguf) -> Result<u64, String> {
+    let path = directory.join(&file.relative);
+    let name = path.file_name().and_then(|name| name.to_str()).ok_or("Invalid GGUF filename")?;
+    let Some(stem) = name.strip_suffix(".gguf") else { return Ok(file.bytes); };
+    let Some((prefix, count)) = stem.rsplit_once("-of-") else { return Ok(file.bytes); };
+    let Some((base, index)) = prefix.rsplit_once('-') else { return Ok(file.bytes); };
+    if index.len() != 5 || count.len() != 5
+        || !index.bytes().all(|b| b.is_ascii_digit())
+        || !count.bytes().all(|b| b.is_ascii_digit()) {
+        return Ok(file.bytes);
+    }
+    let count = count.parse::<u32>().map_err(|_| "Invalid GGUF shard count")?;
+    if index != "00001" || !(2..=1024).contains(&count) {
+        return Err("Invalid or unsupported GGUF shard sequence".into());
+    }
+    let mut total = file.bytes;
+    let mut seen = std::collections::BTreeSet::from([file.path.clone()]);
+    for index in 2..=count {
+        let sibling = path.with_file_name(format!("{base}-{index:05}-of-{count:05}.gguf"));
+        let canonical = fs::canonicalize(&sibling).map_err(|error| error.to_string())?;
+        let meta = fs::metadata(&canonical).map_err(|error| error.to_string())?;
+        if !meta.is_file() || meta.len() == 0 || !seen.insert(canonical) {
+            return Err("Invalid or duplicate GGUF shard".into());
+        }
+        total = total.checked_add(meta.len()).ok_or("GGUF size overflow")?;
+    }
+    Ok(total)
+}
+
+fn verify_gguf_bytes(inventory: &serde_json::Value, model: &str, directory: &Path, file: &LocalGguf, expected_bytes: u64) -> Result<(), String> {
     let target = ModelRef::parse(model)?;
     let known = strata_inventory_entry(inventory, target.id)?;
     let admin_id = known["id"].as_str().ok_or("Invalid RustingStrata admin model ID")?;
     if !profile_admin_path_matches(admin_id, target.id, &file.relative, directory, &file.path) {
         return Err(format!("Engine model '{admin_id}' does not identify the local GGUF '{}'", file.relative.display()));
     }
-    if known["bytes"].as_u64() != Some(file.bytes) || file.bytes == 0 {
-        return Err(format!("Engine and local weight size disagree for '{admin_id}': engine {}, local {}", known["bytes"], file.bytes));
+    if known["bytes"].as_u64() != Some(expected_bytes) || file.bytes == 0 {
+        return Err(format!("Engine and local weight size disagree for '{admin_id}': engine {}, local {}", known["bytes"], expected_bytes));
     }
     Ok(())
 }
@@ -347,7 +385,8 @@ impl Models {
             let (_, directory, models) = self.local_catalog()?;
             let file = local_gguf(model, &directory, &models)?;
             let inventory = provider.strata_inventory()?;
-            verify_gguf(&inventory, model, &directory, &file)?;
+            let bytes = thinking_gguf_bytes(&directory, &file)?;
+            verify_gguf_bytes(&inventory, model, &directory, &file, bytes)?;
             Ok(file.path)
         };
         let Ok(path) = find() else { return ThinkingCapability::Unknown; };
@@ -1092,6 +1131,40 @@ mod residency_tests {
         assert!(!profile_admin_path_matches("hf/repo/qwen.gguf", "qwen", relative, directory, &canonical));
         assert!(!profile_admin_path_matches("qwen.gguf", "qwen", relative, directory, &canonical));
     }
+    #[test]
+    fn thinking_inspection_verifies_complete_split_model_size() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path();
+        let relative = PathBuf::from("qwen/Qwen4-00001-of-00002.gguf");
+        let first = directory.join(&relative);
+        let second = directory.join("qwen/Qwen4-00002-of-00002.gguf");
+        fs::create_dir_all(first.parent().unwrap()).unwrap();
+        fs::write(&first, b"GGUFfirst").unwrap();
+        fs::write(&second, b"GGUFsecond").unwrap();
+        let file = LocalGguf { relative, path: fs::canonicalize(&first).unwrap(), bytes: 9 };
+        let model = "rustingstrata::Qwen4-00001-of-00002";
+        let inventory = serde_json::json!({"models":[{"id":"qwen/Qwen4-00001-of-00002.gguf","bytes":19}]});
+        let bytes = thinking_gguf_bytes(directory, &file).unwrap();
+        assert_eq!(bytes, 19);
+        assert!(verify_gguf_bytes(&inventory, model, directory, &file, bytes).is_ok());
+        // Benchmark identity remains fail-closed until it fingerprints every shard.
+        assert!(verify_gguf(&inventory, model, directory, &file).is_err());
+        let other = serde_json::json!({"models":[{"id":"elsewhere/Qwen4-00001-of-00002.gguf","bytes":19}]});
+        assert!(verify_gguf_bytes(&other, model, directory, &file, bytes).is_err());
+        fs::remove_file(second).unwrap();
+        assert!(thinking_gguf_bytes(directory, &file).is_err());
+    }
+
+    #[test]
+    fn thinking_inspection_keeps_single_file_size() {
+        let temp = tempfile::tempdir().unwrap();
+        let relative = PathBuf::from("model.gguf");
+        let path = temp.path().join(&relative);
+        fs::write(&path, b"GGUF").unwrap();
+        let file = LocalGguf { relative, path: fs::canonicalize(path).unwrap(), bytes: 4 };
+        assert_eq!(thinking_gguf_bytes(temp.path(), &file).unwrap(), 4);
+    }
+
     #[test]
     fn pin_protects_model_and_context() {
         let pin = ("rustingstrata::qwen".to_owned(), 8192);
