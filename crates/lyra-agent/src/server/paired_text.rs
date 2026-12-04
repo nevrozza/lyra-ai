@@ -4,7 +4,7 @@ use std::{sync::Arc,time::Duration};
 use lyra_protocol::client_link::{Outcome,valid_inference_request};
 use serde_json::{Value,json};
 use tokio::sync::{mpsc,watch};
-use super::{App,compute_inference::{Broker,validate_body},context_policy::plan_context,providers::{ModelRef,Provider},projects};
+use super::{App,compute_inference::{Broker,validate_body},context_policy::plan_context,providers::{ModelRef,Provider},inference_admission};
 use crate::run::{DelegationScope,RunPhase};
 
 pub(super) struct Stream{
@@ -55,7 +55,6 @@ struct Admission{app:Arc<App>,id:u64,success:bool}
 impl Drop for Admission{
     fn drop(&mut self){
         self.app.task.send_modify(|s|s.finish_delegation(self.id,self.success));
-        self.app.fifo.wake();
     }
 }
 async fn stopped(stop:&mut watch::Receiver<bool>){let _=stop.wait_for(|v|*v).await;}
@@ -64,7 +63,7 @@ async fn stopped(stop:&mut watch::Receiver<bool>){let _=stop.wait_for(|v|*v).awa
 // independently pass admission with the exact same effective context.
 pub(super) async fn plan(app:Arc<App>,model:String,work:bool,mut closed:watch::Receiver<bool>)->Result<Value,String>{
     let _admission=tokio::select!{
-        result=projects::queue::direct_admission(&app)=>result?,
+        result=inference_admission::acquire(&app)=>result?,
         _=stopped(&mut closed)=>return Err("Client disconnected".into()),
     };
     let (engine,manual,_)=settings(&app,&model,work).await?;
@@ -85,7 +84,7 @@ async fn settings(app:&Arc<App>,requested:&str,work:bool)->Result<(Provider,Opti
 }
 async fn run(app:Arc<App>,requested:String,mut body:Value,expected:u32,work:bool,tx:&mpsc::Sender<Value>,stop:&mut watch::Receiver<bool>)->Result<(),String>{
     let lock=tokio::select!{
-        result=projects::queue::direct_admission(&app)=>result?,
+        result=inference_admission::acquire(&app)=>result?,
         _=stopped(stop)=>return Ok(()),
     };
     let (engine,manual,think)=settings(&app,&requested,work).await?;

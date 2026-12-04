@@ -60,13 +60,12 @@ async fn inspect_scope(app:Arc<App>,request:Inspect,compute:bool)->Result<String
         let snapshot = metrics.clone();
         let details = request.details && !compute;
         let system = request.system && !request.details;
-        let (names, models, skills) = tokio::task::spawn_blocking(move || {
+        let (names, models) = tokio::task::spawn_blocking(move || {
             let mut names = snapshot.installed_models().unwrap_or_default().to_vec();
             if mode.allows(Provider::RustingStrata) { names.extend(providers::additional_models(&store)); }
             names.retain(|name| mode.allows_model(name));
             let models = if system && !details { Value::Null } else { catalog_evidence(&store, &snapshot, &names, details) };
-            let skills = if compute { Vec::new() } else { store.skills.list().map_err(|error| error.to_string())? };
-            Ok::<_, String>((names, models, skills))
+            Ok::<_, String>((names, models))
         }).await.map_err(|error| error.to_string())??;
         let mut quality = if compute{Value::Null}else{app.delegation_quality.export(None,None,false)};
         if let Some(models) = quality["models"].as_object_mut() { models.retain(|name, _| names.contains(name)); }
@@ -74,7 +73,7 @@ async fn inspect_scope(app:Arc<App>,request:Inspect,compute:bool)->Result<String
             rows.retain(|row| row["model"].as_str().is_some_and(|name| names.iter().any(|model| model == name)));
         }
         json!({
-            "inference_models": names, "models": models, "skills": skills, "model_intelligence": roles,
+            "inference_models": names, "models": models, "skills": [], "model_intelligence": roles,
             "routing_profile": mode, "delegation_quality": quality,
             "parallel_project_tasks": if compute { 1 } else { AI_SETTINGS.parallel_project_tasks },
             "parallel_project_models": if compute { 1 } else { AI_SETTINGS.parallel_project_models },

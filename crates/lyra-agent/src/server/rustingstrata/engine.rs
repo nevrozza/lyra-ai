@@ -275,7 +275,7 @@ async fn pick_executable(
     headers: HeaderMap,
 ) -> Result<Json<Option<PathBuf>>, HttpError> {
     local_dashboard(&app, &headers)?;
-    let path = crate::server::projects::folder_picker::pick_executable(&app).await?;
+    let path = crate::server::executable_picker::pick_executable(&app).await?;
     if let Some(path) = &path {
         check_executable(path)?;
     }
