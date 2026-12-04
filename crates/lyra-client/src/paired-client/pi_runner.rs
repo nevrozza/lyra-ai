@@ -246,15 +246,12 @@ fn final_message(out:&mut Output,message:&Value,work:bool)->io::Result<()>{
     Ok(())
 }
 
-// Host-side limits apply to all providers, including compaction requests.
-const MAX_ROUNDS:usize=24;
-const MAX_CALLS_PER_ROUND:usize=8;
-const MAX_TOTAL_CALLS:usize=96;
+// Bound individual tool payloads, not the number of inference rounds or calls.
+// Cancellation, idle detection and exact tool authorization still apply.
 const MAX_TOOL_BYTES:usize=2*1024*1024;
 #[derive(Default)]
 struct TurnGuard{
     rounds:usize,
-    total_calls:usize,
     assistant_confirmed:bool,
     // Provider IDs need only be unique within a response. Keep fingerprints
     // of effectful calls to reject ambiguous exact replays across rounds.
@@ -306,8 +303,7 @@ pub(super) fn settled_tool_rejection(error:&io::Error)->bool{
 impl TurnGuard{
     fn start_round(&mut self)->io::Result<()>{
         if !self.pending.is_empty(){return Err(invalid("Previous Pi tool round not settled"))}
-        if self.rounds>=MAX_ROUNDS{return Err(invalid("Client Pi inference round limit reached"))}
-        self.rounds+=1;
+        self.rounds=self.rounds.checked_add(1).ok_or_else(||invalid("Pi round identity overflow"))?;
         self.assistant_confirmed=false;
         self.rejected_replays.clear();
         Ok(())
@@ -336,8 +332,8 @@ impl TurnGuard{
             if message["stopReason"]=="toolUse"{return Err(invalid("Pi reported tool use without calls"))}
             return Ok(())
         }
-        if self.rounds==0||self.finished||message["stopReason"]!="toolUse"||batch.len()>MAX_CALLS_PER_ROUND||self.assistant_confirmed||self.total_calls+batch.len()>MAX_TOTAL_CALLS{
-            return Err(invalid("Unconfirmed Pi tool round or call limit reached"))
+        if self.rounds==0||self.finished||message["stopReason"]!="toolUse"||self.assistant_confirmed{
+            return Err(invalid("Unconfirmed Pi tool round"))
         }
         let has=|names:&[&str]|batch.values().any(|(name,_)|names.contains(&name.as_str()));
         if batch.len()!=1&&has(&["finish_task","call_mcp_tool","run_sandboxed_check"]){
@@ -347,7 +343,6 @@ impl TurnGuard{
             return Err(reject_batch("prepare_write must precede mutation generation in a separate round"))
         }
         self.assistant_confirmed=true;
-        self.total_calls+=batch.len();
         self.effectful.extend(effects);
         self.rejected_replays=replays;
         self.pending=batch;
@@ -792,7 +787,6 @@ mod tests{
         let duplicate=tool_turn(vec![tool_call("call_0","read",json!({"path":"a"})),tool_call("call_0","read",json!({"path":"b"}))]);
         assert!(g.assistant(&duplicate,cap).unwrap_err().to_string().contains("same inference round"));
         assert!(g.pending.is_empty());
-        assert_eq!(g.total_calls,3);
         let malformed=tool_turn(vec![tool_call("call_1","read",json!("invalid"))]);
         assert!(g.assistant(&malformed,cap).unwrap_err().to_string().contains("JSON object"));
     }
@@ -810,10 +804,25 @@ mod tests{
         g.finished=true;
         g.start_round().unwrap();assert!(g.assistant(&write,cap).is_err());
     }
-    #[test]fn client_inference_rounds_are_bounded(){
+    #[test]fn client_inference_can_exceed_all_previous_call_limits(){
+        let cap=Capabilities{work:true,..Default::default()};
         let mut g=TurnGuard::default();
-        for _ in 0..MAX_ROUNDS{g.start_round().unwrap();}
-        assert!(g.start_round().is_err());
+        let args=json!({"path":"a"});
+        // Exceed the previous 24 rounds, 8 calls per round and 96 total
+        // calls in one run. Provider IDs can restart every round.
+        for round in 1..=128{
+            g.start_round().unwrap();
+            let calls=(0..16).map(|i|tool_call(&format!("call_{i}"),"read",args.clone())).collect();
+            g.assistant(&tool_turn(calls),cap).unwrap();
+            assert!(g.start_round().is_err()); // outstanding tools still block the next round
+            for i in 0..16{
+                let rpc=tool_rpc(&format!("call_{i}"),"read",args.clone());
+                assert_eq!(g.authorize(&rpc).unwrap(),("read".to_owned(),false));
+                assert!(g.authorize(&rpc).is_err()); // no duplicate execution
+            }
+            assert!(g.pending.is_empty());
+            assert_eq!(g.rounds,round);
+        }
     }
     #[test]fn final_text_rejects_tool_calls_and_unconfirmed_stop(){
         let mut out=Output::default();
