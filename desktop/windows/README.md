@@ -7,7 +7,7 @@ The Windows host uses the same Rust `lyra-client` binary and embedded React UI a
 Prerequisites: Rust MSVC toolchain and Visual Studio C++ Build Tools, Node.js/npm (see frontend/package.json), .NET 8 SDK, and Microsoft Edge WebView2 Runtime. For ARM64, install the ARM64 MSVC Rust target and matching compiler tools.
 
 - Run `Build-Lyra-Client-App.cmd` to build a standalone folder in `target/windows-client/Lyra Client`.
-- Run `Install-Lyra-Client.cmd` to build and install into the current user's LocalAppData/Programs/Lyra Client and create a Start menu shortcut. No elevation or Compute installation is required.
+- Run `Install-Lyra-Client.cmd` to build and install into the current user's LocalAppData/Programs/Lyra Client and create a desktop shortcut. No elevation or Compute installation is required.
 - Close via the tray's Quit command before rebuilding/reinstalling the installed copy. Closing the window keeps the local MCP running.
 - No automatic updates yet. To update manually, obtain the desired source revision and run the same installer again. A failed build never replaces the installed executable.
 

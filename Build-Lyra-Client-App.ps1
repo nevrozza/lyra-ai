@@ -87,9 +87,9 @@ try {
             throw 'Quit Lyra Client from the tray before installation.'
         }
         Publish-Bundle $app $installDir
-        $programs = [Environment]::GetFolderPath('Programs')
+        $desktop = [Environment]::GetFolderPath('DesktopDirectory')
         $shell = New-Object -ComObject WScript.Shell
-        $shortcut = $shell.CreateShortcut((Join-Path $programs 'Lyra Client.lnk'))
+        $shortcut = $shell.CreateShortcut((Join-Path $desktop 'Lyra Client.lnk'))
         $shortcut.TargetPath = Join-Path $installDir 'LyraClient.exe'
         $shortcut.WorkingDirectory = $installDir
         $shortcut.Save()
