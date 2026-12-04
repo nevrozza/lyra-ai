@@ -63,6 +63,15 @@ fi
 mkdir -p "$output"
 [[ -O "$output" ]] || { echo "Portable folder must belong to this user." >&2; exit 1; }
 chmod 700 "$output"
+# Existing portable data can lose its private mode after copying or restoring.
+# Restrict the directory itself, without rewriting stored credentials/files.
+data="$output/data"
+if [[ -L "$data" || ( -e "$data" && ! -d "$data" ) ]]; then
+    echo "Unsafe Client data directory: $data" >&2; exit 1
+fi
+mkdir -p "$data"
+[[ -O "$data" ]] || { echo "Client data directory must belong to this user: $data" >&2; exit 1; }
+chmod 700 "$data"
 marker="$output/.lyra-client-portable"
 if [[ -e "$marker" || -L "$marker" ]]; then
     [[ -f "$marker" && ! -L "$marker" && -O "$marker" && "$(stat -f '%Lp:%l:%z' "$marker")" == "600:1:21" && "$(cat "$marker")" == lyra-client-portable ]] ||
