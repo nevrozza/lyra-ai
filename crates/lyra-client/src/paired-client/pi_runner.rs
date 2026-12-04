@@ -17,7 +17,7 @@ struct Prepared{
     provider:&'static str,model:String,
 }
 #[derive(Clone,Copy,Default)]
-pub(super) struct Capabilities{pub work:bool,pub review:bool,pub mcp:bool,pub native_checks:bool}
+pub(super) struct Capabilities{pub work:bool,pub review:bool,pub mcp:bool,pub native_checks:bool,pub group_context:bool}
 impl Prepared{
     fn new(provider:&'static str,model:&str,context_tokens:u32,instructions:&str)->io::Result<Self>{
         if model.trim().is_empty()||model.len()>512||model.chars().any(char::is_control)
@@ -55,6 +55,7 @@ impl Prepared{
             .env("LYRA_PI_TEXT_ONLY",if cap.work{"0"}else{"1"})
             .env("LYRA_PI_REVIEW",if cap.review{"1"}else{"0"})
             .env("LYRA_PI_CLIENT_SKILLS",if cap.work{"1"}else{"0"})
+            .env("LYRA_PI_GROUP_CONTEXT",if cap.work&&cap.group_context{"1"}else{"0"})
             .env("LYRA_PI_CLIENT_MCP",if cap.mcp&&!cap.review{"1"}else{"0"})
             .env("LYRA_PI_NATIVE_CHECKS",if cap.work&&cap.native_checks{"1"}else{"0"})
             .env("LYRA_PI_NATIVE_BUILDS","0")
@@ -105,9 +106,9 @@ async fn wait_ready(process:&mut Process)->io::Result<bool>{
 pub(super) async fn probe(runtime:&Runtime)->io::Result<()>{
     for (mode,cap) in [
         ("Chat",Capabilities::default()),
-        ("Work",Capabilities{work:true,..Default::default()}),
+        ("Work",Capabilities{work:true,group_context:true,..Default::default()}),
         ("Work with MCP and native checks",Capabilities{work:true,mcp:true,native_checks:true,..Default::default()}),
-        ("Review",Capabilities{work:true,review:true,native_checks:true,..Default::default()}),
+        ("Review",Capabilities{work:true,review:true,native_checks:true,group_context:true,..Default::default()}),
     ]{
         let prepared=Prepared::new("ollama","lyra-probe",4096,"Protected local Pi startup check.")?;
         let (_run,mut process)=prepared.spawn(runtime,None,cap)?;
@@ -269,6 +270,8 @@ fn call_id(s:&str)->bool{
 fn allowed_tool(name:&str,cap:Capabilities)->bool{
     cap.work&&match name{
         "read"|"ls"|"load_skill"|"finish_task"=>true,
+        "read_group_context"=>cap.group_context,
+        "update_group_context"=>cap.group_context&&!cap.review,
         "write"|"edit"|"mkdir"|"delete"|"prepare_write"=>!cap.review,
         "list_mcp_tools"|"call_mcp_tool"=>!cap.review&&cap.mcp,
         "run_sandboxed_check"=>cap.native_checks,
@@ -276,9 +279,9 @@ fn allowed_tool(name:&str,cap:Capabilities)->bool{
     }
 }
 fn effectful_tool(name:&str)->bool{
-    matches!(name,"write"|"edit"|"mkdir"|"delete"|"call_mcp_tool"|"run_sandboxed_check")
+    matches!(name,"write"|"edit"|"mkdir"|"delete"|"update_group_context"|"call_mcp_tool"|"run_sandboxed_check")
 }
-fn file_mutation(name:&str)->bool{matches!(name,"write"|"edit"|"mkdir"|"delete")}
+fn file_mutation(name:&str)->bool{matches!(name,"write"|"edit"|"mkdir"|"delete"|"update_group_context")}
 fn effect_fingerprint(name:&str,args:&Value)->io::Result<[u8;32]>{
     use sha2::{Digest,Sha256};
     let mut hash=Sha256::new();
