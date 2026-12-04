@@ -230,11 +230,70 @@ pub(super) fn validate_source(node_root:&Path)->io::Result<(PathBuf,PathBuf,Path
         for ancestor in path.ancestors(){
             let meta=fs::metadata(ancestor)?;
             if (meta.uid()!=0&&meta.uid()!=uid)||meta.mode()&0o022!=0{
-                return Err(invalid("Node distribution path is writable by other users; choose a trusted private or system installation"));
+                return Err(invalid(format!("Untrusted Node distribution path {} (uid {}, mode {:o}); choose a private or system installation",ancestor.display(),meta.uid(),meta.mode()&0o777)));
             }
         }
     }
     Ok((root,node,npm))
+}
+// Homebrew is a version selector on macOS, not a trusted executable source.
+// Its standard shared prefix and linked dylibs must not become readable
+// or executable in the Pi sandbox. Provision the matching upstream archive.
+#[cfg(target_os="macos")]
+fn homebrew_version(root:&Path)->Option<&str>{
+    homebrew_prefix(root)?;
+    let keg=root.file_name()?.to_str()?;
+    let (version,revision)=keg.split_once('_').map_or((keg,None),|(v,r)|(v,Some(r)));
+    if version_ok(version)&&revision.is_none_or(|r|!r.is_empty()&&r.bytes().all(|b|b.is_ascii_digit())){Some(version)}else{None}
+}
+#[cfg(target_os="macos")]
+fn checksum_for(manifest:&str,filename:&str)->io::Result<String>{
+    let mut matching=manifest.lines().filter_map(|line|{
+        let mut fields=line.split_whitespace();
+        let hash=fields.next()?;
+        let name=fields.next()?;
+        (name==filename&&fields.next().is_none()).then_some(hash)
+    });
+    let hash=matching.next().filter(|h|h.len()==64&&h.bytes().all(|b|b.is_ascii_hexdigit()))
+        .ok_or_else(||invalid("Official Node archive checksum missing or invalid"))?;
+    if matching.next().is_some(){return Err(invalid("Duplicate official Node archive checksum"))}
+    Ok(hash.to_ascii_lowercase())
+}
+#[cfg(target_os="macos")]
+async fn official_node(version:&str,scratch:&Path,log:&fs::File,log_path:&Path)->io::Result<(PathBuf,PathBuf)>{
+    use sha2::{Digest,Sha256};
+    if !version_ok(version){return Err(invalid("Invalid Homebrew Node version"))}
+    let arch=match std::env::consts::ARCH{"aarch64"=>"arm64","x86_64"=>"x64",_=>return Err(invalid("Unsupported macOS Node architecture"))};
+    let name=format!("node-v{version}-darwin-{arch}");
+    let archive_name=format!("{name}.tar.gz");
+    let archive=scratch.join(&archive_name);
+    let manifest=scratch.join("SHASUMS256.txt");
+    let base=format!("https://nodejs.org/dist/v{version}");
+    for (filename,destination,limit) in [("SHASUMS256.txt",&manifest,"65536"),(archive_name.as_str(),&archive,"268435456")]{
+        let mut download=Command::new("/usr/bin/curl");
+        download.env_clear().env("PATH","/usr/bin:/bin").env("HOME",scratch)
+            .arg("--disable").args(["--fail","--silent","--show-error","--proto","=https","--max-filesize",limit,"--connect-timeout","20","--max-time","240","--output"])
+            .arg(destination).arg(format!("{base}/{filename}")).stdin(Stdio::null()).kill_on_drop(true);
+        run(&mut download,log,log_path,Duration::from_secs(250),"Download official Node.js distribution").await?;
+    }
+    if fs::metadata(&manifest)?.len()>65536||fs::metadata(&archive)?.len()>268435456{return Err(invalid("Official Node download exceeds size limit"))}
+    let expected=checksum_for(&fs::read_to_string(&manifest)?,&archive_name)?;
+    let mut input=fs::File::open(&archive)?;
+    let mut sha=Sha256::new();
+    let mut buffer=[0u8;65536];
+    loop{let n=input.read(&mut buffer)?;if n==0{break}sha.update(&buffer[..n]);}
+    if format!("{:x}",sha.finalize())!=expected{return Err(invalid("Official Node archive SHA-256 mismatch"))}
+    let mut extract=Command::new("/usr/bin/tar");
+    extract.env_clear().env("PATH","/usr/bin:/bin").env("HOME",scratch)
+        .arg("-xzf").arg(&archive).arg("-C").arg(scratch).arg(&name)
+        .stdin(Stdio::null()).kill_on_drop(true);
+    run(&mut extract,log,log_path,Duration::from_secs(120),"Extract verified Node.js distribution").await?;
+    let root=scratch.join(&name).canonicalize()?;
+    if root.parent()!=Some(scratch.canonicalize()?.as_path()){return Err(invalid("Official Node extraction redirected"))}
+    let node=root.join("bin/node").canonicalize()?;
+    if !node.starts_with(&root)||!node.is_file(){return Err(invalid("Official Node executable missing"))}
+    let npm=resolve_npm_cli(&root,None)?;
+    Ok((node,npm))
 }
 #[cfg(unix)]
 pub(super) fn candidates()->Vec<PathBuf>{
@@ -258,6 +317,13 @@ pub(super) fn candidates()->Vec<PathBuf>{
     }
     let mut result=Vec::new();
     for root in roots{
+        #[cfg(target_os="macos")]
+        if let Ok(resolved)=resolve_node_root(&root){
+            if homebrew_version(&resolved).is_some()&&resolved.join("bin/node").is_file(){
+                if !result.contains(&resolved){result.push(resolved);}
+                continue;
+            }
+        }
         if let Ok((root,_,_))=validate_source(&root){
             if !result.contains(&root){result.push(root);}
         }
@@ -269,12 +335,23 @@ pub(super) async fn install_with_progress(data:&Path,node_root:&Path,version:&st
     if unsafe{libc::geteuid()}==0{return Err(invalid("Install Client Pi as the non-root owner"))}
     if version!="latest"&&!version_ok(version){return Err(invalid("Use latest or an exact stable Pi version"))}
     progress("validating");
+    #[cfg(target_os="macos")]
+    let brew_version=homebrew_version(&resolve_node_root(node_root)?).map(str::to_owned);
+    #[cfg(not(target_os="macos"))]
     let (_,node,npm)=validate_source(node_root)?;
     let data=data.canonicalize()?;
     let base=private_base(&data)?;
     let (log,log_path)=tempfile::Builder::new().prefix("pi-install-").suffix(".log").tempfile_in(data.join("logs"))?.keep().map_err(|e|e.error)?;
     let scratch=tempfile::Builder::new().prefix("pi-install-").tempdir_in(data.join("pi"))?;
     let staged=tempfile::Builder::new().prefix("install-").tempdir_in(&base)?;
+    #[cfg(target_os="macos")]
+    let (node,npm)=if let Some(version)=brew_version{
+        progress("downloading_node");
+        official_node(&version,scratch.path(),&log,&log_path).await?
+    }else{
+        let (_,node,npm)=validate_source(node_root)?;
+        (node,npm)
+    };
     fs::write(scratch.path().join("user.npmrc"),"")?;
     fs::write(scratch.path().join("global.npmrc"),"")?;
     fs::write(staged.path().join("package.json"),serde_json::to_vec(&json!({
@@ -387,6 +464,21 @@ mod tests{
         fs::remove_file(&standalone).unwrap();
         symlink(&external,&standalone).unwrap();
         assert!(resolve_npm_cli(&root,None).is_err());
+    }
+    #[cfg(target_os="macos")]
+    #[test]fn brew_version_and_archive_checksum_are_exact(){
+        assert_eq!(homebrew_version(Path::new("/opt/homebrew/Cellar/node/25.6.1_2")),Some("25.6.1"));
+        assert_eq!(homebrew_version(Path::new("/usr/local/Cellar/node@22/22.15.0")),Some("22.15.0"));
+        for path in ["/tmp/Cellar/node/25.6.1","/opt/homebrew/Cellar/node/25.6.1_bad","/opt/homebrew/Cellar/node/25.6.1-extra"]{
+            assert!(homebrew_version(Path::new(path)).is_none());
+        }
+        let hash="a".repeat(64);
+        let name="node-v25.6.1-darwin-arm64.tar.gz";
+        let line=format!("{hash}  {name}");
+        assert_eq!(checksum_for(&line,name).unwrap(),hash);
+        assert!(checksum_for(&line,"another.tar.gz").is_err());
+        assert!(checksum_for(&format!("{line}\n{line}"),name).is_err());
+        assert!(checksum_for(&format!("bad {name}"),name).is_err());
     }
     #[test]fn lock_rejects_external_dependencies_and_wrong_versions(){
         let key=format!("node_modules/{PACKAGE}");

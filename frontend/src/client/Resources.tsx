@@ -31,7 +31,7 @@ export function ClientWorkspaceAccess({status,compact=false}:{status?:Status;com
   {action.error&&<p className="settings-feedback" data-error="true">{action.error}</p>}
  </div>;
 }
-const piPhases:Record<string,string>={validating:'Проверка Node.js',resolving:'Разрешение зависимостей',installing:'Установка пакетов',verifying:'Проверка файлов',checking:'Проверка Pi в песочнице',publishing:'Активация версии',completed:'Установка завершена',failed:'Ошибка установки'};
+const piPhases:Record<string,string>={validating:'Проверка Node.js',downloading_node:'Загрузка официального Node.js',resolving:'Разрешение зависимостей',installing:'Установка пакетов',verifying:'Проверка файлов',checking:'Проверка Pi в песочнице',publishing:'Активация версии',completed:'Установка завершена',failed:'Ошибка установки'};
 export function ClientPiRuntime({status}:{status?:Status}){
  const runtime=status?.pi_runtime;
  const action=useClientAction('pi-runtime');
@@ -44,7 +44,7 @@ export function ClientPiRuntime({status}:{status?:Status}){
  const supported=runtime?.install_supported===true;
  async function install(){
   if(!root.trim()||!version.trim()||busy)return;
-  if(!await confirmAction('Установить официальный Pi из npm с выбранной доверенной дистрибуцией Node.js? Текущие сессии сохранят свою версию.'))return;
+  if(!await confirmAction('Установить официальный Pi из npm? При выборе Homebrew на macOS Lyra скачает официальную сборку той же версии Node.js в свою приватную область. Текущие сессии сохранят свою версию.'))return;
   await action.perform('/local/pi-runtime/install',{node_root:root.trim(),version:version.trim()});
  }
  return <section className="panel"><header className="panel-header"><h2>Pi Runtime</h2><span className="client-status-pill" data-tone={runtime?.selected?'ready':undefined}>{runtime?.selected?'Готов':runtime?'Не установлен':'—'}</span></header>
@@ -59,11 +59,11 @@ export function ClientPiRuntime({status}:{status?:Status}){
    {supported&&<div className="client-runtime-install react-editor-body"><strong>{runtime?.selected?'Обновление Runtime':'Установка Runtime'}</strong>
     {roots.length>0&&<label>Node.js<select disabled={busy} value={custom?'custom':root} onChange={e=>{setCustom(e.target.value==='custom');setNodeRoot(e.target.value==='custom'?'':e.target.value);}}>{roots.map(path=><option key={path} value={path}>{path}</option>)}<option value="custom">Другая дистрибуция…</option></select></label>}
     {(custom||!roots.length)&&<label>Путь к Node.js<input disabled={busy} value={nodeRoot} onChange={e=>setNodeRoot(e.target.value)} placeholder={navigator.platform.toLowerCase().includes('win')?'C:\\Program Files\\nodejs':'/opt/homebrew/bin/node'} /></label>}
-    <p className="secondary">Нужен доверенный Node.js с npm, вне папок проектов. На macOS можно вставить абсолютный путь из <code>which node</code>, каталог bin или корень дистрибуции. Если Homebrew не проходит защищённую проверку, используй официальную standalone-дистрибуцию.</p>
+    <p className="secondary">Нужен доверенный Node.js с npm, вне папок проектов. На macOS можно вставить абсолютный путь из <code>which node</code>, каталог bin или корень дистрибуции. При выборе Homebrew Lyra скачает и проверит официальную сборку той же версии Node.js для Pi; системная установка не меняется.</p>
     <label>Версия Pi<input disabled={busy} value={version} onChange={e=>setVersion(e.target.value)} placeholder="latest или 1.2.3"/></label>
     <button disabled={!status||busy||!root.trim()||!version.trim()} onClick={()=>void install()}>{busy?'Устанавливается…':runtime?.selected?'Обновить Pi':'Установить Pi'}</button>
    </div>}
-   {runtime?.install?.phase&&<div className="client-runtime-progress react-editor-body" role="status"><div className="client-item-title"><strong>{piPhases[runtime.install.phase]??runtime.install.phase}{runtime.install.busy?'…':''}</strong>{runtime.install.requested_version&&<code>{runtime.install.requested_version}</code>}</div>{runtime.install.busy&&<progress aria-label="Стадия установки Pi" max={6} value={Math.max(0,['validating','resolving','installing','verifying','checking','publishing'].indexOf(runtime.install.phase))}/>}<span className="secondary">{runtime.install.busy?'Выполняется проверка и защищённая установка. Активная версия меняется только после успеха.':runtime.install.phase==='completed'?'Новая версия готова к работе.':runtime.install.phase==='failed'?'Активная версия не заменена.':''}</span></div>}
+   {runtime?.install?.phase&&<div className="client-runtime-progress react-editor-body" role="status"><div className="client-item-title"><strong>{piPhases[runtime.install.phase]??runtime.install.phase}{runtime.install.busy?'…':''}</strong>{runtime.install.requested_version&&<code>{runtime.install.requested_version}</code>}</div>{runtime.install.busy&&<progress aria-label="Стадия установки Pi" max={7} value={Math.max(0,['validating','downloading_node','resolving','installing','verifying','checking','publishing'].indexOf(runtime.install.phase))}/>}<span className="secondary">{runtime.install.busy?'Выполняется проверка и защищённая установка. Активная версия меняется только после успеха.':runtime.install.phase==='completed'?'Новая версия готова к работе.':runtime.install.phase==='failed'?'Активная версия не заменена.':''}</span></div>}
    {(action.error||runtime?.install?.error)&&<p className="settings-feedback" data-error="true">{action.error||runtime?.install?.error}</p>}
   </div>
  </section>;
