@@ -4,7 +4,7 @@ use std::{collections::{BTreeMap,BTreeSet},fs,io::{self,Read},path::{Path,PathBu
 use serde::{Deserialize,Serialize};
 use serde_json::{Value,json};
 use lyra_protocol::client_link::Handle;
-use super::{api_catalog::Reservation,api_stream::{self,Output,MAX_OUTPUT},node_access::Admission,task_queue::{self,ChatSend}};
+use super::{api_catalog::Reservation,api_stream::{Output,MAX_OUTPUT},node_access::Admission,task_queue::{self,ChatSend}};
 
 const MAX_DISK:usize=32*1024*1024;
 const MAX_CHATS:usize=256;
@@ -256,6 +256,7 @@ impl Chats{
 #[cfg(test)]
 mod tests{
     use super::*;
+    use super::super::api_stream;
     fn input(id:&str,node:char,model:&str,prompt:&str)->ChatSend{
         ChatSend{project_id:"a".repeat(32),chat_id:"b".repeat(32),request_id:id.into(),node_id:format!("api:{}",node.to_string().repeat(32)),model:model.into(),prompt:prompt.into()}
     }

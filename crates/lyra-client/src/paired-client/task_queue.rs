@@ -146,8 +146,6 @@ fn effective_prompt(data:&Data,c:&LocalChat,prompt:&str)->io::Result<String>{
 
 pub(super) struct Queue {path:PathBuf,data:Mutex<Data>,revision:watch::Sender<u64>,live:Mutex<BTreeMap<String,LiveProgress>>}
 #[derive(Clone)]
-
-#[derive(Clone)]
 pub(super) struct ApiDispatch{pub id:String,pub client_project_id:String,pub assignment:Assignment,pub prompt:String}
 
 fn view(data:&Data,batch:&Batch,details:bool)->Value{
