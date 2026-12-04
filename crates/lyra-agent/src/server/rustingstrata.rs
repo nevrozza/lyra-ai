@@ -448,8 +448,17 @@ impl Models {
         if !profile.points.iter().any(|point| point.comparable_generation_rate().is_some()) {
             return Err(unavailable("No comparable short speed probes recorded; inspect the context profile stop reason"));
         }
-        let (identity, _) = self.profile_identity(&provider, model, gpus).map_err(|_| unavailable("model or GPU identity unavailable"))?;
-        if identity != profile.identity { return Err(unavailable("profile identity changed; rerun benchmark")); }
+        // One operation-scoped live catalog/inventory snapshot is sufficient
+        // to validate the requested and currently resident profiles together.
+        // Never reuse this snapshot across admissions or engine restarts.
+        let resident_name=stats.resident().map(|id|format!("rustingstrata::{id}"));
+        let mut names=vec![model.to_owned()];
+        if let Some(resident)=resident_name.as_ref().filter(|name|name.as_str()!=model){
+            names.push(resident.clone());
+        }
+        let identities=self.profile_identities(&provider,&names,gpus);
+        let identity=identities.get(model).ok_or_else(||unavailable("model or GPU identity unavailable"))?;
+        if identity != &profile.identity { return Err(unavailable("profile identity changed; rerun benchmark")); }
         let [gpu] = gpus else { return Err(unavailable("single GPU telemetry required")); };
         let vram = gpu.vram.as_ref().ok_or_else(|| unavailable("GPU memory telemetry unavailable"))?;
         let reclaim = stats.resident().and_then(|id| {
@@ -459,8 +468,8 @@ impl Models {
                     .and_then(|p| p.resident_gpu_bytes);
             }
             let saved = app.strata_benchmarks.get(&resident).ok()?.provider_profile?;
-            let (identity, _) = self.profile_identity(&provider, &resident, gpus).ok()?;
-            if saved.identity != identity { return None; }
+            let identity = identities.get(&resident)?;
+            if &saved.identity != identity { return None; }
             saved.points.iter().find(|p| p.sample.context_tokens == stats.ctx)
                 .and_then(|p| p.resident_gpu_bytes)
         }).unwrap_or(0);
