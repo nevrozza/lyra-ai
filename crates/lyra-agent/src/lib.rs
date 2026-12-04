@@ -20,7 +20,7 @@ struct Options {
     /// Pi configuration directory managed by the Lyra launcher.
     #[arg(long)]
     pi_agent_dir: Option<PathBuf>,
-    /// Local dashboard port (default 8787).
+    /// Local Compute dashboard port (default 8786).
     #[arg(long)]
     port: Option<u16>,
     /// Retired legacy LAN telemetry option. Rejected rather than exposed.

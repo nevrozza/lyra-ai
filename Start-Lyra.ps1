@@ -1,7 +1,7 @@
 param(
     [string]$Model = '',
     [ValidateRange(1, 65535)]
-    [int]$Port = 8787,
+    [int]$Port = 8786,
     [Alias('CloseStartupConsole')]
     [switch]$HideStartupConsole,
     [string]$WorkerDirectory,

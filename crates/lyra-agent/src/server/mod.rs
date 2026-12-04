@@ -151,7 +151,7 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
     if options.lan_ip.is_some() {
         return Err(std::io::Error::other("Legacy unauthenticated LAN telemetry is retired; use Compute device settings"));
     }
-    let port = options.port.unwrap_or(8787);
+    let port = options.port.unwrap_or(8786);
     if port == 8788 {
         return Err(std::io::Error::other("Port 8788 was reserved for retired SSH compute mode; choose another port"));
     }

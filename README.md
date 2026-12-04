@@ -31,7 +31,7 @@ For contributors: `crates/lyra-agent/src/server/execution.rs` owns the shared sa
 
 ## Connect Codex
 
-Start Lyra (on Windows, the repository includes `Start-Lyra.cmd` / `Start-Lyra.ps1`). The default dashboard and MCP server listen on local port 8787. Use the address of your actual Lyra instance if you changed the port.
+Start Lyra Client on the workspace device (`Start-Lyra-Client.cmd` on Windows or `Start-Lyra-Client.sh` on macOS/Linux) and Lyra Compute on the inference device (`Start-Lyra.cmd` / `Start-Lyra.ps1` on Windows). Both can run on one PC with independent data directories and loopback ports: Client UI/MCP **8787**, Compute dashboard **8786**, and the configurable authenticated Compute pairing listener **8789**. To pair on the same PC, enable pairing on `127.0.0.1:8789` and enter the generated code in Client. Use Client's MCP configuration shown in its owner UI; the remaining legacy Compute MCP API is not the Client endpoint.
 
 Ollama can be started from **Модели → Ollama** or through **Start Ollama** in the Windows tray menu. Both start the same local `ollama serve` on `127.0.0.1:11434`. Lyra discovers an already-running Ollama server and only shuts down its own process.
 
@@ -48,10 +48,11 @@ Open the existing Codex configuration, `~/.codex/config.toml` (on Windows, `%USE
 ```toml
 [mcp_servers.lyra]
 url = "http://127.0.0.1:8787/mcp"
+bearer_token_env_var = "LYRA_CLIENT_TOKEN"
 tool_timeout_sec = 3600
 ```
 
-If Lyra is already configured with another server name, URL, or headers, keep those settings and add only `tool_timeout_sec = 3600` to that server's existing table. If Codex has an explicit `enabled_tools` allowlist, include `enqueue_and_wait` and `await_project_tasks`.
+Set `LYRA_CLIENT_TOKEN` in Codex's environment using the MCP token displayed by the Client owner UI. If Lyra is already configured with another server name, update that existing table to match the Client endpoint and authentication instead of adding a duplicate. If Codex has an explicit `enabled_tools` allowlist, include `enqueue_and_wait` and `await_project_tasks`.
 
 Restart/reconnect Codex after the change and verify the server with `codex mcp list` or the MCP tool list in the client. Lyra now serves the current orchestrator guide through MCP. The server's initialize instructions tell the client to call `get_orchestrator_skill` before delegating a new task; omit `path` for SKILL.md and read references by their relative path as needed. The same files are available via standard `resources/list` and `resources/read` with `lyra://orchestrator/...` URIs. The guide and references are embedded from [.agents/skills/lyra/](.agents/skills/lyra/) at build time, so there is one source of truth per running Lyra version. This is on-demand instructions delivery, not automatic installation of a native Codex skill. Clients that do not honor server instructions may need a short local AGENTS.md rule: "When delegating through Lyra, call get_orchestrator_skill and follow the current guide." The local skill remains available as a fallback. If using a tool allowlist, include `get_orchestrator_skill`. Restart/reconnect after upgrading Lyra.
 
