@@ -3,7 +3,8 @@ import {Viewer} from './Viewer';
 import {createRoot} from 'react-dom/client';
 import {QueryClientProvider} from '@tanstack/react-query';
 import {initializeOwner,authorizeBrowser,clientOwnerWritable} from './api';
-import {clientQueries} from './state';
+import {clientQueries,useStatus} from './state';
+import {uiRevisionChanged} from './ui-revision';
 import {ClientApp} from './ClientApp';
 import '../../../web/app.css';
 import '../../../web/client.css';
@@ -16,6 +17,14 @@ function Access({onAuthorized}:{onAuthorized:()=>void}){
 }
 function Shell(){
   const [authorized,setAuthorized]=useState(()=>import.meta.env.DEV||clientOwnerWritable());
+  // A single status poll covers the main dashboard, compact sidebar and
+  // viewer. Never reload because of a transient disconnect or 401.
+  const status=useStatus(authorized&&!import.meta.env.DEV);
+  useEffect(()=>{
+    if(import.meta.env.DEV||!authorized||!status.isSuccess)return;
+    const loaded=document.querySelector<HTMLMetaElement>('meta[name="lyra-ui-revision"]')?.content;
+    if(uiRevisionChanged(loaded,status.data.ui_revision))location.reload();
+  },[authorized,status.isSuccess,status.data?.ui_revision]);
   useEffect(()=>{const expire=()=>{clientQueries.clear();setAuthorized(false);};window.addEventListener('lyra-owner-expired',expire);return()=>window.removeEventListener('lyra-owner-expired',expire);},[]);
   const [viewer,setViewer]=useState(()=>location.pathname==='/viewer');
   useEffect(()=>{const update=()=>setViewer(location.pathname==='/viewer');window.addEventListener('popstate',update);return()=>window.removeEventListener('popstate',update);},[]);

@@ -1,7 +1,7 @@
 //! Loopback-only UI and authenticated Streamable HTTP MCP adapter.
 //! The owner UI token is separate from the MCP token, and neither is sent
 //! to the compute peer.
-use std::{collections::BTreeSet, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use std::{collections::BTreeSet, hash::{DefaultHasher, Hash, Hasher}, net::SocketAddr, path::PathBuf, sync::{Arc, LazyLock}, time::Duration};
 
 use axum::{
     Json, Router,
@@ -44,11 +44,22 @@ mod react_assets {
     include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../frontend/embedded-routes.rs"));
 }
 
+// Same build-fingerprint contract as Compute. It is stable across
+// process restarts and changes when the embedded frontend changes.
+static UI_REVISION: LazyLock<String> = LazyLock::new(|| {
+    let mut hash = DefaultHasher::new();
+    (react_assets::CLIENT_HTML, react_assets::ASSETS).hash(&mut hash);
+    format!("{:016x}", hash.finish())
+});
+static CLIENT_HTML: LazyLock<String> = LazyLock::new(|| {
+    react_assets::CLIENT_HTML.replace("__LYRA_UI_REVISION__", UI_REVISION.as_str())
+});
+
 fn static_routes() -> Router<Shared> {
     react_assets::routes()
         .route("/lyra.svg", get(|| async { ([(axum::http::header::CONTENT_TYPE, "image/svg+xml")], include_str!("../../../../assets/lyra.svg")) }))
-        .route("/", get(|| async { Html(react_assets::CLIENT_HTML) }))
-        .route("/viewer", get(|| async { Html(react_assets::CLIENT_HTML) }))
+        .route("/", get(|| async { Html(CLIENT_HTML.as_str()) }))
+        .route("/viewer", get(|| async { Html(CLIENT_HTML.as_str()) }))
 }
 
 pub(super) fn routes(state: Shared) -> Router {
@@ -263,6 +274,7 @@ async fn status(State(state): State<Shared>) -> Result<Json<Value>, ApiError> {
     };
     let (projects, project_approvals) = state.projects.view();
     Ok(Json(json!({
+        "ui_revision":UI_REVISION.as_str(),
         "pi_runtime":super::client_runtime::owner_status(&crate::data_directory()),
         "execution_nodes": execution_nodes(&state),
         "compute_nodes": all_controllers(&state).enumerate().map(|(slot,control)|slot_view(slot,control)).collect::<Vec<_>>(),

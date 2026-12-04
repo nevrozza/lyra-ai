@@ -20,7 +20,7 @@ function initial():View|undefined{
  try{const saved=sessionStorage.getItem('lyra-client-view');return saved==='overview'||saved==='queue'||saved==='sidebar'?'projects':views.find(v=>v===saved);}catch{return undefined;}
 }
 export function ClientApp({openViewer}:{openViewer(nodeId:string):void}){
- const query=useStatus(true),status=currentStatus(query),nodes=nodeSummary(status);
+ const query=useStatus(),status=currentStatus(query),nodes=nodeSummary(status);
  const [selected,setSelected]=useState(initial);
  const view=selected??(status?.projects.length?'projects':'connection');
  const [manage,setManage]=useState(false);
