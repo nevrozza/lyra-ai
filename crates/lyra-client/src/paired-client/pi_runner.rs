@@ -561,6 +561,7 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
     let mut thinking_loop=TextLoop::default();let mut text_loop=TextLoop::default();
     let mut argument_started:BTreeMap<usize,std::time::Instant>=BTreeMap::new();
     let mut prepared_at:Option<std::time::Instant>=None;
+    let mut tool_replied_at:Option<std::time::Instant>=None;
     let mut text_warning=false;
     let result:io::Result<()> = async{
         let legacy=tokio::select!{
@@ -590,6 +591,9 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
                         guard.start_round()?;
                         if let Some(prepared)=prepared_at.take(){
                             lyra_protocol::client_connection::connection_log(&format!("client: prepare_write to next inference round={} gap_ms={}",guard.rounds,prepared.elapsed().as_millis()));
+                        }
+                        if let Some(replied)=tool_replied_at.take(){
+                            lyra_protocol::client_connection::connection_log(&format!("client: tool reply to next inference round={} gap_ms={}",guard.rounds,replied.elapsed().as_millis()));
                         }
                         awaiting_provider=false;
                     }
@@ -637,7 +641,9 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
                     if ended{return Err(invalid("Tool request after terminal agent outcome"))}
                     let (name,replay_rejected)=guard.authorize(&event)?;
                     // Confirm transport cleanup before any tool effects.
+                    let draining_since=std::time::Instant::now();
                     broker.drain().await?;
+                    let drain_ms=draining_since.elapsed().as_millis();
                     (spec.check)()?;
                     if spec.stop.load(Ordering::Acquire){return Err(io::Error::other(StopRequested))}
                     use lyra_protocol::work_activity::{ToolActivity,ToolPhase,push_recent};
@@ -654,6 +660,7 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
                     let mut result=if replay_rejected{
                         json!({"ok":false,"error":"REPEATED_TOOL_CALL","message":"Repeated effectful call with the same provider ID and arguments was not executed.","guidance":"Inspect the previous tool result and current file state. Do not replay the old mutation or external action. Continue only with a corrected, necessary operation.","mutation_applied":false})
                     }else{tools(&event)?};
+                    let execution_ms=executing_since.elapsed().as_millis();
                     // A returned guarded file success or an explicit no-write
                     // rejection has a known result. External tools/checks remain
                     // conservative because a return does not prove their effects.
@@ -670,7 +677,7 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
                     if serde_json::to_vec(&result)?.len()>MAX_TOOL_BYTES{return Err(invalid("Pi tool result exceeds transport budget; do not replay"))}
                     if let Some(i)=preview_index{
                         let row=&mut out.ui_tools[i];row["phase"]=json!("returned");row["status"]=json!(if result["ok"]==true{"ok"}else{"error"});
-                        if !replay_rejected{row["execution_ms"]=json!(executing_since.elapsed().as_millis() as u64);}
+                        if !replay_rejected{row["execution_ms"]=json!(execution_ms as u64);}
                         if file_preview(&name){
                             let output=result["text"].as_str().or_else(||result["message"].as_str()).or_else(||result["error"].as_str()).unwrap_or_default();
                             let (output,clipped)=preview_text(output,4096);
@@ -687,7 +694,10 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
                         on_finish(receipt,(!execution_usage.is_empty()).then(||Value::Object(execution_usage.clone())))?;
                     }
                     if name=="prepare_write"&&result["ok"]==true{prepared_at=Some(std::time::Instant::now());}
+                    let replying_since=std::time::Instant::now();
                     lyra_workspace::pi_process::rpc_reply(process.stdin(),id,result).await.map_err(invalid)?;
+                    tool_replied_at=Some(std::time::Instant::now());
+                    lyra_protocol::client_connection::connection_log(&format!("client: tool timing round={} drain_ms={drain_ms} execution_ms={execution_ms} reply_ms={}",guard.rounds,replying_since.elapsed().as_millis()));
                     if !guard.finished&&loop_signal==Signal::Stop{return Err(io::Error::other(LoopStopped))}
                 }
                 Some("extension_error")=>return Err(invalid("Client Pi extension failed")),
