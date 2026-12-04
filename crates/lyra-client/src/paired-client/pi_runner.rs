@@ -157,7 +157,7 @@ fn file_preview(name:&str)->bool{matches!(name,"write"|"edit"|"read"|"mkdir"|"de
 fn preview_row(id:&str,name:&str,args:&Value)->Value{
     let mut row=json!({"id":id,"kind":"tool","name":name,"phase":"queued","status":"pending","argument_bytes":0,"target":""});
     if file_preview(name){
-        let raw=args.to_string();let (preview,clipped)=preview_text(&raw,16384);
+        let raw=args.to_string();let (preview,clipped)=preview_text(&raw,if matches!(name,"write"|"edit"){64*1024}else{16384});
         row["preview"]=json!(preview);row["preview_truncated"]=json!(clipped);row["argument_bytes"]=json!(raw.len());
         row["target"]=json!(preview_text(args["path"].as_str().unwrap_or_default(),1024).0);
     }
@@ -197,7 +197,7 @@ fn update_draft_preview(out:&mut Output,update:&Value,round:usize){
                     let old=row["preview"].as_str().unwrap_or_default();
                     let size=row["argument_bytes"].as_u64().unwrap_or_default().saturating_add(delta.len() as u64);
                     let mut raw=old.to_owned();
-                    if row["preview_truncated"]!=true{let (part,clipped)=preview_text(delta,16384usize.saturating_sub(raw.len()));raw.push_str(part);row["preview_truncated"]=json!(clipped);}
+                    if row["preview_truncated"]!=true{let (part,clipped)=preview_text(delta,(if matches!(name,"write"|"edit"){64usize*1024}else{16384usize}).saturating_sub(raw.len()));raw.push_str(part);row["preview_truncated"]=json!(clipped);}
                     row["preview"]=json!(raw);row["argument_bytes"]=json!(size);
                 }
                 if let Some(path)=block["arguments"]["path"].as_str(){row["target"]=json!(preview_text(path,1024).0);}
@@ -213,14 +213,14 @@ fn update_draft_preview(out:&mut Output,update:&Value,round:usize){
 }
 #[test]
 fn file_previews_are_bounded_and_exclude_external_arguments(){
-    let row=preview_row("write-id","write",&json!({"path":"a.rs","content":"x".repeat(20000)}));
+    let row=preview_row("write-id","write",&json!({"path":"a.rs","content":"x".repeat(70000)}));
     assert_eq!(row["target"],"a.rs");assert_eq!(row["preview_truncated"],true);
-    assert!(row["preview"].as_str().unwrap().len()<=16384);
+    assert!(row["preview"].as_str().unwrap().len()<=64*1024);
     let row=preview_row("mcp-id","call_mcp_tool",&json!({"token":"secret"}));
     assert!(row["preview"].is_null());assert!(!row.to_string().contains("secret"));
 }
 fn confirmed_previews(out:&mut Output,message:&Value,round:usize){
-    out.wire_file_previews.clear();
+    let wire=std::mem::take(&mut out.wire_file_previews);
     // Replace only this round's streaming drafts with authoritative blocks;
     // earlier thinking, messages and tool results stay in their exact order.
     let timings=out.ui_tools.iter().filter(|row|row["round"]==json!(round)&&row["kind"]=="tool")
@@ -239,11 +239,28 @@ fn confirmed_previews(out:&mut Output,message:&Value,round:usize){
                 let mut row=preview_row(&row_id(round,index),name,&block["arguments"]);
                 row["round"]=json!(round);row["call_id"]=json!(id);
                 if let Some(ms)=timings.get(&row_id(round,index)){row["generation_ms"]=json!(ms);}
+                let exact=wire.iter().find(|v|v["round"]==json!(round)&&v["name"]==name&&v["call_id"].as_str()==Some(id));
+                let observed=exact.or_else(||{
+                    let mut matches=wire.iter().filter(|v|v["round"]==json!(round)&&v["name"]==name);
+                    let first=matches.next()?;
+                    let confirmed=message["content"].as_array().into_iter().flatten().filter(|v|v["type"]=="toolCall"&&v["name"]==name).count();
+                    (matches.next().is_none()&&confirmed==1).then_some(first)
+                });
+                if let Some(stats)=observed.and_then(|v|v.get("wire_stream")){row["wire_stream"]=stats.clone();}
                 put_row(&mut out.ui_tools,row);
             },
             _=>{},
         }
     }
+}
+#[test]
+fn confirmed_file_tool_preserves_wire_diagnostics_even_with_rewritten_id(){
+    let mut out=Output::default();
+    let stats=json!({"fragments":3,"argument_bytes":99,"first_argument_ms":10,"last_argument_ms":100});
+    out.set_wire_previews(1,&[json!({"wire_index":0,"name":"write","call_id":"upstream","wire_stream":stats})]);
+    confirmed_previews(&mut out,&json!({"content":[{"type":"toolCall","id":"pi","name":"write","arguments":{"path":"a","content":"x"}}]}),1);
+    assert_eq!(out.ui_tools[0]["wire_stream"],stats);
+    assert!(out.wire_file_previews.is_empty());
 }
 #[test]
 fn confirmed_tool_preserves_observed_argument_duration(){
@@ -543,6 +560,7 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
     let mut tool_loop=ToolLoop::default();
     let mut thinking_loop=TextLoop::default();let mut text_loop=TextLoop::default();
     let mut argument_started:BTreeMap<usize,std::time::Instant>=BTreeMap::new();
+    let mut prepared_at:Option<std::time::Instant>=None;
     let mut text_warning=false;
     let result:io::Result<()> = async{
         let legacy=tokio::select!{
@@ -570,6 +588,9 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
                     if event["operation"]=="start"{
                         if ended{return Err(invalid("Inference after terminal agent outcome"))}
                         guard.start_round()?;
+                        if let Some(prepared)=prepared_at.take(){
+                            lyra_protocol::client_connection::connection_log(&format!("client: prepare_write to next inference round={} gap_ms={}",guard.rounds,prepared.elapsed().as_millis()));
+                        }
                         awaiting_provider=false;
                     }
                     let response=tokio::select!{
@@ -665,6 +686,7 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
                         let receipt=result.get("worker_receipt").ok_or_else(||invalid("Missing sealed finish_task receipt"))?;
                         on_finish(receipt,(!execution_usage.is_empty()).then(||Value::Object(execution_usage.clone())))?;
                     }
+                    if name=="prepare_write"&&result["ok"]==true{prepared_at=Some(std::time::Instant::now());}
                     lyra_workspace::pi_process::rpc_reply(process.stdin(),id,result).await.map_err(invalid)?;
                     if !guard.finished&&loop_signal==Signal::Stop{return Err(io::Error::other(LoopStopped))}
                 }

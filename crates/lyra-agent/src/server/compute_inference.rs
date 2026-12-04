@@ -93,13 +93,21 @@ impl Broker {
             if sender.blocking_send(json!({"status":status,"content_type":content_type})).is_err() { return; }
             let mut reader = response.into_reader();
             let mut bytes = vec![0u8; CHUNK];
+            let mut chunks=0u64;let mut total=0u64;let mut first_ms=None;
+            let mut completed=false;
             loop {
                 match reader.read(&mut bytes) {
                     Ok(0) => {
+                        completed=true;
                         let _ = sender.blocking_send(json!({"done":true}));
                         break;
                     }
                     Ok(count) => {
+                        chunks=chunks.saturating_add(1);total=total.saturating_add(count as u64);
+                        if first_ms.is_none(){
+                            first_ms=Some(started.elapsed().as_millis());
+                            log(&format!("host: first engine body bytes after {}ms ({} bytes)",first_ms.unwrap_or_default(),count));
+                        }
                         if sender.blocking_send(json!({"chunk":STANDARD.encode(&bytes[..count])})).is_err() { break; }
                     }
                     Err(_) => {
@@ -108,6 +116,8 @@ impl Broker {
                     }
                 }
             }
+            // HTTP read chunks are not token or SSE-event counts.
+            log(&format!("host: engine body completed={completed} chunks={chunks} bytes={total} first_body_ms={first_ms:?} elapsed_ms={}",started.elapsed().as_millis()));
         }));
         let header = receiver.recv().await.ok_or("Inference provider closed before headers")?;
         if let Some(error) = header["error"].as_str() { return Err(error.into()); }

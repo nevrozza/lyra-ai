@@ -204,33 +204,50 @@ fn model_progress(v:&Value)->bool{
     }))
 }
 #[derive(Default)]
-struct SseProgress{line:Vec<u8>,event:Vec<u8>,discard:bool,capture_files:bool,file_rows:Vec<Value>}
+struct SseProgress{line:Vec<u8>,event:Vec<u8>,discard:bool,capture_files:bool,file_rows:Vec<Value>,
+    started:Option<tokio::time::Instant>,first_model_ms:Option<u64>,last_model_ms:Option<u64>,model_events:u64,wire_revision:u64,
+}
 impl SseProgress{
+    fn elapsed_ms(&self)->u64{self.started.map(|s|s.elapsed().as_millis() as u64).unwrap_or_default()}
     // Observe file-tool arguments directly in real provider SSE frames.
     // Unknown tools, MCP and shell arguments never enter the preview channel.
     fn file_delta(&mut self,index:u64,name:Option<&str>,id:Option<&str>,delta:Option<&str>){
         if index>=128{return}
+        // Empty names in continuation frames do not change tool identity.
+        let name=name.filter(|n|!n.is_empty());
         let existing=self.file_rows.iter().position(|row|row["wire_index"].as_u64()==Some(index));
         if name.is_some_and(|name|!matches!(name,"write"|"edit")){
-            if let Some(i)=existing{self.file_rows.remove(i);}
+            if let Some(i)=existing{self.file_rows.remove(i);self.wire_revision=self.wire_revision.saturating_add(1);}
             return
         }
         let i=if let Some(i)=existing{
             if name.is_some_and(|name|self.file_rows[i]["name"].as_str()!=Some(name)){
-                self.file_rows.remove(i);return
+                self.file_rows.remove(i);self.wire_revision=self.wire_revision.saturating_add(1);return
             }
             i
         }else{
             let Some(name)=name.filter(|name|matches!(*name,"write"|"edit"))else{return};
             if self.file_rows.len()>=16{return}
             self.file_rows.push(json!({"wire_index":index,"kind":"tool","name":name,"phase":"generating","status":"pending","target":"","argument_bytes":0,"preview":"","preview_truncated":false}));
+            self.wire_revision=self.wire_revision.saturating_add(1);
             self.file_rows.len()-1
         };
+        let elapsed=self.elapsed_ms();
+        let first_model=self.first_model_ms;
         let row=&mut self.file_rows[i];
         if let Some(id)=id.filter(|id|!id.is_empty()&&id.len()<=256){row["call_id"]=json!(id);}
         let Some(delta)=delta.filter(|delta|!delta.is_empty())else{return};
         let count=row["argument_bytes"].as_u64().unwrap_or_default().saturating_add(delta.len() as u64);
         row["argument_bytes"]=json!(count);
+        let fragments=row["wire_stream"]["fragments"].as_u64().unwrap_or_default();
+        if fragments==0{
+            row["wire_stream"]=json!({"first_model_ms":first_model,"first_argument_ms":elapsed,
+                "first_fragment_bytes":delta.len(),"fragments":0,"argument_bytes":0,"last_argument_ms":elapsed});
+        }
+        row["wire_stream"]["fragments"]=json!(fragments.saturating_add(1));
+        row["wire_stream"]["argument_bytes"]=json!(count);
+        row["wire_stream"]["last_argument_ms"]=json!(elapsed);
+        self.wire_revision=self.wire_revision.saturating_add(1);
         if row["preview_truncated"]==true{return}
         const LIMIT:usize=64*1024;
         let end=if let Value::String(preview)=&mut row["preview"]{
@@ -271,7 +288,16 @@ impl SseProgress{
                 if !self.discard{
                     let data=self.event.strip_suffix(b"\n").unwrap_or(&self.event);
                     // DONE only closes the stream; it cannot keep it alive.
-                    if let Ok(value)=serde_json::from_slice::<Value>(data){progress|=model_progress(&value);self.capture(&value);}
+                    if let Ok(value)=serde_json::from_slice::<Value>(data){
+                        if model_progress(&value){
+                            let elapsed=self.elapsed_ms();
+                            self.first_model_ms.get_or_insert(elapsed);
+                            self.last_model_ms=Some(elapsed);
+                            self.model_events=self.model_events.saturating_add(1);
+                            progress=true;
+                        }
+                        self.capture(&value);
+                    }
                 }
                 self.event.clear();self.discard=false;
             }else if let Some(data)=line.strip_prefix(b"data:"){
@@ -287,7 +313,11 @@ struct Watchdog{
     last:tokio::time::Instant,first_budget:std::time::Duration,seen:bool,warned:bool,sse:SseProgress,
 }
 impl Watchdog{
-    fn new(compute:bool)->Self{Self{last:tokio::time::Instant::now(),first_budget:if compute{COMPUTE_FIRST}else{IDLE},seen:false,warned:false,sse:SseProgress::default()}}
+    fn new(compute:bool)->Self{
+        let now=tokio::time::Instant::now();
+        Self{last:now,first_budget:if compute{COMPUTE_FIRST}else{IDLE},seen:false,warned:false,
+            sse:SseProgress{started:Some(now),..Default::default()}}
+    }
     fn budget(&self)->std::time::Duration{if self.seen{IDLE}else{self.first_budget}}
     fn timing(&self)->super::api_stream::WatchdogTiming{
         let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
@@ -310,10 +340,14 @@ impl Watchdog{
     fn observe(&mut self,value:&Value,phase:&mut impl FnMut(Option<&'static str>,super::api_stream::WatchdogTiming,&[Value])){
         let Some(chunk)=value["chunk"].as_str() else{return};
         let Ok(bytes)=STANDARD.decode(chunk) else{return};
+        let revision=self.sse.wire_revision;
         if self.sse.feed(&bytes){
             let changed=!self.seen||self.warned;
             self.last=tokio::time::Instant::now();self.seen=true;self.warned=false;
             phase(changed.then_some("generating"),self.timing(),&self.sse.file_rows);
+        }else if revision!=self.sse.wire_revision{
+            // A name-only event is useful for display but not model progress.
+            phase(None,self.timing(),&self.sse.file_rows);
         }
     }
 }
@@ -461,6 +495,12 @@ impl Broker{
             // cancels this await, the runner can still drain it, and Drop
             // still fails closed on the original connection.
             let result=(&mut active.worker).await;
+            if self.work{
+                let s=&active.watchdog.sse;
+                let file_stats=s.file_rows.iter().filter_map(|row|row.get("wire_stream").cloned()).collect::<Vec<_>>();
+                lyra_protocol::client_connection::connection_log(&format!("client: work stream request={} stop={} model_events={} first_model_ms={:?} last_model_ms={:?} file_streams={}",
+                    active.id,stop,s.model_events,s.first_model_ms,s.last_model_ms,json!(file_stats)));
+            }
             self.active.take();
             result.map_err(|_|invalid("Pi inference worker failed"))??;
         }
@@ -517,6 +557,32 @@ mod tests{
         s.file_delta(0,None,None,Some(&"x".repeat(70*1024)));
         assert_eq!(s.file_rows[0]["preview_truncated"],true);
         assert!(s.file_rows[0]["preview"].as_str().unwrap().len()<=64*1024);
+    }
+    #[test]
+    fn file_stream_survives_empty_names_and_counts_beyond_preview_budget(){
+        let mut s=SseProgress{capture_files:true,..Default::default()};
+        s.file_delta(0,Some("write"),Some("id"),Some("abc"));
+        s.file_delta(0,Some(""),None,Some("def"));
+        s.file_delta(0,None,None,Some(&"x".repeat(70*1024)));
+        s.file_delta(0,None,None,Some("tail"));
+        let row=&s.file_rows[0];
+        assert_eq!(row["wire_stream"]["fragments"],4);
+        assert_eq!(row["wire_stream"]["argument_bytes"],70*1024+10);
+        assert_eq!(row["wire_stream"]["first_fragment_bytes"],3);
+        assert!(row["preview"].as_str().unwrap().starts_with("abcdef"));
+        assert_eq!(row["preview_truncated"],true);
+        s.file_delta(0,Some("call_mcp_tool"),None,Some("secret"));
+        assert!(s.file_rows.is_empty());
+    }
+    #[tokio::test]
+    async fn name_only_event_publishes_preview_without_resetting_idle_timer(){
+        let mut w=Watchdog::new(true);w.sse.capture_files=true;
+        let last=w.last;
+        let frame=json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"write","arguments":""}}]}}]});
+        let chunk=json!({"chunk":STANDARD.encode(format!("data: {frame}\n\n"))});
+        let mut published=false;
+        w.observe(&chunk,&mut |phase,_,rows|{assert_eq!(phase,None);assert_eq!(rows.len(),1);published=true;});
+        assert!(published);assert!(!w.seen);assert_eq!(w.last,last);
     }
     #[tokio::test]
     async fn watchdog_warns_resets_and_expires_without_a_total_deadline(){
