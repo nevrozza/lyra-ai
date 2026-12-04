@@ -199,7 +199,13 @@ pub(super) async fn install_with_progress(data:&Path,version:&str,progress:impl 
     run(resolve.args(["install","--package-lock-only"]),&log,&log_path,Duration::from_secs(300),"Resolve official Pi dependencies").await?;
     let lock=read_json(&staged.path().join("package-lock.json"))?;
     let installed=verify_lock(&lock,version)?;
-    if super::client_runtime::is_current(&data,&installed,&node_version){drop(log);let _=fs::remove_file(log_path);return Ok(())}
+    if super::client_runtime::is_current(&data,&installed,&node_version){
+        progress("checking");
+        let runtime=super::client_runtime::selected(&data)?;
+        smoke(&runtime,&log,&log_path).await?;
+        super::pi_runner::probe(&runtime).await.map_err(|e|invalid(format!("Protected Pi extension startup failed: {e}; log: {}",log_path.display())))?;
+        drop(log);let _=fs::remove_file(log_path);return Ok(())
+    }
     progress("installing");
     let mut install=npm_command(&node,&npm,scratch.path(),staged.path())?;
     run(install.arg("ci"),&log,&log_path,Duration::from_secs(600),"Install locked Pi dependencies").await?;
