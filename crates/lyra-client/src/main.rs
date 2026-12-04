@@ -124,6 +124,20 @@ enum Command {
 fn private_data() -> io::Result<PathBuf> {
     let base = crate::client_data_directory()?;
     let parent = base.parent().ok_or_else(|| io::Error::other("Missing client data parent"))?;
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        match fs::DirBuilder::new().mode(0o700).create(parent) {
+            Ok(()) => {},
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {},
+            Err(error) => return Err(error),
+        }
+        let meta=fs::symlink_metadata(parent)?;
+        if !meta.is_dir() || meta.uid()!=unsafe{libc::geteuid()} || meta.mode()&0o077!=0 {
+            return Err(io::Error::other("Lyra portable folder must be a real owner-private directory"));
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
     fs::create_dir_all(parent)?;
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
@@ -153,6 +167,31 @@ fn private_data() -> io::Result<PathBuf> {
         if meta.file_attributes() & 0x400 != 0 { return Err(io::Error::other("Client data directory is a reparse point")); }
     }
     base.canonicalize()
+}
+
+/// Keep abandoned Mac run stages inside the portable installation. The
+/// Windows helper still validates its existing OS temporary-directory contract.
+fn pi_stage() -> io::Result<tempfile::TempDir> {
+    let mut builder=tempfile::Builder::new();
+    builder.prefix("lyra-pi-project-");
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        let root=lyra_workspace::data_paths::macos_client_root()?;
+        let cache=root.join("cache");
+        match fs::DirBuilder::new().mode(0o700).create(&cache){
+            Ok(())=>{},
+            Err(e) if e.kind()==io::ErrorKind::AlreadyExists=>{},
+            Err(e)=>return Err(e),
+        }
+        let meta=fs::symlink_metadata(&cache)?;
+        if !meta.is_dir() || meta.uid()!=unsafe{libc::geteuid()} || meta.mode()&0o077!=0{
+            return Err(io::Error::other("Unsafe Client cache directory"));
+        }
+        builder.tempdir_in(cache)
+    }
+    #[cfg(not(target_os = "macos"))]
+    builder.tempdir()
 }
 
 fn main() -> io::Result<()> {

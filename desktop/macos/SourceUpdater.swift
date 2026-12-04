@@ -182,7 +182,7 @@ final class SourceUpdater {
         let fm = FileManager.default
         do {
             guard fm.isWritableFile(atPath: parent.path) else {
-                cannotBuild("Lyra Client cannot update here", "Move Lyra Client.app from the DMG or read-only location into a writable Applications directory, then reopen it and check for updates.")
+                cannotBuild("Lyra Client cannot update here", "Move the entire portable Lyra Client folder to a writable owner-controlled directory, then reopen the app and check for updates.")
                 return
             }
             guard installed.pathExtension == "app",
@@ -246,7 +246,7 @@ final class SourceUpdater {
         } catch {
             builder = nil
             try? fm.removeItem(at: stage)
-            cannotBuild("Could not start update", "Install the app in a writable Applications directory and make sure Rust and Apple developer tools are installed. " + error.localizedDescription)
+            cannotBuild("Could not start update", "Keep the app in its writable portable folder and make sure Rust and Apple developer tools are installed. " + error.localizedDescription)
         }
     }
 

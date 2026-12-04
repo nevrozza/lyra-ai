@@ -330,10 +330,7 @@ maintains a single outbound connection. For development on a single machine,
 choose distinct bind addresses/ports. The application opens no SSH server
 or model engine on the workspace device.
 
-The client uses a separate owner data directory: macOS
-`~/Library/Application Support/LyraClient`, Windows
-`%LOCALAPPDATA%/LyraClient`, or Linux
-`${XDG_DATA_HOME:-~/.local/share}/lyra-client`. The process holds the
+The client uses a separate owner data directory: macOS `target/macos-client/data` (or the moved portable folder's `data`), Windows `target/windows-client/data`, or Linux `${XDG_DATA_HOME:-~/.local/share}/lyra-client`. Old Application Support and AppData installations are not imported or removed. The process holds the
 credential store lock across configuration commands and service execution.
 Add an existing absolute directory (optional `--name`), list with
 `lyra-client projects`, and disable with
@@ -475,7 +472,7 @@ Terminal pairing commands remain supported for offline administration.
 The remote-access refactor supersedes the older mode-switching and separate
 owner-port implementation notes elsewhere in this migration history.
 
-On the Windows PC, start `Build-Lyra-Compute-Win.cmd` normally. In the local dashboard
+On the Windows PC, run `Build-Lyra-Compute-Win.cmd`, then open `target/windows-compute/Lyra Compute.lnk`. In the local dashboard
 open Devices and enable remote access with an explicit private IPv4 address
 (or loopback for testing). The default RPC port is 8789; the ordinary owner
 dashboard and local MCP remain on their existing loopback port (default 8787).
@@ -671,9 +668,7 @@ open "target/macos-client/Lyra Client.app"
 The script builds for the Mac's current architecture, embeds the
 `lyra-client` executable inside the app, compiles the small Swift
 wrapper, and signs the bundle locally. Quit the old app before rebuilding.
-The resulting app can be moved to Applications or launched from Finder;
-Cargo and a terminal are not needed to run the built bundle. The existing
-CLI/browser launcher remains supported on macOS, Linux and Windows.
+Open the app from Finder inside the generated portable folder, or move the entire folder (including its hidden marker) into a writable owner-controlled location. Moving only the app is not supported. Cargo and a terminal are not needed to run the built bundle. CLI development remains supported through Cargo.
 Only one instance may own the client data and loopback port (8787).
 The current native launcher does not expose a configurable port.
 
@@ -889,13 +884,13 @@ The menu-bar item restores the existing window; closing it keeps local MCP
 and the compute connection alive. Quit / Cmd+Q stops both. No login item,
 LaunchAgent or automatic startup is installed.
 
-Quit the running client and build on the Mac:
+Quit the running client and build on the Mac (the script pulls the current Git branch before building, but does not open the app):
 
 ```sh
 bash Build-Lyra-Client-App-macOS.sh
 ```
 
-The generated `target/macos-client/Lyra Client.app` can be opened directly or copied into Applications. Local builds are ad-hoc signed by default. Subsequent builds reuse Cargo and frontend caches.
+The generated `target/macos-client` is the installation unit. It contains `Lyra Client.app`, a private marker, `data/`, `runtime/`, `cache/` and reusable `rust/` build artifacts (created as needed). The app remains signed; builds and updates replace only its bundle. Close Client and remove the entire folder to remove its app-owned data, including abandoned run stages. Registered external projects, system logs, global development tool caches and old Application Support files are not removed. The root must belong to the owner and be private (0700). The first portable build must be performed manually. Local builds are ad-hoc signed by default. Subsequent builds reuse Cargo and frontend caches.
 
 ### Updates from GitHub main (like Windows)
 

@@ -21,7 +21,7 @@ impl Prepared{
             ||context_tokens<1024||instructions.len()>128*1024{
             return Err(invalid("Invalid local Pi session configuration"));
         }
-        let stage=tempfile::Builder::new().prefix("lyra-pi-project-").tempdir()?;
+        let stage=crate::pi_stage()?;
         let root=stage.path().canonicalize()?;
         let cwd=root.join("empty");
         let config=root.join("config");

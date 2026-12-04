@@ -8,6 +8,7 @@ param(
     [string]$BuildDirectory,
     [switch]$UpdateAndRestart,
     [switch]$Rebuild,
+    [switch]$UseBuilt,
     [int]$PreviousWorkerId,
     [string]$RunningRevision,
     [string]$UpdateResult,
@@ -27,7 +28,7 @@ function Update-LyraShortcut($Directory, $BuildRoot) {
     $shortcut.Description = 'Start Lyra Compute'
     $shortcut.Save()
     # Relative launcher remains usable after moving the entire repository.
-    Set-Content -LiteralPath (Join-Path $BuildRoot 'Start-Compute.cmd') -Encoding ASCII -Value '@echo off', 'start "Lyra Compute" "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -STA -ExecutionPolicy Bypass -File "%~dp0..\..\windows\Start-Compute.ps1" -HideStartupConsole %*'
+    Set-Content -LiteralPath (Join-Path $BuildRoot 'Start-Compute.cmd') -Encoding ASCII -Value '@echo off', 'start "Lyra Compute" "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -STA -ExecutionPolicy Bypass -File "%~dp0..\..\windows\Start-Compute.ps1" -HideStartupConsole -UseBuilt %*'
 }
 
 function Request-LyraDashboard {
@@ -89,6 +90,7 @@ function Confirm-LyraStartupRestart($Directory, $Sessions) {
 function Start-LyraWorker($SourceRoot, $Directory) {
     $arguments = '-NoProfile -NonInteractive -STA -ExecutionPolicy Bypass -File "{0}" -Port {1} -WorkerDirectory "{2}" -BuildDirectory "{3}"' -f
         (Join-Path $SourceRoot 'windows\Start-Compute.ps1'), $Port, $Directory, $BuildDirectory
+    if ($UseBuilt) { $arguments += ' -UseBuilt' }
     if ($Model) {
         if ($Model -cnotmatch '^[a-zA-Z0-9][a-zA-Z0-9._:/-]*\z') { throw 'Invalid model name.' }
         $arguments += ' -Model "' + $Model + '"'
@@ -231,6 +233,10 @@ try {
                 $restartRequested = $true
                 # The tray shuts down its child processes before this worker exits.
                 if (-not $previousWorker.WaitForExit(30000)) { throw 'The previous Lyra process did not exit.' }
+            } elseif ($UseBuilt) {
+                if (!(Test-Path -LiteralPath (Join-Path $BuildDirectory 'release\lyra-agent.exe') -PathType Leaf)) {
+                    throw 'Run Build-Lyra-Compute-Win.cmd first.'
+                }
             } else {
                 try { $source = & "$PSScriptRoot\Update-Lyra.ps1" -Root $installation -BuildDirectory $BuildDirectory -Log $startupLog }
                 catch {
@@ -255,9 +261,12 @@ try {
     catch { [Console]::WriteLine("Could not update the Lyra AI shortcut: $($_.Exception.Message)") }
     Add-Type -AssemblyName System.Windows.Forms
     Add-Type -AssemblyName System.Drawing
-    [Console]::WriteLine('Checking Cargo...')
-    $cargo = Find-Application @('cargo.exe') @("$env:USERPROFILE\.cargo\bin\cargo.exe")
-    $env:PATH = "$(Split-Path -Parent $cargo);$env:PATH"
+    $cargo = ''
+    if (-not $UseBuilt) {
+        [Console]::WriteLine('Checking Cargo...')
+        $cargo = Find-Application @('cargo.exe') @("$env:USERPROFILE\.cargo\bin\cargo.exe")
+        $env:PATH = "$(Split-Path -Parent $cargo);$env:PATH"
+    }
     if (-not ('LyraTray.Session' -as [type])) {
         Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
         $references = @('System.dll', 'System.Core.dll', 'System.Windows.Forms.dll', 'System.Drawing.dll',
@@ -270,7 +279,11 @@ try {
     $revision = ''
     try { $revision = [string](Get-LyraRevision $sourceRoot) }
     catch { [Console]::WriteLine("Could not identify this Lyra version: $($_.Exception.Message)") }
-    [LyraTray.Session]::Run($sourceRoot, $cargo, $Model, $Port, $WorkerDirectory, $BuildDirectory, $revision, [bool]$AtLogon)
+    if ($UseBuilt) {
+        $revisionPath = Join-Path $BuildDirectory 'built-revision.txt'
+        $revision = if (Test-Path -LiteralPath $revisionPath -PathType Leaf) { ([string](Get-Content -LiteralPath $revisionPath -Raw)).Trim() } else { '' }
+    }
+    [LyraTray.Session]::Run($sourceRoot, $cargo, $Model, $Port, $WorkerDirectory, $BuildDirectory, $revision, [bool]$AtLogon, [bool]$UseBuilt)
 } catch {
     $message = $_.Exception.GetBaseException().Message
     if ($UpdateAndRestart -and $UpdateResult) {

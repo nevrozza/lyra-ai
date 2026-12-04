@@ -7,6 +7,25 @@ if [[ "$(uname -s)" != Darwin ]]; then
 fi
 root="$(cd -- "$(dirname -- "$0")" && pwd)"
 cd "$root"
+# An archive update supplies its exact revision; never pull inside it.
+# Re-exec the current script after a successful pull, so changes to the
+# build procedure itself take effect on this invocation.
+if [[ "${1:-}" == --local-build ]]; then
+    shift
+elif [[ -e "$root/.git" && -z "${LYRA_CLIENT_REVISION:-}" ]]; then
+    changes="$(git -C "$root" status --porcelain --untracked-files=no)"
+    if [[ -n "$changes" ]]; then
+        echo "Local tracked changes detected. Skipping pull and building the working copy." >&2
+    else
+        echo "Updating source (git pull --ff-only)..."
+        git -C "$root" pull --ff-only --no-rebase --no-autostash || {
+            echo "Git pull failed. Build stopped. Use --local-build to build the existing checkout." >&2
+            exit 1
+        }
+        exec /bin/bash "$root/Build-Lyra-Client-App-macOS.sh" --local-build "$@"
+    fi
+fi
+[[ $# == 0 ]] || { echo "Usage: $0 [--local-build]" >&2; exit 2; }
 export PATH="$HOME/.cargo/bin:$PATH"
 command -v cargo >/dev/null || { echo "Install Rust/Cargo first." >&2; exit 1; }
 xcrun --find swiftc >/dev/null
@@ -36,7 +55,21 @@ if [[ ! -d "$target_libdir" ]]; then
     exit 1
 fi
 output="$root/target/macos-client"
+# A private, marked folder is the installation unit, not the signed app.
+umask 077
+if [[ -L "$output" || ( -e "$output" && ! -d "$output" ) ]]; then
+    echo "Unsafe portable build directory: $output" >&2; exit 1
+fi
 mkdir -p "$output"
+[[ -O "$output" ]] || { echo "Portable folder must belong to this user." >&2; exit 1; }
+chmod 700 "$output"
+marker="$output/.lyra-client-portable"
+if [[ -e "$marker" || -L "$marker" ]]; then
+    [[ -f "$marker" && ! -L "$marker" && -O "$marker" && "$(stat -f '%Lp:%l:%z' "$marker")" == "600:1:21" && "$(cat "$marker")" == lyra-client-portable ]] ||
+        { echo "Invalid portable folder marker." >&2; exit 1; }
+else
+    (set -o noclobber; printf 'lyra-client-portable\n' > "$marker")
+fi
 bash frontend/prepare.sh
 cargo build --release --locked -p lyra-client --bin lyra-client --target "$rust_target" --target-dir "$output/rust"
 stage="$(mktemp -d "$output/.bundle.XXXXXX")"
@@ -82,4 +115,5 @@ if [[ -e "$destination" || -L "$destination" ]]; then
 fi
 mv "$app" "$destination"
 echo "Built: $destination"
+echo "Portable folder: $output (move the entire folder, not just the app)"
 echo "Open the app in Finder, or run: open \"$destination\""

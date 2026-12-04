@@ -344,6 +344,17 @@ pub(super) fn validate_root_location(root: &Path) -> io::Result<()> {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    {
+        // Includes the signed bundle, build artifacts, cache and updater staging.
+        reject_private_overlap(&root_key,&lyra_workspace::data_paths::macos_client_root()?)?;
+        if let Some(home)=std::env::var_os("HOME"){
+            let support=std::path::PathBuf::from(home).join("Library/Application Support");
+            reject_private_overlap(&root_key,&support.join("LyraClient"))?;
+            reject_private_overlap(&root_key,&support.join("LyraClient-runtime"))?;
+        }
+    }
+
     // Reject a broad home or its ancestor without rejecting ordinary projects
     // inside the home. Credential directories are excluded separately.
     let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
