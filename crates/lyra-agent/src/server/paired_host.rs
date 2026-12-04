@@ -13,6 +13,7 @@ use tokio::{net::TcpListener, sync::{Mutex, watch}, task::{JoinHandle, JoinSet}}
 use crate::Options;
 use super::{App, paired_dashboard::Dashboard};
 use lyra_protocol::client_link::valid_inference_grants;
+const TEXT_POLL_WAIT_MS:u64=250;
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -378,7 +379,7 @@ async fn serve_epoch(mut link: HostLink, data: &Path, host: Arc<Host>, local: &A
                             Err("Project inference not granted or stream still active".into())
                         }else{
                             super::paired_text::Stream::start_inference(local.clone(),stream_id,project_id,model,context_tokens,work,thinking,body,&mut calls)
-                                .map(|stream|{text_stream=Some(stream);json!({"started":true})})
+                                .map(|stream|{text_stream=Some(stream);json!({"started":true,"poll_wait_ms":TEXT_POLL_WAIT_MS})})
                         };
                         let _=reply.send(super::paired_text::response(result));
                     }
@@ -389,7 +390,7 @@ async fn serve_epoch(mut link: HostLink, data: &Path, host: Arc<Host>, local: &A
                         }else if pending_poll.is_some(){
                             let _=reply.send(Outcome::Error("Text poll already outstanding".into()));
                         }else{
-                            pending_poll=Some((reply,tokio::time::Instant::now()+Duration::from_millis(250)));
+                            pending_poll=Some((reply,tokio::time::Instant::now()+Duration::from_millis(TEXT_POLL_WAIT_MS)));
                         }
                     }
                     Request::TextStop{stream_id}=>{
