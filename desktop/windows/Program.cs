@@ -19,7 +19,7 @@ internal sealed class ClientWindow : Form
 {
     private readonly Label status = new() { Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter, Text = "Starting Lyra Client…" };
     private readonly NotifyIcon tray = new() { Text = "Lyra Client", Icon = SystemIcons.Application, Visible = true };
-    private readonly string profile = Path.Combine(Path.GetTempPath(), "LyraClient-WebView-" + Guid.NewGuid().ToString("N"));
+    private readonly string profile = Path.Combine(Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..")), "cache", "webview-" + Guid.NewGuid().ToString("N"));
     private Process? child;
     private WebView2? browser;
     private bool quitting;
@@ -89,7 +89,7 @@ internal sealed class ClientWindow : Form
             {
                 UseShellExecute = false, CreateNoWindow = true,
                 RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
-                WorkingDirectory = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
+                WorkingDirectory = AppContext.BaseDirectory
             };
             child = new Process { StartInfo = start, EnableRaisingEvents = true };
             child.Exited += (_, _) => {

@@ -4,9 +4,8 @@ $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
 $target = Join-Path $root 'target\windows-client'
 $stage = Join-Path $target ('.build-' + [Guid]::NewGuid().ToString('N'))
-$bundle = Join-Path $target 'Lyra Client'
+$bundle = Join-Path $target 'bin'
 $marker = '.lyra-client-bundle'
-$installDir = Join-Path $env:LOCALAPPDATA 'Programs\Lyra Client'
 
 function Invoke-Build([string]$Executable, [string[]]$Arguments) {
     & $Executable @Arguments
@@ -63,11 +62,8 @@ foreach ($tool in @('cargo.exe','npm.cmd','dotnet.exe')) {
     if (!(Get-Command $tool -ErrorAction SilentlyContinue)) { throw "Install $tool first." }
 }
 Assert-BundleDestination $bundle
-if ($Install) {
-    Assert-BundleDestination $installDir
-    if (Get-Process -Name 'LyraClient','lyra-client' -ErrorAction SilentlyContinue) {
-        throw 'Quit Lyra Client from the tray before installation.'
-    }
+if (Get-Process -Name 'LyraClient','lyra-client' -ErrorAction SilentlyContinue) {
+    throw 'Quit Lyra Client from the tray before rebuilding.'
 }
 [void][IO.Directory]::CreateDirectory($stage)
 Push-Location $root
@@ -81,19 +77,16 @@ try {
     Publish-Bundle $app $bundle
     Write-Host "Built: $bundle\LyraClient.exe"
     if ($Install) {
-        # The installed binaries are independent of Compute and the Client's
-        # credential/project/runtime directories. No administrator required.
+        # Installation only creates a shortcut inside the portable root.
         if (Get-Process -Name 'LyraClient','lyra-client' -ErrorAction SilentlyContinue) {
             throw 'Quit Lyra Client from the tray before installation.'
         }
-        Publish-Bundle $app $installDir
-        $desktop = [Environment]::GetFolderPath('DesktopDirectory')
         $shell = New-Object -ComObject WScript.Shell
-        $shortcut = $shell.CreateShortcut((Join-Path $desktop 'Lyra Client.lnk'))
-        $shortcut.TargetPath = Join-Path $installDir 'LyraClient.exe'
-        $shortcut.WorkingDirectory = $installDir
+        $shortcut = $shell.CreateShortcut((Join-Path $target 'Lyra Client.lnk'))
+        $shortcut.TargetPath = Join-Path $bundle 'LyraClient.exe'
+        $shortcut.WorkingDirectory = $bundle
         $shortcut.Save()
-        Write-Host "Installed: $installDir\LyraClient.exe"
+        Write-Host "Shortcut: $target\Lyra Client.lnk"
     }
 } finally {
     Pop-Location

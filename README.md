@@ -12,7 +12,7 @@ instead of SSH. On Windows run `Start-Lyra.cmd` and enable remote access in the 
 run `bash Start-Lyra-Client.sh`, or on macOS build the native window with
 `bash Build-Lyra-Client-App.sh` and open `target/macos-client/Lyra Client.app`.
 On macOS, `bash Build-Lyra-Client-DMG.sh` packages a drag-to-Applications installer.
-On Windows, run `Install-Lyra-Client.cmd` to build and install the standalone native Client, or `Build-Lyra-Client-App.cmd` for an uninstalled bundle. Both use the same embedded React UI and Rust backend as macOS. Windows Client automatic updates are not implemented yet; see [Windows build prerequisites and limitations](desktop/windows/README.md).
+On Windows, run `Install-Lyra-Client.cmd` to build and create the portable standalone native Client, or `Build-Lyra-Client-App.cmd` for an uninstalled bundle. Both use the same embedded React UI and Rust backend as macOS. Windows Client automatic updates are not implemented yet; see [Windows build prerequisites and limitations](desktop/windows/README.md).
 The menu-bar item restores the window; closing it keeps local MCP running until Quit.
 Lyra Client owns the workspace registry, per-project node duties and execution-node identity. Its MCP can discover registered projects and paired PCs even while they are offline. Up to seven additional PCs can be paired independently and inspected by their stable node IDs; those connections publish no project roots and allow no task execution yet. The primary Compute adapter still owns task execution and chat storage; multi-PC dispatch and API/Open WebUI adapters are subsequent migration steps.
 
@@ -31,7 +31,7 @@ For contributors: `crates/lyra-agent/src/server/execution.rs` owns the shared sa
 
 ## Connect Codex
 
-Start Lyra Client on the workspace device (`Start-Lyra-Client.cmd` on Windows or `Start-Lyra-Client.sh` on macOS/Linux) and Lyra Compute on the inference device (`Start-Lyra.cmd` / `Start-Lyra.ps1` on Windows). Both can run on one PC with independent data directories and loopback ports: Client UI/MCP **8787**, Compute dashboard **8786**, and the configurable authenticated Compute pairing listener **8789**. To pair on the same PC, enable pairing on `127.0.0.1:8789` and enter the generated code in Client. Use Client's MCP configuration shown in its owner UI; Compute does not host a local agent MCP endpoint.
+Start Lyra Client on the workspace device (`Start-Lyra-Client.cmd` on Windows or `Start-Lyra-Client.sh` on macOS/Linux) and Lyra Compute on the inference device (`Start-Lyra.cmd` / `Start-Lyra.ps1` on Windows). Windows launcher builds and app-owned state live separately under `target/windows-client` and `target/windows-compute` (no new Lyra AppData storage). Rebuilds preserve each `data` directory. Delete the corresponding build root after quitting to remove its app-owned state; existing AppData files and external model engines are not removed automatically. Both can run on one PC with independent data directories and loopback ports: Client UI/MCP **8787**, Compute dashboard **8786**, and the configurable authenticated Compute pairing listener **8789**. To pair on the same PC, enable pairing on `127.0.0.1:8789` and enter the generated code in Client. Use Client's MCP configuration shown in its owner UI; Compute does not host a local agent MCP endpoint.
 
 Ollama can be started from **Модели → Ollama** or through **Start Ollama** in the Windows tray menu. Both start the same local `ollama serve` on `127.0.0.1:11434`. Lyra discovers an already-running Ollama server and only shuts down its own process.
 

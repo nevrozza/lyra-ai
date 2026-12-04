@@ -15,14 +15,14 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-function Update-LyraShortcut($Directory) {
+function Update-LyraShortcut($Directory, $BuildRoot) {
     $shell = New-Object -ComObject WScript.Shell
-    $shortcut = $shell.CreateShortcut((Join-Path $Directory 'Lyra AI.lnk'))
+    $shortcut = $shell.CreateShortcut((Join-Path $BuildRoot 'Lyra Compute.lnk'))
     $shortcut.TargetPath = Join-Path $Directory 'Start-Lyra.cmd'
     $shortcut.Arguments = ''
     $shortcut.WorkingDirectory = $Directory
     $shortcut.IconLocation = (Join-Path $Directory 'assets\lyra.ico') + ',0'
-    $shortcut.Description = 'Start Lyra AI'
+    $shortcut.Description = 'Start Lyra Compute'
     $shortcut.Save()
 }
 
@@ -167,9 +167,9 @@ try {
             }
             $previousWorker = [Diagnostics.Process]::GetProcessById($PreviousWorkerId)
         } else {
-            $BuildDirectory = Join-Path $PSScriptRoot 'target'
+            $BuildDirectory = Join-Path $PSScriptRoot 'target\windows-compute'
         }
-        $installation = [IO.Path]::GetDirectoryName($BuildDirectory)
+        $installation = Split-Path -Parent (Split-Path -Parent $BuildDirectory)
         Write-Host 'Lyra AI startup'
         $startup = [Threading.Mutex]::new($false, 'Local\LyraAI.Startup')
         $ownsStartup = $false
@@ -181,7 +181,7 @@ try {
                 Write-Host 'Opening the dashboard in the existing Lyra session.'
                 return
             }
-            $sessions = Join-Path $env:LOCALAPPDATA 'LyraAI\startup'
+            $sessions = Join-Path $BuildDirectory 'data\startup'
             if (-not $ownsStartup -or (-not $UpdateAndRestart -and (Test-LyraSession))) {
                 if (-not $UpdateAndRestart -and (Confirm-LyraStartupRestart $BuildDirectory $sessions)) {
                     if (-not $ownsStartup) {
@@ -213,7 +213,7 @@ try {
             Set-Content -LiteralPath $startupLog -Encoding UTF8 -Value 'Lyra AI startup'
             $source = $installation
             if ($UpdateAndRestart) {
-                $source = & "$PSScriptRoot\windows\Update-Lyra.ps1" -Root $installation -Log $startupLog -RequireCheck
+                $source = & "$PSScriptRoot\windows\Update-Lyra.ps1" -Root $installation -BuildDirectory $BuildDirectory -Log $startupLog -RequireCheck
                 $revision = Get-LyraRevision $source
                 if (-not $revision) { throw 'Could not identify the available Lyra version.' }
                 if ($revision -eq $RunningRevision) {
@@ -244,7 +244,7 @@ try {
     $logWriter.AutoFlush = $true
     [Console]::SetOut($logWriter)
     # The worker can run from an update archive. The build directory belongs to the installation.
-    try { Update-LyraShortcut ([IO.Path]::GetDirectoryName($BuildDirectory)) }
+    try { Update-LyraShortcut (Split-Path -Parent (Split-Path -Parent $BuildDirectory)) $BuildDirectory }
     catch { [Console]::WriteLine("Could not update the Lyra AI shortcut: $($_.Exception.Message)") }
     Add-Type -AssemblyName System.Windows.Forms
     Add-Type -AssemblyName System.Drawing
