@@ -95,7 +95,7 @@ mkdir -p "$app/Contents/Resources"
 cp "$root/desktop/macos/update-source.sh" "$app/Contents/Resources/update-source.sh"
 cp "$output/rust/$rust_target/release/lyra-client" "$app/Contents/MacOS/lyra-client"
 xcrun swiftc -swift-version 5 -target "$arch-apple-macos13.0" -O \
-    -framework AppKit -framework WebKit "$root/desktop/macos/main.swift" "$root/desktop/macos/SourceUpdater.swift" \
+    -framework AppKit "$root/desktop/macos/main.swift" "$root/desktop/macos/SourceUpdater.swift" \
     -o "$app/Contents/MacOS/LyraClient"
 chmod +x "$app/Contents/MacOS/lyra-client" "$app/Contents/MacOS/LyraClient"
 # Local development signing only by default; optionally use an installed

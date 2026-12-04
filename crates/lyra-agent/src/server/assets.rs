@@ -21,8 +21,9 @@ pub(super) fn shared_routes<S: Clone + Send + Sync + 'static>(_compute: bool) ->
     embedded::routes()
         .route("/", get(|| async { Html(DASHBOARD_HTML.as_str()) }))
         .route("/lyra.svg", get(|| async { ([(header::CONTENT_TYPE, "image/svg+xml")], include_str!("../../../../assets/lyra.svg")) }))
-        .route("/lyra.webmanifest", get(|| async { ([(header::CONTENT_TYPE, "application/manifest+json")], include_str!("../../../../web/lyra.webmanifest")) }))
-        .route("/service-worker.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("../../../../web/service-worker.js")) }))
+        // A temporary retirement endpoint removes previously registered
+        // service workers. Never register a new worker from the dashboard.
+        .route("/service-worker.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8"),(header::CACHE_CONTROL,"no-store")], "self.addEventListener('install',()=>self.skipWaiting());self.addEventListener('activate',event=>event.waitUntil(self.registration.unregister()));") }))
         .route("/startup-log", get(|| async { Html(include_str!("../../../../web/startup-log.html")) }))
         .route("/app.css", get(|| async { ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], include_str!("../../../../web/app.css")) }))
         .route("/js/startup-log.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("../../../../web/js/startup-log.js")) }))

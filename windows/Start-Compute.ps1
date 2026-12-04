@@ -274,7 +274,7 @@ try {
             [Windows.Automation.AutomationElement].Assembly.Location,
             [Windows.Automation.ControlType].Assembly.Location)
         Add-Type -Path @("$PSScriptRoot\ProcessJob.cs", "$PSScriptRoot\Tray.cs",
-            "$PSScriptRoot\BrowserTab.cs", "$PSScriptRoot\InstalledDashboard.cs", "$PSScriptRoot\LauncherSignals.cs") -ReferencedAssemblies $references
+            "$PSScriptRoot\BrowserTab.cs", "$PSScriptRoot\LauncherSignals.cs") -ReferencedAssemblies $references
     }
     $revision = ''
     try { $revision = [string](Get-LyraRevision $sourceRoot) }

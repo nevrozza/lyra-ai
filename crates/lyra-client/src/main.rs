@@ -315,18 +315,26 @@ async fn serve(data: PathBuf, stores: Vec<ClientStore>, port: u16, desktop: bool
         pairing_lock: tokio::sync::Mutex::new(()),
     });
     let parent = if desktop {
-        // This is a private inherited pipe, not stdout redirected to a log.
-        // Send the owner URL exactly once, after successful initialization.
-        // The parent keeps stdin open; EOF also handles a crashed GUI.
+        // Only the private parent pipe can issue a browser launch ticket.
+        // EOF asks the supervisor to drain, even if the tray crashes.
         use std::io::Write;
         let (gone, rx) = tokio::sync::oneshot::channel();
+        {
+            let mut output=io::stdout().lock();
+            writeln!(output,"LYRA_DESKTOP_READY")?;
+            output.flush()?;
+        }
+        let desktop_state=state.clone();
         std::thread::spawn(move || {
-            let _ = io::copy(&mut io::stdin().lock(), &mut io::sink());
-            let _ = gone.send(());
+            let mut input=io::stdin().lock();
+            let mut request=[0u8;5];
+            while input.read_exact(&mut request).is_ok() && &request==b"CODE\n" {
+                let Ok(code)=desktop_state.owner.browser_code() else{break};
+                let mut output=io::stdout().lock();
+                if writeln!(output,"LYRA_BROWSER {code}").and_then(|_|output.flush()).is_err(){break}
+            }
+            let _=gone.send(());
         });
-        let mut output = io::stdout().lock();
-        writeln!(output, "LYRA_DESKTOP_READY {}", state.owner.private_url())?;
-        output.flush()?;
         Some(rx)
     } else {
         state.owner.print_url("Lyra Client");

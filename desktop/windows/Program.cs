@@ -1,187 +1,180 @@
+using System;
 using System.Diagnostics;
+using System.Drawing;
+using System.IO;
 using System.Text;
 using System.Text.RegularExpressions;
-using Microsoft.Web.WebView2.Core;
-using Microsoft.Web.WebView2.WinForms;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+using LyraTray;
 
+// Only a tray lifecycle controller. Windows' built-in .NET Framework
+// compiler is sufficient; no modern .NET SDK, embedded browser or NuGet.
 internal static class Program
 {
     [STAThread]
     static void Main()
     {
-        ApplicationConfiguration.Initialize();
-        using var form = new ClientWindow();
-        Application.Run(form);
+        bool first;
+        using (var mutex = new Mutex(true, @"Local\LyraClient.Tray", out first))
+        using (var activate = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\LyraClient.Open"))
+        {
+            if (!first) { activate.Set(); return; }
+            try
+            {
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+                SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
+                using (var tray = new ClientTray(activate)) Application.Run(tray);
+            }
+            finally { mutex.ReleaseMutex(); }
+        }
     }
 }
 
-internal sealed class ClientWindow : Form
+internal sealed class ClientTray : ApplicationContext
 {
-    private readonly Label status = new() { Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter, Text = "Starting Lyra Client…" };
-    private readonly NotifyIcon tray = new() { Text = "Lyra Client", Icon = SystemIcons.Application, Visible = true };
-    private readonly string profile = Path.Combine(Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..")), "cache", "webview-" + Guid.NewGuid().ToString("N"));
-    private Process? child;
-    private WebView2? browser;
-    private bool quitting;
-    private bool failed;
-    private const string Prefix = "LYRA_DESKTOP_READY ";
+    private const string Address = "http://127.0.0.1:8787/";
+    private readonly NotifyIcon tray;
+    private readonly Icon image;
+    private readonly ContextMenuStrip menu;
+    private readonly ToolStripMenuItem status, open, copyCode;
+    private readonly System.Windows.Forms.Timer timer;
+    private readonly EventWaitHandle activate;
+    private Process child;
+    private bool ready, opening, requestingCode, quitting, started;
 
-    internal ClientWindow()
+    internal ClientTray(EventWaitHandle activate)
     {
-        Text = "Lyra Client";
-        Width = 1280; Height = 840; MinimumSize = new Size(640, 480);
-        StartPosition = FormStartPosition.CenterScreen;
-        Icon = System.Drawing.Icon.ExtractAssociatedIcon(Application.ExecutablePath) ?? SystemIcons.Application;
-        tray.Icon = Icon;
-        Controls.Add(status);
-        var menu = new ContextMenuStrip();
-        menu.Items.Add("Open Lyra Client", null, (_, _) => OpenWindow());
-        menu.Items.Add("Quit", null, async (_, _) => await Quit());
-        tray.ContextMenuStrip = menu;
-        tray.DoubleClick += (_, _) => OpenWindow();
-        FormClosing += (_, e) => {
-            if (quitting) return;
-            if (e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; Hide(); }
-            else { try { child?.StandardInput.Close(); } catch { } }
+        this.activate = activate;
+        image = Icon.ExtractAssociatedIcon(Application.ExecutablePath) ?? (Icon)SystemIcons.Application.Clone();
+        menu = new ContextMenuStrip();
+        status = (ToolStripMenuItem)menu.Items.Add("Starting local client...");
+        status.Enabled = false;
+        open = (ToolStripMenuItem)menu.Items.Add("Open Lyra Client", null, async (s,e) => await OpenBrowser());
+        copyCode = (ToolStripMenuItem)menu.Items.Add("Copy browser access code", null, async (s,e) => await CopyCode());
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add("Build / update instructions", null, (s,e) => MessageBox.Show(
+            "Quit Lyra Client, then run Build-Lyra-Client-Win.cmd. It pulls and rebuilds without starting the app.",
+            "Lyra Client", MessageBoxButtons.OK, MessageBoxIcon.Information));
+        menu.Items.Add("Quit", null, async (s,e) => await Quit());
+        tray = new NotifyIcon { Text = "Lyra Client", Icon = image, ContextMenuStrip = menu, Visible = true };
+        tray.MouseClick += async (s,e) => { if(e.Button==MouseButtons.Left) await OpenBrowser(); };
+        timer = new System.Windows.Forms.Timer { Interval=350 };
+        timer.Tick += async (s,e) => {
+            if(!started){started=true;await StartClient();return;}
+            if(child!=null && child.HasExited && !quitting && ready) Fail("Local Client stopped.");
+            if(ready && activate.WaitOne(0)) await OpenBrowser();
         };
-        Shown += async (_, _) => await StartClient();
+        Refresh();
+        timer.Start();
     }
 
-    private void OpenWindow()
+    private void Refresh()
     {
-        Show();
-        if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
-        Activate();
+        open.Enabled=ready&&!quitting&&!opening;
+        copyCode.Enabled=ready&&!quitting&&!requestingCode;
     }
 
-    private static bool IsLocal(string? value)
+    private void Fail(string message)
     {
-        return Uri.TryCreate(value, UriKind.Absolute, out var u) &&
-            u.Scheme == "http" && u.Host == "127.0.0.1" && u.Port == 8787 &&
-            u.UserInfo.Length == 0;
+        ready=false;
+        status.Text=message;
+        Refresh();
+        if(!quitting) tray.ShowBalloonTip(5000,"Lyra Client",message,ToolTipIcon.Error);
+        try { if(child!=null) child.StandardInput.Close(); } catch {}
     }
 
-    private static bool IsPage(string? value)
+    private async Task<string> ReadFrame()
     {
-        return IsLocal(value) && Uri.TryCreate(value, UriKind.Absolute, out var u) &&
-            (u.AbsolutePath == "/" || u.AbsolutePath == "/viewer") && u.Query.Length == 0;
-    }
-
-    private async Task<string> ReadReady(StreamReader reader, CancellationToken token)
-    {
-        var line = new StringBuilder();
-        var buffer = new char[1];
-        while (line.Length < 1024)
-        {
-            if (await reader.ReadAsync(buffer.AsMemory(), token) == 0) break;
-            if (buffer[0] == '\n') return line.ToString().TrimEnd('\r');
-            line.Append(buffer[0]);
-        }
-        throw new IOException("Invalid startup frame");
+        var read=child.StandardOutput.ReadLineAsync();
+        if(await Task.WhenAny(read,Task.Delay(30000))!=read) throw new IOException("Client response timed out.");
+        var line=await read;
+        if(line==null||line.Length>128)throw new IOException("Invalid Client response.");
+        return line;
     }
 
     private async Task StartClient()
     {
         try
         {
-            var executable = Path.Combine(AppContext.BaseDirectory, "lyra-client.exe");
-            var start = new ProcessStartInfo(executable, "serve --desktop")
-            {
-                UseShellExecute = false, CreateNoWindow = true,
-                RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
-                WorkingDirectory = AppContext.BaseDirectory
-            };
-            child = new Process { StartInfo = start, EnableRaisingEvents = true };
-            child.Exited += (_, _) => {
-                if (!IsDisposed && IsHandleCreated)
-                    try { BeginInvoke(new Action(() => { if (!quitting) Fail("Client process stopped. Restart Lyra Client."); })); }
-                    catch (InvalidOperationException) { }
-            };
-            if (!child.Start()) throw new IOException("Client start failed");
-            child.ErrorDataReceived += (_, _) => { }; // Drain without logging secrets.
+            var start=new ProcessStartInfo(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"lyra-client.exe"),"serve --desktop");
+            start.UseShellExecute=false;
+            start.CreateNoWindow=true;
+            start.RedirectStandardInput=true;
+            start.RedirectStandardOutput=true;
+            start.RedirectStandardError=true;
+            start.WorkingDirectory=AppDomain.CurrentDomain.BaseDirectory;
+            // Keep the command pipe byte-exact (the Rust reader expects LF).
+            child=new Process {StartInfo=start};
+            if(!child.Start())throw new IOException("Client start failed.");
+            child.ErrorDataReceived+=(s,e)=>{};
             child.BeginErrorReadLine();
-            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-            var line = await ReadReady(child.StandardOutput, timeout.Token);
-            if (!line.StartsWith(Prefix, StringComparison.Ordinal)) throw new IOException("Invalid readiness");
-            var url = line[Prefix.Length..];
-            if (!Regex.IsMatch(url, @"\Ahttp://127\.0\.0\.1:8787/#[A-Za-z0-9_-]{43}\z"))
-                throw new IOException("Invalid owner URL");
-            if (quitting || failed) return;
-            // Do not store the private owner URL in command arguments, disk or logs.
-            browser = new WebView2 { Dock = DockStyle.Fill };
-            var env = await CoreWebView2Environment.CreateAsync(userDataFolder: profile);
-            if (quitting || failed) return;
-            await browser.EnsureCoreWebView2Async(env);
-            if (quitting || failed) return;
-            var core = browser.CoreWebView2;
-            core.Settings.AreHostObjectsAllowed = false;
-            core.Settings.IsWebMessageEnabled = false;
-            core.Settings.AreDevToolsEnabled = false;
-            core.Settings.AreDefaultContextMenusEnabled = false;
-            core.Settings.IsStatusBarEnabled = false;
-            core.Settings.IsPasswordAutosaveEnabled = false;
-            core.Settings.IsGeneralAutofillEnabled = false;
-            core.NavigationStarting += (_, e) => e.Cancel = !IsPage(e.Uri);
-            core.FrameNavigationStarting += (_, e) => e.Cancel = true;
-            core.NewWindowRequested += (_, e) => e.Handled = true;
-            core.DownloadStarting += (_, e) => e.Cancel = true;
-            core.PermissionRequested += (_, e) => e.State = CoreWebView2PermissionState.Deny;
-            core.ProcessFailed += (_, _) => Fail("WebView stopped. Restart Lyra Client.");
-            core.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All);
-            core.WebResourceRequested += (_, e) => {
-                if (!IsLocal(e.Request.Uri))
-                    e.Response = env.CreateWebResourceResponse(null, 403, "Forbidden", "");
-            };
-            Controls.Add(browser);
-            browser.BringToFront();
-            core.Navigate(url);
+            if(await ReadFrame()!="LYRA_DESKTOP_READY")throw new IOException("Invalid Client readiness.");
+            if(quitting)return;
+            ready=true;status.Text="Local MCP running";Refresh();
+            await OpenBrowser();
         }
-        catch (Exception)
-        {
-            if (!quitting) Fail("Could not start Client. Check WebView2 Runtime, port 8787 and other Client instances.");
-        }
+        catch(Exception){if(!quitting)Fail("Could not start Client. Check port 8787 or other Client instances.");}
     }
 
-    private void Fail(string message)
+    private async Task OpenBrowser()
     {
-        if (quitting) return;
-        failed = true;
-        browser?.Dispose();
-        browser = null;
-        status.Text = message;
-        status.BringToFront();
-        try { child?.StandardInput.Close(); } catch { }
+        if(!ready||quitting||opening)return;
+        opening=true;Refresh();
+        try
+        {
+            var window=await Task.Run(()=>BrowserTab.SelectExisting("Lyra Client"));
+            if(quitting||!ready)return;
+            if(window!=IntPtr.Zero)BrowserTab.Activate(window);
+            else using(Process.Start(new ProcessStartInfo(Address){UseShellExecute=true})){}
+        }
+        catch(Exception){tray.ShowBalloonTip(4000,"Lyra Client","Open "+Address+" in your browser.",ToolTipIcon.Info);}
+        finally{opening=false;Refresh();}
+    }
+
+    private async Task CopyCode()
+    {
+        if(!ready||quitting||requestingCode)return;
+        requestingCode=true;Refresh();
+        try
+        {
+            var command=Encoding.ASCII.GetBytes("CODE\n");
+            await child.StandardInput.BaseStream.WriteAsync(command,0,command.Length);
+            await child.StandardInput.BaseStream.FlushAsync();
+            var line=await ReadFrame();
+            if(!Regex.IsMatch(line,@"\ALYRA_BROWSER [A-Za-z0-9_-]{43}\z"))throw new IOException("Invalid browser code.");
+            if(quitting)return;
+            Clipboard.SetText(line.Substring("LYRA_BROWSER ".Length));
+            tray.ShowBalloonTip(4000,"Lyra Client","Paste the one-time access code in your browser within 60 seconds.",ToolTipIcon.Info);
+        }
+        catch(Exception){Fail("Could not create browser access code. Restart Client.");}
+        finally{requestingCode=false;Refresh();}
     }
 
     private async Task Quit()
     {
-        if (quitting) return;
-        quitting = true;
-        tray.Visible = false;
-        browser?.Dispose();
+        if(quitting)return;
+        quitting=true;ready=false;Refresh();status.Text="Stopping local Client...";
         try
         {
-            if (child is { HasExited: false })
+            if(child!=null)
             {
-                child.StandardInput.Close();
-                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-                try { await child.WaitForExitAsync(timeout.Token); }
-                catch (OperationCanceledException) { child.Kill(entireProcessTree: true); await child.WaitForExitAsync(); }
+                try{child.StandardInput.Close();}catch{}
+                // Let Rust drain guarded work before exiting.
+                await Task.Run(()=>child.WaitForExit());
             }
         }
-        catch (Exception) { }
-        finally { Close(); }
+        catch(Exception){}
+        finally{ExitThread();}
     }
-
     protected override void Dispose(bool disposing)
     {
-        if (disposing)
+        if(disposing)
         {
-            tray.Dispose();
-            browser?.Dispose();
-            try { child?.StandardInput.Close(); } catch { }
-            child?.Dispose();
-            try { Directory.Delete(profile, true); } catch { }
+            timer.Stop();timer.Dispose();tray.Visible=false;tray.Dispose();menu.Dispose();image.Dispose();
+            if(child!=null){try{child.StandardInput.Close();}catch{}child.Dispose();}
         }
         base.Dispose(disposing);
     }

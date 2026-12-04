@@ -46,6 +46,7 @@ mod react_assets {
 
 fn static_routes() -> Router<Shared> {
     react_assets::routes()
+        .route("/lyra.svg", get(|| async { ([(axum::http::header::CONTENT_TYPE, "image/svg+xml")], include_str!("../../../../assets/lyra.svg")) }))
         .route("/", get(|| async { Html(react_assets::CLIENT_HTML) }))
         .route("/viewer", get(|| async { Html(react_assets::CLIENT_HTML) }))
 }
@@ -53,6 +54,7 @@ fn static_routes() -> Router<Shared> {
 pub(super) fn routes(state: Shared) -> Router {
     static_routes()
         .merge(super::agent_settings::routes())
+        .route("/browser-session", post(browser_session))
         .route("/local/status", get(status))
         .route("/local/pi-runtime/install",post(install_client_pi))
         .route("/local/project-chat",post(project_chat))
@@ -86,10 +88,23 @@ pub(super) fn routes(state: Shared) -> Router {
 }
 
 async fn local_only(State(state): State<Shared>, request: Request, next: Next) -> Response {
+    // The usual localhost URL is an alias for the canonical IPv4 origin.
+    // Only public page navigation is redirected; API Host checks stay strict.
+    if request.method()==axum::http::Method::GET &&
+       matches!(request.uri().path(),"/"|"/viewer") &&
+       state.owner.host().strip_prefix("127.0.0.1:").is_some_and(|port|
+           request.headers().get(axum::http::header::HOST).and_then(|v|v.to_str().ok())==Some(format!("localhost:{port}").as_str())) {
+        let target=format!("http://{}{}",state.owner.host(),request.uri().path_and_query().map_or("/",|v|v.as_str()));
+        return owner_http::protect(axum::response::Redirect::temporary(&target).into_response());
+    }
     match state.owner.check(&request, Some(state.local_mcp.token())) {
         Ok(()) => owner_http::protect(next.run(request).await),
         Err(status) => owner_http::rejection(status),
     }
+}
+
+async fn browser_session(State(state):State<Shared>,headers:HeaderMap)->Result<Json<Value>,StatusCode>{
+    state.owner.redeem_browser_ticket(&headers).map(|token|Json(json!({"token":token})))
 }
 
 fn controller(state:&StateData,slot:usize)->Option<&connection::Controller>{state.controllers.get(slot)}

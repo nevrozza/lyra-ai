@@ -1,17 +1,17 @@
 import AppKit
-import WebKit
 import Darwin
 
 // The Rust child remains the only owner of pairing, project authorization,
 // MCP and the network link. No native command bridge is exposed to web content.
-final class ClientApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate, NSMenuItemValidation {
-    private var window: NSWindow!
-    private var web: WKWebView?
+final class ClientApp: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private var child: Process?
     private var parentInput: FileHandle?
     private var childOutput: FileHandle?
     private var startupBytes = Data()
-    private var ownerURL: URL?
+    private let address = URL(string: "http://127.0.0.1:8787/")!
+    private var ready = false
+    private var requestingCode = false
+    private var opening = false
     private var quitting = false
     private var failed = false
     private var statusItem: NSStatusItem!
@@ -24,15 +24,7 @@ final class ClientApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
     private var portableReady = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        installMenu()
         installStatusMenu()
-        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 820, height: 800),
-                          styleMask: [.titled, .closable, .miniaturizable, .resizable],
-                          backing: .buffered, defer: false)
-        window.title = "Lyra Client"
-        window.minSize = NSSize(width: 440, height: 400)
-        window.isReleasedWhenClosed = false
-        window.center()
         let folder=Bundle.main.bundleURL.deletingLastPathComponent()
         let marker=folder.appendingPathComponent(".lyra-client-portable")
         let fm=FileManager.default
@@ -51,15 +43,11 @@ final class ClientApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
               (markerAttrs?[.referenceCount] as? NSNumber)?.intValue == 1,
               (try? String(contentsOf: marker, encoding: .utf8)) == "lyra-client-portable\n" else {
             startupInProgress=false
-            window.makeKeyAndOrderFront(nil)
             fail("Keep Lyra Client.app inside its private portable folder. Move the entire macos-client folder, not just the app, or rebuild it from source.")
             return
         }
         portableReady = true
-        showStatus("Checking for updates…\nAn available update is built before starting Lyra Client.")
         localStatus("Checking for updates…")
-        window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
         // Do not admit MCP work until the single launch-time update attempt
         // has settled. No timer, wake check or window-reopen check.
         updater.checkAtStartup { [weak self] in self?.startInstalledClient() }
@@ -69,39 +57,7 @@ final class ClientApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
         guard startupInProgress, !quitting else { return }
         startupInProgress = false
         localStatus("Starting local client…")
-        showStatus("Starting Lyra Client…")
         launch()
-    }
-
-    private func installMenu() {
-        let menu = NSMenu()
-        let appItem = NSMenuItem()
-        menu.addItem(appItem)
-        let appMenu = NSMenu()
-        appMenu.addItem(updateItem())
-        appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "Quit Lyra Client", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-        appItem.submenu = appMenu
-        let editItem = NSMenuItem()
-        menu.addItem(editItem)
-        let edit = NSMenu(title: "Edit")
-        for (title, action, key) in [
-            ("Undo", "undo:", "z"), ("Redo", "redo:", "Z"),
-            ("Cut", "cut:", "x"), ("Copy", "copy:", "c"),
-            ("Paste", "paste:", "v"), ("Select All", "selectAll:", "a")
-        ] {
-            edit.addItem(withTitle: title, action: NSSelectorFromString(action), keyEquivalent: key)
-        }
-        editItem.submenu = edit
-        let projectsItem = NSMenuItem()
-        menu.addItem(projectsItem)
-        let projects = NSMenu(title: "Projects")
-        let choose = NSMenuItem(title: "Choose Project Folder…", action: #selector(chooseFolder(_:)), keyEquivalent: "o")
-        choose.keyEquivalentModifierMask = [.command, .shift]
-        choose.target = self
-        projects.addItem(choose)
-        projectsItem.submenu = projects
-        NSApp.mainMenu = menu
     }
 
     private func updateItem() -> NSMenuItem {
@@ -119,6 +75,8 @@ final class ClientApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
         if menuItem.action == #selector(checkUpdates(_:)) {
             return portableReady && !quitting && !startupInProgress
         }
+        if menuItem.action == #selector(openWindow(_:)) { return ready && !quitting && !opening }
+        if menuItem.action == #selector(copyBrowserCode(_:)) { return ready && !quitting && !requestingCode }
         return true
     }
 
@@ -196,6 +154,9 @@ final class ClientApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
         let show = NSMenuItem(title: "Open Lyra Client", action: #selector(openWindow(_:)), keyEquivalent: "")
         show.target = self
         menu.addItem(show)
+        let copy = NSMenuItem(title: "Copy browser access code", action: #selector(copyBrowserCode(_:)), keyEquivalent: "")
+        copy.target = self
+        menu.addItem(copy)
         menu.addItem(.separator())
         menu.addItem(updateItem())
         menu.addItem(.separator())
@@ -209,9 +170,34 @@ final class ClientApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
     }
 
     @objc private func openWindow(_ sender: Any?) {
-        guard !quitting else { return }
-        window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        guard ready, !quitting, !opening else { return }
+        opening = true
+        // Search only the user's default browser. If it does not support
+        // Apple events, or automation is denied, use the normal URL handler.
+        guard let app = NSWorkspace.shared.urlForApplication(toOpen: address),
+              let id = Bundle(url: app)?.bundleIdentifier,
+              !NSRunningApplication.runningApplications(withBundleIdentifier: id).isEmpty,
+              let source = BrowserTabs.script(for: id) else {
+            NSWorkspace.shared.open(address)
+            opening = false
+            return
+        }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        process.arguments = ["-e", source]
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        process.terminationHandler = { [weak self] task in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.opening = false
+                if task.terminationStatus != 0 && self.ready && !self.quitting {
+                    NSWorkspace.shared.open(self.address)
+                }
+            }
+        }
+        do { try process.run() }
+        catch { opening = false; NSWorkspace.shared.open(address) }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -219,49 +205,11 @@ final class ClientApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
         return true
     }
 
-    @objc private func chooseFolder(_ sender: Any?) {
-        guard !quitting, !failed, let browser = web, isLocal(browser.url), browser.url?.path == "/" else { return }
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        panel.allowsMultipleSelection = false
-        panel.canCreateDirectories = true
-        panel.prompt = "Choose"
-        panel.beginSheetModal(for: window) { response in
-            guard response == .OK, let path = panel.url?.path,
-                  !self.quitting, !self.failed, self.web === browser,
-                  self.isLocal(browser.url), browser.url?.path == "/" else { return }
-            // Choosing a directory only fills the existing form. The Rust
-            // registry still validates it and requires the owner to Add.
-            browser.callAsyncJavaScript("""
-                const field = document.getElementById('project-root');
-                if (field) {
-                    document.querySelector('[data-client-tab="projects"]')?.click();
-                    const disclosure = document.getElementById('client-add-project');
-                    if (disclosure) disclosure.open = true;
-                    field.value = path;
-                    field.focus();
-                    field.scrollIntoView({block: 'center'});
-                }
-                """, arguments: ["path": path], in: nil, in: .page, completionHandler: nil)
-        }
-    }
-
-    private func showStatus(_ message: String) {
-        let view = NSView()
-        let label = NSTextField(wrappingLabelWithString: message)
-        label.alignment = .center
-        label.font = .systemFont(ofSize: 15)
-        label.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(label)
-        NSLayoutConstraint.activate([
-            label.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            label.centerYAnchor.constraint(equalTo: view.centerYAnchor),
-            label.widthAnchor.constraint(lessThanOrEqualToConstant: 360),
-            label.leadingAnchor.constraint(greaterThanOrEqualTo: view.leadingAnchor, constant: 24),
-            label.trailingAnchor.constraint(lessThanOrEqualTo: view.trailingAnchor, constant: -24)
-        ])
-        window.contentView = view
+    @objc private func copyBrowserCode(_ sender: Any?) {
+        guard ready, !quitting, !requestingCode, let input = parentInput else { return }
+        requestingCode = true
+        do { try input.write(contentsOf: Data("CODE\n".utf8)) }
+        catch { requestingCode = false; fail("Could not request a browser access code.") }
     }
 
     private func launch() {
@@ -304,45 +252,30 @@ final class ClientApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
             return
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
-            guard let self = self, self.ownerURL == nil, !self.quitting, !self.failed else { return }
+            guard let self = self, !self.ready, !self.quitting, !self.failed else { return }
             self.fail("Client startup did not complete. Close any other Lyra Client instance and try again.")
         }
     }
 
     private func receive(_ bytes: Data) {
-        guard ownerURL == nil, !failed, !quitting else { return }
-        if bytes.isEmpty { return } // terminationHandler reports the exit
+        guard !failed, !quitting, !bytes.isEmpty else { return }
         startupBytes.append(bytes)
-        guard startupBytes.count <= 1024 else {
-            fail("Invalid client startup response.")
-            return
+        guard startupBytes.count <= 1024 else { fail("Invalid Client response."); return }
+        while let newline = startupBytes.firstIndex(of: 10) {
+            let frame = Data(startupBytes[..<newline])
+            startupBytes.removeSubrange(...newline)
+            guard let line = String(data: frame, encoding: .utf8) else { fail("Invalid Client response."); return }
+            if !ready && line == "LYRA_DESKTOP_READY" {
+                ready = true
+                localStatus("Local MCP running")
+                openWindow(nil)
+            } else if ready && requestingCode && line.range(of: "^LYRA_BROWSER [A-Za-z0-9_-]{43}$", options: .regularExpression) != nil {
+                requestingCode = false
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(String(line.dropFirst("LYRA_BROWSER ".count)), forType: .string)
+                localStatus("Browser code copied · valid for 60 s")
+            } else { fail("Invalid Client response."); return }
         }
-        guard let newline = startupBytes.firstIndex(of: 10) else { return }
-        let prefix = "LYRA_DESKTOP_READY "
-        guard let line = String(data: startupBytes[..<newline], encoding: .utf8),
-              line.hasPrefix(prefix),
-              let url = URL(string: String(line.dropFirst(prefix.count))),
-              url.scheme == "http", url.host == "127.0.0.1", url.port == 8787,
-              url.path == "/", url.user == nil, url.password == nil, url.query == nil,
-              let fragment = url.fragment, fragment.utf8.count == 43,
-              fragment.utf8.allSatisfy({ (65...90).contains($0) || (97...122).contains($0)
-                  || (48...57).contains($0) || $0 == 45 || $0 == 95 })
-        else {
-            fail("Invalid client startup response.")
-            return
-        }
-        startupBytes.removeAll()
-        ownerURL = url
-        localStatus("Local MCP running")
-        let configuration = WKWebViewConfiguration()
-        configuration.websiteDataStore = .nonPersistent()
-        configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
-        let browser = WKWebView(frame: .zero, configuration: configuration)
-        browser.navigationDelegate = self
-        browser.uiDelegate = self
-        web = browser
-        window.contentView = browser
-        browser.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData))
     }
 
     private func closeInput() {
@@ -355,10 +288,13 @@ final class ClientApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
         failed = true
         localStatus("Local client stopped")
         startupBytes.removeAll()
-        ownerURL = nil
-        web?.stopLoading()
-        web = nil
-        showStatus(message + "\n\nQuit and reopen Lyra Client. For detailed diagnostics, run the bundled lyra-client executable from Terminal.")
+        ready = false
+        requestingCode = false
+        let alert = NSAlert()
+        alert.messageText = "Lyra Client stopped"
+        alert.informativeText = message + "\nQuit and reopen Lyra Client."
+        NSApp.activate(ignoringOtherApps: true)
+        alert.runModal()
         closeInput()
     }
 
@@ -398,66 +334,44 @@ final class ClientApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
         // session before exiting. Keep the parent alive until child exit.
         quitting = true
         localStatus("Closing local client…")
-        web?.stopLoading()
-        showStatus("Closing local workspace sessions…")
         closeInput()
         return .terminateLater
     }
 
-    private func isLocal(_ url: URL?) -> Bool {
-        guard let url = url, let owner = ownerURL else { return false }
-        return url.scheme == "http" && url.host == owner.host && url.port == owner.port
-            && url.user == nil && url.password == nil
-    }
+}
 
-    private func isClientPage(_ url: URL?) -> Bool {
-        guard isLocal(url), let path = url?.path else { return false }
-        return path == "/" || path == "/viewer"
-    }
-
-    func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
-                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-        decisionHandler(action.targetFrame?.isMainFrame == true && isClientPage(action.request.url) ? .allow : .cancel)
-    }
-
-    func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse,
-                 decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
-        decisionHandler(response.isForMainFrame && isClientPage(response.response.url)
-                        && response.canShowMIMEType ? .allow : .cancel)
-    }
-
-    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        fail("Could not open the local client interface.")
-    }
-
-    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        fail("The local client interface failed to load.")
-    }
-
-    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-        guard !quitting, !failed, let url = ownerURL else { return }
-        webView.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData))
-    }
-
-    // Existing UI confirmations remain explicit owner decisions. Do not
-    // silently approve because the page is running inside a native window.
-    func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String,
-                 initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) {
-        guard !quitting, !failed, frame.isMainFrame, isLocal(frame.request.url) else {
-            completionHandler(false); return
-        }
-        let alert = NSAlert()
-        alert.messageText = message
-        alert.addButton(withTitle: "Confirm")
-        alert.addButton(withTitle: "Cancel")
-        alert.beginSheetModal(for: window) { response in
-            completionHandler(response == .alertFirstButtonReturn && !self.quitting)
-        }
+// Fixed AppleScript programs contain only a public loopback origin. No
+// credentials or untrusted page text are passed to the OS automation API.
+enum BrowserTabs {
+    static func script(for id: String) -> String? {
+        let chromium = ["com.google.Chrome","com.google.Chrome.beta","com.microsoft.edgemac","com.brave.Browser","com.vivaldi.Vivaldi","company.thebrowser.Browser"]
+        guard id == "com.apple.Safari" || chromium.contains(id) else { return nil }
+        let select = id == "com.apple.Safari" ? "set current tab of w to t" : "set active tab index of w to i"
+        return """
+        with timeout of 5 seconds
+            tell application id "\(id)"
+                repeat with w in windows
+                    set i to 0
+                    repeat with t in tabs of w
+                        set i to i + 1
+                        set u to URL of t
+                        if u is "http://127.0.0.1:8787" or u starts with "http://127.0.0.1:8787/" then
+                            \(select)
+                            set index of w to 1
+                            activate
+                            return
+                        end if
+                    end repeat
+                end repeat
+            end tell
+        end timeout
+        error "No existing tab"
+        """
     }
 }
 
 let app = NSApplication.shared
 let delegate = ClientApp()
 app.delegate = delegate
-app.setActivationPolicy(.regular)
+app.setActivationPolicy(.accessory)
 app.run()
