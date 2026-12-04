@@ -26,7 +26,7 @@ type Selection={id:string;mode?:Mode};
 type ChatRow=Selection&{archived?:boolean;name:string;turn_count:number;group_id?:string|null;status?:string|null};
 type Group={id:string;name:string;parallel:boolean;archived?:boolean};
 type ToolPreview=NonNullable<Delegation['live_tools']>[number]&{status:string;result?:string};
-type Turn={mode:Mode;request_id:string;batch_id?:string;prompt:string;task_id?:string;remote_project_id?:number|null;node_id:string;model:string;status:string;text?:string|null;reasoning?:string;usage?:Record<string,number>|null;finish_reason?:string|null;error?:string|null;result_omitted?:boolean;ui_tools?:ToolPreview[];progress?:{text:string;reasoning:string;truncated:boolean;phase?:string;tools?:ToolActivity[];ui_tools?:ToolPreview[]}};
+type Turn={mode:Mode;request_id:string;batch_id?:string;prompt:string;task_id?:string;remote_project_id?:number|null;node_id:string;model:string;status:string;phase?:string|null;text?:string|null;reasoning?:string;usage?:Record<string,number>|null;finish_reason?:string|null;error?:string|null;result_omitted?:boolean;ui_tools?:ToolPreview[];progress?:{text:string;reasoning:string;truncated:boolean;phase?:string;tools?:ToolActivity[];ui_tools?:ToolPreview[]}};
 type ChatView={project_id:string;chat_id:string|null;chats:ChatRow[];groups?:Group[];turns:Turn[]};
 type Draft={text:string;mode?:Mode;node?:string;model?:string;request?:{id:string;fingerprint:string};error?:string};
 const empty:Draft={text:''};
@@ -258,7 +258,7 @@ export function LocalProjectChats({status,visible,compact}:{status?:Status;visib
        return <Fragment key={t.request_id}>
         <HistoryMessage id={t.request_id+':user'} message={{role:'user',text:t.prompt}} reuse={reuse}/>
         {!!entries.length&&<Activity id={t.request_id+':activity'} entries={entries} working={live} labels={labelsForModel}/>}
-        {live?<LiveChatView activeId={t.request_id} active={{model:t.model,phase:t.progress?.phase??(t.progress?.text||t.progress?.reasoning?'generating':''),thinking:t.progress?.reasoning||t.reasoning,live_text:t.progress?.text||t.text||undefined,live_tools:liveTools}} location="Lyra Client" labels={labelsForModel} providerLabel={n?.kind==='api'||n?.kind==='webui'?n.name:undefined} metadataOnly={!traces.length} onUpdate={()=>{if(follow.current&&viewport.current)viewport.current.scrollTop=viewport.current.scrollHeight;}}/>:
+        {live?<LiveChatView activeId={t.request_id} active={{model:t.model,phase:t.progress?.phase??t.phase??(t.progress?.text||t.progress?.reasoning||t.text||t.reasoning?'generating':''),thinking:t.progress?.reasoning||t.reasoning,live_text:t.progress?.text||t.text||undefined,live_tools:liveTools}} location="Lyra Client" labels={labelsForModel} providerLabel={n?.kind==='api'||n?.kind==='webui'?n.name:undefined} metadataOnly={!traces.length} onUpdate={()=>{if(follow.current&&viewport.current)viewport.current.scrollTop=viewport.current.scrollHeight;}}/>:
          (t.text||t.reasoning)&&<HistoryMessage id={t.request_id+':assistant'} message={{role:'assistant',text:t.text??'',thinking:t.reasoning,model:t.model,usage}} labels={labelsForModel}/>}
         {(!live&&(t.status!=='completed'||!t.text)||t.error||t.result_omitted||t.progress?.truncated)&&<div className="react-message compute-history-message" data-role="assistant">
          {!live&&<p className="secondary">{modelLabel(t.model,labelsForModel)} · {labels[t.status]??t.status}</p>}

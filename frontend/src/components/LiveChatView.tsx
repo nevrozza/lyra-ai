@@ -8,6 +8,10 @@ const phases: Record<string, string> = {
   connecting_workspace: 'Подключаем папку клиента…', preparing_pi: 'Подготавливаем окружение Pi…',
   starting_pi: 'Запускаем Pi…', awaiting_provider: 'Ожидаем запрос Pi к движку…',
   awaiting_first_token: 'Ожидаем первый токен · загрузка модели или обработка контекста…',
+  inference_idle_warning: '30 с без прогресса · остановка через 90 с, если ответ не возобновится',
+  inference_first_token_warning: 'Первый токен задерживается · загрузка модели или обработка контекста',
+  inference_idle_cleanup: 'Генерация остановлена по бездействию · подтверждаем освобождение движка…',
+  executing_tool: 'Выполняется инструмент…',
   generating: 'Модель отвечает…', finishing: 'Завершаем сессию…',
 };
 type LiveState=Pick<Delegation,'model'|'phase'>&Partial<Omit<Delegation,'model'|'phase'>>;

@@ -17,6 +17,7 @@ pub(super) enum Effort{Minimal,Low,Medium,High,Xhigh}
 pub(super) struct Options{#[serde(default)] pub effort:Option<Effort>,#[serde(default)] pub summary:bool}
 #[derive(Clone,Default,Serialize)]
 pub(super) struct Output{
+    #[serde(skip)] pub phase:Option<&'static str>,
     pub text:String,
     pub reasoning:String,
     pub usage:Option<Value>,
@@ -288,8 +289,8 @@ pub(super) fn send_stream(url:&str,token:&str,protocol:Protocol,body:Value,tools
 pub(super) fn open_sse(url:&str,token:&str,body:Value,stop:&AtomicBool)->io::Result<impl Read + use<>>{
     cancelled(stop)?;
     let agent=ureq::AgentBuilder::new().try_proxy_from_env(false).redirects(0)
-        .timeout_connect(Duration::from_secs(8)).timeout_read(Duration::from_secs(30))
-        .timeout_write(Duration::from_secs(15)).timeout(Duration::from_secs(300)).build();
+        .timeout_connect(Duration::from_secs(8)).timeout_read(Duration::from_secs(125))
+        .timeout_write(Duration::from_secs(15)).build();
     let mut req=agent.post(url).set("Accept","text/event-stream");
     if !token.is_empty(){req=req.set("Authorization",&format!("Bearer {token}"));}
     let res=match req.send_json(body){
