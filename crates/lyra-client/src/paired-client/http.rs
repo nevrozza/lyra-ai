@@ -1242,6 +1242,15 @@ fn register_project(state: &StateData, message: &Value) -> Response {
 mod conversation_mode_tests{
     use super::*;
     fn input(id:&str)->task_queue::ChatSend{task_queue::ChatSend{project_id:"a".repeat(32),chat_id:"b".repeat(32),request_id:id.into(),node_id:format!("api:{}","c".repeat(32)),model:"exact".into(),prompt:"next".into()}}
+    #[test]fn recovery_tool_requires_exact_message_identity_and_inspection(){
+        let tools=conversation_tools();
+        let tool=tools.iter().find(|t|t["name"]=="resolve_chat_message").unwrap();
+        assert_eq!(tool["inputSchema"]["required"],json!(["client_project_id","chat_id","message_id","inspection"]));
+        assert_eq!(tool["inputSchema"]["additionalProperties"],false);
+        assert!(serde_json::from_value::<MessageResolution>(json!({"client_project_id":"p","chat_id":"c","message_id":"m"})).is_err());
+        assert!(serde_json::from_value::<MessageResolution>(json!({"client_project_id":"p","chat_id":"c","message_id":"m","inspection":"checked","status":"completed"})).is_err());
+        assert!(serde_json::from_value::<MessageResolution>(json!({"client_project_id":"p","chat_id":"c","message_id":"m","inspection":"checked"})).is_ok());
+    }
     #[test]fn mixed_history_only_carries_confirmed_pairs_and_blocks_overlap(){
         let mut turns=vec![json!({"request_id":"one","sequence":1,"mode":"chat","status":"completed","prompt":"first","text":"answer"}),json!({"request_id":"two","sequence":2,"mode":"work","status":"completed","prompt":"change","text":"handoff"}),json!({"request_id":"three","sequence":3,"mode":"chat","status":"failed","prompt":"failed","text":"partial"})];
         let context=ConversationContext::from_turns(&turns,&input("new"),"work").unwrap();

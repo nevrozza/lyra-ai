@@ -12,7 +12,7 @@ Budget peak context including global/role instructions, enabled skills, tool sch
 
 ## Recover and verify
 
-Check actual finish reason, errors, usage, worker confirmation, changed files and saved handoff. A length stop does not prove a fixed output cap. A context_full result means the assigned window was inadequate. Do not replay an unknown mutation, infer success from finish_task alone or silently alter user settings. For known settled outcomes, after inspecting files and remaining work, choose a larger suitable authorized model or a smaller coherent remaining message. For unknown/attention use the Client UI and original conversation to resolve; no replay or replacement conversation. Wait timeout never means cancellation. Honor user cancellation and permission denial.
+Check actual finish reason, errors, usage, worker confirmation, changed files and saved handoff. A length stop does not prove a fixed output cap. A context_full result means the assigned window was inadequate. Do not replay an unknown mutation, infer success from finish_task alone or silently alter user settings. For known settled outcomes, after inspecting files and remaining work, choose a larger suitable authorized model or a smaller coherent remaining message. For unknown/attention inspect the original conversation, actual project files and possible external effects; call resolve_chat_message only when the inspection is conclusive and the worker is inactive. If direct authorized inspection is impossible or effects remain uncertain, ask the owner to resolve in Client UI. No replay or replacement conversation. Wait timeout never means cancellation. Honor user cancellation and permission denial.
 
 ## Skills and tools
 
