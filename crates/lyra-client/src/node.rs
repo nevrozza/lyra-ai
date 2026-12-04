@@ -31,8 +31,8 @@ pub(super) struct Workspace<'a> {
     root: &'a Path,
     root_guard: super::remote_fs::Root,
     versions: FileVersions,
-    lease: Arc<ProjectLease>,
-    claims: FileClaims,
+    lease: Option<Arc<ProjectLease>>,
+    claims: Option<FileClaims>,
     native_backend: Option<&'static str>,
     compute: Option<&'a lyra_protocol::client_link::Handle>,
     disconnected: &'a std::sync::atomic::AtomicBool,
@@ -45,7 +45,17 @@ pub(super) struct Workspace<'a> {
 impl Workspace<'_> {
     pub(super) fn mcp_available(&self)->bool{self.mode==Some(false)&&self.mcp_run.as_ref().is_some_and(|run|run.available())}
     pub(super) fn native_available(&self)->bool{self.native_backend.is_some()}
+    /// Irreversibly close the local workspace capability for this run.
+    /// No outstanding synchronous tool operation can overlap this call.
+    pub(super) fn seal(&mut self){
+        self.native_backend=None;
+        self.mcp_run=None;
+        self.agent_context=None;
+        self.claims.take();
+        self.lease.take();
+    }
     pub(super) fn check(&self)->io::Result<()> {
+        if self.lease.is_none(){return Err(invalid("Workspace sealed after finish_task"))}
         check_compute(self.compute)?;
         self.admission.check()?;
         self.root_guard.check()?;
@@ -79,7 +89,7 @@ impl Workspace<'_> {
         // Native reads bypass the per-file RPC guards. Inspect the tree
         // after owner approval, close to actual execution, and remain
         // cancellable throughout preparation.
-        let _native=self.lease.native.try_write().map_err(|_|invalid("WORKSPACE_BUSY: another guarded operation is active; continue independent work before retrying the check"))?;
+        let _native=self.lease.as_ref().expect("checked open workspace").native.try_write().map_err(|_|invalid("WORKSPACE_BUSY: another guarded operation is active; continue independent work before retrying the check"))?;
         self.root_guard.check_native_tree(&cancelled)?;
         let root=self.root;
         std::thread::scope(|scope|scope.spawn(||lyra_workspace::command::run_native_check(&crate::data_directory(),root,script,&policy,cancelled))
@@ -199,15 +209,15 @@ impl Workspace<'_> {
                 if self.mode != Some(false) { return Err(invalid("Work session required")); }
                 let relative=relative_path(request)?;
                 let intent=request["intent"].as_str().ok_or_else(||invalid("Expected create, edit or replace intent"))?;
-                let _native=self.lease.native.try_read().map_err(|_|invalid("WORKSPACE_BUSY: native check active; work elsewhere"))?;
-                let _operation=self.lease.mutation.lock().map_err(|_|invalid("Workspace lock unavailable"))?;
+                let _native=self.lease.as_ref().expect("checked open workspace").native.try_read().map_err(|_|invalid("WORKSPACE_BUSY: native check active; work elsewhere"))?;
+                let _operation=self.lease.as_ref().expect("checked open workspace").mutation.lock().map_err(|_|invalid("Workspace lock unavailable"))?;
                 self.admission.check()?;
                 let target=self.root_guard.resolve(relative,false)?;
-                let newly=match self.claims.claim(&target){
+                let newly=match self.claims.as_mut().expect("checked open workspace").claim(&target){
                     Ok(newly)=>newly,Err(error)=>{self.versions.conflict(&target,&error);return Err(error)}
                 };
                 if let Err(error)=self.versions.preflight_scoped(&self.root_guard,relative,intent){
-                    if newly{self.claims.release(&target);}
+                    if newly{self.claims.as_mut().expect("checked open workspace").release(&target);}
                     return Err(error)
                 }
                 Ok(json!({"reserved":true,"intent":intent}))
@@ -216,18 +226,18 @@ impl Workspace<'_> {
                 if self.mode!=Some(false){return Err(invalid("Work session required"))}
                 let relative=relative_path(request)?;
                 let directory=match request["kind"].as_str(){Some("file")=>false,Some("directory")=>true,_=>return Err(invalid("Expected file or directory kind"))};
-                let _native=self.lease.native.try_read().map_err(|_|invalid("WORKSPACE_BUSY: native check active; work elsewhere"))?;
-                let _operation=self.lease.mutation.lock().map_err(|_|invalid("Workspace lock unavailable"))?;
+                let _native=self.lease.as_ref().expect("checked open workspace").native.try_read().map_err(|_|invalid("WORKSPACE_BUSY: native check active; work elsewhere"))?;
+                let _operation=self.lease.as_ref().expect("checked open workspace").mutation.lock().map_err(|_|invalid("Workspace lock unavailable"))?;
                 self.check()?;
                 let target=self.root_guard.resolve(relative,directory)?;
-                let newly=match self.claims.claim(&target){Ok(newly)=>newly,Err(error)=>{self.versions.conflict(&target,&error);return Err(error)}};
+                let newly=match self.claims.as_mut().expect("checked open workspace").claim(&target){Ok(newly)=>newly,Err(error)=>{self.versions.conflict(&target,&error);return Err(error)}};
                 let admission=self.admission;let compute=self.compute;let disconnected=self.disconnected;
                 let result=self.versions.delete_scoped(&self.root_guard,relative,directory,||{
                     check_compute(compute)?;admission.check()?;
                     if disconnected.load(std::sync::atomic::Ordering::Acquire){return Err(invalid("Workspace session stopped"))}
                     Ok(())
                 });
-                if result.is_ok()||newly{self.claims.release(&target);}
+                if result.is_ok()||newly{self.claims.as_mut().expect("checked open workspace").release(&target);}
                 result?;
                 Ok(json!({"deleted":true}))
             }
@@ -235,11 +245,11 @@ impl Workspace<'_> {
                 if self.mode != Some(false) { return Err(invalid("Work session required")); }
                 let relative=relative_path(request)?;
                 let directory=request["tool"]=="mkdir";
-                let _native=self.lease.native.try_read().map_err(|_|invalid("WORKSPACE_BUSY: native check active; work elsewhere"))?;
-                let _operation=self.lease.mutation.lock().map_err(|_|invalid("Workspace lock unavailable"))?;
+                let _native=self.lease.as_ref().expect("checked open workspace").native.try_read().map_err(|_|invalid("WORKSPACE_BUSY: native check active; work elsewhere"))?;
+                let _operation=self.lease.as_ref().expect("checked open workspace").mutation.lock().map_err(|_|invalid("Workspace lock unavailable"))?;
                 self.admission.check()?;
                 let target=self.root_guard.resolve(relative,directory)?;
-                let claim=if directory{self.claims.check_directory(&target).map(|_|false)}else{self.claims.claim(&target)};
+                let claim=if directory{self.claims.as_ref().expect("checked open workspace").check_directory(&target).map(|_|false)}else{self.claims.as_mut().expect("checked open workspace").claim(&target)};
                 let newly=match claim{
                     Ok(newly)=>newly,Err(error)=>{self.versions.conflict(&target,&error);return Err(error)}
                 };
@@ -273,7 +283,7 @@ impl Workspace<'_> {
                     )
                 };
                 if let Err(error)=result{
-                    if newly{self.claims.release(&target);}
+                    if newly{self.claims.as_mut().expect("checked open workspace").release(&target);}
                     return Err(error)
                 }
                 Ok(json!({}))
@@ -415,7 +425,7 @@ fn with_local_workspace<T>(
         Some(super::sandbox::backend()?)
     }else{None};
     let root_guard=pinned.duplicate(root)?;
-    let mut workspace=Workspace{root,root_guard,versions:FileVersions::default(),claims:FileClaims::new(lease.clone()),lease,
+    let mut workspace=Workspace{root,root_guard,versions:FileVersions::default(),claims:Some(FileClaims::new(lease.clone())),lease:Some(lease),
         native_backend,compute,disconnected:stop,admission,mode:Some(review),agent_context:None,mcp_run:None};
     workspace.check()?;
     run(&mut workspace)

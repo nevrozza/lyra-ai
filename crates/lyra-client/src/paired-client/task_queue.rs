@@ -89,6 +89,9 @@ struct Task {
     recovery:Option<Recovery>,
     #[serde(default,skip_serializing_if="Vec::is_empty")]
     ui_tools:Vec<Value>,
+    // Optional human-facing final report. Never part of the execution receipt.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    ui_summary:Option<Value>,
 }
 #[derive(Clone,Debug,Deserialize,Serialize)]
 struct Recovery{source:String,inspection:String,original_error:Option<String>}
@@ -155,7 +158,7 @@ fn turn_view(data:&Data,c:&LocalChat,t:&LocalTurn)->io::Result<Value>{
     Ok(json!({"request_id":t.request_id,"batch_id":t.batch_id,"prompt":t.prompt,"task_id":task.id,"sequence":t.sequence,"mode":"work",
         "node_id":a.node_id,"model":a.model,"status":task.phase,"remote_project_id":task.remote_project_id,"text":handoff(b,t.task_index),"error":task.error,"after":a.after,
         "reasoning":task.result.as_ref().filter(|_|task.remote_project_id.is_none()).and_then(|r|r["reasoning"].as_str()),
-        "usage":task.result.as_ref().and_then(|r|r.get("usage")),"role":a.role,"thinking_mode":a.thinking,"worker_receipt":task.result.as_ref().and_then(|r|r.get("worker_receipt")),"recovery":task.recovery,"ui_tools":task.ui_tools,
+        "usage":task.result.as_ref().and_then(|r|r.get("usage")),"role":a.role,"thinking_mode":a.thinking,"worker_receipt":task.result.as_ref().and_then(|r|r.get("worker_receipt")),"recovery":task.recovery,"ui_tools":task.ui_tools,"ui_summary":task.ui_summary,
         "result_omitted":task.result.as_ref().is_some_and(|r|r["reason"]=="result_omitted")}))
 }
 fn chat_view(data:&Data,project:&str,selected:Option<&str>)->io::Result<Value>{
@@ -193,7 +196,7 @@ fn effective_prompt(data:&Data,c:&LocalChat,prompt:&str)->io::Result<String>{
     Ok(result)
 }
 
-pub(super) struct Queue {path:PathBuf,data:Mutex<Data>,revision:watch::Sender<u64>,live:Mutex<BTreeMap<String,LiveProgress>>,stops:Mutex<BTreeMap<String,Arc<AtomicBool>>>}
+pub(super) struct Queue {path:PathBuf,data:Mutex<Data>,revision:watch::Sender<u64>,live:Mutex<BTreeMap<String,LiveProgress>>,stops:Mutex<BTreeMap<String,Arc<AtomicBool>>>,report_slots:Mutex<BTreeMap<String,String>>}
 #[derive(Clone)]
 pub(super) struct ApiDispatch{pub id:String,pub client_project_id:String,pub assignment:Assignment,pub prompt:String,pub group_id:Option<String>}
 
@@ -280,7 +283,7 @@ impl Queue {
         }
         if block_dependants(&mut data){recovered=true;}
         if recovered{save(&path,&data)?;}
-        Ok(Self{path,data:Mutex::new(data),revision:watch::channel(0).0,live:Mutex::new(BTreeMap::new()),stops:Mutex::new(BTreeMap::new())})
+        Ok(Self{path,data:Mutex::new(data),revision:watch::channel(0).0,live:Mutex::new(BTreeMap::new()),stops:Mutex::new(BTreeMap::new()),report_slots:Mutex::new(BTreeMap::new())})
     }
     fn change<T>(&self,f:impl FnOnce(&mut Data)->io::Result<(T,bool)>)->io::Result<T>{
         let mut lock=self.data.lock().map_err(|_|invalid("Queue unavailable"))?;
@@ -290,6 +293,7 @@ impl Queue {
             if serde_json::to_vec(&next)?.len()>MAX_BYTES{
                 for task in next.batches.iter_mut().flat_map(|b|&mut b.tasks){
                     compact_timeline(&mut task.ui_tools,0);
+                    task.ui_summary=None;
                 }
                 // Receipts have priority over optional UI data if even the
                 // compact metadata cannot fit the existing global disk cap.
@@ -331,7 +335,7 @@ impl Queue {
             if d.groups.len()>=MAX_CHATS{return Err(invalid("Conversation group capacity reached"))}
             if input.parallel&&!allowed(&input.client_project_id){return Err(invalid("Parallel execution disabled by the project owner; submit a serial graph instead"))}
             if d.batches.len()>=MAX_BATCHES{return Err(invalid("Client queue capacity reached"))}
-            let tasks=input.tasks.iter().map(|_|Ok(Task{id:random_id()?,phase:Phase::Queued,remote_project_id:None,remote_task_ids:vec![],result:None,error:None,recovery:None,ui_tools:vec![]})).collect::<io::Result<Vec<_>>>()?;
+            let tasks=input.tasks.iter().map(|_|Ok(Task{id:random_id()?,phase:Phase::Queued,remote_project_id:None,remote_task_ids:vec![],result:None,error:None,recovery:None,ui_tools:vec![],ui_summary:None})).collect::<io::Result<Vec<_>>>()?;
             if d.chats.len()+input.tasks.len()>MAX_CHATS{return Err(invalid("Conversation capacity reached"))}
             let b=Batch{input,tasks};
             // Each delegated execution has an ordinary visible conversation.
@@ -360,11 +364,14 @@ impl Queue {
                 }
             }
         }
+        let reports=self.report_slots.lock().map_err(|_|invalid("Report slots unavailable"))?;
         let live=self.live.lock().map_err(|_|invalid("Work preview unavailable"))?;
         if let Some(turns)=view["turns"].as_array_mut(){
             for turn in turns{
-                if turn["status"]!="running"{continue}
-                if turn["task_id"].as_str().is_some_and(stopping){turn["status"]=json!("stopping");}
+                let reporting=turn["task_id"].as_str().is_some_and(|id|reports.contains_key(id))&&matches!(turn["status"].as_str(),Some("completed"|"failed"));
+                if reporting{turn["summary_pending"]=json!(true);}
+                if turn["status"]!="running"&&!reporting{continue}
+                if !reporting&&turn["task_id"].as_str().is_some_and(stopping){turn["status"]=json!("stopping");}
                 if let Some(progress)=turn["task_id"].as_str().and_then(|id|live.get(id)){
                     turn["progress"]=json!(progress);
                 }
@@ -381,8 +388,9 @@ impl Queue {
     pub(super) fn publish_work_preview(&self,id:&str,node:&str,text:&str,reasoning:&str,tools:&[ToolActivity],ui_tools:&[Value],phase:Option<&str>,watchdog:Option<super::api_stream::WatchdogTiming>){
         if !node_id(node)||(text.is_empty()&&reasoning.is_empty()&&tools.is_empty()&&ui_tools.is_empty()&&phase.is_none()){return}
         let Ok(data)=self.data.lock() else{return};
+        let reporting=self.report_slots.lock().ok().is_some_and(|slots|slots.get(id).is_some_and(|n|n==node));
         if !data.batches.iter().any(|b|b.tasks.iter().zip(&b.input.tasks).any(|(t,a)|
-            t.id==id&&t.phase==Phase::Running&&a.node_id==node&&t.remote_project_id.is_none())){return}
+            t.id==id&&(t.phase==Phase::Running||(reporting&&t.result.as_ref().is_some_and(|r|r["finish_task_accepted"]==true)))&&a.node_id==node&&t.remote_project_id.is_none())){return}
         let Ok(mut live)=self.live.lock() else{return};
         if live.len()>=MAX_LIVE_ASSIGNMENTS&&!live.contains_key(id){return}
         let (text,t)=bounded_preview(text,MAX_LIVE_TEXT);
@@ -503,7 +511,7 @@ impl Queue {
                 key:"turn".into(),node_id:input.node_id,name:c.name.clone(),model:input.model,prompt,after:vec![],model_reason:None,context_tokens:None,role:Some(role.into()),follow_up:None,thinking,
             }]};
             batch.validate()?;
-            let task=Task{id:random_id()?,phase:Phase::Queued,remote_project_id:None,remote_task_ids:vec![],result:None,error:None,recovery:None,ui_tools:vec![]};
+            let task=Task{id:random_id()?,phase:Phase::Queued,remote_project_id:None,remote_task_ids:vec![],result:None,error:None,recovery:None,ui_tools:vec![],ui_summary:None};
             d.batches.push(Batch{input:batch,tasks:vec![task]});
             d.chats[index].turns.push(LocalTurn{request_id:input.request_id,batch_id,prompt:input.prompt,sequence,task_index:0});
             // One durable transaction: no chat entry without its queue receipt
@@ -620,6 +628,15 @@ impl Queue {
                 node["assignment"]=assignment;
             }
         }
+        // A report uses its provider but does not reserve the project.
+        if let Ok(reports)=self.report_slots.lock(){
+            for (id,node_id) in reports.iter(){
+                let node=nodes.entry(node_id.clone()).or_insert_with(||json!({"queued":0,"reserved":false,"assignment":null}));
+                node["reserved"]=json!(true);
+                node["reporting"]=json!(true);
+                if node["assignment"].is_null(){node["assignment"]=json!({"node_id":node_id,"status":"reporting","task_id":id});}
+            }
+        }
         (nodes,projects)
     }
     pub(super) fn recent(&self)->Value{
@@ -672,6 +689,7 @@ impl Queue {
     }
     fn claim_target(&self,node:&str,mut granted:impl FnMut(&str)->bool,mut available:impl FnMut(&str,bool,&str)->bool)->io::Result<Option<ApiDispatch>>{
         self.change(|d|{
+            if self.report_slots.lock().map_err(|_|invalid("Report slots unavailable"))?.values().any(|n|n==node){return Ok((None,false))}
             let mut active_projects=BTreeSet::new();
             let mut exclusive_projects=BTreeSet::new();
             for batch in &d.batches{
@@ -713,6 +731,64 @@ impl Queue {
             }
             Ok((None,false))
         })
+    }
+    /// Called only after the worker's local workspace was sealed and its
+    /// previous provider/tool round settled. The receipt is the terminal
+    /// execution result; the report slot reserves only the provider.
+    pub(super) fn record_finish_task(&self,id:&str,node:&str,adapter:&str,receipt:&Value)->io::Result<()>{
+        if !node_id(node)||!matches!(receipt["status"].as_str(),Some("completed"|"blocked"))||
+            !receipt["summary"].as_str().is_some_and(|s|!s.trim().is_empty()&&s.len()<=4000){
+            return Err(invalid("Invalid sealed finish_task receipt"))
+        }
+        self.change(|d|{
+            for b in &mut d.batches{for (t,a) in b.tasks.iter_mut().zip(&b.input.tasks){
+                if t.id!=id{continue}
+                if a.node_id!=node||t.phase!=Phase::Running||t.remote_project_id.is_some()||!t.remote_task_ids.is_empty(){return Err(invalid("Finish receipt identity changed"))}
+                if self.stops.lock().map_err(|_|invalid("Work cancellation unavailable"))?.get(id).is_some_and(|flag|flag.load(Ordering::Acquire)){
+                    return Err(invalid("Assignment was cancelled before finish_task acceptance"))
+                }
+                self.report_slots.lock().map_err(|_|invalid("Report slots unavailable"))?.insert(id.to_owned(),node.to_owned());
+                let completed=receipt["status"]=="completed";
+                t.phase=if completed{Phase::Completed}else{Phase::Failed};
+                t.error=(!completed).then(||"Worker reported a blocker in finish_task".into());
+                t.ui_tools=self.saved_previews(id);
+                t.result=Some(json!({"adapter":adapter,"assignment_id":id,"finish_task_accepted":true,"text":receipt["summary"],"worker_receipt":receipt}));
+                return Ok(((),true))
+            }}
+            Err(invalid("Unknown local assignment"))
+        })
+    }
+    pub(super) fn has_finish_task_receipt(&self,id:&str,node:&str)->io::Result<bool>{
+        let d=self.data.lock().map_err(|_|invalid("Queue unavailable"))?;
+        // A user may delete a completed chat while the text-only report runs.
+        // Its live slot still identifies the completed worker until cleanup.
+        if self.report_slots.lock().map_err(|_|invalid("Report slots unavailable"))?.get(id).is_some_and(|n|n==node){
+            return Ok(d.batches.iter().flat_map(|b|b.tasks.iter().zip(&b.input.tasks)).find(|(t,_)|t.id==id)
+                .is_none_or(|(t,a)|a.node_id==node&&t.result.as_ref().is_some_and(|r|r["finish_task_accepted"]==true)))
+        }
+        Ok(d.batches.iter().flat_map(|b|b.tasks.iter().zip(&b.input.tasks)).any(|(t,a)|t.id==id&&a.node_id==node&&t.result.as_ref().is_some_and(|r|r["finish_task_accepted"]==true)))
+    }
+    pub(super) fn release_report_slot(&self,id:&str){
+        if let Ok(mut slots)=self.report_slots.lock(){slots.remove(id);}
+        self.revision.send_modify(|n|*n=n.wrapping_add(1));
+    }
+    pub(super) fn record_finish_report(&self,id:&str,node:&str,report:Result<String,String>)->io::Result<()>{
+        let saved=self.change(|d|{
+            for b in &mut d.batches{for (t,a) in b.tasks.iter_mut().zip(&b.input.tasks){
+                if t.id!=id{continue}
+                if a.node_id!=node||!t.result.as_ref().is_some_and(|r|r["finish_task_accepted"]==true){return Err(invalid("Report receipt identity changed"))}
+                t.ui_tools=self.saved_previews(id);
+                t.ui_summary=Some(match &report{
+                    Ok(text)=>{let (text,truncated)=bounded_preview(text,24000);json!({"text":text,"truncated":truncated})},
+                    Err(error)=>json!({"error":error.chars().take(1024).collect::<String>()}),
+                });
+                return Ok(((),true))
+            }}
+            // The owner deleted the completed conversation; do not recreate it.
+            Ok(((),false))
+        });
+        self.release_report_slot(id);
+        saved
     }
     /// API assignments have a Client-owned receipt (the assignment ID),
     /// never a manufactured Compute project/session ID.

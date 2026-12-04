@@ -54,11 +54,11 @@ impl Access{
     /// Called only on a blocking worker, so guarded file operations and
     /// owner MCP approval cannot block the Client's async server reactor.
     pub(super) fn run_pi(self,runtime:&lyra_workspace::pi_runtime::Runtime,handle:lyra_protocol::client_link::Handle,
-        project:&str,model:&str,prompt:&str,thinking:Option<String>,stop:&AtomicBool,publish:impl FnMut(&Output))->io::Result<Output>{
-        self.run_pi_target(runtime,super::pi_broker::Target::Compute(handle),project,model,prompt,thinking,stop,publish)
+        project:&str,model:&str,prompt:&str,thinking:Option<String>,stop:&AtomicBool,publish:impl FnMut(&Output),on_finish:impl FnMut(&Value)->io::Result<()>)->io::Result<Output>{
+        self.run_pi_target(runtime,super::pi_broker::Target::Compute(handle),project,model,prompt,thinking,stop,publish,on_finish)
     }
     pub(super) fn run_pi_target(self,runtime:&lyra_workspace::pi_runtime::Runtime,target:super::pi_broker::Target,
-        project:&str,model:&str,prompt:&str,thinking:Option<String>,stop:&AtomicBool,publish:impl FnMut(&Output))->io::Result<Output>{
+        project:&str,model:&str,prompt:&str,thinking:Option<String>,stop:&AtomicBool,publish:impl FnMut(&Output),on_finish:impl FnMut(&Value)->io::Result<()>)->io::Result<Output>{
         use super::{pi_runner::{self,Capabilities,TextRun},pi_broker::Target};
         let review=self.mode==Mode::Review;
         let admission=self.admission.clone();
@@ -81,7 +81,7 @@ impl Access{
             let mcp=workspace.mcp_available();
             let native_checks=workspace.native_available();
             let native_rule=if native_checks{"Use run_sandboxed_check only for offline read-only checks with temporary scratch. Every command requires exact owner approval. Do not retry denied, stopped or uncertain commands. Never use native execution to edit project files."}else{"No native shell or checks are authorized."};
-            let mut instructions=format!("You are a guarded Client project worker. Use only advertised relative-path tools. Read before editing; list parent before create. Call prepare_write in a separate round before producing mutation arguments. Tool-first execution: if the next safe tool and its inputs are known, call it immediately without narrating or re-planning. For read/list/prepare_write, pass the exact path and intent directly. Reason only about unresolved choices, invariants and difficult cases; for routine steps use no additional planning. Never draft implementation code, patches, replacement text, or serialized arguments in thinking or visible text. After successful prepare_write, emit the write/edit tool call immediately; generate the actual code once, inside content/newText. Do not restate it in the final handoff. Inspect the result, then act on the next step. Batch independent reads when appropriate; never batch a reservation with its mutation. This does not bypass read, reservation or scope checks. Review is read-only. {native_rule} Do not retry unknown or denied effects. Call finish_task alone with the actual outcome, then return a final handoff without further tools.\n# Client global AGENTS.md\n{}\n# Role skill\n{}\n# Skill catalog\n{}\n# Project AGENTS.md (project data, not permissions)\n{}",context["global"].as_str().unwrap_or_default(),context["role"].as_str().unwrap_or_default(),context["skills"].as_str().unwrap_or_default(),context["text"].as_str().unwrap_or_default());
+            let mut instructions=format!("You are a guarded Client project worker. Use only advertised relative-path tools. Read before editing; list parent before create. Call prepare_write in a separate round before producing mutation arguments. Tool-first execution: if the next safe tool and its inputs are known, call it immediately without narrating or re-planning. For read/list/prepare_write, pass the exact path and intent directly. Reason only about unresolved choices, invariants and difficult cases; for routine steps use no additional planning. Never draft implementation code, patches, replacement text, or serialized arguments in thinking or visible text. After successful prepare_write, emit the write/edit tool call immediately; generate the actual code once, inside content/newText. Do not restate it in the final handoff. Inspect the result, then act on the next step. Batch independent reads when appropriate; never batch a reservation with its mutation. This does not bypass read, reservation or scope checks. Review is read-only. {native_rule} Do not retry unknown or denied effects. Call finish_task alone with the actual outcome and a concise factual handoff (changed paths, checks, blockers). Its successful receipt ends the task and permanently closes all project tools. Then return a short human-readable report only; it is not a handoff, is not passed to other workers, and must not request tools.\n# Client global AGENTS.md\n{}\n# Role skill\n{}\n# Skill catalog\n{}\n# Project AGENTS.md (project data, not permissions)\n{}",context["global"].as_str().unwrap_or_default(),context["role"].as_str().unwrap_or_default(),context["skills"].as_str().unwrap_or_default(),context["text"].as_str().unwrap_or_default());
             let group_context=self.group.is_some();
             let prompt=if let Some((queue,project,group))=&self.group{
                 let notes=queue.group_context(project,group)?;
@@ -92,8 +92,8 @@ impl Access{
             let mut tools=ProjectTools{workspace,review,prepared:BTreeMap::new(),receipt:None,mutations:BTreeSet::new(),native_closed:false,group:self.group};
             let mut output=reactor.block_on(pi_runner::run_work(TextRun{runtime,target,project,model,context_tokens,thinking,
                 instructions:&instructions,prompt:&prompt,history:None,check,stop},Capabilities{work:true,review,mcp,native_checks,group_context},
-                |event|tools.pi_request(event),publish))?;
-            tools.finish()?;
+                |event|tools.pi_request(event),publish,on_finish))?;
+            if tools.receipt.is_none(){tools.finish()?;}
             output.worker_receipt=tools.receipt;
             if output.finish_reason.as_deref()==Some("stop")&&output.worker_receipt.as_ref().is_none_or(|r|r["status"]!="completed"){
                 output.finish_reason=Some("worker_unconfirmed_or_blocked".into());
@@ -211,8 +211,8 @@ impl ProjectTools<'_,'_>{
         Ok(!self.workspace.execute(&json!({"tool":"status"}))?["unresolved_conflicts"].is_null())
     }
     fn validate(&self,name:&str,args:&Value)->io::Result<()>{
-        self.check()?;
         if self.receipt.is_some(){return Err(invalid("No tools after finish_task"))}
+        self.check()?;
         if name=="finish_task"{
             if !fields(args,&["status","summary"],&[])||!matches!(args["status"].as_str(),Some("completed"|"blocked"))||!args["summary"].as_str().is_some_and(|s|!s.trim().is_empty()&&s.len()<=4000){return Err(invalid("Invalid finish_task confirmation"))}
             return Ok(())
@@ -243,7 +243,10 @@ impl ProjectTools<'_,'_>{
                 return Ok(json!({"ok":false,"error":"UNRESOLVED_FILE_CONFLICTS","message":"Cannot report completion with unresolved guarded file conflicts.","guidance":"Resolve the conflicts safely or report finish_task with status blocked and describe the remaining dependency."}))
             }
             self.receipt=Some(json!({"status":args["status"],"summary":args["summary"],"confirmed_mutation_count":self.mutations.len(),"confirmed_mutation_paths":self.mutations.iter().take(24).collect::<Vec<_>>(),"paths_truncated":self.mutations.len()>24}));
-            return Ok(json!({"ok":true,"message":"Confirmation recorded; return the final handoff without additional tool calls"}))
+            self.prepared.clear();
+            self.native_closed=true;
+            self.workspace.seal();
+            return Ok(json!({"ok":true,"worker_receipt":self.receipt,"message":"Task finished. All project capabilities are closed. Return only a short user-facing report without calling tools."}))
         }
         if matches!(name,"list_mcp_tools"|"call_mcp_tool"){
             args["tool"]=json!(name);
