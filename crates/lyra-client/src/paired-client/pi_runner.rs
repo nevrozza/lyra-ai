@@ -7,7 +7,7 @@ use lyra_workspace::{pi_runtime::{Runtime,Run,COMMAND_EXTENSION,PROVIDER_REQUEST
 use serde_json::{Value,json};
 use super::{api_stream::{Output,MAX_OUTPUT},pi_broker::{self,Broker,Target}};
 #[path="loop_detector.rs"]
-mod loop_detector;
+pub(super) mod loop_detector;
 use loop_detector::{Signal,Tools as ToolLoop,Text as TextLoop};
 type Check=Arc<dyn Fn()->io::Result<()>+Send+Sync>;
 fn invalid(message:impl Into<String>)->io::Error{io::Error::other(message.into())}
@@ -813,13 +813,15 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
         // Stop the confined process before importing any history. A lost
         // engine stream is reconciled, never replayed on another node.
         let idle=pi_broker::idle_timeout(&error);
-        let looping=error.get_ref().is_some_and(|e|e.is::<LoopStopped>());
+        let looping=error.get_ref().is_some_and(|e|e.is::<LoopStopped>())||pi_broker::raw_loop_stopped(&error);
+        let wire_limit=pi_broker::wire_limit_reached(&error);
         out.watchdog=None;out.phase=Some(if idle{"inference_idle_cleanup"}else if looping{"loop_cleanup"}else{"finishing"});publish(&out);
         process.terminate_protected().await.map_err(invalid)?;
         broker.drain().await?;
         if spec.history.is_some(){run.commit_history()?;}
         if stop_requested(&error)&&!uncertain_effects{return Err(io::Error::other(SettledCancellation))}
         if idle&&!possible_effects{return Err(io::Error::other(pi_broker::SettledIdle))}
+        if wire_limit&&!possible_effects{return Err(io::Error::other(pi_broker::SettledWireLimit))}
         if looping&&!uncertain_effects{return Err(io::Error::other(SettledLoop))}
         if !uncertain_effects&&error.get_ref().is_some_and(|e|e.is::<RejectedToolBatch>()){
             return Err(io::Error::other(SettledToolRejection(error.to_string())))
