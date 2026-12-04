@@ -459,7 +459,7 @@ final class ClientApp: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             localStatus("Restarting local client…")
             requestChildStop()
         case "LYRA_MENU_LOGS":
-            let data = Bundle.main.bundleURL.resolvingSymlinksInPath().deletingLastPathComponent().appendingPathComponent("data", isDirectory: true)
+            let data = Bundle.main.bundleURL.resolvingSymlinksInPath().deletingLastPathComponent().appendingPathComponent("data", isDirectory: true).appendingPathComponent("logs", isDirectory: true)
             NSWorkspace.shared.open(data)
         case "LYRA_MENU_QUIT": NSApp.terminate(nil)
         default: break
