@@ -1,6 +1,6 @@
 //! One bounded text stream per authenticated connection epoch. No Pi session,
 //! workspace tool, arbitrary URL or project history is created on Compute.
-use std::{sync::Arc,time::Duration};
+use std::{sync::Arc,time::{Duration,Instant}};
 use lyra_protocol::client_link::{Outcome,valid_inference_request};
 use serde_json::{Value,json};
 use tokio::sync::{mpsc,watch};
@@ -36,16 +36,21 @@ impl Stream{
         });
         Ok(Self{id,rx,stop})
     }
-    pub(super) fn poll(&mut self,id:&str)->Result<(Value,bool),String>{
+    pub(super) fn validate_id(&self,id:&str)->Result<(),String>{
         if self.id!=id{return Err("Text stream identity mismatch".into())}
-        match self.rx.try_recv(){
-            Ok(value)=>{let terminal=value["done"]==true;Ok((value,terminal))}
-            Err(mpsc::error::TryRecvError::Empty)=>Ok((json!({"pending":true}),false)),
-            Err(mpsc::error::TryRecvError::Disconnected)=>Ok((json!({"done":true,"error":"Text worker closed without terminal receipt"}),true)),
+        Ok(())
+    }
+    // A single outstanding poll waits for data rather than sampling an empty
+    // queue. recv is cancellation-safe when the epoch select handles other RPCs.
+    pub(super) async fn poll_until(&mut self,deadline:tokio::time::Instant)->(Value,bool){
+        match tokio::time::timeout_at(deadline,self.rx.recv()).await{
+            Ok(Some(value))=>{let terminal=value["done"]==true;(value,terminal)}
+            Err(_)=>(json!({"pending":true}),false),
+            Ok(None)=>(json!({"done":true,"error":"Text worker closed without terminal receipt"}),true),
         }
     }
     pub(super) fn stop(&self,id:&str)->Result<(),String>{
-        if self.id!=id{return Err("Text stream identity mismatch".into())}
+        self.validate_id(id)?;
         self.stop.send_replace(true);Ok(())
     }
 }
@@ -86,15 +91,21 @@ async fn settings(app:&Arc<App>,requested:&str,work:bool,thinking:Option<String>
     }).await.map_err(|_|"Model selection failed".to_owned())?
 }
 async fn run(app:Arc<App>,requested:String,mut body:Value,expected:u32,work:bool,thinking:Option<String>,tx:&mpsc::Sender<Value>,stop:&mut watch::Receiver<bool>)->Result<(),String>{
+    let started=Instant::now();
     let lock=tokio::select!{
         result=inference_admission::acquire(&app)=>result?,
         _=stopped(stop)=>return Ok(()),
     };
+    let admission_ms=started.elapsed().as_millis();
+    let phase=Instant::now();
     let (engine,manual,think)=settings(&app,&requested,work,thinking).await?;
+    let settings_ms=phase.elapsed().as_millis();
+    let phase=Instant::now();
     if *stop.borrow()||app.task.borrow().closed(){return Ok(())}
     let selection=plan_context(&app,engine,&requested,manual,1,1).await?
         .ok_or("No safe context available")?;
     let tokens=selection.tokens.ok_or(selection.reason)?;
+    let context_ms=phase.elapsed().as_millis();
     if expected!=tokens{
         return Err(format!("Compute context changed to {tokens}; start a new Client Pi turn to negotiate context. No completion was submitted."));
     }
@@ -113,11 +124,13 @@ async fn run(app:Arc<App>,requested:String,mut body:Value,expected:u32,work:bool
     let id=reservation.id;
     app.task.send_modify(|s|{s.set_delegation_phase(id,RunPhase::PreparingProvider);});
     let store=app.clone();let model=requested.clone();
+    let phase=Instant::now();
     let (provider,backend)=tokio::task::spawn_blocking(move||{
         let provider=engine.prepare_worker(&store,&model,tokens)?;
         let backend=ModelRef::parse(&model)?.backend_id(Some(tokens))?;
         Ok::<_,String>((provider,backend))
     }).await.map_err(|_|"Model preparation failed".to_owned())??;
+    let prepare_ms=phase.elapsed().as_millis();
     if *stop.borrow()||app.task.borrow().closed(){return Ok(())}
     let mut broker=Broker::new(&provider,&backend)?;
     // The host alone resolves the backend ID and effective engine options.
@@ -135,6 +148,8 @@ async fn run(app:Arc<App>,requested:String,mut body:Value,expected:u32,work:bool
         }
     }
     app.task.send_modify(|s|{s.set_delegation_phase(id,RunPhase::AwaitingProvider);});
+    let submitted=Instant::now();
+    let mut first_chunk_ms=None;
     let result=async{
         let header=tokio::select!{result=broker.start(1,body)=>result?,_=stopped(stop)=>return Ok(false)};
         if header["status"]!=200||!header["content_type"].as_str().is_some_and(|s|s.split(';').next().is_some_and(|v|v.trim().eq_ignore_ascii_case("text/event-stream"))){
@@ -147,6 +162,7 @@ async fn run(app:Arc<App>,requested:String,mut body:Value,expected:u32,work:bool
             let value=tokio::select!{result=broker.pull(Some(1))=>result?,_=stopped(stop)=>return Ok(false)};
             if value["done"]==true{return Ok(true)}
             let chunk=value["chunk"].as_str().ok_or("Invalid local inference chunk")?;
+            if first_chunk_ms.is_none(){first_chunk_ms=Some(submitted.elapsed().as_millis());}
             encoded_bytes=encoded_bytes.saturating_add(chunk.len());
             if encoded_bytes>12*1024*1024{return Err("Local inference stream size limit reached".into())}
             app.task.send_modify(|s|{s.set_delegation_phase(id,RunPhase::Generating);});
@@ -161,10 +177,59 @@ async fn run(app:Arc<App>,requested:String,mut body:Value,expected:u32,work:bool
         }
     }.await;
     app.task.send_modify(|s|{s.set_delegation_phase(id,RunPhase::Finishing);});
+    let phase=Instant::now();
     let drained=broker.drain().await;
+    lyra_protocol::client_connection::connection_log(&format!(
+        "compute: inference round admission_ms={admission_ms} settings_ms={settings_ms} context_ms={context_ms} prepare_ms={prepare_ms} first_chunk_ms={first_chunk_ms:?} drain_ms={} total_ms={}",
+        phase.elapsed().as_millis(),started.elapsed().as_millis()));
     reservation.success=matches!(&result,Ok(true))&&drained.is_ok();
     drained?;
     result.map(|_|())
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[tokio::test]
+    async fn long_poll_preserves_order_identity_and_terminal(){
+        let (tx,rx)=mpsc::channel(4);
+        let (stop,mut cancelled)=watch::channel(false);
+        let mut stream=Stream{id:"stream".into(),rx,stop};
+        assert!(stream.validate_id("other").is_err());
+        let deadline=tokio::time::Instant::now()+Duration::from_secs(2);
+        // An abandoned wait must not consume a later chunk.
+        tokio::select!{
+            biased;
+            _=std::future::ready(())=>{},
+            _=stream.poll_until(deadline)=>panic!("empty stream returned early"),
+        }
+        let sender=tokio::spawn(async move{
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            tx.send(json!({"chunk":"first"})).await.unwrap();
+            tx.send(json!({"chunk":"second"})).await.unwrap();
+            tx.send(json!({"done":true})).await.unwrap();
+        });
+        assert_eq!(stream.poll_until(deadline).await,(json!({"chunk":"first"}),false));
+        assert_eq!(stream.poll_until(deadline).await,(json!({"chunk":"second"}),false));
+        assert!(stream.stop("other").is_err());
+        stream.stop("stream").unwrap();
+        cancelled.changed().await.unwrap();
+        assert!(*cancelled.borrow());
+        assert_eq!(stream.poll_until(deadline).await,(json!({"done":true}),true));
+        sender.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn empty_poll_times_out_and_disconnect_is_terminal(){
+        let (tx,rx)=mpsc::channel(4);
+        let (stop,_)=watch::channel(false);
+        let mut stream=Stream{id:"stream".into(),rx,stop};
+        assert_eq!(stream.poll_until(tokio::time::Instant::now()).await,(json!({"pending":true}),false));
+        drop(tx);
+        let (value,terminal)=stream.poll_until(tokio::time::Instant::now()+Duration::from_secs(1)).await;
+        assert!(terminal);
+        assert!(value["error"].is_string());
+    }
 }
 
 pub(super) fn response(result:Result<Value,String>)->Outcome{
