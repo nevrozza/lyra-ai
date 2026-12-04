@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{sync::LazyLock,time::Duration};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -145,15 +145,21 @@ pub(super) struct PiProvider {
     pub compatibility: Option<Value>,
 }
 
+// Reuse loopback HTTP connections across successive metadata queries and
+// Work rounds. Keep per-request deadlines, current credentials, no proxy
+// and no redirects. Response bodies are still read live; no state is cached.
+static PROVIDER_HTTP: LazyLock<ureq::Agent> = LazyLock::new(|| {
+    ureq::AgentBuilder::new()
+        .try_proxy_from_env(false)
+        .redirects(0)
+        .build()
+});
+
 impl PiProvider {
     pub(super) fn request(&self, method: &str, url: &str, timeout: Duration) -> ureq::Request {
         let key = std::env::var(self.api_key).unwrap_or_else(|_| self.api_key.into());
-        ureq::AgentBuilder::new()
-            .try_proxy_from_env(false)
-            .redirects(0)
+        PROVIDER_HTTP.request(method, url)
             .timeout(timeout)
-            .build()
-            .request(method, url)
             .set("Authorization", &format!("Bearer {key}"))
     }
 
@@ -210,6 +216,7 @@ impl PiProvider {
                 .map_err(|error| format!("RustingStrata model inventory unavailable: {error}"))?
                 .into_json().map_err(|error| format!("Invalid RustingStrata inventory: {error}"))
         };
+        let started = std::time::Instant::now();
         let stats = self.strata_stats()?;
         self.ensure_strata_idle(&stats)?;
         let before = catalog()?;
@@ -226,8 +233,10 @@ impl PiProvider {
                 .send_json(json!({"model": admin_id, "options": {"ctx": tokens}}))
                 .map_err(|error| format!("Could not load RustingStrata model/context: {error}"))?;
         }
-        // Verify both model and requested context, including reuse.
-        let after = catalog()?;
+        // A warm runner already passed the live inventory check above and
+        // no load/mutation occurred. Only cold loads need a new inventory.
+        // Both paths still confirm the active alias, context and residency.
+        let after = if reused { before.clone() } else { catalog()? };
         let props: Value = self.request("GET", &format!("{root}/props"), Duration::from_secs(10))
             .call().map_err(|error| format!("RustingStrata properties unavailable: {error}"))?
             .into_json().map_err(|error| format!("Invalid RustingStrata properties: {error}"))?;
@@ -236,9 +245,10 @@ impl PiProvider {
             return Err(format!("RustingStrata did not confirm model {} at {tokens} tokens", model.id));
         }
         let stats = self.strata_stats()?;
-        if stats.resident() != Some(model.id) || stats.ctx != tokens {
-            return Err("RustingStrata did not confirm a resident runner".into());
+        if stats.resident() != Some(model.id) || stats.ctx != tokens || stats.busy != 0 {
+            return Err("RustingStrata did not confirm an idle resident runner".into());
         }
+        lyra_protocol::client_connection::connection_log(&format!("compute: strata prepare reused={reused} ctx={tokens} elapsed_ms={}",started.elapsed().as_millis()));
         Ok(reused)
     }
 
