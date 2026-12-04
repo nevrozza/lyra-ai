@@ -86,6 +86,11 @@ pub(super) fn select_generation(data:&Path,generation:String,entry:PathBuf,node_
     crate::storage::write_json(&data.join("pi/pi-runtime.json"),&selection)
 }
 
+#[cfg(any(unix,windows))]
+pub(super) fn is_current(data:&Path,pi_version:&str,node_version:&str)->bool{
+    selection(data).ok().flatten().is_some_and(|s|s.generation.starts_with(&format!("pi-{pi_version}-"))&&s.node_version.as_deref()==Some(node_version)&&resolve(data,&s).is_ok())
+}
+
 pub(super) fn status(data:&Path)->io::Result<Value>{
     let base=directory(data)?;
     let Some(selection)=selection(data)? else{return Ok(json!({"selected":false,"directory":base}))};
