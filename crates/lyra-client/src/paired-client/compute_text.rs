@@ -14,7 +14,7 @@ fn id()->io::Result<String>{
 struct Reader<'a>{
     handle:Handle,stream:String,runtime:tokio::runtime::Handle,
     check:&'a dyn Fn()->io::Result<()>,stop:&'a AtomicBool,
-    pending:std::io::Cursor<Vec<u8>>,ended:bool,terminal_error:Option<String>,
+    pending:std::io::Cursor<Vec<u8>>,ended:bool,terminal_error:Option<String>,long_poll:bool,
 }
 impl Reader<'_>{
     fn call(&self,request:Request)->io::Result<Value>{
@@ -48,7 +48,7 @@ impl Reader<'_>{
                 // Drain buffered data immediately. Back off only for an
                 // empty response (also compatible with older Compute builds).
                 let chunk=self.poll()?;
-                if chunk.is_none()&&!self.ended{std::thread::sleep(Duration::from_millis(100));}
+                if chunk.is_none()&&!self.ended&&!self.long_poll{std::thread::sleep(Duration::from_millis(100));}
             }
             Ok(())
         })();
@@ -65,7 +65,7 @@ impl Read for Reader<'_>{
             let count=self.pending.read(buf)?;
             if count!=0||self.ended{return Ok(count)}
             if let Some(bytes)=self.poll()?{self.pending=std::io::Cursor::new(bytes);}
-            else if !self.ended{std::thread::sleep(Duration::from_millis(100));}
+            else if !self.ended&&!self.long_poll{std::thread::sleep(Duration::from_millis(100));}
         }
     }
 }
@@ -80,7 +80,7 @@ pub(super) fn inference_stream<T>(handle:Handle,project:&str,model:&str,context_
 fn with_stream<T>(handle:Handle,stream:String,request:Request,check:&dyn Fn()->io::Result<()>,stop:&AtomicBool,consume:impl FnOnce(&mut Reader<'_>)->io::Result<T>)->io::Result<T>{
     check()?;
     if stop.load(Ordering::Acquire){return Err(invalid("Generation stopped locally"))}
-    let mut reader=Reader{handle,stream,runtime:tokio::runtime::Handle::current(),check,stop,pending:Default::default(),ended:false,terminal_error:None};
+    let mut reader=Reader{handle,stream,runtime:tokio::runtime::Handle::current(),check,stop,pending:Default::default(),ended:false,terminal_error:None,long_poll:false};
     let start=reader.call(request);
     // An uncertain start must not leave a live remote stream behind.
     let response=match start{
@@ -94,6 +94,9 @@ fn with_stream<T>(handle:Handle,stream:String,request:Request,check:&dyn Fn()->i
         }
     };
     if response["started"]!=true{reader.handle.close();return Err(invalid("Compute start not acknowledged"))}
+    // Old Compute returns immediately on an empty poll; keep the legacy
+    // backoff for that case. New Compute already waits on its receiver.
+    reader.long_poll=response["poll_wait_ms"].as_u64().is_some_and(|ms|(100..=1000).contains(&ms));
     let result=consume(&mut reader);
     let cleanup=reader.settle();
     cleanup?;
@@ -118,7 +121,7 @@ mod tests{
             let Request::InferenceStart{stream_id,project_id,model,context_tokens,work,body,thinking}=request else{panic!("expected inference start")};
             assert_eq!(project_id,"a".repeat(32));assert_eq!(model,"rustingstrata::example");
             assert_eq!(context_tokens,8192);assert!(!work);assert_eq!(thinking.as_deref(),Some("low"));assert_eq!(body["messages"][0]["content"],"Question");
-            reply.send(Outcome::Ok(json!({"started":true}))).unwrap();
+            reply.send(Outcome::Ok(json!({"started":true,"poll_wait_ms":250}))).unwrap();
             let parts=[
                 "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Part \"}}]}\n\n",
                 "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"two\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
