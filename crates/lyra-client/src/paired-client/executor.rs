@@ -25,8 +25,7 @@ pub(super) async fn execute_pi(
         let mode=if work.assignment.role.as_deref()==Some("review"){Mode::Review}else{Mode::Work};
         let scope=Scope{project_id:work.client_project_id,mode};
         let access=Access::acquire_compute(&projects,&queue_for_worker,&work.assignment.node_id,&scope)?.with_role(work.assignment.role.as_deref()).with_group(queue_for_worker.clone(),&scope.project_id,work.group_id.clone());
-        let mut prompt=work.prompt;
-        prompt.push_str("\n\nPut changed paths, actual checks and unresolved requirements in finish_task.summary. After successful finish_task, produce a short user-facing report without tools.");
+        let prompt=work.prompt;
         let mut last_publish:Option<std::time::Instant>=None;let mut last_tools=Vec::new();let mut last_phase=None;let mut last_watchdog_active=false;let mut last_wire_count=0;
         let result=access.run_pi(&runtime,handle,&scope.project_id,&work.assignment.model,&prompt,work.assignment.thinking.clone(),&stop,|part|{
             if matches!(part.phase,Some("finishing"|"inference_idle_cleanup"|"loop_cleanup"))||last_phase!=part.phase||last_watchdog_active!=part.watchdog.is_some()||last_wire_count!=part.wire_file_previews.len()||last_tools!=part.tool_activity||last_publish.is_none_or(|last|last.elapsed()>=Duration::from_millis(150)){
@@ -55,8 +54,7 @@ pub(super) async fn execute_api(
         let mode=if work.assignment.role.as_deref()==Some("review"){Mode::Review}else{Mode::Work};
         let scope=Scope{project_id:work.client_project_id,mode};
         let access=Access::acquire_assignment(&projects,&queue_for_worker,&work.assignment.node_id,&scope)?.with_role(work.assignment.role.as_deref()).with_group(queue_for_worker.clone(),&scope.project_id,work.group_id.clone());
-        let mut prompt=work.prompt;
-        prompt.push_str("\n\nPut completed work, exact changed paths, actual checks and remaining blockers in finish_task.summary. After successful finish_task, produce only a short user-facing report. Do not claim tests ran; this adapter has no native command capability.");
+        let prompt=work.prompt;
         let mut last_publish:Option<std::time::Instant>=None;
         let mut last_tools=Vec::new();let mut last_phase=None;let mut last_watchdog_active=false;let mut last_wire_count=0;
         let publish=|part:&super::api_stream::Output|{
