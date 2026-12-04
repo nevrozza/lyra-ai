@@ -1,5 +1,9 @@
-import {useEffect,useLayoutEffect,useRef,useState} from 'react';
-import {useQuery} from '@tanstack/react-query';
+import {useEffect,useLayoutEffect,useRef,useState,type CSSProperties} from 'react';
+import {useQueries,useQuery} from '@tanstack/react-query';
+import {Dialog} from '../components/Dialog';
+import {Chevron} from '../components/PanelCollapse';
+import {ProjectTreeMenu} from '../components/ProjectTreeMenu';
+import {TreeIcon} from '../components/ProjectTreeIcon';
 import {clientRequest} from './api';
 import {ApiError} from '../api/read';
 import {clientQueries} from './state';
@@ -25,19 +29,36 @@ const labels:Record<string,string>={queued:'В очереди',running:'Выпо
 const workPhases:Record<string,string>={preparing:'Подготовка',preparing_provider:'Подготовка модели',connecting_workspace:'Подключение проекта',preparing_pi:'Подготовка Pi',starting_pi:'Запуск Pi',awaiting_provider:'Ожидание движка',awaiting_first_token:'Ожидание первого токена',generating:'Генерация',finishing:'Завершение'};
 const toolPhases:Record<ToolActivity['phase'],string>={generating:'Формирует вызов',queued:'Ожидает исполнения',executing:'Выполняется',returned:'Ответ получен'};
 const uuid=()=>crypto.randomUUID().replaceAll('-','');
+type CreateTarget={project:string;kind:'chat'|'group';group?:string};
+function stored<T>(key:string,fallback:T):T{try{const raw=localStorage.getItem('lyra.client.projects.'+key);return raw===null?fallback:JSON.parse(raw) as T;}catch{return fallback;}}
+function store<T>(key:string,value:T){try{localStorage.setItem('lyra.client.projects.'+key,JSON.stringify(value));}catch{}}
+function TreeStatus({chats}:{chats:ChatRow[]}){
+ const states=chats.map(c=>c.status??'');
+ const status=states.some(s=>['unknown','attention','failed','blocked','interrupted','incomplete'].includes(s))?'error':states.some(s=>['queued','running','stopping'].includes(s))?'busy':states.some(s=>s==='completed')?'done':'';
+ return status?<span className="client-tree-state" data-state={status} role="img" aria-label={status==='error'?'Требует внимания':status==='busy'?'В работе':'Завершено'} title={status==='error'?'Требует внимания':status==='busy'?'В работе':'Завершено'}/>:null;
+}
 export function LocalProjectChats({status,visible,compact}:{status?:Status;visible:boolean;compact:boolean}){
  const [adding,setAdding]=useState(false),[settings,setSettings]=useState<string>();
  const settingsProject=status?.projects.find(p=>p.id===settings);
  const [projectId,setProject]=useState(''),[selected,setSelected]=useState<Record<string,Selection>>({});
- const [tree,setTree]=useState(()=>!compact),[creating,setCreating]=useState(false),[name,setName]=useState('');
+ const [tree,setTree]=useState(()=>stored(compact?'compact-tree':'tree',!compact)),[creating,setCreating]=useState<CreateTarget>(),[name,setName]=useState('');
+ const [projectDisclosure,setProjectDisclosure]=useState<Record<string,boolean>>(()=>stored('project-disclosure',{})),[groupDisclosure,setGroupDisclosure]=useState<Record<string,boolean>>(()=>stored('group-disclosure',{}));
+ const [sidebarWidth,setSidebarWidth]=useState(()=>Math.max(180,Math.min(420,Number(stored('width',260))||260)));
  const [drafts,setDrafts]=useState<Record<string,Draft>>({}),[error,setError]=useState(''),[pending,setPending]=useState(false);
- const lock=useRef(false),createAttempt=useRef<{project:string;name:string;id:string}|null>(null);
+ const lock=useRef(false),createAttempt=useRef<{target:CreateTarget;name:string;id:string}|null>(null);
  const projects=status?.projects??[];
  const project=projects.find(p=>p.id===projectId)??projects[0];
  const id=project?.id??'',selection=selected[id],chatId=selection?.id??null;
  const key=['client-owner','project-chat',id,chatId];
  const query=useQuery({queryKey:key,queryFn:({signal})=>clientRequest<ChatView>('/local/project-chat',{action:'read',project_id:id,chat_id:chatId},signal),enabled:visible&&!!id,refetchInterval:q=>visible?(q.state.data?.turns.some(t=>(t.status==='running'||t.status==='stopping'))?500:1500):false,staleTime:0,retry:false});
  const data=query.isError?undefined:query.data;
+ const projectOpen=(p:string)=>projectDisclosure[p]??p===id;
+ const groupOpen=(p:string,g:string)=>groupDisclosure[p+'/'+g]??true;
+ const treeQueries=useQueries({queries:projects.map(p=>({queryKey:['client-owner','project-chat',p.id,null],queryFn:({signal}:{signal:AbortSignal})=>clientRequest<ChatView>('/local/project-chat',{action:'read',project_id:p.id,chat_id:null},signal),enabled:visible&&tree&&p.id!==id&&projectOpen(p.id),refetchInterval:visible&&tree&&p.id!==id&&projectOpen(p.id)?2000:false,staleTime:0,retry:false}))});
+ const toggleTree=()=>setTree(v=>{store(compact?'compact-tree':'tree',!v);return !v;});
+ const setProjectOpen=(p:string,open:boolean)=>setProjectDisclosure(old=>{const next={...old,[p]:open};store('project-disclosure',next);return next;});
+ const setGroupOpen=(p:string,g:string,open:boolean)=>setGroupDisclosure(old=>{const next={...old,[p+'/'+g]:open};store('group-disclosure',next);return next;});
+ const resize=(width:number)=>{const next=Math.round(Math.max(180,Math.min(420,width)));setSidebarWidth(next);store('width',next);};
  const chat=data?.chats.find(c=>c.id===chatId);
  const turns=data?.turns??[];
  const groups=data?.groups??[];
@@ -56,21 +77,28 @@ export function LocalProjectChats({status,visible,compact}:{status?:Status;visib
  useEffect(()=>{if(data&&!chatId&&data.chats.length)setSelected(old=>({...old,[id]:{id:data.chats[0].id,mode:data.chats[0].mode}}));},[data,id,chatId]);
  useEffect(()=>{follow.current=true;},[draftKey]);
  useLayoutEffect(()=>{const el=viewport.current;if(el&&follow.current)el.scrollTop=el.scrollHeight;},[draftKey,turns.at(-1)?.text,turns.at(-1)?.reasoning,turns.at(-1)?.progress?.text,turns.at(-1)?.progress?.reasoning,turns.at(-1)?.progress?.tools,turns.at(-1)?.status,turns.length]);
- function selectProject(p:string){setProject(p);setCreating(false);setName('');setError('');}
- function selectChat(p:string,c:Selection){setSelected(old=>({...old,[p]:c}));if(compact)setTree(false);}
- function chatRow(c:ChatRow){return <button type="button" className="react-chat-row" aria-pressed={chatId===c.id} disabled={pending} key={c.id} onClick={()=>selectChat(id,c)}><span>{c.name}</span><small>{c.status?labels[c.status]??c.status:c.turn_count}</small></button>}
+ function selectProject(p:string){setProject(p);setProjectOpen(p,true);setError('');}
+ function selectChat(p:string,c:Selection){setProject(p);setProjectOpen(p,true);setSelected(old=>({...old,[p]:c}));if(compact){setTree(false);store('compact-tree',false);}}
+ function chatRow(p:string,c:ChatRow,index?:number){return <div key={c.id} className="react-chat-entry client-conversation-entry"><button type="button" className="react-chat-row" aria-pressed={id===p&&chatId===c.id} disabled={pending} onClick={()=>selectChat(p,c)}><span className="client-tree-label" title={c.name}><TreeIcon kind="chat"/><span>{index===undefined?'':index+1+'. '}{c.name}</span></span><TreeStatus chats={[c]}/></button></div>}
+ function beginCreate(target:CreateTarget){
+  if(createAttempt.current){setCreating(createAttempt.current.target);setName(createAttempt.current.name);setError('Исход предыдущего создания неизвестен. Повтори исходный запрос с тем же ID.');return;}
+  setCreating(target);setName('');setError('');
+ }
  async function create(){
-  if(!id||!name.trim()||lock.current)return;
-  const title=name.trim();
-  const attempt=createAttempt.current;
-  if(attempt&&(attempt.project!==id||attempt.name!==title)){setError('Исход создания предыдущего чата неизвестен. Сначала повтори создание с прежним названием в том же проекте.');return;}
-  const chat_id=attempt?.id??uuid();createAttempt.current={project:id,name:title,id:chat_id};
+  if(!creating||!name.trim()||lock.current)return;
+  const target=creating,title=name.trim(),attempt=createAttempt.current;
+  if(attempt&&(JSON.stringify(attempt.target)!==JSON.stringify(target)||attempt.name!==title)){setError('Сначала повтори предыдущее создание без изменений.');return;}
+  const entryId=attempt?.id??uuid();createAttempt.current={target,name:title,id:entryId};
   lock.current=true;setPending(true);setError('');
   try{
-   const result=await clientRequest<ChatView>('/local/project-chat',{action:'create',project_id:id,chat_id,name:title});
-   clientQueries.setQueryData(['client-owner','project-chat',id,chat_id],result);
-   await clientQueries.invalidateQueries({queryKey:['client-owner','project-chat',id]});
-   createAttempt.current=null;selectChat(id,{id:chat_id});setCreating(false);setName('');
+   const body=target.kind==='group'?{action:'create_group',project_id:target.project,group_id:entryId,name:title}:{action:'create',project_id:target.project,chat_id:entryId,group_id:target.group??null,name:title};
+   const result=await clientRequest<ChatView>('/local/project-chat',body);
+   clientQueries.setQueryData(['client-owner','project-chat',target.project,target.kind==='chat'?entryId:null],result);
+   await clientQueries.invalidateQueries({queryKey:['client-owner','project-chat',target.project]});
+   createAttempt.current=null;selectProject(target.project);
+   if(target.kind==='group'){setGroupOpen(target.project,entryId,true);}
+   else{if(target.group)setGroupOpen(target.project,target.group,true);selectChat(target.project,{id:entryId});}
+   setCreating(undefined);setName('');
   }catch(e){if(e instanceof ApiError&&e.status>=400&&e.status<500)createAttempt.current=null;setError(e instanceof Error?e.message:String(e));}
   finally{lock.current=false;setPending(false);}
  }
@@ -115,22 +143,42 @@ export function LocalProjectChats({status,visible,compact}:{status?:Status;visib
  // rather than requiring the user to resubmit an already accepted message.
  useEffect(()=>{if(draft.request&&turns.some(t=>t.request_id===draft.request?.id))patch({request:undefined,text:'',error:undefined});},[data,draft.request?.id]);
  return <><section className="panel client-chats">
-  <header className="panel-header client-chats-header"><button className="unload client-tree-toggle" aria-expanded={tree} onClick={()=>setTree(v=>!v)}>Проекты</button><span className="secondary client-current-chat">{project?.name??'Нет проектов'}{chat?' / '+chat.name:''}</span></header>
-  <div className="client-chat-layout" data-tree={tree}>
-   {tree&&<aside className="client-chat-tree" aria-label="Локальные проекты и чаты">
-    <div className="client-tree-toolbar"><strong>Проекты</strong><button className="unload" disabled={!status} onClick={()=>setAdding(true)} aria-label="Добавить проект" title="Добавить проект">+</button></div>
-    {projects.map(p=><section key={p.id} className="client-local-project">
-     <div className="client-project-tree-row"><button type="button" className="react-chat-row client-local-project-name" aria-pressed={p.id===id} disabled={pending} onClick={()=>selectProject(p.id)}><strong>{p.name}</strong>{!p.enabled&&<small>Отключён</small>}</button><button type="button" className="unload client-project-options" aria-label={'Настройки проекта '+p.name} title="Настройки проекта" onClick={()=>setSettings(p.id)}>⋯</button></div>
-     {p.id===id&&<div className="client-local-chat-list">
-      {data?.chats.filter(c=>!c.group_id).map(chatRow)}
-      {groups.map(g=><details key={g.id} open className="client-item"><summary><strong>{g.name}</strong> <small className="secondary">{g.parallel?'Параллельно':'По очереди'}</small></summary><div className="client-local-chat-list">{data?.chats.filter(c=>c.group_id===g.id).map(chatRow)}</div></details>)}
-      <button type="button" className="unload client-new-chat" disabled={pending} onClick={()=>{setCreating(true);setName('');}}>+ Новый чат</button>
-      {creating&&<form className="client-new-chat-form" onSubmit={e=>{e.preventDefault();void create();}}><input aria-label="Название чата" placeholder="Название" maxLength={120} value={name} disabled={pending} onChange={e=>setName(e.target.value)}/><div className="react-composer-actions"><button disabled={pending||!name.trim()}>Создать</button><button type="button" className="unload" disabled={pending} onClick={()=>{setCreating(false);setError('');}}>Отмена</button></div></form>}
-     </div>}
-    </section>)}
+  <header className="panel-header client-chats-header"><button type="button" className="unload client-tree-toggle" aria-expanded={tree} aria-controls="client-project-tree" title={tree?'Скрыть список проектов':'Показать список проектов'} onClick={toggleTree}><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg>Проекты</button><span className="secondary client-current-chat">{project?.name??'Нет проектов'}{group?' / '+group.name:''}{chat?' / '+chat.name:''}</span></header>
+  <div className="client-chat-layout client-conversation-layout" data-tree={tree} style={{'--client-project-sidebar-width':sidebarWidth+'px'} as CSSProperties}>
+   {tree&&<aside id="client-project-tree" className="client-chat-tree client-conversation-tree" aria-label="Проекты, группы и чаты">
+    <button type="button" className="unload client-new-project" disabled={!status||pending} onClick={()=>setAdding(true)}>＋ Новый проект</button>
+    {projects.map((p,index)=>{
+     const open=projectOpen(p.id),result=p.id===id?data:treeQueries[index]?.data;
+     const chats=result?.chats??[],projectGroups=result?.groups??[];
+     const treeError=p.id===id?query.error:treeQueries[index]?.error;
+     return <section key={p.id} className="client-local-project">
+      <div className="react-project-heading client-project-tree-row">
+       <button type="button" className="react-project-toggle client-local-project-name" aria-expanded={open} title={p.name} onClick={()=>setProjectOpen(p.id,!open)}><span className="client-tree-label"><TreeIcon kind="project"/><span>{p.name}</span></span><TreeStatus chats={chats}/><Chevron/></button>
+       <ProjectTreeMenu name={p.name} disabled={pending} onAdd={()=>beginCreate({project:p.id,kind:'chat'})}>
+        <button type="button" disabled={pending} onClick={()=>beginCreate({project:p.id,kind:'chat'})}>Новый чат</button>
+        <button type="button" disabled={pending} onClick={()=>beginCreate({project:p.id,kind:'group'})}>Новая группа</button>
+        <button type="button" disabled={pending} onClick={()=>setSettings(p.id)}>Настройки проекта</button>
+       </ProjectTreeMenu>
+      </div>
+      {open&&<div className="client-local-chat-list">
+       {!p.enabled&&<small className="secondary">Доступ отключён</small>}
+       {treeError?<small className="settings-feedback" data-error="true">{treeError.message}</small>:!result?<small className="secondary">Загрузка…</small>:<>
+        {chats.filter(c=>!c.group_id).map(c=>chatRow(p.id,c))}
+        {projectGroups.map(g=>{const members=chats.filter(c=>c.group_id===g.id),expanded=groupOpen(p.id,g.id);return <div className="client-conversation-group" key={g.id}>
+         <div className="react-project-heading client-group-heading"><button type="button" className="react-project-toggle" aria-expanded={expanded} title={g.name} onClick={()=>setGroupOpen(p.id,g.id,!expanded)}><span className="client-tree-label"><TreeIcon kind="group"/><span>{g.name}</span></span><TreeStatus chats={members}/><Chevron/></button><ProjectTreeMenu name={g.name} disabled={pending} onAdd={()=>beginCreate({project:p.id,kind:'chat',group:g.id})}><button type="button" disabled={pending} onClick={()=>beginCreate({project:p.id,kind:'chat',group:g.id})}>Новый чат</button></ProjectTreeMenu></div>
+         {expanded&&<div className="client-group-chats">{members.map((c,index)=>chatRow(p.id,c,index))}{!members.length&&<small className="secondary">Нет чатов</small>}</div>}
+        </div>})}
+        {!chats.length&&!projectGroups.length&&<small className="secondary">Нет чатов и групп</small>}
+       </>}
+      </div>}
+     </section>
+    })}
     {!projects.length&&<p className="secondary">Добавь проект на Client.</p>}
-    {error&&<p className="settings-feedback" data-error="true">{error}</p>}
    </aside>}
+   {tree&&!compact&&<div className="client-project-resizer" role="separator" aria-label="Ширина списка проектов" aria-orientation="vertical" aria-valuemin={180} aria-valuemax={420} aria-valuenow={sidebarWidth} tabIndex={0} title="Перетащить для изменения ширины"
+    onPointerDown={e=>{if(e.button!==0||!e.isPrimary)return;e.preventDefault();e.currentTarget.setPointerCapture(e.pointerId);}}
+    onPointerMove={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId)){const parent=e.currentTarget.parentElement;if(parent)resize(e.clientX-parent.getBoundingClientRect().left);}}}
+    onKeyDown={e=>{if(['ArrowLeft','ArrowRight','Home','End'].includes(e.key)){e.preventDefault();resize(e.key==='Home'?180:e.key==='End'?420:sidebarWidth+(e.key==='ArrowLeft'?-10:10));}}} onDoubleClick={()=>resize(260)}/>}
    <article className="client-chat">
     {project&&<header className="client-chat-heading"><strong>{chat?.name??project.name}</strong><span className="secondary">{group?group.name+' · ':''}{chat?'История на Client':'Локальный проект'}</span></header>}
     <div className="react-messages client-chat-messages" ref={viewport} onScroll={e=>{const el=e.currentTarget;follow.current=el.scrollHeight-el.scrollTop-el.clientHeight<36;}}>
@@ -166,5 +214,5 @@ export function LocalProjectChats({status,visible,compact}:{status?:Status;visib
     </form>}
    </article>
   </div>
- </section>{adding&&visible&&<CreateProjectDialog onClose={()=>setAdding(false)} onCreated={id=>{selectProject(id);setAdding(false);}}/>}{settingsProject&&status&&visible&&<ProjectSettingsDialog key={settingsProject.id} status={status} project={settingsProject} onClose={()=>setSettings(undefined)}/>}</>;
+ </section>{creating&&visible&&<Dialog title={creating.kind==='group'?'Новая группа':'Новый чат'} busy={pending} onClose={()=>{setCreating(undefined);setError('');}}><form className="react-editor-body" onSubmit={e=>{e.preventDefault();void create();}}><label>Название<input autoFocus aria-label="Название" maxLength={120} value={name} disabled={pending||!!createAttempt.current} onChange={e=>setName(e.target.value)}/></label>{error&&<p className="settings-feedback" data-error="true">{error}</p>}<div className="react-composer-actions"><button type="submit" disabled={pending||!name.trim()}>{createAttempt.current&&!pending?'Повторить запрос':'Создать'}</button><button type="button" className="unload" disabled={pending} onClick={()=>{setCreating(undefined);setError('');}}>Отмена</button></div></form></Dialog>}{adding&&visible&&<CreateProjectDialog onClose={()=>setAdding(false)} onCreated={id=>{selectProject(id);setAdding(false);}}/>}{settingsProject&&status&&visible&&<ProjectSettingsDialog key={settingsProject.id} status={status} project={settingsProject} onClose={()=>setSettings(undefined)}/>}</>;
 }
