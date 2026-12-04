@@ -61,6 +61,7 @@ impl Access{
         project:&str,model:&str,prompt:&str,thinking:Option<String>,stop:&AtomicBool,publish:impl FnMut(&Output),on_finish:impl FnMut(&Value,Option<Value>)->io::Result<()>)->io::Result<Output>{
         use super::{pi_runner::{self,Capabilities,TextRun},pi_broker::Target};
         let review=self.mode==Mode::Review;
+        let code_mode=!review&&crate::agent_settings::current()?.code_mode_enabled();
         let admission=self.admission.clone();
         let workspace_link=match &target{Target::Compute(handle)=>Some(handle.clone()),Target::Api(_)|Target::Webui(_)=>None};
         let link=workspace_link.clone();
@@ -91,7 +92,7 @@ impl Access{
             }else{prompt.to_owned()};
             let mut tools=ProjectTools{workspace,review,prepared:BTreeMap::new(),receipt:None,mutations:BTreeSet::new(),native_closed:false,group:self.group};
             let mut output=reactor.block_on(pi_runner::run_work(TextRun{runtime,target,project,model,context_tokens,thinking,
-                instructions:&instructions,prompt:&prompt,history:None,check,stop},Capabilities{work:true,review,mcp,native_checks,group_context},
+                instructions:&instructions,prompt:&prompt,history:None,check,stop},Capabilities{work:true,review,mcp,native_checks,group_context,code_mode},
                 |event|tools.pi_request(event),publish,on_finish))?;
             if tools.receipt.is_none(){tools.finish()?;}
             output.worker_receipt=tools.receipt;
