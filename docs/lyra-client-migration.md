@@ -658,10 +658,10 @@ The macOS AppKit menu-bar launcher starts the same Rust client as Windows and op
 
 ```sh
 bash Build-Lyra-Client-App-macOS.sh
-open "target/macos-client/Lyra Client.app"
+open "$HOME/Applications/Lyra Client.app"
 ```
 
-The build produces a signed app inside a private portable folder. Move the entire folder, not only the app. Quit from the menu bar before rebuilding. The tray/menu-bar launcher uses a private parent pipe to start and stop Client and request a short-lived access code; no permanent credential is exposed in a launch argument. Open http://127.0.0.1:8787/ from any local browser. For a new session, copy the one-use code from the tray and paste it into the page. The existing bearer, origin, Host and MCP permission checks remain. Close the tab without stopping MCP. On macOS, tab reuse attempts Apple events for supported default browsers, with a normal URL fallback; on Windows, tab reuse attempts UI Automation.
+The build produces a signed app inside a private portable folder. For ordinary Git checkout builds it creates a stable symbolic link at `~/Applications/Lyra Client.app`, pointing to the generated bundle. No launch occurs during the build. The link survives bundle replacements, but must be recreated if the checkout moves. Existing unrelated entries are left untouched; temporary archive update builds never create a link. Delete the link separately when uninstalling. Move the entire portable folder, not only the app. Quit from the menu bar before rebuilding. The tray/menu-bar launcher uses a private parent pipe to start and stop Client and request a short-lived access code; no permanent credential is exposed in a launch argument. Open http://127.0.0.1:8787/ from any local browser. For a new session, copy the one-use code from the tray and paste it into the page. The existing bearer, origin, Host and MCP permission checks remain. Close the tab without stopping MCP. On macOS, tab reuse attempts Apple events for supported default browsers, with a normal URL fallback; on Windows, tab reuse attempts UI Automation.
 
 
 ## Legacy SSH isolation and migration cleanup

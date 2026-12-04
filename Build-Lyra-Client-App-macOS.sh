@@ -5,7 +5,7 @@ if [[ "$(uname -s)" != Darwin ]]; then
     echo "Build this app on macOS." >&2
     exit 1
 fi
-root="$(cd -- "$(dirname -- "$0")" && pwd)"
+root="$(cd -- "$(dirname -- "$0")" && pwd -P)"
 cd "$root"
 # An archive update supplies its exact revision; never pull inside it.
 # Re-exec the current script after a successful pull, so changes to the
@@ -117,3 +117,23 @@ mv "$app" "$destination"
 echo "Built: $destination"
 echo "Portable folder: $output (move the entire folder, not just the app)"
 echo "Open the app in Finder, or run: open \"$destination\""
+
+# A stable symlink follows the app's path across bundle replacements. Never
+# create one for the source updater's temporary archive checkout, and never
+# replace an existing application, alias or a link to another installation.
+if [[ -e "$root/.git" && -z "${LYRA_CLIENT_REVISION:-}" ]]; then
+    applications="$HOME/Applications"
+    shortcut="$applications/Lyra Client.app"
+    if ! mkdir -p "$applications"; then
+        echo "Warning: could not create $applications; open the built app directly." >&2
+    elif [[ -L "$shortcut" && "$(readlink "$shortcut")" == "$destination" ]]; then
+        echo "Shortcut: $shortcut"
+    elif [[ -e "$shortcut" || -L "$shortcut" ]]; then
+        echo "Warning: $shortcut already exists and points to a different installation. It was left unchanged." >&2
+    elif ln -s "$destination" "$shortcut"; then
+        echo "Shortcut: $shortcut"
+        echo "Open manually: open \"$shortcut\""
+    else
+        echo "Warning: could not create shortcut; open the built app directly." >&2
+    fi
+fi
