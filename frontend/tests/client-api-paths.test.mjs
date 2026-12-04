@@ -1,0 +1,14 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {clientPathAllowed} from '../src/client/api-paths.ts';
+
+test('archive lifecycle uses the exact owner POST route',()=>{
+ assert.equal(clientPathAllowed('/local/project-archive',true),true);
+ assert.equal(clientPathAllowed('/local/project-archive',false),false);
+ assert.equal(clientPathAllowed('/local/project-chat',true),true);
+ assert.equal(clientPathAllowed('/local/projects/example/disable',true),false);
+ for(const path of ['/local/project-archive/','/local/project-archive?x=1','/local/project-archive/delete','https://example.com/local/project-archive','/mcp','/local/unknown']){
+  assert.equal(clientPathAllowed(path,true),false);
+  assert.equal(clientPathAllowed(path,false),false);
+ }
+});
