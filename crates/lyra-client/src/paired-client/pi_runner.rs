@@ -351,14 +351,14 @@ impl std::error::Error for SettledLoop{}
 pub(super) fn settled_loop(error:&io::Error)->bool{error.get_ref().is_some_and(|e|e.is::<SettledLoop>())}
 impl TurnGuard{
     fn start_round(&mut self)->io::Result<()>{
-        if !self.pending.is_empty(){return Err(invalid("Previous Pi tool round not settled"))}
+        if !self.pending.is_empty(){return Err(invalid(format!("Previous Pi tool round not settled (round {}, {} pending guarded call(s))",self.rounds,self.pending.len())))}
         self.rounds=self.rounds.checked_add(1).ok_or_else(||invalid("Pi round identity overflow"))?;
         self.assistant_confirmed=false;
         self.rejected_replays.clear();
         Ok(())
     }
     fn assistant(&mut self,message:&Value,cap:Capabilities)->io::Result<()>{
-        if !self.pending.is_empty(){return Err(invalid("Previous Pi tool round not settled"))}
+        if !self.pending.is_empty(){return Err(invalid(format!("Previous Pi tool round not settled (round {}, {} pending guarded call(s))",self.rounds,self.pending.len())))}
         let blocks=message["content"].as_array().ok_or_else(||invalid("Invalid Pi assistant content"))?;
         let mut batch=BTreeMap::new();
         let mut effects=BTreeSet::new();
@@ -381,8 +381,16 @@ impl TurnGuard{
             if message["stopReason"]=="toolUse"{return Err(invalid("Pi reported tool use without calls"))}
             return Ok(())
         }
-        if self.rounds==0||self.finished||message["stopReason"]!="toolUse"||self.assistant_confirmed{
-            return Err(invalid("Unconfirmed Pi tool round"))
+        // A length-limited response can contain partial, salvage-parsed tool
+        // arguments. Never authorize any of them, even if they look valid.
+        if self.rounds==0{return Err(invalid("Unconfirmed Pi tool round: no inference round started"))}
+        if self.finished{return Err(reject_batch("Tool calls after confirmed finish_task"))}
+        if self.assistant_confirmed{return Err(invalid("Unconfirmed Pi tool round: a second assistant tool batch in the same round"))}
+        match message["stopReason"].as_str(){
+            Some("toolUse")=>{},
+            Some("length")=>return Err(reject_batch("Tool arguments truncated by model output limit; no calls in this batch executed")),
+            Some("stop")=>return Err(reject_batch("Provider returned tool calls with stop instead of toolUse; no calls in this batch executed")),
+            _=>return Err(invalid("Unconfirmed Pi tool round: missing or unsuccessful assistant outcome")),
         }
         let has=|names:&[&str]|batch.values().any(|(name,_)|names.contains(&name.as_str()));
         if batch.len()!=1&&has(&["finish_task","call_mcp_tool","run_sandboxed_check"]){
@@ -422,6 +430,25 @@ impl TurnGuard{
         let expected=self.pending.remove(&id).ok_or_else(||invalid("Unconfirmed or repeated Pi tool request"))?;
         if expected!=(name.clone(),args){return Err(invalid("Pi tool RPC differs from confirmed assistant call"))}
         Ok((name,self.rejected_replays.remove(&id)))
+    }
+    // Pi can reject malformed arguments before the guarded extension is
+    // called. Its terminal error event settles that exact pending call,
+    // but does not authorize an RPC or claim that a mutation ran.
+    fn skipped_tool(&mut self,event:&Value)->io::Result<bool>{
+        let Some(id)=event["toolCallId"].as_str() else{return Ok(false)};
+        let Some((name,_))=self.pending.get(id) else{return Ok(false)};
+        if event["toolName"].as_str()!=Some(name.as_str()){
+            return Err(invalid("Pi terminal tool event differs from pending call"))
+        }
+        if event["isError"]!=true{
+            return Err(invalid("Pi reported success without a guarded tool RPC"))
+        }
+        let (name,args)=self.pending.remove(id).expect("matched pending tool");
+        let replay=self.rejected_replays.remove(id);
+        if !replay&&effectful_tool(&name){
+            self.effectful.remove(&(id.to_owned(),effect_fingerprint(&name,&args)?));
+        }
+        Ok(true)
     }
     fn settled(&self)->io::Result<()>{
         if !self.pending.is_empty(){return Err(invalid("Pi exited with unexecuted tool calls"))}
@@ -543,7 +570,18 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
                     if loop_signal==Signal::Stop{return Err(io::Error::other(LoopStopped))}
                 }
                 Some("extension_error")=>return Err(invalid("Client Pi extension failed")),
-                Some("tool_execution_start") if !cap.work=>return Err(invalid("Client Pi tool boundary failed")),
+                Some("tool_execution_start"|"tool_execution_end") if !cap.work=>return Err(invalid("Client Pi tool boundary failed")),
+                Some("tool_execution_end")=>{
+                    if guard.skipped_tool(&event)?{
+                        let call=event["toolCallId"].as_str();
+                        if let Some(row)=out.ui_tools.iter_mut().find(|row|row["round"]==json!(guard.rounds)&&row["phase"]=="queued"&&call.is_some_and(|id|row["call_id"]==id)){
+                            row["phase"]=json!("returned");
+                            row["status"]=json!("error");
+                            row["result"]=json!("Pi rejected the tool before guarded execution. No file mutation or external tool call was performed by Lyra.");
+                        }
+                        publish(&out);
+                    }
+                },
                 Some("response") if event["id"]=="task"&&event["success"]==false=>return Err(invalid("Pi rejected the prompt")),
                 Some("message_start") if event["message"]["role"]=="assistant"=>{
                     thinking_loop=TextLoop::default();text_loop=TextLoop::default();argument_started.clear();
@@ -856,6 +894,36 @@ mod tests{
         g.start_round().unwrap();
         g.assistant(&tool_turn(vec![tool_call("call2","read",args)]),cap).unwrap();
         assert!(g.authorize(&tool_rpc("call2","read",json!({"path":"b"}))).is_err());
+    }
+    #[test]fn pi_validation_error_settles_only_the_exact_unexecuted_call(){
+        let cap=Capabilities{work:true,..Default::default()};
+        let mut g=TurnGuard::default();g.start_round().unwrap();
+        let args=json!({"path":"a","content":"new"});
+        let turn=tool_turn(vec![tool_call("w","write",args.clone()),tool_call("r","read",json!({"path":"b"}))]);
+        g.assistant(&turn,cap).unwrap();
+        assert!(!g.skipped_tool(&json!({"toolCallId":"unknown","toolName":"write","isError":true})).unwrap());
+        assert!(g.skipped_tool(&json!({"toolCallId":"w","toolName":"read","isError":true})).is_err());
+        assert!(g.skipped_tool(&json!({"toolCallId":"w","toolName":"write","isError":false})).is_err());
+        assert!(g.skipped_tool(&json!({"toolCallId":"w","toolName":"write","isError":true})).unwrap());
+        assert!(g.authorize(&tool_rpc("w","write",args.clone())).is_err());
+        assert!(g.start_round().is_err()); // the sibling still must settle
+        g.authorize(&tool_rpc("r","read",json!({"path":"b"}))).unwrap();
+        g.start_round().unwrap();
+        g.assistant(&tool_turn(vec![tool_call("w","write",args.clone())]),cap).unwrap();
+        assert_eq!(g.authorize(&tool_rpc("w","write",args)).unwrap(),("write".to_owned(),false));
+    }
+    #[test]fn partial_tool_arguments_are_never_admitted(){
+        let cap=Capabilities{work:true,..Default::default()};
+        for reason in ["length","stop"]{
+            let mut g=TurnGuard::default();g.start_round().unwrap();
+            let args=json!({"path":"a","content":"truncated"});
+            let mut turn=tool_turn(vec![tool_call("w","write",args.clone())]);
+            turn["stopReason"]=json!(reason);
+            let error=g.assistant(&turn,cap).unwrap_err();
+            assert!(error.get_ref().is_some_and(|e|e.is::<RejectedToolBatch>()));
+            assert!(g.pending.is_empty());
+            assert!(g.authorize(&tool_rpc("w","write",args)).is_err());
+        }
     }
     #[test]fn repeated_provider_ids_do_not_authorize_ambiguous_effect_replays(){
         let cap=Capabilities{work:true,..Default::default()};
