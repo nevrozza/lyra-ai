@@ -42,9 +42,12 @@ export interface EditPreview {total:number;replacements:{before:string;after:str
 export interface ToolWireStream {
   first_model_ms?:number|null;first_argument_ms:number;last_argument_ms:number;first_fragment_bytes:number;fragments:number;argument_bytes:number;
 }
+export interface ReadRequestTrace {
+  id:string;phase:string;status:string;arguments?:string;result?:string;execution_ms?:number;
+}
 export interface ToolTrace {
   id:string;name:string;target?:string;status:string;arguments?:string;result?:string;finished_at?:number;generation_ms?:number;execution_ms?:number;wire_stream?:ToolWireStream;
-  write_preview?:{text:string;truncated:boolean};edit_preview?:EditPreview;
+  write_preview?:{text:string;truncated:boolean};edit_preview?:EditPreview;read_requests?:ReadRequestTrace[];
 }
 export interface Delegation {
   model: string;
@@ -57,7 +60,7 @@ export interface Delegation {
   thinking?: string;
   live_text?: string;
   context_notice?: string;
-  live_tools?: { id: string; name: string; target: string; phase: string; preview?: string; preview_truncated?: boolean; argument_bytes: number; generation_ms?: number; execution_ms?: number; wire_stream?:ToolWireStream }[];
+  live_tools?: { id: string; name: string; target: string; phase: string; preview?: string; preview_truncated?: boolean; argument_bytes: number; generation_ms?: number; execution_ms?: number; wire_stream?:ToolWireStream; read_requests?:ReadRequestTrace[] }[];
 }
 export interface Snapshot {
   closed: boolean;
