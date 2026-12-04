@@ -30,7 +30,8 @@ fn completion_body(body:Value,model:&str)->io::Result<Value>{
     // SDK-generated output limits and reasoning preferences are replaced
     // by the host's effective settings, not trusted as peer overrides.
     for key in ["max_tokens","max_completion_tokens","reasoning_effort","reasoning",
-        "chat_template_kwargs","thinking","enable_thinking","thinking_budget"]{
+        "chat_template_kwargs","thinking","enable_thinking","thinking_budget",
+        "prompt_cache_key","prompt_cache_retention","service_tier"]{
         fields.remove(key);
     }
     let body=Value::Object(fields);
@@ -90,9 +91,32 @@ fn responses_body(body:Value,model:&str,work:bool,context_tokens:u32)->io::Resul
         .ok_or_else(||invalid("Expected bounded Responses input items"))?;
     for item in input{
         match item["type"].as_str(){
-            None|Some("message") if matches!(item["role"].as_str(),Some("user"|"assistant"|"system"|"developer"))=>{},
+            None|Some("message") if matches!(item["role"].as_str(),Some("user"|"assistant"|"system"|"developer"))=>{
+                if !item.as_object().is_some_and(|m|m.keys().all(|k|matches!(k.as_str(),"type"|"role"|"content"|"id"|"status"))){
+                    return Err(invalid("Unsupported Responses message field"))
+                }
+                match &item["content"]{
+                    Value::String(_)=>{},
+                    Value::Array(parts)=>{
+                        for part in parts{
+                            let valid=match part["type"].as_str(){
+                                Some("input_text"|"output_text")=>part["text"].is_string()
+                                    &&part.as_object().is_some_and(|m|m.keys().all(|k|matches!(k.as_str(),"type"|"text"|"annotations"))&&m.get("annotations").is_none_or(|a|a.as_array().is_some_and(Vec::is_empty))),
+                                Some("refusal")=>part["refusal"].is_string()
+                                    &&part.as_object().is_some_and(|m|m.keys().all(|k|matches!(k.as_str(),"type"|"refusal"))),
+                                Some("input_image")=>part["image_url"].as_str().is_some_and(lyra_protocol::client_link::valid_inline_image)
+                                    &&part.as_object().is_some_and(|m|m.keys().all(|k|matches!(k.as_str(),"type"|"image_url"|"detail"))),
+                                _=>false,
+                            };
+                            if !valid{return Err(invalid("Only text and inline images are permitted in Responses"))}
+                        }
+                    },
+                    _=>return Err(invalid("Invalid Responses message content")),
+                }
+            },
             Some("reasoning") if item["encrypted_content"].is_string()=>{},
-            Some("function_call"|"function_call_output") if work=>{},
+            Some("function_call") if work&&item["name"].is_string()&&item["call_id"].is_string()&&item["arguments"].is_string()=>{},
+            Some("function_call_output") if work&&item["call_id"].is_string()&&item["output"].is_string()=>{},
             _=>return Err(invalid("Unsupported Responses input item")),
         }
     }
@@ -179,6 +203,9 @@ impl Broker{
         let responses=self.target.responses();
         let mut body=if responses{responses_body(body,&self.model,self.work,self.context_tokens)?}else{completion_body(body,&self.model)?};
         if !self.work&&!responses{
+            if body["messages"].as_array().is_some_and(|messages|messages.iter().any(|m|matches!(m["role"].as_str(),Some("tool"|"function"))||m.get("tool_calls").is_some_and(|calls|!calls.is_null()&&!calls.as_array().is_some_and(Vec::is_empty))||!m["function_call"].is_null())){
+                return Err(invalid("Text-only Pi cannot submit tool history"))
+            }
             if body.get("tools").is_some_and(|tools|!tools.as_array().is_some_and(Vec::is_empty)){
                 return Err(invalid("Text-only Pi cannot advertise function tools"))
             }
@@ -307,6 +334,24 @@ mod tests{
         assert!(completion_body(bad,model).is_err());
         let mut bad=body;bad["store"]=json!(true);
         assert!(completion_body(bad,model).is_err());
+    }
+    #[test]fn all_completion_targets_reject_hosted_tools_and_remote_media(){
+        let mut body=json!({"model":"example","stream":true,"messages":[{"role":"user","content":"hello"}]});
+        body["tools"]=json!([{"type":"web_search"}]);
+        assert!(completion_body(body.clone(),"example").is_err());
+        body.as_object_mut().unwrap().remove("tools");
+        body["messages"][0]["content"]=json!([{"type":"image_url","image_url":{"url":"https://example.com/image.png"}}]);
+        assert!(completion_body(body.clone(),"example").is_err());
+        body["messages"][0]["content"]=json!([{"type":"image_url","image_url":{"url":"data:image/png;base64,YQ=="}}]);
+        assert!(completion_body(body,"example").is_ok());
+    }
+    #[test]fn responses_rejects_remote_media_and_file_references(){
+        let mut body=json!({"model":"example","stream":true,"input":[{"role":"user","content":[{"type":"input_image","image_url":"https://example.com/image.png"}]}]});
+        assert!(responses_body(body.clone(),"example",true,8192).is_err());
+        body["input"][0]["content"]=json!([{"type":"input_file","file_id":"file_123"}]);
+        assert!(responses_body(body.clone(),"example",true,8192).is_err());
+        body["input"][0]["content"]=json!([{"type":"input_image","image_url":"data:image/png;base64,YQ=="}]);
+        assert!(responses_body(body,"example",true,8192).is_ok());
     }
     #[test]fn responses_stays_stateless_and_rejects_hosted_tools(){
         let body=json!({"model":"example","stream":true,"input":[{"role":"user","content":"hello"}],

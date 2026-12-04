@@ -165,54 +165,7 @@ pub(super) fn validate_body(body: &Value, model: &str) -> Result<(), String> {
     if body.get("n").is_some_and(|n| n.as_u64() != Some(1)) {
         return Err("Compute inference supports one completion per request".into());
     }
-    // The local model may propose function calls for Pi, but must never
-    // request engine-hosted web/search/shell tools or a provider connector.
-    if let Some(tools) = body.get("tools") {
-        let tools = tools.as_array().ok_or("Expected function tool definitions")?;
-        if tools.iter().any(|tool| tool["type"] != "function"
-            || tool.as_object().is_none_or(|fields| fields.keys().any(|key| !["type", "function"].contains(&key.as_str())))
-            || !tool["function"]["name"].is_string()) {
-            return Err("Only client-side function tools are permitted in compute inference".into());
-        }
-    }
-    if let Some(choice) = body.get("tool_choice") {
-        let valid = matches!(choice.as_str(), Some("auto" | "none" | "required"))
-            || (choice["type"] == "function" && choice["function"]["name"].is_string()
-                && choice.as_object().is_some_and(|fields| fields.keys().all(|key| ["type", "function"].contains(&key.as_str()))));
-        if !valid { return Err("Unsupported compute inference tool choice".into()); }
-    }
-    let messages = body["messages"].as_array().ok_or("Expected chat messages")?;
-    // Remote media URLs can induce a server-side network fetch. Permit only
-    // text and inline base64 images in chat content.
-    for message in messages {
-        let message = message.as_object().ok_or("Invalid chat message")?;
-        if message.keys().any(|key| !["role","content","name","tool_call_id","tool_calls","function_call",
-            "reasoning_content","reasoning","reasoning_details","reasoning_opaque","refusal"].contains(&key.as_str()))
-            || !message.get("role").and_then(Value::as_str).is_some_and(|role|
-                matches!(role, "system" | "developer" | "user" | "assistant" | "tool" | "function"))
-        {
-            return Err("Unsupported compute chat message fields or role".into());
-        }
-        if let Some(content) = message.get("content") {
-            match content {
-                Value::String(_) | Value::Null => {}
-                Value::Array(parts) => {
-                    for part in parts {
-                        match part["type"].as_str() {
-                            Some("text") if part["text"].is_string() && part.as_object().is_some_and(|fields| fields.keys().all(|key| ["type", "text"].contains(&key.as_str()))) => {}
-                            Some("image_url") if part.as_object().is_some_and(|fields| fields.keys().all(|key| ["type", "image_url"].contains(&key.as_str())))
-                                && part["image_url"].as_object().is_some_and(|fields| fields.keys().all(|key| ["url", "detail"].contains(&key.as_str())))
-                                && part["image_url"]["url"].as_str().is_some_and(|url|
-                                ["data:image/png;base64,","data:image/jpeg;base64,","data:image/webp;base64,","data:image/gif;base64,"]
-                                    .iter().any(|prefix| url.starts_with(prefix))) => {}
-                            _ => return Err("Only text and inline images are permitted in compute inference".into()),
-                        }
-                    }
-                }
-                _ => return Err("Unsupported chat content".into()),
-            }
-        }
-    }
+    lyra_protocol::client_link::validate_completion_content(body)?;
     if serde_json::to_vec(body).map_err(|_| "Invalid inference request")?.len() > REQUEST_LIMIT {
         return Err("Inference request exceeds transport limit".into());
     }

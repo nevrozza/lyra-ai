@@ -82,7 +82,16 @@ fn with_stream<T>(handle:Handle,stream:String,request:Request,check:&dyn Fn()->i
     let mut reader=Reader{handle,stream,runtime:tokio::runtime::Handle::current(),check,stop,pending:Default::default(),ended:false,deadline:Instant::now()+LIMIT,terminal_error:None};
     let start=reader.call(request);
     // An uncertain start must not leave a live remote stream behind.
-    let response=match start{Ok(v)=>v,Err(e)=>{if *reader.handle.closed().borrow(){reader.handle.close();}return Err(e)}};
+    let response=match start{
+        Ok(v)=>v,
+        Err(e)=>{
+            // A timeout or lost acknowledgement does not prove that the
+            // host rejected the start. Close this exact authenticated
+            // epoch so its stream is stopped and physical admission drains.
+            reader.handle.close();
+            return Err(e)
+        }
+    };
     if response["started"]!=true{reader.handle.close();return Err(invalid("Compute start not acknowledged"))}
     let result=consume(&mut reader);
     let cleanup=reader.settle();
