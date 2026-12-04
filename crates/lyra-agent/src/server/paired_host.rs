@@ -1,6 +1,6 @@
 //! Optional authenticated LAN listener owned by the normal Lyra process.
 //! The listener and its client epochs never own local App or engine lifetime.
-use std::{collections::BTreeMap, io, net::{Ipv4Addr, SocketAddrV4}, path::{Path, PathBuf}, sync::Arc, time::Duration};
+use std::{collections::BTreeSet, io, net::{Ipv4Addr, SocketAddrV4}, path::{Path, PathBuf}, sync::Arc, time::Duration};
 use lyra_protocol::{
     client_connection::{self, HostStatus},
     client_link::{Outcome, Request},
@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use tokio::{net::TcpListener, sync::{Mutex, watch}, task::{JoinHandle, JoinSet}};
 use crate::Options;
 use super::{App, paired_dashboard::Dashboard};
-use lyra_protocol::client_link::Project;
+use lyra_protocol::client_link::valid_inference_grants;
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -257,34 +257,19 @@ impl Access {
     }
 }
 
-// The manifest is only an inference authorization, not a PC workspace
-// catalog. Numeric IDs are epoch-local acknowledgements for the current
-// Client sync protocol; no paths or remote tasks are created or persisted.
-struct Grants {
-    active: Vec<Project>,
-    ids: BTreeMap<String,u64>,
-}
-impl Grants {
-    fn new() -> Self { Self { active: Vec::new(), ids: BTreeMap::new() } }
-    fn update(&mut self, offered: Vec<Project>) -> io::Result<Value> {
-        lyra_protocol::workspace_manifest::validate(&offered)?;
-        if offered.iter().any(|p|p.id.len()!=32||!p.id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))||p.name!=p.id||p.root!=format!("grant:{}",p.id)){
-            return Err(io::Error::other("Expected opaque inference grants, not project paths"));
-        }
-        if !self.active.iter().all(|old|offered.contains(old)) {
-            return Err(io::Error::other("Project changes require a fresh connection"));
-        }
-        for project in &offered {
-            if !self.ids.contains_key(&project.id) {
-                let next=self.ids.len() as u64+1;
-                self.ids.insert(project.id.clone(),next);
-            }
-        }
-        self.active=offered;
-        Ok(json!({"device_name_supported":true,"client_pi":true,"inference_only":true,
-            "projects":self.ids.iter().map(|(id,number)|json!({"project_id":number,"client_id":id})).collect::<Vec<_>>() }))
+// An epoch has only a set of approved inference identities. Removing a
+// grant requires closing the connection, draining all physical inference.
+struct Grants{active:BTreeSet<String>}
+impl Grants{
+    fn new()->Self{Self{active:BTreeSet::new()}}
+    fn update(&mut self,offered:Vec<String>)->io::Result<Value>{
+        if !valid_inference_grants(&offered){return Err(io::Error::other("Invalid inference grants"))}
+        let next=offered.into_iter().collect::<BTreeSet<_>>();
+        if !self.active.is_subset(&next){return Err(io::Error::other("Grant removal requires a fresh connection"))}
+        self.active=next;
+        Ok(json!({"device_name_supported":true,"client_pi":true,"inference_only":true,"project_ids":self.active}))
     }
-    fn permits(&self, project: &str) -> bool { self.ids.contains_key(project) }
+    fn permits(&self,project:&str)->bool{self.active.contains(project)}
 }
 
 async fn inspect_only(app: Arc<App>, message: Value) -> Outcome {
@@ -310,7 +295,7 @@ async fn serve_epoch(mut link: HostLink, data: &Path, host: Arc<Host>, local: &A
         _=>return Ok(()),
     };
     let (request,reply)=incoming.into_parts();
-    let Request::Projects{projects:offered}=request else{
+    let Request::InferenceGrants{project_ids:offered}=request else{
         let _=reply.send(Outcome::Error("Send the approved inference manifest first".into()));
         return Ok(());
     };
@@ -398,7 +383,7 @@ async fn serve_epoch(mut link: HostLink, data: &Path, host: Arc<Host>, local: &A
                             let _=reply.send(result);
                         });
                     }
-                    Request::Projects{projects:offered}=>{
+                    Request::InferenceGrants{project_ids:offered}=>{
                         match grants.update(offered){
                             Ok(mapping)=>{if reply.send(Outcome::Ok(mapping)).is_err(){break}}
                             Err(error)=>{let _=reply.send(Outcome::Error(error.to_string()));handle.close();break}
@@ -422,16 +407,15 @@ async fn serve_epoch(mut link: HostLink, data: &Path, host: Arc<Host>, local: &A
 #[cfg(test)]
 mod tests{
     use super::*;
-    fn project(id:&str)->Project{let id=id.repeat(32);Project{id:id.clone(),name:id.clone(),root:format!("grant:{id}")}}
     #[test]fn inference_manifest_is_additive_and_epoch_local(){
         let mut grants=Grants::new();
-        let a=project("a");let b=project("b");
+        let a="a".repeat(32);let b="b".repeat(32);
         assert!(grants.update(vec![a.clone()]).is_ok());
         assert!(grants.permits(&"a".repeat(32)));assert!(!grants.permits(&"b".repeat(32)));
         let mapping=grants.update(vec![b.clone(),a.clone()]).unwrap();
-        assert_eq!(mapping["projects"][0]["project_id"],1);
+        assert_eq!(mapping["project_ids"],json!([a.clone(),b.clone()]));
         assert!(grants.update(vec![b]).is_err());assert!(grants.permits(&"a".repeat(32)));
-        let mut modified=a;modified.root="/other".into();
-        assert!(grants.update(vec![modified]).is_err());
+        assert!(grants.update(vec!["/other".into()]).is_err());
+        assert!(grants.update(vec![a.clone(),a]).is_err());
     }
 }

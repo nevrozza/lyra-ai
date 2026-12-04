@@ -1,7 +1,13 @@
-//! Shared validation of the client-owned project manifest, without interpreting paths.
+//! Client-side validation of saved project metadata. Never a link payload.
 use std::{collections::HashSet, io};
 
-pub use crate::client_link::Project as RemoteRoot;
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteRoot{
+    pub id:String,
+    pub name:String,
+    pub root:String,
+}
 
 pub fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64

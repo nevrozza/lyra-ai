@@ -1,4 +1,4 @@
-//! Bounded, symmetric RPC over an already authenticated, encrypted byte stream.
+//! Bounded Client-to-Compute RPC over an authenticated, encrypted byte stream.
 //! This layer does not establish trust or open sockets. The transport adapter
 //! must finish pairing/authentication before starting a Link. A Link is one
 //! connection epoch: never transfer outstanding calls to a replacement stream.
@@ -11,7 +11,7 @@ use tokio::{
     sync::{mpsc, oneshot, watch},
 };
 
-const VERSION: u16 = 1;
+const VERSION: u16 = 2;
 static NEXT_LOCAL_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 // Existing Node frames are bounded to 32 MiB. Allow room for the link envelope.
 const MAX_FRAME: usize = 32 * 1024 * 1024 + 64 * 1024;
@@ -40,43 +40,22 @@ pub enum Role { Client, Compute }
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
     Mcp { message: Value },
-    // Initial or additive epoch manifest; the host never interprets these paths locally.
-    Projects { projects: Vec<Project> },
+    // Initial or additive epoch inference grants. Never names or paths.
+    InferenceGrants { project_ids: Vec<String> },
     // Fixed provider lifecycle operations, not a command or path surface.
     EngineControl { engine: Engine, action: EngineAction },
-    // Retired wire variant; never admitted by allowed_from.
-    TextStart { stream_id:String, project_id:String, model:String, messages:Vec<TextMessage> },
     // Client-owned agent completion; shares text stream admission and cleanup.
     InferencePlan { project_id:String, model:String, work:bool },
     InferenceStart { stream_id:String, project_id:String, model:String, context_tokens:u32, work:bool, body:Value },
     TextPoll { stream_id:String },
     TextStop { stream_id:String },
-    // Retired reverse workspace variants retained temporarily while the
-    // unreachable legacy agent code is removed. Never admitted in either direction.
-    OpenWorkspace { project_id: String },
-    Workspace { session_id: u64, message: Value },
-    CloseWorkspace { session_id: u64 },
 }
 
-#[derive(Clone,Debug,Serialize,Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TextMessage {pub role:TextRole,pub content:String}
-#[derive(Clone,Copy,Debug,Serialize,Deserialize,PartialEq,Eq)]
-#[serde(rename_all="snake_case")]
-pub enum TextRole{System,User,Assistant}
-pub const TEXT_CONTEXT_BYTES:usize=128*1024;
 fn text_id(s:&str)->bool{s.len()==32&&s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))}
-pub fn valid_text_request(stream:&str,project:&str,model:&str,messages:&[TextMessage])->bool{
-    let turns=if messages.first().is_some_and(|m|m.role==TextRole::System){
-        if messages[0].content.len()>48*1024{return false}
-        &messages[1..]
-    }else{messages};
-    text_id(stream)&&text_id(project)&&!model.trim().is_empty()&&model.len()<=512&&!model.chars().any(char::is_control)
-        &&!turns.is_empty()&&turns.len()<=129&&turns.len()%2==1
-        &&turns.iter().enumerate().all(|(i,m)|m.role==if i%2==0{TextRole::User}else{TextRole::Assistant})
-        &&messages.iter().all(|m|!m.content.contains('\0'))
-        &&messages.last().is_some_and(|m|!m.content.trim().is_empty()&&m.content.len()<=12000)
-        &&serde_json::to_vec(messages).is_ok_and(|bytes|bytes.len()<=TEXT_CONTEXT_BYTES)
+
+pub fn valid_inference_grants(ids:&[String])->bool{
+    ids.len()<=64&&ids.iter().all(|id|text_id(id))
+        &&ids.iter().collect::<std::collections::BTreeSet<_>>().len()==ids.len()
 }
 
 /// Bounded completion payload, not a provider URL or execution request.
@@ -87,14 +66,6 @@ pub fn valid_inference_request(stream:&str,project:&str,model:&str,body:&Value)-
             matches!(key.as_str(),"messages"|"tools"|"tool_choice"|"parallel_tool_calls"|"stream_options"|"temperature"|"top_p"|"stop")))
         &&body["messages"].as_array().is_some_and(|messages|!messages.is_empty()&&messages.len()<=1024)
         &&serde_json::to_vec(body).is_ok_and(|bytes|bytes.len()<=8*1024*1024)
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct Project {
-    pub id: String,
-    pub name: String,
-    pub root: String,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -113,7 +84,7 @@ impl Request {
     fn allowed_from(&self, role: Role) -> bool {
         match (role, self) {
             (Role::Client, Self::Mcp { message }) => message["jsonrpc"]=="2.0"&&message["method"]=="tools/call"&&message["params"]["name"]=="inspect",
-            (Role::Client, Self::Projects { projects }) => projects.len() <= 64,
+            (Role::Client, Self::InferenceGrants { project_ids }) => valid_inference_grants(project_ids),
             (Role::Client, Self::EngineControl { .. }) => true,
             (Role::Client, Self::InferencePlan{project_id,model,..})=>text_id(project_id)&&!model.trim().is_empty()&&model.len()<=512&&!model.chars().any(char::is_control),
             (Role::Client, Self::InferenceStart{stream_id,project_id,model,context_tokens,body,..})=>(256..=1<<20).contains(context_tokens)&&valid_inference_request(stream_id,project_id,model,body),
@@ -286,7 +257,7 @@ impl Handle {
         let receiver = {
             let mut state = shared.state.lock().expect("link state");
             if state.closed { return Err(disconnected()); }
-            let manifest = matches!(&request, Request::Projects { .. });
+            let manifest = matches!(&request, Request::InferenceGrants { .. });
             let has_manifest = state.pending.values().any(|call| call.manifest);
             let ordinary = state.pending.values().filter(|call| !call.manifest).count();
             if state.pending.len() >= MAX_CALLS || (shared.role == Role::Client &&
@@ -455,8 +426,8 @@ async fn receive(
                     if state.incoming >= MAX_CALLS { return Err(invalid("Lyra link peer exceeded request capacity")); }
                     state.incoming += 1;
                 }
-                // Never wait for handlers here: a long MCP wait can depend
-                // on an RPC in the opposite direction on this same stream.
+                // Never wait for handlers here; an inspection or engine
+                // operation must not stall frame reception.
                 incoming.try_send(Incoming { request, reply: Reply { id, shared: Some(shared.clone()) } })
                     .map_err(|_| invalid("Lyra link incoming queue overflow"))?;
             }
@@ -526,30 +497,29 @@ mod text_stream_tests{
             body.as_object_mut().unwrap().remove(key);
         }
     }
-    #[test]fn retired_agent_and_reverse_file_operations_are_denied(){
-        for request in [
-            Request::OpenWorkspace{project_id:"a".repeat(32)},
-            Request::Workspace{session_id:1,message:serde_json::json!({"tool":"read","path":"private"})},
-            Request::CloseWorkspace{session_id:1},
-            Request::Mcp{message:serde_json::json!({"jsonrpc":"2.0","method":"tools/call","params":{"name":"enqueue_project_tasks"}})},
-        ]{
-            assert!(!request.allowed_from(Role::Client));
-            assert!(!request.allowed_from(Role::Compute));
-        }
+    #[test]fn retired_agent_and_reverse_file_operations_are_not_wire_variants(){
+        for wire in [
+            serde_json::json!({"operation":"open_workspace","project_id":"a".repeat(32)}),
+            serde_json::json!({"operation":"workspace","session_id":1,"message":{"tool":"read","path":"private"}}),
+            serde_json::json!({"operation":"close_workspace","session_id":1}),
+            serde_json::json!({"operation":"text_start","stream_id":"a".repeat(32),"project_id":"b".repeat(32),"model":"model","messages":[]}),
+            serde_json::json!({"operation":"projects","projects":[]}),
+        ]{assert!(serde_json::from_value::<Request>(wire).is_err());}
+        let retired=Request::Mcp{message:serde_json::json!({"jsonrpc":"2.0","method":"tools/call","params":{"name":"enqueue_project_tasks"}})};
+        assert!(!retired.allowed_from(Role::Client));
+        assert!(!retired.allowed_from(Role::Compute));
         let inspect=Request::Mcp{message:serde_json::json!({"jsonrpc":"2.0","method":"tools/call","params":{"name":"inspect","arguments":{}}})};
         assert!(inspect.allowed_from(Role::Client));assert!(!inspect.allowed_from(Role::Compute));
     }
-    #[test]fn retired_text_start_is_never_admitted(){
-        let id="a".repeat(32);let project="b".repeat(32);
-        let messages=vec![TextMessage{role:TextRole::User,content:"Question".into()}];
-        let request=Request::TextStart{stream_id:id.clone(),project_id:project.clone(),model:"model".into(),messages};
-        assert!(!request.allowed_from(Role::Client));assert!(!request.allowed_from(Role::Compute));
-        assert!(!Request::TextPoll{stream_id:"bad".into()}.allowed_from(Role::Client));
-        let invalid=serde_json::json!({"operation":"text_start","stream_id":id,"project_id":project,"model":"model","messages":[{"role":"user","content":"hello","tools":[]}]});
-        assert!(serde_json::from_value::<Request>(invalid).is_err());
-        let valid=vec![TextMessage{role:TextRole::System,content:"global".into()},TextMessage{role:TextRole::User,content:"question".into()}];
-        assert!(valid_text_request(&"a".repeat(32),&"b".repeat(32),"model",&valid));
-        let invalid=vec![TextMessage{role:TextRole::Assistant,content:"not a user".into()}];
-        assert!(!valid_text_request(&"a".repeat(32),&"b".repeat(32),"model",&invalid));
+    #[test]fn grants_allow_only_unique_opaque_project_ids(){
+        let id="a".repeat(32);
+        let grants=Request::InferenceGrants{project_ids:vec![id.clone()]};
+        assert!(grants.allowed_from(Role::Client));assert!(!grants.allowed_from(Role::Compute));
+        assert!(valid_inference_grants(&[]));
+        assert!(!valid_inference_grants(&[id.clone(),id]));
+        assert!(!valid_inference_grants(&["/private/project".into()]));
+        assert!(!valid_inference_grants(&["A".repeat(32)]));
+        assert!(serde_json::from_value::<Request>(serde_json::json!({"operation":"inference_grants","project_ids":[],"root":"/private"})).is_err());
     }
+
 }

@@ -4,7 +4,7 @@ use std::{collections::{BTreeMap,BTreeSet}, fs, io::{self, Read}, path::{Path, P
 use tokio::sync::watch;
 use serde_json::{Value, json};
 
-use lyra_protocol::client_link::Project;
+use lyra_protocol::workspace_manifest::RemoteRoot as Project;
 use serde::{Deserialize, Serialize};
 
 use super::{workspace_policy::WorkspaceProfile, node, remote_fs, remote_workspaces};

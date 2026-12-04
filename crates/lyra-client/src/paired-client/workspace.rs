@@ -1,13 +1,13 @@
 //! Publish inference grants and monitor the authenticated Compute epoch.
 //! Compute has no reverse RPC capability. All file operations are local.
-use std::{collections::BTreeMap,io,sync::Arc,time::Duration};
-use lyra_protocol::client_link::{Handle,Link,Outcome,Request,Project};
+use std::{collections::BTreeSet,io,sync::Arc,time::Duration};
+use lyra_protocol::client_link::{Handle,Link,Outcome,Request,valid_inference_grants};
 use tokio::sync::watch;
 use super::{node_access,projects::Approved,task_queue};
 
-struct Ready<'a>(&'a watch::Sender<Option<Handle>>, &'a watch::Sender<BTreeMap<String, u64>>);
+struct Ready<'a>(&'a watch::Sender<Option<Handle>>, &'a watch::Sender<BTreeSet<String>>);
 impl Drop for Ready<'_> {
-    fn drop(&mut self) { self.0.send_replace(None); self.1.send_replace(BTreeMap::new()); }
+    fn drop(&mut self) { self.0.send_replace(None); self.1.send_replace(BTreeSet::new()); }
 }
 
 /// Publish additions in place. Removals rotate the admission generation and
@@ -17,7 +17,7 @@ pub(super) async fn serve(
     projects: Arc<super::projects::Live>,
     _queue: Arc<task_queue::Queue>,
     ready: watch::Sender<Option<Handle>>,
-    synced: watch::Sender<BTreeMap<String, u64>>,
+    synced: watch::Sender<BTreeSet<String>>,
     node_id: String,
 ) -> io::Result<()> {
     let handle=link.handle();
@@ -91,19 +91,15 @@ fn device_name() -> Option<String> {
         .filter(|name| lyra_protocol::client_link::valid_device_name(name))
 }
 
-fn grant_record(id:&str)->Project{
-    Project{id:id.to_owned(),name:id.to_owned(),root:format!("grant:{id}")}
-}
-async fn publish(handle: &Handle, approved: &[&Approved], announce_name: bool) -> io::Result<BTreeMap<String, u64>> {
+async fn publish(handle: &Handle, approved: &[&Approved], announce_name: bool) -> io::Result<BTreeSet<String>> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "Compute PC rejected or returned an invalid project manifest");
     for project in approved {
         project.guard.check().map_err(|error| io::Error::new(io::ErrorKind::InvalidData, format!("Approved project changed: {error}")))?;
     }
-    // Do not export the owner's filesystem paths or project names.
-    // These placeholders satisfy the transitional manifest shape only.
-    let projects=approved.iter().map(|approved|grant_record(&approved.project.id)).collect::<Vec<_>>();
+    let project_ids=approved.iter().map(|p|p.project.id.clone()).collect::<Vec<_>>();
+    if !valid_inference_grants(&project_ids){return Err(invalid())}
     let reply = loop {
-        match handle.call(Request::Projects { projects: projects.clone() }, Duration::from_secs(60)).await {
+        match handle.call(Request::InferenceGrants { project_ids: project_ids.clone() }, Duration::from_secs(60)).await {
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
@@ -112,18 +108,10 @@ async fn publish(handle: &Handle, approved: &[&Approved], announce_name: bool) -
     };
     let Outcome::Ok(value) = reply else { return Err(invalid()); };
     if value["inference_only"]!=true{return Err(io::Error::new(io::ErrorKind::InvalidData,"Update Compute: inference-only protocol required"))}
-    let rows = value["projects"].as_array().ok_or_else(invalid)?;
-    if rows.len() != projects.len() { return Err(invalid()); }
-    let mut mapping = BTreeMap::new();
-    let mut ids = std::collections::BTreeSet::new();
-    for row in rows {
-        let local = row["client_id"].as_str().ok_or_else(invalid)?;
-        let remote = row["project_id"].as_u64().filter(|id| *id != 0).ok_or_else(invalid)?;
-        if !projects.iter().any(|project| project.id == local)
-            || !ids.insert(remote) || mapping.insert(local.to_owned(), remote).is_some() {
-            return Err(invalid());
-        }
-    }
+    let acknowledged:Vec<String>=serde_json::from_value(value["project_ids"].clone()).map_err(|_|invalid())?;
+    if !valid_inference_grants(&acknowledged){return Err(invalid())}
+    let mapping=acknowledged.into_iter().collect::<BTreeSet<_>>();
+    if mapping!=project_ids.into_iter().collect::<BTreeSet<_>>(){return Err(invalid())}
     // Older hosts never receive the new message. Keep metadata out of the
     // RPC lifecycle; no extra waiter can close an otherwise healthy epoch.
     if announce_name && value["device_name_supported"].as_bool() == Some(true) {
@@ -140,7 +128,7 @@ async fn publish(handle: &Handle, approved: &[&Approved], announce_name: bool) -
 async fn sync_additions(
     handle: &Handle,
     updates: &mut watch::Receiver<Arc<Vec<Approved>>>,
-    synced: &watch::Sender<BTreeMap<String, u64>>,
+    synced: &watch::Sender<BTreeSet<String>>,
     admission: Option<&node_access::Admission>,
     node_id:&str,
 ) -> io::Result<()> {
@@ -151,20 +139,11 @@ async fn sync_additions(
         let selected=approved.iter().filter(|p|p.worker_nodes.contains(node_id)).collect::<Vec<_>>();
         let mapping = publish(handle, &selected, false).await?;
         if admission.revoked() { return Ok(()); }
-        // An existing numeric project ID must remain immutable.
-        if synced.borrow().iter().any(|(local, remote)| mapping.get(local) != Some(remote)) {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "Compute project mapping changed"));
+        if !synced.borrow().is_subset(&mapping){
+            return Err(io::Error::new(io::ErrorKind::InvalidData,"Compute grants changed; reconnect required"));
         }
         synced.send_replace(mapping);
     }
     Ok(())
 }
 
-#[cfg(test)]
-mod tests{
-    use super::*;
-    #[test]fn inference_grant_contains_only_opaque_id(){
-        let id="a".repeat(32);let grant=grant_record(&id);
-        assert_eq!(grant.id,id);assert_eq!(grant.name,id);assert_eq!(grant.root,format!("grant:{id}"));
-    }
-}

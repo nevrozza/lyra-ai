@@ -103,7 +103,7 @@ fn execution_nodes(state: &StateData) -> Value {
         let view=control.view.borrow().clone();
         let ready=control.ready_handle().is_some();
         let synced=control.synced.borrow().clone();
-        let project_ids=synced.keys().filter(|project|view.node_id.as_deref().is_some_and(|node|state.projects.worker_allowed(project,node))).collect::<Vec<_>>();
+        let project_ids=synced.iter().filter(|project|view.node_id.as_deref().is_some_and(|node|state.projects.worker_allowed(project,node))).collect::<Vec<_>>();
         hub::append_node(&mut nodes,slot,&view,ready,gate&&!project_ids.is_empty());
         if let Some(row)=nodes.as_array_mut().and_then(|rows|rows.get_mut(before)){
             row["project_ids"]=json!(project_ids);
@@ -560,10 +560,7 @@ fn chat_target(state:&StateData,input:&task_queue::ChatSend)->Result<(),String>{
     Ok(())
 }
 fn compute_chat_handle(state:&StateData,input:&task_queue::ChatSend)->Result<Handle,String>{
-    let control=all_controllers(state).find(|c|c.view.borrow().node_id.as_deref()==Some(input.node_id.as_str()))
-        .ok_or("Unknown Compute node")?;
-    let remote=control.synced.borrow().get(&input.project_id).copied().ok_or("Project is not synchronized to the selected node")?;
-    let handle=queue_handle(state,&input.node_id,&input.project_id,remote).ok_or("Selected node is not ready or authorized")?;
+    let handle=queue_handle(state,&input.node_id,&input.project_id).ok_or("Selected node is not ready or authorized for this project")?;
     let status=handle.compute_status().ok_or("No fresh model catalog")?;
     let (catalog,model)=if let Some(name)=input.model.strip_prefix("rustingstrata::"){(&status["rustingstrata"]["catalog"]["names"],name)}
         else{(&status["ollama"]["catalog"]["names"],input.model.as_str())};
@@ -902,10 +899,10 @@ async fn client_queue_call(state:&Shared,message:&Value)->Response{
     tool_reply(&message["id"],result)
 }
 
-fn queue_handle(state:&StateData,node:&str,project:&str,remote:u64)->Option<Handle>{
+fn queue_handle(state:&StateData,node:&str,project:&str)->Option<Handle>{
     let selected=all_controllers(state).find(|c|c.view.borrow().node_id.as_deref()==Some(node))?;
     let view=selected.view.borrow().clone();
-    if view.busy||view.failed_cleanup||view.node_id.as_deref()!=Some(node)||!node_access::status().is_ok_and(|gate|!gate.blocked)||selected.synced.borrow().get(project)!=Some(&remote){return None}
+    if view.busy||view.failed_cleanup||view.node_id.as_deref()!=Some(node)||!node_access::status().is_ok_and(|gate|!gate.blocked)||!selected.synced.borrow().contains(project){return None}
     if !state.projects.worker_allowed(project,node){return None}
     state.projects.check_approved(project).ok()?;
     selected.ready_handle()
@@ -927,8 +924,8 @@ pub(super) async fn run_queue(state:Shared)->std::io::Result<()>{
                     let Some(status)=handle.compute_status().filter(|s|s["client_pi"]==true) else{continue};
                     let Ok(runtime)=super::client_runtime::selected(&crate::data_directory()) else{continue};
                     let synced=control.synced.borrow().clone();
-                    let projects=synced.iter().filter(|(project,remote)|queue_handle(&state,&node,project,**remote).is_some())
-                        .map(|(project,_)|project.clone()).collect::<BTreeSet<_>>();
+                    let projects=synced.iter().filter(|project|queue_handle(&state,&node,project).is_some_and(|h|h.local_epoch()==handle.local_epoch()))
+                        .cloned().collect::<BTreeSet<_>>();
                     let mut models=Vec::new();
                     for name in status["ollama"]["catalog"]["names"].as_array().into_iter().flatten().filter_map(Value::as_str){models.push(name.to_owned());}
                     for name in status["rustingstrata"]["catalog"]["names"].as_array().into_iter().flatten().filter_map(Value::as_str){
