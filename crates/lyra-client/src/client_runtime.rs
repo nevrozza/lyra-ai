@@ -151,6 +151,12 @@ pub(super) fn start_install(data:PathBuf,version:String)->io::Result<()>{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn managed_selection_records_node_version_and_keeps_old_selection_readable(){
+        let old:Selection=serde_json::from_value(json!({"generation":"pi-old","entry":"cli.js"})).unwrap();
+        assert!(old.node_version.is_none());
+        let new:Selection=serde_json::from_value(json!({"generation":"pi-new","entry":"cli.js","node_version":"24.10.0"})).unwrap();
+        assert_eq!(new.node_version.as_deref(),Some("24.10.0"));
+    }
     #[test]fn generation_is_a_single_fixed_directory_name(){
         for value in ["pi-1.2.3-abc","pi-test"]{assert!(generation_ok(value))}
         for value in ["pi-","../pi-test","pi-a/b","pi-a\\b","pi-a:stream","other","pi-💥"]{

@@ -23,7 +23,7 @@ fn system() -> io::Result<PathBuf> {
 // dependency resolver can recurse indefinitely on such prefixes.
 // Convert only a canonical local drive path at the npm process boundary.
 // Require round-trip identity; never reinterpret an actual UNC/device path.
-fn npm_path(path: &Path) -> io::Result<PathBuf> {
+pub(super) fn npm_path(path: &Path) -> io::Result<PathBuf> {
     let canonical = path.canonicalize()?;
     let mut components = canonical.components();
     let drive = match components.next() {

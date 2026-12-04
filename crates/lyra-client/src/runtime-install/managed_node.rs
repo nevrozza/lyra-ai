@@ -2,7 +2,8 @@
 use super::{invalid,version_ok,validate_source,check_tree,run,Command};
 use sha2::{Digest,Sha256};
 use serde_json::Value;
-use std::{fs,io::{self,Read},path::{Path,PathBuf},process::Stdio,time::Duration};
+use std::{fs,io::{self,Read},path::{Path,PathBuf},time::Duration};
+#[cfg(unix)] use std::process::Stdio;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt,MetadataExt};
 
@@ -104,7 +105,11 @@ pub(super) async fn ensure(base:&Path,scratch:&Path,log:&fs::File,log_path:&Path
     let stage_path=stage.path().canonicalize()?;
     let (binary,npm)=if cfg!(windows){("node.exe","node_modules/npm")}else{("bin/node","lib/node_modules/npm")};
     let mut command=extract_command(scratch)?;
-    command.arg("-xf").arg(&archive).arg("-C").arg(&stage_path)
+    #[cfg(windows)]
+    let (archive,extract_path)=(super::windows::npm_path(&archive)?,super::windows::npm_path(&stage_path)?);
+    #[cfg(unix)]
+    let extract_path=&stage_path;
+    command.arg("-xf").arg(&archive).arg("-C").arg(&extract_path)
         .arg(format!("{name}/{binary}")).arg(format!("{name}/{npm}"));
     run(&mut command,log,log_path,Duration::from_secs(180),"Extract verified official Node").await?;
     let root=stage_path.join(&name);
