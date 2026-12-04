@@ -40,7 +40,7 @@ export interface Message {
 }
 export interface EditPreview {total:number;replacements:{before:string;after:string;truncated:boolean}[]}
 export interface ToolTrace {
-  id:string;name:string;target?:string;status:string;arguments?:string;result?:string;finished_at?:number;
+  id:string;name:string;target?:string;status:string;arguments?:string;result?:string;finished_at?:number;generation_ms?:number;execution_ms?:number;
   write_preview?:{text:string;truncated:boolean};edit_preview?:EditPreview;
 }
 export interface Delegation {
@@ -54,7 +54,7 @@ export interface Delegation {
   thinking?: string;
   live_text?: string;
   context_notice?: string;
-  live_tools?: { id: string; name: string; target: string; phase: string; preview?: string; preview_truncated?: boolean; argument_bytes: number; generation_ms?: number }[];
+  live_tools?: { id: string; name: string; target: string; phase: string; preview?: string; preview_truncated?: boolean; argument_bytes: number; generation_ms?: number; execution_ms?: number }[];
 }
 export interface Snapshot {
   closed: boolean;
