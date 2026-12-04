@@ -39,14 +39,14 @@ export const SavedTool=memo(function SavedTool({message}:{message:Message}){
 });
 type Tool=NonNullable<Delegation['live_tools']>[number];
 const size=(n:number)=>n>=1024?(n/1024).toFixed(1)+' КиБ':n+' Б';
-export const LiveToolPreview=memo(function LiveToolPreview({tool}:{tool:Tool}){
+export const LiveToolPreview=memo(function LiveToolPreview({tool,metadataOnly=false}:{tool:Tool;metadataOnly?:boolean}){
   const [open,setOpen]=useState(true);
   const view=useMemo(()=>livePreview(tool),[tool]);
   const elapsed=tool.generation_ms;
-  const show=tool.phase!=='executing'&&(tool.name==='write'||tool.name==='edit'||Boolean(view.text));
+  const show=!metadataOnly&&tool.phase!=='executing'&&(tool.name==='write'||tool.name==='edit'||Boolean(view.text));
   const title=tool.name+(view.target?' · '+view.target:'');
   return <details className="live-tool" open={open} onToggle={e=>setOpen(e.currentTarget.open)} data-phase={tool.phase}>
-    <summary><span className="live-tool-icon" aria-hidden="true"/><span className="live-tool-title"><span className="live-tool-name" title={title}>{title}</span><span className="live-tool-state">{tool.phase==='generating'?(tool.name==='write'?'Генерация содержимого':'Генерация аргументов'):tool.phase==='queued'?'Аргументы готовы · ожидает выполнения':'Выполнение инструмента'}</span></span><span className="live-tool-metrics"><span>{[tool.argument_bytes>0?size(tool.argument_bytes):'',elapsed!=null?(elapsed/1000).toFixed(1)+' с':''].filter(Boolean).join(' · ')}</span>{tool.phase==='generating'&&elapsed!=null&&elapsed>=250&&tool.argument_bytes>0&&<span>{size(Math.round(tool.argument_bytes*1000/elapsed))}/с</span>}</span>{show&&<span className="disclosure-chevron" aria-hidden="true"/>}</summary>
+    <summary><span className="live-tool-icon" aria-hidden="true"/><span className="live-tool-title"><span className="live-tool-name" title={title}>{title}</span><span className="live-tool-state">{tool.phase==='generating'?(tool.name==='write'?'Генерация содержимого':'Генерация аргументов'):tool.phase==='queued'?'Аргументы готовы · ожидает выполнения':tool.phase==='returned'?'Ответ получен':'Выполнение инструмента'}</span></span><span className="live-tool-metrics"><span>{[tool.argument_bytes>0?size(tool.argument_bytes):'',elapsed!=null?(elapsed/1000).toFixed(1)+' с':''].filter(Boolean).join(' · ')}</span>{tool.phase==='generating'&&elapsed!=null&&elapsed>=250&&tool.argument_bytes>0&&<span>{size(Math.round(tool.argument_bytes*1000/elapsed))}/с</span>}</span>{show&&<span className="disclosure-chevron" aria-hidden="true"/>}</summary>
     {open&&show&&<div className="live-tool-body">{tool.name==='write'?<CodeBlock target={view.target} text={view.text} clipped={tool.preview_truncated} live/>:<Output label={tool.name==='edit'&&!view.text?'Ожидаем содержимое замены…':view.label} text={view.text} clipped={tool.preview_truncated}/>}</div>}
   </details>;
 });

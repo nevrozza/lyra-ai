@@ -2,7 +2,7 @@ import { createPortal } from 'react-dom';
 import { ModelSelect } from '../components/ModelSelect';
 import { ThinkingControl } from '../components/ThinkingControl';
 import { LiveChatView } from '../components/LiveChatView';
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { ChatInputBox,ChatModeControl } from '../components/ChatInputBox';
 import { useShallow } from 'zustand/react/shallow';
 import { useIsMutating } from '@tanstack/react-query';
 import { chatKey, type Scope } from '../api/scope';
@@ -29,8 +29,6 @@ export function LiveChat({ scope, chat, owner, onUpdate }: {
 export function ChatComposer({ scope, project, chat, owner, modeHost }: { scope: Scope; project: Project; chat: Chat; owner?: Chat;modeHost?:HTMLDivElement|null }) {
   const key = chatKey(scope, project.id, chat.id);
   const ui = useChat(key);
-  const inputRef=useRef<HTMLTextAreaElement>(null);
-  useLayoutEffect(()=>{const node=inputRef.current;if(!node||CSS.supports('field-sizing','content'))return;node.style.height='auto';node.style.height=Math.min(node.scrollHeight,Math.max(36,window.innerHeight*.25))+'px';},[ui.draft]);
   const run = useConnection(useShallow(state=>{
     const snapshot=snapshotFor(state,scope);
     const active=activeChat(snapshot?.delegations,chat,owner);
@@ -70,22 +68,14 @@ export function ChatComposer({ scope, project, chat, owner, modeHost }: { scope:
     }
   }
   if (project.archived || chat.archived) return null;
-  const modeControl=<div className="project-filters project-mode" role="group" aria-label="Режим чата">{(['chat','work'] as const).map(mode=><button key={mode} type="button" title={mode==='chat'?'Разговор без инструментов':'Работа с папками проекта и командами'} disabled={disabled||recovery} aria-pressed={chat.mode===mode} onClick={()=>{if(mode!==chat.mode)void action.perform('/projects/sessions/mode',{project_id:project.id,project_session_id:chat.id,mode});}}>{mode==='chat'?'Chat':'Work'}</button>)}</div>;
+  const modeControl=<ChatModeControl mode={chat.mode} disabled={disabled||recovery} onChange={mode=>{if(mode!==chat.mode)void action.perform('/projects/sessions/mode',{project_id:project.id,project_session_id:chat.id,mode});}}/>;
   return <form className="react-composer" onSubmit={event => { event.preventDefault(); submit(); }}>
     {notice && <p className="secondary" role="status">{contextLabel(notice)}</p>}
     {saveError && <p className="settings-feedback" data-error="true" role="alert">Модель завершила работу, но результат не сохранён: {saveError}</p>}
     {ui.notice && <p className="settings-feedback" data-error={String(Boolean(ui.error))} role="status">{ui.notice}</p>}
     {action.error && <p className="settings-feedback" data-error="true" role="alert">{action.error}</p>}
     {ui.pending && !active && <p className="secondary" role="status">Запрос отправлен · ожидаем подтверждение Lyra…</p>}
-    <div className="compute-composer-box"><textarea ref={inputRef} aria-label="Сообщение" value={ui.draft} readOnly={!writable} rows={1}
-      placeholder={!writable ? 'Только чтение' : recovery ? 'Опиши оставшуюся работу…' : chat.mode === 'work' ? 'Задача для Lyra…' : 'Спроси модель…'}
-      onChange={event => patchChat(key, { draft: event.target.value })}
-      onKeyDown={event => {
-        if (event.key === 'Enter' && !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey &&
-            !event.nativeEvent.isComposing && event.keyCode !== 229) {
-          event.preventDefault(); if (!event.repeat) submit();
-        }
-      }}/>{!active&&!queued&&!recovery&&<button type="submit" className="compute-send" aria-label="Отправить" title="Отправить (Enter)" disabled={!canSend}><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M12 19V5m-7 7 7-7 7 7"/></svg></button>}</div>
+    <ChatInputBox value={ui.draft} readOnly={!writable} placeholder={!writable?'Только чтение':recovery?'Опиши оставшуюся работу…':chat.mode==='work'?'Задача для Lyra…':'Спроси модель…'} onChange={draft=>patchChat(key,{draft})} onSend={submit} showSend={!active&&!queued&&!recovery} canSend={canSend}/>
     <div className="react-composer-actions">
       {modeHost?createPortal(modeControl,modeHost):modeControl}
       <div className="project-model-controls"><ModelSelect compact models={models} labels={metrics.data?.inference_model_labels} value={model}
