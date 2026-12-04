@@ -139,12 +139,14 @@ fn private_data() -> io::Result<PathBuf> {
     }
     #[cfg(not(target_os = "macos"))]
     fs::create_dir_all(parent)?;
-    let mut builder = fs::DirBuilder::new();
+    let builder = fs::DirBuilder::new();
     #[cfg(unix)]
-    {
+    let builder = {
         use std::os::unix::fs::DirBuilderExt;
+        let mut builder = builder;
         builder.mode(0o700);
-    }
+        builder
+    };
     match builder.create(&base) {
         Ok(()) => {},
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {},

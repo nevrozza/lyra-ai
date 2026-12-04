@@ -1,26 +1,16 @@
 //! Local owner-authorized workspace execution, never a compute-side shell.
-use std::{fs, io, path::{Component, Path}, sync::Arc, time::Duration};
+use std::{fs, io, path::{Component, Path}, sync::Arc};
 use super::workspace_locks::{FileClaims,ProjectLease};
-use serde::Deserialize;
 use serde_json::{Value, json};
 use lyra_workspace::write_scope::FileVersions;
 #[cfg(unix)]
 use lyra_workspace::write_scope::mutate_scoped;
 #[cfg(not(unix))]
 use lyra_workspace::write_scope::mutate_with_resolver;
-use lyra_protocol::workspace_wire::{VERSION, MAX_FRAME};
-use lyra_protocol::workspace_wire::encode_frame;
+use lyra_protocol::workspace_wire::VERSION;
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Request {
-    version: u64,
-    id: u64,
-    request: Value,
 }
 
 fn relative_path(request: &Value) -> io::Result<&Path> {
@@ -383,21 +373,6 @@ fn check_compute(compute:Option<&lyra_protocol::client_link::Handle>)->io::Resul
     Ok(())
 }
 
-/// Run one logical workspace session on an already authenticated transport.
-/// The adapter must supply a bounded queue and set disconnected on loss of
-/// the logical session (even while a command is waiting for approval).
-/// Do not carry sessions across reconnects; their mode, versions and root
-/// identity belong to this session only.
-/// External API workers use exactly the same guarded operations as Compute,
-/// but never enable native commands. The lease is held across tool rounds.
-pub(super) fn with_api_workspace<T>(
-    root:&Path, pinned:super::remote_fs::Root, admission:&super::node_access::Admission,
-    lease:Arc<ProjectLease>, stop:&std::sync::atomic::AtomicBool, review:bool,
-    run:impl FnOnce(&mut Workspace<'_>)->io::Result<T>,
-)->io::Result<T>{
-    with_local_workspace(root,pinned,admission,lease,stop,review,None,false,run)
-}
-
 /// Local Pi only. The project owner's existing native_checks flag is
 /// captured with the pinned workspace grant. A peer cannot set it.
 pub(super) fn with_pi_workspace<T>(
@@ -426,72 +401,3 @@ fn with_local_workspace<T>(
     workspace.check()?;
     run(&mut workspace)
 }
-
-pub(super) fn serve_workspace(
-    profile: super::workspace_policy::WorkspaceProfile,
-    admission: super::node_access::Admission,
-    receiver: std::sync::mpsc::Receiver<io::Result<Vec<u8>>>,
-    disconnected: &std::sync::atomic::AtomicBool,
-    pinned: super::remote_fs::Root,
-    lease: Arc<ProjectLease>,
-    mut respond: impl FnMut(&[u8]) -> io::Result<()>,
-) -> io::Result<()> {
-    use std::sync::{atomic::Ordering, mpsc};
-    admission.check()?;
-    let root = validate_root(&profile.root)?;
-    if root != profile.root { return Err(invalid("Saved workspace path changed")); }
-    let backend = if profile.native_checks {
-        super::sandbox::Policy::new(&root, Vec::new())?;
-        Some(super::sandbox::backend()?)
-    } else { None };
-    // The shared lease and claims live until the worker exits.
-    admission.check()?;
-    let root_guard = pinned.duplicate(&root)?;
-    let mut workspace = Workspace { root: &root, root_guard, versions: FileVersions::default(), claims:FileClaims::new(lease.clone()), lease,
-        native_backend: backend, compute:None, disconnected,
-        admission: &admission, mode: None, agent_context:None,mcp_run:None };
-    let mut last_id = None;
-    loop {
-        admission.check()?;
-        if disconnected.load(Ordering::Acquire) { break; }
-        let frame = match receiver.recv_timeout(Duration::from_millis(200)) {
-            Ok(frame) => frame?,
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-        };
-        admission.check()?;
-        if disconnected.load(Ordering::Acquire) { break; }
-        // The paired adapter must not be able to bypass the frame bound.
-        if frame.len() > MAX_FRAME || frame.last() != Some(&b'\n') {
-            return Err(invalid("Incomplete or oversized Node frame"));
-        }
-        let reply = match serde_json::from_slice::<Request>(&frame) {
-            Ok(request) if request.version != VERSION => {
-                json!({"version": VERSION, "id": request.id, "ok": false, "error": "Unsupported protocol version"})
-            }
-            Ok(request) if last_id.is_some_and(|last| request.id <= last) => {
-                json!({"version": VERSION, "id": request.id, "ok": false, "error": "Request IDs must increase; never replay a mutation"})
-            }
-            Ok(request) => {
-                last_id = Some(request.id);
-                let input = &request.request;
-                let result = if workspace.mode.is_none()
-                    && !matches!(input["tool"].as_str(), Some("hello" | "set_session_mode")) {
-                    Err(invalid("Negotiate Work or Review before accessing the selected workspace"))
-                } else { workspace.execute(input) };
-                match result {
-                    Ok(result) => json!({"version": VERSION, "id": request.id, "ok": true, "result": result}),
-                    Err(error) => json!({"version": VERSION, "id": request.id, "ok": false, "error": error.to_string()}),
-                }
-            }
-            Err(_) => json!({"version": VERSION, "id": null, "ok": false, "error": "Invalid Node request"}),
-        };
-        // Suppress results of an operation revoked while it was in flight.
-        // Already applied filesystem changes are not rolled back.
-        admission.check()?;
-        if disconnected.load(Ordering::Acquire) { break; }
-        respond(&encode_frame(&reply)?)?;
-    }
-    Ok(())
-}
-
