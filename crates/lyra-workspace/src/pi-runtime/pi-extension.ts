@@ -157,7 +157,7 @@ export default async function (pi) {
         }
     }
     // Optional supplemental tool: no loadout hiding or arbitrary nested tool dispatch.
-    const clientCodeMode = remote && !textOnly && !review;
+    const clientCodeMode = remote && !textOnly && !review && process.env.LYRA_PI_CLIENT_CODE_MODE === "1";
     if (clientCodeMode) {
         pi.registerTool({
             name: "lyra_codemode", label: "Code Mode",
