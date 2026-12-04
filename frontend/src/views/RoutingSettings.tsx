@@ -9,6 +9,7 @@ import { useConnection } from '../state/connections';
 import { CollapseButton, usePanelCollapse } from '../components/PanelCollapse';
 import { QueryState } from '../components/QueryState';
 import { BenchmarkAnalysis } from './BenchmarkAnalysis';
+import { Switch } from '../components/Switch';
 
 export function useRouting() {
   const routing = useSetting<RoutingMode>('routing', '/model/routing');
@@ -22,7 +23,7 @@ export function useRouting() {
       if ((await action.perform<RoutingMode>('/model/routing',{mode:next})).ok) await routing.refetch();
     } };
 }
-type Roles = Record<'low' | 'medium' | 'high', string | null>&{strategy?:'single'|'tiers';single?:string|null};
+type Roles = Record<'low' | 'medium' | 'high', string | null>&{strategy?:'single'|'tiers';single?:string|null;keep_resident?:boolean;warm_on_start?:boolean};
 const roles = ['low','medium','high'] as const;
 export function useRoles(mode:RoutingMode){
   const online=useConnection(state=>state.online);
@@ -36,8 +37,8 @@ export function RoutingSettings({data,mode}: { data: Metrics; mode: RoutingMode 
   const action = useModelMutation('routing');
   const [draft,setDraft] = useRoleDraft(mode);
   const dirty=Object.keys(draft).length>0;
-  const current = query.data && {...query.data,strategy:query.data.strategy??'tiers',single:query.data.single??null,...draft};
-  const changed=!!current&&(['strategy','single',...roles] as const).some(role=>current[role]!== (role==='strategy'?query.data?.strategy??'tiers':query.data?.[role]??null));
+  const current = query.data && {...query.data,strategy:query.data.strategy??'tiers',single:query.data.single??null,keep_resident:query.data.keep_resident??false,warm_on_start:query.data.warm_on_start??false,...draft};
+  const changed=!!current&&(['strategy','single','keep_resident','warm_on_start',...roles] as const).some(role=>current[role]!== (role==='strategy'?query.data?.strategy??'tiers':role==='keep_resident'||role==='warm_on_start'?query.data?.[role]??false:query.data?.[role]??null));
   const names = [...new Set([...(data.installed_models ?? data.cached_ollama_models ?? []),
     ...(data.cached_rustingstrata_models ?? []), ...data.inference_models])].filter(name=>mode==='both'||isRs(name)===(mode==='rustingstrata'));
   return <section className="panel model-roles-panel" data-collapsed={collapsed}><header className="panel-header"><h2>Стратегия моделей</h2><span className="compact-settings-value">{dirty?'Черновик':query.data?(query.data.strategy==='single'?'1 модель':roles.filter(role=>query.data?.[role]).length+'/3'):'—'}</span><CollapseButton state={collapse} title="уровни интеллекта"/></header>
@@ -48,6 +49,8 @@ export function RoutingSettings({data,mode}: { data: Metrics; mode: RoutingMode 
           <select id={id+role} value={current[role] ?? ''} disabled={!canControlModels()||action.pending} onChange={event=>setDraft(old=>({...old,[role]:event.target.value||null}))}>
             <option value="">Авто</option>{[...new Set([...names,...(current[role]?[current[role]!]:[])])].map(name=><option key={name} value={name}>{data.inference_model_labels?.[name]??name}</option>)}
           </select></div>)}
+        {current.strategy==='single'&&<><Switch label="Не выгружать автоматически" checked={current.keep_resident} disabled={!canControlModels()||action.pending} onChange={value=>setDraft(old=>({...old,keep_resident:value,...(!value?{warm_on_start:false}:{})}))} help="Удерживает уже загруженную основную модель при простое. Ручная выгрузка, бенчмарки и смена модели остаются возможными."/>
+        {current.keep_resident&&<Switch label="Прогревать при запуске" checked={current.warm_on_start} disabled={!canControlModels()||action.pending} onChange={value=>setDraft(old=>({...old,warm_on_start:value}))} help="При запуске Compute загружает основную модель с выбранным контекстом, если её движок доступен."/>}</>}
         <div className="model-actions"><button className="unload" type="submit" disabled={!canControlModels()||action.pending||!changed||(current.strategy==='single'&&!current.single)}>Применить</button>{dirty&&<button type="button" className="unload" disabled={action.pending} onClick={()=>setDraft({})}>Отменить изменения</button>}</div>
         {action.error&&<p className="settings-feedback" data-error="true">{action.error}</p>}
       </form>}

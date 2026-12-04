@@ -561,8 +561,14 @@ pub(super) async fn clean_context_profiles(app: Arc<App>) {
         if app.other_scope_busy() || app.task.borrow().busy() {
             continue;
         }
+        let (mode, strategy)=app.project_models.snapshot().await;
+        let retained=strategy.retained_model().filter(|model|mode.allows_model(model))
+            .filter(|model|ModelRef::parse(model).is_ok_and(|r|r.provider==Provider::Ollama)).map(str::to_owned);
         let store = app.clone();
         seen_orphans = tokio::task::spawn_blocking(move || {
+            if let Some(model)=retained.as_deref(){
+                if let Err(error)=ollama::retain_resident(model){eprintln!("Primary model retention: {error}");}
+            }
             context::clean_orphans(&store.benchmarks, seen_orphans)
         })
         .await
@@ -570,3 +576,32 @@ pub(super) async fn clean_context_profiles(app: Arc<App>) {
     }
 }
 
+
+// Opt-in warmup uses the normal model action admission and context policy.
+// It never starts a disabled engine or bypasses resource admission.
+pub(super) async fn warm_primary_on_start(app:Arc<App>){
+    let (mode,profile)=app.project_models.snapshot().await;
+    let Some(model)=profile.startup_model().filter(|name|mode.allows_model(name)).map(str::to_owned) else{return};
+    for _ in 0..55{
+        if app.task.borrow().closed(){return}
+        let (current_mode,current)=app.project_models.snapshot().await;
+        if current_mode!=mode||current.startup_model()!=Some(model.as_str()){return}
+        match start_model_action(app.clone(),model.clone(),ollama::ModelAction::Load,None,None).await{
+            Ok(worker)=>{
+                match worker.await{
+                    Ok(Ok(_))=>{},
+                    Ok(Err(error))=>eprintln!("Primary model warmup: {error}"),
+                    Err(error)=>eprintln!("Primary model warmup: {error}"),
+                }
+                return
+            }
+            Err((status,error))=>{
+                if status!=StatusCode::CONFLICT&&status!=StatusCode::SERVICE_UNAVAILABLE{
+                    eprintln!("Primary model warmup: {error}");return
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    eprintln!("Primary model warmup: engine unavailable or busy");
+}

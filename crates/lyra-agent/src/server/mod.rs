@@ -165,6 +165,7 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
     }
     let model_discovery = tokio::spawn(discover_startup_models(app.clone(), preferred_model));
     let cleanup = tokio::spawn(models::clean_context_profiles(app.clone()));
+    let warmup = tokio::spawn(models::warm_primary_on_start(app.clone()));
     let sampler = tokio::spawn(runtime_profiles::sample_active(app.clone()));
     let result = tokio::select! {
         result = axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()) => result,
@@ -175,6 +176,7 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
     access.shutdown().await;
     sampler.abort();
     cleanup.abort();
+    warmup.abort();
     model_discovery.abort();
     shared.shutdown();
     result
