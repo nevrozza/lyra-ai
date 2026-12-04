@@ -4,14 +4,17 @@
 //! OS-confined smoke check. Never overwrite an existing selected generation.
 use std::{fs,io::{self,Read},path::{Component,Path,PathBuf},process::Stdio,time::Duration};
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt,MetadataExt,PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt,MetadataExt};
 #[cfg(windows)]
 #[path="runtime-install/windows.rs"]
 mod windows;
 #[cfg(windows)]
-pub(super) use windows::{validate_source,candidates};
+use windows::validate_source;
 #[cfg(windows)]
 use windows::{check_tree,private_base,npm_command};
+#[cfg(any(unix,windows))]
+#[path="runtime-install/managed_node.rs"]
+mod managed_node;
 use serde_json::{Value,json};
 use tokio::process::Command;
 use lyra_workspace::pi_runtime::{Runtime,Run};
@@ -137,8 +140,7 @@ async fn run(command:&mut Command,log:&fs::File,log_path:&Path,deadline:Duration
 }
 
 /// Check the staged runtime using the same OS sandbox as real Pi runs.
-/// No raw execution fallback: incompatible Node builds must be replaced
-/// with an official standalone Node distribution.
+/// No raw execution fallback.
 async fn smoke(runtime:&Runtime)->io::Result<()>{
     let stage=crate::pi_stage()?;
     let cwd=stage.path().join("empty");
@@ -150,130 +152,34 @@ async fn smoke(runtime:&Runtime)->io::Result<()>{
     let result=tokio::time::timeout(Duration::from_secs(30),child.wait_with_output()).await
         .map_err(|_|invalid("Protected Pi smoke check timed out"))??;
     if !result.status.success()||result.stdout.is_empty(){
-        return Err(invalid(format!("Protected Pi could not start ({}) — use an official standalone Node distribution compatible with this host",result.status)));
+        return Err(invalid(format!("Protected Pi could not start ({}) — managed Node or Pi is incompatible with this host",result.status)));
     }
     Ok(())
 }
-pub(super) async fn install(data:&Path,node_root:&Path,version:&str)->io::Result<()>{
-    install_with_progress(data,node_root,version,|_|{}).await
+pub(super) async fn install(data:&Path,version:&str)->io::Result<()>{
+    install_with_progress(data,version,|_|{}).await
 }
 #[cfg(unix)]
-fn resolve_node_root(node_root:&Path)->io::Result<PathBuf>{
-    if !node_root.is_absolute(){return Err(invalid("Use an absolute trusted Node distribution path"))}
-    let supplied=node_root.canonicalize().map_err(|e|invalid(format!("Cannot resolve Node.js path {}: {e}",node_root.display())))?;
-    let node=if supplied.is_file()&&(node_root.file_name().is_some_and(|name|name=="node")||supplied.file_name().is_some_and(|name|name=="node")){
-        Some(supplied.clone())
-    }else if supplied.is_dir()&&supplied.file_name().is_some_and(|name|name=="bin"){
-        Some(supplied.join("node").canonicalize().map_err(|e|invalid(format!("Missing Node.js executable in {}: {e}",supplied.display())))?)
-    }else{None};
-    if let Some(node)=node{
-        return node.parent().filter(|bin|bin.file_name().is_some_and(|name|name=="bin"))
-            .and_then(Path::parent).map(Path::to_path_buf).ok_or_else(||invalid("Node executable must belong to a distribution containing bin/node and npm"))
-    }
-    Ok(supplied)
-}
-#[cfg(unix)]
-fn homebrew_prefix(root:&Path)->Option<&Path>{
-    // Only recognize a Node keg under a standard macOS Homebrew prefix.
-    // Never broaden a custom distribution's trust root to its ancestors.
-    for prefix in [Path::new("/opt/homebrew"),Path::new("/usr/local")]{
-        if let Ok(keg)=root.strip_prefix(prefix.join("Cellar")){
-            let mut parts=keg.components();
-            let formula=parts.next().and_then(|part|match part{
-                Component::Normal(name)=>name.to_str(),_=>None,
-            });
-            let is_node=formula.is_some_and(|name|name=="node"||name.strip_prefix("node@")
-                .is_some_and(|major|!major.is_empty()&&major.bytes().all(|b|b.is_ascii_digit())));
-            if is_node&&matches!(parts.next(),Some(Component::Normal(_)))&&parts.next().is_none(){
-                return Some(prefix);
-            }
-        }
-    }
-    None
-}
-#[cfg(unix)]
-fn resolve_npm_cli(root:&Path,brew:Option<&Path>)->io::Result<PathBuf>{
-    let mut candidates=vec![root.join("lib/node_modules/npm/bin/npm-cli.js")];
-    let shared=brew.map(|prefix|prefix.join("lib/node_modules/npm"));
-    if let Some(prefix)=brew{
-        candidates.push(root.join("libexec/lib/node_modules/npm/bin/npm-cli.js"));
-        candidates.push(root.join("bin/npm"));
-        candidates.push(prefix.join("lib/node_modules/npm/bin/npm-cli.js"));
-        candidates.push(prefix.join("bin/npm"));
-    }
-    for candidate in candidates{
-        let npm=match candidate.canonicalize(){
-            Ok(path)=>path,
-            Err(error) if error.kind()==io::ErrorKind::NotFound=>continue,
-            Err(error)=>return Err(error),
-        };
-        // npm may live in Homebrew's shared npm directory or in this exact
-        // keg, but may not redirect to another keg or an arbitrary project.
-        if npm.file_name().is_some_and(|name|name=="npm-cli.js")&&npm.is_file()
-            &&(npm.starts_with(root)||shared.as_ref().is_some_and(|dir|npm.starts_with(dir))){
-            return Ok(npm);
-        }
-        return Err(invalid("npm CLI is outside the trusted Node distribution or Homebrew npm directory"));
-    }
-    Err(invalid(format!("Missing npm CLI in {}",root.display())))
-}
-#[cfg(unix)]
-pub(super) fn validate_source(node_root:&Path)->io::Result<(PathBuf,PathBuf,PathBuf)>{
-    let root=resolve_node_root(node_root)?;
-    let node=root.join("bin/node").canonicalize().map_err(|e|invalid(format!("Missing bin/node in {}: {e}",root.display())))?;
-    let npm=resolve_npm_cli(&root,homebrew_prefix(&root))?;
-    if !node.starts_with(&root)||!node.is_file(){
-        return Err(invalid("Node must be contained in the trusted distribution root"));
-    }
-    let uid=unsafe{libc::geteuid()};
+fn validate_source(root:&Path)->io::Result<(PathBuf,PathBuf,PathBuf)>{
+    let canonical=root.canonicalize()?;
+    if canonical!=root||!root.is_dir(){return Err(invalid("Managed Node release redirected"))}
+    let node=root.join("bin/node");
+    let npm=root.join("lib/node_modules/npm/bin/npm-cli.js");
     for path in [&node,&npm]{
-        for ancestor in path.ancestors(){
-            let meta=fs::metadata(ancestor)?;
-            if (meta.uid()!=0&&meta.uid()!=uid)||meta.mode()&0o022!=0{
-                return Err(invalid("Node distribution path is writable by other users; choose a trusted private or system installation"));
-            }
-        }
+        if path.canonicalize()?!=*path||!path.is_file(){return Err(invalid(format!("Invalid managed Node file {}",path.display())))}
     }
-    Ok((root,node,npm))
+    Ok((canonical,node,npm))
 }
-#[cfg(unix)]
-pub(super) fn candidates()->Vec<PathBuf>{
-    // These are suggestions only; never execute a binary discovered in PATH
-    // until the local owner confirms the resolved distribution.
-    let mut roots=vec![PathBuf::from("/opt/homebrew/opt/node"),PathBuf::from("/usr/local"),PathBuf::from("/usr")];
-    if let Some(path)=std::env::var_os("PATH"){
-        for bin in std::env::split_paths(&path).take(64){
-            roots.push(bin.join("node"));
-        }
-    }
-    // GUI launches do not necessarily inherit the interactive shell's PATH.
-    roots.extend([PathBuf::from("/opt/homebrew/bin/node"),PathBuf::from("/usr/local/bin/node")]);
-    if let Some(home)=std::env::var_os("HOME"){
-        let home=PathBuf::from(home);
-        for (dir,child) in [(home.join(".nvm/versions/node"),""),(home.join(".local/share/fnm/node-versions"),"installation")]{
-            if let Ok(entries)=fs::read_dir(dir){
-                for entry in entries.flatten().take(64){roots.push(entry.path().join(child));}
-            }
-        }
-    }
-    let mut result=Vec::new();
-    for root in roots{
-        if let Ok((root,_,_))=validate_source(&root){
-            if !result.contains(&root){result.push(root);}
-        }
-    }
-    result
-}
-pub(super) async fn install_with_progress(data:&Path,node_root:&Path,version:&str,progress:impl Fn(&'static str))->io::Result<()>{
+pub(super) async fn install_with_progress(data:&Path,version:&str,progress:impl Fn(&'static str))->io::Result<()>{
     #[cfg(unix)]
     if unsafe{libc::geteuid()}==0{return Err(invalid("Install Client Pi as the non-root owner"))}
     if version!="latest"&&!version_ok(version){return Err(invalid("Use latest or an exact stable Pi version"))}
     progress("validating");
-    let (_,node,npm)=validate_source(node_root)?;
     let data=data.canonicalize()?;
     let base=private_base(&data)?;
     let (log,log_path)=tempfile::Builder::new().prefix("pi-install-").suffix(".log").tempfile_in(data.join("logs"))?.keep().map_err(|e|e.error)?;
     let scratch=tempfile::Builder::new().prefix("pi-install-").tempdir_in(data.join("pi"))?;
+    let (node_version,node,npm)=managed_node::ensure(&base,scratch.path(),&log,&log_path,&progress).await?;
     let staged=tempfile::Builder::new().prefix("install-").tempdir_in(&base)?;
     fs::write(scratch.path().join("user.npmrc"),"")?;
     fs::write(scratch.path().join("global.npmrc"),"")?;
@@ -285,26 +191,19 @@ pub(super) async fn install_with_progress(data:&Path,node_root:&Path,version:&st
     run(resolve.args(["install","--package-lock-only"]),&log,&log_path,Duration::from_secs(300),"Resolve official Pi dependencies").await?;
     let lock=read_json(&staged.path().join("package-lock.json"))?;
     let installed=verify_lock(&lock,version)?;
+    if super::client_runtime::is_current(&data,&installed,&node_version){drop(log);let _=fs::remove_file(log_path);return Ok(())}
     progress("installing");
     let mut install=npm_command(&node,&npm,scratch.path(),staged.path())?;
     run(install.arg("ci"),&log,&log_path,Duration::from_secs(600),"Install locked Pi dependencies").await?;
     if read_json(&staged.path().join("package-lock.json"))?!=lock{
         return Err(invalid("npm changed the validated dependency lock"));
     }
-    let target=staged.path().join(if cfg!(windows){"node.exe"}else{"node"});
-    let mut source=fs::File::open(&node)?;
-    let mut output=fs::OpenOptions::new().write(true).create_new(true).open(&target)?;
-    io::copy(&mut source,&mut output)?;
-    output.sync_all()?;
-    drop(output);
-    #[cfg(unix)]
-    fs::set_permissions(&target,fs::Permissions::from_mode(0o700))?;
     progress("verifying");
     check_tree(staged.path())?;
     let entry=inspect(staged.path(),&installed)?;
     #[cfg(windows)]
     windows::prepare_runtime(staged.path(),scratch.path(),&log,&log_path).await?;
-    let runtime=Runtime::new(staged.path().to_path_buf(),entry.clone(),&data)?;
+    let runtime=Runtime::new_managed(staged.path().to_path_buf(),entry.clone(),&data,&node_version)?;
     progress("checking");
     smoke(&runtime).await?;
     super::pi_runner::probe(&runtime).await?;
@@ -317,7 +216,7 @@ pub(super) async fn install_with_progress(data:&Path,node_root:&Path,version:&st
     // A failed selection leaves the old selection untouched. The published
     // generation is not used until explicit selection succeeds.
     progress("publishing");
-    super::client_runtime::select(&data,generation,entry)?;
+    super::client_runtime::select_generation(&data,generation,entry,Some(node_version))?;
     drop(log);
     let _=fs::remove_file(log_path);
     Ok(())
@@ -326,68 +225,6 @@ pub(super) async fn install_with_progress(data:&Path,node_root:&Path,version:&st
 #[cfg(test)]
 mod tests{
     use super::*;
-    #[cfg(unix)]
-    #[test]fn node_path_resolves_distribution_and_symlink_without_executing(){
-        use std::os::unix::fs::symlink;
-        let temp=tempfile::tempdir().unwrap();
-        let base=temp.path().canonicalize().unwrap();
-        let root=base.join("node-dist");let bin=root.join("bin");
-        fs::create_dir_all(&bin).unwrap();
-        fs::write(bin.join("node"),b"not an executable").unwrap();
-        let global=base.join("global/bin");fs::create_dir_all(&global).unwrap();
-        symlink(bin.join("node"),global.join("node")).unwrap();
-        for path in [&root,&bin,&bin.join("node"),&global,&global.join("node")]{
-            assert_eq!(resolve_node_root(path).unwrap(),root);
-        }
-        assert!(resolve_node_root(Path::new("node")).is_err());
-        assert!(resolve_node_root(&base.join("missing")).is_err());
-        // Root normalization is not sufficient to trust a distribution.
-        assert!(validate_source(&root).is_err());
-    }
-    #[cfg(unix)]
-    #[test]fn homebrew_prefix_only_recognizes_standard_node_kegs(){
-        for root in ["/opt/homebrew/Cellar/node/25.6.1","/usr/local/Cellar/node@22/22.15.0"]{
-            assert!(homebrew_prefix(Path::new(root)).is_some());
-        }
-        for root in ["/tmp/Cellar/node/25.6.1","/opt/homebrew/Cellar/other/1.0","/opt/homebrew/Cellar/node/25.6.1/bin","/opt/homebrew/Cellar/node@evil/1.0"]{
-            assert!(homebrew_prefix(Path::new(root)).is_none());
-        }
-    }
-    #[cfg(unix)]
-    #[test]fn homebrew_npm_layouts_and_external_redirects(){
-        use std::os::unix::fs::symlink;
-        let temp=tempfile::tempdir().unwrap();
-        let prefix=temp.path().canonicalize().unwrap();
-        let root=prefix.join("Cellar/node/25.6.1");
-        let bin=root.join("bin");
-        fs::create_dir_all(&bin).unwrap();
-        let shared=prefix.join("lib/node_modules/npm/bin/npm-cli.js");
-        fs::create_dir_all(shared.parent().unwrap()).unwrap();
-        fs::write(&shared,b"npm").unwrap();
-        assert_eq!(resolve_npm_cli(&root,Some(&prefix)).unwrap(),shared);
-        assert!(resolve_npm_cli(&root,None).is_err());
-        fs::remove_file(&shared).unwrap();
-        let bundled=root.join("libexec/lib/node_modules/npm/bin/npm-cli.js");
-        fs::create_dir_all(bundled.parent().unwrap()).unwrap();
-        fs::write(&bundled,b"npm").unwrap();
-        symlink(&bundled,bin.join("npm")).unwrap();
-        assert_eq!(resolve_npm_cli(&root,Some(&prefix)).unwrap(),bundled);
-        fs::remove_file(&bundled).unwrap();
-        fs::remove_file(bin.join("npm")).unwrap();
-        let external=prefix.join("project/npm-cli.js");
-        fs::create_dir_all(external.parent().unwrap()).unwrap();
-        fs::write(&external,b"untrusted").unwrap();
-        symlink(&external,&shared).unwrap();
-        assert!(resolve_npm_cli(&root,Some(&prefix)).is_err());
-        fs::remove_file(&shared).unwrap();
-        let standalone=root.join("lib/node_modules/npm/bin/npm-cli.js");
-        fs::create_dir_all(standalone.parent().unwrap()).unwrap();
-        fs::write(&standalone,b"npm").unwrap();
-        assert_eq!(resolve_npm_cli(&root,None).unwrap(),standalone);
-        fs::remove_file(&standalone).unwrap();
-        symlink(&external,&standalone).unwrap();
-        assert!(resolve_npm_cli(&root,None).is_err());
-    }
     #[test]fn lock_rejects_external_dependencies_and_wrong_versions(){
         let key=format!("node_modules/{PACKAGE}");
         let mut lock=json!({"packages":{"":{},(key):{"version":"1.2.3","resolved":"https://registry.npmjs.org/pi/-/pi-1.2.3.tgz","integrity":"sha512-test"}}});

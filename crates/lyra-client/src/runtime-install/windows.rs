@@ -23,7 +23,7 @@ fn system() -> io::Result<PathBuf> {
 // dependency resolver can recurse indefinitely on such prefixes.
 // Convert only a canonical local drive path at the npm process boundary.
 // Require round-trip identity; never reinterpret an actual UNC/device path.
-fn npm_path(path: &Path) -> io::Result<PathBuf> {
+pub(super) fn npm_path(path: &Path) -> io::Result<PathBuf> {
     let canonical = path.canonicalize()?;
     let mut components = canonical.components();
     let drive = match components.next() {
@@ -128,15 +128,9 @@ pub(crate) fn validate_source(node_root:&Path)->io::Result<(PathBuf,PathBuf,Path
     Ok((root,node,npm))
 }
 
-pub(crate) fn candidates()->Vec<PathBuf>{
-    let mut roots=Vec::new();
-    if let Some(program_files)=env::var_os("ProgramFiles"){roots.push(PathBuf::from(program_files).join("nodejs"));}
-    if let Some(path)=env::var_os("PATH"){roots.extend(env::split_paths(&path).filter(|p|p.is_absolute()).take(64));}
-    let mut result=Vec::new();
-    for root in roots{
-        if let Ok((root,_,_))=validate_source(&root){if !result.contains(&root){result.push(root);}}
-    }
-    result
+pub(super) fn archive_command(scratch:&Path)->io::Result<Command>{
+    let system=system()?;
+    Ok(clean_command(&system.join("System32/tar.exe"),&system,scratch))
 }
 
 pub(super) fn private_base(data:&Path)->io::Result<PathBuf>{

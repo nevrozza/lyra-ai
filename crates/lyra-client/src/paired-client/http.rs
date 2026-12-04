@@ -302,24 +302,19 @@ async fn status(State(state): State<Shared>) -> Result<Json<Value>, ApiError> {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct InstallClientPi{node_root:PathBuf,version:String}
+struct InstallClientPi{}
 async fn install_client_pi(State(state):State<Shared>,Json(input):Json<InstallClientPi>)->Result<StatusCode,ApiError>{
     #[cfg(not(any(unix,windows)))]
     {
-        let _=(state,input.node_root,input.version);
+        let _=(state,input);
         Err((StatusCode::NOT_IMPLEMENTED,"Client Pi installer is not available on this platform".into()))
     }
     #[cfg(any(unix,windows))]
     {
         // This is a separate owner-only /local/ operation, never a tool
         // available to the MCP token, Compute peer, or project agent.
-        let (root,_,_)=super::runtime_install::validate_source(&input.node_root).map_err(failed)?;
-        let (projects,_)=state.projects.view();
-        if projects.as_array().into_iter().flatten().filter_map(|p|p["root"].as_str())
-            .any(|p|lyra_workspace::paths_overlap(&lyra_workspace::path_key(std::path::Path::new(p)),&lyra_workspace::path_key(&root))){
-            return Err(failed("Node distribution must be outside all registered project directories"))
-        }
-        super::client_runtime::start_install(crate::data_directory(),root,input.version).map_err(failed)?;
+        let _=(state,input);
+        super::client_runtime::start_install(crate::data_directory(),"latest".into()).map_err(failed)?;
         Ok(StatusCode::ACCEPTED)
     }
 }

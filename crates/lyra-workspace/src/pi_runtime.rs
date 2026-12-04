@@ -46,21 +46,56 @@ impl Runtime {
     }
 
     pub fn new(root: PathBuf, entry: PathBuf, private_data: &Path) -> io::Result<Self> {
+        Self::open(root,entry,private_data,None)
+    }
+
+    /// A separately provisioned Node release under the same reserved runtime base.
+    /// No arbitrary external executable or symlink is accepted.
+    pub fn new_managed(root: PathBuf, entry: PathBuf, private_data: &Path, version: &str) -> io::Result<Self> {
+        let parts:Vec<_>=version.split('.').collect();
+        if version.len()>32||parts.len()!=3||!parts.iter().all(|p|!p.is_empty()&&p.bytes().all(|b|b.is_ascii_digit())){return Err(denied("Invalid managed Node release"));}
+        Self::open(root,entry,private_data,Some(version))
+    }
+
+    fn open(root: PathBuf, entry: PathBuf, private_data: &Path, version: Option<&str>) -> io::Result<Self> {
         if !root.is_absolute() || entry.as_os_str().is_empty()
             || entry.components().any(|part| !matches!(part, Component::Normal(_))) {
             return Err(denied("Use an absolute trusted Pi runtime directory and a relative CLI entry path"));
         }
         let root = root.canonicalize()?;
-        let node = root.join(if cfg!(windows) { "node.exe" } else { "node" }).canonicalize()?;
+        let node = if let Some(version)=version {
+            let base=root.parent().ok_or_else(||denied("Missing runtime base"))?;
+            let managed=base.join("node");
+            let release=managed.join(version);
+            let bin=if cfg!(windows){release.clone()}else{release.join("bin")};
+            let file=bin.join(if cfg!(windows){"node.exe"}else{"node"});
+            for path in [&managed,&release,&bin,&file] {
+                let meta=fs::symlink_metadata(path)?;
+                if meta.file_type().is_symlink()||path.canonicalize()?!=*path {
+                    return Err(denied("Managed Node path redirected"));
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if meta.uid()!=unsafe{libc::geteuid()}||meta.mode()&0o022!=0{return Err(denied("Managed Node path is not owner-controlled"));}
+                }
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    if meta.file_attributes()&0x400!=0{return Err(denied("Managed Node reparse point refused"));}
+                }
+            }
+            file
+        }else{root.join(if cfg!(windows){"node.exe"}else{"node"}).canonicalize()?};
         let entry = root.join(entry).canonicalize()?;
         if !root.is_dir() || !node.is_file() || !entry.is_file()
-            || !node.starts_with(&root) || !entry.starts_with(&root) {
+            || (version.is_none()&&!node.starts_with(&root)) || !entry.starts_with(&root) {
             return Err(denied("Node executable and Pi CLI must be contained in the trusted runtime"));
         }
         let data = std::path::absolute(private_data)?;
         fs::create_dir_all(&data)?;
         let data = data.canonicalize()?;
-        if crate::paths_overlap(&crate::path_key(&root), &crate::path_key(&data)) {
+        if crate::paths_overlap(&crate::path_key(&root), &crate::path_key(&data)) || crate::paths_overlap(&crate::path_key(&node), &crate::path_key(&data)) {
             return Err(denied("Pi runtime must be separate from Lyra private data"));
         }
         #[cfg(unix)]
@@ -176,6 +211,7 @@ impl<'a> Run<'a> {
 (allow sysctl-read)
 (allow file-read-metadata)
 (allow file-read*
+    (literal (param "NODE"))
     (subpath (param "RUNTIME"))
     (subpath (param "STAGE"))
     (subpath "/System")
@@ -212,8 +248,9 @@ impl<'a> Run<'a> {
         for path in ["/etc/ld.so.cache", "/etc/ld.so.conf", "/etc/localtime"] {
             if Path::new(path).is_file() { command.args(["--ro-bind", path, path]); }
         }
-        command.arg("--ro-bind").arg(&self.runtime.root).arg(&self.runtime.root)
-            .arg("--bind").arg(&self.stage).arg(&self.stage)
+        command.arg("--ro-bind").arg(&self.runtime.root).arg(&self.runtime.root);
+        if !self.runtime.node.starts_with(&self.runtime.root){command.arg("--ro-bind").arg(&self.runtime.node).arg(&self.runtime.node);}
+        command.arg("--bind").arg(&self.stage).arg(&self.stage)
             .arg("--chdir").arg(original.as_std().get_current_dir().unwrap_or(&self.stage))
             .arg("--").arg(&self.runtime.node).args(original.as_std().get_args());
         // The helper uses a private network namespace AND socket/connect

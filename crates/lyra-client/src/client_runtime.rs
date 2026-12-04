@@ -20,7 +20,7 @@ fn generation_ok(value:&str)->bool{
 }
 #[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Selection{generation:String,entry:PathBuf}
+struct Selection{generation:String,entry:PathBuf,#[serde(default,skip_serializing_if="Option::is_none")] node_version:Option<String>}
 fn plain(path:&Path,dir:bool)->io::Result<()>{
     let meta=fs::symlink_metadata(path)?;
     if meta.file_type().is_symlink()||if dir{!meta.is_dir()}else{!meta.is_file()}{
@@ -44,7 +44,7 @@ fn resolve(data:&Path,selection:&Selection)->io::Result<Runtime>{
     plain(&root,true)?;
     let root=root.canonicalize()?;
     if root.parent()!=Some(base.as_path()){return Err(invalid("Client Pi generation redirected"))}
-    Runtime::new(root,selection.entry.clone(),&data)
+    match &selection.node_version{Some(version)=>Runtime::new_managed(root,selection.entry.clone(),&data,version),None=>Runtime::new(root,selection.entry.clone(),&data)}
 }
 fn selection(data:&Path)->io::Result<Option<Selection>>{
     let path=data.join("pi/pi-runtime.json");
@@ -78,9 +78,17 @@ fn selection(data:&Path)->io::Result<Option<Selection>>{
 /// Only the local owner installer or CLI can change the selection, under
 /// the Client process lock. Failed validation never replaces the previous selection.
 pub(super) fn select(data:&Path,generation:String,entry:PathBuf)->io::Result<()>{
-    let selection=Selection{generation,entry};
+    select_generation(data,generation,entry,None)
+}
+pub(super) fn select_generation(data:&Path,generation:String,entry:PathBuf,node_version:Option<String>)->io::Result<()>{
+    let selection=Selection{generation,entry,node_version};
     resolve(data,&selection)?;
     crate::storage::write_json(&data.join("pi/pi-runtime.json"),&selection)
+}
+
+#[cfg(any(unix,windows))]
+pub(super) fn is_current(data:&Path,pi_version:&str,node_version:&str)->bool{
+    selection(data).ok().flatten().is_some_and(|s|s.generation.starts_with(&format!("pi-{pi_version}-"))&&s.node_version.as_deref()==Some(node_version)&&resolve(data,&s).is_ok())
 }
 
 pub(super) fn status(data:&Path)->io::Result<Value>{
@@ -88,7 +96,7 @@ pub(super) fn status(data:&Path)->io::Result<Value>{
     let Some(selection)=selection(data)? else{return Ok(json!({"selected":false,"directory":base}))};
     let runtime=resolve(data,&selection)?;
     Ok(json!({"selected":true,"directory":base,"generation":selection.generation,
-        "entry":selection.entry,"sandbox":runtime.backend()}))
+        "entry":selection.entry,"node_version":selection.node_version,"sandbox":runtime.backend()}))
 }
 
 pub(super) fn selected(data:&Path)->io::Result<Runtime>{
@@ -109,20 +117,12 @@ pub(super) fn owner_status(data:&Path)->Value{
     let mut value=status(data).unwrap_or_else(|error|json!({"selected":false,"error":error.to_string()}));
     value["install_supported"]=json!(cfg!(any(unix,windows)));
     value["install"]=json!(INSTALL.lock().unwrap_or_else(|e|e.into_inner()).clone());
-    #[cfg(any(unix,windows))]
-    {
-        // Do not repeatedly traverse PATH on every UI status poll. These
-        // suggestions are revalidated when the owner starts an install.
-        static CANDIDATES:std::sync::OnceLock<Vec<PathBuf>>=std::sync::OnceLock::new();
-        value["node_roots"]=json!(CANDIDATES.get_or_init(super::runtime_install::candidates));
-    }
-    #[cfg(not(any(unix,windows)))]
-    {value["node_roots"]=json!([]);}
+
     value
 }
 
 #[cfg(any(unix,windows))]
-pub(super) fn start_install(data:PathBuf,node_root:PathBuf,version:String)->io::Result<()>{
+pub(super) fn start_install(data:PathBuf,version:String)->io::Result<()>{
     let mut state=INSTALL.lock().map_err(|_|invalid("Pi installer state unavailable"))?;
     if state.busy{return Err(invalid("Pi installation already in progress"))}
     *state=InstallState{busy:true,phase:Some("validating"),requested_version:Some(version.clone()),error:None};
@@ -133,7 +133,7 @@ pub(super) fn start_install(data:PathBuf,node_root:PathBuf,version:String)->io::
     tokio::spawn(async move{
         let result=tokio::task::spawn_blocking(move||{
             let reactor=tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-            reactor.block_on(super::runtime_install::install_with_progress(&data,&node_root,&version,|phase|{
+            reactor.block_on(super::runtime_install::install_with_progress(&data,&version,|phase|{
                 INSTALL.lock().unwrap_or_else(|e|e.into_inner()).phase=Some(phase);
             }))
         }).await;
@@ -151,6 +151,12 @@ pub(super) fn start_install(data:PathBuf,node_root:PathBuf,version:String)->io::
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn managed_selection_records_node_version_and_keeps_old_selection_readable(){
+        let old:Selection=serde_json::from_value(json!({"generation":"pi-old","entry":"cli.js"})).unwrap();
+        assert!(old.node_version.is_none());
+        let new:Selection=serde_json::from_value(json!({"generation":"pi-new","entry":"cli.js","node_version":"24.10.0"})).unwrap();
+        assert_eq!(new.node_version.as_deref(),Some("24.10.0"));
+    }
     #[test]fn generation_is_a_single_fixed_directory_name(){
         for value in ["pi-1.2.3-abc","pi-test"]{assert!(generation_ok(value))}
         for value in ["pi-","../pi-test","pi-a/b","pi-a\\b","pi-a:stream","other","pi-💥"]{

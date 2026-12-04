@@ -108,12 +108,9 @@ enum Command {
     Projects,
     /// Select a previously provisioned trusted Pi generation in the reserved runtime directory.
     SelectPiRuntime { generation: String, entry: PathBuf },
-    /// Install official Pi into a fresh private runtime using an existing Node distribution.
+    /// Install official Pi and a shared managed Node LTS release.
     #[cfg(any(unix,windows))]
     InstallPiRuntime {
-        /// Absolute root of a trusted Node distribution containing Node and npm.
-        #[arg(long)]
-        node_root: PathBuf,
         /// latest or an exact stable release.
         #[arg(long, default_value = "latest")]
         version: String,
@@ -339,7 +336,7 @@ fn main() -> io::Result<()> {
         }
         Command::SelectPiRuntime {generation,entry} => client_runtime::select(&data,generation,entry),
         #[cfg(any(unix,windows))]
-        Command::InstallPiRuntime {node_root,version} => runtime.block_on(runtime_install::install(&data,&node_root,&version)),
+        Command::InstallPiRuntime {version} => runtime.block_on(runtime_install::install(&data,&version)),
         Command::PiRuntimeStatus => {
             println!("{}",serde_json::to_string_pretty(&client_runtime::status(&data)?)?);
             Ok(())

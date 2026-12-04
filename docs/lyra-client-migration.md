@@ -481,10 +481,11 @@ The launcher does not install firewall rules, VPN settings, SSH keys,
 or system-wide permission changes.
 
 Compute now provides inference only; all Pi setup happens on Client.
-Install the official package from Client's System → Pi Runtime panel using
-a trusted installed Node.js/npm distribution. On Windows the installer
-prepares a fresh portable runtime generation and grants AppContainer
-read/execute only on that tree. It requires the protected CLI and extension
+Install or check for updates from Client's Settings → Pi Runtime panel.
+The installer manages the official Node.js LTS and Pi package itself.
+Node releases are shared between Pi generations; no system Node is required.
+On Windows the installer grants AppContainer read/execute only on the
+managed Node release and newly prepared Pi generation. It requires the protected CLI and extension
 readiness checks to succeed before changing selection. No old Compute
 runtime migration or raw Pi fallback is performed.
 
