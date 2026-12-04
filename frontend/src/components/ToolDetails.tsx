@@ -1,5 +1,5 @@
 import {memo,useMemo,useState,useRef,useLayoutEffect} from 'react';
-import type {Delegation,Message,ToolWireStream} from '../api/types';
+import type {Delegation,Message,ReadRequestTrace,ToolWireStream} from '../api/types';
 import {livePreview,savedPreview,codeLanguage,toolFields,actionLabel,toolExecutionDuration} from '../state/tool-preview';
 import {CopyAction,MessageTime,MessageUsage,useHistoryDisclosure} from './MessageMeta';
 function Output({label,text,clipped=false,error=false}:{label:string;text:string;clipped?:boolean;error?:boolean}){
@@ -21,6 +21,26 @@ function WireDetails({stream}:{stream:ToolWireStream}){
   </div>;
 }
 const statuses:Record<string,[string,string]>={pending:['…','Ожидает результата'],ok:['✓','Готово'],error:['×','Ошибка'],cancelled:['–','Остановлено'],unknown:['?','Неизвестно']};
+function readRange(request:ReadRequestTrace){
+  try{
+    const args=JSON.parse(request.arguments??'{}');
+    if(args.for_delete===true)return 'Проверка для удаления';
+    const offset=Number.isSafeInteger(args.offset)&&args.offset>0?args.offset:1;
+    if(Number.isSafeInteger(args.limit)&&args.limit>0)return 'Строки '+offset+'–'+(offset+args.limit-1);
+    return offset===1?'Весь файл':'С строки '+offset;
+  }catch{return 'Диапазон не указан в предпросмотре';}
+}
+function readCount(requests:ReadRequestTrace[]|undefined){
+  if(!requests||requests.length<2)return '';
+  const errors=requests.filter(r=>r.status==='error').length;
+  return ' · Запросов: '+requests.length+(errors?' · Ошибок: '+errors:'');
+}
+function ReadRequests({requests}:{requests:ReadRequestTrace[]}){
+  return <div className="tool-technical-content">{requests.map((request,index)=><details className="tool-technical" key={request.id}><summary>{index+1}. {readRange(request)} · {request.phase==='generating'?'Подготовка':request.phase==='queued'?'Ожидает':request.phase==='executing'?'Читается':(statuses[request.status]??statuses.unknown)[1]}{request.execution_ms!=null?' · '+duration(request.execution_ms):''}</summary>
+    {request.arguments!=null&&<Output label="Аргументы" text={request.arguments}/>}
+    {request.result!=null&&<Output label="Результат (предпросмотр)" text={request.result} error={request.status==='error'}/>}
+  </details>)}</div>;
+}
 export const SavedTool=memo(function SavedTool({message}:{message:Message}){
   const tool=message.tool!;
   const [open,setOpen]=useHistoryDisclosure('tool:'+tool.id,false),[technical,setTechnical]=useHistoryDisclosure('technical:'+tool.id,false);
@@ -32,8 +52,8 @@ export const SavedTool=memo(function SavedTool({message}:{message:Message}){
   const commandTool=['run_command','start_background_command','bash','run_sandboxed_check','run_sandboxed_build'].includes(tool.name);
   const command=view&&commandTool?typeof view.args?.command==='string'?view.args.command:view.target:undefined;
   return <details className="project-tool" data-status={tool.status} open={open} onToggle={event=>setOpen(event.currentTarget.open)}>
-    <summary><span className="project-tool-label"><span className="project-tool-name">{actionLabel(tool.name)}</span>{tool.target&&!commandTool&&<span className="project-tool-target" title={tool.target}>{tool.target}</span>}</span>{tool.status==='ok'?(toolExecutionDuration(tool.execution_ms)!=null&&<span className="project-tool-duration" title="Время выполнения инструмента">{toolExecutionDuration(tool.execution_ms)}</span>):<span className="project-tool-duration">{status}</span>}<span className="project-tool-indicator" role="img" aria-label={status} title={status}>{mark}</span></summary>
-    {view&&<div className="project-tool-body">
+    <summary><span className="project-tool-label"><span className="project-tool-name">{actionLabel(tool.name)+readCount(tool.read_requests)}</span>{tool.target&&!commandTool&&<span className="project-tool-target" title={tool.target}>{tool.target}</span>}</span>{tool.status==='ok'?(toolExecutionDuration(tool.execution_ms)!=null&&<span className="project-tool-duration" title="Время выполнения инструмента">{toolExecutionDuration(tool.execution_ms)}</span>):<span className="project-tool-duration">{status}</span>}<span className="project-tool-indicator" role="img" aria-label={status} title={status}>{mark}</span></summary>
+    {open&&tool.read_requests&&tool.read_requests.length>1?<div className="project-tool-body"><ReadRequests requests={tool.read_requests}/></div>:view&&<div className="project-tool-body">
       {view.target&&['mkdir','copy_skill_resource','ls'].includes(tool.name)&&<p className="tool-path">{view.target}</p>}
 
       {view.text!==undefined?<CodeBlock target={view.target} text={view.text} clipped={view.truncated}/>:readCode?<CodeBlock target={view.target} text={view.output!} clipped={view.outputClipped}/>:view.edit&&<><p className="tool-inline-status">Замен: {view.edit.total}</p>{view.edit.replacements.map((replacement,index)=><div className="tool-diff" key={index}><h4>Замена {index+1}{!replacement.truncated&&' · +'+replacement.after.split('\n').length+' −'+replacement.before.split('\n').length}</h4>{(['before','after'] as const).map(side=><div key={side} className="tool-diff-part" data-side={side}><span>{side==='before'?'Было':'Стало'}</span><pre><code>{replacement[side]}</code></pre></div>)}{replacement.truncated&&<p className="tool-code-note">Показана часть замены.</p>}</div>)}{view.edit.total>view.edit.replacements.length&&<p className="tool-inline-status">Остальные замены не вошли в предпросмотр.</p>}</>}
@@ -53,10 +73,10 @@ export const LiveToolPreview=memo(function LiveToolPreview({tool,metadataOnly=fa
   const [open,setOpen]=useState(file),[technical,setTechnical]=useState(false);
   const view=useMemo(()=>livePreview(tool),[tool]);
   const elapsed=tool.generation_ms;
-  const title=actionLabel(tool.name)+(view.target&&file?' · '+view.target:!['run_command','bash','run_sandboxed_check','run_sandboxed_build','start_background_command'].includes(tool.name)&&view.target?' · '+view.target:'');
+  const title=actionLabel(tool.name)+readCount(tool.read_requests)+(view.target&&file?' · '+view.target:!['run_command','bash','run_sandboxed_check','run_sandboxed_build','start_background_command'].includes(tool.name)&&view.target?' · '+view.target:'');
   const edit=tool.name==='edit'&&tool.phase!=='generating'?savedPreview({id:tool.id,name:tool.name,target:view.target,status:'pending',arguments:(tool.preview??'')+(tool.preview_truncated?'\n… (вывод сокращён)':'')}).edit:undefined;
   return <details className="live-tool" open={open} onToggle={e=>setOpen(e.currentTarget.open)} data-phase={tool.phase}>
     <summary><span className="live-tool-icon" aria-hidden="true"/><span className="live-tool-title"><span className="live-tool-name" title={title}>{title}</span><span className="live-tool-state">{tool.phase==='generating'?(file?'Подготовка содержимого'+(tool.argument_bytes>0?' · '+size(tool.argument_bytes):'')+(tool.wire_stream?' · '+tool.wire_stream.fragments+' фрагм.':''):'Подготовка действия'):tool.phase==='queued'?'Ожидает выполнения':tool.phase==='returned'?(toolExecutionDuration(tool.execution_ms)??''):'Выполнение инструмента'}</span></span>{!metadataOnly&&<span className="disclosure-chevron" aria-hidden="true"/>}</summary>
-    {open&&!metadataOnly&&<div className="live-tool-body">{tool.name==='write'?<CodeBlock target={view.target} text={view.text} clipped={tool.preview_truncated} live/>:edit?<><p className="tool-inline-status">Замен: {edit.total}</p>{edit.replacements.map((replacement,index)=><div className="tool-diff" key={index}><h4>Замена {index+1}</h4>{(['before','after'] as const).map(side=><div key={side} className="tool-diff-part" data-side={side}><span>{side==='before'?'Было':'Стало'}</span><pre><code>{replacement[side]}</code></pre></div>)}{replacement.truncated&&<p className="tool-code-note">Показана часть замены.</p>}</div>)}</>:tool.name==='edit'&&tool.phase==='generating'?<><p className="tool-inline-status">{view.text?view.label:'Ожидаем содержимое замены…'}</p><CodeBlock target={view.target} text={view.text} clipped={tool.preview_truncated} live/></>:null}<details className="tool-technical" open={technical} onToggle={e=>setTechnical(e.currentTarget.open)}><summary>Технические детали</summary>{technical&&<div className="tool-technical-content"><p className="secondary">{tool.name} · {size(tool.argument_bytes)}{elapsed!=null?' · Аргументы: '+duration(elapsed):''}{tool.execution_ms!=null?' · Вызов: '+duration(tool.execution_ms):''}</p>{tool.wire_stream&&<WireDetails stream={tool.wire_stream}/>}{tool.preview!=null?<Output label="Аргументы" text={tool.preview} clipped={tool.preview_truncated}/>:<p className="secondary">Предпросмотр аргументов недоступен.</p>}</div>}</details></div>}
+    {open&&!metadataOnly&&<div className="live-tool-body">{tool.read_requests&&tool.read_requests.length>1?<ReadRequests requests={tool.read_requests}/>:tool.name==='write'?<CodeBlock target={view.target} text={view.text} clipped={tool.preview_truncated} live/>:edit?<><p className="tool-inline-status">Замен: {edit.total}</p>{edit.replacements.map((replacement,index)=><div className="tool-diff" key={index}><h4>Замена {index+1}</h4>{(['before','after'] as const).map(side=><div key={side} className="tool-diff-part" data-side={side}><span>{side==='before'?'Было':'Стало'}</span><pre><code>{replacement[side]}</code></pre></div>)}{replacement.truncated&&<p className="tool-code-note">Показана часть замены.</p>}</div>)}</>:tool.name==='edit'&&tool.phase==='generating'?<><p className="tool-inline-status">{view.text?view.label:'Ожидаем содержимое замены…'}</p><CodeBlock target={view.target} text={view.text} clipped={tool.preview_truncated} live/></>:null}<details className="tool-technical" open={technical} onToggle={e=>setTechnical(e.currentTarget.open)}><summary>Технические детали</summary>{technical&&<div className="tool-technical-content"><p className="secondary">{tool.name} · {size(tool.argument_bytes)}{elapsed!=null?' · Аргументы: '+duration(elapsed):''}{tool.execution_ms!=null?' · Вызов: '+duration(tool.execution_ms):''}</p>{tool.wire_stream&&<WireDetails stream={tool.wire_stream}/>}{tool.preview!=null?<Output label="Аргументы" text={tool.preview} clipped={tool.preview_truncated}/>:<p className="secondary">Предпросмотр аргументов недоступен.</p>}</div>}</details></div>}
   </details>;
 });
