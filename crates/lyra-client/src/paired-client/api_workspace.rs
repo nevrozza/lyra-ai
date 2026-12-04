@@ -291,6 +291,13 @@ impl ProjectTools<'_,'_>{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn group_context_tools_cannot_select_another_group_or_write_in_review(){
+        assert!(validate_args("read_group_context",&json!({}),true).is_ok());
+        assert!(validate_args("read_group_context",&json!({"group_id":"other"}),false).is_err());
+        assert!(validate_args("update_group_context",&json!({"revision":0,"text":"notes"}),false).is_ok());
+        assert!(validate_args("update_group_context",&json!({"revision":0,"text":"notes"}),true).is_err());
+        assert!(validate_args("update_group_context",&json!({"revision":0,"text":"notes","group_id":"other"}),false).is_err());
+    }
     #[test]fn deletion_is_work_only_and_relative(){
         let args=json!({"path":"src/old.rs","kind":"file"});
         assert!(validate_args("delete",&args,false).is_ok());

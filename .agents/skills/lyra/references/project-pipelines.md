@@ -26,6 +26,10 @@ Call create_chat_group. Example schema (replace IDs with discovered values):
 
 Use parallel:true only for independent branches on distinct eligible nodes and with project permission. Default false is serial; overlapping groups must all opt in. Dependencies refer to earlier chat keys. At most 16 initial chats. The result contains visible group and chat IDs. Await with await_chat_group using client_project_id and group_id. get_chat_group reads current states and latest handoffs. An empty chats array creates an empty group (parallel:false).
 
+## Shared group notes
+
+Set optional context in create_chat_group to seed the shared CONTEXT.md before dispatch. Include only common verified decisions and interfaces, not each chat's individual instructions. The limit is 8192 UTF-8 bytes. Get and update with get_group_context and update_group_context (project/group IDs, exact revision and complete text). On conflict reread and merge. Work receives the latest snapshot on execution, and grouped workers can read or update via dedicated tools; Review is read-only. Chat receives a snapshot at admission. Existing group retries never overwrite its memory. No complete histories are shared between different chats.
+
 ## Continue a conversation
 
 Use get_project_chats with client_project_id, optionally chat_id, to discover groups, chats and recent history. create_chat creates an empty chat in a project or group with client_project_id, optional group_id, name and a stable 32-character lowercase hex chat_id. Then call send_chat_message with client_project_id, chat_id, a stable message_id, node_id, model, message and role. Reuse the actual chat_id for follow-up. Supply the returned chat row id and latest_message.message_id to await_chat_message, together with client_project_id. New message IDs are for new messages, not replaying uncertain effects. MCP sends Work messages; Client UI also supports ordinary Chat mode.

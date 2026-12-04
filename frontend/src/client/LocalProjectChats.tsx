@@ -1,6 +1,7 @@
 import {Fragment,useEffect,useLayoutEffect,useRef,useState,type CSSProperties} from 'react';
 import {useQueries,useQuery} from '@tanstack/react-query';
 import {Dialog} from '../components/Dialog';
+import {GroupContextDialog} from './GroupContextDialog';
 import {Chevron} from '../components/PanelCollapse';
 import {ProjectTreeMenu} from '../components/ProjectTreeMenu';
 import {TreeIcon} from '../components/ProjectTreeIcon';
@@ -43,6 +44,7 @@ function TreeStatus({chats}:{chats:ChatRow[]}){
 }
 export function LocalProjectChats({status,visible,compact}:{status?:Status;visible:boolean;compact:boolean}){
  const [adding,setAdding]=useState(false),[settings,setSettings]=useState<string>();
+ const [contextGroup,setContextGroup]=useState<{project:string;id:string;name:string;readOnly:boolean}>();
  const [archiveView,setArchiveView]=useState(()=>stored('archive',false)),[archiveError,setArchiveError]=useState('');
  const settingsProject=status?.projects.find(p=>p.id===settings);
  const [projectId,setProject]=useState(''),[selected,setSelected]=useState<Record<string,Selection>>({});
@@ -216,6 +218,7 @@ export function LocalProjectChats({status,visible,compact}:{status?:Status;visib
         {projectGroups.map(g=>{const members=chats.filter(c=>c.group_id===g.id),expanded=groupOpen(p.id,g.id);return <div className="client-conversation-group" key={g.id}>
          <div className="react-project-heading client-group-heading"><button type="button" className="react-project-toggle" aria-expanded={expanded} title={g.name} onClick={()=>setGroupOpen(p.id,g.id,!expanded)}><span className="client-tree-label"><TreeIcon kind="group"/><span>{g.name}</span></span><TreeStatus chats={members}/><Chevron/></button>
          <ProjectTreeMenu name={g.name} disabled={pending} onAdd={!archiveView?()=>beginCreate({project:p.id,kind:'chat',group:g.id}):undefined}>
+          <button type="button" onClick={()=>setContextGroup({project:p.id,id:g.id,name:g.name,readOnly:!p.enabled||!!g.archived})}>CONTEXT.md</button>
           {!archiveView?<><button type="button" disabled={pending} onClick={()=>beginCreate({project:p.id,kind:'chat',group:g.id})}>Новый чат</button><button type="button" disabled={pending} onClick={()=>void changeArchive(p.id,'archive',{group_id:g.id})}>Архивировать</button></>:<>
           {p.enabled&&<button type="button" disabled={pending} onClick={()=>void changeArchive(p.id,'restore',{group_id:g.id,children_only:!g.archived})}>Восстановить</button>}
           <button type="button" className="project-delete-action" disabled={pending} onClick={()=>void changeArchive(p.id,'delete',{group_id:g.id,children_only:p.enabled&&!g.archived})}>Удалить</button></>}
@@ -292,5 +295,5 @@ export function LocalProjectChats({status,visible,compact}:{status?:Status;visib
     </form>}
    </article>
   </div>
- </section>{creating&&visible&&<Dialog title={creating.kind==='group'?'Новая группа':'Новый чат'} busy={pending} onClose={()=>{setCreating(undefined);setError('');}}><form className="react-editor-body" onSubmit={e=>{e.preventDefault();void create();}}><label>Название<input autoFocus aria-label="Название" maxLength={120} value={name} disabled={pending||!!createAttempt.current} onChange={e=>setName(e.target.value)}/></label>{error&&<p className="settings-feedback" data-error="true">{error}</p>}<div className="react-composer-actions"><button type="submit" disabled={pending||!name.trim()}>{createAttempt.current&&!pending?'Повторить запрос':'Создать'}</button><button type="button" className="unload" disabled={pending} onClick={()=>{setCreating(undefined);setError('');}}>Отмена</button></div></form></Dialog>}{adding&&visible&&<CreateProjectDialog onClose={()=>setAdding(false)} onCreated={id=>{selectProject(id);setAdding(false);}}/>}{settingsProject&&status&&visible&&<ProjectSettingsDialog key={settingsProject.id} status={status} project={settingsProject} onClose={()=>setSettings(undefined)}/>}</>;
+ </section>{contextGroup&&visible&&<GroupContextDialog key={contextGroup.project+":"+contextGroup.id} projectId={contextGroup.project} groupId={contextGroup.id} name={contextGroup.name} readOnly={contextGroup.readOnly} onClose={()=>setContextGroup(undefined)}/>}{creating&&visible&&<Dialog title={creating.kind==='group'?'Новая группа':'Новый чат'} busy={pending} onClose={()=>{setCreating(undefined);setError('');}}><form className="react-editor-body" onSubmit={e=>{e.preventDefault();void create();}}><label>Название<input autoFocus aria-label="Название" maxLength={120} value={name} disabled={pending||!!createAttempt.current} onChange={e=>setName(e.target.value)}/></label>{error&&<p className="settings-feedback" data-error="true">{error}</p>}<div className="react-composer-actions"><button type="submit" disabled={pending||!name.trim()}>{createAttempt.current&&!pending?'Повторить запрос':'Создать'}</button><button type="button" className="unload" disabled={pending} onClick={()=>{setCreating(undefined);setError('');}}>Отмена</button></div></form></Dialog>}{adding&&visible&&<CreateProjectDialog onClose={()=>setAdding(false)} onCreated={id=>{selectProject(id);setAdding(false);}}/>}{settingsProject&&status&&visible&&<ProjectSettingsDialog key={settingsProject.id} status={status} project={settingsProject} onClose={()=>setSettings(undefined)}/>}</>;
 }

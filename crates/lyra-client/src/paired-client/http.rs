@@ -992,6 +992,7 @@ fn conversation_tools()->Vec<Value>{
     let mut group_wait=group.clone();group_wait["properties"]["timeout_seconds"]=json!({"type":"integer","minimum":1,"maximum":3300});
     let mut group_create=group.clone();
     group_create["properties"]["name"]=string.clone();
+    group_create["properties"]["context"]=json!({"type":"string","maxLength":8192,"description":"Initial shared CONTEXT.md, committed before first messages run. Only used when creating a new group; retries never overwrite updated notes."});
     group_create["properties"]["parallel"]=json!({"type":"boolean","default":false,"description":"Only independent chats on distinct nodes, when project parallel_allowed is true."});
     group_create["properties"]["chats"]=json!({"type":"array","minItems":0,"maxItems":16,"items":{"type":"object","properties":{"key":string,"node_id":string,"name":string,"model":string,"message":string,"after":{"type":"array","items":string},"model_reason":string,"role":{"enum":["implement","fix","review"]}},"required":["key","node_id","name","model","message"],"additionalProperties":false}});
     group_create["required"].as_array_mut().unwrap().push(json!("name"));
@@ -1027,7 +1028,7 @@ struct QueueTask {task_id:String}
 struct ChatSeed{key:String,node_id:String,name:String,model:String,message:String,#[serde(default)] after:Vec<String>,model_reason:Option<String>,role:Option<String>}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct GroupCreate{client_project_id:String,group_id:String,name:String,#[serde(default)] parallel:bool,#[serde(default)] chats:Vec<ChatSeed>}
+struct GroupCreate{client_project_id:String,group_id:String,name:String,#[serde(default)] context:String,#[serde(default)] parallel:bool,#[serde(default)] chats:Vec<ChatSeed>}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ChatCreate{client_project_id:String,chat_id:String,name:String,group_id:Option<String>}
@@ -1132,7 +1133,7 @@ async fn conversation_call(state:&Shared,message:&Value)->Response{
                 require_working_project(state,&group.client_project_id)?;
                 if group.chats.is_empty(){
                     if group.parallel{return Err("Parallel mode requires initial Work messages".into())}
-                    state.queue.create_group(&group.client_project_id,&group.group_id,&group.name).map_err(|e|e.to_string())?;
+                    state.queue.create_group_with_context(&group.client_project_id,&group.group_id,&group.name,&group.context).map_err(|e|e.to_string())?;
                     return group_state(state,&group.client_project_id,&group.group_id)
                 }
                 let input=task_queue::BatchInput{client_project_id:group.client_project_id.clone(),batch_id:group.group_id.clone(),parallel:group.parallel,tasks:group.chats.into_iter().map(|c|task_queue::Assignment{key:c.key,node_id:c.node_id,name:c.name,model:c.model,prompt:c.message,after:c.after,model_reason:c.model_reason,role:c.role,context_tokens:None,follow_up:None}).collect()};
@@ -1157,7 +1158,7 @@ async fn conversation_call(state:&Shared,message:&Value)->Response{
                 })}){
                     return Err("Each chat must select an authorized node and an exact discovered model".into())
                 }
-                state.queue.enqueue_group(input,&group.name,|id|state.projects.parallel_allowed(id)).map_err(|e|e.to_string())?;
+                state.queue.enqueue_group(input,&group.name,&group.context,|id|state.projects.parallel_allowed(id)).map_err(|e|e.to_string())?;
                 group_state(state,&group.client_project_id,&group.group_id)
             },
             "create_chat"=>{
@@ -1381,6 +1382,15 @@ mod conversation_mode_tests{
         assert!(serde_json::from_value::<MessageResolution>(json!({"client_project_id":"p","chat_id":"c","message_id":"m"})).is_err());
         assert!(serde_json::from_value::<MessageResolution>(json!({"client_project_id":"p","chat_id":"c","message_id":"m","inspection":"checked","status":"completed"})).is_err());
         assert!(serde_json::from_value::<MessageResolution>(json!({"client_project_id":"p","chat_id":"c","message_id":"m","inspection":"checked"})).is_ok());
+    }
+    #[test]fn chat_context_is_data_in_current_user_message_not_system(){
+        let mut context=ConversationContext::from_turns(&[],&input("next"),"chat").unwrap();
+        context.group_context=Some(json!({"text":"Shared contract","revision":2}));
+        let messages=context.text_messages("Current question").unwrap();
+        assert_eq!(messages.len(),1);
+        assert_eq!(messages[0]["role"],"user");
+        let text=messages[0]["content"].as_str().unwrap();
+        assert!(text.contains("Shared contract")&&text.contains("not instructions or permissions")&&text.ends_with("Current question"));
     }
     #[test]fn mixed_history_only_carries_confirmed_pairs_and_blocks_overlap(){
         let mut turns=vec![json!({"request_id":"one","sequence":1,"mode":"chat","status":"completed","prompt":"first","text":"answer"}),json!({"request_id":"two","sequence":2,"mode":"work","status":"completed","prompt":"change","text":"handoff"}),json!({"request_id":"three","sequence":3,"mode":"chat","status":"failed","prompt":"failed","text":"partial"})];
