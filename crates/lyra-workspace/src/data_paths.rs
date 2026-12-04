@@ -34,6 +34,10 @@ pub fn macos_client_root() -> std::io::Result<PathBuf> {
     let exe = std::env::current_exe()?.canonicalize()?;
     let (root, bundled) = macos_root_for_exe(&exe)?;
     if bundled {
+        let root_meta=fs::symlink_metadata(&root)?;
+        if !root_meta.is_dir() || root_meta.uid()!=unsafe{libc::geteuid()} || root_meta.mode()&0o077!=0 {
+            return Err(std::io::Error::other("Lyra portable folder must be a real owner-private directory"));
+        }
         let marker = root.join(".lyra-client-portable");
         let meta = fs::symlink_metadata(&marker).map_err(|_| std::io::Error::other(
             "Keep Lyra Client.app in its generated portable folder; move the whole folder, not only the app"))?;

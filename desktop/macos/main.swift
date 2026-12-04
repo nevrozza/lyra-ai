@@ -21,6 +21,7 @@ final class ClientApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
     }
     private var pendingUpdate: (stage: URL, revision: String)?
     private var startupInProgress = true
+    private var portableReady = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         installMenu()
@@ -42,9 +43,9 @@ final class ClientApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
         let mode=(attrs?[.posixPermissions] as? NSNumber)?.intValue
         let markerOwner=(markerAttrs?[.ownerAccountID] as? NSNumber)?.intValue
         let markerMode=(markerAttrs?[.posixPermissions] as? NSNumber)?.intValue
-        guard attrs?[.type] as? FileAttributeType == .typeDirectory,
+        guard (attrs?[.type] as? FileAttributeType) == .typeDirectory,
               owner == uid, let permissions=mode, permissions & 0o077 == 0,
-              markerAttrs?[.type] as? FileAttributeType == .typeRegular,
+              (markerAttrs?[.type] as? FileAttributeType) == .typeRegular,
               markerOwner == uid, let markerPermissions=markerMode, markerPermissions & 0o077 == 0,
               (markerAttrs?[.size] as? NSNumber)?.intValue == 21,
               (markerAttrs?[.referenceCount] as? NSNumber)?.intValue == 1,
@@ -54,6 +55,7 @@ final class ClientApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
             fail("Keep Lyra Client.app inside its private portable folder. Move the entire macos-client folder, not just the app, or rebuild it from source.")
             return
         }
+        portableReady = true
         showStatus("Checking for updates…\nAn available update is built before starting Lyra Client.")
         localStatus("Checking for updates…")
         window.makeKeyAndOrderFront(nil)
@@ -109,13 +111,13 @@ final class ClientApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
     }
 
     @objc private func checkUpdates(_ sender: Any?) {
-        guard !quitting, !startupInProgress else { return }
+        guard portableReady, !quitting, !startupInProgress else { return }
         updater.checkManually()
     }
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         if menuItem.action == #selector(checkUpdates(_:)) {
-            return !quitting && !startupInProgress
+            return portableReady && !quitting && !startupInProgress
         }
         return true
     }
@@ -356,7 +358,7 @@ final class ClientApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
         ownerURL = nil
         web?.stopLoading()
         web = nil
-        showStatus(message + "\n\nQuit and reopen Lyra Client. For detailed diagnostics, use the existing CLI launcher.")
+        showStatus(message + "\n\nQuit and reopen Lyra Client. For detailed diagnostics, run the bundled lyra-client executable from Terminal.")
         closeInput()
     }
 

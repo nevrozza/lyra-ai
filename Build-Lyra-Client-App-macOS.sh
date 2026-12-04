@@ -46,7 +46,7 @@ mkdir -p "$output"
 chmod 700 "$output"
 marker="$output/.lyra-client-portable"
 if [[ -e "$marker" || -L "$marker" ]]; then
-    [[ -f "$marker" && ! -L "$marker" && -O "$marker" && "$(cat "$marker")" == lyra-client-portable ]] ||
+    [[ -f "$marker" && ! -L "$marker" && -O "$marker" && "$(stat -f '%Lp:%l:%z' "$marker")" == "600:1:21" && "$(cat "$marker")" == lyra-client-portable ]] ||
         { echo "Invalid portable folder marker." >&2; exit 1; }
 else
     (set -o noclobber; printf 'lyra-client-portable\n' > "$marker")
