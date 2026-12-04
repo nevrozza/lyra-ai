@@ -292,7 +292,7 @@
 
 /* The sidebar is a companion link, not a separate settings card. */
 .client-mcp-actions{column-gap:12px;row-gap:8px;}
-.client-sidebar-link{display:inline-flex;align-items:center;gap:4px;padding:4px 0;color:var(--muted);font-size:.82rem;text-decoration:none;}
-.client-sidebar-link:visited{color:var(--muted);}
-.client-sidebar-link:hover,.client-sidebar-link:focus-visible{color:var(--text);text-decoration:underline;text-underline-offset:3px;}
-.client-sidebar-link svg{flex:none;}
+
+.client-mcp-actions .client-sidebar-copy{display:inline-flex;align-items:center;gap:6px;border-color:transparent;background:transparent;color:var(--muted);font-size:.82rem;white-space:normal;text-align:left;}
+.client-mcp-actions .client-sidebar-copy:hover:not(:disabled){color:var(--text);background:var(--surface-hover);border-color:transparent;}
+.client-sidebar-copy svg{flex:none;}

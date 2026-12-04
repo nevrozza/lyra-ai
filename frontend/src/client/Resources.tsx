@@ -71,6 +71,17 @@ export function ClientMcp({status}:{status?:Status}){
   const [config,setConfig]=useState('');
   const [error,setError]=useState('');
   const [pending,setPending]=useState(false);
+  const [copyState,setCopyState]=useState<'idle'|'copied'|'failed'>('idle');
+  const sidebarUrl=new URL('/?view=sidebar',location.origin).href;
+  useEffect(()=>{
+    if(copyState!=='copied')return;
+    const timeout=window.setTimeout(()=>setCopyState('idle'),1800);
+    return()=>window.clearTimeout(timeout);
+  },[copyState]);
+  async function copySidebar(){
+    try{await navigator.clipboard.writeText(sidebarUrl);setCopyState('copied');}
+    catch{setCopyState('failed');}
+  }
   useEffect(()=>{if(!status)setConfig('');},[Boolean(status)]);
   async function reveal(){
     if(!status||pending)return;setPending(true);setError('');
@@ -81,8 +92,9 @@ export function ClientMcp({status}:{status?:Status}){
     {status&&config&&<pre className="react-message-text">{config}</pre>}
     <div className="react-composer-actions client-mcp-actions">
       {status&&config?<button className="unload" onClick={()=>setConfig('')}>Скрыть</button>:<button className="unload" disabled={!status||pending} onClick={()=>void reveal()}>Показать настройки подключения</button>}
-      <a className="client-sidebar-link" href="/?view=sidebar" target="_blank" rel="noopener noreferrer" title="Открыть компактный интерфейс проектов и чатов">Боковая панель<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M7 17 17 7M7 7h10v10"/></svg></a>
+      <button type="button" className="unload client-sidebar-copy" onClick={()=>void copySidebar()} title="Скопировать адрес компактного интерфейса проектов и чатов"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{copyState==='copied'?<path d="m5 12 4 4L19 6"/>:<><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></>}</svg><span role="status">{copyState==='copied'?'Ссылка скопирована':'Скопировать ссылку на боковую панель'}</span></button>
     </div>
+    {copyState==='failed'&&<label className="secondary">Не удалось скопировать автоматически. Скопируй адрес вручную:<input aria-label="Адрес боковой панели" readOnly value={sidebarUrl} onFocus={e=>e.currentTarget.select()}/></label>}
     {error&&<p className="settings-feedback" data-error="true">{error}</p>}
   </div></section>;
 }
