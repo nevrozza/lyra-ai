@@ -135,7 +135,7 @@ fn preview_text(text:&str,limit:usize)->(&str,bool){
 }
 fn file_preview(name:&str)->bool{matches!(name,"write"|"edit"|"read"|"mkdir"|"delete"|"prepare_write"|"ls")}
 fn preview_row(id:&str,name:&str,args:&Value)->Value{
-    let mut row=json!({"id":id,"name":name,"phase":"queued","status":"pending","argument_bytes":0,"target":""});
+    let mut row=json!({"id":id,"kind":"tool","name":name,"phase":"queued","status":"pending","argument_bytes":0,"target":""});
     if file_preview(name){
         let raw=args.to_string();let (preview,clipped)=preview_text(&raw,16384);
         row["preview"]=json!(preview);row["preview_truncated"]=json!(clipped);row["argument_bytes"]=json!(raw.len());
@@ -143,27 +143,52 @@ fn preview_row(id:&str,name:&str,args:&Value)->Value{
     }
     row
 }
-fn add_preview(rows:&mut Vec<Value>,row:Value){
-    if rows.len()>=8{rows.remove(0);}
-    rows.push(row);
+// UI rows are ordered by the actual Pi content-block sequence. Keep every
+// action in the admitted run; storage pressure may shorten bodies, not limit
+// the number of cards to a recent tail.
+fn row_id(round:usize,index:usize)->String{format!("round-{round}-block-{index}")}
+fn text_row(round:usize,index:usize,kind:&str,text:&str,phase:&str)->Value{
+    let (body,truncated)=preview_text(text,16384);
+    json!({"id":row_id(round,index),"round":round,"kind":kind,"phase":phase,"body":body,"body_truncated":truncated})
+}
+fn put_row(rows:&mut Vec<Value>,row:Value){
+    if let Some(i)=rows.iter().position(|v|v["id"]==row["id"]){rows[i]=row;}else{rows.push(row);}
 }
 fn update_draft_preview(out:&mut Output,update:&Value,round:usize){
-    let Some(index)=update["contentIndex"].as_u64().filter(|i|*i<128) else{return};
-    let Some(block)=update["partial"]["content"].as_array().and_then(|a|a.get(index as usize)) else{return};
-    let Some(name)=block["name"].as_str().filter(|n|matches!(*n,"write"|"edit")) else{return};
-    let id=format!("draft-{round}-{index}");
-    let row=if let Some(i)=out.ui_tools.iter().position(|v|v["id"]==id){&mut out.ui_tools[i]}else{
-        add_preview(&mut out.ui_tools,json!({"id":id,"name":name,"phase":"generating","status":"pending","target":"","argument_bytes":0,"preview":"","preview_truncated":false}));
-        out.ui_tools.last_mut().expect("preview")
-    };
-    if let Some(delta)=update["delta"].as_str(){
-        let old=row["preview"].as_str().unwrap_or_default();
-        let size=row["argument_bytes"].as_u64().unwrap_or_default().saturating_add(delta.len() as u64);
-        let mut raw=old.to_owned();
-        if row["preview_truncated"]!=true{let (part,clipped)=preview_text(delta,16384usize.saturating_sub(raw.len()));raw.push_str(part);row["preview_truncated"]=json!(clipped);}
-        row["preview"]=json!(raw);row["argument_bytes"]=json!(size);
+    let Some(index)=update["contentIndex"].as_u64().and_then(|i|usize::try_from(i).ok()).filter(|i|*i<128) else{return};
+    let Some(block)=update["partial"]["content"].as_array().and_then(|a|a.get(index)) else{return};
+    let id=row_id(round,index);
+    match update["type"].as_str(){
+        Some("thinking_start"|"thinking_delta"|"thinking_end"|"text_start"|"text_delta"|"text_end")=>{
+            let kind=if update["type"].as_str().unwrap_or_default().starts_with("thinking"){"thinking"}else{"text"};
+            let body=block[kind].as_str().unwrap_or_default();
+            if !body.is_empty(){put_row(&mut out.ui_tools,text_row(round,index,kind,body,"generating"));}
+        }
+        Some("toolcall_start"|"toolcall_delta"|"toolcall_end")=>{
+            let Some(name)=block["name"].as_str() else{return};
+            let row=if let Some(i)=out.ui_tools.iter().position(|v|v["id"]==id){&mut out.ui_tools[i]}else{
+                out.ui_tools.push(json!({"id":id,"round":round,"kind":"tool","name":name,"phase":"generating","status":"pending","target":"","argument_bytes":0,"preview_truncated":false}));
+                out.ui_tools.last_mut().expect("preview")
+            };
+            row["name"]=json!(name);
+            if file_preview(name){
+                if let Some(delta)=update["delta"].as_str(){
+                    let old=row["preview"].as_str().unwrap_or_default();
+                    let size=row["argument_bytes"].as_u64().unwrap_or_default().saturating_add(delta.len() as u64);
+                    let mut raw=old.to_owned();
+                    if row["preview_truncated"]!=true{let (part,clipped)=preview_text(delta,16384usize.saturating_sub(raw.len()));raw.push_str(part);row["preview_truncated"]=json!(clipped);}
+                    row["preview"]=json!(raw);row["argument_bytes"]=json!(size);
+                }
+                if let Some(path)=block["arguments"]["path"].as_str(){row["target"]=json!(preview_text(path,1024).0);}
+            }else{
+                // Never retain an external tool's argument fragments if the
+                // provider changes the partially streamed function name.
+                if let Some(fields)=row.as_object_mut(){fields.remove("preview");fields.remove("preview_truncated");}
+                row["target"]=json!("");row["argument_bytes"]=json!(0);
+            }
+        }
+        _=>{},
     }
-    if let Some(path)=block["arguments"]["path"].as_str(){row["target"]=json!(preview_text(path,1024).0);}
 }
 #[test]
 fn file_previews_are_bounded_and_exclude_external_arguments(){
@@ -174,12 +199,24 @@ fn file_previews_are_bounded_and_exclude_external_arguments(){
     assert!(row["preview"].is_null());assert!(!row.to_string().contains("secret"));
 }
 fn confirmed_previews(out:&mut Output,message:&Value,round:usize){
-    out.ui_tools.retain(|row|row["phase"]!="generating");
-    for block in message["content"].as_array().into_iter().flatten().filter(|b|b["type"]=="toolCall"){
-        let (Some(id),Some(name))=(block["id"].as_str(),block["name"].as_str())else{continue};
-        let mut row=preview_row(&format!("round-{round}-{id}"),name,&block["arguments"]);
-        row["call_id"]=json!(id);
-        add_preview(&mut out.ui_tools,row);
+    // Replace only this round's streaming drafts with authoritative blocks;
+    // earlier thinking, messages and tool results stay in their exact order.
+    out.ui_tools.retain(|row|row["round"]!=json!(round)||row["phase"]!="generating");
+    for (index,block) in message["content"].as_array().into_iter().flatten().enumerate(){
+        match block["type"].as_str(){
+            Some(kind @ ("thinking"|"text"))=>{
+                if let Some(body)=block[kind].as_str().filter(|s|!s.is_empty()){
+                    put_row(&mut out.ui_tools,text_row(round,index,kind,body,"returned"));
+                }
+            },
+            Some("toolCall")=>{
+                let (Some(id),Some(name))=(block["id"].as_str(),block["name"].as_str())else{continue};
+                let mut row=preview_row(&row_id(round,index),name,&block["arguments"]);
+                row["round"]=json!(round);row["call_id"]=json!(id);
+                put_row(&mut out.ui_tools,row);
+            },
+            _=>{},
+        }
     }
 }
 fn append(target:&mut String,delta:&str)->io::Result<()>{
@@ -450,7 +487,7 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
                 }
                 Some("message_update")=>{
                     let update=&event["assistantMessageEvent"];
-                    if cap.work&&matches!(update["type"].as_str(),Some("toolcall_start"|"toolcall_delta")){update_draft_preview(&mut out,update,guard.rounds);publish(&out);}
+                    if cap.work{update_draft_preview(&mut out,update,guard.rounds);publish(&out);}
                     if let Some(delta)=update["delta"].as_str(){
                         match update["type"].as_str(){
                             Some("text_delta")=>append(&mut out.text,delta)?,
@@ -461,13 +498,22 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
                     }
                 }
                 Some("message_end") if event["message"]["role"]=="assistant"=>{
-                    guard.assistant(&event["message"],cap)?;
+                    if let Err(error)=guard.assistant(&event["message"],cap){
+                        if cap.work&&error.get_ref().is_some_and(|e|e.is::<RejectedToolBatch>()){
+                            confirmed_previews(&mut out,&event["message"],guard.rounds);
+                            for row in out.ui_tools.iter_mut().filter(|v|v["round"]==json!(guard.rounds)&&v["kind"]=="tool"&&v["phase"]=="queued"){
+                                row["phase"]=json!("returned");row["status"]=json!("error");row["result"]=json!(format!("Not executed: {error}"));
+                            }
+                        }
+                        return Err(error)
+                    }
                     if cap.work{confirmed_previews(&mut out,&event["message"],guard.rounds);}
                     final_message(&mut out,&event["message"],cap.work)?;publish(&out);
                 }
                 Some("agent_end")=>{
                     guard.settled()?;
                     ended=true;
+                    out.phase=Some("finishing");publish(&out);
                     if legacy{rpc_send(process.stdin(),json!({"type":"get_state"})).await.map_err(invalid)?;}
                 }
                 _=>{},
@@ -481,7 +527,7 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
         // Stop the confined process before importing any history. A lost
         // engine stream is reconciled, never replayed on another node.
         let idle=pi_broker::idle_timeout(&error);
-        if idle{out.phase=Some("inference_idle_cleanup");publish(&out);}
+        out.phase=Some(if idle{"inference_idle_cleanup"}else{"finishing"});publish(&out);
         process.terminate_protected().await.map_err(invalid)?;
         broker.drain().await?;
         if spec.history.is_some(){run.commit_history()?;}
@@ -660,6 +706,24 @@ pub(super) async fn run_chat(runtime:&Runtime,handle:Handle,project:&str,chat:&s
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn timeline_preserves_all_actions_and_interleaved_thinking(){
+        let mut out=Output::default();
+        for round in 1..=12{
+            let draft=json!({"type":"thinking_delta","contentIndex":0,"partial":{"content":[{"type":"thinking","thinking":format!("thinking {round}")}]}});
+            update_draft_preview(&mut out,&draft,round);
+            confirmed_previews(&mut out,&json!({"content":[{"type":"thinking","thinking":format!("thinking {round}")},tool_call("call_0","read",json!({"path":format!("{round}.rs")}))]}),round);
+            let row=out.ui_tools.last_mut().unwrap();row["phase"]=json!("returned");row["status"]=json!("ok");
+        }
+        confirmed_previews(&mut out,&json!({"content":[{"type":"text","text":"Done"}]}),13);
+        assert_eq!(out.ui_tools.len(),25);
+        assert_eq!(out.ui_tools[0]["body"],"thinking 1");
+        assert_eq!(out.ui_tools[1]["target"],"1.rs");
+        assert_eq!(out.ui_tools[22]["body"],"thinking 12");
+        assert_eq!(out.ui_tools[23]["target"],"12.rs");
+        assert_eq!(out.ui_tools[24]["body"],"Done");
+        let ids=out.ui_tools.iter().map(|v|v["id"].as_str().unwrap()).collect::<BTreeSet<_>>();
+        assert_eq!(ids.len(),25);
+    }
     #[test]fn native_history_continues_only_after_the_previous_sequence(){
         let checkpoint=Checkpoint{generation:1,sequence:3};
         assert_eq!(session_generation(Some(&checkpoint),4,true).unwrap(),(1,true));
