@@ -54,8 +54,8 @@ if ($env:OS -ne 'Windows_NT') { throw 'Build on Windows.' }
 $arch = $env:PROCESSOR_ARCHITEW6432
 if (!$arch) { $arch = $env:PROCESSOR_ARCHITECTURE }
 switch ($arch) {
-    'AMD64' { $rustTarget = 'x86_64-pc-windows-msvc'; $rid = 'win-x64' }
-    'ARM64' { $rustTarget = 'aarch64-pc-windows-msvc'; $rid = 'win-arm64' }
+    'AMD64' { $rustTarget = 'x86_64-pc-windows-msvc' }
+    'ARM64' { $rustTarget = 'aarch64-pc-windows-msvc' }
     default { throw "Unsupported architecture: $arch" }
 }
 # The OS already includes the .NET Framework 4.x WinForms compiler.

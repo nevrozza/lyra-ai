@@ -1,5 +1,6 @@
-//! Common loopback owner UI boundary. An owner URL has a separate ephemeral
-//! bearer secret in the fragment, never sent to the server or compute peer.
+//! Common loopback owner UI boundary. Browser sessions redeem an owner-issued
+//! one-use code; legacy interactive CLI URLs remain supported. Neither credential
+//! is sent to a compute peer.
 use std::{io::{self, IsTerminal}, net::SocketAddr, sync::Mutex, time::{Duration,Instant}};
 use axum::{http::{HeaderMap, StatusCode, Method, header}, extract::Request, response::{Response, IntoResponse}};
 use crate::client_pairing::Token;
@@ -129,6 +130,24 @@ mod browser_tests {
         assert_eq!(owner.redeem_browser_ticket(&h).unwrap_err(),StatusCode::FORBIDDEN);
         h.insert(header::ORIGIN,"http://127.0.0.1:8787".parse().unwrap());
         assert_eq!(owner.redeem_browser_ticket(&h).unwrap(),owner.token.expose());
+        assert_eq!(owner.redeem_browser_ticket(&h).unwrap_err(),StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn replacement_and_expiry_invalidate_old_browser_codes() {
+        let owner=Owner::new("127.0.0.1:8787".parse().unwrap()).unwrap();
+        let old=owner.browser_code().unwrap();
+        let new=owner.browser_code().unwrap();
+        let mut h=HeaderMap::new();
+        h.insert(header::HOST,"127.0.0.1:8787".parse().unwrap());
+        h.insert(header::ORIGIN,"http://127.0.0.1:8787".parse().unwrap());
+        h.insert(header::AUTHORIZATION,format!("Bearer {old}").parse().unwrap());
+        assert_eq!(owner.redeem_browser_ticket(&h).unwrap_err(),StatusCode::UNAUTHORIZED);
+        h.insert(header::AUTHORIZATION,format!("Bearer {new}").parse().unwrap());
+        {
+            let mut pending=owner.browser_ticket.lock().unwrap();
+            pending.as_mut().unwrap().1=Instant::now();
+        }
         assert_eq!(owner.redeem_browser_ticket(&h).unwrap_err(),StatusCode::UNAUTHORIZED);
     }
 }

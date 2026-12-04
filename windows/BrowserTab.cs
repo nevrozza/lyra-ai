@@ -19,7 +19,7 @@ namespace LyraTray
             {
                 foreach (AutomationElement browser in AutomationElement.RootElement.FindAll(TreeScope.Children, browserClasses))
                 {
-                    IntPtr window = SelectInWindow(browser, lyraTabs, title);
+                    IntPtr window = SelectInWindow(browser, lyraTabs);
                     if (window != IntPtr.Zero) return window;
                 }
             }
@@ -28,7 +28,7 @@ namespace LyraTray
             return IntPtr.Zero;
         }
 
-        private static IntPtr SelectInWindow(AutomationElement browser, Condition lyraTabs, string expectedTitle)
+        private static IntPtr SelectInWindow(AutomationElement browser, Condition lyraTabs)
         {
             try
             {
@@ -60,13 +60,6 @@ namespace LyraTray
         {
             if (IsIconic(window)) ShowWindowAsync(window, 9); // SW_RESTORE
             if (!SetForegroundWindow(window)) FlashWindow(window, true);
-        }
-
-        private static bool HasTitle(string windowTitle, string tabTitle)
-        {
-            return windowTitle == tabTitle ||
-                windowTitle.StartsWith(tabTitle + " - ", StringComparison.Ordinal) ||
-                windowTitle.StartsWith(tabTitle + " \u2014 ", StringComparison.Ordinal);
         }
 
         [DllImport("user32.dll")]
