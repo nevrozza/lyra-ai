@@ -34,6 +34,7 @@ export default async function (pi) {
                 streamSimple(model, context, { ...options, fetch, maxRetries: 0, cacheRetention: "none" }),
         });
     }
+    const groupContext = remote && !textOnly && process.env.LYRA_PI_GROUP_CONTEXT === "1";
     const clientSkills = remote && !textOnly && process.env.LYRA_PI_CLIENT_SKILLS === "1";
     const nativeChecks = remote && process.env.LYRA_PI_NATIVE_CHECKS === "1";
     const review = process.env.LYRA_PI_REVIEW === "1" && !textOnly;
@@ -123,6 +124,7 @@ export default async function (pi) {
         const definitions = [
             ["read", "Read a remote file, recording its version. Set for_delete=true to inspect a file including binary data without returning contents; only authorizes deletion, not editing.", Type.Object({ path, offset: Type.Optional(Type.Integer({ minimum: 1 })), limit: Type.Optional(Type.Integer({ minimum: 1 })), for_delete:Type.Optional(Type.Boolean()) })],
             ["ls", "List a remote directory. Use . for the workspace root.", Type.Object({ path })],
+            ...(groupContext ? [["read_group_context","Read current shared CONTEXT.md and its revision for this chat group only.",Type.Object({})], ...(!review ? [["update_group_context","Replace shared Markdown using the current revision. On conflict reread and merge; preserve other workers notes. Keep only verified relevant facts, no secrets. Maximum 8192 UTF-8 bytes.",Type.Object({revision:Type.Integer({minimum:0}),text:Type.String({maxLength:8192})})]] : [])] : []),
             ...(clientSkills ? [["load_skill","Read an enabled Client skill manifest or relative UTF-8 package resource. Offset is a byte position; use next_offset to continue. No binary copies or script execution.",Type.Object({name:Type.String(),resource:Type.Optional(Type.String()),offset:Type.Optional(Type.Integer({minimum:0}))})]] : []),
             ...(clientMcp ? [
                 ["list_mcp_tools","List owner-verified Client MCP tools and complete argument schemas without launching a server.",Type.Object({})],
@@ -148,7 +150,7 @@ export default async function (pi) {
                     if (!result.ok) throw new Error([result.message || result.error || "Guarded operation rejected", result.guidance, result.loop_warning].filter(Boolean).join("\n"));
                     const content = result.image
                         ? [{ type: "image", data: result.image, mimeType: result.mime }]
-                        : [{ type: "text", text: ["load_skill","list_mcp_tools","call_mcp_tool"].includes(name) ? JSON.stringify(result) : name === "read" ? result.text : name === "ls" ? JSON.stringify(result.entries) + (result.truncated ? "\n[Listing truncated]" : "") : name === "prepare_write" ? "Reserved " + args.path + " for " + args.intent + "; no file changed. Generate the targeted mutation now." : name === "delete" ? "Deleted " + args.path : "Updated " + args.path }];
+                        : [{ type: "text", text: ["load_skill","list_mcp_tools","call_mcp_tool","read_group_context","update_group_context"].includes(name) ? JSON.stringify(result) : name === "read" ? result.text : name === "ls" ? JSON.stringify(result.entries) + (result.truncated ? "\n[Listing truncated]" : "") : name === "prepare_write" ? "Reserved " + args.path + " for " + args.intent + "; no file changed. Generate the targeted mutation now." : name === "delete" ? "Deleted " + args.path : "Updated " + args.path }];
                     return { content: result.loop_warning ? [...content, {type: "text", text: result.loop_warning}] : content, details: {} };
                 },
             });
@@ -266,7 +268,7 @@ export default async function (pi) {
         }
     }
     const tools = ["read", "grep", "find", "ls", "run_command", "load_skill", "finish_task"];
-    const expected = textOnly ? [] : remote ? ["read", "ls", "finish_task", ...(clientSkills ? ["load_skill"] : []), ...(clientMcp ? ["list_mcp_tools","call_mcp_tool"] : []), ...(nativeChecks ? ["run_sandboxed_check"] : []), ...(nativeBuilds ? ["run_sandboxed_build"] : []), ...(!review ? ["write", "edit", "mkdir", "delete"] : []), ...(prepareWrite ? ["prepare_write"] : [])] : review ? [...tools, ...reviewTools] : [...tools, "write", "edit", ...(guardedWrite ? ["mkdir", "copy_skill_resource"] : []), ...(codeMode ? ["codemode"] : [])];
+    const expected = textOnly ? [] : remote ? ["read", "ls", "finish_task", ...(groupContext ? ["read_group_context", ...(!review ? ["update_group_context"] : [])] : []), ...(clientSkills ? ["load_skill"] : []), ...(clientMcp ? ["list_mcp_tools","call_mcp_tool"] : []), ...(nativeChecks ? ["run_sandboxed_check"] : []), ...(nativeBuilds ? ["run_sandboxed_build"] : []), ...(!review ? ["write", "edit", "mkdir", "delete"] : []), ...(prepareWrite ? ["prepare_write"] : [])] : review ? [...tools, ...reviewTools] : [...tools, "write", "edit", ...(guardedWrite ? ["mkdir", "copy_skill_resource"] : []), ...(codeMode ? ["codemode"] : [])];
     async function verifyTools() {
         await pi.setActiveTools([...expected, ...pi.getActiveTools().filter(isMcpTool)]);
         const active = pi.getActiveTools();
