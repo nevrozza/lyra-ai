@@ -16,3 +16,10 @@ test('task details do not invent missing execution evidence',()=>{
  assert.match(taskDetailLines({status:'completed',diagnostics:{work:{confirmed_mutations:0}}}).join(' '),/0/);
  assert.equal(contextLabel('compacted'),'История чата сжата.');
 });
+
+test('truncated edit preview retains a partial replacement when possible',()=>{
+ const view=savedPreview({id:'partial',name:'edit',status:'unknown',arguments:'{"edits":[{"oldText":"old","newText":"new incomplete\n… (вывод сокращён)'});
+ assert.equal(view.edit?.replacements[0]?.before,'old');
+ assert.equal(view.edit?.replacements[0]?.after,'new incomplete');
+ assert.equal(view.edit?.replacements[0]?.truncated,true);
+});

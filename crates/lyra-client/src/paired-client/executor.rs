@@ -26,11 +26,11 @@ pub(super) async fn execute_pi(
         let stop=std::sync::atomic::AtomicBool::new(false);
         let mut prompt=work.prompt;
         prompt.push_str("\n\nReturn the final handoff with changed paths, actual checks and unresolved requirements. Report only checks actually performed using authorized tools.");
-        let mut last_publish:Option<std::time::Instant>=None;let mut last_tools=Vec::new();let mut last_previews=Vec::new();
+        let mut last_publish:Option<std::time::Instant>=None;let mut last_tools=Vec::new();
         access.run_pi(&runtime,handle,&scope.project_id,&work.assignment.model,&prompt,&stop,|part|{
-            if last_tools!=part.tool_activity||last_previews!=part.ui_tools||last_publish.is_none_or(|last|last.elapsed()>=Duration::from_millis(150)){
+            if last_tools!=part.tool_activity||last_publish.is_none_or(|last|last.elapsed()>=Duration::from_millis(150)){
                 queue_for_worker.publish_work_preview(&work.id,&work.assignment.node_id,&part.text,&part.reasoning,&part.tool_activity,&part.ui_tools);
-                last_tools.clone_from(&part.tool_activity);last_previews.clone_from(&part.ui_tools);last_publish=Some(std::time::Instant::now());
+                last_tools.clone_from(&part.tool_activity);last_publish=Some(std::time::Instant::now());
             }
         })
     }).await;
@@ -51,12 +51,12 @@ pub(super) async fn execute_api(
         let mut prompt=work.prompt;
         prompt.push_str("\n\nReturn a concise handoff: completed work, exact changed paths, actual checks, remaining blockers. Do not claim tests ran; this adapter has no native command capability.");
         let mut last_publish:Option<std::time::Instant>=None;
-        let mut last_tools=Vec::new();let mut last_previews=Vec::new();
+        let mut last_tools=Vec::new();
         let stop=std::sync::atomic::AtomicBool::new(false);
         let publish=|part:&super::api_stream::Output|{
-                if last_tools!=part.tool_activity||last_previews!=part.ui_tools||last_publish.is_none_or(|last|last.elapsed()>=Duration::from_millis(150)){
+                if last_tools!=part.tool_activity||last_publish.is_none_or(|last|last.elapsed()>=Duration::from_millis(150)){
                     queue_for_worker.publish_work_preview(&work.id,&work.assignment.node_id,&part.text,&part.reasoning,&part.tool_activity,&part.ui_tools);
-                    last_tools.clone_from(&part.tool_activity);last_previews.clone_from(&part.ui_tools);
+                    last_tools.clone_from(&part.tool_activity);
                     last_publish=Some(std::time::Instant::now());
                 }
             };

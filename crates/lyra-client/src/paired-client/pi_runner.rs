@@ -166,7 +166,7 @@ fn update_draft_preview(out:&mut Output,update:&Value,round:usize){
     if let Some(path)=block["arguments"]["path"].as_str(){row["target"]=json!(preview_text(path,1024).0);}
 }
 fn confirmed_previews(out:&mut Output,message:&Value){
-    out.ui_tools.retain(|row|!row["id"].as_str().is_some_and(|id|id.starts_with("draft-")));
+    out.ui_tools.retain(|row|row["phase"]!="generating");
     for block in message["content"].as_array().into_iter().flatten().filter(|b|b["type"]=="toolCall"){
         let (Some(id),Some(name))=(block["id"].as_str(),block["name"].as_str())else{continue};
         add_preview(&mut out.ui_tools,preview_row(id,name,&block["arguments"]));
