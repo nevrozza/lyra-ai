@@ -110,7 +110,7 @@ fn finish_local(queue:&Queue,id:&str,node:&str,adapter:&str,result:Result<io::Re
         Err(_)=>queue.unknown(id,"Client worker terminated unexpectedly; inspect local files before owner resolution. Do not replay."),
     };
     queue.clear_progress(id);
-    queue.clear_stop(id);
+    if recorded.is_ok(){queue.clear_stop(id);}
     recorded
 }
 
@@ -132,6 +132,19 @@ mod tests{
         assert!(q.claim_pi(&n,&projects,&models,|_,_|true).unwrap().is_none());
         q.abandon_api(&work.id,|_|true).unwrap();
         assert!(q.claim_pi(&n,&projects,&models,|_,_|true).unwrap().is_some());
+    }
+    #[test]fn cancellation_receipt_requires_confirmed_cleanup(){
+        for confirmed in [true,false]{
+            let d=tempfile::tempdir().unwrap();let q=Queue::open(d.path()).unwrap();
+            let p="a".repeat(32);let n=format!("pc:{}","b".repeat(64));
+            let input=serde_json::from_value(json!({"client_project_id":p,"batch_id":"test","tasks":[{"key":"a","node_id":n,"name":"A","model":"test","prompt":"Implement"}]})).unwrap();
+            q.enqueue_allowed(input,|_|true).unwrap();
+            let work=q.claim_pi(&n,&std::collections::BTreeSet::from([p.clone()]),&["test".into()],|_,_|true).unwrap().unwrap();
+            q.request_cancel(&work.id).unwrap();
+            let error=if confirmed{io::Error::other(super::super::pi_runner::SettledCancellation)}else{io::Error::other("Unconfirmed cleanup")};
+            finish_local(&q,&work.id,&n,"pi",Ok(Err(error))).unwrap();
+            assert_eq!(q.snapshot(Some(&p),None,false)[0]["tasks"][0]["status"],if confirmed{"cancelled"}else{"unknown"});
+        }
     }
     #[test]fn local_executor_requires_confirmed_completion(){
         let d=tempfile::tempdir().unwrap();let q=Queue::open(d.path()).unwrap();
