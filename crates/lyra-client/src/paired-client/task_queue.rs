@@ -76,7 +76,7 @@ struct Recovery{source:String,inspection:String,original_error:Option<String>}
 struct Batch {input:BatchInput,tasks:Vec<Task>}
 #[derive(Clone,Default,Deserialize,Serialize)]
 #[serde(deny_unknown_fields)]
-struct Data {batches:Vec<Batch>,#[serde(default)] chats:Vec<LocalChat>,#[serde(default)] groups:Vec<LocalGroup>}
+struct Data {batches:Vec<Batch>,#[serde(default)] chats:Vec<LocalChat>,#[serde(default)] groups:Vec<LocalGroup>,#[serde(default,skip_serializing_if="BTreeSet::is_empty")] deleted_chats:BTreeSet<(String,String)>,#[serde(default,skip_serializing_if="BTreeSet::is_empty")] deleted_groups:BTreeSet<(String,String)>}
 #[derive(Clone,Debug,Deserialize,Serialize)]
 #[serde(deny_unknown_fields)]
 struct LocalGroup{project:String,id:String,name:String,parallel:bool,#[serde(default)] archived:bool}
@@ -283,6 +283,7 @@ impl Queue {
                 if b.input!=input||d.groups.iter().any(|g|g.project==input.client_project_id&&g.id==input.batch_id&&g.name!=name){return Err(invalid("Group ID already belongs to a different conversation group"))}
                 return Ok((view(d,b,true),false))
             }
+            if d.deleted_groups.contains(&(input.client_project_id.clone(),input.batch_id.clone())){return Err(invalid("Conversation group was deleted; use a new group ID"))}
             if d.groups.iter().any(|g|g.project==input.client_project_id&&g.id==input.batch_id){return Err(invalid("Group ID already belongs to an existing conversation group"))}
             if d.groups.len()>=MAX_CHATS{return Err(invalid("Conversation group capacity reached"))}
             if input.parallel&&!allowed(&input.client_project_id){return Err(invalid("Parallel execution disabled by the project owner; submit a serial graph instead"))}
@@ -357,6 +358,7 @@ impl Queue {
                 if g.name!=name{return Err(invalid("Group ID already belongs to another group"))}
                 return Ok((chat_view(d,project,None)?,false))
             }
+            if d.deleted_groups.contains(&(project.into(),id.into())){return Err(invalid("Conversation group was deleted; use a new group ID"))}
             if d.batches.iter().any(|b|b.input.client_project_id==project&&b.input.batch_id==id){return Err(invalid("Group ID already belongs to another group"))}
             if d.groups.len()>=MAX_CHATS{return Err(invalid("Conversation group capacity reached"))}
             d.groups.push(LocalGroup{project:project.into(),id:id.into(),name:name.into(),parallel:false,archived:false});
@@ -373,6 +375,7 @@ impl Queue {
                 if c.project!=project||c.name!=name||group.is_some_and(|g|c.group_id.as_deref()!=Some(g)){return Err(invalid("Chat ID already belongs to a different conversation"))}
                 return Ok((chat_view(d,project,Some(id))?,false))
             }
+            if d.deleted_chats.contains(&(project.into(),id.into())){return Err(invalid("Conversation was deleted; use a new chat ID"))}
             if d.chats.len()>=MAX_CHATS{return Err(invalid("Local conversation capacity reached"))}
             if let Some(g)=group{if !chat_view(d,project,None)?["groups"].as_array().is_some_and(|groups|groups.iter().any(|row|row["id"]==g&&row["archived"]!=true)){return Err(invalid("Unknown conversation group"))}}
             d.chats.push(LocalChat{id:id.into(),project:project.into(),name:name.into(),group_id:group.map(str::to_owned),archived:false,turns:vec![]});
@@ -433,6 +436,11 @@ impl Queue {
                 let c=d.chats.iter_mut().find(|c|c.project==project&&c.id==id).ok_or_else(||invalid("Unknown conversation"))?;
                 c.archived=archived;
             }else if let Some(id)=group{
+                if !d.groups.iter().any(|g|g.project==project&&g.id==id){
+                    let b=d.batches.iter().find(|b|b.input.client_project_id==project&&b.input.batch_id==id).ok_or_else(||invalid("Unknown group"))?;
+                    if d.groups.len()>=MAX_CHATS{return Err(invalid("Conversation group capacity reached"))}
+                    d.groups.push(LocalGroup{project:project.into(),id:id.into(),name:id.into(),parallel:b.input.parallel,archived:false});
+                }
                 let g=d.groups.iter_mut().find(|g|g.project==project&&g.id==id).ok_or_else(||invalid("Unknown group"))?;
                 if !children_only{g.archived=archived;}
                 if children_only{for c in d.chats.iter_mut().filter(|c|c.project==project&&c.group_id.as_deref()==Some(id)){c.archived=archived;}}
@@ -449,6 +457,15 @@ impl Queue {
     pub(super) fn delete_history(&self,project:&str,chats:&BTreeSet<String>,groups:&BTreeSet<String>,whole:bool)->io::Result<()>{
         self.change(|d|{
             archive_idle(d,project)?;
+            if whole{
+                d.deleted_chats.retain(|(p,_)|p!=project);
+                d.deleted_groups.retain(|(p,_)|p!=project);
+            }else{
+                // Retain only opaque IDs, not names, prompts or results, so
+                // a delayed MCP retry cannot resurrect deleted work.
+                d.deleted_chats.extend(chats.iter().map(|id|(project.into(),id.clone())));
+                d.deleted_groups.extend(groups.iter().map(|id|(project.into(),id.clone())));
+            }
             d.chats.retain(|c|c.project!=project||(!whole&&!chats.contains(&c.id)));
             d.groups.retain(|g|g.project!=project||(!whole&&!groups.contains(&g.id)));
             let retained:BTreeSet<_>=d.chats.iter().filter(|c|c.project==project).flat_map(|c|c.turns.iter().map(|t|(t.batch_id.clone(),t.task_index))).collect();
@@ -879,6 +896,34 @@ mod tests{
         assert!(q.claim(&pc,&BTreeMap::from([(p,7)])).unwrap().is_none());
         q.abandon_api(&work.id,|_|true).unwrap();
         let view=q.snapshot(None,None,false);assert_eq!(view[0]["tasks"][0]["status"],"failed");assert_eq!(view[0]["tasks"][1]["status"],"blocked");
+    }
+    #[test]fn archive_preserves_history_and_deletion_cannot_replay_group(){
+        let dir=tempfile::tempdir().unwrap();let q=Queue::open(dir.path()).unwrap();
+        let batch=input();let p=batch.client_project_id.clone();let node=batch.tasks[0].node_id.clone();
+        let initial=q.enqueue(batch.clone()).unwrap();
+        let first=initial["tasks"][0]["chat_id"].as_str().unwrap().to_owned();
+        let second=initial["tasks"][1]["chat_id"].as_str().unwrap().to_owned();
+        assert!(q.set_archive(&p,Some("test"),None,true,false).is_err());
+        for text in ["first","second"]{
+            let work=q.claim_pi(&node,&BTreeSet::from([p.clone()]),&["test".into()],|_,_|true).unwrap().unwrap();
+            q.record_api(&work.id,&node,true,json!({"text":text}),None).unwrap();
+        }
+        q.set_archive(&p,Some("test"),None,true,false).unwrap();
+        assert!(q.send_chat(ChatSend{project_id:p.clone(),chat_id:first.clone(),request_id:"new".into(),node_id:node.clone(),model:"test".into(),prompt:"next".into()},Ok(())).is_err());
+        assert!(q.create_chat_in_group(&p,&"c".repeat(32),"new",Some("test")).is_err());
+        q.set_archive(&p,Some("test"),None,false,false).unwrap();
+        q.set_archive(&p,None,Some(&first),true,false).unwrap();
+        assert_eq!(q.read_chat(&p,Some(&first)).unwrap()["turns"][0]["text"],"first");
+        q.delete_history(&p,&BTreeSet::from([first.clone()]),&BTreeSet::new(),false).unwrap();
+        assert!(q.read_chat(&p,Some(&first)).is_err());
+        assert!(q.create_chat(&p,&first,"A").is_err());
+        assert_eq!(q.read_chat(&p,Some(&second)).unwrap()["turns"][0]["text"],"second");
+        drop(q);let q=Queue::open(dir.path()).unwrap();
+        assert_eq!(q.read_chat(&p,Some(&second)).unwrap()["turns"][0]["text"],"second");
+        q.set_archive(&p,Some("test"),None,true,false).unwrap();
+        q.delete_history(&p,&BTreeSet::from([second]),&BTreeSet::from(["test".into()]),false).unwrap();
+        assert!(q.enqueue(batch).is_err());
+        assert_eq!(q.read_chat(&p,None).unwrap()["groups"],json!([]));
     }
     #[test]fn manual_group_exists_before_first_message_and_survives_reload(){
         let dir=tempfile::tempdir().unwrap();

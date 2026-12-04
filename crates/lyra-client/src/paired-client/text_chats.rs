@@ -275,6 +275,21 @@ mod tests{
     fn input(id:&str,node:char,model:&str,prompt:&str)->ChatSend{
         ChatSend{project_id:"a".repeat(32),chat_id:"b".repeat(32),request_id:id.into(),node_id:format!("api:{}",node.to_string().repeat(32)),model:model.into(),prompt:prompt.into()}
     }
+    #[test]fn deleting_history_requires_settled_text_generation(){
+        let dir=tempfile::tempdir().unwrap();let c=Chats::open(dir.path()).unwrap();
+        let p="a".repeat(32);let id="b".repeat(32);
+        c.create(&p,&id,"Conversation").unwrap();
+        let (_,run)=c.begin(input("one",'c',"first","Hello")).unwrap();
+        let run=run.unwrap();
+        assert!(c.ensure_archive_idle(&p).is_err());
+        assert!(c.delete_history(&p,&BTreeSet::from([id.clone()]),false).is_err());
+        let mut out=Output::default();out.text="Answer".into();out.finish_reason=Some("stop".into());
+        c.finish(&run,Ok(out),false).unwrap();
+        c.ensure_archive_idle(&p).unwrap();
+        c.delete_history(&p,&BTreeSet::from([id.clone()]),false).unwrap();
+        drop(c);let c=Chats::open(dir.path()).unwrap();
+        assert!(c.read(&p,Some(&id)).is_err());
+    }
     #[test]fn hub_text_chat_streams_and_switches_adapters_using_only_confirmed_text(){
         let dir=tempfile::tempdir().unwrap();let c=Chats::open(dir.path()).unwrap();
         let p="a".repeat(32);let id="b".repeat(32);

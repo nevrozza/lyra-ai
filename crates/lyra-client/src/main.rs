@@ -102,8 +102,8 @@ enum Command {
         #[arg(long)]
         native_checks: bool,
     },
-    /// Disable a project; retain its identity and history.
-    DisableProject { id: String },
+    /// Archive a settled project; retain its identity, settings and history.
+    ArchiveProject { id: String },
     /// List locally registered project identities.
     Projects,
     /// Select a previously provisioned trusted Pi generation in the reserved runtime directory.
@@ -329,7 +329,11 @@ fn main() -> io::Result<()> {
         Command::AddProject { root, name, native_checks } => {
             projects::Registry::load(&data)?.add(&data, &root, name, native_checks)
         }
-        Command::DisableProject { id } => projects::Registry::load(&data)?.disable(&data, &id),
+        Command::ArchiveProject { id } => {
+            task_queue::Queue::open(&data.join("projects"))?.ensure_archive_idle(&id)?;
+            text_chats::Chats::open(&data.join("projects"))?.ensure_archive_idle(&id)?;
+            projects::Registry::load(&data)?.archive(&data, &id)
+        },
         Command::Projects => {
             println!("{}", serde_json::to_string_pretty(&projects::Registry::load(&data)?.view())?);
             Ok(())

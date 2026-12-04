@@ -52,7 +52,8 @@ export function LocalProjectChats({status,visible,compact}:{status?:Status;visib
  const [drafts,setDrafts]=useState<Record<string,Draft>>({}),[error,setError]=useState(''),[pending,setPending]=useState(false);
  const lock=useRef(false),createAttempt=useRef<{target:CreateTarget;name:string;id:string}|null>(null);
  const allProjects=status?.projects??[];
- const treeQueries=useQueries({queries:allProjects.map(p=>({queryKey:['client-owner','project-chat',p.id,null],queryFn:({signal}:{signal:AbortSignal})=>clientRequest<ChatView>('/local/project-chat',{action:'read',project_id:p.id,chat_id:null},signal),enabled:visible&&(archiveView||tree||p.id===projectId),refetchInterval:visible&&(archiveView||tree||p.id===projectId)?2000:false as const,staleTime:0,retry:false}))});
+ const activeProject=allProjects.find(p=>p.enabled&&p.id===projectId)?.id??allProjects.find(p=>p.enabled)?.id;
+ const treeQueries=useQueries({queries:allProjects.map(p=>({queryKey:['client-owner','project-chat',p.id,null],queryFn:({signal}:{signal:AbortSignal})=>clientRequest<ChatView>('/local/project-chat',{action:'read',project_id:p.id,chat_id:null},signal),enabled:visible&&(archiveView||p.id===activeProject||tree&&!!projectDisclosure[p.id]),refetchInterval:visible&&(archiveView||p.id===activeProject||tree&&!!projectDisclosure[p.id])?2000:false as const,staleTime:0,retry:false}))});
  const summary=(p:string)=>treeQueries[allProjects.findIndex(row=>row.id===p)];
  function visibleRows(p:Status['projects'][number],result:ChatView|undefined){
   const groups=result?.groups??[],chats=result?.chats??[];
@@ -112,7 +113,6 @@ export function LocalProjectChats({status,visible,compact}:{status?:Status;visib
   try{
    await clientRequest('/local/project-archive',{project_id:p,action,...target});
    await Promise.all([clientQueries.invalidateQueries({queryKey:['client-owner','status']}),clientQueries.invalidateQueries({queryKey:['client-owner','project-chat',p]})]);
-   setSelected(old=>{const next={...old};delete next[p];return next;});
   }catch(e){setArchiveError(e instanceof Error?e.message:String(e));}
   finally{lock.current=false;setPending(false);}
  }

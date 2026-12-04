@@ -776,6 +776,13 @@ async fn project_archive(State(state):State<Shared>,Json(input):Json<ArchiveInpu
     state.queue.ensure_archive_idle(id).map_err(failed)?;
     state.text_chats.ensure_archive_idle(id).map_err(failed)?;
     if whole&&input.action!=ArchiveAction::Delete{
+        // Manifest reconnect and global admission generation rotation must
+        // not interrupt an unrelated project. No new submissions while this
+        // owner action holds CONVERSATION_ADMISSION.
+        for other in local.as_array().into_iter().flatten().filter_map(|p|p["id"].as_str()).filter(|p|*p!=id.as_str()){
+            state.queue.ensure_archive_idle(other).map_err(failed)?;
+            state.text_chats.ensure_archive_idle(other).map_err(failed)?;
+        }
         match input.action{
             ArchiveAction::Archive if !archived=>state.projects.archive(id).map_err(failed)?,
             ArchiveAction::Restore if archived=>state.projects.restore_archived(id).map_err(failed)?,
@@ -1315,6 +1322,7 @@ fn register_project(state: &StateData, message: &Value) -> Response {
         if input.create && all_controllers(state).any(|c|c.view.borrow().failed_cleanup) {
             return Err("Resolve the previous workspace cleanup before creating a project".into());
         }
+        let _admission=CONVERSATION_ADMISSION.lock().map_err(|_|"Conversation admission unavailable")?;
         state.projects.request(&input.root,input.name,input.create).map_err(|error|error.to_string())
     })();
     let (text, is_error) = match result {
@@ -1328,6 +1336,16 @@ fn register_project(state: &StateData, message: &Value) -> Response {
 mod conversation_mode_tests{
     use super::*;
     fn input(id:&str)->task_queue::ChatSend{task_queue::ChatSend{project_id:"a".repeat(32),chat_id:"b".repeat(32),request_id:id.into(),node_id:format!("api:{}","c".repeat(32)),model:"exact".into(),prompt:"next".into()}}
+    #[test]fn archived_chat_and_parent_group_are_read_only(){
+        let mut view=json!({"groups":[{"id":"g","archived":false}],"chats":[{"id":"c","group_id":"g","archived":false}]});
+        assert!(ensure_active_chat(&view,"c").is_ok());
+        view["groups"][0]["archived"]=json!(true);
+        assert!(ensure_active_chat(&view,"c").is_err());
+        view["groups"][0]["archived"]=json!(false);
+        view["chats"][0]["archived"]=json!(true);
+        assert!(ensure_active_chat(&view,"c").is_err());
+        assert!(ensure_active_chat(&view,"missing").is_err());
+    }
     #[test]fn recovery_tool_requires_exact_message_identity_and_inspection(){
         let tools=conversation_tools();
         let tool=tools.iter().find(|t|t["name"]=="resolve_chat_message").unwrap();

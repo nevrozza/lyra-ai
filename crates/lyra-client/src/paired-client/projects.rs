@@ -153,7 +153,9 @@ impl Registry {
     }
 
     pub(super) fn add(&mut self, data: &Path, root: &Path, name: Option<String>, native_checks: bool) -> io::Result<()> {
-        self.prepare_add(root, name, native_checks)?;
+        let canonical=node::validate_root(root)?;
+        if self.entries.iter().any(|e|e.root==canonical&&!e.enabled){return Err(invalid("Restore the archived project in Client first"))}
+        self.prepare_add(&canonical, name, native_checks)?;
         self.save(data)
     }
 
@@ -184,13 +186,11 @@ impl Registry {
         }
     }
 
-    pub(super) fn disable(&mut self, data: &Path, id: &str) -> io::Result<()> {
+    pub(super) fn archive(&mut self, data: &Path, id: &str) -> io::Result<()> {
         let entry = self.entries.iter_mut().find(|entry| entry.id == id)
             .ok_or_else(|| invalid("Unknown client project ID"))?;
-        // Keep the old binding as a tombstone; never reassign its ID.
+        // Archive keeps configuration and identity but removes active access.
         entry.enabled = false;
-        entry.worker_nodes.clear();
-        entry.api_grants.clear();entry.webui_work_grant=None;
         self.save(data)
     }
 
@@ -614,6 +614,7 @@ impl Live {
         let root = node::validate_root(root)?;
         let guard = remote_fs::Root::capture(&root)?;
         let mut local = self.local.lock().expect("local projects");
+        if local.registry.entries.iter().any(|e|e.root==root&&!e.enabled){return Err(invalid("Restore the archived project in Client first"))}
         let id = self.register(&mut local, &root, name, native_checks, &guard)?;
         local.pending.retain(|request| request.root != root);
         Ok(id)

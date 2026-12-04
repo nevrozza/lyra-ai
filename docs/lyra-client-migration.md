@@ -334,7 +334,7 @@ The client uses a separate owner data directory: macOS `target/macos-client/data
 credential store lock across configuration commands and service execution.
 Add an existing absolute directory (optional `--name`), list with
 `lyra-client projects`, and disable with
-`lyra-client disable-project <id>`. These commands require the service to
+`lyra-client archive-project <id>`. These commands require the service to
 be stopped for now. IDs are random and persistent. Disabled entries remain
 as tombstones; no overlapping roots or silent directory rebinding. Stored
 OS directory identity uses device/inode or Windows file ID plus birth time
