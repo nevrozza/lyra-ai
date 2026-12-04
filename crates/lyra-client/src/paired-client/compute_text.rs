@@ -69,10 +69,10 @@ impl Read for Reader<'_>{
 }
 /// Raw SSE bridge for the client agent. Preserve tool-call deltas and usage
 /// exactly; Pi, not Compute, will own the completion and tool loop.
-pub(super) fn inference_stream<T>(handle:Handle,project:&str,model:&str,context_tokens:u32,work:bool,body:Value,check:&dyn Fn()->io::Result<()>,stop:&AtomicBool,consume:impl FnOnce(&mut dyn Read)->io::Result<T>)->io::Result<T>{
+pub(super) fn inference_stream<T>(handle:Handle,project:&str,model:&str,context_tokens:u32,work:bool,thinking:Option<String>,body:Value,check:&dyn Fn()->io::Result<()>,stop:&AtomicBool,consume:impl FnOnce(&mut dyn Read)->io::Result<T>)->io::Result<T>{
     let stream=id()?;
     if !lyra_protocol::client_link::valid_inference_request(&stream,project,model,&body){return Err(invalid("Invalid client inference request"))}
-    let request=Request::InferenceStart{stream_id:stream.clone(),project_id:project.into(),model:model.into(),context_tokens,work,body};
+    let request=Request::InferenceStart{stream_id:stream.clone(),project_id:project.into(),model:model.into(),context_tokens,work,body,thinking};
     with_stream(handle,stream,request,check,stop,|reader|consume(reader))
 }
 fn with_stream<T>(handle:Handle,stream:String,request:Request,check:&dyn Fn()->io::Result<()>,stop:&AtomicBool,consume:impl FnOnce(&mut Reader<'_>)->io::Result<T>)->io::Result<T>{
@@ -113,9 +113,9 @@ mod tests{
         let mut host=Link::start(Role::Compute,host);
         let worker=tokio::spawn(async move{
             let (request,reply)=host.recv().await.unwrap().into_parts();
-            let Request::InferenceStart{stream_id,project_id,model,context_tokens,work,body}=request else{panic!("expected inference start")};
+            let Request::InferenceStart{stream_id,project_id,model,context_tokens,work,body,thinking}=request else{panic!("expected inference start")};
             assert_eq!(project_id,"a".repeat(32));assert_eq!(model,"rustingstrata::example");
-            assert_eq!(context_tokens,8192);assert!(!work);assert_eq!(body["messages"][0]["content"],"Question");
+            assert_eq!(context_tokens,8192);assert!(!work);assert_eq!(thinking.as_deref(),Some("low"));assert_eq!(body["messages"][0]["content"],"Question");
             reply.send(Outcome::Ok(json!({"started":true}))).unwrap();
             let parts=[
                 "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Part \"}}]}\n\n",
@@ -142,7 +142,7 @@ mod tests{
         let out=tokio::time::timeout(Duration::from_secs(8),tokio::task::spawn_blocking(move||{
             let mut saw_partial=false;
             let stop=AtomicBool::new(false);
-            let out=inference_stream(handle,&"a".repeat(32),"rustingstrata::example",8192,false,json!({"messages":[{"role":"user","content":"Question"}]}),&||Ok(()),&stop,|reader|{
+            let out=inference_stream(handle,&"a".repeat(32),"rustingstrata::example",8192,false,Some("low".into()),json!({"messages":[{"role":"user","content":"Question"}]}),&||Ok(()),&stop,|reader|{
                 api_stream::parse_with_tools(reader,Protocol::Compatible,false,&stop,|out|{if out.text=="Part "{saw_partial=true;}})
             }).unwrap();
             assert!(saw_partial);out

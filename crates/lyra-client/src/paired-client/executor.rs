@@ -28,7 +28,7 @@ pub(super) async fn execute_pi(
         let mut prompt=work.prompt;
         prompt.push_str("\n\nReturn the final handoff with changed paths, actual checks and unresolved requirements. Report only checks actually performed using authorized tools.");
         let mut last_publish:Option<std::time::Instant>=None;let mut last_tools=Vec::new();let mut last_phase=None;
-        let result=access.run_pi(&runtime,handle,&scope.project_id,&work.assignment.model,&prompt,&stop,|part|{
+        let result=access.run_pi(&runtime,handle,&scope.project_id,&work.assignment.model,&prompt,work.assignment.thinking.clone(),&stop,|part|{
             if last_phase!=part.phase||last_tools!=part.tool_activity||last_publish.is_none_or(|last|last.elapsed()>=Duration::from_millis(150)){
                 queue_for_worker.publish_work_preview(&work.id,&work.assignment.node_id,&part.text,&part.reasoning,&part.tool_activity,&part.ui_tools,part.phase);
                 last_tools.clone_from(&part.tool_activity);last_phase=part.phase;last_publish=Some(std::time::Instant::now());
@@ -69,11 +69,11 @@ pub(super) async fn execute_api(
         let output=match &reservation{
             ExternalReservation::Api(r)=>{
                 let runtime=super::client_runtime::selected(&crate::data_directory())?;
-                access.run_pi_target(&runtime,super::pi_broker::Target::Api(r.profile.clone()),&scope.project_id,&work.assignment.model,&prompt,&stop,publish)
+                access.run_pi_target(&runtime,super::pi_broker::Target::Api(r.profile.clone()),&scope.project_id,&work.assignment.model,&prompt,None,&stop,publish)
             },
             ExternalReservation::Webui(r)=>{
                 let runtime=super::client_runtime::selected(&crate::data_directory())?;
-                let result=access.run_pi_target(&runtime,super::pi_broker::Target::Webui(r.clone()),&scope.project_id,&work.assignment.model,&prompt,&stop,publish);
+                let result=access.run_pi_target(&runtime,super::pi_broker::Target::Webui(r.clone()),&scope.project_id,&work.assignment.model,&prompt,None,&stop,publish);
                 if result.as_ref().is_err_and(|e|!super::pi_runner::settled_loop(e)&&!super::pi_runner::settled_tool_rejection(e)&&!super::pi_broker::settled_idle(e)&&!super::pi_broker::idle_timeout(e))||result.as_ref().is_ok_and(|out|out.finish_reason.as_deref()!=Some("stop")){r.invalidate_work_model(&work.assignment.model);}
                 result
             },

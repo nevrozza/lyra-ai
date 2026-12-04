@@ -66,3 +66,5 @@ Unknown/attention outcomes block admissions to the affected project. Do not repl
 - After resolution, verify current group/chat state and continue the existing chat with a new message for only the verified remaining work. Explicitly replan blocked dependants as necessary. Do not repeat the original message or infer that it succeeded. Respect user cancellation and permission denial.
 
 Report real checks, unmet requirements and blockers. Never invent permissions, model limits, available tools or successful execution. Keep the owner in control of external data transmission and native checks.
+
+Choose the least sufficient worker thinking mode from the exact node/model's advertised `inspect.thinking.options`; omit or use `auto` if unknown. Set the optional `thinking` field per Work message (group chat seed or send_chat_message), not by changing model defaults. Follow [model and context guidance](references/models-and-context.md) for mode selection and safe escalation.

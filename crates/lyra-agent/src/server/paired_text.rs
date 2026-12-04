@@ -11,7 +11,7 @@ pub(super) struct Stream{
     id:String,rx:mpsc::Receiver<Value>,stop:watch::Sender<bool>,
 }
 impl Stream{
-    pub(super) fn start_inference(app:Arc<App>,id:String,project:String,model:String,context_tokens:u32,work:bool,body:Value,workers:&mut tokio::task::JoinSet<()>)->Result<Self,String>{
+    pub(super) fn start_inference(app:Arc<App>,id:String,project:String,model:String,context_tokens:u32,work:bool,thinking:Option<String>,body:Value,workers:&mut tokio::task::JoinSet<()>)->Result<Self,String>{
         if !valid_inference_request(&id,&project,&model,&body){return Err("Invalid client inference request".into())}
         // Validate function schemas, roles and media before reserving an engine.
         let mut checked=body.clone();
@@ -19,13 +19,13 @@ impl Stream{
         checked["stream"]=json!(true);
         validate_body(&checked,&model)?;
         if !work && (body.get("tools").is_some_and(|tools|!tools.as_array().is_some_and(Vec::is_empty))||body["messages"].as_array().is_some_and(|messages|messages.iter().any(|m|matches!(m["role"].as_str(),Some("tool"|"function"))||m.get("tool_calls").is_some_and(|calls|!calls.is_null()&&!calls.as_array().is_some_and(Vec::is_empty))))){return Err("Text-only inference cannot use tools".into())}
-        Self::start_body(app,id,model,body,context_tokens,work,workers)
+        Self::start_body(app,id,model,body,context_tokens,work,thinking,workers)
     }
-    fn start_body(app:Arc<App>,id:String,model:String,body:Value,expected:u32,work:bool,workers:&mut tokio::task::JoinSet<()>)->Result<Self,String>{
+    fn start_body(app:Arc<App>,id:String,model:String,body:Value,expected:u32,work:bool,thinking:Option<String>,workers:&mut tokio::task::JoinSet<()>)->Result<Self,String>{
         let (tx,rx)=mpsc::channel(4);
         let (stop,mut cancelled)=watch::channel(false);
         workers.spawn(async move{
-            let result=run(app,model,body,expected,work,&tx,&mut cancelled).await;
+            let result=run(app,model,body,expected,work,thinking,&tx,&mut cancelled).await;
             // Terminal is published only after releasing the real engine
             // worker and its resource reservation.
             let terminal=match result{
@@ -61,33 +61,33 @@ async fn stopped(stop:&mut watch::Receiver<bool>){let _=stop.wait_for(|v|*v).awa
 // Plan against the same FIFO and admission lock used for actual generation.
 // A plan is advisory, never a resource lease. Every subsequent round must
 // independently pass admission with the exact same effective context.
-pub(super) async fn plan(app:Arc<App>,model:String,work:bool,mut closed:watch::Receiver<bool>)->Result<Value,String>{
+pub(super) async fn plan(app:Arc<App>,model:String,work:bool,thinking:Option<String>,mut closed:watch::Receiver<bool>)->Result<Value,String>{
     let _admission=tokio::select!{
         result=inference_admission::acquire(&app)=>result?,
         _=stopped(&mut closed)=>return Err("Client disconnected".into()),
     };
-    let (engine,manual,_)=settings(&app,&model,work).await?;
+    let (engine,manual,applied)=settings(&app,&model,work,thinking).await?;
     if *closed.borrow(){return Err("Client disconnected".into())}
     let selection=plan_context(&app,engine,&model,manual,1,1).await?.ok_or("No safe context available")?;
     let tokens=selection.tokens.ok_or(selection.reason)?;
-    Ok(json!({"context_tokens":tokens,"source":selection.source,"reason":selection.reason}))
+    Ok(json!({"context_tokens":tokens,"source":selection.source,"reason":selection.reason,"thinking":applied}))
 }
-async fn settings(app:&Arc<App>,requested:&str,work:bool)->Result<(Provider,Option<u32>,Option<crate::ollama::Think>),String>{
+async fn settings(app:&Arc<App>,requested:&str,work:bool,thinking:Option<String>)->Result<(Provider,Option<u32>,Option<crate::ollama::Think>),String>{
     let store=app.clone();let model=requested.to_owned();
     tokio::task::spawn_blocking(move||{
         let engine=ModelRef::parse(&model)?.provider;
         if !engine.catalog(&store)?.contains(&model){return Err("Select an exact installed model".to_owned())}
         let worker=engine.pi(Some(&store))?;
-        let (tokens,think,_)=engine.dispatch_settings(&store,&worker,&model,None,!work,true)?;
+        let (tokens,think,_)=engine.dispatch_settings(&store,&worker,&model,None,thinking.as_deref(),!work,true)?;
         Ok((engine,tokens,think))
     }).await.map_err(|_|"Model selection failed".to_owned())?
 }
-async fn run(app:Arc<App>,requested:String,mut body:Value,expected:u32,work:bool,tx:&mpsc::Sender<Value>,stop:&mut watch::Receiver<bool>)->Result<(),String>{
+async fn run(app:Arc<App>,requested:String,mut body:Value,expected:u32,work:bool,thinking:Option<String>,tx:&mpsc::Sender<Value>,stop:&mut watch::Receiver<bool>)->Result<(),String>{
     let lock=tokio::select!{
         result=inference_admission::acquire(&app)=>result?,
         _=stopped(stop)=>return Ok(()),
     };
-    let (engine,manual,think)=settings(&app,&requested,work).await?;
+    let (engine,manual,think)=settings(&app,&requested,work,thinking).await?;
     if *stop.borrow()||app.task.borrow().closed(){return Ok(())}
     let selection=plan_context(&app,engine,&requested,manual,1,1).await?
         .ok_or("No safe context available")?;

@@ -49,6 +49,8 @@ pub(super) struct Assignment {
     #[serde(default)] pub after:Vec<String>,
     pub model_reason:Option<String>,pub context_tokens:Option<std::num::NonZeroU32>,
     pub role:Option<String>,pub follow_up:Option<Value>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub thinking:Option<String>,
 }
 #[derive(Clone,Debug,Deserialize,Serialize,PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -64,10 +66,11 @@ impl BatchInput{
             if !key(&t.key)||!node_id(&t.node_id)||!chat_name(&t.name)||t.model.trim().is_empty()||t.model.len()>512||t.prompt.trim().is_empty()||t.prompt.len()>24000||t.prompt.contains('\0')||t.after.len()>16
                 ||t.model_reason.as_ref().is_some_and(|r|r.trim().is_empty()||r.len()>1000)
                 ||t.role.as_deref().is_some_and(|r|!matches!(r,"implement"|"fix"|"review"))
+                ||t.thinking.as_deref().is_some_and(|mode|!lyra_protocol::client_link::valid_thinking_mode(mode))
                 ||t.follow_up.as_ref().is_some_and(|f|!f.is_object()||!f["launch"].is_null()||f.to_string().len()>32000) {
                 return Err(invalid("Invalid client task; use a bounded assignment and supported Compute options"));
             }
-            if external_node(&t.node_id)&&(t.context_tokens.is_some()||t.follow_up.is_some()){return Err(invalid("API assignments require explicit graph review dependencies; Compute context_tokens and follow_up are unsupported"))}
+            if external_node(&t.node_id)&&(t.context_tokens.is_some()||t.follow_up.is_some()||t.thinking.is_some()){return Err(invalid("API assignments do not support Compute context, follow-up or thinking overrides"))}
             if t.after.iter().any(|id|!keys.contains(id))||!keys.insert(t.key.clone()){
                 return Err(invalid("Task keys must be unique and dependencies must reference earlier tasks"));
             }
@@ -151,7 +154,7 @@ fn turn_view(data:&Data,c:&LocalChat,t:&LocalTurn)->io::Result<Value>{
     Ok(json!({"request_id":t.request_id,"batch_id":t.batch_id,"prompt":t.prompt,"task_id":task.id,"sequence":t.sequence,"mode":"work",
         "node_id":a.node_id,"model":a.model,"status":task.phase,"remote_project_id":task.remote_project_id,"text":handoff(b,t.task_index),"error":task.error,"after":a.after,
         "reasoning":task.result.as_ref().filter(|_|task.remote_project_id.is_none()).and_then(|r|r["reasoning"].as_str()),
-        "usage":task.result.as_ref().and_then(|r|r.get("usage")),"role":a.role,"worker_receipt":task.result.as_ref().and_then(|r|r.get("worker_receipt")),"recovery":task.recovery,"ui_tools":task.ui_tools,
+        "usage":task.result.as_ref().and_then(|r|r.get("usage")),"role":a.role,"thinking_mode":a.thinking,"worker_receipt":task.result.as_ref().and_then(|r|r.get("worker_receipt")),"recovery":task.recovery,"ui_tools":task.ui_tools,
         "result_omitted":task.result.as_ref().is_some_and(|r|r["reason"]=="result_omitted")}))
 }
 fn chat_view(data:&Data,project:&str,selected:Option<&str>)->io::Result<Value>{
@@ -471,9 +474,9 @@ impl Queue {
         self.send_chat_with_context(input,authorized,None)
     }
     pub(super) fn send_chat_with_context(&self,input:ChatSend,authorized:Result<(),String>,context:Option<super::http::ConversationContext>)->io::Result<Value>{
-        self.send_chat_with_role(input,authorized,context,"implement")
+        self.send_chat_with_role(input,authorized,context,"implement",None)
     }
-    pub(super) fn send_chat_with_role(&self,input:ChatSend,authorized:Result<(),String>,context:Option<super::http::ConversationContext>,role:&str)->io::Result<Value>{
+    pub(super) fn send_chat_with_role(&self,input:ChatSend,authorized:Result<(),String>,context:Option<super::http::ConversationContext>,role:&str,thinking:Option<String>)->io::Result<Value>{
         if !matches!(role,"implement"|"fix"|"review"){return Err(invalid("Invalid Work role"))}
         if !key(&input.request_id)||!chat_prompt(&input.prompt)||!node_id(&input.node_id)||input.model.trim().is_empty()||input.model.len()>512{return Err(invalid("Invalid local chat request"))}
         self.change(|d|{
@@ -481,7 +484,7 @@ impl Queue {
             let c=&d.chats[index];
             if let Some(t)=c.turns.iter().find(|t|t.request_id==input.request_id){
                 let b=turn_batch(d,c,t)?;
-                if t.prompt!=input.prompt||b.input.tasks[t.task_index].node_id!=input.node_id||b.input.tasks[t.task_index].model!=input.model||b.input.tasks[t.task_index].role.as_deref().unwrap_or("implement")!=role{return Err(invalid("Request ID already belongs to a different message"))}
+                if t.prompt!=input.prompt||b.input.tasks[t.task_index].node_id!=input.node_id||b.input.tasks[t.task_index].model!=input.model||b.input.tasks[t.task_index].role.as_deref().unwrap_or("implement")!=role||b.input.tasks[t.task_index].thinking!=thinking{return Err(invalid("Request ID already belongs to a different message"))}
                 return Ok((chat_view(d,&input.project_id,Some(&input.chat_id))?,false))
             }
             if c.archived||d.groups.iter().any(|g|g.project==c.project&&c.group_id.as_deref()==Some(g.id.as_str())&&g.archived){return Err(invalid("Restore the archived conversation first"))}
@@ -495,7 +498,7 @@ impl Queue {
             let batch_id=format!("{CHAT_PREFIX}{}",random_id()?);
             if d.batches.iter().any(|b|b.input.client_project_id==input.project_id&&b.input.batch_id==batch_id){return Err(invalid("Chat batch identity collision"))}
             let batch=BatchInput{client_project_id:input.project_id.clone(),batch_id:batch_id.clone(),parallel:false,tasks:vec![Assignment{
-                key:"turn".into(),node_id:input.node_id,name:c.name.clone(),model:input.model,prompt,after:vec![],model_reason:None,context_tokens:None,role:Some(role.into()),follow_up:None,
+                key:"turn".into(),node_id:input.node_id,name:c.name.clone(),model:input.model,prompt,after:vec![],model_reason:None,context_tokens:None,role:Some(role.into()),follow_up:None,thinking,
             }]};
             batch.validate()?;
             let task=Task{id:random_id()?,phase:Phase::Queued,remote_project_id:None,remote_task_ids:vec![],result:None,error:None,recovery:None,ui_tools:vec![]};
@@ -831,6 +834,15 @@ impl Queue {
 mod tests{
     use super::*;
     fn input()->BatchInput{serde_json::from_value(json!({"client_project_id":"a".repeat(32),"batch_id":"test","tasks":[{"key":"a","node_id":format!("pc:{}","b".repeat(64)),"name":"A","model":"test","prompt":"Implement"},{"key":"b","node_id":format!("pc:{}","b".repeat(64)),"name":"B","model":"test","prompt":"Review","after":["a"]}]})).unwrap()}
+    #[test]fn thinking_override_is_persisted_and_only_for_compute(){
+        let mut batch=input();
+        batch.tasks[0].thinking=Some("xhigh".into());
+        assert!(batch.validate().is_ok());
+        let restored:BatchInput=serde_json::from_value(serde_json::to_value(&batch).unwrap()).unwrap();
+        assert_eq!(restored.tasks[0].thinking.as_deref(),Some("xhigh"));
+        batch.tasks[0].node_id=format!("api:{}","b".repeat(32));
+        assert!(batch.validate().is_err());
+    }
     #[test]fn compute_pi_uses_local_receipts_and_unblocks_dependencies(){
         let dir=tempfile::tempdir().unwrap();
         let q=Queue::open(dir.path()).unwrap();

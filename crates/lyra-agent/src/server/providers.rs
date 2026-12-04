@@ -53,6 +53,26 @@ impl<'a> ModelRef<'a> {
     }
 }
 
+/// Match only an advertised value. Boolean toggles and exact effort strings
+/// share the MCP spelling off/on; never coerce unsupported levels to another.
+fn resolve_thinking_mode(mode: &str, options: &[ollama::Think]) -> Option<ollama::Think> {
+    options.iter().find(|option| match option {
+        ollama::Think::Enabled(value) => mode == if *value { "on" } else { "off" },
+        ollama::Think::Level(level) => level == mode,
+    }).cloned()
+}
+
+#[cfg(test)]
+#[test]
+fn explicit_thinking_modes_are_not_silently_coerced() {
+    use ollama::Think;
+    let options = [Think::Enabled(false), Think::Level("low".into()), Think::Level("xhigh".into())];
+    assert_eq!(resolve_thinking_mode("off", &options), Some(Think::Enabled(false)));
+    assert_eq!(resolve_thinking_mode("xhigh", &options), Some(Think::Level("xhigh".into())));
+    assert_eq!(resolve_thinking_mode("on", &options), None);
+    assert_eq!(resolve_thinking_mode("medium", &options), None);
+}
+
 pub(super) fn resolve_model(installed: &[String], name: &str) -> Result<String, String> {
     let requested = ModelRef::parse(name)?;
     installed.iter().find(|model| model.as_str() == name)
@@ -281,7 +301,7 @@ impl Provider {
     // preferences are read once and the caller receives one execution contract.
     pub(super) fn dispatch_settings(
         self, app: &App, worker: &PiProvider, model: &str, requested: Option<u32>,
-        text_only: bool, dashboard: bool,
+        requested_thinking: Option<&str>, text_only: bool, dashboard: bool,
     ) -> Result<(Option<u32>, Option<ollama::Think>, bool), String> {
         let capability = self.thinking_capability(app, worker, model);
         let estimate = if self == Self::Ollama { context::estimate(model) } else { None };
@@ -300,13 +320,22 @@ impl Provider {
         }
         let record = super::models::model_settings(app, model)?;
         let tokens = self.validate_preferred_context(model, requested.or(record.context_tokens), estimate.as_ref())?;
-        // Validate old saved preferences against the current GGUF template.
-        // Never silently substitute another thinking level on execution.
-        if self == Self::RustingStrata && record.think.as_ref().is_some_and(|think| !capability.accepts_saved(think)) {
-            return Err(format!("Saved thinking preference is unsupported for {model}; reset it to Auto or select an advertised mode."));
-        }
+        let think = if let Some(mode) = requested_thinking.filter(|mode| *mode != "auto") {
+            let options = match self {
+                Self::RustingStrata => capability.options(),
+                Self::Ollama => estimate.as_ref().ok_or("Model thinking metadata unavailable")?.thinking_options.clone(),
+            };
+            Some(resolve_thinking_mode(mode, &options)
+                .ok_or_else(|| format!("Thinking mode {mode} is not supported by {model}; inspect exact model options"))?)
+        } else {
+            // Validate old preferences, never silently substitute another level.
+            if self == Self::RustingStrata && record.think.as_ref().is_some_and(|think| !capability.accepts_saved(think)) {
+                return Err(format!("Saved thinking preference is unsupported for {model}; reset it to Auto or select an advertised mode."));
+            }
+            capability.effective(record.think)
+        };
         // Historical Compute Pi checks are not admission evidence for Client-owned Work.
-        Ok((tokens, capability.effective(record.think), record.code_mode))
+        Ok((tokens, think, record.code_mode))
     }
 
     // Re-resolve the endpoint only after the caller has reserved execution.
