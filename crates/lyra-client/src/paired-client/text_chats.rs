@@ -87,6 +87,21 @@ fn busy_node(s:&State,node:&str)->bool{
     s.data.chats.iter().any(|c|s.active.contains_key(&c.id)&&c.turns.last().is_some_and(|t|t.node_id==node))
 }
 impl Chats{
+    pub(super) fn ensure_archive_idle(&self,project:&str)->io::Result<()>{
+        let s=self.state.lock().map_err(|_|invalid("Text chats unavailable"))?;
+        if s.storage_failed||s.data.chats.iter().any(|c|c.project==project&&(s.active.contains_key(&c.id)||c.turns.iter().any(|t|t.status==Phase::Running))){
+            return Err(invalid("Finish active Chat messages and resolve storage errors before changing the archive"))
+        }
+        Ok(())
+    }
+    pub(super) fn delete_history(&self,project:&str,chats:&BTreeSet<String>,whole:bool)->io::Result<()>{
+        let mut s=self.state.lock().map_err(|_|invalid("Text chats unavailable"))?;
+        if s.storage_failed||s.data.chats.iter().any(|c|c.project==project&&(s.active.contains_key(&c.id)||c.turns.iter().any(|t|t.status==Phase::Running))){return Err(invalid("Project has active text generation"))}
+        let mut next=s.data.clone();
+        next.chats.retain(|c|c.project!=project||(!whole&&!chats.contains(&c.id)));
+        if next.chats.len()!=s.data.chats.len(){self.commit(&mut s,next)?;}
+        Ok(())
+    }
     pub(super) fn node_active(&self,node:&str)->bool{busy_node(&self.state.lock().expect("text chats"),node)}
     pub(super) fn open(base:&Path)->io::Result<Self>{
         let path=base.join("client-text-chats.json");
@@ -259,6 +274,21 @@ mod tests{
     use super::super::api_stream;
     fn input(id:&str,node:char,model:&str,prompt:&str)->ChatSend{
         ChatSend{project_id:"a".repeat(32),chat_id:"b".repeat(32),request_id:id.into(),node_id:format!("api:{}",node.to_string().repeat(32)),model:model.into(),prompt:prompt.into()}
+    }
+    #[test]fn deleting_history_requires_settled_text_generation(){
+        let dir=tempfile::tempdir().unwrap();let c=Chats::open(dir.path()).unwrap();
+        let p="a".repeat(32);let id="b".repeat(32);
+        c.create(&p,&id,"Conversation").unwrap();
+        let (_,run)=c.begin(input("one",'c',"first","Hello")).unwrap();
+        let run=run.unwrap();
+        assert!(c.ensure_archive_idle(&p).is_err());
+        assert!(c.delete_history(&p,&BTreeSet::from([id.clone()]),false).is_err());
+        let mut out=Output::default();out.text="Answer".into();out.finish_reason=Some("stop".into());
+        c.finish(&run,Ok(out),false).unwrap();
+        c.ensure_archive_idle(&p).unwrap();
+        c.delete_history(&p,&BTreeSet::from([id.clone()]),false).unwrap();
+        drop(c);let c=Chats::open(dir.path()).unwrap();
+        assert!(c.read(&p,Some(&id)).is_err());
     }
     #[test]fn hub_text_chat_streams_and_switches_adapters_using_only_confirmed_text(){
         let dir=tempfile::tempdir().unwrap();let c=Chats::open(dir.path()).unwrap();

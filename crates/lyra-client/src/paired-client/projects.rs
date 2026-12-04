@@ -153,7 +153,9 @@ impl Registry {
     }
 
     pub(super) fn add(&mut self, data: &Path, root: &Path, name: Option<String>, native_checks: bool) -> io::Result<()> {
-        self.prepare_add(root, name, native_checks)?;
+        let canonical=node::validate_root(root)?;
+        if self.entries.iter().any(|e|e.root==canonical&&!e.enabled){return Err(invalid("Restore the archived project in Client first"))}
+        self.prepare_add(&canonical, name, native_checks)?;
         self.save(data)
     }
 
@@ -184,20 +186,18 @@ impl Registry {
         }
     }
 
-    pub(super) fn disable(&mut self, data: &Path, id: &str) -> io::Result<()> {
+    pub(super) fn archive(&mut self, data: &Path, id: &str) -> io::Result<()> {
         let entry = self.entries.iter_mut().find(|entry| entry.id == id)
             .ok_or_else(|| invalid("Unknown client project ID"))?;
-        // Keep the old binding as a tombstone; never reassign its ID.
+        // Archive keeps configuration and identity but removes active access.
         entry.enabled = false;
-        entry.worker_nodes.clear();
-        entry.api_grants.clear();entry.webui_work_grant=None;
         self.save(data)
     }
 
     pub(super) fn view(&self) -> serde_json::Value {
         serde_json::Value::Array(self.entries.iter().map(|entry| serde_json::json!({
             "id": entry.id, "name": entry.name, "root": entry.root,
-            "enabled": entry.enabled, "native_checks": entry.native_checks, "parallel_allowed":entry.parallel_allowed, "node_duties": entry.node_duties,"worker_nodes":entry.worker_nodes,"api_grants":entry.api_grants,"webui_work_grant":entry.webui_work_grant,
+            "enabled": entry.enabled, "archived": !entry.enabled, "native_checks": entry.native_checks, "parallel_allowed":entry.parallel_allowed, "node_duties": entry.node_duties,"worker_nodes":entry.worker_nodes,"api_grants":entry.api_grants,"webui_work_grant":entry.webui_work_grant,
         })).collect())
     }
 
@@ -526,6 +526,7 @@ impl Live {
             }
             return Ok(Self::registered(id));
         }
+        if local.registry.entries.iter().any(|e|e.root==root&&!e.enabled){return Err(invalid("Project is archived; restore it in Client first"))}
         if name.as_ref().is_some_and(|name| name.trim().is_empty() || name.chars().count() > 120 || name.chars().any(char::is_control)) {
             return Err(invalid("Invalid project name"));
         }
@@ -613,6 +614,7 @@ impl Live {
         let root = node::validate_root(root)?;
         let guard = remote_fs::Root::capture(&root)?;
         let mut local = self.local.lock().expect("local projects");
+        if local.registry.entries.iter().any(|e|e.root==root&&!e.enabled){return Err(invalid("Restore the archived project in Client first"))}
         let id = self.register(&mut local, &root, name, native_checks, &guard)?;
         local.pending.retain(|request| request.root != root);
         Ok(id)
@@ -633,14 +635,28 @@ impl Live {
         Ok(())
     }
 
-    pub(super) fn disable(&self, id: &str) -> io::Result<()> {
+    pub(super) fn restore_archived(&self,id:&str)->io::Result<()>{
+        let mut local=self.local.lock().expect("local projects");
+        let entry=local.registry.entries.iter().find(|e|e.id==id&&!e.enabled).ok_or_else(||invalid("Project is not archived"))?.clone();
+        let guard=remote_fs::Root::capture(&entry.root)?;
+        self.register(&mut local,&entry.root,Some(entry.name),entry.native_checks,&guard)?;
+        Ok(())
+    }
+    pub(super) fn delete_archived(&self,id:&str)->io::Result<()>{
+        let mut local=self.local.lock().expect("local projects");
+        let mut next=local.registry.clone();
+        let index=next.entries.iter().position(|e|e.id==id&&!e.enabled).ok_or_else(||invalid("Only archived projects may be deleted"))?;
+        let root=next.entries.remove(index).root;
+        next.save(&self.data)?;
+        local.registry=next;local.unavailable.remove(id);local.pending.retain(|p|p.root!=root);
+        Ok(())
+    }
+    pub(super) fn archive(&self, id: &str) -> io::Result<()> {
         let mut local = self.local.lock().expect("local projects");
         let mut next = local.registry.clone();
         let entry = next.entries.iter_mut().find(|entry| entry.id == id)
             .ok_or_else(|| invalid("Unknown client project ID"))?;
         entry.enabled = false;
-        entry.worker_nodes.clear();
-        entry.api_grants.clear();entry.webui_work_grant=None;
         let root = entry.root.clone();
         // Revocation must succeed even if some OTHER approved root has
         // disappeared. Exclude all now-invalid roots, never recapture.

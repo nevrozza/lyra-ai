@@ -30,9 +30,9 @@ pub(super) fn catalog(local:&Value,nodes:&Value)->Value{
         let key=project["id"].as_str().unwrap_or_default();
         let approved=project["enabled"]==true&&project["issue"].is_null();
         let eligible=nodes.as_array().into_iter().flatten().filter(|n|approved&&n["execution_enabled"]==true&&n["project_ids"].as_array().is_some_and(|ids|ids.iter().any(|id|id==key))).filter_map(|n|n["id"].as_str()).collect::<Vec<_>>();
-        json!({"client_project_id":key,"name":project["name"],"enabled":project["enabled"],"issue":project["issue"],
+        json!({"client_project_id":key,"name":project["name"],"enabled":project["enabled"],"archived":project["enabled"]==false,"issue":project["issue"],
             "node_duties":project["node_duties"],"parallel_allowed":project["parallel_allowed"]==true,
-            "status":if !approved{"unavailable"}else if eligible.is_empty(){"registered"}else{"ready"},"eligible_node_ids":eligible})
+            "status":if project["enabled"]==false{"archived"}else if !approved{"unavailable"}else if eligible.is_empty(){"registered"}else{"ready"},"eligible_node_ids":eligible})
     }).collect::<Vec<_>>();
     json!({"projects":rows,"execution_nodes":nodes,"authority":"client"})
 }

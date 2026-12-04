@@ -354,3 +354,11 @@
 }
 .client-chat-surface .project-filters.project-mode{background:var(--canvas);margin-bottom:8px;}
 .client-chat-surface .terminal-options .chat-model-section .chat-model-section{padding-left:6px;}
+
+/* Same archive switch and destructive menu treatment as Compute. */
+.client-conversation-tree .lyra-project-archive{display:flex;gap:4px;margin-top:auto;padding-top:10px;}
+.client-conversation-tree .lyra-project-archive button{flex:1;min-width:0;}
+.client-conversation-tree .client-conversation-entry{display:flex;align-items:center;min-width:0;gap:2px;}
+.client-conversation-tree .client-conversation-entry>.react-chat-row{flex:1;min-width:0;}
+.client-redesign .react-project-action-menu button.project-delete-action{color:var(--danger,#b0807c);}
+.client-chat-surface .compute-archive-notice{width:min(calc(100% - 44px),var(--reading-width));margin:0 auto 14px;flex:none;}

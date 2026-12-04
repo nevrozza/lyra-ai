@@ -92,7 +92,7 @@ pub(super) fn routes(state: Shared) -> Router {
         .route("/local/engine", post(engine))
         .route("/local/access", post(access))
         .route("/local/projects", post(add_project))
-        .route("/local/projects/{id}/disable", post(disable_project))
+        .route("/local/project-archive", post(project_archive))
         .route("/local/project-approvals/{id}", post(project_decision))
         .route("/local/approvals/{id}", post(decide))
         .route("/local/approvals/{id}/stop", post(stop))
@@ -578,6 +578,8 @@ pub(super) fn conversation_from_stores(queue:&task_queue::Queue,text_chats:&supe
 }
 fn conversation_context(state:&StateData,input:&task_queue::ChatSend,mode:&str)->std::io::Result<ConversationContext>{
     let view=conversation_view(state,&input.project_id,Some(&input.chat_id))?;
+    require_working_project(state,&input.project_id).map_err(std::io::Error::other)?;
+    ensure_active_chat(&view,&input.chat_id)?;
     let turns=view["turns"].as_array().expect("conversation turns");
     let mut context=ConversationContext::from_turns(turns,input,mode)?;
     if !turns.iter().any(|t|t["request_id"]==input.request_id){
@@ -638,6 +640,7 @@ async fn project_chat(State(state):State<Shared>,Json(action):Json<ProjectChatAc
     }
     let project=project.clone();
     let _admission=CONVERSATION_ADMISSION.lock().map_err(|_|failed("Conversation admission unavailable"))?;
+    if !matches!(&action,ProjectChatAction::Read{..}|ProjectChatAction::StopText{..}){require_working_project(&state,&project).map_err(failed)?;}
     let result=match action{
         ProjectChatAction::Read{project_id,chat_id}=>return conversation_view(&state,&project_id,chat_id.as_deref()).map(Json).map_err(failed),
         ProjectChatAction::Create{project_id,chat_id,name,group_id}=>state.queue.create_chat_in_group(&project_id,&chat_id,&name,group_id.as_deref()),
@@ -736,13 +739,99 @@ struct AddProject {
 }
 
 async fn add_project(State(state): State<Shared>, Json(input): Json<AddProject>) -> Result<Json<Value>, ApiError> {
+    let _admission=CONVERSATION_ADMISSION.lock().map_err(|_|failed("Conversation admission unavailable"))?;
     let id = state.projects.add(&input.root, input.name, input.native_checks).map_err(failed)?;
     Ok(Json(json!({"client_id":id})))
 }
 
-async fn disable_project(State(state): State<Shared>, Path(id): Path<String>) -> Result<StatusCode, ApiError> {
-    state.projects.disable(&id).map_err(failed)?;
-    for control in all_controllers(&state){if let Some(handle)=control.handle(){handle.close();}}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ArchiveInput{project_id:String,group_id:Option<String>,chat_id:Option<String>,action:ArchiveAction,#[serde(default)] children_only:bool}
+#[derive(Clone,Copy,PartialEq,Eq,Deserialize)]
+#[serde(rename_all="snake_case")]
+enum ArchiveAction{Archive,Restore,Delete}
+fn require_working_project(state:&StateData,id:&str)->Result<(),String>{
+    let (local,_)=state.projects.view();
+    if local.as_array().into_iter().flatten().any(|p|p["id"]==id&&p["enabled"]==true){Ok(())}else{Err("Project is archived or unknown; restore it in Client first".into())}
+}
+fn ensure_active_chat(view:&Value,id:&str)->std::io::Result<()>{
+    let chat=view["chats"].as_array().into_iter().flatten().find(|c|c["id"]==id).ok_or_else(||std::io::Error::other("Unknown conversation"))?;
+    if chat["archived"]==true||view["groups"].as_array().into_iter().flatten().any(|g|g["id"]==chat["group_id"]&&g["archived"]==true){
+        return Err(std::io::Error::other("Restore the archived conversation first"))
+    }
+    Ok(())
+}
+async fn project_archive(State(state):State<Shared>,Json(input):Json<ArchiveInput>)->Result<StatusCode,ApiError>{
+    // Owner-only lifecycle operations. Do not allow new admissions during
+    // a cross-store deletion or a project access change.
+    let _admission=CONVERSATION_ADMISSION.lock().map_err(|_|failed("Conversation admission unavailable"))?;
+    if input.group_id.is_some()&&input.chat_id.is_some()||input.chat_id.is_some()&&input.children_only{return Err(failed("Invalid archive scope"))}
+    let id=&input.project_id;
+    let (local,_)=state.projects.view();
+    let project=local.as_array().into_iter().flatten().find(|p|p["id"]==*id).ok_or_else(||failed("Unknown project"))?;
+    let archived=project["enabled"]!=true;
+    let whole=input.group_id.is_none()&&input.chat_id.is_none()&&!input.children_only;
+    // Conservative across both stores: do not discard receipts while any
+    // member of the project is queued, active or awaiting reconciliation.
+    state.queue.ensure_archive_idle(id).map_err(failed)?;
+    state.text_chats.ensure_archive_idle(id).map_err(failed)?;
+    if whole&&input.action!=ArchiveAction::Delete{
+        // Manifest reconnect and global admission generation rotation must
+        // not interrupt an unrelated project. No new submissions while this
+        // owner action holds CONVERSATION_ADMISSION.
+        for other in local.as_array().into_iter().flatten().filter_map(|p|p["id"].as_str()).filter(|p|*p!=id.as_str()){
+            state.queue.ensure_archive_idle(other).map_err(failed)?;
+            state.text_chats.ensure_archive_idle(other).map_err(failed)?;
+        }
+        match input.action{
+            ArchiveAction::Archive if !archived=>state.projects.archive(id).map_err(failed)?,
+            ArchiveAction::Restore if archived=>state.projects.restore_archived(id).map_err(failed)?,
+            _=>return Err(failed("Project already has the requested archive state")),
+        }
+        // The project manifest is updated by the normal access-policy path.
+        for control in all_controllers(&state){if let Some(handle)=control.handle(){handle.close();}}
+        return Ok(StatusCode::NO_CONTENT)
+    }
+    let view=conversation_view(&state,id,None).map_err(failed)?;
+    let rows=view["chats"].as_array().expect("chat list");
+    let group_rows=view["groups"].as_array().expect("group list");
+    let group=if let Some(g)=&input.group_id{Some(group_rows.iter().find(|row|row["id"]==*g).ok_or_else(||failed("Unknown group"))?)}else{None};
+    let chat=if let Some(c)=&input.chat_id{Some(rows.iter().find(|row|row["id"]==*c).ok_or_else(||failed("Unknown chat"))?)}else{None};
+    let group_archived=group.is_some_and(|g|g["archived"]==true);
+    let chat_group_archived=chat.is_some_and(|c|group_rows.iter().any(|g|g["id"]==c["group_id"]&&g["archived"]==true));
+    if input.action==ArchiveAction::Delete{
+        if whole&&!archived{return Err(failed("Archive the project before deletion"))}
+        if chat.is_some_and(|c|!archived&&!chat_group_archived&&c["archived"]!=true){return Err(failed("Archive the chat before deletion"))}
+        if group.is_some()&&!input.children_only&&!group_archived&&!archived{return Err(failed("Archive the group before deletion"))}
+        let groups:BTreeSet<String>=group_rows.iter().filter(|g|whole||
+            input.group_id.as_ref().is_some_and(|key|g["id"]==*key)&&!input.children_only||
+            input.children_only&&input.group_id.is_none()&&g["archived"]==true
+        ).filter_map(|g|g["id"].as_str().map(str::to_owned)).collect();
+        let chats:BTreeSet<String>=rows.iter().filter(|c|whole||input.chat_id.as_ref().is_some_and(|key|c["id"]==*key)||
+            c["group_id"].as_str().is_some_and(|g|groups.contains(g))||
+            input.children_only&&input.group_id.as_ref().is_none_or(|key|c["group_id"]==*key)&&c["archived"]==true
+        ).filter_map(|c|c["id"].as_str().map(str::to_owned)).collect();
+        if !whole&&chats.is_empty()&&groups.is_empty(){return Err(failed("No archived conversations in this selection"))}
+        // Keep the archive metadata until both execution stores have been
+        // cleaned. On a partial storage failure, the owner can retry; no
+        // work is started and no project files are touched.
+        state.text_chats.delete_history(id,&chats,whole).map_err(failed)?;
+        state.queue.delete_history(id,&chats,&groups,whole).map_err(failed)?;
+        if whole{state.projects.delete_archived(id).map_err(failed)?;}
+        return Ok(StatusCode::NO_CONTENT)
+    }
+    if archived{return Err(failed("Restore the project before changing individual conversations"))}
+    if chat_group_archived{return Err(failed("Restore the group before changing its chats"))}
+    if input.children_only&&input.action!=ArchiveAction::Restore{return Err(failed("Invalid archive action"))}
+    if input.children_only&&group_archived{return Err(failed("Restore the group first"))}
+    if let Some(c)=chat{
+        // A text-only legacy row must have a shared conversation record to
+        // hold the archive state. New conversations already have one.
+        if !state.queue.read_chat(id,None).map_err(failed)?["chats"].as_array().into_iter().flatten().any(|r|r["id"]==c["id"]){
+            state.queue.create_chat(id,c["id"].as_str().unwrap_or_default(),c["name"].as_str().unwrap_or_default()).map_err(failed)?;
+        }
+    }
+    state.queue.set_archive(id,input.group_id.as_deref(),input.chat_id.as_deref(),input.action==ArchiveAction::Archive,input.children_only).map_err(failed)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -751,6 +840,7 @@ async fn disable_project(State(state): State<Shared>, Path(id): Path<String>) ->
 struct ProjectDecision { allow: bool }
 
 async fn project_decision(State(state): State<Shared>, Path(id): Path<String>, Json(input): Json<ProjectDecision>) -> Result<StatusCode, ApiError> {
+    let _admission=CONVERSATION_ADMISSION.lock().map_err(|_|failed("Conversation admission unavailable"))?;
     state.projects.decide(&id, input.allow).map_err(failed)?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -827,7 +917,7 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(mut message):
                     if !schema["required"].is_array(){schema["required"]=json!([]);}
                     schema["required"].as_array_mut().expect("required array").push(json!("node_id"));
                 }
-                for tool in tools.iter_mut(){if tool["name"]=="list_projects"{tool["description"]=json!("List Client-owned projects and eligible execution nodes, including offline. Use stable client_project_id for all submissions.");}}
+                for tool in tools.iter_mut(){if tool["name"]=="list_projects"{tool["description"]=json!("List Client-owned projects and eligible execution nodes, including offline. Use stable client_project_id for all submissions. Archived projects, groups and chats are read-only; only the owner can restore or delete them in Client.");}}
                 tools.extend(conversation_tools());
                 tools.push(registration_tool());
                 tools.push(json!({"name":"list_execution_nodes","description":"List client-owned execution nodes and their current availability, independent of any compute connection. Only ready nodes with execution_enabled:true can run work; inspection_available indicates a live inspect connection even when project access is disabled. Check project_ids for synchronized project grants and schedule for durable reservations, queued counts and last observed Compute busy state. available_now is a snapshot, not a guarantee. Ungranted PCs and external APIs are inspection-only. API targets have separate explicit project data grants, exact models and one active request; no native commands. Open WebUI Work requires a distinct project Work grant and a confirmed exact model in models; chat_enabled and chat_models are not Work eligibility.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true}}));
@@ -991,7 +1081,7 @@ fn group_state(state:&StateData,project:&str,group:&str)->Result<Value,String>{
         chat["latest_message"]=current["turns"].as_array().and_then(|a|a.last()).cloned().map(|t|public_message(t,8000)).unwrap_or(Value::Null);
         chats.push(chat);
     }
-    Ok(json!({"client_project_id":project,"group_id":group,"name":metadata["name"],"parallel":metadata["parallel"],"chats":chats}))
+    Ok(json!({"client_project_id":project,"group_id":group,"name":metadata["name"],"parallel":metadata["parallel"],"archived":metadata["archived"],"chats":chats}))
 }
 fn unsettled(status:&Value)->bool{matches!(status.as_str(),Some("queued"|"running"|"stopping"))}
 fn group_wait_done(group:&Value)->bool{
@@ -1011,7 +1101,8 @@ async fn conversation_call(state:&Shared,message:&Value)->Response{
         match message["params"]["name"].as_str().unwrap_or("") {
             "create_chat_group"=>{
                 let group:GroupCreate=serde_json::from_value(args).map_err(|e|e.to_string())?;
-                known_project(state,&group.client_project_id)?;
+                let _guard=CONVERSATION_ADMISSION.lock().map_err(|_|"Conversation admission unavailable")?;
+                require_working_project(state,&group.client_project_id)?;
                 if group.chats.is_empty(){
                     if group.parallel{return Err("Parallel mode requires initial Work messages".into())}
                     state.queue.create_group(&group.client_project_id,&group.group_id,&group.name).map_err(|e|e.to_string())?;
@@ -1044,7 +1135,8 @@ async fn conversation_call(state:&Shared,message:&Value)->Response{
             },
             "create_chat"=>{
                 let input:ChatCreate=serde_json::from_value(args).map_err(|e|e.to_string())?;
-                known_project(state,&input.client_project_id)?;
+                let _guard=CONVERSATION_ADMISSION.lock().map_err(|_|"Conversation admission unavailable")?;
+                require_working_project(state,&input.client_project_id)?;
                 state.queue.create_chat_in_group(&input.client_project_id,&input.chat_id,&input.name,input.group_id.as_deref()).map_err(|e|e.to_string())?;
                 Ok(public_conversation(conversation_view(state,&input.client_project_id,Some(&input.chat_id)).map_err(|e|e.to_string())?))
             },
@@ -1230,6 +1322,7 @@ fn register_project(state: &StateData, message: &Value) -> Response {
         if input.create && all_controllers(state).any(|c|c.view.borrow().failed_cleanup) {
             return Err("Resolve the previous workspace cleanup before creating a project".into());
         }
+        let _admission=CONVERSATION_ADMISSION.lock().map_err(|_|"Conversation admission unavailable")?;
         state.projects.request(&input.root,input.name,input.create).map_err(|error|error.to_string())
     })();
     let (text, is_error) = match result {
@@ -1243,6 +1336,16 @@ fn register_project(state: &StateData, message: &Value) -> Response {
 mod conversation_mode_tests{
     use super::*;
     fn input(id:&str)->task_queue::ChatSend{task_queue::ChatSend{project_id:"a".repeat(32),chat_id:"b".repeat(32),request_id:id.into(),node_id:format!("api:{}","c".repeat(32)),model:"exact".into(),prompt:"next".into()}}
+    #[test]fn archived_chat_and_parent_group_are_read_only(){
+        let mut view=json!({"groups":[{"id":"g","archived":false}],"chats":[{"id":"c","group_id":"g","archived":false}]});
+        assert!(ensure_active_chat(&view,"c").is_ok());
+        view["groups"][0]["archived"]=json!(true);
+        assert!(ensure_active_chat(&view,"c").is_err());
+        view["groups"][0]["archived"]=json!(false);
+        view["chats"][0]["archived"]=json!(true);
+        assert!(ensure_active_chat(&view,"c").is_err());
+        assert!(ensure_active_chat(&view,"missing").is_err());
+    }
     #[test]fn recovery_tool_requires_exact_message_identity_and_inspection(){
         let tools=conversation_tools();
         let tool=tools.iter().find(|t|t["name"]=="resolve_chat_message").unwrap();
