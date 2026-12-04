@@ -43,7 +43,7 @@ internal sealed class ClientTray : ApplicationContext
     private readonly System.Windows.Forms.Timer timer;
     private readonly EventWaitHandle activate;
     private Process child;
-    private bool ready, opening, requestingCode, quitting, started, checkingUpdate;
+    private bool ready, opening, requestingCode, quitting, started, checkingUpdate, pollingLauncher, handlingLauncher, restartingClient;
 
     internal ClientTray(EventWaitHandle activate)
     {
@@ -65,6 +65,7 @@ internal sealed class ClientTray : ApplicationContext
             if(!started){started=true;await StartClient();return;}
             if(child!=null && child.HasExited && !quitting && ready) Fail("Local Client stopped.");
             if(ready && activate.WaitOne(0)) await OpenBrowser();
+            await PollLauncher();
         };
         Refresh();
         timer.Start();
@@ -73,9 +74,9 @@ internal sealed class ClientTray : ApplicationContext
     private void Refresh()
     {
         open.Enabled=ready&&!quitting&&!opening;
-        copyCode.Enabled=ready&&!quitting&&!requestingCode&&!checkingUpdate;
-        resetCode.Enabled=ready&&!quitting&&!requestingCode&&!checkingUpdate;
-        update.Enabled=ready&&!quitting&&!checkingUpdate&&!requestingCode;
+        copyCode.Enabled=ready&&!quitting&&!requestingCode&&!checkingUpdate&&!pollingLauncher&&!handlingLauncher;
+        resetCode.Enabled=ready&&!quitting&&!requestingCode&&!checkingUpdate&&!pollingLauncher&&!handlingLauncher;
+        update.Enabled=ready&&!quitting&&!checkingUpdate&&!requestingCode&&!pollingLauncher&&!handlingLauncher;
     }
 
     private void Fail(string message)
@@ -137,7 +138,7 @@ internal sealed class ClientTray : ApplicationContext
 
     private async Task CopyCode()
     {
-        if(!ready||quitting||requestingCode)return;
+        if(!ready||quitting||requestingCode||pollingLauncher||handlingLauncher||checkingUpdate)return;
         requestingCode=true;Refresh();
         try
         {
@@ -156,10 +157,10 @@ internal sealed class ClientTray : ApplicationContext
 
     private async Task ResetBrowserAccess()
     {
-        if(!ready||quitting||requestingCode)return;
-        if(MessageBox.Show("Sign out every remembered browser? Running model tasks will not be stopped.",
-            "Lyra Client",MessageBoxButtons.YesNo,MessageBoxIcon.Question)!=DialogResult.Yes)return;
+        if(!ready||quitting||requestingCode||pollingLauncher||handlingLauncher||checkingUpdate)return;
         requestingCode=true;Refresh();
+        if(MessageBox.Show("Sign out every remembered browser? Running model tasks will not be stopped.",
+            "Lyra Client",MessageBoxButtons.YesNo,MessageBoxIcon.Question)!=DialogResult.Yes){requestingCode=false;Refresh();return;}
         try
         {
             var command=Encoding.ASCII.GetBytes("DROP\n");
@@ -170,6 +171,64 @@ internal sealed class ClientTray : ApplicationContext
         }
         catch(Exception){Fail("Could not reset browser access. Restart Client.");}
         finally{requestingCode=false;Refresh();}
+    }
+
+    private async Task PollLauncher()
+    {
+        if(!ready||quitting||requestingCode||checkingUpdate||pollingLauncher||handlingLauncher||restartingClient)return;
+        pollingLauncher=true;Refresh();
+        string frame;
+        try
+        {
+            var command=Encoding.ASCII.GetBytes("MENU\n");
+            await child.StandardInput.BaseStream.WriteAsync(command,0,command.Length);
+            await child.StandardInput.BaseStream.FlushAsync();
+            frame=await ReadFrame();
+        }
+        catch(Exception){if(!quitting)Fail("Could not contact local Client.");return;}
+        finally{pollingLauncher=false;Refresh();}
+        if(frame=="LYRA_MENU_NONE"||quitting||!ready)return;
+        string title;
+        switch(frame)
+        {
+            case "LYRA_MENU_UPDATE":title="Check for updates?";break;
+            case "LYRA_MENU_RESTART":title="Restart local Client?";break;
+            case "LYRA_MENU_LOGS":title="Open Client data and logs?";break;
+            case "LYRA_MENU_QUIT":title="Quit Lyra Client?";break;
+            default:Fail("Invalid launcher response.");return;
+        }
+        handlingLauncher=true;Refresh();
+        try
+        {
+            if(MessageBox.Show(title+"\nRequested from the local dashboard. Restarting or quitting may interrupt active work.",
+                "Lyra Client",MessageBoxButtons.YesNo,MessageBoxIcon.Question)!=DialogResult.Yes||quitting||!ready)return;
+            switch(frame)
+            {
+                case "LYRA_MENU_UPDATE":await CheckUpdates();break;
+                case "LYRA_MENU_RESTART":await RestartClient();break;
+                case "LYRA_MENU_LOGS":
+                    using(Process.Start(new ProcessStartInfo(Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"..","data"))){UseShellExecute=true})){}
+                    break;
+                case "LYRA_MENU_QUIT":await Quit();break;
+            }
+        }
+        catch(Exception e){MessageBox.Show(e.Message,"Lyra Client",MessageBoxButtons.OK,MessageBoxIcon.Error);}
+        finally{handlingLauncher=false;if(!quitting)Refresh();}
+    }
+
+    private async Task RestartClient()
+    {
+        if(!ready||quitting||checkingUpdate||requestingCode||pollingLauncher)return;
+        restartingClient=true;ready=false;Refresh();status.Text="Restarting local Client...";
+        try
+        {
+            await StopChild();
+            if(child==null||child.ExitCode!=0)throw new IOException("Client did not shut down cleanly. Restart cancelled.");
+            child.Dispose();child=null;
+            await StartClient();
+        }
+        catch(Exception e){Fail(e.Message);}
+        finally{restartingClient=false;Refresh();}
     }
 
     private string UpdateScript()
@@ -197,7 +256,7 @@ internal sealed class ClientTray : ApplicationContext
 
     private async Task CheckUpdates()
     {
-        if(!ready||quitting||checkingUpdate||requestingCode)return;
+        if(!ready||quitting||checkingUpdate||requestingCode||pollingLauncher||restartingClient)return;
         checkingUpdate=true;update.Text="Checking for updates...";Refresh();
         try
         {
@@ -272,7 +331,7 @@ internal sealed class ClientTray : ApplicationContext
 
     private async Task Quit()
     {
-        if(quitting)return;
+        if(quitting||restartingClient||checkingUpdate)return;
         quitting=true;ready=false;Refresh();status.Text="Stopping local Client...";
         try
         {

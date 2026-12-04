@@ -14,6 +14,7 @@ use lyra_protocol::{owner_http, workspace_manifest as remote_workspaces};
 
 mod node;
 mod node_access;
+mod launcher;
 mod node_approval;
 mod workspace_policy;
 mod agent_settings;
@@ -360,6 +361,7 @@ async fn serve(data: PathBuf, stores: Vec<ClientStore>, port: u16, desktop: bool
     let state = Arc::new(http::StateData {
         owner, local_mcp, projects, controllers, queue, api_catalog, webui_session, text_chats, agent_settings,
         pairing_lock: tokio::sync::Mutex::new(()),
+        launcher: launcher::Mailbox::new(desktop),
     });
     let parent = if desktop {
         // Only the private parent pipe can issue a browser launch ticket.
@@ -378,6 +380,7 @@ async fn serve(data: PathBuf, stores: Vec<ClientStore>, port: u16, desktop: bool
             while input.read_exact(&mut request).is_ok() {
                 let frame=match &request {
                     b"STOP\n"=>break,
+                    b"MENU\n"=>desktop_state.launcher.take(),
                     b"CODE\n"=>match desktop_state.owner.browser_code(){
                         Ok(code)=>format!("LYRA_BROWSER {code}"),
                         Err(_)=>"LYRA_BROWSER_ERROR".to_owned(),

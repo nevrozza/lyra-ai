@@ -17,6 +17,7 @@ final class SourceUpdater {
     func showProgress(_ stage: String) { progress.show(stage) }
     func hideProgress() { progress.close() }
     var building: Bool { builder != nil || presentingResult }
+    var busy: Bool { checking || building }
 
     init(prepared: @escaping (URL, String) -> Void) {
         self.prepared = prepared
