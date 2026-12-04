@@ -268,12 +268,12 @@ async fn status(State(state): State<Shared>) -> Result<Json<Value>, ApiError> {
 #[serde(deny_unknown_fields)]
 struct InstallClientPi{node_root:PathBuf,version:String}
 async fn install_client_pi(State(state):State<Shared>,Json(input):Json<InstallClientPi>)->Result<StatusCode,ApiError>{
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix,windows)))]
     {
         let _=(state,input.node_root,input.version);
         Err((StatusCode::NOT_IMPLEMENTED,"Client Pi installer is not available on this platform".into()))
     }
-    #[cfg(unix)]
+    #[cfg(any(unix,windows))]
     {
         // This is a separate owner-only /local/ operation, never a tool
         // available to the MCP token, Compute peer, or project agent.

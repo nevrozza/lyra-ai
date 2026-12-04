@@ -107,21 +107,21 @@ static INSTALL:std::sync::Mutex<InstallState>=std::sync::Mutex::new(InstallState
 
 pub(super) fn owner_status(data:&Path)->Value{
     let mut value=status(data).unwrap_or_else(|error|json!({"selected":false,"error":error.to_string()}));
-    value["install_supported"]=json!(cfg!(unix));
+    value["install_supported"]=json!(cfg!(any(unix,windows)));
     value["install"]=json!(INSTALL.lock().unwrap_or_else(|e|e.into_inner()).clone());
-    #[cfg(unix)]
+    #[cfg(any(unix,windows))]
     {
         // Do not repeatedly traverse PATH on every UI status poll. These
         // suggestions are revalidated when the owner starts an install.
         static CANDIDATES:std::sync::OnceLock<Vec<PathBuf>>=std::sync::OnceLock::new();
         value["node_roots"]=json!(CANDIDATES.get_or_init(super::runtime_install::candidates));
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix,windows)))]
     {value["node_roots"]=json!([]);}
     value
 }
 
-#[cfg(unix)]
+#[cfg(any(unix,windows))]
 pub(super) fn start_install(data:PathBuf,node_root:PathBuf,version:String)->io::Result<()>{
     let mut state=INSTALL.lock().map_err(|_|invalid("Pi installer state unavailable"))?;
     if state.busy{return Err(invalid("Pi installation already in progress"))}

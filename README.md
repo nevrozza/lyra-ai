@@ -16,9 +16,7 @@ Lyra Client owns the workspace registry, per-project node duties and execution-n
 
 The Mac client checks GitHub main and builds available updates before starting its local MCP server, like the Windows Compute launcher. While running, updates are checked only from Check for Updates in the menu bar; see [the update workflow](docs/lyra-client-migration.md#macos-distribution-and-updates).
 Open the local owner interfaces and
-pair using the PC-generated short code after checking the PC's IP and port. Existing managed Windows Pi runtimes
-are reused; first-time installation needs owner consent and installed
-Node.js/npm. See [the paired-client workflow and limitations](docs/lyra-client-migration.md#simple-startup-for-windows-compute-and-macoslinux-client).
+pair using the PC-generated short code after checking the PC's IP and port. Client-managed Pi runtimes are reused; first-time installation needs owner consent and installed Node.js/npm. Old Compute runtime selections are not automatically imported. See [the paired-client workflow and limitations](docs/lyra-client-migration.md#simple-startup-for-windows-compute-and-macoslinux-client).
 Compute is now an inference-only server; its local dashboard mirrors a connected Client's projects read-only. Run a separate Client even when both applications are on the same machine. Toggling remote access does not restart Lyra or its engines. The old SSH transport has been retired; see migration notes below.
 
 The root Cargo.toml is a virtual workspace; all four packages live under `crates/`. `lyra-agent` remains the default package, so after preparing the frontend, ordinary `cargo run --locked` starts the local agent. Cargo artifacts stay in the shared root `target/` directory.
@@ -247,25 +245,9 @@ copy old compute-projects into paired-projects or reuse their project IDs:
 the new catalog is bound to the authenticated client identity. Register
 each intended workspace again; keep any historical data needed separately.
 
-### Prepare the shared Pi runtime
+### Prepare the Client Pi runtime
 
-Local and paired work on Windows use the same managed Pi and bundled Node executable.
-Local runs use the existing local permissions and per-run configuration;
-Compute uses its separate OS sandbox and broker. Local no longer launches
-a global Pi or pi.cmd. Existing managed selections are reused without a download.
-The System → Pi runtime settings can install/select the official package,
-list generations and remove unused versions. The selected generation cannot be removed.
-The launcher can provision a missing runtime on startup after owner
-confirmation; the local dashboard can open without Pi to install it later.
-CLI users may authorize first-time provisioning with `--install-pi-runtime`
-(the old `--paired-install-runtime` spelling remains an alias).
-No remote MCP tool can install or remove a runtime. On non-Windows Local,
-the existing PATH-based Pi launch is unchanged; explicit custom Compute
-runtime paths remain supported.
-The installer uses the trusted installed Node.js/npm and official npm
-registry, checks the lockfile/integrity fields and disables lifecycle
-scripts. Managed runtime trees are separate from private application data.
-No runtime version is automatically deleted.
+Pi runs on Lyra Client, not on Compute. In Client's System → Pi Runtime, select a trusted installed Node.js distribution and confirm installation of the official Pi package. Windows, macOS and supported Linux clients use the same owner-local installer with their respective OS confinement. On Windows the selected generation is stored under the portable Client's `runtime/` directory, separate from private `data/`. Installation validates npm registry integrity entries, disables lifecycle scripts and verifies protected CLI and extension startup before selecting the new generation. Windows grants read/execute only on the newly prepared runtime; no project or private data ACL grant is added. No automatic installation of system Node or runtime replacement on startup occurs.
 
 **Manual preparation:** Create a directory containing only trusted runtime files. It must contain
 a native Node.js executable (node.exe on Windows, node on Unix) and the

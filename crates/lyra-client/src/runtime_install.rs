@@ -1,8 +1,17 @@
-//! Explicit owner-local Unix provisioning. No project, MCP or peer can invoke
+//! Explicit owner-local Windows and Unix provisioning. No project, MCP or peer can invoke
 //! npm. Resolve from the official registry, verify integrity-pinned lock
 //! entries, install without lifecycle scripts, and publish only after an
 //! OS-confined smoke check. Never overwrite an existing selected generation.
-use std::{fs,io::{self,Read},os::unix::fs::{DirBuilderExt,MetadataExt,PermissionsExt},path::{Component,Path,PathBuf},process::Stdio,time::Duration};
+use std::{fs,io::{self,Read},path::{Component,Path,PathBuf},process::Stdio,time::Duration};
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt,MetadataExt,PermissionsExt};
+#[cfg(windows)]
+#[path="runtime-install/windows.rs"]
+mod windows;
+#[cfg(windows)]
+pub(super) use windows::{validate_source,candidates};
+#[cfg(windows)]
+use windows::{check_tree,private_base,npm_command};
 use serde_json::{Value,json};
 use tokio::process::Command;
 use lyra_workspace::pi_runtime::{Runtime,Run};
@@ -21,7 +30,11 @@ fn relative(path:&Path)->bool{
 }
 fn read_json(path:&Path)->io::Result<Value>{
     let meta=fs::symlink_metadata(path)?;
-    if !meta.is_file()||meta.nlink()!=1||meta.len()>JSON_LIMIT{return Err(invalid("Invalid runtime JSON"))}
+    if !meta.is_file()||meta.len()>JSON_LIMIT{return Err(invalid("Invalid runtime JSON"))}
+    #[cfg(unix)]
+    if meta.nlink()!=1{return Err(invalid("Invalid runtime JSON"))}
+    #[cfg(windows)]
+    windows::check_regular(path)?;
     let mut bytes=Vec::new();
     fs::File::open(path)?.take(JSON_LIMIT+1).read_to_end(&mut bytes)?;
     if bytes.len() as u64>JSON_LIMIT{return Err(invalid("Runtime JSON exceeds limit"))}
@@ -56,6 +69,7 @@ fn inspect(root:&Path,version:&str)->io::Result<PathBuf>{
     if !root.join(&entry).is_file(){return Err(invalid("Pi CLI entrypoint missing"))}
     Ok(entry)
 }
+#[cfg(unix)]
 fn check_tree(root:&Path)->io::Result<()>{
     let mut pending=vec![root.to_path_buf()];
     let mut count=0usize;
@@ -74,6 +88,7 @@ fn check_tree(root:&Path)->io::Result<()>{
     }
     Ok(())
 }
+#[cfg(unix)]
 fn private_base(data:&Path)->io::Result<PathBuf>{
     let base=super::client_runtime::directory(data)?;
     match fs::DirBuilder::new().mode(0o700).create(&base){
@@ -89,6 +104,7 @@ fn private_base(data:&Path)->io::Result<PathBuf>{
     if base.parent()!=data.parent(){return Err(invalid("Pi runtime directory was redirected"))}
     Ok(base)
 }
+#[cfg(unix)]
 fn npm_command(node:&Path,npm:&Path,scratch:&Path,stage:&Path)->io::Result<Command>{
     let bin=node.parent().ok_or_else(||invalid("Missing Node bin directory"))?;
     let path=std::env::join_paths([bin,Path::new("/usr/bin"),Path::new("/bin")]).map_err(io::Error::other)?;
@@ -100,14 +116,23 @@ fn npm_command(node:&Path,npm:&Path,scratch:&Path,stage:&Path)->io::Result<Comma
         .arg("--globalconfig").arg(scratch.join("global.npmrc"))
         .arg("--cache").arg(scratch.join("cache"))
         .arg("--prefix").arg(stage)
-        .args(["--registry",REGISTRY,"--strict-ssl=true","--global=false","--ignore-scripts","--no-bin-links","--no-audit","--no-fund","--omit=dev","--engine-strict","--fetch-retries=1","--fetch-timeout=60000","--loglevel=warn"])
         .stdin(Stdio::null()).kill_on_drop(true);
+    npm_flags(&mut command);
     Ok(command)
 }
-async fn run(command:&mut Command,deadline:Duration,label:&str)->io::Result<()>{
-    let status=tokio::time::timeout(deadline,command.status()).await
-        .map_err(|_|invalid(format!("{label} timed out")))??;
-    if !status.success(){return Err(invalid(format!("{label} failed ({status})")))}
+fn npm_flags(command:&mut Command){
+    command.args(["--registry",REGISTRY,"--strict-ssl=true","--global=false","--ignore-scripts","--no-bin-links","--no-audit","--no-fund","--omit=dev","--engine-strict","--fetch-retries=1","--fetch-timeout=60000","--loglevel=warn"]);
+}
+async fn run(command:&mut Command,log:&fs::File,log_path:&Path,deadline:Duration,label:&str)->io::Result<()>{
+    use std::io::Write;
+    writeln!(&mut &*log,"\n--- {label} ---")?;
+    command.stdout(Stdio::from(log.try_clone()?)).stderr(Stdio::from(log.try_clone()?));
+    let mut child=command.spawn()?;
+    let status=match tokio::time::timeout(deadline,child.wait()).await{
+        Ok(result)=>result?,
+        Err(_)=>{let _=child.kill().await;return Err(invalid(format!("{label} timed out. See local log: {}",log_path.display())))}
+    };
+    if !status.success(){return Err(invalid(format!("{label} failed ({status}). See local log: {}",log_path.display())))}
     Ok(())
 }
 
@@ -132,6 +157,7 @@ async fn smoke(runtime:&Runtime)->io::Result<()>{
 pub(super) async fn install(data:&Path,node_root:&Path,version:&str)->io::Result<()>{
     install_with_progress(data,node_root,version,|_|{}).await
 }
+#[cfg(unix)]
 pub(super) fn validate_source(node_root:&Path)->io::Result<(PathBuf,PathBuf,PathBuf)>{
     if !node_root.is_absolute(){return Err(invalid("Use an absolute trusted Node distribution root"))}
     let root=node_root.canonicalize()?;
@@ -151,6 +177,7 @@ pub(super) fn validate_source(node_root:&Path)->io::Result<(PathBuf,PathBuf,Path
     }
     Ok((root,node,npm))
 }
+#[cfg(unix)]
 pub(super) fn candidates()->Vec<PathBuf>{
     // These are suggestions only; never execute a binary discovered in PATH
     // until the local owner confirms the resolved distribution.
@@ -171,12 +198,14 @@ pub(super) fn candidates()->Vec<PathBuf>{
     result
 }
 pub(super) async fn install_with_progress(data:&Path,node_root:&Path,version:&str,progress:impl Fn(&'static str))->io::Result<()>{
+    #[cfg(unix)]
     if unsafe{libc::geteuid()}==0{return Err(invalid("Install Client Pi as the non-root owner"))}
     if version!="latest"&&!version_ok(version){return Err(invalid("Use latest or an exact stable Pi version"))}
     progress("validating");
     let (_,node,npm)=validate_source(node_root)?;
     let data=data.canonicalize()?;
     let base=private_base(&data)?;
+    let (log,log_path)=tempfile::Builder::new().prefix("pi-install-").suffix(".log").tempfile_in(&data)?.keep().map_err(|e|e.error)?;
     let scratch=tempfile::Builder::new().prefix("pi-install-").tempdir_in(&data)?;
     let staged=tempfile::Builder::new().prefix("install-").tempdir_in(&base)?;
     fs::write(scratch.path().join("user.npmrc"),"")?;
@@ -186,25 +215,28 @@ pub(super) async fn install_with_progress(data:&Path,node_root:&Path,version:&st
     }))?)?;
     progress("resolving");
     let mut resolve=npm_command(&node,&npm,scratch.path(),staged.path())?;
-    run(resolve.args(["install","--package-lock-only"]),Duration::from_secs(300),"Resolve official Pi dependencies").await?;
+    run(resolve.args(["install","--package-lock-only"]),&log,&log_path,Duration::from_secs(300),"Resolve official Pi dependencies").await?;
     let lock=read_json(&staged.path().join("package-lock.json"))?;
     let installed=verify_lock(&lock,version)?;
     progress("installing");
     let mut install=npm_command(&node,&npm,scratch.path(),staged.path())?;
-    run(install.arg("ci"),Duration::from_secs(600),"Install locked Pi dependencies").await?;
+    run(install.arg("ci"),&log,&log_path,Duration::from_secs(600),"Install locked Pi dependencies").await?;
     if read_json(&staged.path().join("package-lock.json"))?!=lock{
         return Err(invalid("npm changed the validated dependency lock"));
     }
-    let target=staged.path().join("node");
+    let target=staged.path().join(if cfg!(windows){"node.exe"}else{"node"});
     let mut source=fs::File::open(&node)?;
     let mut output=fs::OpenOptions::new().write(true).create_new(true).open(&target)?;
     io::copy(&mut source,&mut output)?;
     output.sync_all()?;
     drop(output);
+    #[cfg(unix)]
     fs::set_permissions(&target,fs::Permissions::from_mode(0o700))?;
     progress("verifying");
     check_tree(staged.path())?;
     let entry=inspect(staged.path(),&installed)?;
+    #[cfg(windows)]
+    windows::prepare_runtime(staged.path(),scratch.path(),&log,&log_path).await?;
     let runtime=Runtime::new(staged.path().to_path_buf(),entry.clone(),&data)?;
     progress("checking");
     smoke(&runtime).await?;
@@ -219,7 +251,8 @@ pub(super) async fn install_with_progress(data:&Path,node_root:&Path,version:&st
     // generation is not used until explicit selection succeeds.
     progress("publishing");
     super::client_runtime::select(&data,generation,entry)?;
-    println!("Installed and selected Client Pi {installed}");
+    drop(log);
+    let _=fs::remove_file(log_path);
     Ok(())
 }
 

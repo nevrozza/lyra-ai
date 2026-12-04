@@ -55,7 +55,7 @@ export function ClientPiRuntime({status}:{status?:Status}){
    {runtime&&!supported&&<p className="secondary">Автоматическая установка для этой платформы ещё недоступна.</p>}
    {supported&&<>
     {roots.length>0&&<label>Node.js<select disabled={busy} value={custom?'custom':root} onChange={e=>{setCustom(e.target.value==='custom');setNodeRoot(e.target.value==='custom'?'':e.target.value);}}>{roots.map(path=><option key={path} value={path}>{path}</option>)}<option value="custom">Другая дистрибуция…</option></select></label>}
-    {(custom||!roots.length)&&<label>Каталог доверенной дистрибуции Node.js<input disabled={busy} value={nodeRoot} onChange={e=>setNodeRoot(e.target.value)} placeholder="/absolute/path/to/node" /></label>}
+    {(custom||!roots.length)&&<label>Каталог доверенной дистрибуции Node.js<input disabled={busy} value={nodeRoot} onChange={e=>setNodeRoot(e.target.value)} placeholder="C:\\Program Files\\nodejs или /usr/local" /></label>}
     <p className="secondary">Нужен установленный Node.js с npm, вне папок проектов. Предпочтительна официальная standalone-дистрибуция.</p>
     <label>Версия Pi<input disabled={busy} value={version} onChange={e=>setVersion(e.target.value)} placeholder="latest или 1.2.3"/></label>
     <button className="unload" disabled={!status||busy||!root.trim()||!version.trim()} onClick={()=>void install()}>{busy?'Устанавливается…':runtime?.selected?'Обновить Pi':'Установить Pi'}</button>
