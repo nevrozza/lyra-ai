@@ -31,39 +31,32 @@ export function ClientWorkspaceAccess({status,compact=false}:{status?:Status;com
   {action.error&&<p className="settings-feedback" data-error="true">{action.error}</p>}
  </div>;
 }
-const piPhases:Record<string,string>={validating:'Проверка Node.js',resolving:'Разрешение зависимостей',installing:'Установка пакетов',verifying:'Проверка файлов',checking:'Проверка Pi в песочнице',publishing:'Активация версии',completed:'Установка завершена',failed:'Ошибка установки'};
+const piPhases:Record<string,string>={validating:'Подготовка',checking_node:'Проверка Node.js LTS',downloading_node:'Загрузка Node.js LTS',resolving:'Разрешение зависимостей',installing:'Установка пакетов',verifying:'Проверка файлов',checking:'Проверка Pi в песочнице',publishing:'Активация версии',completed:'Установка завершена',failed:'Ошибка установки'};
 export function ClientPiRuntime({status}:{status?:Status}){
  const runtime=status?.pi_runtime;
  const action=useClientAction('pi-runtime');
- const [nodeRoot,setNodeRoot]=useState('');
- const [version,setVersion]=useState('latest');
- const [custom,setCustom]=useState(false);
- const roots=runtime?.node_roots??[];
- const root=custom?nodeRoot:nodeRoot||roots[0]||'';
  const busy=action.pending||!!runtime?.install?.busy;
  const supported=runtime?.install_supported===true;
  async function install(){
-  if(!root.trim()||!version.trim()||busy)return;
-  if(!await confirmAction('Установить официальный Pi из npm с выбранной доверенной дистрибуцией Node.js? Текущие сессии сохранят свою версию.'))return;
-  await action.perform('/local/pi-runtime/install',{node_root:root.trim(),version:version.trim()});
+  if(busy)return;
+  if(!await confirmAction('Проверить и установить официальные обновления Pi и Node.js LTS? Текущие сессии сохранят свои версии.'))return;
+  await action.perform('/local/pi-runtime/install',{});
  }
  return <section className="panel"><header className="panel-header"><h2>Pi Runtime</h2><span className="client-status-pill" data-tone={runtime?.selected?'ready':undefined}>{runtime?.selected?'Готов':runtime?'Не установлен':'—'}</span></header>
   <div className="panel-body react-editor-body">
    <p className="secondary">Агентный цикл для Chat и Work выполняется на этом устройстве. Compute предоставляет только инференс.</p>
    <div className="client-runtime-summary">
-    <div><span className="secondary">Активная версия</span><strong>{runtime?.generation??'Не установлена'}</strong></div>
+    <div><span className="secondary">Pi Coding Agent</span><strong>{runtime?.generation?.match(/^pi-(\d+\.\d+\.\d+)-/)?.[1]??runtime?.generation??'Не установлен'}</strong></div>
+    <div><span className="secondary">Node.js LTS · управляется Lyra</span><strong>{runtime?.node_version??(runtime?.selected?'Прежний runtime':'Не установлен')}</strong></div>
     <div><span className="secondary">Песочница</span><strong>{runtime?.sandbox??'—'}</strong></div>
    </div>
    {runtime?.error&&<p className="settings-feedback" data-error="true">{runtime.error}</p>}
    {runtime&&!supported&&<p className="secondary">Автоматическая установка для этой платформы ещё недоступна.</p>}
    {supported&&<div className="client-runtime-install react-editor-body"><strong>{runtime?.selected?'Обновление Runtime':'Установка Runtime'}</strong>
-    {roots.length>0&&<label>Node.js<select disabled={busy} value={custom?'custom':root} onChange={e=>{setCustom(e.target.value==='custom');setNodeRoot(e.target.value==='custom'?'':e.target.value);}}>{roots.map(path=><option key={path} value={path}>{path}</option>)}<option value="custom">Другая дистрибуция…</option></select></label>}
-    {(custom||!roots.length)&&<label>Путь к Node.js<input disabled={busy} value={nodeRoot} onChange={e=>setNodeRoot(e.target.value)} placeholder={navigator.platform.toLowerCase().includes('win')?'C:\\Program Files\\nodejs':'/opt/homebrew/bin/node'} /></label>}
-    <p className="secondary">Нужен доверенный Node.js с npm, вне папок проектов. На macOS можно вставить абсолютный путь из <code>which node</code>, каталог bin или корень дистрибуции. Если Homebrew не проходит защищённую проверку, используй официальную standalone-дистрибуцию.</p>
-    <label>Версия Pi<input disabled={busy} value={version} onChange={e=>setVersion(e.target.value)} placeholder="latest или 1.2.3"/></label>
-    <button disabled={!status||busy||!root.trim()||!version.trim()} onClick={()=>void install()}>{busy?'Устанавливается…':runtime?.selected?'Обновить Pi':'Установить Pi'}</button>
+    <p className="secondary">Lyra сама устанавливает официальные Pi и Node.js LTS в portable runtime. Системный Node.js не нужен. Уже загруженная версия Node.js используется повторно.</p>
+    <button disabled={!status||busy} onClick={()=>void install()}>{busy?'Устанавливается…':runtime?.selected?'Проверить обновления':'Установить Pi'}</button>
    </div>}
-   {runtime?.install?.phase&&<div className="client-runtime-progress react-editor-body" role="status"><div className="client-item-title"><strong>{piPhases[runtime.install.phase]??runtime.install.phase}{runtime.install.busy?'…':''}</strong>{runtime.install.requested_version&&<code>{runtime.install.requested_version}</code>}</div>{runtime.install.busy&&<progress aria-label="Стадия установки Pi" max={6} value={Math.max(0,['validating','resolving','installing','verifying','checking','publishing'].indexOf(runtime.install.phase))}/>}<span className="secondary">{runtime.install.busy?'Выполняется проверка и защищённая установка. Активная версия меняется только после успеха.':runtime.install.phase==='completed'?'Новая версия готова к работе.':runtime.install.phase==='failed'?'Активная версия не заменена.':''}</span></div>}
+   {runtime?.install?.phase&&<div className="client-runtime-progress react-editor-body" role="status"><div className="client-item-title"><strong>{piPhases[runtime.install.phase]??runtime.install.phase}{runtime.install.busy?'…':''}</strong>{runtime.install.requested_version&&<code>{runtime.install.requested_version}</code>}</div>{runtime.install.busy&&<progress aria-label="Стадия установки Pi" max={8} value={Math.max(0,['validating','checking_node','downloading_node','resolving','installing','verifying','checking','publishing'].indexOf(runtime.install.phase))}/>}<span className="secondary">{runtime.install.busy?'Выполняется проверка и защищённая установка. Активная версия меняется только после успеха.':runtime.install.phase==='completed'?'Runtime актуален и готов к работе.':runtime.install.phase==='failed'?'Активная версия не заменена.':''}</span></div>}
    {(action.error||runtime?.install?.error)&&<p className="settings-feedback" data-error="true">{action.error||runtime?.install?.error}</p>}
   </div>
  </section>;

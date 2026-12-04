@@ -4,7 +4,7 @@
 //! OS-confined smoke check. Never overwrite an existing selected generation.
 use std::{fs,io::{self,Read},path::{Component,Path,PathBuf},process::Stdio,time::Duration};
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt,MetadataExt,PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt,MetadataExt};
 #[cfg(windows)]
 #[path="runtime-install/windows.rs"]
 mod windows;
@@ -140,8 +140,7 @@ async fn run(command:&mut Command,log:&fs::File,log_path:&Path,deadline:Duration
 }
 
 /// Check the staged runtime using the same OS sandbox as real Pi runs.
-/// No raw execution fallback: incompatible Node builds must be replaced
-/// with an official standalone Node distribution.
+/// No raw execution fallback.
 async fn smoke(runtime:&Runtime)->io::Result<()>{
     let stage=crate::pi_stage()?;
     let cwd=stage.path().join("empty");
@@ -153,7 +152,7 @@ async fn smoke(runtime:&Runtime)->io::Result<()>{
     let result=tokio::time::timeout(Duration::from_secs(30),child.wait_with_output()).await
         .map_err(|_|invalid("Protected Pi smoke check timed out"))??;
     if !result.status.success()||result.stdout.is_empty(){
-        return Err(invalid(format!("Protected Pi could not start ({}) — use an official standalone Node distribution compatible with this host",result.status)));
+        return Err(invalid(format!("Protected Pi could not start ({}) — managed Node or Pi is incompatible with this host",result.status)));
     }
     Ok(())
 }
