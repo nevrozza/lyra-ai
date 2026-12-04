@@ -1,6 +1,5 @@
-//! Per-run inference broker for compute-only Pi. The worker has no reason
-//! to know engine URLs/credentials or to reach the network. All messages
-//! use its existing private stdio channel; there is no new HTTP listener.
+//! Bounded upstream SSE relay for paired inference. Real engine endpoints
+//! and credentials remain on Compute; no Pi process is launched here.
 use std::{io::Read, net::SocketAddrV4, time::Duration};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -15,15 +14,11 @@ const CHUNK: usize = 16 * 1024;
 // another provider request until that blocking connection actually exits.
 static UPSTREAM_SLOT: Semaphore = Semaphore::const_new(1);
 
-pub(super) const BASE_URL: &str = "http://lyra-inference.invalid/v1";
-pub(super) const TOKEN: &str = "lyra-compute-broker";
-
 pub(super) struct Broker {
     provider: PiProvider,
     endpoint: String,
     model: String,
     active: Option<(u64, mpsc::Receiver<Value>)>,
-    last_id: u64,
     upstream: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -43,29 +38,7 @@ impl Broker {
             endpoint: format!("http://{addr}/v1/chat/completions"),
             model: model.to_owned(),
             active: None,
-            last_id: 0,
             upstream: None,
-        })
-    }
-
-    pub(super) async fn handle(&mut self, event: &Value) -> Result<Value, String> {
-        let id = event["id"].as_u64().ok_or("Invalid inference RPC id")?;
-        if id <= self.last_id { return Err("Inference RPC ids must increase".into()); }
-        self.last_id = id;
-        let result = match event["operation"].as_str() {
-            Some("start") => self.start(id, event["body"].clone()).await,
-            Some("pull") => self.pull(event["request"].as_u64()).await,
-            Some("cancel") => {
-                if self.active.as_ref().is_some_and(|(key, _)| Some(*key) == event["request"].as_u64()) {
-                    self.active.take();
-                }
-                Ok(json!({"done": true}))
-            }
-            _ => Err("Unsupported inference operation".into()),
-        };
-        Ok(match result {
-            Ok(value) => json!({"type":"lyra_inference_reply","id":id,"ok":true,"result":value}),
-            Err(error) => json!({"type":"lyra_inference_reply","id":id,"ok":false,"error":error}),
         })
     }
 
@@ -158,7 +131,7 @@ impl Broker {
             }
         }
     }
-    // For paired text, retain the physical execution reservation until
+    // Retain the physical execution reservation until
     // the blocking upstream worker has actually exited. Dropping only the
     // stream receiver is not a completion/cancellation acknowledgment.
     pub(super) async fn drain(mut self)->Result<(),String>{

@@ -5,7 +5,6 @@ mod benchmark_runner;
 mod benchmark_v5;
 mod commands;
 mod compute_inference;
-mod compute_worker;
 mod devices;
 mod launcher_control;
 mod managed_runtime;
@@ -125,10 +124,6 @@ impl App {
             .filter_map(Weak::upgrade)
             .any(|app| app.task.borrow().active_delegation_count() > 1)
     }
-}
-
-pub(super) fn run_compute_worker(plan: &std::path::Path) -> std::io::Result<i32> {
-    compute_worker::run_windows_helper(plan)
 }
 
 pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {

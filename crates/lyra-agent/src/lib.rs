@@ -33,26 +33,13 @@ struct Options {
     #[arg(long)]
     benchmark_file: Option<PathBuf>,
     /// Paired compute listener. Bind an explicit private IPv4 address and port.
-    #[arg(long, conflicts_with_all = ["lan_ip", "benchmark_mcp_seed", "internal_compute_worker"])]
+    #[arg(long, conflicts_with_all = ["lan_ip", "benchmark_mcp_seed"])]
     paired_listen: Option<std::net::SocketAddrV4>,
-    /// Local owner-only pairing dashboard port (default 8790).
-    #[arg(long, hide = true)]
-    paired_ui_port: Option<u16>,
-    /// Explicit trusted protected Pi runtime; omit to reuse the managed selection.
-    #[arg(long, requires_all = ["paired_entry"], conflicts_with = "install_pi_runtime")]
-    paired_runtime: Option<PathBuf>,
-    /// Relative Pi CLI entry within the protected runtime.
-    #[arg(long, requires_all = ["paired_runtime"], conflicts_with = "install_pi_runtime")]
-    paired_entry: Option<PathBuf>,
-    /// Owner authorizes first-time installation of the shared managed Windows Pi.
-    /// Existing valid selections are reused in both Local and Compute.
-    #[arg(long, alias = "paired-install-runtime", conflicts_with_all = ["paired_runtime", "paired_entry", "internal_compute_worker", "benchmark_mcp_seed"])]
+    /// Owner authorizes first-time installation of Pi for standalone Windows work.
+    #[arg(long, conflicts_with = "benchmark_mcp_seed")]
     install_pi_runtime: bool,
-    /// Start locally configured RustingStrata for paired compute.
-    #[arg(long, hide = true)]
-    paired_start_rustingstrata: bool,
     /// Use native read-only confinement for local terminal commands.
-    #[arg(long, conflicts_with_all = ["benchmark_mcp_seed", "internal_compute_worker"])]
+    #[arg(long, conflicts_with_all = ["benchmark_mcp_seed"])]
     native_command_sandbox: bool,
     /// Trusted native Codex CLI executable for experimental local Windows confinement.
     #[arg(long, requires_all = ["native_command_sandbox", "windows_sandbox_home"])]
@@ -61,11 +48,8 @@ struct Options {
     #[arg(long, requires = "windows_sandbox_codex")]
     windows_sandbox_home: Option<PathBuf>,
     /// Private lifecycle directory allocated by the local launcher.
-    #[arg(long, hide = true, conflicts_with_all = ["benchmark_mcp_seed", "internal_compute_worker"])]
+    #[arg(long, hide = true, conflicts_with_all = ["benchmark_mcp_seed"])]
     internal_supervisor_dir: Option<PathBuf>,
-    /// Internal trusted Windows AppContainer bootstrap.
-    #[arg(long, hide = true)]
-    internal_compute_worker: Option<PathBuf>,
     /// Internal read-only stdio MCP fixture.
     #[arg(long, hide = true)]
     benchmark_mcp_seed: Option<u64>,
@@ -89,9 +73,6 @@ use lyra_workspace::data_paths::agent_data_directory as data_directory;
 
 pub fn agent_main() -> std::io::Result<()> {
     let options = Options::parse();
-    if let Some(plan) = &options.internal_compute_worker {
-        std::process::exit(server::run_compute_worker(plan)?);
-    }
     if let Some(seed)=options.benchmark_mcp_seed { return benchmark::tasks::serve_mcp(seed); }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

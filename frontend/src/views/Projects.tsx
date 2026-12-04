@@ -3,7 +3,7 @@ import { Activity as ReactActivity, Fragment, useCallback, useEffect, useLayoutE
 import { ApiError, readScoped } from '../api/read';
 import type { Catalog, Chat, Message, Project } from '../api/types';
 import { chatKey, scopeKey, type Scope } from '../api/scope';
-import { useConnection, usePairing, useProjectScope, useWritable } from '../state/connections';
+import { useConnection, useProjectScope, useWritable } from '../state/connections';
 import { keys } from '../state/query';
 import { useUi } from '../state/ui';
 import { QueryState } from '../components/QueryState';
@@ -23,12 +23,10 @@ import { nextMiniChat, defaultMiniChatSize, parseMiniChatSize, resizeMiniChat, t
 import type { View } from '../state/navigation';
 
 export function Projects() {
-  const pairing = usePairing();
   const view = useUi(state => state.view);
   const device = useUi(state => state.device);
   const chooseDevice = useUi(state => state.chooseDevice);
   const scope = useProjectScope();
-  const availableDevice = pairing.data?.device_id;
   const [sidebarOpen,setSidebarOpen]=useState(()=>!matchMedia('(max-width: 720px)').matches);
   const revision=useUi(state=>state.layoutRevision);
   const seenReset=useRef(revision);
@@ -36,16 +34,11 @@ export function Projects() {
   useEffect(()=>{const media=matchMedia('(max-width: 720px)');const resize=()=>setSidebarOpen(!media.matches);const escape=(e:KeyboardEvent)=>{if(e.key==='Escape'&&media.matches&&!document.querySelector('dialog[open], :popover-open'))setSidebarOpen(false);};media.addEventListener('change',resize);document.addEventListener('keydown',escape);return()=>{media.removeEventListener('change',resize);document.removeEventListener('keydown',escape);};},[]);
   const activeCount=useConnection(state=>scope?Object.keys(snapshotFor(state,scope)?.delegations??{}).length:0);
   const header = <header className="panel-header"><h2>Проекты</h2>
-      {(availableDevice||device)&&<select aria-label="Устройство проектов" value={device ?? 'local'}
-        onChange={event => chooseDevice(event.target.value === 'local' ? null : event.target.value)}>
-        <option value="local">Этот компьютер</option>
-        {availableDevice && <option value={availableDevice}>{pairing.data?.device_name || 'Lyra Client'}</option>}
-        {device && device !== availableDevice && <option value={device}>Прежний клиент · недоступен</option>}
-      </select>}
+      {device&&<button type="button" className="unload" onClick={()=>chooseDevice(null)}>Открыть локальные проекты</button>}
       <button type="button" className="unload mobile-project-toggle" aria-expanded={sidebarOpen} aria-controls="compute-project-sidebar" onClick={()=>setSidebarOpen(open=>!open)}>Чаты и проекты</button>
       {activeCount>0&&<p className="secondary" role="status">Активные задачи: {activeCount}</p>}
     </header>;
-  if (!scope) return view==='projects'||view==='overview' ? <section className="panel react-projects">{header}<div className="panel-body secondary">Клиент недоступен или сопряжение изменилось.</div></section> : null;
+  if (!scope) return view==='projects'||view==='overview' ? <section className="panel react-projects">{header}<div className="panel-body secondary">Проекты и история клиента теперь доступны только в Lyra Client.</div></section> : null;
   return <ProjectScope key={JSON.stringify(scopeKey(scope))} scope={scope} view={view} header={header} sidebarOpen={sidebarOpen} onSelect={()=>{if(matchMedia('(max-width: 720px)').matches)setSidebarOpen(false);}}/>;
 }
 
@@ -308,7 +301,7 @@ function ProjectHeader({scope,project,chat,owner,modeRef,onFloat}:{scope:Scope;p
   const model=useConnection(state=>Object.values(snapshotFor(state,scope)?.delegations??{}).find(task=>task.project_session_id===chat.id||(owner&&task.project_session_id===owner.id))?.model);
   const paths=[...new Set([...(chat.folder?[chat.folder]:[]),...project.folders])];
   return <header className="project-selection"><div className="project-heading"><h3>{chat.name}</h3>
-    <div className="project-header-meta"><span>{project.name}{chat.group&&' / '+chat.group.name}</span><span className="lyra-workspace-location" title="Где находятся файлы проекта">{scope.kind==='local'?'Файлы: Compute':'Файлы: Lyra Client'}</span>
+    <div className="project-header-meta"><span>{project.name}{chat.group&&' / '+chat.group.name}</span><span className="lyra-workspace-location" title="Где находятся файлы проекта">Файлы: этот компьютер</span>
       {owner?.job&&<span className="project-job-status">{taskStatus(owner.job)}</span>}
       {(model||owner?.job?.model)&&<span className="project-working-model" data-active={!!model}><span className="project-working-dot" aria-hidden="true"/>{(model||owner?.job?.model)?.replace(/^rustingstrata::/,'')}</span>}
       {!!(paths.length||owner?.job?.after?.length)&&<CompactPopover label="Рабочие папки и зависимости" width={340} className="compute-workspace-button" button={<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>}>

@@ -7,9 +7,7 @@ const device = 'a'.repeat(64);
 const remote = { kind: 'client', device, epoch: 'epoch-1' };
 test('project writes preserve original authorization domain', () => {
   const body = { project_id: 1, project_session_id: 2 };
-  assert.deepEqual(scopedWrite(remote, '/projects/run', body), {
-    path: '/client-api/projects/run', headers: { 'X-Lyra-Dashboard-Epoch': 'epoch-1' },
-  });
+  assert.throws(() => scopedWrite(remote, '/projects/run', body));
   assert.throws(() => scopedWrite({ ...remote, epoch: null }, '/projects/run', body));
   assert.throws(() => scopedWrite(remote, '/projects', body));
   assert.throws(() => scopedWrite(remote, '/projects/archive', { project_id: 1, archived: true }));

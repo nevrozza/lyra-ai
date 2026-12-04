@@ -245,16 +245,7 @@ impl Access {
         Ok(json!({"available": true, "enabled": host.viewer_enabled(), "connected": connected}))
     }
 
-    pub(super) async fn client_dashboard(&self, request: axum::extract::Request) -> axum::response::Response {
-        self.dashboard.request(request).await
-    }
 
-    /// Old project histories remain on disk; never expose or import them
-    /// into the new inference-only connection.
-    pub(super) async fn client_history(&self, _request: axum::extract::Request) -> axum::response::Response {
-        use axum::response::IntoResponse;
-        (axum::http::StatusCode::GONE, "Project history belongs to Lyra Client").into_response()
-    }
 }
 
 // An epoch has only a set of approved inference identities. Removing a

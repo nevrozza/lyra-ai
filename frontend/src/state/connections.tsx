@@ -1,13 +1,12 @@
-import { useEffect, useRef } from 'react';
+import { useEffect } from 'react';
 import { useQuery, replaceEqualDeep } from '@tanstack/react-query';
 import { create } from 'zustand';
-import { readGlobal, readScoped } from '../api/read';
+import { readGlobal } from '../api/read';
 import { localScope, type Scope, validDevice } from '../api/scope';
 import type { PairStatus, Snapshot } from '../api/types';
-import { changedHistory, matchesHistorySession, obsoleteClientKey } from './revisions';
+import { changedHistory, matchesHistorySession } from './revisions';
 import { keys, queries, queueInvalidation } from './query';
 import { useUi } from './ui';
-import { unresolvedClient } from './navigation';
 
 interface ConnectionState {
   online: boolean;
@@ -123,73 +122,23 @@ export function usePairing(poll = false) {
 }
 
 export function useProjectScope(): Scope | undefined {
+  // Retired client deep links remain blocked, never fall back to a
+  // same-numbered local project. The owner can explicitly choose Local.
   const device = useUi(state => state.device);
-  const pairing = usePairing();
-  if (!device) return localScope;
-  if (pairing.isError || pairing.data?.device_id !== device) return undefined;
-  return { kind: 'client', device, epoch: pairing.data.dashboard_epoch ?? null };
+  return device ? undefined : localScope;
 }
 
-function ClientEvents() {
-  const pairing = usePairing(true);
-  const online = useConnection(state => state.online);
-  const device = useUi(state => state.device);
-  const view = useUi(state=>state.view);
-  useEffect(() => {
-    // Preserve the old bare /client-dashboard URL, but pin only once to an
-    // authoritative enrollment. Invalid explicit identifiers remain blocked.
-    const params = new URLSearchParams(location.search);
-    if (device === unresolvedClient && location.pathname === '/client-dashboard' &&
-        !params.has('device') && !params.has('client') && pairing.isSuccess && pairing.data.device_id)
-      useUi.getState().chooseDevice(pairing.data.device_id);
-  }, [device, pairing.isSuccess, pairing.data?.device_id]);
-  const scope = useProjectScope();
-  const active = scope?.kind === 'client' && scope.epoch ? scope : undefined;
-  const snapshot = useQuery({
-    queryKey: active ? keys.snapshot(active) : ['inactive-client-snapshot'],
-    enabled: online && Boolean(active),
-    queryFn: ({ signal }) => readScoped<Snapshot>(active!, '/dashboard/snapshot', AbortSignal.any([signal, AbortSignal.timeout(6000)])),
-    refetchInterval: view==='projects'||view==='tools'||view==='overview'?500:2000, staleTime: 0, gcTime: 0, retry: false,
-  });
-  const previous = useRef<{ key: string; snapshot: Snapshot } | undefined>(undefined);
-  useEffect(() => {
-    if (!online || !active || !snapshot.data || snapshot.isError || snapshot.data.closed) {
-      useConnection.setState({ client: undefined });
-      previous.current = undefined;
-      if (online && active && (snapshot.isError || snapshot.data?.closed))
-        queueInvalidation(keys.pairing, { queryKey: keys.pairing });
-      return;
-    }
-    useConnection.setState({ client: { device: active.device, epoch: active.epoch!, snapshot: snapshot.data } });
-    const key = JSON.stringify(keys.scope(active));
-    const before = previous.current?.key === key ? previous.current.snapshot : undefined;
-    invalidate(active, before, snapshot.data);
-    previous.current = { key, snapshot: snapshot.data };
-  }, [online, active?.device, active?.epoch, snapshot.data, snapshot.isError, snapshot.dataUpdatedAt]);
-  useEffect(() => {
-    // Definitive re-enrollment invalidates the old device's cached content.
-    // A transient status failure hides the data but does not erase the cache.
-    if (!pairing.isSuccess) return;
-    const enrolled = pairing.data.device_id;
-    const epoch = pairing.data.dashboard_epoch;
-    const filters = { predicate: (query: { queryKey: readonly unknown[] }) =>
-      obsoleteClientKey(query.queryKey,enrolled,epoch) };
-    void queries.cancelQueries(filters);
-    queries.removeQueries(filters);
-  }, [pairing.isSuccess, pairing.data?.device_id,pairing.data?.dashboard_epoch]);
+function PairingStatus() {
+  usePairing(true);
   return null;
 }
 
 export function Connections() {
-  // Not mounted inside a tab: switching view never opens another SSE or poll loop.
-  return <><LocalEvents /><ClientEvents /></>;
+  return <><LocalEvents /><PairingStatus /></>;
 }
 
 export function snapshotFor(state: ConnectionState, scope: Scope): Snapshot | undefined {
-  if (scope.kind === 'local') return state.online ? state.local : undefined;
-  const client = state.client;
-  return state.online && client && client.device === scope.device && client.epoch === scope.epoch
-    ? client.snapshot : undefined;
+  return scope.kind === 'local' && state.online ? state.local : undefined;
 }
 export function useScopedSnapshot(scope: Scope) {
   return useConnection(state => snapshotFor(state, scope));
@@ -200,14 +149,6 @@ export function useWritable(scope: Scope) {
 }
 export function canWrite(scope: Scope) {
   if (import.meta.env.DEV) return false; // Vite is a read-only preview; Rust owns Origin validation.
-  const selected = useUi.getState().device;
-  if (scope.kind === 'local' ? selected !== null : selected !== scope.device) return false;
-  const state = useConnection.getState();
-  if (!snapshotFor(state, scope)) return false;
-  if (scope.kind === 'client') {
-    const pairing = queries.getQueryState<PairStatus>(keys.pairing);
-    if (pairing?.status !== 'success' || pairing.data?.device_id !== scope.device ||
-        pairing.data.dashboard_epoch !== scope.epoch || !scope.epoch) return false;
-  }
-  return true;
+  return scope.kind === 'local' && useUi.getState().device === null
+    && Boolean(snapshotFor(useConnection.getState(), scope));
 }

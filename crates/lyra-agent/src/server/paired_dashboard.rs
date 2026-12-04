@@ -1,7 +1,6 @@
 //! Connection readiness for the owner dashboard. Project UI and history
 //! belong to Client; there is no remote App behind this endpoint.
 use std::{io,sync::Mutex};
-use axum::{extract::Request,http::StatusCode,response::{IntoResponse,Response}};
 
 struct View { epoch:String, device:String }
 pub(super) struct Dashboard { active:Mutex<Option<View>> }
@@ -23,9 +22,6 @@ impl Dashboard{
     }
     pub(super) fn epoch_for(&self,device:&str)->Option<String>{
         self.active.lock().expect("client dashboard").as_ref().filter(|v|v.device==device).map(|v|v.epoch.clone())
-    }
-    pub(super) async fn request(&self,_request:Request)->Response{
-        (StatusCode::GONE,"Project dashboard belongs to Lyra Client").into_response()
     }
 }
 #[cfg(test)]
