@@ -1,11 +1,10 @@
-//! Capability-specific extension input dispatch. Remote requests are
-//! handled before any local filesystem, skill or terminal branch.
+//! Standalone local Pi tool dispatch. Paired inference never enters this module.
 use std::{io, path::Path, time::Instant};
 
 use serde_json::{Value, json};
 use tokio::process::ChildStdin;
 
-use crate::server::{commands, node, projects, sessions::{Call, Kind}, skills as skills_store};
+use crate::server::{commands, projects, sessions::{Call, Kind}, skills as skills_store};
 use super::{Task, outcome, prepare::Policy, process::{ScopedIo, rpc_reply}, review_diff, tool_stream};
 
 pub(super) struct Tools<'a, 'task> {
@@ -33,7 +32,7 @@ impl<'a, 'task> Tools<'a, 'task> {
 
     pub(super) async fn handle(
         &mut self, event: &Value, stdin: &mut ChildStdin,
-        remote_session: &mut Option<node::Session>, outcome: &mut outcome::State,
+        outcome: &mut outcome::State,
         tool_stream: &mut tool_stream::Stream,
         log: impl Fn(Kind, &str, &str, Option<&'static str>),
     ) -> Result<(), String> {
@@ -43,7 +42,7 @@ impl<'a, 'task> Tools<'a, 'task> {
             return Err("Unexpected workspace RPC during a synthetic benchmark".into());
         };
         let workspace = self.workspace;
-        let Policy { text_only, reviewing, remote, native_checks, native_builds, .. } = self.policy;
+        let Policy { text_only, reviewing, .. } = self.policy;
         let project = task.project;
         let trace = task.trace;
         let purpose = if reviewing { commands::Purpose::Review } else { commands::Purpose::Work };
@@ -64,31 +63,6 @@ impl<'a, 'task> Tools<'a, 'task> {
                         json!({"ok": true, "status": outcome.work_progress.confirmation_status})
                     }
                     Err(error) => json!({"ok": false, "message": error}),
-                };
-                rpc_reply(stdin, id, result).await?;
-            }
-            _ if remote => {
-                let id = event["id"].as_str().ok_or("Missing remote tool request ID")?;
-                let raw = event["placeholder"].as_str().unwrap_or_default();
-                let result = if event["title"] == "lyra:remote-file" && !text_only {
-                    let request: Value = serde_json::from_str(raw).map_err(|error| error.to_string())?;
-                    let tool = request["tool"].as_str().unwrap_or_default();
-                    if !node::permitted_tool(tool, reviewing, native_checks, native_builds) || (tool=="prepare_write"&&!remote_session.as_ref().is_some_and(|s|s.prepare_write)) || (tool=="load_skill"&&!remote_session.as_ref().is_some_and(|s|s.client_skills)) || (matches!(tool,"list_mcp_tools"|"call_mcp_tool")&&!remote_session.as_ref().is_some_and(|s|s.client_mcp)) {
-                        json!({"ok":false,"message":"COMPUTE_ONLY: remote capability denied"})
-                    } else {
-                        let session = remote_session.as_mut().ok_or("Remote session unavailable")?;
-                        match session.request(request).await {
-                            Ok(mut result) => {
-                                outcome.work_progress.record_guarded_success(raw);
-                                result["ok"] = json!(true);
-                                result
-                            }
-                            Err(error) if !session.usable() => return Err(format!("Remote connection lost or access revoked; inspect actual files and any running native checks. Do not retry until the workspace owner confirms access: {error}")),
-                            Err(error) => json!({"ok":false,"message":error.to_string()}),
-                        }
-                    }
-                } else {
-                    json!({"ok":false,"message":"COMPUTE_ONLY: desktop tools are disabled"})
                 };
                 rpc_reply(stdin, id, result).await?;
             }
