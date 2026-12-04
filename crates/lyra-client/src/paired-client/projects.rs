@@ -650,14 +650,12 @@ impl Live {
         local.registry=next;local.unavailable.remove(id);local.pending.retain(|p|p.root!=root);
         Ok(())
     }
-    pub(super) fn disable(&self, id: &str) -> io::Result<()> {
+    pub(super) fn archive(&self, id: &str) -> io::Result<()> {
         let mut local = self.local.lock().expect("local projects");
         let mut next = local.registry.clone();
         let entry = next.entries.iter_mut().find(|entry| entry.id == id)
             .ok_or_else(|| invalid("Unknown client project ID"))?;
         entry.enabled = false;
-        entry.worker_nodes.clear();
-        entry.api_grants.clear();entry.webui_work_grant=None;
         let root = entry.root.clone();
         // Revocation must succeed even if some OTHER approved root has
         // disappeared. Exclude all now-invalid roots, never recapture.
