@@ -459,13 +459,13 @@ impl TurnGuard{
 }
 
 async fn run_text(spec:TextRun<'_>,publish:impl FnMut(&Output))->io::Result<Output>{
-    run_session(spec,Capabilities::default(),|_|Err(invalid("No tools in Chat")),publish).await
+    run_session(spec,Capabilities::default(),|_|Err(invalid("No tools in Chat")),publish,|_|Err(invalid("No finish_task in Chat"))).await
 }
-pub(super) async fn run_work(spec:TextRun<'_>,cap:Capabilities,tools:impl FnMut(&Value)->io::Result<Value>,publish:impl FnMut(&Output))->io::Result<Output>{
+pub(super) async fn run_work(spec:TextRun<'_>,cap:Capabilities,tools:impl FnMut(&Value)->io::Result<Value>,publish:impl FnMut(&Output),on_finish:impl FnMut(&Value)->io::Result<()>)->io::Result<Output>{
     if !cap.work{return Err(invalid("Work requires explicit capabilities"))}
-    run_session(spec,cap,tools,publish).await
+    run_session(spec,cap,tools,publish,on_finish).await
 }
-async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Value)->io::Result<Value>,mut publish:impl FnMut(&Output))->io::Result<Output>{
+async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Value)->io::Result<Value>,mut publish:impl FnMut(&Output),mut on_finish:impl FnMut(&Value)->io::Result<()>)->io::Result<Output>{
     (spec.check)()?;
     if spec.stop.load(Ordering::Acquire){return Err(io::Error::other(SettledCancellation))}
     if spec.prompt.trim().is_empty()||spec.prompt.len()>128*1024{return Err(invalid("Invalid Client Pi prompt"))}
@@ -569,8 +569,14 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
                     out.phase=Some(if tool_loop.warned(){"loop_warning"}else{"awaiting_provider"});
                     if let Some(item)=out.tool_activity.last_mut(){item.mark_returned();}
                     publish(&out);
+                    if name=="finish_task"&&guard.finished{
+                        // Persist completion before replying to the tool. A later
+                        // report failure must never roll back this accepted receipt.
+                        let receipt=result.get("worker_receipt").ok_or_else(||invalid("Missing sealed finish_task receipt"))?;
+                        on_finish(receipt)?;
+                    }
                     lyra_workspace::pi_process::rpc_reply(process.stdin(),id,result).await.map_err(invalid)?;
-                    if loop_signal==Signal::Stop{return Err(io::Error::other(LoopStopped))}
+                    if !guard.finished&&loop_signal==Signal::Stop{return Err(io::Error::other(LoopStopped))}
                 }
                 Some("extension_error")=>return Err(invalid("Client Pi extension failed")),
                 Some("tool_execution_start"|"tool_execution_end") if !cap.work=>return Err(invalid("Client Pi tool boundary failed")),
@@ -964,6 +970,10 @@ mod tests{
         assert_eq!(g.authorize(&json!({"title":"lyra:finish-task","placeholder":json!({"status":"completed","summary":"done"}).to_string()})).unwrap(),("finish_task".to_owned(),false));
         g.finished=true;
         g.start_round().unwrap();assert!(g.assistant(&write,cap).is_err());
+        for name in ["write","edit","mkdir","delete","prepare_write","run_sandboxed_check","call_mcp_tool","update_group_context","read"]{
+            assert!(g.authorize(&tool_rpc("late",name,json!({"path":"a"}))).is_err());
+        }
+        assert!(g.authorize(&json!({"title":"lyra:finish-task","placeholder":"{}"})).is_err());
     }
     #[test]fn client_inference_can_exceed_all_previous_call_limits(){
         let cap=Capabilities{work:true,..Default::default()};

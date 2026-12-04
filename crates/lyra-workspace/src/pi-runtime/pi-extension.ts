@@ -174,7 +174,7 @@ export default async function (pi) {
         });
     }
     if (!textOnly) {
-        const completionDescription = "Record the actual outcome of the assignment: completed or blocked. Call before the final answer.";
+        const completionDescription = "Permanently finish the assignment as completed or blocked. Include verified changed paths, actual checks and blockers in summary. Once accepted, no project tools are permitted. The following short answer is only a human-facing report.";
         guardedDescriptions.set("finish_task", completionDescription);
         pi.registerTool({
             name: "finish_task", label: "Report task outcome", description: completionDescription,
@@ -190,6 +190,11 @@ export default async function (pi) {
                 if (value === undefined) throw new Error("Lyra did not return a task outcome result");
                 const result = JSON.parse(value);
                 if (!result.ok) throw new Error(result.message);
+                // Only the new Client's durable receipt authorizes this transition.
+                // The Rust runner and workspace seal enforce the same lock independently.
+                if (remote && result.worker_receipt) {
+                    await pi.setActiveTools([]);
+                }
                 return { content: [{ type: "text", text: "Outcome recorded." }], details: result };
             },
         });

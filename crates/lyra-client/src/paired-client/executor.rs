@@ -26,14 +26,14 @@ pub(super) async fn execute_pi(
         let scope=Scope{project_id:work.client_project_id,mode};
         let access=Access::acquire_compute(&projects,&queue_for_worker,&work.assignment.node_id,&scope)?.with_role(work.assignment.role.as_deref()).with_group(queue_for_worker.clone(),&scope.project_id,work.group_id.clone());
         let mut prompt=work.prompt;
-        prompt.push_str("\n\nReturn the final handoff with changed paths, actual checks and unresolved requirements. Report only checks actually performed using authorized tools.");
+        prompt.push_str("\n\nPut changed paths, actual checks and unresolved requirements in finish_task.summary. After successful finish_task, produce a short user-facing report without tools.");
         let mut last_publish:Option<std::time::Instant>=None;let mut last_tools=Vec::new();let mut last_phase=None;let mut last_watchdog_active=false;let mut last_wire_count=0;
         let result=access.run_pi(&runtime,handle,&scope.project_id,&work.assignment.model,&prompt,work.assignment.thinking.clone(),&stop,|part|{
             if last_phase!=part.phase||last_watchdog_active!=part.watchdog.is_some()||last_wire_count!=part.wire_file_previews.len()||last_tools!=part.tool_activity||last_publish.is_none_or(|last|last.elapsed()>=Duration::from_millis(150)){
                 queue_for_worker.publish_work_preview(&work.id,&work.assignment.node_id,&part.text,&part.reasoning,&part.tool_activity,&part.preview_timeline(),part.phase,part.watchdog);
                 last_tools.clone_from(&part.tool_activity);last_phase=part.phase;last_watchdog_active=part.watchdog.is_some();last_wire_count=part.wire_file_previews.len();last_publish=Some(std::time::Instant::now());
             }
-        });
+        },|receipt|queue_for_worker.record_finish_task(&work.id,&work.assignment.node_id,"pi",receipt));
         if let Ok(part)=&result{
             queue_for_worker.publish_work_preview(&work.id,&work.assignment.node_id,&part.text,&part.reasoning,&part.tool_activity,&part.preview_timeline(),part.phase,part.watchdog);
         }
@@ -56,7 +56,7 @@ pub(super) async fn execute_api(
         let scope=Scope{project_id:work.client_project_id,mode};
         let access=Access::acquire_assignment(&projects,&queue_for_worker,&work.assignment.node_id,&scope)?.with_role(work.assignment.role.as_deref()).with_group(queue_for_worker.clone(),&scope.project_id,work.group_id.clone());
         let mut prompt=work.prompt;
-        prompt.push_str("\n\nReturn a concise handoff: completed work, exact changed paths, actual checks, remaining blockers. Do not claim tests ran; this adapter has no native command capability.");
+        prompt.push_str("\n\nPut completed work, exact changed paths, actual checks and remaining blockers in finish_task.summary. After successful finish_task, produce only a short user-facing report. Do not claim tests ran; this adapter has no native command capability.");
         let mut last_publish:Option<std::time::Instant>=None;
         let mut last_tools=Vec::new();let mut last_phase=None;let mut last_watchdog_active=false;let mut last_wire_count=0;
         let publish=|part:&super::api_stream::Output|{
@@ -69,11 +69,11 @@ pub(super) async fn execute_api(
         let output=match &reservation{
             ExternalReservation::Api(r)=>{
                 let runtime=super::client_runtime::selected(&crate::data_directory())?;
-                access.run_pi_target(&runtime,super::pi_broker::Target::Api(r.profile.clone()),&scope.project_id,&work.assignment.model,&prompt,None,&stop,publish)
+                access.run_pi_target(&runtime,super::pi_broker::Target::Api(r.profile.clone()),&scope.project_id,&work.assignment.model,&prompt,None,&stop,publish,|receipt|queue_for_worker.record_finish_task(&work.id,&work.assignment.node_id,"api",receipt))
             },
             ExternalReservation::Webui(r)=>{
                 let runtime=super::client_runtime::selected(&crate::data_directory())?;
-                let result=access.run_pi_target(&runtime,super::pi_broker::Target::Webui(r.clone()),&scope.project_id,&work.assignment.model,&prompt,None,&stop,publish);
+                let result=access.run_pi_target(&runtime,super::pi_broker::Target::Webui(r.clone()),&scope.project_id,&work.assignment.model,&prompt,None,&stop,publish,|receipt|queue_for_worker.record_finish_task(&work.id,&work.assignment.node_id,"api",receipt));
                 if result.as_ref().is_err_and(|e|!super::pi_runner::settled_loop(e)&&!super::pi_runner::settled_tool_rejection(e)&&!super::pi_broker::settled_idle(e)&&!super::pi_broker::idle_timeout(e))||result.as_ref().is_ok_and(|out|out.finish_reason.as_deref()!=Some("stop")){r.invalidate_work_model(&work.assignment.model);}
                 result
             },
@@ -86,6 +86,24 @@ pub(super) async fn execute_api(
 }
 
 fn finish_local(queue:&Queue,id:&str,node:&str,adapter:&str,result:Result<io::Result<super::api_stream::Output>,tokio::task::JoinError>)->io::Result<()>{
+    // A finish_task receipt is already durable. Only the optional UI report
+    // may change now, even when Pi or the report inference fails.
+    if queue.has_finish_task_receipt(id,node)?{
+        let report=match result{
+            Ok(Ok(output)) if output.finish_reason.as_deref()==Some("stop")=>Ok(output.text),
+            Ok(Ok(output))=>Err(format!("Report incomplete: {}",output.finish_reason.as_deref().unwrap_or("missing stop reason"))),
+            Ok(Err(error))=>Err(error.to_string()),
+            Err(_)=>Err("Report worker terminated unexpectedly".into()),
+        };
+        let saved=queue.record_finish_report(id,node,report);
+        queue.clear_progress(id);queue.clear_stop(id);
+        // Report persistence is optional; the durable receipt remains valid.
+        // Do not shut down the queue or reclassify the completed execution.
+        if let Err(error)=saved{eprintln!("Could not save final report for {id}: {error}");}
+        return Ok(())
+    }
+    // A failed receipt write may have reserved the report slot; do not leak it.
+    queue.release_report_slot(id);
     let recorded=match result{
         Ok(Ok(output))=>{
             let completed=output.finish_reason.as_deref()==Some("stop")&&output.worker_receipt.as_ref().is_some_and(|r|r["status"]=="completed")&&!output.text.trim().is_empty();
@@ -145,6 +163,19 @@ mod tests{
             finish_local(&q,&work.id,&n,"pi",Ok(Err(error))).unwrap();
             assert_eq!(q.snapshot(Some(&p),None,false)[0]["tasks"][0]["status"],if confirmed{"cancelled"}else{"unknown"});
         }
+    }
+    #[test]fn report_failure_cannot_downgrade_accepted_finish_task(){
+        let d=tempfile::tempdir().unwrap();let q=Queue::open(d.path()).unwrap();
+        let p="a".repeat(32);let n=format!("pc:{}","b".repeat(64));
+        let input=serde_json::from_value(json!({"client_project_id":p,"batch_id":"report","tasks":[{"key":"a","node_id":n,"name":"A","model":"test","prompt":"Implement"}]})).unwrap();
+        let initial=q.enqueue_allowed(input,|_|true).unwrap();
+        let chat=initial["tasks"][0]["chat_id"].as_str().unwrap().to_owned();
+        let work=q.claim_pi(&n,&std::collections::BTreeSet::from([p.clone()]),&["test".into()],|_,_|true).unwrap().unwrap();
+        q.record_finish_task(&work.id,&n,"pi",&json!({"status":"completed","summary":"verified"})).unwrap();
+        finish_local(&q,&work.id,&n,"pi",Ok(Err(io::Error::other("report disconnected")))).unwrap();
+        assert_eq!(q.snapshot(Some(&p),None,false)[0]["tasks"][0]["status"],"completed");
+        assert_eq!(q.read_chat(&p,Some(&chat)).unwrap()["turns"][0]["ui_summary"]["error"],"report disconnected");
+        assert!(!q.scheduling_snapshot().0.contains_key(&n));
     }
     #[test]fn local_executor_requires_confirmed_completion(){
         let d=tempfile::tempdir().unwrap();let q=Queue::open(d.path()).unwrap();
