@@ -94,7 +94,7 @@ async fn wait_ready(process:&mut Process)->io::Result<bool>{
 
 /// Installation proves that the official Pi CLI and trusted extension
 /// initialize inside the real sandbox. No model request or tool is sent.
-#[cfg_attr(not(unix),allow(dead_code))]
+#[cfg_attr(not(any(unix,windows)),allow(dead_code))]
 pub(super) async fn probe(runtime:&Runtime)->io::Result<()>{
     let prepared=Prepared::new("ollama","lyra-probe",4096,"Protected local Pi startup check.")?;
     let (_run,mut process)=prepared.spawn(runtime,None,Capabilities::default())?;
