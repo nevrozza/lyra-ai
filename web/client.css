@@ -358,9 +358,16 @@
 .client-chat-surface .project-filters.project-mode{background:var(--canvas);margin:0 0 0 auto;flex:none;}
 .client-chat-surface .client-chats-header{padding-block:6px;min-height:0;}
 .client-chat-surface .client-current-chat{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
-.client-chat-surface .client-project-conversation>.project-selection{padding:8px 14px;align-items:center;gap:8px;}
-.client-chat-surface .client-header-model{flex:0 1 auto;min-width:0;margin-left:auto;}
-.client-chat-surface .client-header-model .compute-model-picker-name{max-width:min(220px,32vw);}
+.client-chat-surface .client-current-chat strong{font-weight:600;color:var(--text);}
+.client-chat-surface .client-chats-header>.compute-workspace-button{flex:none;}
+.client-chat-surface .client-chat-stale{display:inline-flex;align-items:center;color:var(--danger,#b0807c);flex:none;}
+.client-chat-surface .client-project-conversation .compute-composer-box[data-controls="true"]{display:flex;flex-wrap:wrap;align-items:flex-end;column-gap:8px;row-gap:4px;padding-block:6px;}
+.client-chat-surface .compute-composer-box[data-controls="true"]>textarea{flex:1 1 190px;width:0;min-width:0;}
+.client-chat-surface .client-composer-model{flex:0 1 auto;min-width:0;max-width:100%;margin-left:auto;align-self:flex-end;}
+.client-chat-surface .client-composer-model .compute-model-picker{max-width:100%;}
+.client-chat-surface .client-composer-model .compute-model-picker-name{max-width:min(200px,28vw);}
+.client-chat-surface .client-composer-model .compute-model-picker>button{min-height:32px;font-size:.78rem;}
+.client-chat-surface .compute-composer-box[data-controls="true"]>.compute-send{align-self:flex-end;}
 .client-chat-surface .client-project-conversation>.react-composer{margin-bottom:8px;}
 .client-chat-surface .client-project-conversation .react-messages{padding-block:16px;scroll-behavior:auto;}
 .client-chat-surface .react-messages[data-following="true"]{overflow-anchor:none;}
@@ -374,7 +381,7 @@
 .client-execution-bar .compute-live-status{margin:0;font-size:.76rem;}
 .client-execution-bar .lyra-phase-details{font-size:.72rem;}
 .client-execution-bar>button{flex:none;min-height:28px;padding:4px 8px;font-size:.76rem;}
-@media(max-width:720px){.client-execution-bar{width:calc(100% - 24px);}.client-chat-surface .client-header-model .compute-model-picker-name{max-width:36vw;}}
+@media(max-width:720px){.client-execution-bar{width:calc(100% - 24px);}.client-chat-surface .client-composer-model .compute-model-picker-name{max-width:min(46vw,180px);}.client-chat-surface .compute-composer-box[data-controls="true"]>textarea{flex-basis:100%;width:100%;}}
 .client-chat-surface .terminal-options .chat-model-section .chat-model-section{padding-left:6px;}
 
 /* Same archive switch and destructive menu treatment as Compute. */
