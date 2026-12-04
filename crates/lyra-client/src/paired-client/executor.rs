@@ -33,7 +33,7 @@ pub(super) async fn execute_pi(
                 queue_for_worker.publish_work_preview(&work.id,&work.assignment.node_id,&part.text,&part.reasoning,&part.tool_activity,&part.preview_timeline(),part.phase,part.watchdog);
                 last_tools.clone_from(&part.tool_activity);last_phase=part.phase;last_watchdog_active=part.watchdog.is_some();last_wire_count=part.wire_file_previews.len();last_publish=Some(std::time::Instant::now());
             }
-        },|receipt|queue_for_worker.record_finish_task(&work.id,&work.assignment.node_id,"pi",receipt));
+        },|receipt,usage|queue_for_worker.record_finish_task_with_usage(&work.id,&work.assignment.node_id,"pi",receipt,usage));
         if let Ok(part)=&result{
             queue_for_worker.publish_work_preview(&work.id,&work.assignment.node_id,&part.text,&part.reasoning,&part.tool_activity,&part.preview_timeline(),part.phase,part.watchdog);
         }
@@ -69,11 +69,11 @@ pub(super) async fn execute_api(
         let output=match &reservation{
             ExternalReservation::Api(r)=>{
                 let runtime=super::client_runtime::selected(&crate::data_directory())?;
-                access.run_pi_target(&runtime,super::pi_broker::Target::Api(r.profile.clone()),&scope.project_id,&work.assignment.model,&prompt,None,&stop,publish,|receipt|queue_for_worker.record_finish_task(&work.id,&work.assignment.node_id,"api",receipt))
+                access.run_pi_target(&runtime,super::pi_broker::Target::Api(r.profile.clone()),&scope.project_id,&work.assignment.model,&prompt,None,&stop,publish,|receipt,usage|queue_for_worker.record_finish_task_with_usage(&work.id,&work.assignment.node_id,"api",receipt,usage))
             },
             ExternalReservation::Webui(r)=>{
                 let runtime=super::client_runtime::selected(&crate::data_directory())?;
-                let result=access.run_pi_target(&runtime,super::pi_broker::Target::Webui(r.clone()),&scope.project_id,&work.assignment.model,&prompt,None,&stop,publish,|receipt|queue_for_worker.record_finish_task(&work.id,&work.assignment.node_id,"api",receipt));
+                let result=access.run_pi_target(&runtime,super::pi_broker::Target::Webui(r.clone()),&scope.project_id,&work.assignment.model,&prompt,None,&stop,publish,|receipt,usage|queue_for_worker.record_finish_task_with_usage(&work.id,&work.assignment.node_id,"api",receipt,usage));
                 if result.as_ref().is_err_and(|e|!super::pi_runner::settled_loop(e)&&!super::pi_runner::settled_tool_rejection(e)&&!super::pi_broker::settled_idle(e)&&!super::pi_broker::idle_timeout(e))||result.as_ref().is_ok_and(|out|out.finish_reason.as_deref()!=Some("stop")){r.invalidate_work_model(&work.assignment.model);}
                 result
             },

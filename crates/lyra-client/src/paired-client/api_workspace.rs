@@ -54,11 +54,11 @@ impl Access{
     /// Called only on a blocking worker, so guarded file operations and
     /// owner MCP approval cannot block the Client's async server reactor.
     pub(super) fn run_pi(self,runtime:&lyra_workspace::pi_runtime::Runtime,handle:lyra_protocol::client_link::Handle,
-        project:&str,model:&str,prompt:&str,thinking:Option<String>,stop:&AtomicBool,publish:impl FnMut(&Output),on_finish:impl FnMut(&Value)->io::Result<()>)->io::Result<Output>{
+        project:&str,model:&str,prompt:&str,thinking:Option<String>,stop:&AtomicBool,publish:impl FnMut(&Output),on_finish:impl FnMut(&Value,Option<Value>)->io::Result<()>)->io::Result<Output>{
         self.run_pi_target(runtime,super::pi_broker::Target::Compute(handle),project,model,prompt,thinking,stop,publish,on_finish)
     }
     pub(super) fn run_pi_target(self,runtime:&lyra_workspace::pi_runtime::Runtime,target:super::pi_broker::Target,
-        project:&str,model:&str,prompt:&str,thinking:Option<String>,stop:&AtomicBool,publish:impl FnMut(&Output),on_finish:impl FnMut(&Value)->io::Result<()>)->io::Result<Output>{
+        project:&str,model:&str,prompt:&str,thinking:Option<String>,stop:&AtomicBool,publish:impl FnMut(&Output),on_finish:impl FnMut(&Value,Option<Value>)->io::Result<()>)->io::Result<Output>{
         use super::{pi_runner::{self,Capabilities,TextRun},pi_broker::Target};
         let review=self.mode==Mode::Review;
         let admission=self.admission.clone();

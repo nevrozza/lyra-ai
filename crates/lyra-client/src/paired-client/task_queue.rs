@@ -92,6 +92,10 @@ struct Task {
     // Optional human-facing final report. Never part of the execution receipt.
     #[serde(default,skip_serializing_if="Option::is_none")]
     ui_summary:Option<Value>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    duration_ms:Option<u64>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    execution_usage:Option<Value>,
 }
 #[derive(Clone,Debug,Deserialize,Serialize)]
 struct Recovery{source:String,inspection:String,original_error:Option<String>}
@@ -158,7 +162,7 @@ fn turn_view(data:&Data,c:&LocalChat,t:&LocalTurn)->io::Result<Value>{
     Ok(json!({"request_id":t.request_id,"batch_id":t.batch_id,"prompt":t.prompt,"task_id":task.id,"sequence":t.sequence,"mode":"work",
         "node_id":a.node_id,"model":a.model,"status":task.phase,"remote_project_id":task.remote_project_id,"text":handoff(b,t.task_index),"error":task.error,"after":a.after,
         "reasoning":task.result.as_ref().filter(|_|task.remote_project_id.is_none()).and_then(|r|r["reasoning"].as_str()),
-        "usage":task.result.as_ref().and_then(|r|r.get("usage")),"role":a.role,"thinking_mode":a.thinking,"worker_receipt":task.result.as_ref().and_then(|r|r.get("worker_receipt")),"finish_task_accepted":task.result.as_ref().is_some_and(|r|r["finish_task_accepted"]==true),"recovery":task.recovery,"ui_tools":task.ui_tools,"ui_summary":task.ui_summary,
+        "usage":task.execution_usage.as_ref().or_else(||task.result.as_ref().and_then(|r|r.get("usage"))),"duration_ms":task.duration_ms,"role":a.role,"thinking_mode":a.thinking,"worker_receipt":task.result.as_ref().and_then(|r|r.get("worker_receipt")),"finish_task_accepted":task.result.as_ref().is_some_and(|r|r["finish_task_accepted"]==true),"recovery":task.recovery,"ui_tools":task.ui_tools,"ui_summary":task.ui_summary,
         "result_omitted":task.result.as_ref().is_some_and(|r|r["reason"]=="result_omitted")}))
 }
 fn chat_view(data:&Data,project:&str,selected:Option<&str>)->io::Result<Value>{
@@ -196,7 +200,7 @@ fn effective_prompt(data:&Data,c:&LocalChat,prompt:&str)->io::Result<String>{
     Ok(result)
 }
 
-pub(super) struct Queue {path:PathBuf,data:Mutex<Data>,revision:watch::Sender<u64>,live:Mutex<BTreeMap<String,LiveProgress>>,stops:Mutex<BTreeMap<String,Arc<AtomicBool>>>,report_slots:Mutex<BTreeMap<String,String>>}
+pub(super) struct Queue {path:PathBuf,data:Mutex<Data>,revision:watch::Sender<u64>,live:Mutex<BTreeMap<String,LiveProgress>>,stops:Mutex<BTreeMap<String,Arc<AtomicBool>>>,report_slots:Mutex<BTreeMap<String,String>>,started:Mutex<BTreeMap<String,std::time::Instant>>}
 #[derive(Clone)]
 pub(super) struct ApiDispatch{pub id:String,pub client_project_id:String,pub assignment:Assignment,pub prompt:String,pub group_id:Option<String>}
 
@@ -283,7 +287,7 @@ impl Queue {
         }
         if block_dependants(&mut data){recovered=true;}
         if recovered{save(&path,&data)?;}
-        Ok(Self{path,data:Mutex::new(data),revision:watch::channel(0).0,live:Mutex::new(BTreeMap::new()),stops:Mutex::new(BTreeMap::new()),report_slots:Mutex::new(BTreeMap::new())})
+        Ok(Self{path,data:Mutex::new(data),revision:watch::channel(0).0,live:Mutex::new(BTreeMap::new()),stops:Mutex::new(BTreeMap::new()),report_slots:Mutex::new(BTreeMap::new()),started:Mutex::new(BTreeMap::new())})
     }
     fn change<T>(&self,f:impl FnOnce(&mut Data)->io::Result<(T,bool)>)->io::Result<T>{
         let mut lock=self.data.lock().map_err(|_|invalid("Queue unavailable"))?;
@@ -335,7 +339,7 @@ impl Queue {
             if d.groups.len()>=MAX_CHATS{return Err(invalid("Conversation group capacity reached"))}
             if input.parallel&&!allowed(&input.client_project_id){return Err(invalid("Parallel execution disabled by the project owner; submit a serial graph instead"))}
             if d.batches.len()>=MAX_BATCHES{return Err(invalid("Client queue capacity reached"))}
-            let tasks=input.tasks.iter().map(|_|Ok(Task{id:random_id()?,phase:Phase::Queued,remote_project_id:None,remote_task_ids:vec![],result:None,error:None,recovery:None,ui_tools:vec![],ui_summary:None})).collect::<io::Result<Vec<_>>>()?;
+            let tasks=input.tasks.iter().map(|_|Ok(Task{id:random_id()?,phase:Phase::Queued,remote_project_id:None,remote_task_ids:vec![],result:None,error:None,recovery:None,ui_tools:vec![],ui_summary:None,duration_ms:None,execution_usage:None})).collect::<io::Result<Vec<_>>>()?;
             if d.chats.len()+input.tasks.len()>MAX_CHATS{return Err(invalid("Conversation capacity reached"))}
             let b=Batch{input,tasks};
             // Each delegated execution has an ordinary visible conversation.
@@ -499,9 +503,12 @@ impl Queue {
             }
             if c.archived||d.groups.iter().any(|g|g.project==c.project&&c.group_id.as_deref()==Some(g.id.as_str())&&g.archived){return Err(invalid("Restore the archived conversation first"))}
             authorized.map_err(invalid)?;
+            let reports=self.report_slots.lock().map_err(|_|invalid("Report slots unavailable"))?;
             for t in &c.turns{
-                if matches!(turn_batch(d,c,t)?.tasks[t.task_index].phase,Phase::Queued|Phase::Running|Phase::Unknown|Phase::Attention){return Err(invalid("Finish or reconcile the previous chat assignment first"))}
+                let task=&turn_batch(d,c,t)?.tasks[t.task_index];
+                if reports.contains_key(&task.id)||matches!(task.phase,Phase::Queued|Phase::Running|Phase::Unknown|Phase::Attention){return Err(invalid("Finish or reconcile the previous chat assignment first"))}
             }
+            drop(reports);
             if c.turns.len()>=MAX_CHAT_TURNS||d.batches.len()>=MAX_BATCHES{return Err(invalid("Local chat or queue capacity reached"))}
             let sequence=context.as_ref().map(|c|c.sequence).unwrap_or(0);
             let prompt=if let Some(context)=context{context.work_prompt(&input.prompt)?}else{effective_prompt(d,c,&input.prompt)?};
@@ -511,7 +518,7 @@ impl Queue {
                 key:"turn".into(),node_id:input.node_id,name:c.name.clone(),model:input.model,prompt,after:vec![],model_reason:None,context_tokens:None,role:Some(role.into()),follow_up:None,thinking,
             }]};
             batch.validate()?;
-            let task=Task{id:random_id()?,phase:Phase::Queued,remote_project_id:None,remote_task_ids:vec![],result:None,error:None,recovery:None,ui_tools:vec![],ui_summary:None};
+            let task=Task{id:random_id()?,phase:Phase::Queued,remote_project_id:None,remote_task_ids:vec![],result:None,error:None,recovery:None,ui_tools:vec![],ui_summary:None,duration_ms:None,execution_usage:None};
             d.batches.push(Batch{input:batch,tasks:vec![task]});
             d.chats[index].turns.push(LocalTurn{request_id:input.request_id,batch_id,prompt:input.prompt,sequence,task_index:0});
             // One durable transaction: no chat entry without its queue receipt
@@ -726,6 +733,7 @@ impl Queue {
                     }
                     let group_id=d.chats.iter().find(|c|c.project==b.input.client_project_id&&c.turns.iter().any(|t|t.batch_id==b.input.batch_id&&t.task_index==i)).and_then(|c|c.group_id.clone());
                     let t=&mut b.tasks[i];t.phase=Phase::Running;
+                    self.started.lock().map_err(|_|invalid("Execution clock unavailable"))?.insert(t.id.clone(),std::time::Instant::now());
                     return Ok((Some(ApiDispatch{id:t.id.clone(),client_project_id:b.input.client_project_id.clone(),assignment:a.clone(),prompt,group_id}),true))
                 }
             }
@@ -735,7 +743,14 @@ impl Queue {
     /// Called only after the worker's local workspace was sealed and its
     /// previous provider/tool round settled. The receipt is the terminal
     /// execution result; the report slot reserves only the provider.
+    fn execution_duration(&self,id:&str)->Option<u64>{
+        self.started.lock().ok()?.get(id).map(|start|start.elapsed().as_millis().min(u64::MAX as u128) as u64)
+    }
+    #[cfg(test)]
     pub(super) fn record_finish_task(&self,id:&str,node:&str,adapter:&str,receipt:&Value)->io::Result<()>{
+        self.record_finish_task_with_usage(id,node,adapter,receipt,None)
+    }
+    pub(super) fn record_finish_task_with_usage(&self,id:&str,node:&str,adapter:&str,receipt:&Value,usage:Option<Value>)->io::Result<()>{
         if !node_id(node)||!matches!(receipt["status"].as_str(),Some("completed"|"blocked"))||
             !receipt["summary"].as_str().is_some_and(|s|!s.trim().is_empty()&&s.len()<=4000){
             return Err(invalid("Invalid sealed finish_task receipt"))
@@ -750,6 +765,8 @@ impl Queue {
                 self.report_slots.lock().map_err(|_|invalid("Report slots unavailable"))?.insert(id.to_owned(),node.to_owned());
                 let completed=receipt["status"]=="completed";
                 t.phase=if completed{Phase::Completed}else{Phase::Failed};
+                t.duration_ms=self.execution_duration(id);
+                t.execution_usage=usage;
                 t.error=(!completed).then(||"Worker reported a blocker in finish_task".into());
                 t.ui_tools=self.saved_previews(id);
                 t.result=Some(json!({"adapter":adapter,"assignment_id":id,"finish_task_accepted":true,"text":receipt["summary"],"worker_receipt":receipt}));
@@ -805,6 +822,7 @@ impl Queue {
                 if t.id!=id{continue}
                 if a.node_id!=node||t.phase!=Phase::Running||t.remote_project_id.is_some()||!t.remote_task_ids.is_empty(){return Err(invalid("Client receipt identity changed"))}
                 t.phase=phase;
+                t.duration_ms=self.execution_duration(id);
                 t.error=error;
                 t.ui_tools=self.saved_previews(id);
                 t.result=Some(if handoff.to_string().len()<=65536{handoff}else{json!({"reason":"result_omitted","message":"Client handoff exceeds the durable result limit"})});
@@ -828,7 +846,7 @@ impl Queue {
     pub(super) fn unknown(&self,id:&str,error:&str)->io::Result<()>{
         self.change(|d|{
             let t=d.batches.iter_mut().flat_map(|b|&mut b.tasks).find(|t|t.id==id).ok_or_else(||invalid("Unknown client task"))?;
-            if t.phase==Phase::Running{t.ui_tools=self.saved_previews(id);t.phase=Phase::Unknown;t.error=Some(error.into());Ok(((),true))}else{Ok(((),false))}
+            if t.phase==Phase::Running{t.ui_tools=self.saved_previews(id);t.duration_ms=self.execution_duration(id);t.phase=Phase::Unknown;t.error=Some(error.into());Ok(((),true))}else{Ok(((),false))}
         })
     }
     // The caller must hold an exclusive project lease throughout this operation
@@ -880,6 +898,7 @@ impl Queue {
     }
     pub(super) fn clear_stop(&self,id:&str){
         if let Ok(mut stops)=self.stops.lock(){stops.remove(id);}
+        if let Ok(mut started)=self.started.lock(){started.remove(id);}
     }
     pub(super) fn request_cancel(&self,id:&str)->io::Result<()>{
         // Serialized with claim and receipt writes: cancel-before-dispatch
@@ -935,8 +954,14 @@ mod tests{
         let first=q.claim_pi(&node,&projects,&["test".into()],|_,_|true).unwrap().unwrap();
         assert!(q.claim_pi(&other,&projects,&["test".into()],|_,_|true).unwrap().is_none());
         let receipt=json!({"status":"completed","summary":"VERIFIED_RECEIPT","confirmed_mutation_count":1,"confirmed_mutation_paths":["index.html"]});
-        q.record_finish_task(&first.id,&node,"pi",&receipt).unwrap();
+        q.started.lock().unwrap().insert(first.id.clone(),std::time::Instant::now()-std::time::Duration::from_secs(3));
+        q.record_finish_task_with_usage(&first.id,&node,"pi",&receipt,Some(json!({"prompt_tokens":12,"completion_tokens":8}))).unwrap();
         let view=q.read_chat(&project,Some(&chat)).unwrap();
+        let elapsed=view["turns"][0]["duration_ms"].as_u64().unwrap();
+        assert!(elapsed>=3000);
+        assert_eq!(view["turns"][0]["usage"]["completion_tokens"],8);
+        let send=||ChatSend{project_id:project.clone(),chat_id:chat.clone(),request_id:"new-message".into(),node_id:other.clone(),model:"test".into(),prompt:"Continue".into(),thinking:None};
+        assert!(q.send_chat(send(),Ok(())).is_err());
         assert_eq!(view["turns"][0]["status"],"completed");
         assert_eq!(view["turns"][0]["summary_pending"],true);
         assert!(q.request_cancel(&first.id).is_err());
@@ -948,6 +973,8 @@ mod tests{
         assert_eq!(view["turns"][0]["ui_summary"]["text"],"PRIVATE_UI_REPORT");
         assert_eq!(view["turns"][0]["text"],"VERIFIED_RECEIPT");
         assert!(view["turns"][0]["summary_pending"].is_null());
+        assert_eq!(view["turns"][0]["duration_ms"].as_u64(),Some(elapsed));
+        assert!(q.send_chat(send(),Ok(())).is_ok());
         assert!(!q.snapshot(Some(&project),None,true).to_string().contains("PRIVATE_UI_REPORT"));
         assert!(!q.scheduling_snapshot().0.contains_key(&node));
         drop(q);

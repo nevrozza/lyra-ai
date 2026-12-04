@@ -510,7 +510,7 @@ impl ConversationContext{
                 duplicate=true;
             }
         }
-        if !duplicate&&turns.iter().any(|t|matches!(t["status"].as_str(),Some("queued"|"running"|"stopping"|"unknown"|"attention"))){
+        if !duplicate&&turns.iter().any(|t|t["summary_pending"]==true||matches!(t["status"].as_str(),Some("queued"|"running"|"stopping"|"unknown"|"attention"))){
             return Err(std::io::Error::other("Finish or reconcile the previous conversation message first"));
         }
         if !duplicate&&turns.len()>=64{return Err(std::io::Error::other("Conversation limit reached"))}
@@ -1096,6 +1096,14 @@ fn public_message_does_not_export_human_report(){
     let public=public_message(json!({"request_id":"r","text":"confirmed receipt","ui_summary":{"text":"human only"},"summary_pending":true,"progress":{"text":"draft report"},"ui_tools":[{"body":"report"}]}),8000);
     assert_eq!(public["text"],"confirmed receipt");
     for key in ["ui_summary","summary_pending","progress","ui_tools"]{assert!(public.get(key).is_none());}
+}
+#[test]
+fn report_pending_blocks_only_a_new_message_in_that_conversation(){
+    let turns=vec![json!({"request_id":"first","mode":"work","status":"completed","summary_pending":true,"sequence":1,"prompt":"first","text":"receipt"})];
+    let input=task_queue::ChatSend{project_id:"a".repeat(32),chat_id:"b".repeat(32),request_id:"next".into(),node_id:format!("pc:{}","c".repeat(64)),model:"test".into(),prompt:"next".into(),thinking:None};
+    assert!(ConversationContext::from_turns(&turns,&input,"chat").is_err());
+    let mut settled=turns;settled[0]["summary_pending"]=json!(false);
+    assert!(ConversationContext::from_turns(&settled,&input,"chat").is_ok());
 }
 fn public_conversation(mut view:Value)->Value{
     if let Some(obj)=view.as_object_mut(){

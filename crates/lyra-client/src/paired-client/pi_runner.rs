@@ -282,6 +282,26 @@ fn final_message(out:&mut Output,message:&Value,work:bool)->io::Result<()>{
     Ok(())
 }
 
+// Sum the provider-reported counters across completed pre-finish rounds.
+fn accumulate_execution_usage(total:&mut serde_json::Map<String,Value>,usage:Option<&Value>){
+    for key in ["prompt_tokens","completion_tokens","total_tokens"]{
+        if let Some(n)=usage.and_then(|v|v[key].as_u64()){
+            let old=total.get(key).and_then(Value::as_u64).unwrap_or_default();
+            total.insert(key.into(),json!(old.saturating_add(n)));
+        }
+    }
+}
+#[test]
+fn execution_usage_sums_reported_rounds_without_inventing_missing_counts(){
+    let mut total=serde_json::Map::new();
+    accumulate_execution_usage(&mut total,Some(&json!({"prompt_tokens":10,"completion_tokens":3})));
+    accumulate_execution_usage(&mut total,None);
+    accumulate_execution_usage(&mut total,Some(&json!({"prompt_tokens":20,"completion_tokens":7})));
+    assert_eq!(total.get("prompt_tokens"),Some(&json!(30)));
+    assert_eq!(total.get("completion_tokens"),Some(&json!(10)));
+    assert!(!total.contains_key("total_tokens"));
+}
+
 // Bound individual tool payloads, not the number of inference rounds or calls.
 // Cancellation, idle detection and exact tool authorization still apply.
 const MAX_TOOL_BYTES:usize=2*1024*1024;
@@ -459,13 +479,13 @@ impl TurnGuard{
 }
 
 async fn run_text(spec:TextRun<'_>,publish:impl FnMut(&Output))->io::Result<Output>{
-    run_session(spec,Capabilities::default(),|_|Err(invalid("No tools in Chat")),publish,|_|Err(invalid("No finish_task in Chat"))).await
+    run_session(spec,Capabilities::default(),|_|Err(invalid("No tools in Chat")),publish,|_,_|Err(invalid("No finish_task in Chat"))).await
 }
-pub(super) async fn run_work(spec:TextRun<'_>,cap:Capabilities,tools:impl FnMut(&Value)->io::Result<Value>,publish:impl FnMut(&Output),on_finish:impl FnMut(&Value)->io::Result<()>)->io::Result<Output>{
+pub(super) async fn run_work(spec:TextRun<'_>,cap:Capabilities,tools:impl FnMut(&Value)->io::Result<Value>,publish:impl FnMut(&Output),on_finish:impl FnMut(&Value,Option<Value>)->io::Result<()>)->io::Result<Output>{
     if !cap.work{return Err(invalid("Work requires explicit capabilities"))}
     run_session(spec,cap,tools,publish,on_finish).await
 }
-async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Value)->io::Result<Value>,mut publish:impl FnMut(&Output),mut on_finish:impl FnMut(&Value)->io::Result<()>)->io::Result<Output>{
+async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Value)->io::Result<Value>,mut publish:impl FnMut(&Output),mut on_finish:impl FnMut(&Value,Option<Value>)->io::Result<()>)->io::Result<Output>{
     (spec.check)()?;
     if spec.stop.load(Ordering::Acquire){return Err(io::Error::other(SettledCancellation))}
     if spec.prompt.trim().is_empty()||spec.prompt.len()>128*1024{return Err(invalid("Invalid Client Pi prompt"))}
@@ -474,6 +494,7 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
     let mut broker=Broker::new(spec.target,spec.project.into(),spec.model.into(),spec.context_tokens,cap.work,spec.thinking,spec.check.clone());
     let mut out=Output::default();
     let mut guard=TurnGuard::default();
+    let mut execution_usage=serde_json::Map::new();
     let mut possible_effects=false;
     let mut uncertain_effects=false;
     let mut tool_loop=ToolLoop::default();
@@ -573,7 +594,7 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
                         // Persist completion before replying to the tool. A later
                         // report failure must never roll back this accepted receipt.
                         let receipt=result.get("worker_receipt").ok_or_else(||invalid("Missing sealed finish_task receipt"))?;
-                        on_finish(receipt)?;
+                        on_finish(receipt,(!execution_usage.is_empty()).then(||Value::Object(execution_usage.clone())))?;
                     }
                     lyra_workspace::pi_process::rpc_reply(process.stdin(),id,result).await.map_err(invalid)?;
                     if !guard.finished&&loop_signal==Signal::Stop{return Err(io::Error::other(LoopStopped))}
@@ -638,7 +659,11 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
                         return Err(error)
                     }
                     if cap.work{confirmed_previews(&mut out,&event["message"],guard.rounds);}
-                    final_message(&mut out,&event["message"],cap.work)?;publish(&out);
+                    final_message(&mut out,&event["message"],cap.work)?;
+                    if cap.work&&!guard.finished{
+                        accumulate_execution_usage(&mut execution_usage,out.usage.as_ref());
+                    }
+                    publish(&out);
                 }
                 Some("agent_end")=>{
                     guard.settled()?;

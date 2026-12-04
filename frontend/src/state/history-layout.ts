@@ -16,4 +16,4 @@ export function groupHistory(entries:Message[],stableActivity=false):HistoryBloc
   });
   flush();return blocks;
 }
-export function activityOpen(active:boolean,manual:boolean|undefined){return manual??active;}
+export function activityOpen(_active:boolean,manual:boolean|undefined){return manual??true;}
