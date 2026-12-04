@@ -144,7 +144,7 @@ export default async function (pi) {
                     const value = await ctx.ui.input("lyra:remote-file", JSON.stringify({ ...args, tool: name, tool_call_id: id }), { signal });
                     if (value === undefined) throw new Error("Remote Node did not return a result");
                     const result = JSON.parse(value);
-                    if (!result.ok) throw new Error(result.message);
+                    if (!result.ok) throw new Error([result.message || result.error || "Guarded operation rejected", result.guidance].filter(Boolean).join("\n"));
                     const content = result.image
                         ? [{ type: "image", data: result.image, mimeType: result.mime }]
                         : [{ type: "text", text: ["load_skill","list_mcp_tools","call_mcp_tool"].includes(name) ? JSON.stringify(result) : name === "read" ? result.text : name === "ls" ? JSON.stringify(result.entries) + (result.truncated ? "\n[Listing truncated]" : "") : name === "prepare_write" ? "Reserved " + args.path + " for " + args.intent + "; no file changed. Generate the targeted mutation now." : "Updated " + args.path }];
