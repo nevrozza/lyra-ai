@@ -169,6 +169,8 @@ impl Access {
         if let Err(error) = Self::stop_locked(&mut state).await { eprintln!("Remote listener cleanup: {error}"); }
     }
 
+    pub(super) fn client_mirror(&self)->Option<Value>{self.dashboard.mirror()}
+
     pub(super) async fn status(&self) -> Value {
         let mut state = self.state.lock().await;
         if state.running.as_ref().is_some_and(|run| run.task.is_finished()) {
@@ -305,6 +307,7 @@ async fn serve_epoch(mut link: HostLink, data: &Path, host: Arc<Host>, local: &A
     let directory=data.join("paired-projects").join(&device);
     std::fs::create_dir_all(&directory)?;
     let _epoch=dashboard.install_epoch(&device)?;
+    dashboard.attach(&device,handle.clone());
     if reply.send(Outcome::Ok(mapping)).is_err(){return Ok(())}
     let mut background=JoinSet::new();
     background.spawn(super::paired_metrics::publish(local.clone(),handle.clone(),host.clone(),device.clone()));

@@ -33,6 +33,8 @@ fn data_directory() -> PathBuf {
 mod projects;
 #[path = "paired-client/workspace.rs"]
 mod workspace;
+#[path = "paired-client/mirror.rs"]
+mod mirror;
 #[path = "paired-client/http.rs"]
 mod http;
 #[path = "paired-client/connection.rs"]
@@ -250,7 +252,7 @@ async fn serve(data: PathBuf, stores: Vec<ClientStore>, port: u16, desktop: bool
     let mut controllers=Vec::with_capacity(stores.len());
     let mut supervisors=tokio::task::JoinSet::new();
     for store in stores{
-        let (controller,manager)=connection::Controller::new(store,projects.clone(),queue.clone())?;
+        let (controller,manager)=connection::Controller::new(store,projects.clone(),queue.clone(),text_chats.clone())?;
         supervisors.spawn(manager.run(stop_rx.clone()));
         controllers.push(controller);
     }

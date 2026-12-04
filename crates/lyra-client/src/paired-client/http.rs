@@ -495,8 +495,11 @@ impl ConversationContext{
     }
 }
 fn conversation_view(state:&StateData,project:&str,selected:Option<&str>)->std::io::Result<Value>{
-    let work=state.queue.read_chat(project,None)?;
-    let text=state.text_chats.read(project,None)?;
+    conversation_from_stores(&state.queue,&state.text_chats,project,selected)
+}
+pub(super) fn conversation_from_stores(queue:&task_queue::Queue,text_chats:&super::text_chats::Chats,project:&str,selected:Option<&str>)->std::io::Result<Value>{
+    let work=queue.read_chat(project,None)?;
+    let text=text_chats.read(project,None)?;
     let mut rows=work["chats"].as_array().cloned().unwrap_or_default();
     for row in text["chats"].as_array().into_iter().flatten(){
         if let Some(existing)=rows.iter_mut().find(|r|r["id"]==row["id"]){
@@ -510,10 +513,10 @@ fn conversation_view(state:&StateData,project:&str,selected:Option<&str>)->std::
     if let Some(id)=selected{
         let mut found=false;
         if work["chats"].as_array().into_iter().flatten().any(|r|r["id"]==id){
-            found=true;turns.extend(state.queue.read_chat(project,Some(id))?["turns"].as_array().into_iter().flatten().cloned());
+            found=true;turns.extend(queue.read_chat(project,Some(id))?["turns"].as_array().into_iter().flatten().cloned());
         }
         if text["chats"].as_array().into_iter().flatten().any(|r|r["id"]==id){
-            found=true;turns.extend(state.text_chats.read(project,Some(id))?["turns"].as_array().into_iter().flatten().cloned());
+            found=true;turns.extend(text_chats.read(project,Some(id))?["turns"].as_array().into_iter().flatten().cloned());
         }
         if !found{return Err(std::io::Error::other("Unknown Client conversation"))}
         turns.sort_by_key(|t|t["sequence"].as_u64().unwrap_or(0));
