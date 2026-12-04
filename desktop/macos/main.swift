@@ -11,6 +11,7 @@ final class ClientApp: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private let address = URL(string: "http://127.0.0.1:8787/")!
     private var ready = false
     private var requestingCode = false
+    private var resettingAccess = false
     private var opening = false
     private var quitting = false
     private var failed = false
@@ -25,7 +26,7 @@ final class ClientApp: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         installStatusMenu()
-        let folder=Bundle.main.bundleURL.deletingLastPathComponent()
+        let folder=Bundle.main.bundleURL.resolvingSymlinksInPath().deletingLastPathComponent()
         let marker=folder.appendingPathComponent(".lyra-client-portable")
         let fm=FileManager.default
         let attrs=try? fm.attributesOfItem(atPath: folder.path)
@@ -76,7 +77,7 @@ final class ClientApp: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             return portableReady && !quitting && !startupInProgress
         }
         if menuItem.action == #selector(openWindow(_:)) { return ready && !quitting && !opening }
-        if menuItem.action == #selector(copyBrowserCode(_:)) { return ready && !quitting && !requestingCode }
+        if menuItem.action == #selector(copyBrowserCode(_:)) || menuItem.action == #selector(resetBrowserAccess(_:)) { return ready && !quitting && !requestingCode }
         return true
     }
 
@@ -86,6 +87,7 @@ final class ClientApp: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             return
         }
         pendingUpdate = (stage, revision)
+        updater.showProgress("Waiting for local Client to stop…")
         NSApp.terminate(nil)
     }
 
@@ -93,6 +95,7 @@ final class ClientApp: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         guard let update = pendingUpdate else { return }
         pendingUpdate = nil
         guard childStatus == 0 else {
+            updater.hideProgress()
             try? FileManager.default.removeItem(at: update.stage)
             let alert = NSAlert()
             alert.messageText = "Update not installed"
@@ -101,6 +104,12 @@ final class ClientApp: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             NSApp.reply(toApplicationShouldTerminate: true)
             return
         }
+        updater.showProgress("Installing verified application…")
+        // Yield the main run loop before replacement so the stage is visible.
+        DispatchQueue.main.async { self.installAndRestart(update) }
+    }
+
+    private func installAndRestart(_ update: (stage: URL, revision: String)) {
         do {
             if let warning = try updater.install(stage: update.stage, revision: update.revision) {
                 let alert = NSAlert()
@@ -108,10 +117,12 @@ final class ClientApp: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                 alert.informativeText = warning
                 alert.runModal()
             }
+            updater.showProgress("Restarting Lyra Client…")
             let config = NSWorkspace.OpenConfiguration()
             config.createsNewApplicationInstance = true
-            NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: config) { app, error in
+            NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL.resolvingSymlinksInPath(), configuration: config) { app, error in
                 DispatchQueue.main.async {
+                    self.updater.hideProgress()
                     if app == nil || error != nil {
                         let alert = NSAlert()
                         alert.messageText = "Update installed, but restart failed"
@@ -122,6 +133,7 @@ final class ClientApp: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                 }
             }
         } catch {
+            updater.hideProgress()
             let alert = NSAlert()
             alert.messageText = "Could not install update"
             alert.informativeText = error.localizedDescription
@@ -157,6 +169,9 @@ final class ClientApp: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         let copy = NSMenuItem(title: "Copy browser access code", action: #selector(copyBrowserCode(_:)), keyEquivalent: "")
         copy.target = self
         menu.addItem(copy)
+        let reset = NSMenuItem(title: "Reset browser access", action: #selector(resetBrowserAccess(_:)), keyEquivalent: "")
+        reset.target = self
+        menu.addItem(reset)
         menu.addItem(.separator())
         menu.addItem(updateItem())
         menu.addItem(.separator())
@@ -212,6 +227,20 @@ final class ClientApp: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         catch { requestingCode = false; fail("Could not request a browser access code.") }
     }
 
+    @objc private func resetBrowserAccess(_ sender: Any?) {
+        guard ready, !quitting, !requestingCode, let input = parentInput else { return }
+        let alert = NSAlert()
+        alert.messageText = "Reset browser access?"
+        alert.informativeText = "Every remembered browser will need a new access code."
+        alert.addButton(withTitle: "Reset")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        requestingCode = true
+        resettingAccess = true
+        do { try input.write(contentsOf: Data("DROP\n".utf8)) }
+        catch { requestingCode = false; resettingAccess = false; fail("Could not reset browser access.") }
+    }
+
     private func launch() {
         let executable = Bundle.main.bundleURL
             .appendingPathComponent("Contents/MacOS/lyra-client")
@@ -224,7 +253,7 @@ final class ClientApp: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         let output = Pipe()
         process.executableURL = executable
         process.arguments = ["serve", "--desktop"]
-        process.currentDirectoryURL = Bundle.main.bundleURL.deletingLastPathComponent()
+        process.currentDirectoryURL = Bundle.main.bundleURL.resolvingSymlinksInPath().deletingLastPathComponent()
         process.standardInput = input
         process.standardOutput = output
         // Do not log the readiness URL or arbitrary peer content. The CLI
@@ -269,7 +298,15 @@ final class ClientApp: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                 ready = true
                 localStatus("Local MCP running")
                 openWindow(nil)
-            } else if ready && requestingCode && line.range(of: "^LYRA_BROWSER [A-Za-z0-9_-]{43}$", options: .regularExpression) != nil {
+            } else if ready && requestingCode && resettingAccess && line == "LYRA_BROWSER_RESET" {
+                requestingCode = false
+                resettingAccess = false
+                localStatus("Browser access reset · copy a new code")
+            } else if ready && requestingCode && line == "LYRA_BROWSER_ERROR" {
+                requestingCode = false
+                resettingAccess = false
+                localStatus("Browser access request failed")
+            } else if ready && requestingCode && !resettingAccess && line.range(of: "^LYRA_BROWSER [A-Za-z0-9_-]{43}$", options: .regularExpression) != nil {
                 requestingCode = false
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(String(line.dropFirst("LYRA_BROWSER ".count)), forType: .string)
@@ -334,7 +371,12 @@ final class ClientApp: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         // session before exiting. Keep the parent alive until child exit.
         quitting = true
         localStatus("Closing local client…")
+        if pendingUpdate != nil { updater.showProgress("Waiting for local Client to stop…") }
         closeInput()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
+            guard let self = self, self.quitting, self.child != nil, self.pendingUpdate != nil else { return }
+            self.updater.showProgress("Still waiting for local Client to stop…")
+        }
         return .terminateLater
     }
 
