@@ -16,6 +16,7 @@ import {HistoryDisclosureContext} from '../components/MessageMeta';
 import {LiveChatView} from '../components/LiveChatView';
 import {CompactPopover} from '../components/CompactPopover';
 import {ClientModelPicker} from './ClientModelPicker';
+import {projectTreeState} from './project-queue';
 import {confirmAction} from '../components/confirm';
 import {modelLabel} from '../state/model-label';
 import type {Status} from './types';
@@ -37,9 +38,8 @@ const uuid=()=>crypto.randomUUID().replaceAll('-','');
 type CreateTarget={project:string;kind:'chat'|'group';group?:string};
 function stored<T>(key:string,fallback:T):T{try{const raw=localStorage.getItem('lyra.client.projects.'+key);return raw===null?fallback:JSON.parse(raw) as T;}catch{return fallback;}}
 function store<T>(key:string,value:T){try{localStorage.setItem('lyra.client.projects.'+key,JSON.stringify(value));}catch{}}
-function TreeStatus({chats}:{chats:ChatRow[]}){
- const states=chats.map(c=>c.status??'');
- const status=states.some(s=>['queued','running','stopping'].includes(s))?'busy':states.some(s=>['unknown','attention','failed','blocked','interrupted','incomplete','cancelled'].includes(s))?'error':states.some(s=>s==='completed')?'done':'';
+function TreeStatus({chats,expanded=false}:{chats:ChatRow[];expanded?:boolean}){
+ const status=projectTreeState(chats.map(c=>c.status??''),expanded);
  return status?<span className="client-tree-state" data-state={status} role="img" aria-label={status==='error'?'Требует внимания':status==='busy'?'В работе':'Завершено'} title={status==='error'?'Требует внимания':status==='busy'?'В работе':'Завершено'}><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{status==='busy'?<path d="M8 2a6 6 0 1 1-6 6"/>:status==='done'?<path d="m3 8 3.2 3.2L13 4.4"/>:<path d="m4 4 8 8m0-8-8 8"/>}</svg></span>:null;
 }
 export function LocalProjectChats({status,visible,compact}:{status?:Status;visible:boolean;compact:boolean}){
@@ -57,7 +57,7 @@ export function LocalProjectChats({status,visible,compact}:{status?:Status;visib
  useEffect(()=>{if(status)setKnownProjects(status.projects);},[status?.projects]);
  const allProjects=status?.projects??knownProjects;
  const activeProject=allProjects.find(p=>p.enabled&&p.id===projectId)?.id??allProjects.find(p=>p.enabled)?.id;
- const treeQueries=useQueries({queries:allProjects.map(p=>({queryKey:['client-owner','project-chat',p.id,null],queryFn:({signal}:{signal:AbortSignal})=>clientRequest<ChatView>('/local/project-chat',{action:'read',project_id:p.id,chat_id:null},signal),enabled:visible&&(archiveView||p.id===activeProject||tree&&!!projectDisclosure[p.id]),refetchInterval:visible&&(archiveView||p.id===activeProject||tree&&!!projectDisclosure[p.id])?2000:false as const,staleTime:0,retry:false}))});
+ const treeQueries=useQueries({queries:allProjects.map(p=>({queryKey:['client-owner','project-chat',p.id,null],queryFn:({signal}:{signal:AbortSignal})=>clientRequest<ChatView>('/local/project-chat',{action:'read',project_id:p.id,chat_id:null},signal),enabled:visible&&(archiveView||p.id===activeProject||tree&&p.enabled),refetchInterval:visible&&(archiveView||p.id===activeProject||tree&&p.enabled)?2000:false as const,staleTime:0,retry:false}))});
  const summary=(p:string)=>treeQueries[allProjects.findIndex(row=>row.id===p)];
  function visibleRows(p:Status['projects'][number],result:ChatView|undefined){
   const groups=result?.groups??[],chats=result?.chats??[];
@@ -211,7 +211,7 @@ export function LocalProjectChats({status,visible,compact}:{status?:Status;visib
      const treeError=summary(p.id)?.error;
      return <section key={p.id} className="client-local-project">
       <div className="react-project-heading client-project-tree-row">
-       <button type="button" className="react-project-toggle client-local-project-name" aria-expanded={open} title={p.name} onClick={()=>setProjectOpen(p.id,!open)}><span className="client-tree-label"><TreeIcon kind="project"/><span>{p.name}</span></span><TreeStatus chats={chats}/><Chevron/></button>
+       <button type="button" className="react-project-toggle client-local-project-name" aria-expanded={open} title={p.name} onClick={()=>setProjectOpen(p.id,!open)}><span className="client-tree-label"><TreeIcon kind="project"/><span>{p.name}</span></span><TreeStatus chats={chats} expanded={open}/><Chevron/></button>
        <ProjectTreeMenu name={p.name} disabled={!status||pending} onAdd={!archiveView?()=>beginCreate({project:p.id,kind:'chat'}):undefined}>
         {!archiveView?<><button type="button" disabled={pending} onClick={()=>beginCreate({project:p.id,kind:'chat'})}>Новый чат</button>
         <button type="button" disabled={pending} onClick={()=>beginCreate({project:p.id,kind:'group'})}>Новая группа</button>
@@ -225,7 +225,7 @@ export function LocalProjectChats({status,visible,compact}:{status?:Status;visib
        {treeError&&!result?<small className="settings-feedback" data-error="true">{treeError.message}</small>:!result?<small className="secondary">Загрузка…</small>:<>
         {chats.filter(c=>!c.group_id).map(c=>chatRow(p.id,c))}
         {projectGroups.map(g=>{const members=chats.filter(c=>c.group_id===g.id),expanded=groupOpen(p.id,g.id);return <div className="client-conversation-group" key={g.id}>
-         <div className="react-project-heading client-group-heading"><button type="button" className="react-project-toggle" aria-expanded={expanded} title={g.name} onClick={()=>setGroupOpen(p.id,g.id,!expanded)}><span className="client-tree-label"><TreeIcon kind="group"/><span>{g.name}</span></span><TreeStatus chats={members}/><Chevron/></button>
+         <div className="react-project-heading client-group-heading"><button type="button" className="react-project-toggle" aria-expanded={expanded} title={g.name} onClick={()=>setGroupOpen(p.id,g.id,!expanded)}><span className="client-tree-label"><TreeIcon kind="group"/><span>{g.name}</span></span><TreeStatus chats={members} expanded={expanded}/><Chevron/></button>
          <ProjectTreeMenu name={g.name} disabled={!status||pending} onAdd={!archiveView?()=>beginCreate({project:p.id,kind:'chat',group:g.id}):undefined}>
           <button type="button" onClick={()=>setContextGroup({project:p.id,id:g.id,name:g.name,readOnly:!p.enabled||!!g.archived})}>CONTEXT.md</button>
           {!archiveView?<><button type="button" disabled={pending} onClick={()=>beginCreate({project:p.id,kind:'chat',group:g.id})}>Новый чат</button><button type="button" disabled={pending} onClick={()=>void changeArchive(p.id,'archive',{group_id:g.id})}>Архивировать</button></>:<>
@@ -269,10 +269,9 @@ export function LocalProjectChats({status,visible,compact}:{status?:Status;visib
         {blocks.map(block=>block.kind==='activity'?<Activity key={block.key} id={t.request_id+':'+block.key} entries={block.entries} working={live} labels={labelsForModel} liveTools={timeline.liveTools}/>:<HistoryMessage key={block.key} id={t.request_id+':'+block.key} message={block.message} labels={labelsForModel} liveTool={block.message.tool?timeline.liveTools[block.message.tool.id]:undefined}/>)}
         {live?<LiveChatView part="content" activeId={t.request_id} active={{model:t.model,phase:t.progress?.phase??t.phase??(t.progress?.text||t.progress?.reasoning||t.text||t.reasoning?'generating':''),thinking:ordered?undefined:t.progress?.reasoning||t.reasoning,live_text:ordered?undefined:t.progress?.text||t.text||undefined,live_tools:liveTools}} location="Lyra Client" labels={labelsForModel} providerLabel={n?.kind==='api'||n?.kind==='webui'?n.name:undefined} metadataOnly={!traces.length} onUpdate={()=>{}}/>:
          !ordered&&(t.text||t.reasoning)&&<HistoryMessage id={t.request_id+':assistant'} message={{role:'assistant',text:t.text??'',thinking:t.reasoning,model:t.model,usage}} labels={labelsForModel}/>}
-        {((!blocked(t)&&t.status!=='completed'&&t.error)||t.result_omitted||(!live&&t.progress?.truncated))&&<div className="react-message compute-history-message" data-role="assistant">
+        {((!blocked(t)&&t.status!=='completed'&&t.error)||t.result_omitted )&&<div className="react-message compute-history-message" data-role="assistant">
          {!blocked(t)&&t.error&&<p className="secondary">{modelLabel(t.model,labelsForModel)} · {labels[t.status]??t.status}</p>}
          {t.result_omitted&&<p className="secondary">Полный результат не поместился в сохранённую квитанцию.</p>}
-         {t.progress?.truncated&&<p className="secondary">Предпросмотр ограничен.</p>}
          {!blocked(t)&&t.error&&<p className="settings-feedback" data-error="true">{t.error}</p>}
         </div>}
        </Fragment>;
@@ -284,7 +283,6 @@ export function LocalProjectChats({status,visible,compact}:{status?:Status;visib
     {execution&&!archiveView&&<div className="client-execution-bar"><div className="client-execution-info">
       {execution.status==='running'||execution.status==='stopping'?<LiveChatView part="status" activeId={execution.request_id} active={{model:execution.model,phase:execution.status==='stopping'?'stopping':execution.progress?.phase??execution.phase??(execution.progress?.text||execution.progress?.reasoning||execution.text||execution.reasoning?'generating':'')}} location="Lyra Client" labels={executionNode?.inference_model_labels} providerLabel={executionNode?.kind==='api'||executionNode?.kind==='webui'?executionNode.name:undefined} onUpdate={()=>{}}/>:<p className="secondary" role="status"><TreeStatus chats={[{id:execution.request_id,name:'',turn_count:0,status:execution.status}]}/>{labels[execution.status]??execution.status} · {modelLabel(execution.model,executionNode?.inference_model_labels)}</p>}
       {execution.error&&<p className="settings-feedback" data-error="true">{execution.error}</p>}
-      {execution.progress?.truncated&&<p className="secondary">Предпросмотр ограничен.</p>}
      </div>
       {active&&active.request_id===execution.request_id&&<button type="button" className="unload" disabled={!status||query.isError||pending||active.status==='stopping'} onClick={()=>void stop()}>{active.status==='stopping'?'Останавливаем…':'Остановить'}</button>}
       {execution.task_id&&execution.mode==='work'&&['queued','running','stopping'].includes(execution.status)&&<button type="button" className="unload" disabled={!status||query.isError||pending||execution.status==='stopping'||(execution.status==='running'&&execution.remote_project_id!=null)} onClick={()=>void resolveWork(execution)}>{execution.status==='stopping'?'Останавливаем…':'Отменить'}</button>}
