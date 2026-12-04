@@ -475,7 +475,7 @@ Terminal pairing commands remain supported for offline administration.
 The remote-access refactor supersedes the older mode-switching and separate
 owner-port implementation notes elsewhere in this migration history.
 
-On the Windows PC, start `Start-Lyra.cmd` normally. In the local dashboard
+On the Windows PC, start `Build-Lyra-Compute-Win.cmd` normally. In the local dashboard
 open Devices and enable remote access with an explicit private IPv4 address
 (or loopback for testing). The default RPC port is 8789; the ordinary owner
 dashboard and local MCP remain on their existing loopback port (default 8787).
@@ -516,8 +516,7 @@ already be running locally when used, and RustingStrata startup remains
 an explicit owner choice. No runtime or engine preparation is performed
 on the workspace client.
 
-On macOS/Linux, run `bash Start-Lyra-Client.sh` from the checkout.
-On Windows (for client development), run `Start-Lyra-Client.cmd`.
+On macOS, build with `bash Build-Lyra-Client-App-macOS.sh` and open the resulting app. On Windows, build with `Build-Lyra-Client-Win.cmd` and open the generated shortcut. For Linux or CLI development, prepare the UI with `npm --prefix frontend run prepare:ui`, then run `cargo run --locked -p lyra-client -- serve`.
 Both launch the separate binary with its loopback UI/MCP, optionally
 accepting `--port <port>`. The development launchers use Cargo's
 normal incremental run/build behavior and keep the interactive console
@@ -686,7 +685,7 @@ and the Apple command-line developer tools to build locally. Build
 on the Mac using:
 
 ```sh
-bash Build-Lyra-Client-App.sh
+bash Build-Lyra-Client-App-macOS.sh
 open "target/macos-client/Lyra Client.app"
 ```
 
@@ -911,17 +910,13 @@ The menu-bar item restores the existing window; closing it keeps local MCP
 and the compute connection alive. Quit / Cmd+Q stops both. No login item,
 LaunchAgent or automatic startup is installed.
 
-For a local installer, quit the running client and build on the Mac:
+Quit the running client and build on the Mac:
 
 ```sh
-bash Build-Lyra-Client-DMG.sh
+bash Build-Lyra-Client-App-macOS.sh
 ```
 
-The generated DMG in `target/macos-client/` contains the app and an
-Applications link. Its name includes version, build, architecture and
-source revision. Drag the app into Applications and eject the DMG.
-Local builds are ad-hoc signed by default. Developer ID signing and
-notarization remain optional for distributing a DMG to other users.
+The generated `target/macos-client/Lyra Client.app` can be opened directly or copied into Applications. Local builds are ad-hoc signed by default. Subsequent builds reuse Cargo and frontend caches.
 
 ### Updates from GitHub main (like Windows)
 
@@ -943,8 +938,7 @@ There is no periodic background update check, including while the window
 is closed. Check for Updates in the menu bar or application menu runs a
 manual check and offers to build the update while the existing client runs. Rust/Cargo and Apple
 developer tools must remain installed on the Mac. The installation
-directory must be writable by the current user; updating directly from
-a mounted DMG is not supported. No administrator escalation is attempted.
+directory must be writable by the current user; updating from a read-only location is not supported. No administrator escalation is attempted.
 
 A successful startup build is installed and the new application is opened
 automatically, without starting the old Rust child. For a manually requested
@@ -1054,7 +1048,7 @@ requires manual verification.
 
 ## Windows launcher: Local / paired Compute
 
-Start-Lyra.cmd now manages both modes with the same tray, build and
+Build-Lyra-Compute-Win.cmd now manages both modes with the same tray, build and
 child-process supervisor. Choose Switch to Lyra Compute in the tray,
 explicitly select a currently assigned private IPv4 address (or loopback
 for testing), and optionally enable configured RustingStrata startup.

@@ -270,7 +270,7 @@ namespace LyraTray
                 using (var current = Process.GetCurrentProcess())
                 {
                     string arguments = "-NoProfile -NonInteractive -STA -ExecutionPolicy Bypass -File \"" +
-                        Path.Combine(root, "Start-Lyra.ps1") + "\" -UpdateAndRestart -PreviousWorkerId " + current.Id +
+                        Path.Combine(root, "windows", "Start-Compute.ps1") + "\" -UpdateAndRestart -PreviousWorkerId " + current.Id +
                         " -Port " + port + " -BuildDirectory \"" + target + "\" -UpdateResult \"" + resultPath + "\"";
                     if (!string.IsNullOrEmpty(revision)) arguments += " -RunningRevision " + revision;
                     if (!string.IsNullOrEmpty(requestedModel)) arguments += " -Model \"" + requestedModel + "\"";

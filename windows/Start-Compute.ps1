@@ -7,6 +7,7 @@ param(
     [string]$WorkerDirectory,
     [string]$BuildDirectory,
     [switch]$UpdateAndRestart,
+    [switch]$Rebuild,
     [int]$PreviousWorkerId,
     [string]$RunningRevision,
     [string]$UpdateResult,
@@ -14,18 +15,19 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$sourceRoot = Split-Path -Parent $PSScriptRoot
 
 function Update-LyraShortcut($Directory, $BuildRoot) {
     $shell = New-Object -ComObject WScript.Shell
     $shortcut = $shell.CreateShortcut((Join-Path $BuildRoot 'Lyra Compute.lnk'))
-    $shortcut.TargetPath = Join-Path $Directory 'Start-Lyra.cmd'
+    $shortcut.TargetPath = Join-Path $BuildRoot 'Start-Compute.cmd'
     $shortcut.Arguments = ''
     $shortcut.WorkingDirectory = $Directory
     $shortcut.IconLocation = (Join-Path $Directory 'assets\lyra.ico') + ',0'
     $shortcut.Description = 'Start Lyra Compute'
     $shortcut.Save()
     # Relative launcher remains usable after moving the entire repository.
-    Set-Content -LiteralPath (Join-Path $BuildRoot 'Start-Compute.cmd') -Encoding ASCII -Value '@echo off', 'call "%~dp0..\..\Start-Lyra.cmd" %*'
+    Set-Content -LiteralPath (Join-Path $BuildRoot 'Start-Compute.cmd') -Encoding ASCII -Value '@echo off', 'start "Lyra Compute" "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -STA -ExecutionPolicy Bypass -File "%~dp0..\..\windows\Start-Compute.ps1" -HideStartupConsole %*'
 }
 
 function Request-LyraDashboard {
@@ -53,7 +55,7 @@ function Confirm-LyraStartupRestart($Directory, $Sessions) {
     $workerArgument = '\s-WorkerDirectory\s+"(?<session>' + [regex]::Escape($Sessions) + '\\[0-9a-f]{32})"(?=\s|$)'
     $buildArgument = '\s-BuildDirectory\s+"' + [regex]::Escape($Directory) + '"(?=\s|$)'
     $candidates = @(foreach ($candidate in (Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction Stop)) {
-        if ($candidate.CommandLine -notmatch '\s-File\s+"[^"\r\n]+\\Start-Lyra\.ps1"(?=\s|$)' -or
+        if ($candidate.CommandLine -notmatch '\s-File\s+"[^"\r\n]+\\Start-Compute\.ps1"(?=\s|$)' -or
             $candidate.CommandLine -notmatch $buildArgument -or
             $candidate.CommandLine -notmatch $workerArgument) { continue }
         $session = $Matches['session']
@@ -86,7 +88,7 @@ function Confirm-LyraStartupRestart($Directory, $Sessions) {
 
 function Start-LyraWorker($SourceRoot, $Directory) {
     $arguments = '-NoProfile -NonInteractive -STA -ExecutionPolicy Bypass -File "{0}" -Port {1} -WorkerDirectory "{2}" -BuildDirectory "{3}"' -f
-        (Join-Path $SourceRoot 'Start-Lyra.ps1'), $Port, $Directory, $BuildDirectory
+        (Join-Path $SourceRoot 'windows\Start-Compute.ps1'), $Port, $Directory, $BuildDirectory
     if ($Model) {
         if ($Model -cnotmatch '^[a-zA-Z0-9][a-zA-Z0-9._:/-]*\z') { throw 'Invalid model name.' }
         $arguments += ' -Model "' + $Model + '"'
@@ -169,7 +171,7 @@ try {
             }
             $previousWorker = [Diagnostics.Process]::GetProcessById($PreviousWorkerId)
         } else {
-            $BuildDirectory = Join-Path $PSScriptRoot 'target\windows-compute'
+            $BuildDirectory = Join-Path $sourceRoot 'target\windows-compute'
         }
         $installation = Split-Path -Parent (Split-Path -Parent $BuildDirectory)
         Write-Host 'Lyra AI startup'
@@ -179,7 +181,10 @@ try {
             $startupWait = if ($UpdateAndRestart) { 5000 } else { 0 }
             try { $ownsStartup = $startup.WaitOne($startupWait) }
             catch [Threading.AbandonedMutexException] { $ownsStartup = $true }
-            if (-not $UpdateAndRestart -and (Request-LyraDashboard)) {
+            if ($Rebuild -and (Test-LyraSession)) {
+                throw 'Quit Lyra Compute from its tray before rebuilding.'
+            }
+            if (-not $Rebuild -and -not $UpdateAndRestart -and (Request-LyraDashboard)) {
                 Write-Host 'Opening the dashboard in the existing Lyra session.'
                 return
             }
@@ -190,7 +195,7 @@ try {
                         try { $ownsStartup = $startup.WaitOne(5000) }
                         catch [Threading.AbandonedMutexException] { $ownsStartup = $true }
                     }
-                    if (Request-LyraDashboard) {
+                    if (-not $Rebuild -and (Request-LyraDashboard)) {
                         Write-Host 'Opening the dashboard in the existing Lyra session.'
                         return
                     }
@@ -215,7 +220,7 @@ try {
             Set-Content -LiteralPath $startupLog -Encoding UTF8 -Value 'Lyra AI startup'
             $source = $installation
             if ($UpdateAndRestart) {
-                $source = & "$PSScriptRoot\windows\Update-Lyra.ps1" -Root $installation -BuildDirectory $BuildDirectory -Log $startupLog -RequireCheck
+                $source = & "$PSScriptRoot\Update-Lyra.ps1" -Root $installation -BuildDirectory $BuildDirectory -Log $startupLog -RequireCheck
                 $revision = Get-LyraRevision $source
                 if (-not $revision) { throw 'Could not identify the available Lyra version.' }
                 if ($revision -eq $RunningRevision) {
@@ -227,7 +232,7 @@ try {
                 # The tray shuts down its child processes before this worker exits.
                 if (-not $previousWorker.WaitForExit(30000)) { throw 'The previous Lyra process did not exit.' }
             } else {
-                try { $source = & "$PSScriptRoot\windows\Update-Lyra.ps1" -Root $installation -BuildDirectory $BuildDirectory -Log $startupLog }
+                try { $source = & "$PSScriptRoot\Update-Lyra.ps1" -Root $installation -BuildDirectory $BuildDirectory -Log $startupLog }
                 catch {
                     $message = "Update check failed. Starting the installed version. $($_.Exception.Message)"
                     Write-Warning $message
@@ -259,13 +264,13 @@ try {
             'System.Net.Http.dll', 'System.Web.Extensions.dll',
             [Windows.Automation.AutomationElement].Assembly.Location,
             [Windows.Automation.ControlType].Assembly.Location)
-        Add-Type -Path @("$PSScriptRoot\windows\ProcessJob.cs", "$PSScriptRoot\windows\Tray.cs",
-            "$PSScriptRoot\windows\BrowserTab.cs", "$PSScriptRoot\windows\InstalledDashboard.cs", "$PSScriptRoot\windows\LauncherSignals.cs") -ReferencedAssemblies $references
+        Add-Type -Path @("$PSScriptRoot\ProcessJob.cs", "$PSScriptRoot\Tray.cs",
+            "$PSScriptRoot\BrowserTab.cs", "$PSScriptRoot\InstalledDashboard.cs", "$PSScriptRoot\LauncherSignals.cs") -ReferencedAssemblies $references
     }
     $revision = ''
-    try { $revision = [string](Get-LyraRevision $PSScriptRoot) }
+    try { $revision = [string](Get-LyraRevision $sourceRoot) }
     catch { [Console]::WriteLine("Could not identify this Lyra version: $($_.Exception.Message)") }
-    [LyraTray.Session]::Run($PSScriptRoot, $cargo, $Model, $Port, $WorkerDirectory, $BuildDirectory, $revision, [bool]$AtLogon)
+    [LyraTray.Session]::Run($sourceRoot, $cargo, $Model, $Port, $WorkerDirectory, $BuildDirectory, $revision, [bool]$AtLogon)
 } catch {
     $message = $_.Exception.GetBaseException().Message
     if ($UpdateAndRestart -and $UpdateResult) {

@@ -45,7 +45,9 @@ destination="$output/Lyra Client.app"
 backup="$stage/previous.app"
 cleanup() {
     # Restore a previous generated bundle if publication failed.
-    if [[ -d "$backup" && ! -e "$destination" ]]; then mv "$backup" "$destination"; fi
+    if [[ -d "$backup" && ! -e "$destination" ]]; then
+        if ! mv "$backup" "$destination"; then echo "Recovery copy retained: $backup" >&2; return; fi
+    fi
     rm -rf -- "$stage"
 }
 trap cleanup EXIT
