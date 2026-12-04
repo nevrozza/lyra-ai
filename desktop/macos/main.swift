@@ -1,5 +1,6 @@
 import AppKit
 import WebKit
+import Darwin
 
 // The Rust child remains the only owner of pairing, project authorization,
 // MCP and the network link. No native command bridge is exposed to web content.
@@ -31,6 +32,28 @@ final class ClientApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
         window.minSize = NSSize(width: 440, height: 400)
         window.isReleasedWhenClosed = false
         window.center()
+        let folder=Bundle.main.bundleURL.deletingLastPathComponent()
+        let marker=folder.appendingPathComponent(".lyra-client-portable")
+        let fm=FileManager.default
+        let attrs=try? fm.attributesOfItem(atPath: folder.path)
+        let markerAttrs=try? fm.attributesOfItem(atPath: marker.path)
+        let uid=Int(geteuid())
+        let owner=(attrs?[.ownerAccountID] as? NSNumber)?.intValue
+        let mode=(attrs?[.posixPermissions] as? NSNumber)?.intValue
+        let markerOwner=(markerAttrs?[.ownerAccountID] as? NSNumber)?.intValue
+        let markerMode=(markerAttrs?[.posixPermissions] as? NSNumber)?.intValue
+        guard attrs?[.type] as? FileAttributeType == .typeDirectory,
+              owner == uid, let permissions=mode, permissions & 0o077 == 0,
+              markerAttrs?[.type] as? FileAttributeType == .typeRegular,
+              markerOwner == uid, let markerPermissions=markerMode, markerPermissions & 0o077 == 0,
+              (markerAttrs?[.size] as? NSNumber)?.intValue == 21,
+              (markerAttrs?[.referenceCount] as? NSNumber)?.intValue == 1,
+              (try? String(contentsOf: marker, encoding: .utf8)) == "lyra-client-portable\n" else {
+            startupInProgress=false
+            window.makeKeyAndOrderFront(nil)
+            fail("Keep Lyra Client.app inside its private portable folder. Move the entire macos-client folder, not just the app, or rebuild it from source.")
+            return
+        }
         showStatus("Checking for updates…\nAn available update is built before starting Lyra Client.")
         localStatus("Checking for updates…")
         window.makeKeyAndOrderFront(nil)
@@ -251,7 +274,7 @@ final class ClientApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
         let output = Pipe()
         process.executableURL = executable
         process.arguments = ["serve", "--desktop"]
-        process.currentDirectoryURL = FileManager.default.homeDirectoryForCurrentUser
+        process.currentDirectoryURL = Bundle.main.bundleURL.deletingLastPathComponent()
         process.standardInput = input
         process.standardOutput = output
         // Do not log the readiness URL or arbitrary peer content. The CLI

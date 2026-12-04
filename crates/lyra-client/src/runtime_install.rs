@@ -140,7 +140,7 @@ async fn run(command:&mut Command,log:&fs::File,log_path:&Path,deadline:Duration
 /// No raw execution fallback: incompatible Node builds must be replaced
 /// with an official standalone Node distribution.
 async fn smoke(runtime:&Runtime)->io::Result<()>{
-    let stage=tempfile::Builder::new().prefix("lyra-pi-project-").tempdir()?;
+    let stage=crate::pi_stage()?;
     let cwd=stage.path().join("empty");
     fs::create_dir(&cwd)?;
     let run=Run::new(runtime,stage.path(),&cwd,None)?;

@@ -36,7 +36,21 @@ if [[ ! -d "$target_libdir" ]]; then
     exit 1
 fi
 output="$root/target/macos-client"
+# A private, marked folder is the installation unit, not the signed app.
+umask 077
+if [[ -L "$output" || ( -e "$output" && ! -d "$output" ) ]]; then
+    echo "Unsafe portable build directory: $output" >&2; exit 1
+fi
 mkdir -p "$output"
+[[ -O "$output" ]] || { echo "Portable folder must belong to this user." >&2; exit 1; }
+chmod 700 "$output"
+marker="$output/.lyra-client-portable"
+if [[ -e "$marker" || -L "$marker" ]]; then
+    [[ -f "$marker" && ! -L "$marker" && -O "$marker" && "$(cat "$marker")" == lyra-client-portable ]] ||
+        { echo "Invalid portable folder marker." >&2; exit 1; }
+else
+    (set -o noclobber; printf 'lyra-client-portable\n' > "$marker")
+fi
 bash frontend/prepare.sh
 cargo build --release --locked -p lyra-client --bin lyra-client --target "$rust_target" --target-dir "$output/rust"
 stage="$(mktemp -d "$output/.bundle.XXXXXX")"
@@ -82,4 +96,5 @@ if [[ -e "$destination" || -L "$destination" ]]; then
 fi
 mv "$app" "$destination"
 echo "Built: $destination"
+echo "Portable folder: $output (move the entire folder, not just the app)"
 echo "Open the app in Finder, or run: open \"$destination\""
