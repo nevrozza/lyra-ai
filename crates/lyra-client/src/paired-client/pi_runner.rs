@@ -191,6 +191,7 @@ fn update_draft_preview(out:&mut Output,update:&Value,round:usize){
                 out.ui_tools.last_mut().expect("preview")
             };
             row["name"]=json!(name);
+            if let Some(call_id)=block["id"].as_str(){row["call_id"]=json!(call_id);}
             if file_preview(name){
                 if let Some(delta)=update["delta"].as_str(){
                     let old=row["preview"].as_str().unwrap_or_default();
@@ -219,6 +220,7 @@ fn file_previews_are_bounded_and_exclude_external_arguments(){
     assert!(row["preview"].is_null());assert!(!row.to_string().contains("secret"));
 }
 fn confirmed_previews(out:&mut Output,message:&Value,round:usize){
+    out.wire_file_previews.clear();
     // Replace only this round's streaming drafts with authoritative blocks;
     // earlier thinking, messages and tool results stay in their exact order.
     let timings=out.ui_tools.iter().filter(|row|row["round"]==json!(round)&&row["kind"]=="tool")
@@ -492,7 +494,7 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
                 if awaiting_provider{
                     tokio::time::timeout_at(deadline,process.next_event(true)).await
                         .map_err(|_|invalid("Client Pi did not submit an inference request"))?.map_err(invalid)
-                }else{broker.wait_event(process.next_event(true),|phase,timing|{if let Some(phase)=phase{out.phase=Some(if phase=="generating"&&(tool_loop.warned()||text_warning){"loop_warning"}else{phase});}out.watchdog=Some(timing);publish(&out);}).await?.map_err(invalid)}
+                }else{broker.wait_event(process.next_event(true),|phase,timing,wire|{if let Some(phase)=phase{out.phase=Some(if phase=="generating"&&(tool_loop.warned()||text_warning){"loop_warning"}else{phase});}out.watchdog=Some(timing);if cap.work{out.set_wire_previews(guard.rounds,wire);}publish(&out);}).await?.map_err(invalid)}
             };
             let event=tokio::select!{
                 event=next=>event?,
@@ -507,7 +509,7 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
                         awaiting_provider=false;
                     }
                     let response=tokio::select!{
-                        result=broker.handle_with_progress(&event,|phase,timing|{if let Some(phase)=phase{out.phase=Some(if phase=="generating"&&(tool_loop.warned()||text_warning){"loop_warning"}else{phase});}out.watchdog=Some(timing);publish(&out);})=>result?,
+                        result=broker.handle_with_progress(&event,|phase,timing,wire|{if let Some(phase)=phase{out.phase=Some(if phase=="generating"&&(tool_loop.warned()||text_warning){"loop_warning"}else{phase});}out.watchdog=Some(timing);if cap.work{out.set_wire_previews(guard.rounds,wire);}publish(&out);})=>result?,
                         error=cancelled(&spec.check,spec.stop)=>return Err(error),
                     };
                     if !broker.has_active_inference()&&out.watchdog.take().is_some(){publish(&out);}
@@ -586,7 +588,7 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
                 Some("response") if event["id"]=="task"&&event["success"]==false=>return Err(invalid("Pi rejected the prompt")),
                 Some("message_start") if event["message"]["role"]=="assistant"=>{
                     thinking_loop=TextLoop::default();text_loop=TextLoop::default();argument_started.clear();
-                    let activity=std::mem::take(&mut out.tool_activity);let previews=std::mem::take(&mut out.ui_tools);let phase=out.phase;let watchdog=out.watchdog;out=Output::default();out.phase=phase;out.watchdog=watchdog;out.tool_activity=activity;out.ui_tools=previews;publish(&out);
+                    let activity=std::mem::take(&mut out.tool_activity);let previews=std::mem::take(&mut out.ui_tools);let phase=out.phase;let watchdog=out.watchdog;let wire=std::mem::take(&mut out.wire_file_previews);out=Output::default();out.phase=phase;out.watchdog=watchdog;out.wire_file_previews=wire;out.tool_activity=activity;out.ui_tools=previews;publish(&out);
                 }
                 Some("message_update")=>{
                     let update=&event["assistantMessageEvent"];

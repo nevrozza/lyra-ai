@@ -35,8 +35,55 @@ pub(super) struct Output{
     #[serde(skip)] pub calls:Vec<Call>,
     #[serde(skip)] pub tool_activity:Vec<lyra_protocol::work_activity::ToolActivity>,
     #[serde(skip)] pub ui_tools:Vec<Value>,
+    // Raw transport previews are display-only and never enter tool admission.
+    #[serde(skip)] pub wire_file_previews:Vec<Value>,
     #[serde(skip)] pending:BTreeMap<usize,Pending>,
     #[serde(skip)] raw_finish_reason:Option<String>,
+}
+impl Output{
+    pub(super) fn set_wire_previews(&mut self,round:usize,rows:&[Value]){
+        self.wire_file_previews=rows.iter().cloned().map(|mut row|{
+            let index=row["wire_index"].as_u64().unwrap_or_default();
+            row["id"]=json!(format!("wire-{round}-{index}"));
+            row["round"]=json!(round);
+            row
+        }).collect();
+    }
+    pub(super) fn preview_timeline(&self)->Vec<Value>{
+        let mut rows=self.ui_tools.clone();
+        for wire in &self.wire_file_previews{
+            let same=|row:&Value|row["round"]==wire["round"]&&row["kind"]=="tool"&&row["name"]==wire["name"]&&row["phase"]=="generating";
+            let exact=wire["call_id"].as_str().and_then(|id|rows.iter().position(|row|same(row)&&row["call_id"].as_str()==Some(id)));
+            // Some SDKs rewrite IDs. Only use a name match when unambiguous.
+            let index=exact.or_else(||{
+                if self.wire_file_previews.iter().filter(|v|v["name"]==wire["name"]).count()!=1{return None}
+                let mut matches=rows.iter().enumerate().filter(|(_,row)|same(row));
+                let first=matches.next()?.0;
+                matches.next().is_none().then_some(first)
+            });
+            if let Some(index)=index{
+                let row=&mut rows[index];
+                if wire["argument_bytes"].as_u64().unwrap_or(0)>row["argument_bytes"].as_u64().unwrap_or(0){
+                    for key in ["preview","preview_truncated","argument_bytes"]{row[key]=wire[key].clone();}
+                }
+            }else{
+                rows.push(wire.clone());
+            }
+        }
+        rows
+    }
+}
+#[test]
+fn raw_file_preview_merges_with_pi_draft_without_a_duplicate_tool(){
+    let mut out=Output::default();
+    let wire=json!({"wire_index":0,"kind":"tool","phase":"generating","name":"write","status":"pending","call_id":"c","preview":"longer","argument_bytes":6});
+    out.set_wire_previews(1,&[wire]);
+    assert_eq!(out.preview_timeline()[0]["id"],"wire-1-0");
+    out.ui_tools.push(json!({"id":"round-1-block-0","round":1,"kind":"tool","name":"write","phase":"generating","call_id":"c","preview":"a","argument_bytes":1}));
+    let rows=out.preview_timeline();
+    assert_eq!(rows.len(),1);assert_eq!(rows[0]["id"],"round-1-block-0");assert_eq!(rows[0]["preview"],"longer");
+    out.wire_file_previews.clear();
+    assert_eq!(out.preview_timeline()[0]["preview"],"a");
 }
 #[derive(Clone,Default)]
 struct Pending{id:String,name:String,arguments:String}
