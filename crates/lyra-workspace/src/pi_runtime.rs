@@ -161,7 +161,7 @@ impl<'a> Run<'a> {
         self.session.as_ref().map(|session| session.staged.as_path())
     }
 
-    pub fn command(&self) -> Command {
+    fn node_command(&self) -> Command {
         let mut command = Command::new(&self.runtime.node);
         command.env_clear().arg(NODE_OLD_SPACE_MIB);
         // AppContainer can open the staged preload and trusted runtime files,
@@ -170,7 +170,6 @@ impl<'a> Run<'a> {
         // Keep OS confinement and the existing filesystem ACLs unchanged.
         #[cfg(windows)]
         command.args(["--preserve-symlinks", "--preserve-symlinks-main"]);
-        command.arg("--require").arg(&self.preload).arg(&self.runtime.entry);
         let home = self.stage.join("home");
         let tmp = home.join("tmp");
         command.env("HOME", &home).env("USERPROFILE", &home)
@@ -183,6 +182,19 @@ impl<'a> Run<'a> {
         for name in ["SystemRoot", "WINDIR", "SystemDrive"] {
             if let Some(value) = std::env::var_os(name) { command.env(name, value); }
         }
+        command
+    }
+
+    /// Fixed startup probe, using the same protected launcher without loading Pi.
+    pub fn version_probe(&self) -> Command {
+        let mut command=self.node_command();
+        command.arg("--version");
+        command
+    }
+
+    pub fn command(&self) -> Command {
+        let mut command=self.node_command();
+        command.arg("--require").arg(&self.preload).arg(&self.runtime.entry);
         command
     }
 
@@ -208,9 +220,19 @@ impl<'a> Run<'a> {
 (deny default)
 (allow process-exec (literal (param "NODE")))
 (allow process-info* (target same-sandbox))
+(allow signal (target self))
 (allow sysctl-read)
 (allow file-read-metadata)
+; Dyld needs the root directory entry and executable mappings, not
+; unrestricted access to the filesystem or permission to launch helpers.
+(allow file-map-executable
+    (literal (param "NODE"))
+    (subpath (param "RUNTIME"))
+    (subpath "/System")
+    (subpath "/usr/lib")
+    (subpath "/private/var/db/dyld"))
 (allow file-read*
+    (literal "/")
     (literal (param "NODE"))
     (subpath (param "RUNTIME"))
     (subpath (param "STAGE"))
@@ -221,7 +243,8 @@ impl<'a> Run<'a> {
     (literal "/private/etc/localtime")
     (literal "/dev/null")
     (literal "/dev/random")
-    (literal "/dev/urandom"))
+    (literal "/dev/urandom")
+    (literal "/dev/zero"))
 (allow file-write* (subpath (param "STAGE")))
 (deny file-link)
 (allow file-write-data (literal "/dev/null"))
