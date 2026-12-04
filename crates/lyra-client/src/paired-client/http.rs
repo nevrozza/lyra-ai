@@ -301,7 +301,10 @@ async fn api_chat(State(state):State<Shared>,Json(input):Json<ApiChat>)->Result<
     let catalog=&state.api_catalog;
     let value=match input{
         ApiChat::Read{id}=>catalog.chat_view(&id),
-        ApiChat::Start{id,model,prompt,request_id,options,scope}=>catalog.chat_start(&id,model,prompt,request_id,options,scope,|scope|super::api_workspace::Access::acquire(&state.projects,&state.queue,&id,scope)),
+        ApiChat::Start{id,model,prompt,request_id,options,scope}=>{
+            if scope.is_some(){return Err(failed("Use project Chat or Work; node diagnostic chat cannot access project files"))}
+            catalog.chat_start(&id,model,prompt,request_id,options)
+        },
         ApiChat::Stop{id,request_id}=>catalog.chat_stop(&id,&request_id).and_then(|_|catalog.chat_view(&id)),
         ApiChat::Clear{id}=>catalog.chat_clear(&id).and_then(|_|catalog.chat_view(&id)),
     }.map_err(failed)?;

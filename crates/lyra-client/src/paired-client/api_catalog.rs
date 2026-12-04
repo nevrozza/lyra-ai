@@ -119,12 +119,12 @@ impl Catalog{
         Ok(s.chats.get(id).map(|c|c.view()).unwrap_or_else(||json!({"model":null,"turns":[]})))
     }
     pub(super) fn contains(&self,id:&str)->bool{parse_id(id).is_ok_and(|id|self.state.lock().expect("API catalog").data.profiles.iter().any(|p|p.id==id))}
-    pub(super) fn chat_start(&self,id:&str,model:String,prompt:String,request_id:String,options:super::api_stream::Options,scope:Option<super::api_workspace::Scope>,authorize:impl FnOnce(&super::api_workspace::Scope)->io::Result<super::api_workspace::Access>)->io::Result<Value>{
+    pub(super) fn chat_start(&self,id:&str,model:String,prompt:String,request_id:String,options:super::api_stream::Options)->io::Result<Value>{
         let id=parse_id(id)?;let mut s=self.state.lock().expect("API catalog");
         let profile=s.data.profiles.iter().find(|p|p.id==id).cloned().ok_or_else(||invalid("Unknown API connection"))?;
         if !s.models.get(id).is_some_and(|models|models.contains(&model)){return Err(invalid("Discover and select a model from this API connection first"))}
         if s.assignments.contains(id){return Err(invalid("API connection is reserved by a queued assignment"))}
-        s.chats.entry(id.to_owned()).or_default().start(profile,model,prompt,request_id,options,scope,authorize)
+        s.chats.entry(id.to_owned()).or_default().start(profile,model,prompt,request_id,options)
     }
     pub(super) fn chat_stop(&self,id:&str,request_id:&str)->io::Result<()>{
         let id=parse_id(id)?;let s=self.state.lock().expect("API catalog");
@@ -262,8 +262,8 @@ mod tests{
         c.state.lock().unwrap().models.insert(parse_id(&id).unwrap().to_owned(),vec!["model-a".into()]);
         for i in 0..2{
             let request_id=format!("request-{i}");
-            c.chat_start(&id,"model-a".into(),"question".into(),request_id.clone(),Default::default(),None,|_|panic!("text chat must not acquire workspace")).unwrap();
-            c.chat_start(&id,"model-a".into(),"question".into(),request_id.clone(),Default::default(),None,|_|panic!("text chat must not acquire workspace")).unwrap();
+            c.chat_start(&id,"model-a".into(),"question".into(),request_id.clone(),Default::default()).unwrap();
+            c.chat_start(&id,"model-a".into(),"question".into(),request_id.clone(),Default::default()).unwrap();
             tokio::time::timeout(Duration::from_secs(8),async{
                 loop{
                     let view=c.chat_view(&id).unwrap();

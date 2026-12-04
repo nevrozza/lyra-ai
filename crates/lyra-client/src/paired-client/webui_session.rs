@@ -307,31 +307,6 @@ impl Reservation{
         consume(&mut reader)?;
         check()
     }
-    pub(super) fn generate(&self,model:&str,messages:&[Value],admission:&super::node_access::Admission,stop:&AtomicBool,publish:impl FnMut(&Output))->io::Result<Output>{
-        admission.check()?;
-        if stop.load(Ordering::Acquire){return Err(invalid("Generation stopped locally"))}
-        let record=self.session.refresh(self.record.clone())?;
-        admission.check()?;
-        if stop.load(Ordering::Acquire){return Err(invalid("Generation stopped locally"))}
-        chat_request(&record,model,messages,stop,publish)
-    }
-    pub(super) fn generate_work(&self,model:&str,messages:&[Value],admission:&super::node_access::Admission,stop:&AtomicBool,tools:&mut impl super::api_tools::Toolset,publish:impl FnMut(&Output))->io::Result<Output>{
-        if !self.work_models.iter().any(|m|m==model){return Err(invalid("Model has no confirmed native tool roundtrip"))}
-        let mut record=self.record.clone();
-        let result=super::api_tools::run(Protocol::Compatible,messages,tools,stop,|input,defs,emit|{
-            admission.check()?;
-            record=self.session.refresh(record.clone())?;
-            admission.check()?;
-            let (_,body)=api_stream::payload_with_tools(Protocol::Compatible,model,input,Options::default(),defs);
-            api_stream::send_stream(&format!("{}/api/chat/completions",record.origin),&record.credentials.token,Protocol::Compatible,body,!defs.is_empty(),stop,emit)
-        },publish);
-        // Any failed generation requires a new compatibility check. Never
-        // retry automatically or release a failed assignment as successful.
-        if result.as_ref().is_err()||result.as_ref().is_ok_and(|out|out.finish_reason.as_deref()!=Some("stop")){
-            self.session.state.lock().expect("native session").work_models.remove(model);
-        }
-        result
-    }
 }
 impl Session{
     pub(super) fn set_pi_context(&self,tokens:u32)->io::Result<()>{
@@ -555,9 +530,8 @@ impl Session{
         let this=self.clone();
         // Lock order: session -> chat. The worker refreshes without holding
         // the chat lock. Active chat prevents probe, revoke or account changes.
-        s.chat.start_with(Protocol::Compatible,model,prompt,id,Options::default(),None,
-            |_|Err(invalid("Native session has no project authority")),
-            move |model,messages,_,_,stop,publish|{
+        s.chat.start_with(Protocol::Compatible,model,prompt,id,Options::default(),
+            move |model,messages,_,stop,publish|{
                 if stop.load(Ordering::Acquire){return Err(invalid("Generation stopped locally"))}
                 let record=this.refresh(record)?;
                 chat_request(&record,model,messages,stop,publish)
