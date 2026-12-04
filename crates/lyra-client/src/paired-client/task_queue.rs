@@ -9,7 +9,9 @@ use lyra_protocol::work_activity::{ToolActivity,MAX_TOOL_ACTIVITY};
 const MAX_BYTES:usize=32*1024*1024;
 const MAX_BATCHES:usize=128;
 const MAX_LIVE_ASSIGNMENTS:usize=64;
-const MAX_TIMELINE_BYTES:usize=512*1024;
+const MAX_TIMELINE_BYTES:usize=16*1024*1024;
+const MAX_HISTORY_BYTES:u64=32*1024*1024;
+const HISTORY_CHECKPOINT_INTERVAL:std::time::Duration=std::time::Duration::from_secs(1);
 const MAX_LIVE_TEXT:usize=24000;
 const MAX_LIVE_REASONING:usize=8000;
 // Preserve event identity and order even if long preview bodies cannot fit.
@@ -33,7 +35,82 @@ fn bounded_preview(value:&str,limit:usize)->(&str,bool){
     (&value[..end],end<value.len())
 }
 #[derive(Serialize)]
-struct LiveProgress{ text:String, reasoning:String, truncated:bool, #[serde(skip_serializing_if="Option::is_none")] watchdog:Option<super::api_stream::WatchdogTiming>, #[serde(skip_serializing_if="Option::is_none")] phase:Option<String>, #[serde(skip_serializing_if="Vec::is_empty")] tools:Vec<ToolActivity>, #[serde(skip_serializing_if="Vec::is_empty")] ui_tools:Vec<Value> }
+struct LiveProgress{ #[serde(skip)] last_checkpoint:Option<std::time::Instant>, #[serde(skip)] checkpoint_error:Option<String>, text:String, reasoning:String, truncated:bool, #[serde(skip_serializing_if="Option::is_none")] watchdog:Option<super::api_stream::WatchdogTiming>, #[serde(skip_serializing_if="Option::is_none")] phase:Option<String>, #[serde(skip_serializing_if="Vec::is_empty")] tools:Vec<ToolActivity>, #[serde(skip_serializing_if="Vec::is_empty")] ui_tools:Vec<Value> }
+// The queue holds only authoritative execution receipts. Per-assignment UI
+// history is stored independently and is never used as worker instructions.
+#[derive(Default,Deserialize,Serialize)]
+#[serde(default,deny_unknown_fields)]
+struct WorkHistory{
+    ui_tools:Vec<Value>,
+    ui_summary:Option<Value>,
+    text:String,
+    reasoning:String,
+}
+fn history_directory(base:&Path)->io::Result<PathBuf>{
+    fs::create_dir_all(base)?;
+    let path=base.join("client-work-history");
+    let mut builder=fs::DirBuilder::new();
+    #[cfg(unix)] {use std::os::unix::fs::DirBuilderExt;builder.mode(0o700);}
+    match builder.create(&path){
+        Ok(())=>{},
+        Err(e) if e.kind()==io::ErrorKind::AlreadyExists=>{},
+        Err(e)=>return Err(e),
+    }
+    let meta=fs::symlink_metadata(&path)?;
+    if !meta.is_dir()||meta.file_type().is_symlink(){return Err(invalid("Unsafe Work history directory"))}
+    #[cfg(unix)] {use std::os::unix::fs::MetadataExt;if meta.uid()!=unsafe{libc::geteuid()}||meta.mode()&0o077!=0{return Err(invalid("Work history directory is not owner-private"))}}
+    #[cfg(windows)] {use std::os::windows::fs::MetadataExt;if meta.file_attributes()&0x400!=0{return Err(invalid("Unsafe Work history directory reparse point"))}}
+    Ok(path)
+}
+fn history_path(directory:&Path,id:&str)->io::Result<PathBuf>{
+    if !project_id(id){return Err(invalid("Invalid Work history identity"))}
+    Ok(directory.join(format!("{id}.json")))
+}
+fn read_history(directory:&Path,id:&str)->io::Result<WorkHistory>{
+    let path=history_path(directory,id)?;
+    let meta=match fs::symlink_metadata(&path){
+        Ok(meta)=>meta,
+        Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(WorkHistory::default()),
+        Err(e)=>return Err(e),
+    };
+    if !meta.is_file()||meta.file_type().is_symlink()||meta.len()>MAX_HISTORY_BYTES{return Err(invalid("Invalid Work history file"))}
+    #[cfg(unix)] {use std::os::unix::fs::MetadataExt;if meta.uid()!=unsafe{libc::geteuid()}||meta.mode()&0o077!=0||meta.nlink()!=1{return Err(invalid("Unsafe Work history file permissions"))}}
+    #[cfg(windows)] {use std::os::windows::fs::MetadataExt;if meta.file_attributes()&0x400!=0{return Err(invalid("Unsafe Work history reparse point"))}}
+    let mut bytes=Vec::new();fs::File::open(path)?.take(MAX_HISTORY_BYTES+1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64>MAX_HISTORY_BYTES{return Err(invalid("Oversized Work history"))}
+    Ok(serde_json::from_slice(&bytes)?)
+}
+fn write_history(directory:&Path,id:&str,history:&WorkHistory)->io::Result<()>{
+    if serde_json::to_vec(history)?.len() as u64>MAX_HISTORY_BYTES{return Err(invalid("Work history exceeds per-execution storage limit"))}
+    crate::storage::write_json(&history_path(directory,id)?,history)?;
+    #[cfg(unix)] fs::File::open(directory)?.sync_all()?;
+    Ok(())
+}
+fn checkpoint_history(directory:&Path,id:&str,progress:&LiveProgress)->io::Result<()>{
+    let mut history=read_history(directory,id)?;
+    let mut changed=false;
+    if !progress.ui_tools.is_empty()&&history.ui_tools!=progress.ui_tools{history.ui_tools.clone_from(&progress.ui_tools);changed=true;}
+    if !progress.text.is_empty()&&history.text!=progress.text{history.text.clone_from(&progress.text);changed=true;}
+    if !progress.reasoning.is_empty()&&history.reasoning!=progress.reasoning{history.reasoning.clone_from(&progress.reasoning);changed=true;}
+    if changed{write_history(directory,id,&history)?;}
+    Ok(())
+}
+// Old queue records (and the fallback if a history write fails) retain their
+// payload until an atomic independent copy has actually been persisted.
+fn move_legacy_history(directory:&Path,task:&mut Task,prefer_existing:bool)->io::Result<bool>{
+    if task.ui_tools.is_empty()&&task.ui_summary.is_none(){return Ok(false)}
+    let mut history=read_history(directory,&task.id)?;
+    if !task.ui_tools.is_empty()&&(!prefer_existing||history.ui_tools.is_empty()){history.ui_tools.clone_from(&task.ui_tools);}
+    if let Some(summary)=&task.ui_summary{if !prefer_existing||history.ui_summary.is_none(){history.ui_summary=Some(summary.clone());}}
+    write_history(directory,&task.id,&history)?;
+    task.ui_tools.clear();task.ui_summary=None;
+    Ok(true)
+}
+fn settle_preview_rows(rows:&mut [Value]){
+    for row in rows{
+        if row["kind"]!="thinking"&&row["kind"]!="text"&&row["phase"]!="returned"{row["status"]=json!("unknown");}
+    }
+}
 fn invalid(s:impl Into<String>)->io::Error { io::Error::other(s.into()) }
 fn key(s:&str)->bool { (1..=80).contains(&s.len())&&s.bytes().all(|b|b.is_ascii_alphanumeric()||b"._-".contains(&b)) }
 fn project_id(s:&str)->bool { s.len()==32&&s.bytes().all(|b|b.is_ascii_hexdigit()&&!b.is_ascii_uppercase()) }
@@ -156,16 +233,28 @@ fn handoff(b:&Batch,index:usize)->Option<&str>{
     let root=*b.tasks.get(index)?.remote_task_ids.first()?;
     result["tasks"].as_array()?.iter().find(|r|r["project_session_id"].as_u64()==Some(root))?["result"]["text"].as_str()
 }
-fn turn_view(data:&Data,c:&LocalChat,t:&LocalTurn)->io::Result<Value>{
+fn turn_view(data:&Data,c:&LocalChat,t:&LocalTurn,history_dir:&Path)->io::Result<Value>{
     let b=turn_batch(data,c,t)?;
     let task=&b.tasks[t.task_index];let a=&b.input.tasks[t.task_index];
-    Ok(json!({"request_id":t.request_id,"batch_id":t.batch_id,"prompt":t.prompt,"task_id":task.id,"sequence":t.sequence,"mode":"work",
+    let (mut history,history_error)=match read_history(history_dir,&task.id){Ok(h)=>(h,None),Err(e)=>(WorkHistory::default(),Some(e.to_string()))};
+    if !task.ui_tools.is_empty(){history.ui_tools.clone_from(&task.ui_tools);}
+    if task.ui_summary.is_some(){history.ui_summary=task.ui_summary.clone();}
+    if task.phase!=Phase::Running{settle_preview_rows(&mut history.ui_tools);}
+    let mut row=json!({"request_id":t.request_id,"batch_id":t.batch_id,"prompt":t.prompt,"task_id":task.id,"sequence":t.sequence,"mode":"work",
         "node_id":a.node_id,"model":a.model,"status":task.phase,"remote_project_id":task.remote_project_id,"text":handoff(b,t.task_index),"error":task.error,"after":a.after,
         "reasoning":task.result.as_ref().filter(|_|task.remote_project_id.is_none()).and_then(|r|r["reasoning"].as_str()),
-        "usage":task.execution_usage.as_ref().or_else(||task.result.as_ref().and_then(|r|r.get("usage"))),"duration_ms":task.duration_ms,"role":a.role,"thinking_mode":a.thinking,"worker_receipt":task.result.as_ref().and_then(|r|r.get("worker_receipt")),"finish_task_accepted":task.result.as_ref().is_some_and(|r|r["finish_task_accepted"]==true),"recovery":task.recovery,"ui_tools":task.ui_tools,"ui_summary":task.ui_summary,
-        "result_omitted":task.result.as_ref().is_some_and(|r|r["reason"]=="result_omitted")}))
+        "usage":task.execution_usage.as_ref().or_else(||task.result.as_ref().and_then(|r|r.get("usage"))),"duration_ms":task.duration_ms,"role":a.role,"thinking_mode":a.thinking,"worker_receipt":task.result.as_ref().and_then(|r|r.get("worker_receipt")),"finish_task_accepted":task.result.as_ref().is_some_and(|r|r["finish_task_accepted"]==true),"recovery":task.recovery,"ui_tools":history.ui_tools,"ui_summary":history.ui_summary,"history_error":history_error,
+        "result_omitted":task.result.as_ref().is_some_and(|r|r["reason"]=="result_omitted")});
+    if task.phase!=Phase::Running{
+        let has_text=history.ui_tools.iter().any(|r|r["kind"]=="text");
+        let has_thinking=history.ui_tools.iter().any(|r|r["kind"]=="thinking");
+        // Partial display data never becomes the authoritative handoff.
+        if !has_text&&row["text"].is_null()&&!history.text.is_empty(){row["ui_partial_text"]=json!(history.text);}
+        if !has_thinking&&row["reasoning"].is_null()&&!history.reasoning.is_empty(){row["ui_partial_reasoning"]=json!(history.reasoning);}
+    }
+    Ok(row)
 }
-fn chat_view(data:&Data,project:&str,selected:Option<&str>)->io::Result<Value>{
+fn chat_view(data:&Data,project:&str,selected:Option<&str>,history_dir:&Path)->io::Result<Value>{
     let chats=data.chats.iter().filter(|c|c.project==project).map(|c|{
         let status=c.turns.last().map(|t|turn_batch(data,c,t).map(|b|b.tasks[t.task_index].phase)).transpose()?;
         Ok(json!({"id":c.id,"name":c.name,"group_id":c.group_id,"archived":c.archived,"mode":"work","turn_count":c.turns.len(),"sequence":c.turns.last().map(|t|t.sequence).unwrap_or(0),"status":status}))
@@ -178,7 +267,7 @@ fn chat_view(data:&Data,project:&str,selected:Option<&str>)->io::Result<Value>{
     }
     let turns=if let Some(id)=selected{
         let c=data.chats.iter().find(|c|c.project==project&&c.id==id).ok_or_else(||invalid("Unknown local chat"))?;
-        c.turns.iter().map(|t|turn_view(data,c,t)).collect::<io::Result<Vec<_>>>()?
+        c.turns.iter().map(|t|turn_view(data,c,t,history_dir)).collect::<io::Result<Vec<_>>>()?
     }else{Vec::new()};
     Ok(json!({"project_id":project,"chat_id":selected,"groups":groups,"chats":chats,"turns":turns}))
 }
@@ -200,7 +289,7 @@ fn effective_prompt(data:&Data,c:&LocalChat,prompt:&str)->io::Result<String>{
     Ok(result)
 }
 
-pub(super) struct Queue {path:PathBuf,data:Mutex<Data>,revision:watch::Sender<u64>,live:Mutex<BTreeMap<String,LiveProgress>>,stops:Mutex<BTreeMap<String,Arc<AtomicBool>>>,report_slots:Mutex<BTreeMap<String,String>>,started:Mutex<BTreeMap<String,std::time::Instant>>}
+pub(super) struct Queue {path:PathBuf,history_dir:PathBuf,data:Mutex<Data>,revision:watch::Sender<u64>,live:Mutex<BTreeMap<String,LiveProgress>>,stops:Mutex<BTreeMap<String,Arc<AtomicBool>>>,report_slots:Mutex<BTreeMap<String,String>>,started:Mutex<BTreeMap<String,std::time::Instant>>}
 #[derive(Clone)]
 pub(super) struct ApiDispatch{pub id:String,pub client_project_id:String,pub assignment:Assignment,pub prompt:String,pub group_id:Option<String>}
 
@@ -251,6 +340,7 @@ fn save(path:&Path,data:&Data)->io::Result<()>{
 impl Queue {
     pub(super) fn open(base:&Path)->io::Result<Self>{
         let path=base.join("client-task-queue.json");
+        let history_dir=history_directory(base)?;
         let mut data:Data=match fs::symlink_metadata(&path){
             Ok(meta)=>{
                 if !meta.is_file()||meta.file_type().is_symlink()||meta.len()>MAX_BYTES as u64{return Err(invalid("Invalid client queue file"))}
@@ -285,27 +375,29 @@ impl Queue {
                 turn_batch(&data,c,t)?;
             }
         }
+        for task in data.batches.iter_mut().flat_map(|b|&mut b.tasks){
+            match move_legacy_history(&history_dir,task,true){Ok(changed)=>recovered|=changed,Err(error)=>eprintln!("Could not migrate Work history for {}: {error}",task.id)}
+        }
         if block_dependants(&mut data){recovered=true;}
         if recovered{save(&path,&data)?;}
-        Ok(Self{path,data:Mutex::new(data),revision:watch::channel(0).0,live:Mutex::new(BTreeMap::new()),stops:Mutex::new(BTreeMap::new()),report_slots:Mutex::new(BTreeMap::new()),started:Mutex::new(BTreeMap::new())})
+        Ok(Self{path,history_dir,data:Mutex::new(data),revision:watch::channel(0).0,live:Mutex::new(BTreeMap::new()),stops:Mutex::new(BTreeMap::new()),report_slots:Mutex::new(BTreeMap::new()),started:Mutex::new(BTreeMap::new())})
     }
     fn change<T>(&self,f:impl FnOnce(&mut Data)->io::Result<(T,bool)>)->io::Result<T>{
         let mut lock=self.data.lock().map_err(|_|invalid("Queue unavailable"))?;
         let mut next=lock.clone();let (result,changed)=f(&mut next)?;
         if changed{block_dependants(&mut next);
-            // UI history is optional; do not let it prevent a durable execution receipt.
-            if serde_json::to_vec(&next)?.len()>MAX_BYTES{
-                for task in next.batches.iter_mut().flat_map(|b|&mut b.tasks){
-                    compact_timeline(&mut task.ui_tools,0);
-                    task.ui_summary=None;
-                }
-                // Receipts have priority over optional UI data if even the
-                // compact metadata cannot fit the existing global disk cap.
-                if serde_json::to_vec(&next)?.len()>MAX_BYTES{
-                    for task in next.batches.iter_mut().flat_map(|b|&mut b.tasks){task.ui_tools.clear();}
+            for task in next.batches.iter_mut().flat_map(|b|&mut b.tasks){
+                if let Err(error)=move_legacy_history(&self.history_dir,task,false){eprintln!("Could not save Work history for {}: {error}",task.id);}
+            }
+            // Never prune another conversation to make a receipt fit.
+            save(&self.path,&next)?;
+            let retained:BTreeSet<_>=next.batches.iter().flat_map(|b|&b.tasks).map(|t|t.id.as_str()).collect();
+            for task in lock.batches.iter().flat_map(|b|&b.tasks).filter(|t|!retained.contains(t.id.as_str())){
+                if let Ok(path)=history_path(&self.history_dir,&task.id){
+                    if let Err(e)=fs::remove_file(path){if e.kind()!=io::ErrorKind::NotFound{eprintln!("Could not remove deleted Work history {}: {e}",task.id);}}
                 }
             }
-            save(&self.path,&next)?;*lock=next;self.revision.send_modify(|n|*n=n.wrapping_add(1));}
+            *lock=next;self.revision.send_modify(|n|*n=n.wrapping_add(1));}
         Ok(result)
     }
     pub(super) fn subscribe(&self)->watch::Receiver<u64>{self.revision.subscribe()}
@@ -356,7 +448,7 @@ impl Queue {
     }
     pub(super) fn read_chat(&self,project:&str,chat:Option<&str>)->io::Result<Value>{
         let d=self.data.lock().map_err(|_|invalid("Queue unavailable"))?;
-        let mut view=chat_view(&d,project,chat)?;
+        let mut view=chat_view(&d,project,chat,&self.history_dir)?;
         let stops=self.stops.lock().map_err(|_|invalid("Work cancellation unavailable"))?;
         let stopping=|id:&str|stops.get(id).is_some_and(|flag|flag.load(Ordering::Acquire));
         if let Some(chats)=view["chats"].as_array_mut(){
@@ -374,17 +466,28 @@ impl Queue {
             for turn in turns{
                 let reporting=turn["task_id"].as_str().is_some_and(|id|reports.contains_key(id))&&matches!(turn["status"].as_str(),Some("completed"|"failed"));
                 if reporting{turn["summary_pending"]=json!(true);}
-                if turn["status"]!="running"&&!reporting{continue}
+                if turn["status"]!="running"&&!reporting{
+                    // If the final disk write failed, keep the latest observed
+                    // trace available in memory instead of hiding it on error.
+                    if let Some(progress)=turn["task_id"].as_str().and_then(|id|live.get(id)){
+                        if !progress.ui_tools.is_empty(){let mut rows=progress.ui_tools.clone();settle_preview_rows(&mut rows);turn["ui_tools"]=json!(rows);}
+                        if !progress.ui_tools.iter().any(|r|r["kind"]=="text")&&turn["text"].is_null()&&!progress.text.is_empty(){turn["ui_partial_text"]=json!(progress.text);}
+                        if !progress.ui_tools.iter().any(|r|r["kind"]=="thinking")&&turn["reasoning"].is_null()&&!progress.reasoning.is_empty(){turn["ui_partial_reasoning"]=json!(progress.reasoning);}
+                        if let Some(error)=&progress.checkpoint_error{turn["history_error"]=json!(error);}
+                    }
+                    continue
+                }
                 if !reporting&&turn["task_id"].as_str().is_some_and(stopping){turn["status"]=json!("stopping");}
                 if let Some(progress)=turn["task_id"].as_str().and_then(|id|live.get(id)){
                     turn["progress"]=json!(progress);
+                    if let Some(error)=&progress.checkpoint_error{turn["history_error"]=json!(error);}
                 }
             }
         }
         Ok(view)
     }
-    // Volatile, bounded display-only snapshots. Never a durable handoff or
-    // dependency result. Always acquire the queue lock before the live lock.
+    // Display snapshots have their own bounded, periodically checkpointed
+    // storage. Never a durable handoff or dependency result. Lock data first.
     #[cfg(test)]
     pub(super) fn publish_api_progress(&self,id:&str,node:&str,text:&str,reasoning:&str,tools:&[ToolActivity]){
         self.publish_work_preview(id,node,text,reasoning,tools,&[],None,None);
@@ -401,20 +504,41 @@ impl Queue {
         let (reasoning,r)=bounded_preview(reasoning,MAX_LIVE_REASONING);
         let mut timeline=ui_tools.to_vec();
         compact_timeline(&mut timeline,MAX_TIMELINE_BYTES);
-        live.insert(id.into(),LiveProgress{text:text.into(),reasoning:reasoning.into(),truncated:t||r,watchdog,phase:phase.map(str::to_owned),tools:tools[tools.len().saturating_sub(MAX_TOOL_ACTIVITY)..].to_vec(),ui_tools:timeline});
+        let last_checkpoint=live.get(id).and_then(|p|p.last_checkpoint);
+        let checkpoint_error=live.get(id).and_then(|p|p.checkpoint_error.clone());
+        let mut progress=LiveProgress{last_checkpoint,checkpoint_error,text:text.into(),reasoning:reasoning.into(),truncated:t||r,watchdog,phase:phase.map(str::to_owned),tools:tools[tools.len().saturating_sub(MAX_TOOL_ACTIVITY)..].to_vec(),ui_tools:timeline};
+        if progress.last_checkpoint.is_none_or(|last|last.elapsed()>=HISTORY_CHECKPOINT_INTERVAL){
+            match checkpoint_history(&self.history_dir,id,&progress){
+                Ok(())=>{progress.last_checkpoint=Some(std::time::Instant::now());progress.checkpoint_error=None;},
+                Err(error)=>{eprintln!("Could not checkpoint Work history for {id}: {error}");progress.last_checkpoint=Some(std::time::Instant::now());progress.checkpoint_error=Some(error.to_string());},
+            }
+        }
+        live.insert(id.into(),progress);
     }
     // Caller holds the data lock (same ordering as progress publishing).
     fn saved_previews(&self,id:&str)->Vec<Value>{
         let Ok(live)=self.live.lock() else{return vec![]};
         let Some(progress)=live.get(id) else{return vec![]};
         let mut rows=progress.ui_tools.clone();
-        for row in &mut rows{
-            if row["kind"]!="thinking"&&row["kind"]!="text"&&row["phase"]!="returned"{row["status"]=json!("unknown");}
-        }
+        settle_preview_rows(&mut rows);
         rows
     }
     pub(super) fn clear_progress(&self,id:&str){
-        if let Ok(mut live)=self.live.lock(){live.remove(id);}
+        let Ok(data)=self.data.lock() else{return};
+        let Ok(mut live)=self.live.lock() else{return};
+        if let Some(task)=data.batches.iter().flat_map(|b|&b.tasks).find(|t|t.id==id){
+            if let Some(progress)=live.get_mut(id){
+                if let Err(error)=checkpoint_history(&self.history_dir,id,progress){
+                    eprintln!("Could not finalize Work history for {id}: {error}");
+                    progress.checkpoint_error=Some(error.to_string());
+                    return
+                }
+                progress.checkpoint_error=None;
+            }
+            // A failed receipt commit must not discard the only live snapshot.
+            if task.phase==Phase::Running{return}
+        }
+        live.remove(id);
     }
     pub(super) fn group_context(&self,project:&str,group:&str)->io::Result<Value>{
         let d=self.data.lock().map_err(|_|invalid("Queue unavailable"))?;
@@ -456,13 +580,13 @@ impl Queue {
         self.change(|d|{
             if let Some(g)=d.groups.iter().find(|g|g.project==project&&g.id==id){
                 if g.name!=name{return Err(invalid("Group ID already belongs to another group"))}
-                return Ok((chat_view(d,project,None)?,false))
+                return Ok((chat_view(d,project,None,&self.history_dir)?,false))
             }
             if d.deleted_groups.contains(&(project.to_owned(),id.to_owned())){return Err(invalid("Conversation group was deleted; use a new group ID"))}
             if d.batches.iter().any(|b|b.input.client_project_id==project&&b.input.batch_id==id){return Err(invalid("Group ID already belongs to another group"))}
             if d.groups.len()>=MAX_CHATS{return Err(invalid("Conversation group capacity reached"))}
             d.groups.push(LocalGroup{project:project.into(),id:id.into(),name:name.into(),parallel:false,archived:false,context});
-            Ok((chat_view(d,project,None)?,true))
+            Ok((chat_view(d,project,None,&self.history_dir)?,true))
         })
     }
     pub(super) fn create_chat(&self,project:&str,id:&str,name:&str)->io::Result<Value>{
@@ -473,13 +597,13 @@ impl Queue {
         self.change(|d|{
             if let Some(c)=d.chats.iter().find(|c|c.id==id){
                 if c.project!=project||c.name!=name||group.is_some_and(|g|c.group_id.as_deref()!=Some(g)){return Err(invalid("Chat ID already belongs to a different conversation"))}
-                return Ok((chat_view(d,project,Some(id))?,false))
+                return Ok((chat_view(d,project,Some(id),&self.history_dir)?,false))
             }
             if d.deleted_chats.contains(&(project.to_owned(),id.to_owned())){return Err(invalid("Conversation was deleted; use a new chat ID"))}
             if d.chats.len()>=MAX_CHATS{return Err(invalid("Local conversation capacity reached"))}
-            if let Some(g)=group{if !chat_view(d,project,None)?["groups"].as_array().is_some_and(|groups|groups.iter().any(|row|row["id"]==g&&row["archived"]!=true)){return Err(invalid("Unknown conversation group"))}}
+            if let Some(g)=group{if !chat_view(d,project,None,&self.history_dir)?["groups"].as_array().is_some_and(|groups|groups.iter().any(|row|row["id"]==g&&row["archived"]!=true)){return Err(invalid("Unknown conversation group"))}}
             d.chats.push(LocalChat{id:id.into(),project:project.into(),name:name.into(),group_id:group.map(str::to_owned),archived:false,turns:vec![]});
-            Ok((chat_view(d,project,Some(id))?,true))
+            Ok((chat_view(d,project,Some(id),&self.history_dir)?,true))
         })
     }
     #[cfg(test)]
@@ -499,7 +623,7 @@ impl Queue {
             if let Some(t)=c.turns.iter().find(|t|t.request_id==input.request_id){
                 let b=turn_batch(d,c,t)?;
                 if t.prompt!=input.prompt||b.input.tasks[t.task_index].node_id!=input.node_id||b.input.tasks[t.task_index].model!=input.model||b.input.tasks[t.task_index].role.as_deref().unwrap_or("implement")!=role||b.input.tasks[t.task_index].thinking!=thinking{return Err(invalid("Request ID already belongs to a different message"))}
-                return Ok((chat_view(d,&input.project_id,Some(&input.chat_id))?,false))
+                return Ok((chat_view(d,&input.project_id,Some(&input.chat_id),&self.history_dir)?,false))
             }
             if c.archived||d.groups.iter().any(|g|g.project==c.project&&c.group_id.as_deref()==Some(g.id.as_str())&&g.archived){return Err(invalid("Restore the archived conversation first"))}
             authorized.map_err(invalid)?;
@@ -523,7 +647,7 @@ impl Queue {
             d.chats[index].turns.push(LocalTurn{request_id:input.request_id,batch_id,prompt:input.prompt,sequence,task_index:0});
             // One durable transaction: no chat entry without its queue receipt
             // and no admitted assignment without its originating message.
-            Ok((chat_view(d,&input.project_id,Some(&input.chat_id))?,true))
+            Ok((chat_view(d,&input.project_id,Some(&input.chat_id),&self.history_dir)?,true))
         })
     }
 
@@ -1062,7 +1186,7 @@ mod tests{
         assert_eq!(final_view["turns"][1]["node_id"],pc);
         assert_eq!(queue.snapshot(Some(&p),None,false).as_array().unwrap().len(),2);
     }
-    #[test]fn hub_api_work_preview_is_bounded_scoped_and_not_durable(){
+    #[test]fn hub_api_work_preview_is_bounded_scoped_and_not_a_durable_receipt(){
         let dir=tempfile::tempdir().unwrap();
         let p="a".repeat(32);let c="b".repeat(32);
         let node=format!("api:{}","c".repeat(32));
@@ -1145,6 +1269,58 @@ mod tests{
         assert_eq!(rows.len(),24);
         for (i,row) in rows.iter().enumerate(){assert_eq!(row["id"],json!(i));assert_eq!(row["status"],"ok");}
         assert!(rows[0]["preview_truncated"]==true);
+    }
+    #[test]fn restart_preserves_checkpointed_work_and_keeps_partial_text_out_of_receipt(){
+        let dir=tempfile::tempdir().unwrap();let q=Queue::open(dir.path()).unwrap();
+        let batch=input();let p=batch.client_project_id.clone();let node=batch.tasks[0].node_id.clone();
+        let initial=q.enqueue(batch).unwrap();
+        let chat=initial["tasks"][0]["chat_id"].as_str().unwrap().to_owned();
+        let work=q.claim_pi(&node,&BTreeSet::from([p.clone()]),&["test".into()],|_,_|true).unwrap().unwrap();
+        let previews=vec![json!({"id":"tool1","kind":"tool","name":"read","phase":"executing","status":"pending","target":"src/a.rs"})];
+        q.publish_work_preview(&work.id,&node,"partial answer","partial reasoning",&[],&previews,None,None);
+        assert!(history_path(&q.history_dir,&work.id).unwrap().is_file());
+        assert!(!fs::read_to_string(&q.path).unwrap().contains("partial answer"));
+        drop(q);
+        let q=Queue::open(dir.path()).unwrap();
+        let view=q.read_chat(&p,Some(&chat)).unwrap();let turn=&view["turns"][0];
+        assert_eq!(turn["status"],"unknown");
+        assert_eq!(turn["ui_tools"][0]["status"],"unknown");
+        assert_eq!(turn["ui_partial_text"],"partial answer");
+        assert_eq!(turn["ui_partial_reasoning"],"partial reasoning");
+        assert!(turn["text"].is_null());
+        assert!(q.snapshot(None,None,true)[0]["tasks"][0]["result"].is_null());
+    }
+    #[test]fn migrated_history_is_independent_of_later_failed_tasks(){
+        let dir=tempfile::tempdir().unwrap();let q=Queue::open(dir.path()).unwrap();
+        let batch=input();let p=batch.client_project_id.clone();let node=batch.tasks[0].node_id.clone();
+        let initial=q.enqueue(batch).unwrap();
+        let chat=initial["tasks"][0]["chat_id"].as_str().unwrap().to_owned();
+        let projects=BTreeSet::from([p.clone()]);
+        let first=q.claim_pi(&node,&projects,&["test".into()],|_,_|true).unwrap().unwrap();
+        q.record_api(&first.id,&node,true,json!({"text":"confirmed"}),None).unwrap();
+        let body="legacy history ".repeat(50000);
+        {
+            let mut d=q.data.lock().unwrap();
+            let t=&mut d.batches[0].tasks[0];
+            t.ui_tools=vec![json!({"id":"legacy","kind":"thinking","body":body,"phase":"returned"})];
+            t.ui_summary=Some(json!({"text":"old report"}));
+            save(&q.path,&d).unwrap();
+        }
+        drop(q);
+        let q=Queue::open(dir.path()).unwrap();
+        assert!(!fs::read_to_string(&q.path).unwrap().contains("legacy history"));
+        let second=q.claim_pi(&node,&projects,&["test".into()],|_,_|true).unwrap().unwrap();
+        q.publish_work_preview(&second.id,&node,"failure evidence","",&[],&[],None,None);
+        q.unknown(&second.id,"disconnected").unwrap();
+        q.clear_progress(&second.id);
+        let view=q.read_chat(&p,Some(&chat)).unwrap();
+        assert_eq!(view["turns"][0]["ui_tools"][0]["body"],body);
+        assert_eq!(view["turns"][0]["ui_summary"]["text"],"old report");
+        assert_eq!(view["turns"][0]["text"],"confirmed");
+        q.abandon_api(&second.id,|_|true).unwrap();
+        q.delete_history(&p,&BTreeSet::from([chat]),&BTreeSet::new(),false).unwrap();
+        assert!(!history_path(&q.history_dir,&first.id).unwrap().exists());
+        assert!(history_path(&q.history_dir,&second.id).unwrap().exists());
     }
     #[test]fn file_preview_survives_unknown_outcome_without_entering_handoff(){
         let dir=tempfile::tempdir().unwrap();let q=Queue::open(dir.path()).unwrap();
