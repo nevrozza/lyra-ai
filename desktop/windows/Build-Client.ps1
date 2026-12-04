@@ -75,17 +75,20 @@ try {
     Invoke-Build 'dotnet.exe' @('publish','desktop/windows/LyraClient.csproj','-c','Release','-r',$rid,'--self-contained','true',"-p:BaseIntermediateOutputPath=$dotnetCache/obj/","-p:BaseOutputPath=$dotnetCache/bin/",'-o',$app)
     Copy-Item -LiteralPath (Join-Path $target "rust\$rustTarget\release\lyra-client.exe") -Destination $app
     Set-Content -LiteralPath (Join-Path $app $marker) -Value 'Lyra Client' -Encoding ASCII
+    if (Get-Process -Name 'LyraClient','lyra-client' -ErrorAction SilentlyContinue) {
+        throw 'Quit Lyra Client from the tray before replacing the build.'
+    }
     Publish-Bundle $app $bundle
     Set-Content -LiteralPath (Join-Path $target 'Start-Client.cmd') -Encoding ASCII -Value '@echo off', 'start "" "%~dp0bin\LyraClient.exe"'
     Write-Host "Built: $bundle\LyraClient.exe"
     # Build and shortcut share the same portable directory.
-        $shell = New-Object -ComObject WScript.Shell
-        $shortcut = $shell.CreateShortcut((Join-Path $target 'Lyra Client.lnk'))
-        $shortcut.TargetPath = Join-Path $target 'Start-Client.cmd'
-        $shortcut.IconLocation = (Join-Path $bundle 'LyraClient.exe') + ',0'
-        $shortcut.WorkingDirectory = $target
-        $shortcut.Save()
-        Write-Host "Shortcut: $target\Lyra Client.lnk"
+    $shell = New-Object -ComObject WScript.Shell
+    $shortcut = $shell.CreateShortcut((Join-Path $target 'Lyra Client.lnk'))
+    $shortcut.TargetPath = Join-Path $target 'Start-Client.cmd'
+    $shortcut.IconLocation = (Join-Path $bundle 'LyraClient.exe') + ',0'
+    $shortcut.WorkingDirectory = $target
+    $shortcut.Save()
+    Write-Host "Shortcut: $target\Lyra Client.lnk"
 } finally {
     Pop-Location
     if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }

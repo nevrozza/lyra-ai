@@ -7,6 +7,7 @@ param(
     [string]$WorkerDirectory,
     [string]$BuildDirectory,
     [switch]$UpdateAndRestart,
+    [switch]$Rebuild,
     [int]$PreviousWorkerId,
     [string]$RunningRevision,
     [string]$UpdateResult,
@@ -19,14 +20,14 @@ $sourceRoot = Split-Path -Parent $PSScriptRoot
 function Update-LyraShortcut($Directory, $BuildRoot) {
     $shell = New-Object -ComObject WScript.Shell
     $shortcut = $shell.CreateShortcut((Join-Path $BuildRoot 'Lyra Compute.lnk'))
-    $shortcut.TargetPath = Join-Path $Directory 'Build-Lyra-Compute-Win.cmd'
+    $shortcut.TargetPath = Join-Path $BuildRoot 'Start-Compute.cmd'
     $shortcut.Arguments = ''
     $shortcut.WorkingDirectory = $Directory
     $shortcut.IconLocation = (Join-Path $Directory 'assets\lyra.ico') + ',0'
     $shortcut.Description = 'Start Lyra Compute'
     $shortcut.Save()
     # Relative launcher remains usable after moving the entire repository.
-    Set-Content -LiteralPath (Join-Path $BuildRoot 'Start-Compute.cmd') -Encoding ASCII -Value '@echo off', 'call "%~dp0..\..\Build-Lyra-Compute-Win.cmd" %*'
+    Set-Content -LiteralPath (Join-Path $BuildRoot 'Start-Compute.cmd') -Encoding ASCII -Value '@echo off', 'start "Lyra Compute" "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -STA -ExecutionPolicy Bypass -File "%~dp0..\..\windows\Start-Compute.ps1" -HideStartupConsole %*'
 }
 
 function Request-LyraDashboard {
@@ -180,7 +181,10 @@ try {
             $startupWait = if ($UpdateAndRestart) { 5000 } else { 0 }
             try { $ownsStartup = $startup.WaitOne($startupWait) }
             catch [Threading.AbandonedMutexException] { $ownsStartup = $true }
-            if (-not $UpdateAndRestart -and (Request-LyraDashboard)) {
+            if ($Rebuild -and (Test-LyraSession)) {
+                throw 'Quit Lyra Compute from its tray before rebuilding.'
+            }
+            if (-not $Rebuild -and -not $UpdateAndRestart -and (Request-LyraDashboard)) {
                 Write-Host 'Opening the dashboard in the existing Lyra session.'
                 return
             }
@@ -191,7 +195,7 @@ try {
                         try { $ownsStartup = $startup.WaitOne(5000) }
                         catch [Threading.AbandonedMutexException] { $ownsStartup = $true }
                     }
-                    if (Request-LyraDashboard) {
+                    if (-not $Rebuild -and (Request-LyraDashboard)) {
                         Write-Host 'Opening the dashboard in the existing Lyra session.'
                         return
                     }
