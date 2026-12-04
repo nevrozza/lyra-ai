@@ -14,3 +14,11 @@ export function orphanProjectIds(batches:readonly ClientBatch[],projectIds:reado
  const known=new Set(projectIds);
  return [...new Set(batches.map(b=>b.client_project_id).filter(id=>!known.has(id)))];
 }
+
+/** A queued chat is idle. Parent rows only animate when their children are hidden. */
+export function projectTreeState(states:readonly string[],expanded=false):'busy'|'error'|'done'|''{
+ if(states.some(s=>s==='running'||s==='stopping'))return expanded?'':'busy';
+ if(states.some(s=>['unknown','attention','failed','blocked','interrupted','incomplete','cancelled'].includes(s)))return 'error';
+ if(states.includes('queued'))return '';
+ return states.includes('completed')?'done':'';
+}
