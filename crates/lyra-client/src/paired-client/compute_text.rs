@@ -5,7 +5,7 @@ use base64::{Engine as _,engine::general_purpose::STANDARD};
 use lyra_protocol::client_link::{Handle,Outcome,Request};
 use serde_json::Value;
 
-const LIMIT:Duration=Duration::from_secs(300);
+const CLEANUP_LIMIT:Duration=Duration::from_secs(300);
 fn invalid(s:impl Into<String>)->io::Error{io::Error::other(s.into())}
 fn id()->io::Result<String>{
     let mut bytes=[0u8;16];getrandom::fill(&mut bytes).map_err(|e|invalid(e.to_string()))?;
@@ -14,7 +14,7 @@ fn id()->io::Result<String>{
 struct Reader<'a>{
     handle:Handle,stream:String,runtime:tokio::runtime::Handle,
     check:&'a dyn Fn()->io::Result<()>,stop:&'a AtomicBool,
-    pending:std::io::Cursor<Vec<u8>>,ended:bool,deadline:Instant,terminal_error:Option<String>,
+    pending:std::io::Cursor<Vec<u8>>,ended:bool,terminal_error:Option<String>,
 }
 impl Reader<'_>{
     fn call(&self,request:Request)->io::Result<Value>{
@@ -42,7 +42,7 @@ impl Reader<'_>{
         let result=(||{
             let reply=self.call(Request::TextStop{stream_id:self.stream.clone()})?;
             if reply["stopping"]!=true{return Err(invalid("Compute stop not acknowledged"))}
-            let deadline=Instant::now()+LIMIT;
+            let deadline=Instant::now()+CLEANUP_LIMIT;
             while !self.ended{
                 if Instant::now()>=deadline{return Err(invalid("Compute cleanup timed out"))}
                 self.poll()?;
@@ -60,7 +60,6 @@ impl Read for Reader<'_>{
         loop{
             if self.stop.load(Ordering::Acquire){return Err(invalid("Generation stopped locally"))}
             (self.check)()?;
-            if Instant::now()>=self.deadline{return Err(invalid("Compute generation deadline exceeded"))}
             let count=self.pending.read(buf)?;
             if count!=0||self.ended{return Ok(count)}
             if let Some(bytes)=self.poll()?{self.pending=std::io::Cursor::new(bytes);}
@@ -79,7 +78,7 @@ pub(super) fn inference_stream<T>(handle:Handle,project:&str,model:&str,context_
 fn with_stream<T>(handle:Handle,stream:String,request:Request,check:&dyn Fn()->io::Result<()>,stop:&AtomicBool,consume:impl FnOnce(&mut Reader<'_>)->io::Result<T>)->io::Result<T>{
     check()?;
     if stop.load(Ordering::Acquire){return Err(invalid("Generation stopped locally"))}
-    let mut reader=Reader{handle,stream,runtime:tokio::runtime::Handle::current(),check,stop,pending:Default::default(),ended:false,deadline:Instant::now()+LIMIT,terminal_error:None};
+    let mut reader=Reader{handle,stream,runtime:tokio::runtime::Handle::current(),check,stop,pending:Default::default(),ended:false,terminal_error:None};
     let start=reader.call(request);
     // An uncertain start must not leave a live remote stream behind.
     let response=match start{

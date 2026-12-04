@@ -165,8 +165,102 @@ fn relay_api(profile:Profile,model:&str,body:Value,check:&dyn Fn()->io::Result<(
     consume(&mut reader)?;
     check()
 }
+// An idle timeout is not a total generation duration. The first local
+// token has its own cold-load/prefill budget; subsequent tokens get 30+90s.
+const WARN:std::time::Duration=std::time::Duration::from_secs(30);
+const IDLE:std::time::Duration=std::time::Duration::from_secs(120);
+const COMPUTE_FIRST:std::time::Duration=std::time::Duration::from_secs(300);
+#[derive(Debug)]
+pub(super) struct IdleTimeout;
+impl std::fmt::Display for IdleTimeout{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str("Inference stalled: no model progress within the idle budget")}
+}
+impl std::error::Error for IdleTimeout{}
+pub(super) fn idle_timeout(error:&io::Error)->bool{
+    error.get_ref().is_some_and(|e|e.is::<IdleTimeout>())
+}
+#[derive(Debug)]
+pub(super) struct SettledIdle;
+impl std::fmt::Display for SettledIdle{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str("Inference stalled; worker stopped without mutating files or invoking external tools")}
+}
+impl std::error::Error for SettledIdle{}
+pub(super) fn settled_idle(error:&io::Error)->bool{
+    error.get_ref().is_some_and(|e|e.is::<SettledIdle>())
+}
+fn nonempty(v:&Value)->bool{v.as_str().is_some_and(|s|!s.is_empty())}
+// Inspect actual incremental provider events, not transport bytes, comments,
+// usage-only frames, empty deltas or repeated snapshots. Pi still validates
+// and consumes the untouched original stream independently.
+fn model_progress(v:&Value)->bool{
+    match v["type"].as_str(){
+        Some("response.output_text.delta"|"response.refusal.delta"|"response.reasoning_summary_text.delta"|"response.reasoning_text.delta"|"response.function_call_arguments.delta")=>return nonempty(&v["delta"]),
+        _=>{},
+    }
+    v["choices"].as_array().is_some_and(|choices|choices.iter().any(|c|{
+        let d=&c["delta"];
+        ["content","reasoning_content","reasoning","refusal"].iter().any(|key|nonempty(&d[*key]))||
+        d["tool_calls"].as_array().is_some_and(|calls|calls.iter().any(|call|nonempty(&call["function"]["arguments"])))
+    }))
+}
+#[derive(Default)]
+struct SseProgress{line:Vec<u8>,event:Vec<u8>,discard:bool}
+impl SseProgress{
+    fn feed(&mut self,bytes:&[u8])->bool{
+        let mut progress=false;
+        for &byte in bytes{
+            if byte!=b'\n'{
+                if self.line.len()<1024*1024{self.line.push(byte)}else{self.discard=true}
+                continue
+            }
+            let line=self.line.strip_suffix(b"\r").unwrap_or(&self.line);
+            if line.is_empty(){
+                if !self.discard{
+                    let data=self.event.strip_suffix(b"\n").unwrap_or(&self.event);
+                    // DONE only closes the stream; it cannot keep it alive.
+                    if let Ok(value)=serde_json::from_slice::<Value>(data){progress|=model_progress(&value);}
+                }
+                self.event.clear();self.discard=false;
+            }else if let Some(data)=line.strip_prefix(b"data:"){
+                let data=data.strip_prefix(b" ").unwrap_or(data);
+                if self.event.len().saturating_add(data.len()+1)<=1024*1024{self.event.extend_from_slice(data);self.event.push(b'\n');}else{self.discard=true;}
+            }
+            self.line.clear();
+        }
+        progress
+    }
+}
+struct Watchdog{
+    last:tokio::time::Instant,first_budget:std::time::Duration,seen:bool,warned:bool,sse:SseProgress,
+}
+impl Watchdog{
+    fn new(compute:bool)->Self{Self{last:tokio::time::Instant::now(),first_budget:if compute{COMPUTE_FIRST}else{IDLE},seen:false,warned:false,sse:SseProgress::default()}}
+    fn budget(&self)->std::time::Duration{if self.seen{IDLE}else{self.first_budget}}
+    async fn wait<T>(&mut self,future:impl std::future::Future<Output=T>,phase:&mut impl FnMut(&'static str))->io::Result<T>{
+        tokio::pin!(future);
+        if tokio::time::Instant::now()>=self.last+self.budget(){return Err(io::Error::other(IdleTimeout))}
+        if !self.warned{
+            if tokio::time::Instant::now()<self.last+WARN{
+                if let Ok(value)=tokio::time::timeout_at(self.last+WARN,&mut future).await{return Ok(value)}
+            }
+            self.warned=true;
+            phase(if self.seen{"inference_idle_warning"}else{"inference_first_token_warning"});
+        }
+        if tokio::time::Instant::now()>=self.last+self.budget(){return Err(io::Error::other(IdleTimeout))}
+        tokio::time::timeout_at(self.last+self.budget(),future).await.map_err(|_|io::Error::other(IdleTimeout))
+    }
+    fn observe(&mut self,value:&Value,phase:&mut impl FnMut(&'static str)){
+        let Some(chunk)=value["chunk"].as_str() else{return};
+        let Ok(bytes)=STANDARD.decode(chunk) else{return};
+        if self.sse.feed(&bytes){
+            let changed=!self.seen||self.warned;
+            self.last=tokio::time::Instant::now();self.seen=true;self.warned=false;
+            if changed{phase("generating");}
+        }
+    }
+}
 struct Active{
-    id:u64,stop:Arc<AtomicBool>,chunks:mpsc::Receiver<Value>,worker:JoinHandle<io::Result<()>>,
+    id:u64,stop:Arc<AtomicBool>,chunks:mpsc::Receiver<Value>,worker:JoinHandle<io::Result<()>>,watchdog:Watchdog,
 }
 pub(super) struct Broker{
     target:Target,project:String,model:String,context_tokens:u32,work:bool,check:Check,last_id:u64,active:Option<Active>,failed:bool,
@@ -178,25 +272,33 @@ impl Broker{
 
     /// Same private stdio record format as the existing Pi preload. The
     /// caller must route only lyra_inference_request events here.
-    pub(super) async fn handle(&mut self,event:&Value)->io::Result<Value>{
+    #[cfg(test)]
+    pub(super) async fn handle(&mut self,event:&Value)->io::Result<Value>{self.handle_with_progress(event,|_|{}).await}
+    pub(super) async fn handle_with_progress(&mut self,event:&Value,mut phase:impl FnMut(&'static str))->io::Result<Value>{
         if event["type"]!="lyra_inference_request"{return Err(invalid("Invalid Pi inference record"))}
         let id=event["id"].as_u64().filter(|id|*id>self.last_id)
             .ok_or_else(||invalid("Pi inference IDs must increase"))?;
         self.last_id=id;
         let result=match event["operation"].as_str(){
-            Some("start")=>self.start(id,event["body"].clone()).await,
-            Some("pull")=>self.pull(event["request"].as_u64()).await,
+            Some("start")=>self.start(id,event["body"].clone(),&mut phase).await,
+            Some("pull")=>self.pull(event["request"].as_u64(),&mut phase).await,
             Some("cancel")=>self.cancel(event["request"].as_u64()).await,
             _=>Err(invalid("Unknown Pi inference operation")),
         };
         if result.is_err(){self.failed=true;}
+        if result.as_ref().is_err_and(idle_timeout){return result}
         Ok(match result{
             Ok(result)=>json!({"type":"lyra_inference_reply","id":id,"ok":true,"result":result}),
             Err(error)=>json!({"type":"lyra_inference_reply","id":id,"ok":false,"error":error.to_string()}),
         })
     }
 
-    async fn start(&mut self,id:u64,body:Value)->io::Result<Value>{
+    // Also cover a stalled Pi between pull RPCs while a provider stream
+    // remains open. Tool execution occurs outside this wait.
+    pub(super) async fn wait_event<T>(&mut self,future:impl std::future::Future<Output=T>,mut phase:impl FnMut(&'static str))->io::Result<T>{
+        if let Some(active)=self.active.as_mut(){active.watchdog.wait(future,&mut phase).await}else{Ok(future.await)}
+    }
+    async fn start(&mut self,id:u64,body:Value,phase:&mut impl FnMut(&'static str))->io::Result<Value>{
         if self.failed{return Err(invalid("Previous inference failed; do not retry automatically"))}
         if self.active.is_some(){return Err(invalid("Finish or cancel the previous Pi completion"))}
         (self.check)()?;
@@ -254,19 +356,21 @@ impl Broker{
             let _=tx.blocking_send(terminal);
             result
         });
-        self.active=Some(Active{id,stop,chunks,worker});
-        if ready.await.is_err(){
+        phase("awaiting_first_token");
+        self.active=Some(Active{id,stop,chunks,worker,watchdog:Watchdog::new(matches!(&self.target,Target::Compute(_)))});
+        if self.active.as_mut().expect("active inference").watchdog.wait(ready,phase).await?.is_err(){
             self.join_active(false).await?;
             return Err(invalid("Selected inference transport did not accept Pi completion"));
         }
         Ok(json!({"status":200,"content_type":"text/event-stream"}))
     }
 
-    async fn pull(&mut self,id:Option<u64>)->io::Result<Value>{
+    async fn pull(&mut self,id:Option<u64>,phase:&mut impl FnMut(&'static str))->io::Result<Value>{
         let active=self.active.as_mut().filter(|a|Some(a.id)==id)
             .ok_or_else(||invalid("Pi completion identity mismatch"))?;
-        let value=active.chunks.recv().await;
+        let value=active.watchdog.wait(active.chunks.recv(),phase).await?;
         if let Some(value)=value{
+            active.watchdog.observe(&value,phase);
             if value["done"]==true||value["error"].is_string(){
                 self.join_active(false).await?;
             }
@@ -317,6 +421,51 @@ impl Drop for Broker{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn semantic_progress_ignores_heartbeats_empty_deltas_and_terminal_trailers(){
+        let mut s=SseProgress::default();
+        for bytes in [
+            b": heartbeat\r\n\r\n".as_slice(),
+            b"data: {\"choices\":[],\"usage\":{\"completion_tokens\":9}}\n\n",
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"\",\"role\":\"assistant\"}}]}\n\n",
+            b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            b"data: [DONE]\n\n",
+            b"data: {\"type\":\"response.in_progress\",\"response\":{\"id\":\"a\"}}\n\n",
+        ]{assert!(!s.feed(bytes));}
+        assert!(!s.feed(b"data: {\"choices\":[{\"delta\":{\"reasoning_content\":\""));
+        assert!(s.feed(b"think\"}}]}\r\n\r\n"));
+        assert!(s.feed(b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"arguments\":\"abc\"}}]}}]}\n\n"));
+        assert!(s.feed(b"data: {\"type\":\"response.function_call_arguments.delta\",\"delta\":\"x\"}\n\n"));
+        assert!(s.feed(b"data: {\"choices\":[{\"delta\":{\"content\":\" \"}}]}\n\n"));
+    }
+    #[tokio::test]
+    async fn watchdog_warns_resets_and_expires_without_a_total_deadline(){
+        let mut w=Watchdog::new(true);
+        assert_eq!(w.budget(),COMPUTE_FIRST);
+        let mut phases=vec![];
+        w.last=tokio::time::Instant::now()-WARN;
+        w.wait(std::future::ready(()),&mut |p|phases.push(p)).await.unwrap();
+        assert_eq!(phases,vec!["inference_first_token_warning"]);
+        let chunk=json!({"chunk":STANDARD.encode(b"data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n")});
+        w.observe(&chunk,&mut |p|phases.push(p));
+        assert_eq!(w.budget(),IDLE);
+        assert_eq!(phases.last(),Some(&"generating"));
+        // Simulate multiple 60-second intervals: total > old 300 seconds.
+        for _ in 0..10{
+            w.last=tokio::time::Instant::now()-std::time::Duration::from_secs(60);
+            w.wait(std::future::ready(()),&mut |p|phases.push(p)).await.unwrap();
+            assert_eq!(phases.last(),Some(&"inference_idle_warning"));
+            let before=w.last;
+            w.observe(&json!({"chunk":STANDARD.encode(b": heartbeat\n\n")}),&mut |p|phases.push(p));
+            assert_eq!(w.last,before);
+            w.observe(&chunk,&mut |p|phases.push(p));
+            assert_eq!(phases.last(),Some(&"generating"));
+            assert!(!w.warned);
+        }
+        w.last=tokio::time::Instant::now()-IDLE;
+        let error=w.wait(std::future::pending::<()>(),&mut |_|{}).await.unwrap_err();
+        assert!(idle_timeout(&error));assert!(!settled_idle(&error));
+    }
     #[test]fn sdk_payload_cannot_choose_engine_or_provider_settings(){
         let model="rustingstrata::example";
         let body=json!({"model":model,"stream":true,"max_tokens":1234,"reasoning_effort":"high","store":false,

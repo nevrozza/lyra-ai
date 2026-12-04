@@ -317,6 +317,7 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
     let mut broker=Broker::new(spec.target,spec.project.into(),spec.model.into(),spec.context_tokens,cap.work,spec.check.clone());
     let mut out=Output::default();
     let mut guard=TurnGuard::default();
+    let mut possible_effects=false;
     let result:io::Result<()> = async{
         let legacy=tokio::select!{
             ready=wait_ready(&mut process)=>ready?,
@@ -331,7 +332,7 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
                 if awaiting_provider{
                     tokio::time::timeout_at(deadline,process.next_event(true)).await
                         .map_err(|_|invalid("Client Pi did not submit an inference request"))?.map_err(invalid)
-                }else{process.next_event(true).await.map_err(invalid)}
+                }else{broker.wait_event(process.next_event(true),|phase|{out.phase=Some(phase);publish(&out);}).await?.map_err(invalid)}
             };
             let event=tokio::select!{
                 event=next=>event?,
@@ -346,7 +347,7 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
                         awaiting_provider=false;
                     }
                     let response=tokio::select!{
-                        result=broker.handle(&event)=>result?,
+                        result=broker.handle_with_progress(&event,|phase|{out.phase=Some(phase);publish(&out);})=>result?,
                         error=cancelled(&spec.check,spec.stop)=>return Err(error),
                     };
                     let failed=response["ok"]!=true;
@@ -371,6 +372,10 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
                     let call=args["tool_call_id"].as_str();
                     let preview_index=out.ui_tools.iter().position(|v|call.is_some_and(|id|v["id"]==id)).or_else(||if call.is_none(){out.ui_tools.iter().position(|v|v["name"]==name&&v["phase"]=="queued")}else{None});
                     if let Some(i)=preview_index{out.ui_tools[i]["phase"]=json!("executing");publish(&out);}
+                    // Only a read-only history can be classified as an ordinary
+                    // idle failure after confirmed process/transport cleanup.
+                    possible_effects|=matches!(name.as_str(),"write"|"edit"|"mkdir"|"delete"|"call_mcp_tool"|"run_sandboxed_check");
+                    out.phase=Some("executing_tool");publish(&out);
                     let result=tools(&event)?;
                     (spec.check)()?;
                     if serde_json::to_vec(&result)?.len()>MAX_TOOL_BYTES{return Err(invalid("Pi tool result exceeds transport budget; do not replay"))}
@@ -383,6 +388,7 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
                             if !output.is_empty(){row["result"]=json!(if clipped{format!("{output}\n… (вывод сокращён)")}else{output.to_owned()});}
                         }
                     }
+                    out.phase=Some("awaiting_provider");
                     if let Some(item)=out.tool_activity.last_mut(){item.mark_returned();publish(&out);}
                     lyra_workspace::pi_process::rpc_reply(process.stdin(),id,result).await.map_err(invalid)?;
                 }
@@ -390,7 +396,7 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
                 Some("tool_execution_start") if !cap.work=>return Err(invalid("Client Pi tool boundary failed")),
                 Some("response") if event["id"]=="task"&&event["success"]==false=>return Err(invalid("Pi rejected the prompt")),
                 Some("message_start") if event["message"]["role"]=="assistant"=>{
-                    let activity=std::mem::take(&mut out.tool_activity);let previews=std::mem::take(&mut out.ui_tools);out=Output::default();out.tool_activity=activity;out.ui_tools=previews;publish(&out);
+                    let activity=std::mem::take(&mut out.tool_activity);let previews=std::mem::take(&mut out.ui_tools);let phase=out.phase;out=Output::default();out.phase=phase;out.tool_activity=activity;out.ui_tools=previews;publish(&out);
                 }
                 Some("message_update")=>{
                     let update=&event["assistantMessageEvent"];
@@ -424,9 +430,12 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
     if let Err(error)=result{
         // Stop the confined process before importing any history. A lost
         // engine stream is reconciled, never replayed on another node.
+        let idle=pi_broker::idle_timeout(&error);
+        if idle{out.phase=Some("inference_idle_cleanup");publish(&out);}
         process.terminate_protected().await.map_err(invalid)?;
         broker.drain().await?;
         if spec.history.is_some(){run.commit_history()?;}
+        if idle&&!possible_effects{return Err(io::Error::other(pi_broker::SettledIdle))}
         return Err(error);
     }
     let status=process.wait().await.map_err(invalid)?;
