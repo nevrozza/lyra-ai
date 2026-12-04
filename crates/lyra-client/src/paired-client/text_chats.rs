@@ -240,7 +240,7 @@ impl Chats{
                 }).await
             }else if let Adapter::Webui(reservation,runtime)=&adapter{
                 let guard=admission.clone();let check=Arc::new(move||guard.check());
-                super::pi_runner::run_external_chat(runtime,super::pi_broker::Target::Webui(reservation.clone()),reservation.pi_context_tokens(),&run.project,&run.model,&run.messages,check,&run.stop,|out|{
+                super::pi_runner::run_external_chat(runtime,super::pi_broker::Target::Webui(reservation.clone()),reservation.pi_context_tokens(&run.model),&run.project,&run.model,&run.messages,check,&run.stop,|out|{
                     if admission.revoked(){run.stop.store(true,Ordering::Release);}else{this.publish(&run,out);}
                 }).await
             }else{unreachable!("all project chat adapters use Client Pi")

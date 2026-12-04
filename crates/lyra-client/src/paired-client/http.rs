@@ -198,7 +198,7 @@ fn execution_nodes(state: &StateData) -> Value {
         schedule["text_available_now"]=json!(enabled&&webui["busy"]==false);
         nodes.as_array_mut().expect("node catalog").push(json!({
             "id":id,"kind":"webui","name":"Open WebUI","endpoint":webui["origin"],"status":if ready{"ready"}else{"unverified"},
-            "execution_enabled":work_enabled,"chat_enabled":enabled,"text_stream":pi_ready,"inspection_available":true,"client_pi":true,"runtime_ready":pi_ready,"pi_context_tokens":webui["pi_context_tokens"],
+            "execution_enabled":work_enabled,"chat_enabled":enabled,"text_stream":pi_ready,"inspection_available":true,"client_pi":true,"runtime_ready":pi_ready,"pi_context_tokens":webui["pi_context_tokens"],"model_context_tokens":webui["model_context_tokens"],
             "providers":["open_webui"],"workspace_mode":"guarded_api","models":webui["work_models"],"chat_models":webui["models"],"project_ids":work_projects,"chat_project_ids":project_ids,
             "schedule":schedule,
             "parallel":{"ollama_max_tasks":0,"ollama_max_models":0,"rustingstrata_max_tasks":0,"requires_resource_admission":false,"api_max_tasks":1},

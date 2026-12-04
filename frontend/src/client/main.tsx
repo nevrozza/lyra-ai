@@ -24,7 +24,7 @@ function Shell(){
     if(import.meta.env.DEV||!authorized||!status.isSuccess)return;
     const loaded=document.querySelector<HTMLMetaElement>('meta[name="lyra-ui-revision"]')?.content;
     if(uiRevisionChanged(loaded,status.data.ui_revision))location.reload();
-  },[authorized,status.isSuccess,status.data?.ui_revision]);
+  },[authorized,status.isSuccess,status.data?.ui_revision,status.dataUpdatedAt]);
   useEffect(()=>{const expire=()=>{clientQueries.clear();setAuthorized(false);};window.addEventListener('lyra-owner-expired',expire);return()=>window.removeEventListener('lyra-owner-expired',expire);},[]);
   const [viewer,setViewer]=useState(()=>location.pathname==='/viewer');
   useEffect(()=>{const update=()=>setViewer(location.pathname==='/viewer');window.addEventListener('popstate',update);return()=>window.removeEventListener('popstate',update);},[]);

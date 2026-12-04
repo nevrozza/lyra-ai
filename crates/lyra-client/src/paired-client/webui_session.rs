@@ -47,12 +47,38 @@ struct Record{origin:String,credentials:Credentials,refresh_request:Option<Strin
     #[serde(default)] models:Option<Vec<String>>,
     #[serde(default)] work_models:std::collections::BTreeSet<String>,
     #[serde(default)] catalog_checked_at:Option<u64>,
+    #[serde(default)] model_context_tokens:std::collections::BTreeMap<String,u32>,
 }
 fn default_pi_context()->u32{8192}
+type ModelContexts=std::collections::BTreeMap<String,u32>;
+
+// Only explicit window-size metadata is accepted. max_tokens /
+// max_completion_tokens describe output budgets, not the context window.
+// Prefer the smallest supplied window if multiple limits are advertised.
+fn model_contexts(value:&Value)->ModelContexts{
+    let mut contexts=ModelContexts::new();
+    for row in value["data"].as_array().into_iter().flatten(){
+        let Some(id)=row["id"].as_str() else{continue};
+        let tokens=[
+            &row["context_length"],&row["context_window"],&row["max_model_len"],
+            &row["meta"]["context_length"],&row["info"]["meta"]["context_length"],
+            &row["params"]["num_ctx"],&row["info"]["params"]["num_ctx"],
+        ].into_iter().filter_map(|v|v.as_u64().or_else(||v.as_str().and_then(|s|s.parse::<u64>().ok())))
+            .filter(|n|*n>=1024).map(|n|n.min(1<<20) as u32).min();
+        if let Some(tokens)=tokens{
+            contexts.entry(id.to_owned()).and_modify(|previous|*previous=(*previous).min(tokens)).or_insert(tokens);
+        }
+    }
+    contexts
+}
+
 pub(super) fn webui_node(id:&str)->bool{
     id.strip_prefix("webui:").is_some_and(|s|s.len()==32&&s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)))
 }
 impl Record{
+    fn context_for(&self,model:&str)->u32{
+        self.model_context_tokens.get(model).copied().unwrap_or(self.pi_context_tokens)
+    }
     // Bind grants to both the server and this exact authenticated session.
     // Never expose the session UUID or derive authority from a display name.
     fn node_id(&self)->String{
@@ -64,7 +90,8 @@ impl Record{
         if !(1024..=1<<20).contains(&self.pi_context_tokens){return Err(invalid("Invalid saved Pi context"))}
         let valid_id=|id:&String|!id.trim().is_empty()&&id.len()<=512&&!id.chars().any(char::is_control);
         if self.models.as_ref().is_some_and(|models|models.len()>1000||models.iter().any(|id|!valid_id(id))||models.iter().collect::<std::collections::BTreeSet<_>>().len()!=models.len())
-            ||self.work_models.iter().any(|id|!self.models.as_ref().is_some_and(|models|models.contains(id))){
+            ||self.work_models.iter().any(|id|!self.models.as_ref().is_some_and(|models|models.contains(id)))
+            ||self.model_context_tokens.iter().any(|(id,tokens)|!(1024..=1<<20).contains(tokens)||!self.models.as_ref().is_some_and(|models|models.contains(id))){
             return Err(invalid("Invalid saved model catalog"))
         }
         self.credentials.validate()
@@ -286,7 +313,7 @@ impl Drop for Reservation{
     }
 }
 impl Reservation{
-    pub(super) fn pi_context_tokens(&self)->u32{self.record.pi_context_tokens}
+    pub(super) fn pi_context_tokens(&self,model:&str)->u32{self.record.context_for(model)}
     pub(super) fn invalidate_work_model(&self,model:&str){
         let mut s=self.session.state.lock().expect("native session");
         if s.work_models.remove(model){
@@ -373,7 +400,7 @@ impl Session{
             "signed_in":s.record.is_some(),"access_expires_at":s.record.as_ref().map(|r|r.credentials.expires_at),
             "refresh_expires_at":s.record.as_ref().map(|r|r.credentials.refresh_expires_at),
             "login_pending":s.pending.is_some(),"login_url":s.pending.as_ref().and_then(|p|p.url.as_ref()),
-            "busy":s.busy||s.chat.active(),"chat_active":s.chat.active(),"models":s.models,"work_models":s.work_models,"catalog_checked_at":s.record.as_ref().and_then(|r|r.catalog_checked_at),"error":s.error,"diagnostic":s.diagnostic,"diagnostic_results":s.diagnostic_results,"diagnostic_total":s.diagnostic_total,"execution_enabled":!s.work_models.is_empty()})
+            "busy":s.busy||s.chat.active(),"chat_active":s.chat.active(),"models":s.models,"work_models":s.work_models,"catalog_checked_at":s.record.as_ref().and_then(|r|r.catalog_checked_at),"model_context_tokens":s.record.as_ref().map(|r|&r.model_context_tokens),"error":s.error,"diagnostic":s.diagnostic,"diagnostic_results":s.diagnostic_results,"diagnostic_total":s.diagnostic_total,"execution_enabled":!s.work_models.is_empty()})
     }
     pub(super) fn start(self:&Arc<Self>,raw:&str)->io::Result<()>{
         let server=origin(raw.trim())?;
@@ -418,7 +445,7 @@ impl Session{
         let code=wait_callback(listener,&host,&state,stop)?;
         if stop.load(Ordering::Acquire){return Err(invalid("Sign-in cancelled"))}
         let value=request(server,"POST",&format!("{AUTH}/exchange"),Some(json!({"session_id":id,"code":code,"redirect_uri":redirect,"code_verifier":verifier})),None)?;
-        Ok(Record{origin:server.into(),credentials:credentials(value,id)?,refresh_request:None,pi_context_tokens:default_pi_context(),models:None,work_models:Default::default(),catalog_checked_at:None})
+        Ok(Record{origin:server.into(),credentials:credentials(value,id)?,refresh_request:None,pi_context_tokens:default_pi_context(),models:None,work_models:Default::default(),catalog_checked_at:None,model_context_tokens:Default::default()})
     }
     pub(super) fn cancel(&self)->io::Result<()>{
         let s=self.state.lock().expect("native session");
@@ -474,16 +501,20 @@ impl Session{
                 }else{
                     let value=request(&r.origin,"GET","/api/v1/models",None,Some(&r.credentials.token))?;
                     let models=super::api_catalog::models(&serde_json::to_vec(&value)?)?;
-                    Ok::<_,io::Error>(Some(models))
+                    let contexts=model_contexts(&value);
+                    Ok::<_,io::Error>(Some((models,contexts)))
                 }
             }).await.unwrap_or_else(|_|Err(invalid("Native session worker failed")));
             let mut s=this.state.lock().expect("native session");
             s.busy=false;
             match result{
-                Ok(Some(models))=>{
+                Ok(Some((models,contexts)))=>{
                     s.work_models.retain(|id|models.contains(id));
                     s.models=Some(models);
-                    if let Some(record)=s.record.as_mut(){record.catalog_checked_at=Some(now());}
+                    if let Some(record)=s.record.as_mut(){
+                        record.catalog_checked_at=Some(now());
+                        record.model_context_tokens=contexts;
+                    }
                     match this.persist_catalog(&mut s){
                         Ok(())=>Ok(()),
                         Err(error)=>{s.error=Some(error.to_string());Err(error)}
@@ -748,7 +779,7 @@ mod tests{
                 write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{wire}",wire.len()).unwrap();
             });
             // Internal mock only: public session setup still requires HTTPS.
-            let record=Record{origin:format!("http://{addr}"),credentials:Credentials{session_id:uuid().unwrap(),token:"access-test".into(),token_type:"Bearer".into(),expires_at:now()+900,refresh_token:"not-sent".into(),refresh_expires_at:now()+3600},refresh_request:None,pi_context_tokens:default_pi_context(),models:None,work_models:Default::default(),catalog_checked_at:None};
+            let record=Record{origin:format!("http://{addr}"),credentials:Credentials{session_id:uuid().unwrap(),token:"access-test".into(),token_type:"Bearer".into(),expires_at:now()+900,refresh_token:"not-sent".into(),refresh_expires_at:now()+3600},refresh_request:None,pi_context_tokens:default_pi_context(),models:None,work_models:Default::default(),catalog_checked_at:None,model_context_tokens:Default::default()};
             let mut observed=false;
             let out=diagnostic_request(&record,"model-a",mode,&AtomicBool::new(false),|o|{observed|=o.text=="LYRA_OK";}).unwrap();
             assert_eq!(out.text,"LYRA_OK");assert_eq!(out.finish_reason.as_deref(),Some("stop"));
@@ -792,7 +823,7 @@ mod tests{
         // Only the internal test can construct a plain HTTP mock record.
         {
             let mut s=session.state.lock().unwrap();
-            s.record=Some(Record{origin:format!("http://{addr}"),credentials:Credentials{session_id:uuid().unwrap(),token:"access-test".into(),token_type:"Bearer".into(),expires_at:now()+900,refresh_token:"not-sent".into(),refresh_expires_at:now()+3600},refresh_request:None,pi_context_tokens:default_pi_context(),models:None,work_models:Default::default(),catalog_checked_at:None});
+            s.record=Some(Record{origin:format!("http://{addr}"),credentials:Credentials{session_id:uuid().unwrap(),token:"access-test".into(),token_type:"Bearer".into(),expires_at:now()+900,refresh_token:"not-sent".into(),refresh_expires_at:now()+3600},refresh_request:None,pi_context_tokens:default_pi_context(),models:None,work_models:Default::default(),catalog_checked_at:None,model_context_tokens:Default::default()});
             s.models=Some(vec!["model-a".into()]);
         }
         assert!(session.chat_start("unknown".into(),"No".into(),"bad".into()).is_err());
@@ -844,7 +875,7 @@ mod tests{
         {
             let mut s=session.state.lock().unwrap();
             s.models=Some(vec!["alpha".into(),"beta".into()]);
-            s.record=Some(Record{origin:format!("http://{addr}"),credentials:Credentials{session_id:uuid().unwrap(),token:"access-test".into(),token_type:"Bearer".into(),expires_at:now()+900,refresh_token:"not-sent".into(),refresh_expires_at:now()+3600},refresh_request:None,pi_context_tokens:default_pi_context(),models:s.models.clone(),work_models:Default::default(),catalog_checked_at:None});
+            s.record=Some(Record{origin:format!("http://{addr}"),credentials:Credentials{session_id:uuid().unwrap(),token:"access-test".into(),token_type:"Bearer".into(),expires_at:now()+900,refresh_token:"not-sent".into(),refresh_expires_at:now()+3600},refresh_request:None,pi_context_tokens:default_pi_context(),models:s.models.clone(),work_models:Default::default(),catalog_checked_at:None,model_context_tokens:Default::default()});
         }
         session.diagnose_all(ProbeMode::Json).unwrap();
         assert!(session.diagnose_all(ProbeMode::Json).is_err());
@@ -865,7 +896,7 @@ mod tests{
     async fn hub_webui_project_reservation_is_session_bound_and_exclusive(){
         let d=tempfile::tempdir().unwrap();
         let session=Arc::new(Session::open(&d.path().canonicalize().unwrap()).unwrap());
-        let record=Record{origin:"https://example.com".into(),credentials:Credentials{session_id:uuid().unwrap(),token:"access-test".into(),token_type:"Bearer".into(),expires_at:now()+900,refresh_token:"refresh-test".into(),refresh_expires_at:now()+3600},refresh_request:None,pi_context_tokens:default_pi_context(),models:None,work_models:Default::default(),catalog_checked_at:None};
+        let record=Record{origin:"https://example.com".into(),credentials:Credentials{session_id:uuid().unwrap(),token:"access-test".into(),token_type:"Bearer".into(),expires_at:now()+900,refresh_token:"refresh-test".into(),refresh_expires_at:now()+3600},refresh_request:None,pi_context_tokens:default_pi_context(),models:None,work_models:Default::default(),catalog_checked_at:None,model_context_tokens:Default::default()};
         let id=record.node_id();
         assert!(webui_node(&id));
         assert!(!id.contains(&record.credentials.session_id));
@@ -904,19 +935,39 @@ mod tests{
         assert!(!session.contains(&id));
         assert!(session.reserve(&id,"exact").is_err());
     }
+    #[test]fn hub_webui_catalog_context_is_per_model_and_not_an_output_limit(){
+        let value=json!({"data":[
+            {"id":"a","context_length":128000,"info":{"params":{"num_ctx":32768}}},
+            {"id":"b","max_model_len":65536},
+            {"id":"c","info":{"meta":{"context_length":200000}}},
+            {"id":"d","max_tokens":4096,"max_completion_tokens":8192},
+            {"id":"e","context_length":-1},
+            {"id":"f","context_window":2097152},
+            {"id":"a","context_length":16384}
+        ]});
+        let contexts=model_contexts(&value);
+        assert_eq!(contexts,ModelContexts::from([("a".into(),16384),("b".into(),65536),("c".into(),200000),("f".into(),1048576)]));
+    }
     #[test]fn hub_webui_session_store_redacts_tokens(){
         let d=tempfile::tempdir().unwrap();let path=d.path().canonicalize().unwrap();
         let session=Session::open(&path).unwrap();
-        let record=Record{origin:"https://example.org".into(),credentials:Credentials{session_id:uuid().unwrap(),token:"access-secret".into(),token_type:"Bearer".into(),expires_at:now()+900,refresh_token:"refresh-secret".into(),refresh_expires_at:now()+3600},refresh_request:Some(uuid().unwrap()),pi_context_tokens:default_pi_context(),models:None,work_models:Default::default(),catalog_checked_at:None};
+        let record=Record{origin:"https://example.org".into(),credentials:Credentials{session_id:uuid().unwrap(),token:"access-secret".into(),token_type:"Bearer".into(),expires_at:now()+900,refresh_token:"refresh-secret".into(),refresh_expires_at:now()+3600},refresh_request:Some(uuid().unwrap()),pi_context_tokens:default_pi_context(),models:None,work_models:Default::default(),catalog_checked_at:None,model_context_tokens:Default::default()};
         let mut record=record;
         record.models=Some(vec!["exact".into(),"chat-only".into()]);
         record.work_models.insert("exact".into());
         record.catalog_checked_at=Some(now());
+        record.model_context_tokens.insert("exact".into(),131072);
         let id=record.node_id();
         session.save(record).unwrap();drop(session);
         let session=Session::open(&path).unwrap();
         assert_eq!(session.view()["models"],json!(["exact","chat-only"]));
         assert_eq!(session.view()["work_models"],json!(["exact"]));
+        assert_eq!(session.view()["model_context_tokens"]["exact"],131072);
+        {
+            let reservation=session.reserve(&id,"exact").unwrap();
+            assert_eq!(reservation.pi_context_tokens("exact"),131072);
+            assert_eq!(reservation.pi_context_tokens("chat-only"),8192);
+        }
         assert!(session.accepts_work_model(&id,"exact"));
         assert!(!session.accepts_work_model(&id,"chat-only"));
         assert_eq!(session.view()["signed_in"],true);assert!(!session.view().to_string().contains("secret"));session.forget().unwrap();assert_eq!(session.view()["signed_in"],false);
