@@ -197,7 +197,7 @@ impl Registry {
     pub(super) fn view(&self) -> serde_json::Value {
         serde_json::Value::Array(self.entries.iter().map(|entry| serde_json::json!({
             "id": entry.id, "name": entry.name, "root": entry.root,
-            "enabled": entry.enabled, "native_checks": entry.native_checks, "parallel_allowed":entry.parallel_allowed, "node_duties": entry.node_duties,"worker_nodes":entry.worker_nodes,"api_grants":entry.api_grants,"webui_work_grant":entry.webui_work_grant,
+            "enabled": entry.enabled, "archived": !entry.enabled, "native_checks": entry.native_checks, "parallel_allowed":entry.parallel_allowed, "node_duties": entry.node_duties,"worker_nodes":entry.worker_nodes,"api_grants":entry.api_grants,"webui_work_grant":entry.webui_work_grant,
         })).collect())
     }
 
@@ -526,6 +526,7 @@ impl Live {
             }
             return Ok(Self::registered(id));
         }
+        if local.registry.entries.iter().any(|e|e.root==root&&!e.enabled){return Err(invalid("Project is archived; restore it in Client first"))}
         if name.as_ref().is_some_and(|name| name.trim().is_empty() || name.chars().count() > 120 || name.chars().any(char::is_control)) {
             return Err(invalid("Invalid project name"));
         }
@@ -633,6 +634,22 @@ impl Live {
         Ok(())
     }
 
+    pub(super) fn restore_archived(&self,id:&str)->io::Result<()>{
+        let mut local=self.local.lock().expect("local projects");
+        let entry=local.registry.entries.iter().find(|e|e.id==id&&!e.enabled).ok_or_else(||invalid("Project is not archived"))?.clone();
+        let guard=remote_fs::Root::capture(&entry.root)?;
+        self.register(&mut local,&entry.root,Some(entry.name),entry.native_checks,&guard)?;
+        Ok(())
+    }
+    pub(super) fn delete_archived(&self,id:&str)->io::Result<()>{
+        let mut local=self.local.lock().expect("local projects");
+        let mut next=local.registry.clone();
+        let index=next.entries.iter().position(|e|e.id==id&&!e.enabled).ok_or_else(||invalid("Only archived projects may be deleted"))?;
+        let root=next.entries.remove(index).root;
+        next.save(&self.data)?;
+        local.registry=next;local.unavailable.remove(id);local.pending.retain(|p|p.root!=root);
+        Ok(())
+    }
     pub(super) fn disable(&self, id: &str) -> io::Result<()> {
         let mut local = self.local.lock().expect("local projects");
         let mut next = local.registry.clone();

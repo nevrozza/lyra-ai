@@ -87,6 +87,21 @@ fn busy_node(s:&State,node:&str)->bool{
     s.data.chats.iter().any(|c|s.active.contains_key(&c.id)&&c.turns.last().is_some_and(|t|t.node_id==node))
 }
 impl Chats{
+    pub(super) fn ensure_archive_idle(&self,project:&str)->io::Result<()>{
+        let s=self.state.lock().map_err(|_|invalid("Text chats unavailable"))?;
+        if s.storage_failed||s.data.chats.iter().any(|c|c.project==project&&(s.active.contains_key(&c.id)||c.turns.iter().any(|t|t.status==Phase::Running))){
+            return Err(invalid("Finish active Chat messages and resolve storage errors before changing the archive"))
+        }
+        Ok(())
+    }
+    pub(super) fn delete_history(&self,project:&str,chats:&BTreeSet<String>,whole:bool)->io::Result<()>{
+        let mut s=self.state.lock().map_err(|_|invalid("Text chats unavailable"))?;
+        if s.storage_failed||s.data.chats.iter().any(|c|c.project==project&&(s.active.contains_key(&c.id)||c.turns.iter().any(|t|t.status==Phase::Running))){return Err(invalid("Project has active text generation"))}
+        let mut next=s.data.clone();
+        next.chats.retain(|c|c.project!=project||(!whole&&!chats.contains(&c.id)));
+        if next.chats.len()!=s.data.chats.len(){self.commit(&mut s,next)?;}
+        Ok(())
+    }
     pub(super) fn node_active(&self,node:&str)->bool{busy_node(&self.state.lock().expect("text chats"),node)}
     pub(super) fn open(base:&Path)->io::Result<Self>{
         let path=base.join("client-text-chats.json");
