@@ -229,9 +229,7 @@ impl Broker{
         });
         self.active=Some(Active{id,stop,chunks,worker});
         if ready.await.is_err(){
-            let active=self.active.take().expect("active Pi inference");
-            drop(active.chunks);
-            active.worker.await.map_err(|_|invalid("Pi inference worker failed"))??;
+            self.join_active(false).await?;
             return Err(invalid("Selected inference transport did not accept Pi completion"));
         }
         Ok(json!({"status":200,"content_type":"text/event-stream"}))
@@ -243,14 +241,11 @@ impl Broker{
         let value=active.chunks.recv().await;
         if let Some(value)=value{
             if value["done"]==true||value["error"].is_string(){
-                let active=self.active.take().expect("active Pi inference");
-                drop(active.chunks);
-                active.worker.await.map_err(|_|invalid("Pi inference worker failed"))??;
+                self.join_active(false).await?;
             }
             return Ok(value);
         }
-        let active=self.active.take().expect("active Pi inference");
-        active.worker.await.map_err(|_|invalid("Pi inference worker failed"))??;
+        self.join_active(false).await?;
         Err(invalid("Pi inference ended without a terminal receipt"))
     }
 
@@ -264,11 +259,18 @@ impl Broker{
     }
 
     pub(super) async fn drain(&mut self)->io::Result<()>{
-        if let Some(active)=self.active.take(){
-            active.stop.store(true,Ordering::Release);
-            drop(active.chunks);
-            // Keep the worker until cleanup is confirmed; no replay.
-            active.worker.await.map_err(|_|invalid("Pi inference worker failed"))??;
+        self.join_active(true).await
+    }
+    async fn join_active(&mut self,stop:bool)->io::Result<()>{
+        if let Some(active)=self.active.as_mut(){
+            if stop{active.stop.store(true,Ordering::Release);}
+            active.chunks.close();
+            // Keep the join handle in self until completion. If a select!
+            // cancels this await, the runner can still drain it, and Drop
+            // still fails closed on the original connection.
+            let result=(&mut active.worker).await;
+            self.active.take();
+            result.map_err(|_|invalid("Pi inference worker failed"))??;
         }
         Ok(())
     }

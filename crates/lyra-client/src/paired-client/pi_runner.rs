@@ -1,8 +1,7 @@
-//! Client-owned protected Pi text session. Its only inference capability is
-//! the pinned Compute broker; it receives no workspace paths, native tools,
-//! credentials or network access. Work dispatch will attach guarded tools
-//! separately, not relax this launch boundary.
-use std::{fs,io,path::{Path,PathBuf},sync::{Arc,atomic::{AtomicBool,Ordering}},time::Duration};
+//! Client-owned protected Pi session. Inference goes through a pinned broker.
+//! Work uses only explicit guarded tool RPC; Pi receives no host paths,
+//! credentials or direct network access.
+use std::{collections::{BTreeMap,BTreeSet},fs,io,path::{Path,PathBuf},sync::{Arc,atomic::{AtomicBool,Ordering}},time::Duration};
 use lyra_protocol::client_link::{Handle,Request,Outcome};
 use lyra_workspace::{pi_runtime::{Runtime,Run,COMMAND_EXTENSION,PROVIDER_REQUEST,CODE_MODE_GUIDANCE},pi_process::{Process,rpc_send}};
 use serde_json::{Value,json};
@@ -144,6 +143,100 @@ fn final_message(out:&mut Output,message:&Value,work:bool)->io::Result<()>{
     Ok(())
 }
 
+// Host-side limits apply to all providers, including compaction requests.
+const MAX_ROUNDS:usize=24;
+const MAX_CALLS_PER_ROUND:usize=8;
+const MAX_TOTAL_CALLS:usize=96;
+const MAX_TOOL_BYTES:usize=2*1024*1024;
+#[derive(Default)]
+struct TurnGuard{
+    rounds:usize,
+    seen:BTreeSet<String>,
+    pending:BTreeMap<String,(String,Value)>,
+    finished:bool,
+}
+fn call_id(s:&str)->bool{
+    !s.is_empty()&&s.len()<=256&&!s.chars().any(|c|c.is_control()||c.is_whitespace())
+}
+fn allowed_tool(name:&str,cap:Capabilities)->bool{
+    cap.work&&match name{
+        "read"|"ls"|"load_skill"|"finish_task"=>true,
+        "write"|"edit"|"mkdir"|"prepare_write"=>!cap.review,
+        "list_mcp_tools"|"call_mcp_tool"=>!cap.review&&cap.mcp,
+        "run_sandboxed_check"=>cap.native_checks,
+        _=>false,
+    }
+}
+impl TurnGuard{
+    fn start_round(&mut self)->io::Result<()>{
+        if !self.pending.is_empty(){return Err(invalid("Previous Pi tool round not settled"))}
+        if self.rounds>=MAX_ROUNDS{return Err(invalid("Client Pi inference round limit reached"))}
+        self.rounds+=1;
+        Ok(())
+    }
+    fn assistant(&mut self,message:&Value,cap:Capabilities)->io::Result<()>{
+        if !self.pending.is_empty(){return Err(invalid("Previous Pi tool round not settled"))}
+        let blocks=message["content"].as_array().ok_or_else(||invalid("Invalid Pi assistant content"))?;
+        let mut batch=BTreeMap::new();
+        for block in blocks.iter().filter(|b|b["type"]=="toolCall"){
+            let id=block["id"].as_str().filter(|s|call_id(s)).ok_or_else(||invalid("Invalid Pi tool call ID"))?;
+            let name=block["name"].as_str().filter(|s|allowed_tool(s,cap)).ok_or_else(||invalid("Unknown or unauthorized Pi tool"))?;
+            let args=&block["arguments"];
+            if !args.is_object()||serde_json::to_vec(args)?.len()>MAX_TOOL_BYTES||self.seen.contains(id)||batch.contains_key(id){
+                return Err(invalid("Invalid or repeated Pi tool call"))
+            }
+            batch.insert(id.to_owned(),(name.to_owned(),args.clone()));
+        }
+        if batch.is_empty(){
+            if message["stopReason"]=="toolUse"{return Err(invalid("Pi reported tool use without calls"))}
+            return Ok(())
+        }
+        if self.rounds==0||self.finished||message["stopReason"]!="toolUse"||batch.len()>MAX_CALLS_PER_ROUND||self.seen.len()+batch.len()>MAX_TOTAL_CALLS{
+            return Err(invalid("Unconfirmed Pi tool round or call limit reached"))
+        }
+        let has=|names:&[&str]|batch.values().any(|(name,_)|names.contains(&name.as_str()));
+        if batch.len()!=1&&has(&["finish_task","call_mcp_tool","run_sandboxed_check"]){
+            return Err(invalid("Completion, MCP and native checks require separate tool rounds"))
+        }
+        if has(&["prepare_write"])&&has(&["write","edit"]){
+            return Err(invalid("prepare_write must precede mutation generation in a separate round"))
+        }
+        self.seen.extend(batch.keys().cloned());
+        self.pending=batch;
+        Ok(())
+    }
+    fn authorize(&mut self,event:&Value)->io::Result<String>{
+        if self.finished{return Err(invalid("No tools after finish_task"))}
+        let raw=event["placeholder"].as_str().filter(|s|s.len()<=MAX_TOOL_BYTES)
+            .ok_or_else(||invalid("Invalid Pi tool request payload"))?;
+        let mut args:Value=serde_json::from_str(raw)?;
+        let (id,name)=match event["title"].as_str(){
+            Some("lyra:remote-file")=>{
+                let fields=args.as_object_mut().ok_or_else(||invalid("Invalid Pi tool arguments"))?;
+                let id=fields.remove("tool_call_id").and_then(|v|v.as_str().map(str::to_owned))
+                    .filter(|s|call_id(s)).ok_or_else(||invalid("Missing Pi tool call ID"))?;
+                let name=fields.remove("tool").and_then(|v|v.as_str().map(str::to_owned))
+                    .ok_or_else(||invalid("Missing Pi tool name"))?;
+                (id,name)
+            }
+            Some("lyra:finish-task")=>{
+                let (id,(name,_))=self.pending.iter().next().filter(|_|self.pending.len()==1)
+                    .ok_or_else(||invalid("No confirmed finish_task call"))?;
+                if name!="finish_task"{return Err(invalid("Unexpected completion request"))}
+                (id.clone(),name.clone())
+            }
+            _=>return Err(invalid("Unexpected Client Pi tool capability")),
+        };
+        let expected=self.pending.remove(&id).ok_or_else(||invalid("Unconfirmed or repeated Pi tool request"))?;
+        if expected!=(name.clone(),args){return Err(invalid("Pi tool RPC differs from confirmed assistant call"))}
+        Ok(name)
+    }
+    fn settled(&self)->io::Result<()>{
+        if !self.pending.is_empty(){return Err(invalid("Pi exited with unexecuted tool calls"))}
+        Ok(())
+    }
+}
+
 async fn run_text(spec:TextRun<'_>,publish:impl FnMut(&Output))->io::Result<Output>{
     run_session(spec,Capabilities::default(),|_|Err(invalid("No tools in Chat")),publish).await
 }
@@ -159,6 +252,7 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
     let (run,mut process)=prepared.spawn(spec.runtime,spec.history,cap)?;
     let mut broker=Broker::new(spec.target,spec.project.into(),spec.model.into(),spec.context_tokens,cap.work,spec.check.clone());
     let mut out=Output::default();
+    let mut guard=TurnGuard::default();
     let result:io::Result<()> = async{
         let legacy=tokio::select!{
             ready=wait_ready(&mut process)=>ready?,
@@ -182,31 +276,42 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
             let Some(event)=event else{break};
             match event["type"].as_str(){
                 Some("lyra_inference_request")=>{
-                    if event["operation"]=="start"{awaiting_provider=false;}
+                    if event["operation"]=="start"{
+                        if ended{return Err(invalid("Inference after terminal agent outcome"))}
+                        guard.start_round()?;
+                        awaiting_provider=false;
+                    }
                     let response=tokio::select!{
                         result=broker.handle(&event)=>result?,
                         error=cancelled(&spec.check,spec.stop)=>return Err(error),
                     };
+                    let failed=response["ok"]!=true;
+                    let error=response["error"].as_str().unwrap_or("Client Pi inference rejected").to_owned();
                     rpc_send(process.stdin(),response).await.map_err(invalid)?;
+                    if failed{return Err(invalid(error))}
                 }
                 Some("extension_ui_request") if event["method"]=="input"=>{
                     if !cap.work{return Err(invalid("Unexpected tool request from text-only Client Pi"))}
                     (spec.check)()?;
                     if spec.stop.load(Ordering::Acquire){return Err(invalid("Client Pi stopped locally"))}
                     let id=event["id"].as_str().filter(|s|!s.is_empty()&&s.len()<=256).ok_or_else(||invalid("Invalid Pi tool request identity"))?;
+                    if ended{return Err(invalid("Tool request after terminal agent outcome"))}
+                    let name=guard.authorize(&event)?;
+                    // Confirm transport cleanup before any tool effects.
+                    broker.drain().await?;
+                    (spec.check)()?;
+                    if spec.stop.load(Ordering::Acquire){return Err(invalid("Client Pi stopped locally"))}
+                    use lyra_protocol::work_activity::{ToolActivity,ToolPhase,push_recent};
+                    if let Some(item)=ToolActivity::new(&name,ToolPhase::Executing){push_recent(&mut out.tool_activity,item);publish(&out);}
                     let result=tools(&event)?;
                     (spec.check)()?;
+                    if serde_json::to_vec(&result)?.len()>MAX_TOOL_BYTES{return Err(invalid("Pi tool result exceeds transport budget; do not replay"))}
+                    if name=="finish_task"&&result["ok"]==true{guard.finished=true;}
+                    if let Some(item)=out.tool_activity.last_mut(){item.mark_returned();publish(&out);}
                     lyra_workspace::pi_process::rpc_reply(process.stdin(),id,result).await.map_err(invalid)?;
                 }
                 Some("extension_error")=>return Err(invalid("Client Pi extension failed")),
                 Some("tool_execution_start") if !cap.work=>return Err(invalid("Client Pi tool boundary failed")),
-                Some("tool_execution_start")=>{
-                    use lyra_protocol::work_activity::{ToolActivity,ToolPhase,push_recent};
-                    if let Some(item)=event["toolName"].as_str().and_then(|name|ToolActivity::new(name,ToolPhase::Executing)){push_recent(&mut out.tool_activity,item);publish(&out);}
-                }
-                Some("tool_execution_end")=>{
-                    if let Some(item)=out.tool_activity.iter_mut().rev().find(|item|item.phase()==lyra_protocol::work_activity::ToolPhase::Executing){item.mark_returned();publish(&out);}
-                }
                 Some("response") if event["id"]=="task"&&event["success"]==false=>return Err(invalid("Pi rejected the prompt")),
                 Some("message_start") if event["message"]["role"]=="assistant"=>{
                     let activity=std::mem::take(&mut out.tool_activity);out=Output::default();out.tool_activity=activity;publish(&out);
@@ -223,16 +328,19 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
                     }
                 }
                 Some("message_end") if event["message"]["role"]=="assistant"=>{
+                    guard.assistant(&event["message"],cap)?;
                     final_message(&mut out,&event["message"],cap.work)?;publish(&out);
                 }
                 Some("agent_end")=>{
+                    guard.settled()?;
                     ended=true;
                     if legacy{rpc_send(process.stdin(),json!({"type":"get_state"})).await.map_err(invalid)?;}
                 }
                 _=>{},
             }
         }
-        if !ended||!matches!(out.finish_reason.as_deref(),Some("stop"|"length")){return Err(invalid("Pi exited without a terminal agent outcome"))}
+        guard.settled()?;
+        if !ended||guard.rounds==0||!matches!(out.finish_reason.as_deref(),Some("stop"|"length")){return Err(invalid("Pi exited without a terminal agent outcome"))}
         Ok(())
     }.await;
     if let Err(error)=result{
@@ -428,6 +536,45 @@ mod tests{
         assert_eq!(ready_event(&json!({"type":"extension_ui_request","method":"notify","message":"lyra:commands-ready"})).unwrap(),Some(false));
         assert!(ready_event(&json!({"type":"lyra_inference_request"})).is_err());
         assert!(ready_event(&json!({"type":"extension_ui_request","method":"input"})).is_err());
+    }
+    fn tool_call(id:&str,name:&str,args:Value)->Value{json!({"type":"toolCall","id":id,"name":name,"arguments":args})}
+    fn tool_turn(calls:Vec<Value>)->Value{json!({"stopReason":"toolUse","content":calls})}
+    fn tool_rpc(id:&str,name:&str,mut args:Value)->Value{
+        args["tool"]=json!(name);args["tool_call_id"]=json!(id);
+        json!({"title":"lyra:remote-file","placeholder":args.to_string()})
+    }
+    #[test]fn client_tool_round_requires_matching_confirmed_unique_call(){
+        let cap=Capabilities{work:true,..Default::default()};
+        let mut g=TurnGuard::default();g.start_round().unwrap();
+        let args=json!({"path":"a"});
+        let turn=tool_turn(vec![tool_call("call1","read",args.clone())]);
+        g.assistant(&turn,cap).unwrap();
+        assert!(g.start_round().is_err());
+        let rpc=tool_rpc("call1","read",args.clone());
+        assert_eq!(g.authorize(&rpc).unwrap(),"read");
+        assert!(g.authorize(&rpc).is_err());
+        g.start_round().unwrap();assert!(g.assistant(&turn,cap).is_err());
+        g.assistant(&tool_turn(vec![tool_call("call2","read",args)]),cap).unwrap();
+        assert!(g.authorize(&tool_rpc("call2","read",json!({"path":"b"}))).is_err());
+    }
+    #[test]fn client_tool_round_preserves_reservations_and_review_boundary(){
+        let cap=Capabilities{work:true,mcp:true,..Default::default()};
+        let mut g=TurnGuard::default();g.start_round().unwrap();
+        let mixed=tool_turn(vec![tool_call("p","prepare_write",json!({"path":"a","intent":"create"})),tool_call("w","write",json!({"path":"a","content":"x"}))]);
+        assert!(g.assistant(&mixed,cap).is_err());
+        let write=tool_turn(vec![tool_call("w","write",json!({"path":"a","content":"x"}))]);
+        assert!(g.assistant(&write,Capabilities{review:true,..cap}).is_err());
+        let finish=tool_call("f","finish_task",json!({"status":"completed","summary":"done"}));
+        assert!(g.assistant(&tool_turn(vec![finish.clone(),tool_call("r","read",json!({"path":"a"}))]),cap).is_err());
+        g.assistant(&tool_turn(vec![finish]),cap).unwrap();
+        assert_eq!(g.authorize(&json!({"title":"lyra:finish-task","placeholder":json!({"status":"completed","summary":"done"}).to_string()})).unwrap(),"finish_task");
+        g.finished=true;
+        g.start_round().unwrap();assert!(g.assistant(&write,cap).is_err());
+    }
+    #[test]fn client_inference_rounds_are_bounded(){
+        let mut g=TurnGuard::default();
+        for _ in 0..MAX_ROUNDS{g.start_round().unwrap();}
+        assert!(g.start_round().is_err());
     }
     #[test]fn final_text_rejects_tool_calls_and_unconfirmed_stop(){
         let mut out=Output::default();

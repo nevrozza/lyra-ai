@@ -156,8 +156,8 @@ impl ProjectTools<'_,'_>{
                 }
             };
         }
-        // Same argument validation, reservations and completion receipt as
-        // API Work. Known rejections are returned; uncertain effects abort.
+        // The runner already correlated this RPC with the confirmed round.
+        // Validate workspace permissions again; uncertain effects abort.
         if let Err(error)=self.validate(&name,&args){
             return Ok(json!({"ok":false,"message":error.to_string()}))
         }
