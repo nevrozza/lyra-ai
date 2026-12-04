@@ -278,7 +278,7 @@ The owner UI now provides the same pair/revoke actions; the terminal commands re
 After authentication the client must send `Projects` as its first RPC
 (within 30 seconds), containing zero to 64 previously locally approved
 projects with stable IDs, names and canonical workspace strings. The host
-reconciles an isolated catalog under `paired-projects/<authenticated-device-id>`
+reconciles an isolated catalog under `data/connections/paired-projects/<authenticated-device-id>`
 and sends an OK acknowledgement with numeric project ID mappings after initialization. The client must
 wait for that acknowledgement before forwarding MCP. The initial manifest may be extended in that epoch; removals or changes to existing bindings require reconnect. The host
 never interprets remote paths as local files. Removed IDs remain tombstones;
@@ -1079,7 +1079,7 @@ verification, including certificate trust and port conflicts, is required.
 ### Permanent local server and optional remote access (current design)
 
 The local dashboard and MCP are always available. The Devices panel controls
-an independent authenticated listener; its setting is saved in `remote-access.json`.
+an independent authenticated listener; its setting is saved in `data/connections/remote-access.json`.
 Connection and disconnection never switch the local project catalog. The optional
 client project view is explicitly selected and tied to the current connection epoch.
 Provider services, model settings and admission are shared, while project stores,

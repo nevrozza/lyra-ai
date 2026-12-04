@@ -489,7 +489,7 @@ pub(super) async fn run_chat(runtime:&Runtime,handle:Handle,project:&str,chat:&s
     check:Check,stop:&AtomicBool,publish:impl FnMut(&Output))->io::Result<Output>{
     if !identity(project)||!identity(chat){return Err(invalid("Invalid Pi chat identity"))}
     let context_tokens=negotiate(&handle,project,model,false,&check,stop).await?;
-    let base=crate::data_directory().join("pi-sessions");private_dir(&base)?;
+    let base=crate::data_directory().join("pi/pi-sessions");private_dir(&base)?;
     let project_dir=base.join(project);private_dir(&project_dir)?;
     let chat_dir=project_dir.join(chat);private_dir(&chat_dir)?;
     let checkpoint_path=chat_dir.join("checkpoint.json");

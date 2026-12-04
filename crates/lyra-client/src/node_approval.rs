@@ -38,7 +38,7 @@ fn invalid(message: impl Into<String>) -> io::Error {
 }
 
 fn directory() -> io::Result<PathBuf> {
-    let dir = crate::data_directory().join("node-approvals");
+    let dir = crate::data_directory().join("projects/node-approvals");
     fs::create_dir_all(&dir)?;
     let meta = fs::symlink_metadata(&dir)?;
     if !meta.is_dir() || meta.file_type().is_symlink() {

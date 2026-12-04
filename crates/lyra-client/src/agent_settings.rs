@@ -42,12 +42,13 @@ impl Settings{
         Ok(RunContext{global:self.global()?,role,catalog,names})
     }
     pub(super) fn open(data:&Path)->io::Result<Self>{
+        let data=crate::private_child(data,"agents")?;
         let skills=skills::Store::new(data.join("skills"));skills.install_defaults()?;
         let agents=data.join("AGENTS.md");
         // Preserve the owner's edits, including an intentionally empty file.
         match fs::symlink_metadata(&agents){
             Err(e) if e.kind()==io::ErrorKind::NotFound=>{
-                let mut file=tempfile::NamedTempFile::new_in(data)?;
+                let mut file=tempfile::NamedTempFile::new_in(&data)?;
                 file.write_all(DEFAULT_AGENTS.as_bytes())?;
                 match file.persist_noclobber(&agents){Ok(_)=>{},Err(e) if e.error.kind()==io::ErrorKind::AlreadyExists=>{},Err(e)=>return Err(e.error)}
             },
@@ -146,9 +147,28 @@ async fn probe_mcp(State(state):State<Arc<StateData>>,headers:HeaderMap,Json(inp
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn ignores_old_agent_paths(){
+        let dir=tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("AGENTS.md"),"old instructions").unwrap();
+        fs::write(dir.path().join("mcp-servers.json"),"old config").unwrap();
+        fs::create_dir(dir.path().join("skills")).unwrap();
+        let settings=Settings::open(dir.path()).unwrap();
+        assert_eq!(read_agents(&settings.agents).unwrap(),DEFAULT_AGENTS);
+        assert_eq!(fs::read_to_string(dir.path().join("AGENTS.md")).unwrap(),"old instructions");
+        assert!(dir.path().join("agents/skills/lyra-implement/SKILL.md").is_file());
+    }
+    #[cfg(unix)]
+    #[test]fn rejects_redirected_agent_directory(){
+        let dir=tempfile::tempdir().unwrap();
+        let other=tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(other.path(),dir.path().join("agents")).unwrap();
+        assert!(Settings::open(dir.path()).is_err());
+    }
     #[test]fn initializes_defaults_without_resetting_global_instructions(){
         let dir=tempfile::tempdir().unwrap();
         let settings=Settings::open(dir.path()).unwrap();
+        assert_eq!(settings.agents,dir.path().canonicalize().unwrap().join("agents/AGENTS.md"));
+        assert!(!dir.path().join("AGENTS.md").exists());
         assert_eq!(read_agents(&settings.agents).unwrap(),DEFAULT_AGENTS);
         save_agents(&settings.agents,"custom").unwrap();
         drop(settings);

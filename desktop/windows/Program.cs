@@ -229,7 +229,7 @@ internal sealed class ClientTray : ApplicationContext
                 case "LYRA_MENU_UPDATE":await CheckUpdates();break;
                 case "LYRA_MENU_RESTART":await RestartClient();break;
                 case "LYRA_MENU_LOGS":
-                    using(Process.Start(new ProcessStartInfo(Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"..","data"))){UseShellExecute=true})){}
+                    using(Process.Start(new ProcessStartInfo(Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"..","data","logs"))){UseShellExecute=true})){}
                     break;
                 case "LYRA_MENU_QUIT":await Quit();break;
             }

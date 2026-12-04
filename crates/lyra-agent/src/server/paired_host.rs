@@ -64,17 +64,17 @@ pub(super) struct Access {
 }
 impl Access {
     pub(super) fn new(options: Options, data: PathBuf, local: Arc<App>) -> Self {
-        client_connection::init_connection_log(&data);
+        client_connection::init_connection_log(&data.join("logs"));
         Self { options, data, dashboard: Arc::new(Dashboard::new()), local, state: Mutex::default() }
     }
 
-    fn path(&self) -> PathBuf { self.data.join("remote-access.json") }
+    fn path(&self) -> PathBuf { self.data.join("connections/remote-access.json") }
     fn save(&self, config: Config) -> io::Result<()> {
         lyra_workspace::storage::write_json(&self.path(), &config)
     }
     fn identity(&self, state: &mut State) -> io::Result<(Arc<HostStore>, Arc<Host>)> {
         if let Some(identity) = &state.identity { return Ok(identity.clone()); }
-        let (store, host) = HostStore::open(&self.data)?;
+        let (store, host) = HostStore::open(&self.data.join("connections"))?;
         let identity = (Arc::new(store), Arc::new(host));
         state.identity = Some(identity.clone());
         Ok(identity)
@@ -100,7 +100,7 @@ impl Access {
             state.config = config;
             // Keep the existing identity (and a failed revocation's blocked
             // state) for the entire process, even while the port is closed.
-            if self.data.join("client-host").exists() {
+            if self.data.join("connections/client-host").exists() {
                 if let Err(error) = self.identity(&mut state) { state.error = Some(error.to_string()); }
             }
         }
@@ -189,7 +189,7 @@ impl Access {
             HostStatus::Stopped => "stopped",
         });
         let devices=state.identity.as_ref().map_or_else(Vec::new,|(_,host)|host.paired_devices().into_iter().map(|id|{
-            let path=self.data.join("paired-projects").join(&id).join("device-name.json");
+            let path=self.data.join("connections/paired-projects").join(&id).join("device-name.json");
             let name=std::fs::read(path).ok().and_then(|bytes|serde_json::from_slice::<String>(&bytes).ok())
                 .filter(|name|lyra_protocol::client_link::valid_device_name(name));
             let epoch=if blocked{None}else{self.dashboard.epoch_for(&id)};
@@ -308,7 +308,7 @@ async fn serve_epoch(mut link: HostLink, data: &Path, host: Arc<Host>, local: &A
     if local.task.borrow().closed(){handle.close();return Ok(())}
     // No remote App, Pi runtime, project store or queue. All physical
     // resource admission uses the ordinary host's shared engine state.
-    let directory=data.join("paired-projects").join(&device);
+    let directory=data.join("connections/paired-projects").join(&device);
     std::fs::create_dir_all(&directory)?;
     let _epoch=dashboard.install_epoch(&device)?;
     dashboard.attach(&device,handle.clone());

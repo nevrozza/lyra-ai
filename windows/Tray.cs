@@ -160,7 +160,7 @@ namespace LyraTray
         // replaces the child just to change network access.
         private void ReadLegacyRemoteAddress()
         {
-            if (File.Exists(Path.Combine(localData, "remote-access.json"))) return;
+            if (File.Exists(Path.Combine(localData, "connections", "remote-access.json"))) return;
             using (var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(LauncherKey))
             {
                 object mode = key == null ? null : key.GetValue("RunMode", null, Microsoft.Win32.RegistryValueOptions.DoNotExpandEnvironmentNames);
@@ -513,7 +513,7 @@ namespace LyraTray
             arguments = "--port " + port;
             arguments += modelArgument +
                 " --startup-log \"" + Path.Combine(startupDirectory, "startup.log") + "\"";
-            if (!File.Exists(Path.Combine(localData, "remote-access.json")) && !string.IsNullOrEmpty(legacyRemoteAddress))
+            if (!File.Exists(Path.Combine(localData, "connections", "remote-access.json")) && !string.IsNullOrEmpty(legacyRemoteAddress))
                 arguments += " --paired-listen " + legacyRemoteAddress + ":" + ComputePort;
             arguments += " --internal-supervisor-dir \"" + signals.DirectoryPath + "\"";
             Console.WriteLine("Starting Lyra AI...");

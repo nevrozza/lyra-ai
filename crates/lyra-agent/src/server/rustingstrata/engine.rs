@@ -29,7 +29,7 @@ pub(super) struct Settings {
 
 impl Settings {
     pub(super) fn load(data: &Path) -> io::Result<Self> {
-        match fs::File::open(data.join("rustingstrata.json")) {
+        match fs::File::open(data.join("settings/rustingstrata.json")) {
             Ok(file) => Ok(serde_json::from_reader(file)?),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
             Err(error) => Err(error),
@@ -55,7 +55,7 @@ impl Settings {
                 "Укажи абсолютный путь к существующей папке моделей.".into(),
             ));
         }
-        lyra_workspace::storage::write_json(&data.join("rustingstrata.json"), self).map_err(storage_error)
+        lyra_workspace::storage::write_json(&data.join("settings/rustingstrata.json"), self).map_err(storage_error)
     }
 
     pub(super) fn executable_path(&self) -> Option<PathBuf> {
@@ -143,8 +143,8 @@ impl State {
         check_executable(&executable)?;
         let directory = settings.models_directory();
         fs::create_dir_all(&directory).map_err(storage_error)?;
-        fs::create_dir_all(data).map_err(storage_error)?;
-        let log = fs::File::create(data.join("rustingstrata.log")).map_err(storage_error)?;
+        fs::create_dir_all(data.join("logs")).map_err(storage_error)?;
+        let log = fs::File::create(data.join("logs/rustingstrata.log")).map_err(storage_error)?;
         let stderr = log.try_clone().map_err(storage_error)?;
         let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(storage_error)?;
         let address = socket.local_addr().map_err(storage_error)?;
@@ -394,7 +394,7 @@ async fn request(
             status,
             url,
             error: state.error.clone(),
-            log: models.data.join("rustingstrata.log"),
+            log: models.data.join("logs/rustingstrata.log"),
         }))
     })
     .await
