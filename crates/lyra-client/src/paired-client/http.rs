@@ -72,6 +72,8 @@ pub(super) fn routes(state: Shared) -> Router {
         .route("/local/node-duties", post(set_node_duties))
         .route("/local/worker-grant",post(set_worker_grant))
         .route("/local/project-parallel",post(set_project_parallel))
+        .route("/local/project-settings",post(set_project_settings))
+        .route("/local/webui-project-mode",post(set_webui_project_mode))
         .route("/local/client-queue/cancel",post(cancel_client_assignment))
         .route("/local/client-queue/abandon-api",post(abandon_api_assignment))
         .route("/local/api-connections",post(add_api_connection))
@@ -446,10 +448,30 @@ async fn set_project_parallel(State(state):State<Shared>,Json(input):Json<Projec
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ProjectSettingsInput{client_project_id:String,name:String,native_checks:bool}
+async fn set_project_settings(State(state):State<Shared>,Json(input):Json<ProjectSettingsInput>)->Result<StatusCode,ApiError>{
+    let _lock=state.pairing_lock.lock().await;
+    state.projects.set_settings(&input.client_project_id,&input.name,input.native_checks).map_err(failed)?;
+    for control in all_controllers(&state){if let Some(handle)=control.handle(){handle.close();}}
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WebuiProjectMode{client_project_id:String,node_id:String,mode:String}
+async fn set_webui_project_mode(State(state):State<Shared>,Json(input):Json<WebuiProjectMode>)->Result<StatusCode,ApiError>{
+    if !state.webui_session.contains(&input.node_id){return Err(failed("Unknown Open WebUI session"))}
+    state.projects.set_webui_mode(&input.client_project_id,&input.node_id,&input.mode).map_err(failed)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct NodeDutiesInput { client_project_id: String, node_id: String, duties: String }
 
 async fn set_node_duties(State(state): State<Shared>, Json(input): Json<NodeDutiesInput>) -> Result<Json<Value>, ApiError> {
-    if !all_controllers(&state).any(|control| {let view=control.view.borrow(); !view.busy && view.node_id.as_deref()==Some(input.node_id.as_str())}) {
+    if !all_controllers(&state).any(|control| {let view=control.view.borrow(); view.node_id.as_deref()==Some(input.node_id.as_str())})
+        && !state.api_catalog.contains(&input.node_id) && !state.webui_session.contains(&input.node_id) {
         return Err((StatusCode::CONFLICT,"Execution node changed; refresh the client".into()));
     }
     let duties = state.projects.set_node_duties(&input.client_project_id,&input.node_id,&input.duties).map_err(failed)?;

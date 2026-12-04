@@ -77,10 +77,14 @@ fn initialize_locked() -> io::Result<State> {
     match read() {
         Ok(state) => Ok(state),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            // An uninitialized or missing gate is closed, including after
-            // an upgrade. Only the local owner may explicitly enable it.
-            // A missing state during an admitted session is NOT initialization.
-            let state = new_state(true)?;
+            // A genuinely new Client has no project grants to activate.
+            // Existing registries (including unreadable ones) retain fail-closed
+            // behavior if the gate is missing. Never reopen a saved pause.
+            let blocked=match fs::symlink_metadata(directory()?.join("client-projects.json")){
+                Err(error) if error.kind()==io::ErrorKind::NotFound=>false,
+                _=>true,
+            };
+            let state = new_state(blocked)?;
             write(&state)?;
             Ok(state)
         }

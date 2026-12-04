@@ -2,41 +2,66 @@ import {confirmAction} from '../components/confirm';
 import {useState} from 'react';
 import {useClientAction,useStatus,currentStatus} from './state';
 import {Switch} from '../components/Switch';
-import {ClientNodeDuties} from './NodeDuties';
-import {ClientTaskQueue} from './ClientTaskQueue';
-import {orphanProjectIds} from './project-queue';
-import type {Status,ProjectApproval,CommandApproval} from './types';
-export function ClientProjects({status}:{status?:Status}){
-  const action=useClientAction('projects');
-  const [editing,setEditing]=useState<string>();
-  const dutyProject=status?.projects.find(p=>p.id===editing&&p.enabled);
-  const [root,setRoot]=useState(''),[name,setName]=useState(''),[checks,setChecks]=useState(false);
-  const disabled=!status||action.pending;
-  return <section className="panel"><header className="panel-header"><h2>Проекты</h2><span className="secondary">{status?.projects.length??'—'} · файлы на этом устройстве</span></header>
-    <div className="panel-body react-editor-body">
-      {status?.projects.map(project=><div key={project.id} className="client-item"><div className="client-item-title"><strong>{project.name}</strong><span className="secondary">{project.enabled?'Разрешён':'Отключён'}</span></div><code>{project.root}</code>
-        {project.issue&&<p className="settings-feedback" data-error="true">{project.issue}</p>}
-        {project.native_checks&&<p className="secondary">Проверки с подтверждением</p>}
-        {project.enabled&&!project.issue&&<Switch label="Параллельное исполнение" checked={project.parallel_allowed??true} onChange={enabled=>void action.perform('/local/project-parallel',{client_project_id:project.id,enabled})} disabled={disabled||!!status.client_queue?.some(b=>b.client_project_id===project.id&&b.tasks.some(t=>['queued','running','attention','unknown'].includes(t.status)))} help="Независимые задачи могут выполняться на разных нодах. Отключение запрещает новые параллельные графы. Режим меняется после завершения или сверки очереди проекта."/>}
-        {project.enabled&&!project.issue&&((status.execution_nodes??[]).some(n=>n.kind==='computer')||!!status.api_connections?.length||!!status.webui_session?.node_id)&&<details><summary>Разрешения нод</summary>
-          {(status.execution_nodes??[]).filter(n=>n.kind==='computer').map(node=><Switch key={node.id} label={node.name} checked={!!project.worker_nodes?.includes(node.id)} disabled={disabled||!!status.compute_nodes?.some(c=>c.node_id===node.id&&(c.pairing_busy||c.failed_cleanup))} onChange={async enabled=>{if(await confirmAction(enabled?'Разрешить этой ноде работу с проектом?':'Отозвать разрешение и остановить текущие рабочие сессии?'))void action.perform('/local/worker-grant',{client_project_id:project.id,node_id:node.id,enabled});}}/>)}
-          {(status.api_connections??[]).map(api=><Switch key={api.id} label={api.name} checked={project.api_grants?.includes(api.id)??false} disabled={disabled} help="Внешний API может получать данные проекта, глобальные инструкции и включённые скиллы." onChange={async enabled=>{if(await confirmAction(enabled?'Разрешить передачу данных этого проекта, глобальных инструкций и включённых скиллов на '+api.base_url+' и изменение файлов в режиме Work?':'Отозвать доступ API к проекту? Уже отправленные данные отозвать нельзя.'))void action.perform('/local/api-project-grant',{client_project_id:project.id,api_id:api.id,enabled});}}/>)}
-          {status.webui_session?.node_id&&<Switch label="Open WebUI · Chat" checked={project.api_grants?.includes(status.webui_session.node_id)??false} disabled={disabled} help="Текст диалога и глобальные инструкции, без доступа к файлам проекта." onChange={async enabled=>{const session=status.webui_session;if(!session?.node_id)return;if(await confirmAction(enabled?'Разрешить отправку текста диалога и глобальных инструкций на '+session.origin+' через текущую сессию Open WebUI?':'Отозвать разрешение Open WebUI? Уже отправленные данные отозвать нельзя.'))void action.perform('/local/api-project-grant',{client_project_id:project.id,api_id:session.node_id,enabled});}}/>}
-          {status.webui_session?.node_id&&project.api_grants?.includes(status.webui_session.node_id)&&<Switch label="Open WebUI · Work" checked={project.webui_work_grant===status.webui_session.node_id} disabled={disabled} help="Разрешает передачу данных проекта на сервер и защищённое изменение файлов. Только модели с пройденным tool calling." onChange={async enabled=>{const session=status.webui_session;if(!session?.node_id)return;if(await confirmAction(enabled?'Разрешить передачу данных проекта, глобальных инструкций, включённых скиллов и изменение файлов через '+session.origin+'?':'Отозвать разрешение Work и остановить текущие рабочие сессии?'))void action.perform('/local/api-project-grant',{client_project_id:project.id,api_id:session.node_id,enabled,work:true});}}/>}
-        </details>}
-        <div className="react-composer-actions">{project.enabled&&!!status.execution_nodes?.length&&<button className="unload" disabled={disabled||status.compute_nodes?.some(n=>n.pairing_busy)} onClick={()=>setEditing(project.id)}>Обязанности нод</button>}{(!project.enabled||project.issue)&&<button disabled={disabled} onClick={()=>void action.perform('/local/projects',{root:project.root,native_checks:project.native_checks})}>{project.enabled?'Проверить и включить':'Включить'}</button>}
-        {project.enabled&&<button className="unload" disabled={disabled} onClick={async()=>{if(await confirmAction('Отключить проект? Текущая удалённая работа будет остановлена.'))void action.perform('/local/projects/'+encodeURIComponent(project.id)+'/disable',{});}}>Отключить</button>}</div><ClientTaskQueue status={status} projectId={project.id}/></div>)}
-      {status&&orphanProjectIds(status.client_queue??[],status.projects.map(p=>p.id)).map(id=><ClientTaskQueue key={id} status={status} projectId={id} orphan/>)}
-      {!status?.projects.length&&<p className="secondary">{status?'Нет проектов.':'Нет актуальных данных.'}</p>}
-      <details><summary>Добавить проект</summary><form className="react-editor-body" onSubmit={async e=>{e.preventDefault();if(disabled||!root.trim())return;if((await action.perform('/local/projects',{root:root.trim(),name:name.trim()||null,native_checks:checks})).ok){setRoot('');setName('');setChecks(false);}}}>
-        <label>Папка проекта<input type="text" value={root} onChange={e=>setRoot(e.target.value)} placeholder="/Users/me/Code/project"/></label>
-        <label>Название<input type="text" value={name} maxLength={120} onChange={e=>setName(e.target.value)}/></label>
-        <Switch label="Проверки с подтверждением" checked={checks} onChange={setChecks} help="Каждая нативная команда требует разрешения."/>
-        <button type="submit" disabled={disabled||!root.trim()}>Добавить проект</button></form></details>
-      <p className="secondary">Проекты и обязанности сохраняются на этом устройстве, даже без соединения с ПК. Codex может создать новую папку сам; существующая папка требует подтверждения.</p>
-      {status&&dutyProject&&!!status.execution_nodes?.length&&<ClientNodeDuties key={dutyProject.id} status={status} project={dutyProject} onClose={()=>setEditing(undefined)}/>}
-      {action.error&&<p className="settings-feedback" data-error="true">{action.error}</p>}
-    </div></section>;
+import {Dialog} from '../components/Dialog';
+import type {Status,Project,ProjectApproval,CommandApproval} from './types';
+
+export function CreateProjectDialog({onClose,onCreated}:{onClose():void;onCreated(id:string):void}){
+ const action=useClientAction('projects');
+ const [root,setRoot]=useState(''),[name,setName]=useState(''),[checks,setChecks]=useState(false);
+ return <Dialog title="Добавить проект" busy={action.pending} onClose={onClose}>
+  <form className="react-editor-body" onSubmit={async e=>{e.preventDefault();if(!root.trim()||action.pending)return;const result=await action.perform<{client_id:string}>('/local/projects',{root:root.trim(),name:name.trim()||null,native_checks:checks});if(result.ok)onCreated(result.data.client_id);}}>
+   <label>Папка на этом устройстве<input required value={root} onChange={e=>setRoot(e.target.value)} placeholder="/Users/me/Code/project"/></label>
+   <label>Название<input value={name} onChange={e=>setName(e.target.value)} maxLength={120} placeholder="Имя папки по умолчанию"/></label>
+   <Switch label="Нативные проверки с подтверждением" checked={checks} onChange={setChecks} disabled={action.pending} help="Только защищённые проверки. Каждая команда требует отдельного разрешения."/>
+   <p className="secondary">Проект и история остаются на Client. Выбери разрешённые ноды в настройках проекта после создания.</p>
+   {action.error&&<p className="settings-feedback" data-error="true">{action.error}</p>}
+   <div className="react-composer-actions"><button type="submit" disabled={action.pending||!root.trim()}>Добавить</button><button type="button" className="unload" disabled={action.pending} onClick={onClose}>Отмена</button></div>
+  </form>
+ </Dialog>;
+}
+
+export function ProjectSettingsDialog({status,project,onClose}:{status:Status;project:Project;onClose():void}){
+ const action=useClientAction('projects');
+ const [name,setName]=useState(project.name),[checks,setChecks]=useState(project.native_checks);
+ const [drafts,setDrafts]=useState<Record<string,string>>({});
+ const busy=action.pending;
+ const unsettled=!!status.client_queue?.some(b=>b.client_project_id===project.id&&b.tasks.some(t=>['queued','running','attention','unknown'].includes(t.status)));
+ const nodes=status.execution_nodes??[];
+ const editable=project.enabled&&!project.issue;
+ const dirty=name.trim()!==project.name||checks!==project.native_checks||Object.entries(drafts).some(([id,value])=>value.trim()!==(project.node_duties?.[id]??''));
+ function close(){if(!dirty||window.confirm('Закрыть без сохранения изменений?'))onClose();}
+ return <Dialog title="Настройки проекта" busy={busy} onClose={close} className="client-project-settings">
+  <label>Название<input value={name} disabled={!editable||busy} maxLength={120} onChange={e=>setName(e.target.value)}/></label>
+  <div><span className="secondary">Рабочая папка</span><code className="client-code">{project.root}</code></div>
+  {project.issue&&<p className="settings-feedback" data-error="true">{project.issue}</p>}
+  {editable&&<>
+   <Switch label="Нативные проверки с подтверждением" checked={checks} disabled={busy} onChange={setChecks} help="Только защищённые проверки на Client; каждая команда требует подтверждения."/>
+   <button className="unload" disabled={busy||!name.trim()||(name.trim()===project.name&&checks===project.native_checks)} onClick={async()=>{if(checks!==project.native_checks&&!await confirmAction('Изменение политики проверок остановит текущие рабочие сессии. Продолжить?'))return;await action.perform('/local/project-settings',{client_project_id:project.id,name:name.trim(),native_checks:checks});}}>Сохранить параметры</button>
+   <Switch label="Параллельная работа нод" checked={project.parallel_allowed??true} disabled={busy||unsettled} onChange={enabled=>void action.perform('/local/project-parallel',{client_project_id:project.id,enabled})} help="Независимые ветки могут выполняться одновременно на разных нодах."/>
+   <h3>Ноды проекта</h3><p className="secondary">Разрешения определяют доступ. Обязанности — необязательная рекомендация оркестратору, а не ограничение.</p>
+   {!nodes.length&&<p className="secondary">Подключи ноду, чтобы назначить ей доступ и обязанности.</p>}
+   {nodes.map(node=>{
+    const pc=node.kind==='computer',webui=node.kind==='webui',granted=pc?!!project.worker_nodes?.includes(node.id):!!project.api_grants?.includes(node.id);
+    const webMode=!granted?'none':project.webui_work_grant===node.id?'work':'chat';
+    const value=drafts[node.id]??project.node_duties?.[node.id]??'';
+    const valid=new TextEncoder().encode(value.trim()).length<=8000&&!value.includes('\0');
+    const changed=value.trim()!==(project.node_duties?.[node.id]??'');
+    const locked=busy||(pc&&!!status.compute_nodes?.some(c=>c.node_id===node.id&&(c.pairing_busy||c.failed_cleanup)));
+    return <section className="client-project-node" key={node.id}>
+     <div className="client-item-title"><strong>{node.name}</strong><span className="secondary">{node.status==='ready'?'Подключена':'Не готова'}</span></div>
+     {webui?<label>Доступ<select value={webMode} disabled={locked} onChange={async e=>{const mode=e.target.value;if(!await confirmAction(mode==='none'?'Отозвать доступ Open WebUI? Уже отправленные данные не отзываются.':mode==='chat'?'Разрешить передачу текста диалога и инструкций на сервер Open WebUI? Work будет запрещён.':'Разрешить Chat и передачу данных проекта, инструкций и скиллов на сервер Open WebUI, а также защищённые изменения файлов через Work?'))return;void action.perform('/local/webui-project-mode',{client_project_id:project.id,node_id:node.id,mode});}}><option value="none">Запрещено</option><option value="chat">Chat</option><option value="work">Chat + Work</option></select></label>:<Switch label={pc?'Доступ к проекту':'Передача данных и Work'} checked={granted} disabled={locked} onChange={async enabled=>{if(!await confirmAction(enabled?(pc?'Разрешить этой ноде работу с проектом?':'Разрешить отправку данных проекта, глобальных инструкций и скиллов внешнему API, включая изменения файлов в Work?'):'Отозвать доступ ноды и остановить текущие сессии?'))return;void action.perform(pc?'/local/worker-grant':'/local/api-project-grant',pc?{client_project_id:project.id,node_id:node.id,enabled}:{client_project_id:project.id,api_id:node.id,enabled});}}/>}
+     <label>Обязанности для оркестратора<textarea rows={2} placeholder="Без специализации" value={value} disabled={locked} onChange={e=>setDrafts(old=>({...old,[node.id]:e.target.value}))}/></label>
+     <div className="react-composer-actions"><button className="unload" disabled={locked||!changed||!valid} onClick={async()=>{const result=await action.perform<{duties:string}>('/local/node-duties',{client_project_id:project.id,node_id:node.id,duties:value.trim()});if(result.ok)setDrafts(old=>{const next={...old};delete next[node.id];return next;});}}>Сохранить обязанности</button>{!valid&&<span className="secondary">Максимум 8000 байт</span>}</div>
+    </section>;
+   })}
+  </>}
+  <div className="react-composer-actions">
+   {project.enabled?<button className="unload" disabled={busy} onClick={async()=>{if(await confirmAction('Отключить проект и отозвать разрешения нод? Файлы и чаты сохранятся.')){const r=await action.perform('/local/projects/'+encodeURIComponent(project.id)+'/disable',{});if(r.ok)onClose();}}}>Отключить проект</button>:null}
+   {(!project.enabled||project.issue)&&<button className="unload" disabled={busy} onClick={()=>void action.perform('/local/projects',{root:project.root,native_checks:project.native_checks})}>{project.enabled?'Проверить и включить':'Включить проект'}</button>}
+   <button className="unload" disabled={busy} onClick={close}>Закрыть</button>
+  </div>
+  {action.error&&<p className="settings-feedback" data-error="true" role="alert">{action.error}</p>}
+ </Dialog>;
 }
 function visibleCommand(value:string){return value.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu,char=>char==='\n'?char:'\\u{'+char.codePointAt(0)!.toString(16)+'}');}
 export function ClientApprovals({status,visible,compact=false}:{status?:Status;visible:boolean;compact?:boolean}){

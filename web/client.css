@@ -296,3 +296,12 @@
 .client-mcp-actions .client-sidebar-copy{display:inline-flex;align-items:center;gap:6px;border-color:transparent;background:transparent;color:var(--muted);font-size:.82rem;white-space:normal;text-align:left;}
 .client-mcp-actions .client-sidebar-copy:hover:not(:disabled){color:var(--text);background:var(--surface-hover);border-color:transparent;}
 .client-sidebar-copy svg{flex:none;}
+
+.client-project-tree-row{display:flex;align-items:center;gap:4px;min-width:0;}
+.client-project-tree-row>.client-local-project-name{flex:1;min-width:0;}
+.client-project-options{flex:none;padding:3px 8px;line-height:1.5;}
+.client-project-settings{width:min(600px,calc(100vw - 24px));}
+.client-project-node{display:grid;gap:8px;padding:12px;border:1px solid var(--line-subtle);border-radius:8px;min-width:0;}
+.client-project-node label{display:grid;gap:5px;min-width:0;}
+.client-project-node textarea{resize:vertical;}
+.client-work-paused{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:9px 12px;border:1px solid var(--line-subtle);border-radius:8px;color:var(--muted);font-size:.82rem;}
