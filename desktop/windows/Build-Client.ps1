@@ -91,26 +91,7 @@ try {
         $changes = & git.exe -C $root status --porcelain --untracked-files=no
         if ($LASTEXITCODE -eq 0 -and !$changes) {
             $head = & git.exe -C $root rev-parse --verify HEAD
-            if ($LASTEXITCODE -eq 0 -and $head -cmatch '^[0-9a-f]{40}
-    if (Get-Process -Name 'LyraClient','lyra-client' -ErrorAction SilentlyContinue) {
-        throw 'Quit Lyra Client from the tray before replacing the build.'
-    }
-    Publish-Bundle $app $bundle
-    Set-Content -LiteralPath (Join-Path $target 'Start-Client.cmd') -Encoding ASCII -Value '@echo off', 'start "" "%~dp0bin\LyraClient.exe"'
-    Write-Host "Built: $bundle\LyraClient.exe"
-    # Build and shortcut share the same portable directory.
-    $shell = New-Object -ComObject WScript.Shell
-    $shortcut = $shell.CreateShortcut((Join-Path $target 'Lyra Client.lnk'))
-    $shortcut.TargetPath = Join-Path $target 'Start-Client.cmd'
-    $shortcut.IconLocation = (Join-Path $bundle 'LyraClient.exe') + ',0'
-    $shortcut.WorkingDirectory = $target
-    $shortcut.Save()
-    Write-Host "Shortcut: $target\Lyra Client.lnk"
-} finally {
-    Pop-Location
-    if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
-}
-) { $revision = $head }
+            if ($LASTEXITCODE -eq 0 -and $head -cmatch '^[0-9a-f]{40}$') { $revision = $head }
         }
     }
     Set-Content -LiteralPath (Join-Path $app 'source-revision.txt') -Value ([string]$revision) -Encoding ASCII
