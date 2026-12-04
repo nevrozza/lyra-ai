@@ -23,3 +23,12 @@ test('truncated edit preview retains a partial replacement when possible',()=>{
  assert.equal(view.edit?.replacements[0]?.after,'new incomplete');
  assert.equal(view.edit?.replacements[0]?.truncated,true);
 });
+
+test('live edit follows the newest replacement field',()=>{
+ const first=livePreview({name:'edit',preview:'{"path":"a.rs","edits":[{"oldText":"a","newText":"b'});
+ assert.equal(first.text,'b');assert.equal(first.label,'Стало');
+ const second=livePreview({name:'edit',preview:'{"path":"a.rs","edits":[{"oldText":"a","newText":"b"},{"oldText":"c","newText":"d'});
+ assert.equal(second.text,'d');assert.equal(second.label,'Стало');
+ const before=livePreview({name:'edit',preview:'{"edits":[{"oldText":"a","newText":"b"},{"oldText":"c'});
+ assert.equal(before.text,'c');assert.equal(before.label,'Было');
+});

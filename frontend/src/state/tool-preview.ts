@@ -24,10 +24,13 @@ function parseArgs(raw:string):Record<string,unknown>|undefined {
 export function livePreview(tool:{name:string;target?:string;preview?:string}){
   const raw=tool.preview??'';
   const target=tool.target||partialString(raw,'path')||'';
-  const before=tool.name==='edit'?partialString(raw,'oldText'):undefined;
-  const after=tool.name==='edit'?partialString(raw,'newText'):undefined;
-  const text=tool.name==='write'?partialString(raw,'content')??'':tool.name==='edit'?after??before??'':raw;
-  return {target,text,label:tool.name==='write'?'Содержимое файла':tool.name==='edit'?(after!==undefined?'Стало':'Было'):'Аргументы'};
+  // Follow the most recently emitted replacement field, including multi-edit
+  // calls, rather than freezing on the first oldText/newText pair.
+  const latest=tool.name==='edit'?[...raw.matchAll(/(?:^|[,{])\s*"(oldText|newText)"\s*:\s*"/g)].at(-1):undefined;
+  const field=latest?.[1] as 'oldText'|'newText'|undefined;
+  const replacement=field&&latest?.index!==undefined?partialString(raw.slice(latest.index),field):undefined;
+  const text=tool.name==='write'?partialString(raw,'content')??'':tool.name==='edit'?replacement??'':raw;
+  return {target,text,label:tool.name==='write'?'Содержимое файла':tool.name==='edit'?(field==='newText'?'Стало':'Было'):'Аргументы'};
 }
 export function savedPreview(tool:ToolTrace){
   const raw=tool.arguments??'';

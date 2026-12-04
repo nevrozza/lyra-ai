@@ -233,10 +233,11 @@ impl SseProgress{
         row["argument_bytes"]=json!(count);
         if row["preview_truncated"]==true{return}
         const LIMIT:usize=64*1024;
-        let mut preview=row["preview"].as_str().unwrap_or_default().to_owned();
-        let end=delta.floor_char_boundary(delta.len().min(LIMIT.saturating_sub(preview.len())));
-        preview.push_str(&delta[..end]);
-        row["preview"]=json!(preview);row["preview_truncated"]=json!(end<delta.len());
+        let end=if let Value::String(preview)=&mut row["preview"]{
+            let end=delta.floor_char_boundary(delta.len().min(LIMIT.saturating_sub(preview.len())));
+            preview.push_str(&delta[..end]);end
+        }else{0};
+        row["preview_truncated"]=json!(end<delta.len());
     }
     fn capture(&mut self,value:&Value){
         if !self.capture_files{return}
