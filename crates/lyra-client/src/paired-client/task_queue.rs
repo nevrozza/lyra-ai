@@ -209,7 +209,7 @@ impl Queue {
             if b.tasks.len()!=b.input.tasks.len()||!batches.insert((b.input.client_project_id.clone(),b.input.batch_id.clone())){return Err(invalid("Invalid saved batch"))}
             for t in &mut b.tasks {
                 if !project_id(&t.id)||!ids.insert(t.id.clone())||t.remote_task_ids.len()>16{return Err(invalid("Invalid saved task"))}
-                if t.phase==Phase::Running {t.phase=Phase::Unknown;t.error=Some(if t.remote_project_id.is_some(){"Client stopped during execution; inspect the original remote task before continuing"}else{"Client stopped during local execution; inspect project files before resolving this assignment. Never replay automatically."}.into());recovered=true;}
+                if t.phase==Phase::Running {t.phase=Phase::Unknown;t.error=Some("Client stopped during execution; inspect project files and any tool effects before owner resolution. Never replay automatically.".into());recovered=true;}
             }
         }
         if data.chats.len()>MAX_CHATS{return Err(invalid("Too many saved local chats"))}

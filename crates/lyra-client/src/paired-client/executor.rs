@@ -92,7 +92,10 @@ fn finish_local(queue:&Queue,id:&str,node:&str,adapter:&str,result:Result<io::Re
             }
             queue.record_api(id,node,completed,handoff,(!completed).then(||"Client response incomplete; inspect changes before any new assignment".into()))
         },
-        Ok(Err(error))=>queue.record_api(id,node,false,json!({"adapter":adapter,"assignment_id":id,"reason":"execution_failed"}),Some(format!("{error}; inspect project state, changes are not rolled back"))),
+        // Once the worker starts, even an ordinary I/O error can follow
+        // a committed mutation or owner-approved MCP side effect. Do not
+        // release this assignment as a normal failed/retryable task.
+        Ok(Err(error))=>queue.unknown(id,&format!("{error}; Client execution outcome is uncertain. Inspect project files and any tool effects before owner resolution. Do not replay.")),
         Err(_)=>queue.unknown(id,"Client worker terminated unexpectedly; inspect local files before owner resolution. Do not replay."),
     };
     queue.clear_progress(id);
@@ -102,6 +105,22 @@ fn finish_local(queue:&Queue,id:&str,node:&str,adapter:&str,result:Result<io::Re
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn interrupted_worker_requires_owner_resolution_before_new_work(){
+        let d=tempfile::tempdir().unwrap();let q=Queue::open(d.path()).unwrap();
+        let p="a".repeat(32);let n=format!("pc:{}","b".repeat(64));
+        let input=serde_json::from_value(json!({"client_project_id":p,"batch_id":"interrupted","tasks":[{"key":"a","node_id":n,"name":"A","model":"test","prompt":"Implement"}]})).unwrap();
+        q.enqueue_allowed(input,|_|true).unwrap();
+        let projects=std::collections::BTreeSet::from([p.clone()]);
+        let models=["test".into()];
+        let work=q.claim_pi(&n,&projects,&models,|_,_|true).unwrap().unwrap();
+        finish_local(&q,&work.id,&n,"pi",Ok(Err(io::Error::other("Link lost after write")))).unwrap();
+        assert_eq!(q.snapshot(Some(&p),None,false)[0]["tasks"][0]["status"],"unknown");
+        let next=serde_json::from_value(json!({"client_project_id":p,"batch_id":"next","tasks":[{"key":"b","node_id":n,"name":"B","model":"test","prompt":"Continue"}]})).unwrap();
+        q.enqueue_allowed(next,|_|true).unwrap();
+        assert!(q.claim_pi(&n,&projects,&models,|_,_|true).unwrap().is_none());
+        q.abandon_api(&work.id,|_|true).unwrap();
+        assert!(q.claim_pi(&n,&projects,&models,|_,_|true).unwrap().is_some());
+    }
     #[test]fn local_executor_requires_confirmed_completion(){
         let d=tempfile::tempdir().unwrap();let q=Queue::open(d.path()).unwrap();
         let p="a".repeat(32);let n=format!("pc:{}","b".repeat(64));
