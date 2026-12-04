@@ -31,9 +31,6 @@ async fn ready(app: &Arc<App>, block_failed: bool) -> Result<(Vec<Ready>, Option
                 scope.task.send_modify(Snapshot::projects_changed);
             }
             for task in scope.projects.ready_tasks()? {
-                if scope.compute.as_ref().is_some_and(|compute| !compute.has_root(task.project_id)) {
-                    continue;
-                }
                 tasks.push(Ready { app: scope.clone(), task });
             }
         }
@@ -105,8 +102,7 @@ async fn start_next(local: &Arc<App>) -> Result<()> {
         return Ok(());
     }
     let provider = ModelRef::parse(&task.job.model).map_err(invalid)?.provider;
-    let parallel = app.compute.is_none() && task.job.parallel && provider == Provider::Ollama;
-    if app.compute.is_some() && app.task.borrow().active_delegation_count() != 0 { return Ok(()); }
+    let parallel = task.job.parallel && provider == Provider::Ollama;
     let requested = task.job.input.as_ref().and_then(|input| input.context_tokens).map(NonZeroU32::get);
     let scope = |context_tokens| DelegationScope::Queued {
         session_id: task.project_session_id,

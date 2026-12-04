@@ -15,7 +15,6 @@ mod paired_metrics;
 mod paired_text;
 mod paired_engines;
 mod paired_host_ui;
-mod remote_workspaces;
 mod context_policy;
 mod execution;
 mod mcp;
@@ -23,7 +22,6 @@ mod tool_output;
 mod model_inspection;
 mod mcp_servers;
 mod models;
-mod node;
 mod ollama_service;
 mod engine_startup;
 mod pi;
@@ -53,13 +51,11 @@ use tokio::{
 use crate::{Options, benchmark, ollama, ram, run, telemetry};
 use lyra_workspace::sandbox;
 
-// The local app and an authenticated remote workspace keep independent
-// project IDs, task snapshots and execution authority. Physical engines and
-// their preferences belong to the process, not to a connection.
+// One local App owns project work and physical resources. Authenticated
+// paired inference reserves the same engine state without creating an App.
 struct App {
     host: String,
     lan_host: Option<String>,
-    compute: Option<node::Compute>,
     origin: String,
     task: watch::Sender<run::Snapshot>,
     delegation_quality: delegation_quality::Store,
@@ -111,12 +107,6 @@ impl App {
                 let state = app.task.borrow();
                 state.busy() || state.active_delegation_count() != 0
             })
-    }
-
-    fn other_scope_present(&self) -> bool {
-        self.shared.scopes.lock().expect("scope registry").iter()
-            .filter_map(Weak::upgrade)
-            .any(|app| !std::ptr::eq(self, app.as_ref()))
     }
 
     // Only aggregate physical activity across authorization domains.
@@ -177,7 +167,7 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
     let preferred_model = options.model.clone();
     let quality_file = data.join("delegation-quality.json");
     let shared = Shared::new(&options, &data)?;
-    let app = build_app(&options, data.clone(), host, lan_host, None, project_store, native_policy, quality_file, &shared)?;
+    let app = build_app(&options, data.clone(), host, lan_host, project_store, native_policy, quality_file, &shared)?;
     match app.projects.recover_tasks() {
         Ok(()) => app.queue_ready.store(true, std::sync::atomic::Ordering::Release),
         Err((_, error)) => eprintln!("Could not recover project tasks; local queue disabled until restart: {error}"),
@@ -281,7 +271,6 @@ fn build_app(
     data: PathBuf,
     host: String,
     lan_host: Option<String>,
-    compute: Option<node::Compute>,
     project_store: projects::Store,
     native_policy: Option<sandbox::Policy>,
     quality_file: PathBuf,
@@ -291,7 +280,6 @@ fn build_app(
         origin: format!("http://{host}"),
         host,
         lan_host,
-        compute,
         task: watch::channel(run::Snapshot::new(options.model.clone())).0,
         // Project/session IDs are only unique within their own catalog.
         delegation_quality: delegation_quality::Store::load(quality_file)?,
@@ -351,11 +339,6 @@ async fn local_only(State(app): State<Arc<App>>, request: Request, next: Next) -
     let peer = request.extensions().get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
         .map(|peer| peer.0.ip());
     if !peer.is_some_and(|ip| ip.is_loopback()) {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-    // Only the ordinary local App may mount this router. Remote RPC has
-    // its own authenticated dispatcher and never reaches owner HTTP.
-    if app.compute.is_some() {
         return StatusCode::FORBIDDEN.into_response();
     }
     let host = request.headers().get(header::HOST).and_then(|value| value.to_str().ok());

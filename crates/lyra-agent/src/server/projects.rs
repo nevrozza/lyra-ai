@@ -313,14 +313,7 @@ pub(super) fn set_group_context(app: &App, input: group_context::UpdateBrief) ->
 
 async fn list(State(app): State<Arc<App>>) -> Result<Json<Value>> {
     work(app, |app| {
-        let mut catalog = app.projects.catalog_summary()?;
-        if let Some(compute) = &app.compute {
-            let roots = compute.roots.read().expect("compute roots");
-            catalog.projects.retain(|project| roots.contains_key(&project.id));
-            for project in &mut catalog.projects {
-                project.name.clone_from(&roots[&project.id].name);
-            }
-        }
+        let catalog = app.projects.catalog_summary()?;
         let mut value = serde_json::to_value(catalog).map_err(storage)?;
         value["execution_nodes"] = execution_nodes(app);
         Ok(value)
@@ -332,19 +325,18 @@ async fn list(State(app): State<Arc<App>>) -> Result<Json<Value>> {
 // their own admission and guarded workspace transport before being exposed.
 pub(super) const COMPUTE_NODE: &str = "compute";
 
-pub(super) fn execution_nodes(app: &App) -> Value {
-    let paired = app.compute.is_some();
+pub(super) fn execution_nodes(_app: &App) -> Value {
     let settings = &crate::server::ai_settings::AI_SETTINGS;
     serde_json::json!([{
         "id": COMPUTE_NODE, "kind": "computer", "name": "Lyra Compute",
         "providers": ["ollama", "rustingstrata"],
         "parallel": {
-            "ollama_max_tasks": if paired { 1 } else { settings.parallel_project_tasks },
-            "ollama_max_models": if paired { 1 } else { settings.parallel_project_models },
+            "ollama_max_tasks": settings.parallel_project_tasks,
+            "ollama_max_models": settings.parallel_project_models,
             "rustingstrata_max_tasks": 1,
             "requires_resource_admission": true
         },
-        "workspace_mode": if paired { "paired" } else { "local" }
+        "workspace_mode": "local"
     }])
 }
 
@@ -367,9 +359,6 @@ fn validated_duties(node_id: &str, duties: &str) -> Result<String> {
 
 async fn update_node_duties(State(app): State<Arc<App>>, Json(input): Json<NodeDutiesUpdate>) -> Result<Json<Project>> {
     work(app, move |app| {
-        if app.compute.as_ref().is_some_and(|compute| !compute.has_root(input.project_id)) {
-            return Err((StatusCode::FORBIDDEN, "Project is not authorized".into()));
-        }
         let project = app.projects.set_node_duties(input)?;
         app.task.send_modify(crate::run::Snapshot::projects_changed);
         Ok(project.summary())

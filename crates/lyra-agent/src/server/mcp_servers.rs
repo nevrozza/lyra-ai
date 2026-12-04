@@ -26,7 +26,7 @@ pub(super) fn routes() -> Router<Arc<App>> {
 }
 
 fn require_local(app: &App) -> Result<(), Error> {
-    if app.lan_host.is_none() && app.compute.is_none() {
+    if app.lan_host.is_none() {
         return Ok(());
     }
     Err((

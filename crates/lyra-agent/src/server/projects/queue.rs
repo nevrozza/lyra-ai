@@ -750,16 +750,6 @@ pub(in crate::server) async fn await_tasks(
         }
         if tokio::time::Instant::now() >= deadline {
             snapshot.outcome.reason = AwaitReason::Timeout;
-            // Only paired Compute observations expose a volatile preview.
-            // Restrict it to the selected root or its workflow children.
-            if app.compute.is_some() {
-                let live = state.borrow();
-                snapshot.outcome.progress = snapshot.outcome.tasks.iter()
-                    .filter(|task| task.status == Status::Running
-                        && (snapshot.outcome.task_ids.contains(&task.project_session_id)
-                            || task.workflow_root_id.is_some_and(|id| snapshot.outcome.task_ids.contains(&id))))
-                    .find_map(|task| live.project_work_preview(task.project_session_id));
-            }
             return Ok(snapshot.outcome);
         }
         // Ignore token streaming, telemetry and unrelated watch updates.

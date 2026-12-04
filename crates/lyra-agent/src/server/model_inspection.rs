@@ -24,8 +24,7 @@ pub(super) struct Inspect {
 }
 
 pub(super) async fn inspect(app: Arc<App>, request: Inspect) -> Result<String, String> {
-    let compute=app.compute.is_some();
-    inspect_scope(app,request,compute).await
+    inspect_scope(app,request,false).await
 }
 pub(super) async fn inspect_paired(app:Arc<App>,request:Inspect)->Result<String,String>{
     inspect_scope(app,request,true).await

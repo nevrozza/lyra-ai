@@ -77,9 +77,7 @@ fn require_saved_chat(project: Option<u64>, chat: Option<u64>) -> Result<(u64, u
 }
 
 pub(super) fn report_phase(app: &App, id: u64, phase: RunPhase) {
-    if app.task.send_if_modified(|snapshot| snapshot.set_delegation_phase(id, phase)) && app.compute.is_some() {
-        lyra_protocol::client_connection::connection_log(&format!("host: delegation {id} phase {phase:?}"));
-    }
+    app.task.send_if_modified(|snapshot|snapshot.set_delegation_phase(id,phase));
 }
 
 pub(super) async fn run_pi(
@@ -96,11 +94,6 @@ pub(super) async fn run_pi(
         return Err(format!("Model is outside active routing profile: {}", request.model));
     }
     let (project_id, owner_id) = require_saved_chat(request.project_id, request.project_session_id)?;
-    if let Some(compute) = &app.compute {
-        if !compute.has_root(project_id) || request.workspace.is_some() {
-            return Err("COMPUTE_ONLY: remote project and workspace are pinned".into());
-        }
-    }
     // Direct chats must resolve their project scope under the same admission
     // lock as archive, mode/folder changes and queue reservations. Queued
     // workers already have their reservation and persisted Running state.
@@ -117,9 +110,6 @@ pub(super) async fn run_pi(
     })
     .await
     .map_err(|(_, error)| error)?;
-    if app.compute.is_some() && !task_project.project.folders.is_empty() {
-        return Err("COMPUTE_ONLY: refusing a project with local folders".into());
-    }
     if reserved.is_none() && task_project.project.has_pending_task(owner_id) {
         return Err("Дождитесь завершения задачи в очереди или отмените её.".into());
     }
@@ -164,9 +154,6 @@ pub(super) async fn run_pi(
             id
         }
         None => {
-            if app.compute.is_some() && app.task.borrow().active_delegation_count() != 0 {
-                return Err("Remote workspace is busy; wait for its current task".into());
-            }
             if !engine.permits(&app.task.borrow()) || !app.task.borrow().can_begin_delegation(&model, scope) {
                 return Err("Lyra is busy, stopped, or the project chat is already active".into());
             }
@@ -182,26 +169,14 @@ pub(super) async fn run_pi(
         }
     };
     drop(admission);
-    if app.compute.is_some() {
-        lyra_protocol::client_connection::connection_log(&format!("host: delegation {delegation} admitted; preparing"));
-    }
     let context_window = tokens.expect("Pi context selected before delegation");
     app.task.send_modify(|state| state.set_context_selection(delegation, context_window, selection.source, selection.reason));
     if app.resources.limits().collect_runtime {
-        // Runtime profiling is optional. For paired work never queue behind
-        // LAN dashboard telemetry or an unavailable secondary engine just
-        // to capture a baseline. The periodic sampler will observe the run.
-        if app.compute.is_none() {
-            super::runtime::sample_metrics(&app, false).await;
-        }
+        super::runtime::sample_metrics(&app,false).await;
         let record = if selection.source == "measured" && engine == Provider::RustingStrata {
             model_settings(&app,&model).ok()
         } else { None };
-        let cache = if app.compute.is_some() {
-            app.metrics.try_lock().ok()
-        } else {
-            Some(app.metrics.lock().await)
-        };
+        let cache=Some(app.metrics.lock().await);
         let baseline=cache.as_ref().and_then(|cache| cache.peek())
             .filter(|(at,_)|at.elapsed()<std::time::Duration::from_secs(8));
         let identity=if engine==Provider::Ollama {
@@ -215,12 +190,12 @@ pub(super) async fn run_pi(
     let context_description = format!("{context_window} tokens; {}: {}", selection.source, selection.reason);
     trace.event(Kind::Pi, "Context window", &context_description, None);
     let skill_store = app.clone();
-    let selected = if text_only || app.compute.is_some() { Some(Vec::new()) } else { request.skills };
+    let selected = if text_only { Some(Vec::new()) } else { request.skills };
     let role = request.role;
     let (skills, role_skill_enabled) = match tokio::task::spawn_blocking(move || {
         let skills = skill_store.skills.paths(selected.as_deref())?;
         let role_skill_enabled = match role {
-            Some(role) if !text_only && skill_store.compute.is_none() => skill_store.skills.enabled(role.skill_name())?,
+            Some(role) if !text_only => skill_store.skills.enabled(role.skill_name())?,
             _ => false,
         };
         Ok::<_, String>((skills, role_skill_enabled))

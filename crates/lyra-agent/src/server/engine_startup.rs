@@ -26,7 +26,7 @@ fn storage(error: impl std::fmt::Display) -> HttpError {
     (StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
 }
 fn owner(app: &App, headers: &HeaderMap) -> Result<(), HttpError> {
-    if app.compute.is_none() && headers.get(header::HOST).is_some_and(|host| host == app.host.as_str()) {
+    if headers.get(header::HOST).is_some_and(|host| host == app.host.as_str()) {
         Ok(())
     } else {
         Err((StatusCode::FORBIDDEN, "Настройки автозапуска доступны только на локальном ПК.".into()))

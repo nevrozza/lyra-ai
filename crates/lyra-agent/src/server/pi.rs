@@ -209,11 +209,7 @@ async fn run_inner(
     workspace: &Path, model: &str, prompt: &str, config: &Path,
     context_tokens: Option<u32>, task: Option<Task<'_>>, benchmark_run: Option<BenchmarkRun<'_>>,
 ) -> Result<Reply, String> {
-    // The PC's Pi runner is exclusively for its standalone local mode.
-    // Paired Compute connections do not construct agent tasks.
-    if task.as_ref().is_some_and(|task|task.trace.app().compute.is_some()){
-        return Err("Remote agent execution was removed; run Pi on Lyra Client".into());
-    }
+    // Paired inference never enters the standalone local Pi runner.
     let result=run_session(workspace,model,prompt,config,context_tokens,task.as_ref(),benchmark_run).await;
     report_phase(task.as_ref(),RunPhase::Finishing);
     result
