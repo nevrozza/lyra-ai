@@ -173,7 +173,7 @@ fn call_id(s:&str)->bool{
 fn allowed_tool(name:&str,cap:Capabilities)->bool{
     cap.work&&match name{
         "read"|"ls"|"load_skill"|"finish_task"=>true,
-        "write"|"edit"|"mkdir"|"prepare_write"=>!cap.review,
+        "write"|"edit"|"mkdir"|"delete"|"prepare_write"=>!cap.review,
         "list_mcp_tools"|"call_mcp_tool"=>!cap.review&&cap.mcp,
         "run_sandboxed_check"=>cap.native_checks,
         _=>false,

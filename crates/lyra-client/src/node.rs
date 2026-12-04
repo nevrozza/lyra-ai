@@ -90,7 +90,7 @@ impl Workspace<'_> {
         self.check()?;
         match request["tool"].as_str() {
             Some("hello") => {
-                let mut capabilities = vec!["read", "write", "edit", "mkdir", "ls", "instructions", "status", "set_session_mode", "prepare_write", "load_skill", "client_mcp"];
+                let mut capabilities = vec!["read", "write", "edit", "mkdir", "delete", "ls", "instructions", "status", "set_session_mode", "prepare_write", "load_skill", "client_mcp"];
                 if self.native_backend.is_some() { capabilities.push("run_sandboxed_check"); }
                 Ok(json!({
                 "protocol": VERSION,
@@ -211,6 +211,25 @@ impl Workspace<'_> {
                     return Err(error)
                 }
                 Ok(json!({"reserved":true,"intent":intent}))
+            }
+            Some("delete")=>{
+                if self.mode!=Some(false){return Err(invalid("Work session required"))}
+                let relative=relative_path(request)?;
+                let directory=match request["kind"].as_str(){Some("file")=>false,Some("directory")=>true,_=>return Err(invalid("Expected file or directory kind"))};
+                let _native=self.lease.native.try_read().map_err(|_|invalid("WORKSPACE_BUSY: native check active; work elsewhere"))?;
+                let _operation=self.lease.mutation.lock().map_err(|_|invalid("Workspace lock unavailable"))?;
+                self.check()?;
+                let target=self.root_guard.resolve(relative,directory)?;
+                let newly=match self.claims.claim(&target){Ok(newly)=>newly,Err(error)=>{self.versions.conflict(&target,&error);return Err(error)}};
+                let admission=self.admission;let compute=self.compute;let disconnected=self.disconnected;
+                let result=self.versions.delete_scoped(&self.root_guard,relative,directory,||{
+                    check_compute(compute)?;admission.check()?;
+                    if disconnected.load(std::sync::atomic::Ordering::Acquire){return Err(invalid("Workspace session stopped"))}
+                    Ok(())
+                });
+                if result.is_ok()||newly{self.claims.release(&target);}
+                result?;
+                Ok(json!({"deleted":true}))
             }
             Some("write" | "edit" | "mkdir") => {
                 if self.mode != Some(false) { return Err(invalid("Work session required")); }

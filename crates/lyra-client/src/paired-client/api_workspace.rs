@@ -15,8 +15,9 @@ fn recoverable_file_error(error:&io::Error)->Option<Value>{
             .find(|code|detail.starts_with(&format!("{code}:"))))?;
     let guidance=match code{
         "FILE_LOCKED"|"WORKSPACE_BUSY"=>"Work elsewhere or report the dependency. Do not spin or bypass the reservation.",
+        "DIRECTORY_NOT_EMPTY"|"DELETE_MISSING"=>"Inspect the directory. Delete only intended files individually; never bypass the scope or use recursive shell deletion.",
         "FILE_TOO_LARGE"|"EDIT_NOT_TEXT"=>"Respect the file limit and type; choose a different legitimate approach or report the limitation.",
-        _=>"Read the current file (or list the parent for a new file), reconcile earlier changes and obtain a fresh prepare_write reservation before generating a corrected mutation. Never replay the old patch.",
+        _=>"Read the current file (or list the parent for a new file), reconcile earlier changes and obtain a fresh prepare_write reservation before generating a corrected write/edit. For deletion inspect the current file first. Never replay the old patch.",
     };
     Some(json!({"ok":false,"error":code,"message":detail,"guidance":guidance,"mutation_applied":false}))
 }
@@ -119,7 +120,9 @@ fn validate_args(name:&str,args:&Value,review:bool)->io::Result<()>{
     if !args["path"].as_str().is_some_and(|p|validate_path(p,name=="ls")){return Err(invalid("Use a relative project path; Git metadata is excluded"))}
     let valid=match name{
         "ls"|"mkdir"=>fields(args,&["path"],&[]),
-        "read"=>fields(args,&["path"],&["offset","limit"])&&
+        "delete"=>fields(args,&["path","kind"],&[])&&matches!(args["kind"].as_str(),Some("file"|"directory")),
+        "read"=>fields(args,&["path"],&["offset","limit","for_delete"])&&
+            args.get("for_delete").is_none_or(|v|v.is_boolean())&&
             args.get("offset").is_none_or(|v|v.as_u64().is_some_and(|n|(1..=4_000_000).contains(&n)))&&
             args.get("limit").is_none_or(|v|v.as_u64().is_some_and(|n|(1..=2000).contains(&n))),
         "prepare_write"=>fields(args,&["path","intent"],&[])&&matches!(args["intent"].as_str(),Some("create"|"edit"|"replace")),
@@ -236,14 +239,14 @@ impl ProjectTools<'_,'_>{
             return match result{Ok(value)=>{if serde_json::to_vec(&value)?.len()>47*1024{return Err(invalid("Skill result exceeds tool budget"))}Ok(json!({"ok":true,"result":value}))},Err(_)=>Ok(json!({"ok":false,"error":"Skill unavailable or resource rejected"}))}
         }
         let path=args["path"].as_str().unwrap().to_owned();
-        if matches!(name,"write"|"edit"|"prepare_write"){self.prepared.remove(&path);}
+        if matches!(name,"write"|"edit"|"delete"|"prepare_write"){self.prepared.remove(&path);}
         let intent=args["intent"].as_str().map(str::to_owned);
         args["tool"]=json!(name);
         let result=self.workspace.execute(&args);
         self.check()?;
         match result{
             Ok(value)=>{
-                if matches!(name,"write"|"edit"|"mkdir"){self.mutations.insert(path.clone());}
+                if matches!(name,"write"|"edit"|"mkdir"|"delete"){self.mutations.insert(path.clone());}
                 if name=="prepare_write"{self.prepared.insert(path,intent.expect("validated intent"));}
                 if value.get("image").is_some(){return Ok(json!({"ok":false,"error":"Text-only API tools do not return images"}))}
                 // Do not continue after a read whose full returned text
@@ -255,7 +258,7 @@ impl ProjectTools<'_,'_>{
                 let text=error.to_string();
                 // Known pre-publication errors may be corrected by the model.
                 if let Some(result)=recoverable_file_error(&error){return Ok(result)}
-                if matches!(name,"write"|"edit"|"mkdir"){
+                if matches!(name,"write"|"edit"|"mkdir"|"delete"){
                     let detail:String=text.chars().filter(|c|!c.is_control()).take(1000).collect();
                     return Err(io::Error::other(format!("Guarded {name} failed for {path}: {detail}; inspect current project state before continuing")))
                 }
@@ -268,6 +271,13 @@ impl ProjectTools<'_,'_>{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn deletion_is_work_only_and_relative(){
+        let args=json!({"path":"src/old.rs","kind":"file"});
+        assert!(validate_args("delete",&args,false).is_ok());
+        assert!(validate_args("delete",&args,true).is_err());
+        assert!(validate_args("delete",&json!({"path":".git","kind":"directory"}),false).is_err());
+        assert!(validate_args("delete",&json!({"path":"../outside","kind":"file"}),false).is_err());
+    }
     #[test]fn file_conflict_is_a_recoverable_tool_result_not_an_uncertain_task(){
         let result=recoverable_file_error(&invalid("FILE_CHANGED: file changed since last read")).unwrap();
         assert_eq!(result["error"],"FILE_CHANGED");
