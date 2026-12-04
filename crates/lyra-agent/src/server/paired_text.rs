@@ -197,12 +197,9 @@ mod tests{
         let mut stream=Stream{id:"stream".into(),rx,stop};
         assert!(stream.validate_id("other").is_err());
         let deadline=tokio::time::Instant::now()+Duration::from_secs(2);
-        // An abandoned wait must not consume a later chunk.
-        tokio::select!{
-            biased;
-            _=std::future::ready(())=>{},
-            _=stream.poll_until(deadline)=>panic!("empty stream returned early"),
-        }
+        // Poll the receiver, then cancel its wait before any data exists.
+        // The next poll must still deliver all subsequent chunks in order.
+        assert!(tokio::time::timeout(Duration::from_millis(5),stream.poll_until(deadline)).await.is_err());
         let sender=tokio::spawn(async move{
             tokio::time::sleep(Duration::from_millis(10)).await;
             tx.send(json!({"chunk":"first"})).await.unwrap();
