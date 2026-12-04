@@ -35,7 +35,7 @@ fn bounded_preview(value:&str,limit:usize)->(&str,bool){
     (&value[..end],end<value.len())
 }
 #[derive(Serialize)]
-struct LiveProgress{ #[serde(skip)] last_checkpoint:Option<std::time::Instant>, text:String, reasoning:String, truncated:bool, #[serde(skip_serializing_if="Option::is_none")] watchdog:Option<super::api_stream::WatchdogTiming>, #[serde(skip_serializing_if="Option::is_none")] phase:Option<String>, #[serde(skip_serializing_if="Vec::is_empty")] tools:Vec<ToolActivity>, #[serde(skip_serializing_if="Vec::is_empty")] ui_tools:Vec<Value> }
+struct LiveProgress{ #[serde(skip)] last_checkpoint:Option<std::time::Instant>, #[serde(skip)] checkpoint_error:Option<String>, text:String, reasoning:String, truncated:bool, #[serde(skip_serializing_if="Option::is_none")] watchdog:Option<super::api_stream::WatchdogTiming>, #[serde(skip_serializing_if="Option::is_none")] phase:Option<String>, #[serde(skip_serializing_if="Vec::is_empty")] tools:Vec<ToolActivity>, #[serde(skip_serializing_if="Vec::is_empty")] ui_tools:Vec<Value> }
 // The queue holds only authoritative execution receipts. Per-assignment UI
 // history is stored independently and is never used as worker instructions.
 #[derive(Default,Deserialize,Serialize,PartialEq)]
@@ -94,11 +94,11 @@ fn checkpoint_history(directory:&Path,id:&str,progress:&LiveProgress)->io::Resul
 }
 // Old queue records (and the fallback if a history write fails) retain their
 // payload until an atomic independent copy has actually been persisted.
-fn move_legacy_history(directory:&Path,task:&mut Task)->io::Result<bool>{
+fn move_legacy_history(directory:&Path,task:&mut Task,prefer_existing:bool)->io::Result<bool>{
     if task.ui_tools.is_empty()&&task.ui_summary.is_none(){return Ok(false)}
     let mut history=read_history(directory,&task.id)?;
-    if !task.ui_tools.is_empty(){history.ui_tools.clone_from(&task.ui_tools);}
-    if let Some(summary)=&task.ui_summary{history.ui_summary=Some(summary.clone());}
+    if !task.ui_tools.is_empty()&&(!prefer_existing||history.ui_tools.is_empty()){history.ui_tools.clone_from(&task.ui_tools);}
+    if let Some(summary)=&task.ui_summary{if !prefer_existing||history.ui_summary.is_none(){history.ui_summary=Some(summary.clone());}}
     write_history(directory,&task.id,&history)?;
     task.ui_tools.clear();task.ui_summary=None;
     Ok(true)
@@ -242,9 +242,12 @@ fn turn_view(data:&Data,c:&LocalChat,t:&LocalTurn,history_dir:&Path)->io::Result
         "reasoning":task.result.as_ref().filter(|_|task.remote_project_id.is_none()).and_then(|r|r["reasoning"].as_str()),
         "usage":task.execution_usage.as_ref().or_else(||task.result.as_ref().and_then(|r|r.get("usage"))),"duration_ms":task.duration_ms,"role":a.role,"thinking_mode":a.thinking,"worker_receipt":task.result.as_ref().and_then(|r|r.get("worker_receipt")),"finish_task_accepted":task.result.as_ref().is_some_and(|r|r["finish_task_accepted"]==true),"recovery":task.recovery,"ui_tools":history.ui_tools,"ui_summary":history.ui_summary,"history_error":history_error,
         "result_omitted":task.result.as_ref().is_some_and(|r|r["reason"]=="result_omitted")});
-    if task.phase!=Phase::Running&&row["ui_tools"].as_array().is_some_and(|rows|!rows.iter().any(|r|r["kind"]=="text"||r["kind"]=="thinking")){
-        if row["text"].is_null()&&!history.text.is_empty(){row["text"]=json!(history.text);}
-        if row["reasoning"].is_null()&&!history.reasoning.is_empty(){row["reasoning"]=json!(history.reasoning);}
+    if task.phase!=Phase::Running{
+        let has_text=history.ui_tools.iter().any(|r|r["kind"]=="text");
+        let has_thinking=history.ui_tools.iter().any(|r|r["kind"]=="thinking");
+        // Partial display data never becomes the authoritative handoff.
+        if !has_text&&row["text"].is_null()&&!history.text.is_empty(){row["ui_partial_text"]=json!(history.text);}
+        if !has_thinking&&row["reasoning"].is_null()&&!history.reasoning.is_empty(){row["ui_partial_reasoning"]=json!(history.reasoning);}
     }
     Ok(row)
 }
@@ -370,7 +373,7 @@ impl Queue {
             }
         }
         for task in data.batches.iter_mut().flat_map(|b|&mut b.tasks){
-            match move_legacy_history(&history_dir,task){Ok(changed)=>recovered|=changed,Err(error)=>eprintln!("Could not migrate Work history for {}: {error}",task.id)}
+            match move_legacy_history(&history_dir,task,true){Ok(changed)=>recovered|=changed,Err(error)=>eprintln!("Could not migrate Work history for {}: {error}",task.id)}
         }
         if block_dependants(&mut data){recovered=true;}
         if recovered{save(&path,&data)?;}
@@ -381,7 +384,7 @@ impl Queue {
         let mut next=lock.clone();let (result,changed)=f(&mut next)?;
         if changed{block_dependants(&mut next);
             for task in next.batches.iter_mut().flat_map(|b|&mut b.tasks){
-                if let Err(error)=move_legacy_history(&self.history_dir,task){eprintln!("Could not save Work history for {}: {error}",task.id);}
+                if let Err(error)=move_legacy_history(&self.history_dir,task,false){eprintln!("Could not save Work history for {}: {error}",task.id);}
             }
             // Never prune another conversation to make a receipt fit.
             save(&self.path,&next)?;
@@ -465,14 +468,16 @@ impl Queue {
                     // trace available in memory instead of hiding it on error.
                     if let Some(progress)=turn["task_id"].as_str().and_then(|id|live.get(id)){
                         if !progress.ui_tools.is_empty(){let mut rows=progress.ui_tools.clone();settle_preview_rows(&mut rows);turn["ui_tools"]=json!(rows);}
-                        if turn["text"].is_null()&&!progress.text.is_empty(){turn["text"]=json!(progress.text);}
-                        if turn["reasoning"].is_null()&&!progress.reasoning.is_empty(){turn["reasoning"]=json!(progress.reasoning);}
+                        if !progress.ui_tools.iter().any(|r|r["kind"]=="text")&&turn["text"].is_null()&&!progress.text.is_empty(){turn["ui_partial_text"]=json!(progress.text);}
+                        if !progress.ui_tools.iter().any(|r|r["kind"]=="thinking")&&turn["reasoning"].is_null()&&!progress.reasoning.is_empty(){turn["ui_partial_reasoning"]=json!(progress.reasoning);}
+                        if let Some(error)=&progress.checkpoint_error{turn["history_error"]=json!(error);}
                     }
                     continue
                 }
                 if !reporting&&turn["task_id"].as_str().is_some_and(stopping){turn["status"]=json!("stopping");}
                 if let Some(progress)=turn["task_id"].as_str().and_then(|id|live.get(id)){
                     turn["progress"]=json!(progress);
+                    if let Some(error)=&progress.checkpoint_error{turn["history_error"]=json!(error);}
                 }
             }
         }
@@ -497,11 +502,12 @@ impl Queue {
         let mut timeline=ui_tools.to_vec();
         compact_timeline(&mut timeline,MAX_TIMELINE_BYTES);
         let last_checkpoint=live.get(id).and_then(|p|p.last_checkpoint);
-        let mut progress=LiveProgress{last_checkpoint,text:text.into(),reasoning:reasoning.into(),truncated:t||r,watchdog,phase:phase.map(str::to_owned),tools:tools[tools.len().saturating_sub(MAX_TOOL_ACTIVITY)..].to_vec(),ui_tools:timeline};
+        let checkpoint_error=live.get(id).and_then(|p|p.checkpoint_error.clone());
+        let mut progress=LiveProgress{last_checkpoint,checkpoint_error,text:text.into(),reasoning:reasoning.into(),truncated:t||r,watchdog,phase:phase.map(str::to_owned),tools:tools[tools.len().saturating_sub(MAX_TOOL_ACTIVITY)..].to_vec(),ui_tools:timeline};
         if progress.last_checkpoint.is_none_or(|last|last.elapsed()>=HISTORY_CHECKPOINT_INTERVAL){
             match checkpoint_history(&self.history_dir,id,&progress){
-                Ok(())=>progress.last_checkpoint=Some(std::time::Instant::now()),
-                Err(error)=>{eprintln!("Could not checkpoint Work history for {id}: {error}");progress.last_checkpoint=Some(std::time::Instant::now());},
+                Ok(())=>{progress.last_checkpoint=Some(std::time::Instant::now());progress.checkpoint_error=None;},
+                Err(error)=>{eprintln!("Could not checkpoint Work history for {id}: {error}");progress.last_checkpoint=Some(std::time::Instant::now());progress.checkpoint_error=Some(error.to_string());},
             }
         }
         live.insert(id.into(),progress);
@@ -517,13 +523,17 @@ impl Queue {
     pub(super) fn clear_progress(&self,id:&str){
         let Ok(data)=self.data.lock() else{return};
         let Ok(mut live)=self.live.lock() else{return};
-        if data.batches.iter().flat_map(|b|&b.tasks).any(|t|t.id==id){
-            if let Some(progress)=live.get(id){
+        if let Some(task)=data.batches.iter().flat_map(|b|&b.tasks).find(|t|t.id==id){
+            if let Some(progress)=live.get_mut(id){
                 if let Err(error)=checkpoint_history(&self.history_dir,id,progress){
                     eprintln!("Could not finalize Work history for {id}: {error}");
+                    progress.checkpoint_error=Some(error.to_string());
                     return
                 }
+                progress.checkpoint_error=None;
             }
+            // A failed receipt commit must not discard the only live snapshot.
+            if task.phase==Phase::Running{return}
         }
         live.remove(id);
     }
