@@ -68,7 +68,7 @@ pub(super) async fn execute_api(
             ExternalReservation::Webui(r)=>{
                 let runtime=super::client_runtime::selected(&crate::data_directory())?;
                 let result=access.run_pi_target(&runtime,super::pi_broker::Target::Webui(r.clone()),&scope.project_id,&work.assignment.model,&prompt,&stop,publish);
-                if result.as_ref().is_err_and(|e|!super::pi_broker::settled_idle(e)&&!super::pi_broker::idle_timeout(e))||result.as_ref().is_ok_and(|out|out.finish_reason.as_deref()!=Some("stop")){r.invalidate_work_model(&work.assignment.model);}
+                if result.as_ref().is_err_and(|e|!super::pi_runner::settled_tool_rejection(e)&&!super::pi_broker::settled_idle(e)&&!super::pi_broker::idle_timeout(e))||result.as_ref().is_ok_and(|out|out.finish_reason.as_deref()!=Some("stop")){r.invalidate_work_model(&work.assignment.model);}
                 result
             },
         }?;
@@ -95,6 +95,7 @@ fn finish_local(queue:&Queue,id:&str,node:&str,adapter:&str,result:Result<io::Re
         // Once the worker starts, even an ordinary I/O error can follow
         // a committed mutation or owner-approved MCP side effect. Do not
         // release this assignment as a normal failed/retryable task.
+        Ok(Err(error)) if super::pi_runner::settled_tool_rejection(&error)=>queue.record_api(id,node,false,json!({"adapter":adapter,"reason":"invalid_tool_batch"}),Some(error.to_string())),
         Ok(Err(error)) if super::pi_broker::settled_idle(&error)=>queue.record_api(id,node,false,json!({"adapter":adapter,"reason":"inference_idle"}),Some(error.to_string())),
         Ok(Err(error))=>queue.unknown(id,&format!("{error}; Client execution outcome is uncertain. Inspect project files and any tool effects before owner resolution. Do not replay.")),
         Err(_)=>queue.unknown(id,"Client worker terminated unexpectedly; inspect local files before owner resolution. Do not replay."),
