@@ -4,7 +4,7 @@ The Windows host uses the same Rust `lyra-client` binary and embedded React UI a
 
 ## Build and install
 
-Prerequisites: Rust MSVC toolchain and Visual Studio C++ Build Tools, Node.js/npm (see frontend/package.json), .NET 8 SDK, and Microsoft Edge WebView2 Runtime. For ARM64, install the ARM64 MSVC Rust target and matching compiler tools.
+Prerequisites: Rust MSVC toolchain and Visual Studio C++ Build Tools, Node.js/npm (see frontend/package.json), .NET 8 SDK (`winget install --id Microsoft.DotNet.SDK.8 --exact`; verify with `dotnet --list-sdks`), and Microsoft Edge WebView2 Runtime. For ARM64, install the ARM64 MSVC Rust target and matching compiler tools.
 
 - Run `Build-Lyra-Client-Win.cmd` to build or rebuild the portable binaries in `target/windows-client/bin` and create `target/windows-client/Lyra Client.lnk`. No elevation or Compute installation is required. The build first pulls the current Git branch (fast-forward only), unless tracked changes exist or -LocalBuild is passed. Failed pulls stop the build. It does not automatically launch the Client. The generated `Start-Client.cmd` uses a relative path and remains usable if the build root is moved with its directory name unchanged.
 - Close via the tray's Quit command before rebuilding the portable copy. Closing the window keeps the local MCP running.

@@ -58,7 +58,23 @@ switch ($arch) {
     'ARM64' { $rustTarget = 'aarch64-pc-windows-msvc'; $rid = 'win-arm64' }
     default { throw "Unsupported architecture: $arch" }
 }
-foreach ($tool in @('cargo.exe','npm.cmd','dotnet.exe')) {
+# dotnet.exe can be installed with only a runtime. Verify the SDK before
+# spending time on the frontend and Rust builds.
+$dotnet = Get-Command dotnet.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+$sdkHint = 'Install the .NET 8 SDK: winget install --id Microsoft.DotNet.SDK.8 --exact. Then reopen the terminal and run dotnet --list-sdks.'
+if (!$dotnet) { throw $sdkHint }
+$sdks = @(& $dotnet.Source --list-sdks)
+if ($LASTEXITCODE -ne 0 -or !($sdks -match '^\s*(?:8|9|[1-9][0-9]+)\.\d+\.\d+')) {
+    throw "No compatible .NET SDK found at $($dotnet.Source). $sdkHint"
+}
+Push-Location $root
+try {
+    $sdk = @(& $dotnet.Source --version)
+    if ($LASTEXITCODE -ne 0 -or !($sdk -match '^\s*(?:8|9|[1-9][0-9]+)\.\d+\.\d+')) {
+        throw "The selected .NET SDK cannot target .NET 8. $sdkHint"
+    }
+} finally { Pop-Location }
+foreach ($tool in @('cargo.exe','npm.cmd')) {
     if (!(Get-Command $tool -ErrorAction SilentlyContinue)) { throw "Install $tool first." }
 }
 Assert-BundleDestination $bundle
@@ -72,7 +88,7 @@ try {
     Invoke-Build 'cargo.exe' @('build','--release','--locked','-p','lyra-client','--bin','lyra-client','--target',$rustTarget,'--target-dir',(Join-Path $target 'rust'))
     $app = Join-Path $stage 'app'
     $dotnetCache = (Join-Path $target 'dotnet').Replace('\','/')
-    Invoke-Build 'dotnet.exe' @('publish','desktop/windows/LyraClient.csproj','-c','Release','-r',$rid,'--self-contained','true',"-p:BaseIntermediateOutputPath=$dotnetCache/obj/","-p:BaseOutputPath=$dotnetCache/bin/",'-o',$app)
+    Invoke-Build $dotnet.Source @('publish','desktop/windows/LyraClient.csproj','-c','Release','-r',$rid,'--self-contained','true',"-p:BaseIntermediateOutputPath=$dotnetCache/obj/","-p:BaseOutputPath=$dotnetCache/bin/",'-o',$app)
     Copy-Item -LiteralPath (Join-Path $target "rust\$rustTarget\release\lyra-client.exe") -Destination $app
     Set-Content -LiteralPath (Join-Path $app $marker) -Value 'Lyra Client' -Encoding ASCII
     if (Get-Process -Name 'LyraClient','lyra-client' -ErrorAction SilentlyContinue) {

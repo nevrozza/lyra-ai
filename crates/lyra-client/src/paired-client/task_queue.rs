@@ -380,16 +380,6 @@ impl Queue {
         let d=self.data.lock().expect("client queue");
         json!(d.batches.iter().rev().enumerate().filter(|(index,b)|*index<12||b.tasks.iter().any(|t|matches!(t.phase,Phase::Queued|Phase::Running|Phase::Unknown|Phase::Attention))).map(|(_,b)|view(&d,b,false)).collect::<Vec<_>>())
     }
-    // Only admitted, explicitly parallel graph assignments share a project.
-    // Unknown/paused work blocks new admissions until reconciled.
-    pub(super) fn admit_api_direct<T>(&self,node:&str,project:&str,acquire:impl FnOnce()->io::Result<T>)->io::Result<T>{
-        let data=self.data.lock().map_err(|_|invalid("Queue unavailable"))?;
-        if data.batches.iter().any(|b|b.tasks.iter().zip(&b.input.tasks).any(|(t,a)|
-            matches!(t.phase,Phase::Running|Phase::Unknown|Phase::Attention)&&(a.node_id==node||b.input.client_project_id==project))){
-            return Err(invalid("Project or API connection reserved by a Client assignment"))
-        }
-        let result=acquire();drop(data);result
-    }
     pub(super) fn admit_workspace<T>(&self,node:&str,project:&str,acquire:impl FnOnce(bool)->io::Result<T>)->io::Result<T>{
         let data=self.data.lock().map_err(|_|invalid("Queue unavailable"))?;
         let mut own_parallel=false;
