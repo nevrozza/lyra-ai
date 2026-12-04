@@ -1,5 +1,6 @@
 import {confirmAction} from '../components/confirm';
 import {Switch} from '../components/Switch';
+import {CollapsiblePanel} from '../components/PanelCollapse';
 import {memo,useEffect,useState} from 'react';
 import {clientRequest} from './api';
 import {useClientAction} from './state';
@@ -42,8 +43,7 @@ export function ClientPiRuntime({status}:{status?:Status}){
   if(!await confirmAction('Проверить и установить официальные обновления Pi и Node.js LTS? Текущие сессии сохранят свои версии.'))return;
   await action.perform('/local/pi-runtime/install',{});
  }
- return <section className="panel"><header className="panel-header"><h2>Pi Runtime</h2><span className="client-status-pill" data-tone={runtime?.selected?'ready':undefined}>{runtime?.selected?'Готов':runtime?'Не установлен':'—'}</span></header>
-  <div className="panel-body react-editor-body">
+ return <CollapsiblePanel name="client-pi-runtime" title="Pi Runtime" bodyClass="react-editor-body" actions={<span className="client-status-pill" data-tone={runtime?.selected&&!busy?'ready':undefined}>{busy?'Устанавливается…':runtime?.install?.error||runtime?.error?'Ошибка':runtime?.selected?'Готов':runtime?'Не установлен':'—'}</span>}>
    <p className="secondary">Агентный цикл для Chat и Work выполняется на этом устройстве. Compute предоставляет только инференс.</p>
    <div className="client-runtime-summary">
     <div><span className="secondary">Pi Coding Agent</span><strong>{runtime?.generation?.match(/^pi-(\d+\.\d+\.\d+)-/)?.[1]??runtime?.generation??'Не установлен'}</strong></div>
@@ -58,8 +58,7 @@ export function ClientPiRuntime({status}:{status?:Status}){
    </div>}
    {runtime?.install?.phase&&<div className="client-runtime-progress react-editor-body" role="status"><div className="client-item-title"><strong>{piPhases[runtime.install.phase]??runtime.install.phase}{runtime.install.busy?'…':''}</strong>{runtime.install.requested_version&&<code>{runtime.install.requested_version}</code>}</div>{runtime.install.busy&&<progress aria-label="Стадия установки Pi" max={8} value={Math.max(0,['validating','checking_node','downloading_node','resolving','installing','verifying','checking','publishing'].indexOf(runtime.install.phase))}/>}<span className="secondary">{runtime.install.busy?'Выполняется проверка и защищённая установка. Активная версия меняется только после успеха.':runtime.install.phase==='completed'?'Runtime актуален и готов к работе.':runtime.install.phase==='failed'?'Активная версия не заменена.':''}</span></div>}
    {(action.error||runtime?.install?.error)&&<p className="settings-feedback" data-error="true">{action.error||runtime?.install?.error}</p>}
-  </div>
- </section>;
+ </CollapsiblePanel>;
 }
 export function ClientMcp({status}:{status?:Status}){
   const [config,setConfig]=useState('');
