@@ -15,6 +15,8 @@ pub(in crate::server) enum ThinkingCapability {
     Toggle,
     // Explicit Qwen-style four-level effort contract in the GGUF template.
     Effort,
+    // Inkling's effort map controls intensity, not the presence of reasoning.
+    ResidualEffort,
     // Recognizable plain generation template without a reasoning protocol.
     NonThinking,
     // Reasoning markers exist, but switchability is not established.
@@ -38,6 +40,8 @@ impl ThinkingCapability {
             Self::Toggle => vec![Think::Enabled(false), Think::Enabled(true)],
             Self::Effort => vec![Think::Enabled(false), Think::Level("low".into()),
                 Think::Level("high".into()), Think::Level("xhigh".into())],
+            Self::ResidualEffort => ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+                .into_iter().map(|level| Think::Level(level.into())).collect(),
             _ => Vec::new(),
         }
     }
@@ -45,10 +49,14 @@ impl ThinkingCapability {
     pub(in crate::server) fn default_value(self) -> Option<Think> {
         match self {
             Self::Toggle => Some(Think::Enabled(true)),
-            Self::Effort => Some(Think::Level("high".into())),
+            Self::Effort | Self::ResidualEffort => Some(Think::Level("high".into())),
             Self::NonThinking => Some(Think::Enabled(false)),
             _ => None,
         }
+    }
+
+    pub(in crate::server) fn residual_reasoning(self) -> bool {
+        self == Self::ResidualEffort
     }
 
     pub(in crate::server) fn accepts_saved(self, saved: &Think) -> bool {
@@ -64,6 +72,24 @@ fn classify(template: &str) -> ThinkingCapability {
     // Do not infer effort levels from a model name or an isolated variable.
     // The Qwen-style template explicitly validates the supported values.
     let normalized = template.replace('"', "'");
+    // Match the explicit numeric effort contract and its use in the
+    // rendered prompt. An arbitrary mention of effort_map is not evidence.
+    let compact: String = normalized.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.contains("seteffort_map=")
+        && compact.contains("seteff=reasoning_effortifreasoning_effortisdefinedandreasoning_effortisnotnoneelse0.9")
+        && compact.contains("effort_map[key]")
+        && template.contains("Thinking effort level:")
+        && compact.split("seteffort_map=").skip(1).any(|rest| {
+            let Some(rest) = rest.strip_prefix('{') else { return false; };
+            let Some((map, _)) = rest.split_once('}') else { return false; };
+            let mut entries: Vec<_> = map.split(',').filter(|v| !v.is_empty()).collect();
+            entries.sort_unstable();
+            entries == ["'high':0.9", "'low':0.2", "'max':0.99", "'medium':0.7",
+                "'minimal':0.1", "'none':0.0", "'xhigh':0.99"]
+        })
+    {
+        return ResidualEffort;
+    }
     if normalized.contains("reasoning_effort not in") &&
         normalized.split("reasoning_effort not in").skip(1).any(|rest| {
             let Some(rest) = rest.trim_start().strip_prefix('(') else { return false; };
@@ -288,6 +314,27 @@ mod tests {
         assert!(Reasoning.options().is_empty());
         assert!(Unknown.options().is_empty());
         assert!(NonThinking.options().is_empty());
+    }
+
+    #[test]
+    fn numeric_effort_contract_is_not_an_off_switch() {
+        use ThinkingCapability::*;
+        let template = r#"{% set effort_map = {"none": 0.0, "minimal": 0.1, "low": 0.2, "medium": 0.7, "high": 0.9, "xhigh": 0.99, "max": 0.99} %}
+        {% set eff = reasoning_effort if reasoning_effort is defined and reasoning_effort is not none else 0.9 %}
+        {% set num = effort_map[key] %}Thinking effort level: {{ num }}"#;
+        let bytes = fixture(template);
+        let len = bytes.len() as u64;
+        let found = Header::new(Cursor::new(bytes), len).chat_template().unwrap().unwrap();
+        assert_eq!(classify(&found), ResidualEffort);
+        assert!(ResidualEffort.residual_reasoning());
+        assert_eq!(ResidualEffort.default_value(), Some(Think::Level("high".into())));
+        assert_eq!(ResidualEffort.options().len(), 7);
+        assert!(ResidualEffort.options().contains(&Think::Level("none".into())));
+        assert!(!ResidualEffort.options().contains(&Think::Enabled(false)));
+        assert!(!ResidualEffort.options().contains(&Think::Level("off".into())));
+        assert_eq!(classify(&template.replace("0.7", "0.5")), Reasoning);
+        assert_eq!(classify(&template.replace("Thinking effort level:", "unused")), Reasoning);
+        assert!(!Effort.residual_reasoning());
     }
 
     #[test]

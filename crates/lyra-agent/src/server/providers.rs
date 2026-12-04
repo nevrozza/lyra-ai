@@ -85,7 +85,7 @@ pub(super) fn thinking_options(app:&App, model:&str)->Result<Value,String>{
         Provider::RustingStrata=>{
             let worker=engine.pi(Some(app))?;
             let capability=engine.thinking_capability(app,&worker,model);
-            Ok(json!({"options":capability.options(),"default":capability.default_value(),"capability":capability}))
+            Ok(json!({"options":capability.options(),"default":capability.default_value(),"capability":capability,"residual_reasoning":capability.residual_reasoning()}))
         }
     }
 }
