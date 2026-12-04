@@ -48,7 +48,7 @@ export function ClientApp({openViewer}:{openViewer(nodeId:string):void}){
    <div className="react-content client-view-content">
     {(query.error||status?.access_error)&&<Feedback error message={query.error?.message||status?.access_error||'Нет связи'}/>}
     {query.isPending&&!status&&<Skeleton label="Подключаемся к Lyra Client…"/>}
-    {!compact&&<header className="client-view-heading"><div><h2>{titles[view]}</h2><p className="secondary">{view==='projects'?'Рабочие пространства и диалоги':view==='connection'?'Вычислительные устройства и провайдеры':view==='agents'?'Глобальные инструкции, скиллы, роли и MCP':'Параметры Client и интеграции'}</p></div></header>}
+    {!compact&&view!=='projects'&&<header className="client-view-heading"><div><h2>{titles[view]}</h2><p className="secondary">{view==='connection'?'Вычислительные устройства и провайдеры':view==='agents'?'Глобальные инструкции, скиллы, роли и MCP':'Параметры Client и интеграции'}</p></div></header>}
     {(workspaceVisible||visited.has('projects')||visited.has('sidebar'))&&<Activity mode={workspaceVisible?'visible':'hidden'}>
      <ClientWorkspace status={status} compact={compact} visible={workspaceVisible}/>
     </Activity>}
