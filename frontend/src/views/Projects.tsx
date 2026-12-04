@@ -151,12 +151,12 @@ function ProjectScope({ scope,view,header,sidebarOpen,onSelect,mirror }: { scope
             const { ungrouped, groups } = groupChats(visibleChats(project));
             const isCollapsed = collapsed?.includes(project.id) ?? false;
             const chats=visibleChats(project);
-            return <Fragment key={project.id}><div className="react-project-heading"><button className="react-project-toggle" type="button" aria-expanded={!isCollapsed} onClick={()=>toggleProject(id,project.id)}><span className="compute-tree-label"><TreeIcon kind="project"/>{project.name}</span><Chevron className="project-group-chevron"/><TreeStatus scope={scope} project={project} chats={chats}/></button>
+            return <Fragment key={project.id}><div className="react-project-heading"><button className="react-project-toggle" type="button" aria-expanded={!isCollapsed} onClick={()=>toggleProject(id,project.id)}><span className="compute-tree-label"><TreeIcon kind="project"/>{project.name}</span><Chevron className="project-group-chevron"/><TreeStatus scope={scope} project={project} chats={chats} expanded={!isCollapsed}/></button>
               <ProjectActions scope={scope} project={project} writable={writable} archiveView={archived} nodes={catalog.data?.execution_nodes}/></div>
               <div className="project-tree-branch" data-collapsed={isCollapsed} inert={isCollapsed} aria-hidden={isCollapsed}><div>
               {ungrouped.map(chat => chatButton(project, chat))}
               {groups.map(([groupId, group])=>{const groupKey=project.id+'/'+groupId,closed=collapsedGroups?.includes(groupKey)??false;return <div className="compute-group" key={groupId}>
-                <div className="compute-group-heading"><button className="react-project-toggle" type="button" aria-expanded={!closed} title={group.name} onClick={()=>toggleGroup(id,groupKey)}><span className="compute-tree-label"><TreeIcon kind="group"/>{group.name}</span><Chevron className="project-group-chevron"/><TreeStatus scope={scope} project={project} chats={group.chats}/></button>
+                <div className="compute-group-heading"><button className="react-project-toggle" type="button" aria-expanded={!closed} title={group.name} onClick={()=>toggleGroup(id,groupKey)}><span className="compute-tree-label"><TreeIcon kind="group"/>{group.name}</span><Chevron className="project-group-chevron"/><TreeStatus scope={scope} project={project} chats={group.chats} expanded={!closed}/></button>
                 <ProjectGroupActions scope={scope} project={project} group={{id:groupId,name:group.name}} writable={writable} archiveView={archived}/></div>
                 <div className="project-tree-branch" data-collapsed={closed} inert={closed} aria-hidden={closed}><div className="compute-group-chats"><GroupContextEntry scope={scope} project={project} group={{id:groupId,name:group.name}} writable={writable&&!archived&&!project.archived}/>{group.chats.map(chat=>chatButton(project,chat))}</div></div>
               </div>})}
@@ -310,13 +310,12 @@ function ProjectHeader({scope,project,chat,owner,modeRef,onFloat}:{scope:Scope;p
     </div></div><div className="project-controls compute-mode-host" ref={modeRef}/>{onFloat&&<button type="button" className="unload lyra-mini-chat-action" aria-label="Открыть мини-чат" title="Открыть чат поверх мониторинга" onClick={onFloat}><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="3"/><rect x="11" y="11" width="7" height="7" rx="1"/></svg></button>}</header>;
 }
 
-function TreeStatus({scope,project,chats}:{scope:Scope;project:Project;chats:Chat[]}){
+function TreeStatus({scope,project,chats,expanded=false}:{scope:Scope;project:Project;chats:Chat[];expanded?:boolean}){
  const owners=chats.map(chat=>({chat,owner:chat.job?chat:project.sessions.find(s=>s.job?.chat_session_id===chat.id)}));
- const sending=useChatState(state=>chats.some(chat=>!!state.chats[chatKey(scope,project.id,chat.id)]?.pending));
  const status=useConnection(state=>{const snap=snapshotFor(state,scope);const tasks=Object.values(snap?.delegations??{});
- const states=owners.map(({chat,owner})=>{const job=owner?.job?.status;if(job==='running'||job==='queued'||tasks.some(task=>task.project_session_id===chat.id||task.project_session_id===owner?.id))return 'busy';if(['failed','blocked','interrupted','context_full','output_limit'].includes(job??'')||(!owner&&snap?.chat_errors?.includes(chat.id)))return 'error';if(job==='completed'||(!owner&&snap?.chat_completed?.includes(chat.id)))return 'done';return '';});
+ const states=owners.map(({chat,owner})=>{const job=owner?.job?.status;if(job==='queued')return '';if(job==='running'||tasks.some(task=>task.project_session_id===chat.id||task.project_session_id===owner?.id))return 'busy';if(['failed','blocked','interrupted','context_full','output_limit'].includes(job??'')||(!owner&&snap?.chat_errors?.includes(chat.id)))return 'error';if(job==='completed'||(!owner&&snap?.chat_completed?.includes(chat.id)))return 'done';return '';});
  return states.includes('busy')?'busy':states.includes('error')?'error':states.length&&states.every(value=>value==='done')?'done':'';});
- const value=sending?'busy':status;if(!value)return null;const label=value==='busy'?'В работе или в очереди':value==='error'?'Ошибка или требуется действие':'Успешно завершено';
+ const value=status;if(!value||(expanded&&value==='busy'))return null;const label=value==='busy'?'В работе':value==='error'?'Ошибка или требуется действие':'Успешно завершено';
  return <span className={'project-tree-status compute-tree-status '+(value==='busy'?'project-spinner':value==='error'?'project-tree-error':'project-tree-done')} data-state={value} role="img" aria-label={label} title={label}>{value==='error'?'×':value==='done'?'✓':''}</span>;
 }
 
