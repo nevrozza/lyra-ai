@@ -163,17 +163,17 @@ fn execution_nodes(state: &StateData) -> Value {
             p["api_grants"].as_array().is_some_and(|grants|grants.iter().any(|g|g==id)))
             .filter_map(|p|p["id"].as_str()).collect::<Vec<_>>();
         let ready=webui["models"].as_array().is_some_and(|m|!m.is_empty())&&webui["refresh_expires_at"].as_u64().is_some_and(|expiry|expiry>std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs());
-        let enabled=gate&&ready&&!project_ids.is_empty();
+        let enabled=gate&&ready&&!project_ids.is_empty()&&pi_ready;
         let work_projects=projects.as_array().into_iter().flatten().filter(|p|p["enabled"]==true&&p["issue"].is_null()&&p["webui_work_grant"]==id&&p["api_grants"].as_array().is_some_and(|g|g.iter().any(|v|v==id)))
             .filter_map(|p|p["id"].as_str()).collect::<Vec<_>>();
-        let work_enabled=gate&&ready&&!work_projects.is_empty()&&webui["work_models"].as_array().is_some_and(|m|!m.is_empty());
+        let work_enabled=gate&&ready&&pi_ready&&!work_projects.is_empty()&&webui["work_models"].as_array().is_some_and(|m|!m.is_empty());
         let mut schedule=reservations.get(id).cloned().unwrap_or_else(||json!({"queued":0,"reserved":false,"assignment":null}));
         schedule["api_busy"]=webui["busy"].clone();
         schedule["available_now"]=json!(work_enabled&&webui["busy"]==false&&schedule["reserved"]==false&&schedule["queued"]==0);
         schedule["text_available_now"]=json!(enabled&&webui["busy"]==false);
         nodes.as_array_mut().expect("node catalog").push(json!({
             "id":id,"kind":"webui","name":"Open WebUI","endpoint":webui["origin"],"status":if ready{"ready"}else{"unverified"},
-            "execution_enabled":work_enabled,"chat_enabled":enabled,"text_stream":true,"inspection_available":true,
+            "execution_enabled":work_enabled,"chat_enabled":enabled,"text_stream":pi_ready,"inspection_available":true,"client_pi":true,"runtime_ready":pi_ready,"pi_context_tokens":webui["pi_context_tokens"],
             "providers":["open_webui"],"workspace_mode":"guarded_api","models":webui["work_models"],"chat_models":webui["models"],"project_ids":work_projects,"chat_project_ids":project_ids,
             "schedule":schedule,
             "parallel":{"ollama_max_tasks":0,"ollama_max_models":0,"rustingstrata_max_tasks":0,"requires_resource_admission":false,"api_max_tasks":1},
@@ -318,7 +318,7 @@ async fn set_api_project_grant(State(state):State<Shared>,Json(input):Json<ApiPr
 }
 #[derive(Deserialize)]
 #[serde(tag="action",rename_all="snake_case",deny_unknown_fields)]
-enum WebuiAction{Start{origin:String},Cancel,Probe,Revoke,Forget,Diagnose{model:String,mode:super::webui_session::ProbeMode},StopDiagnostic}
+enum WebuiAction{Start{origin:String},Cancel,Probe,Revoke,Forget,Diagnose{model:String,mode:super::webui_session::ProbeMode},StopDiagnostic,SetPiContext{tokens:u32}}
 #[derive(Deserialize)]
 #[serde(tag="action",rename_all="snake_case",deny_unknown_fields)]
 enum WebuiChat{Read,Start{model:String,prompt:String,request_id:String},Stop{request_id:String},Clear}
@@ -341,6 +341,7 @@ async fn webui_session_action(State(state):State<Shared>,Json(input):Json<WebuiA
         WebuiAction::Forget=>state.webui_session.forget(),
         WebuiAction::Diagnose{model,mode}=>state.webui_session.diagnose(model,mode),
         WebuiAction::StopDiagnostic=>state.webui_session.stop_diagnostic(),
+        WebuiAction::SetPiContext{tokens}=>state.webui_session.set_pi_context(tokens),
     }.map_err(failed)?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -998,10 +999,10 @@ pub(super) async fn run_queue(state:Shared)->std::io::Result<()>{
                 if let Some(node)=webui["node_id"].as_str(){
                     let projects=local.as_array().into_iter().flatten().filter(|p|p["enabled"]==true&&p["issue"].is_null()&&p["webui_work_grant"]==node&&p["api_grants"].as_array().is_some_and(|g|g.iter().any(|id|id==node)))
                         .filter_map(|p|p["id"].as_str().map(str::to_owned)).collect::<BTreeSet<_>>();
-                    if !projects.is_empty(){
+                    if !projects.is_empty()&&super::client_runtime::selected(&crate::data_directory()).is_ok(){
                         if let Some(reservation)=state.webui_session.reserve_work(node){
                             if let Some(work)=state.queue.claim_api(node,&projects,&reservation.work_models,|project,shared|super::workspace_locks::project_lease(project,shared).is_ok())?{
-                                workers.spawn(executor::execute_api(state.queue.clone(),state.projects.clone(),executor::ExternalReservation::Webui(reservation),work));
+                                workers.spawn(executor::execute_api(state.queue.clone(),state.projects.clone(),executor::ExternalReservation::Webui(Arc::new(reservation)),work));
                             }
                         }
                     }

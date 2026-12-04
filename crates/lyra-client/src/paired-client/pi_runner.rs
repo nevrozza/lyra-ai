@@ -361,8 +361,12 @@ fn chat_instructions(messages:&[Value],continuing:bool)->io::Result<(String,Stri
 pub(super) async fn run_api_chat(runtime:&Runtime,profile:super::api_catalog::Profile,project:&str,model:&str,messages:&[Value],
     check:Check,stop:&AtomicBool,publish:impl FnMut(&Output))->io::Result<Output>{
     let context_tokens=profile.pi_context_tokens;
+    run_external_chat(runtime,Target::Api(profile),context_tokens,project,model,messages,check,stop,publish).await
+}
+pub(super) async fn run_external_chat(runtime:&Runtime,target:Target,context_tokens:u32,project:&str,model:&str,messages:&[Value],
+    check:Check,stop:&AtomicBool,publish:impl FnMut(&Output))->io::Result<Output>{
     let (instructions,prompt)=chat_instructions(messages,false)?;
-    run_text(TextRun{runtime,target:Target::Api(profile),project,model,context_tokens,
+    run_text(TextRun{runtime,target,project,model,context_tokens,
         instructions:&instructions,prompt:&prompt,history:None,check,stop},publish).await
 }
 

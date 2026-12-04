@@ -43,7 +43,8 @@ impl Credentials{
 }
 #[derive(Clone,Deserialize,Serialize)]
 #[serde(deny_unknown_fields)]
-struct Record{origin:String,credentials:Credentials,refresh_request:Option<String>}
+struct Record{origin:String,credentials:Credentials,refresh_request:Option<String>,#[serde(default="default_pi_context")] pi_context_tokens:u32}
+fn default_pi_context()->u32{8192}
 pub(super) fn webui_node(id:&str)->bool{
     id.strip_prefix("webui:").is_some_and(|s|s.len()==32&&s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)))
 }
@@ -56,6 +57,7 @@ impl Record{
     }
     fn validate(&self)->io::Result<()>{
         if origin(&self.origin)?!=self.origin||self.refresh_request.as_ref().is_some_and(|id|!valid_uuid(id)){return Err(invalid("Invalid saved native session"))}
+        if !(1024..=1<<20).contains(&self.pi_context_tokens){return Err(invalid("Invalid saved Pi context"))}
         self.credentials.validate()
     }
 }
@@ -273,6 +275,38 @@ impl Drop for Reservation{
     }
 }
 impl Reservation{
+    pub(super) fn pi_context_tokens(&self)->u32{self.record.pi_context_tokens}
+    pub(super) fn invalidate_work_model(&self,model:&str){
+        self.session.state.lock().expect("native session").work_models.remove(model);
+    }
+    /// Pi owns the agent loop, while this reservation owns session refresh
+    /// and the fixed endpoint. Never pass the native session token to Pi.
+    pub(super) fn relay_pi(&self,model:&str,mut body:Value,work:bool,check:&dyn Fn()->io::Result<()>,stop:&AtomicBool,
+        consume:impl FnOnce(&mut dyn Read)->io::Result<()>)->io::Result<()>{
+        check()?;
+        if stop.load(Ordering::Acquire){return Err(invalid("Generation stopped locally"))}
+        if work&&!self.work_models.iter().any(|m|m==model){return Err(invalid("Model has no confirmed native tool roundtrip"))}
+        // Refresh from the current stored record, not from a stale copy of
+        // the token at reservation time. The exclusive reservation prevents
+        // other session operations during the run.
+        let record={
+            let s=self.session.state.lock().expect("native session");
+            if !s.busy||!s.project_active||!s.models.as_ref().is_some_and(|models|models.iter().any(|m|m==model)){
+                return Err(invalid("Native session reservation no longer valid"))
+            }
+            s.record.clone().filter(|r|r.node_id()==self.record.node_id())
+                .ok_or_else(||invalid("Native session identity changed"))?
+        };
+        let record=self.session.refresh(record)?;
+        check()?;
+        if stop.load(Ordering::Acquire){return Err(invalid("Generation stopped locally"))}
+        body["model"]=json!(model);body["stream"]=json!(true);
+        if body.get("tools").is_some(){body["parallel_tool_calls"]=json!(false);}
+        let mut reader=api_stream::open_sse(&format!("{}/api/chat/completions",record.origin),&record.credentials.token,body,stop)?;
+        check()?;
+        consume(&mut reader)?;
+        check()
+    }
     pub(super) fn generate(&self,model:&str,messages:&[Value],admission:&super::node_access::Admission,stop:&AtomicBool,publish:impl FnMut(&Output))->io::Result<Output>{
         admission.check()?;
         if stop.load(Ordering::Acquire){return Err(invalid("Generation stopped locally"))}
@@ -300,6 +334,16 @@ impl Reservation{
     }
 }
 impl Session{
+    pub(super) fn set_pi_context(&self,tokens:u32)->io::Result<()>{
+        if !(1024..=1<<20).contains(&tokens){return Err(invalid("Pi context must be between 1024 and 1048576 tokens"))}
+        let mut s=self.state.lock().expect("native session");
+        if s.busy||s.chat.active()||s.pending.is_some(){return Err(invalid("Native session is busy"))}
+        let mut record=s.record.clone().ok_or_else(||invalid("Sign in first"))?;
+        record.pi_context_tokens=tokens;
+        self.store.write(&Some(&record))?;
+        s.record=Some(record);
+        Ok(())
+    }
     pub(super) fn contains(&self,id:&str)->bool{
         self.state.lock().expect("native session").record.as_ref().is_some_and(|r|r.node_id()==id)
     }
@@ -334,7 +378,7 @@ impl Session{
     pub(super) fn view(&self)->Value{
         let s=self.state.lock().expect("native session");
         json!({"origin":s.record.as_ref().map(|r|&r.origin).or_else(||s.pending.as_ref().map(|p|&p.origin)),
-            "node_id":s.record.as_ref().map(Record::node_id),"project_active":s.project_active,
+            "node_id":s.record.as_ref().map(Record::node_id),"project_active":s.project_active,"pi_context_tokens":s.record.as_ref().map(|r|r.pi_context_tokens),
             "signed_in":s.record.is_some(),"access_expires_at":s.record.as_ref().map(|r|r.credentials.expires_at),
             "refresh_expires_at":s.record.as_ref().map(|r|r.credentials.refresh_expires_at),
             "login_pending":s.pending.is_some(),"login_url":s.pending.as_ref().and_then(|p|p.url.as_ref()),
@@ -383,7 +427,7 @@ impl Session{
         let code=wait_callback(listener,&host,&state,stop)?;
         if stop.load(Ordering::Acquire){return Err(invalid("Sign-in cancelled"))}
         let value=request(server,"POST",&format!("{AUTH}/exchange"),Some(json!({"session_id":id,"code":code,"redirect_uri":redirect,"code_verifier":verifier})),None)?;
-        Ok(Record{origin:server.into(),credentials:credentials(value,id)?,refresh_request:None})
+        Ok(Record{origin:server.into(),credentials:credentials(value,id)?,refresh_request:None,pi_context_tokens:default_pi_context()})
     }
     pub(super) fn cancel(&self)->io::Result<()>{
         let s=self.state.lock().expect("native session");
@@ -662,7 +706,7 @@ mod tests{
                 write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{wire}",wire.len()).unwrap();
             });
             // Internal mock only: public session setup still requires HTTPS.
-            let record=Record{origin:format!("http://{addr}"),credentials:Credentials{session_id:uuid().unwrap(),token:"access-test".into(),token_type:"Bearer".into(),expires_at:now()+900,refresh_token:"not-sent".into(),refresh_expires_at:now()+3600},refresh_request:None};
+            let record=Record{origin:format!("http://{addr}"),credentials:Credentials{session_id:uuid().unwrap(),token:"access-test".into(),token_type:"Bearer".into(),expires_at:now()+900,refresh_token:"not-sent".into(),refresh_expires_at:now()+3600},refresh_request:None,pi_context_tokens:default_pi_context()};
             let mut observed=false;
             let out=diagnostic_request(&record,"model-a",mode,&AtomicBool::new(false),|o|{observed|=o.text=="LYRA_OK";}).unwrap();
             assert_eq!(out.text,"LYRA_OK");assert_eq!(out.finish_reason.as_deref(),Some("stop"));
@@ -706,7 +750,7 @@ mod tests{
         // Only the internal test can construct a plain HTTP mock record.
         {
             let mut s=session.state.lock().unwrap();
-            s.record=Some(Record{origin:format!("http://{addr}"),credentials:Credentials{session_id:uuid().unwrap(),token:"access-test".into(),token_type:"Bearer".into(),expires_at:now()+900,refresh_token:"not-sent".into(),refresh_expires_at:now()+3600},refresh_request:None});
+            s.record=Some(Record{origin:format!("http://{addr}"),credentials:Credentials{session_id:uuid().unwrap(),token:"access-test".into(),token_type:"Bearer".into(),expires_at:now()+900,refresh_token:"not-sent".into(),refresh_expires_at:now()+3600},refresh_request:None,pi_context_tokens:default_pi_context()});
             s.models=Some(vec!["model-a".into()]);
         }
         assert!(session.chat_start("unknown".into(),"No".into(),"bad".into()).is_err());
@@ -730,7 +774,7 @@ mod tests{
     async fn hub_webui_project_reservation_is_session_bound_and_exclusive(){
         let d=tempfile::tempdir().unwrap();
         let session=Arc::new(Session::open(&d.path().canonicalize().unwrap()).unwrap());
-        let record=Record{origin:"https://example.com".into(),credentials:Credentials{session_id:uuid().unwrap(),token:"access-test".into(),token_type:"Bearer".into(),expires_at:now()+900,refresh_token:"refresh-test".into(),refresh_expires_at:now()+3600},refresh_request:None};
+        let record=Record{origin:"https://example.com".into(),credentials:Credentials{session_id:uuid().unwrap(),token:"access-test".into(),token_type:"Bearer".into(),expires_at:now()+900,refresh_token:"refresh-test".into(),refresh_expires_at:now()+3600},refresh_request:None,pi_context_tokens:default_pi_context()};
         let id=record.node_id();
         assert!(webui_node(&id));
         assert!(!id.contains(&record.credentials.session_id));
@@ -772,7 +816,7 @@ mod tests{
     #[test]fn hub_webui_session_store_redacts_tokens(){
         let d=tempfile::tempdir().unwrap();let path=d.path().canonicalize().unwrap();
         let session=Session::open(&path).unwrap();
-        let record=Record{origin:"https://example.org".into(),credentials:Credentials{session_id:uuid().unwrap(),token:"access-secret".into(),token_type:"Bearer".into(),expires_at:now()+900,refresh_token:"refresh-secret".into(),refresh_expires_at:now()+3600},refresh_request:Some(uuid().unwrap())};
+        let record=Record{origin:"https://example.org".into(),credentials:Credentials{session_id:uuid().unwrap(),token:"access-secret".into(),token_type:"Bearer".into(),expires_at:now()+900,refresh_token:"refresh-secret".into(),refresh_expires_at:now()+3600},refresh_request:Some(uuid().unwrap()),pi_context_tokens:default_pi_context()};
         session.save(record).unwrap();drop(session);
         let session=Session::open(&path).unwrap();
         assert_eq!(session.view()["signed_in"],true);assert!(!session.view().to_string().contains("secret"));session.forget().unwrap();assert_eq!(session.view()["signed_in"],false);

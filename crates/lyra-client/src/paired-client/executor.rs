@@ -102,7 +102,7 @@ pub(super) async fn reconcile<F:Fn()->Option<Handle>+Sync>(queue:&Queue,id:&str,
 /// API execution is local to the Client, so the durable assignment ID is
 /// the receipt. A lost worker is uncertain; a joined worker cannot mutate
 /// after it exits. No provider retry or substitute model is attempted.
-pub(super) enum ExternalReservation{Api(super::api_catalog::Reservation),Webui(super::webui_session::Reservation)}
+pub(super) enum ExternalReservation{Api(super::api_catalog::Reservation),Webui(std::sync::Arc<super::webui_session::Reservation>)}
 pub(super) async fn execute_pi(
     queue:std::sync::Arc<Queue>,projects:std::sync::Arc<super::projects::Live>,
     runtime:lyra_workspace::pi_runtime::Runtime,handle:Handle,work:super::task_queue::ApiDispatch,
@@ -147,7 +147,6 @@ pub(super) async fn execute_api(
         prompt.push_str("\n\nReturn a concise handoff: completed work, exact changed paths, actual checks, remaining blockers. Do not claim tests ran; this adapter has no native command capability.");
         let mut last_publish:Option<std::time::Instant>=None;
         let mut last_tools=Vec::new();
-        let messages=[json!({"role":"user","content":&prompt})];
         let stop=std::sync::atomic::AtomicBool::new(false);
         let publish=|part:&super::api_stream::Output|{
                 if last_tools!=part.tool_activity||last_publish.is_none_or(|last|last.elapsed()>=Duration::from_millis(150)){
@@ -161,7 +160,12 @@ pub(super) async fn execute_api(
                 let runtime=super::client_runtime::selected(&crate::data_directory())?;
                 access.run_pi_target(&runtime,super::pi_broker::Target::Api(r.profile.clone()),&scope.project_id,&work.assignment.model,&prompt,&stop,publish)
             },
-            ExternalReservation::Webui(r)=>access.run_webui(r,&work.assignment.model,&messages,&stop,publish),
+            ExternalReservation::Webui(r)=>{
+                let runtime=super::client_runtime::selected(&crate::data_directory())?;
+                let result=access.run_pi_target(&runtime,super::pi_broker::Target::Webui(r.clone()),&scope.project_id,&work.assignment.model,&prompt,&stop,publish);
+                if result.as_ref().is_err()||result.as_ref().is_ok_and(|out|out.finish_reason.as_deref()!=Some("stop")){r.invalidate_work_model(&work.assignment.model);}
+                result
+            },
         }?;
         Ok::<_,io::Error>(output)
         // The reservation and workspace lease outlive the actual worker.

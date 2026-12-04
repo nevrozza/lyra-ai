@@ -46,6 +46,7 @@ fn completion_body(body:Value,model:&str)->io::Result<Value>{
 pub(super) enum Target{
     Compute(Handle),
     Api(Profile),
+    Webui(Arc<super::webui_session::Reservation>),
 }
 impl Target{
     pub(super) fn provider(&self,model:&str)->&'static str{
@@ -53,7 +54,7 @@ impl Target{
             Self::Compute(_) if model.starts_with("rustingstrata::")=>"rustingstrata",
             Self::Compute(_)=>"ollama",
             Self::Api(p) if p.protocol==Protocol::Openai=>"lyra-responses",
-            Self::Api(_)=>"lyra-compatible",
+            Self::Api(_)|Self::Webui(_)=>"lyra-compatible",
         }
     }
     fn responses(&self)->bool{matches!(self,Self::Api(p) if p.protocol==Protocol::Openai)}
@@ -215,6 +216,7 @@ impl Broker{
             let result=match target{
                 Target::Compute(handle)=>compute_text::inference_stream(handle,&project,&model,context_tokens,work,body,&*check,&cancelled,consume),
                 Target::Api(profile)=>relay_api(profile,&model,body,&*check,&cancelled,consume),
+                Target::Webui(reservation)=>reservation.relay_pi(&model,body,work,&*check,&cancelled,consume),
             };
             // The raw reader only returns after the remote terminal cleanup
             // receipt. Do not let Pi start a new round before then.
