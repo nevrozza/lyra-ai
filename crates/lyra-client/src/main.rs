@@ -196,16 +196,20 @@ fn pi_stage() -> io::Result<tempfile::TempDir> {
     builder.tempdir()
 }
 
+fn startup_error(stage: &str, error: impl std::fmt::Display) -> io::Error {
+    io::Error::other(format!("{stage}: {error}"))
+}
+
 fn main() -> io::Result<()> {
     let args = Args::parse();
     if let Some(plan)=args.internal_compute_worker {
         std::process::exit(lyra_workspace::pi_runtime::run_windows_helper(&plan)?);
     }
-    let data = private_data()?;
+    let data = private_data().map_err(|e|startup_error("Client data directory",e))?;
     crate::CLIENT_DATA.set(data.clone()).map_err(|_| io::Error::other("Client data already initialized"))?;
     // The credential store's process lock also serializes all local project
     // and pairing commands with the running client.
-    let mut stores=(0..=7).map(|slot|ClientStore::open_slot(&data,slot)).collect::<io::Result<Vec<_>>>()?;
+    let mut stores=(0..=7).map(|slot|ClientStore::open_slot(&data,slot).map_err(|e|startup_error(&format!("Pairing store slot {slot} (check for another running Client)"),e))).collect::<io::Result<Vec<_>>>()?;
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let result = match args.command.unwrap_or(Command::Serve { port: 8787, desktop: false }) {
         Command::Pair {slot} => runtime.block_on(pair(&data,&mut stores,slot)),
@@ -293,15 +297,16 @@ async fn serve(data: PathBuf, stores: Vec<ClientStore>, port: u16, desktop: bool
     }
     if port == 0 { return Err(io::Error::other("Use a nonzero loopback port")); }
     lyra_protocol::client_connection::init_connection_log(&data);
-    let local_mcp = LocalMcp::open(&data)?;
-    let agent_settings = agent_settings::initialize(&data)?;
-    let projects = Arc::new(projects::Live::open(data.clone())?);
-    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
-    let owner = owner_http::Owner::with_browser_auth(listener.local_addr()?, lyra_protocol::client_store::BrowserAuth::open(&data)?)?;
-    let queue = Arc::new(task_queue::Queue::open(&data)?);
-    let text_chats = Arc::new(text_chats::Chats::open(&data)?);
-    let api_catalog = Arc::new(api_catalog::Catalog::open(&data)?);
-    let webui_session = Arc::new(webui_session::Session::open(&data)?);
+    let local_mcp = LocalMcp::open(&data).map_err(|e|startup_error("Local MCP credential",e))?;
+    let agent_settings = agent_settings::initialize(&data).map_err(|e|startup_error("Agent settings",e))?;
+    let projects = Arc::new(projects::Live::open(data.clone()).map_err(|e|startup_error("Project store",e))?);
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await.map_err(|e|startup_error(&format!("Bind 127.0.0.1:{port} (check whether Client is already running)"),e))?;
+    let browser_auth = lyra_protocol::client_store::BrowserAuth::open(&data).map_err(|e|startup_error("Browser credential store",e))?;
+    let owner = owner_http::Owner::with_browser_auth(listener.local_addr()?, browser_auth)?;
+    let queue = Arc::new(task_queue::Queue::open(&data).map_err(|e|startup_error("Task queue",e))?);
+    let text_chats = Arc::new(text_chats::Chats::open(&data).map_err(|e|startup_error("Chat store",e))?);
+    let api_catalog = Arc::new(api_catalog::Catalog::open(&data).map_err(|e|startup_error("API catalog",e))?);
+    let webui_session = Arc::new(webui_session::Session::open(&data).map_err(|e|startup_error("WebUI session store",e))?);
     let (stop, stop_rx) = watch::channel(false);
     let mut controllers=Vec::with_capacity(stores.len());
     let mut supervisors=tokio::task::JoinSet::new();

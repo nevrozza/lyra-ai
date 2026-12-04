@@ -7,6 +7,8 @@ final class ClientApp: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private var child: Process?
     private var parentInput: FileHandle?
     private var childOutput: FileHandle?
+    private var childError: FileHandle?
+    private var startupDiagnostic: StartupDiagnostic?
     private var startupBytes = Data()
     private let address = URL(string: "http://127.0.0.1:8787/")!
     private var ready = false
@@ -254,14 +256,27 @@ final class ClientApp: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         let process = Process()
         let input = Pipe()
         let output = Pipe()
+        let errors = Pipe()
+        let diagnostic = StartupDiagnostic()
+        startupDiagnostic = diagnostic
         process.executableURL = executable
         process.arguments = ["serve", "--desktop"]
         process.currentDirectoryURL = Bundle.main.bundleURL.resolvingSymlinksInPath().deletingLastPathComponent()
         process.standardInput = input
         process.standardOutput = output
-        // Do not log the readiness URL or arbitrary peer content. The CLI
-        // launch remains available for detailed local diagnostics.
-        process.standardError = FileHandle.nullDevice
+        // Never mix stderr with the private stdout protocol. Retain only
+        // bounded startup diagnostics, and discard runtime stderr thereafter.
+        process.standardError = errors
+        childError = errors.fileHandleForReading
+        errors.fileHandleForReading.readabilityHandler = { handle in
+            let bytes = handle.availableData
+            if bytes.isEmpty {
+                handle.readabilityHandler = nil
+                diagnostic.eof()
+            } else {
+                diagnostic.append(bytes)
+            }
+        }
         child = process
         parentInput = input.fileHandleForWriting
         childOutput = output.fileHandleForReading
@@ -272,12 +287,21 @@ final class ClientApp: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         }
         process.terminationHandler = { [weak self] finished in
             let status = finished.terminationStatus
-            DispatchQueue.main.async { self?.didExit(status) }
+            // The final stderr bytes can arrive after Process's exit callback.
+            // Wait off the main thread, with a bound in case a descendant
+            // inherited the pipe. Never block shutdown on diagnostic capture.
+            DispatchQueue.global(qos: .utility).async {
+                let detail = diagnostic.finish()
+                DispatchQueue.main.async { self?.didExit(status, startupError: detail) }
+            }
         }
         do {
             try process.run()
         } catch {
             childOutput?.readabilityHandler = nil
+            childError?.readabilityHandler = nil
+            childError = nil
+            startupDiagnostic = nil
             child = nil
             closeInput()
             fail("Could not launch the packaged Rust client. Rebuild the app and check macOS permissions.")
@@ -285,7 +309,8 @@ final class ClientApp: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
             guard let self = self, !self.ready, !self.quitting, !self.failed else { return }
-            self.fail("Client startup did not complete. Close any other Lyra Client instance and try again.")
+            let detail = self.startupDiagnostic?.snapshot() ?? ""
+            self.fail("Client startup did not complete. Close any other Lyra Client instance and try again." + (detail.isEmpty ? "" : "\n\n" + detail))
         }
     }
 
@@ -299,6 +324,7 @@ final class ClientApp: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             guard let line = String(data: frame, encoding: .utf8) else { fail("Invalid Client response."); return }
             if !ready && line == "LYRA_DESKTOP_READY" {
                 ready = true
+                startupDiagnostic?.discard()
                 localStatus("Local MCP running")
                 openWindow(nil)
             } else if ready && requestingCode && resettingAccess && line == "LYRA_BROWSER_RESET" {
@@ -338,16 +364,20 @@ final class ClientApp: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         closeInput()
     }
 
-    private func didExit(_ status: Int32) {
+    private func didExit(_ status: Int32, startupError: String) {
         childOutput?.readabilityHandler = nil
         childOutput = nil
+        childError?.readabilityHandler = nil
+        childError = nil
+        startupDiagnostic = nil
         closeInput()
         child = nil
         if quitting {
             if pendingUpdate != nil { finishUpdate(childStatus: status) }
             else { NSApp.reply(toApplicationShouldTerminate: true) }
         } else {
-            fail("The local Rust client stopped (exit code \(status)).")
+            let detail = startupError.isEmpty ? "" : "\n\nStartup error:\n" + startupError
+            fail("The local Rust client stopped (exit code \(status))." + detail)
         }
     }
 
@@ -423,3 +453,54 @@ let delegate = ClientApp()
 app.delegate = delegate
 app.setActivationPolicy(.accessory)
 app.run()
+
+
+// The startup error is shown locally, not uploaded, saved in the project,
+// or mixed with the private browser-code pipe.
+private final class StartupDiagnostic {
+    private let lock = NSLock()
+    private let completed = DispatchGroup()
+    private var ended = false
+    private var collecting = true
+    private var bytes = Data()
+
+    init() { completed.enter() }
+
+    func append(_ chunk: Data) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard collecting else { return }
+        bytes.append(chunk.suffix(8192))
+        if bytes.count > 8192 { bytes = Data(bytes.suffix(8192)) }
+    }
+
+    func discard() {
+        lock.lock()
+        collecting = false
+        bytes.removeAll()
+        lock.unlock()
+    }
+
+    func eof() {
+        lock.lock()
+        defer { lock.unlock() }
+        if !ended {
+            ended = true
+            completed.leave()
+        }
+    }
+
+    func snapshot() -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        let text = String(decoding: bytes, as: UTF8.self)
+        return String(text.unicodeScalars.filter {
+            $0.value == 10 || $0.value == 9 || ($0.value >= 32 && !CharacterSet.controlCharacters.contains($0))
+        }.map(String.init).joined().suffix(1800))
+    }
+
+    func finish() -> String {
+        _ = completed.wait(timeout: .now() + 1)
+        return snapshot()
+    }
+}
