@@ -125,7 +125,7 @@ async fn run(app:Arc<App>,requested:String,mut body:Value,expected:u32,work:bool
     if let Some(think)=think{
         match (engine,think){
             (Provider::RustingStrata,crate::ollama::Think::Enabled(enabled))=>body["chat_template_kwargs"]=json!({"enable_thinking":enabled}),
-            (Provider::RustingStrata,crate::ollama::Think::Level(_))=>{},
+            (Provider::RustingStrata,crate::ollama::Think::Level(level))=>body["reasoning_effort"]=json!(level),
             (Provider::Ollama,crate::ollama::Think::Enabled(true))=>body["reasoning_effort"]=json!("medium"),
             (Provider::Ollama,crate::ollama::Think::Enabled(false))=>body["reasoning_effort"]=json!("none"),
             (Provider::Ollama,crate::ollama::Think::Level(level))=>body["reasoning_effort"]=json!(level),

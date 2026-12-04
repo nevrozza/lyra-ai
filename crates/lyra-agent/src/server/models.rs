@@ -355,18 +355,16 @@ async fn model_thinking(
     tokio::task::spawn_blocking(move || {
         if engine == Provider::RustingStrata {
             engine.require_installed(&app, &request.model).map_err(|(status, _)| status)?;
-            use super::rustingstrata::ThinkingCapability;
             let provider = engine.pi(Some(&app)).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
             let capability = engine.thinking_capability(&app, &provider, &request.model);
             let saved = engine.store(&app).get(&request.model).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?.think;
-            let think = capability.effective(saved);
-            let non_thinking = capability == ThinkingCapability::NonThinking;
-            // Upstream accepts enable_thinking. Whether a model can truly omit
-            // reasoning is architecture-specific (e.g. Inkling retains a short block).
+            // Preserve a stale explicit setting so the owner can reset it;
+            // do not present the default as an explicit preference.
+            let think = saved.map(|value| capability.effective(Some(value.clone())).unwrap_or(value));
             return Ok(Json(ThinkingSettings {
-                options: if non_thinking { Vec::new() } else { vec![ollama::Think::Enabled(false), ollama::Think::Enabled(true)] },
+                options: capability.options(),
                 think,
-                default: serde_json::json!(!non_thinking),
+                default: serde_json::json!(capability.default_value()),
                 off_uses_lowest: false,
                 capability: Some(capability),
             }));
@@ -428,13 +426,8 @@ async fn set_model_thinking(
                     }
                 }
                 Provider::RustingStrata => {
-                    if !matches!(think, ollama::Think::Enabled(_)) {
-                        return Err(StatusCode::BAD_REQUEST);
-                    }
                     let worker = engine.pi(Some(&store)).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-                    if matches!(think, ollama::Think::Enabled(true))
-                        && engine.thinking_capability(&store, &worker, &model) == super::rustingstrata::ThinkingCapability::NonThinking
-                    {
+                    if !engine.thinking_capability(&store, &worker, &model).options().contains(think) {
                         return Err(StatusCode::BAD_REQUEST);
                     }
                 }

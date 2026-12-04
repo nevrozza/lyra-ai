@@ -300,6 +300,11 @@ impl Provider {
         }
         let record = super::models::model_settings(app, model)?;
         let tokens = self.validate_preferred_context(model, requested.or(record.context_tokens), estimate.as_ref())?;
+        // Validate old saved preferences against the current GGUF template.
+        // Never silently substitute another thinking level on execution.
+        if self == Self::RustingStrata && record.think.as_ref().is_some_and(|think| !capability.accepts_saved(think)) {
+            return Err(format!("Saved thinking preference is unsupported for {model}; reset it to Auto or select an advertised mode."));
+        }
         // Historical Compute Pi checks are not admission evidence for Client-owned Work.
         Ok((tokens, capability.effective(record.think), record.code_mode))
     }

@@ -223,7 +223,9 @@ fn exact_model(app: &App, metrics: &telemetry::Metrics, requested: &str, window:
         }).unwrap_or(Value::Null);
         let capability = engine.thinking_capability(app, &worker, &model);
         (selection, solo, parallel, memory, None,
-            json!({"capability":capability,"effective":capability.effective(record.think.clone())}),
+            json!({"capability":capability,"supported":!capability.options().is_empty(),
+                 "options":capability.options(),"default":capability.default_value(),
+                 "saved":record.think,"effective":capability.effective(record.think.clone())}),
             tool_status(&record, None),
             strata_cost(&record, current.as_deref(), residency.as_ref(), &model, selection.tokens.map(u64::from), workload),
             strata_score_identity(&record, current.as_deref()))
