@@ -181,19 +181,21 @@ mod protection {
     pub(super) fn decode(bytes: Vec<u8>) -> io::Result<Vec<u8>> { transform(bytes, false) }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct HostRecord {
     version: u16,
     certificate: String,
     key: String,
+    // Preserve existing pairings when opening the old single-token record.
+    #[serde(default, skip_serializing_if="Option::is_none")]
     token: Option<String>,
+    #[serde(default)]
+    tokens: Vec<String>,
 }
 
-/// Durable host identity and the currently enrolled device are replaced as
-/// one atomic record. Revoking preserves the host certificate. A missing
-/// record after loss/deletion generates a different certificate: old clients
-/// will not silently trust it.
+/// Durable host identity and independent enrolled devices are replaced as
+/// one atomic owner-private record. Revoking preserves the host certificate.
 pub struct HostStore {
     store: Store,
     record: Mutex<HostRecord>,
@@ -202,7 +204,7 @@ pub struct HostStore {
 impl HostStore {
     pub fn open(base: &Path) -> io::Result<(Self, Host)> {
         let store = Store::open(base, "client-host")?;
-        let (record, identity) = match store.read::<HostRecord>()? {
+        let (mut record, identity) = match store.read::<HostRecord>()? {
             Some(record) => {
                 if record.version != VERSION { return Err(invalid()); }
                 let identity = Identity::from_der(
@@ -217,35 +219,51 @@ impl HostStore {
                     version: VERSION,
                     certificate: URL_SAFE_NO_PAD.encode(identity.certificate_der()),
                     key: URL_SAFE_NO_PAD.encode(identity.private_key_der()),
-                    token: None,
+                    token: None, tokens: Vec::new(),
                 };
                 store.write(&record)?;
                 (record, identity)
             }
         };
-        let token = record.token.as_deref().map(Token::parse).transpose()?;
-        Ok((Self { store, record: Mutex::new(record) }, Host::new(identity, token)))
+        let migrated = if let Some(token) = record.token.take() {
+            if !record.tokens.is_empty() { return Err(invalid()); }
+            record.tokens.push(token);
+            true
+        } else { false };
+        if record.tokens.len() > crate::client_tls::MAX_PAIRED_CLIENTS { return Err(invalid()); }
+        let tokens = record.tokens.iter().map(|token|Token::parse(token)).collect::<io::Result<Vec<_>>>()?;
+        let ids = tokens.iter().map(Token::device_id).collect::<std::collections::BTreeSet<_>>();
+        if ids.len()!=tokens.len(){return Err(invalid());}
+        if migrated { store.write(&record)?; }
+        Ok((Self { store, record: Mutex::new(record) }, Host::new(identity, tokens)))
     }
 
     pub fn enroll(&self, token: &Token) -> io::Result<()> {
         let mut record = self.record.lock().expect("host credential store");
-        if record.token.is_some() {
-            return Err(io::Error::new(io::ErrorKind::AlreadyExists, "Revoke the existing Lyra device first"));
+        if record.tokens.len() >= crate::client_tls::MAX_PAIRED_CLIENTS || record.tokens.iter().any(|v|token.matches(v)) {
+            return Err(io::Error::other("Client capacity or duplicate credential"));
         }
-        let next = HostRecord {
-            version: VERSION, certificate: record.certificate.clone(), key: record.key.clone(),
-            token: Some(token.expose()),
-        };
+        let mut next = record.clone();
+        next.tokens.push(token.expose());
         self.store.write(&next)?;
         *record = next;
         Ok(())
     }
 
+    pub fn clear_device(&self, id: &str) -> io::Result<()> {
+        let mut record = self.record.lock().expect("host credential store");
+        let mut next=record.clone();
+        next.tokens.retain(|v|Token::parse(v).is_ok_and(|token|token.device_id()!=id));
+        if next.tokens.len()+1 != record.tokens.len(){return Err(invalid());}
+        self.store.write(&next)?;
+        *record=next;
+        Ok(())
+    }
+
     pub fn clear(&self) -> io::Result<()> {
         let mut record = self.record.lock().expect("host credential store");
-        let next = HostRecord {
-            version: VERSION, certificate: record.certificate.clone(), key: record.key.clone(), token: None,
-        };
+        let mut next = record.clone();
+        next.tokens.clear();
         self.store.write(&next)?;
         *record = next;
         Ok(())
