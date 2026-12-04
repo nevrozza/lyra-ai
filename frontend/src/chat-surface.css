@@ -57,3 +57,12 @@
 :is(.compute-dashboard,.client-chat-surface) .compute-history-message:is(:hover,:focus-within) .compute-message-actions{opacity:1;}
 :is(.compute-dashboard,.client-chat-surface) .compute-composer-box textarea{overflow-y:auto;}
 @media(prefers-reduced-motion:reduce){:is(.compute-dashboard,.client-chat-surface) .compute-history-message .compute-message-actions{transition:none;}}
+
+/* While running, the same composer surface becomes a compact status + stop. */
+.active-chat-input { align-items:center; min-height:58px; }
+.active-chat-status { flex:1; min-width:0; overflow-wrap:anywhere; }
+.active-chat-status .react-live-chat { margin:0; }
+.active-chat-status .compute-live-status { margin:0; flex-wrap:wrap; gap:4px 8px; }
+.active-chat-status > .secondary { margin:0; }
+.active-chat-status .settings-feedback { margin:5px 0 0; }
+.compute-send.compute-stop { border-radius:50%; flex-shrink:0; }

@@ -8,7 +8,7 @@ import {TreeIcon} from '../components/ProjectTreeIcon';
 import {clientRequest} from './api';
 import {ApiError} from '../api/read';
 import {clientQueries} from './state';
-import {ChatInputBox,ChatModeControl} from '../components/ChatInputBox';
+import {ActiveChatInput,ChatInputBox,ChatModeControl} from '../components/ChatInputBox';
 import {Activity,HistoryMessage} from '../components/ChatHistory';
 import {groupHistory} from '../state/history-layout';
 import {workTimeline,type TimelineRow,type ToolPreview} from './work-timeline';
@@ -186,7 +186,7 @@ export function LocalProjectChats({status,visible,compact}:{status?:Status;visib
  async function resolveWork(t:Turn){
   if(!status||query.isError||!t.task_id||lock.current||!['queued','running','unknown','attention'].includes(t.status))return;
   const cancel=t.status==='queued'||t.status==='running';
-  if(!await confirmAction(cancel?(t.status==='running'?'Остановить выполнение? Уже применённые изменения и внешние действия не откатываются.':'Отменить это сообщение в очереди?'):'Проверил файлы проекта? Неопределённое исполнение будет закрыто без отката изменений.'))return;
+  if(!cancel&&!await confirmAction('Проверил файлы проекта? Неопределённое исполнение будет закрыто без отката изменений.'))return;
   if(lock.current)return;
   lock.current=true;setPending(true);
   try{
@@ -287,22 +287,22 @@ export function LocalProjectChats({status,visible,compact}:{status?:Status;visib
      </div>
      {!following&&<button type="button" className="unload project-scroll-bottom" aria-label="К последним сообщениям" title="К последним сообщениям" onClick={()=>{follow.current=true;setFollowing(true);if(viewport.current)viewport.current.scrollTop=viewport.current.scrollHeight;}}>↓</button>}
     </div>
-    {execution&&!archiveView&&<div className="client-execution-bar"><div className="client-execution-info">
-      {execution.status==='running'||execution.status==='stopping'?<LiveChatView part="status" activeId={execution.request_id} active={{model:execution.model,watchdog:execution.status==='running'?(execution.progress?.watchdog??execution.watchdog):undefined,phase:execution.status==='stopping'?'stopping':execution.progress?.phase??execution.phase??(execution.progress?.text||execution.progress?.reasoning||execution.text||execution.reasoning?'generating':'')}} location="Lyra Client" labels={executionNode?.inference_model_labels} providerLabel={executionNode?.kind==='api'||executionNode?.kind==='webui'?executionNode.name:undefined} onUpdate={()=>{}}/>:<p className="secondary" role="status"><TreeStatus chats={[{id:execution.request_id,name:'',turn_count:0,status:execution.status}]}/>{labels[execution.status]??execution.status} · {modelLabel(execution.model,executionNode?.inference_model_labels)}</p>}
-      {execution.error&&<p className="settings-feedback" data-error="true">{execution.error}</p>}
-     </div>
-      {active&&active.request_id===execution.request_id&&<button type="button" className="unload" disabled={!status||query.isError||pending||active.status==='stopping'} onClick={()=>void stop()}>{active.status==='stopping'?'Останавливаем…':'Остановить'}</button>}
-      {execution.task_id&&execution.mode==='work'&&['queued','running','stopping'].includes(execution.status)&&<button type="button" className="unload" disabled={!status||query.isError||pending||execution.status==='stopping'||(execution.status==='running'&&execution.remote_project_id!=null)} onClick={()=>void resolveWork(execution)}>{execution.status==='stopping'?'Останавливаем…':'Отменить'}</button>}
-      {execution.task_id&&(execution.status==='unknown'||execution.status==='attention')&&<button type="button" className="unload" disabled={!status||query.isError||pending} onClick={()=>void resolveWork(execution)}>Закрыть после проверки файлов</button>}
-     </div>}
      {archiveView&&chat&&<p className="compute-archive-notice secondary">Архивный чат · только чтение</p>}
     {chat&&!archiveView&&<form className="react-composer" onSubmit={e=>{e.preventDefault();void send();}}>
      {draft.error&&<p className="settings-feedback" data-error="true" role="alert">{draft.error}</p>}
+     {execution?<ActiveChatInput disabled={!status||query.isError||pending||execution.status==='stopping'||(execution.mode==='work'&&execution.status==='running'&&execution.remote_project_id!=null)}
+       onStop={active?.request_id===execution.request_id?()=>void stop():execution.task_id&&execution.mode==='work'&&['queued','running','stopping'].includes(execution.status)?()=>void resolveWork(execution):undefined}
+       stopLabel={execution.status==='queued'?'Отменить сообщение в очереди':'Остановить выполнение (применённые изменения не откатываются)'}>
+       {execution.status==='running'||execution.status==='stopping'?<LiveChatView part="status" activeId={execution.request_id} active={{model:execution.model,watchdog:execution.status==='running'?(execution.progress?.watchdog??execution.watchdog):undefined,phase:execution.status==='stopping'?'stopping':execution.progress?.phase??execution.phase??(execution.progress?.text||execution.progress?.reasoning||execution.text||execution.reasoning?'generating':'')}} location="Lyra Client" labels={executionNode?.inference_model_labels} providerLabel={executionNode?.kind==='api'||executionNode?.kind==='webui'?executionNode.name:undefined} onUpdate={()=>{}}/>:<p className="secondary" role="status"><TreeStatus chats={[{id:execution.request_id,name:'',turn_count:0,status:execution.status}]}/>{labels[execution.status]??execution.status} · {modelLabel(execution.model,executionNode?.inference_model_labels)}</p>}
+      {execution.error&&<p className="settings-feedback" data-error="true">{execution.error}</p>}
+       {execution.task_id&&(execution.status==='unknown'||execution.status==='attention')&&<button type="button" className="unload" disabled={!status||query.isError||pending} onClick={()=>void resolveWork(execution)}>Закрыть после проверки файлов</button>}
+     </ActiveChatInput>:<>
      {!targets.length&&<p className="secondary">{mode==='chat'?'Нет разрешённых нод с поддержкой Chat.':'Нет доступных исполнителей для проекта.'} История остаётся на Client.</p>}
      {draft.node&&!node&&targets.length>0&&<p className="secondary">Выбранная нода недоступна. Выбери другого исполнителя вручную.</p>}
      <ChatInputBox value={draft.text} maxLength={4000} disabled={pending} placeholder={mode==='work'?'Задача для Lyra…':'Спроси модель…'} onChange={text=>patch({text})} onSend={()=>void send()} showSend={!busy&&!groupBusy} canSend={writable&&thinkingReady&&!!draft.text.trim()} controls={<div className="client-composer-model"><ClientModelPicker targets={targets} unavailable={unavailableTargets} nodeId={node?.id} model={model} disabled={!status||query.isError||pending||busy||groupBusy||!!draft.request} onChange={(node,model)=>patch({node,model,thinking:undefined})} onSettings={()=>setSettings(id)}/>
        {!!thinkingOptions.length&&<CompactPopover label="Thinking" width={240} disabled={pending||busy||groupBusy||!!draft.request} button={<span>Thinking · {thinking??'Выбрать'}</span>}>{close=><div className="terminal-options">{thinkingOptions.map(value=><button type="button" key={value} aria-pressed={value===thinking} onClick={()=>{patch({thinking:value});close();}}><span>{value}</span><span className="terminal-check" aria-hidden="true">✓</span></button>)}</div>}</CompactPopover>}
        {node?.kind==='compute'&&thinkingQuery.isError&&<button type="button" className="unload" onClick={()=>void thinkingQuery.refetch()}>Thinking: повторить проверку</button>}</div>}/>
+     </>}
      </form>}
    </article>
   </div>
