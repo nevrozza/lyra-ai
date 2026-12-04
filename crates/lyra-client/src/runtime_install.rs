@@ -173,12 +173,57 @@ fn resolve_node_root(node_root:&Path)->io::Result<PathBuf>{
     Ok(supplied)
 }
 #[cfg(unix)]
+fn homebrew_prefix(root:&Path)->Option<&Path>{
+    // Only recognize a Node keg under a standard macOS Homebrew prefix.
+    // Never broaden a custom distribution's trust root to its ancestors.
+    for prefix in [Path::new("/opt/homebrew"),Path::new("/usr/local")]{
+        if let Ok(keg)=root.strip_prefix(prefix.join("Cellar")){
+            let mut parts=keg.components();
+            let formula=parts.next().and_then(|part|match part{
+                Component::Normal(name)=>name.to_str(),_=>None,
+            });
+            let is_node=formula.is_some_and(|name|name=="node"||name.strip_prefix("node@")
+                .is_some_and(|major|!major.is_empty()&&major.bytes().all(|b|b.is_ascii_digit())));
+            if is_node&&matches!(parts.next(),Some(Component::Normal(_)))&&parts.next().is_none(){
+                return Some(prefix);
+            }
+        }
+    }
+    None
+}
+#[cfg(unix)]
+fn resolve_npm_cli(root:&Path,brew:Option<&Path>)->io::Result<PathBuf>{
+    let mut candidates=vec![root.join("lib/node_modules/npm/bin/npm-cli.js")];
+    let shared=brew.map(|prefix|prefix.join("lib/node_modules/npm"));
+    if let Some(prefix)=brew{
+        candidates.push(root.join("libexec/lib/node_modules/npm/bin/npm-cli.js"));
+        candidates.push(root.join("bin/npm"));
+        candidates.push(prefix.join("lib/node_modules/npm/bin/npm-cli.js"));
+        candidates.push(prefix.join("bin/npm"));
+    }
+    for candidate in candidates{
+        let npm=match candidate.canonicalize(){
+            Ok(path)=>path,
+            Err(error) if error.kind()==io::ErrorKind::NotFound=>continue,
+            Err(error)=>return Err(error),
+        };
+        // npm may live in Homebrew's shared npm directory or in this exact
+        // keg, but may not redirect to another keg or an arbitrary project.
+        if npm.file_name().is_some_and(|name|name=="npm-cli.js")&&npm.is_file()
+            &&(npm.starts_with(root)||shared.as_ref().is_some_and(|dir|npm.starts_with(dir))){
+            return Ok(npm);
+        }
+        return Err(invalid("npm CLI is outside the trusted Node distribution or Homebrew npm directory"));
+    }
+    Err(invalid(format!("Missing npm CLI in {}",root.display())))
+}
+#[cfg(unix)]
 pub(super) fn validate_source(node_root:&Path)->io::Result<(PathBuf,PathBuf,PathBuf)>{
     let root=resolve_node_root(node_root)?;
     let node=root.join("bin/node").canonicalize().map_err(|e|invalid(format!("Missing bin/node in {}: {e}",root.display())))?;
-    let npm=root.join("lib/node_modules/npm/bin/npm-cli.js").canonicalize().map_err(|e|invalid(format!("Missing npm CLI in {}: {e}",root.display())))?;
-    if !node.starts_with(&root)||!npm.starts_with(&root)||!node.is_file()||!npm.is_file(){
-        return Err(invalid("Node/npm must be contained in the trusted distribution root"));
+    let npm=resolve_npm_cli(&root,homebrew_prefix(&root))?;
+    if !node.starts_with(&root)||!node.is_file(){
+        return Err(invalid("Node must be contained in the trusted distribution root"));
     }
     let uid=unsafe{libc::geteuid()};
     for path in [&node,&npm]{
@@ -298,6 +343,50 @@ mod tests{
         assert!(resolve_node_root(&base.join("missing")).is_err());
         // Root normalization is not sufficient to trust a distribution.
         assert!(validate_source(&root).is_err());
+    }
+    #[cfg(unix)]
+    #[test]fn homebrew_prefix_only_recognizes_standard_node_kegs(){
+        for root in ["/opt/homebrew/Cellar/node/25.6.1","/usr/local/Cellar/node@22/22.15.0"]{
+            assert!(homebrew_prefix(Path::new(root)).is_some());
+        }
+        for root in ["/tmp/Cellar/node/25.6.1","/opt/homebrew/Cellar/other/1.0","/opt/homebrew/Cellar/node/25.6.1/bin","/opt/homebrew/Cellar/node@evil/1.0"]{
+            assert!(homebrew_prefix(Path::new(root)).is_none());
+        }
+    }
+    #[cfg(unix)]
+    #[test]fn homebrew_npm_layouts_and_external_redirects(){
+        use std::os::unix::fs::symlink;
+        let temp=tempfile::tempdir().unwrap();
+        let prefix=temp.path().canonicalize().unwrap();
+        let root=prefix.join("Cellar/node/25.6.1");
+        let bin=root.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let shared=prefix.join("lib/node_modules/npm/bin/npm-cli.js");
+        fs::create_dir_all(shared.parent().unwrap()).unwrap();
+        fs::write(&shared,b"npm").unwrap();
+        assert_eq!(resolve_npm_cli(&root,Some(&prefix)).unwrap(),shared);
+        assert!(resolve_npm_cli(&root,None).is_err());
+        fs::remove_file(&shared).unwrap();
+        let bundled=root.join("libexec/lib/node_modules/npm/bin/npm-cli.js");
+        fs::create_dir_all(bundled.parent().unwrap()).unwrap();
+        fs::write(&bundled,b"npm").unwrap();
+        symlink(&bundled,bin.join("npm")).unwrap();
+        assert_eq!(resolve_npm_cli(&root,Some(&prefix)).unwrap(),bundled);
+        fs::remove_file(&bundled).unwrap();
+        fs::remove_file(bin.join("npm")).unwrap();
+        let external=prefix.join("project/npm-cli.js");
+        fs::create_dir_all(external.parent().unwrap()).unwrap();
+        fs::write(&external,b"untrusted").unwrap();
+        symlink(&external,&shared).unwrap();
+        assert!(resolve_npm_cli(&root,Some(&prefix)).is_err());
+        fs::remove_file(&shared).unwrap();
+        let standalone=root.join("lib/node_modules/npm/bin/npm-cli.js");
+        fs::create_dir_all(standalone.parent().unwrap()).unwrap();
+        fs::write(&standalone,b"npm").unwrap();
+        assert_eq!(resolve_npm_cli(&root,None).unwrap(),standalone);
+        fs::remove_file(&standalone).unwrap();
+        symlink(&external,&standalone).unwrap();
+        assert!(resolve_npm_cli(&root,None).is_err());
     }
     #[test]fn lock_rejects_external_dependencies_and_wrong_versions(){
         let key=format!("node_modules/{PACKAGE}");
