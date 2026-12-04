@@ -314,6 +314,7 @@ struct TurnGuard{
     effectful:BTreeSet<(String,[u8;32])>,
     rejected_replays:BTreeSet<String>,
     pending:BTreeMap<String,(String,Value)>,
+    code_parent:Option<(String,usize)>,
     finished:bool,
 }
 fn call_id(s:&str)->bool{
@@ -322,6 +323,7 @@ fn call_id(s:&str)->bool{
 fn allowed_tool(name:&str,cap:Capabilities)->bool{
     cap.work&&match name{
         "read"|"ls"|"load_skill"|"finish_task"=>true,
+        "lyra_codemode"=>!cap.review,
         "read_group_context"=>cap.group_context,
         "update_group_context"=>cap.group_context&&!cap.review,
         "write"|"edit"|"mkdir"|"delete"|"prepare_write"=>!cap.review,
@@ -415,8 +417,8 @@ impl TurnGuard{
             _=>return Err(invalid("Unconfirmed Pi tool round: missing or unsuccessful assistant outcome")),
         }
         let has=|names:&[&str]|batch.values().any(|(name,_)|names.contains(&name.as_str()));
-        if batch.len()!=1&&has(&["finish_task","call_mcp_tool","run_sandboxed_check"]){
-            return Err(reject_batch("Completion, MCP and native checks require separate tool rounds"))
+        if batch.len()!=1&&has(&["finish_task","call_mcp_tool","run_sandboxed_check","lyra_codemode"]){
+            return Err(reject_batch("Completion, MCP, native checks and Code Mode require separate tool rounds"))
         }
         if has(&["prepare_write"])&&has(&["write","edit"]){
             return Err(reject_batch("prepare_write must precede mutation generation in a separate round"))
@@ -427,7 +429,43 @@ impl TurnGuard{
         self.pending=batch;
         Ok(())
     }
+    // The parent is confirmed like any other model tool call. Keep it pending
+    // until Pi reports the terminal event, and authorize only bounded read RPCs.
+    fn begin_code(&mut self,args:&Value)->io::Result<()>{
+        if self.finished||self.code_parent.is_some()||self.pending.len()!=1{
+            return Err(invalid("Code Mode requires one confirmed standalone tool call"));
+        }
+        let id=args["id"].as_str().filter(|s|call_id(s)).ok_or_else(||invalid("Invalid Code Mode parent"))?;
+        let code=args["code"].as_str().filter(|s|!s.trim().is_empty()&&s.len()<=65536)
+            .ok_or_else(||invalid("Invalid Code Mode source"))?;
+        if args.as_object().map_or(true,|o|o.len()!=2)||self.pending.get(id)!=Some(&("lyra_codemode".to_owned(),json!({"code":code}))){
+            return Err(invalid("Code Mode source differs from confirmed assistant call"));
+        }
+        self.code_parent=Some((id.to_owned(),0));
+        Ok(())
+    }
+    fn nested_code_read(&mut self,args:&Value)->io::Result<Value>{
+        if self.finished{return Err(invalid("No tools after finish_task"))}
+        let (parent,count)=self.code_parent.as_mut().ok_or_else(||invalid("Code Mode read without confirmed parent"))?;
+        if args["id"].as_str()!=Some(parent.as_str())||self.pending.get(parent.as_str()).map(|v|v.0.as_str())!=Some("lyra_codemode")
+            ||args.as_object().map_or(true,|o|o.len()!=3)||*count>=32{
+            return Err(invalid("Invalid or exhausted Code Mode read capability"));
+        }
+        let name=args["tool"].as_str().filter(|s|matches!(*s,"read"|"ls"))
+            .ok_or_else(||invalid("Only read and ls are allowed inside Code Mode"))?;
+        let mut payload=args["arguments"].clone();
+        let fields=payload.as_object_mut().ok_or_else(||invalid("Invalid Code Mode read arguments"))?;
+        if !fields.get("path").and_then(Value::as_str).is_some_and(|p|!p.is_empty())
+            ||fields.keys().any(|k|k!="path"&&(name!="read"||!matches!(k.as_str(),"offset"|"limit"))){
+            return Err(invalid("Invalid Code Mode read fields"));
+        }
+        *count+=1;
+        fields.insert("tool".to_owned(),json!(name));
+        fields.insert("tool_call_id".to_owned(),json!(format!("{parent}/code/{count}")));
+        Ok(json!({"title":"lyra:remote-file","placeholder":payload.to_string()}))
+    }
     fn authorize(&mut self,event:&Value)->io::Result<(String,bool)>{
+        if self.code_parent.is_some(){return Err(invalid("Direct tools cannot run inside a Code Mode round"))}
         if self.finished{return Err(invalid("No tools after finish_task"))}
         let raw=event["placeholder"].as_str().filter(|s|s.len()<=MAX_TOOL_BYTES)
             .ok_or_else(||invalid("Invalid Pi tool request payload"))?;
@@ -461,6 +499,11 @@ impl TurnGuard{
         let Some((name,_))=self.pending.get(id) else{return Ok(false)};
         if event["toolName"].as_str()!=Some(name.as_str()){
             return Err(invalid("Pi terminal tool event differs from pending call"))
+        }
+        if name=="lyra_codemode"&&self.code_parent.as_ref().is_some_and(|(parent,_)|parent==id){
+            self.code_parent=None;
+            self.pending.remove(id);
+            return Ok(true)
         }
         if event["isError"]!=true{
             return Err(invalid("Pi reported success without a guarded tool RPC"))
@@ -539,6 +582,32 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
                     rpc_send(process.stdin(),response).await.map_err(invalid)?;
                     if failed{return Err(invalid(error))}
                 }
+                Some("extension_ui_request") if event["method"]=="input"&&matches!(event["title"].as_str(),Some("lyra:code-start"|"lyra:code-read"))=>{
+                    if !cap.work||cap.review||ended{return Err(invalid("Code Mode is unavailable in this session"))}
+                    (spec.check)()?;
+                    if spec.stop.load(Ordering::Acquire){return Err(io::Error::other(StopRequested))}
+                    let id=event["id"].as_str().filter(|s|!s.is_empty()&&s.len()<=256).ok_or_else(||invalid("Invalid Code Mode RPC identity"))?;
+                    let raw=event["placeholder"].as_str().filter(|s|s.len()<=MAX_TOOL_BYTES).ok_or_else(||invalid("Invalid Code Mode RPC payload"))?;
+                    let args:Value=serde_json::from_str(raw)?;
+                    broker.drain().await?;
+                    (spec.check)()?;
+                    if spec.stop.load(Ordering::Acquire){return Err(io::Error::other(StopRequested))}
+                    let result=if event["title"]=="lyra:code-start"{
+                        guard.begin_code(&args)?;
+                        if let Some(row)=out.ui_tools.iter_mut().find(|row|row["round"]==json!(guard.rounds)&&row["call_id"]==args["id"]){
+                            row["phase"]=json!("executing");
+                        }
+                        out.watchdog=None;out.phase=Some("executing_tool");publish(&out);
+                        json!({"ok":true})
+                    }else{
+                        let request=guard.nested_code_read(&args)?;
+                        tools(&request)?
+                    };
+                    (spec.check)()?;
+                    if spec.stop.load(Ordering::Acquire){return Err(io::Error::other(StopRequested))}
+                    if serde_json::to_vec(&result)?.len()>MAX_TOOL_BYTES{return Err(invalid("Code Mode read exceeds transport budget"))}
+                    lyra_workspace::pi_process::rpc_reply(process.stdin(),id,result).await.map_err(invalid)?;
+                }
                 Some("extension_ui_request") if event["method"]=="input"=>{
                     if !cap.work{return Err(invalid("Unexpected tool request from text-only Client Pi"))}
                     (spec.check)()?;
@@ -602,13 +671,15 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
                 Some("extension_error")=>return Err(invalid("Client Pi extension failed")),
                 Some("tool_execution_start"|"tool_execution_end") if !cap.work=>return Err(invalid("Client Pi tool boundary failed")),
                 Some("tool_execution_end")=>{
+                    let completed_code=event["toolName"]=="lyra_codemode"&&guard.code_parent.as_ref().is_some_and(|(id,_)|event["toolCallId"].as_str()==Some(id.as_str()));
                     if guard.skipped_tool(&event)?{
                         let call=event["toolCallId"].as_str();
-                        if let Some(row)=out.ui_tools.iter_mut().find(|row|row["round"]==json!(guard.rounds)&&row["phase"]=="queued"&&call.is_some_and(|id|row["call_id"]==id)){
+                        if let Some(row)=out.ui_tools.iter_mut().find(|row|row["round"]==json!(guard.rounds)&&(row["phase"]=="queued"||completed_code&&row["phase"]=="executing")&&call.is_some_and(|id|row["call_id"]==id)){
                             row["phase"]=json!("returned");
-                            row["status"]=json!("error");
-                            row["result"]=json!("Pi rejected the tool before guarded execution. No file mutation or external tool call was performed by Lyra.");
+                            row["status"]=json!(if completed_code&&event["isError"]!=true{"ok"}else{"error"});
+                            row["result"]=json!(if completed_code{"Code Mode finished; only guarded reads were permitted."}else{"Pi rejected the tool before guarded execution. No file mutation or external tool call was performed by Lyra."});
                         }
+                        if completed_code{out.phase=Some("awaiting_provider");}
                         publish(&out);
                     }
                 },
@@ -1019,6 +1090,36 @@ mod tests{
             assert!(g.pending.is_empty());
             assert_eq!(g.rounds,round);
         }
+    }
+    #[test]fn optional_code_mode_preserves_direct_tools_and_is_read_only(){
+        let cap=Capabilities{work:true,..Default::default()};
+        assert!(allowed_tool("read",cap)&&allowed_tool("write",cap)&&allowed_tool("lyra_codemode",cap));
+        assert!(!allowed_tool("lyra_codemode",Capabilities::default()));
+        assert!(!allowed_tool("lyra_codemode",Capabilities{review:true,..cap}));
+        let mut g=TurnGuard::default();g.start_round().unwrap();
+        let args=json!({"code":"text(await tools.read({path:'a'}))"});
+        let start=json!({"id":"c","code":args["code"]});
+        let read=json!({"id":"c","tool":"read","arguments":{"path":"a"}});
+        assert!(g.nested_code_read(&read).is_err());
+        assert!(g.assistant(&tool_turn(vec![tool_call("c","lyra_codemode",args.clone()),tool_call("w","write",json!({}))]),cap).is_err());
+        g.assistant(&tool_turn(vec![tool_call("c","lyra_codemode",args)]),cap).unwrap();
+        assert!(g.begin_code(&json!({"id":"c","code":"changed"})).is_err());
+        g.begin_code(&start).unwrap();
+        assert!(g.begin_code(&start).is_err());
+        assert!(g.start_round().is_err());
+        for tool in ["write","edit","delete","finish_task","call_mcp_tool","run_sandboxed_check"]{
+            assert!(g.nested_code_read(&json!({"id":"c","tool":tool,"arguments":{"path":"a"}})).is_err());
+        }
+        assert!(g.nested_code_read(&json!({"id":"other","tool":"read","arguments":{"path":"a"}})).is_err());
+        assert!(g.nested_code_read(&json!({"id":"c","tool":"read","arguments":{"path":"a","for_delete":true}})).is_err());
+        for _ in 0..32{assert_eq!(g.nested_code_read(&read).unwrap()["title"],"lyra:remote-file");}
+        assert!(g.nested_code_read(&read).is_err());
+        assert!(g.authorize(&tool_rpc("c","read",json!({"path":"a"}))).is_err());
+        assert!(g.skipped_tool(&json!({"toolCallId":"c","toolName":"lyra_codemode","isError":false})).unwrap());
+        assert!(g.nested_code_read(&read).is_err());
+        g.start_round().unwrap();
+        g.assistant(&tool_turn(vec![tool_call("r","read",json!({"path":"a"}))]),cap).unwrap();
+        assert!(g.authorize(&tool_rpc("r","read",json!({"path":"a"}))).is_ok());
     }
     #[test]fn final_text_rejects_tool_calls_and_unconfirmed_stop(){
         let mut out=Output::default();

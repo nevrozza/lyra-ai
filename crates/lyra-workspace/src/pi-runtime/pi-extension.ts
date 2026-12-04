@@ -156,6 +156,61 @@ export default async function (pi) {
             });
         }
     }
+    // Optional supplemental tool: no loadout hiding or arbitrary nested tool dispatch.
+    const clientCodeMode = remote && !textOnly && !review;
+    if (clientCodeMode) {
+        pi.registerTool({
+            name: "lyra_codemode", label: "Code Mode",
+            description: "Optional: batch several read-only file operations or filter large text/JSON with JavaScript in QuickJS. Ordinary read and ls stay available; prefer them for one or two simple calls. Run this tool alone in a tool round. The only tools exposed in scripts are await tools.read({path, offset?, limit?}) returning text and await tools.ls({path}) returning entries and truncated. Use text(value) or return for compact evidence. Await calls sequentially; no mutations, shell, MCP, network, Node or finish_task. If unavailable or a script fails, preserve results and use direct tools.",
+            parameters: Type.Object({ code: Type.String({ minLength: 1, maxLength: 16384, description: "Raw JavaScript async function body, without markdown fences." }) }),
+            executionMode: "sequential",
+            async execute(id, { code }, signal, _onUpdate, ctx) {
+                let sandbox;
+                try {
+                    const { CodemodeSandbox } = await import("@earendil-works/pi-codemode");
+                    if (typeof CodemodeSandbox !== "function") throw new Error("Installed Pi has no compatible QuickJS runtime");
+                    const started = await ctx.ui.input("lyra:code-start", JSON.stringify({ id, code }), { signal });
+                    if (started === undefined || !JSON.parse(started).ok) throw new Error("Code Mode admission rejected");
+                    let busy = false;
+                    let calls = 0;
+                    const read = async (tool, args, callSignal) => {
+                        if (busy) throw new Error("Await guarded reads sequentially");
+                        if (++calls > 32) throw new Error("Code Mode read budget exhausted");
+                        if (signal?.aborted || callSignal?.aborted) throw new Error("Code Mode cancelled");
+                        if (!args || typeof args !== "object" || Array.isArray(args) || typeof args.path !== "string" || !args.path ||
+                            Object.keys(args).some(key => key !== "path" && (tool !== "read" || !["offset", "limit"].includes(key)))) throw new Error("Invalid guarded read arguments");
+                        busy = true;
+                        try {
+                            const value = await ctx.ui.input("lyra:code-read", JSON.stringify({ id, tool, arguments: args }), { signal: callSignal ?? signal });
+                            if (value === undefined) throw new Error("Guarded read cancelled");
+                            const result = JSON.parse(value);
+                            if (!result.ok) throw new Error(result.message || "Guarded read rejected");
+                            if (tool === "ls") return { entries: result.entries, truncated: Boolean(result.truncated) };
+                            if (typeof result.text !== "string") throw new Error("Use direct read for non-text files");
+                            return result.text;
+                        } finally { busy = false; }
+                    };
+                    sandbox = new CodemodeSandbox({
+                        timeoutMs: 30000, memoryLimitBytes: 64 * 1024 * 1024,
+                        tools: [
+                            { name: "read", description: "Read a guarded text file", execute: (args, { signal }) => read("read", args, signal) },
+                            { name: "ls", description: "List a guarded directory", execute: (args, { signal }) => read("ls", args, signal) },
+                        ],
+                    });
+                    const result = await sandbox.execute(code, { signal });
+                    const output = (result.output ?? []).filter(item => item.type === "text").map(item => item.text).join("\n");
+                    const value = result.ok && result.value !== undefined ? "\n" + JSON.stringify(result.value) : "";
+                    const error = result.ok ? "" : "\nScript error: " + String(result.error?.message ?? "unknown error").slice(0, 1000);
+                    const body = output + value;
+                    const content = (result.ok ? "Script completed" : "Script failed") + "\n" + body.slice(0, 24000) + (body.length > 24000 ? "\n[Output truncated]" : "") + error;
+                    if (!result.ok) throw new Error(content + "\nPreserve evidence and use direct guarded tools.");
+                    return { content: [{ type: "text", text: content }], details: {} };
+                } catch (error) {
+                    throw new Error(String(error).slice(0, 26000) + "\nUse direct guarded tools; do not replay the failed script.");
+                } finally { if (sandbox) await sandbox.close(); }
+            },
+        });
+    }
     if (nativeChecks && !textOnly) for (const name of ["run_sandboxed_check", ...(nativeBuilds ? ["run_sandboxed_build"] : [])]) {
         const description = name === "run_sandboxed_build"
             ? "Run a native offline build on the remote device. Only owner-authorized output directories and private scratch are writable; no network or unrestricted fallback. Edit source through guarded tools. The laptop owner may need to approve this exact command. Do not retry denied, expired or stopped commands without new owner authorization."
@@ -273,7 +328,7 @@ export default async function (pi) {
         }
     }
     const tools = ["read", "grep", "find", "ls", "run_command", "load_skill", "finish_task"];
-    const expected = textOnly ? [] : remote ? ["read", "ls", "finish_task", ...(groupContext ? ["read_group_context", ...(!review ? ["update_group_context"] : [])] : []), ...(clientSkills ? ["load_skill"] : []), ...(clientMcp ? ["list_mcp_tools","call_mcp_tool"] : []), ...(nativeChecks ? ["run_sandboxed_check"] : []), ...(nativeBuilds ? ["run_sandboxed_build"] : []), ...(!review ? ["write", "edit", "mkdir", "delete"] : []), ...(prepareWrite ? ["prepare_write"] : [])] : review ? [...tools, ...reviewTools] : [...tools, "write", "edit", ...(guardedWrite ? ["mkdir", "copy_skill_resource"] : []), ...(codeMode ? ["codemode"] : [])];
+    const expected = textOnly ? [] : remote ? ["read", "ls", "finish_task", ...(groupContext ? ["read_group_context", ...(!review ? ["update_group_context"] : [])] : []), ...(clientSkills ? ["load_skill"] : []), ...(clientMcp ? ["list_mcp_tools","call_mcp_tool"] : []), ...(nativeChecks ? ["run_sandboxed_check"] : []), ...(nativeBuilds ? ["run_sandboxed_build"] : []), ...(!review ? ["write", "edit", "mkdir", "delete"] : []), ...(prepareWrite ? ["prepare_write"] : []), ...(clientCodeMode ? ["lyra_codemode"] : [])] : review ? [...tools, ...reviewTools] : [...tools, "write", "edit", ...(guardedWrite ? ["mkdir", "copy_skill_resource"] : []), ...(codeMode ? ["codemode"] : [])];
     async function verifyTools() {
         await pi.setActiveTools([...expected, ...pi.getActiveTools().filter(isMcpTool)]);
         const active = pi.getActiveTools();
