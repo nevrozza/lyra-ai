@@ -17,7 +17,7 @@ fn recoverable_file_error(error:&io::Error)->Option<Value>{
         "FILE_LOCKED"|"WORKSPACE_BUSY"=>"Work elsewhere or report the dependency. Do not spin or bypass the reservation.",
         "DIRECTORY_NOT_EMPTY"|"DELETE_MISSING"=>"Inspect the directory. Delete only intended files individually; never bypass the scope or use recursive shell deletion.",
         "FILE_TOO_LARGE"|"EDIT_NOT_TEXT"=>"Respect the file limit and type; choose a different legitimate approach or report the limitation.",
-        _=>"Read the current file (or list the parent for a new file), reconcile earlier changes and obtain a fresh prepare_write reservation before generating a corrected mutation. Never replay the old patch.",
+        _=>"Read the current file (or list the parent for a new file), reconcile earlier changes and obtain a fresh prepare_write reservation before generating a corrected write/edit. For deletion inspect the current file first. Never replay the old patch.",
     };
     Some(json!({"ok":false,"error":code,"message":detail,"guidance":guidance,"mutation_applied":false}))
 }
@@ -121,7 +121,8 @@ fn validate_args(name:&str,args:&Value,review:bool)->io::Result<()>{
     let valid=match name{
         "ls"|"mkdir"=>fields(args,&["path"],&[]),
         "delete"=>fields(args,&["path","kind"],&[])&&matches!(args["kind"].as_str(),Some("file"|"directory")),
-        "read"=>fields(args,&["path"],&["offset","limit"])&&
+        "read"=>fields(args,&["path"],&["offset","limit","for_delete"])&&
+            args.get("for_delete").is_none_or(|v|v.is_boolean())&&
             args.get("offset").is_none_or(|v|v.as_u64().is_some_and(|n|(1..=4_000_000).contains(&n)))&&
             args.get("limit").is_none_or(|v|v.as_u64().is_some_and(|n|(1..=2000).contains(&n))),
         "prepare_write"=>fields(args,&["path","intent"],&[])&&matches!(args["intent"].as_str(),Some("create"|"edit"|"replace")),

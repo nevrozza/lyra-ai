@@ -227,7 +227,7 @@ impl Workspace<'_> {
                     if disconnected.load(std::sync::atomic::Ordering::Acquire){return Err(invalid("Workspace session stopped"))}
                     Ok(())
                 });
-                if directory||result.is_err(){if newly{self.claims.release(&target);}}
+                if result.is_ok()||newly{self.claims.release(&target);}
                 result?;
                 Ok(json!({"deleted":true}))
             }

@@ -184,7 +184,7 @@ impl Root {
         let target=self.resolve(relative,directory)?;
         check_access()?;
         // DELETE plus GENERIC_READ. Delete through the exact validated handle.
-        let mut file=fs::OpenOptions::new().access_mode(0x80010000)
+        let mut file=fs::OpenOptions::new().access_mode(0x80010000).share_mode(1)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT|if directory{FILE_FLAG_BACKUP_SEMANTICS}else{0})
             .open(&target).map_err(|e|if e.kind()==io::ErrorKind::NotFound{crate::write_scope::reject_edit("DELETE_MISSING","Entry no longer exists; inspect the directory.")}else{e})?;
         check_handle(&file,&self.handle)?;

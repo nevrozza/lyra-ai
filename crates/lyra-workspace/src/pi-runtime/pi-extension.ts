@@ -121,7 +121,7 @@ export default async function (pi) {
     if (remote && !textOnly) {
         const path = Type.String({ description: "Relative path within the remote workspace; no absolute paths or parent traversal" });
         const definitions = [
-            ["read", "Read a remote file, recording its version.", Type.Object({ path, offset: Type.Optional(Type.Integer({ minimum: 1 })), limit: Type.Optional(Type.Integer({ minimum: 1 })) })],
+            ["read", "Read a remote file, recording its version. Set for_delete=true to inspect a file including binary data without returning contents; only authorizes deletion, not editing.", Type.Object({ path, offset: Type.Optional(Type.Integer({ minimum: 1 })), limit: Type.Optional(Type.Integer({ minimum: 1 })), for_delete:Type.Optional(Type.Boolean()) })],
             ["ls", "List a remote directory. Use . for the workspace root.", Type.Object({ path })],
             ...(clientSkills ? [["load_skill","Read an enabled Client skill manifest or relative UTF-8 package resource. Offset is a byte position; use next_offset to continue. No binary copies or script execution.",Type.Object({name:Type.String(),resource:Type.Optional(Type.String()),offset:Type.Optional(Type.Integer({minimum:0}))})]] : []),
             ...(clientMcp ? [
@@ -133,7 +133,7 @@ export default async function (pi) {
                 ["write", "Create a remote file or replace a completely read current file. Before generating content, read existing file or list new file parent; if prepare_write is advertised, call it and wait for success first. Prefer edit for small changes.", Type.Object({ path, content: Type.String() })],
                 ["edit", "Replace exact unique text in a freshly read remote file. Before generating replacements, read relevant lines and if advertised call prepare_write with edit intent and wait for success.", Type.Object({ path, edits: Type.Array(Type.Object({ oldText: Type.String(), newText: Type.String() }), { minItems: 1 }) })],
                 ["mkdir", "Create a remote directory inside the workspace.", Type.Object({ path })],
-                ["delete", "Delete one explicitly intended file or empty directory inside the project, without separate owner confirmation. Read the file first to record its current version; list a directory before removing its intended contents individually. Never delete unrelated files, Git metadata or use recursive shell deletion.", Type.Object({path,kind:Type.Union([Type.Literal("file"),Type.Literal("directory")])})],
+                ["delete", "Delete one explicitly intended file or empty directory inside the project, without separate owner confirmation. Inspect the file first with read (for_delete=true for binary files) to record its current version; list a directory before removing its intended contents individually. Never delete unrelated files, Git metadata or use recursive shell deletion.", Type.Object({path,kind:Type.Union([Type.Literal("file"),Type.Literal("directory")])})],
             ] : []),
         ];
         for (const [name, description, parameters] of definitions) {
