@@ -160,9 +160,15 @@ pub(super) async fn install(data:&Path,node_root:&Path,version:&str)->io::Result
 #[cfg(unix)]
 pub(super) fn validate_source(node_root:&Path)->io::Result<(PathBuf,PathBuf,PathBuf)>{
     if !node_root.is_absolute(){return Err(invalid("Use an absolute trusted Node distribution root"))}
-    let root=node_root.canonicalize()?;
-    let node=root.join("bin/node").canonicalize()?;
-    let npm=root.join("lib/node_modules/npm/bin/npm-cli.js").canonicalize()?;
+    let supplied=node_root.canonicalize().map_err(|e|invalid(format!("Cannot resolve Node.js path {}: {e}",node_root.display())))?;
+    let root=if supplied.is_file()&&supplied.file_name().is_some_and(|name|name=="node"){
+        supplied.parent().filter(|bin|bin.file_name().is_some_and(|name|name=="bin"))
+            .and_then(Path::parent).ok_or_else(||invalid("Node executable must belong to a distribution containing bin/node and npm"))?.to_path_buf()
+    }else if supplied.is_dir()&&supplied.file_name().is_some_and(|name|name=="bin"){
+        supplied.parent().ok_or_else(||invalid("Missing Node distribution root"))?.to_path_buf()
+    }else{supplied};
+    let node=root.join("bin/node").canonicalize().map_err(|e|invalid(format!("Missing bin/node in {}: {e}",root.display())))?;
+    let npm=root.join("lib/node_modules/npm/bin/npm-cli.js").canonicalize().map_err(|e|invalid(format!("Missing npm CLI in {}: {e}",root.display())))?;
     if !node.starts_with(&root)||!npm.starts_with(&root)||!node.is_file()||!npm.is_file(){
         return Err(invalid("Node/npm must be contained in the trusted distribution root"));
     }
@@ -184,8 +190,16 @@ pub(super) fn candidates()->Vec<PathBuf>{
     let mut roots=vec![PathBuf::from("/opt/homebrew/opt/node"),PathBuf::from("/usr/local"),PathBuf::from("/usr")];
     if let Some(path)=std::env::var_os("PATH"){
         for bin in std::env::split_paths(&path).take(64){
-            if bin.file_name().is_some_and(|name|name=="bin"){
-                if let Some(root)=bin.parent(){roots.push(root.to_path_buf());}
+            roots.push(bin.join("node"));
+        }
+    }
+    // GUI launches do not necessarily inherit the interactive shell's PATH.
+    roots.extend([PathBuf::from("/opt/homebrew/bin/node"),PathBuf::from("/usr/local/bin/node")]);
+    if let Some(home)=std::env::var_os("HOME"){
+        let home=PathBuf::from(home);
+        for (dir,child) in [(home.join(".nvm/versions/node"),""),(home.join(".local/share/fnm/node-versions"),"installation")]{
+            if let Ok(entries)=fs::read_dir(dir){
+                for entry in entries.flatten().take(64){roots.push(entry.path().join(child));}
             }
         }
     }

@@ -249,3 +249,15 @@
 .client-local-project-name{font-weight:600;}
 .client-local-chat-list{display:grid;gap:4px;padding-left:9px;min-width:0;}
 .client-local-chat-list .react-chat-row{min-width:0;overflow-wrap:anywhere;}
+
+/* Client settings and node details: progressive disclosure, not extra dashboards. */
+.client-subnav{display:flex;gap:6px;flex-wrap:wrap;border-bottom:1px solid var(--line-subtle);padding-bottom:8px;}
+.client-subnav button[aria-pressed="true"]{background:var(--surface-inset);color:var(--text);border-color:var(--line);font-weight:600;}
+.client-diagnostic,.client-compute-section{border:1px solid var(--line-subtle);border-radius:10px;padding:12px;min-width:0;}
+.client-diagnostic>summary{cursor:pointer;font-weight:600;}
+.client-diagnostic[open]>summary{margin-bottom:12px;}
+.client-resource-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;align-items:start;}
+.client-resource-grid>div{min-width:0;}
+.client-compute-provider+.client-compute-provider{border-top:1px solid var(--line-subtle);padding-top:12px;}
+.client-item-title code{overflow-wrap:anywhere;min-width:0;}
+@media(max-width:620px){.client-resource-grid{grid-template-columns:minmax(0,1fr);}}
