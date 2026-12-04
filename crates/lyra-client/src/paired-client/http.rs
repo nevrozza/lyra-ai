@@ -1091,6 +1091,12 @@ fn public_message(mut turn:Value,limit:usize)->Value{
     }
     turn
 }
+#[test]
+fn public_message_does_not_export_human_report(){
+    let public=public_message(json!({"request_id":"r","text":"confirmed receipt","ui_summary":{"text":"human only"},"summary_pending":true,"progress":{"text":"draft report"},"ui_tools":[{"body":"report"}]}),8000);
+    assert_eq!(public["text"],"confirmed receipt");
+    for key in ["ui_summary","summary_pending","progress","ui_tools"]{assert!(public.get(key).is_none());}
+}
 fn public_conversation(mut view:Value)->Value{
     if let Some(obj)=view.as_object_mut(){
         let turns=obj.remove("turns").and_then(|v|v.as_array().cloned()).unwrap_or_default();

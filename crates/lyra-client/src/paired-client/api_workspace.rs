@@ -95,7 +95,7 @@ impl Access{
                 |event|tools.pi_request(event),publish,on_finish))?;
             if tools.receipt.is_none(){tools.finish()?;}
             output.worker_receipt=tools.receipt;
-            if output.finish_reason.as_deref()==Some("stop")&&output.worker_receipt.as_ref().is_none_or(|r|r["status"]!="completed"){
+            if output.finish_reason.as_deref()==Some("stop")&&output.worker_receipt.is_none(){
                 output.finish_reason=Some("worker_unconfirmed_or_blocked".into());
             }
             Ok(output)

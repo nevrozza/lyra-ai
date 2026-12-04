@@ -97,7 +97,10 @@ fn finish_local(queue:&Queue,id:&str,node:&str,adapter:&str,result:Result<io::Re
         };
         let saved=queue.record_finish_report(id,node,report);
         queue.clear_progress(id);queue.clear_stop(id);
-        return saved
+        // Report persistence is optional; the durable receipt remains valid.
+        // Do not shut down the queue or reclassify the completed execution.
+        if let Err(error)=saved{eprintln!("Could not save final report for {id}: {error}");}
+        return Ok(())
     }
     // A failed receipt write may have reserved the report slot; do not leak it.
     queue.release_report_slot(id);
@@ -160,6 +163,19 @@ mod tests{
             finish_local(&q,&work.id,&n,"pi",Ok(Err(error))).unwrap();
             assert_eq!(q.snapshot(Some(&p),None,false)[0]["tasks"][0]["status"],if confirmed{"cancelled"}else{"unknown"});
         }
+    }
+    #[test]fn report_failure_cannot_downgrade_accepted_finish_task(){
+        let d=tempfile::tempdir().unwrap();let q=Queue::open(d.path()).unwrap();
+        let p="a".repeat(32);let n=format!("pc:{}","b".repeat(64));
+        let input=serde_json::from_value(json!({"client_project_id":p,"batch_id":"report","tasks":[{"key":"a","node_id":n,"name":"A","model":"test","prompt":"Implement"}]})).unwrap();
+        let initial=q.enqueue_allowed(input,|_|true).unwrap();
+        let chat=initial["tasks"][0]["chat_id"].as_str().unwrap().to_owned();
+        let work=q.claim_pi(&n,&std::collections::BTreeSet::from([p.clone()]),&["test".into()],|_,_|true).unwrap().unwrap();
+        q.record_finish_task(&work.id,&n,"pi",&json!({"status":"completed","summary":"verified"})).unwrap();
+        finish_local(&q,&work.id,&n,"pi",Ok(Err(io::Error::other("report disconnected")))).unwrap();
+        assert_eq!(q.snapshot(Some(&p),None,false)[0]["tasks"][0]["status"],"completed");
+        assert_eq!(q.read_chat(&p,Some(&chat)).unwrap()["turns"][0]["ui_summary"]["error"],"report disconnected");
+        assert!(!q.scheduling_snapshot().0.contains_key(&n));
     }
     #[test]fn local_executor_requires_confirmed_completion(){
         let d=tempfile::tempdir().unwrap();let q=Queue::open(d.path()).unwrap();

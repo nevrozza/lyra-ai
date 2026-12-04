@@ -51,8 +51,8 @@ impl Workspace<'_> {
         self.native_backend=None;
         self.mcp_run=None;
         self.agent_context=None;
-        self.claims.take();
-        self.lease.take();
+        drop(self.claims.take());
+        drop(self.lease.take());
     }
     pub(super) fn check(&self)->io::Result<()> {
         if self.lease.is_none(){return Err(invalid("Workspace sealed after finish_task"))}

@@ -28,7 +28,7 @@ type ToolActivity={name:string;phase:'generating'|'queued'|'executing'|'returned
 type Selection={id:string;mode?:Mode};
 type ChatRow=Selection&{archived?:boolean;name:string;turn_count:number;group_id?:string|null;status?:string|null};
 type Group={id:string;name:string;parallel:boolean;archived?:boolean};
-type Turn={mode:Mode;request_id:string;batch_id?:string;prompt:string;task_id?:string;remote_project_id?:number|null;node_id:string;model:string;status:string;phase?:string|null;watchdog?:WatchdogTiming|null;text?:string|null;reasoning?:string;usage?:Record<string,number>|null;finish_reason?:string|null;error?:string|null;result_omitted?:boolean;ui_tools?:TimelineRow[];progress?:{text:string;reasoning:string;truncated:boolean;phase?:string;watchdog?:WatchdogTiming|null;tools?:ToolActivity[];ui_tools?:TimelineRow[]}};
+type Turn={mode:Mode;request_id:string;batch_id?:string;prompt:string;task_id?:string;remote_project_id?:number|null;node_id:string;model:string;status:string;phase?:string|null;watchdog?:WatchdogTiming|null;text?:string|null;reasoning?:string;usage?:Record<string,number>|null;finish_reason?:string|null;error?:string|null;result_omitted?:boolean;summary_pending?:boolean;ui_summary?:{text?:string;error?:string;truncated?:boolean}|null;ui_tools?:TimelineRow[];progress?:{text:string;reasoning:string;truncated:boolean;phase?:string;watchdog?:WatchdogTiming|null;tools?:ToolActivity[];ui_tools?:TimelineRow[]}};
 type ChatView={project_id:string;chat_id:string|null;chats:ChatRow[];groups?:Group[];turns:Turn[]};
 type Draft={text:string;mode?:Mode;node?:string;model?:string;thinking?:string;request?:{id:string;fingerprint:string};error?:string};
 const empty:Draft={text:''};
@@ -80,7 +80,7 @@ export function LocalProjectChats({status,visible,compact}:{status?:Status;visib
  const candidates=project?visibleRows(project,projectSummary).chats:[];
  const chatId=projectSummary?(candidates.find(c=>c.id===selection?.id)?.id??candidates[0]?.id??null):(selection?.id??null);
  const key=['client-owner','project-chat',id,chatId];
- const query=useQuery({queryKey:key,queryFn:({signal})=>clientRequest<ChatView>('/local/project-chat',{action:'read',project_id:id,chat_id:chatId},signal),enabled:visible&&!!id,refetchInterval:q=>visible?(q.state.data?.turns.some(t=>(t.status==='running'||t.status==='stopping'))?500:1500):false,staleTime:0,retry:false});
+ const query=useQuery({queryKey:key,queryFn:({signal})=>clientRequest<ChatView>('/local/project-chat',{action:'read',project_id:id,chat_id:chatId},signal),enabled:visible&&!!id,refetchInterval:q=>visible?(q.state.data?.turns.some(t=>(t.status==='running'||t.status==='stopping'||t.summary_pending))?500:1500):false,staleTime:0,retry:false});
  const data=query.data;
  const projectOpen=(p:string)=>projectDisclosure[p]??p===id;
  const groupOpen=(p:string,g:string)=>groupDisclosure[p+'/'+g]??true;
@@ -262,9 +262,13 @@ export function LocalProjectChats({status,visible,compact}:{status?:Status;visib
      <div className="react-messages" data-following={following} ref={viewport} onScroll={e=>{const el=e.currentTarget;if(!el.clientHeight)return;follow.current=el.scrollHeight-el.scrollTop-el.clientHeight<36;setFollowing(follow.current);}}>
       <div className="client-message-list" ref={messageList}><HistoryDisclosureContext.Provider value={'client:'+draftKey}>
       {!project?<p className="secondary">Проекты доступны независимо от подключения нод.</p>:query.isError&&!data?<p className="settings-feedback" data-error="true">{query.error.message}</p>:query.isPending?<p className="secondary">Загружаем локальную историю…</p>:!chat||!turns.length?<div className="compute-chat-empty"><span className="empty-state-icon" aria-hidden="true"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="M20 11a8 8 0 0 1-8 8H5l1-4a8 8 0 1 1 14-4Z"/></svg></span><p className="secondary">{chat?'В этом чате пока нет сообщений.':'Создай или выбери чат проекта.'}</p></div>:turns.map(t=>{
-       const live=t.status==='running'||t.status==='stopping';
-       const traces=live?t.progress?.ui_tools??[]:t.ui_tools??[];
+       const live=t.status==='running'||t.status==='stopping'||!!t.summary_pending;
+       const traces=live?t.progress?.ui_tools??t.ui_tools??[]:t.ui_tools??[];
        const ordered=traces.some(row=>row.kind!==undefined);
+       const finishIndex=traces.findIndex(row=>'name' in row&&row.name==='finish_task'&&row.status==='ok');
+       const reportInTimeline=finishIndex>=0&&traces.slice(finishIndex+1).some(row=>row.kind==='text'&&!!row.body?.trim());
+       const reportText=t.ui_summary?.text?.trim()||t.text||'';
+       const showReportFallback=!live&&!!reportText&&(!ordered||(!!t.ui_summary&&!reportInTimeline));
        const n=status?.execution_nodes?.find(n=>n.id===t.node_id);
        const labelsForModel=n?.inference_model_labels;
        const usage=t.usage?{input_tokens:t.usage.prompt_tokens,output_tokens:t.usage.completion_tokens}:undefined;
@@ -277,8 +281,10 @@ export function LocalProjectChats({status,visible,compact}:{status?:Status;visib
        return <Fragment key={t.request_id}>
         <HistoryMessage id={t.request_id+':user'} message={{role:'user',text:t.prompt}} reuse={reuse}/>
         {blocks.map(block=>block.kind==='activity'?<Activity key={block.key} id={t.request_id+':'+block.key} entries={block.entries} working={live} labels={labelsForModel} liveTools={timeline.liveTools}/>:<HistoryMessage key={block.key} id={t.request_id+':'+block.key} message={block.message} labels={labelsForModel} liveTool={block.message.tool?timeline.liveTools[block.message.tool.id]:undefined}/>)}
-        {live?<LiveChatView part="content" activeId={t.request_id} active={{model:t.model,phase:t.progress?.phase??t.phase??(t.progress?.text||t.progress?.reasoning||t.text||t.reasoning?'generating':''),thinking:ordered?undefined:t.progress?.reasoning||t.reasoning,live_text:ordered?undefined:t.progress?.text||t.text||undefined,live_tools:liveTools}} location="Lyra Client" labels={labelsForModel} providerLabel={n?.kind==='api'||n?.kind==='webui'?n.name:undefined} metadataOnly={!traces.length} onUpdate={()=>{}}/>:
-         !ordered&&(t.text||t.reasoning)&&<HistoryMessage id={t.request_id+':assistant'} message={{role:'assistant',text:t.text??'',thinking:t.reasoning,model:t.model,usage}} labels={labelsForModel}/>}
+        {live?<LiveChatView part="content" activeId={t.request_id} active={{model:t.model,phase:t.progress?.phase??t.phase??(t.progress?.text||t.progress?.reasoning||t.text||t.reasoning?'generating':''),thinking:ordered?undefined:t.progress?.reasoning||t.reasoning,live_text:ordered?undefined:t.progress?.text||(t.summary_pending?undefined:t.text)||undefined,live_tools:liveTools}} location="Lyra Client" labels={labelsForModel} providerLabel={n?.kind==='api'||n?.kind==='webui'?n.name:undefined} metadataOnly={!traces.length} onUpdate={()=>{}}/>:
+         (showReportFallback||(!ordered&&!!t.reasoning))&&<HistoryMessage id={t.request_id+':assistant'} message={{role:'assistant',text:reportText,thinking:t.reasoning,model:t.model,usage}} labels={labelsForModel}/>}
+        {t.summary_pending&&<p className="secondary" role="status">Работа завершена · формируем итог для пользователя…</p>}
+        {t.ui_summary?.error&&<p className="secondary" title={t.ui_summary.error}>Задача закрыта; дополнительный отчёт не получен.</p>}
         {((!blocked(t)&&t.status!=='completed'&&t.error)||t.result_omitted )&&<div className="react-message compute-history-message" data-role="assistant">
          {!blocked(t)&&t.error&&<p className="secondary">{modelLabel(t.model,labelsForModel)} · {labels[t.status]??t.status}</p>}
          {t.result_omitted&&<p className="secondary">Полный результат не поместился в сохранённую квитанцию.</p>}

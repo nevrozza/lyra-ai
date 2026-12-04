@@ -174,7 +174,7 @@ export default async function (pi) {
         });
     }
     if (!textOnly) {
-        const completionDescription = "Record the actual outcome of the assignment: completed or blocked. Call before the final answer.";
+        const completionDescription = "Permanently finish the assignment as completed or blocked. Include verified changed paths, actual checks and blockers in summary. Once accepted, no project tools are permitted. The following short answer is only a human-facing report.";
         guardedDescriptions.set("finish_task", completionDescription);
         pi.registerTool({
             name: "finish_task", label: "Report task outcome", description: completionDescription,

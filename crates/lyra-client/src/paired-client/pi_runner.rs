@@ -970,6 +970,10 @@ mod tests{
         assert_eq!(g.authorize(&json!({"title":"lyra:finish-task","placeholder":json!({"status":"completed","summary":"done"}).to_string()})).unwrap(),("finish_task".to_owned(),false));
         g.finished=true;
         g.start_round().unwrap();assert!(g.assistant(&write,cap).is_err());
+        for name in ["write","edit","mkdir","delete","prepare_write","run_sandboxed_check","call_mcp_tool","update_group_context","read"]{
+            assert!(g.authorize(&tool_rpc("late",name,json!({"path":"a"}))).is_err());
+        }
+        assert!(g.authorize(&json!({"title":"lyra:finish-task","placeholder":"{}"})).is_err());
     }
     #[test]fn client_inference_can_exceed_all_previous_call_limits(){
         let cap=Capabilities{work:true,..Default::default()};

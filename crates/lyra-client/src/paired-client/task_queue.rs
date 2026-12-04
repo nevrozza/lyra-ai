@@ -921,6 +921,52 @@ mod tests{
         batch.tasks[0].node_id=format!("api:{}","b".repeat(32));
         assert!(batch.validate().is_err());
     }
+    #[test]fn finish_task_unblocks_other_nodes_before_ui_report_and_keeps_context_private(){
+        let dir=tempfile::tempdir().unwrap();
+        let q=Queue::open(dir.path()).unwrap();
+        let mut batch=input();
+        let project=batch.client_project_id.clone();
+        let node=batch.tasks[0].node_id.clone();
+        let other=format!("pc:{}","c".repeat(64));
+        batch.tasks[1].node_id=other.clone();
+        let initial=q.enqueue(batch).unwrap();
+        let chat=initial["tasks"][0]["chat_id"].as_str().unwrap().to_owned();
+        let projects=BTreeSet::from([project.clone()]);
+        let first=q.claim_pi(&node,&projects,&["test".into()],|_,_|true).unwrap().unwrap();
+        assert!(q.claim_pi(&other,&projects,&["test".into()],|_,_|true).unwrap().is_none());
+        let receipt=json!({"status":"completed","summary":"VERIFIED_RECEIPT","confirmed_mutation_count":1,"confirmed_mutation_paths":["index.html"]});
+        q.record_finish_task(&first.id,&node,"pi",&receipt).unwrap();
+        let view=q.read_chat(&project,Some(&chat)).unwrap();
+        assert_eq!(view["turns"][0]["status"],"completed");
+        assert_eq!(view["turns"][0]["summary_pending"],true);
+        assert!(q.request_cancel(&first.id).is_err());
+        assert_eq!(q.scheduling_snapshot().0[&node]["reserved"],true);
+        let second=q.claim_pi(&other,&projects,&["test".into()],|_,_|true).unwrap().unwrap();
+        assert!(second.prompt.contains("VERIFIED_RECEIPT"));
+        q.record_finish_report(&first.id,&node,Ok("PRIVATE_UI_REPORT".into())).unwrap();
+        let view=q.read_chat(&project,Some(&chat)).unwrap();
+        assert_eq!(view["turns"][0]["ui_summary"]["text"],"PRIVATE_UI_REPORT");
+        assert_eq!(view["turns"][0]["text"],"VERIFIED_RECEIPT");
+        assert!(view["turns"][0]["summary_pending"].is_null());
+        assert!(!q.snapshot(Some(&project),None,true).to_string().contains("PRIVATE_UI_REPORT"));
+        assert!(!q.scheduling_snapshot().0.contains_key(&node));
+        drop(q);
+        let q=Queue::open(dir.path()).unwrap();
+        let view=q.read_chat(&project,Some(&chat)).unwrap();
+        assert_eq!(view["turns"][0]["status"],"completed");
+        assert_eq!(view["turns"][0]["ui_summary"]["text"],"PRIVATE_UI_REPORT");
+    }
+    #[test]fn same_provider_is_reserved_until_optional_report_releases_it(){
+        let dir=tempfile::tempdir().unwrap();let q=Queue::open(dir.path()).unwrap();
+        let batch=input();let project=batch.client_project_id.clone();let node=batch.tasks[0].node_id.clone();
+        q.enqueue(batch).unwrap();let projects=BTreeSet::from([project.clone()]);
+        let first=q.claim_pi(&node,&projects,&["test".into()],|_,_|true).unwrap().unwrap();
+        q.record_finish_task(&first.id,&node,"pi",&json!({"status":"completed","summary":"done"})).unwrap();
+        assert!(q.claim_pi(&node,&projects,&["test".into()],|_,_|true).unwrap().is_none());
+        q.record_finish_report(&first.id,&node,Err("report connection failed".into())).unwrap();
+        assert!(q.claim_pi(&node,&projects,&["test".into()],|_,_|true).unwrap().is_some());
+        assert_eq!(q.snapshot(Some(&project),None,true)[0]["tasks"][0]["status"],"completed");
+    }
     #[test]fn compute_pi_uses_local_receipts_and_unblocks_dependencies(){
         let dir=tempfile::tempdir().unwrap();
         let q=Queue::open(dir.path()).unwrap();

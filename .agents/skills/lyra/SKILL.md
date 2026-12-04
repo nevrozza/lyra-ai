@@ -68,3 +68,7 @@ Unknown/attention outcomes block admissions to the affected project. Do not repl
 Report real checks, unmet requirements and blockers. Never invent permissions, model limits, available tools or successful execution. Keep the owner in control of external data transmission and native checks.
 
 Choose the least sufficient worker thinking mode from the exact node/model's advertised `inspect.thinking.options`; omit the field if controls are unavailable. There is no Auto mode. Set the optional `thinking` field per Work message (group chat seed or send_chat_message), not by changing model defaults. Follow [model and context guidance](references/models-and-context.md) for mode selection and safe escalation.
+
+### Completion boundary
+
+A successful `finish_task` seals the worker's project capabilities and commits its terminal receipt immediately. Treat `worker_receipt.summary` and recorded paths/checks as the bounded handoff; the subsequent human-facing report is not orchestration context. Update shared CONTEXT.md and collect required evidence before calling finish_task. An optional report failure does not invalidate an accepted task. Dependent work may proceed on another available node immediately; the original provider remains reserved until its report stream is cleaned up. A new task/message is required for further project actions. Never infer correctness from the receipt alone; review independently where needed.
