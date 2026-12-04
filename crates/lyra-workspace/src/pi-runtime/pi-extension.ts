@@ -190,6 +190,11 @@ export default async function (pi) {
                 if (value === undefined) throw new Error("Lyra did not return a task outcome result");
                 const result = JSON.parse(value);
                 if (!result.ok) throw new Error(result.message);
+                // Only the new Client's durable receipt authorizes this transition.
+                // The Rust runner and workspace seal enforce the same lock independently.
+                if (remote && result.worker_receipt) {
+                    await pi.setActiveTools([]);
+                }
                 return { content: [{ type: "text", text: "Outcome recorded." }], details: result };
             },
         });

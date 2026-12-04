@@ -28,7 +28,7 @@ type ToolActivity={name:string;phase:'generating'|'queued'|'executing'|'returned
 type Selection={id:string;mode?:Mode};
 type ChatRow=Selection&{archived?:boolean;name:string;turn_count:number;group_id?:string|null;status?:string|null};
 type Group={id:string;name:string;parallel:boolean;archived?:boolean};
-type Turn={mode:Mode;request_id:string;batch_id?:string;prompt:string;task_id?:string;remote_project_id?:number|null;node_id:string;model:string;status:string;phase?:string|null;watchdog?:WatchdogTiming|null;text?:string|null;reasoning?:string;usage?:Record<string,number>|null;finish_reason?:string|null;error?:string|null;result_omitted?:boolean;summary_pending?:boolean;ui_summary?:{text?:string;error?:string;truncated?:boolean}|null;ui_tools?:TimelineRow[];progress?:{text:string;reasoning:string;truncated:boolean;phase?:string;watchdog?:WatchdogTiming|null;tools?:ToolActivity[];ui_tools?:TimelineRow[]}};
+type Turn={mode:Mode;request_id:string;batch_id?:string;prompt:string;task_id?:string;remote_project_id?:number|null;node_id:string;model:string;status:string;phase?:string|null;watchdog?:WatchdogTiming|null;text?:string|null;reasoning?:string;usage?:Record<string,number>|null;finish_reason?:string|null;error?:string|null;result_omitted?:boolean;summary_pending?:boolean;finish_task_accepted?:boolean;ui_summary?:{text?:string;error?:string;truncated?:boolean}|null;ui_tools?:TimelineRow[];progress?:{text:string;reasoning:string;truncated:boolean;phase?:string;watchdog?:WatchdogTiming|null;tools?:ToolActivity[];ui_tools?:TimelineRow[]}};
 type ChatView={project_id:string;chat_id:string|null;chats:ChatRow[];groups?:Group[];turns:Turn[]};
 type Draft={text:string;mode?:Mode;node?:string;model?:string;thinking?:string;request?:{id:string;fingerprint:string};error?:string};
 const empty:Draft={text:''};
@@ -268,7 +268,7 @@ export function LocalProjectChats({status,visible,compact}:{status?:Status;visib
        const finishIndex=traces.findIndex(row=>'name' in row&&row.name==='finish_task'&&row.status==='ok');
        const reportInTimeline=finishIndex>=0&&traces.slice(finishIndex+1).some(row=>row.kind==='text'&&!!row.body?.trim());
        const reportText=t.ui_summary?.text?.trim()||t.text||'';
-       const showReportFallback=!live&&!!reportText&&(!ordered||(!!t.ui_summary&&!reportInTimeline));
+       const showReportFallback=!live&&!!reportText&&(!ordered||(!!t.finish_task_accepted&&!reportInTimeline));
        const n=status?.execution_nodes?.find(n=>n.id===t.node_id);
        const labelsForModel=n?.inference_model_labels;
        const usage=t.usage?{input_tokens:t.usage.prompt_tokens,output_tokens:t.usage.completion_tokens}:undefined;

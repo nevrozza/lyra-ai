@@ -158,7 +158,7 @@ fn turn_view(data:&Data,c:&LocalChat,t:&LocalTurn)->io::Result<Value>{
     Ok(json!({"request_id":t.request_id,"batch_id":t.batch_id,"prompt":t.prompt,"task_id":task.id,"sequence":t.sequence,"mode":"work",
         "node_id":a.node_id,"model":a.model,"status":task.phase,"remote_project_id":task.remote_project_id,"text":handoff(b,t.task_index),"error":task.error,"after":a.after,
         "reasoning":task.result.as_ref().filter(|_|task.remote_project_id.is_none()).and_then(|r|r["reasoning"].as_str()),
-        "usage":task.result.as_ref().and_then(|r|r.get("usage")),"role":a.role,"thinking_mode":a.thinking,"worker_receipt":task.result.as_ref().and_then(|r|r.get("worker_receipt")),"recovery":task.recovery,"ui_tools":task.ui_tools,"ui_summary":task.ui_summary,
+        "usage":task.result.as_ref().and_then(|r|r.get("usage")),"role":a.role,"thinking_mode":a.thinking,"worker_receipt":task.result.as_ref().and_then(|r|r.get("worker_receipt")),"finish_task_accepted":task.result.as_ref().is_some_and(|r|r["finish_task_accepted"]==true),"recovery":task.recovery,"ui_tools":task.ui_tools,"ui_summary":task.ui_summary,
         "result_omitted":task.result.as_ref().is_some_and(|r|r["reason"]=="result_omitted")}))
 }
 fn chat_view(data:&Data,project:&str,selected:Option<&str>)->io::Result<Value>{
@@ -955,6 +955,18 @@ mod tests{
         let view=q.read_chat(&project,Some(&chat)).unwrap();
         assert_eq!(view["turns"][0]["status"],"completed");
         assert_eq!(view["turns"][0]["ui_summary"]["text"],"PRIVATE_UI_REPORT");
+    }
+    #[test]fn restart_during_report_preserves_terminal_receipt_without_replay(){
+        let dir=tempfile::tempdir().unwrap();let q=Queue::open(dir.path()).unwrap();
+        let batch=input();let project=batch.client_project_id.clone();let node=batch.tasks[0].node_id.clone();
+        q.enqueue(batch).unwrap();let projects=BTreeSet::from([project.clone()]);
+        let first=q.claim_pi(&node,&projects,&["test".into()],|_,_|true).unwrap().unwrap();
+        q.record_finish_task(&first.id,&node,"pi",&json!({"status":"completed","summary":"verified"})).unwrap();
+        drop(q);
+        let q=Queue::open(dir.path()).unwrap();
+        assert_eq!(q.snapshot(Some(&project),None,true)[0]["tasks"][0]["status"],"completed");
+        let next=q.claim_pi(&node,&projects,&["test".into()],|_,_|true).unwrap().unwrap();
+        assert_ne!(next.id,first.id);assert!(next.prompt.contains("verified"));
     }
     #[test]fn same_provider_is_reserved_until_optional_report_releases_it(){
         let dir=tempfile::tempdir().unwrap();let q=Queue::open(dir.path()).unwrap();
