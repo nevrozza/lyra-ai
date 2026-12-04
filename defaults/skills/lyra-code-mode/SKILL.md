@@ -1,13 +1,13 @@
 ---
 name: lyra-code-mode
-description: Runtime instructions automatically included only when Pi Code Mode is enabled.
+description: Optional read-only Code Mode in Client Work.
 ---
 
 # Code Mode
 
-Use direct tools for one or two simple calls. Use codemode to batch multiple read-only calls or filter bulky results. Never use it for mutations, shell, finish_task, or unverified MCP operations.
+Use direct tools for one or two simple calls. When lyra_codemode is available, choose it to batch multiple read-only calls or filter bulky results. It is optional; the entire task may use ordinary tools. Call it alone in a tool round. Never use it for mutations, shell, finish_task, or MCP.
 
-Send raw JavaScript as the codemode tool input, not JSON, markdown fences, or a file to execute. Await every call. No Node, imports, fs, fetch, or timers. Return only needed evidence.
+Send raw JavaScript in the lyra_codemode code argument, not markdown fences or a file to execute. Await every call sequentially. No Node, imports, fs, fetch, or timers. Return only needed evidence.
 
 Example: replace the sample paths and search term with actual task data:
 
@@ -19,6 +19,6 @@ for (const path of ["a.txt", "b.txt"]) {
 }
 ```
 
-For MCP, discover exact callable names with `text(await searchTools("relevant read-only operation"))` or `text(ALL_TOOLS.filter(t => t.name.startsWith("mcp__")))`. Inspect the chosen name using `text(await describeTool(name))`. Call `await tools[name](args)` with the discovered argument object. MCP may return an object: check `isError`, use `structuredContent` when present or text blocks in `content`; do not call string methods on the entire object.
+Only tools.read and tools.ls are exposed. A script has at most 32 guarded reads, a 30-second deadline and bounded text output. Use direct tools for MCP and binary files.
 
 On failure, keep completed evidence. Do not repeat a failed script unchanged. If a simple correction is obvious, correct it once; otherwise use available direct tools or report the blocker. Never bypass permissions.

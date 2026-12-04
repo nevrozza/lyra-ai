@@ -83,7 +83,7 @@ export function ModelDetails({ name, data, run }: { name: string; data: Metrics;
           <button type="submit" className="unload" disabled={blocked||tokens===(saved.context_tokens??null)}>Применить</button>
         </form>
       </details><div className="model-code-mode-setting">
-        <Switch label="Code Mode" help="Группирует и фильтрует вызовы инструментов в локальном Work. Обычные инструменты остаются доступны. Применяется со следующего запуска." checked={Boolean(saved.code_mode)} disabled={blocked} onChange={value=>void action.perform(rs?modelPrefix(name)+'/preferences':'/model/code-mode',rs?{model:name,code_mode:value}:{enabled:value},name)}/>
+        <span className="secondary">Code Mode — дополнительный инструмент в Lyra Client Work. Модель сама решает, использовать ли его.</span>
       </div></>}
     </QueryState>
     <section className="model-memory"><div className="model-memory-heading"><h3>Память модели</h3><span className="model-memory-status secondary"><span className="model-dot" data-state={state} aria-hidden="true"/>{state==='loading'?'Загружается':loaded?'В памяти':installed?'Не загружена':'Нет связи'}</span></div>
