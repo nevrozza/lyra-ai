@@ -188,6 +188,28 @@ internal sealed class ClientTray : ApplicationContext
         catch(Exception){if(!quitting)Fail("Could not contact local Client.");return;}
         finally{pollingLauncher=false;Refresh();}
         if(frame=="LYRA_MENU_NONE"||quitting||!ready)return;
+        if(frame=="LYRA_MENU_PICK_FOLDER")
+        {
+            handlingLauncher=true;Refresh();
+            try
+            {
+                string path="";
+                using(var dialog=new FolderBrowserDialog())
+                {
+                    dialog.Description="Choose project folder on this device";
+                    dialog.ShowNewFolderButton=true;
+                    if(dialog.ShowDialog()==DialogResult.OK)path=dialog.SelectedPath;
+                }
+                if(quitting||!ready)return;
+                var hex=BitConverter.ToString(Encoding.UTF8.GetBytes(path)).Replace("-","");
+                var result=Encoding.ASCII.GetBytes("PICK\n"+hex+"\n");
+                await child.StandardInput.BaseStream.WriteAsync(result,0,result.Length);
+                await child.StandardInput.BaseStream.FlushAsync();
+            }
+            catch(Exception){if(!quitting)Fail("Could not return selected folder.");}
+            finally{handlingLauncher=false;Refresh();}
+            return;
+        }
         string title;
         switch(frame)
         {
