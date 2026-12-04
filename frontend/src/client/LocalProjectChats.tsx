@@ -33,7 +33,7 @@ type Turn={mode:Mode;request_id:string;batch_id?:string;prompt:string;task_id?:s
 type ChatView={project_id:string;chat_id:string|null;chats:ChatRow[];groups?:Group[];turns:Turn[]};
 type Draft={text:string;mode?:Mode;node?:string;model?:string;thinking?:string;request?:{id:string;fingerprint:string};error?:string};
 const empty:Draft={text:''};
-type ThinkingInfo={options:(boolean|string)[];default?:boolean|string|null;capability?:string};
+type ThinkingInfo={options:(boolean|string)[];default?:boolean|string|null;capability?:string;residual_reasoning?:boolean};
 const modeName=(value:boolean|string)=>typeof value==='boolean'?(value?'on':'off'):value;
 const blocked=(t:Turn)=>['queued','running','stopping','unknown','attention'].includes(t.status);
 const labels:Record<string,string>={queued:'В очереди',running:'Выполняется',completed:'Готово',unknown:'Исход неизвестен',attention:'Требует внимания',failed:'Ошибка',cancelled:'Отменено',blocked:'Заблокировано',stopping:'Останавливается…',incomplete:'Неполный ответ',interrupted:'Прервано'};
@@ -104,6 +104,8 @@ export function LocalProjectChats({status,visible,compact}:{status?:Status;visib
  const model=draft.model===undefined?node?.models[0]??'':node?.models.includes(draft.model)?draft.model:'';
  const thinkingQuery=useQuery({queryKey:['client-owner','model-thinking',id,node?.id,model],enabled:visible&&node?.kind==='compute'&&!!model,queryFn:({signal})=>clientRequest<ThinkingInfo>('/local/model-thinking',{project_id:id,node_id:node!.id,model},signal),staleTime:60000,retry:false});
  const thinkingOptions=node?.kind==='compute'?(thinkingQuery.data?.options??[]).map(modeName):[];
+ const residualThinking=thinkingQuery.data?.residual_reasoning===true;
+ const thinkingLabel=(value:string)=>residualThinking&&value==='none'?'none · минимум':value;
  const defaultThinking=thinkingQuery.data?.default;
  const thinking=thinkingOptions.includes(draft.thinking??'')?draft.thinking:defaultThinking!=null&&thinkingOptions.includes(modeName(defaultThinking))?modeName(defaultThinking):undefined;
  const thinkingReady=node?.kind!=='compute'||(thinkingQuery.isSuccess&&(!thinkingOptions.length||!!thinking));
@@ -312,7 +314,7 @@ export function LocalProjectChats({status,visible,compact}:{status?:Status;visib
      {!targets.length&&<p className="secondary">{mode==='chat'?'Нет разрешённых нод с поддержкой Chat.':'Нет доступных исполнителей для проекта.'} История остаётся на Client.</p>}
      {draft.node&&!node&&targets.length>0&&<p className="secondary">Выбранная нода недоступна. Выбери другого исполнителя вручную.</p>}
      <ChatInputBox value={draft.text} maxLength={4000} disabled={pending&&!stoppingComposer} placeholder={mode==='work'?'Задача для Lyra…':'Спроси модель…'} onChange={text=>patch({text})} onSend={()=>void send()} showSend={stoppingComposer||(!busy&&!groupBusy)} canSend={writable&&thinkingReady&&!!draft.text.trim()} controls={<div className="client-composer-model"><ClientModelPicker targets={targets} unavailable={unavailableTargets} nodeId={node?.id} model={model} disabled={!status||query.isError||pending||busy||groupBusy||!!draft.request} onChange={(node,model)=>patch({node,model,thinking:undefined})} onSettings={()=>setSettings(id)}/>
-       {!!thinkingOptions.length&&<CompactPopover label="Thinking" width={240} disabled={pending||busy||groupBusy||!!draft.request} button={<span>Thinking · {thinking??'Выбрать'}</span>}>{close=><div className="terminal-options">{thinkingOptions.map(value=><button type="button" key={value} aria-pressed={value===thinking} onClick={()=>{patch({thinking:value});close();}}><span>{value}</span><span className="terminal-check" aria-hidden="true">✓</span></button>)}</div>}</CompactPopover>}
+       {!!thinkingOptions.length&&<CompactPopover label="Thinking" width={240} disabled={pending||busy||groupBusy||!!draft.request} button={<span>Thinking · {thinking?thinkingLabel(thinking):'Выбрать'}</span>}>{close=><div className="terminal-options">{residualThinking&&<p className="secondary">Даже none не отключает размышления полностью. Модель может сохранять короткий thinking при вызове инструментов.</p>}{thinkingOptions.map(value=><button type="button" key={value} aria-pressed={value===thinking} onClick={()=>{patch({thinking:value});close();}}><span>{thinkingLabel(value)}</span><span className="terminal-check" aria-hidden="true">✓</span></button>)}</div>}</CompactPopover>}
        {node?.kind==='compute'&&thinkingQuery.isError&&<button type="button" className="unload" onClick={()=>void thinkingQuery.refetch()}>Thinking: повторить проверку</button>}</div>}/>
      </>}
      </form>}
