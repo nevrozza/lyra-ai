@@ -335,7 +335,7 @@ async fn set_api_project_grant(State(state):State<Shared>,Json(input):Json<ApiPr
 }
 #[derive(Deserialize)]
 #[serde(tag="action",rename_all="snake_case",deny_unknown_fields)]
-enum WebuiAction{Start{origin:String},Cancel,Probe,Revoke,Forget,Diagnose{model:String,mode:super::webui_session::ProbeMode},StopDiagnostic,SetPiContext{tokens:u32}}
+enum WebuiAction{Start{origin:String},Cancel,Probe,Revoke,Forget,Diagnose{model:String,mode:super::webui_session::ProbeMode},DiagnoseAll{mode:super::webui_session::ProbeMode},StopDiagnostic,SetPiContext{tokens:u32}}
 #[derive(Deserialize)]
 #[serde(tag="action",rename_all="snake_case",deny_unknown_fields)]
 enum WebuiChat{Read,Start{model:String,prompt:String,request_id:String},Stop{request_id:String},Clear}
@@ -357,6 +357,7 @@ async fn webui_session_action(State(state):State<Shared>,Json(input):Json<WebuiA
         WebuiAction::Revoke=>state.webui_session.clone().probe(true).await,
         WebuiAction::Forget=>state.webui_session.forget(),
         WebuiAction::Diagnose{model,mode}=>state.webui_session.diagnose(model,mode),
+        WebuiAction::DiagnoseAll{mode}=>state.webui_session.diagnose_all(mode),
         WebuiAction::StopDiagnostic=>state.webui_session.stop_diagnostic(),
         WebuiAction::SetPiContext{tokens}=>state.webui_session.set_pi_context(tokens),
     }.map_err(failed)?;

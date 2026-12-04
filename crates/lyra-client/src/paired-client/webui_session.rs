@@ -43,7 +43,11 @@ impl Credentials{
 }
 #[derive(Clone,Deserialize,Serialize)]
 #[serde(deny_unknown_fields)]
-struct Record{origin:String,credentials:Credentials,refresh_request:Option<String>,#[serde(default="default_pi_context")] pi_context_tokens:u32}
+struct Record{origin:String,credentials:Credentials,refresh_request:Option<String>,#[serde(default="default_pi_context")] pi_context_tokens:u32,
+    #[serde(default)] models:Option<Vec<String>>,
+    #[serde(default)] work_models:std::collections::BTreeSet<String>,
+    #[serde(default)] catalog_checked_at:Option<u64>,
+}
 fn default_pi_context()->u32{8192}
 pub(super) fn webui_node(id:&str)->bool{
     id.strip_prefix("webui:").is_some_and(|s|s.len()==32&&s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)))
@@ -58,6 +62,11 @@ impl Record{
     fn validate(&self)->io::Result<()>{
         if origin(&self.origin)?!=self.origin||self.refresh_request.as_ref().is_some_and(|id|!valid_uuid(id)){return Err(invalid("Invalid saved native session"))}
         if !(1024..=1<<20).contains(&self.pi_context_tokens){return Err(invalid("Invalid saved Pi context"))}
+        let valid_id=|id:&String|!id.trim().is_empty()&&id.len()<=512&&!id.chars().any(char::is_control);
+        if self.models.as_ref().is_some_and(|models|models.len()>1000||models.iter().any(|id|!valid_id(id))||models.iter().collect::<std::collections::BTreeSet<_>>().len()!=models.len())
+            ||self.work_models.iter().any(|id|!self.models.as_ref().is_some_and(|models|models.contains(id))){
+            return Err(invalid("Invalid saved model catalog"))
+        }
         self.credentials.validate()
     }
 }
@@ -167,6 +176,8 @@ struct Diagnostic{
     model:String,mode:ProbeMode,status:&'static str,elapsed_ms:u64,
     first_text_ms:Option<u64>,text:String,reasoning_chars:usize,usage:Option<Value>,finish_reason:Option<String>,error:Option<String>,
 }
+#[derive(Serialize)]
+struct DiagnosticSummary{model:String,mode:ProbeMode,status:&'static str,elapsed_ms:u64,error:Option<String>}
 fn elapsed(start:Instant)->u64{start.elapsed().as_millis().min(u64::MAX as u128) as u64}
 fn probe_payload(model:&str,mode:ProbeMode)->Value{
     // No chat/session IDs, features, tools, files, upstream route, or
@@ -265,7 +276,7 @@ fn update_diagnostic(d:&mut Diagnostic,out:&Output,start:Instant){
 }
 struct Pending{origin:String,url:Option<String>,stop:Arc<AtomicBool>}
 #[derive(Default)]
-struct State{work_models:std::collections::BTreeSet<String>,record:Option<Record>,pending:Option<Pending>,busy:bool,project_active:bool,models:Option<Vec<String>>,error:Option<String>,diagnostic:Option<Diagnostic>,diagnostic_stop:Option<Arc<AtomicBool>>,chat:Arc<Chat>}
+struct State{work_models:std::collections::BTreeSet<String>,diagnostic_results:Vec<DiagnosticSummary>,diagnostic_total:usize,record:Option<Record>,pending:Option<Pending>,busy:bool,project_active:bool,models:Option<Vec<String>>,error:Option<String>,diagnostic:Option<Diagnostic>,diagnostic_stop:Option<Arc<AtomicBool>>,chat:Arc<Chat>}
 pub(super) struct Session{store:WebuiSessionStore,state:Mutex<State>}
 pub(super) struct Reservation{session:Arc<Session>,record:Record,pub work_models:Vec<String>}
 impl Drop for Reservation{
@@ -277,7 +288,10 @@ impl Drop for Reservation{
 impl Reservation{
     pub(super) fn pi_context_tokens(&self)->u32{self.record.pi_context_tokens}
     pub(super) fn invalidate_work_model(&self,model:&str){
-        self.session.state.lock().expect("native session").work_models.remove(model);
+        let mut s=self.session.state.lock().expect("native session");
+        if s.work_models.remove(model){
+            if let Err(e)=self.session.persist_catalog(&mut s){s.error=Some(format!("Could not save invalidated Work model: {e}"));}
+        }
     }
     /// Pi owns the agent loop, while this reservation owns session refresh
     /// and the fixed endpoint. Never pass the native session token to Pi.
@@ -291,7 +305,7 @@ impl Reservation{
         // other session operations during the run.
         let record={
             let s=self.session.state.lock().expect("native session");
-            if !s.busy||!s.project_active||!s.models.as_ref().is_some_and(|models|models.iter().any(|m|m==model)){
+            if !s.busy||!s.project_active||!s.models.as_ref().is_some_and(|models|models.iter().any(|m|m==model))||(work&&!s.work_models.contains(model)){
                 return Err(invalid("Native session reservation no longer valid"))
             }
             s.record.clone().filter(|r|r.node_id()==self.record.node_id())
@@ -348,7 +362,9 @@ impl Session{
         let store=WebuiSessionStore::open(path)?;
         let record=store.read::<Option<Record>>()?.flatten();
         if let Some(r)=&record{r.validate()?;}
-        Ok(Self{store,state:Mutex::new(State{record,..State::default()})})
+        let models=record.as_ref().and_then(|r|r.models.clone());
+        let work_models=record.as_ref().map(|r|r.work_models.clone()).unwrap_or_default();
+        Ok(Self{store,state:Mutex::new(State{record,models,work_models,..State::default()})})
     }
     pub(super) fn view(&self)->Value{
         let s=self.state.lock().expect("native session");
@@ -357,7 +373,7 @@ impl Session{
             "signed_in":s.record.is_some(),"access_expires_at":s.record.as_ref().map(|r|r.credentials.expires_at),
             "refresh_expires_at":s.record.as_ref().map(|r|r.credentials.refresh_expires_at),
             "login_pending":s.pending.is_some(),"login_url":s.pending.as_ref().and_then(|p|p.url.as_ref()),
-            "busy":s.busy||s.chat.active(),"chat_active":s.chat.active(),"models":s.models,"work_models":s.work_models,"error":s.error,"diagnostic":s.diagnostic,"execution_enabled":!s.work_models.is_empty()})
+            "busy":s.busy||s.chat.active(),"chat_active":s.chat.active(),"models":s.models,"work_models":s.work_models,"catalog_checked_at":s.record.as_ref().and_then(|r|r.catalog_checked_at),"error":s.error,"diagnostic":s.diagnostic,"diagnostic_results":s.diagnostic_results,"diagnostic_total":s.diagnostic_total,"execution_enabled":!s.work_models.is_empty()})
     }
     pub(super) fn start(self:&Arc<Self>,raw:&str)->io::Result<()>{
         let server=origin(raw.trim())?;
@@ -402,7 +418,7 @@ impl Session{
         let code=wait_callback(listener,&host,&state,stop)?;
         if stop.load(Ordering::Acquire){return Err(invalid("Sign-in cancelled"))}
         let value=request(server,"POST",&format!("{AUTH}/exchange"),Some(json!({"session_id":id,"code":code,"redirect_uri":redirect,"code_verifier":verifier})),None)?;
-        Ok(Record{origin:server.into(),credentials:credentials(value,id)?,refresh_request:None,pi_context_tokens:default_pi_context()})
+        Ok(Record{origin:server.into(),credentials:credentials(value,id)?,refresh_request:None,pi_context_tokens:default_pi_context(),models:None,work_models:Default::default(),catalog_checked_at:None})
     }
     pub(super) fn cancel(&self)->io::Result<()>{
         let s=self.state.lock().expect("native session");
@@ -413,6 +429,15 @@ impl Session{
         self.store.write(&Some(&record))?;
         self.state.lock().expect("native session").record=Some(record);
         Ok(())
+    }
+    // Catalog and tool evidence are bound to this exact authenticated session.
+    // Always update the in-memory record too, so a later token refresh cannot
+    // restore an invalidated model from an older snapshot.
+    fn persist_catalog(&self,s:&mut State)->io::Result<()>{
+        let record=s.record.as_mut().ok_or_else(||invalid("Sign in first"))?;
+        record.models=s.models.clone();
+        record.work_models=s.work_models.clone();
+        self.store.write(&Some(&*record))
     }
     fn refresh(&self,mut record:Record)->io::Result<Record>{
         if record.credentials.refresh_expires_at<=now(){return Err(invalid("Native session expired; sign in again"))}
@@ -434,7 +459,7 @@ impl Session{
             let mut s=self.state.lock().expect("native session");
             if s.busy||s.chat.active()||s.pending.is_some(){return Err(invalid("Native session is busy"))}
             let r=s.record.clone().ok_or_else(||invalid("Sign in first"))?;
-            s.busy=true;s.error=None;s.models=None;s.work_models.clear();s.diagnostic=None;r
+            s.busy=true;s.error=None;s.diagnostic=None;s.diagnostic_results.clear();s.diagnostic_total=0;r
         };
         let this=self.clone();
         tokio::spawn(async move{
@@ -455,52 +480,95 @@ impl Session{
             let mut s=this.state.lock().expect("native session");
             s.busy=false;
             match result{
-                Ok(Some(models))=>{s.models=Some(models);Ok(())},
-                Ok(None)=>{s.record=None;s.chat=Arc::new(Chat::default());Ok(())},
+                Ok(Some(models))=>{
+                    s.work_models.retain(|id|models.contains(id));
+                    s.models=Some(models);
+                    if let Some(record)=s.record.as_mut(){record.catalog_checked_at=Some(now());}
+                    match this.persist_catalog(&mut s){
+                        Ok(())=>Ok(()),
+                        Err(error)=>{s.error=Some(error.to_string());Err(error)}
+                    }
+                },
+                Ok(None)=>{*s=State::default();Ok(())},
                 Err(error)=>{s.error=Some(error.to_string());Err(error)},
             }
         }).await.map_err(|_|invalid("Native session worker failed"))?
     }
     pub(super) fn diagnose(self:&Arc<Self>,model:String,mode:ProbeMode)->io::Result<()>{
+        self.diagnose_models(Some(model),mode)
+    }
+    pub(super) fn diagnose_all(self:&Arc<Self>,mode:ProbeMode)->io::Result<()>{
+        self.diagnose_models(None,mode)
+    }
+    fn diagnose_models(self:&Arc<Self>,selected:Option<String>,mode:ProbeMode)->io::Result<()>{
         let stop=Arc::new(AtomicBool::new(false));
-        let record={
+        let models={
             let mut s=self.state.lock().expect("native session");
             if s.busy||s.chat.active()||s.pending.is_some(){return Err(invalid("Native session is busy"))}
-            let record=s.record.clone().ok_or_else(||invalid("Sign in first"))?;
-            if !s.models.as_ref().is_some_and(|m|m.contains(&model)){return Err(invalid("Discover and select an exact model first"))}
-            if mode==ProbeMode::Tools{s.work_models.remove(&model);}
+            if s.record.is_none(){return Err(invalid("Sign in first"))}
+            let catalog=s.models.as_ref().filter(|m|!m.is_empty()).ok_or_else(||invalid("Discover models first"))?;
+            let models=match selected{
+                Some(model) if catalog.contains(&model)=>vec![model],
+                Some(_)=>return Err(invalid("Discover and select an exact model first")),
+                None=>catalog.clone(),
+            };
             s.busy=true;s.error=None;s.diagnostic_stop=Some(stop.clone());
-            s.diagnostic=Some(Diagnostic{model:model.clone(),mode,status:"running",elapsed_ms:0,first_text_ms:None,text:String::new(),reasoning_chars:0,usage:None,finish_reason:None,error:None});
-            record
+            s.diagnostic=None;s.diagnostic_results.clear();s.diagnostic_total=models.len();
+            models
         };
         let this=self.clone();
         tokio::spawn(async move{
-            let start=Instant::now();
-            let worker=this.clone();let flag=stop.clone();
-            let result=tokio::task::spawn_blocking(move||{
-                let record=worker.refresh(record)?;
-                diagnostic_request(&record,&model,mode,&flag,|out|{
-                    if let Some(d)=worker.state.lock().expect("native session").diagnostic.as_mut(){update_diagnostic(d,out,start);}
-                })
-            }).await.unwrap_or_else(|_|Err(invalid("Diagnostic worker failed")));
-            let mut s=this.state.lock().expect("native session");
-            s.busy=false;s.diagnostic_stop=None;
-            if let Some(d)=s.diagnostic.as_mut(){
-                d.elapsed_ms=elapsed(start);
-                match result{
-                    Ok(out)=>{
-                        update_diagnostic(d,&out,start);
-                        d.status=if stop.load(Ordering::Acquire){"cancelled"}else if out.finish_reason.as_deref()!=Some("stop")||out.text.trim().is_empty(){"incomplete"}else if out.text.trim()=="LYRA_OK"{"passed"}else{"unexpected_text"};
-                    },
-                    Err(e)=>{
-                        d.status=if stop.load(Ordering::Acquire){"cancelled"}else{"failed"};
-                        if d.status=="failed"{d.error=Some(e.to_string());}
-                    },
+            for model in models{
+                let record={
+                    let mut s=this.state.lock().expect("native session");
+                    if stop.load(Ordering::Acquire){break}
+                    if mode==ProbeMode::Tools&&s.work_models.remove(&model){
+                        if let Err(e)=this.persist_catalog(&mut s){s.error=Some(format!("Could not save Work model invalidation: {e}"));break}
+                    }
+                    let Some(record)=s.record.clone() else{break};
+                    s.diagnostic=Some(Diagnostic{model:model.clone(),mode,status:"running",elapsed_ms:0,first_text_ms:None,text:String::new(),reasoning_chars:0,usage:None,finish_reason:None,error:None});
+                    record
+                };
+                let start=Instant::now();
+                let worker=this.clone();let flag=stop.clone();let probe_model=model.clone();
+                let result=tokio::task::spawn_blocking(move||{
+                    let record=worker.refresh(record)?;
+                    diagnostic_request(&record,&probe_model,mode,&flag,|out|{
+                        if let Some(d)=worker.state.lock().expect("native session").diagnostic.as_mut(){update_diagnostic(d,out,start);}
+                    })
+                }).await.unwrap_or_else(|_|Err(invalid("Diagnostic worker failed")));
+                let mut s=this.state.lock().expect("native session");
+                if let Some(d)=s.diagnostic.as_mut(){
+                    d.elapsed_ms=elapsed(start);
+                    match result{
+                        Ok(out)=>{
+                            update_diagnostic(d,&out,start);
+                            d.status=if stop.load(Ordering::Acquire){"cancelled"}else if out.finish_reason.as_deref()!=Some("stop")||out.text.trim().is_empty(){"incomplete"}else if out.text.trim()=="LYRA_OK"{"passed"}else{"unexpected_text"};
+                        },
+                        Err(e)=>{
+                            d.status=if stop.load(Ordering::Acquire){"cancelled"}else{"failed"};
+                            if d.status=="failed"{d.error=Some(e.to_string());}
+                        },
+                    }
+                }
+                if mode==ProbeMode::Tools&&s.diagnostic.as_ref().is_some_and(|d|d.status=="passed"){
+                    s.work_models.insert(model.clone());
+                    if let Err(e)=this.persist_catalog(&mut s){
+                        s.work_models.remove(&model);
+                        let _=this.persist_catalog(&mut s);
+                        if let Some(d)=s.diagnostic.as_mut(){d.status="failed";d.error=Some(format!("Could not save Work evidence: {e}"));}
+                    }
+                }
+                if let Some(d)=s.diagnostic.as_ref(){
+                    let summary=DiagnosticSummary{model:d.model.clone(),mode:d.mode,status:d.status,elapsed_ms:d.elapsed_ms,error:d.error.clone()};
+                    s.diagnostic_results.push(summary);
                 }
             }
-            if let Some(model)=s.diagnostic.as_ref().filter(|d|d.mode==ProbeMode::Tools&&d.status=="passed").map(|d|d.model.clone()){
-                s.work_models.insert(model);
-            }
+            let mut s=this.state.lock().expect("native session");
+            s.busy=false;s.diagnostic_stop=None;
+            // A cancellation between models must not leave the previous result
+            // marked as stopping.
+            if let Some(d)=s.diagnostic.as_mut(){if d.status=="stopping"{d.status="cancelled";}}
         });
         Ok(())
     }
@@ -508,7 +576,7 @@ impl Session{
         let mut s=self.state.lock().expect("native session");
         let stop=s.diagnostic_stop.as_ref().ok_or_else(||invalid("No active diagnostic"))?;
         stop.store(true,Ordering::Release);
-        if let Some(d)=s.diagnostic.as_mut(){d.status="stopping";}
+        if let Some(d)=s.diagnostic.as_mut(){if d.status=="running"{d.status="stopping";}}
         Ok(())
     }
     pub(super) fn chat_view(&self)->Value{
@@ -680,7 +748,7 @@ mod tests{
                 write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{wire}",wire.len()).unwrap();
             });
             // Internal mock only: public session setup still requires HTTPS.
-            let record=Record{origin:format!("http://{addr}"),credentials:Credentials{session_id:uuid().unwrap(),token:"access-test".into(),token_type:"Bearer".into(),expires_at:now()+900,refresh_token:"not-sent".into(),refresh_expires_at:now()+3600},refresh_request:None,pi_context_tokens:default_pi_context()};
+            let record=Record{origin:format!("http://{addr}"),credentials:Credentials{session_id:uuid().unwrap(),token:"access-test".into(),token_type:"Bearer".into(),expires_at:now()+900,refresh_token:"not-sent".into(),refresh_expires_at:now()+3600},refresh_request:None,pi_context_tokens:default_pi_context(),models:None,work_models:Default::default(),catalog_checked_at:None};
             let mut observed=false;
             let out=diagnostic_request(&record,"model-a",mode,&AtomicBool::new(false),|o|{observed|=o.text=="LYRA_OK";}).unwrap();
             assert_eq!(out.text,"LYRA_OK");assert_eq!(out.finish_reason.as_deref(),Some("stop"));
@@ -724,7 +792,7 @@ mod tests{
         // Only the internal test can construct a plain HTTP mock record.
         {
             let mut s=session.state.lock().unwrap();
-            s.record=Some(Record{origin:format!("http://{addr}"),credentials:Credentials{session_id:uuid().unwrap(),token:"access-test".into(),token_type:"Bearer".into(),expires_at:now()+900,refresh_token:"not-sent".into(),refresh_expires_at:now()+3600},refresh_request:None,pi_context_tokens:default_pi_context()});
+            s.record=Some(Record{origin:format!("http://{addr}"),credentials:Credentials{session_id:uuid().unwrap(),token:"access-test".into(),token_type:"Bearer".into(),expires_at:now()+900,refresh_token:"not-sent".into(),refresh_expires_at:now()+3600},refresh_request:None,pi_context_tokens:default_pi_context(),models:None,work_models:Default::default(),catalog_checked_at:None});
             s.models=Some(vec!["model-a".into()]);
         }
         assert!(session.chat_start("unknown".into(),"No".into(),"bad".into()).is_err());
@@ -748,7 +816,7 @@ mod tests{
     async fn hub_webui_project_reservation_is_session_bound_and_exclusive(){
         let d=tempfile::tempdir().unwrap();
         let session=Arc::new(Session::open(&d.path().canonicalize().unwrap()).unwrap());
-        let record=Record{origin:"https://example.com".into(),credentials:Credentials{session_id:uuid().unwrap(),token:"access-test".into(),token_type:"Bearer".into(),expires_at:now()+900,refresh_token:"refresh-test".into(),refresh_expires_at:now()+3600},refresh_request:None,pi_context_tokens:default_pi_context()};
+        let record=Record{origin:"https://example.com".into(),credentials:Credentials{session_id:uuid().unwrap(),token:"access-test".into(),token_type:"Bearer".into(),expires_at:now()+900,refresh_token:"refresh-test".into(),refresh_expires_at:now()+3600},refresh_request:None,pi_context_tokens:default_pi_context(),models:None,work_models:Default::default(),catalog_checked_at:None};
         let id=record.node_id();
         assert!(webui_node(&id));
         assert!(!id.contains(&record.credentials.session_id));
@@ -790,9 +858,18 @@ mod tests{
     #[test]fn hub_webui_session_store_redacts_tokens(){
         let d=tempfile::tempdir().unwrap();let path=d.path().canonicalize().unwrap();
         let session=Session::open(&path).unwrap();
-        let record=Record{origin:"https://example.org".into(),credentials:Credentials{session_id:uuid().unwrap(),token:"access-secret".into(),token_type:"Bearer".into(),expires_at:now()+900,refresh_token:"refresh-secret".into(),refresh_expires_at:now()+3600},refresh_request:Some(uuid().unwrap()),pi_context_tokens:default_pi_context()};
+        let record=Record{origin:"https://example.org".into(),credentials:Credentials{session_id:uuid().unwrap(),token:"access-secret".into(),token_type:"Bearer".into(),expires_at:now()+900,refresh_token:"refresh-secret".into(),refresh_expires_at:now()+3600},refresh_request:Some(uuid().unwrap()),pi_context_tokens:default_pi_context(),models:None,work_models:Default::default(),catalog_checked_at:None};
+        let mut record=record;
+        record.models=Some(vec!["exact".into(),"chat-only".into()]);
+        record.work_models.insert("exact".into());
+        record.catalog_checked_at=Some(now());
+        let id=record.node_id();
         session.save(record).unwrap();drop(session);
         let session=Session::open(&path).unwrap();
+        assert_eq!(session.view()["models"],json!(["exact","chat-only"]));
+        assert_eq!(session.view()["work_models"],json!(["exact"]));
+        assert!(session.accepts_work_model(&id,"exact"));
+        assert!(!session.accepts_work_model(&id,"chat-only"));
         assert_eq!(session.view()["signed_in"],true);assert!(!session.view().to_string().contains("secret"));session.forget().unwrap();assert_eq!(session.view()["signed_in"],false);
     }
 }
