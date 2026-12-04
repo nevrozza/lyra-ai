@@ -961,6 +961,7 @@ fn public_message(mut turn:Value,limit:usize)->Value{
         }
         // Live reasoning and provider previews are unnecessary for orchestration.
         row.remove("progress");
+        row.remove("ui_tools");
     }
     turn
 }
