@@ -21,16 +21,15 @@ export const Activity=memo(function Activity({id,entries,working,labels,liveTool
     {open&&<div className="project-activity-rows">{entries.map((message,index)=>message.tool?(liveTools?.[message.tool.id]?<LiveToolPreview key={message.tool.id} tool={liveTools[message.tool.id]}/>:<SavedTool key={message.tool.id} message={message}/>):<Thinking key={'thinking:'+index} id={id+':thinking:'+(message.timestamp??index)} message={message} labels={labels}/>)}</div>}
   </details></section>;
 });
-export const HistoryMessage = memo(function HistoryMessage({ message,id,reuse,labels,liveTool }: { message: Message;id:string;reuse?:(text:string)=>void;labels?:Record<string,string>;liveTool?:LiveTool }) {
+export const HistoryMessage = memo(function HistoryMessage({ message,id,labels,liveTool }: { message: Message;id:string;labels?:Record<string,string>;liveTool?:LiveTool }) {
   if(message.tool)return <section className="react-message compute-activity" data-role="tool">{liveTool?<LiveToolPreview tool={liveTool}/>:<SavedTool message={message}/>}</section>;
   if(message.role==='assistant'&&!message.text?.trim()&&message.thinking)return <section className="react-message compute-activity" data-role="thinking"><Thinking id={id+':thinking'} message={message} labels={labels}/></section>;
   const author=message.role==='assistant'?((message.model?modelLabel(message.model,labels):'')||'Lyra'):message.origin==='orchestrator'?'Оркестратор':message.origin==='lyra'?'Lyra · Следующий шаг':'';
   return <section className="react-message compute-history-message" data-role={message.role} data-origin={message.origin}>
     <MessageTime message={message}/>{author&&<strong className="compute-message-author">{author}</strong>}
     {message.thinking&&<Thinking id={id+':thinking'} message={message} labels={labels}/>}
-    {message.text&&(message.role==='assistant'||message.role==='user'?<Markdown source={message.text}/>:<p className="react-message-text">{message.text}</p>)}
+    {message.text&&(message.role==='assistant'||message.role==='user'?<div className="compute-message-content"><Markdown source={message.text}/><div className="compute-message-actions"><CopyAction text={message.text} label="Копировать сообщение"/></div></div>:<p className="react-message-text">{message.text}</p>)}
     {message.role==='assistant'&&message.text&&<MessageUsage message={message}/>}
-    {message.text&&(message.role==='assistant'||message.role==='user')&&<div className="compute-message-actions"><CopyAction text={message.text} label="Копировать сообщение"/>{message.role==='user'&&reuse&&<button type="button" className="copy-action" title="Повторить в поле ввода" aria-label="Повторить в поле ввода" onClick={()=>reuse(message.text!)}><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M3 9h12a6 6 0 0 1 0 12M3 9l5-5M3 9l5 5"/></svg></button>}</div>}
   </section>;
 });
 
