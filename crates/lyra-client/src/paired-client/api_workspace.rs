@@ -176,7 +176,7 @@ impl ProjectTools<'_,'_>{
         // The runner already correlated this RPC with the confirmed round.
         // Validate workspace permissions again; uncertain effects abort.
         if let Err(error)=self.validate(&name,&args){
-            return Ok(json!({"ok":false,"message":error.to_string()}))
+            return Ok(json!({"ok":false,"message":error.to_string(),"mutation_applied":false}))
         }
         let result=self.execute(&name,args)?;
         if result["ok"]!=true{

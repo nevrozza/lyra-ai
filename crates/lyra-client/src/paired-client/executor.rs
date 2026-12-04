@@ -27,12 +27,16 @@ pub(super) async fn execute_pi(
         let mut prompt=work.prompt;
         prompt.push_str("\n\nReturn the final handoff with changed paths, actual checks and unresolved requirements. Report only checks actually performed using authorized tools.");
         let mut last_publish:Option<std::time::Instant>=None;let mut last_tools=Vec::new();let mut last_phase=None;
-        access.run_pi(&runtime,handle,&scope.project_id,&work.assignment.model,&prompt,&stop,|part|{
+        let result=access.run_pi(&runtime,handle,&scope.project_id,&work.assignment.model,&prompt,&stop,|part|{
             if last_phase!=part.phase||last_tools!=part.tool_activity||last_publish.is_none_or(|last|last.elapsed()>=Duration::from_millis(150)){
                 queue_for_worker.publish_work_preview(&work.id,&work.assignment.node_id,&part.text,&part.reasoning,&part.tool_activity,&part.ui_tools,part.phase);
                 last_tools.clone_from(&part.tool_activity);last_phase=part.phase;last_publish=Some(std::time::Instant::now());
             }
-        })
+        });
+        if let Ok(part)=&result{
+            queue_for_worker.publish_work_preview(&work.id,&work.assignment.node_id,&part.text,&part.reasoning,&part.tool_activity,&part.ui_tools,part.phase);
+        }
+        result
     }).await;
     finish_local(&queue,&id,&node,"pi",result)
 }
@@ -68,10 +72,11 @@ pub(super) async fn execute_api(
             ExternalReservation::Webui(r)=>{
                 let runtime=super::client_runtime::selected(&crate::data_directory())?;
                 let result=access.run_pi_target(&runtime,super::pi_broker::Target::Webui(r.clone()),&scope.project_id,&work.assignment.model,&prompt,&stop,publish);
-                if result.as_ref().is_err_and(|e|!super::pi_broker::settled_idle(e)&&!super::pi_broker::idle_timeout(e))||result.as_ref().is_ok_and(|out|out.finish_reason.as_deref()!=Some("stop")){r.invalidate_work_model(&work.assignment.model);}
+                if result.as_ref().is_err_and(|e|!super::pi_runner::settled_tool_rejection(e)&&!super::pi_broker::settled_idle(e)&&!super::pi_broker::idle_timeout(e))||result.as_ref().is_ok_and(|out|out.finish_reason.as_deref()!=Some("stop")){r.invalidate_work_model(&work.assignment.model);}
                 result
             },
         }?;
+        queue_for_worker.publish_work_preview(&work.id,&work.assignment.node_id,&output.text,&output.reasoning,&output.tool_activity,&output.ui_tools,output.phase);
         Ok::<_,io::Error>(output)
         // The reservation and workspace lease outlive the actual worker.
     }).await;
@@ -95,6 +100,7 @@ fn finish_local(queue:&Queue,id:&str,node:&str,adapter:&str,result:Result<io::Re
         // Once the worker starts, even an ordinary I/O error can follow
         // a committed mutation or owner-approved MCP side effect. Do not
         // release this assignment as a normal failed/retryable task.
+        Ok(Err(error)) if super::pi_runner::settled_tool_rejection(&error)=>queue.record_api(id,node,false,json!({"adapter":adapter,"reason":"invalid_tool_batch"}),Some(error.to_string())),
         Ok(Err(error)) if super::pi_broker::settled_idle(&error)=>queue.record_api(id,node,false,json!({"adapter":adapter,"reason":"inference_idle"}),Some(error.to_string())),
         Ok(Err(error))=>queue.unknown(id,&format!("{error}; Client execution outcome is uncertain. Inspect project files and any tool effects before owner resolution. Do not replay.")),
         Err(_)=>queue.unknown(id,"Client worker terminated unexpectedly; inspect local files before owner resolution. Do not replay."),

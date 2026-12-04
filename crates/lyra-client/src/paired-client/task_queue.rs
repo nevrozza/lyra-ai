@@ -9,8 +9,25 @@ use lyra_protocol::work_activity::{ToolActivity,MAX_TOOL_ACTIVITY};
 const MAX_BYTES:usize=32*1024*1024;
 const MAX_BATCHES:usize=128;
 const MAX_LIVE_ASSIGNMENTS:usize=64;
+const MAX_TIMELINE_BYTES:usize=512*1024;
 const MAX_LIVE_TEXT:usize=24000;
 const MAX_LIVE_REASONING:usize=8000;
+// Preserve event identity and order even if long preview bodies cannot fit.
+// This is a byte budget, not an eight-action window.
+fn compact_timeline(rows:&mut [Value],limit:usize){
+    let mut size=serde_json::to_vec(&rows).map(|v|v.len()).unwrap_or(usize::MAX);
+    if size<=limit{return}
+    for row in rows{
+        if size<=limit{break}
+        let before=row.to_string().len();
+        if let Some(fields)=row.as_object_mut(){
+            if fields.remove("preview").is_some(){fields.insert("preview_truncated".into(),json!(true));}
+            if fields.remove("result").is_some(){fields.insert("result_truncated".into(),json!(true));}
+            if fields.remove("body").is_some(){fields.insert("body_truncated".into(),json!(true));}
+        }
+        size=size.saturating_sub(before).saturating_add(row.to_string().len());
+    }
+}
 fn bounded_preview(value:&str,limit:usize)->(&str,bool){
     let end=value.floor_char_boundary(value.len().min(limit));
     (&value[..end],end<value.len())
@@ -253,7 +270,14 @@ impl Queue {
         if changed{block_dependants(&mut next);
             // UI history is optional; do not let it prevent a durable execution receipt.
             if serde_json::to_vec(&next)?.len()>MAX_BYTES{
-                for task in next.batches.iter_mut().flat_map(|b|&mut b.tasks){task.ui_tools.clear();}
+                for task in next.batches.iter_mut().flat_map(|b|&mut b.tasks){
+                    compact_timeline(&mut task.ui_tools,0);
+                }
+                // Receipts have priority over optional UI data if even the
+                // compact metadata cannot fit the existing global disk cap.
+                if serde_json::to_vec(&next)?.len()>MAX_BYTES{
+                    for task in next.batches.iter_mut().flat_map(|b|&mut b.tasks){task.ui_tools.clear();}
+                }
             }
             save(&self.path,&next)?;*lock=next;self.revision.send_modify(|n|*n=n.wrapping_add(1));}
         Ok(result)
@@ -332,21 +356,19 @@ impl Queue {
         if live.len()>=MAX_LIVE_ASSIGNMENTS&&!live.contains_key(id){return}
         let (text,t)=bounded_preview(text,MAX_LIVE_TEXT);
         let (reasoning,r)=bounded_preview(reasoning,MAX_LIVE_REASONING);
-        live.insert(id.into(),LiveProgress{text:text.into(),reasoning:reasoning.into(),truncated:t||r,phase:phase.map(str::to_owned),tools:tools[tools.len().saturating_sub(MAX_TOOL_ACTIVITY)..].to_vec(),ui_tools:ui_tools[ui_tools.len().saturating_sub(8)..].to_vec()});
+        let mut timeline=ui_tools.to_vec();
+        compact_timeline(&mut timeline,MAX_TIMELINE_BYTES);
+        live.insert(id.into(),LiveProgress{text:text.into(),reasoning:reasoning.into(),truncated:t||r,phase:phase.map(str::to_owned),tools:tools[tools.len().saturating_sub(MAX_TOOL_ACTIVITY)..].to_vec(),ui_tools:timeline});
     }
     // Caller holds the data lock (same ordering as progress publishing).
     fn saved_previews(&self,id:&str)->Vec<Value>{
         let Ok(live)=self.live.lock() else{return vec![]};
         let Some(progress)=live.get(id) else{return vec![]};
-        let mut rows=Vec::new();let mut size=0;
-        for row in progress.ui_tools.iter().rev(){
-            let mut row=row.clone();
-            if row["phase"]!="returned"{row["status"]=json!("unknown");}
-            let bytes=row.to_string().len();
-            if size+bytes>49152{break}
-            size+=bytes;rows.push(row);
+        let mut rows=progress.ui_tools.clone();
+        for row in &mut rows{
+            if row["kind"]!="thinking"&&row["kind"]!="text"&&row["phase"]!="returned"{row["status"]=json!("unknown");}
         }
-        rows.reverse();rows
+        rows
     }
     pub(super) fn clear_progress(&self,id:&str){
         if let Ok(mut live)=self.live.lock(){live.remove(id);}
@@ -840,6 +862,13 @@ mod tests{
         let view=q.snapshot(None,None,true);
         assert!(view[0]["tasks"][1]["remote_project_id"].is_null());assert_eq!(view[0]["tasks"][1]["remote_task_ids"],json!([]));
         assert_eq!(view[0]["tasks"][1]["status"],"completed");
+    }
+    #[test]fn timeline_budget_retains_every_action_and_order(){
+        let mut rows=(0..24).map(|i|json!({"id":i,"kind":"tool","name":"write","phase":"returned","status":"ok","preview":"x".repeat(16384)})).collect::<Vec<_>>();
+        compact_timeline(&mut rows,4096);
+        assert_eq!(rows.len(),24);
+        for (i,row) in rows.iter().enumerate(){assert_eq!(row["id"],json!(i));assert_eq!(row["status"],"ok");}
+        assert!(rows[0]["preview_truncated"]==true);
     }
     #[test]fn file_preview_survives_unknown_outcome_without_entering_handoff(){
         let dir=tempfile::tempdir().unwrap();let q=Queue::open(dir.path()).unwrap();

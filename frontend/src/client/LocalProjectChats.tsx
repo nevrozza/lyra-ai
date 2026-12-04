@@ -9,7 +9,8 @@ import {ApiError} from '../api/read';
 import {clientQueries} from './state';
 import {ChatInputBox,ChatModeControl} from '../components/ChatInputBox';
 import {Activity,HistoryMessage} from '../components/ChatHistory';
-import type {Delegation,Message} from '../api/types';
+import {groupHistory} from '../state/history-layout';
+import {workTimeline,type TimelineRow,type ToolPreview} from './work-timeline';
 import {HistoryDisclosureContext} from '../components/MessageMeta';
 import {LiveChatView} from '../components/LiveChatView';
 import {CompactPopover} from '../components/CompactPopover';
@@ -25,8 +26,7 @@ type ToolActivity={name:string;phase:'generating'|'queued'|'executing'|'returned
 type Selection={id:string;mode?:Mode};
 type ChatRow=Selection&{archived?:boolean;name:string;turn_count:number;group_id?:string|null;status?:string|null};
 type Group={id:string;name:string;parallel:boolean;archived?:boolean};
-type ToolPreview=NonNullable<Delegation['live_tools']>[number]&{status:string;result?:string};
-type Turn={mode:Mode;request_id:string;batch_id?:string;prompt:string;task_id?:string;remote_project_id?:number|null;node_id:string;model:string;status:string;phase?:string|null;text?:string|null;reasoning?:string;usage?:Record<string,number>|null;finish_reason?:string|null;error?:string|null;result_omitted?:boolean;ui_tools?:ToolPreview[];progress?:{text:string;reasoning:string;truncated:boolean;phase?:string;tools?:ToolActivity[];ui_tools?:ToolPreview[]}};
+type Turn={mode:Mode;request_id:string;batch_id?:string;prompt:string;task_id?:string;remote_project_id?:number|null;node_id:string;model:string;status:string;phase?:string|null;text?:string|null;reasoning?:string;usage?:Record<string,number>|null;finish_reason?:string|null;error?:string|null;result_omitted?:boolean;ui_tools?:TimelineRow[];progress?:{text:string;reasoning:string;truncated:boolean;phase?:string;tools?:ToolActivity[];ui_tools?:TimelineRow[]}};
 type ChatView={project_id:string;chat_id:string|null;chats:ChatRow[];groups?:Group[];turns:Turn[]};
 type Draft={text:string;mode?:Mode;node?:string;model?:string;request?:{id:string;fingerprint:string};error?:string};
 const empty:Draft={text:''};
@@ -248,18 +248,21 @@ export function LocalProjectChats({status,visible,compact}:{status?:Status;visib
       {!project?<p className="secondary">Проекты доступны независимо от подключения нод.</p>:query.isError?<p className="settings-feedback" data-error="true">{query.error.message}</p>:query.isPending?<p className="secondary">Загружаем локальную историю…</p>:!chat||!turns.length?<div className="compute-chat-empty"><span className="empty-state-icon" aria-hidden="true"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="M20 11a8 8 0 0 1-8 8H5l1-4a8 8 0 1 1 14-4Z"/></svg></span><p className="secondary">{chat?'В этом чате пока нет сообщений.':'Создай или выбери чат проекта.'}</p></div>:turns.map(t=>{
        const live=t.status==='running'||t.status==='stopping';
        const traces=live?t.progress?.ui_tools??[]:t.ui_tools??[];
-       const finished=traces.filter(tool=>!live||tool.phase==='returned');
-       const entries:Message[]=finished.map(tool=>({role:'tool',text:'',tool:{id:t.request_id+':'+tool.id,name:tool.name,target:tool.target,status:tool.status,arguments:tool.preview===undefined?undefined:tool.preview+(tool.preview_truncated?'\n… (вывод сокращён)':''),result:tool.result}}));
-       const liveTools=traces.length?traces.filter(tool=>tool.phase!=='returned'):t.progress?.tools?.map((tool,index)=>({id:t.request_id+':'+index,name:tool.name,target:'',phase:tool.phase,argument_bytes:0}));
+       const ordered=traces.some(row=>row.kind!==undefined);
        const n=status?.execution_nodes?.find(n=>n.id===t.node_id);
        const labelsForModel=n?.inference_model_labels;
        const usage=t.usage?{input_tokens:t.usage.prompt_tokens,output_tokens:t.usage.completion_tokens}:undefined;
+       const rows=ordered?traces:traces.filter(row=>'name' in row&&(!live||row.phase==='returned'));
+       const timeline=workTimeline(rows,t.model,t.request_id,live,ordered?usage:undefined);
+       const blocks=groupHistory(timeline.entries);
+       const fallbackLiveTools=traces.filter((row):row is ToolPreview=>'name' in row&&row.phase!=='returned');
+       const liveTools=ordered?undefined:fallbackLiveTools.length?fallbackLiveTools:t.progress?.tools?.map((tool,index)=>({id:t.request_id+':'+index,name:tool.name,target:'',phase:tool.phase,argument_bytes:0}));
        const reuse=(text:string)=>{if(draft.request||pending)return;if(draft.text.trim()&&draft.text!==text&&!window.confirm('Заменить текущий черновик этим сообщением?'))return;patch({text});viewport.current?.closest('.react-chat')?.querySelector<HTMLTextAreaElement>('textarea[aria-label="Сообщение"]')?.focus();};
        return <Fragment key={t.request_id}>
         <HistoryMessage id={t.request_id+':user'} message={{role:'user',text:t.prompt}} reuse={reuse}/>
-        {!!entries.length&&<Activity id={t.request_id+':activity'} entries={entries} working={live} labels={labelsForModel}/>}
-        {live?<LiveChatView activeId={t.request_id} active={{model:t.model,phase:t.progress?.phase??t.phase??(t.progress?.text||t.progress?.reasoning||t.text||t.reasoning?'generating':''),thinking:t.progress?.reasoning||t.reasoning,live_text:t.progress?.text||t.text||undefined,live_tools:liveTools}} location="Lyra Client" labels={labelsForModel} providerLabel={n?.kind==='api'||n?.kind==='webui'?n.name:undefined} metadataOnly={!traces.length} onUpdate={()=>{if(follow.current&&viewport.current)viewport.current.scrollTop=viewport.current.scrollHeight;}}/>:
-         (t.text||t.reasoning)&&<HistoryMessage id={t.request_id+':assistant'} message={{role:'assistant',text:t.text??'',thinking:t.reasoning,model:t.model,usage}} labels={labelsForModel}/>}
+        {blocks.map(block=>block.kind==='activity'?<Activity key={block.key} id={t.request_id+':'+block.key} entries={block.entries} working={live} labels={labelsForModel} liveTools={timeline.liveTools}/>:<HistoryMessage key={block.key} id={t.request_id+':'+block.key} message={block.message} labels={labelsForModel} liveTool={block.message.tool?timeline.liveTools[block.message.tool.id]:undefined}/>)}
+        {live?<LiveChatView activeId={t.request_id} active={{model:t.model,phase:t.progress?.phase??t.phase??(t.progress?.text||t.progress?.reasoning||t.text||t.reasoning?'generating':''),thinking:ordered?undefined:t.progress?.reasoning||t.reasoning,live_text:ordered?undefined:t.progress?.text||t.text||undefined,live_tools:liveTools}} location="Lyra Client" labels={labelsForModel} providerLabel={n?.kind==='api'||n?.kind==='webui'?n.name:undefined} metadataOnly={!traces.length} onUpdate={()=>{if(follow.current&&viewport.current)viewport.current.scrollTop=viewport.current.scrollHeight;}}/>:
+         !ordered&&(t.text||t.reasoning)&&<HistoryMessage id={t.request_id+':assistant'} message={{role:'assistant',text:t.text??'',thinking:t.reasoning,model:t.model,usage}} labels={labelsForModel}/>}
         {(!live&&(t.status!=='completed'||!t.text)||t.error||t.result_omitted||t.progress?.truncated)&&<div className="react-message compute-history-message" data-role="assistant">
          {!live&&<p className="secondary">{modelLabel(t.model,labelsForModel)} · {labels[t.status]??t.status}</p>}
          {t.result_omitted&&<p className="secondary">Полный результат не поместился в сохранённую квитанцию.</p>}
