@@ -824,7 +824,6 @@ dependencies = [
  "rcgen",
  "ring",
  "serde",
- "serde-saphyr",
  "serde_json",
  "tempfile",
  "tokio",

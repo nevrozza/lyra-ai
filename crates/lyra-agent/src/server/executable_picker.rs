@@ -43,7 +43,7 @@ Add-Type -TypeDefinition @'
 '@
 [Console]::Write([LyraFolderPicker]::Choose({}))
 "#,
-        include_str!("projects/FolderPicker.cs"),
+        include_str!("ExecutablePicker.cs"),
         if folders { "$true" } else { "$false" }
     );
     let output = Command::new(powershell)
