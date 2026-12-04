@@ -10,15 +10,38 @@ use tokio::sync::Mutex;
 
 use super::{App, providers::{ModelRef, Provider, resolve_model}};
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ModelStrategy {
+    #[default]
+    Tiers,
+    Single,
+}
+
 #[derive(Clone, Default, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ProjectModels {
+    #[serde(default)]
+    pub(super) strategy: ModelStrategy,
+    #[serde(default)]
+    pub(super) single: Option<String>,
     #[serde(alias = "implement")]
     pub(super) medium: Option<String>,
     #[serde(alias = "fix")]
     pub(super) low: Option<String>,
     #[serde(alias = "review")]
     pub(super) high: Option<String>,
+}
+
+impl ProjectModels {
+    // Older orchestrators still see the effective three roles. The saved
+    // tier choices are preserved independently when switching to Single.
+    pub(super) fn effective_roles(&self) -> serde_json::Value {
+        match self.strategy {
+            ModelStrategy::Single => serde_json::json!({"low":self.single,"medium":self.single,"high":self.single}),
+            ModelStrategy::Tiers => serde_json::json!({"low":self.low,"medium":self.medium,"high":self.high}),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -75,6 +98,8 @@ impl Profiles {
             low: roles.low.clone().filter(|name| mode.allows_model(name)),
             medium: roles.medium.clone().filter(|name| mode.allows_model(name)),
             high: roles.high.clone().filter(|name| mode.allows_model(name)),
+            single: roles.single.clone().filter(|name| mode.allows_model(name)),
+            strategy: if roles.strategy == ModelStrategy::Single && roles.single.as_ref().is_some_and(|name|mode.allows_model(name)) {ModelStrategy::Single} else {ModelStrategy::Tiers},
         };
         Self {
             mode: RoutingMode::Both,
@@ -163,6 +188,9 @@ impl ProjectModelStore {
         let mut current = self.current.lock().await;
         let mode = mode.unwrap_or(current.mode);
         let previous = current.roles(mode).clone();
+        if requested.strategy == ModelStrategy::Single && requested.single.is_none() {
+            return Err((StatusCode::BAD_REQUEST, "Select a model for the single-model strategy".into()));
+        }
         if previous == requested {
             return Ok(previous);
         }
@@ -172,6 +200,7 @@ impl ProjectModelStore {
                 (&previous.medium, &mut requested.medium),
                 (&previous.low, &mut requested.low),
                 (&previous.high, &mut requested.high),
+                (&previous.single, &mut requested.single),
             ];
             for (old, new) in changes {
                 if let Some(name) = new.as_deref() {
@@ -275,12 +304,31 @@ mod tests {
                 medium: Some("worker:latest".into()),
                 low: None,
                 high: None,
+                ..Default::default()
             }, |_| panic!("unchanged roles do not require a catalog lookup"))
             .await
             .unwrap();
         let reopened = ProjectModelStore::load(path).unwrap().get().await;
         assert_eq!(reopened.medium.as_deref(), Some("worker:latest"));
         assert!(reopened.high.is_none());
+    }
+
+    #[tokio::test]
+    async fn single_model_preserves_tiers_and_exposes_effective_roles() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("roles.json");
+        let store = ProjectModelStore::load(path.clone()).unwrap();
+        let tiers = ProjectModels { low: Some("small".into()), high: Some("large".into()), ..Default::default() };
+        store.save(None, tiers.clone(), |name| Ok(name.into())).await.unwrap();
+        let single = ProjectModels { strategy: ModelStrategy::Single, single: Some("large".into()), ..tiers.clone() };
+        store.save(None, single.clone(), |name| Ok(name.into())).await.unwrap();
+        let reopened = ProjectModelStore::load(path).unwrap();
+        let profile = reopened.get().await;
+        assert_eq!(profile.effective_roles(), serde_json::json!({"low":"large","medium":"large","high":"large"}));
+        assert_eq!(profile.low.as_deref(), Some("small"));
+        assert!(reopened.save(None, ProjectModels { strategy: ModelStrategy::Single, ..Default::default() }, |_| unreachable!()).await.is_err());
+        reopened.save(None, ProjectModels { strategy: ModelStrategy::Tiers, ..profile }, |_| unreachable!()).await.unwrap();
+        assert_eq!(reopened.get().await.effective_roles(), tiers.effective_roles());
     }
 
     #[tokio::test]

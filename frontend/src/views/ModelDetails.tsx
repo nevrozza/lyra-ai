@@ -29,13 +29,11 @@ export function ModelDetails({ name, data, run }: { name: string; data: Metrics;
   const record = useModelRecord(name);
   const action = useModelMutation();
   const {draft,patch}=useModelDraft(name);
-  const {context,description,alias,editingName=false,editingDescription=false}=draft;
+  const {context,alias,editingName=false}=draft;
   const contextDisclosure=usePanelCollapse('model-context',true),contextOpen=!contextDisclosure.collapsed;
   const setContext=(context:number|null|undefined)=>patch({context});
-  const setDescription=(description:string|undefined)=>patch({description});
   const setAlias=(alias:string|undefined)=>patch({alias});
   const setEditingName=(editingName:boolean)=>patch({editingName});
-  const setEditingDescription=(editingDescription:boolean)=>patch({editingDescription});
   const estimate = useEstimate(name, contextOpen);
   const rs = isRs(name), residency = data.rustingstrata_residency;
   const loaded = loadedModel(name, data);
@@ -62,12 +60,9 @@ export function ModelDetails({ name, data, run }: { name: string; data: Metrics;
   const running=run?.operation_model===name&&run.model_action;
   const state=running==='load'||running==='pin'||(rs&&residency?.model===name&&residency.loading)?'loading':loaded?'resident':installed?'idle':'unknown';
   const display=data.inference_model_labels?.[name]||name.replace(/^rustingstrata::/,'');
-  const dirty=editingName||editingDescription||context!==undefined;
+  const dirty=editingName||context!==undefined;
   async function saveName(value:string){
     if((await action.perform('/model/display-name',{model:name,display_name:value.trim()},name)).ok){setAlias(undefined);setEditingName(false);}
-  }
-  async function saveDescription(){
-    if((await action.perform(rs?modelPrefix(name)+'/preferences':'/model/description',rs?{model:name,description}:{description},name)).ok){setDescription(undefined);setEditingDescription(false);}
   }
   return <section id="selected-model" className="react-model-detail compute-selected-model">
     <div className="model-name-row"><strong className="model-name">{display}</strong>{dirty&&<span className="secondary lyra-draft-label">Черновик</span>}<button type="button" className="unload" disabled={!canControlModels()||action.pending} onClick={()=>{setAlias(aliasValue);setEditingName(true);}} aria-label="Редактировать имя модели" title="Редактировать имя модели"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true"><path d="m14 5 5 5M4 20l5-1L20 8l-5-5L4 14z"/></svg> Имя</button></div>
@@ -77,10 +72,6 @@ export function ModelDetails({ name, data, run }: { name: string; data: Metrics;
       <div className="description-actions"><button type="submit" className="unload" disabled={!canControlModels()||action.pending||alias===aliasValue}>Сохранить</button><button type="button" className="unload" disabled={!canControlModels()||action.pending||!aliasValue} onClick={()=>void saveName('')}>Сбросить</button><button type="button" className="unload" onClick={()=>{setAlias(undefined);setEditingName(false);}}>Отмена</button></div>
     </form>}
     <QueryState data={saved} pending={record.isPending} error={record.error}>
-      {saved&&<>{editingDescription?<form className="compute-description-form" onSubmit={event=>{event.preventDefault();void saveDescription();}}>
-        <textarea aria-label="Описание модели" autoFocus rows={3} value={description??saved.description??''} maxLength={2000} onChange={event=>setDescription(event.target.value)}/>
-        <div className="description-actions"><button type="submit" className="unload" disabled={!canControlModels()||!installed||action.pending||description==null||description===(saved.description??'')}>Сохранить</button><button type="button" className="unload" onClick={()=>{setDescription(undefined);setEditingDescription(false);}}>Отмена</button></div>
-      </form>:<button type="button" className="model-description-text" data-empty={!saved.description} aria-label="Редактировать описание модели" title="Нажмите, чтобы редактировать описание" disabled={!canControlModels()||!installed||action.pending} onClick={()=>{setDescription(saved.description??'');setEditingDescription(true);}}>{saved.description||'Добавить описание…'} <span className="lyra-edit-mark" aria-hidden="true">✎</span></button>}</>}
       {loaded&&<dl className="facts"><div><dt>Контекст</dt><dd>{loaded.context_length??'—'}</dd></div><div><dt>{rs?'VRAM раннера':'VRAM раннера по Ollama'}</dt><dd>{mem(loaded.size_vram)}</dd></div></dl>}
       {saved&&<><details className="context-settings-details lyra-persistent-details" open={contextOpen} onToggle={event=>{if(event.currentTarget.open!==contextOpen)contextDisclosure.setCollapsed(!event.currentTarget.open);}}>
         <summary><span>Размер контекста</span><span className="context-summary-value" data-unavailable={saved.context_tokens==null&&!!estimate.data?.auto_context_reason&&!estimate.data?.auto_context_tokens}>{saved.context_tokens==null&&estimate.data?.auto_context_reason&&!estimate.data.auto_context_tokens?'Авто недоступен':contextLabel(saved.context_tokens??null)}</span></summary>

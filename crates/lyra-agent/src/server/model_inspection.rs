@@ -73,7 +73,7 @@ async fn inspect_scope(app:Arc<App>,request:Inspect,compute:bool)->Result<String
             rows.retain(|row| row["model"].as_str().is_some_and(|name| names.iter().any(|model| model == name)));
         }
         json!({
-            "inference_models": names, "models": models, "skills": [], "model_intelligence": roles,
+            "inference_models": names, "models": models, "skills": [], "model_intelligence": roles.effective_roles(), "model_strategy": roles.strategy, "primary_model": roles.single.as_ref().filter(|_| roles.strategy == super::ai_settings::ModelStrategy::Single),
             "routing_profile": mode, "delegation_quality": quality,
             "parallel_project_tasks": 1,
             "parallel_project_models": 1,

@@ -8,6 +8,7 @@ import { useModelMutation, useSetting } from '../state/model-data';
 import { useConnection } from '../state/connections';
 import { CollapseButton, usePanelCollapse } from '../components/PanelCollapse';
 import { QueryState } from '../components/QueryState';
+import { BenchmarkAnalysis } from './BenchmarkAnalysis';
 
 export function useRouting() {
   const routing = useSetting<RoutingMode>('routing', '/model/routing');
@@ -21,7 +22,7 @@ export function useRouting() {
       if ((await action.perform<RoutingMode>('/model/routing',{mode:next})).ok) await routing.refetch();
     } };
 }
-type Roles = Record<'low' | 'medium' | 'high', string | null>;
+type Roles = Record<'low' | 'medium' | 'high', string | null>&{strategy?:'single'|'tiers';single?:string|null};
 const roles = ['low','medium','high'] as const;
 export function useRoles(mode:RoutingMode){
   const online=useConnection(state=>state.online);
@@ -35,18 +36,20 @@ export function RoutingSettings({data,mode}: { data: Metrics; mode: RoutingMode 
   const action = useModelMutation('routing');
   const [draft,setDraft] = useRoleDraft(mode);
   const dirty=Object.keys(draft).length>0;
-  const current = query.data && {...query.data,...draft};
+  const current = query.data && {...query.data,strategy:query.data.strategy??'tiers',single:query.data.single??null,...draft};
+  const changed=!!current&&(['strategy','single',...roles] as const).some(role=>current[role]!== (role==='strategy'?query.data?.strategy??'tiers':query.data?.[role]??null));
   const names = [...new Set([...(data.installed_models ?? data.cached_ollama_models ?? []),
     ...(data.cached_rustingstrata_models ?? []), ...data.inference_models])].filter(name=>mode==='both'||isRs(name)===(mode==='rustingstrata'));
-  return <section className="panel model-roles-panel" data-collapsed={collapsed}><header className="panel-header"><h2>Уровни интеллекта</h2><span className="compact-settings-value">{dirty?'Черновик':query.data?roles.filter(role=>query.data?.[role]).length+'/3':'—'}</span><CollapseButton state={collapse} title="уровни интеллекта"/></header>
-    <div id={collapse.id} className="panel-body model-roles-body" hidden={collapsed}><div className="role-profile-heading"><span className="secondary">Профиль движков</span><strong>{mode==='both'?'Оба':mode==='ollama'?'Ollama':'RustingStrata'}</strong></div><p className="secondary">Модели для ролей Low, Medium и High. В режиме «Авто» оркестратор выбирает модель по доступным данным и задаче; это не фиксированная модель.</p><QueryState data={current} pending={query.isPending} error={query.error}>
+  return <section className="panel model-roles-panel" data-collapsed={collapsed}><header className="panel-header"><h2>Стратегия моделей</h2><span className="compact-settings-value">{dirty?'Черновик':query.data?(query.data.strategy==='single'?'1 модель':roles.filter(role=>query.data?.[role]).length+'/3'):'—'}</span><CollapseButton state={collapse} title="уровни интеллекта"/></header>
+    <div id={collapse.id} className="panel-body model-roles-body" hidden={collapsed}><div className="role-profile-heading"><span className="secondary">Профиль движков</span><strong>{mode==='both'?'Оба':mode==='ollama'?'Ollama':'RustingStrata'}</strong></div><QueryState data={current} pending={query.isPending} error={query.error}>
       {current && <form className="react-editor-body" onSubmit={async event=>{event.preventDefault(); if((await action.perform(path,current)).ok){await query.refetch();setDraft({});}}}>
-        {roles.map(role=><div key={role} className="model-role-row"><label htmlFor={id+role}><strong>{role[0].toUpperCase()+role.slice(1)}</strong><small>{role==='low'?'Простые правки':role==='medium'?'Написание кода':'Сложный код и ревью'}</small></label>
+        <div className="react-segments" role="group" aria-label="Стратегия моделей">{(['single','tiers'] as const).map(strategy=><button type="button" key={strategy} aria-pressed={current.strategy===strategy} disabled={!canControlModels()||action.pending} onClick={()=>setDraft(old=>({...old,strategy}))}>{strategy==='single'?'Одна модель':'Low / Medium / High'}</button>)}</div>
+        {current.strategy==='single'?<div className="model-role-row"><label htmlFor={id+'single'}><strong>Основная модель</strong><small>Для всех задач; thinking выбирается отдельно</small></label><select id={id+'single'} value={current.single??''} disabled={!canControlModels()||action.pending} onChange={event=>setDraft(old=>({...old,single:event.target.value||null}))}><option value="">Выбрать модель</option>{[...new Set([...names,...(current.single?[current.single]:[])])].map(name=><option key={name} value={name}>{data.inference_model_labels?.[name]??name}</option>)}</select></div>:roles.map(role=><div key={role} className="model-role-row"><label htmlFor={id+role}><strong>{role[0].toUpperCase()+role.slice(1)}</strong><small>{role==='low'?'Простые правки':role==='medium'?'Написание кода':'Сложный код и ревью'}</small></label>
           <select id={id+role} value={current[role] ?? ''} disabled={!canControlModels()||action.pending} onChange={event=>setDraft(old=>({...old,[role]:event.target.value||null}))}>
             <option value="">Авто</option>{[...new Set([...names,...(current[role]?[current[role]!]:[])])].map(name=><option key={name} value={name}>{data.inference_model_labels?.[name]??name}</option>)}
           </select></div>)}
-        <div className="model-actions"><button className="unload" type="submit" disabled={!canControlModels()||action.pending||!roles.some(role=>current[role]!==query.data?.[role])}>Применить</button>{dirty&&<button type="button" className="unload" disabled={action.pending} onClick={()=>setDraft({})}>Отменить изменения</button>}</div>
+        <div className="model-actions"><button className="unload" type="submit" disabled={!canControlModels()||action.pending||!changed||(current.strategy==='single'&&!current.single)}>Применить</button>{dirty&&<button type="button" className="unload" disabled={action.pending} onClick={()=>setDraft({})}>Отменить изменения</button>}</div>
         {action.error&&<p className="settings-feedback" data-error="true">{action.error}</p>}
       </form>}
-    </QueryState></div></section>;
+    </QueryState><BenchmarkAnalysis key={mode} mode={mode}/></div></section>;
 }

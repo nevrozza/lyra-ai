@@ -2,14 +2,12 @@ import {create} from 'zustand';
 import type {RoutingMode} from '../api/model-paths';
 
 type Role='low'|'medium'|'high';
-export type RoleDraft=Partial<Record<Role,string|null>>;
+export type RoleDraft=Partial<Record<Role|'single',string|null>>&{strategy?:'single'|'tiers'};
 export interface ModelDraft {
  context?:number|null;
  contextOpen?:boolean;
- description?:string;
  alias?:string;
  editingName?:boolean;
- editingDescription?:boolean;
 }
 interface Drafts {
  models:Record<string,ModelDraft|undefined>;
