@@ -128,6 +128,7 @@ struct LocalTurn{request_id:String,batch_id:String,prompt:String,#[serde(default
 pub(super) struct ChatSend{
     pub project_id:String,pub chat_id:String,pub request_id:String,
     pub node_id:String,pub model:String,pub prompt:String,
+    #[serde(default)] pub thinking:Option<String>,
 }
 fn chat_name(name:&str)->bool{!name.trim().is_empty()&&name.len()<=480&&!name.chars().any(char::is_control)}
 fn chat_prompt(prompt:&str)->bool{!prompt.trim().is_empty()&&prompt.len()<=12000&&!prompt.contains('\0')}
@@ -474,9 +475,10 @@ impl Queue {
         self.send_chat_with_context(input,authorized,None)
     }
     pub(super) fn send_chat_with_context(&self,input:ChatSend,authorized:Result<(),String>,context:Option<super::http::ConversationContext>)->io::Result<Value>{
-        self.send_chat_with_role(input,authorized,context,"implement",None)
+        self.send_chat_with_role(input,authorized,context,"implement")
     }
-    pub(super) fn send_chat_with_role(&self,input:ChatSend,authorized:Result<(),String>,context:Option<super::http::ConversationContext>,role:&str,thinking:Option<String>)->io::Result<Value>{
+    pub(super) fn send_chat_with_role(&self,input:ChatSend,authorized:Result<(),String>,context:Option<super::http::ConversationContext>,role:&str)->io::Result<Value>{
+        let thinking=input.thinking.clone();
         if !matches!(role,"implement"|"fix"|"review"){return Err(invalid("Invalid Work role"))}
         if !key(&input.request_id)||!chat_prompt(&input.prompt)||!node_id(&input.node_id)||input.model.trim().is_empty()||input.model.len()>512{return Err(invalid("Invalid local chat request"))}
         self.change(|d|{
@@ -870,7 +872,7 @@ mod tests{
         assert_eq!(queue.create_chat(&p,&c,"Project chat").unwrap()["chat_id"],c);
         assert!(queue.create_chat(&p,&c,"Different").is_err());
         assert_eq!(queue.create_chat(&p,&c,"Project chat").unwrap()["chats"].as_array().unwrap().len(),1);
-        let send=|id:&str,node:&str,prompt:&str|ChatSend{project_id:p.clone(),chat_id:c.clone(),request_id:id.into(),node_id:node.into(),model:"test".into(),prompt:prompt.into()};
+        let send=|id:&str,node:&str,prompt:&str|ChatSend{project_id:p.clone(),chat_id:c.clone(),request_id:id.into(),node_id:node.into(),model:"test".into(),prompt:prompt.into(),thinking:None};
         assert!(queue.send_chat(send("one",&api,"First"),Err("not authorized".into())).is_err());
         assert_eq!(queue.read_chat(&p,Some(&c)).unwrap()["turns"],json!([]));
         let first=queue.send_chat(send("one",&api,"First"),Ok(())).unwrap();
@@ -906,7 +908,7 @@ mod tests{
         let other=format!("api:{}","d".repeat(32));
         let queue=Queue::open(dir.path()).unwrap();
         queue.create_chat(&p,&c,"Work").unwrap();
-        queue.send_chat(ChatSend{project_id:p.clone(),chat_id:c.clone(),request_id:"one".into(),node_id:node.clone(),model:"test".into(),prompt:"Work".into()},Ok(())).unwrap();
+        queue.send_chat(ChatSend{project_id:p.clone(),chat_id:c.clone(),request_id:"one".into(),node_id:node.clone(),model:"test".into(),prompt:"Work".into(),thinking:None},Ok(())).unwrap();
         let work=queue.claim_api(&node,&BTreeSet::from([p.clone()]),&["test".into()],|_,_|true).unwrap().unwrap();
         queue.publish_api_progress(&work.id,&other,"wrong node","",&[]);
         assert!(queue.read_chat(&p,Some(&c)).unwrap()["turns"][0]["progress"].is_null());
@@ -938,7 +940,7 @@ mod tests{
         let p="a".repeat(32);let c="b".repeat(32);let node=format!("webui:{}","d".repeat(32));
         let queue=Queue::open(dir.path()).unwrap();
         queue.create_chat(&p,&c,"Native").unwrap();
-        queue.send_chat(ChatSend{project_id:p.clone(),chat_id:c.clone(),request_id:"one".into(),node_id:node.clone(),model:"exact".into(),prompt:"Work".into()},Ok(())).unwrap();
+        queue.send_chat(ChatSend{project_id:p.clone(),chat_id:c.clone(),request_id:"one".into(),node_id:node.clone(),model:"exact".into(),prompt:"Work".into(),thinking:None},Ok(())).unwrap();
         let granted=BTreeSet::from([p.clone()]);
         assert!(queue.claim_api(&node,&granted,&["other".into()],|_,_|true).unwrap().is_none());
         let work=queue.claim_api(&node,&granted,&["exact".into()],|_,_|true).unwrap().unwrap();
@@ -950,7 +952,7 @@ mod tests{
     }
     #[test]fn hub_local_chat_uncertain_turn_never_replays_after_restart(){
         let dir=tempfile::tempdir().unwrap();let p="a".repeat(32);let c="b".repeat(32);let node=format!("api:{}","c".repeat(32));
-        let send=|id:&str|ChatSend{project_id:p.clone(),chat_id:c.clone(),request_id:id.into(),node_id:node.clone(),model:"test".into(),prompt:"Work".into()};
+        let send=|id:&str|ChatSend{project_id:p.clone(),chat_id:c.clone(),request_id:id.into(),node_id:node.clone(),model:"test".into(),prompt:"Work".into(),thinking:None};
         let queue=Queue::open(dir.path()).unwrap();queue.create_chat(&p,&c,"Offline chat").unwrap();queue.send_chat(send("one"),Ok(())).unwrap();
         let original=queue.claim_api(&node,&BTreeSet::from([p.clone()]),&["test".into()],|_,_|true).unwrap().unwrap();drop(queue);
         let queue=Queue::open(dir.path()).unwrap();let view=queue.read_chat(&p,Some(&c)).unwrap();
@@ -1025,7 +1027,7 @@ mod tests{
         assert_eq!(v["turns"][0]["recovery"]["inspection"],note);
         assert_eq!(v["turns"][0]["recovery"]["original_error"],"original error");
         assert_eq!(v["turns"][0]["recovery"]["source"],"orchestrator");
-        q.send_chat(ChatSend{project_id:p,chat_id:chat,request_id:"remaining".into(),node_id:node,model:"test".into(),prompt:"Only remaining work".into()},Ok(())).unwrap();
+        q.send_chat(ChatSend{project_id:p,chat_id:chat,request_id:"remaining".into(),node_id:node,model:"test".into(),prompt:"Only remaining work".into(),thinking:None},Ok(())).unwrap();
     }
     #[test]fn hub_queue_api_restart_requires_owner_abandon_and_blocks_dependants(){
         let d=tempfile::tempdir().unwrap();let q=Queue::open(d.path()).unwrap();let mut batch=input();
@@ -1051,7 +1053,7 @@ mod tests{
             q.record_api(&work.id,&node,true,json!({"text":text}),None).unwrap();
         }
         q.set_archive(&p,Some("test"),None,true,false).unwrap();
-        assert!(q.send_chat(ChatSend{project_id:p.clone(),chat_id:first.clone(),request_id:"new".into(),node_id:node.clone(),model:"test".into(),prompt:"next".into()},Ok(())).is_err());
+        assert!(q.send_chat(ChatSend{project_id:p.clone(),chat_id:first.clone(),request_id:"new".into(),node_id:node.clone(),model:"test".into(),prompt:"next".into(),thinking:None},Ok(())).is_err());
         assert!(q.create_chat_in_group(&p,&"c".repeat(32),"new",Some("test")).is_err());
         q.set_archive(&p,Some("test"),None,false,false).unwrap();
         q.set_archive(&p,None,Some(&first),true,false).unwrap();

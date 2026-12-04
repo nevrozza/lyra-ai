@@ -46,6 +46,7 @@ pub enum Request {
     // Fixed provider lifecycle operations, not a command or path surface.
     EngineControl { engine: Engine, action: EngineAction },
     // Client-owned agent completion; shares text stream admission and cleanup.
+    ThinkingOptions { project_id:String, model:String },
     InferencePlan { project_id:String, model:String, work:bool,
         #[serde(default,skip_serializing_if="Option::is_none")] thinking:Option<String> },
     InferenceStart { stream_id:String, project_id:String, model:String, context_tokens:u32, work:bool, body:Value,
@@ -58,7 +59,7 @@ fn text_id(s:&str)->bool{s.len()==32&&s.bytes().all(|b|b.is_ascii_digit()||(b'a'
 
 /// The host still checks this semantic mode against the exact model's capabilities.
 pub fn valid_thinking_mode(mode:&str)->bool{
-    !mode.is_empty()&&mode.len()<=32&&mode.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||matches!(b,b'_'|b'-'))
+    mode!="auto"&&!mode.is_empty()&&mode.len()<=32&&mode.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||matches!(b,b'_'|b'-'))
 }
 
 pub fn valid_inference_grants(ids:&[String])->bool{
@@ -155,6 +156,7 @@ impl Request {
             (Role::Client, Self::Mcp { message }) => message["jsonrpc"]=="2.0"&&message["method"]=="tools/call"&&message["params"]["name"]=="inspect",
             (Role::Client, Self::InferenceGrants { project_ids }) => valid_inference_grants(project_ids),
             (Role::Client, Self::EngineControl { .. }) => true,
+            (Role::Client, Self::ThinkingOptions{project_id,model})=>text_id(project_id)&&!model.trim().is_empty()&&model.len()<=512&&!model.chars().any(char::is_control),
             (Role::Client, Self::InferencePlan{project_id,model,thinking,..})=>text_id(project_id)&&!model.trim().is_empty()&&model.len()<=512&&!model.chars().any(char::is_control)&&thinking.as_deref().is_none_or(valid_thinking_mode),
             (Role::Client, Self::InferenceStart{stream_id,project_id,model,context_tokens,body,thinking,..})=>(256..=1<<20).contains(context_tokens)&&valid_inference_request(stream_id,project_id,model,body)&&thinking.as_deref().is_none_or(valid_thinking_mode),
             (Role::Client, Self::TextPoll{stream_id}|Self::TextStop{stream_id})=>text_id(stream_id),

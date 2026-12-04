@@ -798,10 +798,10 @@ pub(super) async fn run_external_chat(runtime:&Runtime,target:Target,context_tok
 /// Native Pi history lives on this Client, independent of the selected
 /// Compute. A gap (other adapter, failed turn, interruption) starts a new
 /// native generation using confirmed visible history, never replays tools.
-pub(super) async fn run_chat(runtime:&Runtime,handle:Handle,project:&str,chat:&str,model:&str,sequence:u64,previous_completed:bool,messages:&[Value],
+pub(super) async fn run_chat(runtime:&Runtime,handle:Handle,project:&str,chat:&str,model:&str,sequence:u64,previous_completed:bool,messages:&[Value],thinking:Option<String>,
     check:Check,stop:&AtomicBool,publish:impl FnMut(&Output))->io::Result<Output>{
     if !identity(project)||!identity(chat){return Err(invalid("Invalid Pi chat identity"))}
-    let context_tokens=negotiate(&handle,project,model,false,None,&check,stop).await?;
+    let context_tokens=negotiate(&handle,project,model,false,thinking.as_deref(),&check,stop).await?;
     let base=crate::data_directory().join("pi/pi-sessions");private_dir(&base)?;
     let project_dir=base.join(project);private_dir(&project_dir)?;
     let chat_dir=project_dir.join(chat);private_dir(&chat_dir)?;
@@ -820,7 +820,7 @@ pub(super) async fn run_chat(runtime:&Runtime,handle:Handle,project:&str,chat:&s
         }
     }
     let (instructions,prompt)=chat_instructions(messages,continuing)?;
-    let out=run_text(TextRun{runtime,target:Target::Compute(handle),project,model,context_tokens,thinking:None,instructions:&instructions,prompt:&prompt,
+    let out=run_text(TextRun{runtime,target:Target::Compute(handle),project,model,context_tokens,thinking,instructions:&instructions,prompt:&prompt,
         history:Some(&history),check:check.clone(),stop},publish).await?;
     check()?;
     if !stop.load(Ordering::Acquire)&&out.finish_reason.as_deref()==Some("stop"){

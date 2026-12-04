@@ -73,6 +73,23 @@ fn explicit_thinking_modes_are_not_silently_coerced() {
     assert_eq!(resolve_thinking_mode("medium", &options), None);
 }
 
+/// Lightweight capability query; does not load a model or reserve an engine.
+pub(super) fn thinking_options(app:&App, model:&str)->Result<Value,String>{
+    let engine=ModelRef::parse(model)?.provider;
+    if !engine.catalog(app)?.iter().any(|name|name==model){return Err("Select an exact installed model".into());}
+    match engine {
+        Provider::Ollama=>{
+            let estimate=context::estimate(model).ok_or("Model thinking metadata unavailable")?;
+            Ok(json!({"options":estimate.thinking_options,"default":estimate.thinking["default"]}))
+        }
+        Provider::RustingStrata=>{
+            let worker=engine.pi(Some(app))?;
+            let capability=engine.thinking_capability(app,&worker,model);
+            Ok(json!({"options":capability.options(),"default":capability.default_value(),"capability":capability}))
+        }
+    }
+}
+
 pub(super) fn resolve_model(installed: &[String], name: &str) -> Result<String, String> {
     let requested = ModelRef::parse(name)?;
     installed.iter().find(|model| model.as_str() == name)
@@ -320,7 +337,7 @@ impl Provider {
         }
         let record = super::models::model_settings(app, model)?;
         let tokens = self.validate_preferred_context(model, requested.or(record.context_tokens), estimate.as_ref())?;
-        let think = if let Some(mode) = requested_thinking.filter(|mode| *mode != "auto") {
+        let think = if let Some(mode) = requested_thinking {
             let options = match self {
                 Self::RustingStrata => capability.options(),
                 Self::Ollama => estimate.as_ref().ok_or("Model thinking metadata unavailable")?.thinking_options.clone(),
@@ -328,11 +345,8 @@ impl Provider {
             Some(resolve_thinking_mode(mode, &options)
                 .ok_or_else(|| format!("Thinking mode {mode} is not supported by {model}; inspect exact model options"))?)
         } else {
-            // Validate old preferences, never silently substitute another level.
-            if self == Self::RustingStrata && record.think.as_ref().is_some_and(|think| !capability.accepts_saved(think)) {
-                return Err(format!("Saved thinking preference is unsupported for {model}; reset it to Auto or select an advertised mode."));
-            }
-            capability.effective(record.think)
+            // No global preference: an omitted choice uses the native provider default.
+            None
         };
         // Historical Compute Pi checks are not admission evidence for Client-owned Work.
         Ok((tokens, think, record.code_mode))

@@ -34,10 +34,6 @@ pub(super) fn routes() -> Router<Arc<App>> {
         .route("/model/context", post(set_model_context))
         .route("/model/code-mode", post(set_model_code_mode))
         .route("/model/context/estimate", get(context_estimate))
-        .route(
-            "/model/thinking",
-            get(model_thinking).post(set_model_thinking),
-        )
 }
 
 async fn benchmark_models(State(app): State<Arc<App>>) -> Result<Json<Vec<String>>, StatusCode> {
@@ -328,120 +324,6 @@ pub(super) async fn save_code_mode(app: Arc<App>, model: String, enabled: bool) 
             StatusCode::NO_CONTENT
         }
         _ => StatusCode::INTERNAL_SERVER_ERROR,
-    }
-}
-
-#[derive(serde::Deserialize)]
-struct ThinkingRequest {
-    think: Option<ollama::Think>,
-}
-
-#[derive(serde::Serialize)]
-struct ThinkingSettings {
-    options: Vec<ollama::Think>,
-    think: Option<ollama::Think>,
-    default: serde_json::Value,
-    off_uses_lowest: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    capability: Option<super::rustingstrata::ThinkingCapability>,
-}
-
-async fn model_thinking(
-    State(app): State<Arc<App>>,
-    Query(request): Query<SelectRequest>,
-) -> Result<Json<ThinkingSettings>, StatusCode> {
-    use super::providers::{ModelRef, Provider};
-    let engine = ModelRef::parse(&request.model).map_err(|_| StatusCode::BAD_REQUEST)?.provider;
-    tokio::task::spawn_blocking(move || {
-        if engine == Provider::RustingStrata {
-            engine.require_installed(&app, &request.model).map_err(|(status, _)| status)?;
-            let provider = engine.pi(Some(&app)).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-            let capability = engine.thinking_capability(&app, &provider, &request.model);
-            let saved = engine.store(&app).get(&request.model).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?.think;
-            // Preserve a stale explicit setting so the owner can reset it;
-            // do not present the default as an explicit preference.
-            let think = saved.map(|value| capability.effective(Some(value.clone())).unwrap_or(value));
-            return Ok(Json(ThinkingSettings {
-                options: capability.options(),
-                think,
-                default: serde_json::json!(capability.default_value()),
-                off_uses_lowest: false,
-                capability: Some(capability),
-            }));
-        }
-        let estimate = context::estimate(&request.model).ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-        let think = app
-            .benchmarks
-            .get(&request.model)
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-            .think;
-        let off_uses_lowest = estimate.thinking["values"]
-            .as_array()
-            .is_some_and(|values| !values.iter().any(|value| value == &false));
-        Ok(Json(ThinkingSettings {
-            options: estimate.thinking_options,
-            think,
-            default: estimate.thinking["default"].clone(),
-            off_uses_lowest,
-            capability: None,
-        }))
-    })
-    .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-}
-
-async fn set_model_thinking(
-    State(app): State<Arc<App>>,
-    headers: HeaderMap,
-    Json(request): Json<ThinkingRequest>,
-) -> StatusCode {
-    let model = match preference_target(&app, &headers) {
-        Ok(model) => model,
-        Err(status) => return status,
-    };
-    let engine = match ModelRef::parse(&model) {
-        Ok(model) => model.provider,
-        Err(_) => return StatusCode::BAD_REQUEST,
-    };
-    let _admission = app.context_admission.lock().await;
-    {
-        let snapshot = app.task.borrow();
-        if !matches_selection(&snapshot, &headers) || snapshot.closed() {
-            return StatusCode::CONFLICT;
-        }
-    }
-    let store = app.clone();
-    let result = tokio::task::spawn_blocking(move || {
-        // Preserve the selected Ollama model's ability to reset a saved
-        // thinking preference offline; explicit targets require live names.
-        if engine == Provider::RustingStrata || headers.contains_key("x-lyra-target-model") {
-            engine.require_installed(&store, &model).map_err(|(status, _)| status)?;
-        }
-        if let Some(think) = &request.think {
-            match engine {
-                Provider::Ollama => {
-                    let estimate = context::estimate(&model).ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-                    if !estimate.thinking_options.contains(think) {
-                        return Err(StatusCode::BAD_REQUEST);
-                    }
-                }
-                Provider::RustingStrata => {
-                    let worker = engine.pi(Some(&store)).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-                    if !engine.thinking_capability(&store, &worker, &model).options().contains(think) {
-                        return Err(StatusCode::BAD_REQUEST);
-                    }
-                }
-            }
-        }
-        engine.store(&store).set_thinking(model, request.think).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
-    }).await;
-    match result {
-        Ok(Ok(())) => {
-            app.task.send_modify(run::Snapshot::model_record_changed);
-            StatusCode::NO_CONTENT
-        }
-        Ok(Err(status)) => status,
-        Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
 

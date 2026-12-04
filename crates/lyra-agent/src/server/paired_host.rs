@@ -338,6 +338,18 @@ async fn serve_epoch(mut link: HostLink, data: &Path, host: Arc<Host>, local: &A
                 let Some(incoming)=incoming else{break};
                 let (request,reply)=incoming.into_parts();
                 match request {
+                    Request::ThinkingOptions{project_id,model}=>{
+                        if !grants.permits(&project_id){
+                            let _=reply.send(Outcome::Error("Project inference not granted".into()));
+                        }else{
+                            let app=local.clone();
+                            calls.spawn(async move{
+                                let result=tokio::task::spawn_blocking(move||super::providers::thinking_options(&app,&model))
+                                    .await.map_err(|e|e.to_string()).and_then(|v|v);
+                                let _=reply.send(super::paired_text::response(result));
+                            });
+                        }
+                    }
                     Request::InferencePlan{project_id,model,work,thinking}=>{
                         if !grants.permits(&project_id)||text_stream.is_some(){
                             let _=reply.send(Outcome::Error("Project inference not granted or stream still active".into()));

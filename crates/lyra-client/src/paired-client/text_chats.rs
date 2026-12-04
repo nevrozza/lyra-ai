@@ -26,12 +26,13 @@ enum Phase{Running,Completed,Incomplete,Failed,Cancelled,Interrupted}
 #[serde(deny_unknown_fields)]
 struct Turn{
     request_id:String,node_id:String,model:String,prompt:String,status:Phase,
+    #[serde(default,skip_serializing_if="Option::is_none")] thinking_mode:Option<String>,
     #[serde(default)] sequence:u64,
     #[serde(default,skip_serializing_if="Option::is_none")] phase:Option<String>,
     text:String,reasoning:String,usage:Option<Value>,finish_reason:Option<String>,error:Option<String>,
 }
 impl Turn{
-    fn matches(&self,input:&ChatSend)->bool{self.node_id==input.node_id&&self.model==input.model&&self.prompt==input.prompt}
+    fn matches(&self,input:&ChatSend)->bool{self.node_id==input.node_id&&self.model==input.model&&self.prompt==input.prompt&&self.thinking_mode==input.thinking}
     fn update(&mut self,out:&Output){
         self.text=out.text.clone();self.reasoning=out.reasoning.clone();
         self.usage=out.usage.clone();self.finish_reason=out.finish_reason.clone();self.phase=out.phase.map(str::to_owned);
@@ -45,7 +46,7 @@ struct Chat{id:String,project:String,name:String,turns:Vec<Turn>}
 struct Data{chats:Vec<Chat>}
 struct State{data:Data,active:BTreeMap<String,Arc<AtomicBool>>,storage_failed:bool}
 pub(super) struct Chats{path:PathBuf,state:Mutex<State>}
-struct Run{project:String,chat:String,request:String,model:String,sequence:u64,previous_completed:bool,messages:Vec<Value>,stop:Arc<AtomicBool>}
+struct Run{project:String,chat:String,request:String,model:String,thinking:Option<String>,sequence:u64,previous_completed:bool,messages:Vec<Value>,stop:Arc<AtomicBool>}
 enum Adapter{Api(Reservation,lyra_workspace::pi_runtime::Runtime),Compute(Handle,lyra_workspace::pi_runtime::Runtime),Webui(Arc<super::webui_session::Reservation>,lyra_workspace::pi_runtime::Runtime)}
 fn text_node(id:&str)->bool{task_queue::node_id(id)||super::webui_session::webui_node(id)}
 
@@ -178,14 +179,14 @@ impl Chats{
         let previous_completed=context.as_ref().is_some_and(|c|c.previous_completed);
         let messages=if let Some(context)=context{context.text_messages(&input.prompt)?}else{history(c,&input.prompt)?};
         let mut next=s.data.clone();
-        chat_mut(&mut next,&input.project_id,&input.chat_id)?.turns.push(Turn{request_id:input.request_id.clone(),node_id:input.node_id,model:input.model.clone(),prompt:input.prompt,status:Phase::Running,sequence,phase:None,text:String::new(),reasoning:String::new(),usage:None,finish_reason:None,error:None});
+        chat_mut(&mut next,&input.project_id,&input.chat_id)?.turns.push(Turn{request_id:input.request_id.clone(),node_id:input.node_id,model:input.model.clone(),thinking_mode:input.thinking.clone(),prompt:input.prompt,status:Phase::Running,sequence,phase:None,text:String::new(),reasoning:String::new(),usage:None,finish_reason:None,error:None});
         if serde_json::to_vec(&next)?.len().saturating_add((s.active.len()+1)*TURN_RESERVE)>MAX_DISK{return Err(invalid("Text chat storage is full"))}
         // Durable receipt before any network request; no retry on restart.
         self.commit(&mut s,next)?;
         let stop=Arc::new(AtomicBool::new(false));
         s.active.insert(input.chat_id.clone(),stop.clone());
         let initial=view(&s,&input.project_id,Some(&input.chat_id))?;
-        Ok((initial,Some(Run{project:input.project_id,chat:input.chat_id,request:input.request_id,model:input.model,sequence,previous_completed,messages,stop})))
+        Ok((initial,Some(Run{project:input.project_id,chat:input.chat_id,request:input.request_id,model:input.model,thinking:input.thinking,sequence,previous_completed,messages,stop})))
     }
     fn publish(&self,run:&Run,out:&Output){
         let mut s=self.state.lock().expect("text chats");
@@ -239,6 +240,10 @@ impl Chats{
     }
     fn start_adapter(self:&Arc<Self>,input:ChatSend,adapter:Adapter,admission:Admission,context:super::http::ConversationContext)->io::Result<Value>{
         admission.check()?;
+        if input.thinking.as_deref().is_some_and(|mode|!lyra_protocol::client_link::valid_thinking_mode(mode))||
+            (input.thinking.is_some()&&!matches!(&adapter,Adapter::Compute(..))){
+            return Err(invalid("Thinking mode override is invalid or unsupported by this node"));
+        }
         let (initial,run)=self.begin_with_context(input,Some(context))?;
         let Some(run)=run else{return Ok(initial)};
         let run=Arc::new(run);let this=self.clone();
@@ -247,7 +252,7 @@ impl Chats{
                 let guard=admission.clone();
                 let check=Arc::new(move||guard.check());
                 super::pi_runner::run_chat(runtime,handle.clone(),&run.project,&run.chat,&run.model,
-                    run.sequence,run.previous_completed,&run.messages,check,&run.stop,|out|{
+                    run.sequence,run.previous_completed,&run.messages,run.thinking.clone(),check,&run.stop,|out|{
                         if admission.revoked(){run.stop.store(true,Ordering::Release);}else{this.publish(&run,out);}
                     }).await
             }else if let Adapter::Api(reservation,runtime)=&adapter{
@@ -275,7 +280,7 @@ mod tests{
     use super::*;
     use super::super::api_stream;
     fn input(id:&str,node:char,model:&str,prompt:&str)->ChatSend{
-        ChatSend{project_id:"a".repeat(32),chat_id:"b".repeat(32),request_id:id.into(),node_id:format!("api:{}",node.to_string().repeat(32)),model:model.into(),prompt:prompt.into()}
+        ChatSend{project_id:"a".repeat(32),chat_id:"b".repeat(32),request_id:id.into(),node_id:format!("api:{}",node.to_string().repeat(32)),model:model.into(),prompt:prompt.into(),thinking:None}
     }
     #[test]fn deleting_history_requires_settled_text_generation(){
         let dir=tempfile::tempdir().unwrap();let c=Chats::open(dir.path()).unwrap();
