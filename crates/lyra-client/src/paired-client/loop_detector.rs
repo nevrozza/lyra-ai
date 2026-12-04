@@ -9,7 +9,7 @@ const MAX_PERIOD:usize=8;
 const WINDOW:usize=STOP*MAX_PERIOD;
 pub(super) const NOTICE:&str="Lyra detected five repetitions of the same pattern without new evidence. Stop repeating it: inspect the previous results, change the approach or report a concrete blocker. Three further repetitions may stop this message.";
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub(super) enum Signal{None,Warn,Stop}
+pub(crate) enum Signal{None,Warn,Stop}
 #[derive(Clone,Copy,Debug,PartialEq,Eq,PartialOrd,Ord)]
 struct Observation{hash:[u8;32],mutation:bool,read:bool}
 #[derive(Default)]
@@ -61,10 +61,10 @@ impl Tools{
 const MIN_TEXT_PERIOD:usize=64;
 const MAX_TEXT_PERIOD:usize=1024;
 #[derive(Default)]
-pub(super) struct Text{tail:Vec<u8>,checked:usize,warning:Option<(Vec<u8>,usize)>}
+pub(crate) struct Text{tail:Vec<u8>,checked:usize,warning:Option<(Vec<u8>,usize)>}
 impl Text{
-    pub(super) fn warned(&self)->bool{self.warning.is_some()}
-    pub(super) fn observe(&mut self,delta:&str)->Signal{
+    pub(crate) fn warned(&self)->bool{self.warning.is_some()}
+    pub(crate) fn observe(&mut self,delta:&str)->Signal{
         let bytes=delta.as_bytes();
         if let Some((pattern,matched))=&mut self.warning{
             if bytes.iter().enumerate().all(|(i,b)|*b==pattern[(*matched+i)%pattern.len()]){
