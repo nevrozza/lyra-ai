@@ -11,6 +11,27 @@ fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
 }
 
+// Only deterministic rejections produced before any filesystem mutation
+// may be reported to a worker as safe to correct. Do not infer this from
+// io::ErrorKind or arbitrary error text after a commit attempt.
+#[derive(Debug)]
+struct EditRejected { code: &'static str, detail: &'static str }
+
+impl std::fmt::Display for EditRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code, self.detail)
+    }
+}
+impl std::error::Error for EditRejected {}
+
+fn reject_edit(code: &'static str, detail: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, EditRejected { code, detail })
+}
+
+pub fn recoverable_edit_code(error: &io::Error) -> Option<&'static str> {
+    error.get_ref()?.downcast_ref::<EditRejected>().map(|error| error.code)
+}
+
 pub fn resolve(root: &Path, path: &Path, directory: bool) -> io::Result<PathBuf> {
     let invalid_path = || invalid(format!("Недопустимый путь для записи: {}", path.display()));
     if path.as_os_str().is_empty()
@@ -262,7 +283,7 @@ impl FileVersions {
             (None, Some(_)) => Err(invalid("READ_REQUIRED: read the existing file before changing it; do not overwrite unseen content.")),
             (Some(old), Some(_)) if replacing && !old.full =>
                 Err(invalid("READ_REQUIRED: full replacement needs a complete read of the existing file. Use targeted edit after reading the relevant lines instead.")),
-            (None, None) if !replacing => Err(invalid("File does not exist. Use write to create it.")),
+            (None, None) if !replacing => Err(reject_edit("EDIT_TARGET_MISSING", "File does not exist. List its parent and use create intent if appropriate.")),
             _ => Ok(()),
         }
     }
@@ -301,10 +322,10 @@ pub fn mutate_scoped(
             Mutation::Write { content, .. } => content,
             Mutation::Edit { edits, .. } => edited_content(
                 std::str::from_utf8(current.as_deref().ok_or_else(|| invalid("File does not exist"))?)
-                    .map_err(|_| invalid("Only UTF-8 text can be edited"))?, edits)?,
+                    .map_err(|_| reject_edit("EDIT_NOT_TEXT", "Only UTF-8 text can be edited; do not overwrite a binary file."))?, edits)?,
             _ => return Err(invalid("Unsupported remote mutation")),
         };
-        if content.len() > FILE_LIMIT { return Err(invalid("File exceeds the 4 MiB guarded file limit")); }
+        if content.len() > FILE_LIMIT { return Err(reject_edit("FILE_TOO_LARGE", "Result exceeds the 4 MiB guarded file limit; report the limitation or split the work into separate files.")); }
         root.replace(&relative, content.as_bytes(), current.as_deref(), FILE_LIMIT as u64, &check_access)?;
         versions.remember(&target, content.into_bytes(), full);
         Ok(())
@@ -405,9 +426,9 @@ pub fn mutate_with_resolver(
             Mutation::Write { content, .. } => content,
             Mutation::Edit { edits, .. } => edited_content(
                 std::str::from_utf8(current.as_deref().ok_or_else(|| invalid("File does not exist"))?)
-                    .map_err(|_| invalid("Only UTF-8 text can be edited"))?, edits)?,
+                    .map_err(|_| reject_edit("EDIT_NOT_TEXT", "Only UTF-8 text can be edited; do not overwrite a binary file."))?, edits)?,
         };
-        if content.len() > FILE_LIMIT { return Err(invalid("File exceeds the 4 MiB guarded file limit")); }
+        if content.len() > FILE_LIMIT { return Err(reject_edit("FILE_TOO_LARGE", "Result exceeds the 4 MiB guarded file limit; report the limitation or split the work into separate files.")); }
         replace_file(&target, &content, current.as_deref())?;
         versions.remember(&target, content.into_bytes(), full);
         Ok(())
@@ -489,12 +510,12 @@ fn replace_file(target: &Path, content: &str, expected: Option<&[u8]>) -> io::Re
 
 fn edited_content(source: &str, edits: Vec<Replacement>) -> io::Result<String> {
     if edits.is_empty() {
-        return Err(invalid("Укажите хотя бы одну замену."));
+        return Err(reject_edit("EDIT_EMPTY", "Specify at least one replacement."));
     }
     let mut matches = Vec::with_capacity(edits.len());
     for Replacement { old, new } in edits {
         if old.is_empty() {
-            return Err(invalid("oldText не должен быть пустым."));
+            return Err(reject_edit("EDIT_EMPTY", "oldText must not be empty."));
         }
         let uses_crlf = source.contains("\r\n") && !old.contains('\r');
         let old = if uses_crlf && !source.contains(&old) {
@@ -509,15 +530,15 @@ fn edited_content(source: &str, edits: Vec<Replacement>) -> io::Result<String> {
         };
         let start = source
             .find(&old)
-            .ok_or_else(|| invalid("oldText не найден в файле."))?;
+            .ok_or_else(|| reject_edit("EDIT_NOT_FOUND", "oldText was not found. Read the current file again and regenerate the exact replacement."))?;
         if source[start + old.chars().next().expect("nonempty text").len_utf8()..].contains(&old) {
-            return Err(invalid("oldText встречается в файле несколько раз."));
+            return Err(reject_edit("EDIT_AMBIGUOUS", "oldText occurs more than once. Read the file and include unique surrounding context."));
         }
         matches.push((start, start + old.len(), new));
     }
     matches.sort_by_key(|(start, _, _)| *start);
     if matches.windows(2).any(|pair| pair[0].1 > pair[1].0) {
-        return Err(invalid("Замены пересекаются."));
+        return Err(reject_edit("EDIT_OVERLAP", "Replacements overlap. Generate non-overlapping edits against the current file."));
     }
     let mut result = source.to_owned();
     for (start, end, new) in matches.into_iter().rev() {
@@ -605,6 +626,25 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), "created elsewhere");
         assert!(replace_file(&path, "new", Some(b"old")).unwrap_err().to_string().contains("FILE_CHANGED"));
         assert_eq!(fs::read_to_string(&path).unwrap(), "created elsewhere");
+    }
+
+    #[test]
+    fn invalid_patch_is_recoverable_after_another_worker_changes_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("shared.txt"), "old").unwrap();
+        let mut a = FileVersions::default();
+        let mut b = FileVersions::default();
+        b.read(root, r#"{"path":"shared.txt"}"#).unwrap();
+        change(root, &mut b, r#"{"tool":"write","path":"shared.txt","content":"new from B"}"#).unwrap();
+        a.read(root, r#"{"path":"shared.txt"}"#).unwrap();
+        let error = change(root, &mut a, r#"{"tool":"edit","path":"shared.txt","edits":[{"oldText":"old","newText":"A"}]}"#).unwrap_err();
+        assert_eq!(recoverable_edit_code(&error), Some("EDIT_NOT_FOUND"));
+        assert_eq!(fs::read_to_string(root.join("shared.txt")).unwrap(), "new from B");
+        a.read(root, r#"{"path":"shared.txt"}"#).unwrap();
+        change(root, &mut a, r#"{"tool":"edit","path":"shared.txt","edits":[{"oldText":"new from B","newText":"new from B and A"}]}"#).unwrap();
+        assert_eq!(fs::read_to_string(root.join("shared.txt")).unwrap(), "new from B and A");
+        assert_eq!(recoverable_edit_code(&io::Error::other("EDIT_NOT_FOUND: unrelated error")), None);
     }
 
     #[test]

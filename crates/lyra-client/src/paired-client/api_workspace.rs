@@ -6,6 +6,20 @@ use serde_json::{Value,json};
 use super::{api_stream::Output,node,projects,task_queue,workspace_locks::{self,ProjectLease},node_access::Admission,remote_fs};
 
 fn invalid(s:&str)->io::Error{io::Error::other(s)}
+// Preserve the reason for known no-write failures. Never classify arbitrary
+// I/O errors, permission revocation or post-publication failures as retryable.
+fn recoverable_file_error(error:&io::Error)->Option<Value>{
+    let detail=error.to_string();
+    let code=lyra_workspace::write_scope::recoverable_edit_code(error).or_else(||
+        ["FILE_LOCKED","FILE_CHANGED","READ_REQUIRED","WORKSPACE_BUSY"].into_iter()
+            .find(|code|detail.starts_with(&format!("{code}:"))))?;
+    let guidance=match code{
+        "FILE_LOCKED"|"WORKSPACE_BUSY"=>"Work elsewhere or report the dependency. Do not spin or bypass the reservation.",
+        "FILE_TOO_LARGE"|"EDIT_NOT_TEXT"=>"Respect the file limit and type; choose a different legitimate approach or report the limitation.",
+        _=>"Read the current file (or list the parent for a new file), reconcile earlier changes and obtain a fresh prepare_write reservation before generating a corrected mutation. Never replay the old patch.",
+    };
+    Some(json!({"ok":false,"error":code,"message":detail,"guidance":guidance,"mutation_applied":false}))
+}
 #[derive(Clone,Copy,Debug,Deserialize,Serialize,PartialEq,Eq)]
 #[serde(rename_all="snake_case")]
 pub(super) enum Mode{Review,Work}
@@ -163,7 +177,7 @@ impl ProjectTools<'_,'_>{
         }
         let result=self.execute(&name,args)?;
         if result["ok"]!=true{
-            return Ok(json!({"ok":false,"message":result["error"].as_str().unwrap_or("Guarded tool rejected"),"guidance":result["guidance"]}))
+            return Ok(json!({"ok":false,"error":result["error"],"message":result["message"].as_str().or_else(||result["error"].as_str()).unwrap_or("Guarded tool rejected"),"guidance":result["guidance"],"mutation_applied":result["mutation_applied"]}))
         }
         let mut value=result.get("result").cloned().unwrap_or(result);
         if !value.is_object(){value=json!({"result":value});}
@@ -173,10 +187,13 @@ impl ProjectTools<'_,'_>{
     fn check(&self)->io::Result<()>{self.workspace.check()}
     fn finish(&mut self)->io::Result<()>{
         self.check()?;
-        if !self.workspace.execute(&json!({"tool":"status"}))?["unresolved_conflicts"].is_null(){
+        if self.receipt.as_ref().is_none_or(|r|r["status"]!="blocked") && self.has_conflicts()? {
             return Err(invalid("Unresolved guarded file conflicts; inspect the project before continuing"))
         }
         Ok(())
+    }
+    fn has_conflicts(&mut self)->io::Result<bool>{
+        Ok(!self.workspace.execute(&json!({"tool":"status"}))?["unresolved_conflicts"].is_null())
     }
     fn validate(&self,name:&str,args:&Value)->io::Result<()>{
         self.check()?;
@@ -198,7 +215,10 @@ impl ProjectTools<'_,'_>{
     fn execute(&mut self,name:&str,mut args:Value)->io::Result<Value>{
         self.validate(name,&args)?;
         if name=="finish_task"{
-            self.finish()?;
+            self.check()?;
+            if args["status"]=="completed" && self.has_conflicts()?{
+                return Ok(json!({"ok":false,"error":"UNRESOLVED_FILE_CONFLICTS","message":"Cannot report completion with unresolved guarded file conflicts.","guidance":"Resolve the conflicts safely or report finish_task with status blocked and describe the remaining dependency."}))
+            }
             self.receipt=Some(json!({"status":args["status"],"summary":args["summary"],"confirmed_mutation_count":self.mutations.len(),"confirmed_mutation_paths":self.mutations.iter().take(24).collect::<Vec<_>>(),"paths_truncated":self.mutations.len()>24}));
             return Ok(json!({"ok":true,"message":"Confirmation recorded; return the final handoff without additional tool calls"}))
         }
@@ -233,14 +253,12 @@ impl ProjectTools<'_,'_>{
             },
             Err(error)=>{
                 let text=error.to_string();
-                // Only known no-write conflicts may be reported for recovery.
-                // Other mutation errors can have uncertain effects: stop.
-                for code in ["FILE_LOCKED","FILE_CHANGED","READ_REQUIRED","WORKSPACE_BUSY"]{
-                    if text.starts_with(&format!("{code}:")){
-                        return Ok(json!({"ok":false,"error":code,"guidance":"Inspect the current file or work elsewhere; obtain a new reservation before editing."}))
-                    }
+                // Known pre-publication errors may be corrected by the model.
+                if let Some(result)=recoverable_file_error(&error){return Ok(result)}
+                if matches!(name,"write"|"edit"|"mkdir"){
+                    let detail:String=text.chars().filter(|c|!c.is_control()).take(1000).collect();
+                    return Err(io::Error::other(format!("Guarded {name} failed for {path}: {detail}; inspect current project state before continuing")))
                 }
-                if matches!(name,"write"|"edit"|"mkdir"){return Err(invalid("Guarded mutation failed; inspect current project state before continuing"))}
                 Ok(json!({"ok":false,"error":"Guarded operation rejected; inspect the relative path and permissions"}))
             }
         }
@@ -250,6 +268,15 @@ impl ProjectTools<'_,'_>{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn file_conflict_is_a_recoverable_tool_result_not_an_uncertain_task(){
+        let result=recoverable_file_error(&invalid("FILE_CHANGED: file changed since last read")).unwrap();
+        assert_eq!(result["error"],"FILE_CHANGED");
+        assert_eq!(result["mutation_applied"],false);
+        assert!(result["message"].as_str().unwrap().contains("since last read"));
+        assert!(result["guidance"].as_str().unwrap().contains("prepare_write"));
+        assert!(recoverable_file_error(&invalid("Remote file was published but temporary name cleanup failed")).is_none());
+        assert!(recoverable_file_error(&invalid("EDIT_NOT_FOUND: untyped error")).is_none());
+    }
     #[test]fn native_checks_accept_only_exact_command_and_never_api_schema(){
         assert!(valid_native_args(&json!({"command":"cargo check"})));
         assert!(!valid_native_args(&json!({"command":"ls","cwd":"/"})));
