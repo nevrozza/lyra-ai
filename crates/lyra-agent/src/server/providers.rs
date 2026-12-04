@@ -320,7 +320,6 @@ impl Provider {
         self, app: &App, worker: &PiProvider, model: &str, requested: Option<u32>,
         requested_thinking: Option<&str>, text_only: bool, dashboard: bool,
     ) -> Result<(Option<u32>, Option<ollama::Think>, bool), String> {
-        let capability = self.thinking_capability(app, worker, model);
         let estimate = if self == Self::Ollama { context::estimate(model) } else { None };
         if self == Self::Ollama {
             if text_only && estimate.as_ref().and_then(|info| info.capabilities.as_ref())
@@ -339,7 +338,9 @@ impl Provider {
         let tokens = self.validate_preferred_context(model, requested.or(record.context_tokens), estimate.as_ref())?;
         let think = if let Some(mode) = requested_thinking {
             let options = match self {
-                Self::RustingStrata => capability.options(),
+                // With no explicit override, use the provider's default and
+                // avoid a needless inventory/GGUF capability query each round.
+                Self::RustingStrata => self.thinking_capability(app, worker, model).options(),
                 Self::Ollama => estimate.as_ref().ok_or("Model thinking metadata unavailable")?.thinking_options.clone(),
             };
             Some(resolve_thinking_mode(mode, &options)
