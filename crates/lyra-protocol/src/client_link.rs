@@ -44,15 +44,15 @@ pub enum Request {
     Projects { projects: Vec<Project> },
     // Fixed provider lifecycle operations, not a command or path surface.
     EngineControl { engine: Engine, action: EngineAction },
-    // Stateless text inference, no project session or workspace tools.
+    // Retired wire variant; never admitted by allowed_from.
     TextStart { stream_id:String, project_id:String, model:String, messages:Vec<TextMessage> },
     // Client-owned agent completion; shares text stream admission and cleanup.
     InferencePlan { project_id:String, model:String, work:bool },
     InferenceStart { stream_id:String, project_id:String, model:String, context_tokens:u32, work:bool, body:Value },
     TextPoll { stream_id:String },
     TextStop { stream_id:String },
-    // Identifiers refer to client-owned, already approved projects. A compute
-    // peer cannot submit a path or change local workspace authorization.
+    // Retired reverse workspace variants retained temporarily while the
+    // unreachable legacy agent code is removed. Never admitted in either direction.
     OpenWorkspace { project_id: String },
     Workspace { session_id: u64, message: Value },
     CloseWorkspace { session_id: u64 },
@@ -112,19 +112,12 @@ pub fn valid_device_name(name: &str) -> bool {
 impl Request {
     fn allowed_from(&self, role: Role) -> bool {
         match (role, self) {
-            (Role::Client, Self::Mcp { message }) => message.is_object(),
+            (Role::Client, Self::Mcp { message }) => message["jsonrpc"]=="2.0"&&message["method"]=="tools/call"&&message["params"]["name"]=="inspect",
             (Role::Client, Self::Projects { projects }) => projects.len() <= 64,
             (Role::Client, Self::EngineControl { .. }) => true,
-            (Role::Client, Self::TextStart{stream_id,project_id,model,messages})=>valid_text_request(stream_id,project_id,model,messages),
             (Role::Client, Self::InferencePlan{project_id,model,..})=>text_id(project_id)&&!model.trim().is_empty()&&model.len()<=512&&!model.chars().any(char::is_control),
             (Role::Client, Self::InferenceStart{stream_id,project_id,model,context_tokens,body,..})=>(256..=1<<20).contains(context_tokens)&&valid_inference_request(stream_id,project_id,model,body),
             (Role::Client, Self::TextPoll{stream_id}|Self::TextStop{stream_id})=>text_id(stream_id),
-            (Role::Compute, Self::OpenWorkspace { project_id }) =>
-                !project_id.is_empty() && project_id.len() <= 64
-                    && project_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
-            (Role::Compute, Self::Workspace { session_id, message }) =>
-                *session_id != 0 && message.is_object(),
-            (Role::Compute, Self::CloseWorkspace { session_id }) => *session_id != 0,
             _ => false,
         }
     }
@@ -533,11 +526,24 @@ mod text_stream_tests{
             body.as_object_mut().unwrap().remove(key);
         }
     }
-    #[test]fn text_requests_are_client_only_and_text_only(){
+    #[test]fn retired_agent_and_reverse_file_operations_are_denied(){
+        for request in [
+            Request::OpenWorkspace{project_id:"a".repeat(32)},
+            Request::Workspace{session_id:1,message:serde_json::json!({"tool":"read","path":"private"})},
+            Request::CloseWorkspace{session_id:1},
+            Request::Mcp{message:serde_json::json!({"jsonrpc":"2.0","method":"tools/call","params":{"name":"enqueue_project_tasks"}})},
+        ]{
+            assert!(!request.allowed_from(Role::Client));
+            assert!(!request.allowed_from(Role::Compute));
+        }
+        let inspect=Request::Mcp{message:serde_json::json!({"jsonrpc":"2.0","method":"tools/call","params":{"name":"inspect","arguments":{}}})};
+        assert!(inspect.allowed_from(Role::Client));assert!(!inspect.allowed_from(Role::Compute));
+    }
+    #[test]fn retired_text_start_is_never_admitted(){
         let id="a".repeat(32);let project="b".repeat(32);
         let messages=vec![TextMessage{role:TextRole::User,content:"Question".into()}];
         let request=Request::TextStart{stream_id:id.clone(),project_id:project.clone(),model:"model".into(),messages};
-        assert!(request.allowed_from(Role::Client));assert!(!request.allowed_from(Role::Compute));
+        assert!(!request.allowed_from(Role::Client));assert!(!request.allowed_from(Role::Compute));
         assert!(!Request::TextPoll{stream_id:"bad".into()}.allowed_from(Role::Client));
         let invalid=serde_json::json!({"operation":"text_start","stream_id":id,"project_id":project,"model":"model","messages":[{"role":"user","content":"hello","tools":[]}]});
         assert!(serde_json::from_value::<Request>(invalid).is_err());

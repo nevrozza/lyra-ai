@@ -2,9 +2,8 @@
 //! submission or transfer its outstanding stream to a replacement epoch.
 use std::{io::{self,Read},sync::atomic::{AtomicBool,Ordering},time::{Duration,Instant}};
 use base64::{Engine as _,engine::general_purpose::STANDARD};
-use lyra_protocol::client_link::{Handle,Outcome,Request,TextMessage};
+use lyra_protocol::client_link::{Handle,Outcome,Request};
 use serde_json::Value;
-use super::{api_catalog::Protocol,api_stream::{self,Output},node_access::Admission};
 
 const LIMIT:Duration=Duration::from_secs(300);
 fn invalid(s:impl Into<String>)->io::Error{io::Error::other(s.into())}
@@ -69,19 +68,6 @@ impl Read for Reader<'_>{
         }
     }
 }
-pub(super) fn generate(handle:Handle,project:&str,model:&str,messages:&[Value],admission:&Admission,stop:&AtomicBool,publish:impl FnMut(&Output))->io::Result<Output>{
-    run_stream(handle,project,model,messages,&||admission.check(),stop,publish)
-}
-fn run_stream(handle:Handle,project:&str,model:&str,messages:&[Value],check:&dyn Fn()->io::Result<()>,stop:&AtomicBool,publish:impl FnMut(&Output))->io::Result<Output>{
-    check()?;
-    if stop.load(Ordering::Acquire){return Err(invalid("Generation stopped locally"))}
-    let messages:Vec<TextMessage>=messages.iter().cloned().map(serde_json::from_value).collect::<Result<_,_>>()?;
-    let stream=id()?;
-    if !lyra_protocol::client_link::valid_text_request(&stream,project,model,&messages){return Err(invalid("Invalid paired text request"))}
-    let request=Request::TextStart{stream_id:stream.clone(),project_id:project.into(),model:model.into(),messages};
-    with_stream(handle,stream,request,check,stop,|reader|api_stream::parse_with_tools(reader,Protocol::Compatible,false,stop,publish))
-}
-
 /// Raw SSE bridge for the client agent. Preserve tool-call deltas and usage
 /// exactly; Pi, not Compute, will own the completion and tool loop.
 pub(super) fn inference_stream<T>(handle:Handle,project:&str,model:&str,context_tokens:u32,work:bool,body:Value,check:&dyn Fn()->io::Result<()>,stop:&AtomicBool,consume:impl FnOnce(&mut dyn Read)->io::Result<T>)->io::Result<T>{
@@ -111,6 +97,7 @@ mod tests{
     use super::*;
     use lyra_protocol::client_link::{Link,Role};
     use serde_json::json;
+    use super::super::{api_catalog::Protocol,api_stream};
     #[tokio::test]
     async fn hub_compute_text_streams_over_exact_link_and_waits_for_cleanup(){
         let (client,host)=tokio::io::duplex(128*1024);
@@ -118,9 +105,9 @@ mod tests{
         let mut host=Link::start(Role::Compute,host);
         let worker=tokio::spawn(async move{
             let (request,reply)=host.recv().await.unwrap().into_parts();
-            let Request::TextStart{stream_id,project_id,model,messages}=request else{panic!("expected text start")};
+            let Request::InferenceStart{stream_id,project_id,model,context_tokens,work,body}=request else{panic!("expected inference start")};
             assert_eq!(project_id,"a".repeat(32));assert_eq!(model,"rustingstrata::example");
-            assert_eq!(messages.len(),1);assert_eq!(messages[0].content,"Question");
+            assert_eq!(context_tokens,8192);assert!(!work);assert_eq!(body["messages"][0]["content"],"Question");
             reply.send(Outcome::Ok(json!({"started":true}))).unwrap();
             let parts=[
                 "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Part \"}}]}\n\n",
@@ -146,8 +133,9 @@ mod tests{
         let handle=client.handle();
         let out=tokio::time::timeout(Duration::from_secs(8),tokio::task::spawn_blocking(move||{
             let mut saw_partial=false;
-            let out=run_stream(handle,&"a".repeat(32),"rustingstrata::example",&[json!({"role":"user","content":"Question"})],&||Ok(()),&AtomicBool::new(false),|out|{
-                if out.text=="Part "{saw_partial=true;}
+            let stop=AtomicBool::new(false);
+            let out=inference_stream(handle,&"a".repeat(32),"rustingstrata::example",8192,false,json!({"messages":[{"role":"user","content":"Question"}]}),&||Ok(()),&stop,|reader|{
+                api_stream::parse_with_tools(reader,Protocol::Compatible,false,&stop,|out|{if out.text=="Part "{saw_partial=true;}})
             }).unwrap();
             assert!(saw_partial);out
         })).await.unwrap().unwrap();

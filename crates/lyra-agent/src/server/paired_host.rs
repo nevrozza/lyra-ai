@@ -268,6 +268,9 @@ impl Grants {
     fn new() -> Self { Self { active: Vec::new(), ids: BTreeMap::new() } }
     fn update(&mut self, offered: Vec<Project>) -> io::Result<Value> {
         lyra_protocol::workspace_manifest::validate(&offered)?;
+        if offered.iter().any(|p|p.id.len()!=32||!p.id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))||p.name!=p.id||p.root!=format!("grant:{}",p.id)){
+            return Err(io::Error::other("Expected opaque inference grants, not project paths"));
+        }
         if !self.active.iter().all(|old|offered.contains(old)) {
             return Err(io::Error::other("Project changes require a fresh connection"));
         }
@@ -278,7 +281,7 @@ impl Grants {
             }
         }
         self.active=offered;
-        Ok(json!({"device_name_supported":true,"client_pi":true,
+        Ok(json!({"device_name_supported":true,"client_pi":true,"inference_only":true,
             "projects":self.ids.iter().map(|(id,number)|json!({"project_id":number,"client_id":id})).collect::<Vec<_>>() }))
     }
     fn permits(&self, project: &str) -> bool { self.ids.contains_key(project) }
@@ -419,15 +422,15 @@ async fn serve_epoch(mut link: HostLink, data: &Path, host: Arc<Host>, local: &A
 #[cfg(test)]
 mod tests{
     use super::*;
-    fn project(id:&str)->Project{Project{id:id.into(),name:id.into(),root:format!("/client/{id}")}}
+    fn project(id:&str)->Project{let id=id.repeat(32);Project{id:id.clone(),name:id.clone(),root:format!("grant:{id}")}}
     #[test]fn inference_manifest_is_additive_and_epoch_local(){
         let mut grants=Grants::new();
         let a=project("a");let b=project("b");
         assert!(grants.update(vec![a.clone()]).is_ok());
-        assert!(grants.permits("a"));assert!(!grants.permits("b"));
+        assert!(grants.permits(&"a".repeat(32)));assert!(!grants.permits(&"b".repeat(32)));
         let mapping=grants.update(vec![b.clone(),a.clone()]).unwrap();
         assert_eq!(mapping["projects"][0]["project_id"],1);
-        assert!(grants.update(vec![b]).is_err());assert!(grants.permits("a"));
+        assert!(grants.update(vec![b]).is_err());assert!(grants.permits(&"a".repeat(32)));
         let mut modified=a;modified.root="/other".into();
         assert!(grants.update(vec![modified]).is_err());
     }
