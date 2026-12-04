@@ -1005,6 +1005,9 @@ async fn conversation_call(state:&Shared,message:&Value)->Response{
                     return group_state(state,&group.client_project_id,&group.group_id)
                 }
                 let input=task_queue::BatchInput{client_project_id:group.client_project_id.clone(),batch_id:group.group_id.clone(),parallel:group.parallel,tasks:group.chats.into_iter().map(|c|task_queue::Assignment{key:c.key,node_id:c.node_id,name:c.name,model:c.model,prompt:c.message,after:c.after,model_reason:c.model_reason,role:c.role,context_tokens:None,follow_up:None}).collect()};
+                if state.queue.existing_group(&input,&group.name).map_err(|e|e.to_string())?{
+                    return group_state(state,&group.client_project_id,&group.group_id)
+                }
                 super::client_runtime::selected(&crate::data_directory()).map_err(|e|e.to_string())?;
                 let (local,_)=state.projects.view();
                 if !local.as_array().into_iter().flatten().any(|p|p["id"]==input.client_project_id&&p["enabled"]==true&&p["issue"].is_null()){return Err("Register and approve the local project first".into())}

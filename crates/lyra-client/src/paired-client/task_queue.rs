@@ -249,6 +249,14 @@ impl Queue {
         let name=input.batch_id.clone();
         self.enqueue_group(input,&name,allowed)
     }
+    pub(super) fn existing_group(&self,input:&BatchInput,name:&str)->io::Result<bool>{
+        let d=self.data.lock().map_err(|_|invalid("Conversation state unavailable"))?;
+        if let Some(b)=d.batches.iter().find(|b|b.input.client_project_id==input.client_project_id&&b.input.batch_id==input.batch_id){
+            if &b.input!=input||d.groups.iter().any(|g|g.project==input.client_project_id&&g.id==input.batch_id&&g.name!=name){return Err(invalid("Group ID already belongs to a different conversation group"))}
+            return Ok(true)
+        }
+        Ok(false)
+    }
     pub(super) fn enqueue_group(&self,input:BatchInput,name:&str,allowed:impl FnOnce(&str)->bool)->io::Result<Value>{
         input.validate()?;
         if !chat_name(name){return Err(invalid("Invalid conversation group name"))}
