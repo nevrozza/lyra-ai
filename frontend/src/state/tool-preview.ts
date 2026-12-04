@@ -38,7 +38,7 @@ export function savedPreview(tool:ToolTrace){
   const text=tool.name==='write'?(tool.write_preview?.text??(typeof args?.content==='string'?args.content:partialString(source,'content'))):undefined;
   const edit=tool.name==='edit'?(tool.edit_preview??(Array.isArray(args?.edits)?{
     total:args.edits.length,replacements:args.edits.filter(item=>item&&typeof item.oldText==='string'&&typeof item.newText==='string').slice(0,8).map(item=>({before:item.oldText as string,after:item.newText as string,truncated:false}))
-  }:undefined)):undefined;
+  }:clipped&&partialString(source,'newText')!==undefined?{total:1,replacements:[{before:partialString(source,'oldText')??'',after:partialString(source,'newText')??'',truncated:true}]}:undefined)):undefined;
   const outputClipped=tool.result?.endsWith(marker)??false;
   return {target,text,edit,args,truncated:tool.write_preview?.truncated??(clipped||!args),
     output:outputClipped?tool.result!.slice(0,-marker.length):tool.result,outputClipped};

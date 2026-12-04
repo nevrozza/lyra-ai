@@ -10,6 +10,7 @@ import {ClientConnectionNotifications} from './ConnectionNotifications';
 import '../../../web/app.css';
 import '../../../web/client.css';
 import '../dashboard.css';
+import '../chat-surface.css';
 function Access({onAuthorized}:{onAuthorized:()=>void}){
   const [code,setCode]=useState('');
   const [error,setError]=useState('');

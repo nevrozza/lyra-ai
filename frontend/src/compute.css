@@ -1,3 +1,4 @@
+@import './chat-surface.css';
 /* Compute workspace: restore the graphite layout and reading proportions
  * from the pre-React dashboard. Client and data/query lifecycles are unchanged. */
 .compute-dashboard { max-width:1720px; }
@@ -62,32 +63,9 @@
 .react-project-action-menu button { background:transparent; color:var(--text); font-weight:500; text-align:left; font-size:.8rem; padding:8px 9px; }
 .react-project-action-menu button:hover:not(:disabled) { background:var(--surface-selected); color:var(--accent); }
 .react-project-action-menu button:disabled { opacity:.45; }
-.compute-dashboard .react-chat { display:flex; flex-direction:column; padding:0; min-height:0; overflow:hidden; }
-.compute-dashboard .react-chat > header { flex:none; padding:15px 22px; border-color:var(--line-subtle); }
-.compute-dashboard .react-chat > header h2 { font-size:1.1rem; letter-spacing:-.025em; }
-.compute-dashboard .compute-reading-wrap { flex:1; min-height:0; display:flex; flex-direction:column; position:relative; }
-.compute-dashboard .react-messages { display:flex; flex-direction:column; flex:1; gap:20px; margin:0; padding:24px clamp(14px,3vw,36px); max-height:min(680px,65dvh); min-height:185px; }
-.compute-dashboard[data-section="projects"] .react-messages { min-height:0; max-height:none; }
-.compute-dashboard .react-messages > * { width:min(100%,var(--reading-width)); margin-inline:auto; flex:none; }
-.compute-dashboard .react-message { content-visibility:visible; contain-intrinsic-size:none; background:none; padding:0; border-radius:0; gap:5px; font-size:.95rem; line-height:1.65; }
-.compute-dashboard .react-message > .secondary { font-size:.74rem; }
-.compute-dashboard .react-message[data-role="user"] { background:none; margin-inline:auto; }
-.compute-dashboard .react-message[data-role="user"] > .project-markdown { justify-self:end; max-width:min(86%,650px); background:var(--surface-raised); padding:11px 15px; border-radius:15px 15px 4px 15px; }
-.compute-dashboard .react-message[data-role="user"] > .secondary { justify-self:end; }
-.compute-dashboard .react-message[data-origin="orchestrator"] > .project-markdown { background:#282f27; border:1px solid #39483b; }
-.compute-dashboard .react-message .project-markdown { font-size:.95rem; line-height:1.65; }
-.compute-dashboard .react-composer { flex:none; width:min(calc(100% - 44px),var(--reading-width)); margin:0 auto 14px; padding:0; border:0; gap:5px; }
-.compute-composer-box { display:flex; align-items:flex-end; gap:8px; border:1px solid var(--line); border-radius:17px; padding:10px 11px 10px 14px; background:var(--surface-raised); }
-.compute-composer-box:focus-within { border-color:#829878; box-shadow:0 0 0 3px #a2bba310; }
-.compute-dashboard .compute-composer-box textarea { border:0; background:transparent; padding:3px 0; min-height:36px; max-height:25dvh; resize:vertical; outline:none; font-size:.94rem; line-height:1.45; }
-.compute-send { display:grid; place-items:center; width:36px; height:36px; padding:0; border-radius:11px; flex:none; }
-.compute-dashboard .react-composer-actions { gap:6px; }
-.compute-dashboard .react-composer .react-composer-actions select { flex:0 1 auto; max-width:100%; min-width:0; background:transparent; border-color:transparent; color:var(--muted); font-size:.8rem; padding:6px; }
 .compute-dashboard .react-segments { background:var(--surface-inset); padding:3px; border-radius:9px; gap:3px; }
 .compute-dashboard .react-segments button { padding:6px 9px; background:transparent; color:var(--muted); min-height:28px; border-radius:7px; font-weight:550; }
 .compute-dashboard .react-segments button[aria-pressed="true"] { background:var(--surface-raised); color:var(--accent); }
-.compute-dashboard .compute-live-status { display:flex; align-items:center; gap:8px; }
-.compute-dashboard .react-chat > .project-thinking { margin:8px 22px 0; }
 .compute-dialog-header { display:flex; align-items:center; justify-content:space-between; gap:12px; padding-bottom:14px; }
 .compute-dashboard .react-editor { background:#21262a; border-radius:15px; }
 .compute-system-layout,.compute-tools-layout { display:grid; grid-template-columns:minmax(0,var(--split-left,1fr)) 16px minmax(0,var(--split-right,.9fr)); gap:0; align-items:start; min-width:0; }
@@ -103,10 +81,6 @@
 @media(max-width:720px) {
   .compute-dashboard .react-project-grid { grid-template-columns:minmax(0,1fr); height:auto!important; min-height:0; }
   .compute-dashboard .react-project-tree { max-height:30dvh; border-radius:0; border-bottom:1px solid var(--line); }
-  .compute-dashboard .react-chat { min-height:440px; }
-  .compute-dashboard .react-messages { max-height:55dvh!important; min-height:185px; padding:16px 12px; }
-  .compute-dashboard .react-composer { width:calc(100% - 24px); }
-  .compute-dashboard .react-chat > header { padding:12px; }
 }
 
 /* Like the previous model workspace: catalog and selected model on the left,
@@ -141,19 +115,7 @@
 .compute-dashboard .compute-alias-form,.compute-dashboard .compute-description-form { margin-top:8px; }
 .compute-dashboard .compute-description-form textarea { width:100%; }
 .compute-dashboard .compute-selected-model .model-code-mode-setting { margin-top:12px; }
-.compute-dashboard .compute-compact-popover { min-width:0; flex:0 0 auto; }
-.compute-dashboard .compute-compact-popover.compute-model-picker { flex:0 1 auto; }
-.compute-dashboard .compute-compact-popover > button { display:flex; align-items:center; gap:5px; max-width:100%; padding:6px 5px; }
-.compute-dashboard .compute-model-picker-name { display:block; min-width:0; max-width:290px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-.compute-option-popover[popover] { position:fixed; inset:auto; margin:0; overflow:auto; max-width:calc(100vw - 16px); }
-.compute-option-popover .terminal-options button > span:first-child { overflow-wrap:anywhere; text-align:left; }
-.compute-dashboard .compute-composer-box textarea { field-sizing:content; min-height:25px; resize:none; }
-.compute-dashboard .project-model-controls { flex:1 1 0; min-width:0; }
 
-.compute-dashboard .project-selection { display:flex; flex-direction:row; }
-.compute-dashboard .project-selection .project-header-meta { margin-top:5px; }
-.compute-dashboard .compute-workspace-button > button { padding:2px; min-height:20px; }
-.compute-workspace-path { display:block; white-space:pre-wrap; overflow-wrap:anywhere; margin-top:6px; font-size:.75rem; }
 .compute-dashboard .react-projects > .panel-header > .secondary { margin-left:auto; }
 .compute-dashboard .react-projects > .panel-header select { margin-left:0; }
 .compute-dashboard .mobile-project-toggle { display:none; }
@@ -202,19 +164,9 @@
 .compute-dashboard .model-roles-panel > .panel-header > .panel-collapse { display:inline-flex; }
 
 /* Saved history uses the original activity/tool structures, without DOM rebuilding. */
-.compute-dashboard .compute-history-message { position:relative; }
-.compute-dashboard .compute-message-author { color:var(--text); font-size:.8rem; font-weight:600; }
-.compute-dashboard .compute-history-message > .project-message-time { font-size:.68rem; color:var(--muted); justify-self:end; opacity:.7; }
-.compute-dashboard .compute-message-actions { display:flex; justify-content:flex-start; }
-.compute-dashboard .compute-history-message[data-role="user"] .compute-message-actions { justify-content:flex-end; }
-.compute-dashboard .compute-activity { gap:0; }
-.compute-dashboard .project-tool-body > pre { max-width:100%; }
-.compute-dashboard .react-live-chat { display:grid; gap:7px; }
 
-.compute-dashboard .compute-chat-empty { display:grid; justify-items:center; align-content:center; gap:9px; flex:1; text-align:center; min-height:100px; }
 .compute-dashboard .react-chat > .project-task-details,.compute-dashboard .compute-archive-notice { width:min(calc(100% - 44px),var(--reading-width)); margin:0 auto 8px; flex:none; }
 .compute-dashboard .project-task-details > .react-editor-body { max-height:35dvh; overflow:auto; }
-.compute-dashboard .project-live-tools { display:grid; gap:6px; }
 
 /* A manual, non-modal top-layer popover keeps the original chat mounted and
    avoids clipping by the dashboard or its scroll containers. */
@@ -308,9 +260,6 @@
 @media(min-width:721px){.compute-dashboard .react-project-grid{grid-template-columns:minmax(0,min(var(--project-sidebar-width,260px),40%)) 16px minmax(0,1fr);}.lyra-project-resizer{cursor:col-resize;touch-action:none;position:relative;}.lyra-project-resizer::after{content:'';position:absolute;inset:12px 3px;border-radius:4px;background:var(--line);}.lyra-project-resizer:is(:hover,:focus-visible,:active)::after{background:var(--accent);}}
 @media(max-width:720px){.lyra-project-resizer{display:none;}}
 .lyra-project-archive{margin-top:auto!important;position:sticky;bottom:0;z-index:1;}
-.lyra-workspace-location{font-size:.72rem;color:var(--muted);white-space:nowrap;}
-.lyra-phase-details,.lyra-live-tools{border:1px solid var(--line);border-radius:8px;padding:8px 10px;font-size:.8rem;}
-.lyra-elapsed{font-variant-numeric:tabular-nums;}
 .lyra-overview-summary{display:grid;grid-template-columns:minmax(0,var(--overview-left,1fr)) 16px minmax(0,var(--overview-middle,1fr)) 16px minmax(0,var(--overview-right,1fr));row-gap:16px;align-items:start;min-width:0;}
 .lyra-overview-summary>.react-model-side{min-width:0;display:grid;gap:8px;}
 .lyra-engine-summary{display:flex;justify-content:space-between;align-items:baseline;gap:12px;}
@@ -324,8 +273,6 @@
 .compute-dashboard .lyra-layout-divider:is(:hover,:focus-visible,:active)::after{opacity:1;}
 .compute-dashboard .lyra-layout-divider:active::after{background:var(--accent);}
 @media(prefers-reduced-motion:reduce){.compute-dashboard .lyra-layout-divider::after{transition:none;}}
-.compute-dashboard .compute-history-message .compute-message-actions{opacity:.55;transition:opacity .15s;}
-.compute-dashboard .compute-history-message:is(:hover,:focus-within) .compute-message-actions{opacity:1;}
 
 .lyra-benchmark-comparison{border:1px solid var(--line);border-radius:8px;padding:10px;min-width:0;}
 .lyra-benchmark-comparison summary{cursor:pointer;}
@@ -346,8 +293,6 @@
 .lyra-ram-meter{display:block;position:relative;grid-column:1/-1;width:100%;}
 .lyra-ram-meter meter{width:100%;display:block;}
 .lyra-ram-meter .lyra-limit-marker{position:absolute;top:-2px;bottom:-2px;width:2px;background:var(--text);border-radius:1px;pointer-events:none;}
-.compute-dashboard .compute-composer-box textarea{overflow-y:auto;}
-@media(prefers-reduced-motion:reduce){.compute-dashboard .compute-history-message .compute-message-actions{transition:none;}}
 
 /* Dismiss the current outage without interrupting background reconnects. */
 .lyra-disconnected-body {position:relative;}

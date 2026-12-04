@@ -16,7 +16,7 @@ fn bounded_preview(value:&str,limit:usize)->(&str,bool){
     (&value[..end],end<value.len())
 }
 #[derive(Serialize)]
-struct LiveProgress{ text:String, reasoning:String, truncated:bool, #[serde(skip_serializing_if="Option::is_none")] phase:Option<String>, #[serde(skip_serializing_if="Vec::is_empty")] tools:Vec<ToolActivity> }
+struct LiveProgress{ text:String, reasoning:String, truncated:bool, #[serde(skip_serializing_if="Option::is_none")] phase:Option<String>, #[serde(skip_serializing_if="Vec::is_empty")] tools:Vec<ToolActivity>, #[serde(skip_serializing_if="Vec::is_empty")] ui_tools:Vec<Value> }
 fn invalid(s:impl Into<String>)->io::Error { io::Error::other(s.into()) }
 fn key(s:&str)->bool { (1..=80).contains(&s.len())&&s.bytes().all(|b|b.is_ascii_alphanumeric()||b"._-".contains(&b)) }
 fn project_id(s:&str)->bool { s.len()==32&&s.bytes().all(|b|b.is_ascii_hexdigit()&&!b.is_ascii_uppercase()) }
@@ -67,6 +67,8 @@ struct Task {
     result:Option<Value>,error:Option<String>,
     #[serde(default,skip_serializing_if="Option::is_none")]
     recovery:Option<Recovery>,
+    #[serde(default,skip_serializing_if="Vec::is_empty")]
+    ui_tools:Vec<Value>,
 }
 #[derive(Clone,Debug,Deserialize,Serialize)]
 struct Recovery{source:String,inspection:String,original_error:Option<String>}
@@ -118,7 +120,7 @@ fn turn_view(data:&Data,c:&LocalChat,t:&LocalTurn)->io::Result<Value>{
     Ok(json!({"request_id":t.request_id,"batch_id":t.batch_id,"prompt":t.prompt,"task_id":task.id,"sequence":t.sequence,"mode":"work",
         "node_id":a.node_id,"model":a.model,"status":task.phase,"remote_project_id":task.remote_project_id,"text":handoff(b,t.task_index),"error":task.error,"after":a.after,
         "reasoning":task.result.as_ref().filter(|_|task.remote_project_id.is_none()).and_then(|r|r["reasoning"].as_str()),
-        "role":a.role,"worker_receipt":task.result.as_ref().and_then(|r|r.get("worker_receipt")),"recovery":task.recovery,
+        "usage":task.result.as_ref().and_then(|r|r.get("usage")),"role":a.role,"worker_receipt":task.result.as_ref().and_then(|r|r.get("worker_receipt")),"recovery":task.recovery,"ui_tools":task.ui_tools,
         "result_omitted":task.result.as_ref().is_some_and(|r|r["reason"]=="result_omitted")}))
 }
 fn chat_view(data:&Data,project:&str,selected:Option<&str>)->io::Result<Value>{
@@ -242,7 +244,12 @@ impl Queue {
     fn change<T>(&self,f:impl FnOnce(&mut Data)->io::Result<(T,bool)>)->io::Result<T>{
         let mut lock=self.data.lock().map_err(|_|invalid("Queue unavailable"))?;
         let mut next=lock.clone();let (result,changed)=f(&mut next)?;
-        if changed{block_dependants(&mut next);save(&self.path,&next)?;*lock=next;self.revision.send_modify(|n|*n=n.wrapping_add(1));}
+        if changed{block_dependants(&mut next);
+            // UI history is optional; do not let it prevent a durable execution receipt.
+            if serde_json::to_vec(&next)?.len()>MAX_BYTES{
+                for task in next.batches.iter_mut().flat_map(|b|&mut b.tasks){task.ui_tools.clear();}
+            }
+            save(&self.path,&next)?;*lock=next;self.revision.send_modify(|n|*n=n.wrapping_add(1));}
         Ok(result)
     }
     pub(super) fn subscribe(&self)->watch::Receiver<u64>{self.revision.subscribe()}
@@ -274,7 +281,7 @@ impl Queue {
             if d.groups.len()>=MAX_CHATS{return Err(invalid("Conversation group capacity reached"))}
             if input.parallel&&!allowed(&input.client_project_id){return Err(invalid("Parallel execution disabled by the project owner; submit a serial graph instead"))}
             if d.batches.len()>=MAX_BATCHES{return Err(invalid("Client queue capacity reached"))}
-            let tasks=input.tasks.iter().map(|_|Ok(Task{id:random_id()?,phase:Phase::Queued,remote_project_id:None,remote_task_ids:vec![],result:None,error:None,recovery:None})).collect::<io::Result<Vec<_>>>()?;
+            let tasks=input.tasks.iter().map(|_|Ok(Task{id:random_id()?,phase:Phase::Queued,remote_project_id:None,remote_task_ids:vec![],result:None,error:None,recovery:None,ui_tools:vec![]})).collect::<io::Result<Vec<_>>>()?;
             if d.chats.len()+input.tasks.len()>MAX_CHATS{return Err(invalid("Conversation capacity reached"))}
             let b=Batch{input,tasks};
             // Each delegated execution has an ordinary visible conversation.
@@ -305,8 +312,12 @@ impl Queue {
     }
     // Volatile, bounded display-only snapshots. Never a durable handoff or
     // dependency result. Always acquire the queue lock before the live lock.
+    #[cfg(test)]
     pub(super) fn publish_api_progress(&self,id:&str,node:&str,text:&str,reasoning:&str,tools:&[ToolActivity]){
-        if !node_id(node)||(text.is_empty()&&reasoning.is_empty()&&tools.is_empty()){return}
+        self.publish_work_preview(id,node,text,reasoning,tools,&[]);
+    }
+    pub(super) fn publish_work_preview(&self,id:&str,node:&str,text:&str,reasoning:&str,tools:&[ToolActivity],ui_tools:&[Value]){
+        if !node_id(node)||(text.is_empty()&&reasoning.is_empty()&&tools.is_empty()&&ui_tools.is_empty()){return}
         let Ok(data)=self.data.lock() else{return};
         if !data.batches.iter().any(|b|b.tasks.iter().zip(&b.input.tasks).any(|(t,a)|
             t.id==id&&t.phase==Phase::Running&&a.node_id==node&&t.remote_project_id.is_none())){return}
@@ -314,7 +325,21 @@ impl Queue {
         if live.len()>=MAX_LIVE_ASSIGNMENTS&&!live.contains_key(id){return}
         let (text,t)=bounded_preview(text,MAX_LIVE_TEXT);
         let (reasoning,r)=bounded_preview(reasoning,MAX_LIVE_REASONING);
-        live.insert(id.into(),LiveProgress{text:text.into(),reasoning:reasoning.into(),truncated:t||r,phase:None,tools:tools[tools.len().saturating_sub(MAX_TOOL_ACTIVITY)..].to_vec()});
+        live.insert(id.into(),LiveProgress{text:text.into(),reasoning:reasoning.into(),truncated:t||r,phase:None,tools:tools[tools.len().saturating_sub(MAX_TOOL_ACTIVITY)..].to_vec(),ui_tools:ui_tools[ui_tools.len().saturating_sub(8)..].to_vec()});
+    }
+    // Caller holds the data lock (same ordering as progress publishing).
+    fn saved_previews(&self,id:&str)->Vec<Value>{
+        let Ok(live)=self.live.lock() else{return vec![]};
+        let Some(progress)=live.get(id) else{return vec![]};
+        let mut rows=Vec::new();let mut size=0;
+        for row in progress.ui_tools.iter().rev(){
+            let mut row=row.clone();
+            if row["phase"]!="returned"{row["status"]=json!("unknown");}
+            let bytes=row.to_string().len();
+            if size+bytes>49152{break}
+            size+=bytes;rows.push(row);
+        }
+        rows.reverse();rows
     }
     pub(super) fn clear_progress(&self,id:&str){
         if let Ok(mut live)=self.live.lock(){live.remove(id);}
@@ -379,7 +404,7 @@ impl Queue {
                 key:"turn".into(),node_id:input.node_id,name:c.name.clone(),model:input.model,prompt,after:vec![],model_reason:None,context_tokens:None,role:Some(role.into()),follow_up:None,
             }]};
             batch.validate()?;
-            let task=Task{id:random_id()?,phase:Phase::Queued,remote_project_id:None,remote_task_ids:vec![],result:None,error:None,recovery:None};
+            let task=Task{id:random_id()?,phase:Phase::Queued,remote_project_id:None,remote_task_ids:vec![],result:None,error:None,recovery:None,ui_tools:vec![]};
             d.batches.push(Batch{input:batch,tasks:vec![task]});
             d.chats[index].turns.push(LocalTurn{request_id:input.request_id,batch_id,prompt:input.prompt,sequence,task_index:0});
             // One durable transaction: no chat entry without its queue receipt
@@ -531,6 +556,7 @@ impl Queue {
                 if a.node_id!=node||t.phase!=Phase::Running||t.remote_project_id.is_some()||!t.remote_task_ids.is_empty(){return Err(invalid("Client receipt identity changed"))}
                 t.phase=if completed{Phase::Completed}else{Phase::Failed};
                 t.error=error;
+                t.ui_tools=self.saved_previews(id);
                 t.result=Some(if handoff.to_string().len()<=65536{handoff}else{json!({"reason":"result_omitted","message":"Client handoff exceeds the durable result limit"})});
                 return Ok(((),true))
             }}
@@ -552,7 +578,7 @@ impl Queue {
     pub(super) fn unknown(&self,id:&str,error:&str)->io::Result<()>{
         self.change(|d|{
             let t=d.batches.iter_mut().flat_map(|b|&mut b.tasks).find(|t|t.id==id).ok_or_else(||invalid("Unknown client task"))?;
-            if t.phase==Phase::Running{t.phase=Phase::Unknown;t.error=Some(error.into());Ok(((),true))}else{Ok(((),false))}
+            if t.phase==Phase::Running{t.ui_tools=self.saved_previews(id);t.phase=Phase::Unknown;t.error=Some(error.into());Ok(((),true))}else{Ok(((),false))}
         })
     }
     // The caller must hold an exclusive project lease throughout this operation
@@ -736,6 +762,21 @@ mod tests{
         let view=q.snapshot(None,None,true);
         assert!(view[0]["tasks"][1]["remote_project_id"].is_null());assert_eq!(view[0]["tasks"][1]["remote_task_ids"],json!([]));
         assert_eq!(view[0]["tasks"][1]["status"],"completed");
+    }
+    #[test]fn file_preview_survives_unknown_outcome_without_entering_handoff(){
+        let dir=tempfile::tempdir().unwrap();let q=Queue::open(dir.path()).unwrap();
+        let mut batch=input();let p=batch.client_project_id.clone();let node=format!("api:{}","c".repeat(32));batch.tasks[0].node_id=node.clone();
+        let initial=q.enqueue(batch).unwrap();
+        let chat=initial["tasks"][0]["chat_id"].as_str().unwrap().to_owned();
+        let work=q.claim_api(&node,&BTreeSet::from([p.clone()]),&["test".into()],|_,_|true).unwrap().unwrap();
+        let previews=vec![json!({"id":"tool1","name":"write","phase":"executing","status":"pending","target":"src/a.rs","preview":"{}"})];
+        q.publish_work_preview(&work.id,&node,"","",&[],&previews);
+        assert_eq!(q.read_chat(&p,Some(&chat)).unwrap()["turns"][0]["progress"]["ui_tools"][0]["target"],"src/a.rs");
+        q.unknown(&work.id,"interrupted").unwrap();q.clear_progress(&work.id);
+        drop(q);let q=Queue::open(dir.path()).unwrap();
+        let view=q.read_chat(&p,Some(&chat)).unwrap();
+        assert_eq!(view["turns"][0]["ui_tools"][0]["status"],"unknown");
+        assert!(q.snapshot(None,None,true)[0]["tasks"][0]["result"].is_null());
     }
     #[test]fn orchestrator_recovery_is_scoped_terminal_and_durable(){
         let dir=tempfile::tempdir().unwrap();let q=Queue::open(dir.path()).unwrap();

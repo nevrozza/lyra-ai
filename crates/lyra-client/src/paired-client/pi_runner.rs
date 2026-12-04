@@ -128,6 +128,58 @@ async fn cancelled(check:&Check,stop:&AtomicBool)->io::Error{
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
+// Display only. Never expose MCP arguments, credentials, command arguments,
+// or arbitrary provider messages as file previews. Execution uses TurnGuard.
+fn preview_text(text:&str,limit:usize)->(&str,bool){
+    let end=text.floor_char_boundary(text.len().min(limit));(&text[..end],end<text.len())
+}
+fn file_preview(name:&str)->bool{matches!(name,"write"|"edit"|"read"|"mkdir"|"delete"|"prepare_write"|"ls")}
+fn preview_row(id:&str,name:&str,args:&Value)->Value{
+    let mut row=json!({"id":id,"name":name,"phase":"queued","status":"pending","argument_bytes":0,"target":""});
+    if file_preview(name){
+        let raw=args.to_string();let (preview,clipped)=preview_text(&raw,16384);
+        row["preview"]=json!(preview);row["preview_truncated"]=json!(clipped);row["argument_bytes"]=json!(raw.len());
+        row["target"]=json!(preview_text(args["path"].as_str().unwrap_or_default(),1024).0);
+    }
+    row
+}
+fn add_preview(rows:&mut Vec<Value>,row:Value){
+    if rows.len()>=8{rows.remove(0);}
+    rows.push(row);
+}
+fn update_draft_preview(out:&mut Output,update:&Value,round:usize){
+    let Some(index)=update["contentIndex"].as_u64().filter(|i|*i<128) else{return};
+    let Some(block)=update["partial"]["content"].as_array().and_then(|a|a.get(index as usize)) else{return};
+    let Some(name)=block["name"].as_str().filter(|n|matches!(*n,"write"|"edit")) else{return};
+    let id=format!("draft-{round}-{index}");
+    let row=if let Some(i)=out.ui_tools.iter().position(|v|v["id"]==id){&mut out.ui_tools[i]}else{
+        add_preview(&mut out.ui_tools,json!({"id":id,"name":name,"phase":"generating","status":"pending","target":"","argument_bytes":0,"preview":"","preview_truncated":false}));
+        out.ui_tools.last_mut().expect("preview")
+    };
+    if let Some(delta)=update["delta"].as_str(){
+        let old=row["preview"].as_str().unwrap_or_default();
+        let size=row["argument_bytes"].as_u64().unwrap_or_default().saturating_add(delta.len() as u64);
+        let mut raw=old.to_owned();
+        if row["preview_truncated"]!=true{let (part,clipped)=preview_text(delta,16384usize.saturating_sub(raw.len()));raw.push_str(part);row["preview_truncated"]=json!(clipped);}
+        row["preview"]=json!(raw);row["argument_bytes"]=json!(size);
+    }
+    if let Some(path)=block["arguments"]["path"].as_str(){row["target"]=json!(preview_text(path,1024).0);}
+}
+#[test]
+fn file_previews_are_bounded_and_exclude_external_arguments(){
+    let row=preview_row("write-id","write",&json!({"path":"a.rs","content":"x".repeat(20000)}));
+    assert_eq!(row["target"],"a.rs");assert_eq!(row["preview_truncated"],true);
+    assert!(row["preview"].as_str().unwrap().len()<=16384);
+    let row=preview_row("mcp-id","call_mcp_tool",&json!({"token":"secret"}));
+    assert!(row["preview"].is_null());assert!(!row.to_string().contains("secret"));
+}
+fn confirmed_previews(out:&mut Output,message:&Value){
+    out.ui_tools.retain(|row|row["phase"]!="generating");
+    for block in message["content"].as_array().into_iter().flatten().filter(|b|b["type"]=="toolCall"){
+        let (Some(id),Some(name))=(block["id"].as_str(),block["name"].as_str())else{continue};
+        add_preview(&mut out.ui_tools,preview_row(id,name,&block["arguments"]));
+    }
+}
 fn append(target:&mut String,delta:&str)->io::Result<()>{
     if target.len().saturating_add(delta.len())>MAX_OUTPUT{return Err(invalid("Client Pi output limit reached"))}
     target.push_str(delta);Ok(())
@@ -315,10 +367,22 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
                     if spec.stop.load(Ordering::Acquire){return Err(invalid("Client Pi stopped locally"))}
                     use lyra_protocol::work_activity::{ToolActivity,ToolPhase,push_recent};
                     if let Some(item)=ToolActivity::new(&name,ToolPhase::Executing){push_recent(&mut out.tool_activity,item);publish(&out);}
+                    let args:Value=serde_json::from_str(event["placeholder"].as_str().unwrap_or_default())?;
+                    let call=args["tool_call_id"].as_str();
+                    let preview_index=out.ui_tools.iter().position(|v|call.is_some_and(|id|v["id"]==id)).or_else(||if call.is_none(){out.ui_tools.iter().position(|v|v["name"]==name&&v["phase"]=="queued")}else{None});
+                    if let Some(i)=preview_index{out.ui_tools[i]["phase"]=json!("executing");publish(&out);}
                     let result=tools(&event)?;
                     (spec.check)()?;
                     if serde_json::to_vec(&result)?.len()>MAX_TOOL_BYTES{return Err(invalid("Pi tool result exceeds transport budget; do not replay"))}
                     if name=="finish_task"&&result["ok"]==true{guard.finished=true;}
+                    if let Some(i)=preview_index{
+                        let row=&mut out.ui_tools[i];row["phase"]=json!("returned");row["status"]=json!(if result["ok"]==true{"ok"}else{"error"});
+                        if file_preview(&name){
+                            let output=result["text"].as_str().or_else(||result["message"].as_str()).or_else(||result["error"].as_str()).unwrap_or_default();
+                            let (output,clipped)=preview_text(output,4096);
+                            if !output.is_empty(){row["result"]=json!(if clipped{format!("{output}\n… (вывод сокращён)")}else{output.to_owned()});}
+                        }
+                    }
                     if let Some(item)=out.tool_activity.last_mut(){item.mark_returned();publish(&out);}
                     lyra_workspace::pi_process::rpc_reply(process.stdin(),id,result).await.map_err(invalid)?;
                 }
@@ -326,10 +390,11 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
                 Some("tool_execution_start") if !cap.work=>return Err(invalid("Client Pi tool boundary failed")),
                 Some("response") if event["id"]=="task"&&event["success"]==false=>return Err(invalid("Pi rejected the prompt")),
                 Some("message_start") if event["message"]["role"]=="assistant"=>{
-                    let activity=std::mem::take(&mut out.tool_activity);out=Output::default();out.tool_activity=activity;publish(&out);
+                    let activity=std::mem::take(&mut out.tool_activity);let previews=std::mem::take(&mut out.ui_tools);out=Output::default();out.tool_activity=activity;out.ui_tools=previews;publish(&out);
                 }
                 Some("message_update")=>{
                     let update=&event["assistantMessageEvent"];
+                    if cap.work&&matches!(update["type"].as_str(),Some("toolcall_start"|"toolcall_delta")){update_draft_preview(&mut out,update,guard.rounds);publish(&out);}
                     if let Some(delta)=update["delta"].as_str(){
                         match update["type"].as_str(){
                             Some("text_delta")=>append(&mut out.text,delta)?,
@@ -341,6 +406,7 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
                 }
                 Some("message_end") if event["message"]["role"]=="assistant"=>{
                     guard.assistant(&event["message"],cap)?;
+                    if cap.work{confirmed_previews(&mut out,&event["message"]);}
                     final_message(&mut out,&event["message"],cap.work)?;publish(&out);
                 }
                 Some("agent_end")=>{

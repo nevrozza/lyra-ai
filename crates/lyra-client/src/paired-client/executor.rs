@@ -29,7 +29,7 @@ pub(super) async fn execute_pi(
         let mut last_publish:Option<std::time::Instant>=None;let mut last_tools=Vec::new();
         access.run_pi(&runtime,handle,&scope.project_id,&work.assignment.model,&prompt,&stop,|part|{
             if last_tools!=part.tool_activity||last_publish.is_none_or(|last|last.elapsed()>=Duration::from_millis(150)){
-                queue_for_worker.publish_api_progress(&work.id,&work.assignment.node_id,&part.text,&part.reasoning,&part.tool_activity);
+                queue_for_worker.publish_work_preview(&work.id,&work.assignment.node_id,&part.text,&part.reasoning,&part.tool_activity,&part.ui_tools);
                 last_tools.clone_from(&part.tool_activity);last_publish=Some(std::time::Instant::now());
             }
         })
@@ -55,7 +55,7 @@ pub(super) async fn execute_api(
         let stop=std::sync::atomic::AtomicBool::new(false);
         let publish=|part:&super::api_stream::Output|{
                 if last_tools!=part.tool_activity||last_publish.is_none_or(|last|last.elapsed()>=Duration::from_millis(150)){
-                    queue_for_worker.publish_api_progress(&work.id,&work.assignment.node_id,&part.text,&part.reasoning,&part.tool_activity);
+                    queue_for_worker.publish_work_preview(&work.id,&work.assignment.node_id,&part.text,&part.reasoning,&part.tool_activity,&part.ui_tools);
                     last_tools.clone_from(&part.tool_activity);
                     last_publish=Some(std::time::Instant::now());
                 }
