@@ -24,7 +24,8 @@ export function CreateProjectDialog({onClose,onCreated}:{onClose():void;onCreate
     {picker.error&&<p className="settings-feedback" data-error="true">{picker.error}</p>}
    </div>
    <label>Название<input value={name} onChange={e=>setName(e.target.value)} maxLength={120} placeholder="Имя папки по умолчанию"/></label>
-   <Switch label="Разрешить запуск проверочных команд" checked={checks} onChange={setChecks} disabled={action.pending} help="Например, проверка синтаксиса или тесты. Команды запускаются на этом устройстве в песочнице, без сети и записи в проект. Каждый запуск нужно подтвердить вручную."/>
+   <Switch label="Команды для проверки проекта" checked={checks} onChange={setChecks} disabled={action.pending}/>
+   <p className="secondary">Например, проверка синтаксиса или тесты. Каждый запуск нужно подтвердить вручную. Команды выполняются на этом устройстве в песочнице, без сети и изменений файлов проекта.</p>
    <p className="secondary">Проект и история остаются на Client. Выбери разрешённые ноды в настройках проекта после создания.</p>
    {action.error&&<p className="settings-feedback" data-error="true">{action.error}</p>}
    <div className="react-composer-actions"><button type="submit" disabled={action.pending||picking||!root.trim()}>Добавить</button><button type="button" className="unload" disabled={action.pending} onClick={onClose}>Отмена</button></div>
@@ -47,7 +48,8 @@ export function ProjectSettingsDialog({status,project,onClose}:{status:Status;pr
   <div><span className="secondary">Рабочая папка</span><code className="client-code">{project.root}</code></div>
   {project.issue&&<p className="settings-feedback" data-error="true">{project.issue}</p>}
   {editable&&<>
-   <Switch label="Разрешить запуск проверочных команд" checked={checks} disabled={busy} onChange={setChecks} help="Например, проверка синтаксиса или тесты. Команды запускаются на этом устройстве в песочнице, без сети и записи в проект. Каждый запуск нужно подтвердить вручную."/>
+   <Switch label="Команды для проверки проекта" checked={checks} disabled={busy} onChange={setChecks}/>
+   <p className="secondary">Например, проверка синтаксиса или тесты. Каждый запуск нужно подтвердить вручную. Команды выполняются на этом устройстве в песочнице, без сети и изменений файлов проекта.</p>
    <button className="unload" disabled={busy||!name.trim()||(name.trim()===project.name&&checks===project.native_checks)} onClick={async()=>{if(!await confirmAction('Изменение параметров обновит разрешения и может остановить текущие рабочие сессии. Продолжить?'))return;await action.perform('/local/project-settings',{client_project_id:project.id,name:name.trim(),native_checks:checks});}}>Сохранить параметры</button>
    <Switch label="Параллельная работа нод" checked={project.parallel_allowed??true} disabled={busy||unsettled} onChange={enabled=>void action.perform('/local/project-parallel',{client_project_id:project.id,enabled})} help="Независимые ветки могут выполняться одновременно на разных нодах."/>
    <h3>Ноды проекта</h3><p className="secondary">Разрешения определяют доступ. Обязанности — необязательная рекомендация оркестратору, а не ограничение.</p>
