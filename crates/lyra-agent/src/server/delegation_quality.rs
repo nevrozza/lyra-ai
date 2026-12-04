@@ -4,7 +4,7 @@ use std::{collections::{BTreeMap,BTreeSet},fs,io,path::PathBuf,sync::{Arc,Mutex}
 use axum::{Json,Router,extract::{Query,State},http::StatusCode,routing::{get,post}};
 use serde::{Deserialize,Serialize};
 use serde_json::{Value,json};
-use super::{App,pi::Role,projects::queue::Status,providers::ModelRef};
+use super::{App,providers::ModelRef};
 
 const MAX_ROOTS:usize=2048;
 const MAX_STEPS:usize=128;
@@ -20,24 +20,12 @@ pub(super) enum Complexity{Trivial,Simple,Moderate,Complex,#[default] Unknown}
 #[derive(Clone,Copy,Debug,Default,Serialize,Deserialize)]
 #[serde(default,deny_unknown_fields)]
 pub(super) struct Classification{category:Category,complexity:Complexity}
-impl Classification{
-    pub(super) fn for_role(role:Option<Role>)->Self{
-        Self{category:match role.unwrap_or(Role::Implement){Role::Implement=>Category::Implementation,Role::Fix=>Category::BugFix,Role::Review=>Category::Review},complexity:Complexity::Unknown}
-    }
-}
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(rename_all="snake_case")]
 pub(super) enum Stage{Root,Review,Fix,Launch}
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(rename_all="snake_case")]
 pub(super) enum Outcome{Completed,Failed,OomReported,Cancelled,Interrupted,ContextFull,OutputLimit,Blocked,Other}
-impl Outcome{
-    pub(super) fn from_status(status:Status,error:&str)->Self{match status{
-        Status::Failed if ["out of memory","failed to allocate memory","cuda_error_out_of_memory","not enough memory"].iter().any(|needle|error.to_ascii_lowercase().contains(*needle))=>Self::OomReported,
-        Status::Completed=>Self::Completed,Status::Failed=>Self::Failed,Status::Cancelled=>Self::Cancelled,
-        Status::Interrupted=>Self::Interrupted,Status::ContextFull=>Self::ContextFull,Status::OutputLimit=>Self::OutputLimit,
-        Status::Blocked=>Self::Blocked,_=>Self::Other}}
-}
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(rename_all="snake_case")]
 pub(super) enum Verdict{Accepted,NeedsChanges,Rejected,NotComparable}

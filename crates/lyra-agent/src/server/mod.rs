@@ -1,12 +1,11 @@
-mod agents;
+mod inference_admission;
+mod executable_picker;
 mod ai_settings;
 mod assets;
 mod benchmark_runner;
 mod benchmark_v5;
-mod commands;
 mod compute_inference;
 mod launcher_control;
-mod managed_runtime;
 mod paired_dashboard;
 mod paired_host;
 mod paired_metrics;
@@ -14,25 +13,18 @@ mod paired_text;
 mod paired_engines;
 mod paired_host_ui;
 mod context_policy;
-mod execution;
-mod tool_output;
 mod model_inspection;
-mod mcp_servers;
 mod models;
 mod ollama_service;
 mod engine_startup;
-mod pi;
-mod projects;
 mod providers;
 mod runtime;
 mod resources;
 mod runtime_profiles;
 mod delegation_quality;
 mod rustingstrata;
-mod sessions;
-mod skills;
 
-use std::{net::Ipv4Addr, path::PathBuf, sync::{Arc, Weak}};
+use std::{net::Ipv4Addr, path::PathBuf, sync::Arc};
 
 use axum::{
     extract::{Request, State},
@@ -46,10 +38,8 @@ use tokio::{
 };
 
 use crate::{Options, benchmark, ollama, ram, run, telemetry};
-use lyra_workspace::sandbox;
 
-// One local App owns project work and physical resources. Authenticated
-// paired inference reserves the same engine state without creating an App.
+// One Compute App owns physical resources. Client owns all project work.
 struct App {
     host: String,
     lan_host: Option<String>,
@@ -57,14 +47,8 @@ struct App {
     task: watch::Sender<run::Snapshot>,
     delegation_quality: delegation_quality::Store,
     startup_log: Option<PathBuf>,
-    pi_agent_dir: Option<PathBuf>,
-    sessions: std::sync::Mutex<sessions::History>,
-    commands: std::sync::Mutex<commands::State>,
-    projects: projects::Store,
     folder_picker: Mutex<()>,
-    command_slot: Mutex<()>,
     shared: Arc<Shared>,
-    queue_ready: std::sync::atomic::AtomicBool,
 }
 
 struct Shared {
@@ -72,19 +56,15 @@ struct Shared {
     metrics: Mutex<telemetry::Cache>,
     catalog_cache: Mutex<runtime::CatalogCache>,
     context_admission: Mutex<()>,
+    inference_waiters: Mutex<()>,
     resources: resources::Store,
     runtime_profiles: runtime_profiles::Store,
     ram: Mutex<ram::Cache>,
     benchmarks: benchmark::Store,
     strata_benchmarks: benchmark::Store,
-    skills: skills::Store,
     project_models: ai_settings::ProjectModelStore,
-    mcp_servers: mcp_servers::Store,
-    agents_file: PathBuf,
     strata_models: Arc<rustingstrata::Models>,
     ollama_service: Arc<ollama_service::Service>,
-    scopes: std::sync::Mutex<Vec<Weak<App>>>,
-    fifo: Arc<projects::queue::Order>,
 }
 
 impl std::ops::Deref for App {
@@ -93,33 +73,16 @@ impl std::ops::Deref for App {
 }
 
 impl App {
-    // All conflicting engine admissions hold the shared context_admission
-    // mutex until they reserve their own snapshot. A disconnected scope
-    // stays busy until its last detached worker has actually drained.
-    fn other_scope_busy(&self) -> bool {
-        self.shared.scopes.lock().expect("scope registry").iter()
-            .filter_map(Weak::upgrade)
-            .any(|app| !std::ptr::eq(self, app.as_ref()) && {
-                let state = app.task.borrow();
-                state.busy() || state.active_delegation_count() != 0
-            })
-    }
+    // All paired clients share one physical state, never separate project scopes.
+    fn other_scope_busy(&self) -> bool { false }
 
-    // Only aggregate physical activity across authorization domains.
-    // Never export another scope's task IDs, names, prompts or history.
     fn global_activity(&self) -> (usize, bool) {
-        self.shared.scopes.lock().expect("scope registry").iter()
-            .filter_map(Weak::upgrade)
-            .fold((0usize, false), |(count, busy), app| {
-                let state = app.task.borrow();
-                (count.saturating_add(state.active_delegation_count()), busy || state.busy())
-            })
+        let state = self.task.borrow();
+        (state.active_delegation_count(), state.busy())
     }
 
     fn any_parallel(&self) -> bool {
-        self.shared.scopes.lock().expect("scope registry").iter()
-            .filter_map(Weak::upgrade)
-            .any(|app| app.task.borrow().active_delegation_count() > 1)
+        self.task.borrow().active_delegation_count() > 1
     }
 }
 
@@ -133,9 +96,6 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
         .open(data.join("server.lock"))?;
     server_lock.try_lock().map_err(|error| std::io::Error::other(format!("Another Lyra server is active: {error}")))?;
     let _server_lock = server_lock;
-    let native_policy = if options.native_command_sandbox {
-        Some(sandbox::Policy::local(options.windows_sandbox_codex.clone().zip(options.windows_sandbox_home.clone()))?)
-    } else { None };
     std::sync::LazyLock::force(&ai_settings::AI_SETTINGS);
     if options.lan_ip.is_some() {
         return Err(std::io::Error::other("Legacy unauthenticated LAN telemetry is retired; use Compute device settings"));
@@ -147,11 +107,10 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
     let lan_host = None;
     let host = format!("127.0.0.1:{}", listener.local_addr()?.port());
-    let project_store = projects::Store::new(data.join("projects"));
     let preferred_model = options.model.clone();
     let quality_file = data.join("delegation-quality.json");
     let shared = Shared::new(&options, &data)?;
-    let app = build_app(&options, data.clone(), host, lan_host, project_store, native_policy, quality_file, &shared)?;
+    let app = build_app(&options, host, lan_host, quality_file, &shared)?;
     // Launch configured engines before accepting paired inference.
     engine_startup::launch(&app).await;
     let access = Arc::new(paired_host::Access::new(options.clone(), data, app.clone()));
@@ -204,28 +163,20 @@ fn dashboard_api_routes() -> axum::Router<Arc<App>> {
 
 impl Shared {
     fn new(options: &Options, data: &std::path::Path) -> std::io::Result<Arc<Self>> {
-        let skills = skills::Store::new(data.join("skills"));
-        let agents_file = data.join("AGENTS.md");
-        agents::install_default(&agents_file)?;
-        skills.install_defaults()?;
         Ok(Arc::new(Self {
             engine_startup_file: data.join("engine-startup.json"),
             metrics: Mutex::default(),
             catalog_cache: Mutex::new(runtime::CatalogCache::load(data.join("model-catalog.json"))),
             context_admission: Mutex::default(),
+            inference_waiters: Mutex::default(),
             resources: resources::Store::load(data.join("resource-settings.json"))?,
             runtime_profiles: runtime_profiles::Store::load(data.join("runtime-profiles.json"))?,
             ram: Mutex::default(),
             strata_benchmarks: benchmark::Store::for_rustingstrata(options.benchmark_file.as_deref()),
             benchmarks: benchmark::Store::new(options.benchmark_file.clone()),
-            skills,
             project_models: ai_settings::ProjectModelStore::load(data.join("project-models.json"))?,
-            mcp_servers: mcp_servers::Store::new(data.join("mcp-servers.json")),
-            agents_file,
             strata_models: Arc::new(rustingstrata::Models::new(data.to_path_buf())),
             ollama_service: Arc::new(ollama_service::Service::new(data.to_path_buf())),
-            scopes: Default::default(),
-            fifo: Arc::new(projects::queue::Order::load(data.join("queue-order.json"))?),
         }))
     }
 
@@ -237,11 +188,8 @@ impl Shared {
 
 fn build_app(
     options: &Options,
-    data: PathBuf,
     host: String,
     lan_host: Option<String>,
-    project_store: projects::Store,
-    native_policy: Option<sandbox::Policy>,
     quality_file: PathBuf,
     shared: &Arc<Shared>,
 ) -> std::io::Result<Arc<App>> {
@@ -253,20 +201,9 @@ fn build_app(
         // Project/session IDs are only unique within their own catalog.
         delegation_quality: delegation_quality::Store::load(quality_file)?,
         startup_log: options.startup_log.clone(),
-        pi_agent_dir: options.pi_agent_dir.clone(),
-        sessions: std::sync::Mutex::default(),
-        commands: std::sync::Mutex::new(commands::State::new(
-            data.join("command-mode.json"),
-        ).with_native_sandbox(native_policy)),
-        projects: project_store.with_fifo(shared.fifo.clone()),
         folder_picker: Mutex::default(),
-        command_slot: Mutex::default(),
         shared: shared.clone(),
-        queue_ready: Default::default(),
     });
-    let mut scopes = shared.scopes.lock().expect("scope registry");
-    scopes.retain(|scope| scope.strong_count() != 0);
-    scopes.push(Arc::downgrade(&app));
     Ok(app)
 }
 
@@ -314,12 +251,8 @@ async fn local_only(State(app): State<Arc<App>>, request: Request, next: Next) -
     let valid_host = host == Some(app.host.as_str());
     let expected_origin = host.map(|host| format!("http://{host}"));
     let origin = request.headers().get(header::ORIGIN);
-    let valid_origin = if request.uri().path() == "/mcp" {
-        origin.is_none() || origin.is_some_and(|value| expected_origin.as_deref().is_some_and(|expected| value == expected))
-    } else {
-        request.method() != axum::http::Method::POST
-            || origin.is_some_and(|value| expected_origin.as_deref().is_some_and(|expected| value == expected))
-    };
+    let valid_origin = request.method() != axum::http::Method::POST
+        || origin.is_some_and(|value| expected_origin.as_deref().is_some_and(|expected| value == expected));
     if !valid_host || !valid_origin || (request.uri().path().starts_with("/local/launcher")
         && (host != Some(app.host.as_str()) || origin.is_some_and(|value| expected_origin.as_deref().is_none_or(|expected| value != expected)))) {
         return StatusCode::FORBIDDEN.into_response();

@@ -1,4 +1,4 @@
-//! Lyra local agent and paired compute host.
+//! Lyra Compute inference host.
 mod benchmark;
 mod context;
 mod ollama;
@@ -17,9 +17,6 @@ struct Options {
     /// Preferred local model, as shown by `ollama list`.
     #[arg(long, value_parser = model_name)]
     model: Option<String>,
-    /// Pi configuration directory managed by the Lyra launcher.
-    #[arg(long)]
-    pi_agent_dir: Option<PathBuf>,
     /// Local Compute dashboard port (default 8786).
     #[arg(long)]
     port: Option<u16>,
@@ -33,23 +30,12 @@ struct Options {
     #[arg(long)]
     benchmark_file: Option<PathBuf>,
     /// Paired compute listener. Bind an explicit private IPv4 address and port.
-    #[arg(long, conflicts_with_all = ["lan_ip", "benchmark_mcp_seed"])]
+    #[arg(long, conflicts_with = "lan_ip")]
     paired_listen: Option<std::net::SocketAddrV4>,
-    /// Use native read-only confinement for local terminal commands.
-    #[arg(long, conflicts_with_all = ["benchmark_mcp_seed"])]
-    native_command_sandbox: bool,
-    /// Trusted native Codex CLI executable for experimental local Windows confinement.
-    #[arg(long, requires_all = ["native_command_sandbox", "windows_sandbox_home"])]
-    windows_sandbox_codex: Option<PathBuf>,
-    /// Dedicated, credential-free CODEX_HOME, provisioned by the Windows owner.
-    #[arg(long, requires = "windows_sandbox_codex")]
-    windows_sandbox_home: Option<PathBuf>,
     /// Private lifecycle directory allocated by the local launcher.
-    #[arg(long, hide = true, conflicts_with_all = ["benchmark_mcp_seed"])]
-    internal_supervisor_dir: Option<PathBuf>,
-    /// Internal read-only stdio MCP fixture.
     #[arg(long, hide = true)]
-    benchmark_mcp_seed: Option<u64>,
+    internal_supervisor_dir: Option<PathBuf>,
+
 }
 
 fn model_name(name: &str) -> Result<String, String> {
@@ -70,7 +56,6 @@ use lyra_workspace::data_paths::agent_data_directory as data_directory;
 
 pub fn agent_main() -> std::io::Result<()> {
     let options = Options::parse();
-    if let Some(seed)=options.benchmark_mcp_seed { return benchmark::tasks::serve_mcp(seed); }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;

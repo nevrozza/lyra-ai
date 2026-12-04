@@ -59,22 +59,12 @@ pub(crate) fn environment(think:Option<&crate::ollama::Think>)->Value{
         include_str!("tasks.rs"),
         include_str!("js_expression.rs"),
         include_str!("long_context.rs"),
-        include_str!("../server/pi.rs"),
         include_str!("../server/benchmark_v5.rs"),
-        lyra_workspace::pi_runtime::COMMAND_EXTENSION,
-        include_str!("../server/commands/benchmark-tools.ts"),
-        lyra_workspace::pi_runtime::PROVIDER_REQUEST,
-        lyra_workspace::pi_runtime::CODE_MODE_GUIDANCE,
-        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../defaults/skills/lyra-code-mode/SKILL.md")),
-        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../defaults/AGENTS.md")),
-        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../defaults/skills/lyra-implement/SKILL.md")),
-        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../defaults/skills/lyra-fix/SKILL.md")),
-        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../defaults/skills/lyra-review/SKILL.md")),
     ];
     json!({
         "thinking": think,
         "fixture": "restricted_js_v1",
-        "worker_environment": "isolated_default_work",
+        "worker_environment": "retired_compute_agent",
         "prompt_revision": super::stable_revision(&sources.join("\n").into_bytes()),
     })
 }

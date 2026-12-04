@@ -2,22 +2,13 @@ use std::{
     io,
     path::{Path, PathBuf},
     process::Output,
-    sync::Arc,
 };
 
-use axum::{Json, extract::State, http::StatusCode};
+use axum::http::StatusCode;
 use tokio::process::Command;
 
-use super::{App, Result, canonical_folder};
-
-pub(super) async fn pick(State(app): State<Arc<App>>) -> Result<Json<Option<PathBuf>>> {
-    pick_path(&app, true)
-        .await?
-        .as_deref()
-        .map(canonical_folder)
-        .transpose()
-        .map(Json)
-}
+use super::App;
+type Result<T> = std::result::Result<T, (StatusCode, String)>;
 
 pub(in crate::server) async fn pick_executable(app: &App) -> Result<Option<PathBuf>> {
     pick_path(app, false).await
@@ -52,7 +43,7 @@ Add-Type -TypeDefinition @'
 '@
 [Console]::Write([LyraFolderPicker]::Choose({}))
 "#,
-        include_str!("FolderPicker.cs"),
+        include_str!("projects/FolderPicker.cs"),
         if folders { "$true" } else { "$false" }
     );
     let output = Command::new(powershell)
