@@ -1,4 +1,6 @@
 import { ApiError } from '../api/read';
+import {clientPathAllowed} from './api-paths';
+export {clientPathAllowed} from './api-paths';
 
 // The client owner token is a separate capability, scoped to this origin.
 // Do not use the Compute dashboard's fetch adapter or query cache.
@@ -39,18 +41,14 @@ export async function authorizeBrowser(code:string){
   ownerToken=data.token;
   try{localStorage.setItem(rememberedKey,data.token);}catch{try{sessionStorage.setItem(tokenKey,data.token);}catch{}}
 }
-const readPaths=new Set(['/local/status','/local/skills','/local/skills/agents','/local/settings/mcp-servers','/local/settings/mcp-servers/status']);
-const writePaths=new Set(['/local/launcher','/local/pi-runtime/install','/local/settings/mcp-servers/probe','/local/skills','/local/skills/agents','/local/skills/enabled','/local/skills/remove','/local/skills/upload','/local/settings/mcp-servers','/local/token','/local/engine','/local/access','/local/projects','/local/project-chat','/local/node-duties','/local/worker-grant','/local/project-parallel','/local/project-settings','/local/webui-project-mode','/local/client-queue/cancel','/local/client-queue/abandon-api','/local/api-connections','/local/api-connections/pi-context','/local/api-connections/probe','/local/api-connections/remove','/local/api-chat','/local/webui-session','/local/webui-chat','/local/api-project-grant']);
-export function clientPathAllowed(path:string,post:boolean){
-  return post?writePaths.has(path)||/^\/local\/(?:compute-slots\/[0-7]|projects\/[A-Za-z0-9_-]+\/disable|project-approvals\/[A-Za-z0-9_-]+|approvals\/[A-Za-z0-9_-]+(?:\/stop)?)$/.test(path):readPaths.has(path)||/^\/local\/viewer\/pc:[a-f0-9]{64}$/.test(path);
-}
 export async function clientRequest<T>(path:string,body?:unknown,signal?:AbortSignal):Promise<T>{
   return (await clientOwnerRequest<T>(path,{body,signal})).data;
 }
 export function clientOwnerWritable(){return !import.meta.env.DEV&&!!ownerToken;}
 export async function clientOwnerRequest<T>(path:string,{body,signal,etag}:{body?:unknown;signal?:AbortSignal;etag?:string}={}):Promise<{data:T;etag:string|null}>{
   const post=body!==undefined;
-  if(import.meta.env.DEV||!ownerToken||!clientPathAllowed(path,post))throw new ApiError(403,'Открой Lyra Client и войди с кодом из трея.');
+  if(import.meta.env.DEV||!ownerToken)throw new ApiError(403,'Открой Lyra Client и войди с кодом из трея.');
+  if(!clientPathAllowed(path,post))throw new ApiError(403,'Запрос не разрешён интерфейсом Lyra Client: '+(post?'POST ':'GET ')+path);
   const requestToken=ownerToken;
   const headers:Record<string,string>={Authorization:'Bearer '+requestToken};
   if(post)headers['Content-Type']='application/json';
