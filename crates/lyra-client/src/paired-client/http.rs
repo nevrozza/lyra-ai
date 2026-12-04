@@ -33,7 +33,6 @@ pub(super) struct StateData {
     pub(super) webui_session: Arc<super::webui_session::Session>,
     pub(super) pairing_lock: tokio::sync::Mutex<()>,
     // Long-running waits must leave room for task status/cancellation.
-    pub(super) long_calls: Arc<tokio::sync::Semaphore>,
 }
 
 type Shared = Arc<StateData>;
@@ -750,7 +749,7 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(mut message):
     if message["method"] == "tools/call" && message["params"]["name"] == "list_execution_nodes" {
         return tool_reply(&message["id"],Ok(json!({"execution_nodes":execution_nodes(&state)})));
     }
-    if message["method"] == "tools/call" && matches!(message["params"]["name"].as_str(),Some("enqueue_client_tasks"|"get_client_tasks"|"await_client_tasks"|"cancel_client_task"|"reconcile_client_task")) {
+    if message["method"] == "tools/call" && matches!(message["params"]["name"].as_str(),Some("enqueue_client_tasks"|"get_client_tasks"|"await_client_tasks"|"cancel_client_task")) {
         return client_queue_call(&state,&message).await;
     }
     if message["method"] == "tools/call" && message["params"]["name"] == "list_projects" {
@@ -761,7 +760,7 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(mut message):
     // calls still require a ready epoch and server-side authorization.
     if let Some(mut reply) = lyra_protocol::mcp::metadata(&message, true, || {
         let mut instructions = String::from("CLIENT_HUB: Client owns projects, conversations, grants and task graphs. list_projects and list_execution_nodes work offline. Use inspect with exact node_id. API inspection reports discovered models, not GPU or Auto evidence. Use relative paths and guarded workspace tools. Native checks require owner permission; denied or uncertain operations must not be replayed.");
-        instructions.push_str("\nThe orchestrator owns cross-node scheduling: inspect project policy, live node schedule and model evidence; explicitly assign independent branches to distinct eligible nodes and submit one Client graph with parallel:true and real after dependencies. A ready connection is not necessarily idle. Client enforces admission, FIFO and file safety; it never chooses a substitute model or node.\nPaired workflow: register_project is the current Codex project directory. Use register_project with create:true to create a missing project directory without a separate approval (existing parent required). Existing unregistered folders require owner approval. Registering a folder does not authorize any node, including the first Compute. The owner must grant each intended node explicitly. For new client graphs use the stable client_project_id and project_ids on execution_nodes. For existing task inspection, await, cancellation or retry use node_id and client_project_id together to reach the original authorized node; Unscoped numeric project IDs are not accepted. Do not retry denied or unavailable access without owner authorization. Read the local orchestrator guide for the exact workflow.");
+        instructions.push_str("\nThe orchestrator owns cross-node scheduling: inspect project policy, live node schedule and model evidence; explicitly assign independent branches to distinct eligible nodes and submit one Client graph with parallel:true and real after dependencies. A ready connection is not necessarily idle. Client enforces admission, FIFO and file safety; it never chooses a substitute model or node.\nPaired workflow: register_project is the current Codex project directory. Use register_project with create:true to create a missing project directory without a separate approval (existing parent required). Existing unregistered folders require owner approval. Registering a folder does not authorize any node, including the first Compute. The owner must grant each intended node explicitly. For new client graphs use the stable client_project_id and project_ids on execution_nodes. Inspect and await the Client-owned graph using client_project_id and batch_id. Never send project tasks to Compute directly. If a local execution is uncertain, the owner must inspect the project before closing it. Do not retry denied or unavailable access without owner authorization. Read the local orchestrator guide for the exact workflow.");
         instructions
     }) {
         if message["method"] == "tools/list" {
@@ -774,7 +773,7 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(mut message):
                     if !schema["required"].is_array(){schema["required"]=json!([]);}
                     schema["required"].as_array_mut().expect("required array").push(json!("node_id"));
                 }
-                for tool in tools.iter_mut(){hub::advertise_task_scope(tool);if tool["name"]=="list_projects"{tool["description"]=json!("List Client-owned projects and eligible execution nodes, including offline. Use stable client_project_id for all submissions.");}}
+                for tool in tools.iter_mut(){if tool["name"]=="list_projects"{tool["description"]=json!("List Client-owned projects and eligible execution nodes, including offline. Use stable client_project_id for all submissions.");}}
                 tools.extend(queue_tools());
                 tools.push(registration_tool());
                 tools.push(json!({"name":"list_execution_nodes","description":"List client-owned execution nodes and their current availability, independent of any compute connection. Only ready nodes with execution_enabled:true can run work; inspection_available indicates a live inspect connection even when project access is disabled. Check project_ids for synchronized project grants and schedule for durable reservations, queued counts and last observed Compute busy state. available_now is a snapshot, not a guarantee. Ungranted PCs and external APIs are inspection-only. API targets have separate explicit project data grants, exact models and one active request; no native commands. Open WebUI Work requires a distinct project Work grant and a confirmed exact model in models; chat_enabled and chat_models are not Work eligibility.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true}}));
@@ -793,54 +792,15 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(mut message):
     if message["method"]!="tools/call"||!message["params"]["name"].as_str().is_some_and(hub::forwarded_tool){
         return tool_reply(&message["id"],Err("Use the Client queue and explicitly scoped execution-node tools".into()));
     }
-    let scope=match hub::task_scope(&message){Ok(scope)=>scope,Err(error)=>return tool_reply(&message["id"],Err(error))};
-    let node=scope.as_ref().map(|(node,_)|node.as_str()).or_else(||message["params"]["arguments"]["node_id"].as_str());
-    let Some(node)=node else{return tool_reply(&message["id"],Err("Explicit node_id is required".into()))};
-    let selected=all_controllers(&state).find(|control|control.view.borrow().node_id.as_deref()==Some(node));
-    let Some(selected)=selected else { return tool_reply(&message["id"],Err("Unknown execution node; refresh list_execution_nodes".into())); };
-    let view = selected.view.borrow().clone();
-    let (handle,receipt_scope)=if let Some((node,project))=scope{
-        let remote=match hub::map_task_scope(&mut message,&project,&selected.synced.borrow()){
-            Ok(remote)=>remote,Err(error)=>return tool_reply(&message["id"],Err(error)),
-        };
-        let Some(handle)=queue_handle(&state,&node,&project,remote) else{
-            return tool_reply(&message["id"],Err("Original node or project authorization unavailable; refresh execution_nodes".into()));
-        };
-        let epoch=handle.local_epoch();
-        (handle,Some((node,project,remote,epoch)))
-    }else{
-        let Some(handle)=selected.ready_handle().filter(|_|!view.busy&&!view.failed_cleanup&&view.node_id.is_some()) else{
-            return (StatusCode::SERVICE_UNAVAILABLE,"Compute PC is not ready").into_response();
-        };
-        (handle,None)
+    let Some(node)=message["params"]["arguments"]["node_id"].as_str() else{return tool_reply(&message["id"],Err("Explicit node_id is required".into()))};
+    let Some(selected)=all_controllers(&state).find(|control|control.view.borrow().node_id.as_deref()==Some(node)) else{return tool_reply(&message["id"],Err("Unknown execution node; refresh list_execution_nodes".into()))};
+    let view=selected.view.borrow().clone();
+    let Some(handle)=selected.ready_handle().filter(|_|!view.busy&&!view.failed_cleanup&&view.node_id.is_some()) else{
+        return (StatusCode::SERVICE_UNAVAILABLE,"Compute PC is not ready").into_response();
     };
-    if let Err(error) = hub::route_compute(&mut message,view.node_id.as_deref()) {
-        return tool_reply(&message["id"],Err(error));
-    }
-    let long = message["method"] == "tools/call" && match message["params"]["name"].as_str() {
-        Some("await_project_tasks") => true,
-        Some("get_project_tasks") => message["params"]["arguments"]["wait_seconds"].as_u64().unwrap_or(0) > 0,
-        _ => false,
-    };
-    let permit = if long {
-        match state.long_calls.clone().try_acquire_owned() {
-            Ok(permit) => Some(permit),
-            Err(_) => return (StatusCode::TOO_MANY_REQUESTS,
-                "Two long-running MCP calls already active; use status or cancel before starting another").into_response(),
-        }
-    } else { None };
-    // An HTTP caller disappearing must not drop a submitted link waiter.
-    // Keep draining its reply, with the original bounded deadline; explicit
-    // task cancellation remains a separate MCP tool. Never replay a call.
-    let result = tokio::spawn(async move {
-        let _permit = permit;
-        handle.call(Rpc::Mcp { message }, Duration::from_secs(3600)).await
-    }).await;
-    if let Some((node,project,remote,epoch))=receipt_scope{
-        if queue_handle(&state,&node,&project,remote).is_none_or(|current|current.local_epoch()!=epoch){
-            return (StatusCode::CONFLICT,"Original node connection or authorization changed; inspect the original task before any further mutation").into_response();
-        }
-    }
+    if let Err(error)=hub::route_compute(&mut message,view.node_id.as_deref()){return tool_reply(&message["id"],Err(error))}
+    // Drain the submitted inspection even if its HTTP caller disconnects.
+    let result=tokio::spawn(async move{handle.call(Rpc::Mcp{message},Duration::from_secs(60)).await}).await;
     match result {
         Err(_) => (StatusCode::BAD_GATEWAY, "Compute request outcome unknown").into_response(),
         Ok(Ok(Outcome::Ok(Value::Null))) => StatusCode::ACCEPTED.into_response(),
@@ -873,10 +833,9 @@ fn queue_tools()->Vec<Value>{
     let single=json!({"type":"object","properties":{"task_id":string},"required":["task_id"],"additionalProperties":false});
     vec![
         json!({"name":"enqueue_client_tasks","description":"Create one visible conversation group (1–16 worker chats) in the Client-owned project. Each assignment appears as a Work message in its own chat; result rows include chat_id and group_id. Use stable client_project_id and a descriptive batch_id as the group name. Each task requires an explicit execution-enabled node ID and model; after references earlier keys. The orchestrator chooses nodes, models, independent branches and after dependencies; the Client dispatches ready assignments and preserves their IDs. Submit independent branches together rather than awaiting each one separately. Repeating the identical graph is idempotent. Authorized Compute and API nodes can execute independently, one assignment per node. Use exact discovered model IDs; API targets additionally require an explicit external-data grant. Compute Work may use owner-enabled, offline read-only native checks on Client with per-command approval. API and WebUI have no native checks. Client-owned execution has no context override or automatic follow_up. Express review/fix as explicit dependent assignments. Set parallel:true only when the project owner allows it (parallel_allowed in list_projects) and same-project work has disjoint intended changes and agreed interfaces. Unknown or paused work stops new assignments for the project; default false executes the group in submission order, subject to project workspace reservations. Use only a node listing this client_project_id in project_ids.","inputSchema":{"type":"object","properties":{"client_project_id":string,"batch_id":string,"parallel":{"type":"boolean","default":false,"description":"Opt in to independent same-project assignments across nodes. All overlapping graphs must opt in."},"tasks":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"object","properties":{"key":string,"node_id":string,"name":string,"model":string,"prompt":string,"after":{"type":"array","items":string},"model_reason":string,"role":{"enum":["implement","fix","review"]}},"required":["key","node_id","name","model","prompt"],"additionalProperties":false}}},"required":["client_project_id","batch_id","tasks"],"additionalProperties":false}}),
-        json!({"name":"get_client_tasks","description":"Read client graph state and bounded remote handoffs, including offline.","inputSchema":scope,"annotations":{"readOnlyHint":true}}),
+        json!({"name":"get_client_tasks","description":"Read Client graph state and bounded local handoffs, including offline.","inputSchema":scope,"annotations":{"readOnlyHint":true}}),
         json!({"name":"await_client_tasks","description":"Wait for client graph completion, actionable attention, or timeout. Never replays work.","inputSchema":wait,"annotations":{"readOnlyHint":true}}),
-        json!({"name":"cancel_client_task","description":"Cancel an undispatched client task. For running work use the original remote task ID and inspect its outcome.","inputSchema":single}),
-        json!({"name":"reconcile_client_task","description":"Read the known original Compute task outcome on the same node after interruption/attention; never resubmit. An uncertain API assignment has no remote recovery receipt: owner must inspect files and abandon it in Client.","inputSchema":single}),
+        json!({"name":"cancel_client_task","description":"Cancel an undispatched Client task. Running work cannot be cancelled by this operation.","inputSchema":single}),
     ]
 }
 #[derive(Deserialize)]
@@ -899,7 +858,7 @@ async fn client_queue_call(state:&Shared,message:&Value)->Response{
             "enqueue_client_tasks"=>{
                 let input:task_queue::BatchInput=serde_json::from_value(args).map_err(|e|e.to_string())?;
                 if input.tasks.iter().any(|t|t.context_tokens.is_some()||t.follow_up.is_some()){return Err("Use Compute context settings and explicit graph dependencies; per-task context_tokens/follow_up are not supported by Client-owned execution".into())}
-                if input.tasks.iter().any(|t|t.node_id.starts_with("pc:")){super::client_runtime::selected(&crate::data_directory()).map_err(|e|e.to_string())?;}
+                super::client_runtime::selected(&crate::data_directory()).map_err(|e|e.to_string())?;
                 let (local,_)=state.projects.view();
                 if !local.as_array().into_iter().flatten().any(|p|p["id"]==input.client_project_id&&p["enabled"]==true&&p["issue"].is_null()){return Err("Register and approve the local project first".into())}
                 if input.tasks.iter().any(|t|if super::webui_session::webui_node(&t.node_id){
@@ -936,11 +895,6 @@ async fn client_queue_call(state:&Shared,message:&Value)->Response{
             "cancel_client_task"=>{
                 let input:QueueTask=serde_json::from_value(args).map_err(|e|e.to_string())?;
                 state.queue.cancel(&input.task_id).map_err(|e|e.to_string())?;Ok(json!({"status":"cancelled"}))
-            },
-            "reconcile_client_task"=>{
-                let input:QueueTask=serde_json::from_value(args).map_err(|e|e.to_string())?;
-                let (project,node,remote,ids)=state.queue.recovery(&input.task_id).map_err(|e|e.to_string())?;
-                executor::reconcile(&state.queue,&input.task_id,remote,&ids,||queue_handle(state,&node,&project,remote)).await
             },
             _=>Err("Unknown client queue operation".into()),
         }

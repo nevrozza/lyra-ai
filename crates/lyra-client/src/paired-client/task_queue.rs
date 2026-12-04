@@ -1,5 +1,5 @@
-//! Durable client-owned dependency graph. Compute is an execution adapter:
-//! it receives one ready assignment, and its numeric IDs are never hub IDs.
+//! Durable Client-owned dependency graph. All assignments execute locally;
+//! providers supply inference only.
 use std::{collections::{BTreeMap,BTreeSet},fs,io::{self,Read},path::{Path,PathBuf},sync::Mutex};
 use serde::{Deserialize,Serialize};
 use serde_json::{Value,json};
@@ -17,9 +17,6 @@ fn bounded_preview(value:&str,limit:usize)->(&str,bool){
 }
 #[derive(Serialize)]
 struct LiveProgress{ text:String, reasoning:String, truncated:bool, #[serde(skip_serializing_if="Option::is_none")] phase:Option<String>, #[serde(skip_serializing_if="Vec::is_empty")] tools:Vec<ToolActivity> }
-fn remote_tool_activity(value:&Value)->Vec<ToolActivity>{
-    value.as_array().into_iter().flatten().take(MAX_TOOL_ACTIVITY).filter_map(|v|serde_json::from_value::<ToolActivity>(v.clone()).ok()?.validated()).collect()
-}
 fn invalid(s:impl Into<String>)->io::Error { io::Error::other(s.into()) }
 fn key(s:&str)->bool { (1..=80).contains(&s.len())&&s.bytes().all(|b|b.is_ascii_alphanumeric()||b"._-".contains(&b)) }
 fn project_id(s:&str)->bool { s.len()==32&&s.bytes().all(|b|b.is_ascii_hexdigit()&&!b.is_ascii_uppercase()) }
@@ -149,7 +146,6 @@ fn effective_prompt(data:&Data,c:&LocalChat,prompt:&str)->io::Result<String>{
 
 pub(super) struct Queue {path:PathBuf,data:Mutex<Data>,revision:watch::Sender<u64>,live:Mutex<BTreeMap<String,LiveProgress>>}
 #[derive(Clone)]
-pub(super) struct Dispatch {pub id:String,pub client_project_id:String,pub assignment:Assignment,pub remote_project_id:u64,pub prompt:String}
 
 #[derive(Clone)]
 pub(super) struct ApiDispatch{pub id:String,pub client_project_id:String,pub assignment:Assignment,pub prompt:String}
@@ -183,24 +179,6 @@ fn block_dependants(data:&mut Data)->bool{
         }
     }
     changed
-}
-
-// Await replies may include automatic review/fix children, but must contain
-// the exact root receipt, without duplicate or unrelated task identities.
-fn outcome_rows(outcome:&Value,root:u64)->io::Result<&Vec<Value>>{
-    let rows=outcome["tasks"].as_array().ok_or_else(||invalid("Missing remote task results"))?;
-    let mut ids=BTreeSet::new();
-    for row in rows{
-        let id=row["project_session_id"].as_u64().filter(|id|*id!=0).ok_or_else(||invalid("Invalid remote result identity"))?;
-        if !ids.insert(id)||(id!=root&&row["workflow_root_id"].as_u64()!=Some(root)){
-            return Err(invalid("Duplicate or unrelated remote result"));
-        }
-        if !matches!(row["status"].as_str(),Some("queued"|"running"|"context_full"|"output_limit"|"interrupted"|"completed"|"failed"|"cancelled"|"blocked")){
-            return Err(invalid("Unrecognized remote task status"));
-        }
-    }
-    if !ids.contains(&root){return Err(invalid("Missing original remote task result"))}
-    Ok(rows)
 }
 
 fn save(path:&Path,data:&Data)->io::Result<()>{
@@ -445,25 +423,20 @@ impl Queue {
         Ok(lease)
     }
     #[cfg(test)]
-    fn claim(&self,node:&str,synced:&BTreeMap<String,u64>)->io::Result<Option<Dispatch>>{
-        self.claim_available(node,synced,|_,_|true)
-    }
-    pub(super) fn claim_available(&self,node:&str,synced:&BTreeMap<String,u64>,mut available:impl FnMut(&str,bool)->bool)->io::Result<Option<Dispatch>>{
-        if external_node(node){return Err(invalid("Use API claim for external targets"))}
-        Ok(self.claim_target(node,|project|synced.get(project).copied().filter(|n|*n!=0).map(Some),|project,shared,_|available(project,shared))?
-            .map(|(work,remote)|Dispatch{id:work.id,client_project_id:work.client_project_id,assignment:work.assignment,remote_project_id:remote.expect("Compute mapping"),prompt:work.prompt}))
+    fn claim(&self,node:&str,synced:&BTreeMap<String,u64>)->io::Result<Option<ApiDispatch>>{
+        self.claim_pi(node,&synced.keys().cloned().collect(),&["test".into()],|_,_|true)
     }
     /// Compute runs are now locally owned: the project manifest is an
     /// inference authorization, not a remote execution receipt.
     pub(super) fn claim_pi(&self,node:&str,projects:&BTreeSet<String>,models:&[String],mut available:impl FnMut(&str,bool)->bool)->io::Result<Option<ApiDispatch>>{
         if !node_id(node)||external_node(node){return Err(invalid("Invalid Compute target"))}
-        Ok(self.claim_target(node,|project|projects.contains(project).then_some(None),|project,shared,model|models.iter().any(|m|m==model)&&available(project,shared))?.map(|(work,_)|work))
+        Ok(self.claim_target(node,|project|projects.contains(project),|project,shared,model|models.iter().any(|m|m==model)&&available(project,shared))?)
     }
     pub(super) fn claim_api(&self,node:&str,projects:&BTreeSet<String>,models:&[String],mut available:impl FnMut(&str,bool)->bool)->io::Result<Option<ApiDispatch>>{
         if !external_node(node){return Err(invalid("Invalid API target"))}
-        Ok(self.claim_target(node,|project|projects.contains(project).then_some(None),|project,shared,model|models.iter().any(|m|m==model)&&available(project,shared))?.map(|(work,_)|work))
+        Ok(self.claim_target(node,|project|projects.contains(project),|project,shared,model|models.iter().any(|m|m==model)&&available(project,shared))?)
     }
-    fn claim_target(&self,node:&str,mut mapping:impl FnMut(&str)->Option<Option<u64>>,mut available:impl FnMut(&str,bool,&str)->bool)->io::Result<Option<(ApiDispatch,Option<u64>)>>{
+    fn claim_target(&self,node:&str,mut granted:impl FnMut(&str)->bool,mut available:impl FnMut(&str,bool,&str)->bool)->io::Result<Option<ApiDispatch>>{
         self.change(|d|{
             let mut active_projects=BTreeSet::new();
             let mut exclusive_projects=BTreeSet::new();
@@ -480,7 +453,7 @@ impl Queue {
             }
             for b in &mut d.batches{
                 if exclusive_projects.contains(&b.input.client_project_id)||(!b.input.parallel&&active_projects.contains(&b.input.client_project_id)){continue}
-                let Some(remote)=mapping(&b.input.client_project_id) else {continue};
+                if !granted(&b.input.client_project_id){continue}
                 for i in 0..b.tasks.len(){
                     if b.tasks[i].phase!=Phase::Queued{continue}
                     let a=&b.input.tasks[i];
@@ -499,8 +472,8 @@ impl Queue {
                         let end=handoff.floor_char_boundary(room.min(1500).min(handoff.len()));
                         prompt.push_str(&format!("\n\nPrerequisite {} completed. Handoff (may be truncated):\n{}",b.input.tasks[j].key,&handoff[..end]));
                     }
-                    let t=&mut b.tasks[i];t.phase=Phase::Running;t.remote_project_id=remote;
-                    return Ok((Some((ApiDispatch{id:t.id.clone(),client_project_id:b.input.client_project_id.clone(),assignment:a.clone(),prompt},remote)),true))
+                    let t=&mut b.tasks[i];t.phase=Phase::Running;
+                    return Ok((Some(ApiDispatch{id:t.id.clone(),client_project_id:b.input.client_project_id.clone(),assignment:a.clone(),prompt}),true))
                 }
             }
             Ok((None,false))
@@ -526,71 +499,13 @@ impl Queue {
         self.change(|d|{
             for b in &mut d.batches{for (t,a) in b.tasks.iter_mut().zip(&b.input.tasks){
                 if t.id!=id{continue}
-                if t.remote_project_id.is_some()||!t.remote_task_ids.is_empty()||t.phase!=Phase::Unknown{return Err(invalid("Only uncertain Client-owned assignments may be abandoned after owner inspection"))}
+                if !matches!(t.phase,Phase::Unknown|Phase::Attention){return Err(invalid("Only uncertain assignments may be abandoned after owner inspection"))}
                 if !not_active(&a.node_id){return Err(invalid("Client worker still active"))}
                 t.phase=Phase::Failed;t.error=Some("Owner inspected the project and abandoned the uncertain assignment; changes were not rolled back".into());
                 return Ok(((),true))
             }}
             Err(invalid("Unknown API assignment"))
         })
-    }
-    pub(super) fn record(&self,id:&str,mut outcome:Value)->io::Result<bool>{
-        // Progress is a display hint, never a durable receipt or dependency input.
-        let progress=outcome.as_object_mut().and_then(|o|o.remove("progress"));
-        let mut preview=None;
-        let terminal=self.change(|d|{
-            let t=d.batches.iter_mut().flat_map(|b|&mut b.tasks).find(|t|t.id==id).ok_or_else(||invalid("Unknown client task"))?;
-            if !matches!(t.phase,Phase::Running|Phase::Unknown|Phase::Attention){return Err(invalid("Task is not awaiting a remote outcome"))}
-            let ids=outcome["task_ids"].as_array().ok_or_else(||invalid("Missing remote task IDs"))?.iter().map(|id|id.as_u64().filter(|id|*id!=0).ok_or_else(||invalid("Invalid remote task ID"))).collect::<io::Result<Vec<_>>>()?;
-            if ids.len()!=1||t.remote_project_id!=outcome["project_id"].as_u64()||(!t.remote_task_ids.is_empty()&&t.remote_task_ids!=ids){return Err(invalid("Remote task identity changed"))}
-            let rows=outcome_rows(&outcome,ids[0])?;
-            let phase=match outcome["reason"].as_str(){
-                // Never release a reservation if a remote child can still
-                // mutate the project or if its result was not published.
-                _ if rows.iter().any(|r|!r["publication_error"].is_null())=>Phase::Unknown,
-                Some("completed") if rows.iter().all(|r|r["status"]=="completed")=>Phase::Completed,
-                Some("attention_required") if rows.iter().any(|r|matches!(r["status"].as_str(),Some("running"|"queued")))=>Phase::Unknown,
-                Some("attention_required") if rows.iter().any(|r|matches!(r["status"].as_str(),Some("context_full"|"output_limit"|"interrupted")))=>Phase::Attention,
-                Some("attention_required") if rows.iter().any(|r|r["status"]=="failed")=>Phase::Failed,
-                Some("attention_required") if rows.iter().any(|r|r["status"]=="cancelled")=>Phase::Cancelled,
-                Some("attention_required") if rows.iter().any(|r|r["status"]=="blocked")=>Phase::Blocked,
-                Some("attention_required")=>Phase::Attention,
-                Some("timeout") if t.phase==Phase::Running=>Phase::Running,
-                _=>Phase::Unknown,
-            };
-            if phase==Phase::Running{
-                if let Some(p)=progress.as_ref(){
-                    let remote=p["remote_task_id"].as_u64();
-                    if remote.is_some()&&rows.iter().any(|r|r["project_session_id"].as_u64()==remote&&r["status"]=="running"){
-                        if let (Some(text),Some(reasoning),Some(stage))=(p["text"].as_str(),p["reasoning"].as_str(),p["phase"].as_str()){
-                            if matches!(stage,"preparing"|"preparing_provider"|"connecting_workspace"|"preparing_pi"|"starting_pi"|"awaiting_provider"|"awaiting_first_token"|"generating"|"finishing"){
-                                let (text,a)=bounded_preview(text,MAX_LIVE_TEXT);
-                                let (reasoning,b)=bounded_preview(reasoning,MAX_LIVE_REASONING);
-                                preview=Some(LiveProgress{text:text.into(),reasoning:reasoning.into(),truncated:a||b||p["truncated"]==true,phase:Some(stage.into()),tools:remote_tool_activity(&p["tools"])});
-                            }
-                        }
-                    }
-                }
-            }
-            let error=(phase==Phase::Unknown).then(||"Remote outcome needs reconciliation".to_owned());
-            // Save bounded compact handoffs, never unbounded remote history.
-            let result=if outcome.to_string().len()<=65536{Some(outcome)}else{Some(json!({"reason":"result_omitted","message":"Inspect the original remote task for its full handoff."}))};
-            let changed=t.remote_task_ids!=ids||t.phase!=phase||t.error!=error||t.result!=result;
-            t.remote_task_ids=ids;t.phase=phase;t.error=error;t.result=result;
-            Ok((phase!=Phase::Running,changed))
-        })?;
-        // A preview cannot keep the reservation alive or revive a terminal task.
-        if let Ok(data)=self.data.lock(){
-            if let Ok(mut live)=self.live.lock(){
-                let running=data.batches.iter().flat_map(|b|&b.tasks).any(|t|t.id==id&&t.phase==Phase::Running&&t.remote_project_id.is_some());
-                if running&&!terminal{
-                    if let Some(preview)=preview{
-                        if live.len()<MAX_LIVE_ASSIGNMENTS||live.contains_key(id){live.insert(id.into(),preview);}
-                    }else{live.remove(id);}
-                }else{live.remove(id);}
-            }
-        }
-        Ok(terminal)
     }
     pub(super) fn unknown(&self,id:&str,error:&str)->io::Result<()>{
         self.change(|d|{
@@ -601,16 +516,9 @@ impl Queue {
     pub(super) fn cancel(&self,id:&str)->io::Result<()>{
         self.change(|d|{
             let t=d.batches.iter_mut().flat_map(|b|&mut b.tasks).find(|t|t.id==id).ok_or_else(||invalid("Unknown client task"))?;
-            if t.phase!=Phase::Queued{return Err(invalid("Only queued client assignments can be cancelled here; inspect the original remote task for running work"))}
+            if t.phase!=Phase::Queued{return Err(invalid("Only queued Client assignments can be cancelled here"))}
             t.phase=Phase::Cancelled;Ok(((),true))
         })
-    }
-    pub(super) fn recovery(&self,id:&str)->io::Result<(String,String,u64,Vec<u64>)>{
-        let d=self.data.lock().map_err(|_|invalid("Queue unavailable"))?;
-        for b in &d.batches{for (t,a) in b.tasks.iter().zip(&b.input.tasks){
-            if t.id==id&&matches!(t.phase,Phase::Unknown|Phase::Attention){if t.remote_project_id.is_none(){return Err(invalid("Client-owned assignment has no remote recovery receipt; owner must inspect files and abandon the uncertain assignment in Client, never replay automatically"))}return Ok((b.input.client_project_id.clone(),a.node_id.clone(),t.remote_project_id.ok_or_else(||invalid("Missing remote project"))?,t.remote_task_ids.clone()))}
-        }}
-        Err(invalid("No known original remote task to reconcile; inspect the Compute UI without replaying the assignment"))
     }
 }
 #[cfg(test)]
@@ -631,7 +539,7 @@ mod tests{
         assert!(next.prompt.contains("confirmed"));
         drop(q);
         let q=Queue::open(dir.path()).unwrap();
-        assert!(q.recovery(&next.id).is_err());
+        
         assert!(q.claim_pi(&node,&projects,&["test".into()],|_,_|true).unwrap().is_none());
         q.abandon_api(&next.id,|_|true).unwrap();
     }
@@ -662,9 +570,9 @@ mod tests{
         assert!(queue.read_chat(&"e".repeat(32),Some(&c)).is_err());
         let second=queue.send_chat(send("two",&pc,"Second"),Ok(())).unwrap();
         assert_eq!(second["turns"].as_array().unwrap().len(),2);
-        let work=queue.claim_available(&pc,&BTreeMap::from([(p.clone(),7)]),|_,_|true).unwrap().unwrap();
+        let work=queue.claim(&pc,&BTreeMap::from([(p.clone(),7)])).unwrap().unwrap();
         assert!(work.prompt.contains("First handoff"));assert!(work.prompt.contains("Second"));
-        queue.record(&work.id,json!({"project_id":7,"task_ids":[11],"reason":"completed","tasks":[{"project_session_id":11,"status":"completed","result":{"text":"Second handoff"}}]})).unwrap();
+        queue.record_api(&work.id,&pc,true,json!({"text":"Second handoff"}),None).unwrap();
         drop(queue);
         let queue=Queue::open(dir.path()).unwrap();
         let final_view=queue.read_chat(&p,Some(&c)).unwrap();
@@ -716,37 +624,11 @@ mod tests{
         let granted=BTreeSet::from([p.clone()]);
         assert!(queue.claim_api(&node,&granted,&["other".into()],|_,_|true).unwrap().is_none());
         let work=queue.claim_api(&node,&granted,&["exact".into()],|_,_|true).unwrap().unwrap();
-        assert!(queue.claim_available(&node,&BTreeMap::new(),|_,_|true).is_err());
+        assert!(queue.claim_pi(&node,&BTreeSet::new(),&["exact".into()],|_,_|true).is_err());
         queue.publish_api_progress(&work.id,&node,"draft","",&[]);
         assert_eq!(queue.read_chat(&p,Some(&c)).unwrap()["turns"][0]["progress"]["text"],"draft");
         queue.record_api(&work.id,&node,true,json!({"text":"confirmed"}),None).unwrap();
         assert_eq!(queue.read_chat(&p,Some(&c)).unwrap()["turns"][0]["text"],"confirmed");
-    }
-    #[test]fn hub_compute_preview_does_not_change_receipt_or_replay(){
-        let dir=tempfile::tempdir().unwrap();
-        let p="a".repeat(32);let c="b".repeat(32);let node=format!("pc:{}","d".repeat(64));
-        let queue=Queue::open(dir.path()).unwrap();
-        queue.create_chat(&p,&c,"Compute").unwrap();
-        queue.send_chat(ChatSend{project_id:p.clone(),chat_id:c.clone(),request_id:"one".into(),node_id:node.clone(),model:"test".into(),prompt:"Work".into()},Ok(())).unwrap();
-        let work=queue.claim_available(&node,&BTreeMap::from([(p.clone(),7)]),|_,_|true).unwrap().unwrap();
-        let mut outcome=json!({"project_id":7,"task_ids":[11],"reason":"timeout","tasks":[{"project_session_id":11,"status":"running"}],"progress":{"remote_task_id":11,"phase":"generating","text":"draft","reasoning":"thinking","truncated":false}});
-        outcome["progress"]["tools"]=json!([{"name":"read","phase":"returned"},{"name":"write","phase":"executing","arguments":"private"},{"name":"bad/path","phase":"queued"},{"name":"edit","phase":"generating"}]);
-        assert!(!queue.record(&work.id,outcome.clone()).unwrap());
-        assert_eq!(queue.read_chat(&p,Some(&c)).unwrap()["turns"][0]["progress"]["text"],"draft");
-        assert_eq!(queue.read_chat(&p,Some(&c)).unwrap()["turns"][0]["progress"]["tools"],json!([{"name":"read","phase":"returned"},{"name":"edit","phase":"generating"}]));
-        let before=fs::read(&queue.path).unwrap();
-        let revision=*queue.subscribe().borrow();
-        outcome["progress"]["text"]=json!("second preview");
-        assert!(!queue.record(&work.id,outcome.clone()).unwrap());
-        assert_eq!(fs::read(&queue.path).unwrap(),before);
-        assert_eq!(*queue.subscribe().borrow(),revision);
-        assert_eq!(queue.read_chat(&p,Some(&c)).unwrap()["turns"][0]["progress"]["text"],"second preview");
-        outcome["progress"]["remote_task_id"]=json!(99);
-        assert!(!queue.record(&work.id,outcome).unwrap());
-        assert!(queue.read_chat(&p,Some(&c)).unwrap()["turns"][0]["progress"].is_null());
-        assert!(queue.record(&work.id,json!({"project_id":7,"task_ids":[11],"reason":"completed","tasks":[{"project_session_id":11,"status":"completed","result":{"text":"confirmed"}}]})).unwrap());
-        assert_eq!(queue.read_chat(&p,Some(&c)).unwrap()["turns"][0]["text"],"confirmed");
-        assert!(queue.live.lock().unwrap().is_empty());
     }
     #[test]fn hub_local_chat_uncertain_turn_never_replays_after_restart(){
         let dir=tempfile::tempdir().unwrap();let p="a".repeat(32);let c="b".repeat(32);let node=format!("api:{}","c".repeat(32));
@@ -783,7 +665,7 @@ mod tests{
         q.enqueue(batch).unwrap();let projects=BTreeSet::from([p.clone()]);
         let work=q.claim_api(&api,&projects,&["test".into()],|_,_|true).unwrap().unwrap();drop(q);
         let q=Queue::open(d.path()).unwrap();
-        assert!(q.recovery(&work.id).is_err());
+        
         assert!(q.claim(&pc,&BTreeMap::from([(p,7)])).unwrap().is_none());
         q.abandon_api(&work.id,|_|true).unwrap();
         let view=q.snapshot(None,None,false);assert_eq!(view[0]["tasks"][0]["status"],"failed");assert_eq!(view[0]["tasks"][1]["status"],"blocked");
@@ -802,7 +684,7 @@ mod tests{
         let work=q.claim(&node,&map).unwrap().unwrap();
         assert_eq!(q.read_chat(&p,Some(id1)).unwrap()["turns"][0]["status"],"running");
         assert_eq!(q.read_chat(&p,Some(id2)).unwrap()["turns"][0]["status"],"queued");
-        q.record(&work.id,json!({"project_id":7,"task_ids":[11],"reason":"completed","tasks":[{"project_session_id":11,"status":"completed","result":{"text":"first done"}}]})).unwrap();
+        q.record_api(&work.id,&node,true,json!({"text":"first done"}),None).unwrap();
         assert_eq!(q.read_chat(&p,Some(id1)).unwrap()["turns"][0]["text"],"first done");
         assert!(q.read_chat(&p,Some(id2)).unwrap()["turns"][0]["text"].is_null());
         drop(q);let q=Queue::open(dir.path()).unwrap();
@@ -812,7 +694,7 @@ mod tests{
         let dir=tempfile::tempdir().unwrap();let q=Queue::open(dir.path()).unwrap();let batch=input();let mapping=BTreeMap::from([(batch.client_project_id.clone(),7)]);let node=batch.tasks[0].node_id.clone();
         let first=q.enqueue(batch.clone()).unwrap();assert_eq!(first,q.enqueue(batch.clone()).unwrap());
         let a=q.claim(&node,&mapping).unwrap().unwrap();assert!(q.claim(&node,&mapping).unwrap().is_none());
-        assert!(q.record(&a.id,json!({"project_id":7,"task_ids":[11],"reason":"completed","tasks":[{"project_session_id":11,"status":"completed","result":{"text":"done"}}]})).unwrap());
+        q.record_api(&a.id,&node,true,json!({"text":"done"}),None).unwrap();
         let b=q.claim(&node,&mapping).unwrap().unwrap();assert_eq!(b.assignment.key,"b");assert!(b.prompt.contains("done"));assert_ne!(a.id,b.id);
         drop(q);let recovered=Queue::open(dir.path()).unwrap();assert_eq!(recovered.snapshot(None,None,false)[0]["tasks"][1]["status"],"unknown");assert!(recovered.claim(&node,&mapping).unwrap().is_none());
     }
@@ -842,7 +724,7 @@ mod tests{
         assert!(nodes[&a]["assignment"].get("prompt").is_none());
         q.unknown(&first.id,"lost").unwrap();
         let (_,projects)=q.scheduling_snapshot();assert_eq!(projects[&p]["unresolved"],1);assert_eq!(projects[&p]["serial_reservation"],true);
-        q.record(&first.id,json!({"project_id":7,"task_ids":[11],"reason":"completed","tasks":[{"project_session_id":11,"status":"completed"}]})).unwrap();
+        q.abandon_api(&first.id,|_|true).unwrap();
         let (nodes,projects)=q.scheduling_snapshot();assert!(!nodes.contains_key(&a));assert_eq!(projects[&p]["queued"],1);
     }
     #[test]fn hub_queue_owner_policy_and_exclusive_recovery(){
@@ -856,7 +738,7 @@ mod tests{
         q.unknown(&second.id,"lost").unwrap();
         assert!(!q.admit_workspace(&a,&project,|shared|Ok(shared)).unwrap());assert!(!q.admit_workspace(&c,&project,|shared|Ok(shared)).unwrap());
         assert!(q.admit_workspace("unrelated",&project,|_|Ok(())).is_err());
-        for (id,remote) in [(&first.id,11),(&second.id,12)]{q.record(id,json!({"project_id":7,"task_ids":[remote],"reason":"completed","tasks":[{"project_session_id":remote,"status":"completed"}]})).unwrap();}
+        for id in [&first.id,&second.id]{q.abandon_api(id,|_|true).unwrap();}
         assert!(q.change_project_policy(&project,||Ok(())).is_ok());
     }
     #[test]fn hub_queue_parallel_same_project_and_unknown_barrier(){
@@ -876,7 +758,7 @@ mod tests{
         q.unknown(&a.id,"lost").unwrap();
         assert!(q.claim(&third.node_id,&map).unwrap().is_none());
         assert!(q.admit_workspace(&node_b,&project,|_|Ok(())).is_err());
-        q.record(&a.id,json!({"project_id":7,"task_ids":[11],"reason":"completed","tasks":[{"project_session_id":11,"status":"completed"}]})).unwrap();
+        q.abandon_api(&a.id,|_|true).unwrap();
         assert!(q.claim(&third.node_id,&map).unwrap().is_some());
     }
     #[test]fn hub_queue_shared_workspace_admission(){
@@ -893,23 +775,23 @@ mod tests{
             file.try_lock().map_err(|_|invalid("busy"))?;Ok(file)
         };
         let legacy=q.admit_workspace(&other,&project,|_|acquire()).unwrap();
-        assert!(q.claim_available(&node,&mapping,|_,_|acquire().is_ok()).unwrap().is_none());
+        assert!(q.claim_pi(&node,&mapping.keys().cloned().collect(),&["test".into()],|_,_|acquire().is_ok()).unwrap().is_none());
         assert_eq!(q.snapshot(None,None,false)[0]["tasks"][0]["status"],"queued");
         drop(legacy);
-        let work=q.claim_available(&node,&mapping,|_,_|acquire().is_ok()).unwrap().unwrap();
+        let work=q.claim_pi(&node,&mapping.keys().cloned().collect(),&["test".into()],|_,_|acquire().is_ok()).unwrap().unwrap();
         assert!(q.admit_workspace(&other,&project,|_|->io::Result<()>{panic!("foreign reservation must reject before lease acquisition")}).is_err());
         let original=q.admit_workspace(&node,&project,|_|acquire()).unwrap();drop(original);
         q.unknown(&work.id,"lost").unwrap();drop(q);
         let q=Queue::open(dir.path()).unwrap();
         assert!(q.admit_workspace(&other,&project,|_|acquire()).is_err());
         assert!(q.admit_workspace(&other,&"d".repeat(32),|_|Ok(())).is_ok());
-        q.record(&work.id,json!({"project_id":7,"task_ids":[11],"reason":"completed","tasks":[{"project_session_id":11,"status":"completed"}]})).unwrap();
+        q.record_api(&work.id,&node,true,json!({"text":"done"}),None).unwrap();
         assert!(q.admit_workspace(&other,&project,|_|acquire()).is_ok());
     }
     #[test]fn hub_queue_failure_blocks_dependants(){
         let dir=tempfile::tempdir().unwrap();let q=Queue::open(dir.path()).unwrap();let batch=input();let mapping=BTreeMap::from([(batch.client_project_id.clone(),7)]);let node=batch.tasks[0].node_id.clone();
         q.enqueue(batch).unwrap();let a=q.claim(&node,&mapping).unwrap().unwrap();
-        q.record(&a.id,json!({"project_id":7,"task_ids":[11],"reason":"attention_required","tasks":[{"project_session_id":11,"status":"failed"}]})).unwrap();
+        q.record_api(&a.id,&node,false,json!({"reason":"failed"}),Some("failed".into())).unwrap();
         let rows=q.snapshot(None,None,false);assert_eq!(rows[0]["tasks"][0]["status"],"failed");assert_eq!(rows[0]["tasks"][1]["status"],"blocked");assert!(q.claim(&node,&mapping).unwrap().is_none());
     }
     #[test]fn hub_queue_cancel_propagates_offline_and_persists(){
@@ -928,23 +810,6 @@ mod tests{
             assert_eq!(tasks.iter().map(|t|t["status"].as_str().unwrap()).collect::<Vec<_>>(),vec!["cancelled","blocked","blocked","queued"]);
         };
         assert_states(&q);drop(q);assert_states(&Queue::open(dir.path()).unwrap());
-    }
-    #[test]fn hub_queue_validates_remote_workflow_and_reserves_live_children(){
-        let dir=tempfile::tempdir().unwrap();
-        let q=Queue::open(dir.path()).unwrap();
-        let batch=input();let mapping=BTreeMap::from([(batch.client_project_id.clone(),7)]);let node=batch.tasks[0].node_id.clone();
-        q.enqueue(batch).unwrap();let a=q.claim(&node,&mapping).unwrap().unwrap();
-        let result=|rows:Value,reason:&str|json!({"project_id":7,"task_ids":[11],"reason":reason,"tasks":rows});
-        assert!(q.record(&a.id,result(json!([{"project_session_id":12,"status":"failed"}]),"attention_required")).is_err());
-        assert!(q.record(&a.id,result(json!([{"project_session_id":11,"status":"completed"},{"project_session_id":12,"status":"completed"}]),"completed")).is_err());
-        assert!(q.record(&a.id,result(json!([{"project_session_id":11,"status":"completed"},{"project_session_id":11,"status":"completed"}]),"completed")).is_err());
-        let rows=json!([{"project_session_id":11,"status":"completed"},{"project_session_id":12,"workflow_root_id":11,"status":"failed"},{"project_session_id":13,"workflow_root_id":11,"status":"running"}]);
-        assert!(q.record(&a.id,result(rows,"attention_required")).unwrap());
-        assert_eq!(q.snapshot(None,None,false)[0]["tasks"][0]["status"],"unknown");
-        assert!(q.claim(&node,&mapping).unwrap().is_none());
-        let rows=json!([{"project_session_id":11,"status":"completed"},{"project_session_id":12,"workflow_root_id":11,"status":"failed"},{"project_session_id":13,"workflow_root_id":11,"status":"completed"}]);
-        assert!(q.record(&a.id,result(rows,"attention_required")).unwrap());
-        assert_eq!(q.snapshot(None,None,false)[0]["tasks"][1]["status"],"blocked");
     }
     #[test]fn hub_queue_rejects_forward_dependencies_and_changed_batch(){
         let dir=tempfile::tempdir().unwrap();let q=Queue::open(dir.path()).unwrap();let mut b=input();q.enqueue(b.clone()).unwrap();b.tasks[0].prompt="Different".into();assert!(q.enqueue(b.clone()).is_err());b.batch_id="new".into();b.tasks[0].after=vec!["b".into()];assert!(q.enqueue(b).is_err());

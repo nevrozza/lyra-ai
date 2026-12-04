@@ -144,8 +144,7 @@ export function LocalProjectChats({status,visible,compact,onManage}:{status?:Sta
        {!t.text&&!t.progress&&!t.error&&!t.result_omitted&&<p className="secondary">{t.status==='running'?(t.mode==='chat'?'Модель отвечает…':'Нода выполняет работу…'):t.status==='completed'?'Исполнение завершено без сохранённого текста.':labels[t.status]??t.status}</p>}
        {t.error&&<p className="settings-feedback" data-error="true">{t.error}</p>}
        {t.task_id&&t.status==='queued'&&<button type="button" className="unload" disabled={pending} onClick={()=>void resolveWork(t)}>Отменить сообщение</button>}
-       {t.task_id&&t.status==='unknown'&&t.remote_project_id==null&&<button type="button" className="unload" disabled={pending} onClick={()=>void resolveWork(t)}>Закрыть после проверки файлов</button>}
-       {t.status==='unknown'&&t.remote_project_id!=null&&<p className="secondary">Сверь исходное исполнение на Compute через reconcile_client_task.</p>}
+       {t.task_id&&(t.status==='unknown'||t.status==='attention')&&<button type="button" className="unload" disabled={pending} onClick={()=>void resolveWork(t)}>Закрыть после проверки файлов</button>}
       </div>
      </div>)}
     </div>

@@ -257,7 +257,6 @@ async fn serve(data: PathBuf, stores: Vec<ClientStore>, port: u16, desktop: bool
     let state = Arc::new(http::StateData {
         owner, local_mcp, projects, controllers, queue, api_catalog, webui_session, text_chats, agent_settings,
         pairing_lock: tokio::sync::Mutex::new(()),
-        long_calls: Arc::new(tokio::sync::Semaphore::new(2)),
     });
     let parent = if desktop {
         // This is a private inherited pipe, not stdout redirected to a log.
