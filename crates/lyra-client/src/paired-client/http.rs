@@ -318,6 +318,7 @@ async fn status(State(state): State<Shared>) -> Result<Json<Value>, ApiError> {
         "endpoint": format!("http://{}/mcp", state.owner.host()),
         "access_error": access_error,
         "workspace_access":access,
+        "code_mode_enabled":state.agent_settings.code_mode_enabled(),
         "projects": projects,
         "client_queue": state.queue.recent(),
         "api_connections": state.api_catalog.view(),
