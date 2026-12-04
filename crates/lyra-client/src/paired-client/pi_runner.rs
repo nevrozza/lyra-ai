@@ -764,12 +764,12 @@ mod tests{
         g.assistant(&turn,cap).unwrap();
         assert!(g.start_round().is_err());
         let rpc=tool_rpc("call1","read",args.clone());
-        assert_eq!(g.authorize(&rpc).unwrap(),("read".into(),false));
+        assert_eq!(g.authorize(&rpc).unwrap(),("read".to_owned(),false));
         assert!(g.authorize(&rpc).is_err());
         // Some providers restart their tool ID counter on each response.
         assert!(g.assistant(&turn,cap).is_err()); // no second batch in the same round
         g.start_round().unwrap();g.assistant(&turn,cap).unwrap();
-        assert_eq!(g.authorize(&rpc).unwrap(),("read".into(),false));
+        assert_eq!(g.authorize(&rpc).unwrap(),("read".to_owned(),false));
         assert!(g.authorize(&rpc).is_err());
         g.start_round().unwrap();
         g.assistant(&tool_turn(vec![tool_call("call2","read",args)]),cap).unwrap();
@@ -781,13 +781,13 @@ mod tests{
         let a=json!({"path":"a","content":"one"});let b=json!({"path":"b","content":"two"});
         let first=tool_turn(vec![tool_call("call_0","write",a.clone())]);
         g.assistant(&first,cap).unwrap();
-        assert_eq!(g.authorize(&tool_rpc("call_0","write",a.clone())).unwrap(),("write".into(),false));
+        assert_eq!(g.authorize(&tool_rpc("call_0","write",a.clone())).unwrap(),("write".to_owned(),false));
         g.start_round().unwrap();
         g.assistant(&first,cap).unwrap();
-        assert_eq!(g.authorize(&tool_rpc("call_0","write",a)).unwrap(),("write".into(),true));
+        assert_eq!(g.authorize(&tool_rpc("call_0","write",a)).unwrap(),("write".to_owned(),true));
         g.start_round().unwrap();
         g.assistant(&tool_turn(vec![tool_call("call_0","write",b.clone())]),cap).unwrap();
-        assert_eq!(g.authorize(&tool_rpc("call_0","write",b)).unwrap(),("write".into(),false));
+        assert_eq!(g.authorize(&tool_rpc("call_0","write",b)).unwrap(),("write".to_owned(),false));
         g.start_round().unwrap();
         let duplicate=tool_turn(vec![tool_call("call_0","read",json!({"path":"a"})),tool_call("call_0","read",json!({"path":"b"}))]);
         assert!(g.assistant(&duplicate,cap).unwrap_err().to_string().contains("same inference round"));
@@ -806,7 +806,7 @@ mod tests{
         let finish=tool_call("f","finish_task",json!({"status":"completed","summary":"done"}));
         assert!(g.assistant(&tool_turn(vec![finish.clone(),tool_call("r","read",json!({"path":"a"}))]),cap).is_err());
         g.assistant(&tool_turn(vec![finish]),cap).unwrap();
-        assert_eq!(g.authorize(&json!({"title":"lyra:finish-task","placeholder":json!({"status":"completed","summary":"done"}).to_string()})).unwrap(),("finish_task".into(),false));
+        assert_eq!(g.authorize(&json!({"title":"lyra:finish-task","placeholder":json!({"status":"completed","summary":"done"}).to_string()})).unwrap(),("finish_task".to_owned(),false));
         g.finished=true;
         g.start_round().unwrap();assert!(g.assistant(&write,cap).is_err());
     }
