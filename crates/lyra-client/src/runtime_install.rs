@@ -141,18 +141,26 @@ async fn run(command:&mut Command,log:&fs::File,log_path:&Path,deadline:Duration
 
 /// Check the staged runtime using the same OS sandbox as real Pi runs.
 /// No raw execution fallback.
-async fn smoke(runtime:&Runtime)->io::Result<()>{
+async fn smoke(runtime:&Runtime,log:&fs::File,log_path:&Path)->io::Result<()>{
     let stage=crate::pi_stage()?;
     let cwd=stage.path().join("empty");
     fs::create_dir(&cwd)?;
     let run=Run::new(runtime,stage.path(),&cwd,None)?;
-    let mut command=run.command();
-    command.current_dir(cwd.canonicalize()?).arg("--version");
-    let child=run.spawn(&command)?;
-    let result=tokio::time::timeout(Duration::from_secs(30),child.wait_with_output()).await
-        .map_err(|_|invalid("Protected Pi smoke check timed out"))??;
-    if !result.status.success()||result.stdout.is_empty(){
-        return Err(invalid(format!("Protected Pi could not start ({}) — managed Node or Pi is incompatible with this host",result.status)));
+    use std::io::Write;
+    let cwd=cwd.canonicalize()?;
+    for (name,mut command) in [("Node.js",run.version_probe()),("Pi",{let mut c=run.command();c.arg("--version");c})]{
+        command.current_dir(&cwd);
+        writeln!(&mut &*log,"\n--- Protected {name} startup ---")?;
+        let child=run.spawn(&command).map_err(|e|invalid(format!("Protected {name} launch failed: {e}; log: {}",log_path.display())))?;
+        let result=tokio::time::timeout(Duration::from_secs(30),child.wait_with_output()).await
+            .map_err(|_|invalid(format!("Protected {name} smoke check timed out; log: {}",log_path.display())))??;
+        writeln!(&mut &*log,"Exit: {}\nstdout:\n{}\nstderr:\n{}",result.status,String::from_utf8_lossy(&result.stdout),String::from_utf8_lossy(&result.stderr))?;
+        if !result.status.success()||result.stdout.is_empty(){
+            let stderr=String::from_utf8_lossy(&result.stderr);
+            let detail:String=stderr.trim().chars().take(1600).collect();
+            let detail=if detail.is_empty(){"No stderr emitted".to_owned()}else{detail};
+            return Err(invalid(format!("Protected {name} startup failed ({}, sandbox {}): {detail} — log: {}",result.status,runtime.backend(),log_path.display())));
+        }
     }
     Ok(())
 }
@@ -205,8 +213,8 @@ pub(super) async fn install_with_progress(data:&Path,version:&str,progress:impl 
     windows::prepare_runtime(staged.path(),scratch.path(),&log,&log_path).await?;
     let runtime=Runtime::new_managed(staged.path().to_path_buf(),entry.clone(),&data,&node_version)?;
     progress("checking");
-    smoke(&runtime).await?;
-    super::pi_runner::probe(&runtime).await?;
+    smoke(&runtime,&log,&log_path).await?;
+    super::pi_runner::probe(&runtime).await.map_err(|e|invalid(format!("Protected Pi extension startup failed: {e}; log: {}",log_path.display())))?;
     let mut random=[0u8;16];getrandom::fill(&mut random).map_err(|e|invalid(e.to_string()))?;
     let suffix:String=random.iter().map(|b|format!("{b:02x}")).collect();
     let generation=format!("pi-{installed}-{suffix}");
