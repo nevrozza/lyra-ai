@@ -12,6 +12,9 @@ use crate::{client_pairing::Token, client_tls::{Host, Identity, Peer}};
 const VERSION: u16 = 1;
 const MAX_RECORD: usize = 32 * 1024;
 const MAX_DISK: usize = 64 * 1024;
+// Only the WebUI session record carries a bounded model catalog (1000 IDs).
+const MAX_WEBUI_RECORD: usize = 3 * 1024 * 1024;
+const MAX_WEBUI_DISK: usize = 6 * 1024 * 1024;
 
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "Invalid or unsafe Lyra device credential store")
@@ -60,6 +63,8 @@ fn private_open(path: &Path, write: bool, create: bool) -> io::Result<File> {
 struct Store {
     dir: PathBuf,
     _lock: File,
+    max_record: usize,
+    max_disk: usize,
 }
 
 impl Store {
@@ -82,7 +87,8 @@ impl Store {
         safe_metadata(&fs::symlink_metadata(&dir)?, true)?;
         let lock = private_open(&dir.join("owner.lock"), true, true)?;
         lock.try_lock().map_err(|error| io::Error::other(format!("Lyra credential store already in use: {error}")))?;
-        Ok(Self { dir, _lock: lock })
+        let (max_record,max_disk)=if name=="webui-session"{(MAX_WEBUI_RECORD,MAX_WEBUI_DISK)}else{(MAX_RECORD,MAX_DISK)};
+        Ok(Self { dir, _lock: lock, max_record, max_disk })
     }
 
     fn path(&self) -> PathBuf { self.dir.join("credentials.bin") }
@@ -95,10 +101,10 @@ impl Store {
             Err(error) => return Err(error),
         };
         let mut bytes = Vec::new();
-        file.take((MAX_DISK + 1) as u64).read_to_end(&mut bytes)?;
-        if bytes.is_empty() || bytes.len() > MAX_DISK { return Err(invalid()); }
+        file.take((self.max_disk + 1) as u64).read_to_end(&mut bytes)?;
+        if bytes.is_empty() || bytes.len() > self.max_disk { return Err(invalid()); }
         let plain = protection::decode(bytes)?;
-        if plain.is_empty() || plain.len() > MAX_RECORD { return Err(invalid()); }
+        if plain.is_empty() || plain.len() > self.max_record { return Err(invalid()); }
         serde_json::from_slice(&plain).map(Some).map_err(|_| invalid())
     }
 
@@ -111,9 +117,9 @@ impl Store {
             Err(error) => return Err(error),
         }
         let plain = serde_json::to_vec(value).map_err(|_| invalid())?;
-        if plain.is_empty() || plain.len() > MAX_RECORD { return Err(invalid()); }
+        if plain.is_empty() || plain.len() > self.max_record { return Err(invalid()); }
         let encoded = protection::encode(plain)?;
-        if encoded.is_empty() || encoded.len() > MAX_DISK { return Err(invalid()); }
+        if encoded.is_empty() || encoded.len() > self.max_disk { return Err(invalid()); }
         let mut temp = tempfile::NamedTempFile::new_in(&self.dir)?;
         safe_metadata(&temp.as_file().metadata()?, false)?;
         temp.write_all(&encoded)?;
@@ -170,7 +176,7 @@ mod protection {
             }
         };
         if ok == 0 { return Err(io::Error::last_os_error()); }
-        if output.0.pbData.is_null() || output.0.cbData == 0 || output.0.cbData as usize > super::MAX_DISK {
+        if output.0.pbData.is_null() || output.0.cbData == 0 || output.0.cbData as usize > super::MAX_WEBUI_DISK {
             return Err(super::invalid());
         }
         // SAFETY: successful DPAPI call owns a valid output buffer of cbData bytes.

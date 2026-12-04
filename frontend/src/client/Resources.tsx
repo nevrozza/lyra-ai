@@ -1,4 +1,5 @@
 import {confirmAction} from '../components/confirm';
+import {Switch} from '../components/Switch';
 import {memo,useEffect,useState} from 'react';
 import {clientRequest} from './api';
 import {useClientAction} from './state';
@@ -13,18 +14,17 @@ export function MemoryGauge({name,memory}:{name:string;memory?:Memory|null}){ret
 export const ProviderPanel=memo(function ProviderPanel({name,provider,rs,labels}:{name:string;provider?:Provider;rs:boolean;labels?:Record<string,string>}){
   return <div className="client-provider"><strong>{name}</strong><p className="secondary">{provider?.catalog?'Доступен · '+provider.catalog.total+' моделей':'Каталог недоступен'}</p>
     {rs?<p className="secondary">{provider?.residency?.loading?'Загружается':provider?.residency?.model?'Загружена: '+modelLabel(provider.residency.model,labels):provider?.residency?'Нет загруженной модели':'Состояние неизвестно'}</p>:<>{provider?.loaded?.map(model=><p className="secondary" key={model.name}>Загружена: {modelLabel(model.name,labels)} · VRAM {gib(model.size_vram)} · контекст {model.context_length??'—'}</p>)}{!provider?.loaded?.length&&<p className="secondary">{provider?.loaded?'Нет загруженных моделей':'Состояние неизвестно'}</p>}</>}
-    {provider?.catalog&&<div className="model-catalog">{provider.catalog.names.map(model=><code key={model} title={model}>{modelLabel(model,labels)}</code>)}{provider.catalog.total>provider.catalog.names.length&&<p className="secondary">Показано {provider.catalog.names.length} из {provider.catalog.total}</p>}</div>}
+    {provider?.catalog&&<details className="client-model-list"><summary>Каталог моделей ({provider.catalog.total})</summary><div className="model-catalog">{provider.catalog.names.map(model=><code key={model} title={model}>{modelLabel(model,labels)}</code>)}{provider.catalog.total>provider.catalog.names.length&&<p className="secondary">Показано {provider.catalog.names.length} из {provider.catalog.total}</p>}</div></details>}
   </div>;
 });
 // The global safety gate is Client-wide, not a feature of a particular node.
 // Keep its real controls accessible without an empty access panel in Nodes.
-export function ClientSystemSettings({status}:{status?:Status}){
+export function ClientWorkspaceAccess({status}:{status?:Status}){
  const action=useClientAction('workspace-safety');
  const disabled=!status||action.pending||(!status.workspace_access&&status.compute_nodes?.some(n=>n.pairing_busy||n.failed_cleanup));
- return <section className="panel"><header className="panel-header"><h2>Выполнение задач</h2></header><div className="panel-body react-editor-body">
+ return <section className="panel"><header className="panel-header"><h2>Доступ к проектам</h2></header><div className="panel-body react-editor-body">
   {status?.access_error?<><p className="settings-feedback" data-error="true">{status.access_error}</p><button disabled={action.pending} onClick={()=>void action.perform('/local/access',{enabled:false})}>Сбросить состояние</button></>:status&&<>
-   <p className="secondary">{status.workspace_access?'Проектные инструменты включены.':'Проектные инструменты приостановлены.'}</p>
-   <button className="unload" disabled={disabled} onClick={async()=>{if(await confirmAction(status.workspace_access?'Остановить проектную работу всех нод?':'Восстановить проектную работу согласно выданным разрешениям?'))void action.perform('/local/access',{enabled:!status.workspace_access});}}>{status.workspace_access?'Приостановить проектную работу':'Возобновить проектную работу'}</button>
+   <Switch label="Разрешить проектные инструменты" checked={!!status.workspace_access} disabled={disabled} help="Общий защитный переключатель Client. Разрешения каждой ноды по-прежнему проверяются отдельно." onChange={async enabled=>{if(await confirmAction(enabled?'Разрешить проектные инструменты согласно выданным разрешениям?':'Отозвать доступ и остановить текущие рабочие сессии?'))void action.perform('/local/access',{enabled});}}/>
   </>}
   {status?.compute_nodes?.some(n=>n.failed_cleanup)&&<p className="settings-feedback" data-error="true">Ошибка завершения рабочей сессии. Проверь проект и перезапусти Client.</p>}
   {action.error&&<p className="settings-feedback" data-error="true">{action.error}</p>}
@@ -46,21 +46,23 @@ export function ClientPiRuntime({status}:{status?:Status}){
   if(!await confirmAction('Установить официальный Pi из npm с выбранной доверенной дистрибуцией Node.js? Текущие сессии сохранят свою версию.'))return;
   await action.perform('/local/pi-runtime/install',{node_root:root.trim(),version:version.trim()});
  }
- return <section className="panel"><header className="panel-header"><h2>Pi Runtime</h2><span className="secondary">{runtime?.selected?'Готов':runtime?'Не установлен':'—'}</span></header>
+ return <section className="panel"><header className="panel-header"><h2>Pi Runtime</h2><span className="client-status-pill" data-tone={runtime?.selected?'ready':undefined}>{runtime?.selected?'Готов':runtime?'Не установлен':'—'}</span></header>
   <div className="panel-body react-editor-body">
    <p className="secondary">Агентный цикл для Chat и Work выполняется на этом устройстве. Compute предоставляет только инференс.</p>
-   {runtime?.generation&&<div className="client-item-title"><span>Активная версия</span><code>{runtime.generation}</code></div>}
-   {runtime?.sandbox&&<div className="client-item-title"><span>Песочница</span><code>{runtime.sandbox}</code></div>}
+   <div className="client-runtime-summary">
+    <div><span className="secondary">Активная версия</span><strong>{runtime?.generation??'Не установлена'}</strong></div>
+    <div><span className="secondary">Песочница</span><strong>{runtime?.sandbox??'—'}</strong></div>
+   </div>
    {runtime?.error&&<p className="settings-feedback" data-error="true">{runtime.error}</p>}
    {runtime&&!supported&&<p className="secondary">Автоматическая установка для этой платформы ещё недоступна.</p>}
-   {supported&&<>
+   {supported&&<div className="client-runtime-install react-editor-body"><strong>{runtime?.selected?'Обновление Runtime':'Установка Runtime'}</strong>
     {roots.length>0&&<label>Node.js<select disabled={busy} value={custom?'custom':root} onChange={e=>{setCustom(e.target.value==='custom');setNodeRoot(e.target.value==='custom'?'':e.target.value);}}>{roots.map(path=><option key={path} value={path}>{path}</option>)}<option value="custom">Другая дистрибуция…</option></select></label>}
-    {(custom||!roots.length)&&<label>Каталог доверенной дистрибуции Node.js<input disabled={busy} value={nodeRoot} onChange={e=>setNodeRoot(e.target.value)} placeholder="C:\\Program Files\\nodejs или /usr/local" /></label>}
-    <p className="secondary">Нужен установленный Node.js с npm, вне папок проектов. Предпочтительна официальная standalone-дистрибуция.</p>
+    {(custom||!roots.length)&&<label>Путь к Node.js<input disabled={busy} value={nodeRoot} onChange={e=>setNodeRoot(e.target.value)} placeholder={navigator.platform.toLowerCase().includes('win')?'C:\\Program Files\\nodejs':'/opt/homebrew/bin/node'} /></label>}
+    <p className="secondary">Нужен доверенный Node.js с npm, вне папок проектов. На macOS можно вставить абсолютный путь из <code>which node</code>, каталог bin или корень дистрибуции. Если Homebrew не проходит защищённую проверку, используй официальную standalone-дистрибуцию.</p>
     <label>Версия Pi<input disabled={busy} value={version} onChange={e=>setVersion(e.target.value)} placeholder="latest или 1.2.3"/></label>
-    <button className="unload" disabled={!status||busy||!root.trim()||!version.trim()} onClick={()=>void install()}>{busy?'Устанавливается…':runtime?.selected?'Обновить Pi':'Установить Pi'}</button>
-   </>}
-   {runtime?.install?.phase&&<p role="status" className="secondary">{piPhases[runtime.install.phase]??runtime.install.phase}{runtime.install.busy?'…':''}</p>}
+    <button disabled={!status||busy||!root.trim()||!version.trim()} onClick={()=>void install()}>{busy?'Устанавливается…':runtime?.selected?'Обновить Pi':'Установить Pi'}</button>
+   </div>}
+   {runtime?.install?.phase&&<div className="client-runtime-progress react-editor-body" role="status"><div className="client-item-title"><strong>{piPhases[runtime.install.phase]??runtime.install.phase}{runtime.install.busy?'…':''}</strong>{runtime.install.requested_version&&<code>{runtime.install.requested_version}</code>}</div>{runtime.install.busy&&<progress aria-label="Стадия установки Pi" max={6} value={Math.max(0,['validating','resolving','installing','verifying','checking','publishing'].indexOf(runtime.install.phase))}/>}<span className="secondary">{runtime.install.busy?'Выполняется проверка и защищённая установка. Активная версия меняется только после успеха.':runtime.install.phase==='completed'?'Новая версия готова к работе.':runtime.install.phase==='failed'?'Активная версия не заменена.':''}</span></div>}
    {(action.error||runtime?.install?.error)&&<p className="settings-feedback" data-error="true">{action.error||runtime?.install?.error}</p>}
   </div>
  </section>;
@@ -72,11 +74,12 @@ export function ClientMcp({status}:{status?:Status}){
   useEffect(()=>{if(!status)setConfig('');},[Boolean(status)]);
   async function reveal(){
     if(!status||pending)return;setPending(true);setError('');
-    try{const data=await clientRequest<{token:string}>('/local/token',{});setConfig('LYRA_CLIENT_TOKEN='+data.token+'\n\n[mcp_servers.lyra]\nurl = "'+status.endpoint+'"\nbearer_token_env_var = "LYRA_CLIENT_TOKEN"');}
+    try{const data=await clientRequest<{token:string}>('/local/token',{});setConfig('LYRA_CLIENT_TOKEN='+data.token+'\n\n[mcp_servers.lyra]\nurl = "'+status.endpoint+'"\nbearer_token_env_var = "LYRA_CLIENT_TOKEN"\ntool_timeout_sec = 3600');}
     catch(e){setError(e instanceof Error?e.message:String(e));}finally{setPending(false);}
   }
-  return <section className="panel"><header className="panel-header"><h2>Локальный MCP</h2></header><div className="panel-body react-editor-body"><code>{status?.endpoint??'—'}</code><p className="secondary">HTTP MCP для Codex. Токен хранится в переменной LYRA_CLIENT_TOKEN.</p>
-    {status&&config?<><pre className="react-message-text">{config}</pre><button className="unload" onClick={()=>setConfig('')}>Скрыть</button></>:<button className="unload" disabled={!status||pending} onClick={()=>void reveal()}>Показать настройки Codex</button>}
+  return <section className="panel"><header className="panel-header"><h2>Локальный MCP</h2></header><div className="panel-body react-editor-body"><code>{status?.endpoint??'—'}</code><p className="secondary">HTTP MCP с Bearer-авторизацией. Токен хранится в переменной LYRA_CLIENT_TOKEN. Для длительных вызовов (enqueue/await) рекомендуемый таймаут MCP-клиента — 3600 секунд; название параметра зависит от клиента.</p>
+    {status&&config?<><pre className="react-message-text">{config}</pre><button className="unload" onClick={()=>setConfig('')}>Скрыть</button></>:<button className="unload" disabled={!status||pending} onClick={()=>void reveal()}>Показать настройки подключения</button>}
+    <div className="client-item react-editor-body"><strong>Боковая панель</strong><a href="?view=sidebar" target="_blank" rel="noopener noreferrer">{location.origin+location.pathname+'?view=sidebar'}</a><p className="secondary">Компактный интерфейс проектов и чатов.</p></div>
     {error&&<p className="settings-feedback" data-error="true">{error}</p>}
   </div></section>;
 }
