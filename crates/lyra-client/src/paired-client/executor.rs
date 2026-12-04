@@ -14,8 +14,10 @@ pub(super) async fn execute_pi(
 )->io::Result<()>{
     use super::api_workspace::{Access,Scope,Mode};
     let id=work.id.clone();let node=work.assignment.node_id.clone();
+    let stop=queue.stop_flag(&id)?;
     let queue_for_worker=queue.clone();
     let result=tokio::task::spawn_blocking(move||{
+        if stop.load(std::sync::atomic::Ordering::Acquire){return Err(io::Error::other(super::pi_runner::SettledCancellation))}
         // Never silently ignore old remote-only assignment options.
         if work.assignment.context_tokens.is_some()||work.assignment.follow_up.is_some(){
             return Err(io::Error::other("Client Pi currently uses Compute context settings and explicit graph dependencies; remove per-task context_tokens/follow_up"));
@@ -23,7 +25,6 @@ pub(super) async fn execute_pi(
         let mode=if work.assignment.role.as_deref()==Some("review"){Mode::Review}else{Mode::Work};
         let scope=Scope{project_id:work.client_project_id,mode};
         let access=Access::acquire_compute(&projects,&queue_for_worker,&work.assignment.node_id,&scope)?.with_role(work.assignment.role.as_deref()).with_group(queue_for_worker.clone(),&scope.project_id,work.group_id.clone());
-        let stop=std::sync::atomic::AtomicBool::new(false);
         let mut prompt=work.prompt;
         prompt.push_str("\n\nReturn the final handoff with changed paths, actual checks and unresolved requirements. Report only checks actually performed using authorized tools.");
         let mut last_publish:Option<std::time::Instant>=None;let mut last_tools=Vec::new();let mut last_phase=None;
@@ -47,8 +48,10 @@ pub(super) async fn execute_api(
 )->io::Result<()>{
     use super::api_workspace::{Access,Scope,Mode};
     let id=work.id.clone();let node=work.assignment.node_id.clone();
+    let stop=queue.stop_flag(&id)?;
     let queue_for_worker=queue.clone();
     let result=tokio::task::spawn_blocking(move||{
+        if stop.load(std::sync::atomic::Ordering::Acquire){return Err(io::Error::other(super::pi_runner::SettledCancellation))}
         let mode=if work.assignment.role.as_deref()==Some("review"){Mode::Review}else{Mode::Work};
         let scope=Scope{project_id:work.client_project_id,mode};
         let access=Access::acquire_assignment(&projects,&queue_for_worker,&work.assignment.node_id,&scope)?.with_role(work.assignment.role.as_deref()).with_group(queue_for_worker.clone(),&scope.project_id,work.group_id.clone());
@@ -56,7 +59,6 @@ pub(super) async fn execute_api(
         prompt.push_str("\n\nReturn a concise handoff: completed work, exact changed paths, actual checks, remaining blockers. Do not claim tests ran; this adapter has no native command capability.");
         let mut last_publish:Option<std::time::Instant>=None;
         let mut last_tools=Vec::new();let mut last_phase=None;
-        let stop=std::sync::atomic::AtomicBool::new(false);
         let publish=|part:&super::api_stream::Output|{
                 if last_phase!=part.phase||last_tools!=part.tool_activity||last_publish.is_none_or(|last|last.elapsed()>=Duration::from_millis(150)){
                     queue_for_worker.publish_work_preview(&work.id,&work.assignment.node_id,&part.text,&part.reasoning,&part.tool_activity,&part.ui_tools,part.phase);
@@ -100,6 +102,7 @@ fn finish_local(queue:&Queue,id:&str,node:&str,adapter:&str,result:Result<io::Re
         // Once the worker starts, even an ordinary I/O error can follow
         // a committed mutation or owner-approved MCP side effect. Do not
         // release this assignment as a normal failed/retryable task.
+        Ok(Err(error)) if super::pi_runner::settled_cancellation(&error)=>queue.record_cancelled(id,node),
         Ok(Err(error)) if super::pi_runner::settled_loop(&error)=>queue.record_api(id,node,false,json!({"adapter":adapter,"reason":"model_loop"}),Some(error.to_string())),
         Ok(Err(error)) if super::pi_runner::settled_tool_rejection(&error)=>queue.record_api(id,node,false,json!({"adapter":adapter,"reason":"invalid_tool_batch"}),Some(error.to_string())),
         Ok(Err(error)) if super::pi_broker::settled_idle(&error)=>queue.record_api(id,node,false,json!({"adapter":adapter,"reason":"inference_idle"}),Some(error.to_string())),
@@ -107,6 +110,7 @@ fn finish_local(queue:&Queue,id:&str,node:&str,adapter:&str,result:Result<io::Re
         Err(_)=>queue.unknown(id,"Client worker terminated unexpectedly; inspect local files before owner resolution. Do not replay."),
     };
     queue.clear_progress(id);
+    queue.clear_stop(id);
     recorded
 }
 
