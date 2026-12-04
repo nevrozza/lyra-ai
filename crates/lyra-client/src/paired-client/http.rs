@@ -977,7 +977,7 @@ fn active_external_workers(state:&StateData)->BTreeSet<String>{
 }
 
 async fn cancel_client_assignment(State(state):State<Shared>,Json(input):Json<QueueTask>)->Result<StatusCode,ApiError>{
-    state.queue.cancel(&input.task_id).map_err(failed)?;
+    state.queue.request_cancel(&input.task_id).map_err(failed)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
