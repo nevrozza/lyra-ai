@@ -7,7 +7,6 @@ import type { ModelActivity } from '../state/model-activity';
 import { useEstimate, useModelMutation, useModelRecord } from '../state/model-data';
 import { QueryState } from '../components/QueryState';
 import { Switch } from '../components/Switch';
-import { ThinkingControl } from '../components/ThinkingControl';
 import { usePanelCollapse } from '../components/PanelCollapse';
 
 const presets = [2048, 4096, 8192, 16384, 32768, 65536, 131072];
@@ -94,7 +93,7 @@ export function ModelDetails({ name, data, run }: { name: string; data: Metrics;
         </form>
       </details><div className="model-code-mode-setting">
         <Switch label="Code Mode" help="Группирует и фильтрует вызовы инструментов в локальном Work. Обычные инструменты остаются доступны. Применяется со следующего запуска." checked={Boolean(saved.code_mode)} disabled={blocked} onChange={value=>void action.perform(rs?modelPrefix(name)+'/preferences':'/model/code-mode',rs?{model:name,code_mode:value}:{enabled:value},name)}/>
-      </div><ThinkingControl model={name} disabled={blocked}/></>}
+      </div></>}
     </QueryState>
     <section className="model-memory"><div className="model-memory-heading"><h3>Память модели</h3><span className="model-memory-status secondary"><span className="model-dot" data-state={state} aria-hidden="true"/>{state==='loading'?'Загружается':loaded?'В памяти':installed?'Не загружена':'Нет связи'}</span></div>
       <Switch label="Держать в памяти" checked={Boolean(loaded?.pinned)} disabled={blocked||engineBlocked||Boolean(otherPinned)} onChange={value=>void control(value?'pin':'unpin')}/>
