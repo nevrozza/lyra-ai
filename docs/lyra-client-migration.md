@@ -501,6 +501,10 @@ projects. Both sides currently need matching builds. A changed PC IP can be
 entered in the client's local owner UI without re-pairing.
 The existing ordinary Lyra launcher and legacy SSH setup are unchanged.
 
+## Multiple clients on one Compute
+
+The Compute owner can enroll up to eight clients individually using the existing one-time pairing code. Existing single-client credentials are preserved by the host store. Each device has one live epoch, independent engine-control permissions and its own read-only mirror. The owner selects the client in Projects or from its device card. All connected clients share the same physical inference admission gate; a parallel connection does not imply parallel model execution. Revoking one client closes only that device's link; a credential-store failure blocks admission for safety. Network dashboard sharing is a host-wide owner setting.
+
 ## Live compute resources on Lyra Client
 
 The authenticated compute host publishes a read-only status snapshot during

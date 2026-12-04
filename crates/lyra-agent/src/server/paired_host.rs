@@ -169,35 +169,40 @@ impl Access {
         if let Err(error) = Self::stop_locked(&mut state).await { eprintln!("Remote listener cleanup: {error}"); }
     }
 
-    pub(super) fn client_mirror(&self)->Option<Value>{self.dashboard.mirror()}
+    pub(super) async fn client_mirror(&self,device:&str)->Option<Value>{
+        let state=self.state.lock().await;
+        let (_,host)=state.identity.as_ref()?;
+        if host.pairing_status().1 || !host.paired_devices().iter().any(|id|id==device){return None}
+        self.dashboard.mirror(device)
+    }
 
     pub(super) async fn status(&self) -> Value {
         let mut state = self.state.lock().await;
         if state.running.as_ref().is_some_and(|run| run.task.is_finished()) {
             if let Err(error) = Self::stop_locked(&mut state).await { state.error = Some(error.to_string()); }
         }
-        let (paired, blocked, engine_control) = state.identity.as_ref().map_or((false, false, false), |(_, host)| {
-            let (paired, blocked) = host.pairing_status();
-            (paired, blocked, host.engine_control_enabled())
-        });
+        let (paired, blocked) = state.identity.as_ref().map_or((false,false), |(_,host)|host.pairing_status());
         let transport = state.running.as_ref().map_or("stopped", |run| match &*run.status.borrow() {
             HostStatus::Listening => "listening",
             HostStatus::Authenticating => "authenticating",
-            HostStatus::Authenticated { .. } => "authenticated",
+            HostStatus::Authenticated => "authenticated",
             HostStatus::Stopped => "stopped",
         });
-        let device = state.identity.as_ref().and_then(|(_, host)| host.paired_device_id());
-        let device_name = device.as_deref().and_then(|id| {
-            let path = self.data.join("paired-projects").join(id).join("device-name.json");
-            let name: String = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
-            lyra_protocol::client_link::valid_device_name(&name).then_some(name)
-        });
-        let epoch = device.as_deref().and_then(|id| self.dashboard.epoch_for(id));
+        let devices=state.identity.as_ref().map_or_else(Vec::new,|(_,host)|host.paired_devices().into_iter().map(|id|{
+            let path=self.data.join("paired-projects").join(&id).join("device-name.json");
+            let name=std::fs::read(path).ok().and_then(|bytes|serde_json::from_slice::<String>(&bytes).ok())
+                .filter(|name|lyra_protocol::client_link::valid_device_name(name));
+            let epoch=if blocked{None}else{self.dashboard.epoch_for(&id)};
+            json!({"device_id":id,"device_name":name,"dashboard_epoch":epoch,"client_ready":epoch.is_some(),
+                "engine_control":host.engine_control_for(&id)})
+        }).collect::<Vec<_>>());
+        let ready=devices.iter().any(|d|d["client_ready"]==true);
+        let capacity=lyra_protocol::client_tls::MAX_PAIRED_CLIENTS;
         let code = state.identity.as_ref().and_then(|(_, host)| host.code_status())
             .map(|(code, expires_seconds, attempts)| json!({"code": code, "expires_seconds": expires_seconds, "attempts": attempts}));
         json!({"enabled": state.running.is_some(), "endpoint": state.config.endpoint,
-            "paired": paired, "blocked": blocked, "engine_control": engine_control,
-            "transport": transport, "dashboard_epoch": epoch, "device_id": device, "device_name": device_name, "client_ready": epoch.is_some(), "pairing_code": code,
+            "paired": paired, "blocked": blocked, "devices": devices, "capacity":capacity,
+            "transport": transport, "client_ready": ready, "pairing_code": code,
             "error": state.error})
     }
 
@@ -215,24 +220,23 @@ impl Access {
         if let Some((_, host)) = &state.identity { host.cancel_offer(); }
     }
 
-    pub(super) async fn revoke(&self) -> io::Result<()> {
+    pub(super) async fn revoke(&self, device:Option<String>) -> io::Result<()> {
         let mut state = self.state.lock().await;
         let (store, host) = self.identity(&mut state)?;
-        host.revoke(|| store.clear())
+        match device { Some(id)=>host.revoke_device(&id,||store.clear_device(&id)), None=>host.revoke_all(||store.clear()) }
     }
 
-    pub(super) async fn engine_control(&self, enabled: bool) -> io::Result<()> {
+    pub(super) async fn engine_control(&self, device:&str, enabled: bool) -> io::Result<()> {
         let mut state = self.state.lock().await;
         let (_, host) = self.identity(&mut state)?;
-        host.set_engine_control(enabled)
+        host.set_engine_control(device,enabled)
     }
 
     pub(super) async fn network_status(&self) -> Value {
         let state = self.state.lock().await;
         let available = state.running.as_ref().is_some_and(|run| !run.task.is_finished());
         let enabled = available && state.identity.as_ref().is_some_and(|(_, host)| host.viewer_enabled());
-        let connected = state.identity.as_ref().and_then(|(_, host)| host.paired_device_id())
-            .is_some_and(|device| self.dashboard.epoch_for(&device).is_some());
+        let connected = state.identity.as_ref().is_some_and(|(_,host)|host.paired_devices().iter().any(|device|self.dashboard.epoch_for(device).is_some()));
         json!({"available": available, "enabled": enabled, "connected": connected})
     }
 
@@ -243,7 +247,7 @@ impl Access {
         }
         let (_, host) = state.identity.as_ref().ok_or((axum::http::StatusCode::CONFLICT, "No host identity"))?;
         host.set_viewer_enabled(enabled);
-        let connected = host.paired_device_id().is_some_and(|device| self.dashboard.epoch_for(&device).is_some());
+        let connected = host.paired_devices().iter().any(|device|self.dashboard.epoch_for(device).is_some());
         Ok(json!({"available": true, "enabled": host.viewer_enabled(), "connected": connected}))
     }
 
@@ -389,7 +393,7 @@ async fn serve_epoch(mut link: HostLink, data: &Path, host: Arc<Host>, local: &A
         }
     }
     // Never close the local App on client disconnect. Stop the one stream
-    // and drain its real engine admission before accepting another epoch.
+    // and drain its real engine admission before accepting another epoch for this device.
     handle.close();
     text_stream.take();
     background.abort_all();

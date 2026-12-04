@@ -177,14 +177,11 @@ where
 pub enum HostStatus {
     Listening,
     Authenticating,
-    Authenticated { device_id: String },
+    Authenticated,
     Stopped,
 }
 
-/// Run an explicitly owner-bound listener. It accepts at most one socket
-/// into application memory at a time, and holds the authenticated host
-/// lease until its handler has completed cleanup. The kernel backlog and
-/// TLS admission are not a general denial-of-service defense.
+/// Bound authentication attempts independently of the active device leases.
 pub async fn run_host<F, Fut>(
     listener: TcpListener,
     host: Arc<Host>,
@@ -195,17 +192,23 @@ pub async fn run_host<F, Fut>(
 ) -> io::Result<()>
 where
     F: FnMut(HostLink) -> Fut,
-    Fut: Future<Output = io::Result<()>>,
+    Fut: Future<Output = io::Result<()>> + Send + 'static,
 {
+    let (shutdown, shutdown_rx) = watch::channel(false);
+    let mut tasks = tokio::task::JoinSet::new();
     let result = async {
         loop {
-            status.send_replace(HostStatus::Listening);
+            status.send_replace(if tasks.is_empty() { HostStatus::Listening } else { HostStatus::Authenticated });
             let socket = tokio::select! {
                 biased;
                 _ = stopped(&mut stop) => return Ok(()),
-                result = listener.accept() => result?.0,
+                joined = tasks.join_next(), if !tasks.is_empty() => {
+                    if let Some(result) = joined { result.map_err(io::Error::other)??; }
+                    continue;
+                }
+                result = listener.accept(), if tasks.len() < crate::client_tls::MAX_PAIRED_CLIENTS => result?.0,
             };
-            status.send_replace(HostStatus::Authenticating);
+            if tasks.is_empty() { status.send_replace(HostStatus::Authenticating); }
             let link = tokio::select! {
                 biased;
                 _ = stopped(&mut stop) => return Ok(()),
@@ -214,11 +217,12 @@ where
             match link {
                 Ok(link) => {
                     let handle = link.handle();
+                    let future = handler(link);
+                    let mut cancelled = shutdown_rx.clone();
                     connection_log("host: authenticated");
-                    status.send_replace(HostStatus::Authenticated { device_id: link.device_id().to_owned() });
-                    drive(handle, &mut stop, handler(link)).await?;
+                    tasks.spawn(async move { drive(handle, &mut cancelled, future).await });
                 }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => { connection_log("host: authentication busy"); },
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {},
                 Err(error) => {
                     connection_log(&format!("host: authentication failed: {:?}", error.kind()));
                     if !delay(&mut stop, Duration::from_secs(1)).await { return Ok(()); }
@@ -226,6 +230,12 @@ where
             }
         }
     }.await;
+    shutdown.send_replace(true);
+    let mut result = result;
+    while let Some(joined) = tasks.join_next().await {
+        let drained = joined.map_err(io::Error::other).and_then(|value|value);
+        if result.is_ok() { result = drained; }
+    }
     status.send_replace(HostStatus::Stopped);
     result
 }

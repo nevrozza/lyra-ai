@@ -1,7 +1,7 @@
 //! TLS transport authentication for the paired-client link. No listener or
 //! file access is created here. The owner provisions/persists identity and
 //! credentials in private storage via the explicit integration boundary.
-use std::{io, net::SocketAddr, sync::{Arc, Mutex}, time::{Duration, Instant}};
+use std::{collections::BTreeMap,io, net::SocketAddr, sync::{Arc, Mutex}, time::{Duration, Instant}};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -331,60 +331,64 @@ pub async fn connect(peer: &Peer, token: &Token) -> io::Result<Link> {
     }).await
 }
 
+pub const MAX_PAIRED_CLIENTS: usize = 8;
+
+struct Device {
+    token: Token,
+    slot: Arc<Semaphore>,
+    revoked: Option<watch::Sender<bool>>,
+    engine_control: bool,
+}
+
+impl Device {
+    fn new(token: Token) -> Self {
+        Self { token, slot: Arc::new(Semaphore::new(1)), revoked: None, engine_control: false }
+    }
+}
+
 struct State {
     offer: Option<Offer>,
     short_offer: Option<ShortOffer>,
-    token: Option<Token>,
-    revoked: Option<watch::Sender<bool>>,
+    devices: BTreeMap<String, Device>,
     blocked: bool,
-    engine_control: bool,
     viewer_enabled: bool,
     next_attempt: Option<Instant>,
 }
 
-/// One locally paired client and one active connection. The listener must
-/// separately bound socket admission. One handshake is allowed at a time
-/// and attempts are globally spaced by at least one second. It must
-/// also use owner-private durable storage for persistence callbacks.
+/// Serialize authentication attempts, not authenticated connections. Each
+/// enrolled device owns a separate connection lease until its epoch drains.
 pub struct Host {
     identity: Identity,
     state: Mutex<State>,
-    slot: Arc<Semaphore>,
+    handshake: Arc<Semaphore>,
 }
 
 impl Host {
-    pub fn new(identity: Identity, token: Option<Token>) -> Self {
+    pub fn new(identity: Identity, tokens: Vec<Token>) -> Self {
+        assert!(tokens.len() <= MAX_PAIRED_CLIENTS);
+        let devices = tokens.into_iter().map(|token| (token.device_id(), Device::new(token))).collect();
         Self {
             identity,
-            state: Mutex::new(State { offer: None, short_offer: None, token, revoked: None, blocked: false, engine_control: false, viewer_enabled: false, next_attempt: None }),
-            slot: Arc::new(Semaphore::new(1)),
+            state: Mutex::new(State { offer: None, short_offer: None, devices, blocked: false, viewer_enabled: false, next_attempt: None }),
+            handshake: Arc::new(Semaphore::new(1)),
         }
     }
 
-    /// Local owner state only; never expose credentials or pending secrets.
     pub fn pairing_status(&self) -> (bool, bool) {
         let state = self.state.lock().expect("host auth");
-        (state.token.is_some(), state.blocked)
+        (!state.devices.is_empty(), state.blocked)
     }
 
-    /// Non-secret stable enrollment identifier for owner-local history routing.
-    pub fn paired_device_id(&self) -> Option<String> {
-        let state = self.state.lock().expect("host auth");
-        if state.blocked { return None; }
-        state.token.as_ref().map(|token| token.device_id())
+    pub fn paired_devices(&self) -> Vec<String> {
+        self.state.lock().expect("host auth").devices.keys().cloned().collect()
     }
 
-    /// Separate, process-lifetime permission, granted only by the PC owner.
-    pub fn set_engine_control(&self, enabled: bool) -> io::Result<()> {
+    /// Separate process-lifetime permission for the selected device only.
+    pub fn set_engine_control(&self, device_id: &str, enabled: bool) -> io::Result<()> {
         let mut state = self.state.lock().expect("host auth");
-        if enabled && (state.blocked || state.token.is_none()) { return Err(denied()); }
-        state.engine_control = enabled;
+        if state.blocked { return Err(denied()); }
+        state.devices.get_mut(device_id).ok_or_else(denied)?.engine_control = enabled;
         Ok(())
-    }
-
-    pub fn engine_control_enabled(&self) -> bool {
-        let state = self.state.lock().expect("host auth");
-        state.engine_control && !state.blocked && state.token.is_some()
     }
 
     pub fn set_viewer_enabled(&self, enabled: bool) {
@@ -398,21 +402,18 @@ impl Host {
 
     pub fn viewer_enabled_for(&self, device_id: &str) -> bool {
         let state = self.state.lock().expect("host auth");
-        state.viewer_enabled && !state.blocked
-            && state.token.as_ref().is_some_and(|token| token.device_id() == device_id)
+        state.viewer_enabled && !state.blocked && state.devices.contains_key(device_id)
     }
 
     pub fn engine_control_for(&self, device_id: &str) -> bool {
         let state = self.state.lock().expect("host auth");
-        state.engine_control && !state.blocked
-            && state.token.as_ref().is_some_and(|token| token.device_id() == device_id)
+        !state.blocked && state.devices.get(device_id).is_some_and(|device| device.engine_control)
     }
 
-    /// The caller invokes this only on explicit local owner action. Pairing
-    /// a replacement client requires revoking the old identity first.
+    /// Only explicit owner actions create offers; enrollment is bounded.
     pub fn offer(&self, endpoint: SocketAddr) -> io::Result<String> {
         let mut state = self.state.lock().expect("host auth");
-        if state.blocked || state.token.is_some() { return Err(denied()); }
+        if state.blocked || state.devices.len() >= MAX_PAIRED_CLIENTS { return Err(denied()); }
         let offer = Offer::new(endpoint, fingerprint(&self.identity.certificate))?;
         let bundle = serde_json::to_string(&PairingWire { version: VERSION,
             offer: offer.copy_bundle()?, certificate_der: URL_SAFE_NO_PAD.encode(&self.identity.certificate) })?;
@@ -424,7 +425,7 @@ impl Host {
 
     pub fn offer_code(&self) -> io::Result<(String, u64, u8)> {
         let mut state = self.state.lock().expect("host auth");
-        if state.blocked || state.token.is_some() { return Err(denied()); }
+        if state.blocked || state.devices.len() >= MAX_PAIRED_CLIENTS { return Err(denied()); }
         let offer = ShortOffer::new()?;
         let view = offer.view().ok_or_else(denied)?;
         state.offer = None;
@@ -434,7 +435,7 @@ impl Host {
 
     pub fn code_status(&self) -> Option<(String, u64, u8)> {
         let state = self.state.lock().expect("host auth");
-        if state.blocked || state.token.is_some() { return None; }
+        if state.blocked || state.devices.len() >= MAX_PAIRED_CLIENTS { return None; }
         state.short_offer.as_ref()?.view()
     }
 
@@ -446,16 +447,35 @@ impl Host {
         state.short_offer = None;
     }
 
-    /// Revoke in memory even if disk clearing fails. The owner must resolve
-    /// a persistence failure before restarting, or the old token could reload.
-    pub fn revoke(&self, clear: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    /// Revoke one device without touching other grants or active links.
+    /// On a durable storage failure, fail closed for the whole host.
+    pub fn revoke_device(&self, id: &str, clear: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+        let mut state = self.state.lock().expect("host auth");
+        if state.blocked { return Err(denied()); }
+        let device = state.devices.remove(id).ok_or_else(denied)?;
+        if let Some(revoked) = device.revoked { revoked.send_replace(true); }
+        if let Err(error) = clear() {
+            state.blocked = true;
+            state.offer = None;
+            state.short_offer = None;
+            for device in state.devices.values_mut() {
+                device.engine_control = false;
+                if let Some(revoked) = device.revoked.take() { revoked.send_replace(true); }
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Explicit owner reset also recovers a blocked credential store.
+    pub fn revoke_all(&self, clear: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
         let mut state = self.state.lock().expect("host auth");
         state.offer = None;
         state.short_offer = None;
-        state.token = None;
-        state.engine_control = false;
         state.viewer_enabled = false;
-        if let Some(revoked) = state.revoked.take() { revoked.send_replace(true); }
+        for (_, device) in std::mem::take(&mut state.devices) {
+            if let Some(revoked) = device.revoked { revoked.send_replace(true); }
+        }
         state.blocked = true;
         clear()?;
         state.blocked = false;
@@ -467,7 +487,7 @@ impl Host {
         mut socket: TcpStream,
         persist: impl FnOnce(&Token) -> io::Result<()>,
     ) -> io::Result<HostLink> {
-        let permit = self.slot.clone().try_acquire_owned().map_err(|_| denied())?;
+        let _handshake = self.handshake.clone().try_acquire_owned().map_err(|_| denied())?;
         {
             let mut state = self.state.lock().expect("host auth");
             let now = Instant::now();
@@ -494,7 +514,7 @@ impl Host {
             let code_generation = if matches!(&request.kind, Kind::EnrollCode) {
                 let (code, generation) = {
                     let mut state = self.state.lock().expect("host auth");
-                    if state.blocked || state.token.is_some() { return Err(denied()); }
+                    if state.blocked || state.devices.len() >= MAX_PAIRED_CLIENTS { return Err(denied()); }
                     state.short_offer.as_mut().ok_or_else(denied)?.begin()?
                 };
                 let code = zeroize::Zeroizing::new(code);
@@ -507,11 +527,11 @@ impl Host {
                 verify_proof(&key, &binding, true, &confirmation.proof)?;
                 Some(generation)
             } else { None };
-            let (reply, device_id, mut revoked) = {
+            let (reply, device_id, permit, mut revoked) = {
                 let mut state = self.state.lock().expect("host auth");
                 if state.blocked { return Err(denied()); }
-                let reply = match request.kind {
-                    Kind::Enroll | Kind::EnrollCode if state.token.is_none() => {
+                let (reply, device_id) = match request.kind {
+                    Kind::Enroll | Kind::EnrollCode if state.devices.len() < MAX_PAIRED_CLIENTS => {
                         let token = if let Some(generation) = code_generation {
                             state.short_offer.as_ref().ok_or_else(denied)?.consume(&generation)?;
                             Token::generate()?
@@ -520,23 +540,32 @@ impl Host {
                         };
                         state.offer = None;
                         state.short_offer = None;
-                        // Never acknowledge enrollment until the owner store
-                        // has durably saved the independent device token.
-                        state.blocked = true;
-                        persist(&token)?;
-                        state.blocked = false;
+                        let device_id = token.device_id();
+                        if state.devices.contains_key(&device_id) { return Err(denied()); }
+                        if let Err(error) = persist(&token) {
+                            state.blocked = true;
+                            for device in state.devices.values_mut() {
+                                device.engine_control = false;
+                                if let Some(revoked) = device.revoked.take() { revoked.send_replace(true); }
+                            }
+                            return Err(error);
+                        }
                         let reply = AuthReply::Enrolled { version: VERSION, token: token.expose() };
-                        state.token = Some(token);
-                        reply
+                        state.devices.insert(device_id.clone(), Device::new(token));
+                        (reply, device_id)
                     }
-                    Kind::Connect if state.token.as_ref().is_some_and(|token| token.matches(&request.token)) =>
-                        AuthReply::Connected { version: VERSION },
+                    Kind::Connect => {
+                        let id = state.devices.iter().find(|(_, device)| device.token.matches(&request.token))
+                            .map(|(id, _)| id.clone()).ok_or_else(denied)?;
+                        (AuthReply::Connected { version: VERSION }, id)
+                    }
                     _ => return Err(denied()),
                 };
+                let device = state.devices.get_mut(&device_id).ok_or_else(denied)?;
+                let permit = device.slot.clone().try_acquire_owned().map_err(|_| denied())?;
                 let (sender, receiver) = watch::channel(false);
-                state.revoked = Some(sender);
-                let device_id = state.token.as_ref().ok_or_else(denied)?.device_id();
-                (reply, device_id, receiver)
+                device.revoked = Some(sender);
+                (reply, device_id, permit, receiver)
             };
             tokio::select! {
                 biased;
@@ -582,7 +611,7 @@ mod pairing_proof_tests {
     use super::*;
     #[tokio::test]
     async fn discovery_does_not_create_offer_and_enrollment_requires_code() {
-        let host = Host::new(Identity::generate().unwrap(), None);
+        let host = Host::new(Identity::generate().unwrap(), vec![]);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = listener.local_addr().unwrap();
 
@@ -634,12 +663,46 @@ mod pairing_proof_tests {
         let client = client.unwrap();
         let server = server.unwrap();
         assert_eq!(client_device, host_device);
-        assert_eq!(host.paired_device_id(), host_device);
+        assert_eq!(host.paired_devices(), vec![host_device.clone().unwrap()]);
         assert_eq!(host.pairing_status(), (true, false));
         assert!(host.code_status().is_none());
         assert_eq!(Some(server.device_id().to_owned()), host_device);
         drop(client);
         drop(server);
+    }
+
+    #[tokio::test]
+    async fn two_clients_have_independent_connection_leases_and_grants() {
+        let a=Token::generate().unwrap();
+        let b=Token::generate().unwrap();
+        let host=Host::new(Identity::generate().unwrap(),vec![Token::parse(&a.expose()).unwrap(),Token::parse(&b.expose()).unwrap()]);
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer=Peer::from_der(listener.local_addr().unwrap(),host.identity.certificate_der().to_vec()).unwrap();
+        let (ca,ha)=tokio::join!(connect(&peer,&a),async{
+            host.accept(listener.accept().await.unwrap().0, |_|panic!("Unexpected enrollment")).await
+        });
+        let (ca,ha)=(ca.unwrap(),ha.unwrap());
+        tokio::time::sleep(ATTEMPT_INTERVAL+Duration::from_millis(50)).await;
+        let (cb,hb)=tokio::join!(connect(&peer,&b),async{
+            host.accept(listener.accept().await.unwrap().0, |_|panic!("Unexpected enrollment")).await
+        });
+        let (cb,hb)=(cb.unwrap(),hb.unwrap());
+        assert_ne!(ha.device_id(),hb.device_id());
+        host.set_engine_control(ha.device_id(),true).unwrap();
+        assert!(host.engine_control_for(ha.device_id()));
+        assert!(!host.engine_control_for(hb.device_id()));
+        tokio::time::sleep(ATTEMPT_INTERVAL+Duration::from_millis(50)).await;
+        let (duplicate,refused)=tokio::join!(connect(&peer,&a),async{
+            host.accept(listener.accept().await.unwrap().0, |_|panic!("Unexpected enrollment")).await
+        });
+        assert!(duplicate.is_err()&&refused.is_err());
+        let mut closed=ha.handle().closed();
+        host.revoke_device(ha.device_id(),||Ok(())).unwrap();
+        tokio::time::timeout(Duration::from_secs(2),closed.wait_for(|v|*v)).await.unwrap().unwrap();
+        assert!(!*hb.handle().closed().borrow());
+        assert_eq!(host.paired_devices(),vec![b.device_id()]);
+        assert!(!host.engine_control_for(ha.device_id()));
+        drop((ca,ha,cb,hb));
     }
 
     #[test]
