@@ -12,7 +12,7 @@ Install Node.js LTS (20.19+ or 22.12+), npm and Rust/Cargo. From the repository 
 ```sh
 npm --prefix frontend run prepare:ui
 cargo run --locked -p lyra-agent
-# Or:
+# In another terminal (both can run together):
 cargo run --locked -p lyra-client -- serve
 ```
 
@@ -21,7 +21,7 @@ automatically prepare assets. The locked build installs dependencies using
 npm ci, typechecks/builds only when inputs or outputs change and rejects
 failed builds. The installed binaries embed the assets.
 
-For development, start Lyra on loopback port 8787, then run
+For development, start Lyra Compute on loopback port 8786, then run
 `npm --prefix frontend run dev`. This Vite preview is read-only.
 `npm --prefix frontend test` runs the regression suite.
 

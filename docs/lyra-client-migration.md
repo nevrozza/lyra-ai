@@ -358,7 +358,7 @@ each command requires the owner's UI approval. Persistent native build
 outputs and unrestricted shell execution are not enabled.
 
 The local HTTP server binds only 127.0.0.1 (default port 8787; change with
-`lyra-client serve --port <port>`). The owner UI uses an ephemeral separate
+`lyra-client serve --port <port>`). Compute's loopback dashboard defaults to 8786; the authenticated pairing listener defaults to 8789 and supports 127.0.0.1 for a Client on the same PC. The owner UI uses an ephemeral separate
 bearer token in the startup URL fragment; the browser removes the fragment
 from the address bar. Do not share that URL. UI configuration is available
 only to the owner with this token. The independently persisted local MCP
