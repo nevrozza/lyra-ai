@@ -126,6 +126,17 @@ async fn browser_session(State(state):State<Shared>,headers:HeaderMap)->Result<J
 
 fn controller(state:&StateData,slot:usize)->Option<&connection::Controller>{state.controllers.get(slot)}
 fn all_controllers(state:&StateData)->impl Iterator<Item=&connection::Controller>{state.controllers.iter()}
+fn new_project_defaults(state:&StateData)->projects::NewProjectDefaults{
+    let worker_nodes=all_controllers(state).filter_map(|control|{
+        let view=control.view.borrow();
+        if view.busy||view.failed_cleanup||view.credential_error{return None}
+        view.node_id.clone()
+    }).collect();
+    let api_grants=state.api_catalog.view().as_array().into_iter().flatten().filter_map(|row|row["id"].as_str().map(str::to_owned)).collect();
+    let webui=state.webui_session.view();
+    let webui_work_grant=webui["node_id"].as_str().map(str::to_owned);
+    projects::NewProjectDefaults{worker_nodes,api_grants,webui_work_grant}
+}
 
 // Physical telemetry retains both catalogues; only executable selections are filtered.
 fn compute_callable_models(status:&Value)->Vec<String>{
@@ -319,6 +330,7 @@ async fn status(State(state): State<Shared>) -> Result<Json<Value>, ApiError> {
         "access_error": access_error,
         "workspace_access":access,
         "code_mode_enabled":state.agent_settings.code_mode_enabled(),
+        "native_checks_available":super::sandbox::backend().is_ok(),
         "projects": projects,
         "client_queue": state.queue.recent(),
         "api_connections": state.api_catalog.view(),
@@ -790,13 +802,17 @@ async fn access(State(state): State<Shared>, Json(input): Json<Access>) -> Resul
 struct AddProject {
     root: PathBuf,
     name: Option<String>,
-    #[serde(default)]
-    native_checks: bool,
+    native_checks: Option<bool>,
+    #[serde(default = "default_grant_nodes")]
+    grant_nodes:bool,
 }
+fn default_grant_nodes()->bool{true}
 
 async fn add_project(State(state): State<Shared>, Json(input): Json<AddProject>) -> Result<Json<Value>, ApiError> {
     let _admission=CONVERSATION_ADMISSION.lock().map_err(|_|failed("Conversation admission unavailable"))?;
-    let id = state.projects.add(&input.root, input.name, input.native_checks).map_err(failed)?;
+    let defaults=if input.grant_nodes{new_project_defaults(&state)}else{projects::NewProjectDefaults::default()};
+    let native_checks=input.native_checks.unwrap_or_else(||projects::default_native_checks(&input.root));
+    let id = state.projects.add(&input.root, input.name, native_checks,&defaults).map_err(failed)?;
     Ok(Json(json!({"client_id":id})))
 }
 
@@ -897,7 +913,7 @@ struct ProjectDecision { allow: bool }
 
 async fn project_decision(State(state): State<Shared>, Path(id): Path<String>, Json(input): Json<ProjectDecision>) -> Result<StatusCode, ApiError> {
     let _admission=CONVERSATION_ADMISSION.lock().map_err(|_|failed("Conversation admission unavailable"))?;
-    state.projects.decide(&id, input.allow).map_err(failed)?;
+    state.projects.decide(&id, input.allow,&new_project_defaults(&state)).map_err(failed)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -961,7 +977,7 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(mut message):
     if let Some(mut reply) = lyra_protocol::mcp::metadata(&message, true, || {
         let mut instructions = String::from(lyra_protocol::orchestrator_skill::INSTRUCTIONS);
         instructions.push_str("\nCLIENT_HUB: Client owns projects, groups, chats, messages and grants. list_projects and list_execution_nodes work offline. Use inspect with exact node_id. API inspection reports discovered models, not GPU or Auto evidence. Use relative paths and guarded workspace tools. Native checks require owner permission; denied or uncertain operations must not be replayed.");
-        instructions.push_str("\nThe orchestrator owns cross-node scheduling: inspect project policy, live node schedule and model evidence; explicitly assign independent branches to distinct eligible nodes and create one Client chat group with parallel:true and real after dependencies between its initial messages. A ready connection is not necessarily idle. Client enforces admission, FIFO and file safety; it never chooses a substitute model or node.\nPaired workflow: register_project registers the exact current user-authorized project directory on Client. Use register_project with create:true to create a missing project directory without a separate approval (existing parent required). Existing unregistered folders require owner approval. Registering a folder does not authorize any node, including the first Compute. The owner must grant each intended node explicitly. Use create_chat_group with stable client_project_id and group_id, and project_ids on execution_nodes. Read and await groups or messages using their original conversation IDs. Continue a chat with send_chat_message. Never send project work to Compute directly. If a local execution is uncertain, establish actual project-file and tool effects through authorized MCP evidence and targeted project inspection before using resolve_chat_message; if evidence is missing, leave it unresolved and ask the owner. Never inspect Lyra internal files or its UI directly; project verification with filesystem, terminal or browser is permitted. Never replay the original message. Do not retry denied or unavailable access without owner authorization. Read project node_duties as optional routing guidance, not permissions. Open WebUI Work requires its project Work grant and a verified exact model. Client owns Pi, skills, MCP and conversation groups; Compute provides inference. Use explicit review/fix dependencies, no host retry or reconcile tools. Read the local orchestrator guide for the exact workflow.");
+        instructions.push_str("\nThe orchestrator owns cross-node scheduling: inspect project policy, live node schedule and model evidence; explicitly assign independent branches to distinct eligible nodes and create one Client chat group with parallel:true and real after dependencies between its initial messages. A ready connection is not necessarily idle. Client enforces admission, FIFO and file safety; it never chooses a substitute model or node.\nPaired workflow: register_project registers the exact current user-authorized project directory on Client. Use register_project with create:true to create a missing project directory without a separate approval (existing parent required). Existing unregistered folders require owner approval. New projects default to access for already configured nodes; existing grants remain unchanged. Check actual saved project grants, never assume that pairing or registration grants a particular node. Use create_chat_group with stable client_project_id and group_id, and project_ids on execution_nodes. Read and await groups or messages using their original conversation IDs. Continue a chat with send_chat_message. Never send project work to Compute directly. If a local execution is uncertain, establish actual project-file and tool effects through authorized MCP evidence and targeted project inspection before using resolve_chat_message; if evidence is missing, leave it unresolved and ask the owner. Never inspect Lyra internal files or its UI directly; project verification with filesystem, terminal or browser is permitted. Never replay the original message. Do not retry denied or unavailable access without owner authorization. Read project node_duties as optional routing guidance, not permissions. Open WebUI Work requires its project Work grant and a verified exact model. Client owns Pi, skills, MCP and conversation groups; Compute provides inference. Use explicit review/fix dependencies, no host retry or reconcile tools. Read the local orchestrator guide for the exact workflow.");
         instructions
     }) {
         if message["method"] == "tools/list" {
@@ -1388,7 +1404,7 @@ fn list_client_projects(state:&StateData,message:&Value)->Response{
 fn registration_tool() -> Value {
     json!({
         "name":"register_project",
-        "description":"Register the exact user-authorized directory on this local workspace device. Set create:true to create and register a new missing directory under an existing parent without separate approval. Existing unregistered directories require owner approval. No native command permission is granted automatically. Return stable client_project_id; node access is a separate explicit grant. Do not retry denied requests.",
+        "description":"Register the exact user-authorized directory on this local workspace device. Set create:true to create and register a new missing directory under an existing parent without separate approval. Existing unregistered directories require owner approval. New projects default to granting currently configured nodes (including external APIs and Open WebUI Chat + Work) and enabling supported sandbox checks. Individual commands still require owner approval. Existing project grants never change on registration. Return stable client_project_id; check actual saved node grants. Do not retry denied requests.",
         "inputSchema":{"type":"object","properties":{
             "root":{"type":"string","description":"Exact absolute local directory authorized by the user"},
             "name":{"type":"string","description":"Optional display name for a new project"},
@@ -1415,7 +1431,7 @@ fn register_project(state: &StateData, message: &Value) -> Response {
             return Err("Resolve the previous workspace cleanup before creating a project".into());
         }
         let _admission=CONVERSATION_ADMISSION.lock().map_err(|_|"Conversation admission unavailable")?;
-        state.projects.request(&input.root,input.name,input.create).map_err(|error|error.to_string())
+        state.projects.request(&input.root,input.name,input.create,&new_project_defaults(state)).map_err(|error|error.to_string())
     })();
     let (text, is_error) = match result {
         Ok(value) => (value.to_string(), false),
