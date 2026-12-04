@@ -373,13 +373,12 @@ namespace LyraTray
                     StopFollowingLogs();
                     stage = Stage.Ready;
                     timer.Interval = 2000;
-                    bool firstStart = !hasReachedReady;
                     hasReachedReady = true;
                     EnsureTray();
                     MarkLauncherReady();
                     Console.WriteLine("Ready: " + dashboard);
                     RefreshTray();
-                    OpenDashboard(installedOnly: firstStart);
+                    // Opening the browser is an explicit tray action.
                 }
                 if (!openingDashboard && dashboardActivation != null && dashboardActivation.WaitOne(0)) OpenDashboard();
                 if (stage == Stage.Ready)
@@ -682,7 +681,7 @@ namespace LyraTray
             return null;
         }
 
-        private async void OpenDashboard(bool installedOnly = false)
+        private async void OpenDashboard()
         {
             if (openingDashboard || quitting || switching || checkingUpdate) return;
             if (stage != Stage.Ready) {
@@ -694,33 +693,12 @@ namespace LyraTray
             RefreshTray();
             try
             {
-                string appName = InstalledDashboard.AppName(dashboard);
-                IntPtr window = await Task.Run(() => InstalledDashboard.FindWindow(appName));
+                IntPtr window = await Task.Run(() => BrowserTab.SelectExisting("Lyra Compute"));
                 if (stopped || quitting || switching || stage != Stage.Ready) return;
-                bool installedDashboard = window != IntPtr.Zero;
-                if (installedOnly && installedDashboard) return;
-                if (!installedDashboard)
-                {
-                    bool launched = await Task.Run(() => InstalledDashboard.TryLaunch(appName));
-                    if (stopped || quitting || switching || stage != Stage.Ready) return;
-                    if (launched)
-                    {
-                        dashboardOpened = true;
-                        lastDashboardLaunch = Stopwatch.GetTimestamp();
-                        return;
-                    }
-                    if (installedOnly) return;
-                    window = await Task.Run(() => BrowserTab.SelectExisting());
-                }
-                if (stopped || quitting || switching || stage != Stage.Ready) return;
-                if (window != IntPtr.Zero)
+                if(window != IntPtr.Zero)
                 {
                     BrowserTab.Activate(window);
-                    if (!dashboardOpened)
-                    {
-                        await Task.Delay(120);
-                        if (!stopped && !quitting && !switching && stage == Stage.Ready) dashboardOpened = BrowserTab.RefreshOnFirstOpen(window, installedDashboard);
-                    }
+                    dashboardOpened = true;
                     return;
                 }
                 using (Process.Start(new ProcessStartInfo(dashboard) { UseShellExecute = true })) { }
