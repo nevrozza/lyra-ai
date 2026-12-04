@@ -224,7 +224,7 @@ fn file_previews_are_bounded_and_exclude_external_arguments(){
 fn confirmed_previews(out:&mut Output,message:&Value,round:usize){
     // A provider error may finalize an assistant message with empty or
     // incomplete content. Never erase already observed streaming evidence.
-    if matches!(message["stopReason"].as_str(),Some("error"|"aborted")|None){
+    if matches!(message["stopReason"].as_str(),Some("error"|"aborted")){
         for (index,block) in message["content"].as_array().into_iter().flatten().enumerate(){
             if let Some(kind @ ("thinking"|"text"))=block["type"].as_str(){
                 if let Some(body)=block[kind].as_str().filter(|s|!s.is_empty()){
