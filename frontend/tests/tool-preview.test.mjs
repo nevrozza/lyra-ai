@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {partialString,savedPreview,livePreview,actionLabel} from '../src/state/tool-preview.ts';
+import {partialString,savedPreview,livePreview,actionLabel,toolExecutionDuration} from '../src/state/tool-preview.ts';
 import {contextLabel,taskDetailLines} from '../src/state/task-details.ts';
 test('decodes partial file contents without interpreting JSON as commands',()=>{
  assert.equal(partialString('{"content":"line\\nnext','content'),'line\nnext');
@@ -34,3 +34,10 @@ test('live edit follows the newest replacement field',()=>{
 });
 
 test('compact action labels preserve recognizable purpose',()=>{assert.equal(actionLabel('write'),'Запись файла');assert.equal(actionLabel('run_sandboxed_check'),'Проверка проекта');assert.equal(actionLabel('finish_task'),'Завершение задачи');assert.equal(actionLabel('custom_tool'),'Действие · custom_tool');});
+
+test('tool execution time is compact and missing measurements are not invented',()=>{
+ assert.equal(toolExecutionDuration(0),'0 мс');
+ assert.equal(toolExecutionDuration(124),'124 мс');
+ assert.equal(toolExecutionDuration(2400),'2,4 с');
+ for(const value of [undefined,null,NaN,Infinity,-1])assert.equal(toolExecutionDuration(value),undefined);
+});

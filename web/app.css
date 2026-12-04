@@ -288,7 +288,7 @@ h2 { min-width: 0; font-size: 1rem; font-weight: 650; line-height: 1.35; letter-
 .tool-diff-part[data-side="after"] { background: #223326; color: #bddcb2; }
 .project-tool .tool-diff-part pre { background: transparent; color: inherit; white-space: pre; overflow-wrap: normal; max-height: 220px; tab-size: 4; }
 .tool-diff > p { margin: 0; padding: 5px 9px; font-size: .72rem; }
-.tool-technical { border-top: 1px solid var(--line); padding-top: 5px; min-width: 0; }
+.tool-technical { min-width: 0; }
 .tool-technical > summary { cursor: pointer; color: var(--muted); font-size: .71rem; }
 .tool-technical > summary:hover { color: #dce0e3; }
 .tool-technical-content { display: grid; gap: 8px; margin-top: 7px; }
