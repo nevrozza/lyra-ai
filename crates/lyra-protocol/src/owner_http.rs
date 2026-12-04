@@ -1,24 +1,48 @@
 //! Common loopback owner UI boundary. An owner URL has a separate ephemeral
 //! bearer secret in the fragment, never sent to the server or compute peer.
-use std::{io::{self, IsTerminal}, net::SocketAddr};
+use std::{io::{self, IsTerminal}, net::SocketAddr, sync::Mutex, time::{Duration,Instant}};
 use axum::{http::{HeaderMap, StatusCode, Method, header}, extract::Request, response::{Response, IntoResponse}};
 use crate::client_pairing::Token;
 
 pub struct Owner {
     host: String,
     token: Token,
+    browser_ticket: Mutex<Option<(Token,Instant)>>,
 }
 
 impl Owner {
     pub fn new(address: SocketAddr) -> io::Result<Self> {
         if !address.ip().is_loopback() { return Err(io::Error::other("Owner UI must bind loopback")); }
-        Ok(Self { host: address.to_string(), token: Token::generate()? })
+        Ok(Self { host: address.to_string(), token: Token::generate()?, browser_ticket: Mutex::new(None) })
     }
 
     pub fn host(&self) -> &str { &self.host }
 
     pub fn private_url(&self) -> String {
         format!("http://{}/#{}", self.host, self.token.expose())
+    }
+
+    /// One-use, short-lived launch capability for the default browser. The
+    /// persistent owner credential never enters the browser launch command.
+    pub fn browser_url(&self) -> io::Result<String> {
+        let ticket=Token::generate()?;
+        let url=format!("http://{}/#launch={}",self.host,ticket.expose());
+        *self.browser_ticket.lock().map_err(|_|io::Error::other("Browser ticket unavailable"))?=
+            Some((ticket,Instant::now()+Duration::from_secs(60)));
+        Ok(url)
+    }
+
+    pub fn redeem_browser_ticket(&self, headers:&HeaderMap) -> Result<String,StatusCode> {
+        let origin=format!("http://{}",self.host);
+        if headers.get(header::HOST).and_then(|v|v.to_str().ok())!=Some(self.host.as_str()) ||
+            !headers.get(header::ORIGIN).is_some_and(|v|v.as_bytes()==origin.as_bytes()) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let mut pending=self.browser_ticket.lock().map_err(|_|StatusCode::INTERNAL_SERVER_ERROR)?;
+        let (ticket,deadline)=pending.as_ref().ok_or(StatusCode::UNAUTHORIZED)?;
+        if Instant::now()>=*deadline || !authorized(headers,ticket) { return Err(StatusCode::UNAUTHORIZED); }
+        *pending=None;
+        Ok(self.token.expose())
     }
 
     pub fn print_url(&self, name: &str) {
@@ -91,4 +115,22 @@ pub fn protect(mut response: Response) -> Response {
     headers.insert(header::CONTENT_SECURITY_POLICY, header::HeaderValue::from_static(
         "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"));
     response
+}
+
+#[cfg(test)]
+mod browser_tests {
+    use super::*;
+    #[test]
+    fn ticket_requires_same_origin_and_is_consumed_once() {
+        let owner=Owner::new("127.0.0.1:8787".parse().unwrap()).unwrap();
+        let launch=owner.browser_url().unwrap();
+        let ticket=launch.split("#launch=").nth(1).unwrap();
+        let mut h=HeaderMap::new();
+        h.insert(header::HOST,"127.0.0.1:8787".parse().unwrap());
+        h.insert(header::AUTHORIZATION,format!("Bearer {ticket}").parse().unwrap());
+        assert_eq!(owner.redeem_browser_ticket(&h).unwrap_err(),StatusCode::FORBIDDEN);
+        h.insert(header::ORIGIN,"http://127.0.0.1:8787".parse().unwrap());
+        assert_eq!(owner.redeem_browser_ticket(&h).unwrap(),owner.token.expose());
+        assert_eq!(owner.redeem_browser_ticket(&h).unwrap_err(),StatusCode::UNAUTHORIZED);
+    }
 }

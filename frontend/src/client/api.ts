@@ -4,13 +4,29 @@ import { ApiError } from '../api/read';
 // Do not use the Compute dashboard's fetch adapter or query cache.
 const tokenKey='lyra-owner-token';
 let ownerToken:string|null=null;
-export function initializeOwner(){
+export async function initializeOwner(){
   if(import.meta.env.DEV)return;
-  const fragment=location.hash.slice(1);
-  try{
-    if(fragment){sessionStorage.setItem(tokenKey,fragment);history.replaceState(null,'',location.pathname+location.search);}
-    ownerToken=sessionStorage.getItem(tokenKey);
-  }catch{ownerToken=fragment||null;if(fragment)history.replaceState(null,'',location.pathname+location.search);}
+  let fragment=location.hash.slice(1);
+  if(fragment){
+    history.replaceState(null,'',location.pathname+location.search);
+    if(fragment.startsWith('launch=')){
+      // A one-use launch ticket never becomes the long-lived owner token.
+      ownerToken=null;
+      try{sessionStorage.removeItem(tokenKey);}catch{}
+      try{
+        const response=await fetch('/browser-session',{method:'POST',headers:{Authorization:'Bearer '+fragment.slice(7)},cache:'no-store',redirect:'error'});
+        if(!response.ok)return;
+        const data=await response.json();
+        if(typeof data.token!=='string'||!/^[A-Za-z0-9_-]{43}$/.test(data.token))return;
+        fragment=data.token;
+      }catch{return;}
+    }
+    if(!/^[A-Za-z0-9_-]{43}$/.test(fragment))return;
+    ownerToken=fragment;
+    try{sessionStorage.setItem(tokenKey,fragment);}catch{}
+  }else{
+    try{ownerToken=sessionStorage.getItem(tokenKey);}catch{}
+  }
 }
 const readPaths=new Set(['/local/status','/local/skills','/local/skills/agents','/local/settings/mcp-servers','/local/settings/mcp-servers/status']);
 const writePaths=new Set(['/local/pi-runtime/install','/local/settings/mcp-servers/probe','/local/skills','/local/skills/agents','/local/skills/enabled','/local/skills/remove','/local/skills/upload','/local/settings/mcp-servers','/local/token','/local/engine','/local/access','/local/projects','/local/project-chat','/local/node-duties','/local/worker-grant','/local/project-parallel','/local/client-queue/cancel','/local/client-queue/abandon-api','/local/api-connections','/local/api-connections/pi-context','/local/api-connections/probe','/local/api-connections/remove','/local/api-chat','/local/webui-session','/local/webui-chat','/local/api-project-grant']);

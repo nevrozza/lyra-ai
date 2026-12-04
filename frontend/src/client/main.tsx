@@ -8,7 +8,6 @@ import {ClientApp} from './ClientApp';
 import '../../../web/app.css';
 import '../../../web/client.css';
 import '../dashboard.css';
-initializeOwner();
 function Shell(){
   const [viewer,setViewer]=useState(()=>location.pathname==='/viewer');
   useEffect(()=>{const update=()=>setViewer(location.pathname==='/viewer');window.addEventListener('popstate',update);return()=>window.removeEventListener('popstate',update);},[]);
@@ -16,4 +15,4 @@ function Shell(){
   const nodeId=new URLSearchParams(location.search).get('node')??undefined;
   return viewer?<Viewer back={()=>navigate(false)} nodeId={nodeId}/>:<ClientApp openViewer={id=>navigate(true,id)}/>;
 }
-createRoot(document.getElementById('root')!).render(<QueryClientProvider client={clientQueries}><Shell/></QueryClientProvider>);
+void initializeOwner().then(()=>createRoot(document.getElementById('root')!).render(<QueryClientProvider client={clientQueries}><Shell/></QueryClientProvider>));

@@ -53,6 +53,7 @@ fn static_routes() -> Router<Shared> {
 pub(super) fn routes(state: Shared) -> Router {
     static_routes()
         .merge(super::agent_settings::routes())
+        .route("/browser-session", post(browser_session))
         .route("/local/status", get(status))
         .route("/local/pi-runtime/install",post(install_client_pi))
         .route("/local/project-chat",post(project_chat))
@@ -90,6 +91,10 @@ async fn local_only(State(state): State<Shared>, request: Request, next: Next) -
         Ok(()) => owner_http::protect(next.run(request).await),
         Err(status) => owner_http::rejection(status),
     }
+}
+
+async fn browser_session(State(state):State<Shared>,headers:HeaderMap)->Result<Json<Value>,StatusCode>{
+    state.owner.redeem_browser_ticket(&headers).map(|token|Json(json!({"token":token})))
 }
 
 fn controller(state:&StateData,slot:usize)->Option<&connection::Controller>{state.controllers.get(slot)}
