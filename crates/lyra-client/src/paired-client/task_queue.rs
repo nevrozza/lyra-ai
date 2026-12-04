@@ -358,7 +358,7 @@ impl Queue {
                 if g.name!=name{return Err(invalid("Group ID already belongs to another group"))}
                 return Ok((chat_view(d,project,None)?,false))
             }
-            if d.deleted_groups.contains(&(project.into(),id.into())){return Err(invalid("Conversation group was deleted; use a new group ID"))}
+            if d.deleted_groups.contains(&(project.to_owned(),id.to_owned())){return Err(invalid("Conversation group was deleted; use a new group ID"))}
             if d.batches.iter().any(|b|b.input.client_project_id==project&&b.input.batch_id==id){return Err(invalid("Group ID already belongs to another group"))}
             if d.groups.len()>=MAX_CHATS{return Err(invalid("Conversation group capacity reached"))}
             d.groups.push(LocalGroup{project:project.into(),id:id.into(),name:name.into(),parallel:false,archived:false});
@@ -375,7 +375,7 @@ impl Queue {
                 if c.project!=project||c.name!=name||group.is_some_and(|g|c.group_id.as_deref()!=Some(g)){return Err(invalid("Chat ID already belongs to a different conversation"))}
                 return Ok((chat_view(d,project,Some(id))?,false))
             }
-            if d.deleted_chats.contains(&(project.into(),id.into())){return Err(invalid("Conversation was deleted; use a new chat ID"))}
+            if d.deleted_chats.contains(&(project.to_owned(),id.to_owned())){return Err(invalid("Conversation was deleted; use a new chat ID"))}
             if d.chats.len()>=MAX_CHATS{return Err(invalid("Local conversation capacity reached"))}
             if let Some(g)=group{if !chat_view(d,project,None)?["groups"].as_array().is_some_and(|groups|groups.iter().any(|row|row["id"]==g&&row["archived"]!=true)){return Err(invalid("Unknown conversation group"))}}
             d.chats.push(LocalChat{id:id.into(),project:project.into(),name:name.into(),group_id:group.map(str::to_owned),archived:false,turns:vec![]});
@@ -466,15 +466,15 @@ impl Queue {
                 d.deleted_chats.extend(chats.iter().map(|id|(project.into(),id.clone())));
                 d.deleted_groups.extend(groups.iter().map(|id|(project.into(),id.clone())));
             }
+            let removed:BTreeSet<_>=d.chats.iter().filter(|c|c.project==project&&(whole||chats.contains(&c.id))).flat_map(|c|c.turns.iter().map(|t|(t.batch_id.clone(),t.task_index))).collect();
             d.chats.retain(|c|c.project!=project||(!whole&&!chats.contains(&c.id)));
             d.groups.retain(|g|g.project!=project||(!whole&&!groups.contains(&g.id)));
-            let retained:BTreeSet<_>=d.chats.iter().filter(|c|c.project==project).flat_map(|c|c.turns.iter().map(|t|(t.batch_id.clone(),t.task_index))).collect();
-            for batch in d.batches.iter_mut().filter(|b|b.input.client_project_id==project){
+            for batch in d.batches.iter_mut().filter(|b|b.input.client_project_id==project&&(whole||groups.contains(&b.input.batch_id)||removed.iter().any(|(id,_)|id==&b.input.batch_id))){
                 let bid=batch.input.batch_id.clone();
                 let mut remap=BTreeMap::new();
                 let mut assignments=Vec::new();let mut tasks=Vec::new();
                 for (i,(a,t)) in std::mem::take(&mut batch.input.tasks).into_iter().zip(std::mem::take(&mut batch.tasks)).enumerate(){
-                    if retained.contains(&(bid.clone(),i)){
+                    if !whole&&!groups.contains(&bid)&&!removed.contains(&(bid.clone(),i)){
                         remap.insert(i,assignments.len());assignments.push(a);tasks.push(t);
                     }
                 }
