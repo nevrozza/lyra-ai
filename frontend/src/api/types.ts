@@ -84,7 +84,16 @@ export interface Snapshot {
   pinned?: boolean;
   model_error?: string;
 }
+export interface PairedDevice {
+  device_id: string;
+  device_name?: string | null;
+  dashboard_epoch?: string | null;
+  client_ready: boolean;
+  engine_control: boolean;
+}
 export interface PairStatus {
+  devices?: PairedDevice[];
+  capacity?: number;
   device_id?: string | null;
   device_name?: string | null;
   dashboard_epoch?: string | null;

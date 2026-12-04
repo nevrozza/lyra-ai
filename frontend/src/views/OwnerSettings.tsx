@@ -52,6 +52,8 @@ export function HostConnection(){
 function HostConnectionPanel(){
   const pairing=usePairing();
   const status=pairing.data;
+  const devices=status?.devices??[];
+  const capacity=status?.capacity??8;
   const launcher=useOwner<Launcher>('launcher','/local/launcher');
   const action=useOwnerMutation('pairing');
   const [preference,setPreference]=useState<Preference>();
@@ -68,7 +70,7 @@ function HostConnectionPanel(){
   const ready=ownerReady()&&!pairing.isError&&!!status&&!action.pending&&!revealing;
   const remaining=offer?Math.max(0,Math.ceil((offer.expiresAt-now)/1000)):0;
   useEffect(()=>{if(!offer)return;const timer=setInterval(()=>setNow(Date.now()),1000);return()=>clearInterval(timer);},[offer]);
-  useEffect(()=>{if(!status?.enabled||status.paired||status.blocked||!status.has_pairing_code||pairing.isError)setOffer(undefined);},[status?.enabled,status?.paired,status?.blocked,status?.has_pairing_code,pairing.isError]);
+  useEffect(()=>{if(!status?.enabled||status.blocked||!status.has_pairing_code||pairing.isError)setOffer(undefined);},[status?.enabled,status?.blocked,status?.has_pairing_code,pairing.isError]);
   useEffect(()=>{if(offer&&!remaining)setOffer(undefined);},[offer,remaining]);
   function update(patch:Partial<Preference>){
     const value={...p,...patch};setPreference(value);
@@ -80,7 +82,7 @@ function HostConnectionPanel(){
   }
   async function toggle(next:boolean){
     if(!ready||!target)return;
-    if(!next&&status?.client_ready&&!window.confirm('Отключить клиента? Его активные задачи будут остановлены.'))return;
+    if(!next&&status?.client_ready&&!window.confirm('Отключить все подключения? Активная работа клиентов будет остановлена.'))return;
     if(next&&status?.paired&&status.endpoint!==target&&!window.confirm('Адрес изменился. Возможно, потребуется обновить адрес в Lyra Client. Продолжить?'))return;
     setOffer(undefined);await action.perform('/local/remote-access',{enabled:next,endpoint:target});
   }
@@ -96,7 +98,7 @@ function HostConnectionPanel(){
       if(result.ok){await pairing.refetch();show(result.data);}
     }
   }
-  return <CollapsiblePanel name="devices" title="Устройства" bodyClass="paired-devices-body" actions={<span className="secondary">{status?.client_ready?'Клиент в сети':enabled?'Доступ включён':'Локальный режим'}</span>}><section className="device-card"><DeviceHeading kind="pc" title="Этот компьютер" subtitle="Lyra · вычислительный узел" status={enabled?'Доступ включён':'Локально'} online={enabled}/>
+  return <CollapsiblePanel name="devices" title="Устройства" bodyClass="paired-devices-body" actions={<span className="secondary">{status?.client_ready?devices.filter(d=>d.client_ready).length+' в сети':enabled?'Доступ включён':'Локальный режим'}</span>}><section className="device-card"><DeviceHeading kind="pc" title="Этот компьютер" subtitle="Lyra · вычислительный узел" status={enabled?'Доступ включён':'Локально'} online={enabled}/>
       <Switch label="Удалённые подключения" checked={enabled} disabled={!ready||!target} onChange={value=>void toggle(value)}/>
       <div className="device-fields device-endpoint"><label htmlFor="compute-remote-address">Адрес подключения</label><div className="device-address-row"><input id="compute-remote-address" type="text" readOnly value={target} placeholder="Адрес не выбран" spellCheck={false}/><button type="button" className="unload" aria-label="Копировать адрес" title="Копировать адрес" disabled={!target} onClick={()=>void navigator.clipboard.writeText(target).catch(()=>{})}><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg></button></div>
       <details className="device-certificate device-address-settings"><summary><span>Настройки подключения</span><span className="secondary">{p.mode==='auto'?'Авто':'Вручную'}</span><span className="disclosure-chevron" aria-hidden="true"/></summary>
@@ -106,15 +108,19 @@ function HostConnectionPanel(){
         <label>Порт<input type="number" min={1} max={65535} value={p.port} disabled={!ready||enabled} onChange={e=>update({port:e.target.value})}/></label></>}
         </div></details>
       {!target&&!enabled&&<p className="secondary">Выбери приватный IPv4 и порт вручную, если автоопределение недоступно.</p>}</div></section>
-      <section className="device-card"><DeviceHeading kind="client" title="Lyra Client" subtitle={status?.device_name||'Подключи ноутбук к Lyra'} status={status?.blocked?'Заблокирован':status?.client_ready?'Подключён':status?.paired?'Не в сети':'Не сопряжён'} online={!!status?.client_ready}/>
+      <section className="device-card"><DeviceHeading kind="client" title="Lyra Client" subtitle="Сопряжённые устройства" status={devices.length+' / '+capacity} online={!!status?.client_ready}/>
       <div className="device-actions">
-        {!status?.paired&&!status?.blocked&&<button disabled={!ready||!enabled} onClick={()=>void pair()}>{status?.has_pairing_code?(offer?'Обновить код':'Показать код'):'Создать код'}</button>}
-        {(status?.paired||status?.blocked||status?.has_pairing_code)&&<button className="unload" disabled={!ready} onClick={()=>{const enrolled=status.paired||status.blocked;if(window.confirm(enrolled?'Отозвать сопряжение? Активная работа клиента будет остановлена.':'Отозвать одноразовый код?')){setOffer(undefined);void action.perform(enrolled?'/local/revoke':'/local/pair/cancel',{});}}}>{status.paired||status.blocked?'Отозвать доступ':'Отозвать код'}</button>}
-        {status?.device_id&&<button className="unload" onClick={()=>{useUi.getState().chooseDevice(status.device_id!);useUi.getState().navigate('projects');}}>Проекты клиента</button>}
+        {!status?.blocked&&devices.length<capacity&&<button disabled={!ready||!enabled} onClick={()=>void pair()}>{status?.has_pairing_code?(offer?'Обновить код':'Показать код'):'Добавить клиент'}</button>}
+        {status?.has_pairing_code&&<button className="unload" disabled={!ready} onClick={()=>{setOffer(undefined);void action.perform('/local/pair/cancel',{});}}>Отозвать код</button>}
+        {status?.blocked&&<button className="unload" disabled={!ready} onClick={()=>{if(window.confirm('Сбросить все сопряжения?'))void action.perform('/local/revoke',{});}}>Сбросить сопряжения</button>}
       </div>
       {offer&&remaining>0&&<div className="device-fields device-offer"><div className="device-offer-heading"><strong>Одноразовый код</strong><span className="device-status" data-state="waiting">{remaining} с</span></div><p className="secondary">На клиенте проверь IP и порт этого ПК, затем введи код.</p><input className="device-short-code" aria-label="Одноразовый код сопряжения" type="text" readOnly value={offer.code}/><p className="secondary">Попыток: {offer.attempts}</p><div className="react-composer-actions"><button className="unload" onClick={()=>void navigator.clipboard.writeText(offer.code).catch(()=>{})}>Копировать</button><button className="unload" onClick={()=>setOffer(undefined)}>Скрыть</button></div></div>}
-      {status?.paired&&!status.blocked&&<Switch label="Управление движками с клиента" checked={Boolean(status.engine_control)} disabled={!ready} onChange={value=>void action.perform('/local/engine-control',{enabled:value})}/>}
-      </section><NetworkDashboard/>
+      </section>
+      {devices.map(device=><section className="device-card" key={device.device_id}><DeviceHeading kind="client" title={device.device_name||'Lyra Client'} subtitle={device.device_id.slice(0,12)} status={device.client_ready?'Подключён':'Не в сети'} online={device.client_ready}/>
+      <div className="device-actions"><button className="unload" disabled={!device.client_ready} onClick={()=>{useUi.getState().chooseDevice(device.device_id);useUi.getState().navigate('projects');}}>Проекты клиента</button>
+      <button className="unload" disabled={!ready||status?.blocked} onClick={()=>{if(window.confirm('Отозвать доступ этого клиента? Его активная работа будет остановлена.'))void action.perform('/local/revoke',{device_id:device.device_id});}}>Отозвать доступ</button></div>
+      <Switch label="Управление движками" checked={device.engine_control} disabled={!ready||status?.blocked} onChange={value=>void action.perform('/local/engine-control',{device_id:device.device_id,enabled:value})}/>
+      </section>)}<NetworkDashboard/>
       {(status?.error||action.error||error||pairing.error)&&<p className="settings-feedback" data-error="true">{error||action.error||status?.error||pairing.error?.message}</p>}
     </CollapsiblePanel>;
 }
@@ -122,7 +128,7 @@ function NetworkDashboard(){
   const query=useOwner<Network>('network','/local/network-dashboard',2000);
   const action=useOwnerMutation('network');
   const state=query.data;
-  return <section className="device-card"><DeviceHeading kind="web" title="Сетевой дашборд" subtitle="Через Lyra Client · только просмотр" status={state?.enabled?'Включён':'Выключен'} online={!!state?.enabled}/><Switch label="Доступ из браузера" checked={Boolean(state?.enabled)} disabled={!ownerReady()||!state?.available||query.isError||action.pending} onChange={value=>void action.perform('/local/network-dashboard',{enabled:value})}/><p className="secondary">Только через сопряжённый клиент, без локальных настроек и терминала.</p>{(query.error||action.error)&&<p className="settings-feedback" data-error="true">{action.error||query.error?.message}</p>}</section>;
+  return <section className="device-card"><DeviceHeading kind="web" title="Сетевой дашборд" subtitle="Через Lyra Client · только просмотр" status={state?.enabled?'Включён':'Выключен'} online={!!state?.enabled}/><Switch label="Доступ из браузера" checked={Boolean(state?.enabled)} disabled={!ownerReady()||!state?.available||query.isError||action.pending} onChange={value=>void action.perform('/local/network-dashboard',{enabled:value})}/><p className="secondary">Через все сопряжённые клиенты, без локальных настроек и терминала.</p>{(query.error||action.error)&&<p className="settings-feedback" data-error="true">{action.error||query.error?.message}</p>}</section>;
 }
 export function LauncherSettings(){
   const query=useOwner<Launcher>('launcher','/local/launcher',2000);

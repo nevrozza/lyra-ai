@@ -26,11 +26,13 @@ export function Projects() {
   const view = useUi(state => state.view);
   const device = useUi(state => state.device);
   const pairing=usePairing(true);
-  const epoch=pairing.data?.dashboard_epoch;
-  const peer=pairing.data?.device_id;
+  const devices=pairing.data?.devices??[];
+  const selectedDevice=device?devices.find(d=>d.device_id===device):devices.find(d=>d.client_ready);
+  const epoch=selectedDevice?.dashboard_epoch;
+  const peer=selectedDevice?.device_id;
   const online=useConnection(state=>state.online);
-  const scope:Scope|undefined=online&&!pairing.isError&&pairing.data?.client_ready&&peer&&epoch&&(!device||device===peer)?{kind:'client',device:peer,epoch}:undefined;
-  const mirror=useQuery({queryKey:['compute-mirror',peer,epoch],queryFn:({signal})=>readGlobal<MirrorEnvelope>('/local/client-view',signal),enabled:!!scope,refetchInterval:scope?1000:false,retry:false,gcTime:0});
+  const scope:Scope|undefined=online&&!pairing.isError&&selectedDevice?.client_ready&&peer&&epoch&&(!device||device===peer)?{kind:'client',device:peer,epoch}:undefined;
+  const mirror=useQuery({queryKey:['compute-mirror',peer,epoch],queryFn:({signal})=>readGlobal<MirrorEnvelope>('/local/client-view?device_id='+encodeURIComponent(peer??''),signal),enabled:!!scope,refetchInterval:scope?1000:false,retry:false,gcTime:0});
   const ids=useRef<{epoch?:string;map:Map<string,number>}>({map:new Map()});
   const projection=useMemo(()=>{
     if(!scope||mirror.isError||!mirror.data||mirror.data.epoch!==epoch||mirror.data.device!==peer)return undefined;
@@ -44,8 +46,8 @@ export function Projects() {
   useEffect(()=>{const media=matchMedia('(max-width: 720px)');const resize=()=>setSidebarOpen(!media.matches);const escape=(e:KeyboardEvent)=>{if(e.key==='Escape'&&media.matches&&!document.querySelector('dialog[open], :popover-open'))setSidebarOpen(false);};media.addEventListener('change',resize);document.addEventListener('keydown',escape);return()=>{media.removeEventListener('change',resize);document.removeEventListener('keydown',escape);};},[]);
   const activeCount=projection?.active??0;
   const header = <header className="panel-header"><h2>Проекты</h2>
-      <span className="secondary">{pairing.data?.device_name??'Lyra Client'} · Только просмотр</span>
-      {device&&device!==peer&&<button type="button" className="unload" onClick={()=>useUi.getState().chooseDevice(null)}>Текущий клиент</button>}
+      <span className="secondary">{selectedDevice?.device_name??'Lyra Client'} · Только просмотр</span>
+      {devices.length>0&&<select aria-label="Клиент" value={device??''} onChange={e=>useUi.getState().chooseDevice(e.target.value||null)}><option value="">Первый подключённый</option>{device&&!devices.some(d=>d.device_id===device)&&<option value={device}>Недоступный клиент</option>}{devices.map(d=><option key={d.device_id} value={d.device_id}>{d.device_name||'Client '+d.device_id.slice(0,8)}{d.client_ready?'':' · не в сети'}</option>)}</select>}
       <button type="button" className="unload mobile-project-toggle" aria-expanded={sidebarOpen} aria-controls="compute-project-sidebar" onClick={()=>setSidebarOpen(open=>!open)}>Чаты и проекты</button>
       {activeCount>0&&<p className="secondary" role="status">Активные задачи: {activeCount}</p>}
     </header>;

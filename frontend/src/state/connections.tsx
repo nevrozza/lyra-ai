@@ -80,6 +80,8 @@ export function usePairing(poll = false) {
     queryFn: async ({ signal }) => {
       const status = await readGlobal<PairStatus & { pairing_code?: { code: string; expires_seconds: number } }>('/local/status', AbortSignal.any([signal, AbortSignal.timeout(6000)]));
       return {
+        devices: (status.devices??[]).filter(device=>validDevice(device.device_id)),
+        capacity: status.capacity??8,
         device_id: validDevice(status.device_id) ? status.device_id : null,
         device_name: status.device_name ?? null,
         dashboard_epoch: status.dashboard_epoch ?? null,
