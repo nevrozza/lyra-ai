@@ -23,6 +23,7 @@ use lyra_protocol::owner_http;
 
 pub(super) struct StateData {
     pub(super) owner: owner_http::Owner,
+    pub(super) launcher: crate::launcher::Mailbox,
     pub(super) agent_settings: Arc<super::agent_settings::Settings>,
     pub(super) local_mcp: LocalMcp,
     pub(super) projects: Arc<projects::Live>,
@@ -67,6 +68,7 @@ pub(super) fn routes(state: Shared) -> Router {
         .merge(super::agent_settings::routes())
         .route("/browser-session", post(browser_session))
         .route("/local/status", get(status))
+        .route("/local/launcher", post(launcher_action))
         .route("/local/pi-runtime/install",post(install_client_pi))
         .route("/local/project-chat",post(project_chat))
         .route("/local/node-duties", post(set_node_duties))
@@ -266,6 +268,10 @@ async fn additional_action(State(state): State<Shared>, Path(slot):Path<usize>, 
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn launcher_action(State(state):State<Shared>,Json(action):Json<crate::launcher::Action>)->Result<Json<Value>,ApiError>{
+    state.launcher.submit(action).map(Json).map_err(failed)
+}
+
 async fn status(State(state): State<Shared>) -> Result<Json<Value>, ApiError> {
     let gate = node_access::status();
     let access = gate.as_ref().is_ok_and(|gate| !gate.blocked);
@@ -277,6 +283,7 @@ async fn status(State(state): State<Shared>) -> Result<Json<Value>, ApiError> {
     let (projects, project_approvals) = state.projects.view();
     Ok(Json(json!({
         "ui_revision":UI_REVISION.as_str(),
+        "launcher":state.launcher.view(),
         "pi_runtime":super::client_runtime::owner_status(&crate::data_directory()),
         "execution_nodes": execution_nodes(&state),
         "compute_nodes": all_controllers(&state).enumerate().map(|(slot,control)|slot_view(slot,control)).collect::<Vec<_>>(),

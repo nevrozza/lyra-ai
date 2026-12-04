@@ -13,6 +13,10 @@ final class ClientApp: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private let address = URL(string: "http://127.0.0.1:8787/")!
     private var ready = false
     private var requestingCode = false
+    private var pollingLauncher = false
+    private var handlingLauncher = false
+    private var restartingClient = false
+    private var launcherTimer: Timer?
     private var resettingAccess = false
     private var opening = false
     private var quitting = false
@@ -33,6 +37,9 @@ final class ClientApp: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         installStatusMenu()
+        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.pollLauncher() }
+        RunLoop.main.add(timer, forMode: .common)
+        launcherTimer = timer
         let folder=Bundle.main.bundleURL.resolvingSymlinksInPath().deletingLastPathComponent()
         let marker=folder.appendingPathComponent(".lyra-client-portable")
         let fm=FileManager.default
@@ -75,7 +82,7 @@ final class ClientApp: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     }
 
     @objc private func checkUpdates(_ sender: Any?) {
-        guard portableReady, !quitting, !startupInProgress else { return }
+        guard portableReady, !quitting, !startupInProgress, !updater.busy, !pollingLauncher else { return }
         updater.checkManually()
     }
 
@@ -85,10 +92,10 @@ final class ClientApp: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         }
         if menuItem.action == #selector(NSApplication.terminate(_:)) { return !updating }
         if menuItem.action == #selector(checkUpdates(_:)) {
-            return portableReady && !quitting && !startupInProgress
+            return portableReady && !quitting && !startupInProgress && !updater.busy && !pollingLauncher && !handlingLauncher
         }
         if menuItem.action == #selector(openWindow(_:)) { return ready && !quitting && !opening }
-        if menuItem.action == #selector(copyBrowserCode(_:)) || menuItem.action == #selector(resetBrowserAccess(_:)) { return ready && !quitting && !requestingCode }
+        if menuItem.action == #selector(copyBrowserCode(_:)) || menuItem.action == #selector(resetBrowserAccess(_:)) { return ready && !quitting && !requestingCode && !pollingLauncher && !handlingLauncher }
         return true
     }
 
@@ -314,14 +321,16 @@ final class ClientApp: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     }
 
     @objc private func copyBrowserCode(_ sender: Any?) {
-        guard ready, !quitting, !requestingCode, let input = parentInput else { return }
+        guard ready, !quitting, !requestingCode, !pollingLauncher, !handlingLauncher, let input = parentInput else { return }
         requestingCode = true
         do { try input.write(contentsOf: Data("CODE\n".utf8)) }
         catch { requestingCode = false; fail("Could not request a browser access code.") }
     }
 
     @objc private func resetBrowserAccess(_ sender: Any?) {
-        guard ready, !quitting, !requestingCode, let input = parentInput else { return }
+        guard ready, !quitting, !requestingCode, !pollingLauncher, !handlingLauncher, let input = parentInput else { return }
+        handlingLauncher = true
+        defer { handlingLauncher = false }
         let alert = NSAlert()
         alert.messageText = "Reset browser access?"
         alert.informativeText = "Every remembered browser will need a new access code."
@@ -396,9 +405,50 @@ final class ClientApp: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             return
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
-            guard let self = self, !self.ready, !self.quitting, !self.failed else { return }
+            guard let self = self, self.child === process, !self.ready, !self.quitting, !self.failed else { return }
             let detail = self.startupDiagnostic?.snapshot() ?? ""
             self.fail("Client startup did not complete. Close any other Lyra Client instance and try again." + (detail.isEmpty ? "" : "\n\n" + detail))
+        }
+    }
+
+    private func pollLauncher() {
+        guard ready, !quitting, !requestingCode, !pollingLauncher, !handlingLauncher, !updater.busy, let input = parentInput else { return }
+        pollingLauncher = true
+        do { try input.write(contentsOf: Data("MENU\n".utf8)) }
+        catch { pollingLauncher = false; fail("Could not contact local Client.") }
+    }
+
+    private func handleLauncher(_ line: String) {
+        guard line != "LYRA_MENU_NONE", !handlingLauncher, !quitting, !updater.busy else { return }
+        let title: String
+        switch line {
+        case "LYRA_MENU_UPDATE": title = "Check for updates?"
+        case "LYRA_MENU_RESTART": title = "Restart local Client?"
+        case "LYRA_MENU_LOGS": title = "Open Client data and logs?"
+        case "LYRA_MENU_QUIT": title = "Quit Lyra Client?"
+        default: fail("Invalid launcher response."); return
+        }
+        handlingLauncher = true
+        defer { handlingLauncher = false }
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = "Requested from the local dashboard. Restarting or quitting may interrupt active work."
+        alert.addButton(withTitle: "Continue")
+        alert.addButton(withTitle: "Cancel")
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn, ready, !quitting else { return }
+        switch line {
+        case "LYRA_MENU_UPDATE": checkUpdates(nil)
+        case "LYRA_MENU_RESTART":
+            restartingClient = true
+            quitting = true
+            localStatus("Restarting local client…")
+            requestChildStop()
+        case "LYRA_MENU_LOGS":
+            let data = Bundle.main.bundleURL.resolvingSymlinksInPath().deletingLastPathComponent().appendingPathComponent("data", isDirectory: true)
+            NSWorkspace.shared.open(data)
+        case "LYRA_MENU_QUIT": NSApp.terminate(nil)
+        default: break
         }
     }
 
@@ -417,6 +467,9 @@ final class ClientApp: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                 // Existing tabs may still run JS from before the revision
                 // watcher was introduced. Reload once on child readiness.
                 openBrowser(refresh: true)
+            } else if ready && pollingLauncher && line.hasPrefix("LYRA_MENU_") {
+                pollingLauncher = false
+                handleLauncher(line)
             } else if ready && requestingCode && resettingAccess && line == "LYRA_BROWSER_RESET" {
                 requestingCode = false
                 resettingAccess = false
@@ -462,7 +515,17 @@ final class ClientApp: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         startupDiagnostic = nil
         closeInput()
         child = nil
-        if updating {
+        if restartingClient {
+            restartingClient = false
+            quitting = false
+            ready = false
+            pollingLauncher = false
+            requestingCode = false
+            resettingAccess = false
+            startupBytes.removeAll()
+            if status == 0 { launch() }
+            else { fail("Client did not shut down cleanly. Restart cancelled.") }
+        } else if updating {
             finishUpdate(childStatus: status)
         } else if quitting {
             NSApp.reply(toApplicationShouldTerminate: true)
@@ -475,7 +538,7 @@ final class ClientApp: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        if updating { return .terminateCancel }
+        if updating || restartingClient || pollingLauncher { return .terminateCancel }
         if updater.building {
             let alert = NSAlert()
             alert.messageText = "An update is being built"
