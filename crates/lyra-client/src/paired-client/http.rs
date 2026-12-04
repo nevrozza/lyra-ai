@@ -72,6 +72,8 @@ pub(super) fn routes(state: Shared) -> Router {
         .route("/local/node-duties", post(set_node_duties))
         .route("/local/worker-grant",post(set_worker_grant))
         .route("/local/project-parallel",post(set_project_parallel))
+        .route("/local/project-settings",post(set_project_settings))
+        .route("/local/webui-project-mode",post(set_webui_project_mode))
         .route("/local/client-queue/cancel",post(cancel_client_assignment))
         .route("/local/client-queue/abandon-api",post(abandon_api_assignment))
         .route("/local/api-connections",post(add_api_connection))
@@ -446,10 +448,30 @@ async fn set_project_parallel(State(state):State<Shared>,Json(input):Json<Projec
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ProjectSettingsInput{client_project_id:String,name:String,native_checks:bool}
+async fn set_project_settings(State(state):State<Shared>,Json(input):Json<ProjectSettingsInput>)->Result<StatusCode,ApiError>{
+    let _lock=state.pairing_lock.lock().await;
+    state.projects.set_settings(&input.client_project_id,&input.name,input.native_checks).map_err(failed)?;
+    for control in all_controllers(&state){if let Some(handle)=control.handle(){handle.close();}}
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WebuiProjectMode{client_project_id:String,node_id:String,mode:String}
+async fn set_webui_project_mode(State(state):State<Shared>,Json(input):Json<WebuiProjectMode>)->Result<StatusCode,ApiError>{
+    if !state.webui_session.contains(&input.node_id){return Err(failed("Unknown Open WebUI session"))}
+    state.projects.set_webui_mode(&input.client_project_id,&input.node_id,&input.mode).map_err(failed)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct NodeDutiesInput { client_project_id: String, node_id: String, duties: String }
 
 async fn set_node_duties(State(state): State<Shared>, Json(input): Json<NodeDutiesInput>) -> Result<Json<Value>, ApiError> {
-    if !all_controllers(&state).any(|control| {let view=control.view.borrow(); !view.busy && view.node_id.as_deref()==Some(input.node_id.as_str())}) {
+    if !all_controllers(&state).any(|control| {let view=control.view.borrow(); view.node_id.as_deref()==Some(input.node_id.as_str())})
+        && !state.api_catalog.contains(&input.node_id) && !state.webui_session.contains(&input.node_id) {
         return Err((StatusCode::CONFLICT,"Execution node changed; refresh the client".into()));
     }
     let duties = state.projects.set_node_duties(&input.client_project_id,&input.node_id,&input.duties).map_err(failed)?;
@@ -783,12 +805,12 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(mut message):
     if message["method"] == "tools/call" && message["params"]["name"] == "list_projects" {
         return list_client_projects(&state,&message);
     }
-    // Codex can discover this local MCP even if the PC has not started yet.
+    // An orchestrator can discover this local MCP even if the PC has not started yet.
     // The advertised compute-only schema is shared with the host; actual
     // calls still require a ready epoch and server-side authorization.
     if let Some(mut reply) = lyra_protocol::mcp::metadata(&message, true, || {
         let mut instructions = String::from("CLIENT_HUB: Client owns projects, conversations, grants and task graphs. list_projects and list_execution_nodes work offline. Use inspect with exact node_id. API inspection reports discovered models, not GPU or Auto evidence. Use relative paths and guarded workspace tools. Native checks require owner permission; denied or uncertain operations must not be replayed.");
-        instructions.push_str("\nThe orchestrator owns cross-node scheduling: inspect project policy, live node schedule and model evidence; explicitly assign independent branches to distinct eligible nodes and submit one Client graph with parallel:true and real after dependencies. A ready connection is not necessarily idle. Client enforces admission, FIFO and file safety; it never chooses a substitute model or node.\nPaired workflow: register_project is the current Codex project directory. Use register_project with create:true to create a missing project directory without a separate approval (existing parent required). Existing unregistered folders require owner approval. Registering a folder does not authorize any node, including the first Compute. The owner must grant each intended node explicitly. For new client graphs use the stable client_project_id and project_ids on execution_nodes. Inspect and await the Client-owned graph using client_project_id and batch_id. Never send project tasks to Compute directly. If a local execution is uncertain, the owner must inspect the project before closing it. Do not retry denied or unavailable access without owner authorization. Read the local orchestrator guide for the exact workflow.");
+        instructions.push_str("\nThe orchestrator owns cross-node scheduling: inspect project policy, live node schedule and model evidence; explicitly assign independent branches to distinct eligible nodes and submit one Client graph with parallel:true and real after dependencies. A ready connection is not necessarily idle. Client enforces admission, FIFO and file safety; it never chooses a substitute model or node.\nPaired workflow: register_project registers the exact current user-authorized project directory on Client. Use register_project with create:true to create a missing project directory without a separate approval (existing parent required). Existing unregistered folders require owner approval. Registering a folder does not authorize any node, including the first Compute. The owner must grant each intended node explicitly. For new client graphs use the stable client_project_id and project_ids on execution_nodes. Inspect and await the Client-owned graph using client_project_id and batch_id. Never send project tasks to Compute directly. If a local execution is uncertain, the owner must inspect the project before closing it. Do not retry denied or unavailable access without owner authorization. Read project node_duties as optional routing guidance, not permissions. Open WebUI Work requires its project Work grant and a verified exact model. Client owns Pi, skills, MCP and conversation groups; Compute provides inference. Use explicit review/fix dependencies, no host retry or reconcile tools. Read the local orchestrator guide for the exact workflow.");
         instructions
     }) {
         if message["method"] == "tools/list" {
@@ -1020,7 +1042,7 @@ fn registration_tool() -> Value {
         "name":"register_project",
         "description":"Register the exact user-authorized directory on this local workspace device. Set create:true to create and register a new missing directory under an existing parent without separate approval. Existing unregistered directories require owner approval. No native command permission is granted automatically. Return stable client_project_id; node access is a separate explicit grant. Do not retry denied requests.",
         "inputSchema":{"type":"object","properties":{
-            "root":{"type":"string","description":"Exact absolute directory of the current Codex project"},
+            "root":{"type":"string","description":"Exact absolute local directory authorized by the user"},
             "name":{"type":"string","description":"Optional display name for a new project"},
             "create":{"type":"boolean","description":"Create exactly one missing directory under an existing parent, then register it; never auto-approve existing folders.","default":false}
         },"required":["root"],"additionalProperties":false}

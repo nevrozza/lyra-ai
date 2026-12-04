@@ -9,6 +9,7 @@ import {confirmAction} from '../components/confirm';
 import {modelLabel} from '../state/model-label';
 import type {Status} from './types';
 import {projectTargets} from './project-targets';
+import {CreateProjectDialog,ProjectSettingsDialog} from './Projects';
 
 type Mode='chat'|'work';
 type ToolActivity={name:string;phase:'generating'|'queued'|'executing'|'returned'};
@@ -24,7 +25,9 @@ const labels:Record<string,string>={queued:'В очереди',running:'Выпо
 const workPhases:Record<string,string>={preparing:'Подготовка',preparing_provider:'Подготовка модели',connecting_workspace:'Подключение проекта',preparing_pi:'Подготовка Pi',starting_pi:'Запуск Pi',awaiting_provider:'Ожидание движка',awaiting_first_token:'Ожидание первого токена',generating:'Генерация',finishing:'Завершение'};
 const toolPhases:Record<ToolActivity['phase'],string>={generating:'Формирует вызов',queued:'Ожидает исполнения',executing:'Выполняется',returned:'Ответ получен'};
 const uuid=()=>crypto.randomUUID().replaceAll('-','');
-export function LocalProjectChats({status,visible,compact,onManage}:{status?:Status;visible:boolean;compact:boolean;onManage():void}){
+export function LocalProjectChats({status,visible,compact}:{status?:Status;visible:boolean;compact:boolean}){
+ const [adding,setAdding]=useState(false),[settings,setSettings]=useState<string>();
+ const settingsProject=status?.projects.find(p=>p.id===settings);
  const [projectId,setProject]=useState(''),[selected,setSelected]=useState<Record<string,Selection>>({});
  const [tree,setTree]=useState(()=>!compact),[creating,setCreating]=useState(false),[name,setName]=useState('');
  const [drafts,setDrafts]=useState<Record<string,Draft>>({}),[error,setError]=useState(''),[pending,setPending]=useState(false);
@@ -115,9 +118,9 @@ export function LocalProjectChats({status,visible,compact,onManage}:{status?:Sta
   <header className="panel-header client-chats-header"><button className="unload client-tree-toggle" aria-expanded={tree} onClick={()=>setTree(v=>!v)}>Проекты</button><span className="secondary client-current-chat">{project?.name??'Нет проектов'}{chat?' / '+chat.name:''}</span></header>
   <div className="client-chat-layout" data-tree={tree}>
    {tree&&<aside className="client-chat-tree" aria-label="Локальные проекты и чаты">
-    <div className="client-tree-toolbar"><strong>Проекты</strong>{!compact&&<button className="unload" onClick={onManage} title="Управление проектами">+</button>}</div>
+    <div className="client-tree-toolbar"><strong>Проекты</strong><button className="unload" disabled={!status} onClick={()=>setAdding(true)} aria-label="Добавить проект" title="Добавить проект">+</button></div>
     {projects.map(p=><section key={p.id} className="client-local-project">
-     <button type="button" className="react-chat-row client-local-project-name" aria-pressed={p.id===id} disabled={pending} onClick={()=>selectProject(p.id)}><strong>{p.name}</strong>{!p.enabled&&<small>Отключён</small>}</button>
+     <div className="client-project-tree-row"><button type="button" className="react-chat-row client-local-project-name" aria-pressed={p.id===id} disabled={pending} onClick={()=>selectProject(p.id)}><strong>{p.name}</strong>{!p.enabled&&<small>Отключён</small>}</button><button type="button" className="unload client-project-options" aria-label={'Настройки проекта '+p.name} title="Настройки проекта" onClick={()=>setSettings(p.id)}>⋯</button></div>
      {p.id===id&&<div className="client-local-chat-list">
       {data?.chats.filter(c=>!c.group_id).map(chatRow)}
       {groups.map(g=><details key={g.id} open className="client-item"><summary><strong>{g.name}</strong> <small className="secondary">{g.parallel?'Параллельно':'По очереди'}</small></summary><div className="client-local-chat-list">{data?.chats.filter(c=>c.group_id===g.id).map(chatRow)}</div></details>)}
@@ -163,5 +166,5 @@ export function LocalProjectChats({status,visible,compact,onManage}:{status?:Sta
     </form>}
    </article>
   </div>
- </section></>;
+ </section>{adding&&visible&&<CreateProjectDialog onClose={()=>setAdding(false)} onCreated={id=>{selectProject(id);setAdding(false);}}/>}{settingsProject&&status&&visible&&<ProjectSettingsDialog key={settingsProject.id} status={status} project={settingsProject} onClose={()=>setSettings(undefined)}/>}</>;
 }

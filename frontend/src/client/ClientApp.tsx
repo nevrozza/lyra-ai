@@ -3,7 +3,7 @@ import {Identity,NavIcon} from '../components/Navigation';
 import {Feedback,Skeleton} from '../components/Feedback';
 import {useStatus,currentStatus} from './state';
 import {ClientConnection} from './Connection';
-import {ClientApprovals,ClientProjects} from './Projects';
+import {ClientApprovals} from './Projects';
 import {ClientWorkspace} from './Workspace';
 import {ClientWorkspaceAccess,ClientMcp,ClientPiRuntime} from './Resources';
 import {nodeSummary} from './node-summary';
@@ -23,7 +23,6 @@ export function ClientApp({openViewer}:{openViewer(nodeId:string):void}){
  const query=useStatus(),status=currentStatus(query),nodes=nodeSummary(status);
  const [selected,setSelected]=useState(initial);
  const view=selected??(status?.projects.length?'projects':'connection');
- const [manage,setManage]=useState(false);
  const [agentView,setAgentView]=useState<'skills'|'mcp'>('skills');
  const attention=projectQueueAttention(status?.client_queue??[]);
  const approvals=(status?.project_approvals.length??0)+(status?.approvals.filter(item=>!item.running).length??0);
@@ -48,15 +47,14 @@ export function ClientApp({openViewer}:{openViewer(nodeId:string):void}){
    <div className="react-content client-view-content">
     {(query.error||status?.access_error)&&<Feedback error message={query.error?.message||status?.access_error||'Нет связи'}/>}
     {query.isPending&&!status&&<Skeleton label="Подключаемся к Lyra Client…"/>}
-    {!compact&&<header className="client-view-heading"><div><h2>{titles[view]}</h2><p className="secondary">{view==='projects'?'Рабочие пространства и диалоги':view==='connection'?'Вычислительные устройства и провайдеры':view==='agents'?'Глобальные инструкции, скиллы, роли и MCP':'Параметры Client и интеграции'}</p></div>{view==='projects'&&<button className="unload" aria-expanded={manage} onClick={()=>setManage(v=>!v)}>{manage?'Скрыть настройки проектов':'Управление проектами'}</button>}</header>}
+    {!compact&&<header className="client-view-heading"><div><h2>{titles[view]}</h2><p className="secondary">{view==='projects'?'Рабочие пространства и диалоги':view==='connection'?'Вычислительные устройства и провайдеры':view==='agents'?'Глобальные инструкции, скиллы, роли и MCP':'Параметры Client и интеграции'}</p></div></header>}
     {(workspaceVisible||visited.has('projects')||visited.has('sidebar'))&&<Activity mode={workspaceVisible?'visible':'hidden'}>
-     {!compact&&manage&&<><ClientWorkspaceAccess status={status}/><ClientProjects status={status}/></>}
-     <ClientWorkspace status={status} compact={compact} visible={workspaceVisible} onManage={()=>setManage(true)}/>
+     <ClientWorkspace status={status} compact={compact} visible={workspaceVisible}/>
     </Activity>}
     {keep('connection')&&<Activity mode={view==='connection'?'visible':'hidden'}><ClientConnection status={status} openViewer={openViewer}/></Activity>}
     <ClientApprovals status={status} visible={!workspaceVisible&&(approvals>0||Boolean(status?.approvals.some(a=>a.running)))}/>
     {view==='agents'&&<><nav className="client-subnav" aria-label="Разделы агентов"><button type="button" className="unload" aria-pressed={agentView==='skills'} onClick={()=>setAgentView('skills')}>Скиллы</button><button type="button" className="unload" aria-pressed={agentView==='mcp'} onClick={()=>setAgentView('mcp')}>MCP</button></nav><Activity mode={agentView==='skills'?'visible':'hidden'}><Skills/></Activity><Activity mode={agentView==='mcp'?'visible':'hidden'}><McpServers/></Activity></>}
-    {keep('system')&&<Activity mode={view==='system'?'visible':'hidden'}><ClientPiRuntime status={status}/>{view==='system'&&<ClientMcp status={status}/>}</Activity>}
+    {keep('system')&&<Activity mode={view==='system'?'visible':'hidden'}><ClientPiRuntime status={status}/>{view==='system'&&<><ClientMcp status={status}/><ClientWorkspaceAccess status={status}/></>}</Activity>}
    </div>
   </div>
  </main>;

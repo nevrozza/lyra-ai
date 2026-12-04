@@ -19,12 +19,13 @@ export const ProviderPanel=memo(function ProviderPanel({name,provider,rs,labels}
 });
 // The global safety gate is Client-wide, not a feature of a particular node.
 // Keep its real controls accessible without an empty access panel in Nodes.
-export function ClientWorkspaceAccess({status}:{status?:Status}){
+export function ClientWorkspaceAccess({status,compact=false}:{status?:Status;compact?:boolean}){
  const action=useClientAction('workspace-safety');
  const disabled=!status||action.pending||(!status.workspace_access&&status.compute_nodes?.some(n=>n.pairing_busy||n.failed_cleanup));
- return <section className="panel"><header className="panel-header"><h2>Доступ к проектам</h2></header><div className="panel-body react-editor-body">
+ if(compact&&!status?.access_error)return <div className="client-work-paused"><span>Работа с проектами приостановлена.</span><button className="unload" disabled={disabled} onClick={async()=>{if(await confirmAction('Возобновить работу согласно ранее выданным разрешениям?'))void action.perform('/local/access',{enabled:true});}}>Возобновить</button>{action.error&&<p className="settings-feedback" data-error="true">{action.error}</p>}</div>;
+ return <section className="panel"><header className="panel-header"><h2>Аварийная блокировка</h2></header><div className="panel-body react-editor-body">
   {status?.access_error?<><p className="settings-feedback" data-error="true">{status.access_error}</p><button disabled={action.pending} onClick={()=>void action.perform('/local/access',{enabled:false})}>Сбросить состояние</button></>:status&&<>
-   <Switch label="Разрешить проектные инструменты" checked={!!status.workspace_access} disabled={disabled} help="Общий защитный переключатель Client. Разрешения каждой ноды по-прежнему проверяются отдельно." onChange={async enabled=>{if(await confirmAction(enabled?'Разрешить проектные инструменты согласно выданным разрешениям?':'Отозвать доступ и остановить текущие рабочие сессии?'))void action.perform('/local/access',{enabled});}}/>
+   <Switch label="Приостановить работу с проектами" checked={!status.workspace_access} disabled={disabled} help="Общий защитный переключатель Client. Разрешения каждой ноды по-прежнему проверяются отдельно." onChange={async blocked=>{if(await confirmAction(!blocked?'Разрешить работу согласно выданным разрешениям?':'Остановить текущие рабочие сессии всех проектов?'))void action.perform('/local/access',{enabled:!blocked});}}/>
   </>}
   {status?.compute_nodes?.some(n=>n.failed_cleanup)&&<p className="settings-feedback" data-error="true">Ошибка завершения рабочей сессии. Проверь проект и перезапусти Client.</p>}
   {action.error&&<p className="settings-feedback" data-error="true">{action.error}</p>}

@@ -11,7 +11,8 @@ use super::{workspace_policy::WorkspaceProfile, node, remote_fs, remote_workspac
 
 const MAX_PROJECTS: usize = 64;
 const MAX_RECORD: u64 = 16 * 1024 * 1024;
-const MAX_DUTY_NODES: usize = 16;
+// Eight Compute nodes, eight API profiles and one Open WebUI session.
+const MAX_DUTY_NODES: usize = 17;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -64,10 +65,21 @@ fn valid_api_id(id:&str)->bool{id.strip_prefix("api:").is_some_and(|s|s.len()==3
 
 fn valid_external_id(id:&str)->bool{valid_api_id(id)||super::webui_session::webui_node(id)}
 fn validate_duties(id: &str, text: &str) -> io::Result<()> {
-    if !valid_node_id(id) || text.len() > 8000 || text.contains('\0') {
+    if !(valid_node_id(id)||valid_external_id(id)) || text.len() > 8000 || text.contains('\0') {
         return Err(invalid("Invalid node identity or duties"));
     }
     Ok(())
+}
+
+fn apply_webui_mode(entry:&mut Entry,node:&str,mode:&str){
+    if mode=="none"{
+        entry.api_grants.remove(node);
+        if entry.webui_work_grant.as_deref()==Some(node){entry.webui_work_grant=None;}
+    }else{
+        entry.api_grants.retain(|id|!super::webui_session::webui_node(id));
+        entry.api_grants.insert(node.into());
+        entry.webui_work_grant=(mode=="work").then(||node.to_owned());
+    }
 }
 
 fn overlap(a: &Path, b: &Path) -> bool {
@@ -341,6 +353,18 @@ impl Live {
         Ok(())
     }
 
+    pub(super) fn set_webui_mode(&self,project:&str,node:&str,mode:&str)->io::Result<()>{
+        if !super::webui_session::webui_node(node)||!matches!(mode,"none"|"chat"|"work"){return Err(invalid("Invalid WebUI project mode"))}
+        let mut local=self.local.lock().expect("local projects");
+        let mut next=local.registry.clone();
+        let entry=next.entries.iter_mut().find(|e|e.id==project&&e.enabled).ok_or_else(||invalid("Unknown or disabled project"))?;
+        if mode!="none"{self.check_approved(project)?;}
+        apply_webui_mode(entry,node,mode);
+        if next.entries.iter().zip(&local.registry.entries).all(|(a,b)|a.api_grants==b.api_grants&&a.webui_work_grant==b.webui_work_grant){return Ok(())}
+        super::node_access::change_policy(||next.save(&self.data))?;
+        local.registry=next;Ok(())
+    }
+
     pub(super) fn set_webui_work_grant(&self,project:&str,node:&str,enabled:bool)->io::Result<()>{
         if !super::webui_session::webui_node(node){return Err(invalid("Invalid native session identity"))}
         let mut local=self.local.lock().expect("local projects");
@@ -419,6 +443,30 @@ impl Live {
         Ok(())
     }
 
+    pub(super) fn set_settings(&self,id:&str,name:&str,native_checks:bool)->io::Result<()>{
+        let name=name.trim();
+        if name.is_empty()||name.chars().count()>120||name.chars().any(char::is_control){return Err(invalid("Invalid project name"))}
+        let mut local=self.local.lock().expect("local projects");
+        let mut next=local.registry.clone();
+        let entry=next.entries.iter_mut().find(|e|e.id==id&&e.enabled).ok_or_else(||invalid("Unknown or disabled project"))?;
+        if entry.name==name&&entry.native_checks==native_checks{return Ok(())}
+        self.check_approved(id)?;
+        entry.name=name.into();entry.native_checks=native_checks;
+        let project=Registry::approve(entry)?;
+        // Compare with the original pinned root, not merely a path.
+        let current=self.updates.borrow();
+        let old=current.iter().find(|p|p.project.id==id).ok_or_else(||invalid("Project not approved"))?;
+        old.guard.check()?;
+        if old.guard.identity()?!=project.guard.identity()?{return Err(invalid("Approved root changed"))}
+        drop(current);
+        let mut approved=self.surviving(id)?;
+        approved.push(project);
+        super::node_access::change_policy(||next.save(&self.data))?;
+        local.registry=next;
+        self.updates.send_replace(Arc::new(approved));
+        Ok(())
+    }
+
     // Routing metadata is owned by this client and editable without a live
     // compute connection. This does not grant filesystem access.
     pub(super) fn set_node_duties(&self, project_id: &str, node_id: &str, duties: &str) -> io::Result<String> {
@@ -429,7 +477,7 @@ impl Live {
         let entry = next.entries.iter_mut().find(|p| p.id == project_id && p.enabled)
             .ok_or_else(|| invalid("Unknown or disabled local project"))?;
         if entry.node_duties.get(node_id).is_some_and(|old| old == duties) { return Ok(duties.into()); }
-        entry.node_duties.insert(node_id.into(), duties.into());
+        if duties.is_empty(){entry.node_duties.remove(node_id);}else{entry.node_duties.insert(node_id.into(), duties.into());}
         next.save(&self.data)?;
         local.registry = next;
         Ok(duties.into())
@@ -623,10 +671,33 @@ mod hub_policy_tests {
         assert!(entry.node_duties.is_empty());assert!(entry.parallel_allowed);assert!(entry.api_grants.is_empty());assert!(entry.webui_work_grant.is_none());
     }
     #[test]
+    fn webui_modes_preserve_other_grants_and_clear_work_on_downgrade() {
+        let mut entry:Entry=serde_json::from_value(json!({"id":"a","name":"Project","root":"/tmp/project","identity":"test","enabled":true,"native_checks":false})).unwrap();
+        let api=format!("api:{}", "a".repeat(32));
+        let webui=format!("webui:{}", "b".repeat(32));
+        let next=format!("webui:{}", "c".repeat(32));
+        entry.api_grants.insert(api.clone());
+        apply_webui_mode(&mut entry,&webui,"work");
+        assert!(entry.api_grants.contains(&webui));
+        assert_eq!(entry.webui_work_grant.as_deref(),Some(webui.as_str()));
+        apply_webui_mode(&mut entry,&webui,"chat");
+        assert!(entry.api_grants.contains(&webui));
+        assert!(entry.webui_work_grant.is_none());
+        apply_webui_mode(&mut entry,&next,"work");
+        assert!(!entry.api_grants.contains(&webui));
+        assert_eq!(entry.webui_work_grant.as_deref(),Some(next.as_str()));
+        apply_webui_mode(&mut entry,&next,"none");
+        assert_eq!(entry.api_grants,BTreeSet::from([api]));
+        assert!(entry.webui_work_grant.is_none());
+    }
+    #[test]
     fn node_duties_identity_and_size_validation() {
         let node=format!("pc:{}", "a".repeat(64));
         assert!(validate_duties(&node,"").is_ok());
         assert!(validate_duties("compute","legacy").is_err());
+        assert!(validate_duties(&format!("api:{}", "a".repeat(32)),"review").is_ok());
+        assert!(validate_duties(&format!("webui:{}", "b".repeat(32)),"planning").is_ok());
+        assert!(validate_duties("webui:unknown","review").is_err());
         assert!(validate_duties(&node,&"x".repeat(8001)).is_err());
     }
 }
