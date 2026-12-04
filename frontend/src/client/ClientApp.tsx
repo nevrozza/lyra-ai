@@ -33,14 +33,13 @@ export function ClientApp({openViewer}:{openViewer(nodeId:string):void}){
  useEffect(()=>setVisited(old=>old.has(view)?old:new Set([...old,view])),[view]);
  useLayoutEffect(()=>{if(previous.current!==view){previous.current=view;window.scrollTo({top:positions.current.get(view)??0,behavior:'instant'});}},[view]);
  useEffect(()=>{const save=()=>positions.current.set(previous.current,window.scrollY);window.addEventListener('scroll',save,{passive:true});return()=>window.removeEventListener('scroll',save);},[]);
- function navigate(next:View){setSelected(next);try{sessionStorage.setItem('lyra-client-view',next);const url=new URL(location.href);if(next==='sidebar')url.searchParams.set('view','sidebar');else url.searchParams.delete('view');history.replaceState(null,'',url.pathname+url.search+url.hash);}catch{}}
+ function navigate(next:typeof views[number]){if(selected==='sidebar')return;setSelected(next);try{sessionStorage.setItem('lyra-client-view',next);}catch{}}
  const keep=(item:View)=>view===item||visited.has(item);
  const compact=view==='sidebar',workspaceVisible=view==='projects'||compact;
  const counts:Partial<Record<View,number>>={projects:approvals+attention,connection:nodes.total};
  return <main className="shell client-shell react-dashboard client-redesign" data-client-view={view}>
   <header className="topbar client-header"><Identity client/>
    <span className="runtime-state client-connection-status" role="status" data-state={nodes.online>0?'ready':status?'waiting':'error'}>{status?nodes.online+' / '+nodes.total+' нод онлайн':query.isPending?'Подключение…':'Недоступно'}</span>
-   <button className="unload client-layout-toggle" onClick={()=>navigate(compact?'projects':'sidebar')} aria-label={compact?'Полный интерфейс':'Боковая панель'} title={compact?'Полный интерфейс':'Боковая панель'} aria-pressed={compact}><NavIcon view="sidebar"/></button>
   </header>
   <div className="client-app-grid">
    {!compact&&<nav className="client-main-nav" aria-label="Разделы Lyra Client">
