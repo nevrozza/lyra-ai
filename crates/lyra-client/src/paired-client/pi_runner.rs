@@ -165,6 +165,14 @@ fn update_draft_preview(out:&mut Output,update:&Value,round:usize){
     }
     if let Some(path)=block["arguments"]["path"].as_str(){row["target"]=json!(preview_text(path,1024).0);}
 }
+#[test]
+fn file_previews_are_bounded_and_exclude_external_arguments(){
+    let row=preview_row("write-id","write",&json!({"path":"a.rs","content":"x".repeat(20000)}));
+    assert_eq!(row["target"],"a.rs");assert_eq!(row["preview_truncated"],true);
+    assert!(row["preview"].as_str().unwrap().len()<=16384);
+    let row=preview_row("mcp-id","call_mcp_tool",&json!({"token":"secret"}));
+    assert!(row["preview"].is_null());assert!(!row.to_string().contains("secret"));
+}
 fn confirmed_previews(out:&mut Output,message:&Value){
     out.ui_tools.retain(|row|row["phase"]!="generating");
     for block in message["content"].as_array().into_iter().flatten().filter(|b|b["type"]=="toolCall"){
@@ -361,7 +369,7 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
                     if let Some(item)=ToolActivity::new(&name,ToolPhase::Executing){push_recent(&mut out.tool_activity,item);publish(&out);}
                     let args:Value=serde_json::from_str(event["placeholder"].as_str().unwrap_or_default())?;
                     let call=args["tool_call_id"].as_str();
-                    let preview_index=out.ui_tools.iter().position(|v|call.is_some_and(|id|v["id"]==id)).or_else(||out.ui_tools.iter().position(|v|v["name"]==name&&v["phase"]=="queued"));
+                    let preview_index=out.ui_tools.iter().position(|v|call.is_some_and(|id|v["id"]==id)).or_else(||if call.is_none(){out.ui_tools.iter().position(|v|v["name"]==name&&v["phase"]=="queued")}else{None});
                     if let Some(i)=preview_index{out.ui_tools[i]["phase"]=json!("executing");publish(&out);}
                     let result=tools(&event)?;
                     (spec.check)()?;

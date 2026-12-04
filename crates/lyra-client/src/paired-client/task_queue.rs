@@ -763,6 +763,21 @@ mod tests{
         assert!(view[0]["tasks"][1]["remote_project_id"].is_null());assert_eq!(view[0]["tasks"][1]["remote_task_ids"],json!([]));
         assert_eq!(view[0]["tasks"][1]["status"],"completed");
     }
+    #[test]fn file_preview_survives_unknown_outcome_without_entering_handoff(){
+        let dir=tempfile::tempdir().unwrap();let q=Queue::open(dir.path()).unwrap();
+        let mut batch=input();let p=batch.client_project_id.clone();let node=format!("api:{}","c".repeat(32));batch.tasks[0].node_id=node.clone();
+        let initial=q.enqueue(batch).unwrap();
+        let chat=initial["tasks"][0]["chat_id"].as_str().unwrap().to_owned();
+        let work=q.claim_api(&node,&BTreeSet::from([p.clone()]),&["test".into()],|_,_|true).unwrap().unwrap();
+        let previews=vec![json!({"id":"tool1","name":"write","phase":"executing","status":"pending","target":"src/a.rs","preview":"{}"})];
+        q.publish_work_preview(&work.id,&node,"","",&[],&previews);
+        assert_eq!(q.read_chat(&p,Some(&chat)).unwrap()["turns"][0]["progress"]["ui_tools"][0]["target"],"src/a.rs");
+        q.unknown(&work.id,"interrupted").unwrap();q.clear_progress(&work.id);
+        drop(q);let q=Queue::open(dir.path()).unwrap();
+        let view=q.read_chat(&p,Some(&chat)).unwrap();
+        assert_eq!(view["turns"][0]["ui_tools"][0]["status"],"unknown");
+        assert!(q.snapshot(None,None,true)[0]["tasks"][0]["result"].is_null());
+    }
     #[test]fn orchestrator_recovery_is_scoped_terminal_and_durable(){
         let dir=tempfile::tempdir().unwrap();let q=Queue::open(dir.path()).unwrap();
         let mut batch=input();let p=batch.client_project_id.clone();let node=format!("api:{}","c".repeat(32));batch.tasks[0].node_id=node.clone();
