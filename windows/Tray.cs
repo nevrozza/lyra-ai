@@ -93,7 +93,7 @@ namespace LyraTray
             this.target = target;
             this.revision = revision;
             requestedModel = model;
-            localData = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LyraAI");
+            localData = Path.Combine(target, "data");
             // Old unauthenticated telemetry preference is deliberately ignored.
             logs = Path.Combine(localData, "logs");
 

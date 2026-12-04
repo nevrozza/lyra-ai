@@ -1,12 +1,13 @@
 param(
     [Parameter(Mandatory)][string]$Root,
     [Parameter(Mandatory)][string]$Log,
+    [Parameter(Mandatory)][string]$BuildDirectory,
     [switch]$RequireCheck
 )
 
 $ErrorActionPreference = 'Stop'
 $repository = 'nevrozza/lyra-ai'
-$versions = Join-Path $Root 'target\lyra-updates'
+$versions = Join-Path $BuildDirectory 'lyra-updates'
 $current = Join-Path $versions 'current.txt'
 
 function Write-Update($Message) {

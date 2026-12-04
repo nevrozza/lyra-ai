@@ -11,7 +11,7 @@ fn invalid(message:impl Into<String>)->io::Error{io::Error::other(message.into()
 /// A fixed sibling, deliberately outside private Client state so that the
 /// OS-confined Pi process can read its runtime without reading credentials.
 pub(super) fn directory(data:&Path)->io::Result<PathBuf>{
-    Ok(data.parent().ok_or_else(||invalid("Missing Client data parent"))?.join("LyraClient-runtime"))
+    Ok(data.parent().ok_or_else(||invalid("Missing Client data parent"))?.join(if cfg!(windows) { "runtime" } else { "LyraClient-runtime" }))
 }
 fn generation_ok(value:&str)->bool{
     value.starts_with("pi-")&&value.len()>3&&value.len()<=128
@@ -160,7 +160,7 @@ mod tests{
     #[test]fn runtime_directory_is_separate_from_private_state(){
         let base=tempfile::tempdir().unwrap();
         let data=base.path().join("client");
-        assert_eq!(directory(&data).unwrap(),base.path().join("LyraClient-runtime"));
+        assert_eq!(directory(&data).unwrap(),base.path().join(if cfg!(windows) { "runtime" } else { "LyraClient-runtime" }));
         assert!(!lyra_workspace::paths_overlap(&data,&directory(&data).unwrap()));
     }
 }

@@ -327,6 +327,23 @@ pub(super) fn validate_root_location(root: &Path) -> io::Result<()> {
     reject_private_overlap(&root_key, &super::client_runtime::directory(&crate::data_directory())?)?;
     reject_private_overlap(&root_key, &super::client_runtime::directory(&crate::client_data_directory()?)?)?;
 
+    #[cfg(windows)]
+    {
+        let build = lyra_workspace::data_paths::windows_build_parent()?;
+        // Never allow an agent to modify its own executable, credentials,
+        // browser profile, build cache or its sibling Compute installation.
+        reject_private_overlap(&root_key, &build.join("windows-client"))?;
+        reject_private_overlap(&root_key, &build.join("windows-compute"))?;
+        // Old installations are not migrated or deleted automatically, but
+        // their credentials must remain excluded from project authorization.
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let local = std::path::PathBuf::from(local);
+            for name in ["LyraAI", "LyraClient", "LyraClient-runtime", "Programs/Lyra Client"] {
+                reject_private_overlap(&root_key, &local.join(name))?;
+            }
+        }
+    }
+
     // Reject a broad home or its ancestor without rejecting ordinary projects
     // inside the home. Credential directories are excluded separately.
     let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
