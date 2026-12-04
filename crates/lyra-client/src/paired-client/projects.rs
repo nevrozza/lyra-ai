@@ -11,7 +11,8 @@ use super::{workspace_policy::WorkspaceProfile, node, remote_fs, remote_workspac
 
 const MAX_PROJECTS: usize = 64;
 const MAX_RECORD: u64 = 16 * 1024 * 1024;
-const MAX_DUTY_NODES: usize = 16;
+// Eight Compute nodes, eight API profiles and one Open WebUI session.
+const MAX_DUTY_NODES: usize = 17;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -68,6 +69,17 @@ fn validate_duties(id: &str, text: &str) -> io::Result<()> {
         return Err(invalid("Invalid node identity or duties"));
     }
     Ok(())
+}
+
+fn apply_webui_mode(entry:&mut Entry,node:&str,mode:&str){
+    if mode=="none"{
+        entry.api_grants.remove(node);
+        if entry.webui_work_grant.as_deref()==Some(node){entry.webui_work_grant=None;}
+    }else{
+        entry.api_grants.retain(|id|!super::webui_session::webui_node(id));
+        entry.api_grants.insert(node.into());
+        entry.webui_work_grant=(mode=="work").then(||node.to_owned());
+    }
 }
 
 fn overlap(a: &Path, b: &Path) -> bool {
@@ -346,15 +358,8 @@ impl Live {
         let mut local=self.local.lock().expect("local projects");
         let mut next=local.registry.clone();
         let entry=next.entries.iter_mut().find(|e|e.id==project&&e.enabled).ok_or_else(||invalid("Unknown or disabled project"))?;
-        if mode=="none"{
-            entry.api_grants.remove(node);
-            if entry.webui_work_grant.as_deref()==Some(node){entry.webui_work_grant=None;}
-        }else{
-            self.check_approved(project)?;
-            entry.api_grants.retain(|id|!super::webui_session::webui_node(id));
-            entry.api_grants.insert(node.into());
-            entry.webui_work_grant=(mode=="work").then(||node.to_owned());
-        }
+        if mode!="none"{self.check_approved(project)?;}
+        apply_webui_mode(entry,node,mode);
         if next.entries.iter().zip(&local.registry.entries).all(|(a,b)|a.api_grants==b.api_grants&&a.webui_work_grant==b.webui_work_grant){return Ok(())}
         super::node_access::change_policy(||next.save(&self.data))?;
         local.registry=next;Ok(())
@@ -664,6 +669,26 @@ mod hub_policy_tests {
     fn legacy_entry_without_duties_loads() {
         let entry:Entry=serde_json::from_value(json!({"id":"a","name":"Project","root":"/tmp/project","identity":"test","enabled":true,"native_checks":false})).unwrap();
         assert!(entry.node_duties.is_empty());assert!(entry.parallel_allowed);assert!(entry.api_grants.is_empty());assert!(entry.webui_work_grant.is_none());
+    }
+    #[test]
+    fn webui_modes_preserve_other_grants_and_clear_work_on_downgrade() {
+        let mut entry:Entry=serde_json::from_value(json!({"id":"a","name":"Project","root":"/tmp/project","identity":"test","enabled":true,"native_checks":false})).unwrap();
+        let api=format!("api:{}", "a".repeat(32));
+        let webui=format!("webui:{}", "b".repeat(32));
+        let next=format!("webui:{}", "c".repeat(32));
+        entry.api_grants.insert(api.clone());
+        apply_webui_mode(&mut entry,&webui,"work");
+        assert!(entry.api_grants.contains(&webui));
+        assert_eq!(entry.webui_work_grant.as_deref(),Some(webui.as_str()));
+        apply_webui_mode(&mut entry,&webui,"chat");
+        assert!(entry.api_grants.contains(&webui));
+        assert!(entry.webui_work_grant.is_none());
+        apply_webui_mode(&mut entry,&next,"work");
+        assert!(!entry.api_grants.contains(&webui));
+        assert_eq!(entry.webui_work_grant.as_deref(),Some(next.as_str()));
+        apply_webui_mode(&mut entry,&next,"none");
+        assert_eq!(entry.api_grants,BTreeSet::from([api]));
+        assert!(entry.webui_work_grant.is_none());
     }
     #[test]
     fn node_duties_identity_and_size_validation() {
