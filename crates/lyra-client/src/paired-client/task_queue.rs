@@ -1224,6 +1224,40 @@ mod tests{
         q.record_api(&a.id,&node,false,json!({"reason":"failed"}),Some("failed".into())).unwrap();
         let rows=q.snapshot(None,None,false);assert_eq!(rows[0]["tasks"][0]["status"],"failed");assert_eq!(rows[0]["tasks"][1]["status"],"blocked");assert!(q.claim(&node,&mapping).unwrap().is_none());
     }
+    #[test]fn running_cancel_is_pending_until_joined_and_blocks_dependants(){
+        let dir=tempfile::tempdir().unwrap();let q=Queue::open(dir.path()).unwrap();
+        let batch=input();let p=batch.client_project_id.clone();let node=batch.tasks[0].node_id.clone();
+        q.enqueue(batch).unwrap();
+        let projects=BTreeSet::from([p.clone()]);
+        let work=q.claim_pi(&node,&projects,&["test".into()],|_,_|true).unwrap().unwrap();
+        let chat=q.read_chat(&p,None).unwrap()["chats"].as_array().unwrap().iter().find(|row|row["status"]=="running").unwrap()["id"].as_str().unwrap().to_owned();
+        // Request may arrive before spawn_blocking has acquired its flag.
+        q.request_cancel(&work.id).unwrap();q.request_cancel(&work.id).unwrap();
+        let stop=q.stop_flag(&work.id).unwrap();
+        assert!(stop.load(Ordering::Acquire));
+        assert_eq!(q.read_chat(&p,Some(&chat)).unwrap()["turns"][0]["status"],"stopping");
+        assert_eq!(q.read_chat(&p,None).unwrap()["chats"].as_array().unwrap().iter().find(|row|row["id"]==chat).unwrap()["status"],"stopping");
+        assert_eq!(q.snapshot(None,None,false)[0]["tasks"][0]["status"],"running");
+        assert!(q.claim_pi(&node,&projects,&["test".into()],|_,_|true).unwrap().is_none());
+        q.record_cancelled(&work.id,&node).unwrap();q.clear_stop(&work.id);
+        let rows=q.snapshot(None,None,false);
+        assert_eq!(rows[0]["tasks"][0]["status"],"cancelled");
+        assert_eq!(rows[0]["tasks"][1]["status"],"blocked");
+        assert!(q.stop_flag(&work.id).is_err());
+    }
+    #[test]fn pending_cancel_survives_restart_as_unknown_not_cancelled(){
+        let dir=tempfile::tempdir().unwrap();let q=Queue::open(dir.path()).unwrap();
+        let batch=input();let p=batch.client_project_id.clone();let node=batch.tasks[0].node_id.clone();
+        q.enqueue(batch).unwrap();
+        let work=q.claim_pi(&node,&BTreeSet::from([p]),&["test".into()],|_,_|true).unwrap().unwrap();
+        let flag=q.stop_flag(&work.id).unwrap();
+        q.request_cancel(&work.id).unwrap();assert!(flag.load(Ordering::Acquire));
+        drop(q);
+        let reopened=Queue::open(dir.path()).unwrap();
+        let rows=reopened.snapshot(None,None,false);
+        assert_eq!(rows[0]["tasks"][0]["status"],"unknown");
+        assert_eq!(rows[0]["tasks"][1]["status"],"queued");
+    }
     #[test]fn hub_queue_cancel_propagates_offline_and_persists(){
         let dir=tempfile::tempdir().unwrap();
         let q=Queue::open(dir.path()).unwrap();
