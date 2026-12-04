@@ -4,7 +4,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{hash::{DefaultHasher, Hash, Hasher}, sync::LazyLock};
 
-pub const INSTRUCTIONS: &str = "When invoked, delegate substantive work through Lyra Client project conversations. Read get_orchestrator_skill once per request (references on demand). Use list_projects and list_execution_nodes; node duties are optional routing guidance, never permissions. Select exact eligible nodes and models, verify project grants and capacity, create or continue visible project groups and chats with real dependencies, and await their original group/chat/message IDs. Client owns Pi, skills, MCP and files; Compute provides inference. Use explicit review/fix messages, verify evidence, respect owner permissions and never replay uncertain work. Resolve unknown/attention messages with resolve_chat_message only after actual authorized inspection of files and tool effects; leave unresolved and ask the owner when evidence is missing.";
+pub const INSTRUCTIONS: &str = "When invoked, act as a delegation-only technical lead through Lyra Client project conversations. Never edit project files, write implementation code, run commands, builds or tests yourself; delegate all discovery, implementation, checks, review and fixes. Optimize orchestrator tokens using concise task contracts, shared notes and worker evidence. Use targeted authorized read-only inspection for decisions and recovery. If no eligible worker is available, report the blocker instead of taking over. Read get_orchestrator_skill once per request (references on demand). Use list_projects and list_execution_nodes; node duties are optional routing guidance, never permissions. Select exact eligible nodes and models, verify project grants and capacity, create or continue visible project groups and chats with real dependencies, and await their original group/chat/message IDs. Client owns Pi, skills, MCP and files; Compute provides inference. Use explicit review/fix messages, verify evidence, respect owner permissions and never replay uncertain work. Resolve unknown/attention messages with resolve_chat_message only after actual authorized inspection of files and tool effects; leave unresolved and ask the owner when evidence is missing.";
 
 const FILES: &[(&str, &str, &str)] = &[
     ("SKILL.md", "Lyra orchestrator guide", include_str!("../../../.agents/skills/lyra/SKILL.md")),
@@ -48,7 +48,7 @@ pub fn get(request: Request) -> Result<String, String> {
 pub fn tool() -> Value {
     json!({
         "name": "get_orchestrator_skill",
-        "description": "Read the current Lyra orchestrator instructions before delegating a new request, unless already loaded for this request. Default returns SKILL.md; use path to read a linked reference on demand. No model inference, disk access, or project mutation.",
+        "description": "Read the current delegation-only Lyra orchestrator instructions before delegating a new request, unless already loaded for this request. Default returns SKILL.md; use path to read a linked reference on demand. No model inference, disk access, or project mutation.",
         "inputSchema": {"type": "object", "properties": {
             "path": {"type": "string", "enum": ["SKILL.md", "references/project-pipelines.md", "references/models-and-context.md"], "default": "SKILL.md"}
         }, "additionalProperties": false},
