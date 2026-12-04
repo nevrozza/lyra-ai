@@ -14,6 +14,16 @@ const MAX_RECORD: u64 = 16 * 1024 * 1024;
 // Eight Compute nodes, eight API profiles and one Open WebUI session.
 const MAX_DUTY_NODES: usize = 17;
 
+/// Advisory owner preference, independent of grants and scheduler permissions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum OrchestrationStrategy {
+    Speed,
+    #[default]
+    Balanced,
+    LocalFirst,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Entry {
@@ -26,6 +36,8 @@ struct Entry {
     // Existing graphs still require explicit opt-in; old registries permit it.
     #[serde(default = "parallel_default")]
     parallel_allowed: bool,
+    #[serde(default)]
+    orchestration_strategy: OrchestrationStrategy,
     // Empty values are intentional clears, not missing legacy settings.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     node_duties: BTreeMap<String,String>,
@@ -181,7 +193,7 @@ impl Registry {
             getrandom::fill(&mut random).map_err(|error| invalid(error.to_string()))?;
             let id = random.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
             let name = name.unwrap_or_else(|| root.file_name().unwrap_or_default().to_string_lossy().into_owned());
-            self.entries.push(Entry { id: id.clone(), name, root, identity, enabled: true, native_checks, parallel_allowed:true, node_duties: BTreeMap::new(),worker_nodes:BTreeSet::new(),api_grants:BTreeSet::new(),webui_work_grant:None });
+            self.entries.push(Entry { id: id.clone(), name, root, identity, enabled: true, native_checks, parallel_allowed:true, orchestration_strategy:OrchestrationStrategy::default(), node_duties: BTreeMap::new(),worker_nodes:BTreeSet::new(),api_grants:BTreeSet::new(),webui_work_grant:None });
             Ok(id)
         }
     }
@@ -197,7 +209,7 @@ impl Registry {
     pub(super) fn view(&self) -> serde_json::Value {
         serde_json::Value::Array(self.entries.iter().map(|entry| serde_json::json!({
             "id": entry.id, "name": entry.name, "root": entry.root,
-            "enabled": entry.enabled, "archived": !entry.enabled, "native_checks": entry.native_checks, "parallel_allowed":entry.parallel_allowed, "node_duties": entry.node_duties,"worker_nodes":entry.worker_nodes,"api_grants":entry.api_grants,"webui_work_grant":entry.webui_work_grant,
+            "enabled": entry.enabled, "archived": !entry.enabled, "native_checks": entry.native_checks, "parallel_allowed":entry.parallel_allowed, "orchestration_strategy":entry.orchestration_strategy, "node_duties": entry.node_duties,"worker_nodes":entry.worker_nodes,"api_grants":entry.api_grants,"webui_work_grant":entry.webui_work_grant,
         })).collect())
     }
 
@@ -438,6 +450,18 @@ impl Live {
         let entry=next.entries.iter_mut().find(|e|e.id==id&&e.enabled).ok_or_else(||invalid("Unknown or disabled local project"))?;
         if entry.parallel_allowed==enabled{return Ok(())}
         entry.parallel_allowed=enabled;
+        next.save(&self.data)?;
+        local.registry=next;
+        Ok(())
+    }
+
+    // A planning preference only: do not invalidate grants or rewrite queued work.
+    pub(super) fn set_orchestration_strategy(&self,id:&str,strategy:OrchestrationStrategy)->io::Result<()>{
+        let mut local=self.local.lock().expect("local projects");
+        let mut next=local.registry.clone();
+        let entry=next.entries.iter_mut().find(|e|e.id==id&&e.enabled).ok_or_else(||invalid("Unknown or disabled local project"))?;
+        if entry.orchestration_strategy==strategy{return Ok(())}
+        entry.orchestration_strategy=strategy;
         next.save(&self.data)?;
         local.registry=next;
         Ok(())
@@ -684,7 +708,23 @@ mod hub_policy_tests {
     #[test]
     fn legacy_entry_without_duties_loads() {
         let entry:Entry=serde_json::from_value(json!({"id":"a","name":"Project","root":"/tmp/project","identity":"test","enabled":true,"native_checks":false})).unwrap();
-        assert!(entry.node_duties.is_empty());assert!(entry.parallel_allowed);assert!(entry.api_grants.is_empty());assert!(entry.webui_work_grant.is_none());
+        assert!(entry.node_duties.is_empty());assert!(entry.parallel_allowed);assert_eq!(entry.orchestration_strategy,OrchestrationStrategy::Balanced);assert!(entry.api_grants.is_empty());assert!(entry.webui_work_grant.is_none());
+    }
+    #[test]
+    fn orchestration_strategy_is_validated_and_roundtrips(){
+        let mut entry:Entry=serde_json::from_value(json!({"id":"a","name":"Project","root":"/tmp/project","identity":"test","enabled":true,"native_checks":false})).unwrap();
+        for (strategy,wire) in [(OrchestrationStrategy::Speed,"speed"),(OrchestrationStrategy::Balanced,"balanced"),(OrchestrationStrategy::LocalFirst,"local_first")]{
+            entry.orchestration_strategy=strategy;
+            let value=serde_json::to_value(&entry).unwrap();
+            assert_eq!(value["orchestration_strategy"],wire);
+            let restored:Entry=serde_json::from_value(value).unwrap();
+            assert_eq!(restored.orchestration_strategy,strategy);
+            assert!(restored.parallel_allowed);
+            assert!(restored.worker_nodes.is_empty());
+        }
+        let mut value=serde_json::to_value(&entry).unwrap();
+        value["orchestration_strategy"]=json!("invalid");
+        assert!(serde_json::from_value::<Entry>(value).is_err());
     }
     #[test]
     fn webui_modes_preserve_other_grants_and_clear_work_on_downgrade() {

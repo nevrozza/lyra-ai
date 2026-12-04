@@ -32,6 +32,7 @@ pub(super) fn catalog(local:&Value,nodes:&Value)->Value{
         let eligible=nodes.as_array().into_iter().flatten().filter(|n|approved&&n["execution_enabled"]==true&&n["project_ids"].as_array().is_some_and(|ids|ids.iter().any(|id|id==key))).filter_map(|n|n["id"].as_str()).collect::<Vec<_>>();
         json!({"client_project_id":key,"name":project["name"],"enabled":project["enabled"],"archived":project["enabled"]==false,"issue":project["issue"],
             "node_duties":project["node_duties"],"parallel_allowed":project["parallel_allowed"]==true,
+            "orchestration_strategy":project["orchestration_strategy"].as_str().unwrap_or("balanced"),
             "status":if project["enabled"]==false{"archived"}else if !approved{"unavailable"}else if eligible.is_empty(){"registered"}else{"ready"},"eligible_node_ids":eligible})
     }).collect::<Vec<_>>();
     json!({"projects":rows,"execution_nodes":nodes,"authority":"client"})
@@ -41,7 +42,7 @@ pub(super) fn catalog(local:&Value,nodes:&Value)->Value{
 mod tests{
     use super::*;
     #[test]fn hub_catalog_is_local_and_independent_of_node_order(){
-        let local=json!([{"id":"a","name":"A","enabled":true,"node_duties":{"pc:b":"review"}},{"id":"b","enabled":false}]);
+        let local=json!([{"id":"a","name":"A","enabled":true,"node_duties":{"pc:b":"review"},"orchestration_strategy":"local_first"},{"id":"b","enabled":false}]);
         let offline=catalog(&local,&json!([]));
         assert_eq!(offline["projects"].as_array().unwrap().len(),2);
         assert!(offline["projects"][0].get("id").is_none());
@@ -50,6 +51,8 @@ mod tests{
         let online=catalog(&local,&nodes);
         assert_eq!(online["projects"][0]["eligible_node_ids"],json!(["pc:b"]));
         assert_eq!(online["projects"][0]["node_duties"]["pc:b"],"review");
+        assert_eq!(online["projects"][0]["orchestration_strategy"],"local_first");
+        assert_eq!(online["projects"][1]["orchestration_strategy"],"balanced");
         assert_eq!(online["projects"][1]["eligible_node_ids"],json!([]));
     }
     #[test]fn hub_no_default_or_unscoped_execution(){

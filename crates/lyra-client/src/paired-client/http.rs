@@ -75,6 +75,7 @@ pub(super) fn routes(state: Shared) -> Router {
         .route("/local/node-duties", post(set_node_duties))
         .route("/local/worker-grant",post(set_worker_grant))
         .route("/local/project-parallel",post(set_project_parallel))
+        .route("/local/project-orchestration",post(set_project_orchestration))
         .route("/local/project-settings",post(set_project_settings))
         .route("/local/webui-project-mode",post(set_webui_project_mode))
         .route("/local/client-queue/cancel",post(cancel_client_assignment))
@@ -472,6 +473,15 @@ async fn set_project_parallel(State(state):State<Shared>,Json(input):Json<Projec
         return Ok(StatusCode::NO_CONTENT)
     }
     state.queue.change_project_policy(&input.client_project_id,||state.projects.set_parallel(&input.client_project_id,input.enabled)).map_err(failed)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectOrchestration{client_project_id:String,strategy:super::projects::OrchestrationStrategy}
+async fn set_project_orchestration(State(state):State<Shared>,Json(input):Json<ProjectOrchestration>)->Result<StatusCode,ApiError>{
+    state.projects.check_approved(&input.client_project_id).map_err(failed)?;
+    state.projects.set_orchestration_strategy(&input.client_project_id,input.strategy).map_err(failed)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -962,7 +972,7 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(mut message):
                     if !schema["required"].is_array(){schema["required"]=json!([]);}
                     schema["required"].as_array_mut().expect("required array").push(json!("node_id"));
                 }
-                for tool in tools.iter_mut(){if tool["name"]=="list_projects"{tool["description"]=json!("List Client-owned projects and eligible execution nodes, including offline. Use stable client_project_id for all submissions. Archived projects, groups and chats are read-only; only the owner can restore or delete them in Client.");}}
+                for tool in tools.iter_mut(){if tool["name"]=="list_projects"{tool["description"]=json!("List Client-owned projects and eligible execution nodes, including offline, with owner orchestration_strategy, parallel_allowed and node duties. Read the strategy before planning work. Use stable client_project_id for all submissions. Archived projects, groups and chats are read-only; only the owner can restore or delete them in Client.");}}
                 tools.extend(conversation_tools());
                 tools.push(registration_tool());
                 tools.push(json!({"name":"list_execution_nodes","description":"List client-owned execution nodes and their current availability, independent of any compute connection. Only ready nodes with execution_enabled:true can run work; inspection_available indicates a live inspect connection even when project access is disabled. Check project_ids for synchronized project grants and schedule for durable reservations, queued counts and last observed Compute busy state. available_now is a snapshot, not a guarantee. Ungranted PCs and external APIs are inspection-only. API targets have separate explicit project data grants, exact models and one active request; no native commands. Open WebUI Work requires a distinct project Work grant and a confirmed exact model in models; chat_enabled and chat_models are not Work eligibility.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true}}));

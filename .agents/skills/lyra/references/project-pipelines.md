@@ -4,7 +4,11 @@ The orchestrator owns design, decomposition, dependencies, node/model choice and
 
 ## Register and inspect
 
-Use the exact authorized local directory with register_project; create:true only for a new missing directory under an existing parent. Existing unregistered directories require owner confirmation. Retain client_project_id. Archived projects, groups and chats are read-only; only the owner can restore or delete them. Do not retry a deleted group or chat ID. Verify eligibility, duties, parallel_allowed and schedule with list_projects, list_execution_nodes and inspect(node_id). Registration and pairing do not authorize a node. Open WebUI requires Chat + Work permission and a verified exact Work model. API grants authorize data egress, not native commands.
+Use the exact authorized local directory with register_project; create:true only for a new missing directory under an existing parent. Existing unregistered directories require owner confirmation. Retain client_project_id. Archived projects, groups and chats are read-only; only the owner can restore or delete them. Do not retry a deleted group or chat ID. Verify eligibility, duties, orchestration_strategy, parallel_allowed and schedule with list_projects, list_execution_nodes and inspect(node_id). Registration and pairing do not authorize a node. Open WebUI requires Chat + Work permission and a verified exact Work model. API grants authorize data egress, not native commands.
+
+## Coarse planning example
+
+For a new animated landing page, establish shared selectors, responsive breakpoints, visual direction and file boundaries in the group context. A reasonable parallel plan is one worker owning HTML and styling, another owning a self-contained animation/interaction module with a small agreed interface, then a targeted final review of the actual combined page. Assign the larger or critical branch to the more suitable fast worker; the slower Compute can own the bounded module if its expected finish fits alongside the main branch. If the requested page must be a single file or the animation work is tiny, one implementation chat may be better; a separate node can check independent risks when useful. Do not invent extra assets, divide the page into a chat for every section, or assign each read/edit/check to a different worker. Integration and fixes belong in an existing responsible implementation chat when feasible. Evaluate total time including handoffs and review, not the number of tasks.
 
 ## Create a group with initial conversations
 
@@ -24,7 +28,7 @@ Call create_chat_group. Example schema (replace IDs with discovered values):
 }
 ```
 
-Use parallel:true only for independent branches on distinct eligible nodes and with project permission. Default false is serial; overlapping groups must all opt in. Dependencies refer to earlier chat keys. At most 16 initial chats. The result contains visible group and chat IDs. Await with await_chat_group using client_project_id and group_id. get_chat_group reads current states and latest handoffs. An empty chats array creates an empty group (parallel:false).
+Use parallel:true only for independent branches on distinct eligible nodes and with project permission. Default false is serial; overlapping groups must all opt in. Dependencies refer to earlier chat keys. At most 16 initial chats (transport maximum, not a recommended task count). Prefer the smallest useful set of coherent branches. The result contains visible group and chat IDs. Await with await_chat_group using client_project_id and group_id. get_chat_group reads current states and latest handoffs. An empty chats array creates an empty group (parallel:false).
 
 ## Shared group notes
 
