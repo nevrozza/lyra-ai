@@ -23,6 +23,11 @@ final class ClientApp: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         self?.prepareUpdate(stage: stage, revision: revision)
     }
     private var pendingUpdate: (stage: URL, revision: String)?
+    // An update is not an AppKit deferred termination. Its own state keeps
+    // windows and the main event loop alive until installation is finished.
+    private var updating = false
+    private var updateCancelled = false
+    private var restartHelper: Process?
     private var startupInProgress = true
     private var portableReady = false
 
@@ -75,6 +80,10 @@ final class ClientApp: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     }
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(cancelUpdate(_:)) {
+            return updating && pendingUpdate != nil && child != nil && !updateCancelled
+        }
+        if menuItem.action == #selector(NSApplication.terminate(_:)) { return !updating }
         if menuItem.action == #selector(checkUpdates(_:)) {
             return portableReady && !quitting && !startupInProgress
         }
@@ -84,32 +93,68 @@ final class ClientApp: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     }
 
     private func prepareUpdate(stage: URL, revision: String) {
-        guard !quitting else {
+        guard !quitting, !updating else {
             updater.hideProgress()
             try? FileManager.default.removeItem(at: stage)
             return
         }
         pendingUpdate = (stage, revision)
+        updating = true
+        updateCancelled = false
+        quitting = true
+        statusItem.menu?.items.first(where: { $0.action == #selector(cancelUpdate(_:)) })?.isHidden = child == nil
+        localStatus("Closing local client for update…")
         updater.showProgress("Waiting for local Client to stop…")
-        NSApp.terminate(nil)
+        guard child != nil else {
+            finishUpdate(childStatus: 0)
+            return
+        }
+        requestChildStop()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
+            guard let self = self, self.updating, self.child != nil, !self.updateCancelled else { return }
+            self.localStatus("Waiting for local client · update can be cancelled")
+            self.updater.showProgress("Still waiting for local Client to stop…")
+        }
+    }
+
+    private func requestChildStop() {
+        // Explicit stop avoids dependence on inherited pipe writers.
+        try? parentInput?.write(contentsOf: Data("STOP\n".utf8))
+        closeInput()
+    }
+
+    @objc private func cancelUpdate(_ sender: Any?) {
+        guard updating, pendingUpdate != nil, child != nil, !updateCancelled else { return }
+        // Do not kill or restart a child that may still own workspace locks.
+        // Cancellation discards the candidate only after the clean stop.
+        updateCancelled = true
+        localStatus("Update cancelled · waiting for local client to stop")
+        updater.showProgress("Update cancelled · waiting for local Client to stop…")
     }
 
     private func finishUpdate(childStatus: Int32) {
-        guard let update = pendingUpdate else { return }
+        guard updating, let update = pendingUpdate else { return }
         pendingUpdate = nil
-        guard childStatus == 0 else {
+        statusItem.menu?.items.first(where: { $0.action == #selector(cancelUpdate(_:)) })?.isHidden = true
+        if updateCancelled || childStatus != 0 {
             updater.hideProgress()
             try? FileManager.default.removeItem(at: update.stage)
+            let cancelled = updateCancelled
+            updating = false
+            localStatus(cancelled ? "Update cancelled" : "Update not installed")
             let alert = NSAlert()
-            alert.messageText = "Update not installed"
-            alert.informativeText = "The local client did not shut down cleanly. The old app is unchanged. Reopen it and check local work."
+            alert.messageText = cancelled ? "Update cancelled" : "Update not installed"
+            alert.informativeText = cancelled
+                ? "The old app is unchanged. Reopen Lyra Client to resume."
+                : "The local client did not shut down cleanly (exit code " + String(childStatus) + "). The old app is unchanged. Reopen it and check local work."
+            NSApp.activate(ignoringOtherApps: true)
             alert.runModal()
-            NSApp.reply(toApplicationShouldTerminate: true)
+            NSApp.terminate(nil)
             return
         }
+        localStatus("Installing verified application…")
         updater.showProgress("Installing verified application…")
-        // File replacement and cleanup may take time. Keep the main run
-        // loop free to repaint the progress panel while the disk work runs.
+        // The main event loop remains responsive while the bundle is replaced.
         let sourceUpdater = updater
         DispatchQueue.global(qos: .userInitiated).async {
             let result = Result { try sourceUpdater.install(stage: update.stage, revision: update.revision) }
@@ -123,37 +168,72 @@ final class ClientApp: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                 let alert = NSAlert()
                 alert.messageText = "Update installed"
                 alert.informativeText = warning
+                NSApp.activate(ignoringOtherApps: true)
                 alert.runModal()
             }
+            localStatus("Restarting Lyra Client…")
             updater.showProgress("Restarting Lyra Client…")
-            let config = NSWorkspace.OpenConfiguration()
-            config.createsNewApplicationInstance = true
-            NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL.resolvingSymlinksInPath(), configuration: config) { app, error in
-                DispatchQueue.main.async {
-                    self.updater.hideProgress()
-                    if app == nil || error != nil {
-                        let alert = NSAlert()
-                        alert.messageText = "Update installed, but restart failed"
-                        alert.informativeText = "Open Lyra Client manually. If the new version is broken, rebuild and reinstall it."
-                        alert.runModal()
-                    }
-                    NSApp.reply(toApplicationShouldTerminate: true)
-                }
+            do {
+                try scheduleRelaunch()
+            } catch {
+                updater.hideProgress()
+                let alert = NSAlert()
+                alert.messageText = "Update installed, but restart failed"
+                alert.informativeText = "Open Lyra Client manually. " + error.localizedDescription
+                NSApp.activate(ignoringOtherApps: true)
+                alert.runModal()
             }
+            // The helper waits for THIS process to exit before asking
+            // LaunchServices to open the replaced bundle. No callback from
+            // LaunchServices can keep the old menu-bar process alive.
+            updating = false
+            updater.hideProgress()
+            NSApp.terminate(nil)
         } catch {
             updater.hideProgress()
+            updating = false
+            localStatus("Update installation failed")
             let alert = NSAlert()
             alert.messageText = "Could not install update"
             alert.informativeText = error.localizedDescription
+            NSApp.activate(ignoringOtherApps: true)
             alert.runModal()
-            if startupInProgress {
+            if startupInProgress && FileManager.default.isExecutableFile(atPath: Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/lyra-client").path) {
                 quitting = false
-                NSApp.reply(toApplicationShouldTerminate: false)
                 startInstalledClient()
             } else {
-                NSApp.reply(toApplicationShouldTerminate: true)
+                NSApp.terminate(nil)
             }
         }
+    }
+
+    private func scheduleRelaunch() throws {
+        let helper = Process()
+        helper.executableURL = URL(fileURLWithPath: "/bin/sh")
+        // Constant program; PID and owner-controlled app path are positional
+        // arguments, never interpolated into shell or AppleScript source.
+        let script = """
+        remaining=60
+        while kill -0 "$1" 2>/dev/null; do
+            if [ "$remaining" -le 0 ]; then
+                /usr/bin/osascript -e 'display alert "Lyra Client restart timed out" message "Close the old Lyra Client and open the updated app manually."' >/dev/null 2>&1
+                exit 1
+            fi
+            /bin/sleep 1
+            remaining=$((remaining - 1))
+        done
+        if ! /usr/bin/open -n "$2"; then
+            /usr/bin/osascript -e 'display alert "Lyra Client restart failed" message "The update is installed. Open Lyra Client manually."' >/dev/null 2>&1
+            exit 1
+        fi
+        """
+        helper.arguments = ["-c", script, "lyra-relaunch", String(getpid()), Bundle.main.bundleURL.resolvingSymlinksInPath().path]
+        helper.currentDirectoryURL = URL(fileURLWithPath: "/", isDirectory: true)
+        helper.standardInput = FileHandle.nullDevice
+        helper.standardOutput = FileHandle.nullDevice
+        helper.standardError = FileHandle.nullDevice
+        try helper.run()
+        restartHelper = helper
     }
 
     private func installStatusMenu() {
@@ -179,6 +259,10 @@ final class ClientApp: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         menu.addItem(reset)
         menu.addItem(.separator())
         menu.addItem(updateItem())
+        let cancel = NSMenuItem(title: "Cancel Update", action: #selector(cancelUpdate(_:)), keyEquivalent: "")
+        cancel.target = self
+        cancel.isHidden = true
+        menu.addItem(cancel)
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit Lyra Client", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         statusItem.menu = menu
@@ -372,9 +456,10 @@ final class ClientApp: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         startupDiagnostic = nil
         closeInput()
         child = nil
-        if quitting {
-            if pendingUpdate != nil { finishUpdate(childStatus: status) }
-            else { NSApp.reply(toApplicationShouldTerminate: true) }
+        if updating {
+            finishUpdate(childStatus: status)
+        } else if quitting {
+            NSApp.reply(toApplicationShouldTerminate: true)
         } else {
             let detail = startupError.isEmpty ? "" : "\n\nStartup error:\n" + startupError
             fail("The local Rust client stopped (exit code \(status))." + detail)
@@ -384,6 +469,7 @@ final class ClientApp: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if updating { return .terminateCancel }
         if updater.building {
             let alert = NSAlert()
             alert.messageText = "An update is being built"
@@ -392,11 +478,6 @@ final class ClientApp: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             return .terminateCancel
         }
         guard child != nil else {
-            if pendingUpdate != nil {
-                quitting = true
-                DispatchQueue.main.async { self.finishUpdate(childStatus: 0) }
-                return .terminateLater
-            }
             quitting = true
             return .terminateNow
         }
@@ -404,15 +485,7 @@ final class ClientApp: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         // session before exiting. Keep the parent alive until child exit.
         quitting = true
         localStatus("Closing local client…")
-        if pendingUpdate != nil { updater.showProgress("Waiting for local Client to stop…") }
-        // Explicit stop does not depend on every inherited pipe writer
-        // having closed. EOF remains a crash fallback.
-        try? parentInput?.write(contentsOf: Data("STOP\n".utf8))
-        closeInput()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
-            guard let self = self, self.quitting, self.child != nil, self.pendingUpdate != nil else { return }
-            self.updater.showProgress("Still waiting for local Client to stop…")
-        }
+        requestChildStop()
         return .terminateLater
     }
 
