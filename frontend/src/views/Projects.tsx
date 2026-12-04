@@ -4,14 +4,14 @@ import { Activity as ReactActivity, Fragment, useCallback, useEffect, useLayoutE
 import { readGlobal } from '../api/read';
 import type { Chat, Message, Project } from '../api/types';
 import { chatKey, scopeKey, type Scope } from '../api/scope';
-import { useConnection, usePairing, useWritable } from '../state/connections';
+import { useConnection, usePairing } from '../state/connections';
 import { useUi } from '../state/ui';
 import { QueryState } from '../components/QueryState';
 import { Chevron } from '../components/PanelCollapse';
 import { LiveChat } from './ChatComposer';
 import { ProjectActions, ProjectChatActions, ProjectGroupActions, GroupContextEntry } from './ProjectActions';
 import { useCommandHost } from '../state/command-host';
-import { useChatState,chatState,patchChat } from '../state/chat';
+import { useChatState } from '../state/chat';
 import { useShallow } from 'zustand/react/shallow';
 import { Activity, HistoryMessage } from '../components/ChatHistory';
 import { TaskDetails, taskStatus } from './TaskDetails';
@@ -227,13 +227,6 @@ function rememberPosition(key: string, top: number, follow: boolean) {
 function History({ scope, project, chat, visible, floating, onFloat,messages }: { scope: Scope; project: Project; chat: Chat; visible:boolean; floating:boolean; onFloat?:()=>void;messages:Message[] }) {
   const history={data:messages,error:null,isPending:false};
   const key = chatKey(scope,project.id,chat.id);
-  const writable=useWritable(scope);
-  const reuse=useCallback((text:string)=>{
-    const draft=chatState(key).draft;
-    if(draft.trim()&&draft!==text&&!window.confirm('Заменить текущий черновик этим сообщением?'))return;
-    patchChat(key,{draft:text});
-    viewport.current?.closest('.react-chat')?.querySelector<HTMLTextAreaElement>('textarea[aria-label="Сообщение"]')?.focus();
-  },[key]);
   const ui = useChatState(useShallow(state=>({pending:state.chats[key]?.pending,started:state.chats[key]?.started})));
   const owner = chat.job ? chat : project.sessions.find(item => item.job?.chat_session_id === chat.id);
   const working=owner?.job?.status==='running'||owner?.job?.status==='queued';
@@ -281,7 +274,7 @@ function History({ scope, project, chat, visible, floating, onFloat,messages }: 
         setFollowing(follow.current);
         rememberPosition(scrollKey, node.scrollTop, follow.current);
       }}>
-        <HistoryDisclosureContext.Provider value={key}>{blocks.map(block=>block.kind==='activity'?<Activity key={block.key} id={block.key} entries={block.entries} working={working}/>:<HistoryMessage key={block.key} id={block.key} message={block.message} reuse={writable&&!project.archived&&!chat.archived?reuse:undefined}/>)}</HistoryDisclosureContext.Provider>
+        <HistoryDisclosureContext.Provider value={key}>{blocks.map(block=>block.kind==='activity'?<Activity key={block.key} id={block.key} entries={block.entries} working={working}/>:<HistoryMessage key={block.key} id={block.key} message={block.message}/>)}</HistoryDisclosureContext.Provider>
         {ui.pending && !history.data?.some(message => message.request_id === ui.pending?.request_id) &&
           <HistoryMessage id={'pending:'+ui.pending.request_id} message={{ role: 'user', text: ui.pending.prompt, model: ui.pending.model, timestamp: ui.started }}/>}
         {history.data?.length === 0 && !ui.pending && <div className="compute-chat-empty"><span className="empty-state-icon" aria-hidden="true"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="M20 11a8 8 0 0 1-8 8H5l1-4a8 8 0 1 1 14-4Z"/></svg></span><p className="secondary">{project.archived||chat.archived?'В этом чате нет сохранённых сообщений.':'В этом чате пока нет сообщений.'}</p></div>}
