@@ -379,6 +379,36 @@ impl ExternalApiStore {
     pub fn write(&self,value:&impl Serialize)->io::Result<()>{self.store.write(value)}
 }
 
+/// Browser-only persistent credential; independent of MCP and the
+/// ephemeral interactive CLI owner credential. The caller holds this store
+/// for the lifetime of the Client.
+pub struct BrowserAuth {
+    store: Store,
+    token: Token,
+}
+impl BrowserAuth {
+    pub fn open(base: &Path) -> io::Result<Self> {
+        let store = Store::open(base, "client-browser")?;
+        let token = match store.read::<LocalRecord>()? {
+            Some(record) if record.version == VERSION => Token::parse(&record.token)?,
+            Some(_) => return Err(invalid()),
+            None => {
+                let token = Token::generate()?;
+                store.write(&LocalRecord { version: VERSION, token: token.expose() })?;
+                token
+            }
+        };
+        Ok(Self { store, token })
+    }
+    pub(crate) fn token(&self) -> &Token { &self.token }
+    pub(crate) fn rotate(&mut self) -> io::Result<()> {
+        let token = Token::generate()?;
+        self.store.write(&LocalRecord { version: VERSION, token: token.expose() })?;
+        self.token = token;
+        Ok(())
+    }
+}
+
 /// Independent local MCP credential. Never sent to the compute peer.
 pub struct LocalMcp {
     _store: Store,
