@@ -59,7 +59,8 @@ impl Prepared{
             .env("LYRA_MESSAGE_ORIGIN","user")
             .env("LYRA_CHAT_MODEL",&self.model)
             .args(["--provider",self.provider,"--model",self.model.as_str(),"--mode","rpc",
-                "--no-extensions","--no-skills","--no-context-files","--no-prompt-templates","--no-tools"])
+                "--no-extensions","--no-skills","--no-context-files","--no-prompt-templates"])
+            .arg(if cap.work{"--no-builtin-tools"}else{"--no-tools"})
             .arg("--extension").arg(&self.extension)
             .arg("--append-system-prompt").arg(&self.system);
         if let Some(session)=run.session(){command.arg("--session").arg(session);}
@@ -76,7 +77,10 @@ fn ready_event(event:&Value)->io::Result<Option<bool>>{
             match event["message"].as_str(){
                 Some("lyra:commands-ready")=>Ok(Some(false)),
                 Some("lyra:commands-ready-legacy")=>Ok(Some(true)),
-                Some(message) if message.starts_with("lyra:tools-error:")=>Err(invalid("Pi tool allowlist verification failed")),
+                Some(message) if message.starts_with("lyra:tools-error:")=>{
+                    let detail:String=message.trim_start_matches("lyra:tools-error:").chars().filter(|c|!c.is_control()).take(1200).collect();
+                    Err(invalid(format!("Pi tool allowlist verification failed: {detail}")))
+                },
                 _=>Ok(None),
             }
         }
@@ -96,11 +100,19 @@ async fn wait_ready(process:&mut Process)->io::Result<bool>{
 /// initialize inside the real sandbox. No model request or tool is sent.
 #[cfg_attr(not(any(unix,windows)),allow(dead_code))]
 pub(super) async fn probe(runtime:&Runtime)->io::Result<()>{
-    let prepared=Prepared::new("ollama","lyra-probe",4096,"Protected local Pi startup check.")?;
-    let (_run,mut process)=prepared.spawn(runtime,None,Capabilities::default())?;
-    let result=tokio::time::timeout(Duration::from_secs(90),wait_ready(&mut process)).await;
-    process.terminate_protected().await.map_err(invalid)?;
-    result.map_err(|_|invalid("Client Pi extension readiness timed out"))??;
+    for (mode,cap) in [
+        ("Chat",Capabilities::default()),
+        ("Work",Capabilities{work:true,..Default::default()}),
+        ("Work with MCP and native checks",Capabilities{work:true,mcp:true,native_checks:true,..Default::default()}),
+        ("Review",Capabilities{work:true,review:true,native_checks:true,..Default::default()}),
+    ]{
+        let prepared=Prepared::new("ollama","lyra-probe",4096,"Protected local Pi startup check.")?;
+        let (_run,mut process)=prepared.spawn(runtime,None,cap)?;
+        let result=tokio::time::timeout(Duration::from_secs(90),wait_ready(&mut process)).await;
+        process.terminate_protected().await.map_err(invalid)?;
+        result.map_err(|_|invalid(format!("Client Pi {mode} readiness timed out")))?
+            .map_err(|e|invalid(format!("Client Pi {mode} readiness failed: {e}")))?;
+    }
     Ok(())
 }
 
@@ -539,6 +551,8 @@ mod tests{
         assert_eq!(ready_event(&json!({"type":"extension_ui_request","method":"notify","message":"lyra:commands-ready"})).unwrap(),Some(false));
         assert!(ready_event(&json!({"type":"lyra_inference_request"})).is_err());
         assert!(ready_event(&json!({"type":"extension_ui_request","method":"input"})).is_err());
+        let error=ready_event(&json!({"type":"extension_ui_request","method":"notify","message":"lyra:tools-error:missing=read"})).unwrap_err();
+        assert!(error.to_string().contains("missing=read"));
     }
     fn tool_call(id:&str,name:&str,args:Value)->Value{json!({"type":"toolCall","id":id,"name":name,"arguments":args})}
     fn tool_turn(calls:Vec<Value>)->Value{json!({"stopReason":"toolUse","content":calls})}
