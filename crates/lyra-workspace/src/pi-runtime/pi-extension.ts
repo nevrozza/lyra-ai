@@ -133,6 +133,7 @@ export default async function (pi) {
                 ["write", "Create a remote file or replace a completely read current file. Before generating content, read existing file or list new file parent; if prepare_write is advertised, call it and wait for success first. Prefer edit for small changes.", Type.Object({ path, content: Type.String() })],
                 ["edit", "Replace exact unique text in a freshly read remote file. Before generating replacements, read relevant lines and if advertised call prepare_write with edit intent and wait for success.", Type.Object({ path, edits: Type.Array(Type.Object({ oldText: Type.String(), newText: Type.String() }), { minItems: 1 }) })],
                 ["mkdir", "Create a remote directory inside the workspace.", Type.Object({ path })],
+                ["delete", "Delete one explicitly intended file or empty directory inside the project, without separate owner confirmation. Read the file first to record its current version; list a directory before removing its intended contents individually. Never delete unrelated files, Git metadata or use recursive shell deletion.", Type.Object({path,kind:Type.Union([Type.Literal("file"),Type.Literal("directory")])})],
             ] : []),
         ];
         for (const [name, description, parameters] of definitions) {
@@ -147,7 +148,7 @@ export default async function (pi) {
                     if (!result.ok) throw new Error([result.message || result.error || "Guarded operation rejected", result.guidance].filter(Boolean).join("\n"));
                     const content = result.image
                         ? [{ type: "image", data: result.image, mimeType: result.mime }]
-                        : [{ type: "text", text: ["load_skill","list_mcp_tools","call_mcp_tool"].includes(name) ? JSON.stringify(result) : name === "read" ? result.text : name === "ls" ? JSON.stringify(result.entries) + (result.truncated ? "\n[Listing truncated]" : "") : name === "prepare_write" ? "Reserved " + args.path + " for " + args.intent + "; no file changed. Generate the targeted mutation now." : "Updated " + args.path }];
+                        : [{ type: "text", text: ["load_skill","list_mcp_tools","call_mcp_tool"].includes(name) ? JSON.stringify(result) : name === "read" ? result.text : name === "ls" ? JSON.stringify(result.entries) + (result.truncated ? "\n[Listing truncated]" : "") : name === "prepare_write" ? "Reserved " + args.path + " for " + args.intent + "; no file changed. Generate the targeted mutation now." : name === "delete" ? "Deleted " + args.path : "Updated " + args.path }];
                     return { content, details: {} };
                 },
             });
@@ -265,7 +266,7 @@ export default async function (pi) {
         }
     }
     const tools = ["read", "grep", "find", "ls", "run_command", "load_skill", "finish_task"];
-    const expected = textOnly ? [] : remote ? ["read", "ls", "finish_task", ...(clientSkills ? ["load_skill"] : []), ...(clientMcp ? ["list_mcp_tools","call_mcp_tool"] : []), ...(nativeChecks ? ["run_sandboxed_check"] : []), ...(nativeBuilds ? ["run_sandboxed_build"] : []), ...(!review ? ["write", "edit", "mkdir"] : []), ...(prepareWrite ? ["prepare_write"] : [])] : review ? [...tools, ...reviewTools] : [...tools, "write", "edit", ...(guardedWrite ? ["mkdir", "copy_skill_resource"] : []), ...(codeMode ? ["codemode"] : [])];
+    const expected = textOnly ? [] : remote ? ["read", "ls", "finish_task", ...(clientSkills ? ["load_skill"] : []), ...(clientMcp ? ["list_mcp_tools","call_mcp_tool"] : []), ...(nativeChecks ? ["run_sandboxed_check"] : []), ...(nativeBuilds ? ["run_sandboxed_build"] : []), ...(!review ? ["write", "edit", "mkdir", "delete"] : []), ...(prepareWrite ? ["prepare_write"] : [])] : review ? [...tools, ...reviewTools] : [...tools, "write", "edit", ...(guardedWrite ? ["mkdir", "copy_skill_resource"] : []), ...(codeMode ? ["codemode"] : [])];
     async function verifyTools() {
         await pi.setActiveTools([...expected, ...pi.getActiveTools().filter(isMcpTool)]);
         const active = pi.getActiveTools();

@@ -177,6 +177,42 @@ impl Root {
         Err(denied("Native remote workspace checks require the Unix sandbox"))
     }
 
+    #[cfg(windows)]
+    pub(crate) fn delete_entry(&self,relative:&Path,directory:bool,expected:Option<&[u8]>,limit:u64,check_access:impl Fn()->io::Result<()>)->io::Result<()>{
+        use std::os::windows::{fs::OpenOptionsExt,io::AsRawHandle};
+        use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS,FILE_FLAG_OPEN_REPARSE_POINT,FILE_DISPOSITION_INFO,FileDispositionInfo,SetFileInformationByHandle};
+        let target=self.resolve(relative,directory)?;
+        check_access()?;
+        // DELETE plus GENERIC_READ. Delete through the exact validated handle.
+        let mut file=fs::OpenOptions::new().access_mode(0x80010000)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT|if directory{FILE_FLAG_BACKUP_SEMANTICS}else{0})
+            .open(&target).map_err(|e|if e.kind()==io::ErrorKind::NotFound{crate::write_scope::reject_edit("DELETE_MISSING","Entry no longer exists; inspect the directory.")}else{e})?;
+        check_handle(&file,&self.handle)?;
+        if file.metadata()?.is_dir()!=directory{return Err(denied("Remote delete target type changed"))}
+        if !directory{
+            let mut bytes=Vec::new();
+            (&mut file).take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+            if bytes.len() as u64>limit||expected!=Some(bytes.as_slice()){return Err(denied("FILE_CHANGED: file changed before deletion"))}
+        }
+        check_access()?;
+        let current=self.resolve(relative,directory)?;
+        let current=if directory{open_directory(&current)?}else{open_file(&current)?};
+        if !same_identity(&file,&current)?{return Err(denied("FILE_CHANGED: entry changed before deletion"))}
+        drop(current);
+        let mut info:FILE_DISPOSITION_INFO=unsafe{std::mem::zeroed()};
+        info.DeleteFile=1;
+        if unsafe{SetFileInformationByHandle(file.as_raw_handle(),FileDispositionInfo,(&info as *const FILE_DISPOSITION_INFO).cast(),std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32)}==0{
+            let e=io::Error::last_os_error();
+            return Err(if directory&&e.raw_os_error()==Some(145){crate::write_scope::reject_edit("DIRECTORY_NOT_EMPTY","List the directory and remove individual intended entries first.")}else{e})
+        }
+        drop(file);
+        self.check()?;
+        check_access()
+    }
+
+    #[cfg(not(any(unix,windows)))]
+    pub(crate) fn delete_entry(&self,_:&Path,_:bool,_:Option<&[u8]>,_:u64,_:impl Fn()->io::Result<()>)->io::Result<()>{Err(denied("Guarded deletion unavailable on this OS"))}
+
     pub fn read(&self, relative: &Path, limit: u64) -> io::Result<(PathBuf, Vec<u8>)> {
         let target = self.resolve(relative, false)?;
         #[cfg(unix)]

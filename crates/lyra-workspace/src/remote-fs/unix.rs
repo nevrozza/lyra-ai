@@ -159,6 +159,40 @@ impl Root {
         check_access()
     }
 
+    pub(crate) fn delete_entry(&self, relative:&Path, directory:bool, expected:Option<&[u8]>, limit:u64,
+        check_access:impl Fn()->io::Result<()>)->io::Result<()>{
+        let target=self.resolve(relative,directory)?;
+        let parent_path=target.parent().ok_or_else(||denied("Missing remote parent"))?;
+        let filename=name(target.file_name().ok_or_else(||denied("Missing remote filename"))?)?;
+        check_access()?;
+        let parent=self.open_relative(parent_path,true)?;
+        let entry=open_entry(self,&parent,&filename,directory).map_err(|error|if error.kind()==io::ErrorKind::NotFound{
+            crate::write_scope::reject_edit("DELETE_MISSING","Entry no longer exists; inspect the directory.")
+        }else{error})?;
+        if !directory{
+            let before=self.checked_current(&parent,&filename,expected,limit)?.ok_or_else(||denied("Missing delete target"))?;
+            if !same_identity(&entry,&before)?{return Err(denied("FILE_CHANGED: file was replaced before deletion"))}
+        }
+        check_access()?;
+        self.check_directory(parent_path,&parent)?;
+        let current=open_entry(self,&parent,&filename,directory)?;
+        if !same_identity(&entry,&current)?{return Err(denied("FILE_CHANGED: entry changed before deletion"))}
+        if !directory{
+            let latest=self.checked_current(&parent,&filename,expected,limit)?.ok_or_else(||denied("Missing delete target"))?;
+            if !same_identity(&current,&latest)?{return Err(denied("FILE_CHANGED: entry changed before deletion"))}
+        }
+        if unsafe{libc::unlinkat(parent.as_raw_fd(),filename.as_ptr(),if directory{libc::AT_REMOVEDIR}else{0})}!=0{
+            let error=io::Error::last_os_error();
+            return Err(if directory&&matches!(error.raw_os_error(),Some(libc::ENOTEMPTY)|Some(libc::EEXIST)){
+                crate::write_scope::reject_edit("DIRECTORY_NOT_EMPTY","List the directory and remove individual intended entries first.")
+            }else if error.kind()==io::ErrorKind::NotFound{
+                crate::write_scope::reject_edit("DELETE_MISSING","Entry no longer exists; inspect the directory.")
+            }else{error});
+        }
+        self.check_directory(parent_path,&parent)?;
+        check_access()
+    }
+
     fn checked_current(&self, parent: &fs::File, filename: &CStr, expected: Option<&[u8]>, limit: u64)
         -> io::Result<Option<fs::File>> {
         let file = match open_entry(self, parent, filename, false) {

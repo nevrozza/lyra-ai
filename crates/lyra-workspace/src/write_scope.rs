@@ -24,7 +24,7 @@ impl std::fmt::Display for EditRejected {
 }
 impl std::error::Error for EditRejected {}
 
-fn reject_edit(code: &'static str, detail: &'static str) -> io::Error {
+pub(crate) fn reject_edit(code: &'static str, detail: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, EditRejected { code, detail })
 }
 
@@ -246,6 +246,28 @@ impl FileVersions {
         }
         self.remember(target, bytes, full || old_full);
         Ok(serde_json::json!({"text": output}))
+    }
+
+    /// Delete one explicitly named file or empty directory with the same
+    /// session claim and read-version checks as edits. No recursive deletion.
+    pub fn delete_scoped(&mut self, root:&crate::remote_fs::Root, relative:&Path, directory:bool, check_access:impl Fn()->io::Result<()>)->io::Result<()>{
+        let target=root.resolve(relative,directory)?;
+        let result=(||{
+            check_access()?;
+            let current=if directory{None}else{
+                let (actual,bytes)=root.read(relative,FILE_LIMIT as u64).map_err(|error|if error.kind()==io::ErrorKind::NotFound{reject_edit("DELETE_MISSING","File no longer exists; inspect the directory.")}else{error})?;
+                if actual!=target{return Err(invalid("FILE_CHANGED: remote path changed during read"))}
+                self.validate(&target,Some(&bytes),false)?;
+                Some(bytes)
+            };
+            root.delete_entry(relative,directory,current.as_deref(),FILE_LIMIT as u64,&check_access)
+        })();
+        if let Err(error)=&result{self.conflict(&target,error);}else{
+            let key=crate::path_key(&target);
+            if let Some(old)=self.seen.remove(&key){self.bytes-=old.bytes.len();}
+            self.conflicts.remove(&key);
+        }
+        result
     }
 
     /// Cheap version/existence check before a worker generates mutation text.
@@ -626,6 +648,27 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), "created elsewhere");
         assert!(replace_file(&path, "new", Some(b"old")).unwrap_err().to_string().contains("FILE_CHANGED"));
         assert_eq!(fs::read_to_string(&path).unwrap(), "created elsewhere");
+    }
+
+    #[test]
+    fn guarded_delete_requires_current_read_and_never_removes_nonempty_directory(){
+        let temp=tempfile::tempdir().unwrap();
+        let path=temp.path().canonicalize().unwrap();
+        let root=crate::remote_fs::Root::capture(&path).unwrap();
+        fs::create_dir(path.join("folder")).unwrap();
+        fs::write(path.join("folder/a"),"old").unwrap();
+        let mut v=FileVersions::default();
+        assert!(v.delete_scoped(&root,Path::new("folder/a"),false,||Ok(())).unwrap_err().to_string().contains("READ_REQUIRED"));
+        v.read_scoped(&root,r#"{"path":"folder/a"}"#).unwrap();
+        fs::write(path.join("folder/a"),"changed").unwrap();
+        assert!(v.delete_scoped(&root,Path::new("folder/a"),false,||Ok(())).unwrap_err().to_string().contains("FILE_CHANGED"));
+        assert!(v.delete_scoped(&root,Path::new("folder"),true,||Ok(())).is_err());
+        assert_eq!(fs::read_to_string(path.join("folder/a")).unwrap(),"changed");
+        v.read_scoped(&root,r#"{"path":"folder/a"}"#).unwrap();
+        v.delete_scoped(&root,Path::new("folder/a"),false,||Ok(())).unwrap();
+        v.delete_scoped(&root,Path::new("folder"),true,||Ok(())).unwrap();
+        assert!(!path.join("folder").exists());
+        assert!(v.delete_scoped(&root,Path::new(".."),true,||Ok(())).is_err());
     }
 
     #[test]
