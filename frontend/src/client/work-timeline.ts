@@ -9,7 +9,7 @@ export function workTimeline(rows:TimelineRow[],model:string,requestId:string,li
   if('name' in row){
    if(live&&row.phase!=='returned')liveTools[id]={...row,id};
    const args=row.preview===undefined?(row.preview_truncated?'… (вывод сокращён)':undefined):row.preview+(row.preview_truncated?'\n… (вывод сокращён)':'');
-   entries.push({role:'tool',text:'',tool:{id,name:row.name,target:row.target,status:row.status,generation_ms:row.generation_ms,execution_ms:row.execution_ms,arguments:args,result:row.result??(row.result_truncated?'Результат сокращён для хранения.':undefined)}});
+   entries.push({role:'tool',text:'',tool:{id,name:row.name,target:row.target,status:row.status,generation_ms:row.generation_ms,execution_ms:row.execution_ms,wire_stream:row.wire_stream,arguments:args,result:row.result??(row.result_truncated?'Результат сокращён для хранения.':undefined)}});
   }else{
    const body=(row.body??'')+(row.body_truncated?'\n… (вывод сокращён)':'');
    entries.push({role:'assistant',request_id:id,model,text:row.kind==='text'?body:'',thinking:row.kind==='thinking'?body:undefined});

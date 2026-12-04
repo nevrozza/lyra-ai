@@ -63,6 +63,7 @@ impl Output{
             });
             if let Some(index)=index{
                 let row=&mut rows[index];
+                if let Some(stats)=wire.get("wire_stream"){row["wire_stream"]=stats.clone();}
                 if wire["argument_bytes"].as_u64().unwrap_or(0)>row["argument_bytes"].as_u64().unwrap_or(0){
                     for key in ["preview","preview_truncated","argument_bytes"]{row[key]=wire[key].clone();}
                 }
