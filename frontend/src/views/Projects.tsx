@@ -32,7 +32,7 @@ export function Projects() {
   const peer=selectedDevice?.device_id;
   const online=useConnection(state=>state.online);
   const scope:Scope|undefined=online&&!pairing.isError&&selectedDevice?.client_ready&&peer&&epoch&&(!device||device===peer)?{kind:'client',device:peer,epoch}:undefined;
-  const mirror=useQuery({queryKey:['compute-mirror',peer,epoch],queryFn:({signal})=>readGlobal<MirrorEnvelope>('/local/client-view?device_id='+encodeURIComponent(peer??''),signal),enabled:!!scope,refetchInterval:scope?1000:false,retry:false,gcTime:0});
+  const mirror=useQuery({queryKey:['compute-mirror',peer,epoch],queryFn:({signal})=>readGlobal<MirrorEnvelope>(`/local/client-view?device_id=${encodeURIComponent(peer??'')}`,signal),enabled:!!scope,refetchInterval:scope?1000:false,retry:false,gcTime:0});
   const ids=useRef<{epoch?:string;map:Map<string,number>}>({map:new Map()});
   const projection=useMemo(()=>{
     if(!scope||mirror.isError||!mirror.data||mirror.data.epoch!==epoch||mirror.data.device!==peer)return undefined;
