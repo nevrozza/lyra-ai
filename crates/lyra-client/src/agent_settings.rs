@@ -1,5 +1,5 @@
 //! Owner-only agent configuration. Never proxy credentials or imported paths to Compute.
-use std::{collections::BTreeSet,fs,io::{self,Read,Write},path::{Path,PathBuf},sync::{Arc,OnceLock}};
+use std::{collections::BTreeSet,fs,io::{self,Read,Write},path::{Path,PathBuf},sync::{Arc,Mutex,OnceLock}};
 use axum::{Json,Router,extract::{DefaultBodyLimit,State},http::{HeaderMap,HeaderValue,StatusCode,header},routing::{get,post}};
 use lyra_workspace::{skills::{self,Skill,UploadedFile},mcp_settings::{self,Config}};
 use serde::Deserialize;
@@ -10,7 +10,7 @@ const MAX_AGENTS:usize=48*1024;
 type Error=(StatusCode,String);
 fn failed(error:impl std::fmt::Display)->Error{(StatusCode::INTERNAL_SERVER_ERROR,error.to_string())}
 fn invalid(message:&str)->io::Error{io::Error::other(message)}
-pub(super) struct Settings{skills:skills::Store,mcp:mcp_settings::Store,pub(super) mcp_runtime:super::mcp_runtime::Broker,agents:PathBuf}
+pub(super) struct Settings{skills:skills::Store,mcp:mcp_settings::Store,pub(super) mcp_runtime:super::mcp_runtime::Broker,agents:PathBuf,code_mode_file:PathBuf,code_mode:Mutex<bool>}
 static SETTINGS:OnceLock<Arc<Settings>>=OnceLock::new();
 pub(super) fn initialize(data:&Path)->io::Result<Arc<Settings>>{
     let settings=Arc::new(Settings::open(data)?);
@@ -28,6 +28,13 @@ impl RunContext{
     }
 }
 impl Settings{
+    pub(super) fn code_mode_enabled(&self)->bool{*self.code_mode.lock().expect("Code Mode setting")}
+    fn set_code_mode(&self,enabled:bool)->io::Result<()>{
+        let mut current=self.code_mode.lock().expect("Code Mode setting");
+        if *current==enabled{return Ok(())}
+        crate::storage::write_json(&self.code_mode_file,&enabled)?;
+        *current=enabled;Ok(())
+    }
     pub(super) fn global(&self)->io::Result<String>{read_agents(&self.agents)}
     pub(super) fn mcp_store(&self)->&mcp_settings::Store{&self.mcp}
     pub(super) fn context(&self,role:&str)->io::Result<RunContext>{
@@ -55,7 +62,13 @@ impl Settings{
             Err(e)=>return Err(e),Ok(_)=>{}
         }
         read_agents(&agents)?;
-        Ok(Self{skills,mcp:mcp_settings::Store::new(data.join("mcp-servers.json")),mcp_runtime:super::mcp_runtime::Broker::default(),agents})
+        let code_mode_file=data.join("code-mode.json");
+        let code_mode=match read_agents(&code_mode_file){
+            Ok(text)=>serde_json::from_str::<bool>(&text).map_err(|e|invalid(&format!("Invalid Code Mode setting: {e}")))?,
+            Err(e) if e.kind()==io::ErrorKind::NotFound=>true,
+            Err(e)=>return Err(e),
+        };
+        Ok(Self{skills,mcp:mcp_settings::Store::new(data.join("mcp-servers.json")),mcp_runtime:super::mcp_runtime::Broker::default(),agents,code_mode_file,code_mode:Mutex::new(code_mode)})
     }
 }
 fn read_agents(path:&Path)->io::Result<String>{
@@ -82,6 +95,7 @@ struct Remove{name:String}
 pub(super) fn routes()->Router<Arc<StateData>>{
     Router::new()
         .route("/local/skills",get(list).post(install))
+        .route("/local/agents/code-mode",post(set_code_mode))
         .route("/local/skills/enabled",post(enable))
         .route("/local/skills/remove",post(remove))
         .route("/local/skills/upload",post(upload).layer(DefaultBodyLimit::max(24*1024*1024)))
@@ -89,6 +103,13 @@ pub(super) fn routes()->Router<Arc<StateData>>{
         .route("/local/settings/mcp-servers",get(mcp).post(set_mcp).layer(DefaultBodyLimit::max(64*1024)))
         .route("/local/settings/mcp-servers/probe",post(probe_mcp).layer(DefaultBodyLimit::max(4096)))
         .route("/local/settings/mcp-servers/status",get(mcp_status))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CodeModeInput{enabled:bool}
+async fn set_code_mode(State(state):State<Arc<StateData>>,Json(input):Json<CodeModeInput>)->Result<StatusCode,Error>{
+    state.agent_settings.set_code_mode(input.enabled).map_err(failed)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 async fn list(State(state):State<Arc<StateData>>)->Result<Json<Vec<Skill>>,Error>{
     tokio::task::spawn_blocking(move||state.agent_settings.skills.list().map(Json).map_err(failed)).await.map_err(failed)?
@@ -147,6 +168,18 @@ async fn probe_mcp(State(state):State<Arc<StateData>>,headers:HeaderMap,Json(inp
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn code_mode_defaults_on_and_persists_owner_choice(){
+        let dir=tempfile::tempdir().unwrap();
+        let settings=Settings::open(dir.path()).unwrap();
+        assert!(settings.code_mode_enabled());
+        settings.set_code_mode(false).unwrap();
+        drop(settings);
+        let settings=Settings::open(dir.path()).unwrap();
+        assert!(!settings.code_mode_enabled());
+        settings.set_code_mode(true).unwrap();
+        drop(settings);
+        assert!(Settings::open(dir.path()).unwrap().code_mode_enabled());
+    }
     #[test]fn ignores_old_agent_paths(){
         let dir=tempfile::tempdir().unwrap();
         fs::write(dir.path().join("AGENTS.md"),"old instructions").unwrap();
