@@ -958,6 +958,10 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(mut message):
     if message["method"] == "tools/call" && message["params"]["name"] == "get_orchestrator_skill" {
         return Json(lyra_protocol::mcp::guide_reply(&message)).into_response();
     }
+    if message["method"] == "tools/call" && message["params"]["name"] == "setup_orc" {
+        let args=message["params"].get("arguments").cloned().unwrap_or_else(||json!({}));
+        return tool_reply(&message["id"],lyra_protocol::orchestrator_skill::setup(args));
+    }
     // Never forward local authority operations to the compute peer.
     if message["method"] == "tools/call" && message["params"]["name"] == "register_project" {
         return register_project(&state, &message);
@@ -991,6 +995,7 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(mut message):
                     schema["required"].as_array_mut().expect("required array").push(json!("node_id"));
                 }
                 for tool in tools.iter_mut(){if tool["name"]=="list_projects"{tool["description"]=json!("List Client-owned projects and eligible execution nodes, including offline, with owner orchestration_strategy, parallel_allowed and node duties. Read the strategy before planning work. Use stable client_project_id for all submissions. Archived projects, groups and chats are read-only; only the owner can restore or delete them in Client.");}}
+                tools.push(lyra_protocol::orchestrator_skill::setup_tool());
                 tools.extend(conversation_tools());
                 tools.push(registration_tool());
                 tools.push(json!({"name":"list_execution_nodes","description":"List client-owned execution nodes and their current availability, independent of any compute connection. Only ready nodes with execution_enabled:true can run work; inspection_available indicates a live inspect connection even when project access is disabled. Check project_ids for synchronized project grants and schedule for durable reservations, queued counts and last observed Compute busy state. available_now is a snapshot, not a guarantee. Ungranted PCs and external APIs are inspection-only. API targets have separate explicit project data grants, exact models and one active request; no native commands. Open WebUI Work requires a distinct project Work grant and a confirmed exact model in models; chat_enabled and chat_models are not Work eligibility.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true}}));
@@ -1082,9 +1087,9 @@ fn conversation_tools()->Vec<Value>{
         json!({"name":"create_chat","description":"Create an empty persistent chat in a project or existing group. Supply a stable 32-character lowercase hex chat_id for idempotent creation.","inputSchema":chat_create}),
         json!({"name":"get_project_chats","description":"Read a project's groups and chats, or a specific chat's bounded history using chat_id. Works offline.","inputSchema":chat,"annotations":{"readOnlyHint":true}}),
         json!({"name":"get_chat_group","description":"Read the current conversations in a group, their message IDs, states, dependencies and bounded latest handoffs.","inputSchema":group,"annotations":{"readOnlyHint":true}}),
-        json!({"name":"await_chat_group","description":"Wait for all group messages to settle, an unknown/attention outcome or timeout. Return the group and current chat states. Never resends messages.","inputSchema":group_wait,"annotations":{"readOnlyHint":true}}),
+        json!({"name":"await_chat_group","description":"Blocking wait for all group messages to settle, an unknown/attention outcome or timeout. Default 3300 seconds. Prefer one long wait to polling; on timeout repeat with the same IDs. Never resends messages.","inputSchema":group_wait,"annotations":{"readOnlyHint":true}}),
         json!({"name":"send_chat_message","description":"Send a Work message to an existing chat on an explicit authorized node and model, with the confirmed conversation history. Use a stable message_id and explicit review role for read-only review. Do not send while previous group messages are unresolved. Identical message IDs are idempotent.","inputSchema":send}),
-        json!({"name":"await_chat_message","description":"Wait for one exact chat message to settle, or return its current state at timeout. Do not replay an unknown outcome.","inputSchema":message_wait,"annotations":{"readOnlyHint":true}}),
+        json!({"name":"await_chat_message","description":"Blocking wait for one exact chat message to settle, or return its current state at timeout. Default 3300 seconds. Prefer one long wait; repeat on the original ID if timed out. Do not replay an unknown outcome.","inputSchema":message_wait,"annotations":{"readOnlyHint":true}}),
         json!({"name":"cancel_chat_message","description":"Cancel one queued Work message by project, chat and message IDs. Does not stop already running work.","inputSchema":message}),
         json!({"name":"resolve_chat_message","description":"After actually inspecting the authorized project files and any external tool effects, close one unknown/attention Work message as failed using exact project/chat/message IDs. No separate owner click is needed if inspection is conclusive. Requires no active guarded project session or active target worker. Preserves the original error and inspection; no rollback, replay, success assertion, permission change or cancellation of running work. Dependants of this message are blocked; other eligible queued messages may resume. If inspection or external effects cannot be verified, leave it unresolved and ask the owner.","inputSchema":resolve})
     ]
@@ -1136,6 +1141,9 @@ fn public_message(mut turn:Value,limit:usize)->Value{
         }
         // Live reasoning and provider previews are unnecessary for orchestration.
         row.remove("progress");
+        row.remove("ui_partial_text");
+        row.remove("ui_partial_reasoning");
+        row.remove("reasoning");
         row.remove("ui_tools");
         row.remove("ui_summary");
         row.remove("summary_pending");
@@ -1194,7 +1202,7 @@ fn message_state(state:&StateData,scope:&MessageScope)->Result<Value,String>{
     let turn=view["turns"].as_array().into_iter().flatten().find(|t|t["request_id"]==scope.message_id).cloned().ok_or("Unknown chat message")?;
     Ok(json!({"client_project_id":scope.client_project_id,"chat_id":scope.chat_id,"message":public_message(turn,24_000)}))
 }
-fn wait_seconds(value:Option<u64>)->Result<u64,String>{let n=value.unwrap_or(3300);if (1..=3300).contains(&n){Ok(n)}else{Err("Invalid wait timeout".into())}}
+fn wait_seconds(value:Option<u64>)->Result<u64,String>{let max=lyra_protocol::orchestrator_skill::WAIT_SECONDS;let n=value.unwrap_or(max);if (1..=max).contains(&n){Ok(n)}else{Err("Invalid wait timeout".into())}}
 
 async fn conversation_call(state:&Shared,message:&Value)->Response{
     let args=message["params"]["arguments"].clone();
