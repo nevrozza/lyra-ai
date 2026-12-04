@@ -29,7 +29,7 @@ fn acquire(registry:&Registry,directory:&Path,id:&str,shared:bool)->io::Result<A
     projects.insert(id.to_owned(),Arc::downgrade(&lease));Ok(lease)
 }
 pub(super) fn project_lease(id:&str,shared:bool)->io::Result<Arc<ProjectLease>>{
-    acquire(PROJECTS.get_or_init(Registry::default),&crate::data_directory().canonicalize()?,id,shared)
+    acquire(PROJECTS.get_or_init(Registry::default),&crate::data_directory().join("projects").canonicalize()?,id,shared)
 }
 
 // Claims are session-owned, never node-owned: reconnect cannot inherit them.

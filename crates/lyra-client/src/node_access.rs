@@ -21,7 +21,7 @@ fn invalid(message: impl Into<String>) -> io::Error {
 }
 
 fn directory() -> io::Result<PathBuf> {
-    let dir = crate::data_directory();
+    let dir = crate::data_directory().join("projects");
     fs::create_dir_all(&dir)?;
     dir.canonicalize()
 }

@@ -86,7 +86,7 @@ fn overlap(a: &Path, b: &Path) -> bool {
     lyra_workspace::paths_overlap(&lyra_workspace::path_key(a), &lyra_workspace::path_key(b))
 }
 
-fn path(data: &Path) -> PathBuf { data.join("client-projects.json") }
+fn path(data: &Path) -> PathBuf { data.join("projects/client-projects.json") }
 
 impl Registry {
     pub(super) fn load(data: &Path) -> io::Result<Self> {
