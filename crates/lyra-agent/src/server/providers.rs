@@ -53,6 +53,43 @@ impl<'a> ModelRef<'a> {
     }
 }
 
+/// Match only an advertised value. Boolean toggles and exact effort strings
+/// share the MCP spelling off/on; never coerce unsupported levels to another.
+fn resolve_thinking_mode(mode: &str, options: &[ollama::Think]) -> Option<ollama::Think> {
+    options.iter().find(|option| match option {
+        ollama::Think::Enabled(value) => mode == if *value { "on" } else { "off" },
+        ollama::Think::Level(level) => level == mode,
+    }).cloned()
+}
+
+#[cfg(test)]
+#[test]
+fn explicit_thinking_modes_are_not_silently_coerced() {
+    use ollama::Think;
+    let options = [Think::Enabled(false), Think::Level("low".into()), Think::Level("xhigh".into())];
+    assert_eq!(resolve_thinking_mode("off", &options), Some(Think::Enabled(false)));
+    assert_eq!(resolve_thinking_mode("xhigh", &options), Some(Think::Level("xhigh".into())));
+    assert_eq!(resolve_thinking_mode("on", &options), None);
+    assert_eq!(resolve_thinking_mode("medium", &options), None);
+}
+
+/// Lightweight capability query; does not load a model or reserve an engine.
+pub(super) fn thinking_options(app:&App, model:&str)->Result<Value,String>{
+    let engine=ModelRef::parse(model)?.provider;
+    if !engine.catalog(app)?.iter().any(|name|name==model){return Err("Select an exact installed model".into());}
+    match engine {
+        Provider::Ollama=>{
+            let estimate=context::estimate(model).ok_or("Model thinking metadata unavailable")?;
+            Ok(json!({"options":estimate.thinking_options,"default":estimate.thinking["default"]}))
+        }
+        Provider::RustingStrata=>{
+            let worker=engine.pi(Some(app))?;
+            let capability=engine.thinking_capability(app,&worker,model);
+            Ok(json!({"options":capability.options(),"default":capability.default_value(),"capability":capability}))
+        }
+    }
+}
+
 pub(super) fn resolve_model(installed: &[String], name: &str) -> Result<String, String> {
     let requested = ModelRef::parse(name)?;
     installed.iter().find(|model| model.as_str() == name)
@@ -281,7 +318,7 @@ impl Provider {
     // preferences are read once and the caller receives one execution contract.
     pub(super) fn dispatch_settings(
         self, app: &App, worker: &PiProvider, model: &str, requested: Option<u32>,
-        text_only: bool, dashboard: bool,
+        requested_thinking: Option<&str>, text_only: bool, dashboard: bool,
     ) -> Result<(Option<u32>, Option<ollama::Think>, bool), String> {
         let capability = self.thinking_capability(app, worker, model);
         let estimate = if self == Self::Ollama { context::estimate(model) } else { None };
@@ -300,8 +337,19 @@ impl Provider {
         }
         let record = super::models::model_settings(app, model)?;
         let tokens = self.validate_preferred_context(model, requested.or(record.context_tokens), estimate.as_ref())?;
+        let think = if let Some(mode) = requested_thinking {
+            let options = match self {
+                Self::RustingStrata => capability.options(),
+                Self::Ollama => estimate.as_ref().ok_or("Model thinking metadata unavailable")?.thinking_options.clone(),
+            };
+            Some(resolve_thinking_mode(mode, &options)
+                .ok_or_else(|| format!("Thinking mode {mode} is not supported by {model}; inspect exact model options"))?)
+        } else {
+            // No global preference: an omitted choice uses the native provider default.
+            None
+        };
         // Historical Compute Pi checks are not admission evidence for Client-owned Work.
-        Ok((tokens, capability.effective(record.think), record.code_mode))
+        Ok((tokens, think, record.code_mode))
     }
 
     // Re-resolve the endpoint only after the caller has reserved execution.

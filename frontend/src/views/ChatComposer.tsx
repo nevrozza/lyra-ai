@@ -1,10 +1,8 @@
 import { createPortal } from 'react-dom';
 import { ModelSelect } from '../components/ModelSelect';
-import { ThinkingControl } from '../components/ThinkingControl';
 import { LiveChatView } from '../components/LiveChatView';
 import { ChatInputBox,ChatModeControl } from '../components/ChatInputBox';
 import { useShallow } from 'zustand/react/shallow';
-import { useIsMutating } from '@tanstack/react-query';
 import { chatKey, type Scope } from '../api/scope';
 import type { Chat, Project, Delegation } from '../api/types';
 import { snapshotFor, useConnection, useWritable } from '../state/connections';
@@ -47,8 +45,7 @@ export function ChatComposer({ scope, project, chat, owner, modeHost }: { scope:
   const busy = Boolean(active || ui.pending || queued || owner?.job?.status === 'running');
   const disabled = !writable || busy || action.pending;
   const {notice,saveError}=run;
-  const thinkingPending = useIsMutating({mutationKey:['global','model-mutation','thinking']}) > 0;
-  const canSend = !thinkingPending && !disabled && !recovery && Boolean(model && models.includes(model) && ui.draft.trim());
+  const canSend = !disabled && !recovery && Boolean(model && models.includes(model) && ui.draft.trim());
   const canStop = writable && !ui.stopping && !active?.[1].stopping && !action.pending;
   function submit() {
     if (!canSend) return;
@@ -80,7 +77,7 @@ export function ChatComposer({ scope, project, chat, owner, modeHost }: { scope:
       {modeHost?createPortal(modeControl,modeHost):modeControl}
       <div className="project-model-controls"><ModelSelect compact models={models} labels={metrics.data?.inference_model_labels} value={model}
         disabled={disabled || recovery} onChange={value => patchChat(key, { model: value })}/>
-      <ThinkingControl model={model} disabled={disabled || recovery || !models.includes(model)}/></div>
+      </div>
       {scope.kind==='local'&&<TerminalControl/>}
       <div className="react-composer-submit">
         {recovery && !active && <button type="button" disabled={disabled || !ui.draft.trim()} onClick={() => void retry()}>Продолжить в новом чате</button>}

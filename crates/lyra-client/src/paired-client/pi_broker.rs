@@ -263,11 +263,11 @@ struct Active{
     id:u64,stop:Arc<AtomicBool>,chunks:mpsc::Receiver<Value>,worker:JoinHandle<io::Result<()>>,watchdog:Watchdog,
 }
 pub(super) struct Broker{
-    target:Target,project:String,model:String,context_tokens:u32,work:bool,check:Check,last_id:u64,active:Option<Active>,failed:bool,
+    target:Target,project:String,model:String,context_tokens:u32,work:bool,thinking:Option<String>,check:Check,last_id:u64,active:Option<Active>,failed:bool,
 }
 impl Broker{
-    pub(super) fn new(target:Target,project:String,model:String,context_tokens:u32,work:bool,check:Check)->Self{
-        Self{target,project,model,context_tokens,work,check,last_id:0,active:None,failed:false}
+    pub(super) fn new(target:Target,project:String,model:String,context_tokens:u32,work:bool,thinking:Option<String>,check:Check)->Self{
+        Self{target,project,model,context_tokens,work,thinking,check,last_id:0,active:None,failed:false}
     }
 
     /// Same private stdio record format as the existing Pi preload. The
@@ -314,7 +314,7 @@ impl Broker{
             if let Some(fields)=body.as_object_mut(){fields.remove("tools");fields.remove("tool_choice");fields.remove("parallel_tool_calls");}
         }
         let target=self.target.clone();let project=self.project.clone();let model=self.model.clone();
-        let check=self.check.clone();let context_tokens=self.context_tokens;let work=self.work;
+        let check=self.check.clone();let context_tokens=self.context_tokens;let work=self.work;let thinking=self.thinking.clone();
         let stop=Arc::new(AtomicBool::new(false));let cancelled=stop.clone();
         let (tx,chunks)=mpsc::channel(4);
         let (accepted,ready)=oneshot::channel();
@@ -343,7 +343,7 @@ impl Broker{
                 }
             };
             let result=match target{
-                Target::Compute(handle)=>compute_text::inference_stream(handle,&project,&model,context_tokens,work,body,&*check,&cancelled,consume),
+                Target::Compute(handle)=>compute_text::inference_stream(handle,&project,&model,context_tokens,work,thinking,body,&*check,&cancelled,consume),
                 Target::Api(profile)=>relay_api(profile,&model,body,&*check,&cancelled,consume),
                 Target::Webui(reservation)=>reservation.relay_pi(&model,body,work,&*check,&cancelled,consume),
             };
@@ -537,9 +537,9 @@ mod tests{
         let mut host=Link::start(Role::Compute,host);
         let worker=tokio::spawn(async move{
             let (request,reply)=host.recv().await.unwrap().into_parts();
-            let Request::InferenceStart{stream_id,project_id,model,context_tokens,work,body}=request else{panic!("expected inference start")};
+            let Request::InferenceStart{stream_id,project_id,model,context_tokens,work,body,thinking}=request else{panic!("expected inference start")};
             assert_eq!(project_id,"a".repeat(32));assert_eq!(model,"ollama::example");
-            assert_eq!(body["messages"][0]["content"],"Question");assert_eq!(context_tokens,8192);assert!(!work);
+            assert_eq!(body["messages"][0]["content"],"Question");assert_eq!(context_tokens,8192);assert!(!work);assert_eq!(thinking.as_deref(),Some("off"));
             reply.send(Outcome::Ok(json!({"started":true}))).unwrap();
             let (request,reply)=host.recv().await.unwrap().into_parts();
             assert!(matches!(request,Request::TextPoll{stream_id:ref id} if id==&stream_id));
@@ -549,7 +549,7 @@ mod tests{
             reply.send(Outcome::Ok(json!({"done":true}))).unwrap();
             let _=host.recv().await;
         });
-        let mut broker=Broker::new(Target::Compute(client.handle()),"a".repeat(32),"ollama::example".into(),8192,false,Arc::new(||Ok(())));
+        let mut broker=Broker::new(Target::Compute(client.handle()),"a".repeat(32),"ollama::example".into(),8192,false,Some("off".into()),Arc::new(||Ok(())));
         let start=broker.handle(&json!({"type":"lyra_inference_request","id":1,"operation":"start",
             "body":{"model":"ollama::example","stream":true,"messages":[{"role":"user","content":"Question"}]}})).await.unwrap();
         assert_eq!(start["ok"],true);

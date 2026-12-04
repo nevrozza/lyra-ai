@@ -13,6 +13,8 @@ use crate::ollama::Think;
 #[serde(rename_all = "snake_case")]
 pub(in crate::server) enum ThinkingCapability {
     Toggle,
+    // Explicit Qwen-style four-level effort contract in the GGUF template.
+    Effort,
     // Recognizable plain generation template without a reasoning protocol.
     NonThinking,
     // Reasoning markers exist, but switchability is not established.
@@ -23,12 +25,56 @@ pub(in crate::server) enum ThinkingCapability {
 
 impl ThinkingCapability {
     pub(in crate::server) fn effective(self, saved: Option<Think>) -> Option<Think> {
-        if self == Self::NonThinking { Some(Think::Enabled(false)) } else { saved }
+        match (self, saved) {
+            (Self::NonThinking, _) => Some(Think::Enabled(false)),
+            // Existing binary On preferences mean normal thinking, not xhigh.
+            (Self::Effort, Some(Think::Enabled(true))) => Some(Think::Level("high".into())),
+            (_, saved) => saved,
+        }
+    }
+
+    pub(in crate::server) fn options(self) -> Vec<Think> {
+        match self {
+            Self::Toggle => vec![Think::Enabled(false), Think::Enabled(true)],
+            Self::Effort => vec![Think::Enabled(false), Think::Level("low".into()),
+                Think::Level("high".into()), Think::Level("xhigh".into())],
+            _ => Vec::new(),
+        }
+    }
+
+    pub(in crate::server) fn default_value(self) -> Option<Think> {
+        match self {
+            Self::Toggle => Some(Think::Enabled(true)),
+            Self::Effort => Some(Think::Level("high".into())),
+            Self::NonThinking => Some(Think::Enabled(false)),
+            _ => None,
+        }
+    }
+
+    pub(in crate::server) fn accepts_saved(self, saved: &Think) -> bool {
+        if self == Self::NonThinking && *saved == Think::Enabled(false) {
+            return true;
+        }
+        self.effective(Some(saved.clone())).is_some_and(|value| self.options().contains(&value))
     }
 }
 
 fn classify(template: &str) -> ThinkingCapability {
     use ThinkingCapability::*;
+    // Do not infer effort levels from a model name or an isolated variable.
+    // The Qwen-style template explicitly validates the supported values.
+    let normalized = template.replace('"', "'");
+    if normalized.contains("reasoning_effort not in") &&
+        normalized.split("reasoning_effort not in").skip(1).any(|rest| {
+            let Some(rest) = rest.trim_start().strip_prefix('(') else { return false; };
+            let Some((values, _)) = rest.split_once(')') else { return false; };
+            let mut values: Vec<_> = values.split(',').map(str::trim).collect();
+            values.sort_unstable();
+            values == ["'high'", "'low'", "'off'", "'xhigh'"]
+        })
+    {
+        return Effort;
+    }
     if template.contains("enable_thinking") {
         return Toggle;
     }
@@ -227,6 +273,21 @@ mod tests {
         assert_eq!(classify("unrecognized template"), Unknown);
         assert!(matches!(NonThinking.effective(Some(Think::Enabled(true))), Some(Think::Enabled(false))));
         assert!(matches!(Unknown.effective(Some(Think::Enabled(true))), Some(Think::Enabled(true))));
+    }
+
+    #[test]
+    fn effort_requires_explicit_supported_levels_and_keeps_legacy_on() {
+        use ThinkingCapability::*;
+        let template = "{% if reasoning_effort not in ('xhigh', 'high', 'low', 'off') %}{% endif %}{% if enable_thinking %}<think>{% endif %}";
+        assert_eq!(classify(template), Effort);
+        assert_eq!(Effort.options(), vec![Think::Enabled(false), Think::Level("low".into()),
+            Think::Level("high".into()), Think::Level("xhigh".into())]);
+        assert_eq!(Effort.effective(Some(Think::Enabled(true))), Effort.default_value());
+        assert!(!Effort.accepts_saved(&Think::Level("medium".into())));
+        assert_eq!(classify("reasoning_effort"), Reasoning);
+        assert!(Reasoning.options().is_empty());
+        assert!(Unknown.options().is_empty());
+        assert!(NonThinking.options().is_empty());
     }
 
     #[test]

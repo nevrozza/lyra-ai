@@ -72,6 +72,7 @@ async fn snapshot(app: &Arc<App>, host: &Host, device: &str) -> Value {
         "text_stream": true,
         "text_system": true,
         "client_pi": true,
+        "thinking_override_supported": true,
         "inference_model_labels": labels,
         "active_tasks": active,
         "engine_control": host.engine_control_for(device),

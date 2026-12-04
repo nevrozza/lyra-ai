@@ -200,7 +200,7 @@ fn exact_model(app: &App, metrics: &telemetry::Metrics, requested: &str, window:
         let supported = if !estimate.thinking_options.is_empty() { Some(true) }
             else if estimate.thinking["values"].is_array() || estimate.capabilities.is_some() { Some(false) } else { None };
         (selection, solo, parallel, memory, estimate.max_context_tokens,
-            json!({"supported":supported,"controls":estimate.thinking,"effective":record.think}),
+            json!({"supported":supported,"controls":estimate.thinking,"options":estimate.thinking_options,"default":estimate.thinking["default"]}),
             tool_status(&record, estimate.supports_agent_tools()),
             ollama_routing_cost(&record, metrics, &model, tokens, workload), ollama_score_identity(&record, metrics, &model))
     } else {
@@ -223,7 +223,8 @@ fn exact_model(app: &App, metrics: &telemetry::Metrics, requested: &str, window:
         }).unwrap_or(Value::Null);
         let capability = engine.thinking_capability(app, &worker, &model);
         (selection, solo, parallel, memory, None,
-            json!({"capability":capability,"effective":capability.effective(record.think.clone())}),
+            json!({"capability":capability,"supported":!capability.options().is_empty(),
+                 "options":capability.options(),"default":capability.default_value()}),
             tool_status(&record, None),
             strata_cost(&record, current.as_deref(), residency.as_ref(), &model, selection.tokens.map(u64::from), workload),
             strata_score_identity(&record, current.as_deref()))

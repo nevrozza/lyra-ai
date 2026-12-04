@@ -71,6 +71,7 @@ pub(super) fn routes(state: Shared) -> Router {
         .route("/local/launcher", post(launcher_action))
         .route("/local/pi-runtime/install",post(install_client_pi))
         .route("/local/project-chat",post(project_chat))
+        .route("/local/model-thinking",post(model_thinking_options))
         .route("/local/node-duties", post(set_node_duties))
         .route("/local/worker-grant",post(set_worker_grant))
         .route("/local/project-parallel",post(set_project_parallel))
@@ -152,6 +153,7 @@ fn execution_nodes(state: &StateData) -> Value {
         row["schedule"]=reservation;
         let supports_pi=compute.as_ref().is_some_and(|s|s["client_pi"]==true);
         row["client_pi"]=json!(supports_pi);
+        row["thinking_override_supported"]=json!(compute.as_ref().is_some_and(|s|s["thinking_override_supported"]==true));
         row["runtime_ready"]=json!(pi_ready);
         row["execution_enabled"]=json!(row["execution_enabled"]==true&&supports_pi&&pi_ready);
         row["text_stream"]=json!(supports_pi&&pi_ready);
@@ -502,7 +504,7 @@ impl ConversationContext{
         let mut duplicate=false;
         for t in turns{
             if t["request_id"]==input.request_id{
-                if t["mode"]!=mode||t["prompt"]!=input.prompt||t["node_id"]!=input.node_id||t["model"]!=input.model{
+                if t["mode"]!=mode||t["prompt"]!=input.prompt||t["node_id"]!=input.node_id||t["model"]!=input.model||t["thinking_mode"].as_str()!=input.thinking.as_deref(){
                     return Err(std::io::Error::other("Request ID belongs to another conversation message or mode"));
                 }
                 duplicate=true;
@@ -630,6 +632,20 @@ fn compute_chat_handle(state:&StateData,input:&task_queue::ChatSend)->Result<Han
         return Err("Select an exact advertised model on this node".into())
     }
     Ok(handle)
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModelThinkingQuery{project_id:String,node_id:String,model:String}
+async fn model_thinking_options(State(state):State<Shared>,Json(input):Json<ModelThinkingQuery>)->Result<Json<Value>,ApiError>{
+    let handle=queue_handle(&state,&input.node_id,&input.project_id).ok_or_else(||failed("Selected Compute is not ready or authorized"))?;
+    if !handle.compute_status().is_some_and(|s|s["thinking_override_supported"]==true){
+        return Ok(Json(json!({"options":[],"default":null,"capability":"unknown"})));
+    }
+    let request=Rpc::ThinkingOptions{project_id:input.project_id,model:input.model};
+    match handle.call(request,Duration::from_secs(30)).await.map_err(failed)?{
+        Outcome::Ok(value)=>Ok(Json(value)),
+        Outcome::Error(error)=>Err(failed(error)),
+    }
 }
 async fn project_chat(State(state):State<Shared>,Json(action):Json<ProjectChatAction>)->Result<Json<Value>,ApiError>{
     // Read/create are local owner operations, independent of all node links,
@@ -990,11 +1006,12 @@ fn conversation_tools()->Vec<Value>{
     context_update["properties"]["text"]=json!({"type":"string","maxLength":8192,"description":"Complete Markdown notes, up to 8192 UTF-8 bytes"});
     context_update["required"]=json!(["client_project_id","group_id","revision","text"]);
     let mut group_wait=group.clone();group_wait["properties"]["timeout_seconds"]=json!({"type":"integer","minimum":1,"maximum":3300});
+    let thinking=json!({"type":"string","maxLength":32,"description":"Optional per-message thinking mode. Choose an explicit mode when supported; omit only for the native provider default or when options are unknown. Choose only an exact supported mode from inspect.thinking.options (boolean false=off, true=on). Compute only."});
     let mut group_create=group.clone();
     group_create["properties"]["name"]=string.clone();
     group_create["properties"]["context"]=json!({"type":"string","maxLength":8192,"description":"Initial shared CONTEXT.md, committed before first messages run. Only used when creating a new group; retries never overwrite updated notes."});
     group_create["properties"]["parallel"]=json!({"type":"boolean","default":false,"description":"Only independent chats on distinct nodes, when project parallel_allowed is true."});
-    group_create["properties"]["chats"]=json!({"type":"array","minItems":0,"maxItems":16,"items":{"type":"object","properties":{"key":string,"node_id":string,"name":string,"model":string,"message":string,"after":{"type":"array","items":string},"model_reason":string,"role":{"enum":["implement","fix","review"]}},"required":["key","node_id","name","model","message"],"additionalProperties":false}});
+    group_create["properties"]["chats"]=json!({"type":"array","minItems":0,"maxItems":16,"items":{"type":"object","properties":{"key":string,"node_id":string,"name":string,"model":string,"message":string,"after":{"type":"array","items":string},"model_reason":string,"role":{"enum":["implement","fix","review"]},"thinking":thinking.clone()},"required":["key","node_id","name","model","message"],"additionalProperties":false}});
     group_create["required"].as_array_mut().unwrap().push(json!("name"));
     let mut chat=project.clone();chat["properties"]["chat_id"]=string.clone();
     let mut chat_create=chat.clone();chat_create["properties"]["name"]=string.clone();chat_create["properties"]["group_id"]=string.clone();
@@ -1002,6 +1019,7 @@ fn conversation_tools()->Vec<Value>{
     let mut message=chat.clone();message["properties"]["message_id"]=string.clone();message["required"]=json!(["client_project_id","chat_id","message_id"]);
     let mut send=message.clone();for key in ["node_id","model","message"]{send["properties"][key]=string.clone();send["required"].as_array_mut().unwrap().push(json!(key));}
     send["properties"]["role"]=json!({"enum":["implement","fix","review"],"default":"implement"});
+    send["properties"]["thinking"]=thinking;
     let mut resolve=message.clone();
     resolve["properties"]["inspection"]=json!({"type":"string","minLength":1,"maxLength":2000,"description":"Factual summary of actual inspection of files, partial changes and any external tool effects. Do not invent evidence."});
     resolve["required"].as_array_mut().unwrap().push(json!("inspection"));
@@ -1025,7 +1043,7 @@ fn conversation_tools()->Vec<Value>{
 struct QueueTask {task_id:String}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ChatSeed{key:String,node_id:String,name:String,model:String,message:String,#[serde(default)] after:Vec<String>,model_reason:Option<String>,role:Option<String>}
+struct ChatSeed{key:String,node_id:String,name:String,model:String,message:String,#[serde(default)] after:Vec<String>,model_reason:Option<String>,role:Option<String>,thinking:Option<String>}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GroupCreate{client_project_id:String,group_id:String,name:String,#[serde(default)] context:String,#[serde(default)] parallel:bool,#[serde(default)] chats:Vec<ChatSeed>}
@@ -1049,7 +1067,7 @@ struct MessageScope{client_project_id:String,chat_id:String,message_id:String,ti
 struct MessageResolution{client_project_id:String,chat_id:String,message_id:String,inspection:String}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct MessageSend{client_project_id:String,chat_id:String,message_id:String,node_id:String,model:String,message:String,role:Option<String>}
+struct MessageSend{client_project_id:String,chat_id:String,message_id:String,node_id:String,model:String,message:String,role:Option<String>,thinking:Option<String>}
 
 fn known_project(state:&StateData,id:&str)->Result<(),String>{
     let (local,_)=state.projects.view();
@@ -1136,7 +1154,7 @@ async fn conversation_call(state:&Shared,message:&Value)->Response{
                     state.queue.create_group_with_context(&group.client_project_id,&group.group_id,&group.name,&group.context).map_err(|e|e.to_string())?;
                     return group_state(state,&group.client_project_id,&group.group_id)
                 }
-                let input=task_queue::BatchInput{client_project_id:group.client_project_id.clone(),batch_id:group.group_id.clone(),parallel:group.parallel,tasks:group.chats.into_iter().map(|c|task_queue::Assignment{key:c.key,node_id:c.node_id,name:c.name,model:c.model,prompt:c.message,after:c.after,model_reason:c.model_reason,role:c.role,context_tokens:None,follow_up:None}).collect()};
+                let input=task_queue::BatchInput{client_project_id:group.client_project_id.clone(),batch_id:group.group_id.clone(),parallel:group.parallel,tasks:group.chats.into_iter().map(|c|task_queue::Assignment{key:c.key,node_id:c.node_id,name:c.name,model:c.model,prompt:c.message,after:c.after,model_reason:c.model_reason,role:c.role,context_tokens:None,follow_up:None,thinking:c.thinking}).collect()};
                 if state.queue.existing_group(&input,&group.name).map_err(|e|e.to_string())?{
                     return group_state(state,&group.client_project_id,&group.group_id)
                 }
@@ -1190,7 +1208,7 @@ async fn conversation_call(state:&Shared,message:&Value)->Response{
             "send_chat_message"=>{
                 let send:MessageSend=serde_json::from_value(args).map_err(|e|e.to_string())?;
                 known_project(state,&send.client_project_id)?;
-                let input=task_queue::ChatSend{project_id:send.client_project_id.clone(),chat_id:send.chat_id.clone(),request_id:send.message_id.clone(),node_id:send.node_id,model:send.model,prompt:send.message};
+                let input=task_queue::ChatSend{project_id:send.client_project_id.clone(),chat_id:send.chat_id.clone(),request_id:send.message_id.clone(),node_id:send.node_id,model:send.model,prompt:send.message,thinking:send.thinking};
                 let _guard=CONVERSATION_ADMISSION.lock().map_err(|_|"Conversation admission unavailable")?;
                 let context=conversation_context(state,&input,"work").map_err(|e|e.to_string())?;
                 let authorized=chat_target(state,&input).and_then(|_|super::client_runtime::selected(&crate::data_directory()).map(|_|()).map_err(|e|e.to_string()));
@@ -1363,7 +1381,7 @@ fn register_project(state: &StateData, message: &Value) -> Response {
 #[cfg(test)]
 mod conversation_mode_tests{
     use super::*;
-    fn input(id:&str)->task_queue::ChatSend{task_queue::ChatSend{project_id:"a".repeat(32),chat_id:"b".repeat(32),request_id:id.into(),node_id:format!("api:{}","c".repeat(32)),model:"exact".into(),prompt:"next".into()}}
+    fn input(id:&str)->task_queue::ChatSend{task_queue::ChatSend{project_id:"a".repeat(32),chat_id:"b".repeat(32),request_id:id.into(),node_id:format!("api:{}","c".repeat(32)),model:"exact".into(),prompt:"next".into(),thinking:None}}
     #[test]fn archived_chat_and_parent_group_are_read_only(){
         let mut view=json!({"groups":[{"id":"g","archived":false}],"chats":[{"id":"c","group_id":"g","archived":false}]});
         assert!(ensure_active_chat(&view,"c").is_ok());

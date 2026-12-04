@@ -122,7 +122,7 @@ pub(super) async fn probe(runtime:&Runtime)->io::Result<()>{
 
 pub(super) struct TextRun<'a>{
     pub runtime:&'a Runtime,pub target:Target,pub project:&'a str,pub model:&'a str,
-    pub context_tokens:u32,pub instructions:&'a str,pub prompt:&'a str,pub history:Option<&'a Path>,
+    pub context_tokens:u32,pub thinking:Option<String>,pub instructions:&'a str,pub prompt:&'a str,pub history:Option<&'a Path>,
     pub check:Check,pub stop:&'a AtomicBool,
 }
 #[derive(Debug)]
@@ -469,7 +469,7 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
     if spec.prompt.trim().is_empty()||spec.prompt.len()>128*1024{return Err(invalid("Invalid Client Pi prompt"))}
     let prepared=Prepared::new(spec.target.provider(spec.model),spec.model,spec.context_tokens,spec.instructions)?;
     let (run,mut process)=prepared.spawn(spec.runtime,spec.history,cap)?;
-    let mut broker=Broker::new(spec.target,spec.project.into(),spec.model.into(),spec.context_tokens,cap.work,spec.check.clone());
+    let mut broker=Broker::new(spec.target,spec.project.into(),spec.model.into(),spec.context_tokens,cap.work,spec.thinking,spec.check.clone());
     let mut out=Output::default();
     let mut guard=TurnGuard::default();
     let mut possible_effects=false;
@@ -674,11 +674,14 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
 /// Context negotiation precedes native session preparation. The Compute
 /// revalidates the returned context at every provider round, including
 /// native compaction. No peer can supply an engine URL or API key.
-pub(super) async fn negotiate(handle:&Handle,project:&str,model:&str,work:bool,check:&Check,stop:&AtomicBool)->io::Result<u32>{
+pub(super) async fn negotiate(handle:&Handle,project:&str,model:&str,work:bool,thinking:Option<&str>,check:&Check,stop:&AtomicBool)->io::Result<u32>{
     check()?;
     if stop.load(Ordering::Acquire){return Err(io::Error::other(SettledCancellation))}
+    if thinking.is_some()&&!handle.compute_status().is_some_and(|s|s["thinking_override_supported"]==true){
+        return Err(invalid("Update selected Compute before using per-task thinking overrides"));
+    }
     let response=tokio::select!{
-        result=handle.call(Request::InferencePlan{project_id:project.into(),model:model.into(),work},Duration::from_secs(180))=>result?,
+        result=handle.call(Request::InferencePlan{project_id:project.into(),model:model.into(),work,thinking:thinking.map(str::to_owned)},Duration::from_secs(180))=>result?,
         error=cancelled(check,stop)=>return Err(if stop_requested(&error){io::Error::other(SettledCancellation)}else{error}),
     };
     check()?;
@@ -787,7 +790,7 @@ pub(super) async fn run_api_chat(runtime:&Runtime,profile:super::api_catalog::Pr
 pub(super) async fn run_external_chat(runtime:&Runtime,target:Target,context_tokens:u32,project:&str,model:&str,messages:&[Value],
     check:Check,stop:&AtomicBool,publish:impl FnMut(&Output))->io::Result<Output>{
     let (instructions,prompt)=chat_instructions(messages,false)?;
-    run_text(TextRun{runtime,target,project,model,context_tokens,
+    run_text(TextRun{runtime,target,project,model,context_tokens,thinking:None,
         instructions:&instructions,prompt:&prompt,history:None,check,stop},publish).await
 }
 
@@ -795,10 +798,10 @@ pub(super) async fn run_external_chat(runtime:&Runtime,target:Target,context_tok
 /// Native Pi history lives on this Client, independent of the selected
 /// Compute. A gap (other adapter, failed turn, interruption) starts a new
 /// native generation using confirmed visible history, never replays tools.
-pub(super) async fn run_chat(runtime:&Runtime,handle:Handle,project:&str,chat:&str,model:&str,sequence:u64,previous_completed:bool,messages:&[Value],
+pub(super) async fn run_chat(runtime:&Runtime,handle:Handle,project:&str,chat:&str,model:&str,sequence:u64,previous_completed:bool,messages:&[Value],thinking:Option<String>,
     check:Check,stop:&AtomicBool,publish:impl FnMut(&Output))->io::Result<Output>{
     if !identity(project)||!identity(chat){return Err(invalid("Invalid Pi chat identity"))}
-    let context_tokens=negotiate(&handle,project,model,false,&check,stop).await?;
+    let context_tokens=negotiate(&handle,project,model,false,thinking.as_deref(),&check,stop).await?;
     let base=crate::data_directory().join("pi/pi-sessions");private_dir(&base)?;
     let project_dir=base.join(project);private_dir(&project_dir)?;
     let chat_dir=project_dir.join(chat);private_dir(&chat_dir)?;
@@ -817,7 +820,7 @@ pub(super) async fn run_chat(runtime:&Runtime,handle:Handle,project:&str,chat:&s
         }
     }
     let (instructions,prompt)=chat_instructions(messages,continuing)?;
-    let out=run_text(TextRun{runtime,target:Target::Compute(handle),project,model,context_tokens,instructions:&instructions,prompt:&prompt,
+    let out=run_text(TextRun{runtime,target:Target::Compute(handle),project,model,context_tokens,thinking,instructions:&instructions,prompt:&prompt,
         history:Some(&history),check:check.clone(),stop},publish).await?;
     check()?;
     if !stop.load(Ordering::Acquire)&&out.finish_reason.as_deref()==Some("stop"){

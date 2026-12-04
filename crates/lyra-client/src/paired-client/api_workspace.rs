@@ -54,11 +54,11 @@ impl Access{
     /// Called only on a blocking worker, so guarded file operations and
     /// owner MCP approval cannot block the Client's async server reactor.
     pub(super) fn run_pi(self,runtime:&lyra_workspace::pi_runtime::Runtime,handle:lyra_protocol::client_link::Handle,
-        project:&str,model:&str,prompt:&str,stop:&AtomicBool,publish:impl FnMut(&Output))->io::Result<Output>{
-        self.run_pi_target(runtime,super::pi_broker::Target::Compute(handle),project,model,prompt,stop,publish)
+        project:&str,model:&str,prompt:&str,thinking:Option<String>,stop:&AtomicBool,publish:impl FnMut(&Output))->io::Result<Output>{
+        self.run_pi_target(runtime,super::pi_broker::Target::Compute(handle),project,model,prompt,thinking,stop,publish)
     }
     pub(super) fn run_pi_target(self,runtime:&lyra_workspace::pi_runtime::Runtime,target:super::pi_broker::Target,
-        project:&str,model:&str,prompt:&str,stop:&AtomicBool,publish:impl FnMut(&Output))->io::Result<Output>{
+        project:&str,model:&str,prompt:&str,thinking:Option<String>,stop:&AtomicBool,publish:impl FnMut(&Output))->io::Result<Output>{
         use super::{pi_runner::{self,Capabilities,TextRun},pi_broker::Target};
         let review=self.mode==Mode::Review;
         let admission=self.admission.clone();
@@ -71,7 +71,7 @@ impl Access{
         });
         let reactor=tokio::runtime::Handle::current();
         let context_tokens=match &target{
-            Target::Compute(handle)=>reactor.block_on(pi_runner::negotiate(handle,project,model,true,&check,stop))?,
+            Target::Compute(handle)=>reactor.block_on(pi_runner::negotiate(handle,project,model,true,thinking.as_deref(),&check,stop))?,
             Target::Api(profile)=>profile.pi_context_tokens,
             Target::Webui(reservation)=>reservation.pi_context_tokens(model),
         };
@@ -90,7 +90,7 @@ impl Access{
                 task_queue::with_group_context(prompt,&notes)
             }else{prompt.to_owned()};
             let mut tools=ProjectTools{workspace,review,prepared:BTreeMap::new(),receipt:None,mutations:BTreeSet::new(),native_closed:false,group:self.group};
-            let mut output=reactor.block_on(pi_runner::run_work(TextRun{runtime,target,project,model,context_tokens,
+            let mut output=reactor.block_on(pi_runner::run_work(TextRun{runtime,target,project,model,context_tokens,thinking,
                 instructions:&instructions,prompt:&prompt,history:None,check,stop},Capabilities{work:true,review,mcp,native_checks,group_context},
                 |event|tools.pi_request(event),publish))?;
             tools.finish()?;
