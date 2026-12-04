@@ -147,6 +147,23 @@ async fn probe_mcp(State(state):State<Arc<StateData>>,headers:HeaderMap,Json(inp
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn ignores_old_agent_paths(){
+        let dir=tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("AGENTS.md"),"old instructions").unwrap();
+        fs::write(dir.path().join("mcp-servers.json"),"old config").unwrap();
+        fs::create_dir(dir.path().join("skills")).unwrap();
+        let settings=Settings::open(dir.path()).unwrap();
+        assert_eq!(read_agents(&settings.agents).unwrap(),DEFAULT_AGENTS);
+        assert_eq!(fs::read_to_string(dir.path().join("AGENTS.md")).unwrap(),"old instructions");
+        assert!(dir.path().join("agents/skills/lyra-implement/SKILL.md").is_file());
+    }
+    #[cfg(unix)]
+    #[test]fn rejects_redirected_agent_directory(){
+        let dir=tempfile::tempdir().unwrap();
+        let other=tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(other.path(),dir.path().join("agents")).unwrap();
+        assert!(Settings::open(dir.path()).is_err());
+    }
     #[test]fn initializes_defaults_without_resetting_global_instructions(){
         let dir=tempfile::tempdir().unwrap();
         let settings=Settings::open(dir.path()).unwrap();

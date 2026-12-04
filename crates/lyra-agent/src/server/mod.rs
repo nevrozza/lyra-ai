@@ -90,7 +90,7 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
     let supervisor = options.internal_supervisor_dir.take().map(launcher_control::Supervisor::new).transpose()?.map(Arc::new);
     let data = std::path::absolute(crate::data_directory())?;
     std::fs::create_dir_all(&data)?;
-    let data = data.canonicalize()?;
+    let canonical_data = data.canonicalize()?;
     for name in ["settings", "models", "benchmarks", "connections", "logs", "startup"] {
         let path = data.join(name);
         let mut builder = std::fs::DirBuilder::new();
@@ -106,7 +106,7 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
         }
         let meta = std::fs::symlink_metadata(&path)?;
         if !meta.is_dir() || meta.file_type().is_symlink()
-            || path.canonicalize()?.parent() != Some(data.as_path()) {
+            || path.canonicalize()?.parent() != Some(canonical_data.as_path()) {
             return Err(std::io::Error::other("Unsafe Compute data subdirectory"));
         }
         #[cfg(unix)]
