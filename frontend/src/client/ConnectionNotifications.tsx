@@ -1,0 +1,28 @@
+import {useEffect,useRef,useState} from 'react';
+import {DisconnectDialog,DeviceToast,type Toast} from '../components/ConnectionNotifications';
+import type {Status} from './types';
+import {computeConnectionChanges,type ComputeConnection} from './connection-changes';
+
+export function ClientConnectionNotifications({status,failed,retry}:{status?:Status;failed:boolean;retry():void}){
+ const [lost,setLost]=useState(false);
+ const [toasts,setToasts]=useState<Toast[]>([]);
+ const previous=useRef<Map<string,ComputeConnection>|undefined>(undefined);
+ const next=useRef(0);
+ useEffect(()=>{
+  if(!failed){if(status)setLost(false);return;}
+  const timer=setTimeout(()=>setLost(true),1500);
+  return()=>clearTimeout(timer);
+ },[failed,!!status]);
+ useEffect(()=>{
+  // A failed Client request says nothing about individual Compute nodes.
+  if(!status?.compute_nodes)return;
+  const {current,changes}=computeConnectionChanges(previous.current,status);
+  previous.current=current;
+  const events=changes.map(change=>({...change,id:++next.current}));
+  if(events.length)setToasts(items=>[...items,...events].slice(-4));
+ },[status]);
+ return <>
+  <div className="device-notifications" aria-live="polite">{toasts.map(toast=><DeviceToast key={toast.id} toast={toast} close={()=>setToasts(items=>items.filter(item=>item.id!==toast.id))}/>)}</div>
+  <DisconnectDialog lost={lost} title="Соединение с Lyra Client потеряно" retry={retry}/>
+ </>;
+}

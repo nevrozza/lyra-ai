@@ -6,6 +6,7 @@ import {initializeOwner,authorizeBrowser,clientOwnerWritable} from './api';
 import {clientQueries,useStatus} from './state';
 import {uiRevisionChanged} from './ui-revision';
 import {ClientApp} from './ClientApp';
+import {ClientConnectionNotifications} from './ConnectionNotifications';
 import '../../../web/app.css';
 import '../../../web/client.css';
 import '../dashboard.css';
@@ -31,6 +32,6 @@ function Shell(){
   function navigate(next:boolean,nodeId?:string){history.pushState(null,'',next?'/viewer'+(nodeId?'?node='+encodeURIComponent(nodeId):''):'/');setViewer(next);}
   const nodeId=new URLSearchParams(location.search).get('node')??undefined;
   if(!authorized)return <Access onAuthorized={()=>setAuthorized(true)}/>;
-  return viewer?<Viewer back={()=>navigate(false)} nodeId={nodeId}/>:<ClientApp openViewer={id=>navigate(true,id)}/>;
+  return <>{viewer?<Viewer back={()=>navigate(false)} nodeId={nodeId}/>:<ClientApp openViewer={id=>navigate(true,id)}/>}<ClientConnectionNotifications status={status.isSuccess?status.data:undefined} failed={status.isError} retry={()=>void status.refetch()}/></>;
 }
 void initializeOwner().then(()=>createRoot(document.getElementById('root')!).render(<QueryClientProvider client={clientQueries}><Shell/></QueryClientProvider>));

@@ -1,5 +1,5 @@
 import {confirmAction} from '../components/confirm';
-import {useState} from 'react';
+import {useEffect,useState} from 'react';
 import {useClientAction,useStatus,currentStatus} from './state';
 import {Switch} from '../components/Switch';
 import {Dialog} from '../components/Dialog';
@@ -8,14 +8,27 @@ import type {Status,Project,ProjectApproval,CommandApproval} from './types';
 export function CreateProjectDialog({onClose,onCreated}:{onClose():void;onCreated(id:string):void}){
  const action=useClientAction('projects');
  const [root,setRoot]=useState(''),[name,setName]=useState(''),[checks,setChecks]=useState(false);
+ const picker=useClientAction('folder-picker');
+ const launcher=currentStatus(useStatus())?.launcher;
+ const [pickId,setPickId]=useState<string>();
+ useEffect(()=>{
+  if(!pickId||!launcher)return;
+  if(launcher.folder?.id===pickId){if(launcher.folder.path!==null)setRoot(launcher.folder.path);setPickId(undefined);}
+  else if(!launcher.pending)setPickId(undefined);
+ },[launcher,pickId]);
+ const picking=picker.pending||!!pickId;
  return <Dialog title="Добавить проект" busy={action.pending} onClose={onClose}>
-  <form className="react-editor-body" onSubmit={async e=>{e.preventDefault();if(!root.trim()||action.pending)return;const result=await action.perform<{client_id:string}>('/local/projects',{root:root.trim(),name:name.trim()||null,native_checks:checks});if(result.ok)onCreated(result.data.client_id);}}>
-   <label>Папка на этом устройстве<input required value={root} onChange={e=>setRoot(e.target.value)} placeholder="/Users/me/Code/project"/></label>
+  <form className="react-editor-body" onSubmit={async e=>{e.preventDefault();if(!root.trim()||action.pending||picking)return;const result=await action.perform<{client_id:string}>('/local/projects',{root:root.trim(),name:name.trim()||null,native_checks:checks});if(result.ok)onCreated(result.data.client_id);}}>
+   <div className="react-editor-body"><label>Папка на этом устройстве<input required value={root} disabled={picking} onChange={e=>setRoot(e.target.value)} placeholder="Абсолютный путь к папке"/></label>
+    {launcher?.available&&<button type="button" className="unload" disabled={picking||launcher.pending||action.pending} onClick={async()=>{const result=await picker.perform<{id:string}>('/local/launcher',{action:'pick_folder'});if(result.ok)setPickId(result.data.id);}}>{picking?'Выбери папку в системном окне…':'Выбрать папку…'}</button>}
+    {picker.error&&<p className="settings-feedback" data-error="true">{picker.error}</p>}
+   </div>
    <label>Название<input value={name} onChange={e=>setName(e.target.value)} maxLength={120} placeholder="Имя папки по умолчанию"/></label>
-   <Switch label="Нативные проверки с подтверждением" checked={checks} onChange={setChecks} disabled={action.pending} help="Только защищённые проверки. Каждая команда требует отдельного разрешения."/>
+   <Switch label="Команды для проверки проекта" checked={checks} onChange={setChecks} disabled={action.pending}/>
+   <p className="secondary">Например, проверка синтаксиса или тесты. Каждый запуск нужно подтвердить вручную. Команды выполняются на этом устройстве в песочнице, без сети и изменений файлов проекта.</p>
    <p className="secondary">Проект и история остаются на Client. Выбери разрешённые ноды в настройках проекта после создания.</p>
    {action.error&&<p className="settings-feedback" data-error="true">{action.error}</p>}
-   <div className="react-composer-actions"><button type="submit" disabled={action.pending||!root.trim()}>Добавить</button><button type="button" className="unload" disabled={action.pending} onClick={onClose}>Отмена</button></div>
+   <div className="react-composer-actions"><button type="submit" disabled={action.pending||picking||!root.trim()}>Добавить</button><button type="button" className="unload" disabled={action.pending} onClick={onClose}>Отмена</button></div>
   </form>
  </Dialog>;
 }
@@ -35,7 +48,8 @@ export function ProjectSettingsDialog({status,project,onClose}:{status:Status;pr
   <div><span className="secondary">Рабочая папка</span><code className="client-code">{project.root}</code></div>
   {project.issue&&<p className="settings-feedback" data-error="true">{project.issue}</p>}
   {editable&&<>
-   <Switch label="Нативные проверки с подтверждением" checked={checks} disabled={busy} onChange={setChecks} help="Только защищённые проверки на Client; каждая команда требует подтверждения."/>
+   <Switch label="Команды для проверки проекта" checked={checks} disabled={busy} onChange={setChecks}/>
+   <p className="secondary">Например, проверка синтаксиса или тесты. Каждый запуск нужно подтвердить вручную. Команды выполняются на этом устройстве в песочнице, без сети и изменений файлов проекта.</p>
    <button className="unload" disabled={busy||!name.trim()||(name.trim()===project.name&&checks===project.native_checks)} onClick={async()=>{if(!await confirmAction('Изменение параметров обновит разрешения и может остановить текущие рабочие сессии. Продолжить?'))return;await action.perform('/local/project-settings',{client_project_id:project.id,name:name.trim(),native_checks:checks});}}>Сохранить параметры</button>
    <Switch label="Параллельная работа нод" checked={project.parallel_allowed??true} disabled={busy||unsettled} onChange={enabled=>void action.perform('/local/project-parallel',{client_project_id:project.id,enabled})} help="Независимые ветки могут выполняться одновременно на разных нодах."/>
    <h3>Ноды проекта</h3><p className="secondary">Разрешения определяют доступ. Обязанности — необязательная рекомендация оркестратору, а не ограничение.</p>

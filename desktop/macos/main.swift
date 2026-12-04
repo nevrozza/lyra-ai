@@ -434,6 +434,23 @@ final class ClientApp: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     private func handleLauncher(_ line: String) {
         guard line != "LYRA_MENU_NONE", !handlingLauncher, !quitting, !updater.busy else { return }
+        if line == "LYRA_MENU_PICK_FOLDER" {
+            handlingLauncher = true
+            defer { handlingLauncher = false }
+            let panel = NSOpenPanel()
+            panel.title = "Choose project folder"
+            panel.canChooseDirectories = true
+            panel.canChooseFiles = false
+            panel.allowsMultipleSelection = false
+            panel.canCreateDirectories = true
+            NSApp.activate(ignoringOtherApps: true)
+            let path = panel.runModal() == .OK ? panel.url?.path : nil
+            let hex = path?.utf8.map { String(format: "%02x", Int($0)) }.joined() ?? ""
+            guard ready, !quitting, let input = parentInput else { return }
+            do { try input.write(contentsOf: Data(("PICK\n" + hex + "\n").utf8)) }
+            catch { fail("Could not return selected folder.") }
+            return
+        }
         let title: String
         switch line {
         case "LYRA_MENU_UPDATE": title = "Check for updates?"
