@@ -160,6 +160,29 @@ mod private_data_tests {
         symlink(&data, &alias).unwrap();
         assert!(repair_private_data(&alias).is_err());
     }
+
+    #[test]
+    fn restores_moved_data_subdirectories_without_touching_files_or_links() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().canonicalize().unwrap();
+        for name in ["agents", "connections", "auth", "projects", "pi", "logs"] {
+            let path = data.join(name);
+            fs::create_dir(&path).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            let file = path.join("keep");
+            fs::write(&file, b"keep").unwrap();
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(private_child(&data, name).unwrap(), path);
+            assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o700);
+            assert_eq!(fs::metadata(&file).unwrap().mode() & 0o777, 0o644);
+            assert_eq!(fs::read(&file).unwrap(), b"keep");
+        }
+        let other = tempfile::tempdir().unwrap();
+        fs::set_permissions(other.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        symlink(other.path(), data.join("redirect")).unwrap();
+        assert!(private_child(&data, "redirect").is_err());
+        assert_eq!(fs::metadata(other.path()).unwrap().mode() & 0o777, 0o755);
+    }
 }
 
 // Fixed owner-controlled subdirectories; never accept a symlink or junction.
@@ -176,6 +199,8 @@ fn private_child(base: &std::path::Path, name: &str) -> io::Result<PathBuf> {
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {},
         Err(error) => return Err(error),
     }
+    #[cfg(target_os = "macos")]
+    repair_private_data(&path).map_err(|error| io::Error::other(format!("Client data subdirectory {}: {error}", path.display())))?;
     let meta = fs::symlink_metadata(&path)?;
     if !meta.is_dir() || meta.file_type().is_symlink() {
         return Err(io::Error::other("Unsafe Client data subdirectory"));
@@ -233,7 +258,7 @@ fn private_data() -> io::Result<PathBuf> {
         Err(error) => return Err(error),
     }
     #[cfg(target_os = "macos")]
-    repair_private_data(&base)?;
+    repair_private_data(&base).map_err(|error| io::Error::other(format!("Client data directory {}: {error}", base.display())))?;
     let meta = fs::symlink_metadata(&base)?;
     if !meta.is_dir() || meta.file_type().is_symlink() {
         return Err(io::Error::other("Unsafe client data directory"));
