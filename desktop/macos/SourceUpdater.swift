@@ -345,6 +345,7 @@ private final class UpdateProgress {
                                  styleMask: [.titled], backing: .buffered, defer: false)
             window.title = "Updating Lyra Client"
             window.isFloatingPanel = true
+            window.hidesOnDeactivate = false
             window.isReleasedWhenClosed = false
             let content = NSView(frame: NSRect(x: 0, y: 0, width: 440, height: 145))
             let spinner = NSProgressIndicator(frame: NSRect(x: 22, y: 94, width: 24, height: 24))
@@ -367,7 +368,9 @@ private final class UpdateProgress {
             window.center()
             window.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
-            timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.refresh() }
+            let refreshTimer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.refresh() }
+            RunLoop.main.add(refreshTimer, forMode: .common)
+            timer = refreshTimer
         }
         if !next.isEmpty { stage = next }
         label?.stringValue = stage
