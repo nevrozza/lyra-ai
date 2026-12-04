@@ -125,9 +125,25 @@ pub(super) struct TextRun<'a>{
     pub context_tokens:u32,pub instructions:&'a str,pub prompt:&'a str,pub history:Option<&'a Path>,
     pub check:Check,pub stop:&'a AtomicBool,
 }
+#[derive(Debug)]
+struct StopRequested;
+impl std::fmt::Display for StopRequested{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str("Client Pi stopped locally")}
+}
+impl std::error::Error for StopRequested{}
+#[derive(Debug)]
+pub(super) struct SettledCancellation;
+impl std::fmt::Display for SettledCancellation{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str("Client Work cancelled after confirmed cleanup")}
+}
+impl std::error::Error for SettledCancellation{}
+pub(super) fn settled_cancellation(error:&io::Error)->bool{
+    error.get_ref().is_some_and(|e|e.is::<SettledCancellation>())
+}
+fn stop_requested(error:&io::Error)->bool{error.get_ref().is_some_and(|e|e.is::<StopRequested>())}
 async fn cancelled(check:&Check,stop:&AtomicBool)->io::Error{
     loop{
-        if stop.load(Ordering::Acquire){return invalid("Client Pi stopped locally")}
+        if stop.load(Ordering::Acquire){return io::Error::other(StopRequested)}
         if let Err(error)=check(){return error}
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -408,7 +424,7 @@ pub(super) async fn run_work(spec:TextRun<'_>,cap:Capabilities,tools:impl FnMut(
 }
 async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Value)->io::Result<Value>,mut publish:impl FnMut(&Output))->io::Result<Output>{
     (spec.check)()?;
-    if spec.stop.load(Ordering::Acquire){return Err(invalid("Client Pi stopped locally"))}
+    if spec.stop.load(Ordering::Acquire){return Err(io::Error::other(SettledCancellation))}
     if spec.prompt.trim().is_empty()||spec.prompt.len()>128*1024{return Err(invalid("Invalid Client Pi prompt"))}
     let prepared=Prepared::new(spec.target.provider(spec.model),spec.model,spec.context_tokens,spec.instructions)?;
     let (run,mut process)=prepared.spawn(spec.runtime,spec.history,cap)?;
@@ -460,14 +476,14 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
                 Some("extension_ui_request") if event["method"]=="input"=>{
                     if !cap.work{return Err(invalid("Unexpected tool request from text-only Client Pi"))}
                     (spec.check)()?;
-                    if spec.stop.load(Ordering::Acquire){return Err(invalid("Client Pi stopped locally"))}
+                    if spec.stop.load(Ordering::Acquire){return Err(io::Error::other(StopRequested))}
                     let id=event["id"].as_str().filter(|s|!s.is_empty()&&s.len()<=256).ok_or_else(||invalid("Invalid Pi tool request identity"))?;
                     if ended{return Err(invalid("Tool request after terminal agent outcome"))}
                     let (name,replay_rejected)=guard.authorize(&event)?;
                     // Confirm transport cleanup before any tool effects.
                     broker.drain().await?;
                     (spec.check)()?;
-                    if spec.stop.load(Ordering::Acquire){return Err(invalid("Client Pi stopped locally"))}
+                    if spec.stop.load(Ordering::Acquire){return Err(io::Error::other(StopRequested))}
                     use lyra_protocol::work_activity::{ToolActivity,ToolPhase,push_recent};
                     if let Some(item)=ToolActivity::new(&name,ToolPhase::Executing){push_recent(&mut out.tool_activity,item);publish(&out);}
                     let args:Value=serde_json::from_str(event["placeholder"].as_str().unwrap_or_default())?;
@@ -485,6 +501,7 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
                     // rejection has a known result. External tools/checks remain
                     // conservative because a return does not prove their effects.
                     uncertain_effects|=!replay_rejected&&effectful_tool(&name)&&(!file_mutation(&name)||(result["ok"]!=true&&result["mutation_applied"]!=false));
+                    if spec.stop.load(Ordering::Acquire){return Err(io::Error::other(StopRequested))}
                     (spec.check)()?;
                     if serde_json::to_vec(&result)?.len()>MAX_TOOL_BYTES{return Err(invalid("Pi tool result exceeds transport budget; do not replay"))}
                     if name=="finish_task"&&result["ok"]==true{guard.finished=true;}
@@ -570,6 +587,7 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
         process.terminate_protected().await.map_err(invalid)?;
         broker.drain().await?;
         if spec.history.is_some(){run.commit_history()?;}
+        if stop_requested(&error)&&!uncertain_effects{return Err(io::Error::other(SettledCancellation))}
         if idle&&!possible_effects{return Err(io::Error::other(pi_broker::SettledIdle))}
         if looping&&!uncertain_effects{return Err(io::Error::other(SettledLoop))}
         if !uncertain_effects&&error.get_ref().is_some_and(|e|e.is::<RejectedToolBatch>()){
@@ -592,10 +610,10 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
 /// native compaction. No peer can supply an engine URL or API key.
 pub(super) async fn negotiate(handle:&Handle,project:&str,model:&str,work:bool,check:&Check,stop:&AtomicBool)->io::Result<u32>{
     check()?;
-    if stop.load(Ordering::Acquire){return Err(invalid("Client Pi stopped locally"))}
+    if stop.load(Ordering::Acquire){return Err(io::Error::other(SettledCancellation))}
     let response=tokio::select!{
         result=handle.call(Request::InferencePlan{project_id:project.into(),model:model.into(),work},Duration::from_secs(180))=>result?,
-        error=cancelled(check,stop)=>return Err(error),
+        error=cancelled(check,stop)=>return Err(if stop_requested(&error){io::Error::other(SettledCancellation)}else{error}),
     };
     check()?;
     match response{

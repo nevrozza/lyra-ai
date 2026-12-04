@@ -591,7 +591,7 @@ fn conversation_context(state:&StateData,input:&task_queue::ChatSend,mode:&str)-
         let group=view["chats"].as_array().into_iter().flatten().find(|r|r["id"]==input.chat_id).and_then(|r|r["group_id"].as_str());
         if let Some(group)=group{
             if mode=="chat"{context.group_context=Some(state.queue.group_context(&input.project_id,group)?);}
-            if view["chats"].as_array().into_iter().flatten().any(|r|r["group_id"]==group&&matches!(r["status"].as_str(),Some("queued"|"running"|"unknown"|"attention"))){
+            if view["chats"].as_array().into_iter().flatten().any(|r|r["group_id"]==group&&matches!(r["status"].as_str(),Some("queued"|"running"|"stopping"|"unknown"|"attention"))){
                 return Err(std::io::Error::other("Wait for the group queue to finish or reconcile its unresolved execution before continuing"));
             }
         }
@@ -977,7 +977,7 @@ fn active_external_workers(state:&StateData)->BTreeSet<String>{
 }
 
 async fn cancel_client_assignment(State(state):State<Shared>,Json(input):Json<QueueTask>)->Result<StatusCode,ApiError>{
-    state.queue.cancel(&input.task_id).map_err(failed)?;
+    state.queue.request_cancel(&input.task_id).map_err(failed)?;
     Ok(StatusCode::NO_CONTENT)
 }
 

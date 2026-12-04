@@ -177,9 +177,9 @@ export function LocalProjectChats({status,visible,compact}:{status?:Status;visib
   finally{lock.current=false;setPending(false);void query.refetch();}
  }
  async function resolveWork(t:Turn){
-  if(!status||query.isError||!t.task_id||lock.current)return;
-  const cancel=t.status==='queued';
-  if(!await confirmAction(cancel?'Отменить это сообщение в очереди?':'Проверил файлы проекта? Неопределённое исполнение будет закрыто без отката изменений.'))return;
+  if(!status||query.isError||!t.task_id||lock.current||!['queued','running','unknown','attention'].includes(t.status))return;
+  const cancel=t.status==='queued'||t.status==='running';
+  if(!await confirmAction(cancel?(t.status==='running'?'Остановить выполнение? Уже применённые изменения и внешние действия не откатываются.':'Отменить это сообщение в очереди?'):'Проверил файлы проекта? Неопределённое исполнение будет закрыто без отката изменений.'))return;
   if(lock.current)return;
   lock.current=true;setPending(true);
   try{
@@ -291,7 +291,7 @@ export function LocalProjectChats({status,visible,compact}:{status?:Status;visib
       {execution.progress?.truncated&&<p className="secondary">Предпросмотр ограничен.</p>}
      </div>
       {active&&active.request_id===execution.request_id&&<button type="button" className="unload" disabled={!status||query.isError||pending||active.status==='stopping'} onClick={()=>void stop()}>{active.status==='stopping'?'Останавливаем…':'Остановить'}</button>}
-      {execution.task_id&&execution.status==='queued'&&<button type="button" className="unload" disabled={!status||query.isError||pending} onClick={()=>void resolveWork(execution)}>Отменить</button>}
+      {execution.task_id&&execution.mode==='work'&&['queued','running','stopping'].includes(execution.status)&&<button type="button" className="unload" disabled={!status||query.isError||pending||execution.status==='stopping'||(execution.status==='running'&&execution.remote_project_id!=null)} onClick={()=>void resolveWork(execution)}>{execution.status==='stopping'?'Останавливаем…':'Отменить'}</button>}
       {execution.task_id&&(execution.status==='unknown'||execution.status==='attention')&&<button type="button" className="unload" disabled={!status||query.isError||pending} onClick={()=>void resolveWork(execution)}>Закрыть после проверки файлов</button>}
      </div>}
      {archiveView&&chat&&<p className="compute-archive-notice secondary">Архивный чат · только чтение</p>}
