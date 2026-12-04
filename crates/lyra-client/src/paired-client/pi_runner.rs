@@ -17,7 +17,7 @@ struct Prepared{
     provider:&'static str,model:String,
 }
 #[derive(Clone,Copy,Default)]
-pub(super) struct Capabilities{pub work:bool,pub review:bool,pub mcp:bool,pub native_checks:bool,pub group_context:bool}
+pub(super) struct Capabilities{pub work:bool,pub review:bool,pub mcp:bool,pub native_checks:bool,pub group_context:bool,pub code_mode:bool}
 impl Prepared{
     fn new(provider:&'static str,model:&str,context_tokens:u32,instructions:&str)->io::Result<Self>{
         if model.trim().is_empty()||model.len()>512||model.chars().any(char::is_control)
@@ -57,6 +57,7 @@ impl Prepared{
             .env("LYRA_PI_CLIENT_SKILLS",if cap.work{"1"}else{"0"})
             .env("LYRA_PI_GROUP_CONTEXT",if cap.work&&cap.group_context{"1"}else{"0"})
             .env("LYRA_PI_CLIENT_MCP",if cap.mcp&&!cap.review{"1"}else{"0"})
+            .env("LYRA_PI_CLIENT_CODE_MODE",if cap.work&&!cap.review&&cap.code_mode{"1"}else{"0"})
             .env("LYRA_PI_NATIVE_CHECKS",if cap.work&&cap.native_checks{"1"}else{"0"})
             .env("LYRA_PI_NATIVE_BUILDS","0")
             .env("LYRA_PI_PREPARE_WRITE",if cap.work&&!cap.review{"1"}else{"0"})
@@ -106,7 +107,8 @@ async fn wait_ready(process:&mut Process)->io::Result<bool>{
 pub(super) async fn probe(runtime:&Runtime)->io::Result<()>{
     for (mode,cap) in [
         ("Chat",Capabilities::default()),
-        ("Work",Capabilities{work:true,group_context:true,..Default::default()}),
+        ("Work",Capabilities{work:true,group_context:true,code_mode:true,..Default::default()}),
+        ("Work without Code Mode",Capabilities{work:true,..Default::default()}),
         ("Work with MCP and native checks",Capabilities{work:true,mcp:true,native_checks:true,..Default::default()}),
         ("Review",Capabilities{work:true,review:true,native_checks:true,group_context:true,..Default::default()}),
     ]{
@@ -340,7 +342,7 @@ fn call_id(s:&str)->bool{
 fn allowed_tool(name:&str,cap:Capabilities)->bool{
     cap.work&&match name{
         "read"|"ls"|"load_skill"|"finish_task"=>true,
-        "lyra_codemode"=>!cap.review,
+        "lyra_codemode"=>!cap.review&&cap.code_mode,
         "read_group_context"=>cap.group_context,
         "update_group_context"=>cap.group_context&&!cap.review,
         "write"|"edit"|"mkdir"|"delete"|"prepare_write"=>!cap.review,
@@ -1124,7 +1126,10 @@ mod tests{
         }
     }
     #[test]fn optional_code_mode_preserves_direct_tools_and_is_read_only(){
-        let cap=Capabilities{work:true,..Default::default()};
+        let cap=Capabilities{work:true,code_mode:true,..Default::default()};
+        let disabled=Capabilities{code_mode:false,..cap};
+        assert!(!allowed_tool("lyra_codemode",disabled));
+        assert!(allowed_tool("read",disabled)&&allowed_tool("ls",disabled)&&allowed_tool("write",disabled));
         assert!(allowed_tool("read",cap)&&allowed_tool("write",cap)&&allowed_tool("lyra_codemode",cap));
         assert!(!allowed_tool("lyra_codemode",Capabilities::default()));
         assert!(!allowed_tool("lyra_codemode",Capabilities{review:true,..cap}));

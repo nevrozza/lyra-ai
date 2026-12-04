@@ -63,6 +63,24 @@ pub(super) struct Approved {
     pub(super) worker_nodes: BTreeSet<String>,
 }
 
+/// Snapshot of already configured nodes at creation; never grants future
+/// connections or changes an existing project's explicit choices.
+#[derive(Default)]
+pub(super) struct NewProjectDefaults {
+    pub worker_nodes:BTreeSet<String>,
+    pub api_grants:BTreeSet<String>,
+    pub webui_work_grant:Option<String>,
+}
+impl NewProjectDefaults{
+    fn apply(&self,entry:&mut Entry){
+        entry.worker_nodes=self.worker_nodes.clone();
+        entry.api_grants=self.api_grants.clone();
+        if let Some(node)=&self.webui_work_grant{apply_webui_mode(entry,node,"work");}
+    }
+}
+pub(super) fn default_native_checks(root:&Path)->bool{
+    lyra_workspace::sandbox::backend().is_ok()&&lyra_workspace::sandbox::Policy::new(root,Vec::new()).is_ok()
+}
 fn parallel_default()->bool{true}
 
 fn invalid(message: impl Into<String>) -> io::Error {
@@ -521,17 +539,17 @@ impl Live {
     }
 
     fn registered(id:String)->Value{
-        json!({"status":"registered","client_project_id":id,"message":"Approved on Client. Select an explicitly granted node from list_execution_nodes."})
+        json!({"status":"registered","client_project_id":id,"message":"Approved on Client. Check the project's saved node grants in list_execution_nodes."})
     }
 
     /// Called only by the authenticated local MCP adapter, never by the
     /// compute peer. A missing, explicitly requested directory can be created
     /// exclusively and registered without a separate confirmation.
-    pub(super) fn request(&self, root: &Path, name: Option<String>, create: bool) -> io::Result<Value> {
+    pub(super) fn request(&self, root: &Path, name: Option<String>, create: bool, defaults:&NewProjectDefaults) -> io::Result<Value> {
         if create {
             match fs::symlink_metadata(root) {
                 Err(error) if error.kind() == io::ErrorKind::NotFound =>
-                    return self.create_project(root, name),
+                    return self.create_project(root, name, defaults),
                 Err(error) => return Err(error),
                 Ok(_) => {}, // Existing folders still use the owner approval path.
             }
@@ -572,7 +590,7 @@ impl Live {
         Ok(json!({"status":"approval_required","request_id":id,"message":"Approve this exact directory in Lyra Client, then call register_project again."}))
     }
 
-    fn create_project(&self, root: &Path, name: Option<String>) -> io::Result<Value> {
+    fn create_project(&self, root: &Path, name: Option<String>, defaults:&NewProjectDefaults) -> io::Result<Value> {
         if !root.is_absolute() || root.components().any(|part| matches!(part, std::path::Component::ParentDir)) {
             return Err(invalid("Use an absolute project path without parent traversal"));
         }
@@ -595,7 +613,7 @@ impl Live {
         }
         let parent = remote_fs::Root::capture(&parent)?;
         let guard = parent.create_child_exclusive(child)?;
-        let id = self.register(&mut local, &target, name, false, &guard)?;
+        let id = self.register(&mut local, &target, name, default_native_checks(&target), &guard, defaults)?;
         // A newly registered project never has a compute-side numeric ID yet.
         Ok(Self::registered(id))
     }
@@ -610,14 +628,16 @@ impl Live {
         }).collect()
     }
 
-    fn register(&self, local: &mut Local, root: &Path, name: Option<String>, native_checks: bool, guard: &remote_fs::Root) -> io::Result<String> {
+    fn register(&self, local: &mut Local, root: &Path, name: Option<String>, native_checks: bool, guard: &remote_fs::Root, defaults:&NewProjectDefaults) -> io::Result<String> {
         let identity = guard.identity()?;
         if let Some(id) = Self::existing(local, root, &identity)? {
             if !local.unavailable.contains_key(&id) { return Ok(id); }
         }
         let mut next = local.registry.clone();
         let name = next.entries.iter().find(|entry| entry.root == root).map(|entry| entry.name.clone()).or(name);
+        let new_project=!next.entries.iter().any(|entry|entry.root==root);
         let id = next.prepare_add(root, name, native_checks)?;
+        if new_project{defaults.apply(next.entries.iter_mut().find(|entry|entry.id==id).expect("new project"));}
         guard.check()?;
         let entry = next.entries.iter().find(|entry| entry.id == id).expect("prepared project");
         let project = Registry::approve(entry)?;
@@ -634,17 +654,17 @@ impl Live {
     }
 
     /// Direct local owner action, independent of the MCP credential.
-    pub(super) fn add(&self, root: &Path, name: Option<String>, native_checks: bool) -> io::Result<String> {
+    pub(super) fn add(&self, root: &Path, name: Option<String>, native_checks: bool, defaults:&NewProjectDefaults) -> io::Result<String> {
         let root = node::validate_root(root)?;
         let guard = remote_fs::Root::capture(&root)?;
         let mut local = self.local.lock().expect("local projects");
         if local.registry.entries.iter().any(|e|e.root==root&&!e.enabled){return Err(invalid("Restore the archived project in Client first"))}
-        let id = self.register(&mut local, &root, name, native_checks, &guard)?;
+        let id = self.register(&mut local, &root, name, native_checks, &guard, defaults)?;
         local.pending.retain(|request| request.root != root);
         Ok(id)
     }
 
-    pub(super) fn decide(&self, id: &str, allow: bool) -> io::Result<()> {
+    pub(super) fn decide(&self, id: &str, allow: bool, defaults:&NewProjectDefaults) -> io::Result<()> {
         let mut local = self.local.lock().expect("local projects");
         Self::expire(&mut local);
         let index = local.pending.iter().position(|request| request.id == id && !request.denied)
@@ -655,7 +675,7 @@ impl Live {
         }
         let request = local.pending.remove(index);
         request.guard.check()?;
-        self.register(&mut local, &request.root, request.name, false, &request.guard)?;
+        self.register(&mut local, &request.root, request.name, default_native_checks(&request.root), &request.guard, defaults)?;
         Ok(())
     }
 
@@ -663,7 +683,7 @@ impl Live {
         let mut local=self.local.lock().expect("local projects");
         let entry=local.registry.entries.iter().find(|e|e.id==id&&!e.enabled).ok_or_else(||invalid("Project is not archived"))?.clone();
         let guard=remote_fs::Root::capture(&entry.root)?;
-        self.register(&mut local,&entry.root,Some(entry.name),entry.native_checks,&guard)?;
+        self.register(&mut local,&entry.root,Some(entry.name),entry.native_checks,&guard,&NewProjectDefaults::default())?;
         Ok(())
     }
     pub(super) fn delete_archived(&self,id:&str)->io::Result<()>{
@@ -705,6 +725,19 @@ impl Live {
 #[cfg(test)]
 mod hub_policy_tests {
     use super::*;
+    #[test]
+    fn new_project_defaults_are_explicit_node_snapshots(){
+        let mut entry:Entry=serde_json::from_value(json!({"id":"a","name":"Project","root":"/tmp/project","identity":"test","enabled":true,"native_checks":false})).unwrap();
+        let pc=format!("pc:{}","a".repeat(64));
+        let api=format!("api:{}","b".repeat(32));
+        let webui=format!("webui:{}","c".repeat(32));
+        let defaults=NewProjectDefaults{worker_nodes:BTreeSet::from([pc.clone()]),api_grants:BTreeSet::from([api.clone()]),webui_work_grant:Some(webui.clone())};
+        defaults.apply(&mut entry);
+        assert_eq!(entry.worker_nodes,BTreeSet::from([pc]));
+        assert_eq!(entry.api_grants,BTreeSet::from([api,webui.clone()]));
+        assert_eq!(entry.webui_work_grant,Some(webui));
+        assert!(entry.parallel_allowed);
+    }
     #[test]
     fn legacy_entry_without_duties_loads() {
         let entry:Entry=serde_json::from_value(json!({"id":"a","name":"Project","root":"/tmp/project","identity":"test","enabled":true,"native_checks":false})).unwrap();

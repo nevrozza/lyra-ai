@@ -7,9 +7,13 @@ import type {Status,Project,ProjectApproval,CommandApproval} from './types';
 
 export function CreateProjectDialog({onClose,onCreated}:{onClose():void;onCreated(id:string):void}){
  const action=useClientAction('projects');
- const [root,setRoot]=useState(''),[name,setName]=useState(''),[checks,setChecks]=useState(false);
+ const status=currentStatus(useStatus());
+ const [root,setRoot]=useState(''),[name,setName]=useState(''),[checks,setChecks]=useState<boolean>();
+ const [grantNodes,setGrantNodes]=useState(true);
+ const nativeAvailable=status?.native_checks_available===true;
+ const nativeChecks=checks??nativeAvailable;
  const picker=useClientAction('folder-picker');
- const launcher=currentStatus(useStatus())?.launcher;
+ const launcher=status?.launcher;
  const [pickId,setPickId]=useState<string>();
  useEffect(()=>{
   if(!pickId||!launcher)return;
@@ -18,15 +22,16 @@ export function CreateProjectDialog({onClose,onCreated}:{onClose():void;onCreate
  },[launcher,pickId]);
  const picking=picker.pending||!!pickId;
  return <Dialog title="Добавить проект" busy={action.pending} onClose={onClose}>
-  <form className="react-editor-body" onSubmit={async e=>{e.preventDefault();if(!root.trim()||action.pending||picking)return;const result=await action.perform<{client_id:string}>('/local/projects',{root:root.trim(),name:name.trim()||null,native_checks:checks});if(result.ok)onCreated(result.data.client_id);}}>
+  <form className="react-editor-body" onSubmit={async e=>{e.preventDefault();if(!root.trim()||action.pending||picking)return;const result=await action.perform<{client_id:string}>('/local/projects',{root:root.trim(),name:name.trim()||null,native_checks:nativeChecks,grant_nodes:grantNodes});if(result.ok)onCreated(result.data.client_id);}}>
    <div className="react-editor-body"><label>Папка на этом устройстве<input required value={root} disabled={picking} onChange={e=>setRoot(e.target.value)} placeholder="Абсолютный путь к папке"/></label>
     {launcher?.available&&<button type="button" className="unload" disabled={picking||launcher.pending||action.pending} onClick={async()=>{const result=await picker.perform<{id:string}>('/local/launcher',{action:'pick_folder'});if(result.ok)setPickId(result.data.id);}}>{picking?'Выбери папку в системном окне…':'Выбрать папку…'}</button>}
     {picker.error&&<p className="settings-feedback" data-error="true">{picker.error}</p>}
    </div>
    <label>Название<input value={name} onChange={e=>setName(e.target.value)} maxLength={120} placeholder="Имя папки по умолчанию"/></label>
-   <Switch label="Команды для проверки проекта" checked={checks} onChange={setChecks} disabled={action.pending}/>
+   <Switch label="Команды для проверки проекта" checked={nativeChecks} onChange={setChecks} disabled={action.pending||!nativeAvailable}/>
    <p className="secondary">Например, проверка синтаксиса или тесты. Каждый запуск нужно подтвердить вручную. Команды выполняются на этом устройстве в песочнице, без сети и изменений файлов проекта.</p>
-   <p className="secondary">Проект и история остаются на Client. Выбери разрешённые ноды в настройках проекта после создания.</p>
+   <Switch label="Разрешить все настроенные ноды" checked={grantNodes} disabled={action.pending} onChange={setGrantNodes}/>
+   <p className="secondary">По умолчанию доступ получат уже подключённые Compute, настроенные API и Open WebUI (Chat + Work). Внешним моделям могут передаваться данные проекта, инструкции и скиллы. Отключи переключатель, если нужен закрытый проект. Доступ каждой ноды можно изменить позже.</p>
    {action.error&&<p className="settings-feedback" data-error="true">{action.error}</p>}
    <div className="react-composer-actions"><button type="submit" disabled={action.pending||picking||!root.trim()}>Добавить</button><button type="button" className="unload" disabled={action.pending} onClick={onClose}>Отмена</button></div>
   </form>
@@ -100,7 +105,7 @@ export function ClientApprovals({status,visible,compact=false}:{status?:Status;v
   if(!visible)return null;
   return <section className="panel"><header className="panel-header"><h2>{compact?'Разрешения':'Подтверждения на ноутбуке'}</h2><span className="secondary">{status?(status.project_approvals.length+status.approvals.filter(a=>!a.running).length)+' ожидают':'—'}</span></header><div className="panel-body react-editor-body">
     {!!status?.project_approvals.length&&<strong>Доступ к проектам</strong>}
-    {status?.project_approvals.map(request=><div key={request.id} className="client-item"><strong>{request.name||'Новый проект'}</strong><code>{request.root}</code><p className="secondary">Доступ к файлам только в этой папке, без нативных команд.</p><div className="react-composer-actions"><button disabled={disabled} onClick={()=>void decide('project',request,true)}>Разрешить</button><button className="unload" disabled={disabled} onClick={()=>void decide('project',request,false)}>Отклонить</button></div></div>)}
+    {status?.project_approvals.map(request=><div key={request.id} className="client-item"><strong>{request.name||'Новый проект'}</strong><code>{request.root}</code><p className="secondary">Доступ только к этой папке. Новый проект разрешает настроенные ноды, включая внешние API и Open WebUI, и защищённые проверки при наличии песочницы. Каждая команда по-прежнему требует подтверждения.</p><div className="react-composer-actions"><button disabled={disabled} onClick={()=>void decide('project',request,true)}>Разрешить</button><button className="unload" disabled={disabled} onClick={()=>void decide('project',request,false)}>Отклонить</button></div></div>)}
     {!!status?.approvals.length&&<strong>Команды и вызовы MCP на этом устройстве</strong>}
     {status?.approvals.map(request=><div key={request.id} className="client-item"><strong>{request.backend==='mcp'?'MCP · ':''}{request.running?'Выполняется':'Требуется подтверждение'}</strong><code>{request.workspace}</code>{request.backend==='mcp'&&<p className="secondary">Внешний инструмент может менять данные вне песочницы проекта. Аргументы передаются серверу, результат — выбранной модели. Остановка не отменяет уже выполненные действия.</p>}<pre className="react-message-text">{visibleCommand(request.command)}</pre><div className="react-composer-actions">{request.running?<button disabled={disabled||request.stopping} onClick={()=>void decide('command',request,false,true)}>Остановить</button>:<><button disabled={disabled} onClick={()=>void decide('command',request,true)}>Разрешить</button><button className="unload" disabled={disabled} onClick={()=>void decide('command',request,false)}>Отклонить</button></>}</div></div>)}
     {status?.approval_error&&<p className="settings-feedback" data-error="true">{status.approval_error}</p>}

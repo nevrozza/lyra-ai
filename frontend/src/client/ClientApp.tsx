@@ -5,7 +5,7 @@ import {useStatus,currentStatus} from './state';
 import {ClientConnection} from './Connection';
 import {ClientApprovals} from './Projects';
 import {ClientWorkspace} from './Workspace';
-import {ClientWorkspaceAccess,ClientMcp,ClientPiRuntime} from './Resources';
+import {ClientWorkspaceAccess,ClientMcp,ClientPiRuntime,ClientCodeMode} from './Resources';
 import {ClientLauncher} from './Launcher';
 import {nodeSummary} from './node-summary';
 import {projectQueueAttention} from './project-queue';
@@ -48,13 +48,13 @@ export function ClientApp({openViewer}:{openViewer(nodeId:string):void}){
    <div className="react-content client-view-content">
     {(query.error||status?.access_error)&&<Feedback error message={query.error?.message||status?.access_error||'Нет связи'}/>}
     {query.isPending&&!status&&<Skeleton label="Подключаемся к Lyra Client…"/>}
-    {!compact&&view!=='projects'&&<header className="client-view-heading"><div><h2>{titles[view]}</h2><p className="secondary">{view==='connection'?'Вычислительные устройства и провайдеры':view==='agents'?'Глобальные инструкции, скиллы, роли и MCP':'Параметры Client и интеграции'}</p></div></header>}
+    {!compact&&view!=='projects'&&<header className="client-view-heading"><div><h2>{titles[view]}</h2><p className="secondary">{view==='connection'?'Вычислительные устройства и провайдеры':view==='agents'?'Глобальные инструкции, инструменты, скиллы, роли и MCP':'Параметры Client и интеграции'}</p></div></header>}
     {(workspaceVisible||visited.has('projects')||visited.has('sidebar'))&&<Activity mode={workspaceVisible?'visible':'hidden'}>
      <ClientWorkspace status={status} compact={compact} visible={workspaceVisible}/>
     </Activity>}
     {keep('connection')&&<Activity mode={view==='connection'?'visible':'hidden'}><ClientConnection status={status} openViewer={openViewer}/></Activity>}
     <ClientApprovals status={status} visible={!workspaceVisible&&(approvals>0||Boolean(status?.approvals.some(a=>a.running)))}/>
-    {view==='agents'&&<><nav className="client-subnav" aria-label="Разделы агентов"><button type="button" className="unload" aria-pressed={agentView==='skills'} onClick={()=>setAgentView('skills')}>Скиллы</button><button type="button" className="unload" aria-pressed={agentView==='mcp'} onClick={()=>setAgentView('mcp')}>MCP</button></nav><Activity mode={agentView==='skills'?'visible':'hidden'}><Skills/></Activity><Activity mode={agentView==='mcp'?'visible':'hidden'}><McpServers/></Activity></>}
+    {view==='agents'&&<><ClientCodeMode status={status}/><nav className="client-subnav" aria-label="Разделы агентов"><button type="button" className="unload" aria-pressed={agentView==='skills'} onClick={()=>setAgentView('skills')}>Скиллы</button><button type="button" className="unload" aria-pressed={agentView==='mcp'} onClick={()=>setAgentView('mcp')}>MCP</button></nav><Activity mode={agentView==='skills'?'visible':'hidden'}><Skills/></Activity><Activity mode={agentView==='mcp'?'visible':'hidden'}><McpServers/></Activity></>}
     {keep('system')&&<Activity mode={view==='system'?'visible':'hidden'}><ClientMcp status={status}/><ClientWorkspaceAccess status={status}/><ClientPiRuntime status={status}/><ClientLauncher status={status}/></Activity>}
    </div>
   </div>
