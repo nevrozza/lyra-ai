@@ -5,7 +5,7 @@ use lyra_protocol::client_link::{Outcome,valid_inference_request};
 use serde_json::{Value,json};
 use tokio::sync::{mpsc,watch};
 use super::{App,compute_inference::{Broker,validate_body},context_policy::plan_context,providers::{ModelRef,Provider},inference_admission};
-use crate::run::{DelegationScope,RunPhase};
+use crate::run::RunPhase;
 
 pub(super) struct Stream{
     id:String,rx:mpsc::Receiver<Value>,stop:watch::Sender<bool>,
@@ -98,7 +98,7 @@ async fn run(app:Arc<App>,requested:String,mut body:Value,expected:u32,work:bool
     if *stop.borrow()||app.task.borrow().closed(){return Ok(())}
     let mut id=None;
     app.task.send_if_modified(|s|{
-        id=s.begin_delegation(&requested,DelegationScope::Project{session_id:None,work});
+        id=s.begin_delegation(&requested);
         if let Some(id)=id{
             s.set_delegation_context_tokens(id,Some(tokens));
             s.set_context_selection(id,tokens,selection.source,selection.reason);
@@ -140,7 +140,7 @@ async fn run(app:Arc<App>,requested:String,mut body:Value,expected:u32,work:bool
         app.task.send_modify(|s|{s.set_delegation_phase(id,RunPhase::AwaitingFirstToken);});
         let mut encoded_bytes=0usize;
         loop{
-            if app.task.borrow().closed()||app.task.borrow().delegation_stopping(id){return Ok(false)}
+            if app.task.borrow().closed(){return Ok(false)}
             let value=tokio::select!{result=broker.pull(Some(1))=>result?,_=stopped(stop)=>return Ok(false)};
             if value["done"]==true{return Ok(true)}
             let chunk=value["chunk"].as_str().ok_or("Invalid local inference chunk")?;

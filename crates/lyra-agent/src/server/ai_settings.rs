@@ -1,7 +1,7 @@
 use std::{
     fs, io,
     path::PathBuf,
-    sync::{Arc, LazyLock},
+    sync::Arc,
 };
 
 use axum::{Json, Router, extract::{Query, State}, http::StatusCode, routing::get};
@@ -9,14 +9,6 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use super::{App, providers::{ModelRef, Provider, resolve_model}};
-
-#[derive(Deserialize)]
-pub(super) struct AiSettings {
-    pub(super) parallel_project_tasks: usize,
-    pub(super) parallel_project_models: usize,
-    #[serde(default)]
-    pub(super) project_models: ProjectModels,
-}
 
 #[derive(Clone, Default, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -28,17 +20,6 @@ pub(super) struct ProjectModels {
     #[serde(alias = "review")]
     pub(super) high: Option<String>,
 }
-
-pub(super) static AI_SETTINGS: LazyLock<AiSettings> = LazyLock::new(|| {
-    let settings: AiSettings = serde_saphyr::from_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../ai-settings.yaml")))
-        .expect("Некорректный ai-settings.yaml");
-    assert!(
-        (1..=16).contains(&settings.parallel_project_tasks)
-            && (1..=settings.parallel_project_tasks).contains(&settings.parallel_project_models),
-        "В ai-settings.yaml требуется 1 ≤ parallel_project_models ≤ parallel_project_tasks ≤ 16"
-    );
-    settings
-});
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -140,7 +121,7 @@ impl ProjectModelStore {
                 StoredProfiles::Legacy(roles) => Profiles::migrate(roles),
             },
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                Profiles::migrate(AI_SETTINGS.project_models.clone())
+                Profiles::migrate(ProjectModels::default())
             }
             Err(error) => return Err(error),
         };

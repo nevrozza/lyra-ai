@@ -32,7 +32,6 @@ async fn acquire_inner<'a>(waiters: &Mutex<()>, physical: &'a Mutex<()>, task: &
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::run::DelegationScope;
     use std::time::Duration;
 
     #[tokio::test]
@@ -53,7 +52,7 @@ mod tests {
         let physical = Mutex::new(());
         let (task, _) = watch::channel(Snapshot::new(None));
         let mut id = None;
-        task.send_modify(|s| id = s.begin_delegation("model", DelegationScope::Project { session_id: None, work: false }));
+        task.send_modify(|s| id = s.begin_delegation("model"));
         let id = id.unwrap();
         assert!(tokio::time::timeout(Duration::from_millis(20), acquire_inner(&waiters, &physical, &task)).await.is_err());
         task.send_modify(|s| s.finish_delegation(id, true));

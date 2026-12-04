@@ -4,7 +4,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use crate::{benchmark, context, ollama, telemetry};
 use super::{
-    App, ai_settings::AI_SETTINGS,
+    App,
     context_policy::{self, AutoChoice},
     providers::{self, ModelRef, Provider, resolve_model},
     rustingstrata::Residency,
@@ -75,8 +75,8 @@ async fn inspect_scope(app:Arc<App>,request:Inspect,compute:bool)->Result<String
         json!({
             "inference_models": names, "models": models, "skills": [], "model_intelligence": roles,
             "routing_profile": mode, "delegation_quality": quality,
-            "parallel_project_tasks": if compute { 1 } else { AI_SETTINGS.parallel_project_tasks },
-            "parallel_project_models": if compute { 1 } else { AI_SETTINGS.parallel_project_models },
+            "parallel_project_tasks": 1,
+            "parallel_project_models": 1,
         })
     };
     let (active, busy) = app.global_activity();
@@ -191,7 +191,7 @@ fn exact_model(app: &App, metrics: &telemetry::Metrics, requested: &str, window:
         let reclaimable = if app.global_activity().1 { 0 } else { context_policy::preview_reclaimable(app, metrics, &model, &record) };
         let solo = context_policy::auto_context_estimate(app, metrics, &model, &record, &estimate, 1, 1, reclaimable);
         let parallel = context_policy::auto_context_estimate(app, metrics, &model, &record, &estimate,
-            AI_SETTINGS.parallel_project_tasks, AI_SETTINGS.parallel_project_models, reclaimable);
+            1, 1, reclaimable);
         let selection = window.or(record.context_tokens).map(|tokens| AutoChoice::manual(Some(tokens))).unwrap_or(solo);
         let tokens = selection.tokens.map(u64::from);
         let resident = metrics.models.as_deref().unwrap_or_default().iter()

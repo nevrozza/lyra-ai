@@ -90,13 +90,11 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
     let supervisor = options.internal_supervisor_dir.take().map(launcher_control::Supervisor::new).transpose()?.map(Arc::new);
     let data = std::path::absolute(crate::data_directory())?;
     std::fs::create_dir_all(&data)?;
-    // Normal and compute servers share model state. Prevent concurrent
-    // instances and accidental exposure of a second, unrestricted listener.
+    // A single Compute process owns the physical engine state.
     let server_lock = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
         .open(data.join("server.lock"))?;
     server_lock.try_lock().map_err(|error| std::io::Error::other(format!("Another Lyra server is active: {error}")))?;
     let _server_lock = server_lock;
-    std::sync::LazyLock::force(&ai_settings::AI_SETTINGS);
     if options.lan_ip.is_some() {
         return Err(std::io::Error::other("Legacy unauthenticated LAN telemetry is retired; use Compute device settings"));
     }
