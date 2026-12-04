@@ -221,6 +221,9 @@ fn file_previews_are_bounded_and_exclude_external_arguments(){
 fn confirmed_previews(out:&mut Output,message:&Value,round:usize){
     // Replace only this round's streaming drafts with authoritative blocks;
     // earlier thinking, messages and tool results stay in their exact order.
+    let timings=out.ui_tools.iter().filter(|row|row["round"]==json!(round)&&row["kind"]=="tool")
+        .filter_map(|row|Some((row["id"].as_str()?.to_owned(),row["generation_ms"].as_u64()?)))
+        .collect::<BTreeMap<_,_>>();
     out.ui_tools.retain(|row|row["round"]!=json!(round)||row["phase"]!="generating");
     for (index,block) in message["content"].as_array().into_iter().flatten().enumerate(){
         match block["type"].as_str(){
@@ -233,11 +236,22 @@ fn confirmed_previews(out:&mut Output,message:&Value,round:usize){
                 let (Some(id),Some(name))=(block["id"].as_str(),block["name"].as_str())else{continue};
                 let mut row=preview_row(&row_id(round,index),name,&block["arguments"]);
                 row["round"]=json!(round);row["call_id"]=json!(id);
+                if let Some(ms)=timings.get(&row_id(round,index)){row["generation_ms"]=json!(ms);}
                 put_row(&mut out.ui_tools,row);
             },
             _=>{},
         }
     }
+}
+#[test]
+fn confirmed_tool_preserves_observed_argument_duration(){
+    let mut out=Output::default();
+    let draft=json!({"type":"toolcall_start","contentIndex":0,"partial":{"content":[{"type":"toolCall","name":"read"}]}});
+    update_draft_preview(&mut out,&draft,1);
+    out.ui_tools[0]["generation_ms"]=json!(1234);
+    confirmed_previews(&mut out,&json!({"content":[{"type":"toolCall","id":"a","name":"read","arguments":{"path":"main.rs"}}]}),1);
+    assert_eq!(out.ui_tools[0]["generation_ms"],1234);
+    assert!(out.ui_tools[0]["execution_ms"].is_null());
 }
 fn append(target:&mut String,delta:&str)->io::Result<()>{
     if target.len().saturating_add(delta.len())>MAX_OUTPUT{return Err(invalid("Client Pi output limit reached"))}
@@ -435,6 +449,7 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
     let mut uncertain_effects=false;
     let mut tool_loop=ToolLoop::default();
     let mut thinking_loop=TextLoop::default();let mut text_loop=TextLoop::default();
+    let mut argument_started:BTreeMap<usize,std::time::Instant>=BTreeMap::new();
     let mut text_warning=false;
     let result:io::Result<()> = async{
         let legacy=tokio::select!{
@@ -494,6 +509,7 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
                     // idle failure after confirmed process/transport cleanup.
                     possible_effects|=!replay_rejected&&effectful_tool(&name);
                     out.phase=Some("executing_tool");publish(&out);
+                    let executing_since=std::time::Instant::now();
                     let mut result=if replay_rejected{
                         json!({"ok":false,"error":"REPEATED_TOOL_CALL","message":"Repeated effectful call with the same provider ID and arguments was not executed.","guidance":"Inspect the previous tool result and current file state. Do not replay the old mutation or external action. Continue only with a corrected, necessary operation.","mutation_applied":false})
                     }else{tools(&event)?};
@@ -513,6 +529,7 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
                     if serde_json::to_vec(&result)?.len()>MAX_TOOL_BYTES{return Err(invalid("Pi tool result exceeds transport budget; do not replay"))}
                     if let Some(i)=preview_index{
                         let row=&mut out.ui_tools[i];row["phase"]=json!("returned");row["status"]=json!(if result["ok"]==true{"ok"}else{"error"});
+                        if !replay_rejected{row["execution_ms"]=json!(executing_since.elapsed().as_millis() as u64);}
                         if file_preview(&name){
                             let output=result["text"].as_str().or_else(||result["message"].as_str()).or_else(||result["error"].as_str()).unwrap_or_default();
                             let (output,clipped)=preview_text(output,4096);
@@ -529,12 +546,23 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
                 Some("tool_execution_start") if !cap.work=>return Err(invalid("Client Pi tool boundary failed")),
                 Some("response") if event["id"]=="task"&&event["success"]==false=>return Err(invalid("Pi rejected the prompt")),
                 Some("message_start") if event["message"]["role"]=="assistant"=>{
-                    thinking_loop=TextLoop::default();text_loop=TextLoop::default();
+                    thinking_loop=TextLoop::default();text_loop=TextLoop::default();argument_started.clear();
                     let activity=std::mem::take(&mut out.tool_activity);let previews=std::mem::take(&mut out.ui_tools);let phase=out.phase;out=Output::default();out.phase=phase;out.tool_activity=activity;out.ui_tools=previews;publish(&out);
                 }
                 Some("message_update")=>{
                     let update=&event["assistantMessageEvent"];
-                    if cap.work{update_draft_preview(&mut out,update,guard.rounds);publish(&out);}
+                    if cap.work{
+                        update_draft_preview(&mut out,update,guard.rounds);
+                        if matches!(update["type"].as_str(),Some("toolcall_start"|"toolcall_delta"|"toolcall_end")){
+                            if let Some(index)=update["contentIndex"].as_u64().and_then(|i|usize::try_from(i).ok()).filter(|i|*i<128){
+                                let started=argument_started.entry(index).or_insert_with(std::time::Instant::now);
+                                if let Some(row)=out.ui_tools.iter_mut().find(|row|row["id"]==row_id(guard.rounds,index)&&row["kind"]=="tool"){
+                                    row["generation_ms"]=json!(started.elapsed().as_millis() as u64);
+                                }
+                            }
+                        }
+                        publish(&out);
+                    }
                     if let Some(delta)=update["delta"].as_str(){
                         match update["type"].as_str(){
                             Some("text_delta")=>append(&mut out.text,delta)?,
