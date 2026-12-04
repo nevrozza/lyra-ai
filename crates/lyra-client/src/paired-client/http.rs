@@ -488,7 +488,8 @@ static CONVERSATION_ADMISSION:std::sync::Mutex<()>=std::sync::Mutex::new(());
 #[serde(tag="action",rename_all="snake_case",deny_unknown_fields)]
 enum ProjectChatAction{
     Read{project_id:String,chat_id:Option<String>},
-    Create{project_id:String,chat_id:String,name:String},
+    Create{project_id:String,chat_id:String,name:String,group_id:Option<String>},
+    CreateGroup{project_id:String,group_id:String,name:String},
     Send{input:task_queue::ChatSend},
     SendText{input:task_queue::ChatSend},
     StopText{project_id:String,chat_id:String,request_id:String},
@@ -628,7 +629,7 @@ async fn project_chat(State(state):State<Shared>,Json(action):Json<ProjectChatAc
     // Read/create are local owner operations, independent of all node links,
     // the workspace gate and the existence of the project's current disk.
     let project=match &action{
-        ProjectChatAction::Read{project_id,..}|ProjectChatAction::Create{project_id,..}|ProjectChatAction::StopText{project_id,..}=>project_id,
+        ProjectChatAction::Read{project_id,..}|ProjectChatAction::Create{project_id,..}|ProjectChatAction::CreateGroup{project_id,..}|ProjectChatAction::StopText{project_id,..}=>project_id,
         ProjectChatAction::Send{input}|ProjectChatAction::SendText{input}=>&input.project_id,
     };
     let (local,_)=state.projects.view();
@@ -639,7 +640,8 @@ async fn project_chat(State(state):State<Shared>,Json(action):Json<ProjectChatAc
     let _admission=CONVERSATION_ADMISSION.lock().map_err(|_|failed("Conversation admission unavailable"))?;
     let result=match action{
         ProjectChatAction::Read{project_id,chat_id}=>return conversation_view(&state,&project_id,chat_id.as_deref()).map(Json).map_err(failed),
-        ProjectChatAction::Create{project_id,chat_id,name}=>state.queue.create_chat(&project_id,&chat_id,&name),
+        ProjectChatAction::Create{project_id,chat_id,name,group_id}=>state.queue.create_chat_in_group(&project_id,&chat_id,&name,group_id.as_deref()),
+        ProjectChatAction::CreateGroup{project_id,group_id,name}=>state.queue.create_group(&project_id,&group_id,&name),
         ProjectChatAction::StopText{project_id,chat_id,request_id}=>state.text_chats.stop(&project_id,&chat_id,&request_id),
         ProjectChatAction::SendText{input}=>{
             let context=conversation_context(&state,&input,"chat").map_err(failed)?;
@@ -801,8 +803,8 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(mut message):
     if message["method"] == "tools/call" && message["params"]["name"] == "list_execution_nodes" {
         return tool_reply(&message["id"],Ok(json!({"execution_nodes":execution_nodes(&state)})));
     }
-    if message["method"] == "tools/call" && matches!(message["params"]["name"].as_str(),Some("enqueue_client_tasks"|"get_client_tasks"|"await_client_tasks"|"cancel_client_task")) {
-        return client_queue_call(&state,&message).await;
+    if message["method"] == "tools/call" && matches!(message["params"]["name"].as_str(),Some("create_chat_group"|"create_chat"|"get_project_chats"|"get_chat_group"|"await_chat_group"|"send_chat_message"|"await_chat_message"|"cancel_chat_message")) {
+        return conversation_call(&state,&message).await;
     }
     if message["method"] == "tools/call" && message["params"]["name"] == "list_projects" {
         return list_client_projects(&state,&message);
@@ -811,8 +813,8 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(mut message):
     // The advertised compute-only schema is shared with the host; actual
     // calls still require a ready epoch and server-side authorization.
     if let Some(mut reply) = lyra_protocol::mcp::metadata(&message, true, || {
-        let mut instructions = String::from("CLIENT_HUB: Client owns projects, conversations, grants and task graphs. list_projects and list_execution_nodes work offline. Use inspect with exact node_id. API inspection reports discovered models, not GPU or Auto evidence. Use relative paths and guarded workspace tools. Native checks require owner permission; denied or uncertain operations must not be replayed.");
-        instructions.push_str("\nThe orchestrator owns cross-node scheduling: inspect project policy, live node schedule and model evidence; explicitly assign independent branches to distinct eligible nodes and submit one Client graph with parallel:true and real after dependencies. A ready connection is not necessarily idle. Client enforces admission, FIFO and file safety; it never chooses a substitute model or node.\nPaired workflow: register_project registers the exact current user-authorized project directory on Client. Use register_project with create:true to create a missing project directory without a separate approval (existing parent required). Existing unregistered folders require owner approval. Registering a folder does not authorize any node, including the first Compute. The owner must grant each intended node explicitly. For new client graphs use the stable client_project_id and project_ids on execution_nodes. Inspect and await the Client-owned graph using client_project_id and batch_id. Never send project tasks to Compute directly. If a local execution is uncertain, the owner must inspect the project before closing it. Do not retry denied or unavailable access without owner authorization. Read project node_duties as optional routing guidance, not permissions. Open WebUI Work requires its project Work grant and a verified exact model. Client owns Pi, skills, MCP and conversation groups; Compute provides inference. Use explicit review/fix dependencies, no host retry or reconcile tools. Read the local orchestrator guide for the exact workflow.");
+        let mut instructions = String::from("CLIENT_HUB: Client owns projects, groups, chats, messages and grants. list_projects and list_execution_nodes work offline. Use inspect with exact node_id. API inspection reports discovered models, not GPU or Auto evidence. Use relative paths and guarded workspace tools. Native checks require owner permission; denied or uncertain operations must not be replayed.");
+        instructions.push_str("\nThe orchestrator owns cross-node scheduling: inspect project policy, live node schedule and model evidence; explicitly assign independent branches to distinct eligible nodes and create one Client chat group with parallel:true and real after dependencies between its initial messages. A ready connection is not necessarily idle. Client enforces admission, FIFO and file safety; it never chooses a substitute model or node.\nPaired workflow: register_project registers the exact current user-authorized project directory on Client. Use register_project with create:true to create a missing project directory without a separate approval (existing parent required). Existing unregistered folders require owner approval. Registering a folder does not authorize any node, including the first Compute. The owner must grant each intended node explicitly. Use create_chat_group with stable client_project_id and group_id, and project_ids on execution_nodes. Read and await groups or messages using their original conversation IDs. Continue a chat with send_chat_message. Never send project work to Compute directly. If a local execution is uncertain, the owner must inspect the project before closing it. Do not retry denied or unavailable access without owner authorization. Read project node_duties as optional routing guidance, not permissions. Open WebUI Work requires its project Work grant and a verified exact model. Client owns Pi, skills, MCP and conversation groups; Compute provides inference. Use explicit review/fix dependencies, no host retry or reconcile tools. Read the local orchestrator guide for the exact workflow.");
         instructions
     }) {
         if message["method"] == "tools/list" {
@@ -826,7 +828,7 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(mut message):
                     schema["required"].as_array_mut().expect("required array").push(json!("node_id"));
                 }
                 for tool in tools.iter_mut(){if tool["name"]=="list_projects"{tool["description"]=json!("List Client-owned projects and eligible execution nodes, including offline. Use stable client_project_id for all submissions.");}}
-                tools.extend(queue_tools());
+                tools.extend(conversation_tools());
                 tools.push(registration_tool());
                 tools.push(json!({"name":"list_execution_nodes","description":"List client-owned execution nodes and their current availability, independent of any compute connection. Only ready nodes with execution_enabled:true can run work; inspection_available indicates a live inspect connection even when project access is disabled. Check project_ids for synchronized project grants and schedule for durable reservations, queued counts and last observed Compute busy state. available_now is a snapshot, not a guarantee. Ungranted PCs and external APIs are inspection-only. API targets have separate explicit project data grants, exact models and one active request; no native commands. Open WebUI Work requires a distinct project Work grant and a confirmed exact model in models; chat_enabled and chat_models are not Work eligibility.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true}}));
             }
@@ -878,38 +880,130 @@ async fn cancel_client_assignment(State(state):State<Shared>,Json(input):Json<Qu
     Ok(StatusCode::NO_CONTENT)
 }
 
-fn queue_tools()->Vec<Value>{
+fn conversation_tools()->Vec<Value>{
     let string=json!({"type":"string"});
-    let scope=json!({"type":"object","properties":{"client_project_id":string,"batch_id":string},"required":["client_project_id","batch_id"],"additionalProperties":false});
-    let mut wait=scope.clone();wait["properties"]["timeout_seconds"]=json!({"type":"integer","minimum":1,"maximum":3300});
-    let single=json!({"type":"object","properties":{"task_id":string},"required":["task_id"],"additionalProperties":false});
+    let project=json!({"type":"object","properties":{"client_project_id":string},"required":["client_project_id"],"additionalProperties":false});
+    let mut group=project.clone();group["properties"]["group_id"]=string.clone();group["required"].as_array_mut().unwrap().push(json!("group_id"));
+    let mut group_wait=group.clone();group_wait["properties"]["timeout_seconds"]=json!({"type":"integer","minimum":1,"maximum":3300});
+    let mut group_create=group.clone();
+    group_create["properties"]["name"]=string.clone();
+    group_create["properties"]["parallel"]=json!({"type":"boolean","default":false,"description":"Only independent chats on distinct nodes, when project parallel_allowed is true."});
+    group_create["properties"]["chats"]=json!({"type":"array","minItems":0,"maxItems":16,"items":{"type":"object","properties":{"key":string,"node_id":string,"name":string,"model":string,"message":string,"after":{"type":"array","items":string},"model_reason":string,"role":{"enum":["implement","fix","review"]}},"required":["key","node_id","name","model","message"],"additionalProperties":false}});
+    group_create["required"].as_array_mut().unwrap().push(json!("name"));
+    let mut chat=project.clone();chat["properties"]["chat_id"]=string.clone();
+    let mut chat_create=chat.clone();chat_create["properties"]["name"]=string.clone();chat_create["properties"]["group_id"]=string.clone();
+    chat_create["required"]=json!(["client_project_id","chat_id","name"]);
+    let mut message=chat.clone();message["properties"]["message_id"]=string.clone();message["required"]=json!(["client_project_id","chat_id","message_id"]);
+    let mut send=message.clone();for key in ["node_id","model","message"]{send["properties"][key]=string.clone();send["required"].as_array_mut().unwrap().push(json!(key));}
+    send["properties"]["role"]=json!({"enum":["implement","fix","review"],"default":"implement"});
+    let mut message_wait=message.clone();message_wait["properties"]["timeout_seconds"]=json!({"type":"integer","minimum":1,"maximum":3300});
     vec![
-        json!({"name":"enqueue_client_tasks","description":"Create one visible conversation group (1–16 worker chats) in the Client-owned project. Each assignment appears as a Work message in its own chat; result rows include chat_id and group_id. Use stable client_project_id and a descriptive batch_id as the group name. Each task requires an explicit execution-enabled node ID and model; after references earlier keys. The orchestrator chooses nodes, models, independent branches and after dependencies; the Client dispatches ready assignments and preserves their IDs. Submit independent branches together rather than awaiting each one separately. Repeating the identical graph is idempotent. Authorized Compute and API nodes can execute independently, one assignment per node. Use exact discovered model IDs; API targets additionally require an explicit external-data grant. Compute Work may use owner-enabled, offline read-only native checks on Client with per-command approval. API and WebUI have no native checks. Client-owned execution has no context override or automatic follow_up. Express review/fix as explicit dependent assignments. Set parallel:true only when the project owner allows it (parallel_allowed in list_projects) and same-project work has disjoint intended changes and agreed interfaces. Unknown or paused work stops new assignments for the project; default false executes the group in submission order, subject to project workspace reservations. Use only a node listing this client_project_id in project_ids.","inputSchema":{"type":"object","properties":{"client_project_id":string,"batch_id":string,"parallel":{"type":"boolean","default":false,"description":"Opt in to independent same-project assignments across nodes. All overlapping graphs must opt in."},"tasks":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"object","properties":{"key":string,"node_id":string,"name":string,"model":string,"prompt":string,"after":{"type":"array","items":string},"model_reason":string,"role":{"enum":["implement","fix","review"]}},"required":["key","node_id","name","model","prompt"],"additionalProperties":false}}},"required":["client_project_id","batch_id","tasks"],"additionalProperties":false}}),
-        json!({"name":"get_client_tasks","description":"Read Client graph state and bounded local handoffs, including offline.","inputSchema":scope,"annotations":{"readOnlyHint":true}}),
-        json!({"name":"await_client_tasks","description":"Wait for client graph completion, actionable attention, or timeout. Never replays work.","inputSchema":wait,"annotations":{"readOnlyHint":true}}),
-        json!({"name":"cancel_client_task","description":"Cancel an undispatched Client task. Running work cannot be cancelled by this operation.","inputSchema":single}),
+        json!({"name":"create_chat_group","description":"Create a visible group inside one Client project. group_id is a stable ASCII identifier; name is its display title. Optionally submit 1–16 new worker chats with their initial Work messages atomically. Use exact authorized node/model IDs and unique chat keys; after references earlier chat keys. Use parallel only for real independent branches with project permission. Identical submission preserves conversation identities. Empty chats creates an empty group.","inputSchema":group_create}),
+        json!({"name":"create_chat","description":"Create an empty persistent chat in a project or existing group. Supply a stable 32-character lowercase hex chat_id for idempotent creation.","inputSchema":chat_create}),
+        json!({"name":"get_project_chats","description":"Read a project's groups and chats, or a specific chat's bounded history using chat_id. Works offline.","inputSchema":chat,"annotations":{"readOnlyHint":true}}),
+        json!({"name":"get_chat_group","description":"Read the current conversations in a group, their message IDs, states, dependencies and bounded latest handoffs.","inputSchema":group,"annotations":{"readOnlyHint":true}}),
+        json!({"name":"await_chat_group","description":"Wait for all group messages to settle, an unknown/attention outcome or timeout. Return the group and current chat states. Never resends messages.","inputSchema":group_wait,"annotations":{"readOnlyHint":true}}),
+        json!({"name":"send_chat_message","description":"Send a Work message to an existing chat on an explicit authorized node and model, with the confirmed conversation history. Use a stable message_id and explicit review role for read-only review. Do not send while previous group messages are unresolved. Identical message IDs are idempotent.","inputSchema":send}),
+        json!({"name":"await_chat_message","description":"Wait for one exact chat message to settle, or return its current state at timeout. Do not replay an unknown outcome.","inputSchema":message_wait,"annotations":{"readOnlyHint":true}}),
+        json!({"name":"cancel_chat_message","description":"Cancel one queued Work message by project, chat and message IDs. Does not stop already running work.","inputSchema":message})
     ]
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct QueueScope {client_project_id:String,batch_id:String,timeout_seconds:Option<u64>}
+struct QueueTask {task_id:String}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct QueueTask {task_id:String}
-fn queue_done(rows:&Value)->bool{
-    rows.as_array().is_none_or(|b|b.is_empty()||b.iter().any(|batch|{
-        let tasks=batch["tasks"].as_array().expect("queue task list");
-        tasks.iter().any(|t|matches!(t["status"].as_str(),Some("attention"|"unknown"|"failed"|"cancelled"|"blocked")))||tasks.iter().all(|t|t["status"]=="completed")
-    }))
-}
+struct ChatSeed{key:String,node_id:String,name:String,model:String,message:String,#[serde(default)] after:Vec<String>,model_reason:Option<String>,role:Option<String>}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GroupCreate{client_project_id:String,group_id:String,name:String,#[serde(default)] parallel:bool,#[serde(default)] chats:Vec<ChatSeed>}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChatCreate{client_project_id:String,chat_id:String,name:String,group_id:Option<String>}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GroupScope{client_project_id:String,group_id:String,timeout_seconds:Option<u64>}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChatScope{client_project_id:String,chat_id:Option<String>}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MessageScope{client_project_id:String,chat_id:String,message_id:String,timeout_seconds:Option<u64>}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MessageSend{client_project_id:String,chat_id:String,message_id:String,node_id:String,model:String,message:String,role:Option<String>}
 
-async fn client_queue_call(state:&Shared,message:&Value)->Response{
+fn known_project(state:&StateData,id:&str)->Result<(),String>{
+    let (local,_)=state.projects.view();
+    if local.as_array().into_iter().flatten().any(|p|p["id"]==id){Ok(())}else{Err("Unknown Client project".into())}
+}
+fn public_message(mut turn:Value,limit:usize)->Value{
+    if let Some(row)=turn.as_object_mut(){
+        if let Some(id)=row.remove("request_id"){row.insert("message_id".into(),id);}
+        for key in ["task_id","batch_id","remote_project_id","remote_task_ids"]{row.remove(key);}
+        for key in ["prompt","text","reasoning"]{
+            if let Some(text)=row.get(key).and_then(Value::as_str).filter(|text|text.len()>limit){
+                let clipped=text[..text.floor_char_boundary(limit)].to_owned();
+                row.insert(key.into(),json!(clipped));row.insert("truncated".into(),json!(true));
+            }
+        }
+        // Live reasoning and provider previews are unnecessary for orchestration.
+        row.remove("progress");
+    }
+    turn
+}
+fn public_conversation(mut view:Value)->Value{
+    if let Some(obj)=view.as_object_mut(){
+        let turns=obj.remove("turns").and_then(|v|v.as_array().cloned()).unwrap_or_default();
+        let count=turns.len();
+        let messages=turns.into_iter().skip(count.saturating_sub(16)).map(|t|public_message(t,12_000)).collect::<Vec<_>>();
+        obj.insert("messages".into(),json!(messages));obj.insert("history_truncated".into(),json!(count>16));
+    }
+    view
+}
+fn group_state(state:&StateData,project:&str,group:&str)->Result<Value,String>{
+    let view=conversation_view(state,project,None).map_err(|e|e.to_string())?;
+    let metadata=view["groups"].as_array().into_iter().flatten().find(|g|g["id"]==group).ok_or("Unknown conversation group")?;
+    let first=state.queue.snapshot(Some(project),Some(group),true);
+    let initial=first.as_array().and_then(|a|a.first()).and_then(|b|b["tasks"].as_array());
+    let mut chats=Vec::new();
+    for row in view["chats"].as_array().into_iter().flatten().filter(|c|c["group_id"]==group){
+        let id=row["id"].as_str().ok_or("Invalid chat identity")?;
+        let current=conversation_view(state,project,Some(id)).map_err(|e|e.to_string())?;
+        let mut chat=row.clone();
+        if let Some(seed)=initial.into_iter().flatten().find(|seed|seed["chat_id"]==id){
+            chat["key"]=seed["key"].clone();chat["after"]=seed["after"].clone();
+        }
+        chat["latest_message"]=current["turns"].as_array().and_then(|a|a.last()).cloned().map(|t|public_message(t,8000)).unwrap_or(Value::Null);
+        chats.push(chat);
+    }
+    Ok(json!({"client_project_id":project,"group_id":group,"name":metadata["name"],"parallel":metadata["parallel"],"chats":chats}))
+}
+fn unsettled(status:&Value)->bool{matches!(status.as_str(),Some("queued"|"running"|"stopping"))}
+fn group_wait_done(group:&Value)->bool{
+    let chats=group["chats"].as_array().expect("group chat list");
+    chats.iter().any(|c|matches!(c["status"].as_str(),Some("unknown"|"attention")))||chats.iter().all(|c|!unsettled(&c["status"]))
+}
+fn message_state(state:&StateData,scope:&MessageScope)->Result<Value,String>{
+    let view=conversation_view(state,&scope.client_project_id,Some(&scope.chat_id)).map_err(|e|e.to_string())?;
+    let turn=view["turns"].as_array().into_iter().flatten().find(|t|t["request_id"]==scope.message_id).cloned().ok_or("Unknown chat message")?;
+    Ok(json!({"client_project_id":scope.client_project_id,"chat_id":scope.chat_id,"message":public_message(turn,24_000)}))
+}
+fn wait_seconds(value:Option<u64>)->Result<u64,String>{let n=value.unwrap_or(3300);if (1..=3300).contains(&n){Ok(n)}else{Err("Invalid wait timeout".into())}}
+
+async fn conversation_call(state:&Shared,message:&Value)->Response{
     let args=message["params"]["arguments"].clone();
     let result:Result<Value,String>=async{
         match message["params"]["name"].as_str().unwrap_or("") {
-            "enqueue_client_tasks"=>{
-                let input:task_queue::BatchInput=serde_json::from_value(args).map_err(|e|e.to_string())?;
-                if input.tasks.iter().any(|t|t.context_tokens.is_some()||t.follow_up.is_some()){return Err("Use Compute context settings and explicit graph dependencies; per-task context_tokens/follow_up are not supported by Client-owned execution".into())}
+            "create_chat_group"=>{
+                let group:GroupCreate=serde_json::from_value(args).map_err(|e|e.to_string())?;
+                known_project(state,&group.client_project_id)?;
+                if group.chats.is_empty(){
+                    if group.parallel{return Err("Parallel mode requires initial Work messages".into())}
+                    state.queue.create_group(&group.client_project_id,&group.group_id,&group.name).map_err(|e|e.to_string())?;
+                    return group_state(state,&group.client_project_id,&group.group_id)
+                }
+                let input=task_queue::BatchInput{client_project_id:group.client_project_id.clone(),batch_id:group.group_id.clone(),parallel:group.parallel,tasks:group.chats.into_iter().map(|c|task_queue::Assignment{key:c.key,node_id:c.node_id,name:c.name,model:c.model,prompt:c.message,after:c.after,model_reason:c.model_reason,role:c.role,context_tokens:None,follow_up:None}).collect()};
                 super::client_runtime::selected(&crate::data_directory()).map_err(|e|e.to_string())?;
                 let (local,_)=state.projects.view();
                 if !local.as_array().into_iter().flatten().any(|p|p["id"]==input.client_project_id&&p["enabled"]==true&&p["issue"].is_null()){return Err("Register and approve the local project first".into())}
@@ -926,29 +1020,66 @@ async fn client_queue_call(state:&Shared,message:&Value)->Response{
                         catalog.as_array().is_some_and(|names|names.iter().any(|n|n.as_str()==Some(model)||n.as_str()==Some(t.model.as_str())))
                     })
                 })}){
-                    return Err("Each assignment must select an authorized node; API models must be exact discovered IDs".into())
+                    return Err("Each chat must select an authorized node and an exact discovered model".into())
                 }
-                state.queue.enqueue_allowed(input,|id|state.projects.parallel_allowed(id)).map_err(|e|e.to_string())
+                state.queue.enqueue_group(input,&group.name,|id|state.projects.parallel_allowed(id)).map_err(|e|e.to_string())?;
+                group_state(state,&group.client_project_id,&group.group_id)
             },
-            "get_client_tasks"|"await_client_tasks"=>{
-                let scope:QueueScope=serde_json::from_value(args).map_err(|e|e.to_string())?;
-                let seconds=scope.timeout_seconds.unwrap_or(3300);
-                if !(1..=3300).contains(&seconds){return Err("Invalid wait timeout".into())}
-                let mut updates=state.queue.subscribe();
+            "create_chat"=>{
+                let input:ChatCreate=serde_json::from_value(args).map_err(|e|e.to_string())?;
+                known_project(state,&input.client_project_id)?;
+                state.queue.create_chat_in_group(&input.client_project_id,&input.chat_id,&input.name,input.group_id.as_deref()).map_err(|e|e.to_string())?;
+                Ok(public_conversation(conversation_view(state,&input.client_project_id,Some(&input.chat_id)).map_err(|e|e.to_string())?))
+            },
+            "get_project_chats"=>{
+                let scope:ChatScope=serde_json::from_value(args).map_err(|e|e.to_string())?;
+                known_project(state,&scope.client_project_id)?;
+                Ok(public_conversation(conversation_view(state,&scope.client_project_id,scope.chat_id.as_deref()).map_err(|e|e.to_string())?))
+            },
+            "get_chat_group"|"await_chat_group"=>{
+                let scope:GroupScope=serde_json::from_value(args).map_err(|e|e.to_string())?;
+                known_project(state,&scope.client_project_id)?;
+                let seconds=wait_seconds(scope.timeout_seconds)?;
                 let deadline=tokio::time::Instant::now()+Duration::from_secs(seconds);
+                let mut updates=state.queue.subscribe();
                 loop{
                     let _=*updates.borrow_and_update();
-                    let rows=state.queue.snapshot(Some(&scope.client_project_id),Some(&scope.batch_id),true);
-                    if rows.as_array().is_none_or(Vec::is_empty){return Err("Unknown client batch".into())}
-                    if message["params"]["name"]=="get_client_tasks"||queue_done(&rows)||tokio::time::Instant::now()>=deadline{return Ok(rows)}
-                    if tokio::time::timeout_at(deadline,updates.changed()).await.is_err(){return Ok(state.queue.snapshot(Some(&scope.client_project_id),Some(&scope.batch_id),true))}
+                    let group=group_state(state,&scope.client_project_id,&scope.group_id)?;
+                    if message["params"]["name"]=="get_chat_group"||group_wait_done(&group)||tokio::time::Instant::now()>=deadline{return Ok(group)}
+                    let next=(tokio::time::Instant::now()+Duration::from_secs(1)).min(deadline);
+                    let _=tokio::time::timeout_at(next,updates.changed()).await;
                 }
             },
-            "cancel_client_task"=>{
-                let input:QueueTask=serde_json::from_value(args).map_err(|e|e.to_string())?;
-                state.queue.cancel(&input.task_id).map_err(|e|e.to_string())?;Ok(json!({"status":"cancelled"}))
+            "send_chat_message"=>{
+                let send:MessageSend=serde_json::from_value(args).map_err(|e|e.to_string())?;
+                known_project(state,&send.client_project_id)?;
+                let input=task_queue::ChatSend{project_id:send.client_project_id.clone(),chat_id:send.chat_id.clone(),request_id:send.message_id.clone(),node_id:send.node_id,model:send.model,prompt:send.message};
+                let _guard=CONVERSATION_ADMISSION.lock().map_err(|_|"Conversation admission unavailable")?;
+                let context=conversation_context(state,&input,"work").map_err(|e|e.to_string())?;
+                let authorized=chat_target(state,&input).and_then(|_|super::client_runtime::selected(&crate::data_directory()).map(|_|()).map_err(|e|e.to_string()));
+                state.queue.send_chat_with_role(input,authorized,Some(context),send.role.as_deref().unwrap_or("implement")).map_err(|e|e.to_string())?;
+                message_state(state,&MessageScope{client_project_id:send.client_project_id,chat_id:send.chat_id,message_id:send.message_id,timeout_seconds:None})
             },
-            _=>Err("Unknown client queue operation".into()),
+            "await_chat_message"=>{
+                let scope:MessageScope=serde_json::from_value(args).map_err(|e|e.to_string())?;
+                known_project(state,&scope.client_project_id)?;
+                let deadline=tokio::time::Instant::now()+Duration::from_secs(wait_seconds(scope.timeout_seconds)?);
+                let mut updates=state.queue.subscribe();
+                loop{
+                    let _=*updates.borrow_and_update();
+                    let current=message_state(state,&scope)?;
+                    if !unsettled(&current["message"]["status"])||tokio::time::Instant::now()>=deadline{return Ok(current)}
+                    let next=(tokio::time::Instant::now()+Duration::from_secs(1)).min(deadline);
+                    let _=tokio::time::timeout_at(next,updates.changed()).await;
+                }
+            },
+            "cancel_chat_message"=>{
+                let scope:MessageScope=serde_json::from_value(args).map_err(|e|e.to_string())?;
+                known_project(state,&scope.client_project_id)?;
+                state.queue.cancel_message(&scope.client_project_id,&scope.chat_id,&scope.message_id).map_err(|e|e.to_string())?;
+                message_state(state,&scope)
+            },
+            _=>Err("Unknown Client conversation operation".into()),
         }
     }.await;
     tool_reply(&message["id"],result)
