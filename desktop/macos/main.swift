@@ -2,7 +2,8 @@ import AppKit
 import Darwin
 
 // The Rust child remains the only owner of pairing, project authorization,
-// MCP and the network link. No native command bridge is exposed to web content.
+// MCP and the network link. Only fixed lifecycle requests cross the private
+// parent pipe; the native owner must confirm each browser-initiated action.
 final class ClientApp: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private var child: Process?
     private var parentInput: FileHandle?
@@ -14,6 +15,7 @@ final class ClientApp: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private var ready = false
     private var requestingCode = false
     private var pollingLauncher = false
+    private var launcherPollID: UUID?
     private var handlingLauncher = false
     private var restartingClient = false
     private var launcherTimer: Timer?
@@ -380,7 +382,10 @@ final class ClientApp: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         output.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let bytes = handle.availableData
             if bytes.isEmpty { handle.readabilityHandler = nil }
-            DispatchQueue.main.async { self?.receive(bytes) }
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self, self.childOutput === handle else { return }
+                self.receive(bytes)
+            }
         }
         process.terminationHandler = { [weak self] finished in
             let status = finished.terminationStatus
@@ -415,7 +420,16 @@ final class ClientApp: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         guard ready, !quitting, !requestingCode, !pollingLauncher, !handlingLauncher, !updater.busy, let input = parentInput else { return }
         pollingLauncher = true
         do { try input.write(contentsOf: Data("MENU\n".utf8)) }
-        catch { pollingLauncher = false; fail("Could not contact local Client.") }
+        catch { pollingLauncher = false; fail("Could not contact local Client."); return }
+        // Do not wait forever for a hung pipe, nor let an old timer fail a
+        // replacement child or a later successful poll.
+        let request = UUID()
+        launcherPollID = request
+        DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
+            guard let self = self, self.pollingLauncher, self.launcherPollID == request, !self.quitting else { return }
+            self.pollingLauncher = false
+            self.fail("Local Client did not respond to its launcher.")
+        }
     }
 
     private func handleLauncher(_ line: String) {
@@ -538,11 +552,11 @@ final class ClientApp: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        if updating || restartingClient || pollingLauncher { return .terminateCancel }
-        if updater.building {
+        if updating || restartingClient { return .terminateCancel }
+        if updater.busy {
             let alert = NSAlert()
-            alert.messageText = "An update is being built"
-            alert.informativeText = "Finish the build before quitting Lyra Client. The installed version is still running."
+            alert.messageText = "An update is in progress"
+            alert.informativeText = "Finish the update check or build before quitting Lyra Client. The installed version is still running."
             alert.runModal()
             return .terminateCancel
         }

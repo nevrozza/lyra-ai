@@ -15,7 +15,7 @@ impl Action{
     }}
 }
 #[derive(Default)]
-struct State{pending:Option<(Action,String,Instant)>,delivered:Option<String>}
+struct State{pending:Option<(Action,String,Instant)>,in_flight:bool,delivered:Option<String>}
 pub(super) struct Mailbox{available:bool,state:Mutex<State>}
 impl Mailbox{
     pub(super) fn new(available:bool)->Self{Self{available,state:Mutex::new(State::default())}}
@@ -26,7 +26,7 @@ impl Mailbox{
         if !self.available{return Err(io::Error::other("Native desktop launcher is unavailable"))}
         let mut state=self.state.lock().map_err(|_|io::Error::other("Launcher unavailable"))?;
         Self::expire(&mut state);
-        if state.pending.is_some(){return Err(io::Error::other("A launcher request is already pending"))}
+        if state.pending.is_some()||state.in_flight{return Err(io::Error::other("A launcher request is already pending"))}
         let id=lyra_protocol::client_pairing::Token::generate()?.expose();
         state.pending=Some((action,id.clone(),Instant::now()+Duration::from_secs(30)));
         Ok(json!({"id":id}))
@@ -34,13 +34,16 @@ impl Mailbox{
     pub(super) fn take(&self)->String{
         let Ok(mut state)=self.state.lock() else{return "LYRA_MENU_NONE".into()};
         Self::expire(&mut state);
-        if let Some((action,id,_))=state.pending.take(){state.delivered=Some(id);action.frame().into()}
+        // The parent polls again only after completing its previous local
+        // dialog/action. Until that poll the delivered request is exclusive.
+        state.in_flight=false;
+        if let Some((action,id,_))=state.pending.take(){state.delivered=Some(id);state.in_flight=true;action.frame().into()}
         else{"LYRA_MENU_NONE".into()}
     }
     pub(super) fn view(&self)->Value{
         let Ok(mut state)=self.state.lock() else{return json!({"available":false,"pending":false})};
         Self::expire(&mut state);
-        json!({"available":self.available,"pending":state.pending.is_some(),"delivered":state.delivered})
+        json!({"available":self.available,"pending":state.pending.is_some()||state.in_flight,"delivered":state.delivered})
     }
 }
 #[cfg(test)]
@@ -53,7 +56,10 @@ mod tests{
         assert!(m.submit(Action::Update).is_err());
         assert_eq!(m.take(),"LYRA_MENU_RESTART");
         assert_eq!(m.view()["delivered"],id["id"]);
+        assert_eq!(m.view()["pending"],true);
+        assert!(m.submit(Action::Logs).is_err());
         assert_eq!(m.take(),"LYRA_MENU_NONE");
+        assert_eq!(m.view()["pending"],false);
         m.submit(Action::Logs).unwrap();
         m.state.lock().unwrap().pending.as_mut().unwrap().2=Instant::now();
         assert_eq!(m.take(),"LYRA_MENU_NONE");

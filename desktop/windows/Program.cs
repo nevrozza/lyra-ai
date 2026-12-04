@@ -185,7 +185,7 @@ internal sealed class ClientTray : ApplicationContext
             await child.StandardInput.BaseStream.FlushAsync();
             frame=await ReadFrame();
         }
-        catch(Exception){Fail("Could not contact local Client.");return;}
+        catch(Exception){if(!quitting)Fail("Could not contact local Client.");return;}
         finally{pollingLauncher=false;Refresh();}
         if(frame=="LYRA_MENU_NONE"||quitting||!ready)return;
         string title;
@@ -331,7 +331,7 @@ internal sealed class ClientTray : ApplicationContext
 
     private async Task Quit()
     {
-        if(quitting||pollingLauncher||restartingClient||checkingUpdate||requestingCode)return;
+        if(quitting||restartingClient||checkingUpdate)return;
         quitting=true;ready=false;Refresh();status.Text="Stopping local Client...";
         try
         {
