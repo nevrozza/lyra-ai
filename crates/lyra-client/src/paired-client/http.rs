@@ -268,8 +268,8 @@ async fn additional_action(State(state): State<Shared>, Path(slot):Path<usize>, 
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn launcher_action(State(state):State<Shared>,Json(action):Json<crate::launcher::Action>)->Result<Json<Value>,ApiError>{
-    state.launcher.submit(action).map(Json).map_err(failed)
+async fn launcher_action(State(state):State<Shared>,Json(request):Json<crate::launcher::Request>)->Result<Json<Value>,ApiError>{
+    state.launcher.submit(request.action).map(Json).map_err(failed)
 }
 
 async fn status(State(state): State<Shared>) -> Result<Json<Value>, ApiError> {

@@ -6,8 +6,12 @@ use serde_json::{Value,json};
 use std::{io,sync::Mutex,time::{Duration,Instant}};
 
 #[derive(Clone,Copy,Deserialize)]
-#[serde(tag="action",rename_all="snake_case",deny_unknown_fields)]
+#[serde(rename_all="snake_case")]
 pub(super) enum Action{Update,Restart,Logs,Quit}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Request{pub(super) action:Action}
 impl Action{
     fn frame(self)->&'static str{match self{
         Self::Update=>"LYRA_MENU_UPDATE",Self::Restart=>"LYRA_MENU_RESTART",
@@ -64,6 +68,8 @@ mod tests{
         m.state.lock().unwrap().pending.as_mut().unwrap().2=Instant::now();
         assert_eq!(m.take(),"LYRA_MENU_NONE");
         assert_eq!(m.view()["pending"],false);
-        assert!(serde_json::from_value::<Action>(json!({"action":"quit","path":"/tmp"})).is_err());
+        assert!(serde_json::from_value::<Request>(json!({"action":"quit","path":"/tmp"})).is_err());
+        assert!(serde_json::from_value::<Request>(json!({"action":"shell"})).is_err());
+        assert!(matches!(serde_json::from_value::<Request>(json!({"action":"quit"})).unwrap().action,Action::Quit));
     }
 }
