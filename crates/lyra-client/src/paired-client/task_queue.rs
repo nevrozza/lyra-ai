@@ -591,7 +591,9 @@ impl Queue {
         if preview["archive_id"].as_str().is_some_and(project_id){preview["archive_task"]=json!(id);}
         if !attach_terminal_preview(&mut progress.ui_tools,call,&preview){return}
         compact_timeline(&mut progress.ui_tools,MAX_TIMELINE_BYTES);
-        if progress.last_checkpoint.is_none_or(|t|t.elapsed()>=HISTORY_CHECKPOINT_INTERVAL){
+        // Persist the completed archive pointer immediately, even when the
+        // previous running preview was checkpointed less than a second ago.
+        if preview["archive_id"].is_string()||preview["archive_error"].is_string()||progress.last_checkpoint.is_none_or(|t|t.elapsed()>=HISTORY_CHECKPOINT_INTERVAL){
             progress.last_checkpoint=Some(std::time::Instant::now());
             progress.checkpoint_error=checkpoint_history(&self.history_dir,id,progress).err().map(|e|e.to_string());
         }
@@ -1443,13 +1445,14 @@ mod tests{
         rows[0]["phase"]=json!("returned");rows[0]["status"]=json!("ok");
         rows.push(json!({"id":"next","kind":"thinking","body":"next step","phase":"returned"}));
         q.publish_work_preview(&work.id,&node,"","",&[],&rows,None,None);
-        preview["status"]=json!("exited");preview["exit_code"]=json!(0);preview["stdout_tail"]=json!("final console");
+        preview["status"]=json!("exited");preview["exit_code"]=json!(0);preview["stdout_tail"]=json!("final console");preview["archive_id"]=json!("a".repeat(32));
         q.update_terminal_preview(&work.id,"c",&preview);
         q.record_cancelled(&work.id,&node).unwrap();q.clear_progress(&work.id);
         drop(q);let q=Queue::open(dir.path()).unwrap();
         let view=q.read_chat(&p,Some(&chat)).unwrap();let terminal=&view["turns"][0]["ui_tools"][0]["terminal"];
         assert_eq!(terminal["stdout_tail"],"final console");assert_eq!(terminal["exit_code"],0);
         assert!(terminal["approval_id"].is_null());
+        assert_eq!(terminal["archive_id"],"a".repeat(32));assert_eq!(terminal["archive_task"],work.id);
         assert_eq!(view["turns"][0]["ui_tools"][1]["body"],"next step");
         assert!(!q.snapshot(None,None,true).to_string().contains("final console"));
     }

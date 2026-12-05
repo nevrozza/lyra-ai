@@ -196,7 +196,9 @@ async fn serve(
                         Request::Stop(id) => { runtime.stop(id)?; Ok(json!({"id":id,"stop_requested":true})) }
                         Request::Forget(id) => {
                             if let Some((active_id,pending,_,preview))=active.as_mut(){if *active_id==id{refresh_preview(&runtime,id,pending,preview,observer.as_ref(),true).await;}}
-                            runtime.forget(id)?; Ok(json!({"id":id,"forgotten":true}))
+                            runtime.forget(id)?;
+                            if active.as_ref().is_some_and(|(active_id,_,_,_)|*active_id==id){active=None;}
+                            Ok(json!({"id":id,"forgotten":true}))
                         }
                     }
                 }.await;
