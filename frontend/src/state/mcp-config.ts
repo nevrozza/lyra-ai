@@ -62,7 +62,7 @@ export function buildServer(fields:ServerFields):McpServer{
   const server:McpServer={type:fields.transport,enabled:fields.enabled,exposure:fields.exposure};
   if(fields.description)server.description=fields.description;
   if(fields.access)server.access=fields.access;
-  for(const [key,max] of [['maxCalls',512],['maxArgsKib',16],['maxResultKib',1536]] as const){
+  for(const [key,max] of [['maxCalls',512],['maxArgsKib',16],['maxResultKib',49152]] as const){
     const raw=fields[key];if(!raw)continue;
     const value=Number(raw);if(!/^\d+$/.test(raw)||!Number.isInteger(value)||value<1||value>max)throw new Error(`Лимит ${key}: от 1 до ${max}.`);
     server[key]=value;
