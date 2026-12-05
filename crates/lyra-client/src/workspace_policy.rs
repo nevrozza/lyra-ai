@@ -34,7 +34,7 @@ pub(super) struct Permissions {
 }
 impl Permissions {
     pub(super) fn terminal_lan(self,review:bool)->Option<std::net::SocketAddrV4>{
-        if review||!self.terminal.available()||!lyra_workspace::sandbox::internet_available(){return None}
+        if review||!self.terminal.available()||!lyra_workspace::sandbox::lan_available(){return None}
         self.terminal_lan.filter(|e|lyra_workspace::sandbox::lan_endpoint_valid(*e))
     }
     pub(super) fn terminal_internet_available(self,review:bool)->bool{
