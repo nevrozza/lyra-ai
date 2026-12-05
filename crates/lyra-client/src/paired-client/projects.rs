@@ -597,7 +597,7 @@ impl Live {
         };
         if let Some(endpoint)=lan{
             if !lyra_workspace::sandbox::lan_endpoint_valid(endpoint){return Err(invalid("Invalid private LAN endpoint"))}
-            if lan!=entry.terminal_lan&&!lyra_workspace::sandbox::internet_available(){return Err(invalid("Filtered LAN unavailable on this device"))}
+            if lan!=entry.terminal_lan&&!lyra_workspace::sandbox::lan_available(){return Err(invalid("Filtered LAN unavailable on this device"))}
         }
         // Never recapture an existing path under a new identity. Only
         // explicitly owner-added paths get new stable opaque root IDs.
