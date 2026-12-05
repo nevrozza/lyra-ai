@@ -408,3 +408,11 @@
 .client-mcp-wait-metrics{display:flex;flex-wrap:wrap;gap:5px 12px;font-size:.73rem;color:var(--muted);font-variant-numeric:tabular-nums;}
 .client-mcp-wait-metrics strong{color:var(--text);font-weight:500;}
 .client-mcp-wait-history{display:grid;gap:6px;max-height:420px;overflow:auto;}
+
+/* Work image data is fetched on disclosure, never embedded in history. */
+.work-image-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(150px,100%),1fr)); gap:8px; padding:6px 8px 8px 25px; }
+.work-image-item { min-width:0; display:grid; gap:4px; align-content:start; }
+.work-image-button { padding:0; overflow:hidden; width:100%; min-height:40px; background:var(--panel); }
+.work-image-button img { display:block; width:100%; height:130px; object-fit:contain; }
+.work-image-dialog { width:min(94vw,1200px); max-width:94vw; }
+.work-image-dialog img { display:block; max-width:100%; max-height:72vh; width:auto; height:auto; margin:auto; object-fit:contain; }
