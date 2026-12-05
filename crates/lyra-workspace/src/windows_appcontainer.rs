@@ -155,6 +155,9 @@ fn windows_appcontainer_child_fixture(){
     assert!(std::fs::write(&outside,b"unexpected").is_err());
     let addr=std::env::var("LYRA_TEST_HOST").unwrap().parse().unwrap();
     assert!(std::net::TcpStream::connect_timeout(&addr,std::time::Duration::from_secs(2)).is_err());
+    // Distinct success code proves the exact ignored fixture actually ran;
+    // a harness invocation matching zero tests cannot accidentally pass.
+    std::process::exit(42);
 }
 
 #[test]
@@ -189,7 +192,7 @@ fn windows_appcontainer_foundation(){
     env.push(0);
     let line=format!("\"{}\" --ignored --exact windows_appcontainer::windows_appcontainer_child_fixture --test-threads=1",exe.display());
     let child=launch(&profile,&exe,OsStr::new(&line),&granted,&env).unwrap();
-    assert_eq!(child.wait(30000).unwrap(),0,"native fixture failed");
+    assert_eq!(child.wait(30000).unwrap(),42,"native fixture failed or did not run");
     drop(child);
     assert_eq!(fs::read(&outside).unwrap(),b"private");
     assert_eq!(fs::read(granted.join("allowed.txt")).unwrap(),b"allowed");
