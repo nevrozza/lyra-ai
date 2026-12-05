@@ -10,9 +10,13 @@ import {HistoryMessage} from '../components/ChatHistory';
 import {modelLabel} from '../state/model-label';
 import {TreeIcon} from '../components/ProjectTreeIcon';
 import {orchestratorPhase,toolLabel,toolStatus} from './orchestrator-labels';
+import {WorkAttachmentDraft} from './WorkAttachmentDraft';
+import {checkAttachments,encodeAttachment,type DraftImage} from './work-attachments';
+import {WorkImages} from '../components/WorkImages';
+import type {WorkImageAsset} from '../api/types';
 import './orchestrator.css';
 
-type Turn={id:string;node_id?:string;model?:string;prompt:string;status:string;text:string;phase?:string|null;error?:string;activity:{name:string;status:string}[]};
+type Turn={image_attachments?:WorkImageAsset[];id:string;node_id?:string;model?:string;prompt:string;status:string;text:string;phase?:string|null;error?:string;activity:{name:string;status:string}[]};
 type Session={node_id:string;model:string;running:boolean;stopping:boolean;turns:Turn[]};
 const endpoint='/local/orchestrator';
 type ChatRow={id:string;title:string;model:string;updated_at:number;running:boolean;status?:string};
@@ -58,26 +62,36 @@ function ProjectConversation({status,project,chat,visible,draft,setDraft,onProje
  const nodeLabel=targets.find(n=>n.id===node)?.name??status?.execution_nodes?.find(n=>n.id===node)?.name??node;
  const schedule=status?.execution_nodes?.find(n=>n.id===node)?.schedule;
  const [error,setError]=useState(''),[pending,setPending]=useState(false);
- const busy=useRef(false),request=useRef<{prompt:string;node:string;model:string;id:string}|undefined>(undefined);
+ const [images,setImages]=useState<DraftImage[]>([]);
+ const busy=useRef(false),request=useRef<{prompt:string;node:string;model:string;id:string;imageIds:string}|undefined>(undefined);
  const scroll=useRef<HTMLDivElement>(null),pinned=useRef(true);
  const [jump,setJump]=useState(false);
  const current=running?session?.turns.at(-1):undefined;
  const liveLabel=current?.phase==='mcp'&&!session?.stopping?toolLabel(current.activity.at(-1)?.name??'MCP'):orchestratorPhase(current?.phase,session?.stopping);
  const selected=status?.projects.find(p=>p.id===project);
  const eligible=targets.some(t=>t.id===node&&t.models.includes(model));
- const canSend=!!(visible&&selected&&status?.workspace_access&&session&&!query.isError&&!running&&!pending&&eligible&&draft.trim());
+ const prompt=draft.trim()?draft:images.length?'Проанализируй вложенные изображения.':'';
+ const canSend=!!(visible&&selected&&status?.workspace_access&&session&&!query.isError&&!running&&!pending&&eligible&&prompt);
  function bottom(){if(scroll.current)scroll.current.scrollTop=scroll.current.scrollHeight;pinned.current=true;setJump(false);}
  useLayoutEffect(()=>{if(visible&&pinned.current)bottom();},[session,visible]);
  function edit(value:string){setDraft(value);if(request.current?.prompt!==value)request.current=undefined;}
+ function addImages(files:File[]){
+  if(!files.length||running||pending||busy.current||request.current)return;
+  const next=[...images,...files.map(file=>({id:crypto.randomUUID(),file}))];
+  const issue=checkAttachments(next.map(image=>image.file));
+  if(issue){setError(issue);return;}
+  setImages(next);setError('');
+ }
  async function act(action:Record<string,unknown>){
   if(busy.current)return;
   busy.current=true;setPending(true);setError('');
   await clientQueries.cancelQueries({queryKey:key(project,chat),exact:true});
   try{
-   const next=await clientRequest<Session>(endpoint,{...action,project_id:project,chat_id:chat});
+   const encoded=action.action==='start'?await Promise.all(images.map(image=>encodeAttachment(image.file))):[];
+   const next=await clientRequest<Session>(encoded.length?'/local/orchestrator-send-images':endpoint,{...action,project_id:project,chat_id:chat,...(encoded.length?{images:encoded}:{})});
    clientQueries.setQueryData(key(project,chat),next);
-   if(action.action==='start'){setDraft('');request.current=undefined;setChoice(undefined);bottom();}
-   if(action.action==='clear'){request.current=undefined;setChoice(undefined);setDraft('');onDeleted();}
+   if(action.action==='start'){setDraft('');setImages([]);request.current=undefined;setChoice(undefined);bottom();}
+   if(action.action==='clear'){request.current=undefined;setChoice(undefined);setDraft('');setImages([]);onDeleted();}
   }catch(e){setError(e instanceof Error?e.message:String(e));}
   finally{busy.current=false;setPending(false);void clientQueries.invalidateQueries({queryKey:key(project,chat),exact:true});void clientQueries.invalidateQueries({queryKey:listKey(project),exact:true});}
  }
@@ -86,19 +100,20 @@ function ProjectConversation({status,project,chat,visible,draft,setDraft,onProje
  function send(){
   if(!canSend||busy.current)return;
   const old=request.current;
-  const id=old&&old.prompt===draft&&old.node===node&&old.model===model?old.id:crypto.randomUUID();
-  request.current={prompt:draft,node,model,id};
-  void act({action:'start',node_id:node,model,prompt:draft,request_id:id});
+  const imageIds=images.map(image=>image.id).join(',');
+  const id=old&&old.prompt===prompt&&old.node===node&&old.model===model&&old.imageIds===imageIds?old.id:crypto.randomUUID();
+  request.current={prompt,node,model,id,imageIds};
+  void act({action:'start',node_id:node,model,prompt,request_id:id});
  }
  // A successful submission whose HTTP response was lost is discoverable
  // on the next status read, so clear the acknowledged draft only.
  useEffect(()=>{
   const r=request.current;
   if(r&&session?.turns.some(t=>t.id===r.id)){
-   if(draft===r.prompt)setDraft('');
+   if(prompt===r.prompt&&images.map(image=>image.id).join(',')===r.imageIds){setDraft('');setImages([]);}
    request.current=undefined;setChoice(undefined);setError('');
   }
- },[session,draft,setDraft]);
+ },[session,prompt,images,setDraft]);
  return <section className="orc-chat react-chat" aria-label="Диалог оркестратора">
   <header className="orc-header"><div className="orc-header-main"><span className="orc-eyebrow">Рабочее пространство</span><h2>{selected?.name??'Проект'}</h2><span className="orc-subtitle">{running?liveLabel:locked?'Диалог оркестратора':'Новый диалог'}{locked&&nodeLabel?' · '+nodeLabel:''}</span></div>
    <div className="orc-header-actions"><button type="button" className="orc-quiet" onClick={onProjects}>Чаты проекта <span aria-hidden="true">↗</span></button><button type="button" className="orc-icon-button" aria-label="Новый диалог" title="Новый диалог" onClick={onNew}><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/><rect x="3" y="3" width="18" height="18" rx="4"/></svg></button>{locked&&<button type="button" className="orc-icon-button" aria-label="Удалить диалог" title="Удалить диалог" disabled={running||pending||query.isError} onClick={()=>{if(window.confirm('Удалить этот диалог оркестратора? Чаты воркеров останутся.'))void act({action:'clear'});}}>×</button>}</div>
@@ -109,6 +124,7 @@ function ProjectConversation({status,project,chat,visible,draft,setDraft,onProje
     {session&&!session.turns.length&&<Welcome project={selected?.name??'проекте'} onChoose={edit}/>}
     {session?.turns.map(t=><div className="orc-turn" key={t.id}>
      <HistoryMessage id={t.id+':user'} message={{role:'user',text:t.prompt}}/>
+     {!!t.image_attachments?.length&&<div className="work-user-images"><WorkImages scope={{project_id:project,orchestrator_chat_id:chat,request_id:t.id}} assets={t.image_attachments}/></div>}
      <div className="orc-answer"><div className="orc-answer-head"><span className="orc-mini-mark" aria-hidden="true">✦</span><strong>Lyra</strong><small>{modelLabel(t.model??session.model)}</small></div>
       <ToolActivity turn={t}/>
       {t.text&&<HistoryMessage id={t.id+':assistant'} message={{role:'assistant',text:t.text}}/>}
@@ -124,7 +140,12 @@ function ProjectConversation({status,project,chat,visible,draft,setDraft,onProje
    {query.isError&&<div className="orc-notice" data-error="true" role="alert">Не удалось обновить диалог. <button type="button" onClick={()=>void query.refetch()}>Повторить</button></div>}
    {error&&<div className="orc-notice" data-error="true" role="alert">{error}</div>}
    {!running&&!eligible&&session&&!query.isError&&<div className="orc-notice">{locked?'Выбранная модель сейчас недоступна. Выбери другую модель в поле ввода — история сохранится.':'Нет доступных API / Open WebUI моделей с разрешением на Work.'} <button type="button" onClick={onNodes}>Ноды</button></div>}
-   <form className="react-composer" onSubmit={e=>{e.preventDefault();send();}}>
+   <form className="react-composer" onSubmit={e=>{e.preventDefault();send();}}
+    onPaste={e=>{if(running||pending||request.current)return;const files=Array.from(e.clipboardData.files);if(files.length){e.preventDefault();addImages(files);}}}
+    onDragOver={e=>{if(e.dataTransfer.types.includes('Files')){e.preventDefault();e.dataTransfer.dropEffect=running||pending||request.current?'none':'copy';}}}
+    onDrop={e=>{if(e.dataTransfer.types.includes('Files')){e.preventDefault();addImages(Array.from(e.dataTransfer.files));}}}>
+    {!running&&<WorkAttachmentDraft images={images} disabled={pending||!!request.current} onAdd={addImages} onRemove={id=>{setImages(old=>old.filter(image=>image.id!==id));setError('');}}/>}
+    {!running&&images.length>0&&<p className="secondary">Оригиналы будут доступны воркерам. Оркестратор пока получает только ссылки и метаданные.</p>}
     {running?<ActiveChatInput disabled={pending||session?.stopping||query.isError} stopLabel="Остановить оркестратора" onStop={()=>void act({action:'stop'})}><span className="orc-pulse"/><span>{liveLabel}</span></ActiveChatInput>:
       <ChatInputBox value={draft} maxLength={16000} disabled={pending||!session||query.isError} placeholder="Поставь задачу оркестратору…" onChange={edit} onSend={send} showSend canSend={canSend} controls={
        <ClientModelPicker targets={targets} unavailable={unavailable} nodeId={node} model={model} disabled={pending||query.isError} onChange={(n,m)=>{setChoice({node:n,model:m});}} onSettings={onProjects}/>
