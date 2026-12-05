@@ -51,3 +51,18 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y bubblewrap slirp4netns nftables iproute2
       - if: runner.os != 'Windows'
         run: cargo +stable test --locked -p lyra-workspace native_terminal_ -- --ignored --nocapture
+  internet-supported-kernel:
+    # Separate positive coverage on an OS whose default userns policy
+    # permits unshare. Keep ubuntu-latest in the main matrix; do not disable
+    # AppArmor or alter runner security settings to make the test pass.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    env:
+      LYRA_REQUIRE_INTERNET_TEST: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup update stable --no-self-update
+      - run: sudo apt-get update && sudo apt-get install -y bubblewrap slirp4netns nftables iproute2
+      - run: cargo +stable test --locked -p lyra-workspace native_terminal_public_internet_blocks_private_destinations -- --ignored --nocapture
