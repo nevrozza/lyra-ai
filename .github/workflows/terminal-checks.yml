@@ -33,6 +33,8 @@ jobs:
         working-directory: frontend
       - run: cargo +stable test --locked -p lyra-workspace terminal::tests
       - run: cargo +stable test --locked -p lyra-workspace publication_tests
+      - if: runner.os == 'Windows'
+        run: cargo +stable test --locked -p lyra-workspace windows_appcontainer_foundation -- --nocapture
       - if: runner.os == 'macOS'
         run: cargo +stable test --locked -p lyra-workspace macos_proxy::tests
       - if: runner.os != 'Windows'
