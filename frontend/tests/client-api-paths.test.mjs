@@ -30,3 +30,17 @@ test('native WebUI usage is an exact owner POST route',()=>{
  assert.equal(clientPathAllowed('/local/webui-usage',false),false);
  assert.equal(clientPathAllowed('/local/webui-usage?days=7',true),false);
 });
+
+test('agent extension requests permit only exact owner routes and methods',()=>{
+ const list='/local/agent-tool-requests', detail=list+'/0123456789abcdef0123456789abcdef', decision=list+'/decision';
+ assert.equal(clientPathAllowed(list,false),true);
+ assert.equal(clientPathAllowed(list,true),false);
+ assert.equal(clientPathAllowed(detail,false),true);
+ assert.equal(clientPathAllowed(detail,true),false);
+ assert.equal(clientPathAllowed(decision,true),true);
+ assert.equal(clientPathAllowed(decision,false),false);
+ for(const path of [list+'/',list+'?x=1',list+'/bad',detail+'/extra',detail+'?x=1',list+'/approve',list+'/%2e%2e', 'https://example.com'+list]){
+  assert.equal(clientPathAllowed(path,false),false);
+  assert.equal(clientPathAllowed(path,true),false);
+ }
+});
