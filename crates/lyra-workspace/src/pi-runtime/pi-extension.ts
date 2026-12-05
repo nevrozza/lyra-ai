@@ -467,7 +467,7 @@ export default async function (pi) {
             // result being persisted. Represent that as an unknown outcome in
             // model context only; never execute or fabricate a successful result.
             if (!textOnly) messages = interruptedToolContext(messages, promptTimestamp);
-            return { messages: conversationContext(messages, promptTimestamp, textOnly) };
+            return { messages: conversationContext(messages, promptTimestamp, textOnly, !!chatImageQuality) };
         });
     }
     pi.on("agent_end", (_event, ctx) => {
@@ -511,9 +511,15 @@ function interruptedToolContext(messages, promptTimestamp) {
     return repaired ?? messages;
 }
 
-function conversationContext(messages, promptTimestamp, textOnly) {
+function conversationContext(messages, promptTimestamp, textOnly, allowCurrentImages=false) {
     const conversation = textOnly ? messages.flatMap(message => {
         if (["system", "compactionSummary", "branchSummary"].includes(message.role)) return [message];
+        // Only the current explicitly attached user prompt may contain
+        // image blocks. Previous Chat history stays text-only.
+        if(allowCurrentImages&&message.role==="user"&&message.timestamp===promptTimestamp&&Array.isArray(message.content)){
+            const content=message.content.filter(block=>block.type==="text"||block.type==="image");
+            return [{...message,content}];
+        }
         const text = textMessage(message);
         return text ? [text] : [];
     }) : messages;
