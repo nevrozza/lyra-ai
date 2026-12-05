@@ -22,3 +22,17 @@ export function projectTreeState(states:readonly string[],expanded=false):'busy'
  if(states.includes('queued'))return '';
  return states.includes('completed')?'done':'';
 }
+
+/** Persisted lists arrive in insertion order. Reverse a copy only for newest-first tree levels. */
+export function newestFirst<T>(rows:readonly T[]):T[]{
+ return [...rows].reverse();
+}
+
+/** Root chats and groups are newest-first; group members keep insertion order. */
+export function orderedTreeChats<T extends {group_id?:string|null}>(chats:readonly T[],groups:readonly {id:string}[]):T[]{
+ const groupIds=new Set(groups.map(group=>group.id));
+ return [
+  ...newestFirst(chats.filter(chat=>!chat.group_id||!groupIds.has(chat.group_id))),
+  ...newestFirst(groups).flatMap(group=>chats.filter(chat=>chat.group_id===group.id)),
+ ];
+}

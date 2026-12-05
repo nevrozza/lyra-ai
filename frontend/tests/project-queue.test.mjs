@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {projectBatches,projectQueueAttention,projectQueueSummary,orphanProjectIds,projectTreeState} from '../src/client/project-queue.ts';
+import {projectBatches,projectQueueAttention,projectQueueSummary,orphanProjectIds,projectTreeState,newestFirst,orderedTreeChats} from '../src/client/project-queue.ts';
 test('project queue uses stable local identity, never remote numeric IDs',()=>{
  const batches=[
   {client_project_id:'a',batch_id:'same',tasks:[{status:'running',remote_project_id:7},{status:'completed'}]},
@@ -26,4 +26,14 @@ test('tree animates only running or stopping work and only collapsed parents',()
  assert.equal(projectTreeState(['failed'],true),'error');
  assert.equal(projectTreeState(['cancelled']),'error');
  assert.equal(projectTreeState([]),'');
+});
+
+test('new projects, root chats and groups come first, but grouped chats append',()=>{
+ const projects=['old','new'];
+ assert.deepEqual(newestFirst(projects),['new','old']);
+ assert.deepEqual(projects,['old','new']);
+ const groups=[{id:'g1'},{id:'g2'}];
+ const chats=[{id:'c1',group_id:'g1'},{id:'root1',group_id:null},{id:'c2',group_id:'g2'},{id:'c3',group_id:'g1'},{id:'root2',group_id:null},{id:'c4',group_id:'g2'}];
+ assert.deepEqual(orderedTreeChats(chats,groups).map(c=>c.id),['root2','root1','c2','c4','c1','c3']);
+ assert.deepEqual(chats.map(c=>c.id),['c1','root1','c2','c3','root2','c4']);
 });

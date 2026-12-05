@@ -23,11 +23,13 @@ pub(super) fn snapshot(queue:&Queue,text:&Chats,approved:&[Approved],ids:&BTreeS
         if p.guard.check().is_err(){continue}
         let id=&p.project.id;
         let catalog=conversation_from_stores(queue,text,id,None)?;
-        let mut rows=catalog["chats"].as_array().cloned().unwrap_or_default();
-        rows.sort_by_key(|r|!matches!(r["status"].as_str(),Some("running"|"stopping"|"queued")));
+        let mut rows=catalog["chats"].as_array().cloned().unwrap_or_default().into_iter().enumerate().collect::<Vec<_>>();
+        // Prioritize active conversations for the bounded mirror, but keep
+        // their original creation order in the emitted tree.
+        rows.sort_by_key(|(_,r)|!matches!(r["status"].as_str(),Some("running"|"stopping"|"queued")));
         let mut chats=Vec::new();
         let mut project=json!({"id":id,"name":short(&json!(p.project.name),480),"groups":[],"chats":[]});
-        for chat in rows{
+        for (order,chat) in rows{
             let Some(chat_id)=chat["id"].as_str() else{continue};
             let view=conversation_from_stores(queue,text,id,Some(chat_id))?;
             let matching=view["turns"].as_array().into_iter().flatten().filter(|t|t["node_id"]==node).collect::<Vec<_>>();
@@ -44,8 +46,10 @@ pub(super) fn snapshot(queue:&Queue,text:&Chats,approved:&[Approved],ids:&BTreeS
             turns.reverse();item["turns"]=json!(turns);
             let overhead=serde_json::to_vec(&item)?.len().saturating_sub(serde_json::to_vec(&item["turns"])?.len())+32;
             if used+overhead>BUDGET{truncated=true;break}
-            used+=overhead;chats.push(item);
+            used+=overhead;chats.push((order,item));
         }
+        chats.sort_by_key(|(order,_)|*order);
+        let chats=chats.into_iter().map(|(_,item)|item).collect::<Vec<_>>();
         let groups=catalog["groups"].as_array().into_iter().flatten().filter(|g|chats.iter().any(|c|c["group_id"]==g["id"])).map(|g|json!({"id":g["id"],"name":short(&g["name"],480)})).collect::<Vec<_>>();
         let extra=serde_json::to_vec(&project)?.len()+serde_json::to_vec(&groups)?.len()+32;
         if used+extra>BUDGET{truncated=true;break}
