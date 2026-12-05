@@ -36,6 +36,9 @@ pub(super) struct StateData {
     // Long-running waits must leave room for task status/cancellation.
 }
 
+#[path="orchestrator.rs"]
+mod orchestrator;
+
 type Shared = Arc<StateData>;
 type ApiError = (StatusCode, String);
 
@@ -71,6 +74,7 @@ pub(super) fn routes(state: Shared) -> Router {
         .route("/local/launcher", post(launcher_action))
         .route("/local/pi-runtime/install",post(install_client_pi))
         .route("/local/project-chat",post(project_chat))
+        .route("/local/orchestrator",post(orchestrator::owner))
         .route("/local/terminal-log",post(terminal_log))
         .route("/local/model-thinking",post(model_thinking_options))
         .route("/local/node-duties", post(set_node_duties))
