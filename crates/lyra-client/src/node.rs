@@ -50,6 +50,7 @@ impl Workspace<'_> {
     pub(super) fn permits(&self,name:&str)->bool{self.permissions.permits(name)}
     pub(super) fn mcp_available(&self)->bool{self.permits("call_mcp_tool")&&self.mode==Some(false)&&self.mcp_run.as_ref().is_some_and(|run|run.available())}
     pub(super) fn native_available(&self)->bool{self.native_backend.is_some()}
+    pub(super) fn terminal_network_available(&self)->bool{self.permissions.terminal_network_available(self.mode!=Some(false))}
     pub(super) fn terminal_max_secs(&self)->u64{self.permissions.terminal_max_secs(self.mode!=Some(false))}
     pub(super) fn terminal_writable(&self)->bool{self.native_available()&&self.mode==Some(false)&&self.permissions.terminal_writable(false)}
     /// Irreversibly close the local workspace capability for this run.
@@ -89,8 +90,10 @@ impl Workspace<'_> {
                 return Err(invalid("Invalid terminal command or deadline"));
             }
             if self.mode == Some(true) && stdin { return Err(invalid("Review cannot grant interactive stdin")); }
+            let isolated_network=match request.get("isolated_network"){None=>false,Some(v)=>v.as_bool().ok_or_else(||invalid("Invalid isolated_network"))?};
+            if isolated_network&&!self.terminal_network_available(){return Err(invalid("Isolated networking is not authorized"))}
             let workspace_writable=self.terminal_writable();
-            let pending = super::node_approval::begin_terminal(self.root, command, backend, self.mode == Some(true), stdin, timeout_secs, workspace_writable,self.permissions.terminal,&self.terminal_scope, || self.check())?;
+            let pending = super::node_approval::begin_terminal(self.root, command, backend, self.mode == Some(true), stdin, timeout_secs, workspace_writable,isolated_network,self.permissions.terminal,&self.terminal_scope, || self.check())?;
             self.check()?;
             if self.terminal.is_none() {
                 self.terminal=Some(Terminal::new(self.root.to_path_buf(),self.root_guard.duplicate(self.root)?,
@@ -98,7 +101,7 @@ impl Workspace<'_> {
             }
             let owned=self.claims.as_ref().ok_or_else(||invalid("Workspace sealed"))?.owned_paths();
             if workspace_writable{self.versions.invalidate_reads();}
-            return self.terminal.as_ref().unwrap().call(Request::Start{command:command.into(),stdin,timeout_secs,pending,owned,call_id:request["preview_call_id"].as_str().unwrap_or_default().into()});
+            return self.terminal.as_ref().unwrap().call(Request::Start{command:command.into(),stdin,timeout_secs,isolated_network,pending,owned,call_id:request["preview_call_id"].as_str().unwrap_or_default().into()});
         }
         if name == "terminal_list" && self.terminal.is_none() { return Ok(json!({"sessions":[]})); }
         let terminal = self.terminal.as_ref().ok_or_else(|| invalid("No terminal session in this run"))?;
@@ -124,7 +127,7 @@ impl Workspace<'_> {
         let backend = self.native_backend.ok_or_else(|| invalid("Sandbox unavailable"))?;
         let policy = super::sandbox::Policy::default();
         let pending = super::node_approval::begin_terminal(self.root, script, backend,
-            self.mode == Some(true), false,300,false,self.permissions.terminal,&self.terminal_scope, || {
+            self.mode == Some(true), false,300,false,false,self.permissions.terminal,&self.terminal_scope, || {
                 check_compute(self.compute)?;
                 self.admission.check()?;
                 self.root_guard.check()?;
@@ -170,6 +173,7 @@ impl Workspace<'_> {
                 "sandbox_output_dirs": [],
                 "terminal_workspace_writable":self.terminal_writable(),
                 "terminal_max_secs":self.terminal_max_secs(),
+                "terminal_isolated_network":self.terminal_network_available(),
                 "command_approval": self.permissions.terminal,
                 "concurrency": 1,
                 "terminal": self.native_backend.is_some(),

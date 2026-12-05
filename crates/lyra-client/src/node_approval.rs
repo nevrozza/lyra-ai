@@ -42,6 +42,7 @@ pub(super) struct Request {
     #[serde(default)]
     timeout_secs: Option<u64>,
     #[serde(default)] workspace_writable:bool,
+    #[serde(default)] isolated_network:bool,
     #[serde(default)] route:Route,
     #[serde(default)] project_id:Option<String>,
     #[serde(default)] group_id:Option<String>,
@@ -155,14 +156,14 @@ impl Drop for Pending {
 
 pub(super) fn begin(workspace: &Path, script: &str, backend: &str, output_dirs: &[PathBuf], review: bool,
     check_access: impl Fn() -> io::Result<()>) -> io::Result<Pending> {
-    begin_inner(workspace,script,backend,output_dirs,review,false,None,false,Route::Owner,None,check_access)
+    begin_inner(workspace,script,backend,output_dirs,review,false,None,false,false,Route::Owner,None,check_access)
 }
-pub(super) fn begin_terminal(workspace:&Path,script:&str,backend:&str,review:bool,stdin_allowed:bool,timeout_secs:u64,workspace_writable:bool,mode:TerminalMode,scope:&TerminalScope,
+pub(super) fn begin_terminal(workspace:&Path,script:&str,backend:&str,review:bool,stdin_allowed:bool,timeout_secs:u64,workspace_writable:bool,isolated_network:bool,mode:TerminalMode,scope:&TerminalScope,
     check_access:impl Fn()->io::Result<()>) -> io::Result<Pending> {
-    if review&&workspace_writable{return Err(invalid("Review cannot grant writable terminal access"))}
-    begin_inner(workspace,script,backend,&[],review,stdin_allowed,Some(timeout_secs),workspace_writable,route(mode,stdin_allowed)?,Some(scope),check_access)
+    if review&&(workspace_writable||isolated_network){return Err(invalid("Review cannot grant writable terminal access"))}
+    begin_inner(workspace,script,backend,&[],review,stdin_allowed,Some(timeout_secs),workspace_writable,isolated_network,route(mode,stdin_allowed)?,Some(scope),check_access)
 }
-fn begin_inner(workspace:&Path,script:&str,backend:&str,output_dirs:&[PathBuf],review:bool,stdin_allowed:bool,timeout_secs:Option<u64>,workspace_writable:bool,route:Route,scope:Option<&TerminalScope>,
+fn begin_inner(workspace:&Path,script:&str,backend:&str,output_dirs:&[PathBuf],review:bool,stdin_allowed:bool,timeout_secs:Option<u64>,workspace_writable:bool,isolated_network:bool,route:Route,scope:Option<&TerminalScope>,
     check_access:impl Fn()->io::Result<()>) -> io::Result<Pending> {
     check_access()?;
     let dir = directory()?;
@@ -172,7 +173,7 @@ fn begin_inner(workspace:&Path,script:&str,backend:&str,output_dirs:&[PathBuf],r
     let pending = Pending { request: path(&dir, &id, "request"), decision: path(&dir, &id, "decision"),
         orchestrator:path(&dir,&id,"orchestrator"),running: path(&dir, &id, "running"), stop: path(&dir, &id, "stop") };
     let request = Request { id, workspace: workspace.to_string_lossy().into_owned(), command: script.into(),
-        backend: backend.into(), output_dirs: output_dirs.to_vec(), review, approval_required: route!=Route::Automatic, created: now()?, stdin_allowed, timeout_secs,workspace_writable,route,
+        backend: backend.into(), output_dirs: output_dirs.to_vec(), review, approval_required: route!=Route::Automatic, created: now()?, stdin_allowed, timeout_secs,workspace_writable,isolated_network,route,
         project_id:scope.map(|s|s.project.clone()),group_id:scope.and_then(|s|s.group.clone()),task_id:scope.map(|s|s.task.clone()) };
     publish(&pending.request, &request)?;
     let start = Instant::now();
