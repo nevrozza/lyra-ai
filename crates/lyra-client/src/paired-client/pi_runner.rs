@@ -1202,6 +1202,74 @@ pub(super) async fn run_chat(runtime:&Runtime,handle:Handle,project:&str,chat:&s
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[tokio::test]
+    async fn godot_mcp_visual_contract_roundtrip(){
+        use crate::mcp_transport::{Connection,deadline,invoke_connected};
+        use lyra_workspace::mcp_settings::Server;
+        use super::super::task_queue::{Queue,ChatSend};
+        tokio::task::spawn_blocking(||{
+            let fixture=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../frontend/tests/fixtures/godot-visual-contract.mjs").canonicalize().unwrap();
+            let server:Server=serde_json::from_value(json!({"command":"node","args":["--experimental-strip-types",fixture.to_str().unwrap(),"server"],"timeout":15})).unwrap();
+            let mut connection=Connection::open(&server,deadline(&server),&||false).unwrap();
+            let tools=connection.tools(deadline(&server),&||false).unwrap();
+            let tool=tools.iter().find(|t|t["name"]=="godot_runtime_capture_game_screenshot").unwrap();
+            let raw=invoke_connected(&mut connection,tool,json!({}),deadline(&server),&||false,&||Ok(())).unwrap();
+            assert_eq!(raw["images"].as_array().unwrap().len(),1);
+            let dir=tempfile::tempdir().unwrap();
+            let project="a".repeat(32);let source="b".repeat(32);let target="d".repeat(32);
+            let node=format!("api:{}","c".repeat(32));
+            let models=vec!["test".to_owned()];let grants=BTreeSet::from([project.clone()]);
+            let q=Queue::open(dir.path()).unwrap();
+            q.create_chat(&project,&source,"Capture").unwrap();q.create_chat(&project,&target,"Inspect").unwrap();
+            let send=|chat:&str,request:&str|ChatSend{project_id:project.clone(),chat_id:chat.into(),request_id:request.into(),node_id:node.clone(),model:"test".into(),prompt:"Inspect image".into(),thinking:None};
+            q.send_chat_with_role(send(&source,"capture"),Ok(()),None,"implement").unwrap();
+            let first=q.claim_api(&node,&grants,&models,|_,_|true).unwrap().unwrap();
+            let mut result=json!({"ok":true,"server":"godot","name":tool["name"],"result":raw});
+            let captured=media_store::prepare_visual_result(Some(dir.path()),&project,"call_mcp_tool",&mut result).unwrap();
+            assert!(!captured.omitted);assert_eq!(captured.assets.len(),1);
+            let asset=captured.assets[0].id().to_owned();
+            assert_eq!(result["result"]["images"][0]["lyra_image_id"],asset);
+            let rows=vec![json!({"id":"frame","kind":"tool","name":"call_mcp_tool","phase":"returned","status":"ok","image_assets":captured.assets})];
+            q.publish_work_preview(&first.id,&node,"","",&[],&rows,None,None);
+            assert_eq!(q.worker_image_catalog(&project,&first.id,None).unwrap()[0]["image_id"],asset);
+            q.record_cancelled(&first.id,&node).unwrap();q.clear_progress(&first.id);
+            drop(q);
+            let q=Queue::open(dir.path()).unwrap();
+            // The stored tool result survives restart, and a different worker
+            // gets no image until an explicit attachment grant is made.
+            q.send_chat_with_role(send(&target,"plain"),Ok(()),None,"implement").unwrap();
+            let plain=q.claim_api(&node,&grants,&models,|_,_|true).unwrap().unwrap();
+            assert!(q.worker_image_catalog(&project,&plain.id,Some(&asset)).unwrap().is_empty());
+            q.record_cancelled(&plain.id,&node).unwrap();q.clear_progress(&plain.id);
+            let saved=q.read_chat(&project,Some(&source)).unwrap();
+            let manifests:Vec<media_store::ImageAsset>=serde_json::from_value(saved["turns"][0]["ui_tools"][0]["image_assets"].clone()).unwrap();
+            q.send_chat_with_image_refs(send(&target,"delegated"),Ok(()),None,"implement",manifests).unwrap();
+            let worker=q.claim_api(&node,&grants,&models,|_,_|true).unwrap().unwrap();
+            assert_eq!(q.worker_image_catalog(&project,&worker.id,Some(&asset)).unwrap()[0]["image_id"],asset);
+            let original=media_store::quality_result(dir.path(),&project,&asset,"original").unwrap();
+            assert_eq!(original["image"],result["result"]["images"][0]["data"]);
+            let mut crop=original.clone();
+            media_store::attach_image_region(&json!({"image_id":asset,"quality":"original","region":{"x":1,"y":0,"width":2,"height":3}}),&mut crop);
+            let input=dir.path().join("quality.json");
+            std::fs::write(&input,serde_json::to_vec(&json!({"capture":result,"original":original,"crop":crop})).unwrap()).unwrap();
+            let output=std::process::Command::new("node").arg("--experimental-strip-types").arg(&fixture).arg("prepare").arg(&input).output().unwrap();
+            assert!(output.status.success(),"Shared quality helper failed: {}",String::from_utf8_lossy(&output.stderr));
+            let prepared:Value=serde_json::from_slice(&output.stdout).unwrap();
+            // Validate actual derived image blocks at both host wire boundaries.
+            // These are synthetic provider requests, not a live SDK inference.
+            for key in ["preview","full","region"]{
+                let image=&prepared[key][1];
+                let url=format!("data:{};base64,{}",image["mimeType"].as_str().unwrap(),image["data"].as_str().unwrap());
+                let completion=json!({"model":"test","stream":true,"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":url}}]}]});
+                assert!(pi_broker::completion_body(completion,"test").is_ok());
+                let responses=json!({"model":"test","stream":true,"input":[{"role":"user","content":[{"type":"input_image","image_url":url}]}]});
+                assert!(pi_broker::responses_body(responses,"test",true,8192).is_ok());
+            }
+            assert_eq!(prepared["invisible"].as_array().unwrap().len(),1);
+            q.record_cancelled(&worker.id,&node).unwrap();q.clear_progress(&worker.id);
+        }).await.unwrap();
+    }
+
     #[test]fn timeline_preserves_all_actions_and_interleaved_thinking(){
         let mut out=Output::default();
         for round in 1..=12{
