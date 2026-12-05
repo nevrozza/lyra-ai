@@ -867,4 +867,32 @@ fn windows_appcontainer_foundation_stage_batch_crash(){
     assert_eq!(reconcile_batch(&roots,&backup,|_|panic!("Original batch must not request rollback"),||Ok(())).unwrap(),
         vec![EditRecovery::Original,EditRecovery::Original]);
     assert_eq!(fs::read(&backup).unwrap(),journal);
+    // Synthetic state probes on the same disposable objects and record:
+    // an applied suffix is not a valid interrupted forward write.
+    fs::write(&original,b"BB").unwrap();
+    assert!(reconcile_batch(&roots,&backup,|_|panic!("Invalid order must precede approval"),||Ok(())).is_err());
+    assert_eq!(fs::read(first.join("a.txt")).unwrap(),b"first long");
+    assert_eq!(fs::read(&original).unwrap(),b"BB");
+    // Simulate the known checkpoint during the second shortening edit.
+    fs::write(first.join("a.txt"),b"A").unwrap();
+    fs::write(&original,b"BBcond long").unwrap();
+    assert_eq!(inspect_batch(&roots,&backup).unwrap(),vec![EditRecovery::Applied,EditRecovery::NeedsApproval]);
+    // Interrupt reverse restoration after the second file is restored.
+    // The remaining applied prefix can be inspected and approved again.
+    let checks=std::cell::Cell::new(0);
+    assert!(reconcile_batch(&roots,&backup,|states|{
+        assert_eq!(states,&[EditRecovery::Applied,EditRecovery::NeedsApproval]);Ok(true)
+    },||{
+        checks.set(checks.get()+1);
+        if checks.get()==4{Err(refused("recovery access revoked between files"))}else{Ok(())}
+    }).is_err());
+    assert_eq!(checks.get(),4);
+    assert_eq!(fs::read(first.join("a.txt")).unwrap(),b"A");
+    assert_eq!(fs::read(&original).unwrap(),b"second long");
+    assert_eq!(inspect_batch(&roots,&backup).unwrap(),vec![EditRecovery::Applied,EditRecovery::Original]);
+    assert_eq!(reconcile_batch(&roots,&backup,|_|Ok(true),||Ok(())).unwrap(),
+        vec![EditRecovery::Restored,EditRecovery::Original]);
+    assert_eq!(fs::read(first.join("a.txt")).unwrap(),b"first long");
+    assert_eq!(fs::read(&original).unwrap(),b"second long");
+    assert_eq!(fs::read(&backup).unwrap(),journal);
 }
