@@ -72,7 +72,7 @@ export function ClientPiRuntime({status}:{status?:Status}){
 }
 type McpWaitRow={id:number;tool:string;project_id:string;group_id:string;chat_id:string;message_id:string;started_at_ms:number;finished_at_ms:number|null;elapsed_ms:number;timeout_seconds:number|null;outcome:string;calls_in_journal:number};
 type McpWaitJournal={active:McpWaitRow[];recent:McpWaitRow[];untracked:number;history_limit:number};
-const waitLabels:Record<string,string>={waiting:'Ожидание',settled:'Задачи завершены',attention:'Требуется действие',timeout:'Таймаут ожидания',request_dropped:'Запрос прерван',error:'Ошибка вызова'};
+const waitLabels:Record<string,string>={waiting:'Ожидание',settled:'Ожидание завершено',attention:'Требуется действие',timeout:'Таймаут ожидания',request_dropped:'Запрос прерван',error:'Ошибка вызова'};
 const waitDate=(ms:number)=>new Date(ms).toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit',second:'2-digit'});
 function McpWaitDiagnostics({available}:{available:boolean}){
  const [open,setOpen]=useState(false);
