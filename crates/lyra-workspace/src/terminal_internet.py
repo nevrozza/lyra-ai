@@ -17,6 +17,14 @@ DENIED = (
     "198.51.100.0/24", "203.0.113.0/24", "224.0.0.0/4", "240.0.0.0/4",
 )
 
+def require_unprivileged_host():
+    # slirp4netns --enable-sandbox expects uid/gid 0 inside its target
+    # user namespace. Map only the real unprivileged host uid/gid there;
+    # namespace root is not host root. Never run this supervisor elevated.
+    if (os.getuid() == 0 or os.getgid() == 0 or
+            os.getuid() != os.geteuid() or os.getgid() != os.getegid()):
+        raise RuntimeError("Internet supervisor requires an unprivileged host identity")
+
 def host_routes():
     # Also deny non-default locally routed networks, including public IPs
     # assigned to a host interface or used on a directly routed LAN.
@@ -115,7 +123,7 @@ def run():
     try:
         deadline = time.monotonic() + START_TIMEOUT
         child = subprocess.Popen(
-            [UNSHARE,"--user","--map-current-user","--keep-caps","--net",
+            [UNSHARE,"--user","--map-root-user","--net",
              PYTHON,"-I","-S","-c",INNER,str(ready_w),str(gate_r),str(seccomp),rules,*command],
             pass_fds=(ready_w,gate_r,seccomp))
         os.close(seccomp)
@@ -154,8 +162,22 @@ def run():
                     process.kill()
                     process.wait()
 
+def probe():
+    # Test the real unprivileged namespace creation AND nftables capability.
+    # No transport, project, public network request or host firewall mutation.
+    rules = firewall(host_routes())
+    program = """
+import subprocess, sys
+subprocess.run(['/usr/sbin/ip','link','set','lo','up'],check=True,timeout=2)
+subprocess.run(['/usr/sbin/nft','-f','-'],input=sys.argv[1].encode('ascii'),check=True,timeout=2)
+"""
+    subprocess.run([UNSHARE,"--user","--map-root-user","--net",
+                    PYTHON,"-I","-S","-c",program,rules],check=True,timeout=5)
+    return 0
+
 try:
-    code=run()
+    require_unprivileged_host()
+    code=probe() if sys.argv[1:]==["--probe"] else run()
 except (OSError,ValueError,RuntimeError,subprocess.SubprocessError) as error:
     print("LYRA_NETWORK_UNAVAILABLE:",error,file=sys.stderr,flush=True)
     code=125
