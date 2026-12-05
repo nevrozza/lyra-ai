@@ -412,7 +412,7 @@ fn call_id(s:&str)->bool{
 fn allowed_tool(name:&str,cap:Capabilities)->bool{
     cap.work&&match name{
         "read"|"ls"|"load_skill"|"finish_task"=>true,
-        "read_image_quality"=>true,
+        "read_image_quality"|"list_work_images"=>true,
         "lyra_codemode"=>!cap.review&&cap.code_mode,
         "read_group_context"=>cap.group_context,
         "update_group_context"=>cap.group_context&&!cap.review,
@@ -765,7 +765,8 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mcp_diagnostics:Option<&s
                                     None=>json!({"ok":false,"error":"Saved image unavailable"}),
                                 }
                             },
-                            _=>json!({"ok":false,"error":"Use an image ID returned by this Work execution and quality preview, high or original."}),
+                            Some(_)=>tools(&event)?,
+                            _=>json!({"ok":false,"error":"Use an exact saved image ID and quality preview, high or original."}),
                         }
                     }else{tools(&event)?};
                     let execution_ms=executing_since.elapsed().as_millis();
