@@ -412,6 +412,9 @@ mod tests{
     }
     #[test]fn terminal_args_are_scoped_and_bounded(){
         assert!(valid_terminal_args("terminal_exec",&json!({"command":"cargo check","stdin":false}),false,300));
+        assert!(valid_terminal_args("terminal_exec",&json!({"command":"test","isolated_network":true}),false,300));
+        assert!(!valid_terminal_args("terminal_exec",&json!({"command":"test","isolated_network":true}),true,300));
+        assert!(!valid_terminal_args("terminal_exec",&json!({"command":"test","isolated_network":"true"}),false,300));
         assert!(!valid_terminal_args("terminal_exec",&json!({"command":"ls","cwd":"/"}),false,300));
         assert!(!valid_terminal_args("terminal_exec",&json!({"command":"ls","stdin":true}),true,300));
         assert!(!valid_terminal_args("terminal_exec",&json!({"command":"ls","timeout_secs":301}),false,300));

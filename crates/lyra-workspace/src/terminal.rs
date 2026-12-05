@@ -603,6 +603,46 @@ else:
         assert!(other_runtime.list().unwrap().is_empty());
     }
 
+    #[cfg(target_os="linux")]
+    #[tokio::test]
+    #[ignore = "requires a working unprivileged native OS sandbox and Python 3"]
+    async fn native_terminal_isolated_network_does_not_reach_host() {
+        let (_data,_project,mut runtime)=runtime();
+        let host=std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port=host.local_addr().unwrap().port();
+        let script=format!(r#"python3 - <<'PY'
+import socket, errno
+port = {port}
+with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+    probe.settimeout(1)
+    assert probe.connect_ex(('127.0.0.1', port)) != 0, 'host loopback reachable'
+with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
+    server.bind(('127.0.0.1', port))
+    server.listen(1)
+    with socket.create_connection(('127.0.0.1', port), timeout=1) as client:
+        with server.accept()[0] as peer:
+            client.sendall(b'ok')
+            assert peer.recv(2) == b'ok'
+for make in (lambda: socket.socket(socket.AF_UNIX), lambda: socket.socketpair()):
+    try:
+        make()
+    except OSError as e:
+        assert e.errno == errno.EPERM, e
+    else:
+        raise AssertionError('Unix IPC socket allowed')
+with open('/proc/net/route') as routes:
+    assert not any(line.split()[1] == '00000000' for line in list(routes)[1:] if line.split())
+print('isolated-network-ok')
+PY"#);
+        let policy=sandbox::Policy::default().isolated_network().unwrap();
+        let id=runtime.start_native(&script,&policy,Duration::from_secs(10),false).unwrap().id;
+        let s=finished(&runtime,id).await;
+        let out=runtime.read(id,Stream::Stdout,0,4096).await.unwrap();
+        let err=runtime.read(id,Stream::Stderr,0,4096).await.unwrap();
+        assert_eq!(s.exit_code,Some(0),"{s:?}; {out:?}; {err:?}");
+        assert_eq!(out.text.trim(),"isolated-network-ok");
+    }
+
     #[test]
     fn rejects_overlapping_private_data() {
         let dir = tempfile::tempdir().unwrap();

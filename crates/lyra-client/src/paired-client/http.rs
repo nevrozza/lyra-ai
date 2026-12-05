@@ -343,6 +343,7 @@ async fn status(State(state): State<Shared>) -> Result<Json<Value>, ApiError> {
         "workspace_access":access,
         "code_mode_enabled":state.agent_settings.code_mode_enabled(),
         "native_checks_available":super::sandbox::backend().is_ok(),
+        "terminal_isolated_network_available":lyra_workspace::sandbox::isolated_network_available(),
         "projects": projects,
         "client_queue": state.queue.recent(),
         "api_connections": state.api_catalog.view(),
