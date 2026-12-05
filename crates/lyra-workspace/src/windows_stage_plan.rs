@@ -1058,3 +1058,182 @@ fn windows_appcontainer_foundation_stage_exclusive_creation(){
     assert!(!outside.join("new.txt").exists());
     assert!(!first.join("missing").exists());
 }
+
+
+// Test-only deletion of one object selected at baseline capture. The
+// record retains content and native identity, not a complete metadata
+// backup or proof that a later absent pathname was deleted by us.
+#[derive(serde::Serialize,serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeleteRecord{
+    version:u32,
+    root_identity:String,
+    object_identity:crate::windows_acl_recovery::Identity,
+    relative:PathBuf,
+    data:Option<Vec<u8>>,
+}
+struct DeleteBaseline{
+    baseline:EditBaseline,
+    root:usize,
+    record:DeleteRecord,
+}
+impl DeleteBaseline{
+    fn capture(roots:&[crate::remote_fs::Root],root:usize,relative:&Path,directory:bool)->io::Result<Self>{
+        key(relative)?;
+        let selected=roots.get(root).ok_or_else(||refused("Invalid deletion root"))?;
+        let identity=selected.stage_entry_identity_fixture(relative,directory)?;
+        let baseline=EditBaseline::capture(roots)?;
+        let data=baseline.snapshots[root].iter().find(|(path,_)|path==relative)
+            .ok_or_else(||refused("Missing baseline deletion entry"))?.1.clone();
+        if data.is_none()!=directory||selected.stage_entry_identity_fixture(relative,directory)?!=identity{
+            return Err(refused("Baseline deletion identity changed"))
+        }
+        if directory&&baseline.snapshots[root].iter().any(|(path,_)|path!=relative&&path.starts_with(relative)){
+            return Err(refused("Only empty baseline directories can be deleted"))
+        }
+        let record=DeleteRecord{version:1,root_identity:baseline.identities[root].clone(),
+            object_identity:identity,relative:relative.to_path_buf(),data};
+        Ok(Self{baseline,root,record})
+    }
+    fn apply(&self,roots:&[crate::remote_fs::Root],stage:&[Snapshot],backup:&Path,
+        check_access:impl Fn()->io::Result<()>)->io::Result<Change>{
+        use crate::windows_acl_recovery as recovery;
+        if roots.len()!=self.baseline.identities.len(){return Err(refused("Deletion root mapping mismatch"))}
+        check_access()?;
+        let lock=recovery::JournalLock::acquire(backup)?;
+        let mut live=Vec::new();
+        for (root,identity) in roots.iter().zip(&self.baseline.identities){
+            if root.identity()?!=*identity{return Err(refused("Deletion root identity mismatch"))}
+            live.push(root.stage_snapshot_fixture()?);
+        }
+        let mut changes=plan(&self.baseline.snapshots,stage,&live)?;
+        if changes.len()!=1{return Err(refused("Single deletion required"))}
+        let change=changes.pop().unwrap();
+        let before=self.record.data.as_ref().map_or(Entry::Directory,|b|Entry::File(b.clone()));
+        if change.root!=self.root||change.path!=self.record.relative||
+            change.before.as_ref()!=Some(&before)||change.after.is_some(){
+            return Err(refused("Deletion does not match selected baseline entry"))
+        }
+        let encoded=serde_json::to_vec(&self.record).map_err(io::Error::other)?;
+        if encoded.len() as u64>MAX_EDIT_RECORD{return Err(refused("Oversized deletion record"))}
+        let root=&roots[self.root];
+        root.delete_stage_entry_fixture(&self.record.relative,self.record.data.as_deref(),
+            &self.record.object_identity,||lock.publish(&encoded),||{
+                check_access()?;
+                if root.identity()?!=self.record.root_identity{return Err(refused("Deletion root identity mismatch"))}
+                Ok(())
+            })?;
+        Ok(change)
+    }
+}
+
+#[test]
+fn windows_appcontainer_foundation_stage_guarded_deletion(){
+    use std::{fs,cell::Cell};
+    use crate::{remote_fs::Root,windows_acl_recovery as recovery};
+    let temp=tempfile::tempdir().unwrap();
+    let first=temp.path().join("first");
+    let second=temp.path().join("second");
+    let private=temp.path().join("private");
+    let outside=temp.path().join("outside");
+    for dir in [&first,&second,&private,&outside]{fs::create_dir(dir).unwrap();}
+    fs::create_dir(first.join("nested")).unwrap();
+    let target=first.join("nested/remove.txt");
+    let neighbor=first.join("nested/keep.txt");
+    let independent=second.join("data.txt");
+    fs::write(&target,b"remove me").unwrap();
+    fs::write(&neighbor,b"keep").unwrap();
+    fs::write(&independent,b"second").unwrap();
+    fs::write(outside.join("sentinel.txt"),b"private").unwrap();
+    let roots=[Root::capture(&first.canonicalize().unwrap()).unwrap(),Root::capture(&second.canonicalize().unwrap()).unwrap()];
+    let path=Path::new("nested/remove.txt");
+    let baseline=DeleteBaseline::capture(&roots,0,path,false).unwrap();
+    let mut stage=baseline.baseline.snapshots.clone();
+    stage[0].retain(|(p,_)|p!=path);
+    let backup=private.join("delete.json");
+    let parent_acl=recovery::fixture_object_snapshot(&first.join("nested")).unwrap();
+    let keep_acl=recovery::fixture_object_snapshot(&neighbor).unwrap();
+
+    fs::write(&target,b"user changed").unwrap();
+    assert!(baseline.apply(&roots,&stage,&backup,||Ok(())).is_err());
+    assert_eq!(fs::read(&target).unwrap(),b"user changed");
+    assert!(!backup.exists());
+    fs::write(&target,b"remove me").unwrap();
+    let moved=first.join("nested/saved.txt");
+    fs::rename(&target,&moved).unwrap();
+    fs::write(&target,b"remove me").unwrap();
+    assert!(baseline.apply(&roots,&stage,&backup,||Ok(())).is_err());
+    assert_eq!(fs::read(&target).unwrap(),b"remove me");
+    assert!(!backup.exists());
+    fs::remove_file(&target).unwrap();
+    fs::rename(&moved,&target).unwrap();
+    // A real late modification after planning but before target pinning.
+    let checks=Cell::new(0);
+    assert!(baseline.apply(&roots,&stage,&backup,||{
+        checks.set(checks.get()+1);
+        if checks.get()==2{fs::write(&target,b"late edit")?;}
+        Ok(())
+    }).is_err());
+    assert_eq!(checks.get(),2);
+    assert_eq!(fs::read(&target).unwrap(),b"late edit");
+    assert!(!backup.exists());
+    fs::write(&target,b"remove me").unwrap();
+    let writer=fs::OpenOptions::new().write(true).open(&target).unwrap();
+    assert!(baseline.apply(&roots,&stage,&backup,||Ok(())).is_err());
+    assert!(!backup.exists());
+    drop(writer);
+    fs::write(&backup,b"existing intent").unwrap();
+    assert!(baseline.apply(&roots,&stage,&backup,||Ok(())).is_err());
+    assert_eq!(fs::read(&backup).unwrap(),b"existing intent");
+    fs::remove_file(&backup).unwrap();
+    // The final authorization is after publishing the locked intent.
+    checks.set(0);
+    assert!(baseline.apply(&roots,&stage,&backup,||{
+        checks.set(checks.get()+1);
+        if checks.get()==4{Err(refused("deletion access revoked"))}else{Ok(())}
+    }).is_err());
+    assert_eq!(checks.get(),4);
+    assert!(backup.exists());
+    assert_eq!(fs::read(&target).unwrap(),b"remove me");
+    fs::remove_file(&backup).unwrap();
+    fs::write(&independent,b"user edit").unwrap();
+    let change=baseline.apply(&roots,&stage,&backup,||Ok(())).unwrap();
+    assert_eq!(change.before,Some(Entry::File(b"remove me".to_vec())));
+    assert!(change.after.is_none()&&!target.exists());
+    assert_eq!(fs::read(&neighbor).unwrap(),b"keep");
+    assert_eq!(fs::read(&independent).unwrap(),b"user edit");
+    let record:DeleteRecord=serde_json::from_slice(&fs::read(&backup).unwrap()).unwrap();
+    assert_eq!(record.object_identity,baseline.record.object_identity);
+    assert_eq!(record.data,Some(b"remove me".to_vec()));
+    assert_eq!(recovery::fixture_object_snapshot(&first.join("nested")).unwrap(),parent_acl);
+    assert_eq!(recovery::fixture_object_snapshot(&neighbor).unwrap(),keep_acl);
+    assert!(baseline.apply(&roots,&stage,&private.join("replay.json"),||Ok(())).is_err());
+    assert!(!private.join("replay.json").exists());
+
+    // Empty-directory deletion, with late child insertion rejected.
+    let dir=second.join("empty");
+    fs::create_dir(&dir).unwrap();
+    let path=Path::new("empty");
+    let baseline=DeleteBaseline::capture(&roots,1,path,true).unwrap();
+    let mut stage=baseline.baseline.snapshots.clone();
+    stage[1].retain(|(p,_)|p!=path);
+    let backup=private.join("dir.json");
+    let checks=Cell::new(0);
+    assert!(baseline.apply(&roots,&stage,&backup,||{
+        checks.set(checks.get()+1);
+        if checks.get()==2{fs::write(dir.join("user.txt"),b"user")?;}
+        Ok(())
+    }).is_err());
+    assert_eq!(fs::read(dir.join("user.txt")).unwrap(),b"user");
+    assert!(!backup.exists());
+    assert!(DeleteBaseline::capture(&roots,1,path,true).is_err());
+    fs::remove_file(dir.join("user.txt")).unwrap();
+    assert_eq!(baseline.apply(&roots,&stage,&backup,||Ok(())).unwrap().before,Some(Entry::Directory));
+    assert!(!dir.exists());
+    assert!(DeleteBaseline::capture(&roots,0,Path::new("../outside/sentinel.txt"),false).is_err());
+    let alias=first.join("alias.txt");
+    fs::hard_link(outside.join("sentinel.txt"),&alias).unwrap();
+    assert!(DeleteBaseline::capture(&roots,0,Path::new("alias.txt"),false).is_err());
+    fs::remove_file(alias).unwrap();
+    assert_eq!(fs::read(outside.join("sentinel.txt")).unwrap(),b"private");
+}
