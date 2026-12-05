@@ -802,13 +802,7 @@ fn tree_crash_recovery(inherited:bool){
 #[ignore="fixed child payload for restricted terminal pipe fixture"]
 fn windows_terminal_pipe_child(){
     use std::io::{Read,Write};
-    use windows_sys::Win32::System::Threading::SetEvent;
     verify_appcontainer(unsafe{windows_sys::Win32::System::Threading::GetCurrentProcess()}).unwrap();
-    // A numeric handle is process-relative. An unrelated child object
-    // could have the same number. Only signaling the actual parent event
-    // proves a leak; the parent must independently observe its state.
-    let sentinel=std::env::var("LYRA_PIPE_SENTINEL").unwrap().parse::<usize>().unwrap() as HANDLE;
-    let _=unsafe{SetEvent(sentinel)};
     use windows_sys::Win32::{
         System::Console::{GetStdHandle,STD_INPUT_HANDLE,STD_OUTPUT_HANDLE,STD_ERROR_HANDLE},
         Storage::FileSystem::{GetFileType,FILE_TYPE_PIPE},
@@ -816,7 +810,8 @@ fn windows_terminal_pipe_child(){
     // Distinct exit codes remain observable even if all streams are broken.
     for (which,code) in [(STD_INPUT_HANDLE,61),(STD_OUTPUT_HANDLE,62),(STD_ERROR_HANDLE,63)]{
         let handle=unsafe{GetStdHandle(which)};
-        if handle.is_null()||unsafe{GetFileType(handle)}!=FILE_TYPE_PIPE{std::process::exit(code)}
+        if handle.is_null()||handle==windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE||
+            unsafe{GetFileType(handle)}!=FILE_TYPE_PIPE{std::process::exit(code)}
     }
     let mut out=io::stdout().lock();
     let mut err=io::stderr().lock();
@@ -827,6 +822,23 @@ fn windows_terminal_pipe_child(){
     assert_eq!(input,b"hello terminal\nsecond line\n");
     out.write_all(b"LYRA_STDOUT_DONE\n").unwrap();out.flush().unwrap();
     err.write_all(b"LYRA_STDERR_DONE\n").unwrap();err.flush().unwrap();
+    std::process::exit(42);
+}
+#[test]
+#[ignore="fixed negative handle-inheritance probe; may terminate with STATUS_INVALID_HANDLE"]
+fn windows_terminal_handle_probe(){
+    use std::io::Write;
+    use windows_sys::Win32::System::Threading::SetEvent;
+    verify_appcontainer(unsafe{windows_sys::Win32::System::Threading::GetCurrentProcess()}).unwrap();
+    let sentinel=std::env::var("LYRA_PIPE_SENTINEL").unwrap().parse::<usize>().unwrap() as HANDLE;
+    // The marker must reach the host before the deliberate negative
+    // operation. On Windows invalid handles can raise STATUS_INVALID_HANDLE
+    // rather than returning FALSE. Isolate that behavior from the I/O test.
+    io::stdout().write_all(b"LYRA_HANDLE_PROBE_READY\n").unwrap();
+    io::stdout().flush().unwrap();
+    // A child handle with the same numeric value might refer to a different
+    // object; only the real parent event's state is the leak assertion.
+    let _=unsafe{SetEvent(sentinel)};
     std::process::exit(42);
 }
 #[test]
@@ -866,7 +878,7 @@ fn windows_appcontainer_foundation_terminal_pipes(){
     let event=unsafe{CreateEventW(ptr::null(),1,0,ptr::null())};
     assert!(!event.is_null());
     let event=Handle(event);
-    inheritable(event.0,true).unwrap();
+    inheritable(event.0,false).unwrap();
     let sentinel=(event.0 as usize).to_string();
     let env=environment(&[
         ("LOCALAPPDATA",local.as_os_str()),("LYRA_PIPE_SENTINEL",OsStr::new(&sentinel)),
@@ -928,8 +940,28 @@ fn windows_appcontainer_foundation_terminal_pipes(){
     assert!(err.windows(b"LYRA_STDERR_DONE".len()).any(|w|w==b"LYRA_STDERR_DONE"));
     assert!(!out.windows(b"LYRA_STDERR_READY".len()).any(|w|w==b"LYRA_STDERR_READY"));
     assert!(!err.windows(b"LYRA_STDOUT_READY".len()).any(|w|w==b"LYRA_STDOUT_READY"));
-    assert_eq!(unsafe{WaitForSingleObject(event.0,0)},258,"host sentinel event was signaled");
     drop(child);
+
+    // Independent negative probe: a denied handle operation must not
+    // interrupt the positive stream/EOF test above. Make the unrelated
+    // event inheritable only for this launch, not for the entire fixture.
+    inheritable(event.0,true).unwrap();
+    let (mut probe,host)=start("windows_terminal_handle_probe");
+    inheritable(event.0,false).unwrap();
+    let HostStdio{input,output,error}=host;
+    drop(input);
+    let (probe_ready,probe_done)=drain(output,b"LYRA_HANDLE_PROBE_READY");
+    let (_unused,probe_err)=drain(error,b"not expected");
+    probe_ready.recv_timeout(Duration::from_secs(10)).expect("handle probe did not reach negative operation");
+    let exit=probe.wait(5000).unwrap();
+    assert!(matches!(exit,42|0xc0000008),"unexpected handle probe exit {exit:#010x}");
+    assert_eq!(probe.stop_and_wait(Duration::from_secs(5)).unwrap(),exit);
+    probe_done.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+    probe_err.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+    // Even if SetEvent returned success on an unrelated child object, the
+    // deliberately inheritable real host event must remain unsignaled.
+    assert_eq!(unsafe{WaitForSingleObject(event.0,0)},258,"host sentinel event was signaled");
+    drop(probe);
 
     let (mut child,host)=start("windows_terminal_stop_child");
     let HostStdio{input,output,error}=host;
