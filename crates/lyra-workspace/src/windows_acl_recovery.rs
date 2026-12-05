@@ -395,8 +395,11 @@ fn collect_tree(roots:&[PathBuf],journal:&Path,allow_inherited:bool)->io::Result
     Ok((roots,pinned))
 }
 
-pub(super) fn grant_tree(roots:&[PathBuf],journal:&Path,sid_text:&str,allow_inherited:bool,mut after_apply:impl FnMut(usize))->io::Result<()>{
+pub(super) fn grant_tree(roots:&[PathBuf],journal:&Path,sid_text:&str,allow_inherited:bool,after_apply:impl FnMut(usize))->io::Result<()>{
     let lock=JournalLock::acquire(journal)?;
+    grant_tree_locked(roots,&lock,sid_text,allow_inherited,after_apply)
+}
+fn grant_tree_locked(roots:&[PathBuf],lock:&JournalLock,sid_text:&str,allow_inherited:bool,mut after_apply:impl FnMut(usize))->io::Result<()>{
     let (roots,pinned)=collect_tree(roots,&lock.path,allow_inherited)?;
     // SetSecurityInfo can upgrade a legacy descriptor to the automatic
     // inheritance model (0x0400) even without propagating child ACEs.
@@ -474,6 +477,9 @@ fn tree_set(p:&Pinned,e:&TreeEntry,acl:&Acl,allow_inherited:bool)->io::Result<()
 }
 pub(super) fn recover_tree(roots:&[PathBuf],journal:&Path,allow_inherited:bool)->io::Result<()>{
     let lock=JournalLock::acquire(journal)?;
+    recover_tree_locked(roots,&lock,allow_inherited)
+}
+fn recover_tree_locked(roots:&[PathBuf],lock:&JournalLock,allow_inherited:bool)->io::Result<()>{
     let record:TreeRecord=serde_json::from_slice(&load_data(&lock.path)?).map_err(io::Error::other)?;
     if record.version!=3||record.allow_inherited!=allow_inherited||record.entries.is_empty()||record.entries.len()>MAX_TREE_OBJECTS{return Err(denied("Invalid tree recovery record"))}
     let (roots,pinned)=collect_tree(roots,&lock.path,allow_inherited)?;
@@ -500,6 +506,25 @@ pub(super) fn recover_tree(roots:&[PathBuf],journal:&Path,allow_inherited:bool)-
         if !tree_matches(p,e,&e.before,allow_inherited)?{return Err(tree_mismatch(p,e,&e.before,"Tree restoration verification failed"))}
     }
     fs::remove_file(&lock.path)
+}
+
+// A cooperating supervisor owns this lease for the complete job lifetime.
+// Existing standalone recovery cannot open its journal lock while held.
+// Deliberately no Drop recovery: unwinding or an uncertain stop must not
+// mutate ACLs without first establishing that the job is empty.
+// The caller must enforce that precondition before calling restore.
+pub(super) struct TreeLease{
+    lock:JournalLock,roots:Vec<PathBuf>,allow_inherited:bool,
+}
+impl TreeLease{
+    pub(super) fn acquire(roots:&[PathBuf],journal:&Path,sid:&str,allow_inherited:bool)->io::Result<Self>{
+        let lock=JournalLock::acquire(journal)?;
+        grant_tree_locked(roots,&lock,sid,allow_inherited,|_|{})?;
+        Ok(Self{lock,roots:roots.to_vec(),allow_inherited})
+    }
+    pub(super) fn restore(&self)->io::Result<()>{
+        recover_tree_locked(&self.roots,&self.lock,self.allow_inherited)
+    }
 }
 
 // Fixture preparation ONLY: explicitly construct a protected DACL with

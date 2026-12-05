@@ -160,6 +160,35 @@ fn pipes()->io::Result<(HostStdio,ChildStdio)>{
 impl ChildStdio{
     fn handles(&self)->[HANDLE;3]{[self.input.as_raw_handle(),self.output.as_raw_handle(),self.error.as_raw_handle()]}
 }
+// Test-only session: field order drops the child/job before releasing the
+// journal lease on error. Normal completion explicitly drains the job and
+// verifies restoration; Drop never tries to restore ACLs. A surviving
+// journal after abnormal termination still needs confirmed job death.
+struct JobTreeSession{
+    child:Child,
+    lease:crate::windows_acl_recovery::TreeLease,
+}
+impl JobTreeSession{
+    fn start(profile:&Profile,exe:&Path,line:&OsStr,cwd:&Path,env:&[u16],stdio:Option<ChildStdio>,
+        roots:&[std::path::PathBuf],journal:&Path,inherited:bool)->io::Result<Self>{
+        let lease=crate::windows_acl_recovery::TreeLease::acquire(roots,journal,&profile.sid_string()?,inherited)?;
+        // A failed launch leaves the write-ahead record available; do not
+        // discard it or guess whether cleanup completed in an error path.
+        let child=launch_scoped(profile,exe,line,cwd,env,stdio)?;
+        Ok(Self{child,lease})
+    }
+    fn restore_after_empty(&self)->io::Result<()>{
+        if self.child.active_processes()?!=0{
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied,"Cannot restore tree ACLs while the job is active"))
+        }
+        self.lease.restore()
+    }
+    fn finish(mut self,timeout:std::time::Duration)->io::Result<u32>{
+        let status=self.child.stop_and_wait(timeout)?;
+        self.restore_after_empty()?;
+        Ok(status)
+    }
+}
 struct Child{job:Handle,process:Option<Handle>}
 impl Child{
     fn wait(&self,timeout_ms:u32)->io::Result<u32>{
@@ -658,7 +687,7 @@ fn windows_acl_tree_reader(){
     for (index,root) in roots.iter().enumerate(){
         let dir=root.join("nested");
         let target=dir.join("allowed.txt");
-        if mode=="granted"{
+        if mode=="granted"||mode=="live"{
             assert!(fs::read_dir(root).unwrap().any(|e|e.unwrap().file_name()=="nested"));
             assert!(fs::read_dir(&dir).unwrap().any(|e|e.unwrap().file_name()=="allowed.txt"));
             assert_eq!(fs::read(&target).unwrap(),if index==0{b"first".as_slice()}else{b"second".as_slice()});
@@ -674,6 +703,16 @@ fn windows_acl_tree_reader(){
     let outside=std::env::var_os("LYRA_TREE_OUTSIDE").unwrap();
     let journal=std::env::var_os("LYRA_TREE_JOURNAL").unwrap();
     for private in [outside,journal]{assert!(fs::read(&private).is_err());}
+    if mode=="live"{
+        // Parent has already demonstrated read access to both roots.
+        // A real descendant remains alive in the same job; its output
+        // marker proves that both job members reached running state.
+        let descendant=std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored","--exact","windows_appcontainer::windows_terminal_descendant_child","--test-threads=1","--nocapture"])
+            .spawn().unwrap();
+        drop(descendant);
+        loop{std::thread::sleep(std::time::Duration::from_secs(1));}
+    }
     std::process::exit(42);
 }
 
@@ -758,15 +797,16 @@ fn tree_crash_recovery(inherited:bool){
     }
     let outside_acl=recovery::fixture_object_snapshot(&outside).unwrap();
     let parent_acl=recovery::fixture_object_snapshot(temp.path()).unwrap();
+    let reader_env=|mode:&str|environment(&[
+        ("LOCALAPPDATA",local.as_os_str()),
+        ("LYRA_TREE_FIRST",roots[0].as_os_str()),("LYRA_TREE_SECOND",roots[1].as_os_str()),
+        ("LYRA_TREE_JOURNAL",journal.as_os_str()),("LYRA_TREE_OUTSIDE",outside.as_os_str()),
+        ("LYRA_TREE_MODE",OsStr::new(mode)),
+        ("SystemRoot",system.as_os_str()),("WINDIR",system.as_os_str()),
+    ]).unwrap();
+    let line=format!("\"{}\" --ignored --exact windows_appcontainer::windows_acl_tree_reader --test-threads=1 --nocapture",exe.display());
     let run=|mode:&str|{
-        let env=environment(&[
-            ("LOCALAPPDATA",local.as_os_str()),
-            ("LYRA_TREE_FIRST",roots[0].as_os_str()),("LYRA_TREE_SECOND",roots[1].as_os_str()),
-            ("LYRA_TREE_JOURNAL",journal.as_os_str()),("LYRA_TREE_OUTSIDE",outside.as_os_str()),
-            ("LYRA_TREE_MODE",OsStr::new(mode)),
-            ("SystemRoot",system.as_os_str()),("WINDIR",system.as_os_str()),
-        ]).unwrap();
-        let line=format!("\"{}\" --ignored --exact windows_appcontainer::windows_acl_tree_reader --test-threads=1",exe.display());
+        let env=reader_env(mode);
         let child=launch(&profile,&exe,OsStr::new(&line),&runner,&env).unwrap();
         assert_eq!(child.wait(30000).unwrap(),42,"tree reader {mode} failed");
     };
@@ -806,6 +846,61 @@ fn tree_crash_recovery(inherited:bool){
     assert!(!journal.exists());
     run("revoked");
     assert_eq!(fs::read(&outside).unwrap(),b"outside");
+    assert_eq!(recovery::fixture_object_snapshot(&outside).unwrap(),outside_acl);
+    // Exercise the new combined session, separately from the earlier
+    // standalone grant/recovery tests, on both strict and inherited trees.
+    use std::{io::{Read,BufRead,BufReader},sync::mpsc,time::Duration};
+    let session=JobTreeSession::start(&profile,&exe,OsStr::new(&line),&runner,&reader_env("granted"),
+        None,&roots,&journal,inherited).unwrap();
+    assert!(journal.exists());
+    assert_eq!(session.child.wait(30000).unwrap(),42);
+    assert_eq!(session.finish(Duration::from_secs(5)).unwrap(),42);
+    assert!(!journal.exists());
+    assert_eq!(recovery::tree_snapshot(&roots,&journal,inherited).unwrap(),before);
+    run("revoked");
+
+    let (host,stdio)=pipes().unwrap();
+    let session=JobTreeSession::start(&profile,&exe,OsStr::new(&line),&runner,&reader_env("live"),
+        Some(stdio),&roots,&journal,inherited).unwrap();
+    let HostStdio{input,output,error}=host;
+    let (ready_tx,ready)=mpsc::sync_channel(1);
+    let (done_tx,done)=mpsc::sync_channel(1);
+    std::thread::spawn(move||{
+        let mut reader=BufReader::new(output);
+        let result=(||->io::Result<()>{
+            let mut line=String::new();
+            while reader.read_line(&mut line)?!=0{
+                if line.contains("LYRA_STOP_READY"){let _=ready_tx.try_send(());}
+                line.clear();
+            }
+            Ok(())
+        })();
+        let _=done_tx.send(result);
+    });
+    let (err_tx,err_done)=mpsc::sync_channel(1);
+    std::thread::spawn(move||{
+        let mut bytes=Vec::new();
+        let result=error.take(1024*1024+1).read_to_end(&mut bytes).map(|_|bytes);
+        let _=err_tx.send(result);
+    });
+    ready.recv_timeout(Duration::from_secs(10)).expect("live tree reader and descendant did not start");
+    assert!(session.child.active_processes().unwrap()>=2);
+    let active_acl=recovery::tree_snapshot(&roots,&journal,inherited).unwrap();
+    assert_eq!(before.iter().zip(&active_acl).filter(|(a,b)|a!=b).count(),6);
+    let early=session.restore_after_empty().unwrap_err();
+    assert_eq!(early.kind(),io::ErrorKind::PermissionDenied);
+    let busy=recovery::recover_tree(&roots,&journal,inherited).unwrap_err();
+    assert_eq!(busy.raw_os_error(),Some(32),"expected journal sharing violation: {busy}");
+    assert!(journal.exists());
+    assert_eq!(recovery::tree_snapshot(&roots,&journal,inherited).unwrap(),active_acl);
+    assert_eq!(session.finish(Duration::from_secs(5)).unwrap(),1);
+    drop(input);
+    done.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+    let errors=err_done.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+    assert!(errors.len()<=1024*1024);
+    assert!(!journal.exists());
+    assert_eq!(recovery::tree_snapshot(&roots,&journal,inherited).unwrap(),before);
+    run("revoked");
     assert_eq!(recovery::fixture_object_snapshot(&outside).unwrap(),outside_acl);
     assert_eq!(recovery::fixture_object_snapshot(temp.path()).unwrap(),parent_acl);
 }
