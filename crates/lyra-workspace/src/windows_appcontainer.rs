@@ -7,12 +7,12 @@ use windows_sys::Win32::{
         Authorization::ConvertSidToStringSidW,
         Isolation::{CreateAppContainerProfile,DeleteAppContainerProfile}},
     System::{
-        JobObjects::{AssignProcessToJobObject,CreateJobObjectW,SetInformationJobObject,QueryInformationJobObject,TerminateJobObject,JobObjectBasicAccountingInformation,JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+        JobObjects::{IsProcessInJob,CreateJobObjectW,SetInformationJobObject,QueryInformationJobObject,TerminateJobObject,JobObjectBasicAccountingInformation,JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
             JobObjectExtendedLimitInformation,JOBOBJECT_EXTENDED_LIMIT_INFORMATION,JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE},
         Threading::{CreateProcessW,DeleteProcThreadAttributeList,InitializeProcThreadAttributeList,
             UpdateProcThreadAttribute,GetExitCodeProcess,OpenProcessToken,ResumeThread,TerminateProcess,
             WaitForSingleObject,CREATE_NO_WINDOW,CREATE_SUSPENDED,CREATE_UNICODE_ENVIRONMENT,
-            EXTENDED_STARTUPINFO_PRESENT,PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,PROC_THREAD_ATTRIBUTE_HANDLE_LIST,STARTF_USESTDHANDLES,
+            EXTENDED_STARTUPINFO_PRESENT,PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,PROC_THREAD_ATTRIBUTE_HANDLE_LIST,PROC_THREAD_ATTRIBUTE_JOB_LIST,STARTF_USESTDHANDLES,
             PROCESS_INFORMATION,STARTUPINFOEXW,LPPROC_THREAD_ATTRIBUTE_LIST},
     },
 };
@@ -207,6 +207,9 @@ fn launch(profile:&Profile,exe:&Path,command_line:&OsStr,cwd:&Path,environment:&
     launch_scoped(profile,exe,command_line,cwd,environment,None)
 }
 fn launch_scoped(profile:&Profile,exe:&Path,command_line:&OsStr,cwd:&Path,environment:&[u16],stdio:Option<ChildStdio>)->io::Result<Child>{
+    launch_checked(profile,exe,command_line,cwd,environment,stdio,|_|Ok(()))
+}
+fn launch_checked(profile:&Profile,exe:&Path,command_line:&OsStr,cwd:&Path,environment:&[u16],stdio:Option<ChildStdio>,before_resume:impl FnOnce(u32)->io::Result<()>)->io::Result<Child>{
     if environment.len()<2||!environment.ends_with(&[0,0]){
         return Err(io::Error::other("Expected explicit double-NUL environment"))
     }
@@ -215,7 +218,20 @@ fn launch_scoped(profile:&Profile,exe:&Path,command_line:&OsStr,cwd:&Path,enviro
     let mut line=wide(command_line)?;
     let mut caps=SECURITY_CAPABILITIES{AppContainerSid:profile.sid,Capabilities:ptr::null_mut(),CapabilityCount:0,Reserved:0};
     let mut inherited=stdio.as_ref().map(ChildStdio::handles);
-    let attrs=Attributes::new(if stdio.is_some(){2}else{1})?;
+    let job=unsafe{CreateJobObjectW(ptr::null(),ptr::null())};
+    if job.is_null(){return Err(io::Error::last_os_error())}
+    let job=Handle(job);
+    let mut limits=JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    limits.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    check(unsafe{SetInformationJobObject(job.0,JobObjectExtendedLimitInformation,ptr::from_ref(&limits).cast(),size_of_val(&limits) as u32)})?;
+    // Never inherit the job handle: the creator must own its lifetime.
+    inheritable(job.0,false)?;
+    // The kernel assigns this single job during CreateProcessW. No
+    // post-creation AssignProcessToJobObject fallback is allowed.
+    let mut jobs=[job.0];
+    let attrs=Attributes::new(if stdio.is_some(){3}else{2})?;
+    stage(unsafe{UpdateProcThreadAttribute(attrs.list,0,PROC_THREAD_ATTRIBUTE_JOB_LIST as usize,
+        jobs.as_mut_ptr().cast(),size_of_val(&jobs),ptr::null_mut(),ptr::null_mut())},"UpdateProcThreadAttribute(JOB_LIST)")?;
     check(unsafe{UpdateProcThreadAttribute(attrs.list,0,PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES as usize,
         ptr::from_mut(&mut caps).cast(),size_of::<SECURITY_CAPABILITIES>(),ptr::null_mut(),ptr::null())})?;
     let mut startup=STARTUPINFOEXW::default();
@@ -228,12 +244,6 @@ fn launch_scoped(profile:&Profile,exe:&Path,command_line:&OsStr,cwd:&Path,enviro
         startup.StartupInfo.hStdInput=handles[0];startup.StartupInfo.hStdOutput=handles[1];startup.StartupInfo.hStdError=handles[2];
     }
 
-    let job=unsafe{CreateJobObjectW(ptr::null(),ptr::null())};
-    if job.is_null(){return Err(io::Error::last_os_error())}
-    let job=Handle(job);
-    let mut limits=JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-    limits.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    check(unsafe{SetInformationJobObject(job.0,JobObjectExtendedLimitInformation,ptr::from_ref(&limits).cast(),size_of_val(&limits) as u32)})?;
     let mut info=PROCESS_INFORMATION::default();
     stage(unsafe{CreateProcessW(exe.as_ptr(),line.as_mut_ptr(),ptr::null(),ptr::null(),i32::from(stdio.is_some()),
         CREATE_SUSPENDED|CREATE_NO_WINDOW|CREATE_UNICODE_ENVIRONMENT|EXTENDED_STARTUPINFO_PRESENT,
@@ -244,11 +254,14 @@ fn launch_scoped(profile:&Profile,exe:&Path,command_line:&OsStr,cwd:&Path,enviro
     drop(stdio);
     let child=Child{job,process:Some(Handle(info.hProcess))};
     let thread=Handle(info.hThread);
-    // Verify token and attach job BEFORE any payload instruction executes.
+    // Verify both the token and membership in our exact job before resume.
     let process=child.process.as_ref().unwrap().0;
     verify_appcontainer(process).map_err(|e|io::Error::other(format!("Verify AppContainer token: {e}")))?;
     verify_profile_sid(process,profile)?;
-    stage(unsafe{AssignProcessToJobObject(child.job.0,process)},"AssignProcessToJobObject")?;
+    let mut member=0;
+    stage(unsafe{IsProcessInJob(process,child.job.0,&mut member)},"IsProcessInJob")?;
+    if member==0{return Err(io::Error::other("Process was not assigned to its job at creation"))}
+    before_resume(info.dwProcessId)?;
     if unsafe{ResumeThread(thread.0)}!=1{return Err(io::Error::other("Unexpected suspended-thread state"))}
     Ok(child)
 }
@@ -984,4 +997,95 @@ fn windows_appcontainer_foundation_terminal_pipes(){
     // Prove the sentinel was a real working event, not an invalid handle.
     assert_ne!(unsafe{SetEvent(event.0)},0);
     assert_eq!(unsafe{WaitForSingleObject(event.0,0)},WAIT_OBJECT_0);
+}
+
+
+#[test]
+#[ignore="host supervisor fixture; terminated externally before payload resume"]
+fn windows_terminal_creation_crash_supervisor(){
+    use std::{io::Write,path::PathBuf,time::Duration};
+    let runner=PathBuf::from(std::env::var_os("LYRA_CREATION_RUNNER").unwrap());
+    let name=std::env::var("LYRA_CREATION_PROFILE").unwrap();
+    let profile=Profile::new(&name).unwrap();
+    let exe=runner.join("reader.exe");
+    let system=PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+    let local=std::env::var_os("LOCALAPPDATA").unwrap();
+    fixture_acl(&system,&runner,&["/grant",&format!("*{}:(OI)(CI)RX",profile.sid_string().unwrap())]);
+    let env=environment(&[("LOCALAPPDATA",local.as_os_str()),
+        ("SystemRoot",system.as_os_str()),("WINDIR",system.as_os_str())]).unwrap();
+    let line=format!("\"{}\" --ignored --exact windows_appcontainer::windows_terminal_never_resume_child --test-threads=1",exe.display());
+    let _child=launch_checked(&profile,&exe,OsStr::new(&line),&runner,&env,None,|pid|{
+        // At this exact point the process exists, is verified as a member
+        // of the job and has not been resumed. Keep the sole job handle
+        // in this supervisor; the external test opens only a process handle.
+        println!("LYRA_CREATED_PID={pid}");
+        io::stdout().flush()?;
+        std::thread::sleep(Duration::from_secs(30));
+        Err(io::Error::other("supervisor was not terminated by test"))
+    }).unwrap();
+    panic!("suspended payload must not be resumed");
+}
+
+#[test]
+#[ignore="payload must remain suspended in the creation crash fixture"]
+fn windows_terminal_never_resume_child(){
+    std::process::exit(99);
+}
+
+#[test]
+fn windows_appcontainer_foundation_job_creation_crash(){
+    use std::{fs,io::{BufRead,BufReader},process::{Command,Stdio},sync::mpsc,time::Duration};
+    use windows_sys::Win32::System::Threading::{OpenProcess,PROCESS_SYNCHRONIZE,PROCESS_TERMINATE,PROCESS_QUERY_LIMITED_INFORMATION};
+    struct Supervisor(std::process::Child);
+    impl Drop for Supervisor{
+        fn drop(&mut self){let _=self.0.kill();let _=self.0.wait();}
+    }
+    struct Cleanup(Vec<u16>);
+    impl Drop for Cleanup{
+        fn drop(&mut self){unsafe{DeleteAppContainerProfile(self.0.as_ptr());}}
+    }
+    let temp=tempfile::Builder::new().prefix("lyra-ac-create-").tempdir().unwrap();
+    let runner=temp.path().join("runner");
+    fs::create_dir(&runner).unwrap();
+    fs::copy(std::env::current_exe().unwrap(),runner.join("reader.exe")).unwrap();
+    let name=format!("Lyra.Create.{}.{}",std::process::id(),temp.path().file_name().unwrap().to_string_lossy());
+    let _cleanup=Cleanup(wide(&name).unwrap());
+    let mut supervisor=Supervisor(Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored","--exact","windows_appcontainer::windows_terminal_creation_crash_supervisor","--test-threads=1","--nocapture"])
+        .env("LYRA_CREATION_RUNNER",&runner).env("LYRA_CREATION_PROFILE",&name)
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().unwrap());
+    let stdout=supervisor.0.stdout.take().unwrap();
+    let (tx,rx)=mpsc::sync_channel(1);
+    std::thread::spawn(move||{
+        for line in BufReader::new(stdout).lines(){
+            let Ok(line)=line else{break};
+            // The test harness may prefix the first payload line.
+            if let Some((_,pid))=line.split_once("LYRA_CREATED_PID="){
+                let _=tx.send(pid.trim().parse::<u32>());break
+            }
+        }
+    });
+    let pid=rx.recv_timeout(Duration::from_secs(20)).expect("supervisor did not report suspended process").unwrap();
+    let process=unsafe{OpenProcess(PROCESS_SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION|PROCESS_TERMINATE,0,pid)};
+    assert!(!process.is_null(),"open suspended process: {}",io::Error::last_os_error());
+    // Emergency fixture cleanup only if a regression leaves an orphan.
+    struct Payload(Handle);
+    impl Drop for Payload{
+        fn drop(&mut self){
+            if unsafe{WaitForSingleObject(self.0.0,0)}==258{
+                unsafe{TerminateProcess(self.0.0,1);WaitForSingleObject(self.0.0,5000);}
+            }
+        }
+    }
+    let payload=Payload(Handle(process));
+    assert_eq!(unsafe{WaitForSingleObject(payload.0.0,0)},258,"payload exited before supervisor termination");
+    // Real OS termination, without any Rust destructor in the supervisor.
+    // The parent holds a process handle, not a job handle.
+    supervisor.0.kill().unwrap();
+    supervisor.0.wait().unwrap();
+    assert_eq!(unsafe{WaitForSingleObject(payload.0.0,10000)},WAIT_OBJECT_0,
+        "closing the creator's job handle did not terminate suspended payload");
+    let mut status=0;
+    check(unsafe{GetExitCodeProcess(payload.0.0,&mut status)}).unwrap();
+    assert_ne!(status,99,"payload unexpectedly ran");
 }
