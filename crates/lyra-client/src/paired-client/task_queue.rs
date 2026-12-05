@@ -26,9 +26,27 @@ fn compact_timeline(rows:&mut [Value],limit:usize){
             if fields.remove("preview").is_some(){fields.insert("preview_truncated".into(),json!(true));}
             if fields.remove("result").is_some(){fields.insert("result_truncated".into(),json!(true));}
             if fields.remove("body").is_some(){fields.insert("body_truncated".into(),json!(true));}
+            if let Some(terminal)=fields.get_mut("terminal").and_then(Value::as_object_mut){
+                for (tail,clipped) in [("stdout_tail","stdout_clipped"),("stderr_tail","stderr_clipped")]{if terminal.remove(tail).is_some(){terminal.insert(clipped.into(),json!(true));}}
+                if terminal.remove("command").is_some(){terminal.insert("command_clipped".into(),json!(true));}
+            }
         }
         size=size.saturating_sub(before).saturating_add(row.to_string().len());
     }
+}
+fn merge_terminal_previews(rows:&mut [Value],old:&[Value]){
+    let by_id:BTreeMap<_,_>=old.iter().filter_map(|r|Some((r["id"].as_str()?,r.get("terminal")?))).collect();
+    for row in rows{if row["name"]=="terminal_exec"{if let Some(value)=row["id"].as_str().and_then(|id|by_id.get(id)){row["terminal"]=(**value).clone();}}}
+}
+fn attach_terminal_preview(rows:&mut [Value],call:&str,preview:&Value)->bool{
+    let Some(approval)=preview["approval_id"].as_str().filter(|id|project_id(id))else{return false};
+    if call.is_empty(){return false}
+    let matches=|r:&Value|r["name"]=="terminal_exec"&&r["call_id"].as_str()==Some(call);
+    let index=rows.iter().position(|r|matches(r)&&r["terminal"]["approval_id"].as_str()==Some(approval)).or_else(||{
+        let mut pending=rows.iter().enumerate().filter(|(_,r)|matches(r)&&r["phase"]=="executing"&&r["terminal"].is_null());
+        let first=pending.next()?.0;pending.next().is_none().then_some(first)
+    });
+    if let Some(i)=index{rows[i]["terminal"]=preview.clone();true}else{false}
 }
 fn bounded_preview(value:&str,limit:usize)->(&str,bool){
     let end=value.floor_char_boundary(value.len().min(limit));
@@ -109,6 +127,10 @@ fn move_legacy_history(directory:&Path,task:&mut Task,prefer_existing:bool)->io:
 fn settle_preview_rows(rows:&mut [Value]){
     for row in rows{
         if row["kind"]!="thinking"&&row["kind"]!="text"&&row["phase"]!="returned"{row["status"]=json!("unknown");}
+        if let Some(terminal)=row.get_mut("terminal").and_then(Value::as_object_mut){
+            if terminal.get("status")==Some(&json!("running")){terminal.insert("status".into(),json!("unknown"));}
+            terminal.remove("approval_id");
+        }
     }
 }
 fn invalid(s:impl Into<String>)->io::Error { io::Error::other(s.into()) }
@@ -525,6 +547,9 @@ impl Queue {
         let (text,t)=bounded_preview(text,MAX_LIVE_TEXT);
         let (reasoning,r)=bounded_preview(reasoning,MAX_LIVE_REASONING);
         let mut timeline=ui_tools.to_vec();
+        // The native reactor owns console snapshots; later Pi snapshots
+        // must not erase or roll them back when the model reasons/returns.
+        if let Some(old)=live.get(id){merge_terminal_previews(&mut timeline,&old.ui_tools);}
         compact_timeline(&mut timeline,MAX_TIMELINE_BYTES);
         let last_checkpoint=live.get(id).and_then(|p|p.last_checkpoint);
         let checkpoint_error=live.get(id).and_then(|p|p.checkpoint_error.clone());
@@ -536,6 +561,20 @@ impl Queue {
             }
         }
         live.insert(id.into(),progress);
+    }
+    /// Display-only update from the Client terminal reactor. Bind to the
+    /// exact admitted tool row on first update, then to its unique approval.
+    pub(super) fn update_terminal_preview(&self,id:&str,call:&str,preview:&Value){
+        let Ok(data)=self.data.lock() else{return};
+        if !data.batches.iter().any(|b|b.tasks.iter().any(|t|t.id==id&&t.phase==Phase::Running&&t.remote_project_id.is_none())){return}
+        let Ok(mut live)=self.live.lock() else{return};
+        let Some(progress)=live.get_mut(id)else{return};
+        if !attach_terminal_preview(&mut progress.ui_tools,call,preview){return}
+        compact_timeline(&mut progress.ui_tools,MAX_TIMELINE_BYTES);
+        if progress.last_checkpoint.is_none_or(|t|t.elapsed()>=HISTORY_CHECKPOINT_INTERVAL){
+            progress.last_checkpoint=Some(std::time::Instant::now());
+            progress.checkpoint_error=checkpoint_history(&self.history_dir,id,progress).err().map(|e|e.to_string());
+        }
     }
     // Caller holds the data lock (same ordering as progress publishing).
     fn saved_previews(&self,id:&str)->Vec<Value>{
@@ -1356,6 +1395,43 @@ mod tests{
         assert_eq!(rows.len(),24);
         for (i,row) in rows.iter().enumerate(){assert_eq!(row["id"],json!(i));assert_eq!(row["status"],"ok");}
         assert!(rows[0]["preview_truncated"]==true);
+    }
+    #[test]fn terminal_previews_follow_exact_launch_and_survive_pi_updates(){
+        let mut rows=vec![json!({"id":"a","kind":"tool","name":"terminal_exec","call_id":"c","phase":"executing","status":"pending"})];
+        let first=json!({"approval_id":"a".repeat(32),"status":"running","stdout_tail":"one"});
+        assert!(!attach_terminal_preview(&mut rows,"wrong",&first));
+        assert!(attach_terminal_preview(&mut rows,"c",&first));
+        let mut next=vec![json!({"id":"a","kind":"tool","name":"terminal_exec","call_id":"c","phase":"returned","status":"ok"}),json!({"id":"b","kind":"thinking","body":"next"})];
+        merge_terminal_previews(&mut next,&rows);
+        assert_eq!(next[0]["terminal"]["stdout_tail"],"one");
+        let done=json!({"approval_id":"a".repeat(32),"status":"exited","exit_code":0,"stdout_tail":"two"});
+        assert!(attach_terminal_preview(&mut next,"c",&done));assert_eq!(next[0]["terminal"]["stdout_tail"],"two");
+        assert!(!attach_terminal_preview(&mut next,"c",&json!({"approval_id":"b".repeat(32)})));
+        settle_preview_rows(&mut next);assert!(next[0]["terminal"]["approval_id"].is_null());assert_eq!(next[0]["terminal"]["status"],"exited");
+    }
+    #[test]fn terminal_preview_updates_live_chat_and_survives_history_reload(){
+        let dir=tempfile::tempdir().unwrap();let q=Queue::open(dir.path()).unwrap();
+        let batch=input();let p=batch.client_project_id.clone();let node=batch.tasks[0].node_id.clone();
+        let initial=q.enqueue(batch).unwrap();
+        let chat=initial["tasks"][0]["chat_id"].as_str().unwrap().to_owned();
+        let work=q.claim_pi(&node,&BTreeSet::from([p.clone()]),&["test".into()],|_,_|true).unwrap().unwrap();
+        let mut rows=vec![json!({"id":"launch","kind":"tool","name":"terminal_exec","call_id":"c","phase":"executing","status":"pending"})];
+        q.publish_work_preview(&work.id,&node,"","",&[],&rows,None,None);
+        let mut preview=json!({"approval_id":"a".repeat(32),"status":"running","stdout_tail":"private console"});
+        q.update_terminal_preview(&work.id,"c",&preview);
+        assert_eq!(q.read_chat(&p,Some(&chat)).unwrap()["turns"][0]["progress"]["ui_tools"][0]["terminal"]["stdout_tail"],"private console");
+        rows[0]["phase"]=json!("returned");rows[0]["status"]=json!("ok");
+        rows.push(json!({"id":"next","kind":"thinking","body":"next step","phase":"returned"}));
+        q.publish_work_preview(&work.id,&node,"","",&[],&rows,None,None);
+        preview["status"]=json!("exited");preview["exit_code"]=json!(0);preview["stdout_tail"]=json!("final console");
+        q.update_terminal_preview(&work.id,"c",&preview);
+        q.record_cancelled(&work.id,&node).unwrap();q.clear_progress(&work.id);
+        drop(q);let q=Queue::open(dir.path()).unwrap();
+        let view=q.read_chat(&p,Some(&chat)).unwrap();let terminal=&view["turns"][0]["ui_tools"][0]["terminal"];
+        assert_eq!(terminal["stdout_tail"],"final console");assert_eq!(terminal["exit_code"],0);
+        assert!(terminal["approval_id"].is_null());
+        assert_eq!(view["turns"][0]["ui_tools"][1]["body"],"next step");
+        assert!(!q.snapshot(None,None,true).to_string().contains("final console"));
     }
     #[test]fn restart_preserves_checkpointed_work_and_keeps_partial_text_out_of_receipt(){
         let dir=tempfile::tempdir().unwrap();let q=Queue::open(dir.path()).unwrap();

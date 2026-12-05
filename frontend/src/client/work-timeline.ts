@@ -1,5 +1,5 @@
-import type {Delegation,Message,ReadRequestTrace} from '../api/types';
-export type ToolPreview=NonNullable<Delegation['live_tools']>[number]&{kind?:'tool';status:string;result?:string;result_truncated?:boolean};
+import type {Delegation,Message,ReadRequestTrace,TerminalPreview} from '../api/types';
+export type ToolPreview=NonNullable<Delegation['live_tools']>[number]&{kind?:'tool';status:string;result?:string;result_truncated?:boolean;terminal?:TerminalPreview};
 export type TimelineRow=ToolPreview|{id:string;kind:'thinking'|'text';body?:string;body_truncated?:boolean;phase:string};
 export function workTimeline(rows:TimelineRow[],model:string,requestId:string,live:boolean,usage?:Message['usage']){
  const entries:Message[]=[];
@@ -13,7 +13,9 @@ export function workTimeline(rows:TimelineRow[],model:string,requestId:string,li
   if('name' in row){
    const args=row.preview===undefined?(row.preview_truncated?'… (вывод сокращён)':undefined):row.preview+(row.preview_truncated?'\n… (вывод сокращён)':'');
    const result=row.result??(row.result_truncated?'Результат сокращён для хранения.':undefined);
-   const message:Message={role:'tool',text:'',tool:{id,name:row.name,target:row.target,status:row.status,generation_ms:row.generation_ms,execution_ms:row.execution_ms,wire_stream:row.wire_stream,arguments:args,result}};
+   const terminal=row.terminal?{...row.terminal,status:!live&&row.terminal.status==='running'?'unknown':row.terminal.status,approval_id:live?row.terminal.approval_id:undefined}:undefined;
+   const status=terminal?terminal.status==='running'?'pending':terminal.status==='exited'?(terminal.exit_code===0?'ok':'error'):terminal.status==='stopped'?'cancelled':terminal.status==='unknown'?'unknown':'error':row.status;
+   const message:Message={role:'tool',text:'',tool:{id,name:row.name,target:row.target,status,generation_ms:row.generation_ms,execution_ms:row.execution_ms,wire_stream:row.wire_stream,arguments:args,result,terminal}};
    // A partial argument string can contain only the beginning of a path.
    // Do not merge a generating preview until its exact path is known.
    let exactPath=false;
@@ -37,7 +39,7 @@ export function workTimeline(rows:TimelineRow[],model:string,requestId:string,li
     }
     readGroup={target:row.target,message,requests:[request]};
    }else if(row.name!=='read'||row.phase!=='generating'){readGroup=undefined;}
-   if(live&&row.phase!=='returned')liveTools[id]={...row,id};
+   if(live&&!terminal&&row.phase!=='returned')liveTools[id]={...row,id};
    entries.push(message);
   }else{
    if(row.kind==='text')readGroup=undefined;

@@ -202,6 +202,7 @@ fn begin_inner(workspace:&Path,script:&str,backend:&str,output_dirs:&[PathBuf],r
 }
 
 impl Pending {
+    pub(super) fn id(&self)->&str{self.request.file_stem().and_then(|s|s.to_str()).unwrap_or_default()}
     pub(super) fn stopped(&self) -> bool {
         // Invalid stop mailbox also fails closed.
         read::<bool>(&self.stop).map_or(true, |value| value.is_some())

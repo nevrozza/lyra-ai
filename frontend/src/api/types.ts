@@ -45,9 +45,13 @@ export interface ToolWireStream {
 export interface ReadRequestTrace {
   id:string;phase:string;status:string;arguments?:string;result?:string;execution_ms?:number;
 }
+export interface TerminalPreview {
+  id:number;approval_id?:string;command?:string;command_clipped?:boolean;status:string;exit_code?:number|null;error?:string|null;stopping?:boolean;
+  stdout?:{bytes:number;truncated:boolean};stderr?:{bytes:number;truncated:boolean};stdout_tail?:string|null;stderr_tail?:string|null;stdout_clipped?:boolean;stderr_clipped?:boolean;
+}
 export interface ToolTrace {
   id:string;name:string;target?:string;status:string;arguments?:string;result?:string;finished_at?:number;generation_ms?:number;execution_ms?:number;wire_stream?:ToolWireStream;
-  write_preview?:{text:string;truncated:boolean};edit_preview?:EditPreview;read_requests?:ReadRequestTrace[];
+  write_preview?:{text:string;truncated:boolean};edit_preview?:EditPreview;read_requests?:ReadRequestTrace[];terminal?:TerminalPreview;
 }
 export interface Delegation {
   model: string;

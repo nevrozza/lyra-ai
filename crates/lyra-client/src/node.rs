@@ -37,6 +37,7 @@ pub(super) struct Workspace<'a> {
     permissions:super::workspace_policy::Permissions,
     terminal_scope:super::workspace_policy::TerminalScope,
     terminal: Option<super::terminal_session::Terminal>,
+    terminal_observer:Option<super::terminal_session::Observer>,
     compute: Option<&'a lyra_protocol::client_link::Handle>,
     disconnected: &'a Arc<std::sync::atomic::AtomicBool>,
     admission: &'a super::node_access::Admission,
@@ -68,6 +69,8 @@ impl Workspace<'_> {
         if self.disconnected.load(std::sync::atomic::Ordering::Acquire){return Err(invalid("Workspace session stopped"))}
         Ok(())
     }
+    pub(super) fn terminal_task(&self)->&str{&self.terminal_scope.task}
+    pub(super) fn set_terminal_observer(&mut self,observer:super::terminal_session::Observer){self.terminal_observer=Some(observer);}
     pub(super) fn terminal_active(&self) -> io::Result<bool> {
         self.terminal.as_ref().map_or(Ok(false), |terminal| terminal.active())
     }
@@ -90,11 +93,11 @@ impl Workspace<'_> {
             self.check()?;
             if self.terminal.is_none() {
                 self.terminal=Some(Terminal::new(self.root.to_path_buf(),self.root_guard.duplicate(self.root)?,
-                    self.lease.as_ref().ok_or_else(||invalid("Workspace sealed"))?.clone(),self.admission.clone(),self.compute.cloned(),self.disconnected.clone(),workspace_writable)?);
+                    self.lease.as_ref().ok_or_else(||invalid("Workspace sealed"))?.clone(),self.admission.clone(),self.compute.cloned(),self.disconnected.clone(),workspace_writable,self.terminal_observer.clone())?);
             }
             let owned=self.claims.as_ref().ok_or_else(||invalid("Workspace sealed"))?.owned_paths();
             if workspace_writable{self.versions.invalidate_reads();}
-            return self.terminal.as_ref().unwrap().call(Request::Start{command:command.into(),stdin,timeout_secs,pending,owned});
+            return self.terminal.as_ref().unwrap().call(Request::Start{command:command.into(),stdin,timeout_secs,pending,owned,call_id:request["preview_call_id"].as_str().unwrap_or_default().into()});
         }
         if name == "terminal_list" && self.terminal.is_none() { return Ok(json!({"sessions":[]})); }
         let terminal = self.terminal.as_ref().ok_or_else(|| invalid("No terminal session in this run"))?;
@@ -542,7 +545,7 @@ fn with_local_workspace<T>(
     // Launch still revalidates the native policy, pinned directory and grant.
     let root_guard=pinned.duplicate(root)?;
     let mut workspace=Workspace{root,root_guard,versions:FileVersions::default(),claims:Some(FileClaims::new(lease.clone())),lease:Some(lease),
-        native_backend,permissions,terminal_scope,terminal:None,compute,disconnected:stop,admission,mode:Some(review),agent_context:None,mcp_run:None};
+        native_backend,permissions,terminal_scope,terminal:None,terminal_observer:None,compute,disconnected:stop,admission,mode:Some(review),agent_context:None,mcp_run:None};
     workspace.check()?;
     run(&mut workspace)
 }

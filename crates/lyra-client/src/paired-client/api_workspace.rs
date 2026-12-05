@@ -40,7 +40,7 @@ pub(super) struct Scope{pub project_id:String,pub mode:Mode}
 
 pub(super) struct Access{
     admission:Admission,
-    root:PathBuf,guard:remote_fs::Root,lease:Arc<ProjectLease>,mode:Mode,role:&'static str,permissions:Permissions,task:String,group:Option<(Arc<task_queue::Queue>,String,String)>,
+    root:PathBuf,guard:remote_fs::Root,lease:Arc<ProjectLease>,mode:Mode,role:&'static str,permissions:Permissions,task:String,preview_queue:Option<Arc<task_queue::Queue>>,group:Option<(Arc<task_queue::Queue>,String,String)>,
 }
 impl Access{
     pub(super) fn acquire_assignment(projects:&projects::Live,queue:&task_queue::Queue,task:&str,api:&str,scope:&Scope)->io::Result<Self>{
@@ -48,16 +48,16 @@ impl Access{
         let lease=queue.admit_assignment_workspace(task,api,&scope.project_id,|shared|workspace_locks::project_lease(&scope.project_id,shared))?;
         admission.check()?;
         let permissions=projects.permissions_for(&scope.project_id,&admission)?;
-        Ok(Self{admission,root,guard,lease,mode:scope.mode,role:if scope.mode==Mode::Review{"review"}else{"implement"},permissions,task:task.to_owned(),group:None})
+        Ok(Self{admission,root,guard,lease,mode:scope.mode,role:if scope.mode==Mode::Review{"review"}else{"implement"},permissions,task:task.to_owned(),preview_queue:None,group:None})
     }
     pub(super) fn acquire_compute(projects:&projects::Live,queue:&task_queue::Queue,task:&str,node:&str,scope:&Scope)->io::Result<Self>{
         let (admission,root,guard,permissions)=projects.compute_work_access(&scope.project_id,node)?;
         let lease=queue.admit_workspace(node,&scope.project_id,|shared|workspace_locks::project_lease(&scope.project_id,shared))?;
         admission.check()?;
-        Ok(Self{admission,root,guard,lease,mode:scope.mode,role:if scope.mode==Mode::Review{"review"}else{"implement"},permissions,task:task.to_owned(),group:None})
+        Ok(Self{admission,root,guard,lease,mode:scope.mode,role:if scope.mode==Mode::Review{"review"}else{"implement"},permissions,task:task.to_owned(),preview_queue:None,group:None})
     }
     pub(super) fn with_group(mut self,queue:Arc<task_queue::Queue>,project:&str,group:Option<String>)->Self{
-        self.group=group.map(|id|(queue,project.to_owned(),id));self
+        self.preview_queue=Some(queue.clone());self.group=group.map(|id|(queue,project.to_owned(),id));self
     }
     pub(super) fn with_role(mut self,role:Option<&str>)->Self{
         if self.mode==Mode::Work&&role==Some("fix"){self.role="fix";}self
@@ -91,6 +91,10 @@ impl Access{
         let permissions=self.permissions;
         let terminal_scope=TerminalScope{project:project.to_owned(),group:self.group.as_ref().map(|(_,_,group)|group.clone()),task:self.task};
         node::with_pi_workspace(&self.root,self.guard,&self.admission,self.lease,stop,review,workspace_link.as_ref(),permissions,terminal_scope,|workspace|{
+            if let Some(queue)=self.preview_queue{
+                let task=workspace.terminal_task().to_owned();
+                workspace.set_terminal_observer(Arc::new(move|call,preview|queue.update_terminal_preview(&task,call,preview)));
+            }
             let context=workspace.execute(&json!({"tool":"instructions","role":self.role}))?;
             let mcp=workspace.mcp_available();
             let native_checks=workspace.native_available();
@@ -190,6 +194,7 @@ impl ProjectTools<'_,'_>{
         let raw=event["placeholder"].as_str().filter(|s|s.len()<=2*1024*1024)
             .ok_or_else(||invalid("Invalid Pi tool request payload"))?;
         let mut args:Value=serde_json::from_str(raw)?;
+        let call_id=args["tool_call_id"].as_str().map(str::to_owned);
         let name=match event["title"].as_str(){
             Some("lyra:finish-task")=>"finish_task".to_owned(),
             Some("lyra:remote-file")=>{
@@ -208,6 +213,9 @@ impl ProjectTools<'_,'_>{
                 return Ok(json!({"ok":false,"message":"Terminal operation is unavailable or invalid"}))
             }
             if name=="terminal_exec"&&self.workspace.terminal_writable(){self.prepared.clear();}
+            // Correlation is internal, from the already admitted Pi round;
+            // the model cannot choose an owner approval ID or a UI task ID.
+            if name=="terminal_exec"{args["preview_call_id"]=json!(call_id);}
             args["tool"]=json!(name);
             return match self.workspace.execute(&args){
                 Ok(mut result)=>{self.check()?;result["ok"]=json!(true);Ok(result)},
