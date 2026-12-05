@@ -29,7 +29,7 @@ jobs:
         working-directory: frontend
       - run: npm run build
         working-directory: frontend
-      - run: node --experimental-strip-types --test tests/orchestrator-labels.test.mjs tests/client-work-timeline.test.mjs tests/mcp-config.test.mjs tests/mcp-form.test.mjs
+      - run: node --experimental-strip-types --test tests/orchestrator-labels.test.mjs tests/client-work-timeline.test.mjs tests/mcp-config.test.mjs tests/mcp-form.test.mjs tests/pi-guarded-images.test.mjs
         working-directory: frontend
       - run: cargo +stable test --locked -p lyra-workspace terminal::tests
       - run: cargo +stable test --locked -p lyra-workspace publication_tests
@@ -45,6 +45,8 @@ jobs:
       - run: cargo +stable test --locked -p lyra-workspace mcp_settings::tests
       - run: cargo +stable test --locked -p lyra-client mcp_runtime::tests
       - run: cargo +stable test --locked -p lyra-client mcp_transport::tests
+      - run: cargo +stable test --locked -p lyra-client media_store::tests
+      - run: cargo +stable test --locked -p lyra-client guarded_pi_image_is_not_limited_as_text
       - run: cargo +stable test --locked -p lyra-client workspace_policy::tests
       - run: cargo +stable test --locked -p lyra-client external_terminal_observes_task_cancellation_without_compute
       - run: cargo +stable test --locked -p lyra-client hub_shared_project_leases_and_file_claims
