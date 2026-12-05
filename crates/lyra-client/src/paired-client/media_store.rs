@@ -206,10 +206,33 @@ pub(super) fn prepare_visual_result(base:Option<&Path>,project:&str,name:&str,re
 
 pub(crate) fn quality_request(args:&Value)->Option<(&str,&str)>{
     let fields=args.as_object()?;
-    if fields.keys().any(|k|!matches!(k.as_str(),"image_id"|"quality")){return None}
+    if fields.keys().any(|k|!matches!(k.as_str(),"image_id"|"quality"|"region")){return None}
     let id=args["image_id"].as_str().filter(|id|hex_identity(id,64))?;
     let quality=args["quality"].as_str().filter(|s|matches!(*s,"preview"|"high"|"original"))?;
+    if let Some(region)=fields.get("region"){
+        if quality!="original"||!valid_image_region(region){return None}
+    }
     Some((id,quality))
+}
+
+/// Pixel rectangle in the original raster, never a path or a normalized
+/// coordinate. Keep a single request bounded even before decoding.
+fn valid_image_region(region:&Value)->bool{
+    let Some(fields)=region.as_object()else{return false};
+    if fields.len()!=4||fields.keys().any(|k|!matches!(k.as_str(),"x"|"y"|"width"|"height")){return false}
+    let Some(x)=region["x"].as_u64()else{return false};
+    let Some(y)=region["y"].as_u64()else{return false};
+    let Some(w)=region["width"].as_u64()else{return false};
+    let Some(h)=region["height"].as_u64()else{return false};
+    x<16384&&y<16384&&(1..=2048).contains(&w)&&(1..=2048).contains(&h)&&w*h<=1024*1024&&x+w<=16384&&y+h<=16384
+}
+
+/// Pass only validated coordinates across the private RPC, and keep the
+/// original asset immutable. The confined Pi decoder checks actual bounds.
+pub(crate) fn attach_image_region(args:&Value,result:&mut Value){
+    if result["ok"]==true&&result["image"].is_string()&&quality_request(args).is_some(){
+        if let Some(region)=args.get("region"){result["lyra_region"]=region.clone();}
+    }
 }
 
 pub(super) fn quality_result(base:&Path,project:&str,id:&str,quality:&str)->io::Result<Value>{
@@ -301,6 +324,29 @@ mod tests{
         assert!(quality_request(&json!({"image_id":id,"quality":"original","path":"other"})).is_none());
         assert!(quality_request(&json!({"image_id":"../image","quality":"original"})).is_none());
         assert!(quality_request(&json!({"image_id":id,"quality":"max"})).is_none());
+    }
+    #[test]
+    fn original_pixel_regions_require_exact_bounded_integer_coordinates(){
+        let id="a".repeat(64);
+        let args=json!({"image_id":id,"quality":"original","region":{"x":2000,"y":1000,"width":512,"height":512}});
+        assert!(quality_request(&args).is_some());
+        let mut result=json!({"ok":true,"image":PNG,"mime":"image/png"});
+        attach_image_region(&args,&mut result);
+        assert_eq!(result["lyra_region"],args["region"]);
+        assert_eq!(result["image"],PNG);
+        for bad in [
+            json!({"x":-1,"y":0,"width":10,"height":10}),
+            json!({"x":0.5,"y":0,"width":10,"height":10}),
+            json!({"x":0,"y":0,"width":0,"height":10}),
+            json!({"x":0,"y":0,"width":2048,"height":2048}),
+            json!({"x":16383,"y":0,"width":2,"height":1}),
+            json!({"x":0,"y":0,"width":1,"height":1,"path":"outside"})
+        ]{
+            let mut invalid=args.clone();invalid["region"]=bad;
+            assert!(quality_request(&invalid).is_none());
+        }
+        let mut high=args.clone();high["quality"]=json!("high");
+        assert!(quality_request(&high).is_none());
     }
     #[test]
     fn owner_asset_read_checks_scope_identity_and_integrity(){
