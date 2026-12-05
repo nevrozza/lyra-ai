@@ -34,6 +34,13 @@ async function prepareQualityImage(image,quality,budget,resize,canSee) {
     if(!validImage(data,mimeType))return omitted("Unsupported image data.");
     const maxBytes=Math.min(budget,QUALITY_PROFILES[quality].maxBytes);
     if(quality==="original"){
+        if(mimeType==="image/png"){
+            const info=pngRasterInfo(Buffer.from(data,"base64"));
+            if(info){
+                metadata.original_width=info.width;
+                metadata.original_height=info.height;
+            }
+        }
         if(data.length>maxBytes)return omitted("Original exceeds the inline image budget; request high quality or original with a smaller pixel region for static PNG. No pixels were delivered.");
         return {metadata:{...metadata,delivery:"original",delivered_mime:mimeType,delivered_bytes:byteSize(data)},block:{type:"image",data,mimeType}};
     }
@@ -112,7 +119,7 @@ async function prepareOriginalRegion(result,canSee,loadCropper){
             delivered_bytes:byteSize(encoded),note:"Lossless PNG encoding of the selected decoded RGBA8 pixels, at 1:1 scale. This is a region, not the original file. Add region x/y to local coordinates; provider processing may still apply."},
             block:{type:"image",data:encoded,mimeType:"image/png"}};
     }catch{return omitted("Region decoding or encoding failed; no pixels were delivered.");}
-    finally{try{cropped?.free();}finally{source?.free();}}
+    finally{try{cropped?.free();}catch{}try{source?.free();}catch{}}
 }
 function qualityNote(metadata){
     return JSON.stringify({image:metadata,quality_tool:metadata.image_id?"read_image_quality":"unavailable",guidance:metadata.image_id?
