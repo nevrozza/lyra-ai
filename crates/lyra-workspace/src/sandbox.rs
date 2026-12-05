@@ -443,7 +443,15 @@ pub(crate) fn prepare(data: &Path, workspace: &Path, script: &str, policy: &Poli
         // This avoids relying on host trust services or certificate symlinks.
         let ca=scratch_path.join("system-ca.pem");
         fs::write(&ca,&bundle)?;
-        command.env("https_proxy",proxy.url()).env("HTTPS_PROXY",proxy.url())
+        // Apple's curl may ignore CURL_CA_BUNDLE when native trust is the
+        // default. An explicit cacert option selects file-based validation.
+        // Set only a command-local curl config, never modify the real HOME.
+        let ca_text=ca.to_str().ok_or_else(||denied("CA path must be UTF-8"))?;
+        if ca_text.contains(['\r','\n','\0']){return Err(denied("Invalid CA path"))}
+        let ca_text=ca_text.replace('\\',"\\\\").replace('"',"\\\"");
+        fs::write(scratch_path.join(".curlrc"),format!("cacert = \"{ca_text}\"\n"))?;
+        command.env("CURL_HOME",&scratch_path)
+            .env("https_proxy",proxy.url()).env("HTTPS_PROXY",proxy.url())
             .env("http_proxy",proxy.url()).env("HTTP_PROXY",proxy.url())
             .env("CURL_CA_BUNDLE",&ca).env("SSL_CERT_FILE",&ca)
             .env("REQUESTS_CA_BUNDLE",&ca).env("GIT_SSL_CAINFO",&ca);
