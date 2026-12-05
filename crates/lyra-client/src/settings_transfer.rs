@@ -88,7 +88,7 @@ async fn export(State(state):State<Arc<StateData>>,Json(input):Json<Selection>)-
     tokio::task::spawn_blocking(move||{
         let settings=&state.agent_settings;
         let password=input.password.map(Zeroizing::new);
-        if password.as_ref().is_some_and(|p|!crypto::valid_password(p)||!input.connections&&!input.mcp){return Err(bad("Для переноса ключей выбери API или MCP и задай пароль от 12 байт"))}
+        if password.as_ref().is_some_and(|p|!crypto::valid_password(p)||!input.connections&&!input.mcp){return Err(bad("Для переноса ключей выбери API или MCP и задай пароль от 12 символов"))}
         let mut secrets=Secrets::default();
         let agents=if input.agents { Some(AgentPreferences{global:settings.global().map_err(failed)?,code_mode:settings.code_mode_enabled()}) } else {None};
         let skills=if input.skills {Some(settings.skills.export_portable().map_err(failed)?)}else{None};
@@ -121,6 +121,7 @@ async fn export(State(state):State<Arc<StateData>>,Json(input):Json<Selection>)-
                 history.insert(project.id.clone(),entry);
             }
         }
+        drop(_admission);
         let connections=if input.connections{
             let mut hints=crate::connection_hints::read(&crate::data_directory()).map_err(failed)?;
             let mut endpoints=state.controllers.iter().filter_map(|c|c.view.borrow().endpoint).collect::<Vec<_>>();
@@ -300,6 +301,22 @@ mod tests{
     #[test]fn version_one_archive_without_history_is_accepted(){
         let backup:Backup=serde_json::from_value(json!({"format":FORMAT,"version":1,"agents":null,"skills":null,"mcp":null,"projects":[]})).unwrap();
         assert!(backup.history.is_empty());assert!(backup.secrets.is_none());
+    }
+    #[test]fn sealed_mcp_credentials_are_bound_to_public_server_config(){
+        let mut backup:Backup=serde_json::from_value(json!({"format":FORMAT,"version":VERSION,"agents":null,"skills":null,"projects":[],"mcp":{"mcpServers":{"remote":{"url":"https://example.com/mcp","enabled":false,"access":"ask_user"}}}})).unwrap();
+        let private:Config=serde_json::from_value(json!({"mcpServers":{"remote":{"url":"https://example.com/mcp","enabled":false,"access":"ask_user","headers":{"Authorization":"Bearer test-secret"}}}})).unwrap();
+        let bundle=Secrets{api:BTreeMap::new(),mcp:Some(private)};
+        let password="test-long-password";
+        backup.secrets=Some(crypto::Sealed::encrypt(&bundle,password,&backup.credential_aad().unwrap()).unwrap());
+        let serialized=serde_json::to_string(&backup).unwrap();
+        assert!(!serialized.contains("test-secret"));
+        let mut restored:Backup=serde_json::from_str(&serialized).unwrap();
+        let decoded:Secrets=restored.secrets.as_ref().unwrap().decrypt(password,&restored.credential_aad().unwrap()).unwrap();
+        let private=decoded.mcp.unwrap();
+        assert_eq!(private.mcp_servers["remote"].headers["Authorization"],"Bearer test-secret");
+        assert!(!private.mcp_servers["remote"].enabled);
+        restored.mcp.as_mut().unwrap().mcp_servers.get_mut("remote").unwrap().url=Some("https://other.example/mcp".into());
+        assert!(restored.secrets.as_ref().unwrap().decrypt::<Secrets>(password,&restored.credential_aad().unwrap()).is_err());
     }
     #[test]fn mcp_import_clears_credentials_and_disables_servers(){
         let mut config:Config=serde_json::from_value(json!({"mcpServers":{"local":{"command":"node","env":{"SECRET":"value"},"access":"allowed"},"remote":{"url":"https://example.com/mcp","headers":{"Authorization":"secret"}}}})).unwrap();

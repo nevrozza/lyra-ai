@@ -59,6 +59,7 @@ export function SettingsTransfer({status}:{status?:Status}){
    if(file.size>limit)throw new Error('Архив превышает 96 МиБ.');
    const a=parseArchive(await file.text());
    setArchive(a);setProjects(a.projects.map(p=>p.id));
+   setIncludeSecrets(a.secrets!=null&&(a.connections!=null||a.mcp!=null));
    setHistory(Object.keys(a.history??{}).length>0);setProjectNames(Object.fromEntries(a.projects.map(p=>[p.id,p.name])));
    setSelection({agents:a.agents!=null,skills:a.skills!=null,mcp:a.mcp!=null,connections:a.connections!=null,ui:a.ui!==undefined});
    setPaths(Object.fromEntries(a.projects.map(p=>[p.id,Array.from({length:1+p.additional_roots.length},()=> '')])));
@@ -88,13 +89,13 @@ export function SettingsTransfer({status}:{status?:Status}){
     // Do not allow a second application of already imported project templates.
     if(reply.results.some(r=>r.section==='projects'&&r.ok)){setProjects([]);setArchive(old=>old?{...old,projects:[],history:{}}:old);}
     setSelection(old=>({...old,...Object.fromEntries(reply.results.filter(r=>r.ok&&sections.includes(r.section as Section)).map(r=>[r.section,false]))}));
-    clearPassword();
+    setPassword('');setRepeatPassword('');
    }
   }catch(e){setError(e instanceof Error?e.message:String(e));}finally{setBusy(false);}
  }
  const invalidPaths=importing&&projects.some(id=>!paths[id]?.[0]?.trim());
  const canSecrets=(selection.connections||selection.mcp)&&(!importing||archive?.secrets!=null);
- const invalidPassword=includeSecrets&&canSecrets&&(new TextEncoder().encode(password).length<12||new TextEncoder().encode(password).length>1024||(!importing&&password!==repeatPassword));
+ const invalidPassword=includeSecrets&&canSecrets&&(Array.from(password).length<12||new TextEncoder().encode(password).length>1024||password.includes('\0')||(!importing&&password!==repeatPassword));
  return <>
   <div className="launcher-rows">
    <div className="launcher-row"><span className="launcher-row-icon" aria-hidden="true">↓</span><div className="launcher-row-copy"><strong>Экспорт настроек</strong><p className="secondary">Переносимая конфигурация и выбранные проекты.</p></div><button className="unload" disabled={!status||!clientOwnerWritable()||busy} onClick={startExport}>Экспорт</button></div>
@@ -109,7 +110,7 @@ export function SettingsTransfer({status}:{status?:Status}){
      <label><input type="checkbox" checked={includeSecrets} disabled={busy} onChange={e=>{setIncludeSecrets(e.target.checked);setPassword('');setRepeatPassword('');}}/>{importing?'Восстановить зашифрованные API-ключи и MCP env/headers':'Включить API-ключи и MCP env/headers (шифрование паролем)'}</label>
      {includeSecrets&&<><label>Пароль архива<input type="password" autoComplete={importing?'current-password':'new-password'} value={password} maxLength={1024} disabled={busy} onChange={e=>setPassword(e.target.value)}/></label>
       {!importing&&<label>Повтори пароль<input type="password" autoComplete="new-password" value={repeatPassword} maxLength={1024} disabled={busy} onChange={e=>setRepeatPassword(e.target.value)}/></label>}
-      <p className="secondary">Минимум 12 байт UTF-8. Используй длинную уникальную парольную фразу. Без пароля ключи восстановить нельзя.</p></>}
+      <p className="secondary">Минимум 12 символов. Используй длинную уникальную парольную фразу. Без пароля ключи восстановить нельзя.</p></>}
     </div>}
     <p className="secondary">Шифруется только защищённый раздел. Другие данные архива (история, команды, аргументы, URL, скиллы) могут содержать секреты — не передавай архив без проверки. Токены авторизации браузера, pairing, сессии Open WebUI и активная работа не переносятся.</p>
     {selection.ui&&<p className="secondary">Ширина панели, её видимость и раскрытие разделов сохраняются в текущем браузере. После импорта обнови страницу. Состояние дерева конкретных проектов и чатов не переносится, потому что их идентификаторы меняются.</p>}

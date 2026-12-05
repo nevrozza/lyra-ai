@@ -9,7 +9,7 @@ const ROUNDS:u32=600_000;
 const LIMIT:usize=1024*1024;
 fn invalid()->io::Error{io::Error::other("Неверный пароль, повреждённый архив или изменённые настройки подключения")}
 pub(super) fn valid_password(password:&str)->bool{
-    (12..=1024).contains(&password.len())&&!password.contains('\0')
+    password.chars().count()>=12&&password.len()<=1024&&!password.contains('\0')
 }
 #[derive(Deserialize,Serialize)]
 #[serde(deny_unknown_fields)]
@@ -17,7 +17,7 @@ pub(super) struct Sealed{
     version:u32,salt:String,nonce:String,ciphertext:String,
 }
 fn key(password:&str,salt:&[u8])->io::Result<aead::LessSafeKey>{
-    if !valid_password(password){return Err(io::Error::other("Пароль должен содержать не менее 12 символов ASCII или 12 байт UTF-8 (максимум 1024 байта)"))}
+    if !valid_password(password){return Err(io::Error::other("Пароль должен содержать не менее 12 символов (максимум 1024 байта)"))}
     let mut bytes=Zeroizing::new([0u8;32]);
     pbkdf2::derive(pbkdf2::PBKDF2_HMAC_SHA256,NonZeroU32::new(ROUNDS).expect("fixed rounds"),salt,password.as_bytes(),&mut *bytes);
     Ok(aead::LessSafeKey::new(aead::UnboundKey::new(&aead::AES_256_GCM,&*bytes).map_err(|_|invalid())?))
