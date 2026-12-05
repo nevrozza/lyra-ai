@@ -1780,7 +1780,9 @@ fn windows_appcontainer_foundation_scoped_file_capability(){
 // No writeback or automatic merge is permitted by this fixture.
 fn materialize_stage_fixture(destination:&Path,entries:&[(std::path::PathBuf,Option<Vec<u8>>)]) -> io::Result<()>{
     use std::{fs,io::Write};
-    fs::create_dir(destination)?;
+    // The caller creates a fresh empty stage with its final inheritable
+    // DACL before materializing any descendants.
+    if fs::read_dir(destination)?.next().is_some(){return Err(io::Error::other("Stage destination is not empty"))}
     // The manifest is host-generated and sorted; nevertheless validate
     // every relative path against the fresh destination before creation.
     let root=destination.canonicalize()?;
@@ -1833,7 +1835,21 @@ fn windows_appcontainer_foundation_staged_native_workspace(){
         first.join("nested/data.txt"),second.join("nested/data.txt"),second.join("nested/keep.txt"),outside.clone()];
     let acl_before=acl_paths.each_ref().map(|path|recovery::fixture_object_snapshot(path).unwrap());
     let staged=[stage_parent.join("first"),stage_parent.join("second")];
+    let sid=profile.sid_string().unwrap();
+    // The parent contains only stage copies. Read-only, non-inheriting;
+    // no DELETE_CHILD on the parent and no DELETE on either stage root.
+    fixture_acl(&system,&stage_parent,&["/grant",&format!("*{sid}:RX"),"/L"]);
     for (destination,entries) in staged.iter().zip(&originals){
+        fs::create_dir(destination).unwrap();
+        // Keep separate ACEs: root-only read/write/traverse/delete-child,
+        // inherit-only Modify for files and directories, inherit-only
+        // DELETE_CHILD for directories. Do not use /deny DELETE after
+        // adding inheritable Modify: icacls also subtracts matching
+        // permissions from explicit grants.
+        fixture_acl(&system,destination,&["/grant",&format!("*{sid}:(RD,WD,AD,REA,WEA,X,DC,RA,WA,RC,S)"),"/L"]);
+        fixture_acl(&system,destination,&["/grant",&format!("*{sid}:(OI)(CI)(IO)M"),"/L"]);
+        fixture_acl(&system,destination,&["/grant",&format!("*{sid}:(CI)(IO)(DC)"),"/L"]);
+        fixture_acl(&system,destination,&["/setintegritylevel","(OI)(CI)L","/L"]);
         materialize_stage_fixture(destination,entries).unwrap();
         assert_eq!(Root::capture(&destination.canonicalize().unwrap()).unwrap().stage_snapshot_fixture().unwrap(),*entries);
     }
@@ -1858,21 +1874,15 @@ fn windows_appcontainer_foundation_staged_native_workspace(){
         "echo LYRA_NATIVE_STAGE_OK\r\n",
         "exit /b 42\r\n",
     )).unwrap();
-    let sid=profile.sid_string().unwrap();
-    // CMD uses directory enumeration for some path operations. The
-    // common staging parent contains only the two authorized copies.
-    // Grant non-inheriting RX there, never Modify or DELETE_CHILD.
-    fixture_acl(&system,&stage_parent,&["/grant",&format!("*{sid}:RX"),"/L"]);
     for root in &staged{
-        // Only disposable stage copies receive low integrity and Modify.
-        // Never normalize the originals or their parent directories.
+        // Only disposable stage copies receive low integrity. Refresh
+        // labels explicitly for the fixed fixture, but do not alter any
+        // DACL after the inheritance-only grants have been established.
         fixture_acl(&system,root,&["/setintegritylevel","(OI)(CI)L","/T","/L"]);
-        fixture_acl(&system,root,&["/grant",&format!("*{sid}:(OI)(CI)M"),"/T","/L"]);
-        // Modify includes DELETE on objects but not FILE_DELETE_CHILD
-        // on their parent. Allow child removal only within the scratch
-        // tree, including newly created subdirectories (CI only).
-        fixture_acl(&system,root,&["/grant",&format!("*{sid}:(CI)(DC)"),"/L"]);
-        fixture_acl(&system,root,&["/deny",&format!("*{sid}:(D)"),"/L"]);
+        let acl=std::process::Command::new(system.join(r"System32\icacls.exe"))
+            .arg(root).args(["/T","/L"]).output().unwrap();
+        assert!(acl.status.success(),"stage ACL inspection failed: {}",String::from_utf8_lossy(&acl.stderr));
+        eprintln!("stage ACLs before execution: {}",String::from_utf8_lossy(&acl.stdout));
     }
     let exe=system.join(r"System32\cmd.exe");
     let local=std::env::var_os("LOCALAPPDATA").unwrap();
@@ -1932,6 +1942,14 @@ fn windows_appcontainer_foundation_staged_native_workspace(){
     let (_,out,err)=run_cmd(r#"ren "%LYRA_STAGE_SECOND%" forbidden-root"#);
     assert!(staged[1].is_dir()&&!stage_parent.join("forbidden-root").exists(),
         "stage root unexpectedly renameable: {out:?}; {err:?}");
+    assert_ne!(run_cmd(r#"rmdir "%LYRA_STAGE_PARENT%""#).0,0,"stage parent unexpectedly removable");
+    assert!(stage_parent.is_dir());
+    // Probe a pre-existing, inherited file independently of batch
+    // ERRORLEVEL. Keep the actual original deletion in the batch.
+    let delete_probe=staged[1].join("nested/delete-probe.txt");
+    fs::write(&delete_probe,b"delete probe").unwrap();
+    let (status,out,err)=run_cmd(r#"del /Q "%LYRA_STAGE_SECOND%\nested\delete-probe.txt""#);
+    assert!(!delete_probe.exists(),"standalone native DEL failed: exit={status}; stdout={out:?}; stderr={err:?}");
     let (status,out,err)=run_cmd("lyra-fixture.cmd");
     assert_eq!(status,42,"native cmd stage failed: stdout={out:?}; stderr={err:?}");
     assert!(out.contains("LYRA_NATIVE_STAGE_OK"));
@@ -2000,6 +2018,14 @@ fn windows_staged_native_rename_child(){
     let target=first.join("generated/moved.txt");
     assert_eq!(fs::read(&source).unwrap(),b"first");
     assert!(!target.exists());
+    // Native API negative check, independent of CMD's root rename.
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS,FILE_FLAG_OPEN_REPARSE_POINT};
+    for root in [&first,&second]{
+        assert!(fs::OpenOptions::new().access_mode(0x00010000).share_mode(7)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(root).is_err(),"root unexpectedly grants DELETE: {root:?}");
+    }
     fs::rename(&source,&target).expect("native Windows cross-stage rename");
     assert!(!source.exists());
     assert_eq!(fs::read(&target).unwrap(),b"first");
