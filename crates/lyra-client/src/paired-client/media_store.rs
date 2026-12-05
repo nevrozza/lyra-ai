@@ -3,7 +3,7 @@
 //! tool results are captured. The timeline holds references, not image bytes.
 //! Model capability discovery and garbage collection remain separate.
 //! Never evict referenced assets here.
-use std::{fs,io::{self,Write},path::Path,sync::Mutex};
+use std::{collections::{BTreeMap,BTreeSet},fs,io::{self,Write},path::{Path,PathBuf},sync::Mutex,time::{Duration,SystemTime}};
 use base64::{Engine as _,engine::general_purpose::STANDARD};
 use serde::{Deserialize,Serialize};
 use serde_json::Value;
@@ -181,25 +181,38 @@ fn store(base:&Path,project:&str,declared:&str,encoded:&str)->io::Result<ImageAs
 
 /// Owner UI retrieval only; the queue must first verify an exact live or
 /// saved task reference. Never expose a filesystem path or remote URL.
+fn checked_directory(path:&Path)->io::Result<()>{
+    let metadata=fs::symlink_metadata(path)?;
+    if !metadata.is_dir()||metadata.file_type().is_symlink(){return Err(invalid("Unsafe media directory"))}
+    #[cfg(unix)]{
+        use std::os::unix::fs::MetadataExt;
+        if metadata.uid()!=unsafe{libc::geteuid()}||metadata.mode()&0o077!=0{return Err(invalid("Media directory is not owner-private"))}
+    }
+    #[cfg(windows)]{
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes()&0x400!=0{return Err(invalid("Media directory reparse point refused"))}
+    }
+    Ok(())
+}
 pub(crate) fn read_asset(base:&Path,project:&str,id:&str)->io::Result<(&'static str,Vec<u8>)>{
+    match read_asset_at(base,project,id){
+        Err(e) if e.kind()==io::ErrorKind::NotFound=>{
+            // Old Chat versions saved originals under projects/media.
+            let legacy=base.join("projects");
+            checked_directory(&legacy)?;
+            read_asset_at(&legacy,project,id)
+        },
+        result=>result,
+    }
+}
+fn read_asset_at(base:&Path,project:&str,id:&str)->io::Result<(&'static str,Vec<u8>)>{
     use std::io::Read;
     if !hex_identity(project,32)||!hex_identity(id,64){return Err(invalid("Invalid image asset identity"))}
     let _guard=WRITE_LOCK.lock().map_err(|_|invalid("Media store unavailable"))?;
     let root=base.join("media");
     let directory=root.join(project);
     // Retrieval must not create missing directories.
-    for path in [&root,&directory]{
-        let metadata=fs::symlink_metadata(path)?;
-        if !metadata.is_dir()||metadata.file_type().is_symlink(){return Err(invalid("Unsafe media directory"))}
-        #[cfg(unix)]{
-            use std::os::unix::fs::MetadataExt;
-            if metadata.uid()!=unsafe{libc::geteuid()}||metadata.mode()&0o077!=0{return Err(invalid("Media directory is not owner-private"))}
-        }
-        #[cfg(windows)]{
-            use std::os::windows::fs::MetadataExt;
-            if metadata.file_attributes()&0x400!=0{return Err(invalid("Media directory reparse point refused"))}
-        }
-    }
+    for path in [&root,&directory]{checked_directory(path)?;}
     let path=directory.join(id);
     let meta=checked_file(&path)?;
     if meta.len()>MAX_IMAGE_BYTES as u64{return Err(invalid("Oversized image asset"))}
@@ -210,6 +223,81 @@ pub(crate) fn read_asset(base:&Path,project:&str,id:&str)->io::Result<(&'static 
     }
     let media=mime(&bytes).ok_or_else(||invalid("Invalid image signature"))?;
     Ok((media,bytes))
+}
+
+/// Collect only at startup while Client owns its process-wide lock,
+/// before workers or HTTP handlers can create references.
+pub(crate) type MediaReferences=BTreeMap<String,BTreeSet<String>>;
+pub(crate) fn mark_assets(refs:&mut MediaReferences,project:&str,assets:&[ImageAsset])->io::Result<()>{
+    if !hex_identity(project,32)||assets.iter().any(|a|!a.valid()){return Err(invalid("Invalid saved media reference; cleanup refused"))}
+    refs.entry(project.to_owned()).or_default().extend(assets.iter().map(|a|a.id.clone()));
+    Ok(())
+}
+pub(crate) fn mark_json_assets(refs:&mut MediaReferences,project:&str,assets:Option<&Value>)->io::Result<()>{
+    if let Some(assets)=assets{
+        let assets:Vec<ImageAsset>=serde_json::from_value(assets.clone()).map_err(|_|invalid("Invalid saved media manifest; cleanup refused"))?;
+        mark_assets(refs,project,&assets)?;
+    }
+    Ok(())
+}
+pub(crate) fn mark_tool_images(refs:&mut MediaReferences,project:&str,rows:&[Value])->io::Result<()>{
+    for row in rows{mark_json_assets(refs,project,row.get("image_assets"))?;}
+    Ok(())
+}
+const ORPHAN_GRACE:Duration=Duration::from_secs(24*60*60);
+struct OrphanCandidate{project:String,id:String,path:PathBuf,bytes:u64}
+#[derive(Default,Debug,PartialEq,Eq)]
+pub(crate) struct CleanupReport{pub removed:usize,pub bytes:u64}
+fn candidates_at(base:&Path,now:SystemTime,out:&mut Vec<OrphanCandidate>)->io::Result<()>{
+    let root=base.join("media");
+    match checked_directory(&root){
+        Ok(())=>{},
+        Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(()),
+        Err(e)=>return Err(e),
+    }
+    for entry in fs::read_dir(&root)?{
+        let entry=entry?;
+        let project=entry.file_name().to_string_lossy().into_owned();
+        if !hex_identity(&project,32){continue}
+        checked_directory(&entry.path())?;
+        for file in fs::read_dir(entry.path())?{
+            let file=file?;
+            let id=file.file_name().to_string_lossy().into_owned();
+            // Never delete unknown names or follow linked/reparse candidates.
+            if !hex_identity(&id,64){continue}
+            let meta=checked_file(&file.path())?;
+            if now.duration_since(meta.modified()?).is_ok_and(|age|age>=ORPHAN_GRACE){
+                out.push(OrphanCandidate{project:project.clone(),id,path:file.path(),bytes:meta.len()});
+            }
+        }
+    }
+    Ok(())
+}
+pub(crate) fn prune_at_startup(base:&Path,now:SystemTime,collect:impl FnOnce(&BTreeSet<String>)->io::Result<MediaReferences>)->io::Result<CleanupReport>{
+    let _guard=WRITE_LOCK.lock().map_err(|_|invalid("Media store unavailable"))?;
+    let mut candidates=Vec::new();
+    candidates_at(base,now,&mut candidates)?;
+    let legacy=base.join("projects");
+    match checked_directory(&legacy){
+        Ok(())=>candidates_at(&legacy,now,&mut candidates)?,
+        Err(e) if e.kind()==io::ErrorKind::NotFound=>{},
+        Err(e)=>return Err(e),
+    }
+    if candidates.is_empty(){return Ok(CleanupReport::default())}
+    let projects=candidates.iter().map(|c|c.project.clone()).collect();
+    // Complete marking before deleting even one file. Errors in any
+    // authoritative history mean no sweep, not an empty reference set.
+    let refs=collect(&projects)?;
+    let mut report=CleanupReport::default();
+    for candidate in candidates{
+        if refs.get(&candidate.project).is_some_and(|ids|ids.contains(&candidate.id)){continue}
+        let meta=checked_file(&candidate.path)?;
+        if meta.len()!=candidate.bytes||!now.duration_since(meta.modified()?).is_ok_and(|age|age>=ORPHAN_GRACE){continue}
+        fs::remove_file(&candidate.path)?;
+        report.removed+=1;
+        report.bytes=report.bytes.saturating_add(candidate.bytes);
+    }
+    Ok(report)
 }
 
 #[derive(Default)]
