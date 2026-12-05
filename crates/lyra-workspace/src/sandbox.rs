@@ -427,8 +427,26 @@ pub(crate) fn prepare(data: &Path, workspace: &Path, script: &str, policy: &Poli
     if let Some(proxy)=&proxy{
         // Never inherit host proxy configuration or credentials. Only the
         // ephemeral command-specific broker capability is exposed.
+        // Force file-based trust for clients that otherwise depend on
+        // unavailable native trust IPC. Use only the OS public CA bundle,
+        // never the user's Keychain or inherited CA/proxy environment.
+        let ca=Path::new("/private/etc/ssl/cert.pem");
+        let mut bundle=Vec::new();
+        {
+            use std::io::Read;
+            fs::File::open(ca)?.take(4*1024*1024+1).read_to_end(&mut bundle)?;
+        }
+        if bundle.len()>4*1024*1024||!bundle.windows(b"-----BEGIN CERTIFICATE-----".len()).any(|w|w==b"-----BEGIN CERTIFICATE-----"){
+            return Err(denied("Missing or invalid system public CA bundle"));
+        }
+        // Snapshot into private command scratch before the workload starts.
+        // This avoids relying on host trust services or certificate symlinks.
+        let ca=scratch_path.join("system-ca.pem");
+        fs::write(&ca,&bundle)?;
         command.env("https_proxy",proxy.url()).env("HTTPS_PROXY",proxy.url())
-            .env("http_proxy",proxy.url()).env("HTTP_PROXY",proxy.url());
+            .env("http_proxy",proxy.url()).env("HTTP_PROXY",proxy.url())
+            .env("CURL_CA_BUNDLE",&ca).env("SSL_CERT_FILE",&ca)
+            .env("REQUESTS_CA_BUNDLE",&ca).env("GIT_SSL_CAINFO",&ca);
     }
     #[cfg(windows)]
     if let Some(windows) = &policy.windows {
