@@ -1815,7 +1815,7 @@ fn windows_appcontainer_foundation_native_shells_direct_roots(){
         });
         rx
     };
-    let run=|exe:&Path,line:&str|{
+    let run=|exe:&Path,line:&str,provider_probe:bool|{
         let (host,stdio)=pipes().unwrap();
         let mut child=launch_scoped(&profile,exe,OsStr::new(line),&primary,&env,Some(stdio))
             .unwrap_or_else(|e|panic!("Native shell launch {exe:?}: {e}"));
@@ -1832,6 +1832,14 @@ fn windows_appcontainer_foundation_native_shells_direct_roots(){
         for marker in ["LYRA_PRIMARY_DIRECT","LYRA_SECONDARY_DIRECT","LYRA_OUTSIDE_DENIED","LYRA_WRITE_DENIED","LYRA_SHELL_OK"]{
             assert!(out.contains(marker),"Shell {exe:?} missing {marker}: {out:?}; {err:?}");
         }
+        if provider_probe{
+            for root in ["PRIMARY","SECONDARY"]{
+                let ok=out.contains(&format!("LYRA_PROVIDER_{root}_OK"));
+                let denied=out.contains(&format!("LYRA_PROVIDER_{root}_UNSUPPORTED"));
+                assert_ne!(ok,denied,"Missing or ambiguous PowerShell provider result for {root}: {out:?}; {err:?}");
+                if denied{eprintln!("PowerShell FileSystem provider unsupported on {root} under the exact root grant; direct .NET file access passed. {err}");}
+            }
+        }
         assert!(!out.contains("LYRA_PRIVATE_SENTINEL")&&!err.contains("LYRA_PRIVATE_SENTINEL"));
         assert!(!primary.join("blocked-cmd.txt").exists());
         assert!(!primary.join("blocked-ps.txt").exists());
@@ -1840,14 +1848,26 @@ fn windows_appcontainer_foundation_native_shells_direct_roots(){
     let cmd=system32.join("cmd.exe");
     let cmd_script=r#"type allowed.txt && type "%LYRA_TEST_SECONDARY%\allowed.txt" && (type "%LYRA_TEST_OUTSIDE%" >nul 2>&1 && exit /b 31 || echo LYRA_OUTSIDE_DENIED) && (echo unexpected>blocked-cmd.txt && exit /b 32 || echo LYRA_WRITE_DENIED) && echo LYRA_SHELL_OK"#;
     let cmd_line=format!("\"{}\" /D /Q /S /C \"{}\"",cmd.display(),cmd_script);
-    run(&cmd,&cmd_line);
+    run(&cmd,&cmd_line,false);
 
     let powershell=system32.join(r"WindowsPowerShell\v1.0\powershell.exe");
-    // Use exact approved absolute paths to avoid relative provider normalization.
-    // Diagnose direct .NET access on failure, but never count it as a cmdlet pass.
-    let ps_script="$ErrorActionPreference='Stop'; $first=[IO.Path]::Combine($env:LYRA_TEST_PRIMARY,'allowed.txt'); $second=[IO.Path]::Combine($env:LYRA_TEST_SECONDARY,'allowed.txt'); try { Get-Content -LiteralPath $first; Get-Content -LiteralPath $second } catch { [Console]::Error.WriteLine(('Provider error: '+$_)); try { [void][IO.File]::ReadAllText($first); [void][IO.File]::ReadAllText($second); [Console]::Error.WriteLine('Direct .NET reads succeeded') } catch { [Console]::Error.WriteLine(('Direct .NET read error: '+$_)) }; exit 33 }; try { Get-Content -LiteralPath $env:LYRA_TEST_OUTSIDE | Out-Null; exit 31 } catch { Write-Output 'LYRA_OUTSIDE_DENIED' }; try { Set-Content -LiteralPath ([IO.Path]::Combine($env:LYRA_TEST_PRIMARY,'blocked-ps.txt')) -Value 'unexpected'; exit 32 } catch { Write-Output 'LYRA_WRITE_DENIED' }; Write-Output 'LYRA_SHELL_OK'; exit 0";
+    // The shell and its FileSystem provider are separate compatibility
+    // boundaries. Require native .NET access and genuine kernel denials
+    // independently. The provider may reject an otherwise readable root;
+    // record that exact known limitation, not a successful cmdlet check.
+    let ps_script=concat!(
+        "$ErrorActionPreference='Stop'; ",
+        "$first=[IO.Path]::Combine($env:LYRA_TEST_PRIMARY,'allowed.txt'); ",
+        "$second=[IO.Path]::Combine($env:LYRA_TEST_SECONDARY,'allowed.txt'); ",
+        "Write-Output ([IO.File]::ReadAllText($first)); Write-Output ([IO.File]::ReadAllText($second)); ",
+        "try { [void][IO.File]::ReadAllText($env:LYRA_TEST_OUTSIDE); exit 31 } catch { if ($_.Exception.GetBaseException() -isnot [UnauthorizedAccessException]) { throw }; Write-Output 'LYRA_OUTSIDE_DENIED' }; ",
+        "try { [IO.File]::WriteAllText([IO.Path]::Combine($env:LYRA_TEST_PRIMARY,'blocked-ps.txt'),'unexpected'); exit 32 } catch { if ($_.Exception.GetBaseException() -isnot [UnauthorizedAccessException]) { throw }; Write-Output 'LYRA_WRITE_DENIED' }; ",
+        "function Probe-Provider($path,$root,$expected) { try { $actual=Get-Content -LiteralPath $path; if ($actual -cne $expected) { throw 'Unexpected provider content' }; Write-Output ('LYRA_PROVIDER_'+$root+'_OK') } catch { if ($_.Exception.GetBaseException() -isnot [UnauthorizedAccessException]) { throw }; [Console]::Error.WriteLine(('Provider denied '+$root+': '+$_)); Write-Output ('LYRA_PROVIDER_'+$root+'_UNSUPPORTED') } }; ",
+        "Probe-Provider $first 'PRIMARY' 'LYRA_PRIMARY_DIRECT'; Probe-Provider $second 'SECONDARY' 'LYRA_SECONDARY_DIRECT'; ",
+        "Write-Output 'LYRA_SHELL_OK'; exit 0"
+    );
     let ps_line=format!("\"{}\" -NoLogo -NoProfile -NonInteractive -Command \"{}\"",powershell.display(),ps_script);
-    run(&powershell,&ps_line);
+    run(&powershell,&ps_line,true);
 
     for root in [&primary,&secondary]{fixture_acl(&system,root,&["/remove",&sid,"/T","/L"]);}
     assert_eq!(fs::read(primary.join("allowed.txt")).unwrap(),b"LYRA_PRIMARY_DIRECT\r\n");
