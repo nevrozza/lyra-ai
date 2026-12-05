@@ -28,11 +28,20 @@ export function newestFirst<T>(rows:readonly T[]):T[]{
  return [...rows].reverse();
 }
 
-/** Root chats and groups are newest-first; group members keep insertion order. */
-export function orderedTreeChats<T extends {group_id?:string|null}>(chats:readonly T[],groups:readonly {id:string}[]):T[]{
+type OrderedRow={creation_order?:number};
+type GroupMember=OrderedRow&{group_id?:string|null};
+
+/** Root entries share one creation order. For legacy data lacking a cross-type
+ * order, preserve the previous section order and reverse insertion order. */
+export function orderedTreeRoots<C extends GroupMember,G extends OrderedRow&{id:string}>(chats:readonly C[],groups:readonly G[]){
  const groupIds=new Set(groups.map(group=>group.id));
- return [
-  ...newestFirst(chats.filter(chat=>!chat.group_id||!groupIds.has(chat.group_id))),
-  ...newestFirst(groups).flatMap(group=>chats.filter(chat=>chat.group_id===group.id)),
+ const roots=[
+  ...newestFirst(chats.filter(chat=>!chat.group_id||!groupIds.has(chat.group_id))).map(chat=>({kind:'chat' as const,chat,order:chat.creation_order??0})),
+  ...newestFirst(groups).map(group=>({kind:'group' as const,group,order:group.creation_order??0})),
  ];
+ return roots.sort((a,b)=>b.order-a.order);
+}
+
+export function orderedTreeChats<C extends GroupMember,G extends OrderedRow&{id:string}>(chats:readonly C[],groups:readonly G[]):C[]{
+ return orderedTreeRoots(chats,groups).flatMap(root=>root.kind==='chat'?[root.chat]:chats.filter(chat=>chat.group_id===root.group.id));
 }
