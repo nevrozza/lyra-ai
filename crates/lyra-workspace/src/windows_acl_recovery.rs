@@ -1222,7 +1222,11 @@ fn windows_appcontainer_foundation_combined_multi_root_recovery(){
     for (i,p) in paths.iter().enumerate(){fs::write(p,format!("original {i}")).unwrap();}
     let other=temp.path().join("outside.txt");
     fs::write(&other,b"outside").unwrap();
-    let journal=temp.path().join("combined-tree.json");
+    // The host journal must be in a disjoint directory, not an ancestor
+    // of either approved root. Keep the existing overlap guard intact.
+    let journal_dir=temp.path().join("host-journal");
+    fs::create_dir(&journal_dir).unwrap();
+    let journal=journal_dir.join("combined-tree.json");
     let system=PathBuf::from(std::env::var_os("SystemRoot").unwrap());
     let result=std::process::Command::new(system.join(r"System32\whoami.exe")).args(["/user","/fo","csv","/nh"]).output().unwrap();
     assert!(result.status.success());
