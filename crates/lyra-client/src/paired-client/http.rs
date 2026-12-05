@@ -222,7 +222,7 @@ fn execution_nodes(state: &StateData) -> Value {
         let enabled=gate&&ready&&!project_ids.is_empty()&&pi_ready;
         let mut schedule=reservations.get(id).cloned().unwrap_or_else(||json!({"queued":0,"reserved":false,"assignment":null,"active_assignments":[],"unresolved":0}));
         schedule["api_busy"]=json!(busy);
-        for key in ["max_slots","active_slots","free_slots"]{schedule[key]=api[key].clone();}
+        for key in ["max_slots","active_slots","free_slots","cooldown_seconds"]{schedule[key]=api[key].clone();}
         if schedule["unresolved"].as_u64().unwrap_or(0)>0{schedule["free_slots"]=json!(0);}
         schedule["available_now"]=json!(enabled&&schedule["free_slots"].as_u64().unwrap_or(0)>0&&schedule["queued"]==0);
         nodes.as_array_mut().expect("node catalog").push(json!({
@@ -246,7 +246,7 @@ fn execution_nodes(state: &StateData) -> Value {
         let work_enabled=gate&&ready&&pi_ready&&!work_projects.is_empty()&&webui["work_models"].as_array().is_some_and(|m|!m.is_empty());
         let mut schedule=reservations.get(id).cloned().unwrap_or_else(||json!({"queued":0,"reserved":false,"assignment":null,"active_assignments":[],"unresolved":0}));
         schedule["api_busy"]=webui["busy"].clone();
-        for key in ["max_slots","active_slots","free_slots"]{schedule[key]=webui[key].clone();}
+        for key in ["max_slots","active_slots","free_slots","cooldown_seconds"]{schedule[key]=webui[key].clone();}
         if schedule["unresolved"].as_u64().unwrap_or(0)>0{schedule["free_slots"]=json!(0);}
         schedule["available_now"]=json!(work_enabled&&schedule["free_slots"].as_u64().unwrap_or(0)>0&&schedule["queued"]==0);
         schedule["text_available_now"]=json!(enabled&&webui["free_slots"].as_u64().unwrap_or(0)>0);
