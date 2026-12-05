@@ -72,3 +72,13 @@ test('provider wire diagnostics survive live and saved tool projection',()=>{
  const saved=workTimeline([{...row,phase:'returned',status:'ok'}],'model','msg',false);
  assert.deepEqual(saved.entries[0].tool.wire_stream,wire_stream);
 });
+
+test('skill name remains visible in live and saved Work actions without raw arguments',()=>{
+ const row={kind:'tool',id:'skill',phase:'executing',name:'load_skill',target:'godot-expert',status:'pending',argument_bytes:0};
+ const active=workTimeline([row],'model','msg',true);
+ assert.equal(active.liveTools['msg:skill'].target,'godot-expert');
+ const saved=workTimeline([{...row,phase:'returned',status:'ok'}],'model','msg',false);
+ assert.equal(saved.entries[0].tool.target,'godot-expert');
+ assert.equal(saved.entries[0].tool.arguments,undefined);
+ assert.equal(saved.entries[0].tool.status,'ok');
+});

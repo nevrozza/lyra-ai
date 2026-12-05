@@ -24,7 +24,9 @@
 .orc-header-actions .orc-icon-button{display:grid;place-items:center;width:34px;height:34px;padding:0}
 .orc-reading{position:relative;display:flex;flex:1;min-height:0}
 .orc-shell .orc-chat .orc-messages{flex:1;min-height:0;max-height:none!important;overflow:auto;overscroll-behavior:contain;display:flex;gap:26px;padding:24px clamp(15px,4vw,36px);scrollbar-gutter:stable}
-.orc-turn{display:grid;gap:20px;min-width:0}
+.orc-turn{display:grid;grid-template-columns:minmax(0,1fr);gap:20px;min-width:0}
+.client-chat-surface .orc-turn>.react-message[data-role="user"]{width:100%;margin-inline:0;justify-self:stretch;grid-template-columns:minmax(0,1fr)}
+.client-chat-surface .orc-turn>.react-message[data-role="user"]>.compute-message-content{justify-self:end;width:fit-content;max-width:min(86%,650px);overflow-wrap:anywhere;box-sizing:border-box}
 .orc-answer{display:grid;gap:9px;min-width:0}
 .orc-answer-head{display:flex;gap:8px;align-items:center;font-size:.85rem}
 .orc-answer-head small{color:var(--muted);font-size:.72rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}

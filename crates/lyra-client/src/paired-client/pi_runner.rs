@@ -164,12 +164,19 @@ fn preview_text(text:&str,limit:usize)->(&str,bool){
     let end=text.floor_char_boundary(text.len().min(limit));(&text[..end],end<text.len())
 }
 fn file_preview(name:&str)->bool{matches!(name,"write"|"edit"|"read"|"mkdir"|"delete"|"prepare_write"|"ls")}
+// Only the bounded skill identifier is display metadata. Never expose
+// arbitrary arguments, skill text, resources or MCP credentials.
+fn skill_target(args:&Value)->Option<&str>{
+    args["name"].as_str().filter(|name|!name.is_empty()&&name.len()<=64&&name.split('-').all(|part|!part.is_empty()&&part.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit())))
+}
 fn preview_row(id:&str,name:&str,args:&Value)->Value{
     let mut row=json!({"id":id,"kind":"tool","name":name,"phase":"queued","status":"pending","argument_bytes":0,"target":""});
     if file_preview(name){
         let raw=args.to_string();let (preview,clipped)=preview_text(&raw,if matches!(name,"write"|"edit"){64*1024}else{16384});
         row["preview"]=json!(preview);row["preview_truncated"]=json!(clipped);row["argument_bytes"]=json!(raw.len());
         row["target"]=json!(preview_text(args["path"].as_str().unwrap_or_default(),1024).0);
+    }else if name=="load_skill"{
+        row["target"]=json!(skill_target(args).unwrap_or_default());
     }
     row
 }
@@ -215,7 +222,7 @@ fn update_draft_preview(out:&mut Output,update:&Value,round:usize){
                 // Never retain an external tool's argument fragments if the
                 // provider changes the partially streamed function name.
                 if let Some(fields)=row.as_object_mut(){fields.remove("preview");fields.remove("preview_truncated");}
-                row["target"]=json!("");row["argument_bytes"]=json!(0);
+                row["target"]=json!(if name=="load_skill"&&update["type"]=="toolcall_end"{skill_target(&block["arguments"]).unwrap_or_default()}else{""});row["argument_bytes"]=json!(0);
             }
         }
         _=>{},
@@ -228,6 +235,22 @@ fn file_previews_are_bounded_and_exclude_external_arguments(){
     assert!(row["preview"].as_str().unwrap().len()<=64*1024);
     let row=preview_row("mcp-id","call_mcp_tool",&json!({"token":"secret"}));
     assert!(row["preview"].is_null());assert!(!row.to_string().contains("secret"));
+}
+#[test]
+fn skill_preview_keeps_exact_name_without_arguments_or_content(){
+    let args=json!({"name":"godot-expert","resource":"references/private.md","offset":0,"secret":"not-displayable"});
+    let row=preview_row("skill-id","load_skill",&args);
+    assert_eq!(row["target"],"godot-expert");assert!(row["preview"].is_null());
+    assert!(!row.to_string().contains("private.md"));assert!(!row.to_string().contains("not-displayable"));
+    assert_eq!(preview_row("bad","load_skill",&json!({"name":"../secret"}))["target"],"");
+    assert_eq!(preview_row("other","call_mcp_tool",&args)["target"],"");
+    let mut out=Output::default();
+    let block=json!({"type":"toolCall","id":"skill","name":"load_skill","arguments":{"name":"godot-expert","resource":"references/private.md"}});
+    update_draft_preview(&mut out,&json!({"type":"toolcall_end","contentIndex":0,"partial":{"content":[block]}}),1);
+    assert_eq!(out.ui_tools[0]["target"],"godot-expert");
+    confirmed_previews(&mut out,&json!({"stopReason":"toolUse","content":[block]}),1);
+    assert_eq!(out.ui_tools[0]["target"],"godot-expert");
+    assert!(out.ui_tools[0]["preview"].is_null());
 }
 fn confirmed_previews(out:&mut Output,message:&Value,round:usize){
     // A provider error may finalize an assistant message with empty or

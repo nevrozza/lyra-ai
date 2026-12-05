@@ -29,7 +29,7 @@ jobs:
         working-directory: frontend
       - run: npm run build
         working-directory: frontend
-      - run: node --experimental-strip-types --test tests/orchestrator-labels.test.mjs
+      - run: node --experimental-strip-types --test tests/orchestrator-labels.test.mjs tests/client-work-timeline.test.mjs
         working-directory: frontend
       - run: cargo +stable test --locked -p lyra-workspace terminal::tests
       - run: cargo +stable test --locked -p lyra-workspace publication_tests
@@ -37,6 +37,7 @@ jobs:
         run: cargo +stable test --locked -p lyra-workspace terminal_port::tests
       - run: cargo +stable test --locked -p lyra-client host_boundary_tests
       - run: cargo +stable test --locked -p lyra-client orchestrator::tests
+      - run: cargo +stable test --locked -p lyra-client skill_preview_keeps_exact_name_without_arguments_or_content
       - run: cargo +stable test --locked -p lyra-client mcp_runtime::tests
       - run: cargo +stable test --locked -p lyra-client mcp_transport::tests
       - run: cargo +stable test --locked -p lyra-client workspace_policy::tests
