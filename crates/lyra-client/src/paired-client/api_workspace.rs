@@ -8,6 +8,20 @@ use super::{api_stream::Output,node,projects,task_queue,workspace_locks::{self,P
 fn invalid(s:&str)->io::Error{io::Error::other(s)}
 const GUARDED_RESULT_LIMIT:usize=lyra_workspace::write_scope::SCOPED_READ_RESULT_LIMIT;
 
+// Leave room for the outer Pi RPC envelope under its 2 MiB result cap.
+// Larger originals will need an out-of-band media transport or preview.
+const GUARDED_IMAGE_INLINE_LIMIT:usize=1536*1024;
+fn guarded_image_result(value:Value)->Value{
+    let valid=value["image"].as_str().zip(value["mime"].as_str())
+        .is_some_and(|(data,mime)|!data.is_empty()&&data.len()<=GUARDED_IMAGE_INLINE_LIMIT
+            &&matches!(mime,"image/png"|"image/jpeg"|"image/gif"|"image/webp"));
+    if valid{json!({"ok":true,"result":value})}
+    else{json!({"ok":false,"error":"IMAGE_RESULT_TOO_LARGE_OR_INVALID",
+        "message":"Image cannot fit in the current Pi inline transport. Use an authorized smaller preview or report the limitation.",
+        "mutation_applied":false})}
+}
+
+
 fn oversized_read_result(name:&str)->Value{
     let guidance=if name=="read"{
         "Use read again with the same offset and a smaller line limit in this task. If necessary, inspect another relevant range. Do not prepare a write based on undelivered content."
@@ -354,7 +368,7 @@ impl ProjectTools<'_,'_>{
                 Err(error) if name=="list_mcp_tools"=>return Ok(json!({"ok":false,"message":error.to_string(),"mutation_applied":false})),
                 Err(error)=>return Err(error),
             };
-            if serde_json::to_vec(&result)?.len()>if name=="list_mcp_tools"{47*1024}else{800*1024}{
+            if serde_json::to_vec(&result)?.len()>if name=="list_mcp_tools"{47*1024}else{lyra_workspace::mcp_settings::MAX_RESULT_KIB*1024+64*1024}{
                 if name=="list_mcp_tools"{return Ok(json!({"ok":false,"message":"MCP catalog exceeds tool budget","mutation_applied":false}))}
                 return Err(invalid("MCP result exceeds tool budget; do not replay"))
             }
@@ -376,7 +390,11 @@ impl ProjectTools<'_,'_>{
             Ok(value)=>{
                 if matches!(name,"write"|"edit"|"mkdir"|"delete"){self.mutations.insert(path.clone());}
                 if name=="prepare_write"{self.prepared.insert(path,intent.expect("validated intent"));}
-                if value.get("image").is_some(){return Ok(json!({"ok":false,"error":"Text-only API tools do not return images"}))}
+                if name=="read"&&value.get("image").is_some(){
+                    // This is the guarded Pi Work path for every provider, not
+                    // a text-only API tool. Keep the text budget independent.
+                    return Ok(guarded_image_result(value));
+                }
                 if serde_json::to_vec(&value)?.len()>GUARDED_RESULT_LIMIT{
                     // Listings do not establish file versions or apply effects.
                     if name=="ls"{return Ok(oversized_read_result(name))}
@@ -419,6 +437,14 @@ mod tests{
         assert!(validate_args("delete",&args,true).is_err());
         assert!(validate_args("delete",&json!({"path":".git","kind":"directory"}),false).is_err());
         assert!(validate_args("delete",&json!({"path":"../outside","kind":"file"}),false).is_err());
+    }
+    #[test]fn guarded_pi_image_is_not_limited_as_text(){
+        let image=json!({"image":"A".repeat(512*1024),"mime":"image/png"});
+        let result=guarded_image_result(image.clone());
+        assert_eq!(result["ok"],true);
+        assert_eq!(result["result"],image);
+        assert_eq!(guarded_image_result(json!({"image":"A".repeat(GUARDED_IMAGE_INLINE_LIMIT+1),"mime":"image/png"}))["ok"],false);
+        assert_eq!(guarded_image_result(json!({"image":"AAAA","mime":"text/html"}))["ok"],false);
     }
     #[test]fn oversized_read_is_a_recoverable_tool_result(){
         assert_eq!(GUARDED_RESULT_LIMIT,256*1024);

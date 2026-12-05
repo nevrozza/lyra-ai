@@ -116,9 +116,7 @@ export default async function (pi) {
                     const result = JSON.parse(value);
                     if (!result.ok) throw new Error(result.message);
                     if (name === "read") {
-                        const content = result.image
-                            ? [{ type: "image", data: result.image, mimeType: result.mime }]
-                            : [{ type: "text", text: result.text }];
+                        const content = guardedVisualContent(name, result) ?? [{ type: "text", text: result.text }];
                         return { content, details: {} };
                     }
                     if (result.workspace_bound) return { content: [{ type: "text", text: `Directory ready: ${result.workspace_bound}. This is now the project's only workspace. Finish the task and end this turn; the next run starts there.` }], details: result };
@@ -157,16 +155,7 @@ export default async function (pi) {
                     if (value === undefined) throw new Error("Remote Node did not return a result");
                     const result = JSON.parse(value);
                     if (!result.ok) throw new Error([result.message || result.error || "Guarded operation rejected", result.guidance, result.loop_warning].filter(Boolean).join("\n"));
-                    const content = result.image
-                        ? [{ type: "image", data: result.image, mimeType: result.mime }]
-                        : [{ type: "text", text: ["load_skill","list_mcp_tools","call_mcp_tool","read_group_context","update_group_context"].includes(name) ? JSON.stringify(result) : name === "read" ? result.text : name === "ls" ? JSON.stringify(result.entries) + (result.truncated ? "\n[Listing truncated]" : "") : name === "prepare_write" ? "Reserved " + args.path + " for " + args.intent + "; no file changed. Call write/edit now, generating the code only inside its arguments." : name === "delete" ? "Deleted " + args.path : "Updated " + args.path }];
-                    if (name === "call_mcp_tool" && Array.isArray(result.result?.result?.images)) {
-                        const payload = result.result.result;
-                        const images = payload.images;
-                        // Never serialize base64 into the model's text context.
-                        const summary = {...result,result:{...result.result,result:{...payload,images:images.map(({mimeType})=>({mimeType}))}}};
-                        content.splice(0, content.length, {type:"text",text:JSON.stringify(summary)}, ...images.map(({data,mimeType})=>({type:"image",data,mimeType})));
-                    }
+                    const content = guardedVisualContent(name, result) ?? [{ type: "text", text: ["load_skill","list_mcp_tools","call_mcp_tool","read_group_context","update_group_context"].includes(name) ? JSON.stringify(result) : name === "read" ? result.text : name === "ls" ? JSON.stringify(result.entries) + (result.truncated ? "\n[Listing truncated]" : "") : name === "prepare_write" ? "Reserved " + args.path + " for " + args.intent + "; no file changed. Call write/edit now, generating the code only inside its arguments." : name === "delete" ? "Deleted " + args.path : "Updated " + args.path }];
                     return { content: result.loop_warning ? [...content, {type: "text", text: result.loop_warning}] : content, details: {} };
                 },
             });
