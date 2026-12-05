@@ -68,7 +68,7 @@ struct SkillState {
     removed: BTreeSet<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 pub struct UploadedFile {
     path: String,
     data: String,
@@ -76,9 +76,112 @@ pub struct UploadedFile {
 
 pub type HttpError = (StatusCode, String);
 
+/// Portable custom skills, not executable runtime state or built-in code.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PortableSkill {
+    pub name: String,
+    files: Vec<UploadedFile>,
+}
+pub const BACKUP_SKILL_LIMIT: usize = 64 * 1024 * 1024;
+
+fn collect_portable(root: &Path, directory: &Path, files: &mut Vec<UploadedFile>, remaining: &mut usize, depth: usize) -> io::Result<()> {
+    use io::Read;
+    if depth > 64 { return Err(invalid("Skill backup depth exceeded")); }
+    for entry in fs::read_dir(directory)? {
+        let path = entry?.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if is_link(&meta) { return Err(invalid("Skill backup cannot include links")); }
+        if meta.is_dir() {
+            collect_portable(root, &path, files, remaining, depth + 1)?;
+        } else if meta.is_file() {
+            if files.len() >= 2048 || meta.len() > *remaining as u64 { return Err(invalid("Skill backup exceeds limit")); }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if meta.nlink() != 1 { return Err(invalid("Skill backup cannot include hard links")); }
+            }
+            let name = path.strip_prefix(root).map_err(io::Error::other)?.components()
+                .map(|part| part.as_os_str().to_str().ok_or_else(||invalid("Non-UTF-8 skill path")))
+                .collect::<io::Result<Vec<_>>>()?.join("/");
+            upload_path(&name)?;
+            let mut data = Vec::new();
+            fs::File::open(&path)?.take((*remaining as u64)+1).read_to_end(&mut data)?;
+            *remaining = remaining.checked_sub(data.len()).ok_or_else(||invalid("Skill backup exceeds limit"))?;
+            files.push(UploadedFile{path:name,data:STANDARD.encode(data)});
+        } else { return Err(invalid("Unsupported skill file type")); }
+    }
+    Ok(())
+}
+
 impl Store {
     pub fn new(directory: PathBuf) -> Self {
         Self { directory, lock: Mutex::new(()) }
+    }
+
+    pub fn export_portable(&self) -> io::Result<Vec<PortableSkill>> {
+        let _guard = self.lock.lock().expect("skill store lock");
+        let mut total = BACKUP_SKILL_LIMIT;
+        let mut packages = Vec::new();
+        for skill in self.list_unlocked()?.into_iter().filter(|s| !s.builtin) {
+            let root = self.directory.join(&skill.name);
+            let mut files = Vec::new();
+            let mut remaining = UPLOAD_LIMIT.min(total);
+            let before = remaining;
+            collect_portable(&root, &root, &mut files, &mut remaining, 0)?;
+            total -= before - remaining;
+            packages.push(PortableSkill{name:skill.name,files});
+        }
+        Ok(packages)
+    }
+
+    /// Validate every package in a private staging store first. Existing skills
+    /// are never overwritten and new ones are disabled until owner review.
+    pub fn import_portable(&self, packages: Vec<PortableSkill>) -> Result<Vec<String>, HttpError> {
+        let _guard = self.lock.lock().expect("skill store lock");
+        if packages.len() > 512 { return Err(source_error(invalid("Too many skills"))); }
+        let root = self.root()?;
+        let temp = staging(&root)?;
+        let staged = Store::new(temp.path().join("incoming"));
+        let mut names = BTreeSet::new();
+        let mut total = 0usize;
+        for package in packages {
+            if !valid_name(&package.name) || is_builtin(&package.name) || !names.insert(package.name.clone()) {
+                return Err(source_error(invalid("Invalid or duplicate custom skill name")));
+            }
+            for file in &package.files {
+                total = total.checked_add(file.data.len()).ok_or_else(||source_error(invalid("Skill backup exceeds limit")))?;
+            }
+            if total > (BACKUP_SKILL_LIMIT / 3 * 4 + 8192) { return Err(source_error(invalid("Skill backup exceeds limit"))); }
+            staged.upload_named(&package.name, package.files)?;
+        }
+        let mut state = self.state().map_err(storage_error)?;
+        let mut pending = Vec::new();
+        for name in names {
+            match fs::symlink_metadata(root.join(&name)) {
+                Ok(_) => continue,
+                Err(e) if e.kind()==io::ErrorKind::NotFound => {},
+                Err(e) => return Err(storage_error(e)),
+            }
+            state.disabled.insert(name.clone());
+            state.removed.remove(&name);
+            pending.push(name);
+        }
+        // Persist disabled state before publishing any imported content.
+        self.save_state(&state).map_err(storage_error)?;
+        let mut published:Vec<String> = Vec::new();
+        for name in pending {
+            if let Err(e) = fs::rename(staged.directory.join(&name),root.join(&name)) {
+                for previous in &published {
+                    if fs::rename(root.join(previous),staged.directory.join(previous)).is_err() {
+                        return Err(storage_error("Skill import partially applied; imported skills remain disabled"));
+                    }
+                }
+                return Err(storage_error(e));
+            }
+            published.push(name);
+        }
+        Ok(published)
     }
 
     pub fn install_defaults(&self) -> io::Result<()> {
@@ -666,6 +769,22 @@ fn storage_error(error: impl std::fmt::Display) -> HttpError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn portable_skills_roundtrip_binary_and_never_overwrite_existing(){
+        let base=tempfile::tempdir().unwrap();
+        let source=Store::new(base.path().join("source"));
+        let target=Store::new(base.path().join("target"));
+        let manifest="---\nname: custom\ndescription: Portable skill\n---\nInstructions";
+        source.upload(vec![UploadedFile{path:"SKILL.md".into(),data:STANDARD.encode(manifest)},UploadedFile{path:"assets/data.bin".into(),data:STANDARD.encode([0u8,255,42])}]).unwrap();
+        let names=target.import_portable(source.export_portable().unwrap()).unwrap();
+        assert_eq!(names,vec!["custom".to_owned()]);
+        assert_eq!(fs::read(target.directory.join("custom/assets/data.bin")).unwrap(),vec![0,255,42]);
+        assert!(!target.enabled("custom").unwrap());
+        target.set_enabled("custom",true).unwrap();
+        assert!(target.import_portable(source.export_portable().unwrap()).unwrap().is_empty());
+        assert!(target.enabled("custom").unwrap());
+    }
 
     #[test]
     fn reads_bundled_role_skill_bodies_with_windows_line_endings() {

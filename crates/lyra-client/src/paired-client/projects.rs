@@ -309,6 +309,25 @@ impl Registry {
     }
 }
 
+/// Source paths are display hints only; they are never granted on import.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PortableProject {
+    pub(super) id: String,
+    name: String,
+    root: String,
+    additional_roots: Vec<String>,
+    archived: bool,
+    parallel_allowed: bool,
+    orchestration_strategy: OrchestrationStrategy,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ProjectImport {
+    pub(super) project: PortableProject,
+    roots: Vec<PathBuf>,
+}
+
 const MAX_PENDING: usize = 16;
 const APPROVAL_LIFETIME: Duration = Duration::from_secs(300);
 
@@ -787,6 +806,67 @@ impl Live {
         Ok(id)
     }
 
+    pub(super) fn export_portable(&self, ids: &[String]) -> io::Result<Vec<PortableProject>> {
+        let local = self.local.lock().expect("local projects");
+        let selected: BTreeSet<_> = ids.iter().collect();
+        if selected.len()!=ids.len() || ids.len()>MAX_PROJECTS { return Err(invalid("Invalid project selection")); }
+        let mut result = Vec::new();
+        for entry in &local.registry.entries {
+            if !selected.contains(&entry.id) { continue; }
+            result.push(PortableProject {
+                id:entry.id.clone(), name:entry.name.clone(), root:entry.root.to_string_lossy().into_owned(),
+                additional_roots:entry.additional_roots.iter().map(|r|r.root.to_string_lossy().into_owned()).collect(),
+                archived:!entry.enabled, parallel_allowed:entry.parallel_allowed, orchestration_strategy:entry.orchestration_strategy,
+            });
+        }
+        if result.len()!=ids.len() { return Err(invalid("Unknown selected project")); }
+        Ok(result)
+    }
+
+    /// Publish all selected registrations in one registry write. No old node
+    /// grants, file identities, terminal authority or active work is copied.
+    pub(super) fn import_portable(&self, imports: Vec<ProjectImport>) -> io::Result<Vec<String>> {
+        if imports.len()>MAX_PROJECTS { return Err(invalid("Too many projects")); }
+        let mut local = self.local.lock().expect("local projects");
+        let mut next = local.registry.clone();
+        let mut approved = self.surviving("")?;
+        let mut ids = Vec::new();
+        let mut source_ids = BTreeSet::new();
+        for input in imports {
+            let project = input.project;
+            if project.id.len()!=32 || !project.id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)) || !source_ids.insert(project.id) || input.roots.is_empty() || project.additional_roots.len()>MAX_ADDITIONAL_ROOTS || input.roots.len()>project.additional_roots.len()+1 {
+                return Err(invalid("Invalid imported project selection or roots"));
+            }
+            let name = project.name.trim();
+            if name.is_empty() || name.chars().count()>120 || name.chars().any(char::is_control) { return Err(invalid("Invalid imported project name")); }
+            let root = node::validate_root(&input.roots[0])?;
+            if next.entries.iter().any(|e|e.roots().any(|old|overlap(old,&root))) {
+                return Err(invalid("Imported folder overlaps an existing project"));
+            }
+            let id = next.prepare_add(&root, Some(name.to_owned()), false)?;
+            let entry = next.entries.iter_mut().find(|e|e.id==id).expect("prepared project");
+            entry.enabled = !project.archived;
+            entry.parallel_allowed = project.parallel_allowed;
+            entry.orchestration_strategy = project.orchestration_strategy;
+            entry.file_write = false;
+            entry.file_delete = false;
+            entry.terminal_root_approved = false;
+            for path in input.roots.iter().skip(1) {
+                let root = node::validate_root(path)?;
+                let guard = remote_fs::Root::capture(&root)?;
+                let mut random=[0u8;16];getrandom::fill(&mut random).map_err(|e|invalid(e.to_string()))?;
+                entry.additional_roots.push(AdditionalRoot{id:random.iter().map(|b|format!("{b:02x}")).collect(),root,identity:guard.identity()?});
+            }
+            let pinned = Registry::approve(entry)?;
+            if entry.enabled { approved.push(pinned); }
+            ids.push(id);
+        }
+        next.save(&self.data)?;
+        local.registry = next;
+        self.updates.send_replace(Arc::new(approved));
+        Ok(ids)
+    }
+
     /// Direct local owner action, independent of the MCP credential.
     pub(super) fn add(&self, root: &Path, name: Option<String>, native_checks: bool, defaults:&NewProjectDefaults) -> io::Result<String> {
         let root = node::validate_root(root)?;
@@ -859,6 +939,32 @@ impl Live {
 #[cfg(test)]
 mod hub_policy_tests {
     use super::*;
+    #[test]
+    fn portable_project_remaps_selected_roots_without_old_authority(){
+        let base=tempfile::tempdir().unwrap();
+        let data=base.path().join("data");
+        fs::create_dir_all(data.join("projects")).unwrap();
+        let primary=base.path().join("new-primary");
+        let extra=base.path().join("new-extra");
+        fs::create_dir(&primary).unwrap();
+        fs::create_dir(&extra).unwrap();
+        let live=Live::open(data).unwrap();
+        let source=PortableProject{id:"a".repeat(32),name:"Game".into(),root:"C:/old/game".into(),additional_roots:vec!["C:/old/assets".into()],archived:false,parallel_allowed:false,orchestration_strategy:OrchestrationStrategy::Speed};
+        let result=live.import_portable(vec![ProjectImport{project:source.clone(),roots:vec![primary.clone(),extra.clone()]}]).unwrap();
+        assert_eq!(result.len(),1);
+        assert_ne!(result[0],source.id);
+        let local=live.local.lock().unwrap();
+        let e=&local.registry.entries[0];
+        assert_eq!(e.root,primary.canonicalize().unwrap());
+        assert_eq!(e.additional_roots[0].root,extra.canonicalize().unwrap());
+        assert!(!e.file_write&&!e.file_delete&&!e.native_checks&&!e.terminal_root_approved);
+        assert!(e.worker_nodes.is_empty()&&e.api_grants.is_empty()&&!e.parallel_allowed);
+        assert_eq!(e.orchestration_strategy,OrchestrationStrategy::Speed);
+        drop(local);
+        assert!(live.import_portable(vec![ProjectImport{project:source,roots:vec![primary]}]).is_err());
+        assert_eq!(live.export_portable(&result).unwrap().len(),1);
+        assert!(live.export_portable(&[]).unwrap().is_empty());
+    }
     #[test]fn registry_additional_roots_reject_overlap_and_duplicate_identity(){
         let d=tempfile::tempdir().unwrap();
         let base=d.path().canonicalize().unwrap();

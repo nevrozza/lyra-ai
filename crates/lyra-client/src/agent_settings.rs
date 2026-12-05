@@ -5,6 +5,8 @@ use lyra_workspace::{skills::{self,Skill,UploadedFile},mcp_settings::{self,Confi
 use serde::Deserialize;
 use serde_json::{Value,json};
 use crate::http::StateData;
+#[path = "settings_transfer.rs"]
+mod transfer;
 #[path = "agent_tool_requests.rs"]
 pub(crate) mod requests;
 const DEFAULT_AGENTS:&str=include_str!(concat!(env!("CARGO_MANIFEST_DIR"),"/../../defaults/AGENTS.md"));
@@ -139,6 +141,7 @@ struct Enable{name:String,enabled:bool}
 struct Remove{name:String}
 pub(super) fn routes()->Router<Arc<StateData>>{
     Router::new()
+        .merge(transfer::routes())
         .route("/local/agent-tool-requests",get(requests::owner_list))
         .route("/local/agent-tool-requests/decision",post(requests::owner_decide))
         .route("/local/agent-tool-requests/{id}",get(requests::owner_details))
