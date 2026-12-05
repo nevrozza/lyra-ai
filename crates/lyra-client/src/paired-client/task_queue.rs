@@ -423,6 +423,8 @@ impl Queue {
         }
         if block_dependants(&mut data){recovered=true;}
         if recovered{save(&path,&data)?;}
+        let retained:BTreeSet<_>=data.batches.iter().flat_map(|b|&b.tasks).map(|t|t.id.as_str()).collect();
+        if let Err(e)=crate::terminal_archive::prune(&history_dir,&retained,true){eprintln!("Could not clean terminal archives: {e}");}
         Ok(Self{path,history_dir,data:Mutex::new(data),revision:watch::channel(0).0,live:Mutex::new(BTreeMap::new()),stops:Mutex::new(BTreeMap::new()),report_slots:Mutex::new(BTreeMap::new()),started:Mutex::new(BTreeMap::new())})
     }
     fn change<T>(&self,f:impl FnOnce(&mut Data)->io::Result<(T,bool)>)->io::Result<T>{
@@ -440,6 +442,7 @@ impl Queue {
                     if let Err(e)=fs::remove_file(path){if e.kind()!=io::ErrorKind::NotFound{eprintln!("Could not remove deleted Work history {}: {e}",task.id);}}
                 }
             }
+            if let Err(e)=crate::terminal_archive::prune(&self.history_dir,&retained,false){eprintln!("Could not remove deleted terminal archives: {e}");}
             *lock=next;self.revision.send_modify(|n|*n=n.wrapping_add(1));}
         Ok(result)
     }
@@ -562,6 +565,19 @@ impl Queue {
         }
         live.insert(id.into(),progress);
     }
+    /// Archive original bytes before the reactor forgets its completed session.
+    /// The queue lock serializes quota checks, archive publication and deletion.
+    pub(super) fn archive_terminal(&self,task:&str,launch:&str,runtime:&lyra_workspace::terminal::Runtime,id:u64)->io::Result<()>{
+        let data=self.data.lock().map_err(|_|invalid("Queue unavailable"))?;
+        if !data.batches.iter().any(|b|b.tasks.iter().any(|t|t.id==task&&t.phase==Phase::Running&&t.remote_project_id.is_none())){return Err(invalid("Terminal task is not active"))}
+        let snapshot=runtime.poll(id)?;
+        crate::terminal_archive::save(&self.history_dir,task,launch,&snapshot,|stream,file|runtime.copy_completed_log(id,stream,file))
+    }
+    pub(super) fn read_terminal_archive(&self,task:&str,launch:&str,stream:lyra_workspace::terminal::Stream,offset:u64)->io::Result<Value>{
+        let data=self.data.lock().map_err(|_|invalid("Queue unavailable"))?;
+        if !data.batches.iter().any(|b|b.tasks.iter().any(|t|t.id==task&&t.remote_project_id.is_none())){return Err(invalid("Unknown local terminal task"))}
+        crate::terminal_archive::read(&self.history_dir,task,launch,stream,offset)
+    }
     /// Display-only update from the Client terminal reactor. Bind to the
     /// exact admitted tool row on first update, then to its unique approval.
     pub(super) fn update_terminal_preview(&self,id:&str,call:&str,preview:&Value){
@@ -569,7 +585,9 @@ impl Queue {
         if !data.batches.iter().any(|b|b.tasks.iter().any(|t|t.id==id&&t.phase==Phase::Running&&t.remote_project_id.is_none())){return}
         let Ok(mut live)=self.live.lock() else{return};
         let Some(progress)=live.get_mut(id)else{return};
-        if !attach_terminal_preview(&mut progress.ui_tools,call,preview){return}
+        let mut preview=preview.clone();
+        if preview["archive_id"].as_str().is_some_and(project_id){preview["archive_task"]=json!(id);}
+        if !attach_terminal_preview(&mut progress.ui_tools,call,&preview){return}
         compact_timeline(&mut progress.ui_tools,MAX_TIMELINE_BYTES);
         if progress.last_checkpoint.is_none_or(|t|t.elapsed()>=HISTORY_CHECKPOINT_INTERVAL){
             progress.last_checkpoint=Some(std::time::Instant::now());

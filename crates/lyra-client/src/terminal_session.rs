@@ -11,7 +11,11 @@ use crate::{node_access::Admission, node_approval::Pending, remote_fs::Root, wor
 
 fn invalid(message: impl Into<String>) -> io::Error { io::Error::other(message.into()) }
 
-pub(super) type Observer=Arc<dyn Fn(&str,&Value)+Send+Sync>;
+#[derive(Clone)]
+pub(super) struct Observer{
+    pub(super) preview:Arc<dyn Fn(&str,&Value)+Send+Sync>,
+    pub(super) archive:Arc<dyn Fn(&Runtime,u64,&str)->io::Result<()>+Send+Sync>,
+}
 
 pub(super) enum Request {
     Start { command: String, stdin: bool, timeout_secs: u64, pending: Pending, owned:BTreeSet<PathBuf>, call_id:String },
@@ -86,8 +90,8 @@ fn task_or_link_stopped(stop:&AtomicBool,compute:Option<&lyra_protocol::client_l
 }
 
 const PREVIEW_BYTES:u64=4096;
-struct Preview{call_id:String,command:String,last:Option<Value>,last_at:Option<std::time::Instant>}
-fn display_text(s:&str)->String{
+struct Preview{call_id:String,command:String,last:Option<Value>,last_at:Option<std::time::Instant>,archive:Option<Result<(),String>>}
+pub(super) fn display_text(s:&str)->String{
     // Render control characters as inert text, never terminal escape actions.
     s.chars().filter_map(|c|match c{'\r'=>Some('\n'),'\n'|'\t'=>Some(c),'\x1b'=>Some('␛'),c if c.is_control()=>None,c=>Some(c)}).collect()
 }
@@ -106,6 +110,10 @@ async fn refresh_preview(runtime:&Runtime,id:u64,pending:&Pending,preview:&mut P
     if !force&&s.status==Status::Running&&preview.last_at.is_some_and(|t|t.elapsed()<Duration::from_millis(250)){return}
     let mut stamp=match serde_json::to_value(&s){Ok(v)=>v,Err(_)=>return};
     stamp["stopping"]=json!(pending.stopped());
+    if s.status!=Status::Running&&preview.archive.is_none(){
+        preview.archive=Some((observer.archive)(runtime,id,pending.id()).map_err(|e|e.to_string()));
+    }
+    if let Some(result)=&preview.archive{match result{Ok(())=>stamp["archive_id"]=json!(pending.id()),Err(e)=>stamp["archive_error"]=json!(e)}}
     if preview.last.as_ref()==Some(&stamp){return}
     preview.last_at=Some(std::time::Instant::now());
     let stdout=tail(runtime,id,Stream::Stdout,s.stdout.bytes).await;
@@ -116,7 +124,7 @@ async fn refresh_preview(runtime:&Runtime,id:u64,pending:&Pending,preview:&mut P
     view["stdout_tail"]=stdout;view["stderr_tail"]=stderr;
     view["stdout_clipped"]=json!(s.stdout.truncated||s.stdout.bytes>PREVIEW_BYTES);
     view["stderr_clipped"]=json!(s.stderr.truncated||s.stderr.bytes>PREVIEW_BYTES);
-    observer(&preview.call_id,&view);
+    (observer.preview)(&preview.call_id,&view);
     // If a concurrent read failed, permit a later refresh to recover.
     if !view["stdout_tail"].is_null()&&!view["stderr_tail"].is_null(){preview.last=Some(stamp);}
 }
@@ -160,7 +168,7 @@ async fn serve(
                             if cancelled(){return Err(invalid("Terminal approval revoked or stopped"))}
                             let snapshot = runtime.start_native(&command, &policy,
                                 Duration::from_secs(timeout_secs), stdin)?;
-                            let mut preview=Preview{call_id,command,last:None,last_at:None};
+                            let mut preview=Preview{call_id,command,last:None,last_at:None,archive:None};
                             refresh_preview(&runtime,snapshot.id,&pending,&mut preview,observer.as_ref(),true).await;
                             active = Some((snapshot.id, pending, lock,preview));
                             if revoked(){let _=runtime.stop(snapshot.id);return Err(invalid("Terminal workspace revoked during launch"))}

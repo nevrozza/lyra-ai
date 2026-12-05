@@ -93,7 +93,11 @@ impl Access{
         node::with_pi_workspace(&self.root,self.guard,&self.admission,self.lease,stop,review,workspace_link.as_ref(),permissions,terminal_scope,|workspace|{
             if let Some(queue)=self.preview_queue{
                 let task=workspace.terminal_task().to_owned();
-                workspace.set_terminal_observer(Arc::new(move|call,preview|queue.update_terminal_preview(&task,call,preview)));
+                let archive_queue=queue.clone();let archive_task=task.clone();
+                workspace.set_terminal_observer(crate::terminal_session::Observer{
+                    preview:Arc::new(move|call,preview|queue.update_terminal_preview(&task,call,preview)),
+                    archive:Arc::new(move|runtime,id,launch|archive_queue.archive_terminal(&archive_task,launch,runtime,id)),
+                });
             }
             let context=workspace.execute(&json!({"tool":"instructions","role":self.role}))?;
             let mcp=workspace.mcp_available();

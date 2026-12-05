@@ -268,6 +268,18 @@ impl Runtime {
         })
     }
 
+    /// Copy the original captured bytes, not lossy model-facing text pages.
+    /// Only the trusted Client archive writer calls this after settlement.
+    pub fn copy_completed_log(&self,id:u64,stream:Stream,out:&mut impl io::Write)->io::Result<()>{
+        let snapshot=self.poll(id)?;
+        if snapshot.status==Status::Running{return Err(invalid("Cannot archive a running terminal"))}
+        let size=snapshot.log(stream).bytes;
+        let file=fs::File::open(self.session(id)?.logs.path().join(stream.file()))?;
+        let copied=io::copy(&mut io::Read::take(file,size),out)?;
+        if copied!=size{return Err(invalid("Terminal log changed during archive"))}
+        Ok(())
+    }
+
     pub fn forget(&mut self, id: u64) -> io::Result<()> {
         if self.poll(id)?.status == Status::Running {
             return Err(invalid("Stop and collect a running session before forgetting it"));

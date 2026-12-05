@@ -71,6 +71,7 @@ pub(super) fn routes(state: Shared) -> Router {
         .route("/local/launcher", post(launcher_action))
         .route("/local/pi-runtime/install",post(install_client_pi))
         .route("/local/project-chat",post(project_chat))
+        .route("/local/terminal-log",post(terminal_log))
         .route("/local/model-thinking",post(model_thinking_options))
         .route("/local/node-duties", post(set_node_duties))
         .route("/local/worker-grant",post(set_worker_grant))
@@ -718,6 +719,13 @@ async fn model_thinking_options(State(state):State<Shared>,Json(input):Json<Mode
         Outcome::Ok(value)=>Ok(Json(value)),
         Outcome::Error(error)=>Err(failed(error)),
     }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TerminalLogInput{task_id:String,archive_id:String,stream:String,offset:u64}
+async fn terminal_log(State(state):State<Shared>,Json(input):Json<TerminalLogInput>)->Result<Json<Value>,ApiError>{
+    let stream=match input.stream.as_str(){"stdout"=>lyra_workspace::terminal::Stream::Stdout,"stderr"=>lyra_workspace::terminal::Stream::Stderr,_=>return Err(failed("Invalid terminal stream"))};
+    tokio::task::spawn_blocking(move||state.queue.read_terminal_archive(&input.task_id,&input.archive_id,stream,input.offset)).await.map_err(failed)?.map(Json).map_err(failed)
 }
 async fn project_chat(State(state):State<Shared>,Json(action):Json<ProjectChatAction>)->Result<Json<Value>,ApiError>{
     // Read/create are local owner operations, independent of all node links,
