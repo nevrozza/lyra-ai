@@ -106,7 +106,7 @@ export function ProjectSettingsDialog({status,project,onClose}:{status:Status;pr
    {prefs&&<details className="client-item" open>
     <summary><strong>Перенесённые настройки проекта</strong></summary>
     <div className="react-editor-body">
-     <p className="secondary">Это сохранённый шаблон, а не действующие разрешения. Подставь нужные параметры, проверь их и сохрани обычным способом. Сетевые адреса с другого устройства не включаются автоматически.</p>
+     <p className="secondary">Это сохранённый шаблон, а не действующие разрешения. Подставь нужные параметры, проверь их и сохрани обычным способом. Сетевые адреса с другого устройства не включаются автоматически. Пока шаблон не удалён, при повторном экспорте будут сохранены его исходные параметры.</p>
      <p className="secondary">Терминал: {({disabled:'Нельзя',ask_user:'Спрашивать пользователя',ask_orchestrator:'Спрашивать оркестратора',sandbox:'Песочница'})[prefs.terminal_mode]}. Запись: {prefs.file_write?'да':'нет'}. Удаление: {prefs.file_delete?'да':'нет'}. Интернет: {prefs.terminal_internet?'да':'нет'}.</p>
      {prefs.terminal_publish_address&&<p className="secondary">Старый адрес публикации: <code>{prefs.terminal_publish_address}</code></p>}
      {prefs.terminal_lan&&<p className="secondary">Старый LAN: <code>{prefs.terminal_lan}</code></p>}
@@ -116,6 +116,7 @@ export function ProjectSettingsDialog({status,project,onClose}:{status:Status;pr
       setLongCommands(mode!=='disabled'&&prefs.terminal_long_commands);
       setIsolatedNetwork(mode!=='disabled'&&!!status.terminal_isolated_network_available&&prefs.terminal_isolated_network);
       setInternet(mode!=='disabled'&&!!status.terminal_internet_available&&prefs.terminal_internet);
+      setPublishMode('off');setLanAddress('');setLan('');
      }}>Подставить параметры файлов и терминала</button>
      {prefs.nodes.map(source=>{
       const kind=source.source_id.startsWith('pc:')?'computer':source.source_id.startsWith('webui:')?'webui':'api';
@@ -128,7 +129,7 @@ export function ProjectSettingsDialog({status,project,onClose}:{status:Status;pr
        <label>Нода на этом Client<select disabled={busy} value={target?.id??''} onChange={e=>setNodeTargets(old=>({...old,[source.source_id]:e.target.value}))}><option value="">Не переносить / выбрать позже</option>{choices.map(n=><option key={n.id} value={n.id}>{n.name}</option>)}</select></label>
        <button className="unload" type="button" disabled={busy||!target||!source.duties} onClick={()=>{if(target)setDrafts(old=>({...old,[target.id]:source.duties}));}}>Подставить обязанности ноды</button>
        {target&&source.granted&&<button type="button" className="unload" disabled={busy} onClick={async()=>{
-        if(!await confirmAction(kind==='computer'?'Разрешить выбранной Compute-ноде доступ к новым папкам проекта?':'Разрешить выбранному внешнему провайдеру передачу данных и '+access+' для новых папок проекта?'))return;
+        if(!await confirmAction(kind==='computer'?`Разрешить ${target.name} доступ к новым папкам проекта?`:kind==='webui'&&!source.webui_work?`Разрешить ${target.name} получение текста диалога и инструкций в Chat?`:`Разрешить ${target.name} получение данных проекта, инструкций и скиллов и работу с файлами в Work?`))return;
         if(kind==='webui')await action.perform('/local/webui-project-mode',{client_project_id:project.id,node_id:target.id,mode:source.webui_work?'work':'chat'});
         else if(kind==='computer')await action.perform('/local/worker-grant',{client_project_id:project.id,node_id:target.id,enabled:true});
         else await action.perform('/local/api-project-grant',{client_project_id:project.id,api_id:target.id,enabled:true});

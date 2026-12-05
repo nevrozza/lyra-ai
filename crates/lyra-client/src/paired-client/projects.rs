@@ -893,11 +893,13 @@ impl Live {
         let mut result = Vec::new();
         for entry in &local.registry.entries {
             if !selected.contains(&entry.id) { continue; }
+            let preferences=entry.imported_preferences.clone().unwrap_or_else(||PortablePreferences::from_entry(entry));
+            preferences.validate()?;
             result.push(PortableProject {
                 id:entry.id.clone(), name:entry.name.clone(), root:entry.root.to_string_lossy().into_owned(),
                 additional_roots:entry.additional_roots.iter().map(|r|r.root.to_string_lossy().into_owned()).collect(),
                 archived:!entry.enabled, parallel_allowed:entry.parallel_allowed, orchestration_strategy:entry.orchestration_strategy,
-                preferences:Some(entry.imported_preferences.clone().unwrap_or_else(||PortablePreferences::from_entry(entry))),
+                preferences:Some(preferences),
             });
         }
         if result.len()!=ids.len() { return Err(invalid("Unknown selected project")); }
@@ -1072,6 +1074,9 @@ mod hub_policy_tests {
                 "terminal_internet":true,"terminal_lan":null,"nodes":[{"source_id":format!("pc:{}","a".repeat(64)),
                     "name":"Source Compute","duties":"Build game","granted":true,"webui_work":false}]}
         })).unwrap();
+        let mut malformed=source.clone();malformed.preferences.as_mut().unwrap().file_write=false;
+        assert!(live.import_portable(vec![ProjectImport{project:malformed,roots:vec![root.clone()],keep_preferences:true}]).is_err());
+        assert!(live.local.lock().unwrap().registry.entries.is_empty());
         let id=live.import_portable(vec![ProjectImport{project:source.clone(),roots:vec![root],keep_preferences:true}]).unwrap().remove(0);
         let skipped=live.import_portable(vec![ProjectImport{project:source.clone(),roots:vec![other],keep_preferences:false}]).unwrap().remove(0);
         {
