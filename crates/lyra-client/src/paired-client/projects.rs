@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use super::{workspace_policy::{WorkspaceProfile,Permissions,TerminalMode}, node, remote_fs, remote_workspaces};
 
 const MAX_PROJECTS: usize = 64;
+const MAX_ADDITIONAL_ROOTS:usize=7;
 const MAX_RECORD: u64 = 16 * 1024 * 1024;
 // Eight Compute nodes, eight API profiles and one Open WebUI session.
 const MAX_DUTY_NODES: usize = 17;
@@ -24,6 +25,10 @@ pub(super) enum OrchestrationStrategy {
     LocalFirst,
 }
 
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdditionalRoot{id:String,root:PathBuf,identity:String}
+pub(super) struct PinnedRoot{pub(super) id:String,pub(super) root:PathBuf,pub(super) guard:remote_fs::Root}
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Entry {
@@ -31,6 +36,8 @@ struct Entry {
     name: String,
     root: PathBuf,
     identity: String,
+    #[serde(default)]
+    additional_roots:Vec<AdditionalRoot>,
     enabled: bool,
     native_checks: bool,
     #[serde(default,skip_serializing_if="Option::is_none")]
@@ -71,6 +78,7 @@ struct Entry {
 
 fn file_permission_default()->bool{true}
 impl Entry {
+    fn roots(&self)->impl Iterator<Item=&Path>{std::iter::once(self.root.as_path()).chain(self.additional_roots.iter().map(|r|r.root.as_path()))}
     fn permissions(&self)->Permissions {
         let terminal=if self.native_checks { self.terminal_mode.unwrap_or(TerminalMode::AskUser) } else { TerminalMode::Disabled };
         Permissions{terminal,file_write:self.file_write,file_delete:self.file_write&&self.file_delete,terminal_root_approved:self.terminal_root_approved,terminal_long_commands:self.terminal_long_commands,terminal_isolated_network:self.terminal_isolated_network,terminal_publish_address:self.terminal_publish_address,terminal_internet:self.terminal_internet,terminal_lan:self.terminal_lan}
@@ -88,6 +96,7 @@ pub(super) struct Approved {
     pub(super) project: Project,
     pub(super) profile: WorkspaceProfile,
     pub(super) guard: remote_fs::Root,
+    additional_roots:Arc<Vec<PinnedRoot>>,
     pub(super) worker_nodes: BTreeSet<String>,
 }
 
@@ -178,19 +187,29 @@ impl Registry {
     }
 
     fn validate(&self) -> io::Result<()> {
+        let mut all_roots:Vec<&Path>=Vec::new();
         if self.entries.len() > MAX_PROJECTS { return Err(invalid("Client project registry is full")); }
         let roots: Vec<_> = self.entries.iter().map(|entry| remote_workspaces::RemoteRoot {
             id: entry.id.clone(), name: entry.name.clone(), root: entry.root.to_string_lossy().into_owned(),
         }).collect();
         remote_workspaces::validate(&roots)?;
-        for (index, entry) in self.entries.iter().enumerate() {
+        for entry in &self.entries {
+            if entry.additional_roots.len()>MAX_ADDITIONAL_ROOTS{return Err(invalid("Too many additional project roots"))}
+            let mut ids=BTreeSet::new();
+            for extra in &entry.additional_roots{
+                if extra.id.len()!=32||!extra.id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))||!ids.insert(&extra.id)||extra.identity.is_empty()||extra.identity.len()>256{return Err(invalid("Invalid additional root identity"))}
+            }
+            for root in entry.roots(){
+                if !root.is_absolute()||root.to_str().is_none()||all_roots.iter().any(|old|overlap(old,root)){return Err(invalid("Invalid or overlapping project roots"))}
+                all_roots.push(root);
+            }
             if entry.worker_nodes.len()>8||entry.worker_nodes.iter().any(|id|!valid_node_id(id)){return Err(invalid("Invalid Compute worker grants"));}
             if entry.api_grants.iter().filter(|id|valid_api_id(id)).count()>8||entry.api_grants.iter().filter(|id|super::webui_session::webui_node(id)).count()>1||entry.api_grants.iter().any(|id|!valid_external_id(id)){return Err(invalid("Invalid external API grants"))}
             if entry.webui_work_grant.as_ref().is_some_and(|id|!super::webui_session::webui_node(id)||!entry.api_grants.contains(id)){return Err(invalid("Invalid native Work grant"))}
             if entry.node_duties.len() > MAX_DUTY_NODES { return Err(invalid("Too many saved node duties")); }
             for (id,text) in &entry.node_duties { validate_duties(id,text)?; }
             if !entry.root.is_absolute() || entry.root.to_str().is_none() || entry.identity.is_empty()
-                || entry.identity.len() > 256 || self.entries[..index].iter().any(|old| overlap(&old.root, &entry.root)) {
+                || entry.identity.len() > 256 {
                 return Err(invalid("Invalid or overlapping registered projects"));
             }
         }
@@ -233,14 +252,14 @@ impl Registry {
             if !native_checks { entry.terminal_mode=None; }
             Ok(entry.id.clone())
         } else {
-            if self.entries.iter().any(|entry| overlap(&entry.root, &root)) {
+            if self.entries.iter().any(|entry| entry.roots().any(|old|overlap(old,&root))) {
                 return Err(invalid("Choose a non-overlapping dedicated project directory"));
             }
             let mut random = [0u8; 16];
             getrandom::fill(&mut random).map_err(|error| invalid(error.to_string()))?;
             let id = random.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
             let name = name.unwrap_or_else(|| root.file_name().unwrap_or_default().to_string_lossy().into_owned());
-            self.entries.push(Entry { id: id.clone(), name, root, identity, enabled: true, native_checks, terminal_mode:None, terminal_root_approved:true, terminal_long_commands:false, terminal_isolated_network:false, terminal_publish_address:None, terminal_internet:false, terminal_lan:None, file_write:true,file_delete:true, parallel_allowed:true, orchestration_strategy:OrchestrationStrategy::default(), node_duties: BTreeMap::new(),worker_nodes:BTreeSet::new(),api_grants:BTreeSet::new(),webui_work_grant:None });
+            self.entries.push(Entry { id: id.clone(), name, root, identity, additional_roots:Vec::new(), enabled: true, native_checks, terminal_mode:None, terminal_root_approved:true, terminal_long_commands:false, terminal_isolated_network:false, terminal_publish_address:None, terminal_internet:false, terminal_lan:None, file_write:true,file_delete:true, parallel_allowed:true, orchestration_strategy:OrchestrationStrategy::default(), node_duties: BTreeMap::new(),worker_nodes:BTreeSet::new(),api_grants:BTreeSet::new(),webui_work_grant:None });
             Ok(id)
         }
     }
@@ -256,6 +275,7 @@ impl Registry {
     pub(super) fn view(&self) -> serde_json::Value {
         serde_json::Value::Array(self.entries.iter().map(|entry| serde_json::json!({
             "id": entry.id, "name": entry.name, "root": entry.root,
+            "additional_roots":entry.additional_roots.iter().map(|r|json!({"id":r.id,"root":r.root})).collect::<Vec<_>>(),
             "enabled": entry.enabled, "archived": !entry.enabled, "native_checks": entry.native_checks, "terminal_mode":entry.permissions().terminal,"terminal_root_approved":entry.terminal_root_approved,"terminal_long_commands":entry.terminal_long_commands,"terminal_isolated_network":entry.terminal_isolated_network,"terminal_publish_address":entry.terminal_publish_address,"terminal_internet":entry.terminal_internet,"terminal_lan":entry.terminal_lan,"file_write":entry.permissions().file_write,"file_delete":entry.permissions().file_delete, "parallel_allowed":entry.parallel_allowed, "orchestration_strategy":entry.orchestration_strategy, "node_duties": entry.node_duties,"worker_nodes":entry.worker_nodes,"api_grants":entry.api_grants,"webui_work_grant":entry.webui_work_grant,
         })).collect())
     }
@@ -269,13 +289,21 @@ impl Registry {
             lyra_workspace::sandbox::backend()?;
             lyra_workspace::sandbox::Policy::new(&root, Vec::new())?;
         }
+        let mut additional_roots=Vec::new();
+        for extra in &entry.additional_roots{
+            if node::validate_root(&extra.root)?!=extra.root{return Err(invalid("Additional project root path changed"))}
+            let guard=remote_fs::Root::capture(&extra.root)?;
+            if guard.identity()?!=extra.identity{return Err(invalid("Additional project root was replaced"))}
+            if entry.native_checks{lyra_workspace::sandbox::Policy::new(&extra.root,Vec::new())?;}
+            additional_roots.push(PinnedRoot{id:extra.id.clone(),root:extra.root.clone(),guard});
+        }
         Ok(Approved {
             project: Project {
                 id: entry.id.clone(), name: entry.name.clone(),
                 root: root.to_str().ok_or_else(|| invalid("Workspace path is not UTF-8"))?.to_owned(),
             },
             profile: WorkspaceProfile { root, permissions:entry.permissions() },
-            guard,
+            guard,additional_roots:Arc::new(additional_roots),
             worker_nodes:entry.worker_nodes.clone(),
         })
     }
@@ -328,7 +356,9 @@ impl Live {
     pub(super) fn check_approved(&self,id:&str)->io::Result<()> {
         let approved=self.updates.borrow();
         let entry=approved.iter().find(|p|p.project.id==id).ok_or_else(||invalid("Project not approved"))?;
-        entry.guard.check()
+        entry.guard.check()?;
+        for extra in entry.additional_roots.iter(){extra.guard.check()?;}
+        Ok(())
     }
 
     // Capture policy and its revocation generation under the same registry
@@ -353,6 +383,16 @@ impl Live {
         Ok((admission,root,guard,entry.profile.permissions))
     }
 
+    /// Capture additional roots under the same epoch as the provider grant.
+    pub(super) fn additional_roots(&self,project:&str,admission:&super::node_access::Admission)->io::Result<Arc<Vec<PinnedRoot>>>{
+        let _local=self.local.lock().expect("local projects");
+        admission.check()?;
+        let approved=self.updates.borrow();
+        let entry=approved.iter().find(|p|p.project.id==project).ok_or_else(||invalid("Project not approved"))?;
+        for extra in entry.additional_roots.iter(){extra.guard.check()?;}
+        admission.check()?;
+        Ok(entry.additional_roots.clone())
+    }
     /// Read file permissions under the same registry lock as owner changes.
     pub(super) fn permissions_for(&self,project:&str,admission:&super::node_access::Admission)->io::Result<Permissions>{
         let _local=self.local.lock().expect("local projects");
@@ -469,7 +509,7 @@ impl Live {
         for old in self.updates.borrow().iter(){
             let entry=next.entries.iter().find(|p|p.id==old.project.id).expect("approved project");
             match old.guard.duplicate(&old.profile.root){
-                Ok(guard)=>approved.push(Approved{project:old.project.clone(),profile:old.profile.clone(),guard,worker_nodes:entry.worker_nodes.clone()}),
+                Ok(guard)=>approved.push(Approved{project:old.project.clone(),profile:old.profile.clone(),guard,additional_roots:old.additional_roots.clone(),worker_nodes:entry.worker_nodes.clone()}),
                 Err(error)=>{unavailable.insert(old.project.id.clone(),error.to_string());}
             }
         }
@@ -523,7 +563,7 @@ impl Live {
         Ok(())
     }
 
-    pub(super) fn set_settings(&self,id:&str,name:&str,native_checks:bool,terminal_mode:Option<TerminalMode>,file_write:Option<bool>,file_delete:Option<bool>,confirm_terminal_root:bool,terminal_long_commands:Option<bool>,terminal_isolated_network:Option<bool>,terminal_publish_address:Option<String>,terminal_internet:Option<bool>,terminal_lan:Option<String>)->io::Result<()>{
+    pub(super) fn set_settings(&self,id:&str,name:&str,native_checks:bool,terminal_mode:Option<TerminalMode>,file_write:Option<bool>,file_delete:Option<bool>,confirm_terminal_root:bool,terminal_long_commands:Option<bool>,terminal_isolated_network:Option<bool>,terminal_publish_address:Option<String>,terminal_internet:Option<bool>,terminal_lan:Option<String>,additional_roots:Option<Vec<PathBuf>>)->io::Result<()>{
         let name=name.trim();
         if name.is_empty()||name.chars().count()>120||name.chars().any(char::is_control){return Err(invalid("Invalid project name"))}
         let mut local=self.local.lock().expect("local projects");
@@ -559,15 +599,41 @@ impl Live {
             if !lyra_workspace::sandbox::lan_endpoint_valid(endpoint){return Err(invalid("Invalid private LAN endpoint"))}
             if lan!=entry.terminal_lan&&!lyra_workspace::sandbox::internet_available(){return Err(invalid("Filtered LAN unavailable on this device"))}
         }
-        if entry.name==name&&previous==(Permissions{terminal:mode,file_write:write,file_delete:delete,terminal_root_approved:root_approved,terminal_long_commands:long_commands,terminal_isolated_network:isolated_network,terminal_publish_address:publish_address,terminal_internet:internet,terminal_lan:lan}){return Ok(())}
+        // Never recapture an existing path under a new identity. Only
+        // explicitly owner-added paths get new stable opaque root IDs.
+        let roots=match additional_roots{
+            None=>entry.additional_roots.clone(),
+            Some(paths)=>{
+                if paths.len()>MAX_ADDITIONAL_ROOTS{return Err(invalid("At most eight project roots"))}
+                let mut roots=Vec::new();
+                for path in paths{
+                    let root=node::validate_root(&path)?;
+                    let guard=remote_fs::Root::capture(&root)?;
+                    let identity=guard.identity()?;
+                    if let Some(old)=entry.additional_roots.iter().find(|old|overlap(&old.root,&root)){
+                        if old.root!=root||old.identity!=identity{return Err(invalid("Existing additional root changed or overlaps"))}
+                        roots.push(old.clone());
+                    }else{
+                        let mut random=[0u8;16];getrandom::fill(&mut random).map_err(|e|invalid(e.to_string()))?;
+                        roots.push(AdditionalRoot{id:random.iter().map(|b|format!("{b:02x}")).collect(),root,identity});
+                    }
+                }
+                roots
+            }
+        };
+        if entry.name==name&&roots==entry.additional_roots&&previous==(Permissions{terminal:mode,file_write:write,file_delete:delete,terminal_root_approved:root_approved,terminal_long_commands:long_commands,terminal_isolated_network:isolated_network,terminal_publish_address:publish_address,terminal_internet:internet,terminal_lan:lan}){return Ok(())}
         self.check_approved(id)?;
-        entry.name=name.into();entry.native_checks=native_checks;entry.terminal_mode=Some(mode);entry.terminal_root_approved=root_approved;entry.terminal_long_commands=long_commands;entry.terminal_isolated_network=isolated_network;entry.terminal_publish_address=publish_address;entry.terminal_internet=internet;entry.terminal_lan=lan;entry.file_write=write;entry.file_delete=delete;
+        entry.name=name.into();entry.native_checks=native_checks;entry.terminal_mode=Some(mode);entry.terminal_root_approved=root_approved;entry.terminal_long_commands=long_commands;entry.terminal_isolated_network=isolated_network;entry.terminal_publish_address=publish_address;entry.terminal_internet=internet;entry.terminal_lan=lan;entry.additional_roots=roots;entry.file_write=write;entry.file_delete=delete;
         let project=Registry::approve(entry)?;
+        next.validate()?;
         // Compare with the original pinned root, not merely a path.
         let current=self.updates.borrow();
         let old=current.iter().find(|p|p.project.id==id).ok_or_else(||invalid("Project not approved"))?;
         old.guard.check()?;
         if old.guard.identity()?!=project.guard.identity()?{return Err(invalid("Approved root changed"))}
+        for extra in old.additional_roots.iter(){
+            if let Some(new)=project.additional_roots.iter().find(|r|r.id==extra.id){extra.guard.check()?;if extra.guard.identity()?!=new.guard.identity()?{return Err(invalid("Approved additional root changed"))}}
+        }
         drop(current);
         let mut approved=self.surviving(id)?;
         approved.push(project);
@@ -676,7 +742,7 @@ impl Live {
         if local.registry.entries.len() >= MAX_PROJECTS {
             return Err(invalid("Client project registry is full"));
         }
-        if local.registry.entries.iter().any(|entry| overlap(&entry.root, &target)) {
+        if local.registry.entries.iter().any(|entry| entry.roots().any(|old|overlap(old,&target))) {
             return Err(invalid("Choose a non-overlapping dedicated project directory"));
         }
         let parent = remote_fs::Root::capture(&parent)?;
@@ -692,7 +758,7 @@ impl Live {
     fn surviving(&self, excluding: &str) -> io::Result<Vec<Approved>> {
         self.updates.borrow().iter().filter(|entry| entry.project.id != excluding).map(|entry| {
             Ok(Approved { project: entry.project.clone(), profile: entry.profile.clone(),
-                guard: entry.guard.duplicate(&entry.profile.root)?,worker_nodes:entry.worker_nodes.clone() })
+                guard: entry.guard.duplicate(&entry.profile.root)?,additional_roots:entry.additional_roots.clone(),worker_nodes:entry.worker_nodes.clone() })
         }).collect()
     }
 
@@ -776,7 +842,7 @@ impl Live {
         let mut unavailable = local.unavailable.clone();
         for old in self.updates.borrow().iter().filter(|old| old.project.id != id) {
             match old.guard.duplicate(&old.profile.root) {
-                Ok(guard) => approved.push(Approved { project: old.project.clone(), profile: old.profile.clone(), guard,worker_nodes:old.worker_nodes.clone() }),
+                Ok(guard) => approved.push(Approved { project: old.project.clone(), profile: old.profile.clone(), guard,additional_roots:old.additional_roots.clone(),worker_nodes:old.worker_nodes.clone() }),
                 Err(error) => { unavailable.insert(old.project.id.clone(), error.to_string()); }
             }
         }
@@ -793,6 +859,27 @@ impl Live {
 #[cfg(test)]
 mod hub_policy_tests {
     use super::*;
+    #[test]fn registry_additional_roots_reject_overlap_and_duplicate_identity(){
+        let d=tempfile::tempdir().unwrap();
+        let base=d.path().canonicalize().unwrap();
+        let mut a:Entry=serde_json::from_value(json!({"id":"a".repeat(32),"name":"A","root":base.join("a"),"identity":"primary","enabled":true,"native_checks":false})).unwrap();
+        let b:Entry=serde_json::from_value(json!({"id":"b".repeat(32),"name":"B","root":base.join("b"),"identity":"other","enabled":false,"native_checks":false})).unwrap();
+        assert!(a.additional_roots.is_empty());
+        let extra=AdditionalRoot{id:"c".repeat(32),root:base.join("c"),identity:"extra".into()};
+        a.additional_roots.push(extra.clone());
+        let mut registry=Registry{entries:vec![a,b],explicit_compute_grants:false};
+        assert!(registry.validate().is_ok());
+        let restored:Registry=serde_json::from_value(serde_json::to_value(&registry).unwrap()).unwrap();
+        assert_eq!(restored.entries[0].additional_roots,vec![extra.clone()]);
+        registry.entries[0].additional_roots[0].root=base.join("a").join("nested");
+        assert!(registry.validate().is_err());
+        registry.entries[0].additional_roots[0].root=base.join("b").join("nested");
+        assert!(registry.validate().is_err());
+        registry.entries[0].additional_roots[0]=extra.clone();
+        let mut duplicate=extra;duplicate.root=base.join("different");
+        registry.entries[0].additional_roots.push(duplicate);
+        assert!(registry.validate().is_err());
+    }
     #[test]fn legacy_projects_keep_existing_permissions(){
         let mut e:Entry=serde_json::from_value(json!({"id":"a","name":"Project","root":"/tmp/project","identity":"test","enabled":true,"native_checks":true})).unwrap();
         assert_eq!(e.permissions(),Permissions{terminal:TerminalMode::AskUser,file_write:true,file_delete:true,terminal_root_approved:false,terminal_long_commands:false,terminal_isolated_network:false,terminal_publish_address:None,terminal_internet:false,terminal_lan:None});

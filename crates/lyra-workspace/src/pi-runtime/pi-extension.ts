@@ -34,6 +34,7 @@ export default async function (pi) {
                 streamSimple(model, context, { ...options, fetch, maxRetries: 0, cacheRetention: "none" }),
         });
     }
+    const multiRoot = remote && !textOnly && process.env.LYRA_PI_MULTI_ROOT === "1";
     const groupContext = remote && !textOnly && process.env.LYRA_PI_GROUP_CONTEXT === "1";
     const clientSkills = remote && !textOnly && process.env.LYRA_PI_CLIENT_SKILLS === "1";
     const nativeChecks = remote && process.env.LYRA_PI_NATIVE_CHECKS === "1";
@@ -78,6 +79,21 @@ export default async function (pi) {
     let earlierMessages = [];
     let promptTimestamp;
     const guardedDescriptions = new Map();
+    if (multiRoot) {
+        const name = "select_project_root";
+        const description = "Choose one approved root ID from the project instructions before any project file, terminal, Code Mode or MCP operation. The selection is immutable for this Work message. Call alone. Returns the selected root's AGENTS.md.";
+        guardedDescriptions.set(name, description);
+        pi.registerTool({
+            name, label:"Choose project root", description, parameters:Type.Object({root_id:Type.String({minLength:1,maxLength:32})}), executionMode:"sequential", ...directOnly,
+            async execute(id,args,signal,_onUpdate,ctx) {
+                const value=await ctx.ui.input("lyra:remote-file",JSON.stringify({...args,tool:name,tool_call_id:id}),{signal});
+                if(value===undefined)throw new Error("Client did not return root selection");
+                const result=JSON.parse(value);
+                if(!result.ok)throw new Error(value);
+                return {content:[{type:"text",text:value}],details:result};
+            },
+        });
+    }
     if (guardedWrite && !remote) {
         const path = Type.String({ description: "Exact file path, relative to the primary working folder or absolute" });
         const definitions = [
@@ -362,7 +378,7 @@ export default async function (pi) {
         }
     }
     const tools = ["read", "grep", "find", "ls", "run_command", "load_skill", "finish_task"];
-    const expected = textOnly ? [] : remote ? ["read", "ls", "finish_task", ...(groupContext ? ["read_group_context", ...(!review ? ["update_group_context"] : [])] : []), ...(clientSkills ? ["load_skill"] : []), ...(clientMcp ? ["list_mcp_tools","call_mcp_tool"] : []), ...(nativeChecks ? ["run_sandboxed_check",...terminalTools.map(([name])=>name)] : []), ...(nativeBuilds ? ["run_sandboxed_build"] : []), ...(fileWrite ? ["write", "edit", "mkdir"] : []), ...(fileDelete ? ["delete"] : []), ...(prepareWrite ? ["prepare_write"] : []), ...(clientCodeMode ? ["lyra_codemode"] : [])] : review ? [...tools, ...reviewTools] : [...tools, "write", "edit", ...(guardedWrite ? ["mkdir", "copy_skill_resource"] : []), ...(codeMode ? ["codemode"] : [])];
+    const expected = textOnly ? [] : remote ? ["read", "ls", "finish_task", ...(multiRoot ? ["select_project_root"] : []), ...(groupContext ? ["read_group_context", ...(!review ? ["update_group_context"] : [])] : []), ...(clientSkills ? ["load_skill"] : []), ...(clientMcp ? ["list_mcp_tools","call_mcp_tool"] : []), ...(nativeChecks ? ["run_sandboxed_check",...terminalTools.map(([name])=>name)] : []), ...(nativeBuilds ? ["run_sandboxed_build"] : []), ...(fileWrite ? ["write", "edit", "mkdir"] : []), ...(fileDelete ? ["delete"] : []), ...(prepareWrite ? ["prepare_write"] : []), ...(clientCodeMode ? ["lyra_codemode"] : [])] : review ? [...tools, ...reviewTools] : [...tools, "write", "edit", ...(guardedWrite ? ["mkdir", "copy_skill_resource"] : []), ...(codeMode ? ["codemode"] : [])];
     async function verifyTools() {
         await pi.setActiveTools([...expected, ...pi.getActiveTools().filter(isMcpTool)]);
         const active = pi.getActiveTools();

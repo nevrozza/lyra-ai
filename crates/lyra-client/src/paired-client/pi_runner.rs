@@ -17,7 +17,7 @@ struct Prepared{
     provider:&'static str,model:String,
 }
 #[derive(Clone,Copy,Default)]
-pub(super) struct Capabilities{pub work:bool,pub review:bool,pub mcp:bool,pub native_checks:bool,pub group_context:bool,pub code_mode:bool,pub deny_write:bool,pub deny_delete:bool,pub terminal_long_commands:bool,pub terminal_isolated_network:bool,pub terminal_publication:bool,pub terminal_internet:bool,pub terminal_lan:bool}
+pub(super) struct Capabilities{pub work:bool,pub review:bool,pub mcp:bool,pub native_checks:bool,pub group_context:bool,pub code_mode:bool,pub deny_write:bool,pub deny_delete:bool,pub terminal_long_commands:bool,pub terminal_isolated_network:bool,pub terminal_publication:bool,pub terminal_internet:bool,pub terminal_lan:bool,pub multi_root:bool}
 impl Prepared{
     fn new(provider:&'static str,model:&str,context_tokens:u32,instructions:&str)->io::Result<Self>{
         if model.trim().is_empty()||model.len()>512||model.chars().any(char::is_control)
@@ -51,6 +51,7 @@ impl Prepared{
         command.current_dir(&self.cwd)
             .env("PI_CODING_AGENT_DIR",&self.config)
             .env("LYRA_PI_REMOTE_WORKSPACE","1")
+            .env("LYRA_PI_MULTI_ROOT",if cap.work&&cap.multi_root{"1"}else{"0"})
             .env("LYRA_PI_BROKER_PROVIDER",self.provider)
             .env("LYRA_PI_TEXT_ONLY",if cap.work{"0"}else{"1"})
             .env("LYRA_PI_REVIEW",if cap.review{"1"}else{"0"})
@@ -375,6 +376,7 @@ fn call_id(s:&str)->bool{
 fn allowed_tool(name:&str,cap:Capabilities)->bool{
     cap.work&&match name{
         "read"|"ls"|"load_skill"|"finish_task"=>true,
+        "select_project_root"=>cap.multi_root,
         "lyra_codemode"=>!cap.review&&cap.code_mode,
         "read_group_context"=>cap.group_context,
         "update_group_context"=>cap.group_context&&!cap.review,
@@ -385,6 +387,13 @@ fn allowed_tool(name:&str,cap:Capabilities)->bool{
         "terminal_stdin"=>cap.native_checks&&!cap.review,
         _=>false,
     }
+}
+#[test]
+fn root_selection_is_advertised_only_for_multi_root_work(){
+    assert!(!allowed_tool("select_project_root",Capabilities{work:true,..Default::default()}));
+    assert!(!allowed_tool("select_project_root",Capabilities{multi_root:true,..Default::default()}));
+    assert!(allowed_tool("select_project_root",Capabilities{work:true,multi_root:true,..Default::default()}));
+    assert!(allowed_tool("select_project_root",Capabilities{work:true,multi_root:true,review:true,..Default::default()}));
 }
 fn effectful_tool(name:&str)->bool{
     matches!(name,"write"|"edit"|"mkdir"|"delete"|"update_group_context"|"call_mcp_tool"|"run_sandboxed_check"|"terminal_exec"|"terminal_stdin"|"terminal_stop"|"terminal_forget")
