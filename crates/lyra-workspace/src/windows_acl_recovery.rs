@@ -831,15 +831,17 @@ struct CombinedFixtureRecord{
     dacl_before:Acl,dacl_after:Acl,inheritance:u16,
     label_before:Acl,label_after:Acl,
 }
-fn open_combined_fixture(path:&Path)->io::Result<File>{
+fn open_combined_fixture(path:&Path)->io::Result<File>{open_combined_object_fixture(path,false)}
+fn open_combined_object_fixture(path:&Path,directory:bool)->io::Result<File>{
     if path.canonicalize()?!=path{return Err(denied("Combined fixture target is not canonical"))}
     // READ_CONTROL | WRITE_DAC | WRITE_OWNER | FILE_READ_ATTRIBUTES.
     let f=OpenOptions::new().access_mode(0x000e0080).share_mode(3)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
-    identity(&f)?;
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT|if directory{FILE_FLAG_BACKUP_SEMANTICS}else{0}).open(path)?;
+    object_identity(&f,directory)?;
     Ok(f)
 }
-fn combined_fixture_acl(before:&Acl,sid_text:&str)->io::Result<Acl>{
+fn combined_fixture_acl(before:&Acl,sid_text:&str)->io::Result<Acl>{combined_object_fixture_acl(before,sid_text,false)}
+fn combined_object_fixture_acl(before:&Acl,sid_text:&str,directory:bool)->io::Result<Acl>{
     use windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_WRITE;
     // Only the fresh AppContainer SID is permitted in this experiment.
     if !sid_text.starts_with("S-1-15-2-")||sid_text=="S-1-15-2-1"||
@@ -851,13 +853,18 @@ fn combined_fixture_acl(before:&Acl,sid_text:&str)->io::Result<Acl>{
     let wide=sid_text.encode_utf16().chain(std::iter::once(0)).collect::<Vec<_>>();
     if unsafe{ConvertStringSidToSidW(wide.as_ptr(),&mut sid)}==0{return Err(io::Error::last_os_error())}
     let _sid=Local(sid);
-    let mask=FILE_GENERIC_READ|FILE_GENERIC_WRITE;
+    // Directory access includes traversal and add-file/add-subdirectory,
+    // but no DELETE, FILE_DELETE_CHILD, WRITE_DAC or WRITE_OWNER. ACEs
+    // are explicit and non-inheriting. This is not a runtime escape proof.
+    let mask=FILE_GENERIC_READ|FILE_GENERIC_WRITE|if directory{FILE_GENERIC_EXECUTE}else{0};
     let after=before.grant_access(sid,mask)?;
     before.verify_single_explicit_grant(&after,mask)?;
+    if directory{after.directory_is_noninheriting()?;}
     Ok(after)
 }
-fn combined_fixture_state(file:&File,r:&CombinedFixtureRecord)->io::Result<u8>{
-    if identity(file)?!=r.identity{return Err(denied("Combined recovery identity changed"))}
+fn combined_fixture_state(file:&File,r:&CombinedFixtureRecord)->io::Result<u8>{combined_object_fixture_state(file,r,false)}
+fn combined_object_fixture_state(file:&File,r:&CombinedFixtureRecord,directory:bool)->io::Result<u8>{
+    if object_identity(file,directory)?!=r.identity{return Err(denied("Combined recovery identity changed"))}
     let (dacl,flags)=Acl::read_state(file,false)?;
     if flags!=r.inheritance{return Err(denied("Combined recovery inheritance changed"))}
     let label=read_label_fixture(file)?;
@@ -1012,51 +1019,51 @@ fn windows_appcontainer_foundation_combined_grant_recovery(){
 }
 
 
-// Test-only multi-root manifest: existing regular files get the combined
-// grant; directories are pinned and checked, but NOT made writable.
+// Test-only multi-root manifest: existing regular files and optionally
+// directories get explicit, non-inheriting combined grants.
 // The whole tree is captured before publishing one journal. No sandbox
 // workload runs, and recovery requires exactly the original tree.
 #[derive(Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CombinedTreeFixtureRecord{
-    version:u32,roots:Vec<PathBuf>,sid:String,entries:Vec<CombinedTreeFixtureEntry>,
+    version:u32,roots:Vec<PathBuf>,sid:String,writable_directories:bool,entries:Vec<CombinedTreeFixtureEntry>,
 }
 #[derive(Serialize,Deserialize)]
 #[serde(tag="kind",rename_all="snake_case",deny_unknown_fields)]
 enum CombinedTreeFixtureEntry{
     Directory{path:PathBuf,identity:Identity,dacl:Acl,inheritance:u16},
-    File{path:PathBuf,grant:CombinedFixtureRecord},
+    Granted{path:PathBuf,directory:bool,grant:CombinedFixtureRecord},
 }
 impl CombinedTreeFixtureEntry{
     fn path(&self)->&Path{
-        match self{Self::Directory{path,..}|Self::File{path,..}=>path}
+        match self{Self::Directory{path,..}|Self::Granted{path,..}=>path}
     }
 }
-fn combined_tree_fixture_manifest(roots:&[PathBuf],lock:&JournalLock,sid:&str)->io::Result<CombinedTreeFixtureRecord>{
+fn combined_tree_fixture_manifest(roots:&[PathBuf],lock:&JournalLock,sid:&str,writable_directories:bool)->io::Result<CombinedTreeFixtureRecord>{
     let (roots,pinned)=collect_tree(roots,&lock.path,false)?;
     let medium=label_fixture_sddl("S:(ML;;NW;;;ME)")?;
     let low=label_fixture_sddl("S:(ML;;NW;;;LW)")?;
     let mut entries=Vec::new();
     for p in &pinned{
-        if p.directory{
+        if p.directory&&!writable_directories{
             entries.push(CombinedTreeFixtureEntry::Directory{path:p.path.clone(),identity:p.identity.clone(),
                 dacl:p.acl.clone(),inheritance:p.inheritance});
         }else{
-            let file=open_combined_fixture(&p.path)?;
-            if identity(&file)?!=p.identity||Acl::read_state(&file,false)?!=(p.acl.clone(),p.inheritance)||
+            let file=open_combined_object_fixture(&p.path,p.directory)?;
+            if object_identity(&file,p.directory)?!=p.identity||Acl::read_state(&file,false)?!=(p.acl.clone(),p.inheritance)||
                 read_label_fixture(&file)?!=medium{
                 return Err(denied("Unsupported or changed file in combined tree manifest"))
             }
             let grant=CombinedFixtureRecord{version:1,identity:p.identity.clone(),sid:sid.to_owned(),
-                dacl_before:p.acl.clone(),dacl_after:combined_fixture_acl(&p.acl,sid)?,inheritance:p.inheritance,
+                dacl_before:p.acl.clone(),dacl_after:combined_object_fixture_acl(&p.acl,sid,p.directory)?,inheritance:p.inheritance,
                 label_before:medium.clone(),label_after:low.clone()};
-            entries.push(CombinedTreeFixtureEntry::File{path:p.path.clone(),grant});
+            entries.push(CombinedTreeFixtureEntry::Granted{path:p.path.clone(),directory:p.directory,grant});
         }
     }
-    if !entries.iter().any(|e|matches!(e,CombinedTreeFixtureEntry::File{..})){
+    if !entries.iter().any(|e|matches!(e,CombinedTreeFixtureEntry::Granted{directory:false,..})){
         return Err(denied("Combined tree fixture requires existing regular files"))
     }
-    Ok(CombinedTreeFixtureRecord{version:1,roots,sid:sid.to_owned(),entries})
+    Ok(CombinedTreeFixtureRecord{version:2,roots,sid:sid.to_owned(),writable_directories,entries})
 }
 struct CombinedTreeFixturePins{
     tree:Vec<Pinned>,
@@ -1065,7 +1072,7 @@ struct CombinedTreeFixturePins{
 impl CombinedTreeFixturePins{
     fn open(roots:&[PathBuf],lock:&JournalLock,r:&CombinedTreeFixtureRecord)->io::Result<Self>{
         let (actual,tree)=collect_tree(roots,&lock.path,false)?;
-        if r.version!=1||r.roots!=actual||r.entries.len()!=tree.len(){
+        if r.version!=2||r.roots!=actual||r.entries.len()!=tree.len(){
             return Err(denied("Combined recovery tree manifest changed"))
         }
         let medium=label_fixture_sddl("S:(ML;;NW;;;ME)")?;
@@ -1075,19 +1082,19 @@ impl CombinedTreeFixturePins{
             if p.path.as_path()!=e.path(){return Err(denied("Combined recovery tree paths changed"))}
             match e{
                 CombinedTreeFixtureEntry::Directory{identity,dacl,inheritance,..}=>{
-                    if !p.directory||p.identity!=*identity||p.acl!=*dacl||p.inheritance!=*inheritance{
+                    if r.writable_directories||!p.directory||p.identity!=*identity||p.acl!=*dacl||p.inheritance!=*inheritance{
                         return Err(denied("Combined recovery directory changed"))
                     }
                     files.push(None);
                 }
-                CombinedTreeFixtureEntry::File{grant,..}=>{
-                    if p.directory||p.identity!=grant.identity||grant.version!=1||grant.sid!=r.sid||
+                CombinedTreeFixtureEntry::Granted{directory,grant,..}=>{
+                    if p.directory!=*directory||(*directory&&!r.writable_directories)||p.identity!=grant.identity||grant.version!=1||grant.sid!=r.sid||
                         grant.label_before!=medium||grant.label_after!=low||
-                        grant.dacl_after!=combined_fixture_acl(&grant.dacl_before,&r.sid)?{
-                        return Err(denied("Invalid combined tree file record or replaced file"))
+                        grant.dacl_after!=combined_object_fixture_acl(&grant.dacl_before,&r.sid,*directory)?{
+                        return Err(denied("Invalid combined tree object record or replaced object"))
                     }
-                    let file=open_combined_fixture(&p.path)?;
-                    combined_fixture_state(&file,grant)?;
+                    let file=open_combined_object_fixture(&p.path,*directory)?;
+                    combined_object_fixture_state(&file,grant,*directory)?;
                     files.push(Some(file));
                 }
             }
@@ -1108,8 +1115,8 @@ impl CombinedTreeFixturePins{
                         return Err(denied("Combined tree directory independently changed"))
                     }
                 }
-                (CombinedTreeFixtureEntry::File{grant,..},Some(file))=>{
-                    let state=combined_fixture_state(file,grant)?;
+                (CombinedTreeFixtureEntry::Granted{directory,grant,..},Some(file))=>{
+                    let state=combined_object_fixture_state(file,grant,*directory)?;
                     // Both grant and reverse-order recovery produce a
                     // fully granted prefix, at most one partial file,
                     // and an unchanged suffix. Reject any other pattern.
@@ -1129,8 +1136,8 @@ impl CombinedTreeFixturePins{
         Ok(())
     }
 }
-fn grant_combined_tree_fixture(roots:&[PathBuf],lock:&JournalLock,sid:&str,mut after_step:impl FnMut(usize))->io::Result<()>{
-    let r=combined_tree_fixture_manifest(roots,lock,sid)?;
+fn grant_combined_tree_fixture(roots:&[PathBuf],lock:&JournalLock,sid:&str,writable_directories:bool,mut after_step:impl FnMut(usize))->io::Result<()>{
+    let r=combined_tree_fixture_manifest(roots,lock,sid,writable_directories)?;
     let pins=CombinedTreeFixturePins::open(roots,lock,&r)?;
     let mut states=vec![0;pins.states(&r)?.len()];
     pins.require(&r,&states)?;
@@ -1140,7 +1147,7 @@ fn grant_combined_tree_fixture(roots:&[PathBuf],lock:&JournalLock,sid:&str,mut a
     after_step(0);
     let mut index=0;
     for (entry,file) in r.entries.iter().zip(&pins.files){
-        if let (CombinedTreeFixtureEntry::File{grant,..},Some(file))=(entry,file){
+        if let (CombinedTreeFixtureEntry::Granted{grant,..},Some(file))=(entry,file){
             pins.require(&r,&states)?;
             grant.dacl_after.set(file)?;
             states[index]=1;
@@ -1165,7 +1172,7 @@ fn recover_combined_tree_fixture(roots:&[PathBuf],lock:&JournalLock,mut after_st
     let mut index=states.len();
     let mut step=0;
     for (entry,file) in r.entries.iter().zip(&pins.files).rev(){
-        if let (CombinedTreeFixtureEntry::File{grant,..},Some(file))=(entry,file){
+        if let (CombinedTreeFixtureEntry::Granted{grant,..},Some(file))=(entry,file){
             index-=1;
             if states[index]==2{
                 pins.require(&r,&states)?;
@@ -1205,7 +1212,8 @@ fn windows_combined_tree_fixture_crash_child(){
     let interrupt=|current:usize|{if current==phase{std::process::exit(77)}};
     if std::env::var("LYRA_COMBINED_TREE_MODE").unwrap()=="grant"{
         let sid=std::env::var("LYRA_COMBINED_TREE_SID").unwrap();
-        grant_combined_tree_fixture(&roots,&lock,&sid,interrupt).unwrap();
+        let writable_directories=std::env::var("LYRA_COMBINED_TREE_DIRECTORIES").unwrap()=="1";
+        grant_combined_tree_fixture(&roots,&lock,&sid,writable_directories,interrupt).unwrap();
     }else{
         recover_combined_tree_fixture(&roots,&lock,interrupt).unwrap();
     }
@@ -1213,6 +1221,13 @@ fn windows_combined_tree_fixture_crash_child(){
 }
 #[test]
 fn windows_appcontainer_foundation_combined_multi_root_recovery(){
+    combined_multi_root_recovery_fixture(false);
+}
+#[test]
+fn windows_appcontainer_foundation_combined_directory_recovery(){
+    combined_multi_root_recovery_fixture(true);
+}
+fn combined_multi_root_recovery_fixture(writable_directories:bool){
     let temp=tempfile::tempdir().unwrap();
     let first=temp.path().join("first");
     let second=temp.path().join("second");
@@ -1245,7 +1260,14 @@ fn windows_appcontainer_foundation_combined_multi_root_recovery(){
     }
     for dir in [&nested,&first,&second]{
         fixture_protect(dir,user).unwrap_or_else(|e|panic!("Prepare protected fixture directory {dir:?}: {e}"));
+        if writable_directories{
+            let file=open_combined_object_fixture(&dir.canonicalize().unwrap(),true).unwrap();
+            write_label_fixture(&file,&medium).unwrap_or_else(|e|panic!("Prepare directory label {dir:?}: {e}"));
+        }
     }
+    let directories=[first.canonicalize().unwrap(),second.canonicalize().unwrap(),nested.canonicalize().unwrap()];
+    let count=if writable_directories{6}else{3};
+    let max_phase=count*2;
     let before=tree_snapshot(&roots,&journal,false).unwrap();
     let outside_before=fixture_object_snapshot(&other).unwrap();
     let sid="S-1-15-2-184111239-282736421-384873293-489546521-578421311-689321547-781521337";
@@ -1255,6 +1277,7 @@ fn windows_appcontainer_foundation_combined_multi_root_recovery(){
             .env("LYRA_COMBINED_ROOT_A",&roots[0]).env("LYRA_COMBINED_ROOT_B",&roots[1])
             .env("LYRA_COMBINED_TREE_JOURNAL",&journal).env("LYRA_COMBINED_TREE_MODE",mode)
             .env("LYRA_COMBINED_TREE_PHASE",phase.to_string()).env("LYRA_COMBINED_TREE_SID",sid)
+            .env("LYRA_COMBINED_TREE_DIRECTORIES",if writable_directories{"1"}else{"0"})
             .output().unwrap();
         assert_eq!(result.status.code(),Some(77),"combined tree {mode} phase {phase}: {}; {}",
             String::from_utf8_lossy(&result.stdout),String::from_utf8_lossy(&result.stderr));
@@ -1266,24 +1289,30 @@ fn windows_appcontainer_foundation_combined_multi_root_recovery(){
         assert!(!journal.exists());
         assert_eq!(tree_snapshot(&roots,&journal,false).unwrap(),before);
         for p in &paths{assert_eq!(read_label_fixture(&open_label_fixture(p).unwrap()).unwrap(),medium);}
+        if writable_directories{
+            for p in &directories{assert_eq!(read_label_fixture(&open_combined_object_fixture(p,true).unwrap()).unwrap(),medium);}
+        }
     };
-    for phase in 0..=6{
+    for phase in 0..=max_phase{
         run("grant",phase);
         {
             let lock=JournalLock::acquire(&journal).unwrap();
             let r:CombinedTreeFixtureRecord=serde_json::from_slice(&load_data(&lock.path).unwrap()).unwrap();
             let pins=CombinedTreeFixturePins::open(&roots,&lock,&r).unwrap();
-            let expected:Vec<u8>=(0..3).map(|i|phase.saturating_sub(i*2).min(2) as u8).collect();
+            let expected:Vec<u8>=(0..count).map(|i|phase.saturating_sub(i*2).min(2) as u8).collect();
             assert_eq!(pins.states(&r).unwrap(),expected);
         }
         restore();
     }
-    for phase in [1,3,6]{
-        run("grant",6);
+    for phase in [1,3,max_phase]{
+        run("grant",max_phase);
         run("restore",phase);
         restore();
     }
-    run("grant",6);
+    run("grant",max_phase);
+    if writable_directories{
+        for p in &directories{assert_eq!(read_label_fixture(&open_combined_object_fixture(p,true).unwrap()).unwrap(),low);}
+    }
     let saved=fs::read(&journal).unwrap();
     let granted=tree_snapshot(&roots,&journal,false).unwrap();
     let different=label_fixture_sddl("S:(ML;;NWNR;;;LW)").unwrap();
