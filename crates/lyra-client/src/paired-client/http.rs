@@ -1340,7 +1340,7 @@ fn message_image_assets(turn:&Value)->Vec<crate::pi_runner::media_store::ImageAs
     assets
 }
 fn settled_image_source(turn:&Value)->bool{
-    !matches!(turn["status"].as_str(),None|Some("queued"|"running"|"stopping"|"unknown"|"attention"))&&turn["summary_pending"]!=true
+    matches!(turn["status"].as_str(),Some("completed"|"failed"|"cancelled"|"incomplete"|"interrupted"|"blocked"))&&turn["summary_pending"]!=true
 }
 fn resolve_delegated_images(state:&StateData,project:&str,refs:&[DelegatedImageRef])->Result<Vec<crate::pi_runner::media_store::ImageAsset>,String>{
     use crate::pi_runner::media_store;
@@ -1356,11 +1356,13 @@ fn resolve_delegated_images(state:&StateData,project:&str,refs:&[DelegatedImageR
             .ok_or("Unknown or unsettled image source message")?;
         let asset=message_image_assets(source).into_iter().find(|a|a.id()==reference.image_id)
             .ok_or("Image not present in the specified source message")?;
-        // Check the stored bytes still exist and match their content identity.
-        media_store::read_asset(&crate::data_directory(),project,asset.id()).map_err(|_|"Saved image unavailable or invalid")?;
         assets.push(asset);
     }
     media_store::validate_delegated_images(&assets).map_err(|e|e.to_string())?;
+    for asset in &assets{
+        // Bound the complete manifest before reading any original bytes.
+        media_store::read_asset(&crate::data_directory(),project,asset.id()).map_err(|_|"Saved image unavailable or invalid")?;
+    }
     Ok(assets)
 }
 
