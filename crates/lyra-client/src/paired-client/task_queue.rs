@@ -1718,6 +1718,9 @@ mod tests{
         q.record_cancelled(&work.id,&node).unwrap();q.clear_progress(&work.id);
         drop(q);let q=Queue::open(dir.path()).unwrap();
         assert!(q.with_work_image_reference(&p,&work.id,&image,||Ok(())).is_ok());
+        let mut refs=crate::pi_runner::media_store::MediaReferences::new();
+        q.mark_media_references(&BTreeSet::from([p.clone()]),&mut refs).unwrap();
+        assert!(refs[&p].contains(&image));
         let remaining=q.snapshot(Some(&p),None,false);
         for b in remaining.as_array().unwrap(){for t in b["tasks"].as_array().unwrap(){if t["status"]=="queued"{q.cancel(t["id"].as_str().unwrap()).unwrap();}}}
         q.delete_history(&p,&BTreeSet::from([chat]),&BTreeSet::new(),true).unwrap();
