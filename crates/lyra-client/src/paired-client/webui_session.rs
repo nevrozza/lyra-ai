@@ -1128,7 +1128,7 @@ mod tests{
     }
     #[test]fn hub_webui_session_store_redacts_tokens(){
         let d=tempfile::tempdir().unwrap();let path=d.path().canonicalize().unwrap();
-        let session=Session::open(&path).unwrap();
+        let session=Arc::new(Session::open(&path).unwrap());
         let record=Record{origin:"https://example.org".into(),credentials:Credentials{session_id:uuid().unwrap(),token:"access-secret".into(),token_type:"Bearer".into(),expires_at:now()+900,refresh_token:"refresh-secret".into(),refresh_expires_at:now()+3600},refresh_request:Some(uuid().unwrap()),pi_context_tokens:default_pi_context(),max_slots:1,models:None,work_models:Default::default(),catalog_checked_at:None,model_context_tokens:Default::default(),model_context_overrides:Default::default()};
         let mut record=record;
         record.models=Some(vec!["exact".into(),"chat-only".into()]);
@@ -1137,7 +1137,7 @@ mod tests{
         record.model_context_tokens.insert("exact".into(),131072);
         let id=record.node_id();
         session.save(record).unwrap();drop(session);
-        let session=Session::open(&path).unwrap();
+        let session=Arc::new(Session::open(&path).unwrap());
         assert_eq!(session.view()["models"],json!(["exact","chat-only"]));
         assert_eq!(session.view()["work_models"],json!(["exact"]));
         assert_eq!(session.view()["model_context_tokens"]["exact"],131072);

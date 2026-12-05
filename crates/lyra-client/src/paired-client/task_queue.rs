@@ -1339,7 +1339,11 @@ mod tests{
         q.enqueue(batch).unwrap();
         let a=q.claim(&pc,&mapping).unwrap().unwrap();
         let b=q.claim_api(&api,&projects,&["test".into()],|_,shared|shared).unwrap().unwrap();
-        assert_ne!(a.id,b.id);assert!(q.admit_api_direct(&api,&project,||Ok(())).is_err());
+        assert_ne!(a.id,b.id);
+        // Only a claimed, exact assignment can acquire a project lease.
+        assert!(q.admit_assignment_workspace("unclaimed",&api,&project,|_|Ok(())).is_err());
+        assert!(q.admit_assignment_workspace(&a.id,&api,&project,|_|Ok(())).is_err());
+        assert!(q.admit_assignment_workspace(&b.id,&api,&project,|shared|Ok(shared)).unwrap());
         assert!(q.claim_api(&api,&projects,&["test".into()],|_,_|true).unwrap().is_none());
         q.record_api(&b.id,&api,true,json!({"text":"API handoff"}),None).unwrap();
         let view=q.snapshot(None,None,true);
