@@ -123,7 +123,7 @@ function ProjectScope({ scope,view,header,sidebarOpen,onSelect,mirror }: { scope
       <button className="react-chat-row" type="button"
         aria-pressed={project.id === selectedProjectId && chat.id === selectedChatId}
         onClick={() => {select(id, { project: project.id, chat: chat.id });onSelect();}}>
-        <span className="compute-tree-label" title={chat.name}><TreeIcon kind="chat"/>{chat.group?project.sessions.filter(s=>s.group?.id===chat.group?.id).sort((a,b)=>a.id-b.id).findIndex(s=>s.id===chat.id)+1+'. ':''}{chat.name}</span><TreeStatus scope={scope} project={project} chats={[chat]}/>
+        <span className="compute-tree-label" title={chat.name}><TreeIcon kind="chat"/>{chat.group?project.sessions.filter(s=>s.group?.id===chat.group?.id).findIndex(s=>s.id===chat.id)+1+'. ':''}{chat.name}</span><TreeStatus scope={scope} project={project} chats={[chat]}/>
       </button>
       <ProjectChatActions scope={scope} project={project} chat={chat} writable={writable}/>
     </div>;
