@@ -257,13 +257,14 @@ impl ProjectTools<'_,'_>{
                 return Ok(json!({"ok":true,"images":images,"note":"Up to 32 recent saved originals from this Work chat. Use image_id with read_image_quality."}));
             }
             let Some((id,quality))=super::pi_runner::media_store::quality_request(&args) else{return Ok(json!({"ok":false,"error":"Invalid image quality request"}))};
-            let result=match queue.read_worker_image(project,task,id){
+            let mut result=match queue.read_worker_image(project,task,id){
                 Ok((media,bytes))=>{
                     use base64::{Engine as _,engine::general_purpose::STANDARD};
                     json!({"ok":true,"image":STANDARD.encode(bytes),"mime":media,"lyra_image_id":id,"lyra_quality":quality})
                 },
                 Err(_)=>json!({"ok":false,"error":"Image not available in this Work chat"}),
             };
+            super::pi_runner::media_store::attach_image_region(&args,&mut result);
             self.check()?;
             return Ok(result)
         }

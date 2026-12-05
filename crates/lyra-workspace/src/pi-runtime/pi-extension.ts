@@ -42,6 +42,23 @@ export default async function (pi) {
             if(typeof sdk.resizeImage==="function")imageResizer=sdk.resizeImage;
         }catch{/* An older runtime may not expose the resizer. Report exact fallback quality. */}
     }
+    // Photon is an installed dependency of Pi. Resolve only the fixed
+    // package inside the protected runtime, never an agent-supplied path.
+    let cropperPromise;
+    function loadImageCropper(){
+        return cropperPromise??=(async()=>{
+            try{
+                const module=await import("@silvia-odwyer/photon-node");
+                if(typeof module.crop==="function")return module;
+                if(typeof module.default?.crop==="function")return module.default;
+            }catch{}
+            try{
+                const {createRequire}=await import("node:module");
+                if(process.argv[1])return createRequire(process.argv[1])("@silvia-odwyer/photon-node");
+            }catch{}
+            return null;
+        })();
+    }
     const multiRoot = remote && !textOnly && process.env.LYRA_PI_MULTI_ROOT === "1";
     const groupContext = remote && !textOnly && process.env.LYRA_PI_GROUP_CONTEXT === "1";
     const clientSkills = remote && !textOnly && process.env.LYRA_PI_CLIENT_SKILLS === "1";
@@ -138,7 +155,7 @@ export default async function (pi) {
         const definitions = [
             ["read", "Read a remote file, recording its version. For a whole-file read, pass only path: omit offset and limit. The reader returns up to 128 KiB of text and explicitly indicates any continuation. If GUARDED_RESULT_TOO_LARGE is returned, retry with a smaller line range; the rejected read does not record a new file version. Only specify a range for targeted inspection or continue at the returned offset when needed. Do not reread already returned ranges without a reason. Set for_delete=true to inspect a file including binary data without returning contents; only authorizes deletion, not editing.", Type.Object({ path, offset: Type.Optional(Type.Integer({ minimum: 1, description: "1-based starting line; omit for a whole-file read unless continuing a truncated result." })), limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 2000, description: "Only for an intentionally bounded range. Omit for a whole-file read." })), for_delete:Type.Optional(Type.Boolean()) })],
             ["ls", "List a remote directory. Use . for the workspace root.", Type.Object({ path })],
-            ...(clientImageQuality ? [["list_work_images","List up to 32 recent saved image IDs and original sizes from the current Work chat, including earlier messages. Use this to identify a previously captured frame without replaying MCP.",Type.Object({})],["read_image_quality","Reopen a saved original from this Work chat using its exact image_id. Use list_work_images to discover recent saved images from earlier messages. preview is economical; high requests more detail; original requests byte-identical pixels with no Lyra compression if they fit the provider transport. Use when fine details, pixel accuracy or user requests require it. Never replay a capture tool to obtain higher quality. Inspect the returned metadata and report omitted pixels honestly.",Type.Object({image_id:Type.String({minLength:64,maxLength:64}),quality:Type.Union([Type.Literal("preview"),Type.Literal("high"),Type.Literal("original")])})]] : []),
+            ...(clientImageQuality ? [["list_work_images","List up to 32 recent saved image IDs and original sizes from the current Work chat, including earlier messages. Use this to identify a previously captured frame without replaying MCP.",Type.Object({})],["read_image_quality","Reopen a saved original from this Work chat using its exact image_id. Use list_work_images to discover recent saved images from earlier messages. preview is economical; high requests more detail; original requests byte-identical pixels with no Lyra compression if they fit the provider transport. Use when fine details, pixel accuracy or user requests require it. For large static PNG files use original with region {x,y,width,height} to obtain a lossless unscaled pixel crop. Convert preview coordinates to original coordinates first. If too large, request smaller regions. Never replay a capture tool to obtain higher quality. Inspect the returned metadata and report omitted pixels honestly.",Type.Object({image_id:Type.String({minLength:64,maxLength:64}),quality:Type.Union([Type.Literal("preview"),Type.Literal("high"),Type.Literal("original")]),region:Type.Optional(Type.Object({x:Type.Integer({minimum:0,maximum:16383}),y:Type.Integer({minimum:0,maximum:16383}),width:Type.Integer({minimum:1,maximum:2048}),height:Type.Integer({minimum:1,maximum:2048})},{additionalProperties:false,description:"Only with original quality, static PNG. Coordinates in original pixels, top left origin, width*height <= 1048576."}))})]] : []),
             ...(groupContext ? [["read_group_context","Read current shared CONTEXT.md and its revision for this chat group only.",Type.Object({})], ...(!review ? [["update_group_context","Replace shared Markdown using the current revision. On conflict reread and merge; preserve other workers notes. Keep only verified relevant facts, no secrets. Maximum 8192 UTF-8 bytes.",Type.Object({revision:Type.Integer({minimum:0}),text:Type.String({maxLength:8192})})]] : [])] : []),
             ...(clientSkills ? [["load_skill","Read an enabled Client skill manifest or relative UTF-8 package resource. Offset is a byte position; use next_offset to continue. No binary copies or script execution.",Type.Object({name:Type.String(),resource:Type.Optional(Type.String()),offset:Type.Optional(Type.Integer({minimum:0}))})]] : []),
             ...(clientMcp ? [
@@ -164,7 +181,7 @@ export default async function (pi) {
                     if (value === undefined) throw new Error("Remote Node did not return a result");
                     const result = JSON.parse(value);
                     if (!result.ok) throw new Error([result.message || result.error || "Guarded operation rejected", result.guidance, result.loop_warning].filter(Boolean).join("\n"));
-                    const content = (clientImageQuality ? await guardedQualityContent(name,result,imageResizer,ctx.model?.input?.includes("image")===true) : guardedVisualContent(name, result)) ?? [{ type: "text", text: ["load_skill","list_mcp_tools","call_mcp_tool","read_group_context","update_group_context","list_work_images","read_image_quality"].includes(name) ? JSON.stringify(result) : name === "read" ? result.text : name === "ls" ? JSON.stringify(result.entries) + (result.truncated ? "\n[Listing truncated]" : "") : name === "prepare_write" ? "Reserved " + args.path + " for " + args.intent + "; no file changed. Call write/edit now, generating the code only inside its arguments." : name === "delete" ? "Deleted " + args.path : "Updated " + args.path }];
+                    const content = (clientImageQuality ? await guardedQualityContent(name,result,imageResizer,ctx.model?.input?.includes("image")===true,loadImageCropper) : guardedVisualContent(name, result)) ?? [{ type: "text", text: ["load_skill","list_mcp_tools","call_mcp_tool","read_group_context","update_group_context","list_work_images","read_image_quality"].includes(name) ? JSON.stringify(result) : name === "read" ? result.text : name === "ls" ? JSON.stringify(result.entries) + (result.truncated ? "\n[Listing truncated]" : "") : name === "prepare_write" ? "Reserved " + args.path + " for " + args.intent + "; no file changed. Call write/edit now, generating the code only inside its arguments." : name === "delete" ? "Deleted " + args.path : "Updated " + args.path }];
                     return { content: result.loop_warning ? [...content, {type: "text", text: result.loop_warning}] : content, details: {} };
                 },
             });
