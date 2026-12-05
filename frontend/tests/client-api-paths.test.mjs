@@ -50,3 +50,9 @@ test('Work image endpoint is exact owner POST only',()=>{
  assert.equal(clientPathAllowed('/local/work-image',false),false);
  assert.equal(clientPathAllowed('/local/work-image?image_id=x',true),false);
 });
+
+test('vision override is exact owner POST only',()=>{
+ assert.equal(clientPathAllowed('/local/agents/vision-model',true),true);
+ assert.equal(clientPathAllowed('/local/agents/vision-model',false),false);
+ assert.equal(clientPathAllowed('/local/agents/vision-model?model=x',true),false);
+});
