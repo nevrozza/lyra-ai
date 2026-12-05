@@ -804,16 +804,26 @@ fn windows_terminal_pipe_child(){
     use std::io::{Read,Write};
     use windows_sys::Win32::System::Threading::SetEvent;
     verify_appcontainer(unsafe{windows_sys::Win32::System::Threading::GetCurrentProcess()}).unwrap();
-    // An intentionally inheritable but unrelated host event must not
-    // cross the allowlist. The host independently verifies its state.
+    // A numeric handle is process-relative. An unrelated child object
+    // could have the same number. Only signaling the actual parent event
+    // proves a leak; the parent must independently observe its state.
     let sentinel=std::env::var("LYRA_PIPE_SENTINEL").unwrap().parse::<usize>().unwrap() as HANDLE;
-    assert_eq!(unsafe{SetEvent(sentinel)},0,"unrelated host event was inherited");
+    let _=unsafe{SetEvent(sentinel)};
+    use windows_sys::Win32::{
+        System::Console::{GetStdHandle,STD_INPUT_HANDLE,STD_OUTPUT_HANDLE,STD_ERROR_HANDLE},
+        Storage::FileSystem::{GetFileType,FILE_TYPE_PIPE},
+    };
+    // Distinct exit codes remain observable even if all streams are broken.
+    for (which,code) in [(STD_INPUT_HANDLE,61),(STD_OUTPUT_HANDLE,62),(STD_ERROR_HANDLE,63)]{
+        let handle=unsafe{GetStdHandle(which)};
+        if handle.is_null()||unsafe{GetFileType(handle)}!=FILE_TYPE_PIPE{std::process::exit(code)}
+    }
     let mut out=io::stdout().lock();
     let mut err=io::stderr().lock();
-    out.write_all(b"LYRA_STDOUT_READY\n").unwrap();out.flush().unwrap();
-    err.write_all(b"LYRA_STDERR_READY\n").unwrap();err.flush().unwrap();
+    if out.write_all(b"LYRA_STDOUT_READY\n").and_then(|_|out.flush()).is_err(){std::process::exit(64)}
+    if err.write_all(b"LYRA_STDERR_READY\n").and_then(|_|err.flush()).is_err(){std::process::exit(65)}
     let mut input=Vec::new();
-    io::stdin().read_to_end(&mut input).unwrap();
+    if io::stdin().read_to_end(&mut input).is_err(){std::process::exit(66)}
     assert_eq!(input,b"hello terminal\nsecond line\n");
     out.write_all(b"LYRA_STDOUT_DONE\n").unwrap();out.flush().unwrap();
     err.write_all(b"LYRA_STDERR_DONE\n").unwrap();err.flush().unwrap();
@@ -895,8 +905,18 @@ fn windows_appcontainer_foundation_terminal_pipes(){
     let HostStdio{mut input,output,error}=host;
     let (out_ready,out_done)=drain(output,b"LYRA_STDOUT_READY");
     let (err_ready,err_done)=drain(error,b"LYRA_STDERR_READY");
-    out_ready.recv_timeout(Duration::from_secs(10)).expect("live stdout");
-    err_ready.recv_timeout(Duration::from_secs(10)).expect("live stderr");
+    let stdout_ready=out_ready.recv_timeout(Duration::from_secs(10));
+    let stderr_ready=err_ready.recv_timeout(Duration::from_secs(2));
+    if stdout_ready.is_err()||stderr_ready.is_err(){
+        let exit=child.wait(1000);
+        let stopped=child.stop_and_wait(Duration::from_secs(5));
+        drop(input);
+        let output=out_done.recv_timeout(Duration::from_secs(3))
+            .map(|r|r.map(|b|String::from_utf8_lossy(&b).into_owned()));
+        let errors=err_done.recv_timeout(Duration::from_secs(3))
+            .map(|r|r.map(|b|String::from_utf8_lossy(&b).into_owned()));
+        panic!("live terminal readiness: stdout {stdout_ready:?}, stderr {stderr_ready:?}; child exit {exit:?}; stop {stopped:?}; stdout {output:?}; stderr {errors:?} (61/62/63 invalid stdin/stdout/stderr, 64/65 output write failure, 66 input read failure)");
+    }
     input.write_all(b"hello terminal\n").unwrap();
     input.write_all(b"second line\n").unwrap();
     drop(input);
@@ -915,7 +935,14 @@ fn windows_appcontainer_foundation_terminal_pipes(){
     let HostStdio{input,output,error}=host;
     let (ready,done)=drain(output,b"LYRA_STOP_READY");
     let (_unused,err_done)=drain(error,b"not expected");
-    ready.recv_timeout(Duration::from_secs(10)).expect("live cancellable process");
+    if let Err(e)=ready.recv_timeout(Duration::from_secs(10)){
+        let exit=child.wait(1000);
+        let stopped=child.stop_and_wait(Duration::from_secs(5));
+        drop(input);
+        let output=done.recv_timeout(Duration::from_secs(3)).map(|r|r.map(|b|String::from_utf8_lossy(&b).into_owned()));
+        let errors=err_done.recv_timeout(Duration::from_secs(3)).map(|r|r.map(|b|String::from_utf8_lossy(&b).into_owned()));
+        panic!("live cancellable process: {e}; child exit {exit:?}; stop {stopped:?}; stdout {output:?}; stderr {errors:?}");
+    }
     assert!(child.active_processes().unwrap()>=2,"descendant did not join the job");
     assert_eq!(child.stop_and_wait(Duration::from_secs(5)).unwrap(),1);
     assert_eq!(child.active_processes().unwrap(),0);
