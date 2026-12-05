@@ -179,6 +179,51 @@ fn store(base:&Path,project:&str,declared:&str,encoded:&str)->io::Result<ImageAs
     Ok(asset)
 }
 
+#[derive(Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PortableImage{asset:ImageAsset,data:String}
+
+fn portable_refs(assets:Vec<ImageAsset>)->io::Result<std::collections::BTreeMap<String,ImageAsset>>{
+    let mut refs=std::collections::BTreeMap::new();
+    for asset in assets{
+        if !asset.valid(){return Err(invalid("Invalid portable image reference"))}
+        if let Some(previous)=refs.insert(asset.id.clone(),asset.clone()){
+            if previous!=asset{return Err(invalid("Conflicting portable image references"))}
+        }
+    }
+    if refs.len()>MAX_PROJECT_IMAGES{return Err(invalid("Too many portable images"))}
+    Ok(refs)
+}
+pub(crate) fn export_portable(base:&Path,project:&str,assets:Vec<ImageAsset>,remaining:&mut usize)->io::Result<Vec<PortableImage>>{
+    let mut result=Vec::new();
+    for asset in portable_refs(assets)?.into_values(){
+        *remaining=remaining.checked_sub(asset.byte_size).ok_or_else(||invalid("Project history images exceed archive limit"))?;
+        let (kind,bytes)=read_asset(base,project,asset.id())?;
+        if kind!=asset.mime_type||bytes.len()!=asset.byte_size{return Err(invalid("Image reference does not match stored bytes"))}
+        result.push(PortableImage{asset,data:STANDARD.encode(bytes)});
+    }
+    Ok(result)
+}
+pub(crate) fn validate_portable(images:&[PortableImage],assets:Vec<ImageAsset>,remaining:&mut usize)->io::Result<()>{
+    let mut refs=portable_refs(assets)?;
+    if images.len()!=refs.len(){return Err(invalid("Missing or unexpected portable images"))}
+    for image in images{
+        let a=&image.asset;
+        if refs.remove(a.id()).as_ref()!=Some(a)||image.data.len()>MAX_IMAGE_BYTES.div_ceil(3)*4{return Err(invalid("Invalid or duplicate portable image"))}
+        *remaining=remaining.checked_sub(a.byte_size).ok_or_else(||invalid("Project history images exceed archive limit"))?;
+        let bytes=STANDARD.decode(&image.data).map_err(|_|invalid("Invalid portable image encoding"))?;
+        if bytes.len()!=a.byte_size||mime(&bytes)!=Some(a.mime_type.as_str())||format!("{:x}",Sha256::digest(&bytes))!=a.id{return Err(invalid("Portable image integrity check failed"))}
+    }
+    Ok(())
+}
+pub(crate) fn import_portable(base:&Path,project:&str,images:Vec<PortableImage>)->io::Result<()>{
+    for image in images{
+        let stored=store(base,project,&image.asset.mime_type,&image.data)?;
+        if stored!=image.asset{return Err(invalid("Portable image changed during restore"))}
+    }
+    Ok(())
+}
+
 /// Owner UI retrieval only; the queue must first verify an exact live or
 /// saved task reference. Never expose a filesystem path or remote URL.
 pub(crate) fn read_asset(base:&Path,project:&str,id:&str)->io::Result<(&'static str,Vec<u8>)>{
@@ -335,6 +380,21 @@ mod tests{
     const PROJECT:&str="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const OTHER:&str="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
+    #[test]
+    fn portable_images_preserve_exact_bytes_and_reject_corruption(){
+        let base=tempfile::tempdir().unwrap();
+        let a=store(base.path(),PROJECT,"image/png",PNG).unwrap();
+        let mut remaining=1024;
+        let images=export_portable(base.path(),PROJECT,vec![a.clone(),a.clone()],&mut remaining).unwrap();
+        assert_eq!(images.len(),1);
+        validate_portable(&images,vec![a.clone()],&mut 1024).unwrap();
+        assert!(validate_portable(&images,vec![],&mut 1024).is_err());
+        let mut corrupt:Vec<PortableImage>=serde_json::from_slice(&serde_json::to_vec(&images).unwrap()).unwrap();
+        corrupt[0].data="bad".into();
+        assert!(validate_portable(&corrupt,vec![a.clone()],&mut 1024).is_err());
+        import_portable(base.path(),OTHER,images).unwrap();
+        assert_eq!(read_asset(base.path(),OTHER,a.id()).unwrap().1,STANDARD.decode(PNG).unwrap());
+    }
     #[test]
     fn read_and_mcp_share_assets_without_inline_data_or_cross_project_dedup(){
         let base=tempfile::tempdir().unwrap();
