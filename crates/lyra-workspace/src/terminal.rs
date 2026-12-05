@@ -672,7 +672,9 @@ test -s "$TMPDIR/https-body"
 printf macos-proxy-ok
 "#);
         let id=runtime.start_native(&script,&policy,Duration::from_secs(40),false).unwrap().id;
-        let snapshot=finished(&runtime,id).await;
+        let snapshot=tokio::time::timeout(Duration::from_secs(45),async{
+            loop{let snapshot=runtime.poll(id).unwrap();if snapshot.status!=Status::Running{return snapshot}tokio::time::sleep(Duration::from_millis(20)).await;}
+        }).await.expect("macOS proxy command did not finish");
         let out=runtime.read(id,Stream::Stdout,0,4096).await.unwrap();
         let err=runtime.read(id,Stream::Stderr,0,4096).await.unwrap();
         assert_eq!(snapshot.exit_code,Some(0),"{snapshot:?}; {out:?}; {err:?}");
