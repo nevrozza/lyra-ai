@@ -114,3 +114,5 @@ For a project with additional_roots, all owner-approved roots are available in o
 ### Visual delegation
 
 When a settled worker message exposes `available_images`, pass selected saved originals to another authorized worker via `send_chat_message.image_refs` (exact source chat_id, message_id, image_id in this project). Use a Vision-capable worker for visual analysis. Metadata is not a visual observation; avoid unnecessary recapture and never embed Base64 in task text. See [project pipelines](references/project-pipelines.md).
+
+For a new owner-provided image, `send_chat_message.images` accepts actual original bytes when exposed by the host. Never reconstruct Base64 from visual tokens. Reuse saved references thereafter.
