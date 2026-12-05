@@ -1,7 +1,7 @@
-import type {Delegation,Message,ReadRequestTrace,TerminalPreview} from '../api/types';
-export type ToolPreview=NonNullable<Delegation['live_tools']>[number]&{kind?:'tool';status:string;result?:string;result_truncated?:boolean;terminal?:TerminalPreview};
+import type {Delegation,Message,ReadRequestTrace,TerminalPreview,WorkImageAsset,WorkImageScope} from '../api/types';
+export type ToolPreview=NonNullable<Delegation['live_tools']>[number]&{kind?:'tool';status:string;result?:string;result_truncated?:boolean;terminal?:TerminalPreview;image_assets?:WorkImageAsset[];image_assets_omitted?:boolean};
 export type TimelineRow=ToolPreview|{id:string;kind:'thinking'|'text';body?:string;body_truncated?:boolean;phase:string};
-export function workTimeline(rows:TimelineRow[],model:string,requestId:string,live:boolean,usage?:Message['usage']){
+export function workTimeline(rows:TimelineRow[],model:string,requestId:string,live:boolean,usage?:Message['usage'],imageScope?:WorkImageScope){
  const entries:Message[]=[];
  const liveTools:Record<string,ToolPreview>=Object.create(null);
  // Consecutive reads of the same exact path are one visual action, even
@@ -15,7 +15,7 @@ export function workTimeline(rows:TimelineRow[],model:string,requestId:string,li
    const result=row.result??(row.result_truncated?'Результат сокращён для хранения.':undefined);
    const terminal=row.terminal?{...row.terminal,status:!live&&row.terminal.status==='running'?'unknown':row.terminal.status,approval_id:live?row.terminal.approval_id:undefined}:undefined;
    const status=terminal?terminal.status==='running'?'pending':terminal.status==='exited'?(terminal.exit_code===0?'ok':'error'):terminal.status==='stopped'?'cancelled':terminal.status==='unknown'?'unknown':'error':row.status;
-   const message:Message={role:'tool',text:'',tool:{id,name:row.name,target:row.target,status,generation_ms:row.generation_ms,execution_ms:row.execution_ms,wire_stream:row.wire_stream,arguments:args,result,terminal}};
+   const message:Message={role:'tool',text:'',tool:{id,name:row.name,target:row.target,status,generation_ms:row.generation_ms,execution_ms:row.execution_ms,wire_stream:row.wire_stream,arguments:args,result,terminal,image_assets:row.image_assets,image_assets_omitted:row.image_assets_omitted,image_scope:imageScope}};
    // A partial argument string can contain only the beginning of a path.
    // Do not merge a generating preview until its exact path is known.
    let exactPath=false;
@@ -30,6 +30,8 @@ export function workTimeline(rows:TimelineRow[],model:string,requestId:string,li
      group.requests.push(request);
      const tool=group.message.tool!;
      tool.read_requests=[...group.requests];
+     if(row.image_assets?.length)tool.image_assets=[...(tool.image_assets??[]),...row.image_assets];
+     if(row.image_assets_omitted)tool.image_assets_omitted=true;
      tool.status=group.requests.some(r=>r.status==='error')?'error':group.requests.some(r=>r.status==='unknown')?'unknown':group.requests.some(r=>r.phase!=='returned')?(live?'pending':'unknown'):row.status;
      const times=group.requests.map(r=>r.execution_ms).filter((ms):ms is number=>typeof ms==='number');
      tool.execution_ms=times.length?times.reduce((a,b)=>a+b,0):undefined;
