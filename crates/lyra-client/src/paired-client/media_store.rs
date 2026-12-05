@@ -51,6 +51,35 @@ fn checked_file(path:&Path)->io::Result<fs::Metadata>{
     }
     Ok(metadata)
 }
+/// Quality chosen by the owner for a tool-free Chat message.
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(rename_all="snake_case")]
+pub(crate) enum ChatImageQuality{
+    #[default] Preview, High, Original,
+}
+impl ChatImageQuality{
+    pub(crate) fn as_str(self)->&'static str{match self{Self::Preview=>"preview",Self::High=>"high",Self::Original=>"original"}}
+    pub(crate) fn max_encoded(self)->usize{match self{Self::Preview=>512*1024,Self::High=>2*1024*1024,Self::Original=>4*1024*1024}}
+}
+/// Reject originals above the existing per-image / aggregate model budget
+/// before accepting a Chat turn. Never silently replace Original with Preview.
+pub(crate) fn validate_chat_quality(assets:&[ImageAsset],quality:ChatImageQuality)->io::Result<()>{
+    if quality==ChatImageQuality::Original{
+        let sizes=assets.iter().map(|a|a.byte_size.div_ceil(3)*4);
+        if sizes.clone().any(|size|size>quality.max_encoded())||sizes.sum::<usize>()>8*1024*1024{
+            return Err(invalid("Original image exceeds Chat delivery budget; choose High or fewer images"))
+        }
+    }
+    Ok(())
+}
+pub(crate) fn chat_prompt_images(base:&Path,project:&str,assets:&[ImageAsset])->io::Result<Vec<Value>>{
+    if assets.len()>MAX_ATTACHMENTS{return Err(invalid("Too many Chat images"))}
+    assets.iter().map(|asset|{
+        let (media,bytes)=read_asset(base,project,asset.id())?;
+        if media!=asset.mime_type||bytes.len()!=asset.byte_size{return Err(invalid("Saved attachment manifest changed"))}
+        Ok(serde_json::json!({"type":"image","data":STANDARD.encode(bytes),"mimeType":media}))
+    }).collect()
+}
 pub(crate) const MAX_ATTACHMENTS:usize=4;
 const MAX_ATTACHMENT_BYTES:usize=32*1024*1024;
 #[derive(Deserialize)]
@@ -359,6 +388,19 @@ mod tests{
         assert!(quality_request(&json!({"image_id":id,"quality":"original","path":"other"})).is_none());
         assert!(quality_request(&json!({"image_id":"../image","quality":"original"})).is_none());
         assert!(quality_request(&json!({"image_id":id,"quality":"max"})).is_none());
+    }
+    #[test]
+    fn chat_original_budget_is_explicit_and_saved_bytes_are_verified(){
+        let base=tempfile::tempdir().unwrap();
+        let image=UserImage{mime_type:"image/png".into(),data:PNG.into()};
+        let manifest=attachment_manifest(&[image]).unwrap();
+        save_attachments(base.path(),PROJECT,&[UserImage{mime_type:"image/png".into(),data:PNG.into()}]).unwrap();
+        let images=chat_prompt_images(base.path(),PROJECT,&manifest).unwrap();
+        assert_eq!(images[0]["data"],PNG);
+        assert!(chat_prompt_images(base.path(),OTHER,&manifest).is_err());
+        let mut oversized=manifest.clone();oversized[0].byte_size=4*1024*1024;
+        assert!(validate_chat_quality(&oversized,ChatImageQuality::Original).is_err());
+        assert!(validate_chat_quality(&oversized,ChatImageQuality::High).is_ok());
     }
     #[test]
     fn attachments_validate_before_storage_and_preserve_original_identity(){
