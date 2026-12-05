@@ -5,15 +5,15 @@ import {clientQueries,useClientAction} from './state';
 import type {Status} from './types';
 
 type ProjectTemplate={id:string;name:string;root:string;additional_roots:string[];archived:boolean;parallel_allowed:boolean;orchestration_strategy:string};
-type Archive={format:string;version:number;agents:unknown|null;skills:unknown|null;mcp:unknown|null;projects:ProjectTemplate[];history?:Record<string,unknown>};
-type Section='agents'|'skills'|'mcp';
+type Archive={format:string;version:number;agents:unknown|null;skills:unknown|null;mcp:unknown|null;projects:ProjectTemplate[];history?:Record<string,unknown>;connections?:unknown};
+type Section='agents'|'skills'|'mcp'|'connections';
 type Result={section:string;ok:boolean;count?:number;error?:string;source_id?:string;project_id?:string};
-const names:Record<string,string>={agents:'Агенты, AGENTS.md и Code Mode',skills:'Пользовательские скиллы',mcp:'MCP-серверы',projects:'Проекты',history:'История проекта'};
-const sections:Section[]=['agents','skills','mcp'];
+const names:Record<string,string>={agents:'Агенты, AGENTS.md и Code Mode',skills:'Пользовательские скиллы',mcp:'MCP-серверы',projects:'Проекты',history:'История проекта',connections:'API-провайдеры и подключения',connection_hints:'Адреса Compute и Open WebUI',connection_vision:'Настройки моделей API'};
+const sections:Section[]=['agents','skills','mcp','connections'];
 const limit=96*1024*1024;
 function parseArchive(text:string):Archive{
  const a=JSON.parse(text) as Archive;
- if(!a||a.format!=='lyra-client-settings'||![1,2].includes(a.version)||!Array.isArray(a.projects)||a.projects.length>64)throw new Error('Неподдерживаемый архив Lyra Client.');
+ if(!a||a.format!=='lyra-client-settings'||![1,2,3].includes(a.version)||!Array.isArray(a.projects)||a.projects.length>64)throw new Error('Неподдерживаемый архив Lyra Client.');
  if(a.history!=null&&(typeof a.history!=='object'||Array.isArray(a.history)||Object.keys(a.history).length>64))throw new Error('Некорректная история проектов.');
  const ids=new Set<string>();
  for(const p of a.projects){
@@ -25,7 +25,7 @@ function parseArchive(text:string):Archive{
 export function SettingsTransfer({status}:{status?:Status}){
  const [mode,setMode]=useState<'export'|'import'>();
  const [archive,setArchive]=useState<Archive>();
- const [selection,setSelection]=useState<Record<Section,boolean>>({agents:true,skills:true,mcp:true});
+ const [selection,setSelection]=useState<Record<Section,boolean>>({agents:true,skills:true,mcp:true,connections:true});
  const [projects,setProjects]=useState<string[]>([]);
  const [history,setHistory]=useState(true);
  const [projectNames,setProjectNames]=useState<Record<string,string>>({});
@@ -46,7 +46,7 @@ export function SettingsTransfer({status}:{status?:Status}){
   }else if(!launcher.pending)setPick(undefined);
  },[launcher,pick]);
  function startExport(){
-  setError('');setResults([]);setArchive(undefined);setProjects((status?.projects??[]).map(p=>p.id));setSelection({agents:true,skills:true,mcp:true});setHistory(true);setMode('export');
+  setError('');setResults([]);setArchive(undefined);setProjects((status?.projects??[]).map(p=>p.id));setSelection({agents:true,skills:true,mcp:true,connections:true});setHistory(true);setMode('export');
  }
  async function load(file:File){
   setError('');setResults([]);setBusy(true);
@@ -55,7 +55,7 @@ export function SettingsTransfer({status}:{status?:Status}){
    const a=parseArchive(await file.text());
    setArchive(a);setProjects(a.projects.map(p=>p.id));
    setHistory(Object.keys(a.history??{}).length>0);setProjectNames(Object.fromEntries(a.projects.map(p=>[p.id,p.name])));
-   setSelection({agents:a.agents!=null,skills:a.skills!=null,mcp:a.mcp!=null});
+   setSelection({agents:a.agents!=null,skills:a.skills!=null,mcp:a.mcp!=null,connections:a.connections!=null});
    setPaths(Object.fromEntries(a.projects.map(p=>[p.id,Array.from({length:1+p.additional_roots.length},()=> '')])));
    setMode('import');
   }catch(e){setError(e instanceof Error?e.message:String(e));}finally{setBusy(false);}
@@ -90,7 +90,7 @@ export function SettingsTransfer({status}:{status?:Status}){
   {mode&&<Dialog title={importing?'Импорт настроек':'Экспорт настроек'} busy={busy||!!pick} onClose={()=>setMode(undefined)}>
    <div className="react-editor-body">
     {sections.map(section=><label key={section}><input type="checkbox" checked={selection[section]} disabled={busy||(importing&&archive?.[section]==null)} onChange={e=>setSelection(old=>({...old,[section]:e.target.checked}))}/>{names[section]}</label>)}
-    <p className="secondary">Ключи API, авторизация, pairing и активная работа не переносятся. MCP env и headers исключены; проверь команды, аргументы, URL и содержимое скиллов на наличие секретов перед передачей файла.</p>
+    <p className="secondary">Ключи API, авторизация, pairing и активная работа не переносятся. Для импортированных API введи ключ в карточке ноды, а для Compute и Open WebUI выполни новое сопряжение или вход. MCP env и headers исключены; проверь команды, аргументы, URL и содержимое скиллов на наличие секретов перед передачей файла.</p>
     {importing&&<p className="secondary">Новые MCP и скиллы будут отключены до проверки. Существующие одноимённые записи не заменяются. AGENTS.md и Code Mode заменяются с локальной резервной копией.</p>}
     <div className="react-composer-actions"><strong>Проекты</strong><button type="button" className="unload" disabled={busy||!!pick} onClick={()=>setProjects(available.map(p=>p.id))}>Выбрать все</button><button type="button" className="unload" disabled={busy||!!pick} onClick={()=>setProjects([])}>Снять все</button></div>
     <p className="secondary">{importing?'Сними галочку, чтобы пропустить проект. Укажи новые пути вручную или через системный диалог. Пустые дополнительные пути не импортируются.':'Отметь нужные проекты. Файлы проекта и активные очереди не переносятся.'}</p>

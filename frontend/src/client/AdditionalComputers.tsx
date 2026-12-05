@@ -6,10 +6,10 @@ import {Gauge,MemoryGauge,ProviderPanel} from './Resources';
 import type {ComputeSlot} from './types';
 import {NodeCard} from './NodeCard';
 
-export function ComputerSlot({slot,close,openViewer}:{slot:ComputeSlot;close?():void;openViewer?():void}){
+export function ComputerSlot({slot,close,openViewer,initialEndpoint}:{slot:ComputeSlot;close?():void;openViewer?():void;initialEndpoint?:string}){
  const engineAction=useClientAction('node-engines-'+slot.slot);
  const action=useClientAction('compute-slot-'+slot.slot),path='/local/compute-slots/'+slot.slot;
- const [ip,setIp]=useState(''),[port,setPort]=useState(String(defaultPort)),[code,setCode]=useState('');
+ const [ip,setIp]=useState(initialEndpoint?.split(':')[0]??''),[port,setPort]=useState(initialEndpoint?.split(':')[1]??String(defaultPort)),[code,setCode]=useState('');
  const [checked,setChecked]=useState<{endpoint:string;until:number}>(),[now,setNow]=useState(Date.now);
  const [relocate,setRelocate]=useState<string>();
  const address=computeEndpoint(ip.trim(),port),paired=Boolean(slot.compute_endpoint);

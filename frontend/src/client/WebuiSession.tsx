@@ -8,9 +8,9 @@ import {ApiChat} from './ApiChat';
 import {NodeCard} from './NodeCard';
 import {ConcurrencySettings} from './ConcurrencySettings';
 
-export function WebuiSession({status,onClose}:{status?:Status;onClose?():void}){
+export function WebuiSession({status,onClose,initialOrigin}:{status?:Status;onClose?():void;initialOrigin?:string}){
  const action=useClientAction('webui-session');
- const [origin,setOrigin]=useState(''),[selected,setSelected]=useState('');
+ const [origin,setOrigin]=useState(initialOrigin??''),[selected,setSelected]=useState('');
  const [mode,setMode]=useState<'json'|'stream'|'tools'>('stream');
  const [showChat,setShowChat]=useState(false);
  const s=status?.webui_session;
@@ -29,6 +29,7 @@ export function WebuiSession({status,onClose}:{status?:Status;onClose?():void}){
    <button type="button" className="unload" disabled={disabled} onClick={()=>void action.perform('/local/webui-session',{action:'cancel'})}>Отменить вход</button>
   </div>}
   {s?.signed_in&&<>
+   {status?.connection_hints?.webui?.origin===s.origin&&<div className="react-editor-body"><p className="secondary">Есть импортированные настройки параллельности и контекста моделей. Применяются только к найденным моделям этого сервера.</p><button disabled={disabled||!s.models} onClick={async()=>{if(await confirmAction('Применить перенесённые параметры к текущей сессии?'))void action.perform('/local/connection-hints',{action:'apply_webui'});}}>Применить настройки из архива</button></div>}
    <div className="client-webui-section react-editor-body"><div className="client-item-title"><strong>Каталог моделей</strong><span className="secondary">{s.models?.length??0} Chat · {s.work_models?.length??0} Work</span></div>
    {s.catalog_checked_at!=null&&<span className="secondary">Последний успешный каталог: {new Date(s.catalog_checked_at*1000).toLocaleString()}</span>}
    {s.models!==null&&<details className="client-model-list"><summary>Доступные модели</summary><div className="react-editor-body"><p className="secondary">Контекст Pi для Chat и Work. Если сервер не сообщает лимит, используется 8192 токена. Ручные значения сохраняются для каждой модели.</p>{s.models.map(m=><ModelContext key={JSON.stringify([s.node_id,m])} session={s} model={m} disabled={disabled}/>)}</div></details>}

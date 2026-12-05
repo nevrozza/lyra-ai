@@ -19,7 +19,7 @@ pub(super) const OPENAI_BASE:&str="https://api.openai.com/v1";
 pub(super) enum Protocol{#[default] Compatible,Openai}
 #[derive(Clone,Deserialize,Serialize,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Profile{id:String,name:String,pub(super) base_url:String,pub(super) api_key:String,#[serde(default)] pub(super) protocol:Protocol,#[serde(default="default_pi_context")] pub(super) pi_context_tokens:u32}
+pub(super) struct Profile{id:String,name:String,pub(super) base_url:String,pub(super) api_key:String,#[serde(default)] needs_key:bool,#[serde(default)] pub(super) protocol:Protocol,#[serde(default="default_pi_context")] pub(super) pi_context_tokens:u32}
 #[derive(Clone,Default,Deserialize,Serialize)]
 #[serde(deny_unknown_fields)]
 struct Data{profiles:Vec<Profile>,#[serde(default)] max_slots:BTreeMap<String,usize>}
@@ -46,7 +46,7 @@ fn validate(p:&Profile)->io::Result<()>{
         return Err(invalid("Invalid API connection"));
     }
     if !valid_pi_context(p.pi_context_tokens){return Err(invalid("Pi context must be between 1024 and 1048576 tokens"))}
-    if p.protocol==Protocol::Openai&&(p.base_url!=OPENAI_BASE||p.api_key.is_empty()){return Err(invalid("OpenAI requires its official HTTPS endpoint and an API key"))}
+    if (p.needs_key&&!p.api_key.is_empty())||p.protocol==Protocol::Openai&&(p.base_url!=OPENAI_BASE||p.api_key.is_empty()&&!p.needs_key){return Err(invalid("OpenAI requires its official HTTPS endpoint and an API key"))}
     Ok(())
 }
 #[derive(Default)]
@@ -64,12 +64,61 @@ impl Drop for Reservation{
         if let Some(n)=s.assignments.get_mut(&self.id){*n=n.saturating_sub(1);if *n==0{s.assignments.remove(&self.id);}}
     }
 }
+#[derive(Clone,Deserialize,Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PortableApi{
+    pub(super) source_id:String,
+    name:String,base_url:String,protocol:Protocol,pi_context_tokens:u32,max_slots:usize,
+    requires_key:bool,
+}
+impl PortableApi{
+    fn profile(&self,id:String)->io::Result<Profile>{
+        if parse_id(&self.source_id).is_err()||!(1..=8).contains(&self.max_slots){return Err(invalid("Invalid portable API profile"))}
+        let p=Profile{id,name:self.name.clone(),base_url:self.base_url.clone(),api_key:String::new(),needs_key:self.requires_key||self.protocol==Protocol::Openai,protocol:self.protocol,pi_context_tokens:self.pi_context_tokens};
+        validate(&p)?;Ok(p)
+    }
+}
 impl Catalog{
+    pub(super) fn export_portable(&self)->Vec<PortableApi>{
+        let s=self.state.lock().expect("API catalog");
+        s.data.profiles.iter().map(|p|PortableApi{source_id:p.node_id(),name:p.name.clone(),base_url:p.base_url.clone(),protocol:p.protocol,pi_context_tokens:p.pi_context_tokens,max_slots:s.data.slots(&p.id),requires_key:p.needs_key||!p.api_key.is_empty()}).collect()
+    }
+    pub(super) fn import_portable(&self,profiles:Vec<PortableApi>)->io::Result<BTreeMap<String,String>>{
+        if profiles.len()>MAX_PROFILES{return Err(invalid("Too many portable API connections"))}
+        let mut sources=BTreeSet::new();
+        let mut prepared=Vec::new();
+        for p in profiles{
+            if !sources.insert(p.source_id.clone()){return Err(invalid("Duplicate portable API identity"))}
+            let mut random=[0u8;16];getrandom::fill(&mut random).map_err(|_|invalid("Cannot generate API identity"))?;
+            let profile=p.profile(random.iter().map(|b|format!("{b:02x}")).collect())?;
+            prepared.push((p,profile));
+        }
+        let mut s=self.state.lock().expect("API catalog");
+        let mut next=s.data.clone();let mut mapping=BTreeMap::new();
+        for (p,profile) in prepared{
+            // A duplicate is left intact, including its credentials and limits.
+            if next.profiles.iter().any(|old|old.name==profile.name&&old.base_url==profile.base_url&&old.protocol==profile.protocol){continue}
+            if next.profiles.len()>=MAX_PROFILES||next.profiles.iter().any(|old|old.id==profile.id){return Err(invalid("API connection limit or identity collision"))}
+            mapping.insert(p.source_id,profile.node_id());
+            next.max_slots.insert(profile.id.clone(),p.max_slots);next.profiles.push(profile);
+        }
+        if !mapping.is_empty(){self.store.write(&next)?;s.data=next;}
+        Ok(mapping)
+    }
+    pub(super) fn set_key(&self,id:&str,key:String)->io::Result<()>{
+        let id=parse_id(id)?;
+        let mut s=self.state.lock().expect("API catalog");
+        if s.active(id)>0||s.probing.contains(id){return Err(invalid("Stop active API requests first"))}
+        let mut next=s.data.clone();
+        let p=next.profiles.iter_mut().find(|p|p.id==id).ok_or_else(||invalid("Unknown API connection"))?;
+        p.api_key=key;p.needs_key=false;validate(p)?;
+        self.store.write(&next)?;s.data=next;s.models.remove(id);s.chats.remove(id);Ok(())
+    }
     pub(super) fn reserve(self:&Arc<Self>,id:&str)->Option<Reservation>{
         let id=parse_id(id).ok()?.to_owned();
         let mut s=self.state.lock().expect("API catalog");
         let max_slots=s.data.slots(&id);
-        if s.active(&id)>=max_slots||s.probing.contains(&id)||super::api_stream::cooldown_seconds(&format!("api:{id}"))>0{return None}
+        if s.data.profiles.iter().any(|p|p.id==id&&p.needs_key)||s.active(&id)>=max_slots||s.probing.contains(&id)||super::api_stream::cooldown_seconds(&format!("api:{id}"))>0{return None}
         let profile=s.data.profiles.iter().find(|p|p.id==id)?.clone();
         let models=s.models.get(&id)?.clone();
         if models.is_empty(){return None}
@@ -90,7 +139,7 @@ impl Catalog{
     }
     pub(super) fn view(&self)->Value{
         let s=self.state.lock().expect("API catalog");
-        json!(s.data.profiles.iter().map(|p|json!({"id":format!("api:{}",p.id),"name":p.name,"base_url":p.base_url,"protocol":p.protocol,"pi_context_tokens":p.pi_context_tokens,"has_key":!p.api_key.is_empty(),"models":s.models.get(&p.id),"probing":s.probing.contains(&p.id),"execution_enabled":false,"assignment_active":s.assignments(&p.id)>0,"max_slots":s.data.slots(&p.id),"active_slots":s.active(&p.id),"cooldown_seconds":super::api_stream::cooldown_seconds(&p.node_id()),"free_slots":if s.probing.contains(&p.id)||super::api_stream::cooldown_seconds(&p.node_id())>0{0}else{s.data.slots(&p.id).saturating_sub(s.active(&p.id))},"chat_active":s.chats.get(&p.id).is_some_and(|c|c.active())})).collect::<Vec<_>>())
+        json!(s.data.profiles.iter().map(|p|json!({"id":format!("api:{}",p.id),"name":p.name,"base_url":p.base_url,"protocol":p.protocol,"pi_context_tokens":p.pi_context_tokens,"has_key":!p.api_key.is_empty(),"needs_key":p.needs_key,"models":s.models.get(&p.id),"probing":s.probing.contains(&p.id),"execution_enabled":false,"assignment_active":s.assignments(&p.id)>0,"max_slots":s.data.slots(&p.id),"active_slots":s.active(&p.id),"cooldown_seconds":super::api_stream::cooldown_seconds(&p.node_id()),"free_slots":if s.probing.contains(&p.id)||super::api_stream::cooldown_seconds(&p.node_id())>0{0}else{s.data.slots(&p.id).saturating_sub(s.active(&p.id))},"chat_active":s.chats.get(&p.id).is_some_and(|c|c.active())})).collect::<Vec<_>>())
     }
     pub(super) fn add(&self,input:Add)->io::Result<()>{
         let mut random=[0u8;16];getrandom::fill(&mut random).map_err(|_|invalid("Cannot generate API connection ID"))?;
@@ -101,7 +150,7 @@ impl Catalog{
             }
             Protocol::Compatible=>base(input.base_url.trim())?,
         };
-        let p=Profile{id:random.iter().map(|b|format!("{b:02x}")).collect(),name:input.name.trim().to_owned(),base_url,api_key:input.api_key,protocol:input.protocol,pi_context_tokens:default_pi_context()};
+        let p=Profile{id:random.iter().map(|b|format!("{b:02x}")).collect(),name:input.name.trim().to_owned(),base_url,api_key:input.api_key,needs_key:false,protocol:input.protocol,pi_context_tokens:default_pi_context()};
         validate(&p)?;
         let mut s=self.state.lock().expect("API catalog");
         if s.data.profiles.len()>=MAX_PROFILES{return Err(invalid("API connection limit reached"))}
@@ -158,6 +207,7 @@ impl Catalog{
         let profile={
             let mut s=self.state.lock().expect("API catalog");
             let p=s.data.profiles.iter().find(|p|p.id==id).cloned().ok_or_else(||invalid("Unknown API connection"))?;
+            if p.needs_key{return Err(invalid("Enter the imported API connection key first"))}
             if s.active(&id)>0{return Err(invalid("API connection has active requests"))}
             if !s.probing.insert(id.clone()){return Err(invalid("API discovery already running"))}
             p
@@ -204,6 +254,23 @@ fn discover(p:&Profile)->io::Result<Vec<String>>{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn portable_api_requires_fresh_key_and_keeps_limits(){
+        let a=tempfile::tempdir().unwrap();let b=tempfile::tempdir().unwrap();
+        let source=Catalog::open(a.path()).unwrap();let dest=Catalog::open(b.path()).unwrap();
+        source.add(Add{name:"OpenAI".into(),base_url:String::new(),api_key:"secret-test".into(),protocol:Protocol::Openai}).unwrap();
+        let id=source.view()[0]["id"].as_str().unwrap().to_owned();
+        source.set_pi_context(&id,32768).unwrap();source.set_max_slots(&id,3).unwrap();
+        let wire=serde_json::to_string(&source.export_portable()).unwrap();
+        assert!(!wire.contains("secret-test"));
+        let mapping=dest.import_portable(serde_json::from_str(&wire).unwrap()).unwrap();
+        let new_id=&mapping[&id];assert_ne!(new_id,&id);
+        assert_eq!(dest.view()[0]["needs_key"],true);assert_eq!(dest.view()[0]["max_slots"],3);assert_eq!(dest.view()[0]["pi_context_tokens"],32768);
+        assert!(dest.set_key(new_id,String::new()).is_err());
+        dest.set_key(new_id,"new-key".into()).unwrap();
+        assert_eq!(dest.view()[0]["needs_key"],false);
+        assert!(dest.import_portable(serde_json::from_str(&wire).unwrap()).unwrap().is_empty());
+        drop(dest);assert_eq!(Catalog::open(b.path()).unwrap().view()[0]["has_key"],true);
+    }
     #[test]fn hub_api_url_and_model_validation(){
         assert_eq!(base("https://example.com/v1/").unwrap(),"https://example.com/v1");
         assert!(base("http://127.0.0.1:8080/v1").is_ok());
@@ -236,7 +303,7 @@ mod tests{
                     write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
                 }
             });
-            let p=Profile{id:"a".repeat(32),name:"Test".into(),base_url:format!("http://{endpoint}/api"),api_key:"test-secret".into(),protocol:Protocol::Compatible,pi_context_tokens:8192};
+            let p=Profile{id:"a".repeat(32),name:"Test".into(),base_url:format!("http://{endpoint}/api"),api_key:"test-secret".into(),needs_key:false,protocol:Protocol::Compatible,pi_context_tokens:8192};
             let result=discover(&p);
             server.join().unwrap();
             if redirect{assert!(result.is_err());assert!(destination.accept().is_err());}
