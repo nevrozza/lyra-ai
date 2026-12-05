@@ -2,6 +2,7 @@ import {memo,useEffect,useRef,useState} from 'react';
 import type {Chat,Delegation} from '../api/types';
 import {LiveToolPreview} from './ToolDetails';
 import {Markdown} from './Markdown';
+import {ThinkingDisclosure} from './MessageMeta';
 import {modelLabel} from '../state/model-label';
 import {visibleInactivity,type WatchdogTiming} from '../state/watchdog-timing';
 export type {WatchdogTiming} from '../state/watchdog-timing';
@@ -39,5 +40,5 @@ export function LiveChatView({activeId,active,onUpdate,labels,metadataOnly=false
 }
 const LiveThinking=memo(function LiveThinking({model,text}:{model:string;text:string}){
   const [open,setOpen]=useState(false);
-  return <details className="project-thinking" open={open} onToggle={e=>setOpen(e.currentTarget.open)}><summary>Размышления · {model.replace(/^rustingstrata::/,'')}</summary>{open&&<p>{text}</p>}</details>;
+  return <ThinkingDisclosure label={'Размышления · '+model.replace(/^rustingstrata::/,'')} open={open} onOpenChange={setOpen}><p>{text}</p></ThinkingDisclosure>;
 });
