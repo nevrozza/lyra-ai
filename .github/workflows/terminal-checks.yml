@@ -35,7 +35,7 @@ jobs:
       - run: cargo +stable test --locked -p lyra-workspace publication_tests
       - if: runner.os == 'macOS'
         run: cargo +stable test --locked -p lyra-workspace macos_proxy::tests
-      - if: runner.os == 'Linux'
+      - if: runner.os != 'Windows'
         run: cargo +stable test --locked -p lyra-workspace terminal_port::tests
       - run: cargo +stable test --locked -p lyra-client host_boundary_tests
       - run: cargo +stable test --locked -p lyra-client orchestrator::tests
