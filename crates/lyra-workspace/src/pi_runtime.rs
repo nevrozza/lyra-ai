@@ -8,7 +8,7 @@ use tokio::process::{Child, Command};
 mod windows;
 
 pub const PRELOAD: &str = include_str!("pi-runtime/inference.cjs");
-pub const COMMAND_EXTENSION: &str = include_str!("pi-runtime/pi-extension.ts");
+pub const COMMAND_EXTENSION: &str = concat!(include_str!("pi-runtime/guarded-images.ts"), "\n", include_str!("pi-runtime/pi-extension.ts"));
 pub const PROVIDER_REQUEST: &str = include_str!("pi-runtime/provider-request.ts");
 pub const CODE_MODE_GUIDANCE: &str = include_str!("pi-runtime/codemode-guidance.ts");
 
