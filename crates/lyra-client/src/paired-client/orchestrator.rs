@@ -69,6 +69,18 @@ fn save_sessions(path:&std::path::Path,sessions:&Sessions)->std::io::Result<()>{
     lyra_workspace::storage::write_json(path,sessions)
 }
 static SESSIONS:LazyLock<Mutex<Result<Sessions,String>>>=LazyLock::new(||Mutex::new(load_sessions(&store_path()).map_err(|e|e.to_string())));
+pub(super) fn mark_media_references(base:&std::path::Path,projects:&BTreeSet<String>,refs:&mut media_store::MediaReferences)->std::io::Result<()>{
+    // Do not initialize the live LazyLock just to inspect startup history.
+    let sessions=load_sessions(&base.join("orchestrator-chats.json"))?;
+    for (key,session) in &sessions{
+        let (project,chat)=key.split_once('/').ok_or_else(||std::io::Error::other("Invalid saved orchestrator identity"))?;
+        if !valid_chat(chat){return Err(std::io::Error::other("Invalid saved orchestrator chat"))}
+        if projects.contains(project){
+            for turn in &session.turns{media_store::mark_json_assets(refs,project,turn.get("image_attachments"))?;}
+        }
+    }
+    Ok(())
+}
 fn summaries(sessions:&Sessions,project:&str)->Value{
     let prefix=format!("{project}/");
     let mut rows=sessions.iter().filter_map(|(key,s)|{
