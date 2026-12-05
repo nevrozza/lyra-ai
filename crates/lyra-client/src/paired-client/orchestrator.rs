@@ -687,6 +687,18 @@ mod tests{
         assert!(scoped("read_orchestrator_image",&json!({"client_project_id":project}),&project));
         assert!(!scoped("read_orchestrator_image",&json!({"client_project_id":"foreign"}),&project));
     }
+    #[test]fn orchestrator_cleanup_marks_saved_attachments_without_running_session(){
+        let dir=tempfile::tempdir().unwrap();
+        let project="a".repeat(32);let id="b".repeat(64);
+        let mut sessions=Sessions::new();
+        let mut session=Session::default();
+        session.turns.push(json!({"id":"one","image_attachments":[{"id":id,"mime_type":"image/png","byte_size":42}]}));
+        sessions.insert(chat_key(&project,"00000000-0000-0000-0000-000000000001"),session);
+        save_sessions(&dir.path().join("orchestrator-chats.json"),&sessions).unwrap();
+        let mut refs=media_store::MediaReferences::new();
+        mark_media_references(dir.path(),&BTreeSet::from([project.clone()]),&mut refs).unwrap();
+        assert!(refs[&project].contains(&id));
+    }
     #[test]fn orchestrator_attachments_are_scoped_and_schema_uses_ids(){
         let id="a".repeat(64);
         let mut session=Session::default();
