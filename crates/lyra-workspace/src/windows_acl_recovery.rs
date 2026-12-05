@@ -299,7 +299,7 @@ fn collect_tree(roots:&[PathBuf],journal:&Path)->io::Result<(Vec<PathBuf>,Vec<Pi
     let mut roots=roots.to_vec();roots.sort();
     let journal_parent=journal.parent().ok_or_else(||denied("Missing journal parent"))?.canonicalize()?;
     let journal_key=crate::path_key(&journal_parent);
-    let mut keys=Vec::new();
+    let mut keys:Vec<PathBuf>=Vec::new();
     for root in &roots{
         if root.canonicalize()?!=*root||root.parent().is_none(){return Err(denied("Tree root must be a dedicated canonical directory"))}
         let key=crate::path_key(root);
