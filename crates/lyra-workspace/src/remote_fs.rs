@@ -227,6 +227,50 @@ impl Root {
         Err(denied("Native remote workspace checks require the Unix sandbox"))
     }
 
+    // Test-only bounded content snapshot for disposable workspace copies.
+    // The host never copies source ACLs, alternate streams, reparse points,
+    // hardlinks or executable metadata. This is not an atomic snapshot
+    // against concurrent local changes: production needs a stronger fence.
+    #[cfg(all(windows,test))]
+    pub(crate) fn stage_snapshot_fixture(&self)->io::Result<Vec<(PathBuf,Option<Vec<u8>>)>>{
+        const MAX_OBJECTS:usize=256;
+        const MAX_BYTES:usize=4*1024*1024;
+        let deadline=std::time::Instant::now()+std::time::Duration::from_secs(15);
+        let mut pending=vec![PathBuf::new()];
+        let mut entries=Vec::new();
+        let mut total=0usize;
+        self.check()?;
+        while let Some(relative)=pending.pop(){
+            if std::time::Instant::now()>=deadline{return Err(denied("Staging inspection deadline exceeded"))}
+            let directory=if relative.as_os_str().is_empty(){self.path.clone()}else{self.resolve(&relative,true)?};
+            let handle=open_directory(&directory)?;
+            check_handle(&handle,&self.handle)?;
+            if windows_final_path(&handle)?!=directory{return Err(denied("Staging directory changed"))}
+            for item in fs::read_dir(&directory)?{
+                if entries.len()>=MAX_OBJECTS||std::time::Instant::now()>=deadline{
+                    return Err(denied("Staging object or time budget exceeded"))
+                }
+                let item=item?;
+                let child=relative.join(item.file_name());
+                let meta=fs::symlink_metadata(item.path())?;
+                check_metadata(&meta,&self.handle.metadata()?)?;
+                if meta.is_dir(){
+                    self.resolve(&child,true)?;
+                    pending.push(child.clone());
+                    entries.push((child,None));
+                }else{
+                    let (_,bytes)=self.read(&child,(MAX_BYTES-total) as u64)?;
+                    total=total.checked_add(bytes.len()).ok_or_else(||denied("Staging size overflow"))?;
+                    if total>MAX_BYTES{return Err(denied("Staging byte budget exceeded"))}
+                    entries.push((child,Some(bytes)));
+                }
+            }
+        }
+        self.check()?;
+        entries.sort_by(|a,b|a.0.cmp(&b.0));
+        Ok(entries)
+    }
+
     // Test-only broker primitive. Open an EXISTING regular file in a
     // selected root, without changing its ACL or integrity label. Retain
     // non-share-delete ancestor handles and exclude other writers/deleters

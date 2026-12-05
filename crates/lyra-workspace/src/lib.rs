@@ -15,6 +15,8 @@ pub mod sandbox;
 mod windows_appcontainer;
 #[cfg(all(windows,test))]
 mod windows_acl_recovery;
+#[cfg(all(windows,test))]
+mod windows_stage_plan;
 #[cfg(target_os="macos")]
 mod macos_proxy;
 #[cfg(any(target_os="linux",target_os="macos"))]

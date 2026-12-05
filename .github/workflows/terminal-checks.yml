@@ -57,6 +57,8 @@ jobs:
       - run: cargo +stable test --locked -p lyra-client explicit_delegation_transfers_only_selected_saved_images
       - run: cargo +stable test --locked -p lyra-client public_message_exports_only_valid_settled_image_manifests
       - run: cargo +stable test --locked -p lyra-client mcp_image_import_schema_accepts_original_bytes_not_paths
+      - run: cargo +stable test --locked -p lyra-client orchestrator_attachments_are_scoped_and_schema_uses_ids
+      - run: cargo +stable test --locked -p lyra-client orchestrator_visual_payload_is_original_bounded_and_protocol_specific
       - run: cargo +stable test --locked -p lyra-client chat_image_receipts_preserve_originals_scope_and_quality
       - run: cargo +stable test --locked -p lyra-client visual_chat_verifies_exact_inline_wire_images_for_both_protocols
       - run: cargo +stable test --locked -p lyra-workspace large_scoped_images_are_read_only_and_non_image_limit_is_unchanged
