@@ -21,3 +21,10 @@ export function encodeAttachment(file:File):Promise<{mime_type:string;data:strin
   reader.readAsDataURL(file);
  });
 }
+
+export type ChatImageQuality='preview'|'high'|'original';
+export function checkChatQuality(files:Pick<File,'size'>[],quality:ChatImageQuality):string|undefined{
+ if(quality!=='original')return;
+ const sizes=files.map(file=>Math.ceil(file.size/3)*4);
+ if(sizes.some(n=>n>4*1024*1024)||sizes.reduce((a,b)=>a+b,0)>8*1024*1024)return 'Оригиналы не помещаются в бюджет передачи. Выбери High или прикрепи меньше изображений.';
+}
