@@ -454,6 +454,30 @@ impl Queue {
             *lock=next;self.revision.send_modify(|n|*n=n.wrapping_add(1));}
         Ok(result)
     }
+    /// Called only during startup before any task can claim or publish.
+    pub(super) fn mark_media_references(&self,projects:&BTreeSet<String>,refs:&mut crate::pi_runner::media_store::MediaReferences)->io::Result<()>{
+        use crate::pi_runner::media_store::{mark_assets,mark_tool_images};
+        let data=self.data.lock().map_err(|_|invalid("Queue unavailable"))?;
+        let live=self.live.lock().map_err(|_|invalid("Live progress unavailable"))?;
+        if !live.is_empty()||data.batches.iter().any(|b|b.tasks.iter().any(|t|t.phase==Phase::Running)){
+            return Err(invalid("Media cleanup requires startup before execution"))
+        }
+        // Archived chats remain authoritative. Delegated attachments are
+        // independent references even if the source chat was deleted.
+        for chat in data.chats.iter().filter(|c|projects.contains(&c.project)){
+            for turn in &chat.turns{mark_assets(refs,&chat.project,&turn.image_attachments)?;}
+        }
+        let started=std::time::Instant::now();
+        for batch in data.batches.iter().filter(|b|projects.contains(&b.input.client_project_id)){
+            for task in &batch.tasks{
+                if started.elapsed()>std::time::Duration::from_secs(5){return Err(invalid("Media history scan budget exceeded; cleanup skipped"))}
+                mark_tool_images(refs,&batch.input.client_project_id,&task.ui_tools)?;
+                let saved=read_history(&self.history_dir,&task.id)?;
+                mark_tool_images(refs,&batch.input.client_project_id,&saved.ui_tools)?;
+            }
+        }
+        Ok(())
+    }
     pub(super) fn subscribe(&self)->watch::Receiver<u64>{self.revision.subscribe()}
     #[cfg(test)]
     fn enqueue(&self,input:BatchInput)->io::Result<Value>{self.enqueue_allowed(input,|_|true)}
