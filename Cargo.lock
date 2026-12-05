@@ -844,6 +844,7 @@ dependencies = [
  "libc",
  "lyra-protocol",
  "lyra-workspace",
+ "ring",
  "serde",
  "serde_json",
  "sha2",
@@ -852,6 +853,7 @@ dependencies = [
  "ureq",
  "url",
  "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]
