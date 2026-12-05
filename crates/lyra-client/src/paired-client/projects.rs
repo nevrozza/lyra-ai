@@ -517,7 +517,7 @@ impl Live {
         let entry=next.entries.iter_mut().find(|e|e.id==id&&e.enabled).ok_or_else(||invalid("Unknown or disabled project"))?;
         let previous=entry.permissions();
         let mode=terminal_mode.unwrap_or(if native_checks { if entry.native_checks { previous.terminal } else { TerminalMode::AskUser } } else { TerminalMode::Disabled });
-        if native_checks!=mode.available()||matches!(mode,TerminalMode::FullAccess){return Err(invalid("Requested terminal mode is not available"))}
+        if native_checks!=mode.available(){return Err(invalid("Requested terminal mode is not available"))}
         let write=file_write.unwrap_or(entry.file_write);
         let delete=write&&file_delete.unwrap_or(entry.file_delete);
         if entry.name==name&&previous==(Permissions{terminal:mode,file_write:write,file_delete:delete}){return Ok(())}

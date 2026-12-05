@@ -1,6 +1,6 @@
 import type { Memory,ExecutionNode } from '../api/types';
 export type OrchestrationStrategy='speed'|'balanced'|'local_first';
-export type TerminalMode='disabled'|'ask_user'|'ask_orchestrator'|'sandbox'|'full_access';
+export type TerminalMode='disabled'|'ask_user'|'ask_orchestrator'|'sandbox';
 export interface Project {id:string;name:string;root:string;enabled:boolean;archived?:boolean;native_checks:boolean;terminal_mode?:TerminalMode;file_write?:boolean;file_delete?:boolean;parallel_allowed?:boolean;orchestration_strategy?:OrchestrationStrategy;worker_nodes?:string[];api_grants?:string[];webui_work_grant?:string|null;node_duties?:Record<string,string>;issue?:string}
 export interface ProjectApproval {id:string;root:string;name?:string}
 export interface CommandApproval {id:string;workspace:string;command:string;backend?:string;review?:boolean;stdin_allowed?:boolean;timeout_secs?:number|null;approval_stage?:'owner'|'orchestrator'|'running';expires_at?:number;project_id?:string|null;group_id?:string|null;task_id?:string|null;running:boolean;stopping:boolean}

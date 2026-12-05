@@ -289,6 +289,5 @@ mod tests{
         assert_eq!(route(TerminalMode::AskOrchestrator,true).unwrap(),Route::Orchestrator);
         assert_eq!(route(TerminalMode::AskUser,false).unwrap(),Route::Owner);
         assert!(route(TerminalMode::Disabled,false).is_err());
-        assert!(route(TerminalMode::FullAccess,false).is_err());
     }
 }

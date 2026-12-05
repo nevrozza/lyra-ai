@@ -121,6 +121,13 @@ impl Runtime {
         deadline: Duration, allow_stdin: bool,
     ) -> io::Result<Snapshot> {
         self.validate_start(deadline)?;
+        // A terminal launch must never accept a host-local adapter or
+        // writable policy by accident. There is no unrestricted mode.
+        // Future build-output grants must have a separate reviewed boundary.
+        sandbox::backend()?;
+        if policy.writable() || policy.requires_approval() {
+            return Err(invalid("Terminal requires the mandatory read-only project sandbox"));
+        }
         let mut prepared = sandbox::prepare(&self.data, &self.workspace, script, policy)?;
         let launch = self.launch(&mut prepared.command, allow_stdin)?;
         self.register(launch, Some(prepared), deadline, allow_stdin)

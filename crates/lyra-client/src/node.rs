@@ -391,6 +391,16 @@ pub(super) fn validate_root(root: &Path) -> io::Result<std::path::PathBuf> {
 pub(super) fn validate_root_location(root: &Path) -> io::Result<()> {
     if !root.is_absolute() { return Err(invalid("Node root must be absolute")); }
     let root_key = lyra_workspace::path_key(root);
+    if root.parent().is_none(){return Err(invalid("A filesystem root cannot be a project"))}
+    reject_system_locations(&root_key)?;
+    // Cover installations moved outside default directories, including the
+    // running binary and an enclosing macOS application bundle.
+    let executable=std::env::current_exe()?;
+    reject_private_overlap(&root_key,&executable)?;
+    #[cfg(target_os="macos")]
+    if let Some(bundle)=executable.ancestors().find(|p|p.extension().is_some_and(|s|s.eq_ignore_ascii_case("app"))){
+        reject_private_overlap(&root_key,bundle)?;
+    }
     reject_private_overlap(&root_key, &crate::data_directory())?;
     reject_private_overlap(&root_key, &crate::agent_data_directory())?;
     reject_private_overlap(&root_key, &crate::client_data_directory()?)?;
@@ -444,6 +454,53 @@ pub(super) fn validate_root_location(root: &Path) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+// The owner cannot accidentally turn an OS installation or system-service
+// configuration tree into a model-writable project. Canonical and configured
+// locations are both checked; ordinary source checkouts remain eligible.
+fn reject_system_locations(root_key:&Path)->io::Result<()>{
+    #[cfg(unix)]
+    for location in ["/bin","/sbin","/usr","/lib","/lib64","/etc","/dev","/proc","/sys","/boot","/run",
+        "/var/lib","/var/log","/var/db","/var/run","/var/spool","/root"]{
+        reject_private_overlap(root_key,Path::new(location))?;
+    }
+    #[cfg(target_os="macos")]
+    for location in ["/System","/Library","/Applications","/private/etc","/private/var/db","/private/var/root","/opt/homebrew"]{
+        reject_private_overlap(root_key,Path::new(location))?;
+    }
+    #[cfg(windows)]
+    {
+        let system=std::env::var_os("SystemRoot").ok_or_else(||invalid("Missing Windows SystemRoot"))?;
+        reject_private_overlap(root_key,Path::new(&system))?;
+        for name in ["WINDIR","ProgramFiles","ProgramFiles(x86)","ProgramW6432","ProgramData"]{
+            if let Some(value)=std::env::var_os(name).filter(|s|!s.is_empty()){
+                reject_private_overlap(root_key,Path::new(&value))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod host_boundary_tests{
+    use super::*;
+    #[cfg(unix)]
+    #[test]fn refuses_os_and_device_projects(){
+        for path in ["/usr","/etc","/dev","/proc","/sys","/boot","/var/lib"]{
+            assert!(reject_system_locations(&lyra_workspace::path_key(Path::new(path))).is_err(),"{path}");
+        }
+    }
+    #[cfg(windows)]
+    #[test]fn refuses_windows_system_project(){
+        let path=std::env::var_os("SystemRoot").unwrap();
+        assert!(reject_system_locations(&lyra_workspace::path_key(Path::new(&path))).is_err());
+    }
+    #[test]fn refuses_running_executable_as_project(){
+        let exe=std::env::current_exe().unwrap();
+        let parent=exe.parent().unwrap();
+        assert!(reject_private_overlap(&lyra_workspace::path_key(parent),&exe).is_err());
+    }
 }
 
 fn check_compute(compute:Option<&lyra_protocol::client_link::Handle>)->io::Result<()>{

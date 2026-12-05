@@ -10,7 +10,6 @@ pub(super) enum TerminalMode {
     AskUser,
     AskOrchestrator,
     Sandbox,
-    FullAccess,
 }
 impl TerminalMode {
     pub(super) fn available(self) -> bool {
@@ -53,6 +52,16 @@ pub(super) struct WorkspaceProfile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]fn terminal_has_exactly_four_modes_and_no_unconfined_mode(){
+        for value in ["disabled","ask_user","ask_orchestrator","sandbox"] {
+            let mode:TerminalMode=serde_json::from_value(serde_json::json!(value)).unwrap();
+            assert_eq!(mode.available(),value!="disabled");
+            assert_eq!(serde_json::to_value(mode).unwrap(),serde_json::json!(value));
+        }
+        for value in ["full_access","allow_all","unrestricted"] {
+            assert!(serde_json::from_value::<TerminalMode>(serde_json::json!(value)).is_err());
+        }
+    }
     #[test]fn file_locks_are_independent_but_delete_requires_write(){
         let mut p=Permissions{terminal:TerminalMode::Sandbox,file_write:true,file_delete:false};
         assert!(p.permits("write"));assert!(!p.permits("delete"));assert!(!p.permits("call_mcp_tool"));
