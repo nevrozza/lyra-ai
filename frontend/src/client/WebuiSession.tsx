@@ -1,4 +1,6 @@
 import {useState} from 'react';
+import {useQuery} from '@tanstack/react-query';
+import {clientRequest} from './api';
 import {useClientAction} from './state';
 import {confirmAction} from '../components/confirm';
 import type {Status,WebuiSession as Session} from './types';
@@ -31,6 +33,7 @@ export function WebuiSession({status,onClose}:{status?:Status;onClose?():void}){
    {s.models!==null&&<details className="client-model-list"><summary>Доступные модели</summary><div className="react-editor-body"><p className="secondary">Контекст Pi для Chat и Work. Если сервер не сообщает лимит, используется 8192 токена. Ручные значения сохраняются для каждой модели.</p>{s.models.map(m=><ModelContext key={JSON.stringify([s.node_id,m])} session={s} model={m} disabled={disabled}/>)}</div></details>}
    <button className="unload" disabled={disabled} onClick={()=>void action.perform('/local/webui-session',{action:'probe'})}>{s.models===null?'Получить модели':'Обновить каталог'}</button>
    </div>
+   <WebuiUsagePanel key={s.node_id??s.origin??'webui'} session={s}/>
    <details className="client-model-list"><summary>Управление сессией</summary><div className="react-editor-body"><p className="secondary">Токены хранятся локально. При проверке каталога сессия обновляется, если нужно.</p><div className="react-composer-actions">
     <button className="unload" disabled={disabled} onClick={async()=>{if(await confirmAction('Отозвать сессию на сервере и удалить локальные токены?'))void action.perform('/local/webui-session',{action:'revoke'});}}>Выйти</button>
     <button className="unload" disabled={disabled} onClick={async()=>{if(await confirmAction('Удалить токены только локально? Сессию на сервере нужно отдельно отозвать в настройках аккаунта.'))void action.perform('/local/webui-session',{action:'forget'});}}>Забыть локально</button>
@@ -90,4 +93,45 @@ function ModelContext({session,model,disabled}:{session:Session;model:string;dis
   <span className="secondary">{override!=null?'Вручную':advertised!=null?'Из каталога':'Лимит не указан · 8K по умолчанию'}{advertised!=null&&override!=null?' · сервер: '+advertised.toLocaleString():''}</span>
   {action.error&&<p className="settings-feedback" data-error="true">{action.error}</p>}
  </div>;
+}
+
+type UsageCounts={requests:number;missing:number;incomplete:number;input_tokens:number;output_tokens:number;total_tokens:number;input_reports:number;output_reports:number;total_reports:number};
+type UsageModel={model_id:string;messages?:number|null;input_tokens?:number|null;output_tokens?:number|null;total_tokens?:number|null};
+type UsageData={days:number;local:{totals:UsageCounts;models:{model_id:string;counts:UsageCounts}[];omitted:number};account:{totals:{lifetime_tokens?:number;input_tokens?:number;output_tokens?:number;total_chats?:number;messages?:number;active_days?:number};models:UsageModel[];period:{start_date?:number|null;end_date?:number|null;days?:number|null}}|null;account_error:string|null};
+const usageNumber=(n:number|null|undefined)=>typeof n==='number'&&Number.isFinite(n)?n.toLocaleString('ru-RU'):'—';
+function UsageMetrics({input,output,total}:{input?:number|null;output?:number|null;total?:number|null}){
+ return <div className="client-runtime-summary">
+  <div><span className="secondary">Вход</span><strong>{usageNumber(input)}</strong></div>
+  <div><span className="secondary">Выход</span><strong>{usageNumber(output)}</strong></div>
+  <div><span className="secondary">Всего токенов</span><strong>{usageNumber(total)}</strong></div>
+ </div>;
+}
+function WebuiUsagePanel({session}:{session:Session}){
+ const [open,setOpen]=useState(false),[days,setDays]=useState<7|30>(7);
+ const id=session.node_id;
+ const local=useQuery({queryKey:['client-owner','webui-usage-local',id,days],enabled:open&&!!id,queryFn:({signal})=>clientRequest<UsageData>('/local/webui-usage',{days,fetch:false},signal),refetchInterval:open?2000:false,refetchOnWindowFocus:false,gcTime:0,retry:false});
+ const account=useQuery({queryKey:['client-owner','webui-usage-account',id,days],enabled:open&&!!id&&!session.busy,queryFn:({signal})=>clientRequest<UsageData>('/local/webui-usage',{days,fetch:true},signal),staleTime:Infinity,refetchOnWindowFocus:false,refetchOnReconnect:false,gcTime:0,retry:false});
+ const a=account.data?.account,t=local.data?.local.totals;
+ return <details className="client-webui-section client-model-list" open={open} onToggle={e=>setOpen(e.currentTarget.open)}>
+  <summary>Использование и лимиты</summary>
+  {open&&<div className="react-editor-body">
+   <div className="client-item-title"><label>Период<select value={days} onChange={e=>setDays(e.target.value==='30'?30:7)}><option value={7}>7 дней</option><option value={30}>30 дней</option></select></label><button type="button" className="unload" disabled={session.busy||account.isFetching} onClick={()=>void account.refetch()}>{account.isFetching?'Обновляем…':'Обновить сервер'}</button></div>
+   <div className="client-webui-section react-editor-body">
+    <strong>Аккаунт Open WebUI</strong>
+    <p className="secondary">Токены и число чатов за всё время; сообщения и модели — за выбранный период. Сервер может не учитывать stateless-запросы Lyra.</p>
+    {a?<><UsageMetrics input={a.totals.input_tokens} output={a.totals.output_tokens} total={a.totals.lifetime_tokens}/><span className="secondary">Чатов: {usageNumber(a.totals.total_chats)} · сообщений за период: {usageNumber(a.totals.messages)}</span>
+    {!!a.models.length&&<details className="client-model-list"><summary>Модели за период · {a.models.length}</summary><div className="react-editor-body">{a.models.map(m=><div className="client-item" key={m.model_id}><div className="client-item-title"><code>{m.model_id}</code><strong>{usageNumber(m.total_tokens)} ток.</strong></div><p className="secondary">Вход: {usageNumber(m.input_tokens)} · выход: {usageNumber(m.output_tokens)} · сообщений: {usageNumber(m.messages)}</p></div>)}</div></details>}</>:<p className="secondary">{account.isFetching?'Загрузка статистики…':account.data?.account_error??account.error?.message??(session.busy?'Серверная статистика доступна после завершения генерации.':'Нет данных от сервера')}</p>}
+    <div className="client-item-title"><span>Остаток квоты</span><span className="secondary">Нет данных от сервера</span></div>
+    <span className="secondary">Стандартный usage API не сообщает остаток или время сброса квоты.</span>
+   </div>
+   <div className="client-webui-section react-editor-body">
+    <strong>Через Lyra Client</strong>
+    <p className="secondary">Chat и Work · с запуска Client, последние {days} календарных дней (UTC). Только полученные отчёты usage, не оценка баланса. Тестовые генерации не включены.</p>
+    {t?<><UsageMetrics input={t.input_reports?t.input_tokens:null} output={t.output_reports?t.output_tokens:null} total={t.total_reports?t.total_tokens:null}/><span className="secondary">Запросов: {usageNumber(t.requests)} · без usage: {usageNumber(t.missing)} · незавершённых: {usageNumber(t.incomplete)}</span>
+    <span className="secondary">Отчёты: вход {t.input_reports}/{t.requests} · выход {t.output_reports}/{t.requests} · всего {t.total_reports}/{t.requests}</span>
+    {!!local.data?.local.omitted&&<span className="secondary">Пропущено из-за лимита журнала: {local.data.local.omitted}</span>}
+    {!!local.data?.local.models.length&&<details className="client-model-list"><summary>По моделям</summary><div className="react-editor-body">{local.data.local.models.map(({model_id,counts:c})=><div key={model_id} className="client-item"><div className="client-item-title"><code>{model_id}</code><strong>{usageNumber(c.total_reports?c.total_tokens:null)} ток.</strong></div><p className="secondary">Вход: {usageNumber(c.input_reports?c.input_tokens:null)} · выход: {usageNumber(c.output_reports?c.output_tokens:null)} · запросов: {c.requests} · без usage: {c.missing}</p></div>)}</div></details>}</>:<p className="secondary">{local.error?.message??'Загрузка…'}</p>}
+   </div>
+  </div>}
+ </details>;
 }

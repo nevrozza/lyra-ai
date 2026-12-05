@@ -18,3 +18,9 @@ test('MCP wait diagnostics is an exact owner GET route',()=>{
  assert.equal(clientPathAllowed('/local/mcp-waits',true),false);
  assert.equal(clientPathAllowed('/local/mcp-waits?x=1',false),false);
 });
+
+test('native WebUI usage is an exact owner POST route',()=>{
+ assert.equal(clientPathAllowed('/local/webui-usage',true),true);
+ assert.equal(clientPathAllowed('/local/webui-usage',false),false);
+ assert.equal(clientPathAllowed('/local/webui-usage?days=7',true),false);
+});

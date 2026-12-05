@@ -219,6 +219,89 @@ fn safe_usage(v:&Value)->Option<Value>{
     }
     (!usage.is_empty()).then_some(Value::Object(usage))
 }
+// Only counters reported by the provider are retained. Each SSE request
+// contributes at most one snapshot, never the sum of streaming snapshots.
+#[derive(Default,Clone,Serialize)]
+struct UsageCount{requests:u64,missing:u64,incomplete:u64,input_tokens:u64,output_tokens:u64,total_tokens:u64,input_reports:u64,output_reports:u64,total_reports:u64}
+impl UsageCount{
+    fn add(&mut self,usage:Option<&Value>,complete:bool){
+        self.requests=self.requests.saturating_add(1);
+        if !complete{self.incomplete=self.incomplete.saturating_add(1);}
+        let mut reported=false;
+        if let Some(v)=usage{
+            for (key,sum,count) in [("prompt_tokens",&mut self.input_tokens,&mut self.input_reports),("completion_tokens",&mut self.output_tokens,&mut self.output_reports),("total_tokens",&mut self.total_tokens,&mut self.total_reports)]{
+                if let Some(n)=v[key].as_u64(){*sum=sum.saturating_add(n);*count=count.saturating_add(1);reported=true;}
+            }
+        }
+        if !reported{self.missing=self.missing.saturating_add(1);}
+    }
+    fn merge(&mut self,other:&Self){
+        self.requests=self.requests.saturating_add(other.requests);self.missing=self.missing.saturating_add(other.missing);self.incomplete=self.incomplete.saturating_add(other.incomplete);
+        self.input_tokens=self.input_tokens.saturating_add(other.input_tokens);self.output_tokens=self.output_tokens.saturating_add(other.output_tokens);self.total_tokens=self.total_tokens.saturating_add(other.total_tokens);
+        self.input_reports=self.input_reports.saturating_add(other.input_reports);self.output_reports=self.output_reports.saturating_add(other.output_reports);self.total_reports=self.total_reports.saturating_add(other.total_reports);
+    }
+}
+#[derive(Default)]
+struct UsageLedger{days:std::collections::BTreeMap<(u64,String),UsageCount>,omitted:u64}
+impl UsageLedger{
+    fn add(&mut self,model:&str,usage:Option<&Value>,complete:bool){
+        let day=now()/86400;
+        self.days.retain(|(d,_),_|*d>=day.saturating_sub(30));
+        let key=(day,model.to_owned());
+        if self.days.len()>=4096&&!self.days.contains_key(&key){self.omitted=self.omitted.saturating_add(1);return}
+        self.days.entry(key).or_default().add(usage,complete);
+    }
+    fn view(&self,days:u64)->Value{
+        let first=(now()/86400).saturating_sub(days-1);
+        let mut total=UsageCount::default();let mut models=std::collections::BTreeMap::<String,UsageCount>::new();
+        for ((day,model),count) in &self.days{if *day>=first{total.merge(count);models.entry(model.clone()).or_default().merge(count);}}
+        let mut models=models.into_iter().collect::<Vec<_>>();
+        models.sort_by(|a,b|b.1.total_tokens.cmp(&a.1.total_tokens).then_with(||b.1.requests.cmp(&a.1.requests)));
+        json!({"totals":total,"models":models.into_iter().take(100).map(|(model,counts)|json!({"model_id":model,"counts":counts})).collect::<Vec<_>>(),"omitted":self.omitted})
+    }
+}
+fn merge_usage(last:&mut Option<Value>,value:&Value){
+    if let Some(next)=safe_usage(value){
+        let current=last.get_or_insert_with(||json!({}));
+        for (key,value) in next.as_object().expect("safe usage object"){current[key]=value.clone();}
+    }
+}
+// Transparent, bounded observation of one-line SSE data frames. Preserve
+// every upstream byte, never change the Pi protocol or buffer the full stream.
+struct UsageReader<R>{inner:R,line:Vec<u8>,skipping:bool,usage:Option<Value>,done:bool}
+impl<R:Read> Read for UsageReader<R>{
+    fn read(&mut self,buf:&mut [u8])->io::Result<usize>{
+        let n=self.inner.read(buf)?;
+        for &byte in &buf[..n]{
+            if byte==b'\n'{
+                if !self.skipping{
+                    if let Some(data)=self.line.strip_prefix(b"data:"){
+                        let data=data.trim_ascii();
+                        if data==b"[DONE]"{self.done=true;}
+                        else if let Ok(value)=serde_json::from_slice::<Value>(data){merge_usage(&mut self.usage,&value["usage"]);}
+                    }
+                }
+                self.line.clear();self.skipping=false;
+            }else if !self.skipping{
+                if self.line.len()>=1024*1024{self.line.clear();self.skipping=true;}else{self.line.push(byte);}
+            }
+        }
+        Ok(n)
+    }
+}
+fn account_usage(value:&Value)->io::Result<Value>{
+    let totals=value["totals"].as_object().ok_or_else(||invalid("Unsupported Open WebUI usage response"))?;
+    let mut safe=serde_json::Map::new();
+    for key in ["lifetime_tokens","input_tokens","output_tokens","total_chats","messages","active_days"]{
+        if let Some(n)=totals.get(key).and_then(Value::as_u64){safe.insert(key.into(),json!(n));}
+    }
+    if safe.is_empty(){return Err(invalid("Unsupported Open WebUI usage counters"))}
+    let models=value["top_models"].as_array().into_iter().flatten().take(100).filter_map(|row|{
+        let model=row["model_id"].as_str().filter(|s|s.len()<=512&&!s.chars().any(char::is_control))?;
+        Some(json!({"model_id":model,"messages":row["messages"].as_u64(),"input_tokens":row["input_tokens"].as_u64(),"output_tokens":row["output_tokens"].as_u64(),"total_tokens":row["total_tokens"].as_u64()}))
+    }).collect::<Vec<_>>();
+    Ok(json!({"totals":safe,"models":models,"period":{"start_date":value["period"]["start_date"].as_u64(),"end_date":value["period"]["end_date"].as_u64(),"days":value["period"]["days"].as_u64()}}))
+}
 fn parse_json_completion(value:Value)->io::Result<Output>{
     if !value["error"].is_null(){return Err(invalid("Open WebUI reported a generation error"))}
     let choices=value["choices"].as_array().filter(|a|a.len()==1).ok_or_else(||invalid("Expected one completion choice"))?;
@@ -304,7 +387,7 @@ fn update_diagnostic(d:&mut Diagnostic,out:&Output,start:Instant){
 }
 struct Pending{origin:String,url:Option<String>,stop:Arc<AtomicBool>}
 #[derive(Default)]
-struct State{work_models:std::collections::BTreeSet<String>,diagnostic_results:Vec<DiagnosticSummary>,diagnostic_total:usize,record:Option<Record>,pending:Option<Pending>,busy:bool,project_active:bool,models:Option<Vec<String>>,error:Option<String>,diagnostic:Option<Diagnostic>,diagnostic_stop:Option<Arc<AtomicBool>>,chat:Arc<Chat>}
+struct State{usage:UsageLedger,work_models:std::collections::BTreeSet<String>,diagnostic_results:Vec<DiagnosticSummary>,diagnostic_total:usize,record:Option<Record>,pending:Option<Pending>,busy:bool,project_active:bool,models:Option<Vec<String>>,error:Option<String>,diagnostic:Option<Diagnostic>,diagnostic_stop:Option<Arc<AtomicBool>>,chat:Arc<Chat>}
 pub(super) struct Session{store:WebuiSessionStore,state:Mutex<State>}
 pub(super) struct Reservation{session:Arc<Session>,record:Record,pub work_models:Vec<String>}
 impl Drop for Reservation{
@@ -338,13 +421,38 @@ impl Reservation{
         if stop.load(Ordering::Acquire){return Err(invalid("Generation stopped locally"))}
         body["model"]=json!(model);body["stream"]=json!(true);
         if body.get("tools").is_some(){body["parallel_tool_calls"]=json!(false);}
-        let mut reader=api_stream::open_sse(&format!("{}/api/chat/completions",record.origin),&record.credentials.token,body,stop)?;
-        check()?;
-        consume(&mut reader)?;
-        check()
+        let opened=api_stream::open_sse(&format!("{}/api/chat/completions",record.origin),&record.credentials.token,body,stop);
+        let reader=match opened{Ok(reader)=>reader,Err(error)=>{self.session.record_usage(model,None,false);return Err(error)}};
+        let mut reader=UsageReader{inner:reader,line:Vec::new(),skipping:false,usage:None,done:false};
+        let result=check().and_then(|_|consume(&mut reader)).and_then(|_|check());
+        self.session.record_usage(model,reader.usage.as_ref(),result.is_ok()&&reader.done);
+        result
     }
 }
 impl Session{
+    fn record_usage(&self,model:&str,usage:Option<&Value>,complete:bool){
+        if let Ok(mut s)=self.state.lock(){s.usage.add(model,usage,complete);}
+    }
+    // Read local counters even during generation. Fetch account stats only
+    // under the same exclusive session reservation used for token refresh.
+    pub(super) fn usage(self:&Arc<Self>,days:u64,fetch:bool)->io::Result<Value>{
+        if !matches!(days,7|30){return Err(invalid("Invalid usage period"))}
+        let (local,record)={
+            let mut s=self.state.lock().expect("native session");
+            let local=s.usage.view(days);
+            let record=if fetch&&!s.busy&&!s.chat.active()&&s.pending.is_none(){s.record.clone()}else{None};
+            if record.is_some(){s.busy=true;}
+            (local,record)
+        };
+        let mut account=None;let mut error=None;
+        if let Some(record)=record{
+            let _reservation=Reservation{session:self.clone(),record:record.clone(),work_models:Vec::new()};
+            match self.refresh(record).and_then(|r|request(&r.origin,"GET",&format!("/api/v1/users/usage?days={days}"),None,Some(&r.credentials.token))).and_then(|v|account_usage(&v)){
+                Ok(v)=>account=Some(v),Err(e)=>error=Some(e.to_string()),
+            }
+        }else if fetch{error=Some("Native session is busy or unavailable; refresh after generation".into());}
+        Ok(json!({"local":local,"account":account,"account_error":error,"days":days}))
+    }
     pub(super) fn set_model_context(&self,model:&str,tokens:Option<u32>)->io::Result<()>{
         if tokens.is_some_and(|n|!(1024..=1<<20).contains(&n)){return Err(invalid("Pi context must be between 1024 and 1048576 tokens"))}
         let mut s=self.state.lock().expect("native session");
@@ -633,7 +741,15 @@ impl Session{
             move |model,messages,_,stop,publish|{
                 if stop.load(Ordering::Acquire){return Err(invalid("Generation stopped locally"))}
                 let record=this.refresh(record)?;
-                chat_request(&record,model,messages,stop,publish)
+                let mut usage=None;
+                let mut publish=publish;
+                let result=chat_request(&record,model,messages,stop,|out|{
+                    if let Some(value)=&out.usage{merge_usage(&mut usage,value);}
+                    publish(out);
+                });
+                if let Ok(out)=&result{if let Some(value)=&out.usage{merge_usage(&mut usage,value);}}
+                this.record_usage(model,usage.as_ref(),result.is_ok());
+                result
             })
     }
     pub(super) fn forget(&self)->io::Result<()>{
@@ -648,6 +764,21 @@ impl Session{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn usage_counts_latest_report_not_streaming_sum(){
+        let frames=b"data: {\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":1}}\n\ndata: {\"usage\":{\"completion_tokens\":4,\"total_tokens\":7}}\n\ndata: [DONE]\n\n";
+        let mut reader=UsageReader{inner:&frames[..],line:Vec::new(),skipping:false,usage:None,done:false};
+        let mut output=Vec::new();reader.read_to_end(&mut output).unwrap();
+        assert_eq!(output,frames);assert!(reader.done);
+        let mut ledger=UsageLedger::default();
+        ledger.add("test",reader.usage.as_ref(),true);ledger.add("test",None,false);
+        let value=ledger.view(7);
+        assert_eq!(value["totals"]["total_tokens"],7);assert_eq!(value["totals"]["output_tokens"],4);
+        assert_eq!(value["totals"]["requests"],2);assert_eq!(value["totals"]["missing"],1);
+        assert_eq!(value["totals"]["total_reports"],1);
+        let account=account_usage(&json!({"totals":{"lifetime_tokens":100,"secret":"no"},"top_models":[{"model_id":"m","total_tokens":12}]})).unwrap();
+        assert_eq!(account["totals"]["lifetime_tokens"],100);assert!(account["totals"].get("secret").is_none());
+        assert_eq!(account["models"][0]["total_tokens"],12);
+    }
     #[test]fn hub_webui_pkce_and_callback_validation(){
         assert_eq!(challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),"E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
         assert_eq!(secret().unwrap().len(),43);assert!(valid_uuid(&uuid().unwrap()));
