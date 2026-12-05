@@ -1621,6 +1621,15 @@ mod tests{
         assert_eq!(q.worker_image_catalog(&p,&work.id,Some(&id)).unwrap()[0]["image_id"],id);
         assert!(q.with_work_image_reference(&p,&work.id,&id,||Ok(())).is_ok());
         assert!(!shared.to_string().contains(png));
+        q.record_cancelled(&work.id,&node).unwrap();q.clear_progress(&work.id);
+        // Deleting the source must not release the delegated original.
+        q.delete_history(&p,&BTreeSet::from([source]),&BTreeSet::new(),false).unwrap();
+        let mut refs=media_store::MediaReferences::new();
+        q.mark_media_references(&granted,&mut refs).unwrap();
+        assert!(refs[&p].contains(&id));
+        q.delete_history(&p,&BTreeSet::from([target]),&BTreeSet::new(),false).unwrap();
+        refs.clear();q.mark_media_references(&granted,&mut refs).unwrap();
+        assert!(!refs.get(&p).is_some_and(|ids|ids.contains(&id)));
     }
     #[test]fn work_attachments_are_scoped_and_idempotent(){
         use crate::pi_runner::media_store::{self,UserImage};
