@@ -232,7 +232,7 @@ export default async function (pi) {
         });
     }
     const terminalTools = nativeChecks && !textOnly ? [
-        ["terminal_exec", "Start one offline read-only native command at project root under the project's owner-selected approval policy. Returns session id immediately after approval. No source writes, network or unrestricted fallback. Optional stdin requires an explicit grant. Do not replay denied or uncertain commands.",
+        ["terminal_exec", "Start one offline native command inside the exact approved project root. Project writes and deletes are available only when allowed by the owner; Review and locked projects are read-only. Returns session id after approval. No network or unrestricted fallback. Optional stdin requires an explicit grant. Do not replay denied or uncertain commands.",
             Type.Object({command:Type.String({minLength:1,maxLength:4000}),stdin:Type.Optional(Type.Boolean()),timeout_secs:Type.Optional(Type.Integer({minimum:1,maximum:300}))})],
         ["terminal_poll", "Get terminal status, exit code and available log byte counts. Optional wait_ms (up to 1000) avoids busy polling.",
             Type.Object({id:Type.Integer({minimum:1}),wait_ms:Type.Optional(Type.Integer({minimum:0,maximum:1000}))})],

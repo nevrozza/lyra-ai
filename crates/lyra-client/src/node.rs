@@ -49,6 +49,7 @@ impl Workspace<'_> {
     pub(super) fn permits(&self,name:&str)->bool{self.permissions.permits(name)}
     pub(super) fn mcp_available(&self)->bool{self.permits("call_mcp_tool")&&self.mode==Some(false)&&self.mcp_run.as_ref().is_some_and(|run|run.available())}
     pub(super) fn native_available(&self)->bool{self.native_backend.is_some()}
+    pub(super) fn terminal_writable(&self)->bool{self.native_available()&&self.mode==Some(false)&&self.permissions.terminal_writable(false)}
     /// Irreversibly close the local workspace capability for this run.
     /// No outstanding synchronous tool operation can overlap this call.
     pub(super) fn seal(&mut self){
@@ -84,13 +85,16 @@ impl Workspace<'_> {
                 return Err(invalid("Invalid terminal command or deadline"));
             }
             if self.mode == Some(true) && stdin { return Err(invalid("Review cannot grant interactive stdin")); }
-            let pending = super::node_approval::begin_terminal(self.root, command, backend, self.mode == Some(true), stdin, timeout_secs, self.permissions.terminal,&self.terminal_scope, || self.check())?;
+            let workspace_writable=self.terminal_writable();
+            let pending = super::node_approval::begin_terminal(self.root, command, backend, self.mode == Some(true), stdin, timeout_secs, workspace_writable,self.permissions.terminal,&self.terminal_scope, || self.check())?;
             self.check()?;
             if self.terminal.is_none() {
                 self.terminal=Some(Terminal::new(self.root.to_path_buf(),self.root_guard.duplicate(self.root)?,
-                    self.lease.as_ref().ok_or_else(||invalid("Workspace sealed"))?.clone(),self.admission.clone(),self.compute.cloned())?);
+                    self.lease.as_ref().ok_or_else(||invalid("Workspace sealed"))?.clone(),self.admission.clone(),self.compute.cloned(),workspace_writable)?);
             }
-            return self.terminal.as_ref().unwrap().call(Request::Start{command:command.into(),stdin,timeout_secs,pending});
+            let owned=self.claims.as_ref().ok_or_else(||invalid("Workspace sealed"))?.owned_paths();
+            if workspace_writable{self.versions.invalidate_reads();}
+            return self.terminal.as_ref().unwrap().call(Request::Start{command:command.into(),stdin,timeout_secs,pending,owned});
         }
         if name == "terminal_list" && self.terminal.is_none() { return Ok(json!({"sessions":[]})); }
         let terminal = self.terminal.as_ref().ok_or_else(|| invalid("No terminal session in this run"))?;
@@ -116,7 +120,7 @@ impl Workspace<'_> {
         let backend = self.native_backend.ok_or_else(|| invalid("Sandbox unavailable"))?;
         let policy = super::sandbox::Policy::default();
         let pending = super::node_approval::begin_terminal(self.root, script, backend,
-            self.mode == Some(true), false,300,self.permissions.terminal,&self.terminal_scope, || {
+            self.mode == Some(true), false,300,false,self.permissions.terminal,&self.terminal_scope, || {
                 check_compute(self.compute)?;
                 self.admission.check()?;
                 self.root_guard.check()?;
@@ -160,6 +164,7 @@ impl Workspace<'_> {
                 "capabilities": capabilities,
                 "sandbox_backend": self.native_backend,
                 "sandbox_output_dirs": [],
+                "terminal_workspace_writable":self.terminal_writable(),
                 "command_approval": self.permissions.terminal,
                 "concurrency": 1,
                 "terminal": self.native_backend.is_some(),
@@ -185,6 +190,7 @@ impl Workspace<'_> {
                 "unresolved_conflicts": self.versions.unresolved_conflicts(),
             })),
             Some("ls") => {
+                let _native=self.lease.as_ref().expect("checked open workspace").native.try_read().map_err(|_|invalid("WORKSPACE_BUSY: native process active; collect or stop it first"))?;
                 #[cfg(unix)]
                 {
                     let relative = if request["path"].as_str() == Some(".") { None }
@@ -253,6 +259,7 @@ impl Workspace<'_> {
                 result
             }
             Some("read") => {
+                let _native=self.lease.as_ref().expect("checked open workspace").native.try_read().map_err(|_|invalid("WORKSPACE_BUSY: native process active; collect or stop it first"))?;
                 relative_path(request)?;
                 self.versions.read_scoped(&self.root_guard, &request.to_string())
             }

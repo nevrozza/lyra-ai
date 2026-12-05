@@ -1,8 +1,8 @@
-//! Client-owned terminal sessions. All starts are owner-approved and use the
-//! existing offline read-only native sandbox. A dedicated reactor keeps I/O
+//! Client-owned terminal sessions. Launches follow the captured owner policy
+//! and use the mandatory offline project sandbox. A dedicated reactor keeps I/O
 //! running while the synchronous Pi tool bridge is waiting for inference.
 use std::{
-    io, path::PathBuf, sync::{Arc, mpsc}, thread, time::Duration,
+    collections::BTreeSet, io, path::PathBuf, sync::{Arc, mpsc}, thread, time::Duration,
 };
 use lyra_workspace::terminal::{Runtime, Status, Stream};
 use serde_json::{Value, json};
@@ -12,7 +12,7 @@ use crate::{node_access::Admission, node_approval::Pending, remote_fs::Root, wor
 fn invalid(message: impl Into<String>) -> io::Error { io::Error::other(message.into()) }
 
 pub(super) enum Request {
-    Start { command: String, stdin: bool, timeout_secs: u64, pending: Pending },
+    Start { command: String, stdin: bool, timeout_secs: u64, pending: Pending, owned:BTreeSet<PathBuf> },
     Poll(u64, u64),
     List,
     Read(u64, Stream, u64, usize),
@@ -31,7 +31,7 @@ pub(super) struct Terminal {
 impl Terminal {
     pub(super) fn new(
         root: PathBuf, guard: Root, lease: Arc<ProjectLease>,
-        admission: Admission, compute: Option<lyra_protocol::client_link::Handle>,
+        admission: Admission, compute: Option<lyra_protocol::client_link::Handle>, workspace_writable:bool,
     ) -> io::Result<Self> {
         let (tx, rx) = async_mpsc::unbounded_channel();
         let (ready, result) = mpsc::sync_channel(1);
@@ -47,7 +47,7 @@ impl Terminal {
                 Err(error) => { let _ = ready.send(Err(error)); return; }
             };
             if ready.send(Ok(())).is_err() { return; }
-            reactor.block_on(serve(runtime, rx, guard, lease, admission, compute));
+            reactor.block_on(serve(runtime, rx, guard, lease, admission, compute,root,workspace_writable));
         })?;
         match result.recv() {
             Ok(Ok(())) => Ok(Self { tx: Some(tx), worker: Some(worker) }),
@@ -80,7 +80,7 @@ impl Drop for Terminal {
 async fn serve(
     mut runtime: Runtime, mut rx: async_mpsc::UnboundedReceiver<Message>,
     guard: Root, lease: Arc<ProjectLease>, admission: Admission,
-    compute: Option<lyra_protocol::client_link::Handle>,
+    compute: Option<lyra_protocol::client_link::Handle>,root:PathBuf,workspace_writable:bool,
 ) {
     // At most one native process per project lease (including other workers'
     // guarded mutations and legacy native checks). Release only after cleanup.
@@ -104,16 +104,21 @@ async fn serve(
                 let result = async {
                     if revoked() { return Err(invalid("Terminal workspace revoked")); }
                     match request {
-                        Request::Start { command, stdin, timeout_secs, pending } => {
+                        Request::Start { command, stdin, timeout_secs, pending, owned } => {
                             if active.is_some() { return Err(invalid("A native terminal command is already active")); }
                             let lock = lease.native.try_write().map_err(|_| invalid("WORKSPACE_BUSY: another guarded operation is active"))?;
+                            if workspace_writable{lease.check_native_write_claims(&owned)?;}
                             let cancelled = || pending.stopped() || revoked();
                             guard.check_native_tree(&cancelled)?;
                             if cancelled() { return Err(invalid("Terminal approval revoked or stopped")); }
-                            let snapshot = runtime.start_native(&command, &crate::sandbox::Policy::default(),
+                            let policy=if workspace_writable{crate::sandbox::Policy::project(&root)?}else{crate::sandbox::Policy::default()};
+                            if cancelled(){return Err(invalid("Terminal approval revoked or stopped"))}
+                            let snapshot = runtime.start_native(&command, &policy,
                                 Duration::from_secs(timeout_secs), stdin)?;
                             active = Some((snapshot.id, pending, lock));
-                            Ok(serde_json::to_value(snapshot)?)
+                            let mut value=serde_json::to_value(snapshot)?;
+                            value["workspace_writable"]=json!(workspace_writable);
+                            Ok(value)
                         }
                         Request::Poll(id, wait_ms) => {
                             let mut snapshot = runtime.poll(id)?;

@@ -174,6 +174,10 @@ struct ReadRequest {
 }
 
 impl FileVersions {
+    /// Arbitrary terminal writes do not produce guarded byte receipts.
+    /// Forget previously inspected versions, but never erase unresolved
+    /// conflicts: they still need explicit reconciliation.
+    pub fn invalidate_reads(&mut self){self.seen.clear();self.bytes=0;}
     pub fn unresolved_conflicts(&self) -> Option<String> {
         if self.conflicts.is_empty() { return None; }
         let mut text = format!("Unresolved file conflicts ({}):", self.conflicts.len());

@@ -32,6 +32,7 @@ jobs:
       - run: cargo +stable test --locked -p lyra-workspace terminal::tests
       - run: cargo +stable test --locked -p lyra-client host_boundary_tests
       - run: cargo +stable test --locked -p lyra-client workspace_policy::tests
+      - run: cargo +stable test --locked -p lyra-client hub_shared_project_leases_and_file_claims
       - run: cargo +stable test --locked -p lyra-client node_approval::tests
       - run: cargo +stable test --locked -p lyra-client terminal_args_are_scoped_and_bounded
       - run: cargo +stable test --locked -p lyra-client legacy_projects_keep_existing_permissions
