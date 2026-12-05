@@ -710,6 +710,9 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mcp_diagnostics:Option<&s
                     };
                     (spec.check)()?;
                     if spec.stop.load(Ordering::Acquire){return Err(io::Error::other(StopRequested))}
+                    let result=if result["image"].as_str().is_some_and(|s|s.len()>1536*1024){
+                        json!({"ok":false,"error":"Large image requires a direct read tool call to save the original in Work."})
+                    }else{result};
                     if serde_json::to_vec(&result)?.len()>MAX_TOOL_BYTES{return Err(invalid("Code Mode read exceeds transport budget"))}
                     lyra_workspace::pi_process::rpc_reply(process.stdin(),id,result).await.map_err(invalid)?;
                 }
@@ -747,6 +750,11 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mcp_diagnostics:Option<&s
                     uncertain_effects|=!replay_rejected&&effectful_tool(&name)&&(!file_mutation(&name)||(result["ok"]!=true&&result["mutation_applied"]!=false));
                     if spec.stop.load(Ordering::Acquire){return Err(io::Error::other(StopRequested))}
                     (spec.check)()?;
+                    // Capture originals before the Pi transport's smaller budget.
+                    let base=preview_index.and_then(|_|crate::CLIENT_DATA.get()).map(|p|p.as_path());
+                    let captured=media_store::prepare_visual_result(base,spec.project,&name,&mut result)?;
+                    (spec.check)()?;
+                    if spec.stop.load(Ordering::Acquire){return Err(io::Error::other(StopRequested))}
                     if serde_json::to_vec(&result)?.len()>MAX_TOOL_BYTES{return Err(invalid("Pi tool result exceeds transport budget; do not replay"))}
                     if name=="finish_task"&&result["ok"]==true{guard.finished=true;}
                     let loop_signal=tool_loop.observe(&name,&args,&result);
@@ -761,7 +769,6 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mcp_diagnostics:Option<&s
                         // Store admitted image bytes separately from the durable
                         // UI timeline. Capture failure must never re-run an MCP call
                         // or change its result to the model.
-                        let captured=media_store::capture(crate::CLIENT_DATA.get().map(|p|p.as_path()),spec.project,&name,&result);
                         if !captured.assets.is_empty(){row["image_assets"]=json!(captured.assets);}
                         if captured.omitted{row["image_assets_omitted"]=json!(true);}
 
