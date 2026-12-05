@@ -350,7 +350,9 @@ mod tests{
         ChatSend{project_id:"a".repeat(32),chat_id:"b".repeat(32),request_id:id.into(),node_id:format!("api:{}",node.to_string().repeat(32)),model:model.into(),prompt:prompt.into(),thinking:None}
     }
     #[test]fn chat_image_receipts_preserve_originals_scope_and_quality(){
-        let dir=tempfile::tempdir().unwrap();let c=Chats::open(dir.path()).unwrap();
+        let dir=tempfile::tempdir().unwrap();
+        let legacy=crate::private_child(dir.path(),"projects").unwrap();
+        let c=Chats::open(&legacy).unwrap();
         let p="a".repeat(32);let id="b".repeat(32);let other="d".repeat(32);
         c.create(&p,&id,"Conversation").unwrap();c.create(&p,&other,"Other").unwrap();
         let png="iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=";
@@ -370,8 +372,12 @@ mod tests{
         assert!(c.read_chat_image(&p,&id,"other",asset).is_err());
         c.finish(&run.unwrap(),Err(invalid("test complete")),false).unwrap();
         drop(c);
-        let c=Chats::open(dir.path()).unwrap();
+        let c=Chats::open_with_media(&legacy,dir.path()).unwrap();
         assert!(c.read_chat_image(&p,&id,"one",asset).is_ok());
+        assert_eq!(media_store::chat_prompt_images(dir.path(),&p,&assets).unwrap()[0]["data"],png);
+        let mut refs=media_store::MediaReferences::new();
+        c.mark_media_references(&BTreeSet::from([p.clone()]),&mut refs).unwrap();
+        assert!(refs[&p].contains(asset));
         c.delete_history(&p,&BTreeSet::from([id.clone()]),false).unwrap();
         assert!(c.read_chat_image(&p,&id,"one",asset).is_err());
     }
