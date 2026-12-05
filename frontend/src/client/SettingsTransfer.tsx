@@ -9,7 +9,7 @@ import {archiveCryptoAvailable,archiveLimit,encryptedArchiveLimit,isEncryptedArc
 type ProjectTemplate={id:string;name:string;root:string;additional_roots:string[];archived:boolean;parallel_allowed:boolean;orchestration_strategy:string;preferences?:PortableProjectPreferences|null};
 type Archive={format:string;version:number;agents:unknown|null;skills:unknown|null;mcp:unknown|null;projects:ProjectTemplate[];history?:Record<string,unknown>;connections?:unknown;secrets?:unknown;ui?:PortableUi;tree_ui?:PortableTreeUi};
 type Section='agents'|'skills'|'mcp'|'connections'|'ui';
-type Result={section:string;ok:boolean;count?:number;error?:string;source_id?:string;project_id?:string;project_mappings?:ProjectMapping[];group_ids?:string[]};
+type Result={section:string;ok:boolean;count?:number;error?:string;source_id?:string;project_id?:string;project_mappings?:ProjectMapping[];group_ids?:string[];retryable?:boolean};
 const names:Record<string,string>={agents:'Агенты, AGENTS.md и Code Mode',skills:'Пользовательские скиллы',mcp:'MCP-серверы',projects:'Проекты',history:'История проекта',connections:'API-провайдеры и подключения',connection_hints:'Адреса Compute и Open WebUI',connection_vision:'Настройки моделей API',ui:'Настройки интерфейса'};
 const sections:Section[]=['agents','skills','mcp','connections','ui'];
 const limit=archiveLimit;
@@ -50,7 +50,7 @@ export function SettingsTransfer({status}:{status?:Status}){
  const launcher=status?.launcher;
  const input=useRef<HTMLInputElement>(null);
  const importing=mode==='import';
- const available=importing?archive?.projects??[]:status?.projects??[];
+ const available=importing?(archive?.projects??[]).filter(p=>!restoredProjects.some(r=>r.source_id===p.id)):status?.projects??[];
  useEffect(()=>{
   if(!pick||!launcher)return;
   if(launcher.folder?.id===pick.id){
@@ -97,7 +97,8 @@ export function SettingsTransfer({status}:{status?:Status}){
   finally{if(plain)new Uint8Array(plain).fill(0);setBusy(false);}
  }
  async function run(){
-  setBusy(true);setError('');setResults([]);
+  setBusy(true);setError('');
+  if(mode==='export')setResults([]);
   const {ui,...serverSelection}=selection;
   const secretPassword=includeSecrets&&(selection.mcp||selection.connections)?password:undefined;
   try{
@@ -124,13 +125,39 @@ export function SettingsTransfer({status}:{status?:Status}){
      const count=(portableUi?importPortableUi(localStorage,portableUi):0)+(treeUi?importPortableTreeUi(localStorage,treeUi,mapped,histories):0);
      reply.results.push({section:'ui',ok:true,count});setReloadUi(true);
     }catch(e){reply.results.push({section:'ui',ok:false,error:e instanceof Error?e.message:String(e)});}}
-    setResults(reply.results);
+    mergeResults(reply.results);
     await clientQueries.invalidateQueries({queryKey:['client-owner']});
-    // Do not allow a second application of already imported project templates.
-    if(reply.results.some(r=>r.section==='projects'&&r.ok)){setProjects([]);setArchive(old=>old?{...old,projects:[],history:{}}:old);}
+    // Keep source archive data for failed history retries, but never register
+    // a completed project again within the same dialog.
+    if(reply.results.some(r=>r.section==='projects'&&r.ok)){const done=new Set(mapped.map(r=>r.source_id));setProjects(old=>old.filter(id=>!done.has(id)));}
     setSelection(old=>({...old,...Object.fromEntries(reply.results.filter(r=>r.ok&&sections.includes(r.section as Section)).map(r=>[r.section,false]))}));
     setPassword('');setRepeatPassword('');
    }
+  }catch(e){setError(e instanceof Error?e.message:String(e));}finally{setBusy(false);}
+ }
+ function mergeResults(rows:Result[]){
+  setResults(old=>{const next=new Map(old.map(r=>[r.section+':'+(r.source_id??''),r]));for(const row of rows)next.set(row.section+':'+(row.source_id??''),row);return [...next.values()];});
+ }
+ async function retryHistory(row:Result){
+  if(busy||!archive||!row.retryable||!row.source_id||!row.project_id)return;
+  if(!restoredProjects.some(p=>p.source_id===row.source_id&&p.project_id===row.project_id))return;
+  setBusy(true);setError('');
+  try{
+   const {ui:portableUi,tree_ui:treeUi,...backup}=archive;
+   const reply=await clientRequest<{results:Result[]}>('/local/settings-transfer/import',{backup,projects:[],agents:false,skills:false,mcp:false,connections:false,history:false,history_retries:[{source_id:row.source_id,project_id:row.project_id}]});
+   const restored=reply.results.flatMap(r=>r.section==='history'&&r.ok&&r.source_id&&r.project_id&&r.group_ids?[{source_id:r.source_id,project_id:r.project_id,group_ids:r.group_ids}]:[]);
+   if(restored.length){
+    const histories=[...restoredHistories,...restored];setRestoredHistories(histories);
+    // If the UI section was successfully selected earlier, finish restoring
+    // the group disclosures that depended on this history.
+    if(treeUi&&results.some(r=>r.section==='ui'&&r.ok)){
+     try{importPortableTreeUi(localStorage,{projects:{},groups:treeUi.groups},restoredProjects,restored);setReloadUi(true);}
+     catch(e){reply.results.push({section:'ui',ok:false,error:e instanceof Error?e.message:String(e)});setSelection(old=>({...old,ui:true}));}
+    }
+   }
+   const outcome=reply.results.find(r=>r.section==='history'&&r.source_id===row.source_id);
+   if(outcome)mergeResults(reply.results);else setError(reply.results.find(r=>!r.ok)?.error??'Не удалось повторить восстановление.');
+   await clientQueries.invalidateQueries({queryKey:['client-owner']});
   }catch(e){setError(e instanceof Error?e.message:String(e));}finally{setBusy(false);}
  }
  const invalidPaths=importing&&projects.some(id=>!paths[id]?.[0]?.trim());
@@ -183,7 +210,7 @@ export function SettingsTransfer({status}:{status?:Status}){
     {importing&&<p className="secondary">Новые проекты не получают разрешения на запись, удаление, терминал или доступ нод автоматически. Настрой их после импорта.</p>}
     {picker.error&&<p className="settings-feedback" data-error="true">{picker.error}</p>}
     {error&&<p className="settings-feedback" data-error="true">{error}</p>}
-    {results.map(r=><p key={r.section+(r.source_id??'')} className="settings-feedback" data-error={!r.ok}>{names[r.section]??r.section}{r.source_id?' · '+(projectNames[r.source_id]??r.source_id):''}: {r.ok?'Готово'+(r.count!=null?' · '+r.count:''):r.error}</p>)}
+    {results.map(r=><div key={r.section+(r.source_id??'')} className="react-editor-body"><p className="settings-feedback" data-error={!r.ok}>{names[r.section]??r.section}{r.source_id?' · '+(projectNames[r.source_id]??r.source_id):''}: {r.ok?'Готово'+(r.count!=null?' · '+r.count:''):r.error}</p>{r.section==='history'&&!r.ok&&r.retryable&&<button type="button" className="unload" disabled={busy||!!pick} onClick={()=>void retryHistory(r)}>Повторить восстановление истории</button>}</div>)}
     <div className="react-composer-actions"><button disabled={busy||!!pick||invalidPaths||invalidPassword||(!projects.length&&!sections.some(s=>selection[s]))} onClick={()=>void run()}>{busy?'Обработка…':importing?'Импортировать':'Сохранить архив'}</button><button className="unload" disabled={busy||!!pick} onClick={closeTransfer}>{results.length?'Закрыть':'Отмена'}</button>{reloadUi&&<button type="button" className="unload" disabled={busy} onClick={()=>window.location.reload()}>Обновить интерфейс</button>}</div>
    </div>
   </Dialog>}

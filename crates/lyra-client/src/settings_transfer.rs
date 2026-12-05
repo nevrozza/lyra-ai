@@ -64,9 +64,14 @@ struct Restore {
     projects:Vec<ProjectImport>,
     agents:bool, skills:bool, mcp:bool,
     #[serde(default)] history:bool,
+    #[serde(default)] history_retries:Vec<HistoryRetry>,
     #[serde(default)] connections:bool,
     #[serde(default)] password:Option<String>,
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HistoryRetry{source_id:String,project_id:String}
 
 fn bad(message:impl std::fmt::Display)->Error{(StatusCode::BAD_REQUEST,message.to_string())}
 fn sanitize(config:&mut Config){
@@ -149,9 +154,15 @@ async fn export(State(state):State<Arc<StateData>>,Json(input):Json<Selection>)-
 // Each independent category reports its result. Project registration itself
 // is transactional. Do not retry successful categories after a later error.
 async fn import(State(state):State<Arc<StateData>>,Json(input):Json<Restore>)->Result<Json<Value>,Error>{
-    let Restore{mut backup,projects,agents,skills,mcp,history,connections,password}=input;
+    let Restore{mut backup,projects,agents,skills,mcp,history,history_retries,connections,password}=input;
     if backup.format!=FORMAT||!matches!(backup.version,1|2|3|4|VERSION)||backup.projects.len()>64||backup.history.len()>64{return Err(bad("Неподдерживаемый формат архива"))}
     if projects.iter().any(|input|!backup.projects.contains(&input.project)){return Err(bad("Выбранный проект отсутствует в архиве"))}
+    let mut sources=projects.iter().map(|p|p.project.id.as_str()).collect::<BTreeSet<_>>();
+    let mut targets=BTreeSet::new();
+    if history_retries.len()>64||history_retries.iter().any(|r|!sources.insert(&r.source_id)||!targets.insert(&r.project_id)||!backup.projects.iter().any(|p|p.id==r.source_id)||!backup.history.contains_key(&r.source_id)){
+        return Err(bad("Некорректное повторное восстановление истории"))
+    }
+    drop(sources);drop(targets);
     if agents&&backup.agents.is_none()||skills&&backup.skills.is_none()||mcp&&backup.mcp.is_none()||connections&&backup.connections.is_none(){return Err(bad("В архиве отсутствует выбранный раздел"))}
     if let Some(a)=backup.agents.as_ref().filter(|_|agents){
         if a.global.len()>MAX_AGENTS||a.global.contains('\0'){return Err(bad("Некорректный AGENTS.md"))}
@@ -172,11 +183,11 @@ async fn import(State(state):State<Arc<StateData>>,Json(input):Json<Restore>)->R
     }else{Secrets::default()};
     let settings=state.agent_settings.clone();
     let mut results=Vec::new();
-    if !projects.is_empty(){
+    if !projects.is_empty()||!history_retries.is_empty(){
         let selected=projects.iter().map(|p|p.project.id.clone()).collect::<Vec<_>>();
         let mut incoming=std::mem::take(&mut backup.history);
-        incoming.retain(|id,_|history&&selected.contains(id));
-        let result=tokio::task::spawn_blocking({let state=state.clone();move||restore_projects(&state,projects,selected,incoming)}).await.map_err(failed)?;
+        incoming.retain(|id,_|history&&selected.contains(id)||history_retries.iter().any(|r|&r.source_id==id));
+        let result=tokio::task::spawn_blocking({let state=state.clone();move||restore_projects(&state,projects,selected,history_retries,incoming)}).await.map_err(failed)?;
         match result{
             Ok(rows)=>results.extend(rows),
             Err(e)=>return Ok(Json(json!({"results":[{"section":"projects","ok":false,"error":e.to_string()}]}))),
@@ -248,7 +259,7 @@ async fn import(State(state):State<Arc<StateData>>,Json(input):Json<Restore>)->R
     Ok(Json(json!({"results":results})))
 }
 
-fn restore_projects(state:&StateData,projects:Vec<ProjectImport>,selected:Vec<String>,mut history:BTreeMap<String,ProjectHistory>)->io::Result<Vec<Value>>{
+fn restore_projects(state:&StateData,projects:Vec<ProjectImport>,selected:Vec<String>,retries:Vec<HistoryRetry>,mut history:BTreeMap<String,ProjectHistory>)->io::Result<Vec<Value>>{
     // The same admission gate as regular conversation creation/deletion.
     let _admission=crate::http::CONVERSATION_ADMISSION.lock().map_err(|_|invalid("Conversation admission unavailable"))?;
     let mut remaining=IMAGE_BUDGET;
@@ -272,15 +283,24 @@ fn restore_projects(state:&StateData,projects:Vec<ProjectImport>,selected:Vec<St
         }
         mappings.insert(source.clone(),ids);
     }
-    let ids=state.projects.import_portable(projects)?;
-    let project_mappings=selected.iter().zip(&ids).map(|(source,target)|json!({"source_id":source,"project_id":target})).collect::<Vec<_>>();
-    let mut results=vec![json!({"section":"projects","ok":true,"count":ids.len(),"project_mappings":project_mappings})];
+    let mut results=Vec::new();
+    let mut pairs=Vec::new();
+    if !projects.is_empty(){
+        let ids=state.projects.import_portable(projects)?;
+        let project_mappings=selected.iter().zip(&ids).map(|(source,target)|json!({"source_id":source,"project_id":target})).collect::<Vec<_>>();
+        results.push(json!({"section":"projects","ok":true,"count":ids.len(),"project_mappings":project_mappings}));
+        pairs.extend(selected.into_iter().zip(ids));
+    }
+    pairs.extend(retries.into_iter().map(|r|(r.source_id,r.project_id)));
     let base=crate::data_directory();
-    for (source,target) in selected.into_iter().zip(ids){
+    for (source,target) in pairs{
         let Some(entry)=history.remove(&source)else{continue};
         let chat_ids=mappings.remove(&source).expect("validated history mapping");
         let group_ids=entry.work.group_ids();
         let result=(||->io::Result<()>{
+            state.projects.check_import_source(&target,&source)?;
+            state.queue.ensure_import_empty(&target)?;
+            state.text_chats.ensure_import_empty(&target)?;
             media_store::import_portable(&base,&target,entry.work_images)?;
             media_store::import_portable(&base.join("projects"),&target,entry.chat_images)?;
             state.queue.import_portable(&source,&target,entry.work,&chat_ids)?;
@@ -296,7 +316,10 @@ fn restore_projects(state:&StateData,projects:Vec<ProjectImport>,selected:Vec<St
         })();
         results.push(match result{
             Ok(())=>json!({"section":"history","project_id":target,"source_id":source,"ok":true,"group_ids":group_ids}),
-            Err(e)=>json!({"section":"history","project_id":target,"source_id":source,"ok":false,"error":format!("Проект создан, история не восстановлена: {e}. Удали новый проект перед повторным импортом.")}),
+            Err(e)=>{
+                let retryable=state.projects.check_import_source(&target,&source).is_ok()&&state.queue.ensure_import_empty(&target).is_ok()&&state.text_chats.ensure_import_empty(&target).is_ok();
+                json!({"section":"history","project_id":target,"source_id":source,"ok":false,"retryable":retryable,"error":format!("История не восстановлена: {e}. {}",if retryable{"Можно повторить восстановление в этом проекте."}else{"Проверь историю и состояние хранилища; автоматическое повторение заблокировано."})})
+            },
         });
     }
     Ok(results)

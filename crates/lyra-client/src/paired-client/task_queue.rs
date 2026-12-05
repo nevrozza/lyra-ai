@@ -502,6 +502,28 @@ impl Queue {
 
     /// The new project is already registered by the owner. Fresh task/chat
     /// IDs prevent collisions even when restoring into the source Client.
+    pub(super) fn ensure_import_empty(&self,target:&str)->io::Result<()>{
+        fn occupied(data:&Data,target:&str)->bool{
+            data.batches.iter().any(|b|b.input.client_project_id==target)||data.chats.iter().any(|c|c.project==target)||data.groups.iter().any(|g|g.project==target)||
+                data.deleted_chats.iter().any(|(p,_)|p==target)||data.deleted_groups.iter().any(|(p,_)|p==target)
+        }
+        let lock=self.data.lock().map_err(|_|invalid("Queue unavailable"))?;
+        if occupied(&lock,target){return Err(invalid("Destination already has Work history"))}
+        // A failed directory fsync can leave a newer file on disk than in
+        // memory. Refuse retry until the owner has inspected/restarted.
+        match fs::File::open(&self.path){
+            Ok(file)=>{
+                let mut bytes=Vec::new();file.take(MAX_BYTES as u64+1).read_to_end(&mut bytes)?;
+                if bytes.len()>MAX_BYTES{return Err(invalid("Queue storage is full"))}
+                let durable:Data=serde_json::from_slice(&bytes)?;
+                if occupied(&durable,target){return Err(invalid("Destination has durable Work history; restart and inspect before retry"))}
+            }
+            Err(e) if e.kind()==io::ErrorKind::NotFound=>{},
+            Err(e)=>return Err(e),
+        }
+        Ok(())
+    }
+
     pub(super) fn import_portable(&self,source:&str,target:&str,mut work:PortableWork,chat_ids:&BTreeMap<String,String>)->io::Result<()>{
         work.validate(source)?;
         if !project_id(target){return Err(invalid("Invalid destination project"))}

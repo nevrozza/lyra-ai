@@ -142,6 +142,12 @@ impl Chats{
         snapshot.validate(project)?;
         Ok(snapshot)
     }
+    pub(super) fn ensure_import_empty(&self,target:&str)->io::Result<()>{
+        let state=self.state.lock().map_err(|_|invalid("Text chats unavailable"))?;
+        if state.storage_failed{return Err(invalid("Text chat storage failed; restart Client and inspect history"))}
+        if state.data.chats.iter().any(|c|c.project==target){return Err(invalid("Destination already has Chat history"))}
+        Ok(())
+    }
     pub(super) fn import_portable(&self,source:&str,target:&str,mut text:PortableText,chat_ids:&BTreeMap<String,String>)->io::Result<()>{
         text.validate(source)?;
         let mut s=self.state.lock().map_err(|_|invalid("Text chats unavailable"))?;

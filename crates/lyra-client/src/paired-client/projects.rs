@@ -77,6 +77,9 @@ struct Entry {
     // Inert source preferences. Never consulted by permissions or scheduling.
     #[serde(default,skip_serializing_if="Option::is_none")]
     imported_preferences:Option<PortablePreferences>,
+    // Provenance only; never used for workspace grants.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    import_source:Option<String>,
 }
 
 fn file_permission_default()->bool{true}
@@ -212,6 +215,7 @@ impl Registry {
             if entry.node_duties.len() > MAX_DUTY_NODES { return Err(invalid("Too many saved node duties")); }
             for (id,text) in &entry.node_duties { validate_duties(id,text)?; }
             if let Some(prefs)=&entry.imported_preferences{prefs.validate()?;}
+            if entry.import_source.as_ref().is_some_and(|id|id.len()!=32||!id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))){return Err(invalid("Invalid import provenance"))}
             if !entry.root.is_absolute() || entry.root.to_str().is_none() || entry.identity.is_empty()
                 || entry.identity.len() > 256 {
                 return Err(invalid("Invalid or overlapping registered projects"));
@@ -263,7 +267,7 @@ impl Registry {
             getrandom::fill(&mut random).map_err(|error| invalid(error.to_string()))?;
             let id = random.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
             let name = name.unwrap_or_else(|| root.file_name().unwrap_or_default().to_string_lossy().into_owned());
-            self.entries.push(Entry { id: id.clone(), name, root, identity, additional_roots:Vec::new(), enabled: true, native_checks, terminal_mode:None, terminal_root_approved:true, terminal_long_commands:false, terminal_isolated_network:false, terminal_publish_address:None, terminal_internet:false, terminal_lan:None, file_write:true,file_delete:true, parallel_allowed:true, orchestration_strategy:OrchestrationStrategy::default(), node_duties: BTreeMap::new(),worker_nodes:BTreeSet::new(),api_grants:BTreeSet::new(),webui_work_grant:None,imported_preferences:None });
+            self.entries.push(Entry { id: id.clone(), name, root, identity, additional_roots:Vec::new(), enabled: true, native_checks, terminal_mode:None, terminal_root_approved:true, terminal_long_commands:false, terminal_isolated_network:false, terminal_publish_address:None, terminal_internet:false, terminal_lan:None, file_write:true,file_delete:true, parallel_allowed:true, orchestration_strategy:OrchestrationStrategy::default(), node_duties: BTreeMap::new(),worker_nodes:BTreeSet::new(),api_grants:BTreeSet::new(),webui_work_grant:None,imported_preferences:None,import_source:None });
             Ok(id)
         }
     }
@@ -918,7 +922,7 @@ impl Live {
         for input in imports {
             let project = input.project;
             if let Some(prefs)=&project.preferences{prefs.validate()?;}
-            if project.id.len()!=32 || !project.id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)) || !source_ids.insert(project.id) || input.roots.is_empty() || project.additional_roots.len()>MAX_ADDITIONAL_ROOTS || input.roots.len()>project.additional_roots.len()+1 {
+            if project.id.len()!=32 || !project.id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)) || !source_ids.insert(project.id.clone()) || input.roots.is_empty() || project.additional_roots.len()>MAX_ADDITIONAL_ROOTS || input.roots.len()>project.additional_roots.len()+1 {
                 return Err(invalid("Invalid imported project selection or roots"));
             }
             let name = project.name.trim();
@@ -935,6 +939,7 @@ impl Live {
             entry.file_write = false;
             entry.file_delete = false;
             entry.terminal_root_approved = false;
+            entry.import_source=Some(project.id);
             if input.keep_preferences{entry.imported_preferences=project.preferences;}
             for path in input.roots.iter().skip(1) {
                 let root = node::validate_root(path)?;
@@ -950,6 +955,15 @@ impl Live {
         local.registry = next;
         self.updates.send_replace(Arc::new(approved));
         Ok(ids)
+    }
+
+    /// Owner-only restore into an already registered imported project. This
+    /// never grants access or recaptures its filesystem identities.
+    pub(super) fn check_import_source(&self,target:&str,source:&str)->io::Result<()>{
+        let local=self.local.lock().expect("local projects");
+        let entry=local.registry.entries.iter().find(|e|e.id==target&&e.import_source.as_deref()==Some(source)).ok_or_else(||invalid("Destination is not a matching imported project"))?;
+        Registry::approve(entry)?;
+        Ok(())
     }
 
     pub(super) fn dismiss_imported_preferences(&self,id:&str)->io::Result<()>{
@@ -1046,6 +1060,8 @@ mod hub_policy_tests {
         let result=live.import_portable(vec![ProjectImport{project:source.clone(),roots:vec![primary.clone(),extra.clone()],keep_preferences:true}]).unwrap();
         assert_eq!(result.len(),1);
         assert_ne!(result[0],source.id);
+        assert!(live.check_import_source(&result[0],&source.id).is_ok());
+        assert!(live.check_import_source(&result[0],&"f".repeat(32)).is_err());
         let local=live.local.lock().unwrap();
         let e=&local.registry.entries[0];
         assert_eq!(e.root,primary.canonicalize().unwrap());
