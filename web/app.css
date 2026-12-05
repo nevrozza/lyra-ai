@@ -979,9 +979,12 @@ meter[data-motion-meter]::-moz-meter-bar { background: transparent; }
 #project-tree .project-entry-row > button[aria-current="true"] > span:first-child { font-weight: 650; }
 #project-tree-empty:not(:empty) { border: 1px dashed var(--line); border-radius: var(--radius-control); margin-top: var(--space-2); }
 .project-empty { border: 1px dashed var(--line); border-radius: 12px; padding: var(--space-4); }
-.copy-action { font-size: .7rem; padding: 4px 8px; color: var(--muted); justify-self: start; }
+.copy-action { display: inline-flex; align-items: center; justify-content: center; justify-self: start; box-sizing: border-box; flex: 0 0 auto; width: 30px; height: 30px; padding: 0; border-radius: 6px; background: transparent; color: var(--muted); }
+.copy-action svg { display: block; flex-shrink: 0; }
+.copy-action:hover:not(:disabled) { background: var(--surface-raised, #30363b); color: var(--text); }
 #project-messages > li > .copy-action { align-self: start; margin-top: 6px; }
-.tool-code-header .copy-action { margin-left: auto; flex-shrink: 0; }
+.tool-code-header .copy-action { margin-left: 0; flex-shrink: 0; }
+.tool-code-header .tool-code-language { margin-left: auto; }
 .tool-code-header { flex-wrap: wrap; }
 .tool-output .copy-action { margin: 4px 0; }
 .list-model-identity { flex-wrap: wrap; }
