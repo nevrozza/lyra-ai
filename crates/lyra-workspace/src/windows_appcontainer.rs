@@ -633,13 +633,12 @@ fn windows_appcontainer_foundation_tree_crash_recovery(){
     let csv=String::from_utf8_lossy(&who.stdout);
     let user=csv.trim().rsplit(',').next().unwrap().trim_matches('"');
     assert!(user.starts_with("S-1-")&&user.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'S'|b'-')));
-    let full=format!("*{user}:F");
     for root in [&first,&second]{
-        // Use ordinary Win32 paths for icacls; the recovery API uses canonical paths.
-        // Bottom-up to avoid inherited propagation into unprotected children.
+        // Bottom-up; each disposable object gets an exact protected DACL,
+        // with no inherited or inheritable ACEs from the runner's temp tree.
         for path in [root.join("nested/allowed.txt"),root.join("nested"),root.to_path_buf()]{
-            fixture_acl(&system,&path,&["/grant:r",&full]);
-            fixture_acl(&system,&path,&["/inheritance:r"]);
+            recovery::fixture_protect(&path,user)
+                .unwrap_or_else(|e|panic!("prepare protected fixture {path:?}: {e}"));
         }
     }
     let before=recovery::tree_snapshot(&roots,&journal).unwrap();
