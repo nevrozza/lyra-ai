@@ -5,7 +5,8 @@ use lyra_workspace::{mcp_settings::Server,process_tree::Tree};
 use serde_json::{Value,json};
 use tokio::{io::{AsyncBufReadExt,AsyncReadExt,AsyncWriteExt,BufReader},process::{Child,Command},runtime::Handle};
 const VERSION:&str="2025-03-26";
-const MAX_RESPONSE:usize=1024*1024;
+// Leave room for JSON-RPC framing around a configured 1536 KiB result.
+const MAX_RESPONSE:usize=2*1024*1024;
 const MAX_TOOLS:usize=512;
 const MAX_CATALOG:usize=1024*1024;
 fn error(s:&str)->io::Error{io::Error::other(s)}
