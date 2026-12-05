@@ -31,7 +31,7 @@ pub(super) fn catalog(local:&Value,nodes:&Value)->Value{
         let approved=project["enabled"]==true&&project["issue"].is_null();
         let eligible=nodes.as_array().into_iter().flatten().filter(|n|approved&&n["execution_enabled"]==true&&n["project_ids"].as_array().is_some_and(|ids|ids.iter().any(|id|id==key))).filter_map(|n|n["id"].as_str()).collect::<Vec<_>>();
         json!({"client_project_id":key,"name":project["name"],"enabled":project["enabled"],"archived":project["enabled"]==false,"issue":project["issue"],
-            "node_duties":project["node_duties"],"parallel_allowed":project["parallel_allowed"]==true,
+            "node_duties":project["node_duties"],"terminal_mode":project["terminal_mode"],"file_write":project["file_write"],"file_delete":project["file_delete"],"parallel_allowed":project["parallel_allowed"]==true,
             "orchestration_strategy":project["orchestration_strategy"].as_str().unwrap_or("balanced"),
             "status":if project["enabled"]==false{"archived"}else if !approved{"unavailable"}else if eligible.is_empty(){"registered"}else{"ready"},"eligible_node_ids":eligible})
     }).collect::<Vec<_>>();

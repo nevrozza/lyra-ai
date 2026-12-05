@@ -34,6 +34,9 @@ pub(super) struct Workspace<'a> {
     lease: Option<Arc<ProjectLease>>,
     claims: Option<FileClaims>,
     native_backend: Option<&'static str>,
+    permissions:super::workspace_policy::Permissions,
+    terminal_scope:super::workspace_policy::TerminalScope,
+    terminal: Option<super::terminal_session::Terminal>,
     compute: Option<&'a lyra_protocol::client_link::Handle>,
     disconnected: &'a std::sync::atomic::AtomicBool,
     admission: &'a super::node_access::Admission,
@@ -43,12 +46,14 @@ pub(super) struct Workspace<'a> {
 }
 
 impl Workspace<'_> {
-    pub(super) fn mcp_available(&self)->bool{self.mode==Some(false)&&self.mcp_run.as_ref().is_some_and(|run|run.available())}
+    pub(super) fn permits(&self,name:&str)->bool{self.permissions.permits(name)}
+    pub(super) fn mcp_available(&self)->bool{self.permits("call_mcp_tool")&&self.mode==Some(false)&&self.mcp_run.as_ref().is_some_and(|run|run.available())}
     pub(super) fn native_available(&self)->bool{self.native_backend.is_some()}
     /// Irreversibly close the local workspace capability for this run.
     /// No outstanding synchronous tool operation can overlap this call.
     pub(super) fn seal(&mut self){
         self.native_backend=None;
+        drop(self.terminal.take());
         self.mcp_run=None;
         self.agent_context=None;
         drop(self.claims.take());
@@ -62,14 +67,56 @@ impl Workspace<'_> {
         if self.disconnected.load(std::sync::atomic::Ordering::Acquire){return Err(invalid("Workspace session stopped"))}
         Ok(())
     }
+    pub(super) fn terminal_active(&self) -> io::Result<bool> {
+        self.terminal.as_ref().map_or(Ok(false), |terminal| terminal.active())
+    }
+    fn terminal_request(&mut self, request: &Value) -> io::Result<Value> {
+        use super::terminal_session::{Terminal, Request};
+        use lyra_workspace::terminal::Stream;
+        let backend = self.native_backend.ok_or_else(|| invalid("Native terminal unavailable"))?;
+        let name = request["tool"].as_str().unwrap_or_default();
+        if name == "terminal_exec" {
+            if self.terminal_active()? { return Err(invalid("A terminal command is already running; collect or stop it first")); }
+            let command = request["command"].as_str().ok_or_else(|| invalid("Expected command"))?;
+            let stdin = request["stdin"].as_bool().unwrap_or(false);
+            let timeout_secs = request["timeout_secs"].as_u64().unwrap_or(300);
+            if !(1..=300).contains(&timeout_secs) || command.trim().is_empty() || command.len()>4000 || command.contains('\0') {
+                return Err(invalid("Invalid terminal command or deadline"));
+            }
+            if self.mode == Some(true) && stdin { return Err(invalid("Review cannot grant interactive stdin")); }
+            let pending = super::node_approval::begin_terminal(self.root, command, backend, self.mode == Some(true), stdin, timeout_secs, self.permissions.terminal,&self.terminal_scope, || self.check())?;
+            self.check()?;
+            if self.terminal.is_none() {
+                self.terminal=Some(Terminal::new(self.root.to_path_buf(),self.root_guard.duplicate(self.root)?,
+                    self.lease.as_ref().ok_or_else(||invalid("Workspace sealed"))?.clone(),self.admission.clone(),self.compute.cloned())?);
+            }
+            return self.terminal.as_ref().unwrap().call(Request::Start{command:command.into(),stdin,timeout_secs,pending});
+        }
+        if name == "terminal_list" && self.terminal.is_none() { return Ok(json!({"sessions":[]})); }
+        let terminal = self.terminal.as_ref().ok_or_else(|| invalid("No terminal session in this run"))?;
+        let id = || request["id"].as_u64().ok_or_else(|| invalid("Expected terminal session id"));
+        let action = match name {
+            "terminal_list" => Request::List,
+            "terminal_poll" => Request::Poll(id()?,request["wait_ms"].as_u64().unwrap_or(0).min(1000)),
+            "terminal_read" => {
+                let stream = match request["stream"].as_str() { Some("stdout")=>Stream::Stdout,Some("stderr")=>Stream::Stderr,_=>return Err(invalid("Expected stdout or stderr")) };
+                Request::Read(id()?,stream,request["offset"].as_u64().unwrap_or(0),request["limit"].as_u64().unwrap_or(4096).min(4096) as usize)
+            },
+            "terminal_stdin" => Request::Stdin(id()?,if request["eof"]==true {None}else{Some(request["text"].as_str().ok_or_else(||invalid("Expected stdin text"))?.as_bytes().to_vec())}),
+            "terminal_stop" => Request::Stop(id()?),
+            "terminal_forget" => Request::Forget(id()?),
+            _=>return Err(invalid("Unknown terminal request")),
+        };
+        terminal.call(action)
+    }
     fn run_command(&self, script: &str) -> io::Result<Value> {
         if script.trim().is_empty() || script.len() > 4000 || script.contains('\0') {
             return Err(invalid("Expected a nonempty native command (max 4000 bytes)"));
         }
         let backend = self.native_backend.ok_or_else(|| invalid("Sandbox unavailable"))?;
         let policy = super::sandbox::Policy::default();
-        let pending = super::node_approval::begin(self.root, script, backend, policy.output_dirs(),
-            self.mode == Some(true), || {
+        let pending = super::node_approval::begin_terminal(self.root, script, backend,
+            self.mode == Some(true), false,300,self.permissions.terminal,&self.terminal_scope, || {
                 check_compute(self.compute)?;
                 self.admission.check()?;
                 self.root_guard.check()?;
@@ -98,10 +145,13 @@ impl Workspace<'_> {
 
     pub(super) fn execute(&mut self, request: &Value) -> io::Result<Value> {
         self.check()?;
+        if !self.permits(request["tool"].as_str().unwrap_or_default()){return Err(invalid("PROJECT_PERMISSION_DENIED: operation disabled by owner"))}
         match request["tool"].as_str() {
             Some("hello") => {
                 let mut capabilities = vec!["read", "write", "edit", "mkdir", "delete", "ls", "instructions", "status", "set_session_mode", "prepare_write", "load_skill", "client_mcp"];
-                if self.native_backend.is_some() { capabilities.push("run_sandboxed_check"); }
+                capabilities.retain(|name|self.permits(name));
+                if !self.permits("call_mcp_tool"){capabilities.retain(|name|*name!="client_mcp");}
+                if self.native_backend.is_some() { capabilities.extend(["run_sandboxed_check","terminal_exec","terminal_poll","terminal_read","terminal_list","terminal_stdin","terminal_stop","terminal_forget"]); }
                 Ok(json!({
                 "protocol": VERSION,
                 "os": std::env::consts::OS,
@@ -110,9 +160,9 @@ impl Workspace<'_> {
                 "capabilities": capabilities,
                 "sandbox_backend": self.native_backend,
                 "sandbox_output_dirs": [],
-                "command_approval": "ask",
+                "command_approval": self.permissions.terminal,
                 "concurrency": 1,
-                "terminal": false,
+                "terminal": self.native_backend.is_some(),
             }))
             },
             Some("set_session_mode") => {
@@ -124,6 +174,7 @@ impl Workspace<'_> {
                 });
                 Ok(json!({}))
             },
+            Some("terminal_exec"|"terminal_poll"|"terminal_read"|"terminal_list"|"terminal_stdin"|"terminal_stop"|"terminal_forget") => self.terminal_request(request),
             Some("run_sandboxed_check") => {
                 if self.native_backend.is_none() { return Err(invalid("SANDBOX_UNAVAILABLE: native checks are not authorized")); }
                 let script = request["command"].as_str().ok_or_else(|| invalid("Expected command"))?;
@@ -340,6 +391,16 @@ pub(super) fn validate_root(root: &Path) -> io::Result<std::path::PathBuf> {
 pub(super) fn validate_root_location(root: &Path) -> io::Result<()> {
     if !root.is_absolute() { return Err(invalid("Node root must be absolute")); }
     let root_key = lyra_workspace::path_key(root);
+    if root.parent().is_none(){return Err(invalid("A filesystem root cannot be a project"))}
+    reject_system_locations(&root_key)?;
+    // Cover installations moved outside default directories, including the
+    // running binary and an enclosing macOS application bundle.
+    let executable=std::env::current_exe()?;
+    reject_private_overlap(&root_key,&executable)?;
+    #[cfg(target_os="macos")]
+    if let Some(bundle)=executable.ancestors().find(|p|p.extension().is_some_and(|s|s.eq_ignore_ascii_case("app"))){
+        reject_private_overlap(&root_key,bundle)?;
+    }
     reject_private_overlap(&root_key, &crate::data_directory())?;
     reject_private_overlap(&root_key, &crate::agent_data_directory())?;
     reject_private_overlap(&root_key, &crate::client_data_directory()?)?;
@@ -395,6 +456,53 @@ pub(super) fn validate_root_location(root: &Path) -> io::Result<()> {
     Ok(())
 }
 
+// The owner cannot accidentally turn an OS installation or system-service
+// configuration tree into a model-writable project. Canonical and configured
+// locations are both checked; ordinary source checkouts remain eligible.
+fn reject_system_locations(root_key:&Path)->io::Result<()>{
+    #[cfg(unix)]
+    for location in ["/bin","/sbin","/usr","/lib","/lib64","/etc","/dev","/proc","/sys","/boot","/run",
+        "/var/lib","/var/log","/var/db","/var/run","/var/spool","/root"]{
+        reject_private_overlap(root_key,Path::new(location))?;
+    }
+    #[cfg(target_os="macos")]
+    for location in ["/System","/Library","/Applications","/private/etc","/private/var/db","/private/var/root","/opt/homebrew"]{
+        reject_private_overlap(root_key,Path::new(location))?;
+    }
+    #[cfg(windows)]
+    {
+        let system=std::env::var_os("SystemRoot").ok_or_else(||invalid("Missing Windows SystemRoot"))?;
+        reject_private_overlap(root_key,Path::new(&system))?;
+        for name in ["WINDIR","ProgramFiles","ProgramFiles(x86)","ProgramW6432","ProgramData"]{
+            if let Some(value)=std::env::var_os(name).filter(|s|!s.is_empty()){
+                reject_private_overlap(root_key,Path::new(&value))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod host_boundary_tests{
+    use super::*;
+    #[cfg(unix)]
+    #[test]fn refuses_os_and_device_projects(){
+        for path in ["/usr","/etc","/dev","/proc","/sys","/boot","/var/lib"]{
+            assert!(reject_system_locations(&lyra_workspace::path_key(Path::new(path))).is_err(),"{path}");
+        }
+    }
+    #[cfg(windows)]
+    #[test]fn refuses_windows_system_project(){
+        let path=std::env::var_os("SystemRoot").unwrap();
+        assert!(reject_system_locations(&lyra_workspace::path_key(Path::new(&path))).is_err());
+    }
+    #[test]fn refuses_running_executable_as_project(){
+        let exe=std::env::current_exe().unwrap();
+        let parent=exe.parent().unwrap();
+        assert!(reject_private_overlap(&lyra_workspace::path_key(parent),&exe).is_err());
+    }
+}
+
 fn check_compute(compute:Option<&lyra_protocol::client_link::Handle>)->io::Result<()>{
     if compute.is_some_and(|handle|*handle.closed().borrow()){
         return Err(invalid("NODE_DISCONNECTED: selected inference connection closed"))
@@ -407,26 +515,28 @@ fn check_compute(compute:Option<&lyra_protocol::client_link::Handle>)->io::Resul
 pub(super) fn with_pi_workspace<T>(
     root:&Path,pinned:super::remote_fs::Root,admission:&super::node_access::Admission,
     lease:Arc<ProjectLease>,stop:&std::sync::atomic::AtomicBool,review:bool,
-    compute:Option<&lyra_protocol::client_link::Handle>,native_checks:bool,
+    compute:Option<&lyra_protocol::client_link::Handle>,permissions:super::workspace_policy::Permissions,
+    terminal_scope:super::workspace_policy::TerminalScope,
     run:impl FnOnce(&mut Workspace<'_>)->io::Result<T>,
 )->io::Result<T>{
-    with_local_workspace(root,pinned,admission,lease,stop,review,compute,native_checks&&compute.is_some(),run)
+    with_local_workspace(root,pinned,admission,lease,stop,review,compute,if compute.is_some(){permissions}else{permissions.without_terminal()},terminal_scope,run)
 }
 fn with_local_workspace<T>(
     root:&Path,pinned:super::remote_fs::Root,admission:&super::node_access::Admission,
     lease:Arc<ProjectLease>,stop:&std::sync::atomic::AtomicBool,review:bool,
-    compute:Option<&lyra_protocol::client_link::Handle>,native_checks:bool,
+    compute:Option<&lyra_protocol::client_link::Handle>,permissions:super::workspace_policy::Permissions,
+    terminal_scope:super::workspace_policy::TerminalScope,
     run:impl FnOnce(&mut Workspace<'_>)->io::Result<T>,
 )->io::Result<T>{
     admission.check()?;check_compute(compute)?;
     if validate_root(root)?!=root{return Err(invalid("Saved workspace path changed"))}
-    let native_backend=if native_checks{
+    let native_backend=if permissions.terminal.available(){
         super::sandbox::Policy::new(root,Vec::new())?;
         Some(super::sandbox::backend()?)
     }else{None};
     let root_guard=pinned.duplicate(root)?;
     let mut workspace=Workspace{root,root_guard,versions:FileVersions::default(),claims:Some(FileClaims::new(lease.clone())),lease:Some(lease),
-        native_backend,compute,disconnected:stop,admission,mode:Some(review),agent_context:None,mcp_run:None};
+        native_backend,permissions,terminal_scope,terminal:None,compute,disconnected:stop,admission,mode:Some(review),agent_context:None,mcp_run:None};
     workspace.check()?;
     run(&mut workspace)
 }

@@ -2,6 +2,7 @@
 use std::path::{Path, PathBuf};
 
 pub mod command;
+pub mod terminal;
 pub mod skills;
 pub mod mcp_settings;
 pub mod data_paths;

@@ -17,7 +17,7 @@ struct Prepared{
     provider:&'static str,model:String,
 }
 #[derive(Clone,Copy,Default)]
-pub(super) struct Capabilities{pub work:bool,pub review:bool,pub mcp:bool,pub native_checks:bool,pub group_context:bool,pub code_mode:bool}
+pub(super) struct Capabilities{pub work:bool,pub review:bool,pub mcp:bool,pub native_checks:bool,pub group_context:bool,pub code_mode:bool,pub deny_write:bool,pub deny_delete:bool}
 impl Prepared{
     fn new(provider:&'static str,model:&str,context_tokens:u32,instructions:&str)->io::Result<Self>{
         if model.trim().is_empty()||model.len()>512||model.chars().any(char::is_control)
@@ -60,7 +60,9 @@ impl Prepared{
             .env("LYRA_PI_CLIENT_CODE_MODE",if cap.work&&!cap.review&&cap.code_mode{"1"}else{"0"})
             .env("LYRA_PI_NATIVE_CHECKS",if cap.work&&cap.native_checks{"1"}else{"0"})
             .env("LYRA_PI_NATIVE_BUILDS","0")
-            .env("LYRA_PI_PREPARE_WRITE",if cap.work&&!cap.review{"1"}else{"0"})
+            .env("LYRA_PI_PREPARE_WRITE",if cap.work&&!cap.review&&!cap.deny_write{"1"}else{"0"})
+            .env("LYRA_PI_CLIENT_DENY_WRITE",if cap.deny_write{"1"}else{"0"})
+            .env("LYRA_PI_CLIENT_DENY_DELETE",if cap.deny_delete||cap.deny_write{"1"}else{"0"})
             .env("LYRA_MESSAGE_ORIGIN","user")
             .env("LYRA_CHAT_MODEL",&self.model)
             .args(["--provider",self.provider,"--model",self.model.as_str(),"--mode","rpc",
@@ -371,14 +373,16 @@ fn allowed_tool(name:&str,cap:Capabilities)->bool{
         "lyra_codemode"=>!cap.review&&cap.code_mode,
         "read_group_context"=>cap.group_context,
         "update_group_context"=>cap.group_context&&!cap.review,
-        "write"|"edit"|"mkdir"|"delete"|"prepare_write"=>!cap.review,
+        "write"|"edit"|"mkdir"|"prepare_write"=>!cap.review&&!cap.deny_write,
+        "delete"=>!cap.review&&!cap.deny_write&&!cap.deny_delete,
         "list_mcp_tools"|"call_mcp_tool"=>!cap.review&&cap.mcp,
-        "run_sandboxed_check"=>cap.native_checks,
+        "run_sandboxed_check"|"terminal_exec"|"terminal_poll"|"terminal_read"|"terminal_list"|"terminal_stop"|"terminal_forget"=>cap.native_checks,
+        "terminal_stdin"=>cap.native_checks&&!cap.review,
         _=>false,
     }
 }
 fn effectful_tool(name:&str)->bool{
-    matches!(name,"write"|"edit"|"mkdir"|"delete"|"update_group_context"|"call_mcp_tool"|"run_sandboxed_check")
+    matches!(name,"write"|"edit"|"mkdir"|"delete"|"update_group_context"|"call_mcp_tool"|"run_sandboxed_check"|"terminal_exec"|"terminal_stdin"|"terminal_stop"|"terminal_forget")
 }
 fn file_mutation(name:&str)->bool{matches!(name,"write"|"edit"|"mkdir"|"delete"|"update_group_context")}
 fn effect_fingerprint(name:&str,args:&Value)->io::Result<[u8;32]>{
@@ -473,7 +477,7 @@ impl TurnGuard{
             _=>return Err(invalid("Unconfirmed Pi tool round: missing or unsuccessful assistant outcome")),
         }
         let has=|names:&[&str]|batch.values().any(|(name,_)|names.contains(&name.as_str()));
-        if batch.len()!=1&&has(&["finish_task","call_mcp_tool","run_sandboxed_check","lyra_codemode"]){
+        if batch.len()!=1&&has(&["finish_task","call_mcp_tool","run_sandboxed_check","lyra_codemode","terminal_exec","terminal_stdin","terminal_stop","terminal_poll","terminal_read","terminal_list","terminal_forget"]){
             return Err(reject_batch("Completion, MCP, native checks and Code Mode require separate tool rounds"))
         }
         if has(&["prepare_write"])&&has(&["write","edit"]){
@@ -1067,6 +1071,13 @@ mod tests{
     fn tool_rpc(id:&str,name:&str,mut args:Value)->Value{
         args["tool"]=json!(name);args["tool_call_id"]=json!(id);
         json!({"title":"lyra:remote-file","placeholder":args.to_string()})
+    }
+    #[test]fn client_file_locks_hide_and_reject_mutating_tools(){
+        let cap=Capabilities{work:true,deny_delete:true,..Default::default()};
+        assert!(allowed_tool("write",cap));assert!(!allowed_tool("delete",cap));
+        let read_only=Capabilities{deny_write:true,..cap};
+        for name in ["write","edit","mkdir","prepare_write","delete"]{assert!(!allowed_tool(name,read_only));}
+        assert!(allowed_tool("read",read_only));assert!(allowed_tool("ls",read_only));
     }
     #[test]fn client_tool_round_requires_matching_confirmed_unique_call(){
         let cap=Capabilities{work:true,..Default::default()};

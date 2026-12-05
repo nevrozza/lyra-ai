@@ -10,8 +10,9 @@ fn denied(message: impl Into<String>) -> io::Error {
 
 pub fn backend() -> io::Result<&'static str> {
     #[cfg(unix)]
-    if unsafe { libc::geteuid() } == 0 {
-        return Err(denied("SANDBOX_UNAVAILABLE: use an unprivileged workspace account"));
+    if unsafe { libc::getuid() == 0 || libc::geteuid() == 0
+        || libc::getuid() != libc::geteuid() || libc::getgid() != libc::getegid() } {
+        return Err(denied("SANDBOX_UNAVAILABLE: use a non-root workspace account without set-ID privileges"));
     }
     #[cfg(target_os = "macos")]
     if Path::new("/usr/bin/sandbox-exec").is_file() { return Ok("seatbelt"); }
@@ -301,11 +302,36 @@ fn platform_command(workspace: &Path, scratch: &Path, script: &str, roots: &[Pat
 (deny default)
 (allow process-exec)
 (allow process-fork)
+; Privileged system helpers are unnecessary for project builds. This is
+; defense in depth: the default-deny filesystem and IPC policy remains
+; the boundary regardless of executable name.
+(deny process-exec
+    (literal "/usr/bin/sudo")
+    (literal "/usr/bin/su")
+    (literal "/usr/bin/login")
+    (literal "/usr/bin/newgrp")
+    (literal "/usr/bin/passwd")
+    (literal "/usr/libexec/authopen")
+    (literal "/usr/libexec/security_authtrampoline"))
 (allow signal (target same-sandbox))
 (allow process-info* (target same-sandbox))
 (allow sysctl-read)
 (allow file-read-metadata)
+; Executable mappings and the root directory entry are required by dyld.
+; Mapping permission is limited to the same project/scratch/toolchain roots
+; already exposed for reading. It never grants file writes or host IPC.
+(allow file-map-executable
+    (subpath (param "WORKSPACE"))
+    (subpath (param "SCRATCH"))
+    (subpath "/System")
+    (subpath "/usr")
+    (subpath "/bin")
+    (subpath "/sbin")
+    (subpath "/opt/homebrew")
+    (subpath "/Library/Developer")
+    (subpath "/private/var/db/dyld"))
 (allow file-read*
+    (literal "/")
     (subpath (param "WORKSPACE"))
     (subpath (param "SCRATCH"))
     (subpath "/System")
@@ -318,7 +344,8 @@ fn platform_command(workspace: &Path, scratch: &Path, script: &str, roots: &[Pat
     (literal "/private/etc/localtime")
     (literal "/dev/null")
     (literal "/dev/urandom")
-    (literal "/dev/random"))
+    (literal "/dev/random")
+    (literal "/dev/zero"))
 (allow file-write* (subpath (param "SCRATCH")))
 (allow file-write-data (literal "/dev/null"))
 "#;
@@ -352,7 +379,10 @@ fn platform_command(workspace: &Path, scratch: &Path, script: &str, roots: &[Pat
     let mut command = Command::new("/usr/bin/bwrap");
     command.args(["--unshare-all", "--unshare-user", "--disable-userns", "--die-with-parent", "--new-session", "--cap-drop", "ALL",
         "--proc", "/proc", "--dev", "/dev", "--dir", "/etc", "--dir", "/tmp"]);
-    add_seccomp(&mut command)?;
+    // Do not allow setuid executables or file capabilities to grant new
+    // privileges, including when a project contains its own executable.
+    // A host that needs a privileged bubblewrap must fail closed instead.
+    add_seccomp_policy(&mut command, true)?;
     for path in ["/usr", "/bin", "/sbin", "/lib", "/lib64"] {
         if Path::new(path).exists() {
             command.args(["--ro-bind", path, path]);
@@ -380,6 +410,11 @@ fn platform_command(workspace: &Path, scratch: &Path, script: &str, roots: &[Pat
 // and connect entirely (local socketpair remains useful for child IPC).
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub fn add_seccomp(command: &mut Command) -> io::Result<()> {
+    add_seccomp_policy(command,false)
+}
+
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn add_seccomp_policy(command: &mut Command, terminal:bool) -> io::Result<()> {
     use std::{io::{Seek, SeekFrom, Write}, os::fd::AsRawFd};
     #[cfg(target_arch = "x86_64")]
     const ARCH: u32 = 0xc000003e;
@@ -419,6 +454,26 @@ pub fn add_seccomp(command: &mut Command) -> io::Result<()> {
         emit(JEQ, 0, 1, syscall as u32);
         emit(RET, 0, 0, EPERM);
     }
+    if terminal {
+        // Additional hard denials for native terminal descendants. The
+        // namespaces, read-only mounts, minimal /dev, dropped capabilities
+        // and no_new_privs are still required independently of this list.
+        for syscall in [
+            libc::SYS_mount, libc::SYS_umount2, libc::SYS_pivot_root,
+            libc::SYS_chroot, libc::SYS_setns, libc::SYS_unshare,
+            libc::SYS_reboot, libc::SYS_swapon, libc::SYS_swapoff,
+            libc::SYS_init_module, libc::SYS_finit_module, libc::SYS_delete_module,
+            libc::SYS_kexec_load, libc::SYS_ptrace, libc::SYS_process_vm_writev,
+            libc::SYS_process_vm_readv, libc::SYS_open_by_handle_at,
+            libc::SYS_setuid, libc::SYS_setgid, libc::SYS_setreuid, libc::SYS_setregid,
+            libc::SYS_setresuid, libc::SYS_setresgid, libc::SYS_setfsuid, libc::SYS_setfsgid,
+            libc::SYS_setgroups, libc::SYS_capset,
+            libc::SYS_acct, libc::SYS_settimeofday, libc::SYS_clock_settime,
+        ] {
+            emit(JEQ,0,1,syscall as u32);
+            emit(RET,0,0,EPERM);
+        }
+    }
     emit(RET, 0, 0, ALLOW);
     let mut file = tempfile::tempfile()?;
     file.write_all(&filter)?;
@@ -428,6 +483,9 @@ pub fn add_seccomp(command: &mut Command) -> io::Result<()> {
     // in the child; bubblewrap consumes this descriptor during setup.
     unsafe {
         command.pre_exec(move || {
+            if terminal && libc::prctl(libc::PR_SET_NO_NEW_PRIVS,1 as libc::c_ulong,0 as libc::c_ulong,0 as libc::c_ulong,0 as libc::c_ulong)!=0 {
+                return Err(io::Error::last_os_error());
+            }
             if libc::fcntl(file.as_raw_fd(), libc::F_SETFD, 0) < 0 {
                 return Err(io::Error::last_os_error());
             }

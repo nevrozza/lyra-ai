@@ -16,6 +16,7 @@ mod node;
 mod node_access;
 mod launcher;
 mod node_approval;
+mod terminal_session;
 mod workspace_policy;
 mod agent_settings;
 mod mcp_transport;

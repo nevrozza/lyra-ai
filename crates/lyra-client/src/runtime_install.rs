@@ -241,7 +241,7 @@ mod tests{
     use super::*;
     #[test]fn lock_rejects_external_dependencies_and_wrong_versions(){
         let key=format!("node_modules/{PACKAGE}");
-        let mut lock=json!({"packages":{"":{},(key):{"version":"1.2.3","resolved":"https://registry.npmjs.org/pi/-/pi-1.2.3.tgz","integrity":"sha512-test"}}});
+        let mut lock=json!({"packages":{"":{},(key.clone()):{"version":"1.2.3","resolved":"https://registry.npmjs.org/pi/-/pi-1.2.3.tgz","integrity":"sha512-test"}}});
         assert_eq!(verify_lock(&lock,"latest").unwrap(),"1.2.3");
         assert!(verify_lock(&lock,"2.0.0").is_err());
         for resolved in ["file:../project","https://example.org/pi.tgz","https://registry.npmjs.org.evil.test/pi.tgz"]{

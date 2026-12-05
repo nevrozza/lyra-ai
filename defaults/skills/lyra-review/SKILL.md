@@ -5,7 +5,7 @@ description: Independently verify the assembled task and prepare actionable fixe
 
 # Review the assembled change
 
-Review is read-only. Inspect the original acceptance criteria, full relevant diff (including new files), actual callers and tests. Work in bounded chunks. Use `read_review_diff` and file tools; run the applicable standard build and focused checks. Use `inspect_review_resources` before overlapping one build with inspection via `start_background_command`; collect its result with `wait_background_command` before the verdict, otherwise use `run_command`.
+Review is read-only. Inspect the original acceptance criteria, full relevant diff (including new files), actual callers and tests. Work in bounded chunks. Use the advertised read-only file and diff tools; run applicable checks when authorized. On Client Work, if `terminal_exec` is available, collect the actual exit status with `terminal_poll` and only the relevant log pages with `terminal_read`. Respect the offline read-only sandbox and owner approval; report checks that cannot run. On legacy runtimes, use `inspect_review_resources` before overlapping one build with inspection via `start_background_command`; collect its result with `wait_background_command` before the verdict, otherwise use `run_command` if advertised.
 
 For material criteria distinguish confirmed, violated and unverified. Record concrete evidence and the check method. Source inspection can prove some invariants, not rendered appearance or observed runtime behavior. A missing check is not a defect by itself; if essential verification is unavailable, report blocked. Do not edit files or launch fix workers.
 
