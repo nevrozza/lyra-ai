@@ -789,6 +789,7 @@ impl Queue {
     /// Called only by the orchestrator admission path after resolving exact
     /// same-project source message references. No new bytes are uploaded.
     pub(super) fn send_chat_with_image_refs(&self,input:ChatSend,authorized:Result<(),String>,context:Option<super::http::ConversationContext>,role:&str,attachments:Vec<crate::pi_runner::media_store::ImageAsset>)->io::Result<Value>{
+        crate::pi_runner::media_store::validate_delegated_images(&attachments)?;
         self.send_chat_with_manifest(input,authorized,context,role,attachments,&[],None)
     }
     fn send_chat_with_manifest(&self,input:ChatSend,authorized:Result<(),String>,context:Option<super::http::ConversationContext>,role:&str,attachments:Vec<crate::pi_runner::media_store::ImageAsset>,images:&[crate::pi_runner::media_store::UserImage],media_base:Option<&Path>)->io::Result<Value>{
@@ -1564,6 +1565,38 @@ mod tests{
         assert_eq!(terminal["archive_id"],"a".repeat(32));assert_eq!(terminal["archive_task"],work.id);
         assert_eq!(view["turns"][0]["ui_tools"][1]["body"],"next step");
         assert!(!q.snapshot(None,None,true).to_string().contains("final console"));
+    }
+    #[test]fn explicit_delegation_transfers_only_selected_saved_images(){
+        use crate::pi_runner::media_store::{self,UserImage};
+        let dir=tempfile::tempdir().unwrap();
+        let base=tempfile::tempdir().unwrap();
+        let p="a".repeat(32);let source="b".repeat(32);let target="d".repeat(32);
+        let node=format!("api:{}","c".repeat(32));
+        let q=Queue::open(dir.path()).unwrap();
+        q.create_chat(&p,&source,"Source").unwrap();q.create_chat(&p,&target,"Target").unwrap();
+        let send=|chat:&str,request:&str|ChatSend{project_id:p.clone(),chat_id:chat.into(),request_id:request.into(),node_id:node.clone(),model:"test".into(),prompt:"Inspect image".into(),thinking:None};
+        let png="iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=";
+        let images:Vec<UserImage>=serde_json::from_value(json!([{"mime_type":"image/png","data":png}])).unwrap();
+        let assets=media_store::attachment_manifest(&images).unwrap();
+        let id=assets[0].id().to_owned();
+        q.send_chat_with_images(send(&source,"first"),Ok(()),None,"implement",&images,Some(base.path())).unwrap();
+        let granted=BTreeSet::from([p.clone()]);
+        let first=q.claim_api(&node,&granted,&["test".into()],|_,_|true).unwrap().unwrap();
+        q.record_cancelled(&first.id,&node).unwrap();q.clear_progress(&first.id);
+        q.send_chat(send(&target,"plain"),Ok(())).unwrap();
+        let plain=q.claim_api(&node,&granted,&["test".into()],|_,_|true).unwrap().unwrap();
+        assert!(q.worker_image_catalog(&p,&plain.id,Some(&id)).unwrap().is_empty());
+        q.record_cancelled(&plain.id,&node).unwrap();q.clear_progress(&plain.id);
+        assert!(q.send_chat_with_image_refs(send(&target,"shared"),Err("denied".into()),None,"implement",assets.clone()).is_err());
+        let shared=q.send_chat_with_image_refs(send(&target,"shared"),Ok(()),None,"implement",assets.clone()).unwrap();
+        let task=shared["turns"].as_array().unwrap().last().unwrap()["task_id"].as_str().unwrap().to_owned();
+        assert!(q.send_chat_with_image_refs(send(&target,"shared"),Ok(()),None,"implement",assets).is_ok());
+        assert!(q.send_chat(send(&target,"shared"),Ok(())).is_err());
+        let work=q.claim_api(&node,&granted,&["test".into()],|_,_|true).unwrap().unwrap();
+        assert_eq!(work.id,task);assert!(work.prompt.contains(&id));
+        assert_eq!(q.worker_image_catalog(&p,&work.id,Some(&id)).unwrap()[0]["image_id"],id);
+        assert!(q.with_work_image_reference(&p,&work.id,&id,||Ok(())).is_ok());
+        assert!(!shared.to_string().contains(png));
     }
     #[test]fn work_attachments_are_scoped_and_idempotent(){
         use crate::pi_runner::media_store::{self,UserImage};
