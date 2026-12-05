@@ -2,6 +2,8 @@ import {confirmAction} from '../components/confirm';
 import {Switch} from '../components/Switch';
 import {CollapsiblePanel} from '../components/PanelCollapse';
 import {memo,useEffect,useState} from 'react';
+import {useQuery} from '@tanstack/react-query';
+import {CopyAction,formatExecutionDuration} from '../components/MessageMeta';
 import {clientRequest} from './api';
 import {useClientAction} from './state';
 import type {Status,Provider} from './types';
@@ -68,6 +70,36 @@ export function ClientPiRuntime({status}:{status?:Status}){
    {(action.error||runtime?.install?.error)&&<p className="settings-feedback" data-error="true">{action.error||runtime?.install?.error}</p>}
  </CollapsiblePanel>;
 }
+type McpWaitRow={id:number;tool:string;project_id:string;group_id:string;chat_id:string;message_id:string;started_at_ms:number;finished_at_ms:number|null;elapsed_ms:number;timeout_seconds:number|null;outcome:string;calls_in_journal:number};
+type McpWaitJournal={active:McpWaitRow[];recent:McpWaitRow[];untracked:number;history_limit:number};
+const waitLabels:Record<string,string>={waiting:'Ожидание',settled:'Задачи завершены',attention:'Требуется действие',timeout:'Таймаут ожидания',request_dropped:'Запрос прерван',error:'Ошибка вызова'};
+const waitDate=(ms:number)=>new Date(ms).toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit',second:'2-digit'});
+function McpWaitDiagnostics({available}:{available:boolean}){
+ const [open,setOpen]=useState(false);
+ const query=useQuery({queryKey:['client-owner','mcp-waits'],enabled:open&&available,queryFn:({signal})=>clientRequest<McpWaitJournal>('/local/mcp-waits',undefined,signal),refetchInterval:open&&available?1000:false,retry:false,gcTime:0});
+ const data=available&&!query.isError?query.data:undefined;
+ function row(wait:McpWaitRow){
+  const target=wait.group_id||[wait.chat_id,wait.message_id].filter(Boolean).join(' / ');
+  return <div key={wait.id} className="client-mcp-wait-row">
+   <div className="client-mcp-wait-heading"><code>{wait.tool}</code><span className="client-mcp-wait-state" data-outcome={wait.outcome}>{waitLabels[wait.outcome]??wait.outcome}</span></div>
+   <div className="secondary client-mcp-wait-target" title={wait.project_id+' / '+target}>Проект: {wait.project_id||'—'} · {wait.group_id?'Группа':'Чат / сообщение'}: {target||'—'}</div>
+   <div className="client-mcp-wait-metrics"><span>Начало <strong>{waitDate(wait.started_at_ms)}</strong></span>{wait.finished_at_ms!=null&&<span>Конец <strong>{waitDate(wait.finished_at_ms)}</strong></span>}<span>Прошло <strong>{formatExecutionDuration(wait.elapsed_ms)}</strong></span><span>Таймаут <strong>{wait.timeout_seconds==null?'—':wait.timeout_seconds+' с'}</strong></span><span>Вызовов в журнале <strong>{wait.calls_in_journal}</strong></span></div>
+  </div>;
+ }
+ return <details className="client-mcp-waits" open={open} onToggle={e=>setOpen(e.currentTarget.open)}>
+  <summary>Диагностика ожиданий MCP{data?' · '+data.active.length+' активных':''}</summary>
+  {open&&<div className="client-mcp-waits-body">
+   <p className="secondary">Показывает вызовы await_chat_group и await_chat_message на стороне Client. Запрос прерван — сервер прекратил его обработку до результата; причина не всегда известна. Завершение вызова не подтверждает доставку ответа оркестратору. Журнал хранится в памяти до перезапуска, без промптов, ответов и токенов авторизации.</p>
+   {!available?<p className="secondary">Client недоступен.</p>:query.isError?<p className="settings-feedback" data-error="true">{query.error.message}</p>:!data?<p className="secondary">Загрузка…</p>:<>
+    <div className="client-mcp-wait-heading"><strong>Активные · {data.active.length}</strong><CopyAction text={JSON.stringify(data,null,2)} label="Скопировать диагностику MCP"/></div>
+    {data.untracked>0&&<p className="secondary">Пропущено вызовов из-за лимита активных записей: {data.untracked}</p>}
+    {data.active.length?data.active.map(row):<p className="secondary">Активных ожиданий нет.</p>}
+    <strong>Последние вызовы · {data.recent.length} из {data.history_limit}</strong>
+    {data.recent.length?<div className="client-mcp-wait-history">{data.recent.map(row)}</div>:<p className="secondary">Журнал пока пуст.</p>}
+   </>}
+  </div>}
+ </details>;
+}
 export function ClientMcp({status}:{status?:Status}){
   const [config,setConfig]=useState('');
   const [error,setError]=useState('');
@@ -97,5 +129,6 @@ export function ClientMcp({status}:{status?:Status}){
     </div>
     {copyState==='failed'&&<label className="secondary">Не удалось скопировать автоматически. Скопируй адрес вручную:<input aria-label="Адрес боковой панели" readOnly value={sidebarUrl} onFocus={e=>e.currentTarget.select()}/></label>}
     {error&&<p className="settings-feedback" data-error="true">{error}</p>}
+    <McpWaitDiagnostics available={!!status}/>
   </div></section>;
 }
