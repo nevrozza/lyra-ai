@@ -177,7 +177,7 @@ async fn serve(
                             refresh_preview(&runtime,snapshot.id,&pending,&mut preview,observer.as_ref(),true).await;
                             active = Some((snapshot.id, pending, lock,preview));
                             if revoked(){let _=runtime.stop(snapshot.id);return Err(invalid("Terminal workspace revoked during launch"))}
-                            let mut value=serde_json::to_value(snapshot)?;
+                            let mut value=serde_json::to_value(&snapshot)?;
                             value["workspace_writable"]=json!(workspace_writable);value["isolated_network"]=json!(isolated_network);
                             if publication.is_some(){value["published_address"]=json!(runtime.published_address(snapshot.id).map(|a|a.to_string()));}
                             Ok(value)
