@@ -47,9 +47,8 @@ jobs:
       - run: cargo +stable test --locked -p lyra-client completed_terminal_archive_survives_queue_restart_and_chat_delete_is_scoped
       - run: cargo +stable test --locked -p lyra-client legacy_projects_keep_existing_permissions
       - run: cargo +stable test --locked -p lyra-client registry_additional_roots_reject_overlap_and_duplicate_identity
-      - run: cargo +stable test --locked -p lyra-client root_selection_is_advertised_only_for_multi_root_work
-      - run: cargo +stable test --locked -p lyra-client approved_root_selection_is_pinned_and_reversible
-      - run: cargo +stable test --locked -p lyra-client root_switch_is_standalone_and_replays_are_root_scoped
+      - run: cargo +stable test --locked -p lyra-client approved_roots_are_independent
+      - run: cargo +stable test --locked -p lyra-client multi_root_paths_distinguish_replays_without_selection
       - run: cargo +stable test --locked -p lyra-client approval_wait_returns_without_settling_worker
       - run: cargo +stable test --locked -p lyra-client client_file_locks_hide_and_reject_mutating_tools
       - if: runner.os == 'Linux'
