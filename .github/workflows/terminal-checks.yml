@@ -29,7 +29,7 @@ jobs:
         working-directory: frontend
       - run: npm run build
         working-directory: frontend
-      - run: node --experimental-strip-types --test tests/orchestrator-labels.test.mjs tests/client-work-timeline.test.mjs tests/mcp-config.test.mjs tests/mcp-form.test.mjs tests/pi-guarded-images.test.mjs tests/client-api-paths.test.mjs
+      - run: node --experimental-strip-types --test tests/orchestrator-labels.test.mjs tests/client-work-timeline.test.mjs tests/mcp-config.test.mjs tests/mcp-form.test.mjs tests/pi-guarded-images.test.mjs tests/client-api-paths.test.mjs tests/work-attachments.test.mjs
         working-directory: frontend
       # Test the same pinned Photon WASM package used by the Pi runtime.
       # Test-only install after the regular locked frontend build/tests;
@@ -53,6 +53,7 @@ jobs:
       - run: cargo +stable test --locked -p lyra-client mcp_runtime::tests
       - run: cargo +stable test --locked -p lyra-client mcp_transport::tests
       - run: cargo +stable test --locked -p lyra-client media_store::tests
+      - run: cargo +stable test --locked -p lyra-client work_attachments_are_scoped_and_idempotent
       - run: cargo +stable test --locked -p lyra-workspace large_scoped_images_are_read_only_and_non_image_limit_is_unchanged
       - run: cargo +stable test --locked -p lyra-client work_image_reference_is_scoped_to_live_and_saved_task
       - run: cargo +stable test --locked -p lyra-client worker_image_catalog_only_sees_current_and_earlier_same_chat_turns
