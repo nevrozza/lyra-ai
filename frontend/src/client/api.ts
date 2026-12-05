@@ -1,4 +1,5 @@
 import { ApiError } from '../api/read';
+import type {ImageScope} from '../api/types';
 import {clientPathAllowed} from './api-paths';
 export {clientPathAllowed} from './api-paths';
 
@@ -67,8 +68,8 @@ async function ownerResponse(path:string,{body,signal,etag}:{body?:unknown;signa
   if(!response.ok)throw new ApiError(response.status,response.status===401?'Сессия владельца устарела. Войди с новым кодом из трея.':(await response.text())||'HTTP '+response.status);
   return response;
 }
-export async function clientWorkImage(scope:{project_id:string;task_id:string},asset:{id:string;mime_type:string;byte_size:number},signal:AbortSignal):Promise<Blob>{
-  const response=await ownerResponse('/local/work-image',{body:{...scope,image_id:asset.id},signal});
+export async function clientWorkImage(scope:ImageScope,asset:{id:string;mime_type:string;byte_size:number},signal:AbortSignal):Promise<Blob>{
+  const response=await ownerResponse('task_id' in scope?'/local/work-image':'/local/chat-image',{body:{...scope,image_id:asset.id},signal});
   const mime=response.headers.get('x-lyra-image-type');
   if(mime!==asset.mime_type||!['image/png','image/jpeg','image/webp','image/gif'].includes(mime??'')||response.headers.get('content-type')!=='application/octet-stream')throw new Error('Некорректный формат изображения.');
   if(!Number.isSafeInteger(asset.byte_size)||asset.byte_size<=0||asset.byte_size>32*1024*1024)throw new Error('Некорректный размер изображения.');
