@@ -51,7 +51,7 @@ struct Chat{id:String,project:String,name:String,turns:Vec<Turn>}
 #[serde(deny_unknown_fields)]
 struct Data{chats:Vec<Chat>}
 struct State{data:Data,active:BTreeMap<String,Arc<AtomicBool>>,storage_failed:bool}
-pub(super) struct Chats{path:PathBuf,state:Mutex<State>}
+pub(super) struct Chats{path:PathBuf,media_base:PathBuf,state:Mutex<State>}
 struct Run{started:std::time::Instant,project:String,chat:String,request:String,model:String,thinking:Option<String>,sequence:u64,previous_completed:bool,messages:Vec<Value>,image_attachments:Vec<ImageAsset>,image_quality:Option<ChatImageQuality>,stop:Arc<AtomicBool>}
 enum Adapter{Api(Reservation,lyra_workspace::pi_runtime::Runtime),Compute(Handle,lyra_workspace::pi_runtime::Runtime),Webui(Arc<super::webui_session::Reservation>,lyra_workspace::pi_runtime::Runtime)}
 fn text_node(id:&str)->bool{task_queue::node_id(id)||super::webui_session::webui_node(id)}
@@ -174,7 +174,8 @@ impl Chats{
         Ok(())
     }
     pub(super) fn node_active(&self,node:&str)->bool{busy_node(&self.state.lock().expect("text chats"),node)}
-    pub(super) fn open(base:&Path)->io::Result<Self>{
+    pub(super) fn open(base:&Path)->io::Result<Self>{Self::open_with_media(base,base)}
+    pub(super) fn open_with_media(base:&Path,media_base:&Path)->io::Result<Self>{
         let path=base.join("client-text-chats.json");
         let mut data:Data=match fs::symlink_metadata(&path){
             Ok(meta)=>{
@@ -193,7 +194,15 @@ impl Chats{
             if turn.status==Phase::Running{turn.status=Phase::Interrupted;turn.error=Some("Client stopped during generation; request will not be replayed".into());recovered=true;}
         }
         if recovered{save(&path,&data)?;}
-        Ok(Self{path,state:Mutex::new(State{data,active:BTreeMap::new(),storage_failed:false})})
+        Ok(Self{path,media_base:media_base.to_path_buf(),state:Mutex::new(State{data,active:BTreeMap::new(),storage_failed:false})})
+    }
+    pub(super) fn mark_media_references(&self,projects:&BTreeSet<String>,refs:&mut media_store::MediaReferences)->io::Result<()>{
+        let state=self.state.lock().map_err(|_|invalid("Chat history unavailable"))?;
+        if state.storage_failed||!state.active.is_empty(){return Err(invalid("Chat history is active or unavailable"))}
+        for chat in state.data.chats.iter().filter(|c|projects.contains(&c.project)){
+            for turn in &chat.turns{media_store::mark_assets(refs,&chat.project,&turn.image_attachments)?;}
+        }
+        Ok(())
     }
     fn commit(&self,state:&mut State,next:Data)->io::Result<()>{
         if state.storage_failed{return Err(invalid("Text chat storage failed; restart Client and inspect history"))}
@@ -204,7 +213,7 @@ impl Chats{
         view(&self.state.lock().expect("text chats"),project,id)
     }
     pub(super) fn read_chat_image(&self,project:&str,id:&str,request:&str,asset:&str)->io::Result<(&'static str,Vec<u8>)>{
-        self.with_chat_image_reference(project,id,request,asset,||media_store::read_asset(self.path.parent().ok_or_else(||invalid("Invalid chat storage path"))?,project,asset))
+        self.with_chat_image_reference(project,id,request,asset,||media_store::read_asset(&self.media_base,project,asset))
     }
     fn with_chat_image_reference<T>(&self,project:&str,id:&str,request:&str,asset:&str,read:impl FnOnce()->io::Result<T>)->io::Result<T>{
         if !identity(project)||!identity(id)||!request_id(request){return Err(invalid("Invalid Chat image scope"))}
@@ -268,7 +277,7 @@ impl Chats{
         // Store the originals before the durable receipt; no request is
         // admitted on partial storage failure. Pixels never enter chat JSON.
         if !images.is_empty(){
-            media_store::save_attachments(self.path.parent().ok_or_else(||invalid("Invalid chat storage path"))?,&input.project_id,images)?;
+            media_store::save_attachments(&self.media_base,&input.project_id,images)?;
         }
         // Durable receipt before any network request; no retry on restart.
         self.commit(&mut s,next)?;
@@ -413,7 +422,9 @@ mod tests{
         assert_eq!(Chats::open(other.path()).unwrap().read(&target,Some(&new_chat)).unwrap()["turns"][0]["request_id"],"one");
     }
     #[test]fn chat_image_receipts_preserve_originals_scope_and_quality(){
-        let dir=tempfile::tempdir().unwrap();let c=Chats::open(dir.path()).unwrap();
+        let dir=tempfile::tempdir().unwrap();
+        let legacy=crate::private_child(dir.path(),"projects").unwrap();
+        let c=Chats::open(&legacy).unwrap();
         let p="a".repeat(32);let id="b".repeat(32);let other="d".repeat(32);
         c.create(&p,&id,"Conversation").unwrap();c.create(&p,&other,"Other").unwrap();
         let png="iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=";
@@ -433,8 +444,12 @@ mod tests{
         assert!(c.read_chat_image(&p,&id,"other",asset).is_err());
         c.finish(&run.unwrap(),Err(invalid("test complete")),false).unwrap();
         drop(c);
-        let c=Chats::open(dir.path()).unwrap();
+        let c=Chats::open_with_media(&legacy,dir.path()).unwrap();
         assert!(c.read_chat_image(&p,&id,"one",asset).is_ok());
+        assert_eq!(media_store::chat_prompt_images(dir.path(),&p,&assets).unwrap()[0]["data"],png);
+        let mut refs=media_store::MediaReferences::new();
+        c.mark_media_references(&BTreeSet::from([p.clone()]),&mut refs).unwrap();
+        assert!(refs[&p].contains(asset));
         c.delete_history(&p,&BTreeSet::from([id.clone()]),false).unwrap();
         assert!(c.read_chat_image(&p,&id,"one",asset).is_err());
     }

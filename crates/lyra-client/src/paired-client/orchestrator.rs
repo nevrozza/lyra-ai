@@ -69,6 +69,18 @@ fn save_sessions(path:&std::path::Path,sessions:&Sessions)->std::io::Result<()>{
     lyra_workspace::storage::write_json(path,sessions)
 }
 static SESSIONS:LazyLock<Mutex<Result<Sessions,String>>>=LazyLock::new(||Mutex::new(load_sessions(&store_path()).map_err(|e|e.to_string())));
+pub(super) fn mark_media_references(base:&std::path::Path,projects:&BTreeSet<String>,refs:&mut media_store::MediaReferences)->std::io::Result<()>{
+    // Do not initialize the live LazyLock just to inspect startup history.
+    let sessions=load_sessions(&base.join("orchestrator-chats.json"))?;
+    for (key,session) in &sessions{
+        let (project,chat)=key.split_once('/').ok_or_else(||std::io::Error::other("Invalid saved orchestrator identity"))?;
+        if !valid_chat(chat){return Err(std::io::Error::other("Invalid saved orchestrator chat"))}
+        if projects.contains(project){
+            for turn in &session.turns{media_store::mark_json_assets(refs,project,turn.get("image_attachments"))?;}
+        }
+    }
+    Ok(())
+}
 fn summaries(sessions:&Sessions,project:&str)->Value{
     let prefix=format!("{project}/");
     let mut rows=sessions.iter().filter_map(|(key,s)|{
@@ -674,6 +686,18 @@ mod tests{
         advertise_visual_reader(&mut list,true);assert_eq!(list["tools"][0]["name"],"read_orchestrator_image");
         assert!(scoped("read_orchestrator_image",&json!({"client_project_id":project}),&project));
         assert!(!scoped("read_orchestrator_image",&json!({"client_project_id":"foreign"}),&project));
+    }
+    #[test]fn orchestrator_cleanup_marks_saved_attachments_without_running_session(){
+        let dir=tempfile::tempdir().unwrap();
+        let project="a".repeat(32);let id="b".repeat(64);
+        let mut sessions=Sessions::new();
+        let mut session=Session::default();
+        session.turns.push(json!({"id":"one","image_attachments":[{"id":id,"mime_type":"image/png","byte_size":42}]}));
+        sessions.insert(chat_key(&project,"00000000-0000-0000-0000-000000000001"),session);
+        save_sessions(&dir.path().join("orchestrator-chats.json"),&sessions).unwrap();
+        let mut refs=media_store::MediaReferences::new();
+        mark_media_references(dir.path(),&BTreeSet::from([project.clone()]),&mut refs).unwrap();
+        assert!(refs[&project].contains(&id));
     }
     #[test]fn orchestrator_attachments_are_scoped_and_schema_uses_ids(){
         let id="a".repeat(64);

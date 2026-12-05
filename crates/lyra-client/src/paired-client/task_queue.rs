@@ -605,6 +605,30 @@ impl Queue {
             *lock=next;self.revision.send_modify(|n|*n=n.wrapping_add(1));}
         Ok(result)
     }
+    /// Called only during startup before any task can claim or publish.
+    pub(super) fn mark_media_references(&self,projects:&BTreeSet<String>,refs:&mut crate::pi_runner::media_store::MediaReferences)->io::Result<()>{
+        use crate::pi_runner::media_store::{mark_assets,mark_tool_images};
+        let data=self.data.lock().map_err(|_|invalid("Queue unavailable"))?;
+        let live=self.live.lock().map_err(|_|invalid("Live progress unavailable"))?;
+        if !live.is_empty()||data.batches.iter().any(|b|b.tasks.iter().any(|t|t.phase==Phase::Running)){
+            return Err(invalid("Media cleanup requires startup before execution"))
+        }
+        // Archived chats remain authoritative. Delegated attachments are
+        // independent references even if the source chat was deleted.
+        for chat in data.chats.iter().filter(|c|projects.contains(&c.project)){
+            for turn in &chat.turns{mark_assets(refs,&chat.project,&turn.image_attachments)?;}
+        }
+        let started=std::time::Instant::now();
+        for batch in data.batches.iter().filter(|b|projects.contains(&b.input.client_project_id)){
+            for task in &batch.tasks{
+                if started.elapsed()>std::time::Duration::from_secs(5){return Err(invalid("Media history scan budget exceeded; cleanup skipped"))}
+                mark_tool_images(refs,&batch.input.client_project_id,&task.ui_tools)?;
+                let saved=read_history(&self.history_dir,&task.id)?;
+                mark_tool_images(refs,&batch.input.client_project_id,&saved.ui_tools)?;
+            }
+        }
+        Ok(())
+    }
     pub(super) fn subscribe(&self)->watch::Receiver<u64>{self.revision.subscribe()}
     #[cfg(test)]
     fn enqueue(&self,input:BatchInput)->io::Result<Value>{self.enqueue_allowed(input,|_|true)}
@@ -1788,6 +1812,15 @@ mod tests{
         assert_eq!(q.worker_image_catalog(&p,&work.id,Some(&id)).unwrap()[0]["image_id"],id);
         assert!(q.with_work_image_reference(&p,&work.id,&id,||Ok(())).is_ok());
         assert!(!shared.to_string().contains(png));
+        q.record_cancelled(&work.id,&node).unwrap();q.clear_progress(&work.id);
+        // Deleting the source must not release the delegated original.
+        q.delete_history(&p,&BTreeSet::from([source]),&BTreeSet::new(),false).unwrap();
+        let mut refs=media_store::MediaReferences::new();
+        q.mark_media_references(&granted,&mut refs).unwrap();
+        assert!(refs[&p].contains(&id));
+        q.delete_history(&p,&BTreeSet::from([target]),&BTreeSet::new(),false).unwrap();
+        refs.clear();q.mark_media_references(&granted,&mut refs).unwrap();
+        assert!(!refs.get(&p).is_some_and(|ids|ids.contains(&id)));
     }
     #[test]fn work_attachments_are_scoped_and_idempotent(){
         use crate::pi_runner::media_store::{self,UserImage};
@@ -1876,6 +1909,9 @@ mod tests{
         q.record_cancelled(&work.id,&node).unwrap();q.clear_progress(&work.id);
         drop(q);let q=Queue::open(dir.path()).unwrap();
         assert!(q.with_work_image_reference(&p,&work.id,&image,||Ok(())).is_ok());
+        let mut refs=crate::pi_runner::media_store::MediaReferences::new();
+        q.mark_media_references(&BTreeSet::from([p.clone()]),&mut refs).unwrap();
+        assert!(refs[&p].contains(&image));
         let remaining=q.snapshot(Some(&p),None,false);
         for b in remaining.as_array().unwrap(){for t in b["tasks"].as_array().unwrap(){if t["status"]=="queued"{q.cancel(t["id"].as_str().unwrap()).unwrap();}}}
         q.delete_history(&p,&BTreeSet::from([chat]),&BTreeSet::new(),true).unwrap();
