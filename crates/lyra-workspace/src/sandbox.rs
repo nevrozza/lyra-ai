@@ -642,6 +642,14 @@ fn platform_command(_: &Path, _: &Path, _: &str, _: &[PathBuf], _:bool, _:bool, 
 #[cfg(test)]
 mod publication_tests{
     use super::*;
+    #[test]fn lan_rejects_nonprivate_virtual_and_zero_port(){
+        for value in ["127.0.0.1:8080","8.8.8.8:443","169.254.169.254:80","10.0.2.3:53","192.168.1.1:0","100.64.1.1:80"]{
+            assert!(!lan_endpoint_valid(value.parse().unwrap()),"{value}");
+        }
+        for value in ["192.168.1.2:5432","172.16.0.5:8080","10.20.30.40:443"]{
+            assert!(lan_endpoint_valid(value.parse().unwrap()),"{value}");
+        }
+    }
     #[test]fn publication_rejects_wildcard_and_public_interfaces(){
         for ip in ["0.0.0.0","8.8.8.8","169.254.169.254","127.0.0.2","224.0.0.1"]{assert!(!publication_address_valid(ip.parse().unwrap()),"{ip}");}
         for ip in ["127.0.0.1","10.0.0.2","172.16.0.2","192.168.1.2"]{assert!(publication_address_valid(ip.parse().unwrap()),"{ip}");}

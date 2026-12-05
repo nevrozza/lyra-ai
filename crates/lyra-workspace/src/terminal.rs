@@ -758,6 +758,46 @@ PY"#);
         assert_eq!(out.text.trim(),"public-internet-ok");
     }
 
+    #[cfg(target_os="linux")]
+    #[tokio::test]
+    #[ignore = "requires supported native network backend and CI private peer"]
+    async fn native_lan_exact_endpoint_with_no_internet(){
+        // The dedicated Linux CI job provides an actual sibling-network
+        // device with two listening ports, not a localhost mock.
+        let endpoint=std::env::var("LYRA_TEST_LAN_ENDPOINT").expect("LAN fixture endpoint").parse::<std::net::SocketAddrV4>().unwrap();
+        let other_port=endpoint.port()+1;
+        assert!(sandbox::internet_available(),"LAN fixture requires the native network backend");
+        let (_data,_project,mut runtime)=runtime();
+        let script=format!(r#"python3 - <<'PY'
+import socket
+def blocked(address, port):
+    with socket.socket() as sock:
+        sock.settimeout(1)
+        try:
+            sock.connect((address,port))
+        except OSError:
+            return
+        raise AssertionError(('unexpected connection',address,port))
+with socket.create_connection(('{ip}',{port}),timeout=10) as sock:
+    sock.sendall(b'GET / HTTP/1.0\r\nHost: test\r\n\r\n')
+    assert sock.recv(256).startswith(b'HTTP/'), 'allowed LAN did not respond'
+blocked('{ip}',{other_port})
+blocked('1.1.1.1',443)
+blocked('10.0.2.3',53)
+blocked('10.0.2.2',80)
+print('exact-lan-ok')
+PY"#,ip=endpoint.ip(),port=endpoint.port(),other_port=other_port);
+        let policy=sandbox::Policy::default().lan(endpoint).unwrap();
+        let id=runtime.start_native(&script,&policy,Duration::from_secs(40),false).unwrap().id;
+        let s=tokio::time::timeout(Duration::from_secs(45),async{
+            loop{let s=runtime.poll(id).unwrap();if s.status!=Status::Running{break s}tokio::time::sleep(Duration::from_millis(50)).await;}
+        }).await.unwrap();
+        let out=runtime.read(id,Stream::Stdout,0,4096).await.unwrap();
+        let err=runtime.read(id,Stream::Stderr,0,4096).await.unwrap();
+        assert_eq!(s.exit_code,Some(0),"{s:?}; {out:?}; {err:?}");
+        assert_eq!(out.text.trim(),"exact-lan-ok");
+    }
+
     #[test]
     fn rejects_overlapping_private_data() {
         let dir = tempfile::tempdir().unwrap();
