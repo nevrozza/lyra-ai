@@ -83,10 +83,10 @@ pub enum AccessMode {
 }
 pub const MAX_TIMEOUT_SECS: u32 = 600;
 pub const MAX_ARGS_KIB: usize = 16;
-pub const MAX_RESULT_KIB: usize = 1536;
+pub const MAX_RESULT_KIB: usize = 48*1024;
 impl Server {
     pub fn args_limit(&self) -> usize { self.max_args_kib.unwrap_or(8).clamp(1, MAX_ARGS_KIB) * 1024 }
-    pub fn result_limit(&self) -> usize { self.max_result_kib.unwrap_or(1024).clamp(1, MAX_RESULT_KIB) * 1024 }
+    pub fn result_limit(&self) -> usize { self.max_result_kib.unwrap_or(8192).clamp(1, MAX_RESULT_KIB) * 1024 }
     pub fn calls_limit(&self) -> usize { self.max_calls.unwrap_or(64).clamp(1, 512) }
 }
 fn enabled() -> bool {
@@ -289,10 +289,10 @@ mod tests {
         assert_eq!(default.access,AccessMode::AskUser);
         assert_eq!(default.calls_limit(),64);
         assert_eq!(default.args_limit(),8192);
-        assert_eq!(default.result_limit(),1024*1024);
+        assert_eq!(default.result_limit(),8192*1024);
         for access in ["disabled","ask_user","ask_orchestrator","allowed"]{
-            let s:Server=serde_json::from_value(json!({"command":"node","access":access,"maxCalls":512,"maxArgsKib":16,"maxResultKib":1536})).unwrap();
-            assert!(s.validate().is_ok());assert_eq!(s.result_limit(),1536*1024);
+            let s:Server=serde_json::from_value(json!({"command":"node","access":access,"maxCalls":512,"maxArgsKib":16,"maxResultKib":49152})).unwrap();
+            assert!(s.validate().is_ok());assert_eq!(s.result_limit(),48*1024*1024);
         }
         let s:Server=serde_json::from_value(json!({"command":"node","maxCalls":513})).unwrap();
         assert!(s.validate().is_err());
