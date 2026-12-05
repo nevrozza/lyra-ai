@@ -19,7 +19,7 @@ struct Prepared{
     provider:&'static str,model:String,
 }
 #[derive(Clone,Copy,Default)]
-pub(super) struct Capabilities{pub work:bool,pub review:bool,pub mcp:bool,pub native_checks:bool,pub group_context:bool,pub code_mode:bool,pub deny_write:bool,pub deny_delete:bool,pub terminal_long_commands:bool,pub terminal_isolated_network:bool,pub terminal_publication:bool,pub terminal_internet:bool,pub terminal_lan:bool,pub multi_root:bool}
+pub(super) struct Capabilities{pub work:bool,pub review:bool,pub mcp:bool,pub native_checks:bool,pub group_context:bool,pub code_mode:bool,pub deny_write:bool,pub deny_delete:bool,pub terminal_long_commands:bool,pub terminal_isolated_network:bool,pub terminal_publication:bool,pub terminal_internet:bool,pub terminal_lan:bool,pub multi_root:bool,pub image_input:bool}
 impl Prepared{
     fn new(provider:&'static str,model:&str,context_tokens:u32,instructions:&str)->io::Result<Self>{
         if model.trim().is_empty()||model.len()>512||model.chars().any(char::is_control)
@@ -48,11 +48,24 @@ impl Prepared{
         Ok(Self{_stage:stage,stage:root,cwd,config,extension,system,provider,model:model.into()})
     }
     fn spawn<'a>(&self,runtime:&'a Runtime,history:Option<&Path>,cap:Capabilities)->io::Result<(Run<'a>,Process)>{
+        if cap.work{
+            // The guarded extension owns quality selection. Do not silently
+            // shrink its high/original results a second time in Pi.
+            let path=self.config.join("settings.json");
+            let mut settings:Value=serde_json::from_slice(&fs::read(&path)?)?;
+            settings["images"]=json!({"autoResize":false});
+            let model_path=self.config.join("models.json");
+            let mut models:Value=serde_json::from_slice(&fs::read(&model_path)?)?;
+            models["providers"][self.provider]["models"][0]["input"]=if cap.image_input{json!(["text","image"])}else{json!(["text"])};
+            fs::write(model_path,serde_json::to_vec(&models)?)?;
+            fs::write(path,serde_json::to_vec(&settings)?)?;
+        }
         let run=Run::new(runtime,&self.stage,&self.cwd,history)?;
         let mut command=run.command();
         command.current_dir(&self.cwd)
             .env("PI_CODING_AGENT_DIR",&self.config)
             .env("LYRA_PI_REMOTE_WORKSPACE","1")
+            .env("LYRA_PI_CLIENT_IMAGE_QUALITY",if cap.work{"1"}else{"0"})
             .env("LYRA_PI_MULTI_ROOT",if cap.work&&cap.multi_root{"1"}else{"0"})
             .env("LYRA_PI_BROKER_PROVIDER",self.provider)
             .env("LYRA_PI_TEXT_ONLY",if cap.work{"0"}else{"1"})
@@ -177,6 +190,8 @@ fn preview_row(id:&str,name:&str,args:&Value)->Value{
         let raw=args.to_string();let (preview,clipped)=preview_text(&raw,if matches!(name,"write"|"edit"){64*1024}else{16384});
         row["preview"]=json!(preview);row["preview_truncated"]=json!(clipped);row["argument_bytes"]=json!(raw.len());
         row["target"]=json!(preview_text(args["path"].as_str().unwrap_or_default(),1024).0);
+    }else if name=="read_image_quality"{
+        row["target"]=json!(args["quality"].as_str().filter(|s|matches!(*s,"preview"|"high"|"original")).unwrap_or_default());
     }else if name=="load_skill"{
         row["target"]=json!(skill_target(args).unwrap_or_default());
     }
@@ -401,6 +416,7 @@ fn call_id(s:&str)->bool{
 fn allowed_tool(name:&str,cap:Capabilities)->bool{
     cap.work&&match name{
         "read"|"ls"|"load_skill"|"finish_task"=>true,
+        "read_image_quality"|"list_work_images"=>true,
         "lyra_codemode"=>!cap.review&&cap.code_mode,
         "read_group_context"=>cap.group_context,
         "update_group_context"=>cap.group_context&&!cap.review,
@@ -634,6 +650,7 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mcp_diagnostics:Option<&s
         publish(&out);
     }
     let mut guard=TurnGuard::default();
+    let mut image_ids=BTreeSet::<String>::new();
     let mut execution_usage=serde_json::Map::new();
     let mut possible_effects=false;
     let mut uncertain_effects=false;
@@ -742,6 +759,19 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mcp_diagnostics:Option<&s
                     let executing_since=std::time::Instant::now();
                     let mut result=if replay_rejected{
                         json!({"ok":false,"error":"REPEATED_TOOL_CALL","message":"Repeated effectful call with the same provider ID and arguments was not executed.","guidance":"Inspect the previous tool result and current file state. Do not replay the old mutation or external action. Continue only with a corrected, necessary operation.","mutation_applied":false})
+                    }else if name=="read_image_quality"{
+                        let mut arguments=args.clone();
+                        if let Some(fields)=arguments.as_object_mut(){fields.remove("tool");fields.remove("tool_call_id");}
+                        match media_store::quality_request(&arguments){
+                            Some((asset,quality)) if image_ids.contains(asset)=>{
+                                match crate::CLIENT_DATA.get().and_then(|base|media_store::quality_result(base,spec.project,asset,quality).ok()){
+                                    Some(value)=>value,
+                                    None=>json!({"ok":false,"error":"Saved image unavailable"}),
+                                }
+                            },
+                            Some(_)=>tools(&event)?,
+                            _=>json!({"ok":false,"error":"Use an exact saved image ID and quality preview, high or original."}),
+                        }
                     }else{tools(&event)?};
                     let execution_ms=executing_since.elapsed().as_millis();
                     // A returned guarded file success or an explicit no-write
@@ -753,16 +783,26 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mcp_diagnostics:Option<&s
                     // Capture originals before the Pi transport's smaller budget.
                     let base=preview_index.and_then(|_|crate::CLIENT_DATA.get()).map(|p|p.as_path());
                     let captured=media_store::prepare_visual_result(base,spec.project,&name,&mut result)?;
+                    for asset in &captured.assets{
+                        image_ids.insert(asset.id().to_owned());
+                    }
+                    // Only trusted image-producing tools use the larger
+                    // private pipe. Tool argument and provider budgets stay bounded.
+                    let result_limit=if matches!(name.as_str(),"read"|"call_mcp_tool"|"read_image_quality"){
+                        media_store::VISUAL_RPC_LIMIT
+                    }else{MAX_TOOL_BYTES};
                     (spec.check)()?;
                     if spec.stop.load(Ordering::Acquire){return Err(io::Error::other(StopRequested))}
-                    if serde_json::to_vec(&result)?.len()>MAX_TOOL_BYTES{return Err(invalid("Pi tool result exceeds transport budget; do not replay"))}
+                    if serde_json::to_vec(&result)?.len()>result_limit{return Err(invalid("Pi tool result exceeds transport budget; do not replay"))}
                     if name=="finish_task"&&result["ok"]==true{guard.finished=true;}
-                    let loop_signal=tool_loop.observe(&name,&args,&result);
+                    let loop_signal=if name=="read"&&result["image"].is_string()&&result["lyra_image_id"].is_string(){
+                        tool_loop.observe(&name,&args,&json!({"ok":true,"image_id":result["lyra_image_id"]}))
+                    }else{tool_loop.observe(&name,&args,&result)};
                     if loop_signal==Signal::Warn||text_warning{
                         if name!="finish_task"{result["loop_warning"]=json!(loop_detector::NOTICE);}
                         text_warning=false;
                     }
-                    if serde_json::to_vec(&result)?.len()>MAX_TOOL_BYTES{return Err(invalid("Pi tool result exceeds transport budget; do not replay"))}
+                    if serde_json::to_vec(&result)?.len()>result_limit{return Err(invalid("Pi tool result exceeds transport budget; do not replay"))}
                     if let Some(i)=preview_index{
                         let row=&mut out.ui_tools[i];row["phase"]=json!("returned");row["status"]=json!(if result["ok"]==true{"ok"}else{"error"});
                         if !replay_rejected{row["execution_ms"]=json!(execution_ms as u64);}

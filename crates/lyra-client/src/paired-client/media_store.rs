@@ -22,6 +22,8 @@ pub(super) struct ImageAsset{
     byte_size:usize,
 }
 
+impl ImageAsset{pub(super) fn id(&self)->&str{&self.id}}
+
 fn invalid(message:&str)->io::Error{io::Error::other(message)}
 fn hex_identity(value:&str,len:usize)->bool{
     value.len()==len&&value.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))
@@ -128,6 +130,8 @@ pub(crate) fn read_asset(base:&Path,project:&str,id:&str)->io::Result<(&'static 
 #[derive(Default)]
 pub(super) struct Capture{
     pub assets:Vec<ImageAsset>,
+    // Positional references: a failed capture must not shift later IDs.
+    sources:Vec<Option<ImageAsset>>,
     pub omitted:bool,
     pub model_omitted:usize,
 }
@@ -142,8 +146,8 @@ pub(super) fn capture(base:Option<&Path>,project:&str,name:&str,result:&Value)->
             out.omitted=true;return
         }
         match base.zip(mime).zip(data).and_then(|((base,mime),data)|store(base,project,mime,data).ok()){
-            Some(asset)=>out.assets.push(asset),
-            None=>out.omitted=true,
+            Some(asset)=>{out.sources.push(Some(asset.clone()));out.assets.push(asset);},
+            None=>{out.sources.push(None);out.omitted=true;},
         }
     };
     if name=="read"&&result.get("image").is_some(){
@@ -160,69 +164,57 @@ pub(super) fn capture(base:Option<&Path>,project:&str,name:&str,result:&Value)->
 }
 
 
-const MODEL_RESULT_BUDGET:usize=1536*1024;
-const MODEL_METADATA_HEADROOM:usize=8192;
-
-/// Capture original bytes before trimming the private Pi RPC. This is not
-/// image resizing: oversized images remain available to the owner, and
-/// the model is explicitly told that it has not received their pixels.
+const MODEL_TEXT_BUDGET:usize=1024*1024;
+/// The large payload remains on the private Client -> Pi pipe; the trusted
+/// extension resizes before returning image blocks to the agent or provider.
+pub(super) const VISUAL_RPC_LIMIT:usize=49*1024*1024;
 pub(super) fn prepare_visual_result(base:Option<&Path>,project:&str,name:&str,result:&mut Value)->io::Result<Capture>{
     use serde_json::json;
     if result["ok"]!=true||!matches!(name,"read"|"call_mcp_tool"){return Ok(Capture::default())}
     let mut captured=capture(base,project,name,result);
     if name=="read"{
-        if result["image"].as_str().is_some_and(|data|data.len()>MODEL_RESULT_BUDGET-MODEL_METADATA_HEADROOM){
-            let fields=result.as_object_mut().expect("guarded image result");
-            if let Some(asset)=captured.assets.first(){fields.insert("image_asset_id".into(),json!(&asset.id));}
-            captured.model_omitted=1;
-            fields.remove("image");
-            fields.remove("mime");
-            fields.insert("image_omitted_from_model".into(),json!(true));
-            fields.insert("text".into(),json!(if captured.assets.is_empty(){
-                "Image exceeds the model transport budget; original could not be saved in Work. Use a smaller authorized image if needed."
-            }else{
-                "Original image saved in Work, but its pixels exceed the model transport budget and were not delivered. Use a smaller authorized preview if needed. Do not claim to have seen the image."
-            }));
+        if result["image"].is_string(){
+            result["lyra_image_id"]=json!(captured.sources.first().and_then(|a|a.as_ref()).map(|a|a.id.as_str()));
+            result["lyra_quality"]=json!("preview");
         }
         return Ok(captured)
     }
     let Some(payload)=result.get_mut("result").and_then(Value::as_object_mut)else{return Ok(captured)};
-    // Remove image bytes before sizing the textual envelope. Keep the
-    // order of admitted images; never convert their base64 into model text.
     let images=payload.remove("images").and_then(|v|match v{Value::Array(a)=>Some(a),_=>None}).unwrap_or_default();
     let original_count=images.len();
-    let base_size=serde_json::to_vec(&result)?.len();
-    if base_size>MODEL_RESULT_BUDGET-MODEL_METADATA_HEADROOM{
+    if serde_json::to_vec(&result)?.len()>MODEL_TEXT_BUDGET{
         let error=result["result"]["is_error"].clone();
         let server=result["server"].clone();
         let tool=result["name"].clone();
         *result=json!({"ok":true,"server":server,"name":tool,"result":{"is_error":error,"result_omitted":true,
             "note":"MCP call completed; non-image result exceeded the model transport budget. Do not replay."}});
     }
-    let mut remaining=(MODEL_RESULT_BUDGET-MODEL_METADATA_HEADROOM).saturating_sub(serde_json::to_vec(&result)?.len());
-    let mut delivered=Vec::new();
-    for image in images{
-        let Some(data)=image["data"].as_str()else{continue};
-        // The MCP normalizer admits only base64 and the four raster MIME
-        // types; its serialized overhead is safely below this allowance.
-        let cost=data.len().saturating_add(256);
-        if delivered.len()>=MAX_RESULT_IMAGES||cost>remaining{continue}
-        remaining-=cost;
-        delivered.push(image);
+    let mut admitted=Vec::new();
+    for (index,mut image) in images.into_iter().take(MAX_RESULT_IMAGES).enumerate(){
+        if !image["data"].is_string(){continue}
+        image["lyra_image_id"]=json!(captured.sources.get(index).and_then(|a|a.as_ref()).map(|a|a.id.as_str()));
+        admitted.push(image);
     }
-    let omitted=original_count-delivered.len();
+    captured.model_omitted=original_count-admitted.len();
     let payload=result["result"].as_object_mut().expect("normalized MCP result");
-    payload.insert("images".into(),json!(delivered));
-    captured.model_omitted=omitted;
-    if omitted>0{
-        payload.insert("images_omitted_from_model".into(),json!(omitted));
-        payload.insert("image_delivery_note".into(),json!(if captured.omitted{
-            "Some images exceeded the model transport budget or could not be stored. Undelivered pixels were not seen. Do not replay this MCP call."
-        }else{
-            "Originals are saved in Work; some images exceeded the model transport budget. Undelivered pixels were not seen. Do not replay this MCP call."
-        }));
+    payload.insert("images".into(),json!(admitted));
+    if captured.model_omitted>0{
+        payload.insert("images_omitted_from_model".into(),json!(captured.model_omitted));
     }
     Ok(captured)
+}
+
+pub(crate) fn quality_request(args:&Value)->Option<(&str,&str)>{
+    let fields=args.as_object()?;
+    if fields.keys().any(|k|!matches!(k.as_str(),"image_id"|"quality")){return None}
+    let id=args["image_id"].as_str().filter(|id|hex_identity(id,64))?;
+    let quality=args["quality"].as_str().filter(|s|matches!(*s,"preview"|"high"|"original"))?;
+    Some((id,quality))
+}
+
+pub(super) fn quality_result(base:&Path,project:&str,id:&str,quality:&str)->io::Result<Value>{
+    let (media,bytes)=read_asset(base,project,id)?;
+    Ok(serde_json::json!({"ok":true,"image":STANDARD.encode(bytes),"mime":media,"lyra_image_id":id,"lyra_quality":quality}))
 }
 
 #[cfg(test)]
@@ -266,36 +258,33 @@ mod tests{
         assert_eq!(result["result"]["images"][0]["data"],PNG);
     }
     #[test]
-    fn large_original_is_saved_before_model_budget_is_applied(){
+    fn large_original_reaches_private_resizer_and_can_be_reopened(){
         let base=tempfile::tempdir().unwrap();
         let mut bytes=STANDARD.decode(PNG).unwrap();
         bytes.resize(2*1024*1024,0);
         let encoded=STANDARD.encode(&bytes);
         let mut result=json!({"ok":true,"image":encoded,"mime":"image/png"});
         let capture=prepare_visual_result(Some(base.path()),PROJECT,"read",&mut result).unwrap();
-        assert_eq!(capture.assets.len(),1);
-        assert!(result["image"].is_null());
-        assert_eq!(result["image_omitted_from_model"],true);
-        assert_eq!(capture.model_omitted,1);
-        assert!(result["text"].as_str().unwrap().contains("not delivered"));
-        assert_eq!(read_asset(base.path(),PROJECT,&capture.assets[0].id).unwrap().1,bytes);
+        let id=&capture.assets[0].id;
+        assert_eq!(result["lyra_image_id"].as_str(),Some(id.as_str()));
+        assert_eq!(result["lyra_quality"],"preview");
+        assert_eq!(result["image"],encoded);
+        let full=quality_result(base.path(),PROJECT,id,"original").unwrap();
+        assert_eq!(full["image"],encoded);
+        assert_eq!(full["lyra_quality"],"original");
+        assert!(quality_result(base.path(),OTHER,id,"original").is_err());
     }
     #[test]
-    fn mcp_large_and_small_images_keep_originals_and_deliver_only_fitting_pixels(){
+    fn mcp_image_identity_does_not_shift_when_capture_fails(){
         let base=tempfile::tempdir().unwrap();
-        let mut bytes=STANDARD.decode(PNG).unwrap();
-        bytes.resize(2*1024*1024,0);
         let mut result=json!({"ok":true,"server":"godot","name":"capture","result":{"is_error":false,"text":["frame"],"images":[
-            {"mimeType":"image/png","data":STANDARD.encode(&bytes)},{"mimeType":"image/png","data":PNG}
+            {"mimeType":"image/png","data":"invalid"},{"mimeType":"image/png","data":PNG}
         ]}});
         let capture=prepare_visual_result(Some(base.path()),PROJECT,"call_mcp_tool",&mut result).unwrap();
-        assert_eq!(capture.assets.len(),2);
-        assert_eq!(result["result"]["images"].as_array().unwrap().len(),1);
-        assert_eq!(result["result"]["images"][0]["data"],PNG);
-        assert_eq!(result["result"]["images_omitted_from_model"],1);
-        assert_eq!(capture.model_omitted,1);
-        assert_eq!(result["result"]["text"],json!(["frame"]));
-        assert!(serde_json::to_vec(&result).unwrap().len()<MODEL_RESULT_BUDGET);
+        assert!(capture.omitted);
+        assert_eq!(capture.assets.len(),1);
+        assert!(result["result"]["images"][0]["lyra_image_id"].is_null());
+        assert_eq!(result["result"]["images"][1]["lyra_image_id"],capture.assets[0].id);
     }
     #[test]
     fn oversized_mcp_text_is_bounded_without_replaying(){
@@ -303,7 +292,15 @@ mod tests{
         prepare_visual_result(None,PROJECT,"call_mcp_tool",&mut result).unwrap();
         assert_eq!(result["ok"],true);
         assert_eq!(result["result"]["result_omitted"],true);
-        assert!(serde_json::to_vec(&result).unwrap().len()<MODEL_RESULT_BUDGET);
+        assert!(serde_json::to_vec(&result).unwrap().len()<MODEL_TEXT_BUDGET);
+    }
+    #[test]
+    fn quality_arguments_are_exact_and_bounded(){
+        let id="a".repeat(64);
+        assert!(quality_request(&json!({"image_id":id,"quality":"high"})).is_some());
+        assert!(quality_request(&json!({"image_id":id,"quality":"original","path":"other"})).is_none());
+        assert!(quality_request(&json!({"image_id":"../image","quality":"original"})).is_none());
+        assert!(quality_request(&json!({"image_id":id,"quality":"max"})).is_none());
     }
     #[test]
     fn owner_asset_read_checks_scope_identity_and_integrity(){

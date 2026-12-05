@@ -355,6 +355,7 @@ async fn status(State(state): State<Shared>) -> Result<Json<Value>, ApiError> {
         "access_error": access_error,
         "workspace_access":access,
         "code_mode_enabled":state.agent_settings.code_mode_enabled(),
+        "vision_models":state.agent_settings.vision_models(),
         "native_checks_available":super::sandbox::backend().is_ok(),
         "terminal_isolated_network_available":lyra_workspace::sandbox::isolated_network_available(),
         "terminal_local_socket_only":cfg!(target_os="macos"),
