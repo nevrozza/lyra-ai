@@ -1,8 +1,8 @@
 import type {Catalog,Message,Chat} from '../api/types';
 import {newestFirst,orderedTreeChats} from '../client/project-queue';
 type Turn={request_id:string;mode:'chat'|'work';status:string;model:string;prompt:string;text:string;reasoning:string;error:string;usage?:{prompt_tokens?:number;completion_tokens?:number};tools?:{name:string;phase:string}[]};
-type ChatRow={id:string;name:string;group_id?:string|null;mode:'chat'|'work';status:string;turns:Turn[]};
-type Snapshot={projects:{id:string;name:string;groups:{id:string;name:string}[];chats:ChatRow[]}[];truncated:boolean};
+type ChatRow={creation_order?:number;id:string;name:string;group_id?:string|null;mode:'chat'|'work';status:string;turns:Turn[]};
+type Snapshot={projects:{id:string;name:string;groups:{id:string;name:string;creation_order?:number}[];chats:ChatRow[]}[];truncated:boolean};
 export type MirrorEnvelope={epoch:string;device:string;snapshot:Snapshot};
 export type MirrorProjection={catalog:Catalog;histories:Record<number,Message[]>;active:number;truncated:boolean};
 export function projectMirror(snapshot:Snapshot,ids:Map<string,number>):MirrorProjection{

@@ -17,7 +17,7 @@ import {HistoryDisclosureContext} from '../components/MessageMeta';
 import {LiveChatView,type WatchdogTiming} from '../components/LiveChatView';
 import {CompactPopover} from '../components/CompactPopover';
 import {ClientModelPicker} from './ClientModelPicker';
-import {newestFirst,projectTreeState} from './project-queue';
+import {newestFirst,orderedTreeRoots,projectTreeState} from './project-queue';
 import {confirmAction} from '../components/confirm';
 import {modelLabel,thinkingModeLabel} from '../state/model-label';
 import type {Status} from './types';
@@ -27,8 +27,8 @@ import {CreateProjectDialog,ProjectSettingsDialog} from './Projects';
 type Mode='chat'|'work';
 type ToolActivity={name:string;phase:'generating'|'queued'|'executing'|'returned'};
 type Selection={id:string;mode?:Mode};
-type ChatRow=Selection&{archived?:boolean;name:string;turn_count:number;group_id?:string|null;status?:string|null};
-type Group={id:string;name:string;parallel:boolean;archived?:boolean};
+type ChatRow=Selection&{creation_order?:number;archived?:boolean;name:string;turn_count:number;group_id?:string|null;status?:string|null};
+type Group={creation_order?:number;id:string;name:string;parallel:boolean;archived?:boolean};
 type Turn={mode:Mode;request_id:string;batch_id?:string;prompt:string;task_id?:string;remote_project_id?:number|null;node_id:string;model:string;thinking_mode?:string|null;status:string;phase?:string|null;watchdog?:WatchdogTiming|null;text?:string|null;reasoning?:string;usage?:Record<string,number>|null;finish_reason?:string|null;error?:string|null;result_omitted?:boolean;history_error?:string|null;ui_partial_text?:string;ui_partial_reasoning?:string;duration_ms?:number|null;summary_pending?:boolean;finish_task_accepted?:boolean;ui_summary?:{text?:string;error?:string;truncated?:boolean}|null;ui_tools?:TimelineRow[];progress?:{text:string;reasoning:string;truncated:boolean;phase?:string;watchdog?:WatchdogTiming|null;tools?:ToolActivity[];ui_tools?:TimelineRow[]}};
 type ChatView={project_id:string;chat_id:string|null;chats:ChatRow[];groups?:Group[];turns:Turn[]};
 type Draft={text:string;mode?:Mode;node?:string;model?:string;thinking?:string;request?:{id:string;fingerprint:string};error?:string};
@@ -67,7 +67,7 @@ export function LocalProjectChats({status,visible,compact}:{status?:Status;visib
   const groups=result?.groups??[],chats=result?.chats??[];
   const archived=(c:ChatRow)=>!p.enabled||!!c.archived||!!groups.find(g=>g.id===c.group_id)?.archived;
   const filtered=chats.filter(c=>archived(c)===archiveView);
-  return {chats:filtered,groups:newestFirst(groups.filter(g=>(!p.enabled||!!g.archived)===archiveView||filtered.some(c=>c.group_id===g.id)))};
+  return {chats:filtered,groups:groups.filter(g=>(!p.enabled||!!g.archived)===archiveView||filtered.some(c=>c.group_id===g.id))};
  }
  const projects=newestFirst(allProjects.filter(p=>{
   if(!archiveView)return p.enabled;
@@ -238,8 +238,7 @@ export function LocalProjectChats({status,visible,compact}:{status?:Status;visib
       </div>
       {open&&<div className="client-local-chat-list">
        {treeError&&!result?<small className="settings-feedback" data-error="true">{treeError.message}</small>:!result?<small className="secondary">Загрузка…</small>:<>
-        {newestFirst(chats.filter(c=>!c.group_id)).map(c=>chatRow(p.id,c))}
-        {projectGroups.map(g=>{const members=chats.filter(c=>c.group_id===g.id),expanded=groupOpen(p.id,g.id);return <div className="client-conversation-group" key={g.id}>
+        {orderedTreeRoots(chats,projectGroups).map(root=>{if(root.kind==='chat')return chatRow(p.id,root.chat);const g=root.group,members=chats.filter(c=>c.group_id===g.id),expanded=groupOpen(p.id,g.id);return <div className="client-conversation-group" key={g.id}>
          <div className="react-project-heading client-group-heading"><button type="button" className="react-project-toggle" aria-expanded={expanded} title={g.name} onClick={()=>setGroupOpen(p.id,g.id,!expanded)}><span className="client-tree-label"><TreeIcon kind="group"/><span>{g.name}</span></span><TreeStatus chats={members} expanded={expanded}/><Chevron/></button>
          <ProjectTreeMenu name={g.name} disabled={!status||pending} onAdd={!archiveView?()=>beginCreate({project:p.id,kind:'chat',group:g.id}):undefined}>
           <button type="button" onClick={()=>setContextGroup({project:p.id,id:g.id,name:g.name,readOnly:!p.enabled||!!g.archived})}>CONTEXT.md</button>

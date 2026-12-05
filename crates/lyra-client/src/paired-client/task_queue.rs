@@ -183,7 +183,7 @@ struct Batch {input:BatchInput,tasks:Vec<Task>}
 struct Data {batches:Vec<Batch>,#[serde(default)] chats:Vec<LocalChat>,#[serde(default)] groups:Vec<LocalGroup>,#[serde(default,skip_serializing_if="BTreeSet::is_empty")] deleted_chats:BTreeSet<(String,String)>,#[serde(default,skip_serializing_if="BTreeSet::is_empty")] deleted_groups:BTreeSet<(String,String)>}
 #[derive(Clone,Debug,Deserialize,Serialize)]
 #[serde(deny_unknown_fields)]
-struct LocalGroup{project:String,id:String,name:String,parallel:bool,#[serde(default)] archived:bool,#[serde(default)] context:GroupContext}
+struct LocalGroup{project:String,id:String,name:String,parallel:bool,#[serde(default)] creation_order:u64,#[serde(default)] archived:bool,#[serde(default)] context:GroupContext}
 #[derive(Clone,Debug,Default,Deserialize,Serialize)]
 #[serde(deny_unknown_fields)]
 struct GroupContext{revision:u64,text:String}
@@ -203,7 +203,7 @@ const MAX_CHAT_TURNS:usize=64;
 const CHAT_PREFIX:&str="client-chat-";
 #[derive(Clone,Debug,Deserialize,Serialize)]
 #[serde(deny_unknown_fields)]
-struct LocalChat{id:String,project:String,name:String,#[serde(default)] group_id:Option<String>,#[serde(default)] archived:bool,turns:Vec<LocalTurn>}
+struct LocalChat{id:String,project:String,name:String,#[serde(default)] creation_order:u64,#[serde(default)] group_id:Option<String>,#[serde(default)] archived:bool,turns:Vec<LocalTurn>}
 #[derive(Clone,Debug,Deserialize,Serialize)]
 #[serde(deny_unknown_fields)]
 struct LocalTurn{request_id:String,batch_id:String,prompt:String,#[serde(default)] sequence:u64,#[serde(default)] task_index:usize}
@@ -254,12 +254,18 @@ fn turn_view(data:&Data,c:&LocalChat,t:&LocalTurn,history_dir:&Path)->io::Result
     }
     Ok(row)
 }
+// Both types are persisted under the same queue lock. Old records have
+// order zero because their cross-type chronology was not stored.
+fn next_tree_order(data:&Data)->io::Result<u64>{
+    data.chats.iter().map(|c|c.creation_order).chain(data.groups.iter().map(|g|g.creation_order))
+        .max().unwrap_or(0).checked_add(1).ok_or_else(||invalid("Conversation creation order exhausted"))
+}
 fn chat_view(data:&Data,project:&str,selected:Option<&str>,history_dir:&Path)->io::Result<Value>{
     let chats=data.chats.iter().filter(|c|c.project==project).map(|c|{
         let status=c.turns.last().map(|t|turn_batch(data,c,t).map(|b|b.tasks[t.task_index].phase)).transpose()?;
-        Ok(json!({"id":c.id,"name":c.name,"group_id":c.group_id,"archived":c.archived,"mode":"work","turn_count":c.turns.len(),"sequence":c.turns.last().map(|t|t.sequence).unwrap_or(0),"status":status}))
+        Ok(json!({"id":c.id,"name":c.name,"group_id":c.group_id,"creation_order":c.creation_order,"archived":c.archived,"mode":"work","turn_count":c.turns.len(),"sequence":c.turns.last().map(|t|t.sequence).unwrap_or(0),"status":status}))
     }).collect::<io::Result<Vec<_>>>()?;
-    let mut groups=data.groups.iter().filter(|g|g.project==project).map(|g|json!({"id":g.id,"name":g.name,"parallel":g.parallel,"archived":g.archived})).collect::<Vec<_>>();
+    let mut groups=data.groups.iter().filter(|g|g.project==project).map(|g|json!({"id":g.id,"name":g.name,"parallel":g.parallel,"creation_order":g.creation_order,"archived":g.archived})).collect::<Vec<_>>();
     // Already persisted delegated conversations remain visible without moving
     // or rewriting their durable execution receipts.
     for b in data.batches.iter().filter(|b|b.input.client_project_id==project&&data.chats.iter().any(|c|c.project==project&&c.group_id.as_deref()==Some(b.input.batch_id.as_str()))){
@@ -436,13 +442,14 @@ impl Queue {
             let b=Batch{input,tasks};
             // Each delegated execution has an ordinary visible conversation.
             // Group, dependency graph and first messages are committed together.
+            let creation_order=next_tree_order(d)?;
             for (index,(assignment,task)) in b.input.tasks.iter().zip(&b.tasks).enumerate(){
                 let id=random_id()?;
                 if d.chats.iter().any(|c|c.id==id){return Err(invalid("Conversation identity collision"))}
-                d.chats.push(LocalChat{id,project:b.input.client_project_id.clone(),name:assignment.name.clone(),group_id:Some(b.input.batch_id.clone()),archived:false,
+                d.chats.push(LocalChat{id,project:b.input.client_project_id.clone(),name:assignment.name.clone(),creation_order,group_id:Some(b.input.batch_id.clone()),archived:false,
                     turns:vec![LocalTurn{request_id:task.id.clone(),batch_id:b.input.batch_id.clone(),prompt:assignment.prompt.clone(),sequence:1,task_index:index}]});
             }
-            d.groups.push(LocalGroup{project:b.input.client_project_id.clone(),id:b.input.batch_id.clone(),name:name.into(),parallel:b.input.parallel,archived:false,context});
+            d.groups.push(LocalGroup{project:b.input.client_project_id.clone(),id:b.input.batch_id.clone(),name:name.into(),parallel:b.input.parallel,creation_order,archived:false,context});
             let result=view(d,&b,true);d.batches.push(b);Ok((result,true))
         })
     }
@@ -558,7 +565,7 @@ impl Queue {
                 if !d.chats.iter().any(|c|c.project==project&&c.group_id.as_deref()==Some(group)){return Err(invalid("Unknown conversation group"))}
                 let b=d.batches.iter().find(|b|b.input.client_project_id==project&&b.input.batch_id==group).ok_or_else(||invalid("Unknown conversation group"))?;
                 if d.groups.len()>=MAX_CHATS{return Err(invalid("Conversation group capacity reached"))}
-                d.groups.push(LocalGroup{project:project.into(),id:group.into(),name:group.into(),parallel:b.input.parallel,archived:false,context:GroupContext::default()});
+                d.groups.push(LocalGroup{project:project.into(),id:group.into(),name:group.into(),parallel:b.input.parallel,creation_order:0,archived:false,context:GroupContext::default()});
             }
             let g=d.groups.iter_mut().find(|g|g.project==project&&g.id==group).expect("group");
             if g.archived{return Ok((json!({"ok":false,"error":"GROUP_ARCHIVED","message":"Restore the group before editing its context","mutation_applied":false}),false))}
@@ -585,7 +592,8 @@ impl Queue {
             if d.deleted_groups.contains(&(project.to_owned(),id.to_owned())){return Err(invalid("Conversation group was deleted; use a new group ID"))}
             if d.batches.iter().any(|b|b.input.client_project_id==project&&b.input.batch_id==id){return Err(invalid("Group ID already belongs to another group"))}
             if d.groups.len()>=MAX_CHATS{return Err(invalid("Conversation group capacity reached"))}
-            d.groups.push(LocalGroup{project:project.into(),id:id.into(),name:name.into(),parallel:false,archived:false,context});
+            let creation_order=next_tree_order(d)?;
+            d.groups.push(LocalGroup{project:project.into(),id:id.into(),name:name.into(),parallel:false,creation_order,archived:false,context});
             Ok((chat_view(d,project,None,&self.history_dir)?,true))
         })
     }
@@ -602,7 +610,8 @@ impl Queue {
             if d.deleted_chats.contains(&(project.to_owned(),id.to_owned())){return Err(invalid("Conversation was deleted; use a new chat ID"))}
             if d.chats.len()>=MAX_CHATS{return Err(invalid("Local conversation capacity reached"))}
             if let Some(g)=group{if !chat_view(d,project,None,&self.history_dir)?["groups"].as_array().is_some_and(|groups|groups.iter().any(|row|row["id"]==g&&row["archived"]!=true)){return Err(invalid("Unknown conversation group"))}}
-            d.chats.push(LocalChat{id:id.into(),project:project.into(),name:name.into(),group_id:group.map(str::to_owned),archived:false,turns:vec![]});
+            let creation_order=next_tree_order(d)?;
+            d.chats.push(LocalChat{id:id.into(),project:project.into(),name:name.into(),creation_order,group_id:group.map(str::to_owned),archived:false,turns:vec![]});
             Ok((chat_view(d,project,Some(id),&self.history_dir)?,true))
         })
     }
@@ -667,7 +676,7 @@ impl Queue {
                 if !d.groups.iter().any(|g|g.project==project&&g.id==id){
                     let b=d.batches.iter().find(|b|b.input.client_project_id==project&&b.input.batch_id==id).ok_or_else(||invalid("Unknown group"))?;
                     if d.groups.len()>=MAX_CHATS{return Err(invalid("Conversation group capacity reached"))}
-                    d.groups.push(LocalGroup{project:project.into(),id:id.into(),name:id.into(),parallel:b.input.parallel,archived:false,context:GroupContext::default()});
+                    d.groups.push(LocalGroup{project:project.into(),id:id.into(),name:id.into(),parallel:b.input.parallel,creation_order:0,archived:false,context:GroupContext::default()});
                 }
                 let g=d.groups.iter_mut().find(|g|g.project==project&&g.id==id).ok_or_else(||invalid("Unknown group"))?;
                 if !children_only{g.archived=archived;}
@@ -1438,6 +1447,23 @@ mod tests{
         q.delete_history(&p,&BTreeSet::new(),&BTreeSet::from(["g".to_owned()]),false).unwrap();
         assert!(q.group_context(&p,"g").is_err());
         assert_eq!(q.group_context(&other,"g").unwrap()["revision"],0);
+    }
+    #[test]fn root_chat_and_group_share_persistent_creation_order(){
+        let dir=tempfile::tempdir().unwrap();
+        let p="a".repeat(32);let a="b".repeat(32);let b="c".repeat(32);
+        {
+            let q=Queue::open(dir.path()).unwrap();
+            q.create_chat(&p,&a,"First").unwrap();
+            q.create_group(&p,"group","Group").unwrap();
+            q.create_chat(&p,&b,"Last").unwrap();
+        }
+        let q=Queue::open(dir.path()).unwrap();
+        let v=q.read_chat(&p,None).unwrap();
+        assert_eq!(v["chats"][0]["creation_order"],1);
+        assert_eq!(v["groups"][0]["creation_order"],2);
+        assert_eq!(v["chats"][1]["creation_order"],3);
+        q.create_chat(&p,&a,"First").unwrap();
+        assert_eq!(q.read_chat(&p,None).unwrap()["chats"][0]["creation_order"],1);
     }
     #[test]fn manual_group_exists_before_first_message_and_survives_reload(){
         let dir=tempfile::tempdir().unwrap();
