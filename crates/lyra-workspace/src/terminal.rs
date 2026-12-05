@@ -652,6 +652,48 @@ else:
         assert_eq!(fs::read(data.path().join("sentinel")).unwrap(),b"untouched");
     }
 
+    // Manual real-peer test: supply two HTTP listeners on the same
+    // external on-link device. Deliberately not matched by native_terminal_
+    // in the hosted CI matrix, which has no second physical LAN device.
+    #[cfg(target_os="macos")]
+    #[tokio::test]
+    #[ignore = "requires a real external on-link LAN fixture with two HTTP ports"]
+    async fn macos_lan_real_peer(){
+        let endpoint=std::env::var("LYRA_TEST_MACOS_LAN_ENDPOINT").expect("allowed HTTP fixture endpoint").parse::<std::net::SocketAddrV4>().unwrap();
+        let other=std::env::var("LYRA_TEST_MACOS_LAN_DENIED_ENDPOINT").expect("denied HTTP fixture endpoint").parse::<std::net::SocketAddrV4>().unwrap();
+        assert_eq!(endpoint.ip(),other.ip());
+        assert_ne!(endpoint.port(),other.port());
+        assert!(sandbox::lan_endpoint_valid(endpoint)&&sandbox::lan_endpoint_valid(other));
+        // Establish that both HTTP ports really respond from the host;
+        // denial cannot be explained by an absent service.
+        for peer in [endpoint,other]{
+            let result=std::process::Command::new("/usr/bin/curl")
+                .args(["-q","-fsS","--noproxy","*","--connect-timeout","3","--max-time","5"])
+                .arg(format!("http://{peer}/")).env_clear().output().unwrap();
+            assert!(result.status.success(),"Host fixture unavailable at {peer}: {}",String::from_utf8_lossy(&result.stderr));
+        }
+        let (_data,_project,mut runtime)=runtime();
+        let policy=sandbox::Policy::default().lan(endpoint).unwrap();
+        let script=format!(r#"set -e
+/usr/bin/curl -q -fsS --noproxy '' --proxy "$HTTP_PROXY" --proxytunnel --connect-timeout 4 --max-time 8 http://{endpoint}/ > "$TMPDIR/lan-body"
+test -s "$TMPDIR/lan-body"
+status=0
+/usr/bin/curl -q -fsS --noproxy '' --proxy "$HTTP_PROXY" --proxytunnel --connect-timeout 4 --max-time 8 http://{other}/ >/dev/null || status=$?
+test "$status" = 56 || test "$status" = 22 || exit 91
+if /usr/bin/nc -z -G 1 {ip} {port}; then exit 92; fi
+if /usr/bin/curl -q -fsS --noproxy '' --proxy "$HTTPS_PROXY" --connect-timeout 3 --max-time 5 https://registry.npmjs.org/-/ping; then exit 93; fi
+printf macos-lan-ok
+"#,ip=endpoint.ip(),port=endpoint.port());
+        let id=runtime.start_native(&script,&policy,Duration::from_secs(40),false).unwrap().id;
+        let snapshot=tokio::time::timeout(Duration::from_secs(45),async{
+            loop{let snapshot=runtime.poll(id).unwrap();if snapshot.status!=Status::Running{return snapshot}tokio::time::sleep(Duration::from_millis(20)).await;}
+        }).await.expect("macOS LAN command did not finish");
+        let out=runtime.read(id,Stream::Stdout,0,4096).await.unwrap();
+        let err=runtime.read(id,Stream::Stderr,0,4096).await.unwrap();
+        assert_eq!(snapshot.exit_code,Some(0),"{snapshot:?}; {out:?}; {err:?}");
+        assert_eq!(out.text,"macos-lan-ok");
+    }
+
     #[cfg(target_os="macos")]
     #[tokio::test]
     #[ignore = "requires macOS Seatbelt and a public HTTPS connection"]

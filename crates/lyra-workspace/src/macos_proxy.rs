@@ -1,6 +1,6 @@
-//! Command-scoped, authenticated HTTPS CONNECT broker for macOS.
+//! Command-scoped, authenticated TCP CONNECT broker for macOS.
 //! Seatbelt grants only the broker's loopback TCP port, never direct network.
-use std::{io::{self,Read,Write},net::{Ipv4Addr,Ipv6Addr,SocketAddr,Shutdown,TcpListener,TcpStream,ToSocketAddrs},process::{Command,Stdio},sync::{Arc,mpsc,atomic::{AtomicBool,AtomicUsize,Ordering}},thread,time::{Duration,Instant}};
+use std::{io::{self,Read,Write},net::{Ipv4Addr,Ipv6Addr,SocketAddr,SocketAddrV4,Shutdown,TcpListener,TcpStream,ToSocketAddrs},process::{Command,Stdio},sync::{Arc,mpsc,atomic::{AtomicBool,AtomicUsize,Ordering}},thread,time::{Duration,Instant}};
 use base64::{Engine as _,engine::general_purpose::STANDARD};
 
 const LIMIT:usize=16;
@@ -40,6 +40,87 @@ fn routable(ip:Ipv4Addr)->bool{
         .env_clear().env("LC_ALL","C").stdin(Stdio::null()).stderr(Stdio::null())
         .output().is_ok_and(|o|o.status.success()&&o.stdout.len()<=8192
             &&std::str::from_utf8(&o.stdout).is_ok_and(default_public_route))
+}
+// An explicit LAN grant is numeric, TCP-only and must refer to a directly
+// attached remote peer. Reject local addresses on every interface, not just
+// the interface selected by the route table. No DNS aliases for LAN.
+#[derive(Clone,Copy,Debug)]
+struct Interface {
+    ip:Ipv4Addr, mask:Ipv4Addr, up:bool, broadcast:bool,
+}
+fn on_link_peer(peer:Ipv4Addr,interfaces:&[Interface])->bool{
+    if interfaces.iter().any(|i|i.ip==peer){return false}
+    let peer=u32::from(peer);
+    interfaces.iter().any(|i|{
+        if !i.up||!i.broadcast{return false}
+        let mask=u32::from(i.mask);
+        let bits=mask.count_ones();
+        if !(1..=30).contains(&bits)||mask!=u32::MAX<<(32-bits){return false}
+        let network=u32::from(i.ip)&mask;
+        peer&mask==network&&peer!=network&&peer!=(network|!mask)
+    })
+}
+fn physical_interface(name:&str)->bool{
+    name.strip_prefix("en").is_some_and(|n|!n.is_empty()&&n.bytes().all(|b|b.is_ascii_digit()))
+}
+fn direct_route(output:&str)->Option<&str>{
+    let field=|key:&str|output.lines().find_map(|line|line.trim().strip_prefix(key).map(str::trim));
+    let name=field("interface:").filter(|n|physical_interface(n))?;
+    let flags=field("flags:")?.trim_matches(['<','>']).split(',').collect::<Vec<_>>();
+    if !flags.contains(&"UP")||flags.iter().any(|f|matches!(*f,"GATEWAY"|"LOCAL"|"BROADCAST"|"REJECT"|"BLACKHOLE"|"MULTICAST")){return None}
+    // A cached on-link route can have a link-layer gateway, but never an
+    // IPv4 gateway. getifaddrs below independently checks the subnet.
+    if field("gateway:").is_some_and(|g|g.parse::<Ipv4Addr>().is_ok()){return None}
+    Some(name)
+}
+fn lan_routable(endpoint:SocketAddrV4)->bool{
+    if !crate::sandbox::lan_endpoint_valid(endpoint){return false}
+    let Ok(route)=Command::new("/sbin/route").args(["-n","get","-inet"]).arg(endpoint.ip().to_string())
+        .env_clear().env("LC_ALL","C").stdin(Stdio::null()).stderr(Stdio::null()).output() else{return false};
+    if !route.status.success()||route.stdout.len()>8192{return false}
+    let Ok(output)=std::str::from_utf8(&route.stdout) else{return false};
+    let Some(name)=direct_route(output) else{return false};
+    let mut list=std::ptr::null_mut();
+    if unsafe{libc::getifaddrs(&mut list)}!=0{return false}
+    struct List(*mut libc::ifaddrs);
+    impl Drop for List{fn drop(&mut self){unsafe{libc::freeifaddrs(self.0)}}}
+    let _list=List(list);
+    let mut cursor=list;
+    let mut interfaces=Vec::new();
+    let mut local=false;
+    while !cursor.is_null(){
+        let i=unsafe{&*cursor};
+        cursor=i.ifa_next;
+        let addr=|p:*const libc::sockaddr|->Option<Ipv4Addr>{
+            if p.is_null()||unsafe{(*p).sa_family} as i32!=libc::AF_INET{return None}
+            let ip=unsafe{(*(p.cast::<libc::sockaddr_in>())).sin_addr.s_addr};
+            Some(Ipv4Addr::from(ip.to_ne_bytes()))
+        };
+        let Some(ip)=addr(i.ifa_addr) else{continue};
+        if ip==*endpoint.ip(){local=true;}
+        if i.ifa_name.is_null()||unsafe{std::ffi::CStr::from_ptr(i.ifa_name)}.to_bytes()!=name.as_bytes(){continue}
+        let Some(mask)=addr(i.ifa_netmask) else{continue};
+        let flags=i.ifa_flags as i32;
+        interfaces.push(Interface{ip,mask,up:flags&libc::IFF_UP!=0&&flags&libc::IFF_LOOPBACK==0,broadcast:flags&libc::IFF_BROADCAST!=0&&flags&libc::IFF_POINTOPOINT==0});
+    }
+    !local&&on_link_peer(*endpoint.ip(),&interfaces)
+}
+#[derive(Clone,Copy)]
+struct Scope{internet:bool,lan:Option<SocketAddrV4>}
+impl Scope{
+    fn exact_lan(self,host:&str,port:u16)->Option<SocketAddrV4>{
+        let ip=host.parse::<Ipv4Addr>().ok()?;
+        self.lan.filter(|e|*e==SocketAddrV4::new(ip,port))
+    }
+    fn addresses(self,host:String,port:u16,stop:&AtomicBool)->io::Result<Vec<SocketAddr>>{
+        if let Some(endpoint)=self.exact_lan(&host,port){
+            if lan_routable(endpoint){return Ok(vec![SocketAddr::V4(endpoint)])}
+            return Ok(Vec::new())
+        }
+        // LAN-only mode does not even resolve an unapproved hostname.
+        if !self.internet{return Ok(Vec::new())}
+        resolve(host,port,stop)
+    }
 }
 fn authority(s:&str)->io::Result<(String,u16)>{
     let (host,port)=s.rsplit_once(':').ok_or_else(denied)?;
@@ -125,14 +206,14 @@ fn relay(mut a:TcpStream,mut b:TcpStream,stop:&AtomicBool)->io::Result<()>{
     }
     let _=a.shutdown(Shutdown::Both);let _=b.shutdown(Shutdown::Both);Ok(())
 }
-fn client(mut socket:TcpStream,auth:&str,stop:&AtomicBool)->io::Result<()>{
+fn client(mut socket:TcpStream,auth:&str,stop:&AtomicBool,scope:Scope)->io::Result<()>{
     socket.set_read_timeout(Some(WAIT))?;socket.set_write_timeout(Some(CONNECT))?;
     let target=read_head(&mut socket,stop).and_then(|head|connect_target(&head,auth));
     let (host,port)=match target{Ok(v)=>v,Err(e)=>{
         let _=socket.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"Lyra\"\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
         return Err(e)
     }};
-    let addresses=resolve(host,port,stop)?;
+    let addresses=scope.addresses(host,port,stop)?;
     for address in addresses{
         if stopped(stop){return Err(denied())}
         // Connect only to a numeric address, never resolve the name again.
@@ -147,7 +228,12 @@ fn client(mut socket:TcpStream,auth:&str,stop:&AtomicBool)->io::Result<()>{
 }
 pub(crate) struct Proxy{port:u16,url:String,stop:Arc<AtomicBool>,worker:Option<thread::JoinHandle<()>>}
 impl Proxy{
-    pub(crate) fn start()->io::Result<Self>{
+    pub(crate) fn start(internet:bool,lan:Option<SocketAddrV4>)->io::Result<Self>{
+        if !internet&&lan.is_none(){return Err(denied())}
+        if lan.is_some_and(|endpoint|!lan_routable(endpoint)){return Err(io::Error::new(io::ErrorKind::PermissionDenied,"LAN endpoint is not a directly attached remote IPv4 peer"))}
+        Self::start_scoped(Scope{internet,lan})
+    }
+    fn start_scoped(scope:Scope)->io::Result<Self>{
         let v4=TcpListener::bind((Ipv4Addr::LOCALHOST,0))?;
         let port=v4.local_addr()?.port();
         // Own both loopback families on that port or do not grant the rule.
@@ -167,7 +253,7 @@ impl Proxy{
                     if clients.len()>=LIMIT{break}
                     if let Ok((socket,_))=listener.accept(){
                         let stop=running.clone();let auth=auth.clone();
-                        if let Ok(worker)=thread::Builder::new().name("lyra-proxy-client".into()).spawn(move||{let _=client(socket,&auth,&stop);}){clients.push(worker)}
+                        if let Ok(worker)=thread::Builder::new().name("lyra-proxy-client".into()).spawn(move||{let _=client(socket,&auth,&stop,scope);}){clients.push(worker)}
                     }
                 }
                 thread::sleep(Duration::from_millis(10));
@@ -189,7 +275,7 @@ pub(crate) fn available()->bool{
     static AVAILABLE:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
     *AVAILABLE.get_or_init(||{
         let probe=||->io::Result<bool>{
-            let proxy=Proxy::start()?;
+            let proxy=Proxy::start(true,None)?;
             let denied_listener=TcpListener::bind((Ipv4Addr::LOCALHOST,0))?;
             let bad=denied_listener.local_addr()?.port();
             let profile=format!("(version 1)(deny default)(allow process-exec)(allow process-fork)(allow file-read*)(allow sysctl-read){}",rule(proxy.port()));
@@ -211,6 +297,38 @@ mod tests{
         let default="destination: default\n gateway: 192.168.1.1\n interface: en0\n flags: <UP,GATEWAY,DONE>";
         assert!(default_public_route(default));
         for change in [default.replace("default","8.8.8.8"),default.replace("en0","utun4"),default.replace("GATEWAY","HOST")]{assert!(!default_public_route(&change))}
+    }
+    #[test]fn exact_lan_grant_and_on_link_validation(){
+        let scope=Scope{internet:false,lan:Some("192.168.10.42:5432".parse().unwrap())};
+        assert_eq!(scope.exact_lan("192.168.10.42",5432),scope.lan);
+        for (host,port) in [("192.168.10.42",5433),("192.168.10.43",5432),("localhost",5432),("example.com",443),("127.0.0.1",5432)]{
+            assert!(scope.exact_lan(host,port).is_none());
+            assert!(scope.addresses(host.into(),port,&AtomicBool::new(false)).unwrap().is_empty());
+        }
+        let interface=Interface{ip:"192.168.10.2".parse().unwrap(),mask:"255.255.255.0".parse().unwrap(),up:true,broadcast:true};
+        assert!(on_link_peer("192.168.10.42".parse().unwrap(),&[interface]));
+        for ip in ["192.168.10.0","192.168.10.2","192.168.10.255","192.168.11.42"]{assert!(!on_link_peer(ip.parse().unwrap(),&[interface]));}
+        assert!(!on_link_peer("192.168.10.42".parse().unwrap(),&[Interface{up:false,..interface}]));
+        let route="interface: en0\n flags: <UP,HOST,DONE>\n gateway: link#4";
+        assert_eq!(direct_route(route),Some("en0"));
+        for bad in [route.replace("en0","lo0"),route.replace("en0","utun2"),route.replace("HOST","GATEWAY"),route.replace("HOST","LOCAL"),route.replace("link#4","192.168.10.1")]{assert_eq!(direct_route(&bad),None);}
+        assert!(!lan_routable("127.0.0.1:5432".parse().unwrap()));
+    }
+    #[test]fn lan_only_broker_denies_unapproved_destinations_before_connect(){
+        let proxy=Proxy::start_scoped(Scope{internet:false,lan:Some("192.168.10.42:5432".parse().unwrap())}).unwrap();
+        let creds=proxy.url().strip_prefix("http://").unwrap().split_once('@').unwrap().0;
+        let auth=STANDARD.encode(creds);
+        let host=TcpListener::bind((Ipv4Addr::LOCALHOST,0)).unwrap();
+        let port=host.local_addr().unwrap().port();
+        for target in [format!("127.0.0.1:{port}"),"192.168.10.42:5433".to_owned(),"registry.npmjs.org:443".to_owned()]{
+            let mut socket=TcpStream::connect((Ipv4Addr::LOCALHOST,proxy.port())).unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            write!(socket,"CONNECT {target} HTTP/1.1\r\nProxy-Authorization: Basic {auth}\r\n\r\n").unwrap();
+            let response=read_head(&mut socket,&AtomicBool::new(false)).unwrap();
+            assert!(response.starts_with("HTTP/1.1 403"),"{response}");
+        }
+        host.set_nonblocking(true).unwrap();
+        assert!(matches!(host.accept(),Err(e) if e.kind()==io::ErrorKind::WouldBlock));
     }
     #[test]fn authenticated_connect_only(){
         let auth="Basic abc";

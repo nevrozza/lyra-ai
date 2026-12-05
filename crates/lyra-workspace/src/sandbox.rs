@@ -109,7 +109,7 @@ pub fn internet_available()->bool{
     #[cfg(not(target_os="macos"))]
     {linux_internet_available()}
 }
-pub fn lan_available()->bool{cfg!(target_os="linux")&&internet_available()}
+pub fn lan_available()->bool{cfg!(any(target_os="linux",target_os="macos"))&&internet_available()}
 #[cfg(not(target_os="macos"))]
 fn linux_internet_available()->bool{
     if !isolated_network_available()||!["/usr/bin/python3","/usr/bin/unshare","/usr/bin/slirp4netns","/usr/sbin/ip","/usr/sbin/nft"].iter().all(|p|Path::new(p).is_file()){return false}
@@ -407,7 +407,7 @@ pub(crate) fn prepare(data: &Path, workspace: &Path, script: &str, policy: &Poli
     let mut command = policy.windows.as_ref().ok_or_else(|| denied("SANDBOX_UNAVAILABLE: configure a local Codex Windows backend"))?
         .command(&workspace, script)?;
     #[cfg(target_os="macos")]
-    let proxy=if policy.internet{Some(crate::macos_proxy::Proxy::start()?)}else{None};
+    let proxy=if policy.internet||policy.lan.is_some(){Some(crate::macos_proxy::Proxy::start(policy.internet,policy.lan)?)}else{None};
     #[cfg(target_os="macos")]
     let proxy_port=proxy.as_ref().map(|p|p.port());
     #[cfg(all(not(windows),not(target_os="macos")))]
@@ -481,7 +481,7 @@ pub(crate) fn prepare(data: &Path, workspace: &Path, script: &str, policy: &Poli
 
 #[cfg(target_os = "macos")]
 fn platform_command(workspace: &Path, scratch: &Path, script: &str, roots: &[PathBuf], extra:&[(String,PathBuf,String)], project_writable:bool, isolated_network:bool, publication:Option<Publication>, internet:bool, lan:Option<std::net::SocketAddrV4>, proxy_port:Option<u16>) -> io::Result<Command> {
-    if lan.is_some()||isolated_network||publication.is_some()||internet!=proxy_port.is_some(){return Err(denied("Unsupported macOS terminal network mode"))}
+    if isolated_network||publication.is_some()||(internet||lan.is_some())!=proxy_port.is_some(){return Err(denied("Unsupported macOS terminal network mode"))}
     // Parameter substitution keeps arbitrary filesystem names out of SBPL source.
     // Closed by default: no network or general Mach service access. The native
     // process and descendants inherit Seatbelt. This is intentionally narrower
