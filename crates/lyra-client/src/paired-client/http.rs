@@ -1279,6 +1279,7 @@ fn conversation_tools()->Vec<Value>{
     let mut send=message.clone();for key in ["node_id","model","message"]{send["properties"][key]=string.clone();send["required"].as_array_mut().unwrap().push(json!(key));}
     send["properties"]["role"]=json!({"enum":["implement","fix","review"],"default":"implement"});
     send["properties"]["thinking"]=thinking;
+    send["properties"]["image_files"]=json!({"type":"array","maxItems":4,"description":"Owner-provided original raster files already inside the selected project's approved roots on Client. Relative paths only; no external paths or URLs. root_id defaults to primary. Snapshot bytes directly to the destination Work turn; no file content returned to orchestrator. Mutually exclusive with images and image_refs. Requires the project to have no active guarded session.","items":{"type":"object","properties":{"root_id":{"type":"string","description":"primary or exact approved additional root ID"},"path":{"type":"string","minLength":1,"maxLength":1024,"description":"Slash-separated relative path within the approved root"}},"required":["path"],"additionalProperties":false}});
     send["properties"]["images"]=json!({"type":"array","maxItems":4,"description":"Explicit original image bytes provided by the owner in the external orchestrator. Use only if the host exposes the actual attachment bytes; do not generate or transcribe base64 from visual tokens. Prefer image_refs for already saved images. Mutually exclusive with image_refs.","items":{"type":"object","properties":{"mime_type":{"enum":["image/png","image/jpeg","image/webp","image/gif"]},"data":{"type":"string","maxLength":44739244,"description":"Original standard base64, without data URI prefix"}},"required":["mime_type","data"],"additionalProperties":false}});
     send["properties"]["image_refs"]=json!({"type":"array","maxItems":4,"description":"Explicit saved images from settled messages of this same project. Discover available_images via get_project_chats/await_chat_message. Each reference identifies its source chat, message and image. No base64 or paths. Target worker may request preview/high/original using read_image_quality.","items":{"type":"object","properties":{"chat_id":{"type":"string"},"message_id":{"type":"string"},"image_id":{"type":"string","pattern":"^[0-9a-f]{64}$"}},"required":["chat_id","message_id","image_id"],"additionalProperties":false}});
     let mut resolve=message.clone();
@@ -1328,7 +1329,10 @@ struct MessageScope{client_project_id:String,chat_id:String,message_id:String,ti
 struct MessageResolution{client_project_id:String,chat_id:String,message_id:String,inspection:String}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct MessageSend{client_project_id:String,chat_id:String,message_id:String,node_id:String,model:String,message:String,role:Option<String>,thinking:Option<String>,#[serde(default)] image_refs:Vec<DelegatedImageRef>,#[serde(default)] images:Vec<crate::pi_runner::media_store::UserImage>}
+struct MessageSend{client_project_id:String,chat_id:String,message_id:String,node_id:String,model:String,message:String,role:Option<String>,thinking:Option<String>,#[serde(default)] image_refs:Vec<DelegatedImageRef>,#[serde(default)] images:Vec<crate::pi_runner::media_store::UserImage>,#[serde(default)] image_files:Vec<ScopedImageFile>}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScopedImageFile{root_id:Option<String>,path:String}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DelegatedImageRef{chat_id:String,message_id:String,image_id:String}
@@ -1405,6 +1409,28 @@ fn public_message(mut turn:Value,limit:usize)->Value{
         row.remove("summary_pending");
     }
     turn
+}
+#[test]
+fn scoped_image_files_validate_relative_paths_and_snapshot_exact_bytes(){
+    let root=tempfile::tempdir().unwrap();
+    let png="iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=";
+    use base64::{Engine as _,engine::general_purpose::STANDARD};
+    std::fs::write(root.path().join("frame.png"),STANDARD.decode(png).unwrap()).unwrap();
+    std::fs::write(root.path().join("note.txt"),"not an image").unwrap();
+    let root_path=root.path().canonicalize().unwrap();
+    let guard=lyra_workspace::remote_fs::Root::open(&root_path).unwrap();
+    let files:Vec<ScopedImageFile>=serde_json::from_value(json!([{"path":"frame.png"}])).unwrap();
+    let images=read_scoped_image_files(&guard,&[],&files).unwrap();
+    let assets=crate::pi_runner::media_store::attachment_manifest(&images).unwrap();
+    let base=tempfile::tempdir().unwrap();
+    let project="a".repeat(32);
+    crate::pi_runner::media_store::save_attachments(base.path(),&project,&images).unwrap();
+    assert_eq!(crate::pi_runner::media_store::read_asset(base.path(),&project,assets[0].id()).unwrap().1,STANDARD.decode(png).unwrap());
+    for path in ["../frame.png","/frame.png","C:/frame.png",".git/frame.png","a/../frame.png"]{
+        assert!(!image_file_selection_valid(&[ScopedImageFile{root_id:None,path:path.into()}]));
+    }
+    assert!(read_scoped_image_files(&guard,&[],&[ScopedImageFile{root_id:None,path:"note.txt".into()}]).is_err());
+    assert!(read_scoped_image_files(&guard,&[],&[ScopedImageFile{root_id:Some("b".repeat(32)),path:"frame.png".into()}]).is_err());
 }
 #[test]
 fn mcp_image_import_schema_accepts_original_bytes_not_paths(){
@@ -1563,6 +1589,46 @@ async fn mcp_wait_diagnostics()->Result<Json<Value>,ApiError>{
     Ok(Json(wait_journal_view(&j)))
 }
 
+fn image_file_selection_valid(files:&[ScopedImageFile])->bool{
+    files.len()<=crate::pi_runner::media_store::MAX_ATTACHMENTS&&files.iter().all(|f|
+        super::api_workspace::validate_path(&f.path,false)&&f.root_id.as_deref().is_none_or(|id|
+            id=="primary"||id.len()==32&&id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))))
+}
+fn read_scoped_image_files(primary:&lyra_workspace::remote_fs::Root,extras:&[projects::PinnedRoot],files:&[ScopedImageFile])->Result<Vec<crate::pi_runner::media_store::UserImage>,String>{
+    use crate::pi_runner::media_store::{UserImage,MAX_ATTACHMENT_BYTES};
+    if files.is_empty()||!image_file_selection_valid(files){return Err("Invalid scoped image file selection".into())}
+    let mut remaining=MAX_ATTACHMENT_BYTES;
+    let mut images=Vec::with_capacity(files.len());
+    for file in files{
+        let root=match file.root_id.as_deref().unwrap_or("primary"){
+            "primary"=>primary,
+            id=>&extras.iter().find(|r|r.id==id).ok_or("Unknown approved image root")?.guard,
+        };
+        if remaining==0{return Err("Total image file budget exceeded".into())}
+        let (_,bytes)=root.read(std::path::Path::new(&file.path),remaining as u64).map_err(|_|"Image file unavailable, outside approved root, or exceeds size budget")?;
+        remaining-=bytes.len();
+        images.push(UserImage::from_original_bytes(&bytes).map_err(|e|e.to_string())?);
+    }
+    Ok(images)
+}
+fn import_scoped_images(state:&StateData,input:&task_queue::ChatSend,files:&[ScopedImageFile])->Result<Vec<crate::pi_runner::media_store::UserImage>,String>{
+    // Use the destination worker's existing grant, never a new authority.
+    // An exclusive project lease prevents snapshotting mid-guarded mutation.
+    if !image_file_selection_valid(files){return Err("Invalid scoped image file selection".into())}
+    let _lease=super::workspace_locks::project_lease(&input.project_id,false).map_err(|_|"Project has an active guarded session; wait before importing image files")?;
+    let (admission,guard)=if super::webui_session::webui_node(&input.node_id){
+        let (a,_,g)=state.projects.webui_work_access(&input.project_id,&input.node_id).map_err(|e|e.to_string())?;(a,g)
+    }else if task_queue::api_node(&input.node_id){
+        let (a,_,g)=state.projects.api_access(&input.project_id,&input.node_id).map_err(|e|e.to_string())?;(a,g)
+    }else{
+        let (a,_,g,_)=state.projects.compute_work_access(&input.project_id,&input.node_id).map_err(|e|e.to_string())?;(a,g)
+    };
+    let extras=state.projects.additional_roots(&input.project_id,&admission).map_err(|e|e.to_string())?;
+    admission.check().map_err(|e|e.to_string())?;
+    let images=read_scoped_image_files(&guard,&extras,files)?;
+    admission.check().map_err(|e|e.to_string())?;
+    Ok(images)
+}
 fn send_mcp_work(state:&Shared,send:MessageSend)->Result<Value,String>{
     send_mcp_work_with_assets(state,send,None)
 }
@@ -1572,7 +1638,13 @@ fn send_mcp_work_with_assets(state:&Shared,send:MessageSend,orchestrator_assets:
                 let _guard=CONVERSATION_ADMISSION.lock().map_err(|_|"Conversation admission unavailable")?;
                 let context=conversation_context(state,&input,"work").map_err(|e|e.to_string())?;
                 let authorized=chat_target(state,&input).and_then(|_|super::client_runtime::selected(&crate::data_directory()).map(|_|()).map_err(|e|e.to_string()));
-                if let Some(assets)=orchestrator_assets{
+                if !send.image_files.is_empty(){
+                    if orchestrator_assets.is_some(){return Err("Cannot combine image file imports with saved attachments".into())}
+                    authorized.as_ref().map_err(|e|e.clone())?;
+                    let images=import_scoped_images(state,&input,&send.image_files)?;
+                    let authorized=chat_target(state,&input);
+                    state.queue.send_chat_with_images(input,authorized,Some(context),send.role.as_deref().unwrap_or("implement"),&images,Some(&crate::data_directory())).map_err(|e|e.to_string())?;
+                }else if let Some(assets)=orchestrator_assets{
                     state.queue.send_chat_with_image_refs(input,authorized,Some(context),send.role.as_deref().unwrap_or("implement"),assets).map_err(|e|e.to_string())?;
                 }else if !send.images.is_empty(){
                     state.queue.send_chat_with_images(input,authorized,Some(context),send.role.as_deref().unwrap_or("implement"),&send.images,Some(&crate::data_directory())).map_err(|e|e.to_string())?;
@@ -1664,7 +1736,7 @@ async fn conversation_call(state:&Shared,message:&Value)->Response{
             },
             "send_chat_message"=>{
                 let send:MessageSend=serde_json::from_value(args).map_err(|e|e.to_string())?;
-                if !send.images.is_empty()&&!send.image_refs.is_empty(){return Err("Use either images or image_refs, not both".into())}
+                if [!send.images.is_empty(),!send.image_refs.is_empty(),!send.image_files.is_empty()].into_iter().filter(|v|*v).count()>1{return Err("Use only one of images, image_refs or image_files".into())}
                 let state=state.clone();
                 return tokio::task::spawn_blocking(move||send_mcp_work(&state,send)).await.map_err(|e|e.to_string())?;
             },
