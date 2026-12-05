@@ -101,6 +101,7 @@ pub(super) fn routes(state: Shared) -> Router {
         .route("/local/project-parallel",post(set_project_parallel))
         .route("/local/project-orchestration",post(set_project_orchestration))
         .route("/local/project-settings",post(set_project_settings))
+        .route("/local/project-imported-preferences/dismiss",post(dismiss_imported_preferences))
         .route("/local/webui-project-mode",post(set_webui_project_mode))
         .route("/local/client-queue/cancel",post(cancel_client_assignment))
         .route("/local/client-queue/abandon-api",post(abandon_api_assignment))
@@ -196,7 +197,7 @@ fn compute_callable_catalog_respects_profile_and_preserves_legacy_both(){
     status["routing_profile"]=json!("ollama");
     assert_eq!(compute_callable_models(&status),vec!["qwen"]);
 }
-fn execution_nodes(state: &StateData) -> Value {
+pub(super) fn execution_nodes(state: &StateData) -> Value {
     let gate=node_access::status().is_ok_and(|gate|!gate.blocked);
     let mut nodes=json!([]);
     for (slot,control) in all_controllers(state).enumerate(){
@@ -600,6 +601,13 @@ async fn set_project_orchestration(State(state):State<Shared>,Json(input):Json<P
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProjectSettingsInput{client_project_id:String,name:String,native_checks:bool,terminal_mode:Option<super::workspace_policy::TerminalMode>,file_write:Option<bool>,file_delete:Option<bool>,#[serde(default)] confirm_terminal_root:bool,terminal_long_commands:Option<bool>,terminal_isolated_network:Option<bool>,terminal_publish_address:Option<String>,terminal_internet:Option<bool>,terminal_lan:Option<String>,additional_roots:Option<Vec<PathBuf>>}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DismissImportedPreferences{client_project_id:String}
+async fn dismiss_imported_preferences(State(state):State<Shared>,Json(input):Json<DismissImportedPreferences>)->Result<StatusCode,ApiError>{
+    state.projects.dismiss_imported_preferences(&input.client_project_id).map_err(failed)?;
+    Ok(StatusCode::NO_CONTENT)
+}
 async fn set_project_settings(State(state):State<Shared>,Json(input):Json<ProjectSettingsInput>)->Result<StatusCode,ApiError>{
     let _lock=state.pairing_lock.lock().await;
     state.projects.set_settings(&input.client_project_id,&input.name,input.native_checks,input.terminal_mode,input.file_write,input.file_delete,input.confirm_terminal_root,input.terminal_long_commands,input.terminal_isolated_network,input.terminal_publish_address,input.terminal_internet,input.terminal_lan,input.additional_roots).map_err(failed)?;
