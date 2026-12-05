@@ -1397,6 +1397,18 @@ fn public_message(mut turn:Value,limit:usize)->Value{
     turn
 }
 #[test]
+fn mcp_image_import_schema_accepts_original_bytes_not_paths(){
+    let args=json!({"client_project_id":"a".repeat(32),"chat_id":"b".repeat(32),"message_id":"first","node_id":"api:test","model":"vision","message":"Inspect","images":[{"mime_type":"image/png","data":"iVBORw0KGgo="}]});
+    let send:MessageSend=serde_json::from_value(args.clone()).unwrap();
+    assert_eq!(send.images.len(),1);
+    assert!(send.image_refs.is_empty());
+    let mut invalid=args;invalid["images"][0]["path"]=json!("/tmp/image.png");
+    assert!(serde_json::from_value::<MessageSend>(invalid).is_err());
+    let tools=conversation_tools();
+    let schema=tools.iter().find(|t|t["name"]=="send_chat_message").unwrap();
+    assert_eq!(schema["inputSchema"]["properties"]["images"]["maxItems"],4);
+}
+#[test]
 fn public_message_exports_only_valid_settled_image_manifests(){
     let id="a".repeat(64);
     let asset=json!({"id":id,"mime_type":"image/png","byte_size":42});
