@@ -215,9 +215,14 @@
 
 .compute-dashboard .compute-group-heading {display:flex;align-items:center;gap:3px;min-width:0;}
 .compute-dashboard .compute-group-heading > button {flex:1;min-width:0;}
-.compute-dashboard .compute-tree-status {flex:none!important;margin-left:auto;}
-.compute-dashboard .compute-tree-status[data-state="error"] {color:#b0807c;}
-.compute-dashboard .compute-tree-status[data-state="done"] {color:#829987;}
+.compute-dashboard .compute-tree-status {display:inline-flex;align-items:center;justify-content:center;width:14px;height:14px;flex:none!important;margin-left:auto;color:var(--muted);}
+.compute-dashboard .compute-tree-status[data-state="error"] {color:var(--danger,#e38b82);}
+.compute-dashboard .compute-tree-status[data-state="queued"] {color:var(--warning,#d5b477);}
+.compute-dashboard .compute-tree-status[data-state="done"] {color:var(--success,#829987);}
+.compute-dashboard .compute-tree-status[data-state="busy"] {color:var(--accent);}
+.compute-dashboard .compute-tree-status[data-state="busy"] svg {animation:compute-tree-spin .85s linear infinite;}
+@keyframes compute-tree-spin {to{transform:rotate(360deg);}}
+@media(prefers-reduced-motion:reduce){.compute-dashboard .compute-tree-status[data-state="busy"] svg{animation:none;}}
 .compute-dashboard .react-project-toggle > span:nth-child(2) {flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
 .compute-dashboard .group-context-entry {background:transparent;color:var(--muted);font: .75rem var(--mono);padding:6px 9px;width:100%;text-align:left;}
 .compute-dashboard .group-context-entry:hover:not(:disabled) {background:var(--surface-hover);color:var(--accent);}

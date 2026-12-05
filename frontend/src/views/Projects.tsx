@@ -1,4 +1,5 @@
-import {TreeIcon} from '../components/ProjectTreeIcon';
+import {TreeIcon,TreeStatusIcon} from '../components/ProjectTreeIcon';
+import {projectTreeState} from '../client/project-queue';
 import { useQuery } from '@tanstack/react-query';
 import { Activity as ReactActivity, Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { readGlobal } from '../api/read';
@@ -310,9 +311,15 @@ function ProjectHeader({scope,project,chat,owner,modeRef,onFloat}:{scope:Scope;p
 function TreeStatus({scope,project,chats,expanded=false}:{scope:Scope;project:Project;chats:Chat[];expanded?:boolean}){
  const owners=chats.map(chat=>({chat,owner:chat.job?chat:project.sessions.find(s=>s.job?.chat_session_id===chat.id)}));
  const status=useConnection(state=>{const snap=snapshotFor(state,scope);const tasks=Object.values(snap?.delegations??{});
- const states=owners.map(({chat,owner})=>{const job=owner?.job?.status;if(job==='queued')return '';if(job==='running'||tasks.some(task=>task.project_session_id===chat.id||task.project_session_id===owner?.id))return 'busy';if(['failed','blocked','interrupted','context_full','output_limit'].includes(job??'')||(!owner&&snap?.chat_errors?.includes(chat.id)))return 'error';if(job==='completed'||(!owner&&snap?.chat_completed?.includes(chat.id)))return 'done';return '';});
- return states.includes('busy')?'busy':states.includes('error')?'error':states.length&&states.every(value=>value==='done')?'done':'';});
- const value=status;if(!value||(expanded&&value==='busy'))return null;const label=value==='busy'?'В работе':value==='error'?'Ошибка или требуется действие':'Успешно завершено';
- return <span className={'project-tree-status compute-tree-status '+(value==='busy'?'project-spinner':value==='error'?'project-tree-error':'project-tree-done')} data-state={value} role="img" aria-label={label} title={label}>{value==='error'?'×':value==='done'?'✓':''}</span>;
+ const states=owners.map(({chat,owner})=>{
+  const job=owner?.job?.status;
+  if(job&&job!=='running'&&job!=='stopping')return job;
+  if(job==='running'||job==='stopping'||tasks.some(task=>task.project_session_id===chat.id||task.project_session_id===owner?.id))return 'running';
+  if(!owner&&snap?.chat_errors?.includes(chat.id))return 'failed';
+  if(!owner&&snap?.chat_completed?.includes(chat.id))return 'completed';
+  return '';
+ });
+ return projectTreeState(states,expanded);});
+ return <TreeStatusIcon status={status}/>;
 }
 

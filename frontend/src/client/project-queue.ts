@@ -15,11 +15,13 @@ export function orphanProjectIds(batches:readonly ClientBatch[],projectIds:reado
  return [...new Set(batches.map(b=>b.client_project_id).filter(id=>!known.has(id)))];
 }
 
-/** A queued chat is idle. Parent rows only animate when their children are hidden. */
-export function projectTreeState(states:readonly string[],expanded=false):'busy'|'error'|'done'|''{
- if(states.some(s=>s==='running'||s==='stopping'))return expanded?'':'busy';
- if(states.some(s=>['unknown','attention','failed','blocked','interrupted','incomplete','cancelled'].includes(s)))return 'error';
- if(states.includes('queued'))return '';
+/** Expanded parents leave status to their children. Waiting is static, never busy. */
+export type ProjectTreeState='busy'|'error'|'queued'|'done'|'';
+export function projectTreeState(states:readonly string[],expanded=false):ProjectTreeState{
+ if(expanded)return '';
+ if(states.some(s=>['unknown','attention','failed','blocked','interrupted','incomplete','cancelled','context_full','output_limit'].includes(s)))return 'error';
+ if(states.some(s=>s==='running'||s==='stopping'))return 'busy';
+ if(states.includes('queued'))return 'queued';
  return states.includes('completed')?'done':'';
 }
 

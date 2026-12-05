@@ -4,7 +4,7 @@ import {Dialog} from '../components/Dialog';
 import {GroupContextDialog} from './GroupContextDialog';
 import {Chevron} from '../components/PanelCollapse';
 import {ProjectTreeMenu} from '../components/ProjectTreeMenu';
-import {TreeIcon} from '../components/ProjectTreeIcon';
+import {TreeIcon,TreeStatusIcon} from '../components/ProjectTreeIcon';
 import {clientRequest} from './api';
 import {ApiError} from '../api/read';
 import {clientQueries} from './state';
@@ -43,7 +43,7 @@ function stored<T>(key:string,fallback:T):T{try{const raw=localStorage.getItem('
 function store<T>(key:string,value:T){try{localStorage.setItem('lyra.client.projects.'+key,JSON.stringify(value));}catch{}}
 function TreeStatus({chats,expanded=false}:{chats:ChatRow[];expanded?:boolean}){
  const status=projectTreeState(chats.map(c=>c.status??''),expanded);
- return status?<span className="client-tree-state" data-state={status} role="img" aria-label={status==='error'?'Требует внимания':status==='busy'?'В работе':'Завершено'} title={status==='error'?'Требует внимания':status==='busy'?'В работе':'Завершено'}><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{status==='busy'?<path d="M8 2a6 6 0 1 1-6 6"/>:status==='done'?<path d="m3 8 3.2 3.2L13 4.4"/>:<path d="m4 4 8 8m0-8-8 8"/>}</svg></span>:null;
+ return <TreeStatusIcon status={status}/>;
 }
 export function LocalProjectChats({status,visible,compact}:{status?:Status;visible:boolean;compact:boolean}){
  const [adding,setAdding]=useState(false),[settings,setSettings]=useState<string>();
@@ -132,8 +132,11 @@ export function LocalProjectChats({status,visible,compact}:{status?:Status;visib
  async function changeArchive(p:string,action:'archive'|'restore'|'delete',target:{group_id?:string;chat_id?:string;children_only?:boolean}={}){
   if(!status||lock.current)return;
   const kind=target.children_only?'архивные чаты и группы':target.chat_id?'чат':target.group_id?'группу':'проект';
-  const question=action==='delete'?'Удалить '+kind+' и историю без возможности восстановления? Рабочие файлы проекта не удаляются.':action==='archive'?'Архивировать '+kind+'?':'Восстановить '+kind+'?';
-  if(!await confirmAction(question)||lock.current)return;
+  if(action!=='archive'){
+   const question=action==='delete'?'Удалить '+kind+' и историю без возможности восстановления? Рабочие файлы проекта не удаляются.':'Восстановить '+kind+'?';
+   if(!await confirmAction(question))return;
+  }
+  if(lock.current)return;
   lock.current=true;setPending(true);setArchiveError('');
   try{
    await clientRequest('/local/project-archive',{project_id:p,action,...target});
