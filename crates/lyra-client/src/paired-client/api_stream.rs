@@ -1,4 +1,4 @@
-//! Protocol-specific streaming transport. No automatic retries or tool execution.
+//! Protocol-specific streaming transport. Retry only stateless API requests before SSE acceptance; never execute tools here.
 use std::{collections::{BTreeMap,BTreeSet},io::{self,BufRead,BufReader,Read},sync::atomic::{AtomicBool,Ordering},time::Duration};
 use serde::{Deserialize,Serialize};
 use serde_json::{Value,json};
@@ -329,7 +329,8 @@ pub(super) fn payload_with_tools(protocol:Protocol,model:&str,messages:&[Value],
 }
 pub(super) fn generate_round(p:&Profile,model:&str,messages:&[Value],options:Options,tools:&[Tool],stop:&AtomicBool,publish:impl FnMut(&Output))->io::Result<Output>{
     let (path,body)=payload_with_tools(p.protocol,model,messages,options,tools);
-    send_stream(&format!("{}/{path}",p.base_url),&p.api_key,p.protocol,body,!tools.is_empty(),stop,publish)
+    let reader=open_sse_retry(&format!("{}/{path}",p.base_url),&p.api_key,body,stop,&||Ok(()))?;
+    parse_with_tools(reader,p.protocol,!tools.is_empty(),stop,publish)
 }
 
 /// Shared streaming HTTP transport. Callers must supply their own validated
@@ -339,8 +340,73 @@ pub(super) fn send_stream(url:&str,token:&str,protocol:Protocol,body:Value,tools
     parse_with_tools(reader,protocol,tools,stop,publish)
 }
 
+// Errors are intentionally sanitized: never include upstream bodies, request
+// URLs, credentials or arbitrary TLS/HTTP library diagnostics in chat history.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum FailureKind{Timeout,Dns,Tls,Connection,Transport,Http(u16),InvalidSse}
+#[derive(Debug)]
+struct ApiFailure{kind:FailureKind,phase:&'static str,retryable:bool}
+impl std::fmt::Display for ApiFailure{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
+        write!(f,"API generation failed ({}): ",self.phase)?;
+        match self.kind{
+            FailureKind::Timeout=>f.write_str("network timeout"),
+            FailureKind::Dns=>f.write_str("DNS resolution failed"),
+            FailureKind::Tls=>f.write_str("TLS handshake or certificate validation failed"),
+            FailureKind::Connection=>f.write_str("connection lost or refused"),
+            FailureKind::Transport=>f.write_str("HTTP transport or protocol error"),
+            FailureKind::Http(code)=>write!(f,"HTTP {code}"),
+            FailureKind::InvalidSse=>f.write_str("provider did not return an SSE stream"),
+        }
+    }
+}
+impl std::error::Error for ApiFailure{}
+fn api_error(kind:FailureKind,phase:&'static str,retryable:bool)->io::Error{
+    io::Error::other(ApiFailure{kind,phase,retryable})
+}
+pub(super) fn api_failure(error:&io::Error)->bool{
+    error.get_ref().is_some_and(|e|e.is::<ApiFailure>())
+}
+fn retryable_api_failure(error:&io::Error)->bool{
+    error.get_ref().and_then(|e|e.downcast_ref::<ApiFailure>()).is_some_and(|e|e.retryable)
+}
+fn network_kind(error:&(dyn std::error::Error+'static),fallback:FailureKind)->FailureKind{
+    // Use underlying I/O kinds when available. Some ureq/rustls failures
+    // wrap the TLS error in a generic I/O error; inspect only for
+    // classification, never surface the raw message.
+    let mut current=Some(error);
+    let mut kind=fallback;
+    while let Some(e)=current{
+        if let Some(io)=e.downcast_ref::<io::Error>(){
+            match io.kind(){
+                io::ErrorKind::TimedOut|io::ErrorKind::WouldBlock=>return FailureKind::Timeout,
+                io::ErrorKind::ConnectionReset|io::ErrorKind::ConnectionAborted|io::ErrorKind::ConnectionRefused|io::ErrorKind::BrokenPipe|io::ErrorKind::UnexpectedEof=>kind=FailureKind::Connection,
+                _=>{},
+            }
+        }
+        let detail=e.to_string().to_ascii_lowercase();
+        if detail.contains("certificate")||detail.contains("tls")||detail.contains("rustls"){return FailureKind::Tls}
+        if detail.contains("timed out")||detail.contains("timeout"){return FailureKind::Timeout}
+        current=e.source();
+    }
+    kind
+}
+fn transient(kind:FailureKind)->bool{
+    matches!(kind,FailureKind::Timeout|FailureKind::Dns|FailureKind::Connection|FailureKind::Http(408|502|503|504))
+}
+fn http_failure(code:u16,has_retry_after:bool)->io::Error{
+    let kind=FailureKind::Http(code);
+    // Do not ignore a server-specified Retry-After or retry permanent
+    // authentication, input or quota failures.
+    api_error(kind,"opening stream",transient(kind)&&!has_retry_after)
+}
+struct SseReader<R>(R);
+impl<R:Read> Read for SseReader<R>{
+    fn read(&mut self,buf:&mut [u8])->io::Result<usize>{
+        self.0.read(buf).map_err(|error|api_error(network_kind(&error,FailureKind::Transport),"reading stream",false))
+    }
+}
 /// Raw SSE is also consumed by Pi's SDK through the private Client broker.
-/// The caller supplies only an owner-validated endpoint and credential.
 pub(super) fn open_sse(url:&str,token:&str,body:Value,stop:&AtomicBool)->io::Result<impl Read + use<>>{
     cancelled(stop)?;
     let agent=ureq::AgentBuilder::new().try_proxy_from_env(false).redirects(0)
@@ -350,20 +416,75 @@ pub(super) fn open_sse(url:&str,token:&str,body:Value,stop:&AtomicBool)->io::Res
     if !token.is_empty(){req=req.set("Authorization",&format!("Bearer {token}"));}
     let res=match req.send_json(body){
         Ok(res) if res.status()==200=>res,
-        Ok(res)=>return Err(io::Error::other(format!("API generation returned HTTP {}",res.status()))),
-        Err(ureq::Error::Status(code,_))=>return Err(io::Error::other(format!("API generation returned HTTP {code}"))),
-        Err(_)=>return Err(invalid("API generation failed (network, TLS or timeout)")),
+        Ok(res)=>return Err(http_failure(res.status(),res.header("Retry-After").is_some())),
+        Err(ureq::Error::Status(code,res))=>return Err(http_failure(code,res.header("Retry-After").is_some())),
+        Err(ureq::Error::Transport(error))=>{
+            let fallback=match error.kind(){
+                ureq::ErrorKind::Dns=>FailureKind::Dns,
+                ureq::ErrorKind::ConnectionFailed=>FailureKind::Connection,
+                _=>FailureKind::Transport,
+            };
+            let kind=network_kind(&error,fallback);
+            return Err(api_error(kind,"opening stream",transient(kind)));
+        }
     };
     if !res.header("Content-Type").is_some_and(|s|s.split(';').next().is_some_and(|t|t.trim().eq_ignore_ascii_case("text/event-stream"))){
-        return Err(invalid("Provider did not return an SSE stream; no automatic fallback"))
+        return Err(api_error(FailureKind::InvalidSse,"opening stream",false))
     }
     cancelled(stop)?;
-    Ok(res.into_reader())
+    Ok(SseReader(res.into_reader()))
+}
+const API_ATTEMPTS:usize=3;
+fn retry_open<T>(stop:&AtomicBool,check:&dyn Fn()->io::Result<()>,mut open:impl FnMut()->io::Result<T>,mut pause:impl FnMut(usize)->io::Result<()>)->io::Result<T>{
+    for attempt in 1..=API_ATTEMPTS{
+        cancelled(stop)?;check()?;
+        match open(){
+            Ok(value)=>return Ok(value),
+            Err(error) if attempt<API_ATTEMPTS&&retryable_api_failure(&error)=>{
+                pause(attempt)?;
+            }
+            Err(error)=>return Err(error),
+        }
+    }
+    unreachable!("bounded attempts")
+}
+/// Retry only the same stateless inference request before accepting the SSE
+/// response. The Pi worker and its confirmed tool history remain unchanged.
+/// The existing outer watchdog and cancellation still bound the operation.
+pub(super) fn open_sse_retry(url:&str,token:&str,body:Value,stop:&AtomicBool,check:&dyn Fn()->io::Result<()>)->io::Result<impl Read + use<>>{
+    retry_open(stop,check,||open_sse(url,token,body.clone(),stop),|attempt|{
+        for _ in 0..attempt*10{
+            cancelled(stop)?;check()?;
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        Ok(())
+    })
 }
 
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn transient_api_open_retries_only_before_acceptance(){
+        let stop=AtomicBool::new(false);
+        let mut calls=0;
+        let mut pauses=Vec::new();
+        let value=retry_open(&stop,&||Ok(()),||{
+            calls+=1;
+            if calls<3{Err(api_error(FailureKind::Connection,"opening stream",true))}else{Ok(7)}
+        },|n|{pauses.push(n);Ok(())}).unwrap();
+        assert_eq!(value,7);assert_eq!(calls,3);assert_eq!(pauses,vec![1,2]);
+        for kind in [FailureKind::Tls,FailureKind::Http(401),FailureKind::Http(429)]{
+            calls=0;
+            assert!(retry_open::<()>(&stop,&||Ok(()),||{calls+=1;Err(api_error(kind,"opening stream",transient(kind)))},|_|panic!("permanent failure")).is_err());
+            assert_eq!(calls,1);
+        }
+        assert!(!retryable_api_failure(&http_failure(503,true)));
+        assert!(retryable_api_failure(&http_failure(503,false)));
+        assert!(!retryable_api_failure(&api_error(FailureKind::Connection,"reading stream",false)));
+        calls=0;
+        assert!(retry_open::<()>(&stop,&||Ok(()),||{calls+=1;Err(api_error(FailureKind::Timeout,"opening stream",true))},|_|{stop.store(true,Ordering::Release);Ok(())}).is_err());
+        assert_eq!(calls,1);
+    }
     fn parse_protocol(reader:impl Read,protocol:Protocol,stop:&AtomicBool,publish:impl FnMut(&Output))->io::Result<Output>{parse_with_tools(reader,protocol,false,stop,publish)}
     fn payload(protocol:Protocol,model:&str,messages:&[Value],options:Options)->(&'static str,Value){payload_with_tools(protocol,model,messages,options,&[])}
     fn parse(reader:impl Read,stop:&AtomicBool,publish:impl FnMut(&Output))->io::Result<Output>{parse_protocol(reader,Protocol::Compatible,stop,publish)}
