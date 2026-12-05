@@ -1,6 +1,6 @@
 //! Native, bounded MCP transport on the Client. No credentials in worker RPC,
 //! no automatic tool-call retry, no dependency on a second Node.js runtime.
-use std::{collections::{BTreeMap,BTreeSet},io::{self,BufRead,Read},process::Stdio,time::{Duration,Instant}};
+use std::{collections::{BTreeMap,BTreeSet},future::Future,io::{self,BufRead,Read},process::Stdio,sync::atomic::{AtomicBool,Ordering},time::{Duration,Instant}};
 use lyra_workspace::{mcp_settings::Server,process_tree::Tree};
 use serde_json::{Value,json};
 use tokio::{io::{AsyncBufReadExt,AsyncReadExt,AsyncWriteExt,BufReader},process::{Child,Command},runtime::Handle};
@@ -35,6 +35,35 @@ fn response(message:Value,id:u64)->io::Result<Option<Value>>{
     if message.get("error").is_some(){return Err(error("MCP server rejected the request"))}
     let result=message.get("result").filter(|v|v.is_object()).cloned().ok_or_else(||error("Invalid MCP result"))?;
     Ok(Some(result))
+}
+// The Pi callback already executes inside Handle::block_on, on a
+// blocking worker. Entering that runtime again panics. Drive the stdio
+// future on a scoped native thread; the Client's main reactor continues
+// driving process I/O. Keep permission/cancellation checks on the caller
+// because guarded workspace state is not transferable to another thread.
+// Scope joins before returning, so no MCP request outlives its tool call.
+fn stdio_wait<T:Send>(future:impl Future<Output=io::Result<T>>+Send,deadline:Instant,cancelled:&dyn Fn()->bool)->io::Result<T>{
+    let timeout=remaining(deadline,cancelled)?;
+    let handle=Handle::try_current().map_err(|_|error("MCP runtime unavailable"))?;
+    let stop=AtomicBool::new(false);
+    std::thread::scope(|scope|{
+        let stop_ref=&stop;
+        let worker=std::thread::Builder::new().name("lyra-mcp-stdio".into()).spawn_scoped(scope,move||{
+            handle.block_on(async{
+                tokio::select!{
+                    result=tokio::time::timeout(timeout,future)=>result.map_err(|_|error("MCP operation timed out"))?,
+                    _=async{while !stop_ref.load(Ordering::Acquire){tokio::time::sleep(Duration::from_millis(25)).await;}}=>Err(error("MCP operation cancelled")),
+                }
+            })
+        })?;
+        while !worker.is_finished(){
+            if cancelled()||Instant::now()>=deadline{stop.store(true,Ordering::Release);}
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let result=worker.join().map_err(|_|error("MCP stdio worker failed"))?;
+        remaining(deadline,cancelled)?;
+        result
+    })
 }
 struct Local{
     _tree:Tree,_child:Child,input:tokio::process::ChildStdin,output:BufReader<tokio::process::ChildStdout>,
@@ -166,7 +195,7 @@ struct Connection{transport:Transport,next:u64}
 impl Connection{
     fn open(server:&Server,deadline:Instant,cancelled:&dyn Fn()->bool)->io::Result<Self>{
         remaining(deadline,cancelled)?;
-        let transport=if server.url.is_some(){Transport::Http(Http::new(server)?)}else{Transport::Local(Handle::current().block_on(Local::start(server))?)};
+        let transport=if server.url.is_some(){Transport::Http(Http::new(server)?)}else{Transport::Local(stdio_wait(Local::start(server),deadline,cancelled)?)};
         let mut connection=Self{transport,next:1};
         let init=connection.rpc("initialize",json!({"protocolVersion":VERSION,"capabilities":{},"clientInfo":{"name":"lyra-client","version":"1"}}),deadline,cancelled)?;
         let version=init["protocolVersion"].as_str().filter(|v|matches!(*v,"2024-11-05"|"2025-03-26"|"2025-06-18"|"2025-11-25")).ok_or_else(||error("Unsupported MCP protocol version"))?;
@@ -176,14 +205,9 @@ impl Connection{
         Ok(connection)
     }
     fn exchange(&mut self,body:Value,id:Option<u64>,deadline:Instant,cancelled:&dyn Fn()->bool)->io::Result<Value>{
-        let timeout=remaining(deadline,cancelled)?;
+        remaining(deadline,cancelled)?;
         let result=match &mut self.transport{
-            Transport::Local(local)=>Handle::current().block_on(async{
-                tokio::select!{
-                    result=tokio::time::timeout(timeout,local.exchange(body,id))=>result.map_err(|_|error("MCP operation timed out"))?,
-                    _=async{while !cancelled(){tokio::time::sleep(Duration::from_millis(100)).await;}}=>Err(error("MCP operation cancelled")),
-                }
-            }),
+            Transport::Local(local)=>stdio_wait(local.exchange(body,id),deadline,cancelled),
             Transport::Http(http)=>http.exchange(body,id,deadline,cancelled),
         }?;
         remaining(deadline,cancelled)?;Ok(result)
@@ -283,14 +307,14 @@ case "$line" in
 esac
 done"#;
             let server:Server=serde_json::from_value(json!({"command":"/bin/sh","args":["-c",script],"env":{"LYRA_TEST_MARKER":marker},"timeout":5})).unwrap();
-            let tools=discover(&server,&||false).unwrap();
+            let tools=Handle::current().block_on(async{discover(&server,&||false)}).unwrap();
             assert_eq!(tools.len(),1);assert!(!marker.exists());
             let mut changed=tools[0].clone();changed["description"]=json!("changed");
             assert!(invoke(&server,&changed,json!({}),&||false,&||Ok(())).is_err());
             assert!(!marker.exists());
             assert!(invoke(&server,&tools[0],json!({}),&||false,&||Err(error("denied"))).is_err());
             assert!(!marker.exists());
-            let result=invoke(&server,&tools[0],json!({}),&||false,&||Ok(())).unwrap();
+            let result=Handle::current().block_on(async{invoke(&server,&tools[0],json!({}),&||false,&||Ok(()))}).unwrap();
             assert_eq!(result["text"],json!(["done"]));assert!(marker.exists());
         }).await.unwrap();
     }

@@ -126,7 +126,13 @@ fn finish_local(queue:&Queue,id:&str,node:&str,adapter:&str,result:Result<io::Re
         Ok(Err(error)) if super::pi_broker::settled_idle(&error)=>queue.record_api(id,node,false,json!({"adapter":adapter,"reason":"inference_idle"}),Some(error.to_string())),
         Ok(Err(error)) if super::pi_broker::settled_wire_limit(&error)=>queue.record_api(id,node,false,json!({"adapter":adapter,"reason":"inference_wire_limit"}),Some(error.to_string())),
         Ok(Err(error))=>queue.unknown(id,&format!("{error}; Client execution outcome is uncertain. Inspect project files and any tool effects before owner resolution. Do not replay.")),
-        Err(_)=>queue.unknown(id,"Client worker terminated unexpectedly; inspect local files before owner resolution. Do not replay."),
+        Err(error)=>{
+            // Keep the outcome conservative; distinguish a Rust panic from
+            // task cancellation without exposing arbitrary panic payloads.
+            let cause=if error.is_panic(){"Client worker panicked (internal Rust error)"}else{"Client worker was cancelled unexpectedly"};
+            lyra_protocol::client_connection::connection_log(&format!("client: {cause}; adapter={adapter}"));
+            queue.unknown(id,&format!("{cause}; inspect local files and tool effects before owner resolution. Do not replay."))
+        },
     };
     queue.clear_progress(id);
     if recorded.is_ok(){queue.clear_stop(id);}

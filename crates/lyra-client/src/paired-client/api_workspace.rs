@@ -341,9 +341,19 @@ impl ProjectTools<'_,'_>{
         }
         if matches!(name,"list_mcp_tools"|"call_mcp_tool"){
             args["tool"]=json!(name);
-            let result=self.workspace.execute(&args)?;
+            let result=self.workspace.execute(&args);
             self.check()?;
-            if serde_json::to_vec(&result)?.len()>47*1024{return Err(invalid("MCP result exceeds tool budget; do not replay"))}
+            // Catalog discovery has no external effects. A revoked/stale
+            // catalog is a normal tool error, not an uncertain worker crash.
+            let result=match result{
+                Ok(value)=>value,
+                Err(error) if name=="list_mcp_tools"=>return Ok(json!({"ok":false,"message":error.to_string(),"mutation_applied":false})),
+                Err(error)=>return Err(error),
+            };
+            if serde_json::to_vec(&result)?.len()>47*1024{
+                if name=="list_mcp_tools"{return Ok(json!({"ok":false,"message":"MCP catalog exceeds tool budget","mutation_applied":false}))}
+                return Err(invalid("MCP result exceeds tool budget; do not replay"))
+            }
             return Ok(json!({"ok":true,"result":result}))
         }
         if name=="load_skill"{

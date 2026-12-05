@@ -158,8 +158,8 @@ impl Store {
         Self(path, Arc::new(Mutex::new(())))
     }
 
-    pub async fn load(&self) -> io::Result<Config> {
-        match tokio::fs::read(&self.0).await {
+    fn decode(bytes: io::Result<Vec<u8>>) -> io::Result<Config> {
+        match bytes {
             Ok(bytes) => {
                 let config: Config = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
                 config.validate().map_err(io::Error::other)?;
@@ -168,6 +168,16 @@ impl Store {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Config::default()),
             Err(error) => Err(error),
         }
+    }
+
+    pub async fn load(&self) -> io::Result<Config> {
+        Self::decode(tokio::fs::read(&self.0).await)
+    }
+
+    // Work's guarded tools are synchronous callbacks on a blocking worker
+    // inside the Pi reactor. Never re-enter Tokio to read this atomic file.
+    pub fn load_blocking(&self) -> io::Result<Config> {
+        Self::decode(std::fs::read(&self.0))
     }
 
     pub async fn save(&self, config: Config, guard: tokio::sync::OwnedMutexGuard<()>) -> io::Result<Config> {
