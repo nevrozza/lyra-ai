@@ -652,6 +652,35 @@ else:
         assert_eq!(fs::read(data.path().join("sentinel")).unwrap(),b"untouched");
     }
 
+    #[cfg(target_os="macos")]
+    #[tokio::test]
+    #[ignore = "requires macOS Seatbelt and a public HTTPS connection"]
+    async fn native_terminal_macos_proxy_public_https_and_private_denial(){
+        let (_data,_project,mut runtime)=runtime();
+        assert!(sandbox::internet_available(),"Seatbelt scoped proxy probe failed");
+        let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port=listener.local_addr().unwrap().port();
+        let policy=sandbox::Policy::default().internet().unwrap();
+        // Keep the host listener alive. Both the direct and proxy path must
+        // reject it; neither may send a request to the host service.
+        let script=format!(r#"set -e
+if /usr/bin/nc -z -G 1 127.0.0.1 {port}; then exit 91; fi
+if /usr/bin/curl -fsS --noproxy '' --proxy "$HTTPS_PROXY" --connect-timeout 2 --max-time 4 https://127.0.0.1:{port}/; then exit 92; fi
+if /usr/bin/curl -fsS --noproxy '*' --connect-timeout 2 --max-time 4 https://example.com/; then exit 93; fi
+/usr/bin/curl -fsS --noproxy '' --proxy "$HTTPS_PROXY" --connect-timeout 5 --max-time 20 https://example.com/ > "$TMPDIR/https-body"
+test -s "$TMPDIR/https-body"
+printf macos-proxy-ok
+"#);
+        let id=runtime.start_native(&script,&policy,Duration::from_secs(40),false).unwrap().id;
+        let snapshot=finished(&runtime,id).await;
+        let out=runtime.read(id,Stream::Stdout,0,4096).await.unwrap();
+        let err=runtime.read(id,Stream::Stderr,0,4096).await.unwrap();
+        assert_eq!(snapshot.exit_code,Some(0),"{snapshot:?}; {out:?}; {err:?}");
+        assert_eq!(out.text,"macos-proxy-ok");
+        listener.set_nonblocking(true).unwrap();
+        assert!(matches!(listener.accept(),Err(e) if e.kind()==io::ErrorKind::WouldBlock));
+    }
+
     #[cfg(target_os="linux")]
     #[tokio::test]
     #[ignore = "requires a working unprivileged native OS sandbox and Python 3"]
