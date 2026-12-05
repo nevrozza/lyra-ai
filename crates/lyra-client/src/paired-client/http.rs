@@ -78,6 +78,8 @@ pub(super) fn routes(state: Shared) -> Router {
         .route("/local/chat-send-images",post(chat_send_images).layer(DefaultBodyLimit::max(45*1024*1024)))
         .route("/local/chat-image",post(chat_image))
         .route("/local/orchestrator",post(orchestrator::owner))
+        .route("/local/orchestrator-send-images",post(orchestrator::owner_images).layer(DefaultBodyLimit::max(45*1024*1024)))
+        .route("/local/orchestrator-image",post(orchestrator::owner_image))
         .route("/local/terminal-log",post(terminal_log))
         .route("/local/work-image",post(work_image))
         .route("/local/model-thinking",post(model_thinking_options))
@@ -1554,12 +1556,17 @@ async fn mcp_wait_diagnostics()->Result<Json<Value>,ApiError>{
 }
 
 fn send_mcp_work(state:&Shared,send:MessageSend)->Result<Value,String>{
+    send_mcp_work_with_assets(state,send,None)
+}
+fn send_mcp_work_with_assets(state:&Shared,send:MessageSend,orchestrator_assets:Option<Vec<crate::pi_runner::media_store::ImageAsset>>)->Result<Value,String>{
                 known_project(state,&send.client_project_id)?;
                 let input=task_queue::ChatSend{project_id:send.client_project_id.clone(),chat_id:send.chat_id.clone(),request_id:send.message_id.clone(),node_id:send.node_id,model:send.model,prompt:send.message,thinking:send.thinking};
                 let _guard=CONVERSATION_ADMISSION.lock().map_err(|_|"Conversation admission unavailable")?;
                 let context=conversation_context(state,&input,"work").map_err(|e|e.to_string())?;
                 let authorized=chat_target(state,&input).and_then(|_|super::client_runtime::selected(&crate::data_directory()).map(|_|()).map_err(|e|e.to_string()));
-                if !send.images.is_empty(){
+                if let Some(assets)=orchestrator_assets{
+                    state.queue.send_chat_with_image_refs(input,authorized,Some(context),send.role.as_deref().unwrap_or("implement"),assets).map_err(|e|e.to_string())?;
+                }else if !send.images.is_empty(){
                     state.queue.send_chat_with_images(input,authorized,Some(context),send.role.as_deref().unwrap_or("implement"),&send.images,Some(&crate::data_directory())).map_err(|e|e.to_string())?;
                 }else if send.image_refs.is_empty(){
                     state.queue.send_chat_with_role(input,authorized,Some(context),send.role.as_deref().unwrap_or("implement")).map_err(|e|e.to_string())?;
