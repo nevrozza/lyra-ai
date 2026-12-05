@@ -667,7 +667,7 @@ else:
         let baseline=std::process::Command::new("/usr/bin/curl")
             .args(["-q","-fsS","--noproxy","*","--cacert","/private/etc/ssl/cert.pem",
                 "--connect-timeout","5","--max-time","15","-o","/dev/null","https://example.com/"])
-            .env_clear().output().unwrap();
+            .env_clear().env("OPENSSL_X509_TEA_DISABLE","1").output().unwrap();
         assert!(baseline.status.success(),"Host TLS baseline with system PEM failed: {}",String::from_utf8_lossy(&baseline.stderr));
         // Keep the host listener alive. Both the direct and proxy path must
         // reject it; neither may send a request to the host service.
@@ -675,12 +675,14 @@ else:
 if /usr/bin/nc -z -G 1 127.0.0.1 {port}; then exit 91; fi
 if /usr/bin/curl -fsS --noproxy '' --proxy "$HTTPS_PROXY" --connect-timeout 2 --max-time 4 https://127.0.0.1:{port}/; then exit 92; fi
 if /usr/bin/curl -fsS --noproxy '*' --connect-timeout 2 --max-time 4 https://example.com/; then exit 93; fi
+test "$OPENSSL_X509_TEA_DISABLE" = 1
 test -s "$CURL_CA_BUNDLE"
 test -s "$CURL_HOME/.curlrc"
 # First verify an explicit file-based trust request. The ordinary curl
 # invocation must also work using the command-local default configuration.
 /usr/bin/curl -q -fsS --cacert "$CURL_CA_BUNDLE" --noproxy '' --proxy "$HTTPS_PROXY" --connect-timeout 5 --max-time 12 https://example.com/ > "$TMPDIR/explicit-https-body"
 test -s "$TMPDIR/explicit-https-body"
+printf "explicit PEM verification passed\n" >&2
 /usr/bin/curl -fsS --noproxy '' --proxy "$HTTPS_PROXY" --connect-timeout 5 --max-time 12 https://example.com/ > "$TMPDIR/https-body"
 test -s "$TMPDIR/https-body"
 printf macos-proxy-ok
