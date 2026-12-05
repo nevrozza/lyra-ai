@@ -331,7 +331,8 @@
 .client-tree-state{display:inline-flex;align-items:center;justify-content:center;width:14px;height:14px;color:var(--muted);flex:none;}
 .client-tree-state[data-state="busy"]{color:var(--accent);}
 .client-tree-state[data-state="busy"] svg{animation:client-tree-spin .85s linear infinite;}
-.client-tree-state[data-state="error"]{color:var(--danger,#b0807c);}
+.client-tree-state[data-state="error"]{color:var(--danger,#e38b82);}
+.client-tree-state[data-state="queued"]{color:var(--warning,#d5b477);}
 .client-tree-state[data-state="done"]{color:var(--success,#829987);}
 @keyframes client-tree-spin{to{transform:rotate(360deg);}}
 @media(prefers-reduced-motion:reduce){.client-tree-state[data-state="busy"] svg{animation:none;}}
