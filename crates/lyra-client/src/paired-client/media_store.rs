@@ -1,8 +1,8 @@
 //! Owner-local, project-scoped image assets for guarded Work results.
 //! This store is not a new filesystem capability: only already admitted
 //! tool results are captured. The timeline holds references, not image bytes.
-//! Retrieval, thumbnails, model capability discovery and garbage collection
-//! are deliberately separate follow-ups. Never evict referenced assets here.
+//! Model capability discovery and garbage collection remain separate.
+//! Never evict referenced assets here.
 use std::{fs,io::{self,Write},path::Path,sync::Mutex};
 use base64::{Engine as _,engine::general_purpose::STANDARD};
 use serde::Serialize;
@@ -56,8 +56,8 @@ fn store(base:&Path,project:&str,declared:&str,encoded:&str)->io::Result<ImageAs
     if bytes.len()>MAX_IMAGE_BYTES||mime(&bytes)!=Some(declared){
         return Err(invalid("Invalid image signature or size"));
     }
-    // Signatures are not a full image decoder. Do not serve or render this
-    // untrusted binary until the future retrieval/preview path validates it.
+    // Signatures are not a full decoder. The owner UI receives inert binary
+    // data after integrity checks and lets the browser decode it as an image.
     let id=format!("{:x}",Sha256::digest(&bytes));
     let asset=ImageAsset{id:id.clone(),mime_type:declared.to_owned(),byte_size:bytes.len()};
     let _guard=WRITE_LOCK.lock().map_err(|_|invalid("Media store unavailable"))?;
@@ -90,6 +90,39 @@ fn store(base:&Path,project:&str,declared:&str,encoded:&str)->io::Result<ImageAs
     pending.as_file().sync_all()?;
     pending.persist_noclobber(&target).map_err(|e|e.error)?;
     Ok(asset)
+}
+
+/// Owner UI retrieval only; the queue must first verify an exact live or
+/// saved task reference. Never expose a filesystem path or remote URL.
+pub(crate) fn read_asset(base:&Path,project:&str,id:&str)->io::Result<(&'static str,Vec<u8>)>{
+    use std::io::Read;
+    if !hex_identity(project,32)||!hex_identity(id,64){return Err(invalid("Invalid image asset identity"))}
+    let _guard=WRITE_LOCK.lock().map_err(|_|invalid("Media store unavailable"))?;
+    let root=base.join("media");
+    let directory=root.join(project);
+    // Retrieval must not create missing directories.
+    for path in [&root,&directory]{
+        let metadata=fs::symlink_metadata(path)?;
+        if !metadata.is_dir()||metadata.file_type().is_symlink(){return Err(invalid("Unsafe media directory"))}
+        #[cfg(unix)]{
+            use std::os::unix::fs::MetadataExt;
+            if metadata.uid()!=unsafe{libc::geteuid()}||metadata.mode()&0o077!=0{return Err(invalid("Media directory is not owner-private"))}
+        }
+        #[cfg(windows)]{
+            use std::os::windows::fs::MetadataExt;
+            if metadata.file_attributes()&0x400!=0{return Err(invalid("Media directory reparse point refused"))}
+        }
+    }
+    let path=directory.join(id);
+    let meta=checked_file(&path)?;
+    if meta.len()>MAX_IMAGE_BYTES as u64{return Err(invalid("Oversized image asset"))}
+    let mut bytes=Vec::new();
+    fs::File::open(&path)?.take(MAX_IMAGE_BYTES as u64+1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64!=meta.len()||format!("{:x}",Sha256::digest(&bytes))!=id{
+        return Err(invalid("Image asset integrity check failed"))
+    }
+    let media=mime(&bytes).ok_or_else(||invalid("Invalid image signature"))?;
+    Ok((media,bytes))
 }
 
 #[derive(Default)]
@@ -164,6 +197,16 @@ mod tests{
         assert_eq!(capture.assets.len(),1);
         assert!(capture.omitted);
         assert_eq!(result["result"]["images"][0]["data"],PNG);
+    }
+    #[test]
+    fn owner_asset_read_checks_scope_identity_and_integrity(){
+        let base=tempfile::tempdir().unwrap();
+        let a=store(base.path(),PROJECT,"image/png",PNG).unwrap();
+        assert_eq!(read_asset(base.path(),PROJECT,&a.id).unwrap(),("image/png",STANDARD.decode(PNG).unwrap()));
+        assert!(read_asset(base.path(),OTHER,&a.id).is_err());
+        assert!(read_asset(base.path(),PROJECT,"../outside").is_err());
+        fs::write(base.path().join("media").join(PROJECT).join(&a.id),b"corrupt").unwrap();
+        assert!(read_asset(base.path(),PROJECT,&a.id).is_err());
     }
     #[test]
     fn does_not_overwrite_existing_corrupt_asset(){
