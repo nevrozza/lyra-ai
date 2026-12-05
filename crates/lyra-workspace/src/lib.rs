@@ -11,6 +11,8 @@ pub mod pi_runtime;
 pub mod pi_process;
 pub mod remote_fs;
 pub mod sandbox;
+#[cfg(target_os="macos")]
+mod macos_proxy;
 #[cfg(target_os="linux")]
 mod terminal_port;
 pub mod storage;

@@ -350,6 +350,8 @@ async fn status(State(state): State<Shared>) -> Result<Json<Value>, ApiError> {
         "terminal_isolated_network_available":lyra_workspace::sandbox::isolated_network_available(),
         "terminal_publication_available":lyra_workspace::sandbox::publication_available(),
         "terminal_internet_available":lyra_workspace::sandbox::internet_available(),
+        "terminal_lan_available":lyra_workspace::sandbox::lan_available(),
+        "terminal_internet_proxy_only":cfg!(target_os="macos"),
         "projects": projects,
         "client_queue": state.queue.recent(),
         "api_connections": state.api_catalog.view(),
