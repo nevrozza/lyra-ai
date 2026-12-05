@@ -33,6 +33,8 @@ jobs:
         working-directory: frontend
       - run: cargo +stable test --locked -p lyra-workspace terminal::tests
       - run: cargo +stable test --locked -p lyra-workspace publication_tests
+      - if: runner.os == 'macOS'
+        run: cargo +stable test --locked -p lyra-workspace macos_proxy::tests
       - if: runner.os == 'Linux'
         run: cargo +stable test --locked -p lyra-workspace terminal_port::tests
       - run: cargo +stable test --locked -p lyra-client host_boundary_tests
