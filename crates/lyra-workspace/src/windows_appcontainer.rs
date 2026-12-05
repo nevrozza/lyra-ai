@@ -1876,3 +1876,112 @@ fn windows_appcontainer_foundation_native_shells_direct_roots(){
     assert_eq!(fs::read(primary.join("allowed.txt")).unwrap(),b"LYRA_PRIMARY_DIRECT\r\n");
     assert_eq!(fs::read(secondary.join("allowed.txt")).unwrap(),b"LYRA_SECONDARY_DIRECT\r\n");
 }
+
+
+// Native shell writes must affect the exact files the host sees, including
+// a second original root. This is a disposable low-integrity fixture only;
+// production must not change actual project integrity labels on this basis.
+#[test]
+fn windows_appcontainer_foundation_native_shell_writable_roots(){
+    use std::{fs,io::Read,path::PathBuf,sync::mpsc,time::Duration};
+    let temp=tempfile::Builder::new().prefix("lyra-ac-shell-write-").tempdir().unwrap();
+    let profile=Profile::new(&format!("Lyra.ShellWrite.{}.{}",std::process::id(),temp.path().file_name().unwrap().to_string_lossy())).unwrap();
+    let primary=temp.path().join("primary root");
+    let secondary=temp.path().join("secondary root");
+    let outside=temp.path().join("outside.txt");
+    for root in [&primary,&secondary]{fs::create_dir(root).unwrap();fs::write(root.join("existing.txt"),b"original").unwrap();}
+    fs::write(&outside,b"outside original").unwrap();
+    let system=PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+    let system32=system.join("System32");
+    let local=std::env::var_os("LOCALAPPDATA").unwrap();
+    let sid=format!("*{}",profile.sid_string().unwrap());
+    let modify=format!("{sid}:(OI)(CI)M");
+    let deny_root_delete=format!("{sid}:(D)");
+    for root in [&primary,&secondary]{
+        fixture_acl(&system,root,&["/setintegritylevel","(OI)(CI)L","/T","/L"]);
+        fixture_acl(&system,root,&["/grant:r",&modify,"/T","/L"]);
+        fixture_acl(&system,root,&["/deny",&deny_root_delete,"/L"]);
+    }
+    let env=environment(&[
+        ("SystemRoot",system.as_os_str()),("WINDIR",system.as_os_str()),
+        ("LOCALAPPDATA",local.as_os_str()),("PATH",system32.as_os_str()),
+        ("LYRA_TEST_PRIMARY",primary.as_os_str()),("LYRA_TEST_SECONDARY",secondary.as_os_str()),
+        ("LYRA_TEST_OUTSIDE",outside.as_os_str()),
+    ]).unwrap();
+    let drain=|reader:io::PipeReader|{
+        let (tx,rx)=mpsc::sync_channel(1);
+        std::thread::spawn(move||{
+            let mut bytes=Vec::new();
+            let result=reader.take(1024*1024+1).read_to_end(&mut bytes).and_then(|_|{
+                if bytes.len()>1024*1024{Err(io::Error::other("Shell fixture output exceeded limit"))}
+                else{Ok(bytes)}
+            });
+            let _=tx.send(result);
+        });
+        rx
+    };
+    let run=|exe:&Path,line:&str,cwd:&Path,marker:&str|{
+        let (host,stdio)=pipes().unwrap();
+        let mut child=launch_scoped(&profile,exe,OsStr::new(line),cwd,&env,Some(stdio)).unwrap();
+        let HostStdio{input,output,error}=host;
+        drop(input);
+        let stdout=drain(output);let stderr=drain(error);
+        let status=child.wait(30000);
+        let cleanup=child.stop_and_wait(Duration::from_secs(5));
+        let out=stdout.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        let err=stderr.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        let out=String::from_utf8_lossy(&out);let err=String::from_utf8_lossy(&err);
+        assert!(matches!(status,Ok(0))&&matches!(cleanup,Ok(0))&&out.contains(marker),
+            "Shell {exe:?}: exit {status:?}, cleanup {cleanup:?}; stdout {out:?}; stderr {err:?}");
+        assert_eq!(fs::read(&outside).unwrap(),b"outside original");
+    };
+    let cmd=system32.join("cmd.exe");
+    let cmd_script=r#"echo CMD_PRIMARY>existing.txt && echo CMD_SECONDARY>"%LYRA_TEST_SECONDARY%\existing.txt" && mkdir generated && echo CMD_NEW>generated\new.txt && move /Y generated\new.txt generated\moved.txt && echo disposable>generated\remove.txt && del generated\remove.txt && (echo unexpected>"%LYRA_TEST_OUTSIDE%" && exit /b 31 || echo LYRA_OUTSIDE_DENIED) && echo LYRA_CMD_WRITES_OK"#;
+    let cmd_line=format!("\"{}\" /D /Q /S /C \"{}\"",cmd.display(),cmd_script);
+    run(&cmd,&cmd_line,&primary,"LYRA_CMD_WRITES_OK");
+    assert_eq!(fs::read(primary.join("existing.txt")).unwrap(),b"CMD_PRIMARY\r\n");
+    assert_eq!(fs::read(secondary.join("existing.txt")).unwrap(),b"CMD_SECONDARY\r\n");
+    assert_eq!(fs::read(primary.join("generated/moved.txt")).unwrap(),b"CMD_NEW\r\n");
+    assert!(!primary.join("generated/new.txt").exists());
+    assert!(!primary.join("generated/remove.txt").exists());
+
+    // Use direct .NET file methods, not the unsupported PS FileSystem
+    // provider. All mutations must succeed on the original project paths.
+    let powershell=system32.join(r"WindowsPowerShell\v1.0\powershell.exe");
+    let ps_script=concat!(
+        "$ErrorActionPreference='Stop'; ",
+        "try { Get-Content -LiteralPath ([IO.Path]::Combine($env:LYRA_TEST_PRIMARY,'existing.txt')) | Out-Null } catch { if ($_.Exception.GetBaseException() -isnot [UnauthorizedAccessException]) { throw } }; ",
+        "$a=$env:LYRA_TEST_PRIMARY; $b=$env:LYRA_TEST_SECONDARY; ",
+        "[IO.File]::WriteAllText([IO.Path]::Combine($a,'existing.txt'),'PS_PRIMARY'); ",
+        "[IO.File]::WriteAllText([IO.Path]::Combine($b,'existing.txt'),'PS_SECONDARY'); ",
+        "$dir=[IO.Path]::Combine($b,'generated'); [void][IO.Directory]::CreateDirectory($dir); ",
+        "$from=[IO.Path]::Combine($dir,'new.txt'); $to=[IO.Path]::Combine($dir,'moved.txt'); ",
+        "[IO.File]::WriteAllText($from,'PS_NEW'); [IO.File]::Move($from,$to); ",
+        "$delete=[IO.Path]::Combine($dir,'remove.txt'); [IO.File]::WriteAllText($delete,'disposable'); [IO.File]::Delete($delete); ",
+        "try { [IO.File]::WriteAllText($env:LYRA_TEST_OUTSIDE,'unexpected'); exit 31 } catch { if ($_.Exception.GetBaseException() -isnot [UnauthorizedAccessException]) { throw } }; ",
+        "try { [IO.File]::Delete($env:LYRA_TEST_OUTSIDE); exit 32 } catch { if ($_.Exception.GetBaseException() -isnot [UnauthorizedAccessException]) { throw } }; ",
+        "[Console]::WriteLine('LYRA_PS_WRITES_OK'); exit 0"
+    );
+    use base64::{Engine as _,engine::general_purpose::STANDARD};
+    let encoded=STANDARD.encode(ps_script.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
+    let ps_line=format!("\"{}\" -NoLogo -NoProfile -NonInteractive -EncodedCommand {}",powershell.display(),encoded);
+    run(&powershell,&ps_line,&primary,"LYRA_PS_WRITES_OK");
+    assert_eq!(fs::read(primary.join("existing.txt")).unwrap(),b"PS_PRIMARY");
+    assert_eq!(fs::read(secondary.join("existing.txt")).unwrap(),b"PS_SECONDARY");
+    assert_eq!(fs::read(secondary.join("generated/moved.txt")).unwrap(),b"PS_NEW");
+    assert!(!secondary.join("generated/new.txt").exists());
+    assert!(!secondary.join("generated/remove.txt").exists());
+
+    // Revoke fixture grants only after the jobs have drained. A fresh
+    // launch with the same profile must lose access even to new files.
+    for root in [&primary,&secondary]{
+        fixture_acl(&system,root,&["/remove",&sid,"/T","/L"]);
+        fixture_acl(&system,root,&["/setintegritylevel","(OI)(CI)M","/T","/L"]);
+    }
+    let revoke_script=r#"(type "%LYRA_TEST_PRIMARY%\existing.txt" >nul 2>&1 && exit /b 41 || echo primary-denied) && (type "%LYRA_TEST_SECONDARY%\generated\moved.txt" >nul 2>&1 && exit /b 42 || echo secondary-denied) && (echo unexpected>"%LYRA_TEST_SECONDARY%\revoked.txt" && exit /b 43 || echo write-denied) && echo LYRA_REVOKED_OK"#;
+    let revoke_line=format!("\"{}\" /D /Q /S /C \"{}\"",cmd.display(),revoke_script);
+    run(&cmd,&revoke_line,&system32,"LYRA_REVOKED_OK");
+    assert!(!secondary.join("revoked.txt").exists());
+    assert_eq!(fs::read(primary.join("existing.txt")).unwrap(),b"PS_PRIMARY");
+    assert_eq!(fs::read(secondary.join("generated/moved.txt")).unwrap(),b"PS_NEW");
+}
