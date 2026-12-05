@@ -1848,7 +1848,7 @@ fn windows_appcontainer_foundation_staged_native_workspace(){
         "mkdir generated || exit /b 10\r\n",
         "mkdir \"%LYRA_STAGE_SECOND%\\generated\" || exit /b 11\r\n",
         "copy /Y nested\\data.txt \"%LYRA_STAGE_SECOND%\\generated\\copied.txt\" || exit /b 12\r\n",
-        "move /Y \"%LYRA_STAGE_SECOND%\\generated\\copied.txt\" generated\\moved.txt || exit /b 13\r\n",
+        "copy /Y nested\\data.txt \"%LYRA_STAGE_SECOND%\\generated\\cmd-move-source.txt\" || exit /b 13\r\n",
         "echo changed>nested\\data.txt\r\n",
         "if errorlevel 1 exit /b 14\r\n",
         "echo result>\"%LYRA_STAGE_SECOND%\\generated\\result.txt\"\r\n",
@@ -1872,6 +1872,7 @@ fn windows_appcontainer_foundation_staged_native_workspace(){
         ("LOCALAPPDATA",local.as_os_str()),("SystemRoot",system.as_os_str()),("WINDIR",system.as_os_str()),
         ("ComSpec",exe.as_os_str()),
         ("LYRA_REAL_FIRST",first.as_os_str()),("LYRA_REAL_SECOND",second.as_os_str()),
+        ("LYRA_STAGE_FIRST",staged[0].as_os_str()),
         ("LYRA_STAGE_SECOND",staged[1].as_os_str()),("LYRA_OUTSIDE",outside.as_os_str()),
     ]).unwrap();
     // Run each probe in a fresh, verified AppContainer job with the
@@ -1920,6 +1921,43 @@ fn windows_appcontainer_foundation_staged_native_workspace(){
     let (status,out,err)=run_cmd("lyra-fixture.cmd");
     assert_eq!(status,42,"native cmd stage failed: stdout={out:?}; stderr={err:?}");
     assert!(out.contains("LYRA_NATIVE_STAGE_OK"));
+    // CMD MOVE may perform extra shell-specific permission checks.
+    // Probe it independently; never grant broader permissions merely to
+    // make a shell built-in pass. A denied operation must be non-mutating.
+    let cmd_source=staged[1].join("generated/cmd-move-source.txt");
+    let cmd_target=staged[0].join("generated/cmd-move-target.txt");
+    let (move_status,move_out,move_err)=run_cmd(r#"move /Y "%LYRA_STAGE_SECOND%\generated\cmd-move-source.txt" "%LYRA_STAGE_FIRST%\generated\cmd-move-target.txt""#);
+    if move_status==0{
+        assert!(!cmd_source.exists(),"CMD MOVE reported success without removing its source");
+        assert_eq!(fs::read(&cmd_target).unwrap(),b"first");
+        eprintln!("CMD MOVE compatibility: supported");
+    }else{
+        assert_eq!(fs::read(&cmd_source).unwrap(),b"first","denied CMD MOVE changed its source");
+        assert!(!cmd_target.exists(),"denied CMD MOVE left a destination");
+        assert!(move_err.contains("Access is denied")||move_out.contains("Access is denied"),
+            "unexpected CMD MOVE failure: exit={move_status}; stdout={move_out:?}; stderr={move_err:?}");
+        eprintln!("CMD MOVE compatibility: denied under unchanged stage policy; not supported");
+    }
+    // Require a true native rename independently, with a different
+    // source. This is a fixed AppContainer payload, NOT a host fallback.
+    // The existing ordinary CMD operations remain mandatory.
+    let runner=temp.path().join("rename-runner");
+    fs::create_dir(&runner).unwrap();
+    let rename_exe=runner.join("rename.exe");
+    fs::copy(std::env::current_exe().unwrap(),&rename_exe).unwrap();
+    fixture_acl(&system,&runner,&["/grant",&format!("*{sid}:(OI)(CI)RX")]);
+    let rename_line=format!("\"{}\" --ignored --exact windows_appcontainer::windows_staged_native_rename_child --test-threads=1 --nocapture",rename_exe.display());
+    let (host,stdio)=pipes().unwrap();
+    let mut rename=launch_scoped(&profile,&rename_exe,OsStr::new(&rename_line),&staged[0],&env,Some(stdio)).unwrap();
+    let HostStdio{input,mut output,mut error}=host;
+    drop(input);
+    let status=rename.wait(15000).unwrap();
+    assert_eq!(rename.stop_and_wait(Duration::from_secs(5)).unwrap(),status);
+    let mut out=String::new();let mut err=String::new();
+    output.read_to_string(&mut out).unwrap();error.read_to_string(&mut err).unwrap();
+    assert_eq!(status,42,"native rename failed: stdout={out:?}; stderr={err:?}");
+    drop(rename);
+    assert!(!staged[1].join("generated/copied.txt").exists());
     assert_eq!(fs::read(staged[0].join("generated/moved.txt")).unwrap(),b"first");
     assert_eq!(fs::read_to_string(staged[0].join("nested/data.txt")).unwrap().trim(),"changed");
     assert_eq!(fs::read_to_string(staged[1].join("generated/result.txt")).unwrap().trim(),"result");
@@ -1935,4 +1973,22 @@ fn windows_appcontainer_foundation_staged_native_workspace(){
     // Every run_cmd job has already been stopped and dropped.
     for root in &staged{fs::remove_dir_all(root).unwrap();}
     assert!(staged.iter().all(|root|!root.exists()));
+}
+
+
+#[test]
+#[ignore="fixed AppContainer native rename compatibility payload"]
+fn windows_staged_native_rename_child(){
+    use std::{fs,path::PathBuf};
+    verify_appcontainer(unsafe{windows_sys::Win32::System::Threading::GetCurrentProcess()}).unwrap();
+    let first=PathBuf::from(std::env::var_os("LYRA_STAGE_FIRST").unwrap());
+    let second=PathBuf::from(std::env::var_os("LYRA_STAGE_SECOND").unwrap());
+    let source=second.join("generated/copied.txt");
+    let target=first.join("generated/moved.txt");
+    assert_eq!(fs::read(&source).unwrap(),b"first");
+    assert!(!target.exists());
+    fs::rename(&source,&target).expect("native Windows cross-stage rename");
+    assert!(!source.exists());
+    assert_eq!(fs::read(&target).unwrap(),b"first");
+    std::process::exit(42);
 }
