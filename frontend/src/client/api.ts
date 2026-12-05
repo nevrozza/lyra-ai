@@ -69,7 +69,7 @@ async function ownerResponse(path:string,{body,signal,etag}:{body?:unknown;signa
   return response;
 }
 export async function clientWorkImage(scope:ImageScope,asset:{id:string;mime_type:string;byte_size:number},signal:AbortSignal):Promise<Blob>{
-  const response=await ownerResponse('task_id' in scope?'/local/work-image':'/local/chat-image',{body:{...scope,image_id:asset.id},signal});
+  const response=await ownerResponse('task_id' in scope?'/local/work-image':'orchestrator_chat_id' in scope?'/local/orchestrator-image':'/local/chat-image',{body:{...scope,image_id:asset.id},signal});
   const mime=response.headers.get('x-lyra-image-type');
   if(mime!==asset.mime_type||!['image/png','image/jpeg','image/webp','image/gif'].includes(mime??'')||response.headers.get('content-type')!=='application/octet-stream')throw new Error('Некорректный формат изображения.');
   if(!Number.isSafeInteger(asset.byte_size)||asset.byte_size<=0||asset.byte_size>32*1024*1024)throw new Error('Некорректный размер изображения.');
