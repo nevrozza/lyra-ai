@@ -649,10 +649,29 @@ fn tree_crash_recovery(inherited:bool){
         // Preserve the OS's inherited ACLs on the ordinary temporary tree,
         // except for one protected file to exercise a mixed tree.
         recovery::fixture_protect(&second.join("nested/allowed.txt"),user).unwrap();
+        // Exercise rejection of real legacy descriptors before any ACL
+        // change. Some hosts create modern descriptors from the outset.
+        let original=recovery::tree_snapshot(&roots,&journal,true).unwrap();
+        if original.iter().any(|(_,flags,_)|flags&0x0500!=0x0400){
+            let err=recovery::grant_tree(&roots,&journal,&sid,true,|_|panic!("legacy grant modified ACL")).unwrap_err();
+            assert!(err.to_string().contains("Unsupported inheritance control flags"),"{err}");
+            assert!(!journal.exists());
+            assert_eq!(recovery::tree_snapshot(&roots,&journal,true).unwrap(),original);
+        }
+        // Only on disposable fixtures, explicitly establish modern
+        // automatic-inheritance metadata before recording the baseline.
+        // This is NOT a migration or workaround for actual projects.
+        for root in [&first,&second]{
+            for path in [root.to_path_buf(),root.join("nested"),root.join("nested/allowed.txt")]{
+                recovery::fixture_prepare_auto_inherited(&path)
+                    .unwrap_or_else(|e|panic!("prepare modern inherited fixture {path:?}: {e}"));
+            }
+        }
     }
     let before=recovery::tree_snapshot(&roots,&journal,inherited).unwrap();
     assert_eq!(before.len(),6);
     if inherited{
+        assert!(before.iter().all(|(_,flags,_)|flags&0x0500==0x0400),"fixture has unsupported inheritance metadata");
         assert!(before.iter().any(|(_,flags,_)|flags&0x1000==0),"no unprotected ACL in inherited fixture");
         assert!(before.iter().any(|(_,flags,_)|flags&0x1000!=0),"no protected ACL in mixed fixture");
     }
