@@ -101,6 +101,7 @@ impl Workspace<'_> {
             },
             "terminal_stdin" => Request::Stdin(id()?,if request["eof"]==true {None}else{Some(request["text"].as_str().ok_or_else(||invalid("Expected stdin text"))?.as_bytes().to_vec())}),
             "terminal_stop" => Request::Stop(id()?),
+            "terminal_forget" => Request::Forget(id()?),
             _=>return Err(invalid("Unknown terminal request")),
         };
         terminal.call(action)
@@ -144,7 +145,7 @@ impl Workspace<'_> {
         match request["tool"].as_str() {
             Some("hello") => {
                 let mut capabilities = vec!["read", "write", "edit", "mkdir", "delete", "ls", "instructions", "status", "set_session_mode", "prepare_write", "load_skill", "client_mcp"];
-                if self.native_backend.is_some() { capabilities.extend(["run_sandboxed_check","terminal_exec","terminal_poll","terminal_read","terminal_list","terminal_stdin","terminal_stop"]); }
+                if self.native_backend.is_some() { capabilities.extend(["run_sandboxed_check","terminal_exec","terminal_poll","terminal_read","terminal_list","terminal_stdin","terminal_stop","terminal_forget"]); }
                 Ok(json!({
                 "protocol": VERSION,
                 "os": std::env::consts::OS,
@@ -167,7 +168,7 @@ impl Workspace<'_> {
                 });
                 Ok(json!({}))
             },
-            Some("terminal_exec"|"terminal_poll"|"terminal_read"|"terminal_list"|"terminal_stdin"|"terminal_stop") => self.terminal_request(request),
+            Some("terminal_exec"|"terminal_poll"|"terminal_read"|"terminal_list"|"terminal_stdin"|"terminal_stop"|"terminal_forget") => self.terminal_request(request),
             Some("run_sandboxed_check") => {
                 if self.native_backend.is_none() { return Err(invalid("SANDBOX_UNAVAILABLE: native checks are not authorized")); }
                 let script = request["command"].as_str().ok_or_else(|| invalid("Expected command"))?;

@@ -373,13 +373,13 @@ fn allowed_tool(name:&str,cap:Capabilities)->bool{
         "update_group_context"=>cap.group_context&&!cap.review,
         "write"|"edit"|"mkdir"|"delete"|"prepare_write"=>!cap.review,
         "list_mcp_tools"|"call_mcp_tool"=>!cap.review&&cap.mcp,
-        "run_sandboxed_check"|"terminal_exec"|"terminal_poll"|"terminal_read"|"terminal_list"|"terminal_stop"=>cap.native_checks,
+        "run_sandboxed_check"|"terminal_exec"|"terminal_poll"|"terminal_read"|"terminal_list"|"terminal_stop"|"terminal_forget"=>cap.native_checks,
         "terminal_stdin"=>cap.native_checks&&!cap.review,
         _=>false,
     }
 }
 fn effectful_tool(name:&str)->bool{
-    matches!(name,"write"|"edit"|"mkdir"|"delete"|"update_group_context"|"call_mcp_tool"|"run_sandboxed_check"|"terminal_exec"|"terminal_stdin"|"terminal_stop")
+    matches!(name,"write"|"edit"|"mkdir"|"delete"|"update_group_context"|"call_mcp_tool"|"run_sandboxed_check"|"terminal_exec"|"terminal_stdin"|"terminal_stop"|"terminal_forget")
 }
 fn file_mutation(name:&str)->bool{matches!(name,"write"|"edit"|"mkdir"|"delete"|"update_group_context")}
 fn effect_fingerprint(name:&str,args:&Value)->io::Result<[u8;32]>{
@@ -474,7 +474,7 @@ impl TurnGuard{
             _=>return Err(invalid("Unconfirmed Pi tool round: missing or unsuccessful assistant outcome")),
         }
         let has=|names:&[&str]|batch.values().any(|(name,_)|names.contains(&name.as_str()));
-        if batch.len()!=1&&has(&["finish_task","call_mcp_tool","run_sandboxed_check","lyra_codemode","terminal_exec","terminal_stdin","terminal_stop","terminal_poll","terminal_read","terminal_list"]){
+        if batch.len()!=1&&has(&["finish_task","call_mcp_tool","run_sandboxed_check","lyra_codemode","terminal_exec","terminal_stdin","terminal_stop","terminal_poll","terminal_read","terminal_list","terminal_forget"]){
             return Err(reject_batch("Completion, MCP, native checks and Code Mode require separate tool rounds"))
         }
         if has(&["prepare_write"])&&has(&["write","edit"]){

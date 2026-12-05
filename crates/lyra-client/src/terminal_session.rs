@@ -18,6 +18,7 @@ pub(super) enum Request {
     Read(u64, Stream, u64, usize),
     Stdin(u64, Option<Vec<u8>>),
     Stop(u64),
+    Forget(u64),
 }
 type Reply = mpsc::SyncSender<io::Result<Value>>;
 type Message = (Request, Reply);
@@ -83,7 +84,7 @@ async fn serve(
 ) {
     // At most one native process per project lease (including other workers'
     // guarded mutations and legacy native checks). Release only after cleanup.
-    let mut active = None;
+    let mut active: Option<(u64, Pending, std::sync::RwLockWriteGuard<'_, ()>)> = None;
     let revoked = || admission.revoked() || guard.check().is_err()
         || compute.as_ref().is_some_and(|handle| *handle.closed().borrow());
     let mut tick = tokio::time::interval(Duration::from_millis(100));
@@ -132,22 +133,15 @@ async fn serve(
                         }
                         Request::Stdin(id, input) => { runtime.stdin(id, input)?; Ok(json!({"id":id})) }
                         Request::Stop(id) => { runtime.stop(id)?; Ok(json!({"id":id,"stop_requested":true})) }
+                        Request::Forget(id) => { runtime.forget(id)?; Ok(json!({"id":id,"forgotten":true})) }
                     }
                 }.await;
                 let _ = reply.send(result);
             }
         }
     }
-    runtime.stop_all();
-    // Do not release the project lock while the supervisor is draining logs.
-    // The runtime's Drop also aborts remaining workers and their tree guards.
-    let _ = tokio::time::timeout(Duration::from_secs(3), async {
-        while runtime.list().is_ok_and(|sessions| sessions.iter().any(|s| s.status == Status::Running)) {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    }).await;
+    // Await process supervisors before releasing the workspace lock.
+    runtime.shutdown().await;
     drop(runtime);
-    // Let aborted Tokio tasks drop their process-tree guards before unlocking.
-    tokio::task::yield_now().await;
     drop(active);
 }

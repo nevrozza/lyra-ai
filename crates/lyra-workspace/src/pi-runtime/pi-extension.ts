@@ -237,8 +237,9 @@ export default async function (pi) {
             Type.Object({id:Type.Integer({minimum:1}),stream:Type.Union([Type.Literal("stdout"),Type.Literal("stderr")]),offset:Type.Optional(Type.Integer({minimum:0})),limit:Type.Optional(Type.Integer({minimum:1,maximum:4096}))})],
         ["terminal_list", "List terminal sessions owned by this run.",Type.Object({})],
         ["terminal_stop", "Stop this run's terminal process and its supervised descendants. Poll to confirm cleanup.",Type.Object({id:Type.Integer({minimum:1})})],
+        ["terminal_forget", "Remove a completed session and its log files after collecting the needed evidence. Never discard an active session.",Type.Object({id:Type.Integer({minimum:1})})],
         ...(!review ? [["terminal_stdin","Send text or EOF to a session with an explicit interactive stdin grant. Never send input to bypass approval.",
-            Type.Union([Type.Object({id:Type.Integer({minimum:1}),text:Type.String({maxLength:4096})}),Type.Object({id:Type.Integer({minimum:1}),eof:Type.Literal(true)})])]] : []),
+            Type.Object({id:Type.Integer({minimum:1}),text:Type.Optional(Type.String({maxLength:4096})),eof:Type.Optional(Type.Literal(true))})]] : []),
     ] : [];
     for (const [name, description, parameters] of terminalTools) {
         guardedDescriptions.set(name, description);

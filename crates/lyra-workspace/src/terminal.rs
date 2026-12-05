@@ -218,6 +218,25 @@ impl Runtime {
         Ok(())
     }
 
+    /// Drain all supervisors on lease shutdown. Await even aborted workers
+    /// so their native process-tree and scratch guards are released first.
+    pub async fn shutdown(&mut self) {
+        self.stop_all();
+        let drained = tokio::time::timeout(Duration::from_secs(3), async {
+            for session in self.sessions.values_mut() {
+                if !session.worker.is_finished() { let _ = (&mut session.worker).await; }
+            }
+        }).await.is_ok();
+        if !drained {
+            for session in self.sessions.values() {
+                if !session.worker.is_finished() { session.worker.abort(); }
+            }
+            for session in self.sessions.values_mut() {
+                if !session.worker.is_finished() { let _ = (&mut session.worker).await; }
+            }
+        }
+    }
+
     pub fn stop_all(&self) {
         for session in self.sessions.values() { session.stop.send_replace(true); }
     }
