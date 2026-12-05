@@ -816,6 +816,14 @@ impl Session{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn portable_webui_rejects_credentials_and_invalid_context(){
+        let p:PortableWebui=serde_json::from_value(json!({"origin":"https://example.com","max_slots":3,"model_context_overrides":{"model":32768}})).unwrap();
+        assert!(p.validate().is_ok());
+        let serialized=serde_json::to_value(&p).unwrap();
+        assert!(serialized.get("credentials").is_none());
+        let bad:PortableWebui=serde_json::from_value(json!({"origin":"https://example.com","max_slots":3,"model_context_overrides":{"model":0}})).unwrap();
+        assert!(bad.validate().is_err());
+    }
     #[test]fn usage_counts_latest_report_not_streaming_sum(){
         let frames=b"data: {\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":1}}\n\ndata: {\"usage\":{\"completion_tokens\":4,\"total_tokens\":7}}\n\ndata: [DONE]\n\n";
         let mut reader=UsageReader{inner:&frames[..],line:Vec::new(),skipping:false,usage:None,done:false};

@@ -237,6 +237,7 @@ pub(super) fn models(body:&[u8])->io::Result<Vec<String>>{
     Ok(ids.into_iter().collect())
 }
 fn discover(p:&Profile)->io::Result<Vec<String>>{
+    if p.needs_key{return Err(invalid("Enter the imported API connection key first"))}
     let agent=ureq::AgentBuilder::new().try_proxy_from_env(false).redirects(0)
         .timeout_connect(Duration::from_secs(8)).timeout(Duration::from_secs(20)).build();
     let mut req=agent.get(&format!("{}/models",p.base_url)).set("Accept","application/json");

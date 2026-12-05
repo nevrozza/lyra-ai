@@ -52,3 +52,18 @@ pub(super) fn dismiss_webui(base:&Path)->io::Result<()>{
     let mut next=load(base)?;next.webui=None;
     crate::storage::write_json(&crate::private_child(base,"agents")?.join("connection-hints.json"),&next)
 }
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]fn imported_endpoints_are_inert_and_persist_without_duplicates(){
+        let base=tempfile::tempdir().unwrap();
+        let addr="192.168.1.10:8789".parse().unwrap();
+        assert_eq!(merge(base.path(),Hints{compute:vec![addr],webui:None}).unwrap(),1);
+        assert_eq!(merge(base.path(),Hints{compute:vec![addr],webui:None}).unwrap(),0);
+        assert_eq!(read(base.path()).unwrap().compute,vec![addr]);
+        assert!(merge(base.path(),Hints{compute:vec!["0.0.0.0:8789".parse().unwrap()],webui:None}).is_err());
+        dismiss_compute(base.path(),addr).unwrap();
+        assert!(read(base.path()).unwrap().compute.is_empty());
+    }
+}
