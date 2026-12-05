@@ -688,6 +688,18 @@ fn windows_acl_tree_crash_child(){
 }
 
 #[test]
+#[ignore="fresh host process for same-boot startup recovery refusal"]
+fn windows_acl_same_boot_startup_child(){
+    use std::path::PathBuf;
+    let roots=["LYRA_TREE_FIRST","LYRA_TREE_SECOND"].map(|key|PathBuf::from(std::env::var_os(key).unwrap()));
+    let journal=PathBuf::from(std::env::var_os("LYRA_TREE_JOURNAL").unwrap());
+    let inherited=std::env::var("LYRA_TREE_INHERITED").unwrap()=="1";
+    let err=crate::windows_acl_recovery::recover_tree_after_restart(&roots,&journal,inherited).unwrap_err();
+    assert!(err.to_string().contains("System restart not established"),"{err}");
+    std::process::exit(42);
+}
+
+#[test]
 #[ignore="fixed AppContainer tree reader fixture"]
 fn windows_acl_tree_reader(){
     use std::{fs,path::PathBuf};
@@ -848,8 +860,24 @@ fn tree_crash_recovery(inherited:bool){
     let saved_restart=fs::read(&journal).unwrap();
     let err=recovery::recover_tree_after_restart(&roots,&journal,inherited).unwrap_err();
     assert!(err.to_string().contains("System restart not established"),"{err}");
+    let startup=Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored","--exact","windows_appcontainer::windows_acl_same_boot_startup_child","--test-threads=1"])
+        .env("LYRA_TREE_FIRST",&roots[0]).env("LYRA_TREE_SECOND",&roots[1])
+        .env("LYRA_TREE_JOURNAL",&journal).env("LYRA_TREE_INHERITED",if inherited{"1"}else{"0"})
+        .output().unwrap();
+    assert_eq!(startup.status.code(),Some(42),"same-boot startup fixture: {}; {}",
+        String::from_utf8_lossy(&startup.stdout),String::from_utf8_lossy(&startup.stderr));
     assert_eq!(fs::read(&journal).unwrap(),saved_restart);
     assert_eq!(recovery::tree_snapshot(&roots,&journal,inherited).unwrap(),partial);
+    // A legacy or damaged journal without the recorded uptime cannot
+    // authorize recovery even through the simulated new-boot branch.
+    let mut legacy:serde_json::Value=serde_json::from_slice(&saved_restart).unwrap();
+    legacy.as_object_mut().unwrap().remove("grant_uptime_ms").unwrap();
+    legacy["version"]=serde_json::json!(3);
+    fs::write(&journal,serde_json::to_vec(&legacy).unwrap()).unwrap();
+    assert!(recovery::fixture_recover_simulated_restart(&roots,&journal,inherited).is_err());
+    assert_eq!(recovery::tree_snapshot(&roots,&journal,inherited).unwrap(),partial);
+    fs::write(&journal,&saved_restart).unwrap();
     // Simulate an earlier uptime on a fresh boot for the positive path.
     // CI does not reboot the host; the crashed grant-only fixture has
     // already exited and no process uses these grants.
