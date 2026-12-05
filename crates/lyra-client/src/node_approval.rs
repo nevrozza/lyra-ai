@@ -24,6 +24,10 @@ fn route(mode:TerminalMode,stdin:bool)->io::Result<Route>{
         _=>Err(invalid("Terminal disabled or unsupported")),
     }
 }
+fn terminal_route(mode:TerminalMode,stdin:bool,publishing:bool)->io::Result<Route>{
+    let base=route(mode,stdin)?;
+    Ok(if publishing{Route::Owner}else{base})
+}
 const MAX_FILE: u64 = 64 * 1024;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -43,6 +47,7 @@ pub(super) struct Request {
     timeout_secs: Option<u64>,
     #[serde(default)] workspace_writable:bool,
     #[serde(default)] isolated_network:bool,
+    #[serde(default)] publication:Option<lyra_workspace::sandbox::Publication>,
     #[serde(default)] route:Route,
     #[serde(default)] project_id:Option<String>,
     #[serde(default)] group_id:Option<String>,
@@ -156,14 +161,15 @@ impl Drop for Pending {
 
 pub(super) fn begin(workspace: &Path, script: &str, backend: &str, output_dirs: &[PathBuf], review: bool,
     check_access: impl Fn() -> io::Result<()>) -> io::Result<Pending> {
-    begin_inner(workspace,script,backend,output_dirs,review,false,None,false,false,Route::Owner,None,check_access)
+    begin_inner(workspace,script,backend,output_dirs,review,false,None,false,false,None,Route::Owner,None,check_access)
 }
-pub(super) fn begin_terminal(workspace:&Path,script:&str,backend:&str,review:bool,stdin_allowed:bool,timeout_secs:u64,workspace_writable:bool,isolated_network:bool,mode:TerminalMode,scope:&TerminalScope,
+pub(super) fn begin_terminal(workspace:&Path,script:&str,backend:&str,review:bool,stdin_allowed:bool,timeout_secs:u64,workspace_writable:bool,isolated_network:bool,publication:Option<lyra_workspace::sandbox::Publication>,mode:TerminalMode,scope:&TerminalScope,
     check_access:impl Fn()->io::Result<()>) -> io::Result<Pending> {
-    if review&&(workspace_writable||isolated_network){return Err(invalid("Review cannot grant writable terminal access"))}
-    begin_inner(workspace,script,backend,&[],review,stdin_allowed,Some(timeout_secs),workspace_writable,isolated_network,route(mode,stdin_allowed)?,Some(scope),check_access)
+    if review&&(workspace_writable||isolated_network||publication.is_some()){return Err(invalid("Review cannot grant writable terminal access"))}
+    if publication.is_some()&&!isolated_network{return Err(invalid("Publication requires an isolated network"))}
+    begin_inner(workspace,script,backend,&[],review,stdin_allowed,Some(timeout_secs),workspace_writable,isolated_network,publication,terminal_route(mode,stdin_allowed,publication.is_some())?,Some(scope),check_access)
 }
-fn begin_inner(workspace:&Path,script:&str,backend:&str,output_dirs:&[PathBuf],review:bool,stdin_allowed:bool,timeout_secs:Option<u64>,workspace_writable:bool,isolated_network:bool,route:Route,scope:Option<&TerminalScope>,
+fn begin_inner(workspace:&Path,script:&str,backend:&str,output_dirs:&[PathBuf],review:bool,stdin_allowed:bool,timeout_secs:Option<u64>,workspace_writable:bool,isolated_network:bool,publication:Option<lyra_workspace::sandbox::Publication>,route:Route,scope:Option<&TerminalScope>,
     check_access:impl Fn()->io::Result<()>) -> io::Result<Pending> {
     check_access()?;
     let dir = directory()?;
@@ -173,7 +179,7 @@ fn begin_inner(workspace:&Path,script:&str,backend:&str,output_dirs:&[PathBuf],r
     let pending = Pending { request: path(&dir, &id, "request"), decision: path(&dir, &id, "decision"),
         orchestrator:path(&dir,&id,"orchestrator"),running: path(&dir, &id, "running"), stop: path(&dir, &id, "stop") };
     let request = Request { id, workspace: workspace.to_string_lossy().into_owned(), command: script.into(),
-        backend: backend.into(), output_dirs: output_dirs.to_vec(), review, approval_required: route!=Route::Automatic, created: now()?, stdin_allowed, timeout_secs,workspace_writable,isolated_network,route,
+        backend: backend.into(), output_dirs: output_dirs.to_vec(), review, approval_required: route!=Route::Automatic, created: now()?, stdin_allowed, timeout_secs,workspace_writable,isolated_network,publication,route,
         project_id:scope.map(|s|s.project.clone()),group_id:scope.and_then(|s|s.group.clone()),task_id:scope.map(|s|s.task.clone()) };
     publish(&pending.request, &request)?;
     let start = Instant::now();
@@ -293,5 +299,8 @@ mod tests{
         assert_eq!(route(TerminalMode::AskOrchestrator,true).unwrap(),Route::Orchestrator);
         assert_eq!(route(TerminalMode::AskUser,false).unwrap(),Route::Owner);
         assert!(route(TerminalMode::Disabled,false).is_err());
+        assert_eq!(terminal_route(TerminalMode::Sandbox,false,true).unwrap(),Route::Owner);
+        assert_eq!(terminal_route(TerminalMode::AskOrchestrator,false,true).unwrap(),Route::Owner);
+        assert!(terminal_route(TerminalMode::Disabled,false,true).is_err());
     }
 }
