@@ -450,7 +450,12 @@ pub(crate) fn prepare(data: &Path, workspace: &Path, script: &str, policy: &Poli
         if ca_text.contains(['\r','\n','\0']){return Err(denied("Invalid CA path"))}
         let ca_text=ca_text.replace('\\',"\\\\").replace('"',"\\\"");
         fs::write(scratch_path.join(".curlrc"),format!("cacert = \"{ca_text}\"\n"))?;
-        command.env("CURL_HOME",&scratch_path)
+        // Apple LibreSSL adds a Trust Evaluation Agent fallback even for
+        // explicit CA files (curl issue #12604). That IPC is unavailable
+        // in Seatbelt. Select PEM-only validation for this child process;
+        // TLS chain and hostname verification remain enabled.
+        command.env("OPENSSL_X509_TEA_DISABLE","1")
+            .env("CURL_HOME",&scratch_path)
             .env("https_proxy",proxy.url()).env("HTTPS_PROXY",proxy.url())
             .env("http_proxy",proxy.url()).env("HTTP_PROXY",proxy.url())
             .env("CURL_CA_BUNDLE",&ca).env("SSL_CERT_FILE",&ca)
