@@ -252,6 +252,33 @@ mod tests{
         assert!(exposed(&server,"visible"));assert!(!exposed(&server,"other"));
         server.enabled=false;assert!(!exposed(&server,"visible"));
     }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn independent_work_catalogs_use_concurrent_sessions(){
+        tokio::task::spawn_blocking(||{
+            let dir=tempfile::tempdir().unwrap();
+            let path=dir.path().join("mcp.json");
+            let script=r#"while IFS= read -r line; do
+id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+case "$line" in
+  *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{}}}}\n' "$id" ;;
+  *'"method":"tools/list"'*) sleep 0.3; printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"read","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}}]}}\n' "$id" ;;
+esac
+done"#;
+            std::fs::write(&path,json!({"mcpServers":{"local":{"command":"/bin/sh","args":["-c",script],"timeout":5}}}).to_string()).unwrap();
+            let store=Store::new(path);let broker=Broker::default();
+            broker.probe_all(&store,&||false);
+            let mut first=broker.snapshot(&store).unwrap();let mut second=broker.snapshot(&store).unwrap();
+            assert!(first.available()&&second.available());
+            let handle=tokio::runtime::Handle::current();
+            let barrier=std::sync::Barrier::new(2);
+            std::thread::scope(|scope|{
+                let a=scope.spawn(||{let _runtime=handle.enter();barrier.wait();first.catalog(&broker,&store,&json!({}),&||Ok(())).unwrap()});
+                let b=scope.spawn(||{let _runtime=handle.enter();barrier.wait();second.catalog(&broker,&store,&json!({}),&||Ok(())).unwrap()});
+                assert_eq!(a.join().unwrap()["total"],1);assert_eq!(b.join().unwrap()["total"],1);
+            });
+        }).await.unwrap();
+    }
     #[test]fn disabled_policy_overrides_exposure(){
         let server:Server=serde_json::from_value(json!({"command":"test","access":"disabled","toolExposure":{"visible":"direct"}})).unwrap();
         assert!(!exposed(&server,"visible"));

@@ -128,8 +128,9 @@ impl Http{
                 return Err(error("Unsafe configured MCP HTTP header"))
             }
         }
+        let timeout=Duration::from_secs(u64::from(server.timeout.unwrap_or(30).clamp(1,lyra_workspace::mcp_settings::MAX_TIMEOUT_SECS)));
         let agent=ureq::AgentBuilder::new().try_proxy_from_env(false).redirects(0)
-            .timeout_connect(Duration::from_secs(8)).timeout_read(Duration::from_secs(15)).timeout_write(Duration::from_secs(15)).build();
+            .timeout_connect(timeout.min(Duration::from_secs(8))).timeout_read(timeout).timeout_write(timeout).build();
         Ok(Self{agent,url:server.url.clone().ok_or_else(||error("Missing MCP URL"))?,headers,session:None,version:VERSION.into()})
     }
     fn request(&self,method:&str,timeout:Duration)->ureq::Request{
@@ -391,6 +392,28 @@ done"#;
             let next=connection.tools(deadline(&server),&||false).unwrap();
             assert_eq!(next.len(),2);
             invoke_connected(&mut connection,&next[1],json!({}),deadline(&server),&||false,&||Ok(())).unwrap();
+        }).await.unwrap();
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn resource_only_server_lists_and_reads_real_rpc(){
+        tokio::task::spawn_blocking(||{
+            let script=r#"while IFS= read -r line; do
+id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+case "$line" in
+  *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-03-26","capabilities":{"resources":{}}}}\n' "$id" ;;
+  *'"method":"resources/list"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"resources":[{"name":"scene","uri":"resource://scene"}]}}\n' "$id" ;;
+  *'"method":"resources/read"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"contents":[{"uri":"resource://scene","text":"scene content"}]}}\n' "$id" ;;
+esac
+done"#;
+            let server:Server=serde_json::from_value(json!({"command":"/bin/sh","args":["-c",script],"timeout":5})).unwrap();
+            let mut connection=Connection::open(&server,deadline(&server),&||false).unwrap();
+            let tools=connection.tools(deadline(&server),&||false).unwrap();
+            assert_eq!(tools.len(),3);
+            let list=tools.iter().find(|t|t["name"]=="resources/list").unwrap();
+            assert_eq!(invoke_connected(&mut connection,list,json!({}),deadline(&server),&||false,&||Ok(())).unwrap()["structured"]["resources"][0]["uri"],"resource://scene");
+            let read=tools.iter().find(|t|t["name"]=="resources/read").unwrap();
+            assert_eq!(invoke_connected(&mut connection,read,json!({"uri":"resource://scene"}),deadline(&server),&||false,&||Ok(())).unwrap()["text"],json!(["scene content"]));
         }).await.unwrap();
     }
     #[test]fn images_and_text_resources_are_bounded_and_not_raw_binary(){

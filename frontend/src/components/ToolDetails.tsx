@@ -60,6 +60,7 @@ export const SavedTool=memo(function SavedTool({message}:{message:Message}){
       {view.text!==undefined?<CodeBlock target={view.target} text={view.text} clipped={view.truncated}/>:readCode?<CodeBlock target={view.target} text={view.output!} clipped={view.outputClipped}/>:view.edit&&<><p className="tool-inline-status">Замен: {view.edit.total}</p>{view.edit.replacements.map((replacement,index)=><div className="tool-diff" key={index}><h4>Замена {index+1}{!replacement.truncated&&' · +'+replacement.after.split('\n').length+' −'+replacement.before.split('\n').length}</h4>{(['before','after'] as const).map(side=><div key={side} className="tool-diff-part" data-side={side}><span>{side==='before'?'Было':'Стало'}</span><pre><code>{replacement[side]}</code></pre></div>)}{replacement.truncated&&<p className="tool-code-note">Показана часть замены.</p>}</div>)}{view.edit.total>view.edit.replacements.length&&<p className="tool-inline-status">Остальные замены не вошли в предпросмотр.</p>}</>}
 
       {typeof view.args?.summary==='string'&&<Output label="Отчёт" text={view.args.summary}/>}
+      {['mcp_diagnostics','list_mcp_tools'].includes(tool.name)&&tool.result!=null&&<Output label="Доступные инструменты MCP" text={tool.result}/>}
       {tool.status==='error'&&<p className="tool-inline-status">Действие не выполнено. Подробности ниже.</p>}
       {tool.status==='pending'&&<p className="tool-inline-status">Ожидает результата…</p>}
 
