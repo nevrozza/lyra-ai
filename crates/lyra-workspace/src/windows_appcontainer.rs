@@ -1851,22 +1851,25 @@ fn windows_appcontainer_foundation_native_shells_direct_roots(){
     run(&cmd,&cmd_line,false);
 
     let powershell=system32.join(r"WindowsPowerShell\v1.0\powershell.exe");
-    // The shell and its FileSystem provider are separate compatibility
-    // boundaries. Require native .NET access and genuine kernel denials
-    // independently. The provider may reject an otherwise readable root;
-    // record that exact known limitation, not a successful cmdlet check.
+    // Do not route native filesystem evidence through a PowerShell cmdlet:
+    // even Write-Output may initialize the failing FileSystem provider.
+    // Probe the provider separately, then use direct .NET calls and Console
+    // output so the two checks cannot mask each other's failure.
     let ps_script=concat!(
         "$ErrorActionPreference='Stop'; ",
         "$first=[IO.Path]::Combine($env:LYRA_TEST_PRIMARY,'allowed.txt'); ",
         "$second=[IO.Path]::Combine($env:LYRA_TEST_SECONDARY,'allowed.txt'); ",
-        "Write-Output ([IO.File]::ReadAllText($first)); Write-Output ([IO.File]::ReadAllText($second)); ",
-        "try { [void][IO.File]::ReadAllText($env:LYRA_TEST_OUTSIDE); exit 31 } catch { if ($_.Exception.GetBaseException() -isnot [UnauthorizedAccessException]) { throw }; Write-Output 'LYRA_OUTSIDE_DENIED' }; ",
-        "try { [IO.File]::WriteAllText([IO.Path]::Combine($env:LYRA_TEST_PRIMARY,'blocked-ps.txt'),'unexpected'); exit 32 } catch { if ($_.Exception.GetBaseException() -isnot [UnauthorizedAccessException]) { throw }; Write-Output 'LYRA_WRITE_DENIED' }; ",
-        "function Probe-Provider($path,$root,$expected) { try { $actual=Get-Content -LiteralPath $path; if ($actual -cne $expected) { throw 'Unexpected provider content' }; Write-Output ('LYRA_PROVIDER_'+$root+'_OK') } catch { if ($_.Exception.GetBaseException() -isnot [UnauthorizedAccessException]) { throw }; [Console]::Error.WriteLine(('Provider denied '+$root+': '+$_)); Write-Output ('LYRA_PROVIDER_'+$root+'_UNSUPPORTED') } }; ",
-        "Probe-Provider $first 'PRIMARY' 'LYRA_PRIMARY_DIRECT'; Probe-Provider $second 'SECONDARY' 'LYRA_SECONDARY_DIRECT'; ",
-        "Write-Output 'LYRA_SHELL_OK'; exit 0"
+        "try { $actual=Get-Content -LiteralPath $first; if ($actual -cne 'LYRA_PRIMARY_DIRECT') { throw 'Unexpected primary content' }; [Console]::WriteLine('LYRA_PROVIDER_PRIMARY_OK') } catch { if ($_.Exception.GetBaseException() -isnot [UnauthorizedAccessException]) { throw }; [Console]::Error.WriteLine(('Provider denied primary: '+$_)); [Console]::WriteLine('LYRA_PROVIDER_PRIMARY_UNSUPPORTED') }; ",
+        "try { $actual=Get-Content -LiteralPath $second; if ($actual -cne 'LYRA_SECONDARY_DIRECT') { throw 'Unexpected secondary content' }; [Console]::WriteLine('LYRA_PROVIDER_SECONDARY_OK') } catch { if ($_.Exception.GetBaseException() -isnot [UnauthorizedAccessException]) { throw }; [Console]::Error.WriteLine(('Provider denied secondary: '+$_)); [Console]::WriteLine('LYRA_PROVIDER_SECONDARY_UNSUPPORTED') }; ",
+        "try { $a=[IO.File]::ReadAllText($first); $b=[IO.File]::ReadAllText($second); if ($a -cne ('LYRA_PRIMARY_DIRECT'+[char]13+[char]10) -or $b -cne ('LYRA_SECONDARY_DIRECT'+[char]13+[char]10)) { throw 'Unexpected direct file contents' }; [Console]::WriteLine($a); [Console]::WriteLine($b) } catch { [Console]::Error.WriteLine(('Direct .NET read failed: '+$_)); exit 33 }; ",
+        "try { [void][IO.File]::ReadAllText($env:LYRA_TEST_OUTSIDE); exit 31 } catch { if ($_.Exception.GetBaseException() -isnot [UnauthorizedAccessException]) { throw }; [Console]::WriteLine('LYRA_OUTSIDE_DENIED') }; ",
+        "try { [IO.File]::WriteAllText([IO.Path]::Combine($env:LYRA_TEST_PRIMARY,'blocked-ps.txt'),'unexpected'); exit 32 } catch { if ($_.Exception.GetBaseException() -isnot [UnauthorizedAccessException]) { throw }; [Console]::WriteLine('LYRA_WRITE_DENIED') }; ",
+        "[Console]::WriteLine('LYRA_SHELL_OK'); exit 0"
     );
-    let ps_line=format!("\"{}\" -NoLogo -NoProfile -NonInteractive -Command \"{}\"",powershell.display(),ps_script);
+    // EncodedCommand avoids Windows native command-line quote parsing.
+    use base64::{Engine as _,engine::general_purpose::STANDARD};
+    let encoded=STANDARD.encode(ps_script.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
+    let ps_line=format!("\"{}\" -NoLogo -NoProfile -NonInteractive -EncodedCommand {}",powershell.display(),encoded);
     run(&powershell,&ps_line,true);
 
     for root in [&primary,&secondary]{fixture_acl(&system,root,&["/remove",&sid,"/T","/L"]);}
