@@ -1556,6 +1556,48 @@ mod tests{
         assert_eq!(view["turns"][0]["ui_tools"][1]["body"],"next step");
         assert!(!q.snapshot(None,None,true).to_string().contains("final console"));
     }
+    #[test]fn work_attachments_are_scoped_and_idempotent(){
+        use crate::pi_runner::media_store::{self,UserImage};
+        let dir=tempfile::tempdir().unwrap();
+        let base=tempfile::tempdir().unwrap();
+        let p="a".repeat(32);let chat="b".repeat(32);let other="d".repeat(32);
+        let node=format!("api:{}","c".repeat(32));
+        let q=Queue::open(dir.path()).unwrap();
+        q.create_chat(&p,&chat,"Image chat").unwrap();q.create_chat(&p,&other,"Other chat").unwrap();
+        let send=|chat:&str,request:&str|ChatSend{project_id:p.clone(),chat_id:chat.into(),request_id:request.into(),node_id:node.clone(),model:"test".into(),prompt:"Inspect image".into(),thinking:None};
+        let png="iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=";
+        let images:Vec<UserImage>=serde_json::from_value(json!([{"mime_type":"image/png","data":png}])).unwrap();
+        let manifest=media_store::attachment_manifest(&images).unwrap();
+        let id=manifest[0].id();
+        assert!(q.send_chat_with_images(send(&chat,"first"),Err("denied".into()),None,"implement",&images,Some(base.path())).is_err());
+        assert!(!base.path().join("media").exists());
+        let first=q.send_chat_with_images(send(&chat,"first"),Ok(()),None,"implement",&images,Some(base.path())).unwrap();
+        let task=first["turns"][0]["task_id"].as_str().unwrap().to_owned();
+        assert_eq!(first["turns"][0]["image_attachments"][0]["id"],id);
+        assert_eq!(first["turns"][0]["prompt"],"Inspect image");
+        assert!(!first.to_string().contains(png));
+        let retry=q.send_chat_with_images(send(&chat,"first"),Err("offline".into()),None,"implement",&images,None).unwrap();
+        assert_eq!(retry["turns"][0]["task_id"],task);
+        assert!(q.send_chat(send(&chat,"first"),Ok(())).is_err());
+        assert!(q.with_work_image_reference(&p,&task,id,||Ok(())).is_ok());
+        let granted=BTreeSet::from([p.clone()]);
+        let work=q.claim_api(&node,&granted,&["test".into()],|_,_|true).unwrap().unwrap();
+        assert_eq!(work.id,task);assert!(work.prompt.contains(id));
+        assert_eq!(q.worker_image_catalog(&p,&task,None).unwrap()[0]["source"],"user_attachment");
+        q.record_cancelled(&task,&node).unwrap();q.clear_progress(&task);drop(q);
+        let q=Queue::open(dir.path()).unwrap();
+        assert!(q.with_work_image_reference(&p,&task,id,||Ok(())).is_ok());
+        q.send_chat(send(&other,"sibling"),Ok(())).unwrap();
+        let sibling=q.claim_api(&node,&granted,&["test".into()],|_,_|true).unwrap().unwrap();
+        assert!(q.worker_image_catalog(&p,&sibling.id,Some(id)).unwrap().is_empty());
+        q.record_cancelled(&sibling.id,&node).unwrap();q.clear_progress(&sibling.id);
+        q.send_chat(send(&chat,"second"),Ok(())).unwrap();
+        let second=q.claim_api(&node,&granted,&["test".into()],|_,_|true).unwrap().unwrap();
+        assert_eq!(q.worker_image_catalog(&p,&second.id,Some(id)).unwrap()[0]["image_id"],id);
+        q.record_cancelled(&second.id,&node).unwrap();q.clear_progress(&second.id);
+        q.delete_history(&p,&BTreeSet::from([chat]),&BTreeSet::new(),false).unwrap();
+        assert!(q.with_work_image_reference(&p,&task,id,||Ok(())).is_err());
+    }
     #[test]fn worker_image_catalog_only_sees_current_and_earlier_same_chat_turns(){
         let dir=tempfile::tempdir().unwrap();
         let p="a".repeat(32);let chat="b".repeat(32);let other="d".repeat(32);let node=format!("api:{}","c".repeat(32));
