@@ -44,3 +44,9 @@ test('agent extension requests permit only exact owner routes and methods',()=>{
   assert.equal(clientPathAllowed(path,true),false);
  }
 });
+
+test('Work image endpoint is exact owner POST only',()=>{
+ assert.equal(clientPathAllowed('/local/work-image',true),true);
+ assert.equal(clientPathAllowed('/local/work-image',false),false);
+ assert.equal(clientPathAllowed('/local/work-image?image_id=x',true),false);
+});
