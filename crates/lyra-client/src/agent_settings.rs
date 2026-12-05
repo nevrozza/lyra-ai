@@ -48,7 +48,7 @@ impl Settings{
         let mut current=self.vision_models.lock().map_err(|_|invalid("Vision settings unavailable"))?;
         let mut next=current.clone();
         if enabled{next.insert((node,model));}else{next.remove(&(node,model));}
-        if next.len()>512||serde_json::to_vec(&next)?.len()>MAX_AGENTS{return Err(invalid("Vision settings limit reached"))}
+        if next.len()>512||serde_json::to_vec_pretty(&next)?.len()+1>MAX_AGENTS{return Err(invalid("Vision settings limit reached"))}
         crate::storage::write_json(&self.vision_file,&next)?;
         *current=next;Ok(())
     }
@@ -94,6 +94,23 @@ impl Settings{
         if vision_models.len()>512||vision_models.iter().any(|(node,model)|!valid_vision_key(node,model)){return Err(invalid("Invalid vision model settings"))}
         Ok(Self{skills,mcp:mcp_settings::Store::new(data.join("mcp-servers.json")),mcp_runtime:super::mcp_runtime::Broker::default(),agents,code_mode_file,code_mode:Mutex::new(code_mode),vision_file,vision_models:Mutex::new(vision_models),requests:requests::Queue::default()})
     }
+}
+#[test]
+fn vision_preferences_are_exact_per_node_and_model(){
+    let base=tempfile::tempdir().unwrap();
+    let node=format!("api:{}","a".repeat(32));let other=format!("api:{}","b".repeat(32));
+    let settings=Settings::open(base.path()).unwrap();
+    assert!(!settings.vision_enabled(&node,"model"));
+    settings.set_vision(node.clone(),"model".into(),true).unwrap();
+    assert!(settings.vision_enabled(&node,"model"));
+    assert!(!settings.vision_enabled(&other,"model"));
+    assert!(!settings.vision_enabled(&node,"other"));
+    assert!(settings.set_vision(node.clone(),"".into(),true).is_err());
+    drop(settings);
+    let settings=Settings::open(base.path()).unwrap();
+    assert!(settings.vision_enabled(&node,"model"));
+    settings.set_vision(node.clone(),"model".into(),false).unwrap();
+    assert!(!settings.vision_enabled(&node,"model"));
 }
 fn valid_vision_key(node:&str,model:&str)->bool{
     !node.trim().is_empty()&&node.len()<=128&&!node.chars().any(char::is_control)&&
