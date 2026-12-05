@@ -656,39 +656,68 @@ else:
     #[tokio::test]
     #[ignore = "requires macOS Seatbelt and a public HTTPS connection"]
     async fn native_terminal_macos_proxy_public_https_and_private_denial(){
-        let (_data,_project,mut runtime)=runtime();
+        use std::net::ToSocketAddrs;
+        let (data,project,mut runtime)=runtime();
         assert!(sandbox::internet_available(),"Seatbelt scoped proxy probe failed");
         let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port=listener.local_addr().unwrap().port();
         let policy=sandbox::Policy::default().internet().unwrap();
-        // Compare with the exact same public roots and client outside the
-        // sandbox. Do not silently skip a failed positive test or import
-        // a certificate presented by the remote endpoint.
-        let baseline=std::process::Command::new("/usr/bin/curl")
-            .args(["-q","-fsS","--noproxy","*","--cacert","/private/etc/ssl/cert.pem",
-                "--connect-timeout","5","--max-time","15","-o","/dev/null","https://example.com/"])
-            .env_clear().env("OPENSSL_X509_TEA_DISABLE","1").output().unwrap();
-        assert!(baseline.status.success(),"Host TLS baseline with system PEM failed: {}",String::from_utf8_lossy(&baseline.stderr));
-        // Keep the host listener alive. Both the direct and proxy path must
-        // reject it; neither may send a request to the host service.
+
+        // Dependency registries are the real workload. Keep example.com as
+        // a separate parity check: its chain may fail the host's PEM-only
+        // validation, independently of our sandbox. A positive registry
+        // transfer is mandatory; neither failure nor a TLS bypass is success.
+        let registry="https://registry.npmjs.org/-/ping";
+        let baseline=|url:&str|{
+            std::process::Command::new("/usr/bin/curl")
+                .args(["-q","-fsS","--noproxy","*","--cacert","/private/etc/ssl/cert.pem",
+                    "--connect-timeout","5","--max-time","15","-o","/dev/null",url])
+                .env_clear().env("OPENSSL_X509_TEA_DISABLE","1").output().unwrap()
+        };
+        let example=baseline("https://example.com/");
+        let example_status=example.status.code().unwrap_or(-1);
+        eprintln!("example.com host PEM-only status: {example_status}: {}",String::from_utf8_lossy(&example.stderr));
+        assert!(matches!(example_status,0|60),"Unexpected example.com baseline failure");
+        let registry_result=baseline(registry);
+        assert!(registry_result.status.success(),
+            "npm registry host PEM-only validation failed: {}",String::from_utf8_lossy(&registry_result.stderr));
+
+        // Use the very same trusted registry server with an unrelated
+        // locally generated CA to assert a genuine TLS verification failure.
+        // The private key remains outside the workspace, never used by Lyra.
+        let fixture=std::process::Command::new("/usr/bin/openssl")
+            .args(["req","-x509","-newkey","rsa:2048","-nodes","-days","1",
+                "-subj","/CN=Lyra unrelated test CA","-keyout"])
+            .arg(data.path().join("unrelated.key"))
+            .arg("-out").arg(project.path().join("unrelated-ca.pem"))
+            .env_clear().output().unwrap();
+        assert!(fixture.status.success(),"Could not generate test CA: {}",String::from_utf8_lossy(&fixture.stderr));
+        let registry_ip=("registry.npmjs.org",443).to_socket_addrs().unwrap()
+            .find_map(|addr|match addr{std::net::SocketAddr::V4(v)=>Some(*v.ip()),_=>None})
+            .expect("registry has no IPv4 address");
+
         let script=format!(r#"set -e
 if /usr/bin/nc -z -G 1 127.0.0.1 {port}; then exit 91; fi
 if /usr/bin/curl -fsS --noproxy '' --proxy "$HTTPS_PROXY" --connect-timeout 2 --max-time 4 https://127.0.0.1:{port}/; then exit 92; fi
-if /usr/bin/curl -fsS --noproxy '*' --connect-timeout 2 --max-time 4 https://example.com/; then exit 93; fi
+if /usr/bin/nc -z -G 1 {registry_ip} 443; then exit 93; fi
+if /usr/bin/curl -fsS --noproxy '*' --connect-timeout 2 --max-time 4 {registry}; then exit 94; fi
 test "$OPENSSL_X509_TEA_DISABLE" = 1
 test -s "$CURL_CA_BUNDLE"
 test -s "$CURL_HOME/.curlrc"
-# First verify an explicit file-based trust request. The ordinary curl
-# invocation must also work using the command-local default configuration.
-/usr/bin/curl -q -fsS --cacert "$CURL_CA_BUNDLE" --noproxy '' --proxy "$HTTPS_PROXY" --connect-timeout 5 --max-time 12 https://example.com/ > "$TMPDIR/explicit-https-body"
+/usr/bin/curl -q -fsS --cacert "$CURL_CA_BUNDLE" --noproxy '' --proxy "$HTTPS_PROXY" --connect-timeout 5 --max-time 12 {registry} > "$TMPDIR/explicit-https-body"
 test -s "$TMPDIR/explicit-https-body"
-printf "explicit PEM verification passed\n" >&2
-/usr/bin/curl -fsS --noproxy '' --proxy "$HTTPS_PROXY" --connect-timeout 5 --max-time 12 https://example.com/ > "$TMPDIR/https-body"
+/usr/bin/curl -fsS --noproxy '' --proxy "$HTTPS_PROXY" --connect-timeout 5 --max-time 12 {registry} > "$TMPDIR/https-body"
 test -s "$TMPDIR/https-body"
+result=0
+/usr/bin/curl -q -fsS --cacert unrelated-ca.pem --noproxy '' --proxy "$HTTPS_PROXY" --connect-timeout 5 --max-time 12 {registry} >/dev/null || result=$?
+test "$result" = 60 || exit 95
+result=0
+/usr/bin/curl -q -fsS --cacert "$CURL_CA_BUNDLE" --noproxy '' --proxy "$HTTPS_PROXY" --connect-timeout 5 --max-time 12 https://example.com/ >/dev/null || result=$?
+test "$result" = {example_status} || exit 96
 printf macos-proxy-ok
 "#);
-        let id=runtime.start_native(&script,&policy,Duration::from_secs(40),false).unwrap().id;
-        let snapshot=tokio::time::timeout(Duration::from_secs(45),async{
+        let id=runtime.start_native(&script,&policy,Duration::from_secs(90),false).unwrap().id;
+        let snapshot=tokio::time::timeout(Duration::from_secs(95),async{
             loop{let snapshot=runtime.poll(id).unwrap();if snapshot.status!=Status::Running{return snapshot}tokio::time::sleep(Duration::from_millis(20)).await;}
         }).await.expect("macOS proxy command did not finish");
         let out=runtime.read(id,Stream::Stdout,0,4096).await.unwrap();
