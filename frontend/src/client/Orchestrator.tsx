@@ -145,7 +145,7 @@ function ProjectConversation({status,project,chat,visible,draft,setDraft,onProje
     onDragOver={e=>{if(e.dataTransfer.types.includes('Files')){e.preventDefault();e.dataTransfer.dropEffect=running||pending||request.current?'none':'copy';}}}
     onDrop={e=>{if(e.dataTransfer.types.includes('Files')){e.preventDefault();addImages(Array.from(e.dataTransfer.files));}}}>
     {!running&&<WorkAttachmentDraft images={images} disabled={pending||!!request.current} onAdd={addImages} onRemove={id=>{setImages(old=>old.filter(image=>image.id!==id));setError('');}}/>}
-    {!running&&images.length>0&&<p className="secondary">Оригиналы будут доступны воркерам. Оркестратор с включённым Vision сможет запросить оригинал; крупные изображения и отдельные области лучше делегировать.</p>}
+    {!running&&images.length>0&&<p className="secondary">Оригиналы будут доступны воркерам. Оркестратор с включённым Vision сможет запросить Preview, High, Original или отдельную область.</p>}
     {running?<ActiveChatInput disabled={pending||session?.stopping||query.isError} stopLabel="Остановить оркестратора" onStop={()=>void act({action:'stop'})}><span className="orc-pulse"/><span>{liveLabel}</span></ActiveChatInput>:
       <ChatInputBox value={draft} maxLength={16000} disabled={pending||!session||query.isError} placeholder="Поставь задачу оркестратору…" onChange={edit} onSend={send} showSend canSend={canSend} controls={
        <ClientModelPicker targets={targets} unavailable={unavailable} nodeId={node} model={model} disabled={pending||query.isError} onChange={(n,m)=>{setChoice({node:n,model:m});}} onSettings={onProjects}/>

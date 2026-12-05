@@ -127,15 +127,27 @@ function qualityNote(metadata){
         "The original was not saved; requesting higher quality by ID is unavailable."});
 }
 
-export async function guardedQualityContent(name,result,resize,canSee=true,loadCropper){
-    if(name==="read_image_quality"&&result.lyra_region!==undefined){
+// Single-image contract shared by Work and the offline orchestrator helper.
+// The caller supplies its remaining transport budget, not a new codec.
+export async function prepareSharedImage(result,budget,resize,canSee=true,loadCropper){
+    const quality=result.lyra_quality??"preview";
+    if(!Object.hasOwn(QUALITY_PROFILES,quality))return {metadata:{delivery:"omitted",reason:"Unsupported image quality."}};
+    if(result.lyra_region!==undefined){
+        if(quality!=="original")return {metadata:{delivery:"omitted",reason:"Regions require original quality."}};
         const prepared=await prepareOriginalRegion(result,canSee,loadCropper);
-        return [{type:"text",text:qualityNote(prepared.metadata)},...(prepared.block?[prepared.block]:[])];
+        if(prepared.block&&prepared.block.data.length>budget){
+            const {delivered_width,delivered_height,delivered_mime,delivered_bytes,note,...metadata}=prepared.metadata;
+            return {metadata:{...metadata,delivery:"omitted",reason:"Lossless crop exceeds remaining inline budget; request a smaller region."}};
+        }
+        return prepared;
     }
+    return prepareQualityImage({data:result.image,mimeType:result.mime,lyra_image_id:result.lyra_image_id},quality,budget,resize,canSee);
+}
+export async function guardedQualityContent(name,result,resize,canSee=true,loadCropper){
     if((name==="read"||name==="read_image_quality")&&typeof result.image==="string"){
         const quality=result.lyra_quality??"preview";
         if(!Object.hasOwn(QUALITY_PROFILES,quality))return [{type:"text",text:"Unsupported image quality."}];
-        const prepared=await prepareQualityImage({data:result.image,mimeType:result.mime,lyra_image_id:result.lyra_image_id},quality,QUALITY_PROFILES[quality].maxBytes,resize,canSee);
+        const prepared=await prepareSharedImage(result,QUALITY_PROFILES[quality].maxBytes,resize,canSee,loadCropper);
         return [{type:"text",text:qualityNote(prepared.metadata)},...(prepared.block?[prepared.block]:[])];
     }
     if(name!=="call_mcp_tool"||!Array.isArray(result.result?.images))return undefined;

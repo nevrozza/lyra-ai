@@ -8,6 +8,7 @@ use tokio::process::{Child, Command};
 mod windows;
 
 pub const PRELOAD: &str = include_str!("pi-runtime/inference.cjs");
+const IMAGE_HELPER: &str = concat!(include_str!("pi-runtime/guarded-images.ts"), "\n", include_str!("pi-runtime/image-helper.mjs"));
 pub const COMMAND_EXTENSION: &str = concat!(include_str!("pi-runtime/guarded-images.ts"), "\n", include_str!("pi-runtime/pi-extension.ts"));
 pub const PROVIDER_REQUEST: &str = include_str!("pi-runtime/provider-request.ts");
 pub const CODE_MODE_GUIDANCE: &str = include_str!("pi-runtime/codemode-guidance.ts");
@@ -196,6 +197,16 @@ impl<'a> Run<'a> {
         let mut command=self.node_command();
         command.arg("--require").arg(&self.preload).arg(&self.runtime.entry);
         command
+    }
+
+    /// One fixed, confined image preparation process. Input/output are
+    /// private stage files; the caller cannot supply a script or module path.
+    pub fn spawn_image_helper(&self) -> io::Result<Child> {
+        let script=self.stage.join("image-helper.mjs");
+        fs::write(&script,IMAGE_HELPER)?;
+        let mut command=self.node_command();
+        command.arg(&script).arg(&self.runtime.entry).current_dir(&self.stage);
+        self.spawn(&command)
     }
 
     pub fn spawn(&self, command: &Command) -> io::Result<Child> {
