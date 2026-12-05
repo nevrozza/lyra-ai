@@ -31,6 +31,13 @@ jobs:
         working-directory: frontend
       - run: node --experimental-strip-types --test tests/orchestrator-labels.test.mjs tests/client-work-timeline.test.mjs tests/mcp-config.test.mjs tests/mcp-form.test.mjs tests/pi-guarded-images.test.mjs tests/client-api-paths.test.mjs
         working-directory: frontend
+      # Test the same pinned Photon WASM package used by the Pi runtime.
+      # Test-only install after the regular locked frontend build/tests;
+      # no new runtime dependency or frontend lockfile mutation.
+      - run: npm install --no-save --package-lock=false --ignore-scripts --no-audit --no-fund @silvia-odwyer/photon-node@0.3.4
+        working-directory: frontend
+      - run: node --experimental-strip-types --test tests/pi-image-regions.test.mjs
+        working-directory: frontend
       - run: cargo +stable test --locked -p lyra-workspace terminal::tests
       - run: cargo +stable test --locked -p lyra-workspace publication_tests
       - if: runner.os == 'Windows'
