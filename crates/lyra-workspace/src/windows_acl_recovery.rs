@@ -659,3 +659,162 @@ fn windows_appcontainer_foundation_restart_gate(){
     std::thread::sleep(std::time::Duration::from_millis(20));
     assert!(boot_uptime_ms()>=first);
 }
+
+
+// Test-only mandatory-integrity recovery experiment. A label is separate
+// from the DACL and must not be restored by guessing a default level.
+// Restrict this experiment to one pinned regular file with an explicit
+// simple medium/no-write-up label. No directory inheritance or workload
+// is involved. Recovery is called only after the grant-only child exits.
+fn open_label_fixture(path:&Path)->io::Result<File>{
+    if path.canonicalize()?!=path{return Err(denied("Label fixture target is not canonical"))}
+    // READ_CONTROL | WRITE_OWNER | FILE_READ_ATTRIBUTES.
+    let f=OpenOptions::new().access_mode(0x000a0080).share_mode(3)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
+    identity(&f)?;
+    Ok(f)
+}
+fn read_label_fixture(file:&File)->io::Result<Acl>{
+    use windows_sys::Win32::Security::LABEL_SECURITY_INFORMATION;
+    let mut label=ptr::null_mut();
+    let mut sd=ptr::null_mut();
+    status(unsafe{GetSecurityInfo(file.as_raw_handle(),SE_FILE_OBJECT,LABEL_SECURITY_INFORMATION,
+        ptr::null_mut(),ptr::null_mut(),ptr::null_mut(),&mut label,&mut sd)})?;
+    let _sd=Local(sd);
+    unsafe{Acl::capture(label)}
+}
+fn label_fixture_sddl(text:&str)->io::Result<Acl>{
+    use windows_sys::Win32::Security::GetSecurityDescriptorSacl;
+    let wide=text.encode_utf16().chain(std::iter::once(0)).collect::<Vec<_>>();
+    let mut sd=ptr::null_mut();
+    if unsafe{ConvertStringSecurityDescriptorToSecurityDescriptorW(wide.as_ptr(),1,&mut sd,ptr::null_mut())}==0{
+        return Err(io::Error::last_os_error())
+    }
+    let _sd=Local(sd);
+    let mut present=0;
+    let mut defaulted=0;
+    let mut label=ptr::null_mut();
+    if unsafe{GetSecurityDescriptorSacl(sd,&mut present,&mut label,&mut defaulted)}==0{
+        return Err(io::Error::last_os_error())
+    }
+    if present==0{return Err(denied("Fixture label missing"))}
+    unsafe{Acl::capture(label)}
+}
+fn write_label_fixture(file:&File,label:&Acl)->io::Result<()>{
+    use windows_sys::Win32::Security::LABEL_SECURITY_INFORMATION;
+    let mut words=label.aligned()?;
+    // Only the label is requested. Never write the audit SACL, DACL, owner
+    // or group in this experiment.
+    status(unsafe{SetSecurityInfo(file.as_raw_handle(),SE_FILE_OBJECT,LABEL_SECURITY_INFORMATION,
+        ptr::null_mut(),ptr::null_mut(),ptr::null_mut(),words.as_mut_ptr().cast())})?;
+    if read_label_fixture(file)?!=*label{return Err(denied("Integrity label readback differs"))}
+    Ok(())
+}
+#[derive(Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LabelFixtureRecord{
+    version:u32,identity:Identity,before:Acl,after:Acl,dacl:Acl,inheritance:u16,
+}
+fn grant_label_fixture(path:&Path,journal:&Path)->io::Result<()>{
+    let lock=JournalLock::acquire(journal)?;
+    let file=open_label_fixture(path)?;
+    let before=read_label_fixture(&file)?;
+    let expected=label_fixture_sddl("S:(ML;;NW;;;ME)")?;
+    if before!=expected{return Err(denied("Unsupported original label; no mutation applied"))}
+    let after=label_fixture_sddl("S:(ML;;NW;;;LW)")?;
+    let (dacl,inheritance)=Acl::read_state(&file,true)?;
+    let record=LabelFixtureRecord{version:1,identity:identity(&file)?,before,after,dacl,inheritance};
+    let encoded=serde_json::to_vec(&record).map_err(io::Error::other)?;
+    lock.publish(&encoded)?;
+    if identity(&file)?!=record.identity||read_label_fixture(&file)?!=record.before||
+        Acl::read_state(&file,true)?!=(record.dacl.clone(),record.inheritance){
+        return Err(denied("Fixture changed before label write"))
+    }
+    write_label_fixture(&file,&record.after)?;
+    if Acl::read_state(&file,true)?!=(record.dacl,record.inheritance){
+        return Err(denied("Label write changed DACL"))
+    }
+    Ok(())
+}
+fn recover_label_fixture_after_grant_only_exit(path:&Path,journal:&Path)->io::Result<()>{
+    let lock=JournalLock::acquire(journal)?;
+    let record:LabelFixtureRecord=serde_json::from_slice(&load_data(&lock.path)?).map_err(io::Error::other)?;
+    if record.version!=1||record.before!=label_fixture_sddl("S:(ML;;NW;;;ME)")?||
+        record.after!=label_fixture_sddl("S:(ML;;NW;;;LW)")?{
+        return Err(denied("Unsupported label journal"))
+    }
+    record.dacl.aligned()?;
+    let file=open_label_fixture(path)?;
+    if identity(&file)?!=record.identity||Acl::read_state(&file,true)?!=(record.dacl.clone(),record.inheritance){
+        return Err(denied("Label recovery object or DACL changed"))
+    }
+    let current=read_label_fixture(&file)?;
+    if current==record.after{write_label_fixture(&file,&record.before)?;}
+    else if current!=record.before{return Err(denied("Integrity label independently changed"))}
+    if read_label_fixture(&file)?!=record.before||Acl::read_state(&file,true)?!=(record.dacl,record.inheritance){
+        return Err(denied("Label restoration verification failed"))
+    }
+    fs::remove_file(&lock.path)
+}
+#[test]
+#[ignore="fixed grant-only host fixture; exits without destructors"]
+fn windows_label_grant_only_child(){
+    let path=PathBuf::from(std::env::var_os("LYRA_LABEL_TARGET").unwrap());
+    let journal=PathBuf::from(std::env::var_os("LYRA_LABEL_JOURNAL").unwrap());
+    grant_label_fixture(&path,&journal).unwrap();
+    std::process::exit(77);
+}
+#[test]
+fn windows_appcontainer_foundation_integrity_label_recovery(){
+    let temp=tempfile::tempdir().unwrap();
+    let path=temp.path().join("original.txt");
+    let other=temp.path().join("outside.txt");
+    let journal=temp.path().join("label.json");
+    fs::write(&path,b"original").unwrap();
+    fs::write(&other,b"outside").unwrap();
+    let path=path.canonicalize().unwrap();
+    let other=other.canonicalize().unwrap();
+    let medium=label_fixture_sddl("S:(ML;;NW;;;ME)").unwrap();
+    let low=label_fixture_sddl("S:(ML;;NW;;;LW)").unwrap();
+    // Establish the exact explicit label only on disposable fixtures.
+    for p in [&path,&other]{write_label_fixture(&open_label_fixture(p).unwrap(),&medium).unwrap();}
+    let baseline=fixture_object_snapshot(&path).unwrap();
+    let outside_baseline=fixture_object_snapshot(&other).unwrap();
+    let result=std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored","--exact","windows_acl_recovery::windows_label_grant_only_child","--test-threads=1"])
+        .env("LYRA_LABEL_TARGET",&path).env("LYRA_LABEL_JOURNAL",&journal).output().unwrap();
+    assert_eq!(result.status.code(),Some(77),"label fixture: {}; {}",
+        String::from_utf8_lossy(&result.stdout),String::from_utf8_lossy(&result.stderr));
+    assert!(journal.is_file());
+    assert_eq!(read_label_fixture(&open_label_fixture(&path).unwrap()).unwrap(),low);
+    assert_eq!(fixture_object_snapshot(&path).unwrap(),baseline);
+    let saved=fs::read(&journal).unwrap();
+    // An unsupported label or replaced object must not be overwritten.
+    let different=label_fixture_sddl("S:(ML;;NWNR;;;LW)").unwrap();
+    write_label_fixture(&open_label_fixture(&path).unwrap(),&different).unwrap();
+    assert!(recover_label_fixture_after_grant_only_exit(&path,&journal).is_err());
+    assert_eq!(fs::read(&journal).unwrap(),saved);
+    assert_eq!(read_label_fixture(&open_label_fixture(&path).unwrap()).unwrap(),different);
+    write_label_fixture(&open_label_fixture(&path).unwrap(),&low).unwrap();
+    let moved=temp.path().join("moved.txt");
+    fs::rename(&path,&moved).unwrap();
+    fs::write(&path,b"replacement").unwrap();
+    write_label_fixture(&open_label_fixture(&path).unwrap(),&medium).unwrap();
+    assert!(recover_label_fixture_after_grant_only_exit(&path,&journal).is_err());
+    assert_eq!(fs::read(&path).unwrap(),b"replacement");
+    assert_eq!(fs::read(&journal).unwrap(),saved);
+    fs::remove_file(&path).unwrap();
+    fs::rename(&moved,&path).unwrap();
+    recover_label_fixture_after_grant_only_exit(&path,&journal).unwrap();
+    assert!(!journal.exists());
+    assert_eq!(read_label_fixture(&open_label_fixture(&path).unwrap()).unwrap(),medium);
+    assert_eq!(fixture_object_snapshot(&path).unwrap(),baseline);
+    // Crash after restoration but before journal removal: repeat safely.
+    fs::write(&journal,&saved).unwrap();
+    recover_label_fixture_after_grant_only_exit(&path,&journal).unwrap();
+    assert!(!journal.exists());
+    assert_eq!(fs::read(&path).unwrap(),b"original");
+    assert_eq!(fs::read(&other).unwrap(),b"outside");
+    assert_eq!(read_label_fixture(&open_label_fixture(&other).unwrap()).unwrap(),medium);
+    assert_eq!(fixture_object_snapshot(&other).unwrap(),outside_baseline);
+}
