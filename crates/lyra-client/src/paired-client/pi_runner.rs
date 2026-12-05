@@ -590,7 +590,7 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
     if spec.prompt.trim().is_empty()||spec.prompt.len()>128*1024{return Err(invalid("Invalid Client Pi prompt"))}
     let prepared=Prepared::new(spec.target.provider(spec.model),spec.model,spec.context_tokens,spec.instructions)?;
     let (run,mut process)=prepared.spawn(spec.runtime,spec.history,cap)?;
-    let api_target=matches!(&spec.target,pi_broker::Target::Api(_));
+    let api_target=matches!(&spec.target,pi_broker::Target::Api(_)|pi_broker::Target::Webui(_));
     let mut broker=Broker::new(spec.target,spec.project.into(),spec.model.into(),spec.context_tokens,cap.work,spec.thinking,spec.check.clone());
     let mut out=Output::default();
     let mut guard=TurnGuard::default();
