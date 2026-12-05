@@ -30,8 +30,13 @@ pub(super) struct Permissions {
     pub(super) terminal_isolated_network:bool,
     pub(super) terminal_publish_address:Option<std::net::Ipv4Addr>,
     pub(super) terminal_internet:bool,
+    pub(super) terminal_lan:Option<std::net::SocketAddrV4>,
 }
 impl Permissions {
+    pub(super) fn terminal_lan(self,review:bool)->Option<std::net::SocketAddrV4>{
+        if review||!self.terminal.available()||!lyra_workspace::sandbox::internet_available(){return None}
+        self.terminal_lan.filter(|e|lyra_workspace::sandbox::lan_endpoint_valid(*e))
+    }
     pub(super) fn terminal_internet_available(self,review:bool)->bool{
         self.terminal.available()&&!review&&self.terminal_internet&&lyra_workspace::sandbox::internet_available()
     }
@@ -91,7 +96,7 @@ mod tests {
         }
     }
     #[test]fn internet_requires_explicit_owner_grant_and_never_review(){
-        let mut p=Permissions{terminal:TerminalMode::Sandbox,file_write:true,file_delete:true,terminal_root_approved:true,terminal_long_commands:false,terminal_isolated_network:false,terminal_publish_address:None,terminal_internet:false};
+        let mut p=Permissions{terminal:TerminalMode::Sandbox,file_write:true,file_delete:true,terminal_root_approved:true,terminal_long_commands:false,terminal_isolated_network:false,terminal_publish_address:None,terminal_internet:false,terminal_lan:None};
         assert!(!p.terminal_internet_available(false));
         p.terminal_internet=true;
         assert_eq!(p.terminal_internet_available(false),lyra_workspace::sandbox::internet_available());
@@ -100,7 +105,7 @@ mod tests {
         assert!(!p.terminal_internet_available(false));
     }
     #[test]fn long_terminal_grant_is_owner_scoped_and_review_remains_bounded(){
-        let mut p=Permissions{terminal:TerminalMode::Sandbox,file_write:true,file_delete:true,terminal_root_approved:true,terminal_long_commands:false,terminal_isolated_network:false,terminal_publish_address:None,terminal_internet:false};
+        let mut p=Permissions{terminal:TerminalMode::Sandbox,file_write:true,file_delete:true,terminal_root_approved:true,terminal_long_commands:false,terminal_isolated_network:false,terminal_publish_address:None,terminal_internet:false,terminal_lan:None};
         assert_eq!(p.terminal_max_secs(false),TERMINAL_DEFAULT_SECS);
         p.terminal_long_commands=true;
         for mode in [TerminalMode::AskUser,TerminalMode::AskOrchestrator,TerminalMode::Sandbox]{
@@ -111,7 +116,7 @@ mod tests {
         assert_eq!(p.terminal_max_secs(false),TERMINAL_DEFAULT_SECS);
     }
     #[test]fn terminal_root_scope_requires_all_grants_and_nonreview(){
-        let mut p=Permissions{terminal:TerminalMode::Sandbox,file_write:true,file_delete:true,terminal_root_approved:true,terminal_long_commands:false,terminal_isolated_network:false,terminal_publish_address:None,terminal_internet:false};
+        let mut p=Permissions{terminal:TerminalMode::Sandbox,file_write:true,file_delete:true,terminal_root_approved:true,terminal_long_commands:false,terminal_isolated_network:false,terminal_publish_address:None,terminal_internet:false,terminal_lan:None};
         assert!(p.terminal_writable(false));assert!(!p.terminal_writable(true));
         p.file_delete=false;assert!(!p.terminal_writable(false));p.file_delete=true;
         p.file_write=false;assert!(!p.terminal_writable(false));p.file_write=true;
@@ -120,7 +125,7 @@ mod tests {
     }
     #[test]fn terminal_capability_depends_on_owner_and_local_backend_only(){
         for mode in [TerminalMode::Disabled,TerminalMode::AskUser,TerminalMode::AskOrchestrator,TerminalMode::Sandbox]{
-            let p=Permissions{terminal:mode,file_write:true,file_delete:true,terminal_root_approved:true,terminal_long_commands:false,terminal_isolated_network:false,terminal_publish_address:None,terminal_internet:false};
+            let p=Permissions{terminal:mode,file_write:true,file_delete:true,terminal_root_approved:true,terminal_long_commands:false,terminal_isolated_network:false,terminal_publish_address:None,terminal_internet:false,terminal_lan:None};
             let mut probed=false;
             assert_eq!(p.native_backend(||{probed=true;Ok("local-sandbox")}),mode.available().then_some("local-sandbox"));
             assert_eq!(probed,mode.available());
@@ -128,7 +133,7 @@ mod tests {
         }
     }
     #[test]fn file_locks_are_independent_but_delete_requires_write(){
-        let mut p=Permissions{terminal:TerminalMode::Sandbox,file_write:true,file_delete:false,terminal_root_approved:true,terminal_long_commands:false,terminal_isolated_network:false,terminal_publish_address:None,terminal_internet:false};
+        let mut p=Permissions{terminal:TerminalMode::Sandbox,file_write:true,file_delete:false,terminal_root_approved:true,terminal_long_commands:false,terminal_isolated_network:false,terminal_publish_address:None,terminal_internet:false,terminal_lan:None};
         assert!(p.permits("write"));assert!(!p.permits("delete"));assert!(!p.permits("call_mcp_tool"));
         p.file_write=false;p.file_delete=true;
         for tool in ["write","edit","mkdir","prepare_write","delete","call_mcp_tool"]{assert!(!p.permits(tool));}

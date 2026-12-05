@@ -45,11 +45,43 @@ def host_routes():
         blocked.add(net)
     return list(ipaddress.collapse_addresses(blocked))
 
-def firewall(routes):
+def lan_destination(text):
+    if not text:
+        return None
+    address, port = text.split(":")
+    ip = ipaddress.IPv4Address(address)
+    port = int(port)
+    private = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
+    if (not any(ip in ipaddress.IPv4Network(net) for net in private)
+            or ip in ipaddress.IPv4Network("10.0.2.0/24")
+            or not 1 <= port <= 65535):
+        raise RuntimeError("Invalid LAN endpoint")
+    # Reject host-local, broadcast, gateway-routed and special destinations.
+    # This check is repeated for each launch, not merely when settings save.
+    routes = json.loads(subprocess.check_output(
+        [IP, "-4", "-j", "route", "get", str(ip)], timeout=5))
+    if (len(routes) != 1 or routes[0].get("type", "unicast") != "unicast"
+            or routes[0].get("dev") in (None, "lo") or "gateway" in routes[0]
+            or routes[0].get("prefsrc") == str(ip)):
+        raise RuntimeError("LAN endpoint must be a directly routed remote device")
+    interfaces = json.loads(subprocess.check_output(
+        [IP, "-4", "-j", "addr", "show"], timeout=5))
+    for interface in interfaces:
+        for info in interface.get("addr_info", []):
+            if str(ip) in (info.get("local"), info.get("broadcast")):
+                raise RuntimeError("LAN endpoint cannot be a Client or broadcast address")
+    return ip, port
+
+def firewall(routes, internet=True, lan=None):
     nets = ", ".join(str(net) for net in routes)
     # IPv4 public TCP/UDP only; IPv6, non-IP and unsolicited input are
     # denied. DNS goes to slirp's dedicated virtual resolver, never the
     # host's arbitrary services. The sandbox's own loopback stays usable.
+    # Accept only the exact owner-selected TCP destination before the
+    # private-network deny set. Without internet, there is no DNS/public rule.
+    allow_lan = "" if lan is None else "ip daddr %s tcp dport %d accept\n" % lan
+    allow_dns = "ip daddr 10.0.2.3 udp dport 53 accept\nip daddr 10.0.2.3 tcp dport 53 accept\n" if internet else ""
+    allow_public = "ip protocol tcp accept\nip protocol udp accept\n" if internet else ""
     return """
 table inet lyra_egress {
     chain input {
@@ -60,11 +92,9 @@ table inet lyra_egress {
     chain output {
         type filter hook output priority 0; policy drop;
         oifname "lo" accept
-        ip daddr 10.0.2.3 udp dport 53 accept
-        ip daddr 10.0.2.3 tcp dport 53 accept
+        """ + allow_lan + allow_dns + """
         ip daddr { """ + nets + """ } drop
-        ip protocol tcp accept
-        ip protocol udp accept
+        """ + allow_public + """
     }
     chain forward {
         type filter hook forward priority 0; policy drop;
@@ -103,11 +133,17 @@ def await_byte(fd, child, deadline):
     raise RuntimeError("Network setup timed out")
 
 def run():
-    command = sys.argv[1:]
+    if len(sys.argv)<4 or sys.argv[1] not in ('0','1'):
+        raise RuntimeError('Invalid trusted network mode')
+    internet = sys.argv[1]=='1'
+    lan = lan_destination(sys.argv[2])
+    if not internet and lan is None:
+        raise RuntimeError('Empty routed network grant')
+    command = sys.argv[3:]
     if not command or command[0] != BWRAP:
         raise RuntimeError("Invalid trusted sandbox command")
     seccomp = int(command[command.index("--seccomp")+1])
-    rules = firewall(host_routes())
+    rules = firewall(host_routes(), internet, lan)
     # Exit pipe makes slirp terminate when this supervisor dies, even if
     # the main application is killed. No user-controlled API socket.
     ready_r, ready_w = os.pipe()

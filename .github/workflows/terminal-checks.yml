@@ -80,3 +80,28 @@ jobs:
           /usr/bin/bwrap --help > bwrap-help.txt
           grep -F -- --disable-userns bwrap-help.txt
       - run: cargo +stable test --locked -p lyra-workspace native_terminal_public_internet_blocks_private_destinations -- --ignored --nocapture
+      - name: Verify exact LAN destination and deny the other real listener
+        run: |
+          set -euo pipefail
+          # Disposable peer network, on a dedicated ephemeral CI VM only.
+          # The production backend never requires sudo or configures host routes.
+          cleanup() {
+            for pid in $(sudo ip netns pids lyra-test-peer 2>/dev/null || true); do sudo kill "$pid" || true; done
+            sudo ip netns del lyra-test-peer 2>/dev/null || true
+            sudo ip link del lyra-test-host 2>/dev/null || true
+          }
+          trap cleanup EXIT
+          sudo ip netns add lyra-test-peer
+          sudo ip link add lyra-test-host type veth peer name lyra-test-peer
+          sudo ip link set lyra-test-peer netns lyra-test-peer
+          sudo ip addr add 192.168.249.1/30 dev lyra-test-host
+          sudo ip link set lyra-test-host up
+          sudo ip netns exec lyra-test-peer ip addr add 192.168.249.2/30 dev lyra-test-peer
+          sudo ip netns exec lyra-test-peer ip link set lyra-test-peer up
+          sudo ip netns exec lyra-test-peer ip link set lo up
+          sudo ip netns exec lyra-test-peer /usr/bin/python3 -m http.server 18381 --bind 192.168.249.2 --directory "$RUNNER_TEMP" >/dev/null 2>&1 &
+          sudo ip netns exec lyra-test-peer /usr/bin/python3 -m http.server 18382 --bind 192.168.249.2 --directory "$RUNNER_TEMP" >/dev/null 2>&1 &
+          for port in 18381 18382; do
+            curl --noproxy '*' --fail --retry 5 --retry-connrefused --connect-timeout 2 --max-time 3 "http://192.168.249.2:$port/" >/dev/null
+          done
+          LYRA_TEST_LAN_ENDPOINT=192.168.249.2:18381 cargo +stable test --locked -p lyra-workspace native_lan_exact_endpoint_with_no_internet -- --ignored --nocapture

@@ -49,6 +49,7 @@ pub(super) struct Request {
     #[serde(default)] isolated_network:bool,
     #[serde(default)] publication:Option<lyra_workspace::sandbox::Publication>,
     #[serde(default)] internet:bool,
+    #[serde(default)] lan:Option<std::net::SocketAddrV4>,
     #[serde(default)] route:Route,
     #[serde(default)] project_id:Option<String>,
     #[serde(default)] group_id:Option<String>,
@@ -162,16 +163,16 @@ impl Drop for Pending {
 
 pub(super) fn begin(workspace: &Path, script: &str, backend: &str, output_dirs: &[PathBuf], review: bool,
     check_access: impl Fn() -> io::Result<()>) -> io::Result<Pending> {
-    begin_inner(workspace,script,backend,output_dirs,review,false,None,false,false,None,false,Route::Owner,None,check_access)
+    begin_inner(workspace,script,backend,output_dirs,review,false,None,false,false,None,false,None,Route::Owner,None,check_access)
 }
-pub(super) fn begin_terminal(workspace:&Path,script:&str,backend:&str,review:bool,stdin_allowed:bool,timeout_secs:u64,workspace_writable:bool,isolated_network:bool,publication:Option<lyra_workspace::sandbox::Publication>,internet:bool,mode:TerminalMode,scope:&TerminalScope,
+pub(super) fn begin_terminal(workspace:&Path,script:&str,backend:&str,review:bool,stdin_allowed:bool,timeout_secs:u64,workspace_writable:bool,isolated_network:bool,publication:Option<lyra_workspace::sandbox::Publication>,internet:bool,lan:Option<std::net::SocketAddrV4>,mode:TerminalMode,scope:&TerminalScope,
     check_access:impl Fn()->io::Result<()>) -> io::Result<Pending> {
-    if review&&(workspace_writable||isolated_network||publication.is_some()||internet){return Err(invalid("Review cannot grant writable terminal access"))}
-    if publication.is_some()&&internet{return Err(invalid("Internet and publication cannot be combined"))}
+    if review&&(workspace_writable||isolated_network||publication.is_some()||internet||lan.is_some()){return Err(invalid("Review cannot grant writable terminal access"))}
+    if publication.is_some()&&(internet||lan.is_some()){return Err(invalid("Internet and publication cannot be combined"))}
     if publication.is_some()&&!isolated_network{return Err(invalid("Publication requires an isolated network"))}
-    begin_inner(workspace,script,backend,&[],review,stdin_allowed,Some(timeout_secs),workspace_writable,isolated_network,publication,internet,terminal_route(mode,stdin_allowed,publication.is_some()||internet)?,Some(scope),check_access)
+    begin_inner(workspace,script,backend,&[],review,stdin_allowed,Some(timeout_secs),workspace_writable,isolated_network,publication,internet,lan,terminal_route(mode,stdin_allowed,publication.is_some()||internet||lan.is_some())?,Some(scope),check_access)
 }
-fn begin_inner(workspace:&Path,script:&str,backend:&str,output_dirs:&[PathBuf],review:bool,stdin_allowed:bool,timeout_secs:Option<u64>,workspace_writable:bool,isolated_network:bool,publication:Option<lyra_workspace::sandbox::Publication>,internet:bool,route:Route,scope:Option<&TerminalScope>,
+fn begin_inner(workspace:&Path,script:&str,backend:&str,output_dirs:&[PathBuf],review:bool,stdin_allowed:bool,timeout_secs:Option<u64>,workspace_writable:bool,isolated_network:bool,publication:Option<lyra_workspace::sandbox::Publication>,internet:bool,lan:Option<std::net::SocketAddrV4>,route:Route,scope:Option<&TerminalScope>,
     check_access:impl Fn()->io::Result<()>) -> io::Result<Pending> {
     check_access()?;
     let dir = directory()?;
@@ -181,7 +182,7 @@ fn begin_inner(workspace:&Path,script:&str,backend:&str,output_dirs:&[PathBuf],r
     let pending = Pending { request: path(&dir, &id, "request"), decision: path(&dir, &id, "decision"),
         orchestrator:path(&dir,&id,"orchestrator"),running: path(&dir, &id, "running"), stop: path(&dir, &id, "stop") };
     let request = Request { id, workspace: workspace.to_string_lossy().into_owned(), command: script.into(),
-        backend: backend.into(), output_dirs: output_dirs.to_vec(), review, approval_required: route!=Route::Automatic, created: now()?, stdin_allowed, timeout_secs,workspace_writable,isolated_network,publication,internet,route,
+        backend: backend.into(), output_dirs: output_dirs.to_vec(), review, approval_required: route!=Route::Automatic, created: now()?, stdin_allowed, timeout_secs,workspace_writable,isolated_network,publication,internet,lan,route,
         project_id:scope.map(|s|s.project.clone()),group_id:scope.and_then(|s|s.group.clone()),task_id:scope.map(|s|s.task.clone()) };
     publish(&pending.request, &request)?;
     let start = Instant::now();

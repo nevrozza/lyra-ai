@@ -50,6 +50,7 @@ impl Workspace<'_> {
     pub(super) fn permits(&self,name:&str)->bool{self.permissions.permits(name)}
     pub(super) fn mcp_available(&self)->bool{self.permits("call_mcp_tool")&&self.mode==Some(false)&&self.mcp_run.as_ref().is_some_and(|run|run.available())}
     pub(super) fn native_available(&self)->bool{self.native_backend.is_some()}
+    pub(super) fn terminal_lan(&self)->Option<std::net::SocketAddrV4>{self.permissions.terminal_lan(self.mode!=Some(false))}
     pub(super) fn terminal_internet_available(&self)->bool{self.permissions.terminal_internet_available(self.mode!=Some(false))}
     pub(super) fn terminal_publish_address(&self)->Option<std::net::Ipv4Addr>{self.permissions.terminal_publish_address(self.mode!=Some(false))}
     pub(super) fn terminal_network_available(&self)->bool{self.permissions.terminal_network_available(self.mode!=Some(false))}
@@ -96,7 +97,8 @@ impl Workspace<'_> {
             if isolated_network&&!self.terminal_network_available(){return Err(invalid("Isolated networking is not authorized"))}
             let internet=match request.get("internet"){None=>false,Some(v)=>v.as_bool().ok_or_else(||invalid("Invalid internet flag"))?};
             if internet&&!self.terminal_internet_available(){return Err(invalid("Terminal internet is not authorized"))}
-            if internet&&request.get("publish_port").is_some(){return Err(invalid("Internet and port publication cannot be combined yet"))}
+            let lan=match request.get("lan"){None=>None,Some(v)=>match v.as_bool(){Some(false)=>None,Some(true)=>Some(self.terminal_lan().ok_or_else(||invalid("LAN endpoint not authorized"))?),None=>return Err(invalid("Invalid LAN flag"))}};
+            if (internet||lan.is_some())&&request.get("publish_port").is_some(){return Err(invalid("Internet and port publication cannot be combined yet"))}
             let publication=match request.get("publish_port"){
                 None=>None,
                 Some(v)=>{
@@ -107,7 +109,7 @@ impl Workspace<'_> {
                 }
             };
             let workspace_writable=self.terminal_writable();
-            let pending = super::node_approval::begin_terminal(self.root, command, backend, self.mode == Some(true), stdin, timeout_secs, workspace_writable,isolated_network,publication,internet,self.permissions.terminal,&self.terminal_scope, || self.check())?;
+            let pending = super::node_approval::begin_terminal(self.root, command, backend, self.mode == Some(true), stdin, timeout_secs, workspace_writable,isolated_network,publication,internet,lan,self.permissions.terminal,&self.terminal_scope, || self.check())?;
             self.check()?;
             if self.terminal.is_none() {
                 self.terminal=Some(Terminal::new(self.root.to_path_buf(),self.root_guard.duplicate(self.root)?,
@@ -115,7 +117,7 @@ impl Workspace<'_> {
             }
             let owned=self.claims.as_ref().ok_or_else(||invalid("Workspace sealed"))?.owned_paths();
             if workspace_writable{self.versions.invalidate_reads();}
-            return self.terminal.as_ref().unwrap().call(Request::Start{command:command.into(),stdin,timeout_secs,isolated_network,publication,internet,pending,owned,call_id:request["preview_call_id"].as_str().unwrap_or_default().into()});
+            return self.terminal.as_ref().unwrap().call(Request::Start{command:command.into(),stdin,timeout_secs,isolated_network,publication,internet,lan,pending,owned,call_id:request["preview_call_id"].as_str().unwrap_or_default().into()});
         }
         if name == "terminal_list" && self.terminal.is_none() { return Ok(json!({"sessions":[]})); }
         let terminal = self.terminal.as_ref().ok_or_else(|| invalid("No terminal session in this run"))?;
@@ -141,7 +143,7 @@ impl Workspace<'_> {
         let backend = self.native_backend.ok_or_else(|| invalid("Sandbox unavailable"))?;
         let policy = super::sandbox::Policy::default();
         let pending = super::node_approval::begin_terminal(self.root, script, backend,
-            self.mode == Some(true), false,300,false,false,None,false,self.permissions.terminal,&self.terminal_scope, || {
+            self.mode == Some(true), false,300,false,false,None,false,None,self.permissions.terminal,&self.terminal_scope, || {
                 check_compute(self.compute)?;
                 self.admission.check()?;
                 self.root_guard.check()?;
@@ -190,6 +192,7 @@ impl Workspace<'_> {
                 "terminal_isolated_network":self.terminal_network_available(),
                 "terminal_publication_available":self.terminal_publish_address().is_some(),
                 "terminal_internet_available":self.terminal_internet_available(),
+                "terminal_lan":self.terminal_lan(),
                 "command_approval": self.permissions.terminal,
                 "concurrency": 1,
                 "terminal": self.native_backend.is_some(),
