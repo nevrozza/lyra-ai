@@ -81,7 +81,7 @@ export default async function (pi) {
     const guardedDescriptions = new Map();
     if (multiRoot) {
         const name = "select_project_root";
-        const description = "Choose one approved root ID from the project instructions before any project file, terminal, Code Mode or MCP operation. The selection is immutable for this Work message. Call alone. Returns the selected root's AGENTS.md.";
+        const description = "Choose an approved root ID before project operations or switch to another approved root in the same Work message. Call alone, with no active terminal command. Returns the selected root's AGENTS.md. File paths and terminal session IDs refer to the current root. Reread files and prepare writes after selection.";
         guardedDescriptions.set(name, description);
         pi.registerTool({
             name, label:"Choose project root", description, parameters:Type.Object({root_id:Type.String({minLength:1,maxLength:32})}), executionMode:"sequential", ...directOnly,
