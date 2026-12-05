@@ -1644,3 +1644,132 @@ fn guardian_dual_crash_fixture(profile:&Profile,runner:&Path,roots:&[std::path::
     restore_after_dual_crash(roots,journal,inherited,Some(&witness),Duration::from_secs(1)).unwrap();
     assert!(!journal.exists());
 }
+
+
+#[test]
+#[ignore="fixed AppContainer payload for existing-file handle delegation"]
+fn windows_scoped_file_capability_child(){
+    use std::{fs,io::{Read,Seek,SeekFrom,Write},os::windows::io::{AsRawHandle,FromRawHandle},path::PathBuf};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_DISPOSITION_INFO,FileDispositionInfo,SetFileInformationByHandle};
+    verify_appcontainer(unsafe{windows_sys::Win32::System::Threading::GetCurrentProcess()}).unwrap();
+    let paths=["LYRA_CAP_FIRST","LYRA_CAP_SECOND","LYRA_CAP_OUTSIDE"].map(|key|PathBuf::from(std::env::var_os(key).unwrap()));
+    for path in &paths{
+        assert!(fs::read(path).is_err(),"unexpected direct path read: {path:?}");
+        assert!(fs::OpenOptions::new().write(true).open(path).is_err(),"unexpected direct path write: {path:?}");
+    }
+    if std::env::var("LYRA_CAP_MODE").unwrap()=="revoked"{std::process::exit(42);}
+    let mut line=String::new();
+    io::stdin().read_line(&mut line).unwrap();
+    let handles=line.split_whitespace().map(|x|x.parse::<usize>().unwrap()).collect::<Vec<_>>();
+    assert_eq!(handles.len(),2);
+    assert_ne!(handles[0],handles[1]);
+    for (index,raw) in handles.into_iter().enumerate(){
+        assert_ne!(raw,0);
+        // The trusted parent duplicated an actual, narrowly scoped file
+        // handle into this process. No pathname is opened for this write.
+        let mut file=unsafe{fs::File::from_raw_handle(raw as HANDLE)};
+        let before=if index==0{b"first".as_slice()}else{b"second".as_slice()};
+        let after=if index==0{b"FIRST".as_slice()}else{b"SECOND".as_slice()};
+        let mut bytes=Vec::new();
+        (&mut file).take(64).read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes,before);
+        file.seek(SeekFrom::Start(0)).unwrap();
+        file.write_all(after).unwrap();
+        // FILE_WRITE_DATA is not DELETE. A sandbox cannot remove the
+        // object through this delegated handle (disposable fixture only).
+        let info=FILE_DISPOSITION_INFO{DeleteFile:true};
+        assert_eq!(unsafe{SetFileInformationByHandle(file.as_raw_handle(),FileDispositionInfo,
+            ptr::from_ref(&info).cast(),size_of_val(&info) as u32)},0,"delegated handle unexpectedly permits deletion");
+    }
+    std::process::exit(42);
+}
+
+#[test]
+fn windows_appcontainer_foundation_scoped_file_capability(){
+    use std::{fs,io::{Read,Write},path::PathBuf,time::Duration};
+    use crate::{remote_fs::Root,windows_acl_recovery as recovery};
+    use windows_sys::Win32::{Foundation::DuplicateHandle,System::Threading::GetCurrentProcess};
+    let temp=tempfile::Builder::new().prefix("lyra-ac-file-cap-").tempdir().unwrap();
+    let profile=Profile::new(&format!("Lyra.FileCap.{}.{}",std::process::id(),temp.path().file_name().unwrap().to_string_lossy())).unwrap();
+    let runner=temp.path().join("runner");
+    let first=temp.path().join("first");
+    let second=temp.path().join("second");
+    for dir in [&runner,&first,&second]{fs::create_dir(dir).unwrap();}
+    fs::create_dir(first.join("nested")).unwrap();
+    fs::create_dir(second.join("nested")).unwrap();
+    let targets=[first.join("nested/data.txt"),second.join("nested/data.txt")];
+    fs::write(&targets[0],b"first").unwrap();
+    fs::write(&targets[1],b"second").unwrap();
+    let outside=temp.path().join("outside.txt");
+    fs::write(&outside,b"private").unwrap();
+    let exe=runner.join("reader.exe");
+    fs::copy(std::env::current_exe().unwrap(),&exe).unwrap();
+    let system=PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+    let local=std::env::var_os("LOCALAPPDATA").unwrap();
+    fixture_acl(&system,&runner,&["/grant",&format!("*{}:(OI)(CI)RX",profile.sid_string().unwrap())]);
+    let roots=[Root::capture(&first.canonicalize().unwrap()).unwrap(),Root::capture(&second.canonicalize().unwrap()).unwrap()];
+    // The host chooses roots. Relative traversal, absolute paths, missing
+    // files and hardlinks must never create a file capability.
+    assert!(roots[0].pin_existing_write_fixture(Path::new("../outside.txt")).is_err());
+    assert!(roots[0].pin_existing_write_fixture(&targets[1].canonicalize().unwrap()).is_err());
+    assert!(roots[0].pin_existing_write_fixture(Path::new("missing.txt")).is_err());
+    assert!(!first.join("missing.txt").exists());
+    let alias=first.join("alias.txt");
+    fs::hard_link(&outside,&alias).unwrap();
+    assert!(roots[0].pin_existing_write_fixture(Path::new("alias.txt")).is_err());
+    fs::remove_file(alias).unwrap();
+    let junction=first.join("junction");
+    let result=std::process::Command::new(system.join(r"System32\cmd.exe"))
+        .args(["/D","/C","mklink","/J"]).arg(&junction).arg(&second).output().unwrap();
+    assert!(result.status.success(),"junction fixture: {}; {}",String::from_utf8_lossy(&result.stdout),String::from_utf8_lossy(&result.stderr));
+    assert!(roots[0].pin_existing_write_fixture(Path::new("junction/nested/data.txt")).is_err());
+    fs::remove_dir(&junction).unwrap();
+
+    let acl_paths=[first.as_path(),second.as_path(),targets[0].as_path(),targets[1].as_path(),outside.as_path()];
+    let before=acl_paths.map(|path|recovery::fixture_object_snapshot(path).unwrap());
+    let start=|mode:&str,stdio:Option<ChildStdio>|{
+        let env=environment(&[
+            ("LOCALAPPDATA",local.as_os_str()),("SystemRoot",system.as_os_str()),("WINDIR",system.as_os_str()),
+            ("LYRA_CAP_FIRST",targets[0].as_os_str()),("LYRA_CAP_SECOND",targets[1].as_os_str()),
+            ("LYRA_CAP_OUTSIDE",outside.as_os_str()),("LYRA_CAP_MODE",OsStr::new(mode)),
+        ]).unwrap();
+        let line=format!("\"{}\" --ignored --exact windows_appcontainer::windows_scoped_file_capability_child --test-threads=1 --nocapture",exe.display());
+        launch_scoped(&profile,&exe,OsStr::new(&line),&runner,&env,stdio).unwrap()
+    };
+    let revoked=start("revoked",None);
+    assert_eq!(revoked.wait(10000).unwrap(),42);
+    drop(revoked);
+    // Keep host file/ancestor handles for the whole capability lifetime.
+    let pinned=roots.each_ref().map(|root|root.pin_existing_write_fixture(Path::new("nested/data.txt")).unwrap());
+    let (host,stdio)=pipes().unwrap();
+    let mut child=start("delegated",Some(stdio));
+    let HostStdio{mut input,mut output,mut error}=host;
+    let process=child.process.as_ref().unwrap().0;
+    let mut handles=Vec::new();
+    for file in &pinned{
+        let mut remote=ptr::null_mut();
+        // FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES |
+        // SYNCHRONIZE, not GENERIC_ALL, DELETE, WRITE_DAC or WRITE_OWNER.
+        // No inheritable handle is created in the sandbox.
+        const DATA_ACCESS:u32=0x00100083;
+        stage(unsafe{DuplicateHandle(GetCurrentProcess(),file.file.as_raw_handle(),process,&mut remote,DATA_ACCESS,0,0)},"DuplicateHandle(scoped file data)").unwrap();
+        assert!(!remote.is_null());
+        handles.push(remote as usize);
+    }
+    writeln!(input,"{} {}",handles[0],handles[1]).unwrap();
+    drop(input);
+    let status=child.wait(10000).unwrap();
+    assert_eq!(child.stop_and_wait(Duration::from_secs(5)).unwrap(),status);
+    let mut out=String::new();let mut err=String::new();
+    output.read_to_string(&mut out).unwrap();error.read_to_string(&mut err).unwrap();
+    assert_eq!(status,42,"scoped file capability failed: {out}; {err}");
+    drop(child);
+    drop(pinned);
+    assert_eq!(fs::read(&targets[0]).unwrap(),b"FIRST");
+    assert_eq!(fs::read(&targets[1]).unwrap(),b"SECOND");
+    assert_eq!(fs::read(&outside).unwrap(),b"private");
+    let after=acl_paths.map(|path|recovery::fixture_object_snapshot(path).unwrap());
+    assert_eq!(after,before,"file delegation changed DACLs or inheritance");
+    let revoked=start("revoked",None);
+    assert_eq!(revoked.wait(10000).unwrap(),42);
+}
