@@ -94,12 +94,20 @@ pub(crate) fn chat_prompt_images(base:&Path,project:&str,assets:&[ImageAsset])->
     }).collect()
 }
 pub(crate) const MAX_ATTACHMENTS:usize=4;
-const MAX_ATTACHMENT_BYTES:usize=32*1024*1024;
+pub(crate) const MAX_ATTACHMENT_BYTES:usize=32*1024*1024;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct UserImage{
     mime_type:String,
     data:String,
+}
+
+impl UserImage{
+    pub(crate) fn from_original_bytes(bytes:&[u8])->io::Result<Self>{
+        if bytes.len()>MAX_ATTACHMENT_BYTES{return Err(invalid("Image attachment too large"))}
+        let media=mime(bytes).ok_or_else(||invalid("Unsupported raster image"))?;
+        Ok(Self{mime_type:media.to_owned(),data:STANDARD.encode(bytes)})
+    }
 }
 
 /// Compute the manifest without touching storage, so a duplicate request
