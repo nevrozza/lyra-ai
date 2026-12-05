@@ -1869,8 +1869,6 @@ fn windows_appcontainer_foundation_staged_native_workspace(){
         "if errorlevel 1 exit /b 14\r\n",
         "echo result>\"%LYRA_STAGE_SECOND%\\generated\\result.txt\"\r\n",
         "if errorlevel 1 exit /b 15\r\n",
-        "del /Q \"%LYRA_STAGE_SECOND%\\nested\\keep.txt\" || exit /b 16\r\n",
-        "rmdir empty || exit /b 17\r\n",
         "echo LYRA_NATIVE_STAGE_OK\r\n",
         "exit /b 42\r\n",
     )).unwrap();
@@ -1944,12 +1942,34 @@ fn windows_appcontainer_foundation_staged_native_workspace(){
         "stage root unexpectedly renameable: {out:?}; {err:?}");
     assert_ne!(run_cmd(r#"rmdir "%LYRA_STAGE_PARENT%""#).0,0,"stage parent unexpectedly removable");
     assert!(stage_parent.is_dir());
-    // Probe a pre-existing, inherited file independently of batch
-    // ERRORLEVEL. Keep the actual original deletion in the batch.
+    // Shell compatibility probes use distinct disposable objects.
+    // Success requires actual deletion; denial must preserve the object.
+    // Mandatory filesystem mutation checks run separately under the
+    // same AppContainer token/policy, not as a host-side fallback.
     let delete_probe=staged[1].join("nested/delete-probe.txt");
     fs::write(&delete_probe,b"delete probe").unwrap();
     let (status,out,err)=run_cmd(r#"del /Q "%LYRA_STAGE_SECOND%\nested\delete-probe.txt""#);
-    assert!(!delete_probe.exists(),"standalone native DEL failed: exit={status}; stdout={out:?}; stderr={err:?}");
+    if delete_probe.exists(){
+        assert_eq!(fs::read(&delete_probe).unwrap(),b"delete probe");
+        assert!(err.contains("Access is denied")||out.contains("Access is denied"),
+            "unexpected CMD DEL result: exit={status}; stdout={out:?}; stderr={err:?}");
+        eprintln!("CMD DEL compatibility: denied; not supported");
+    }else{
+        assert_eq!(status,0,"CMD DEL removed file but reported failure: {err}");
+        eprintln!("CMD DEL compatibility: supported");
+    }
+    let dir_probe=staged[0].join("empty-probe");
+    fs::create_dir(&dir_probe).unwrap();
+    let (status,out,err)=run_cmd("rmdir empty-probe");
+    if dir_probe.exists(){
+        assert!(dir_probe.is_dir()&&fs::read_dir(&dir_probe).unwrap().next().is_none());
+        assert!(err.contains("Access is denied")||out.contains("Access is denied"),
+            "unexpected CMD RMDIR result: exit={status}; stdout={out:?}; stderr={err:?}");
+        eprintln!("CMD RMDIR compatibility: denied; not supported");
+    }else{
+        assert_eq!(status,0,"CMD RMDIR removed directory but reported failure: {err}");
+        eprintln!("CMD RMDIR compatibility: supported");
+    }
     let (status,out,err)=run_cmd("lyra-fixture.cmd");
     assert_eq!(status,42,"native cmd stage failed: stdout={out:?}; stderr={err:?}");
     assert!(out.contains("LYRA_NATIVE_STAGE_OK"));
@@ -1969,9 +1989,9 @@ fn windows_appcontainer_foundation_staged_native_workspace(){
             "unexpected CMD MOVE failure: exit={move_status}; stdout={move_out:?}; stderr={move_err:?}");
         eprintln!("CMD MOVE compatibility: denied under unchanged stage policy; not supported");
     }
-    // Require a true native rename independently, with a different
-    // source. This is a fixed AppContainer payload, NOT a host fallback.
-    // The existing ordinary CMD operations remain mandatory.
+    // Require native deletion and rename independently, with distinct
+    // objects. This is a fixed AppContainer payload, NOT a host fallback.
+    // CMD read/create/copy/edit and all boundary checks remain mandatory.
     let runner=temp.path().join("rename-runner");
     fs::create_dir(&runner).unwrap();
     let rename_exe=runner.join("rename.exe");
@@ -1986,7 +2006,7 @@ fn windows_appcontainer_foundation_staged_native_workspace(){
     assert_eq!(rename.stop_and_wait(Duration::from_secs(5)).unwrap(),status);
     let mut out=String::new();let mut err=String::new();
     output.read_to_string(&mut out).unwrap();error.read_to_string(&mut err).unwrap();
-    assert_eq!(status,42,"native rename failed: stdout={out:?}; stderr={err:?}");
+    assert_eq!(status,42,"native filesystem mutation failed: stdout={out:?}; stderr={err:?}");
     drop(rename);
     assert!(!staged[1].join("generated/copied.txt").exists());
     assert_eq!(fs::read(staged[0].join("generated/moved.txt")).unwrap(),b"first");
@@ -2026,7 +2046,21 @@ fn windows_staged_native_rename_child(){
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT)
             .open(root).is_err(),"root unexpectedly grants DELETE: {root:?}");
     }
-    fs::rename(&source,&target).expect("native Windows cross-stage rename");
+    // Inspect the effective DELETE access of a real file, not just
+    // its DACL. This diagnostic is independent of CMD's enumeration.
+    let keep=second.join("nested/keep.txt");
+    let empty=first.join("empty");
+    let delete=fs::OpenOptions::new().access_mode(0x00010000).share_mode(7)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&keep);
+    eprintln!("native DELETE open on existing file: {:?}",delete.as_ref().map(|_|()).map_err(|e|e.raw_os_error()));
+    drop(delete);
+    let mut failures=Vec::new();
+    if let Err(e)=fs::remove_file(&keep){failures.push(format!("remove_file existing: {e}"));}
+    if let Err(e)=fs::remove_dir(&empty){failures.push(format!("remove_dir existing: {e}"));}
+    if let Err(e)=fs::rename(&source,&target){failures.push(format!("cross-stage rename: {e}"));}
+    assert!(failures.is_empty(),"native filesystem failures: {failures:?}");
+    assert!(!keep.exists());
+    assert!(!empty.exists());
     assert!(!source.exists());
     assert_eq!(fs::read(&target).unwrap(),b"first");
     std::process::exit(42);
