@@ -53,6 +53,7 @@ jobs:
       - run: cargo +stable test --locked -p lyra-client mcp_runtime::tests
       - run: cargo +stable test --locked -p lyra-client mcp_transport::tests
       - run: cargo +stable test --locked -p lyra-client media_store::tests
+      - run: cargo +stable test --locked -p lyra-client godot_mcp_visual_contract_roundtrip -- --nocapture
       - run: cargo +stable test --locked -p lyra-client work_attachments_are_scoped_and_idempotent
       - run: cargo +stable test --locked -p lyra-client explicit_delegation_transfers_only_selected_saved_images
       - run: cargo +stable test --locked -p lyra-client public_message_exports_only_valid_settled_image_manifests
